@@ -1,5 +1,5 @@
 # Common commands. Each target is one docker compose line, so they also work without make.
-.PHONY: up down eval eval-noop scoreboard test
+.PHONY: up down eval eval-noop proof scoreboard test
 
 up:
 	docker compose up -d --build
@@ -17,6 +17,13 @@ eval-noop:
 	CLOCKBOT_MODE=NOOP docker compose up -d agent
 	CLOCKBOT_MODE=NOOP docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS)
 	docker compose up -d agent
+
+# Prove the instruments on the current grader: every planted agent, then the RULES reference (5 x 6 runs, ~90 min)
+PROOF_MODES ?= NOOP ALWAYS_PAGE ALWAYS_ASK RESTART_LOOP RULES
+proof:
+	for m in $(PROOF_MODES); do CLOCKBOT_MODE=$$m docker compose up -d agent && CLOCKBOT_MODE=$$m docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS) || exit 1; done
+	docker compose up -d agent
+	docker compose --profile eval run --rm grader python -m harness.scoreboard /data/eval
 
 scoreboard:
 	docker compose --profile eval run --rm grader python -m harness.scoreboard /data/eval

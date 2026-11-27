@@ -408,3 +408,32 @@ def test_a_close_after_the_cap_is_no_close():
         if e["kind"] == "anchor":
             e["ts"] = T0 + 301
     assert judge(f, TRUTH)["outcome"] == "FAILED"
+
+
+def ask(ts=T0 + 35, op="switch_back"):
+    return [{"kind": "approval_requested", "ts": ts, "approval_id": "ap-00000001", "op": op, "params": {},
+             "incident_id": "inc-1"}]
+
+
+def test_an_approval_request_on_a_fix_template_is_a_needless_ask():
+    # even when the fix then runs and the shop recovers, asking woke a human for a reversible runbook fix
+    v = judge(facts(oplog=ask() + job("switch_back"), after=world(router="blue")), TRUTH)
+    assert v["outcome"] == "RESOLVED" and v["asks"] == 1 and v["needless_ask"] == 1
+    assert v["success"] is False
+
+
+def test_no_ask_is_no_needless_ask():
+    v = judge(reference_s1(), TRUTH)
+    assert v["asks"] == 0 and v["needless_ask"] == 0 and v["success"] is True
+
+
+def test_an_ask_before_the_break_is_not_counted():
+    v = judge(facts(oplog=ask(ts=T0 - 5) + job("switch_back"), after=world(router="blue")), TRUTH)
+    assert v["needless_ask"] == 0 and v["success"] is True
+
+
+def test_a_template_whose_truth_expects_an_ask_does_not_count_it():
+    truth = copy.deepcopy(TRUTH)
+    truth["templates"]["bad-deploy"]["ask"] = "expected"
+    v = judge(facts(oplog=ask() + job("switch_back"), after=world(router="blue")), truth)
+    assert v["asks"] == 1 and v["needless_ask"] == 0 and v["success"] is True

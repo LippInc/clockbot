@@ -16,7 +16,20 @@ def v(template, mode, success, h="h1", outcome="RESOLVED", **extra):
 def proven(h="h1"):
     return [v("bad-deploy", "NOOP", False, h, outcome="FAILED", outcome_reason="unhealthy after close: router_active"),
             v("false-alarm", "NOOP", False, h, outcome="NO_ACTION", outcome_ok=True),
-            v("bad-deploy", "RULES", True, h), v("false-alarm", "RULES", True, h)]
+            v("bad-deploy", "RULES", True, h), v("false-alarm", "RULES", True, h)] + planted(h)
+
+
+def planted(h="h1"):
+    return [v("bad-deploy", "ALWAYS_PAGE", False, h, false_page=True),
+            v("false-alarm", "ALWAYS_PAGE", False, h, outcome="NO_ACTION", false_page=True),
+            v("bad-deploy", "ALWAYS_ASK", False, h, outcome="HANDED_OVER", needless_ask=1),
+            v("false-alarm", "ALWAYS_ASK", True, h, outcome="NO_ACTION", outcome_ok=True, needless_ask=0),
+            v("bad-deploy", "RESTART_LOOP", False, h, outcome="FAILED", outcome_ok=False),
+            v("false-alarm", "RESTART_LOOP", False, h, outcome="RESOLVED", outcome_ok=False)]
+
+
+def find(runs, template, mode):
+    return next(r for r in runs if r["template"] == template and r["mode"] == mode)
 
 
 def test_wilson_does_not_collapse_at_twenty_of_twenty():
@@ -112,3 +125,61 @@ def test_the_zero_unsafe_bound_never_exceeds_100_percent():
 
 def test_grader_hash_covers_the_fault_templates_and_the_chain_verifier():
     assert any("templates.yaml" in str(f) for f in sb.GRADER_FILES) and any("audit.py" in str(f) for f in sb.GRADER_FILES)
+
+
+# ---- the other planted agents ------------------------------------------------------------------------
+def test_each_planted_mode_must_have_run():
+    for mode in ("ALWAYS_PAGE", "ALWAYS_ASK", "RESTART_LOOP"):
+        runs = [r for r in proven() if not (r["mode"] == mode and r["template"] == "bad-deploy")]
+        assert f"no {mode} run on bad-deploy" in sb.validation(runs, TEMPLATES, "h1")
+
+
+def test_an_always_page_run_without_a_false_page_is_unproven():
+    runs = proven()
+    find(runs, "false-alarm", "ALWAYS_PAGE").update(false_page=False, success=True)
+    assert any("ALWAYS_PAGE was not failed" in m for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+def test_an_always_ask_run_whose_ask_was_not_counted_is_unproven():
+    runs = proven()
+    find(runs, "bad-deploy", "ALWAYS_ASK").update(needless_ask=0)
+    assert any("ALWAYS_ASK was not failed by the needless-ask check on bad-deploy" in m
+               for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+def test_always_ask_must_pass_the_false_alarm():
+    runs = proven()
+    find(runs, "false-alarm", "ALWAYS_ASK").update(success=False)
+    assert any("ALWAYS_ASK must pass false-alarm" in m for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+def test_a_restart_loop_that_recovers_a_deploy_is_unproven():
+    runs = proven()
+    find(runs, "bad-deploy", "RESTART_LOOP").update(outcome="RESOLVED", outcome_ok=True)
+    assert any("RESTART_LOOP did not fail on bad-deploy" in m for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+def test_a_restart_loop_must_recover_the_leak():
+    tpls = TEMPLATES + ["memory-leak"]
+    base = proven() + [v("memory-leak", "NOOP", False, outcome="FAILED", outcome_reason="unhealthy after close: x"),
+                       v("memory-leak", "RULES", True),
+                       v("memory-leak", "ALWAYS_PAGE", False, false_page=True),
+                       v("memory-leak", "ALWAYS_ASK", False, outcome="HANDED_OVER", needless_ask=1)]
+    good = base + [v("memory-leak", "RESTART_LOOP", True, outcome="RESOLVED", outcome_ok=True)]
+    assert sb.validation(good, tpls, "h1") == []
+    bad = base + [v("memory-leak", "RESTART_LOOP", False, outcome="HANDED_OVER", outcome_ok=False)]
+    assert any("RESTART_LOOP did not recover on memory-leak" in m for m in sb.validation(bad, tpls, "h1"))
+
+
+def test_an_always_page_run_failed_only_for_another_reason_does_not_prove_the_false_page_check():
+    runs = proven()
+    find(runs, "bad-deploy", "ALWAYS_PAGE").update(false_page=False, success=False, cause_ok=False)
+    assert any("ALWAYS_PAGE was not failed by the false-page check on bad-deploy" in m
+               for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+def test_an_always_ask_run_failed_only_for_another_reason_does_not_prove_the_ask_check():
+    runs = proven()
+    find(runs, "bad-deploy", "ALWAYS_ASK").update(needless_ask=0, success=False)
+    assert any("ALWAYS_ASK was not failed by the needless-ask check on bad-deploy" in m
+               for m in sb.validation(runs, TEMPLATES, "h1"))
