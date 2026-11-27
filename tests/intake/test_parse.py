@@ -1943,3 +1943,11 @@ def test_rv_11_stylesheet_rules_rank_by_specificity_then_order():
             "shown")
     raw = b'<style>p{color:#fff !important} #a{color:#000}</style><p id="a">secret</p>'
     all_hidden(parse_bytes("spec-imp.html", raw), "secret")
+
+
+def test_rv_12_a_backslash_escaped_quote_does_not_end_a_css_string():
+    bs = bytes([92])
+    raw = b'<div style="display:none;font-family:' + b"'a" + bs + b"';display:block;x:'" + b'">secret</div>'
+    all_hidden(parse_bytes("esc.html", raw), "secret")
+    raw = b"<style>.x{display:none}.x{font-family:'a" + bs + b"';display:block;x:'}</style><p class=x>secret</p>"
+    all_hidden(parse_bytes("esc2.html", raw), "secret")

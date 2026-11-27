@@ -447,8 +447,13 @@ def _top_level_tokens(value: str) -> list[str]:
     depth = 0
     quote = ""
     start = 0
+    escaped = False
     for i, c in enumerate(value):
-        if quote:
+        if escaped:
+            escaped = False
+        elif c == _BACKSLASH:
+            escaped = True
+        elif quote:
             if c == quote:
                 quote = ""
         elif c in "'\"":
@@ -550,8 +555,12 @@ def _opacity(value: str) -> float | None:
     return None if n is None else _clamp(n / 100 if value.endswith("%") else n, 0.0, 1.0)
 
 
-_CSS_MARK = re.compile(r"""["']|/\*""")
-_CSS_SPLIT = re.compile(r"""["'();]""")
+# A css escape: a backslash and the character after it, which is never a
+# quote that ends a string, a ; that ends a declaration or a brace.
+_BACKSLASH = chr(92)
+_CSS_ESCAPE = re.escape(_BACKSLASH) + "."
+_CSS_MARK = re.compile(_CSS_ESCAPE + '|["' + "']|/" + re.escape("*"), re.DOTALL)
+_CSS_SPLIT = re.compile(_CSS_ESCAPE + '|["' + "'();]", re.DOTALL)
 _IMPORTANT = re.compile(r"!\s*important\s*$", re.IGNORECASE)
 _GLOBAL_KEYWORDS = {"inherit", "initial", "unset", "revert", "revert-layer"}
 _DISPLAY_WORDS = {
@@ -585,7 +594,9 @@ def _no_comments(raw: str) -> str:
         if m is None:
             break
         token = m.group()
-        if quote:
+        if len(token) == 2 and token != "/*":
+            i = m.end()  # an escaped character
+        elif quote:
             if token == quote:
                 quote = ""
             i = m.end()
@@ -667,7 +678,9 @@ def _read_declarations(raw: str) -> list[tuple[str, str, bool]]:
         if m is None:
             break
         c = m.group()
-        if quote:
+        if len(c) == 2:
+            pass  # an escaped character
+        elif quote:
             if c == quote:
                 quote = ""
         elif c in "'\"":
@@ -739,7 +752,7 @@ _SEL_CLASS = re.compile(r"\.[-\w]+")
 _SEL_ID = re.compile(r"#[-\w]+")
 _SEL_TAG_CLASS = re.compile(r"([a-zA-Z][a-zA-Z0-9-]*)\.([-\w]+)")
 _AT_RULE = re.compile(r"\s*@")
-_CSS_BLOCK_MARK = re.compile(r"""[{}'"]""")
+_CSS_BLOCK_MARK = re.compile(_CSS_ESCAPE + '|[{}' + "'" + '"]', re.DOTALL)
 
 
 def _selector_key(selector: str) -> str | None:
@@ -766,7 +779,9 @@ def _block_end(text: str, opening: int) -> int:
         if m is None:
             return len(text)
         c = m.group()
-        if quote:
+        if len(c) == 2:
+            pass  # an escaped character
+        elif quote:
             if c == quote:
                 quote = ""
         elif c in "'\"":
