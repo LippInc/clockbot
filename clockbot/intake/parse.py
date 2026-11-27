@@ -1043,6 +1043,8 @@ class _Frame:
     index = 0  # its place on the stack while open
     special: "_Frame"  # the nearest element at or below it of the special kind
     prev_boundary: "_Frame | None" = None  # the scope boundary open when it opened
+    summary_seen = False  # details: its first summary child has come
+    collapsed_from_outside = False  # details: inside collapsed content itself
 
     @property
     def hidden(self) -> str:
@@ -1622,17 +1624,24 @@ class _HtmlCollector(HTMLParser):
         # out again for each child from the properties it inherits or sets.
         passed_down = ([r for r in parent.reasons if r not in _PROPERTY_REASONS]
                        if parent.reasons else [])
-        if tag == "summary":
-            # The summary is the one part of collapsed details that is shown.
+        if (tag == "summary" and parent.tag == "details" and not parent.summary_seen
+                and not parent.collapsed_from_outside):
+            # The first summary child of collapsed details is the one part
+            # of it that is shown; a later one, one deeper inside, and one in
+            # details that sit in collapsed content are not.
+            parent.summary_seen = True
             passed_down = [r for r in passed_down if r != "collapsed details"]
         if tag in _SKIP_TEXT_TAGS:
             reasons = passed_down + [f"{tag} tag"]
         else:
             reasons = passed_down + _own_reasons(eff, attrs, bg, font_size)
+        collapsed_from_outside = tag == "details" and "collapsed details" in reasons
         if tag == "details" and "open" not in attrs:
             reasons = reasons + ["collapsed details"]
         frame = _Frame(tag, tuple(dict.fromkeys(reasons)) if reasons else (), bg, font_size,
                        inherited)
+        if collapsed_from_outside:
+            frame.collapsed_from_outside = True
         if tag == "input":
             # An input's value is shown in its control, so it is hidden under
             # the same rules as any text; a type hidden input is never shown.

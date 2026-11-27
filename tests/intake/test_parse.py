@@ -1996,3 +1996,15 @@ def test_rv_16_body_html_and_boundary_end_tags_never_pop_hidden_elements():
     visible(parse_bytes("scope-ok.html", raw), "shown")
     raw = b'<div><table><tr><td><span style="display:none">x</table>shown after</div>'
     visible(parse_bytes("scope-ok2.html", raw), "shown after")
+
+
+def test_rv_15_only_the_first_summary_child_of_a_details_is_shown():
+    for raw in (b"<details><div><summary>secret</summary></div></details>",
+                b"<details><summary>a</summary><summary>secret</summary></details>",
+                b"<details><summary>a</summary><details><summary>secret</summary></details></details>"):
+        doc = parse_bytes("summary.html", raw)
+        all_hidden(doc, "secret")
+    doc = parse_bytes("summary-ok.html", b"<details><summary>shown summary</summary>body</details>")
+    visible(doc, "shown summary")
+    doc = parse_bytes("summary-ok2.html", b"<details open><summary>a</summary><details><summary>inner shown</summary></details></details>")
+    visible(doc, "inner shown")
