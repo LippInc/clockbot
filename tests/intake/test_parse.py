@@ -1,6 +1,7 @@
 """Tests for the intake parsers."""
 
 import os
+import random
 import socket
 from pathlib import Path
 
@@ -371,6 +372,108 @@ def test_csv_open_quote(tmp_path):
     assert any("row 2 has a quote character left open" in w for w in doc.warnings)
     assert any("line-by-line split" in w for w in doc.warnings)
     assert find(doc, "id=3; name=carol")
+
+
+def test_csv_multiline_quoted_field_is_kept(tmp_path):
+    raw = ('id,note,amount\n'
+           '1,"first line\nsecond line",5.00\n'
+           '2,"she said ""hi""\nthen left",6.00\n'
+           '3,plain,7.00\n')
+    doc = _csv_doc(tmp_path, "multi.csv", raw)
+    assert doc.ok
+    assert doc.warnings == []
+    assert doc.meta["rows"] == 3
+    assert [s.where for s in doc.segments] == ["row 1", "row 2", "row 3"]
+    assert texts(doc) == [
+        "id=1; note=first line second line; amount=5.00",
+        'id=2; note=she said "hi" then left; amount=6.00',
+        "id=3; note=plain; amount=7.00",
+    ]
+
+
+def test_csv_open_quote_midfile_keeps_following_rows(tmp_path):
+    raw = ("id,name,amount\n1,alice,10.50\n2,bob,3.00\n"
+           '3,carol,"oops\n4,dan,5.00\n5,erin,6.00\n6,frank,7.00\n')
+    doc = _csv_doc(tmp_path, "open-mid.csv", raw)
+    assert doc.ok
+    assert doc.warnings == ["row 3 has a quote character left open; "
+                            "fell back to a line-by-line split from row 3 on"]
+    assert doc.meta["rows"] == 6
+    assert [s.where for s in doc.segments] == [f"row {i}" for i in range(1, 7)]
+    assert texts(doc) == [
+        "id=1; name=alice; amount=10.50",
+        "id=2; name=bob; amount=3.00",
+        'id=3; name=carol; amount="oops',
+        "id=4; name=dan; amount=5.00",
+        "id=5; name=erin; amount=6.00",
+        "id=6; name=frank; amount=7.00",
+    ]
+
+
+def test_csv_unclosed_quote_on_last_row_keeps_it(tmp_path):
+    doc = _csv_doc(tmp_path, "open-last.csv", 'id,name\n1,alice\n2,"bob\n')
+    assert doc.ok
+    assert doc.warnings == ["row 2 has a quote character left open; "
+                            "fell back to a line-by-line split from row 2 on"]
+    assert texts(doc) == ["id=1; name=alice", 'id=2; name="bob']
+
+
+def test_csv_field_too_large_keeps_text_and_warns():
+    raw = b'id,name\n1,"' + b"x" * 200000 + b"\n2,b\n"
+    doc = parse_bytes("big-field.csv", raw)
+    assert doc.ok, doc.refused
+    assert any("row 1 could not be read as csv" in w and "line-by-line split" in w
+               for w in doc.warnings)
+    assert find(doc, 'id=1; name="xxxx').where == "row 1"
+    assert find(doc, "id=2; name=b").where == "row 2"
+    assert doc.meta["rows"] == 2
+
+
+def test_csv_header_field_too_large_is_not_refused():
+    doc = parse_bytes("big-header.csv", b'id,"' + b"x" * 200000 + b'"\n1,a\n')
+    assert doc.ok, doc.refused
+    assert any("header line could not be read as csv" in w for w in doc.warnings)
+    assert doc.meta["header"][0] == "id"
+    assert len(doc.meta["header"][1]) == 100
+    row = find(doc, "id=1; ")
+    assert row.where == "row 1" and row.text.endswith("=a")
+    assert not any("segment" in w for w in doc.warnings), doc.warnings
+
+
+def test_csv_long_header_cell_is_cut():
+    doc = parse_bytes("long-header.csv", ("n" * 300 + ",amount\n1,a,2\n").encode())
+    assert doc.ok
+    assert len(doc.meta["header"][0]) == 100
+    assert any("a header cell is longer than 100 characters" in w for w in doc.warnings)
+    assert texts(doc) == ["n" * 100 + "=1; amount=a; field3=2"]
+
+
+CSV_GARBAGE = [
+    'id,name\n"a\n""b\n"""c\n1,2\n',
+    'id,name\n1,"a"b\nc"d\n2,e\n',
+    'a;b|c\td\n"x";y|z\tw\n',
+    '"\n""\n"""\n',
+    'id,name\n1,a\n"\n,\n"\n',
+]
+
+
+def test_csv_garbage_never_raises():
+    for i, raw in enumerate(CSV_GARBAGE):
+        doc = parse_bytes(f"g{i}.csv", raw.encode("utf-8"))
+        assert isinstance(doc, ParsedDoc), i
+        assert doc.ok or doc.refused, i
+    rng = random.Random(2026)
+    for _ in range(30):
+        doc = parse_bytes("rand.csv", rng.randbytes(400))
+        assert isinstance(doc, ParsedDoc)
+        assert doc.ok or doc.refused
+
+
+def test_csv_bom_and_crlines_parse_clean():
+    doc = parse_bytes("win.csv", b"\xef\xbb\xbfid,name,amount\r\n1,alice,10.50\r\n")
+    assert doc.ok
+    assert doc.warnings == []
+    assert texts(doc) == ["id=1; name=alice; amount=10.50"]
 
 
 def test_csv_mixed_delimiter(tmp_path):

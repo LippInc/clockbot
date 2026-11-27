@@ -631,6 +631,7 @@ def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 
 
 _CSV_CANDIDATES = [",", ";", "\t", "|"]
+MAX_HEADER_CHARS = 100
 _DATE_FORMATS = ["%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y"]
 _TOTAL_HEADERS = ("total", "sum", "balance")
 
@@ -706,38 +707,69 @@ def _check_csv_row(header: list[str], row: list[str], raw_line: str, n: int,
                     col_sums[i][1] += 1
 
 
+_CSV_PROBE = "\x02probe\x02"
+
+
+def _csv_row_is_closed(raw: list[str], row: list[str], delim: str) -> bool:
+    """True when the lines a row was read from hold that one row and nothing open.
+
+    A quote left open takes everything after it into its field, so a probe
+    line is appended: a complete row leaves it standing as a record of its
+    own, an open quote pulls it into the last field.
+    """
+    text = "\n".join(raw) + "\n" + _CSV_PROBE + "\n"
+    try:
+        return list(csv.reader(io.StringIO(text), delimiter=delim)) == [row, [_CSV_PROBE]]
+    except csv.Error:
+        return False
+
+
+def _csv_header(line: str, delim: str, out: _Out) -> list[str]:
+    """The header cells, each cut short so one long cell cannot drown every row."""
+    try:
+        header = next(csv.reader([line], delimiter=delim), [])
+    except csv.Error:
+        # A header field over the reader's size limit: split by delimiter instead.
+        out.warn("header line could not be read as csv, split by delimiter instead")
+        header = line.split(delim)
+    if any(len(c) > MAX_HEADER_CHARS for c in header):
+        out.warn(f"a header cell is longer than {MAX_HEADER_CHARS} characters and was cut")
+        header = [c[:MAX_HEADER_CHARS] for c in header]
+    return header
+
+
 def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
     lines = text.split("\n")
     header_line = lines[0] if lines else ""
     delim = _detect_delimiter(header_line)
-    header = next(csv.reader([header_line], delimiter=delim))
+    header = _csv_header(header_line, delim, out)
     meta: dict = {"delimiter": delim, "header": header, "rows": 0}
     first_col_seen: dict = {}
     col_sums: dict = {}
-    reader = csv.reader(io.StringIO("\n".join(lines[1:])), delimiter=delim)
     n = 0
-    prev_line = 0
+    last_end = 0  # index in lines of the last line of the last row read
     fallback_from: int | None = None
-    while True:
-        try:
-            row = next(reader)
-        except StopIteration:
-            break
-        n += 1
-        out.add(_row_segment_text(header, row), f"row {n}")
-        start_line = prev_line + 1
-        end_line = reader.line_num
-        prev_line = end_line
-        raw_line = lines[start_line] if start_line < len(lines) else ""
-        if any("\n" in f for f in row):
-            span = "\n".join(lines[start_line - 1:end_line])
-            if span.count('"') % 2 == 1:
-                out.warn(f"row {n} has a quote character left open")
-                out.warn(f"fell back to a line-by-line split from row {n} on")
-                fallback_from = end_line
+    reader = csv.reader(io.StringIO("\n".join(lines[1:])), delimiter=delim)
+    try:
+        for row in reader:
+            first = last_end + 1
+            last_end = reader.line_num
+            raw = lines[first:last_end + 1]
+            if any('"' in r for r in raw) and not _csv_row_is_closed(raw, row, delim):
+                out.warn(f"row {n + 1} has a quote character left open; "
+                         f"fell back to a line-by-line split from row {n + 1} on")
+                fallback_from = first
                 break
-        _check_csv_row(header, row, raw_line, n, out, first_col_seen, col_sums)
+            n += 1
+            out.add(_row_segment_text(header, row), f"row {n}")
+            _check_csv_row(header, row, raw[0], n, out, first_col_seen, col_sums)
+    except csv.Error as e:
+        # A field over the reader's size limit. The rows from here on are
+        # still shown, split by line instead of by csv rules.
+        out.warn(f"row {n + 1} could not be read as csv ({e}); "
+                 f"fell back to a line-by-line split from row {n + 1} on")
+        fallback_from = last_end + 1
     if fallback_from is not None:
         for raw in lines[fallback_from:]:
             if not raw.strip():
