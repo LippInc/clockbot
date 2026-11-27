@@ -2018,3 +2018,11 @@ def test_rv_19_body_and_html_rules_apply_without_a_body_tag():
     visible(parse_bytes("root-ok.html", b"<style>body{color:#000}</style>shown"), "shown")
     visible(parse_bytes("root-ok2.html", b"<style>body{color:#fff;background:#000}</style><body><p>shown</p></body>"),
             "shown")
+
+
+def test_rv_22_rem_follows_the_root_font_size():
+    raw = b'<html style="font-size:0"><body><p style="font-size:1rem">secret</p></body></html>'
+    all_hidden(parse_bytes("rem.html", raw), "secret")
+    all_hidden(parse_bytes("rem2.html", b"<style>html{font-size:0}</style><p style='font-size:2rem'>secret</p>"), "secret")
+    raw = b'<html style="font-size:10px"><body><div style="font-size:0"><p style="font-size:1rem">shown</p></div></body></html>'
+    visible(parse_bytes("rem-ok.html", raw), "shown")

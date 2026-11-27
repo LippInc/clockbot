@@ -8,8 +8,8 @@ hide, and reports anything malformed as a warning instead of failing.
 Text a rendered view would not show comes back with hidden=True and the
 reason in why_hidden. Html and markdown flag: html comments (also one left
 unclosed at the end of the file), display:none,
-visibility:hidden, opacity:0, font-size 0 (a relative size under it stays 0),
-height 0 with overflow hidden,
+visibility:hidden, opacity:0, font-size 0 (a relative size under it stays 0,
+and rem counts in the html element's size), height 0 with overflow hidden,
 an element positioned off screen, the hidden attribute, aria-hidden, white
 or transparent text, text the color of the background it sits on (its own,
 else the page's or the parent's). Stylesheet rules with a simple selector
@@ -872,7 +872,7 @@ _FONT_KEYWORDS = {
 _FONT_LENGTH = re.compile(r"([+-]?(?:\d+\.?\d*|\.\d+))(px|pt|pc|cm|mm|q|in|rem|em|ex|ch|%)?")
 
 
-def _font_size(parent: float, value: str | None) -> float:
+def _font_size(parent: float, value: str | None, root: float = 16.0) -> float:
     """The font size in px on one element: its own declaration when that sets
     one, else the parent's. A relative size (em, %, ex, ch, larger, smaller)
     scales the parent's size, so under font-size 0 it stays 0; only an
@@ -917,7 +917,7 @@ def _font_size(parent: float, value: str | None) -> float:
     if unit == "in":
         return n * 96
     if unit == "rem":
-        return n * 16
+        return n * root  # relative to the font size of the html element
     if unit == "em":
         return parent * n
     if unit == "%":
@@ -1196,6 +1196,8 @@ class _HtmlCollector(HTMLParser):
         self._root.special = self._root
         # The innermost open scope boundary (a cell, a table, a button, ...).
         self._boundary = self._root
+        self._rem = 16.0  # the font size of the html element, which rem counts in
+        self._html_seen = False
         # The open elements, the root of the document at the bottom.
         self._stack: list[_Frame] = [self._root]
         # The formatting elements a browser would open again around later
@@ -1614,7 +1616,7 @@ class _HtmlCollector(HTMLParser):
             style = _cascade(decls)
             eff = _effective_style(parent.inherited, style)
             inherited = {p: eff[p] for p in _INHERITED_PROPS if p in eff}
-            font_size = _font_size(parent.font_size, style.get("font-size"))
+            font_size = _font_size(parent.font_size, style.get("font-size"), self._rem)
             # An element's own background replaces the parent's for its own text.
             own_bg = _own_background(decls)
             if own_bg == "currentcolor":
@@ -1645,6 +1647,10 @@ class _HtmlCollector(HTMLParser):
             reasons = reasons + ["collapsed details"]
         frame = _Frame(tag, tuple(dict.fromkeys(reasons)) if reasons else (), bg, font_size,
                        inherited)
+        if tag == "html" and not self._html_seen:
+            # rem counts in the font size of the first html element.
+            self._html_seen = True
+            self._rem = font_size
         if collapsed_from_outside:
             frame.collapsed_from_outside = True
         if tag == "input":
