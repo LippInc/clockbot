@@ -1918,3 +1918,8 @@ def test_rv_20_a_self_closing_style_or_script_still_holds_raw_text():
     doc = parse_bytes("selfclose-style.html", b'<style/>.x{display:none}</style><p class="x">secret</p>')
     all_hidden(doc, "secret")
     all_hidden(parse_bytes("selfclose-script.html", b"<script/><p>secret</p></script>"), "secret")
+
+
+def test_rv_14_hr_closes_an_open_p():
+    all_hidden(parse_bytes("hr.html", b'<p style="background:#000"><hr><font color="#fff">secret</font>'), "secret")
+    visible(parse_bytes("hr-ok.html", b'<p style="background:#000"><font color="#fff">shown</font><hr>'), "shown")

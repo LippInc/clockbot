@@ -934,7 +934,7 @@ _P_CLOSERS = frozenset({
     "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div",
     "dl", "dd", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
     "h3", "h4", "h5", "h6", "header", "hgroup", "li", "listing", "main", "menu", "nav",
-    "ol", "p", "plaintext", "pre", "search", "section", "summary", "table", "ul", "xmp",
+    "ol", "p", "plaintext", "pre", "search", "section", "summary", "table", "ul", "xmp", "hr",
 })
 # A start tag closes an open element named in the first tuple without an end
 # tag, unless an element named in the second lies above it. A list item is
@@ -1475,7 +1475,7 @@ class _HtmlCollector(HTMLParser):
             title_attr = (attrs.get("title") or "").strip()
             if title_attr:
                 self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
-            if tag not in _VOID_TAGS:
+            if tag not in _VOID_TAGS or tag == "hr":
                 self._end_implied(tag)
             if tag not in _NO_RECONSTRUCT:
                 self._reconstruct()
