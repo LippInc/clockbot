@@ -504,3 +504,14 @@ async def test_harness_reset_starts_a_new_epoch_and_clears_budgets(env):
     r = await client.post("/v1/ops/restart_service", json=op_body({"service": "shop-blue"}, key="idem-key-h0009"),
                           headers=AGENT)
     assert r.status_code == 200
+
+
+async def test_an_anchor_is_kept_and_written_to_the_job_log(env):
+    app, client, world, clock, s = env
+    r = await client.post("/v1/audit/anchor", json={"incident_id": "inc-a-1", "seq": 4, "hash": "ab" * 32}, headers=AGENT)
+    assert r.status_code == 200
+    assert ("anchor", None, None, None) in log_kinds(app)
+    got = (await client.get("/v1/audit/anchors/inc-a-1")).json()["anchors"]
+    assert [a["seq"] for a in got] == [4]
+    r = await client.post("/v1/audit/anchor", json={"incident_id": "inc-a-1", "seq": 5, "hash": "ab" * 32})
+    assert r.status_code == 401

@@ -91,3 +91,17 @@ async def test_gives_up_at_the_deadline():
     ops.metrics[("client_checkout_p95_s", None)] = 0.2
     v = await run(ops, clock, max_s=30)
     assert v.status == verifier.NOT_RECOVERED and v.ended - v.started < 40
+
+
+def test_verifier_asks_every_runbook_metric_the_way_the_ops_api_serves_it():
+    # Found live: log_volume_ratio asked without a color got a 400, so recovery read as no data.
+    from clockbot.opsapi.telemetry import COLORLESS as OPS_COLORLESS, QUERIES
+    for rb in BOOKS.values():
+        for c in rb.recovery.get("checks", []):
+            q = c["query"]
+            if q == "active_liveness":
+                continue
+            name = q.removeprefix("active_")
+            assert name in QUERIES, (rb.alert, q)
+            asks_colorless = not q.startswith("active_") and q in verifier.COLORLESS
+            assert asks_colorless == (name in OPS_COLORLESS), (rb.alert, q)

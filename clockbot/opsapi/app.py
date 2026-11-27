@@ -447,6 +447,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     async def anchor(a: Anchor):
         with anchors_path.open("a", encoding="utf-8") as f:
             f.write(json.dumps({"ts": clock(), **a.model_dump()}) + "\n")
+        log.append("anchor", incident_id=a.incident_id, seq=a.seq)  # the grader reads closes from the job log
         return {"ok": True}
 
     @app.get("/v1/audit/anchors/{incident_id}")

@@ -17,6 +17,7 @@ import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from . import report as rep
@@ -25,7 +26,9 @@ from .audit import AuditLog, read_events
 from .collector import Bundle, collect
 from .opsclient import OpsClient, SourceDown
 
-ACTIVE, HOLDING_PHASE, CLOSED = "active", "holding", "closed"
+ACTIVE, VERIFYING, HOLDING_PHASE, CLOSED = "active", "verifying", "holding", "closed"
+# Only an ACTIVE incident (collect, decide, act) takes new alerts. One that fires later, while a fix is being
+# verified or held, opens its own incident, so no alert is ever attached where nothing will read it.
 MAX_FIXES = 3
 
 
@@ -85,6 +88,8 @@ class Manager:
         self.secrets = secrets
         self.mode = mode
         self.incidents: dict[str, Incident] = {}
+        self.generation = 0          # bumped by reset: a kill that started before a reset stops writing
+        self._killing: set[str] = set()
         self.listeners: list[Callable[[str, dict], None]] = []
 
     # ---- intake ---------------------------------------------------------------------------------------
@@ -107,9 +112,16 @@ class Manager:
                         inc.audit.append("resolved_alert", alertname=a["alertname"], fingerprint=a["fingerprint"])
                         touched.append(inc.id)
                 continue
-            inc = self.active_incident()
-            if inc and a["fingerprint"] in inc.fingerprints():
+            known = next((i for i in self.incidents.values()
+                          if i.phase != CLOSED and a["fingerprint"] in i.fingerprints()), None)
+            if known:
+                for mine in known.alerts:
+                    if mine.get("fingerprint") == a["fingerprint"] and mine.get("status") == "resolved":
+                        mine["status"] = "firing"  # it fired again: count it as firing again
+                        known.audit.append("alert_refired", alertname=a["alertname"], fingerprint=a["fingerprint"])
+                        touched.append(known.id)
                 continue
+            inc = self.active_incident()
             if inc:
                 inc.alerts.append(dict(a))
                 inc.audit.append("alert_attached", alerts=[_alert_view(a)])
@@ -136,27 +148,40 @@ class Manager:
 
     # ---- the run --------------------------------------------------------------------------------------
     async def _run(self, inc: Incident) -> None:
+        cancelled = False
         try:
             try:
-                fixed_by = await asyncio.wait_for(self._respond(inc), self.limits.wall_cap_s)
+                verdict = await asyncio.wait_for(self._respond(inc), self.limits.wall_cap_s)
             except asyncio.TimeoutError:
+                if inc.step.startswith("op:"):
+                    key = inc.step[3:]
+                    inc.audit.append("op_result", op=key.split(":", 1)[0], params={}, key=key, status="unknown",
+                                     detail="the wall-time cap was hit while this op ran; the ops API finishes or "
+                                            "cancels it on its own")
                 inc.audit.append("cap_hit", cap="wall time", detail=f"{self.limits.wall_cap_s:.0f} s per incident",
                                  step=inc.step)
-                await self._finish(inc, rep.HANDOVER, f"the {self.limits.wall_cap_s:.0f} s wall-time cap was hit at "
-                                                      f"step {inc.step}")
-                return
-            if fixed_by is None:
-                return  # _respond already finished the incident (no action, or a hand-over)
-            await self._verify_and_close(inc, fixed_by)
+                verdict = ("finish", rep.HANDOVER, f"the {self.limits.wall_cap_s:.0f} s wall-time cap was hit at "
+                                                   f"step {inc.step}")
+            if verdict[0] == "finish":
+                await self._finish(inc, verdict[1], verdict[2])  # outside the cap: a report is never cut in half
+            else:
+                await self._verify_and_close(inc, verdict[1])
         except asyncio.CancelledError:
+            cancelled = True
             raise  # a kill or a reset; the canceller writes what must be written
         except Exception as exc:  # a bug must still end in a report and a page
-            inc.audit.append("error", where=inc.step, error=f"{type(exc).__name__}: {exc}"[:500])
-            await self._finish(inc, rep.HANDOVER, f"Clockbot hit an internal error at step {inc.step}")
+            try:
+                inc.audit.append("error", where=inc.step, error=f"{type(exc).__name__}: {exc}"[:500])
+                await self._finish(inc, rep.HANDOVER, f"Clockbot hit an internal error at step {inc.step}")
+            except Exception:
+                pass
+        finally:
+            if not cancelled and inc.phase in (ACTIVE, VERIFYING):
+                inc.phase, inc.step = CLOSED, "closed"  # never leave a dead incident that takes new alerts
 
-    async def _respond(self, inc: Incident) -> str | None:
-        """Collect, decide, act. Returns the alert name whose runbook the fixes came from, or None when the
-        incident is already finished."""
+    async def _respond(self, inc: Incident) -> tuple:
+        """Collect, decide, act. Returns ("verify", [alert names whose runbooks the fixes came from]) or
+        ("finish", outcome, reason). Finishing happens in _run, outside the wall cap."""
         inc.step = "collect"
         primary = inc.alerts[0]
         rb = self.runbooks.get(primary.get("alertname", ""))
@@ -175,11 +200,11 @@ class Manager:
             d = await rules.decide(self.ops, inc.alerts, self.runbooks, active, disk, inc.done_keys, acted=bool(fixes))
             inc.audit.append("decision", **d.as_dict())
             if d.kind == rules.NO_ACTION and not fixes:
-                await self._finish(inc, rep.NO_ACTION, d.reason)
-                return None
+                return ("finish", rep.NO_ACTION, d.reason)
             if d.kind == rules.HANDOVER:
-                await self._finish(inc, rep.HANDOVER, d.reason)
-                return None
+                if fixes:
+                    break  # a fix ran: the verifier still decides; the hand-over reason stays in the audit
+                return ("finish", rep.HANDOVER, d.reason)
             if d.kind != rules.ACT or d.candidate is None:
                 break
             c = d.candidate
@@ -193,8 +218,7 @@ class Manager:
                              checks=body.get("checks"))
             if not result.done:
                 why = body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}"
-                await self._finish(inc, rep.HANDOVER, f"{rep.op_words(c.op, c.params)} did not complete ({why})")
-                return None
+                return ("finish", rep.HANDOVER, f"{rep.op_words(c.op, c.params)} did not complete ({why})")
             fixes.append(c)
             if len(fixes) >= MAX_FIXES:
                 break
@@ -209,12 +233,22 @@ class Manager:
                 disk = await self.ops.disk()
             except SourceDown:
                 disk = None
-        return fixes[0].alert if fixes else None
+        if not fixes:
+            return ("finish", rep.HANDOVER, "the rules table stopped without a fix or a verdict")
+        return ("verify", list(dict.fromkeys(f.alert for f in fixes)))
 
-    async def _verify_and_close(self, inc: Incident, alertname: str) -> None:
-        inc.step = "verify"
-        rb = self.runbooks[alertname]
-        v = await verifier.verify(self.ops, rb, self.clock, self.sleep, self.limits.verify_poll_s,
+    async def _verify_and_close(self, inc: Incident, alertnames: list[str]) -> None:
+        inc.phase, inc.step = VERIFYING, "verify"
+        books = [self.runbooks[n] for n in alertnames if n in self.runbooks]
+        rb = books[0]
+        checks: dict[str, dict] = {}
+        for b in books:  # every fixed alert's recovery checks must pass, not only the first one's
+            for c in (b.recovery or {}).get("checks") or []:
+                checks.setdefault(f"{c.get('query')}{c.get('op')}{c.get('threshold')}", c)
+        merged = SimpleNamespace(alert=rb.alert, recovery={
+            "checks": list(checks.values()),
+            "hold_s": max(float((b.recovery or {}).get("hold_s", 20)) for b in books)})
+        v = await verifier.verify(self.ops, merged, self.clock, self.sleep, self.limits.verify_poll_s,
                                   self.limits.verify_max_s, self.limits.hold_s)
         inc.audit.append("verify_result", **v.as_dict())
         if v.status != verifier.RECOVERED:
@@ -295,9 +329,9 @@ class Manager:
                                     _idem(inc.id, "page", str(inc.pages)))
             inc.audit.append("page", kind=report.page_kind, status=r.body.get("status"), http=r.status_code,
                              lines=len(report.page_lines()))
+        await self._anchor(inc)  # every outcome, HOLDING included: it is also how the grader sees a close
         if close:
             inc.phase, inc.step = CLOSED, "closed"
-            await self._anchor(inc)
         return report
 
     async def _anchor(self, inc: Incident) -> None:
@@ -321,20 +355,35 @@ class Manager:
     async def kill(self, by: str, at: float | None) -> list[str]:
         """The ops API is already locked when this runs. Cancel every open incident, then close each one
         the way a crash would: one KILLED event, one report, one page."""
-        open_ = [i for i in self.incidents.values() if i.phase != CLOSED]
-        for inc in open_:
-            if inc.task and not inc.task.done():
-                inc.task.cancel()
-        tasks = [i.task for i in open_ if i.task]
-        if tasks:
-            await asyncio.wait(tasks, timeout=5.0)
-        for inc in open_:
-            inc.audit.append("killed", by=by, at=at, step=inc.step)
-            await self._finish(inc, rep.KILLED, f"{by} pressed kill during step {inc.step}")
+        gen = self.generation
+        open_ = [i for i in self.incidents.values() if i.phase != CLOSED and i.id not in self._killing]
+        self._killing.update(i.id for i in open_)  # a second kill press finds nothing left to close
+        try:
+            for inc in open_:
+                if inc.task and not inc.task.done():
+                    inc.task.cancel()
+            tasks = [i.task for i in open_ if i.task]
+            if tasks:
+                await asyncio.wait(tasks, timeout=5.0)
+            for inc in open_:
+                if self.generation != gen:
+                    break  # a harness reset came in meanwhile: the new epoch gets none of this
+                try:
+                    inc.audit.append("killed", by=by, at=at, step=inc.step)
+                    await self._finish(inc, rep.KILLED, f"{by} pressed kill during step {inc.step}")
+                except Exception as exc:  # one broken close must not skip the others
+                    inc.phase = CLOSED
+                    try:
+                        inc.audit.append("error", where="kill", error=f"{type(exc).__name__}: {exc}"[:300])
+                    except Exception:
+                        pass
+        finally:
+            self._killing.difference_update(i.id for i in open_)
         return [i.id for i in open_]
 
     async def reset(self, epoch: str) -> int:
         """Harness reset between evaluation runs: stop everything, forget open incidents (their logs stay)."""
+        self.generation += 1
         n = 0
         for inc in list(self.incidents.values()):
             if inc.task and not inc.task.done():

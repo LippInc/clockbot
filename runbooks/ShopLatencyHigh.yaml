@@ -5,10 +5,16 @@ steps: |
   1. Check how long the shop's own calls to payments take. If payments is slow or failing its
      health probe, the shop is waiting on it: do not restart the shop. Switch on degraded mode.
   2. If payments is fast and the shop is still slow, hand over with the diagnosis.
+  3. When this alert resolves and payments has answered its health probe in time for a full minute,
+     switch degraded mode off again.
 ops:
   - op: set_flag
     params: {name: degraded_mode, value: "on"}
     when: payments is slow or fails its health probe (a timeout counts as failing)
+on_resolve:
+  - op: set_flag
+    params: {name: degraded_mode, value: "off"}
+    when: payments healthy for a full minute after this alert resolved
 recovery:
   checks:
     - {query: client_checkout_p95_s, op: "<", threshold: 1.0}

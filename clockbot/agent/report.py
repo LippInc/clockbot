@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .rules import cause_for, op_key
+
 RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTION", "HANDOVER", "KILLED"
 CONFIRMED, ONE_SOURCE, UNVERIFIED, INFERRED = "CONFIRMED", "ONE SOURCE", "UNVERIFIED", "INFERRED"
 SIGNATURE = "Written by Clockbot, an AI agent. Every time above comes from its audit log."
@@ -80,6 +82,8 @@ class Report:
     actions: list[dict] = field(default_factory=list)
     times: dict = field(default_factory=dict)
     seen_before: list[str] = field(default_factory=list)
+    cause: dict = field(default_factory=dict)
+    held_back: list[str] = field(default_factory=list)
 
     def page_lines(self) -> list[str]:
         lines = [f"{self.title}: {self.state_now}", self.need]
@@ -87,6 +91,8 @@ class Report:
             lines += ["Findings:"] + [f"- {f}" for f in self.findings]
         if self.ruled_out:
             lines += ["Ruled out:"] + [f"- {r}" for r in self.ruled_out]
+        if self.held_back:
+            lines += ["Held back by a limit:"] + [f"- {h}" for h in self.held_back]
         if self.not_checked:
             lines += ["Not checked:"] + [f"- {n}" for n in self.not_checked]
         lines.append(SIGNATURE)
@@ -94,10 +100,10 @@ class Report:
 
     def markdown(self) -> str:
         out = [f"# Incident {self.incident_id}: {self.outcome}", "", f"**{self.title}: {self.state_now}**", "",
-               self.need, ""]
+               self.need, "", f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}", ""]
         if self.times:
             out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
-        for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out),
+        for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out), ("Held back by a limit", self.held_back),
                            ("Not checked", self.not_checked or ["nothing: every standard source answered"]),
                            ("Seen before", self.seen_before), ("Timeline", self.timeline)):
             if rows:
@@ -110,7 +116,8 @@ class Report:
                 "state_now": self.state_now, "need": self.need, "page_kind": self.page_kind, "alerts": self.alerts,
                 "times": self.times, "findings": self.findings, "ruled_out": self.ruled_out,
                 "not_checked": self.not_checked, "actions": self.actions, "timeline": self.timeline,
-                "seen_before": self.seen_before, "page_lines": self.page_lines()}
+                "seen_before": self.seen_before, "cause": self.cause, "held_back": self.held_back,
+                "page_lines": self.page_lines()}
 
 
 def _failing(checks: list[dict]) -> list[dict]:
@@ -141,8 +148,9 @@ def build(incident_id: str, events: list[dict]) -> Report:
     done = [a for a in actions if a["status"] == "done"]
 
     # ---- findings: the preconditions that justified each fix ------------------------------------------
-    findings, ruled_out, not_checked = [], [], []
-    seen_rule_out: set[str] = set()
+    findings, ruled_out, not_checked, held_back = [], [], [], []
+    done_words = {a["words"] for a in done}
+    seen_rule_out: set[str] = set(done_words)  # a fix that ran later is never also "ruled out"
     for ev in by_type.get("decision", []):
         d = ev["data"]
         for o in d.get("outcomes", []):
@@ -150,6 +158,12 @@ def build(incident_id: str, events: list[dict]) -> Report:
             if o["state"] == "met":
                 facts = [c["detail"] for c in o.get("checks", []) if c.get("name") not in ("budget", "day_cap")]
                 findings.append(f"[{strength(o.get('checks', []))}] {words}: " + "; ".join(facts))
+            elif o["state"] == "gated":
+                gates = [c for c in o.get("checks", []) if c.get("state") != "met"]
+                why = "; ".join(c["detail"] for c in gates) or ("the ops API is locked down" if o.get("lockdown") else "a limit")
+                if words not in seen_rule_out:
+                    seen_rule_out.add(words)
+                    held_back.append(f"{words}: not run; the evidence supports it, but {why}")
             elif o["state"] == "not_met":
                 bad = _failing(o.get("checks", []))
                 line = f"{words}: ruled out, " + "; ".join(f"{c['detail']} ({c.get('source') or 'ops API'})" for c in bad)
@@ -251,8 +265,11 @@ def build(incident_id: str, events: list[dict]) -> Report:
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
+    impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
+    cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
+                      impacts[-1]["state"] if impacts else None)
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
-                  not_checked, actions, times, seen_before)
+                  not_checked, actions, times, seen_before, cause, held_back)
 
 
 def _summary(ev: dict) -> str:

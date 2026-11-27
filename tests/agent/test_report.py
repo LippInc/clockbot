@@ -70,3 +70,22 @@ def test_times_come_from_the_audit_clock():
         ("verify_result", {"status": "RECOVERED", "reason": "ok", "last": {"reads": []}})]))
     assert r.times["opened"] == rep.clock_time(1_800_000_000.0)
     assert r.times["alert to recovered"] == "14 s"
+
+
+def test_a_fix_held_back_by_a_limit_is_never_printed_as_ruled_out():
+    r = rep.build("inc-x", base(outcomes=[
+        outcome("restart_service", {"service": "shop-blue"}, "gated",
+                [chk("memory_high", "met", "memory 91%", "prometheus"),
+                 chk("budget", "not_met", "2 of 2 restart_service on shop-blue in the last 60 min", "ops job log")]),
+    ]))
+    assert r.ruled_out == []
+    assert r.held_back == ["restart shop-blue: not run; the evidence supports it, but 2 of 2 restart_service on "
+                           "shop-blue in the last 60 min"]
+
+
+def test_a_fix_that_ran_later_is_not_also_ruled_out():
+    evs = base(outcome="RESOLVED", outcomes=[
+        outcome("compress_logs", {"service": "shop-green"}, "not_met",
+                [chk("rotated_files_present", "not_met", "0 rotated files", "disk")])],
+        extra=[("op_result", {"op": "compress_logs", "params": {"service": "shop-green"}, "status": "done"})])
+    assert rep.build("inc-x", evs).ruled_out == []

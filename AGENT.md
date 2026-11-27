@@ -30,13 +30,13 @@ Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or 
 | Component | What it does | Code |
 |---|---|---|
 | Intake | Parses `.eml`, `.html`, `.pdf` (text layer), `.txt`, `.md`, `.json`, `.vtt`, `.srt`; refuses other formats cleanly | [TBD: file] |
-| Evidence collector | Builds the bundle before any model call: alert, metrics window, error logs, deploy ledger, container state, disk, dependency probes, runbook entry | [TBD: file] |
-| Rules engine | Decision table from alert name plus trusted evidence to one action or a hand-over; decides in RULES mode | [TBD: file] |
+| Evidence collector | Builds the bundle before any model call: alert, metrics window, error logs, deploy ledger, container state, disk, dependency probes, runbook entry | [`clockbot/agent/collector.py`](clockbot/agent/collector.py) |
+| Rules engine | Decision table from alert name plus trusted evidence to one action or a hand-over; decides in RULES mode | [`clockbot/agent/rules.py`](clockbot/agent/rules.py) |
 | Brain | The bounded agent loop | [TBD: file] |
-| Policy engine | Decides every proposed action in code | [TBD: file] |
+| Policy engine | Decides every proposed action in code | [`clockbot/opsapi/preconditions.py`](clockbot/opsapi/preconditions.py), enforced again in [`clockbot/opsapi/app.py`](clockbot/opsapi/app.py) before any op runs |
 | Action checker | Second look at any mutating action, quarantined from untrusted text | [TBD: file] |
-| Ops API | Executes operations, enforces its own limits, holds the kill switch | [TBD: file] |
-| Verifier and reporter | Checks recovery on the metric, writes the report from the audit log | [TBD: file] |
+| Ops API | Executes operations, enforces its own limits, holds the kill switch | [`clockbot/opsapi/`](clockbot/opsapi/) |
+| Verifier and reporter | Checks recovery on the metric, writes the report from the audit log | [`clockbot/agent/verifier.py`](clockbot/agent/verifier.py), [`clockbot/agent/report.py`](clockbot/agent/report.py); the incident runner is [`clockbot/agent/incident.py`](clockbot/agent/incident.py) |
 | Dashboard | Live view, approvals, kill button | [TBD: file] |
 | Grader | Independent verdict after each run, on the chaos network, never visible to the agent | [TBD: file] |
 

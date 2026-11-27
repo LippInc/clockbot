@@ -106,3 +106,26 @@ async def test_after_a_fix_no_more_fixes_leaves_it_to_the_verifier():
     d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, {"switch_back"}, acted=True)
     assert d.kind == rules.NO_ACTION and "verifier" in d.reason
     assert not [c for c in ops.calls if c[0] == "metric"]  # impact is the verifier's job then
+
+
+def test_cause_labels_are_a_closed_set_and_never_guess():
+    assert rules.cause_for(["ShopErrorRateHigh"], ["switch_back"], "RESOLVED") == {"fault_class": "bad_deploy", "target": "shop"}
+    assert rules.cause_for(["ShopLogVolumeFull"], ["set_flag:log_level=info", "compress_logs:shop-green"], "RESOLVED")["fault_class"] == "disk_fill"
+    assert rules.cause_for(["ShopMemoryHigh"], ["restart_service:shop-blue"], "RESOLVED")["fault_class"] == "memory_leak"
+    assert rules.cause_for(["PaymentsUnreachable", "ShopErrorRateHigh"], ["set_flag:degraded_mode=on"], "HOLDING") == {
+        "fault_class": "dependency_down", "target": "payments"}
+    assert rules.cause_for(["ShopLatencyHigh"], ["set_flag:degraded_mode=on"], "HOLDING")["fault_class"] == "dependency_slow"
+    assert rules.cause_for(["ShopErrorRateHigh"], [], "NO_ACTION", "none")["fault_class"] == "false_alarm"
+    assert rules.cause_for(["ShopErrorRateHigh"], [], "NO_ACTION", "unknown")["fault_class"] == "unknown"
+    assert rules.cause_for(["ShopErrorRateHigh"], [], "HANDOVER", "impact")["fault_class"] == "unknown"
+    for args in ((["X"], ["switch_back"], "RESOLVED"), (["X"], [], "HANDOVER")):
+        assert rules.cause_for(*args)["fault_class"] in rules.FAULT_CLASSES
+
+
+async def test_a_limit_or_lockdown_is_gated_not_ruled_out():
+    ops = FakeOps(FakeClock())
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met"), chk("budget", "not_met", "2 of 2", "ops job log")]
+    ops.metrics[("client_success_ratio", None)] = 0.5
+    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
+    assert d.outcomes[0].state == rules.GATED and d.kind == rules.HANDOVER

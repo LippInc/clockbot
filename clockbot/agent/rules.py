@@ -19,7 +19,8 @@ from typing import Any
 from .opsclient import OpsClient, SourceDown
 
 ACT, NO_ACTION, HANDOVER = "ACT", "NO_ACTION", "HANDOVER"
-MET, NOT_MET, NOT_CHECKED = "met", "not_met", "not_checked"
+MET, NOT_MET, NOT_CHECKED, GATED = "met", "not_met", "not_checked", "gated"
+GATE_CHECKS = ("runbook_allows", "budget", "day_cap", "approved")  # limits on acting, not evidence about the fault
 
 # The customer-impact SLO used for the "nothing to fix" answer (the same lines as the runbooks' recovery checks).
 SLO_SUCCESS_MIN = 0.99
@@ -36,6 +37,35 @@ PRIORITY: dict[str, tuple[str, ...]] = {
 # Ops whose precondition reads the job log for an earlier restart. A restart this incident made itself is
 # not a recurrence, so these are skipped once this incident has restarted that service.
 NEEDS_EARLIER_RESTART = {"set_flag:recommendations=off"}
+
+
+# The report's structured cause: a closed label set (fault class, target service), from what was fixed and why.
+FAULT_CLASSES = ("bad_deploy", "disk_fill", "memory_leak", "dependency_down", "dependency_slow", "false_alarm", "unknown")
+CAUSE_BY_FIX = {
+    "switch_back": ("bad_deploy", "shop"),
+    "compress_logs": ("disk_fill", "shop"),
+    "set_flag:log_level=info": ("disk_fill", "shop"),
+    "restart_service": ("memory_leak", "shop"),
+    "set_flag:recommendations=off": ("memory_leak", "shop"),
+}
+
+
+def cause_for(alertnames: list[str], fix_keys: list[str], outcome: str, impact_state: str | None = None) -> dict:
+    """Cause from the first fix that names one; degraded mode is a dependency fault, slow or down by its alert.
+    No fix and customers inside the SLO is a false alarm; anything else is unknown (never a guess)."""
+    for key in fix_keys:
+        if key == "set_flag:degraded_mode=on":
+            if "PaymentsUnreachable" in alertnames:
+                return {"fault_class": "dependency_down", "target": "payments"}
+            if "ShopLatencyHigh" in alertnames:
+                return {"fault_class": "dependency_slow", "target": "payments"}
+            return {"fault_class": "dependency_down", "target": "payments"}
+        hit = CAUSE_BY_FIX.get(key) or CAUSE_BY_FIX.get(_family(key))
+        if hit:
+            return {"fault_class": hit[0], "target": hit[1]}
+    if not fix_keys and outcome == "NO_ACTION" and impact_state == "none":
+        return {"fault_class": "false_alarm", "target": "shop"}
+    return {"fault_class": "unknown", "target": "unknown"}
 
 
 def op_key(op: str, params: dict) -> str:
@@ -80,6 +110,9 @@ class CheckOutcome:
             return MET
         if self.error or any(c.get("state") == NOT_CHECKED for c in self.checks):
             return NOT_CHECKED
+        evidence = [c for c in self.checks if c.get("name") not in GATE_CHECKS]
+        if self.lockdown or (evidence and all(c.get("state") == MET for c in evidence)):
+            return GATED  # the evidence supports it; a limit or the lockdown held it back
         return NOT_MET
 
     def as_dict(self) -> dict:

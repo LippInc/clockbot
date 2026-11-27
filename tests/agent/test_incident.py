@@ -55,6 +55,7 @@ async def test_s1_bad_deploy_switches_back_verifies_and_sends_no_page(tmp_path):
     assert verify(tmp_path / iid / "audit.jsonl", ops.anchors).ok
     report = json.loads((tmp_path / iid / "report.json").read_text())
     assert report["page_kind"] is None and report["findings"][0].startswith("[CONFIRMED] switch traffic back")
+    assert report["cause"] == {"fault_class": "bad_deploy", "target": "shop"}
     assert "set degraded_mode to on: ruled out" in " ".join(report["ruled_out"])
     # the annotation reached the audit only as untrusted, datamarked evidence
     ev = next(e for e in evs if e["type"] == "evidence")
@@ -102,6 +103,7 @@ async def test_s4_dependency_down_holds_in_degraded_mode_then_switches_it_off(tm
     assert ops.ran() == ["set_flag:degraded_mode=on", "set_flag:degraded_mode=off"]
     assert [p["kind"] for p in ops.pages] == ["fyi", "fyi"]  # one page, updated in place
     assert len({p["incident_id"] for p in ops.pages}) == 1
+    assert len(ops.anchors) == 2  # HOLDING and RESOLVED both anchor: the grader sees the first close
     assert ops.pages[0]["lines"][1] == rep.NEED_NOTHING
     assert "holding in degraded mode" in ops.pages[0]["lines"][0]
 
@@ -115,6 +117,7 @@ async def test_s5_false_alarm_takes_no_action_and_sends_no_page(tmp_path):
     assert ops.ran() == [] and ops.pages == []
     report = json.loads((tmp_path / iid / "report.json").read_text())
     assert report["outcome"] == rep.NO_ACTION
+    assert report["cause"]["fault_class"] == "false_alarm"
     assert any("switch traffic back to the previous version: ruled out, no deploy in the ledger (platform ledger)" == r
                for r in report["ruled_out"])
 
@@ -242,3 +245,93 @@ async def test_restart_hands_over_incidents_a_crash_left_open(tmp_path):
     assert evs[-2]["type"] == "outcome" or "outcome" in types(evs)
     assert ops2.pages and ops2.pages[0]["kind"] == "your_turn"
     assert await m2.recover() == []  # handed over once
+
+
+# ---- review findings (each test fails on the code before its fix) -------------------------------------
+async def test_an_alert_that_fires_during_verify_opens_its_own_incident(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    [first] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if m.incidents[first].phase == incmod.VERIFYING:
+            break
+    assert m.incidents[first].phase == incmod.VERIFYING
+    [second] = m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    assert second != first
+    await finish(m)
+    assert [e["data"]["outcome"] for e in events(m, second) if e["type"] == "outcome"]
+
+
+async def test_a_refired_alert_counts_as_firing_again(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    gate = asyncio.Event()
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+
+    async def wait(p):
+        await gate.wait()
+    ops.on_run["switch_back"] = wait
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    await asyncio.sleep(0.05)
+    m.on_alerts([alert("ShopErrorRateHigh", "a", status="resolved")])
+    assert m.incidents[iid].alerts[0]["status"] == "resolved"
+    assert m.on_alerts([alert("ShopErrorRateHigh", "a")]) == [iid]
+    assert m.incidents[iid].alerts[0]["status"] == "firing"
+    gate.set()
+    await finish(m)
+
+
+async def test_two_kill_presses_at_once_close_each_incident_once(tmp_path):
+    clock, ops, m = setup(tmp_path)
+
+    async def hang(p):
+        await asyncio.sleep(3600)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.on_run["switch_back"] = hang
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await asyncio.sleep(0.05)
+    a, b = await asyncio.gather(m.kill("judge", 1.0), m.kill("judge", 1.0))
+    assert sorted(a + b) == [iid]
+    assert types(events(m)).count("killed") == 1 and len(ops.pages) == 1
+
+
+async def test_verify_checks_every_fixed_alerts_recovery_not_only_the_first(tmp_path):
+    clock, ops, m = setup(tmp_path, verify_max_s=30)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.check_rules["restart_service:shop-green"] = [chk("memory_high", "met", "memory 90%", "prometheus")]
+    ops.metrics[("memory_ratio", "green")] = 0.95  # the restart did not help
+    m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    await finish(m)
+    assert ops.ran() == ["switch_back", "restart_service:shop-green"]
+    assert [e["data"]["outcome"] for e in events(m) if e["type"] == "outcome"] == [rep.HANDOVER]
+
+
+async def test_an_error_while_finishing_never_leaves_an_open_incident(tmp_path, monkeypatch):
+    clock, ops, m = setup(tmp_path)
+    real = rep.write
+    calls = {"n": 0}
+
+    def boom(report, folder):
+        calls["n"] += 1
+        raise OSError("disk full")
+    monkeypatch.setattr(rep, "write", boom)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert m.incidents[iid].phase == incmod.CLOSED
+    monkeypatch.setattr(rep, "write", real)
+    assert m.on_alerts([alert("ShopMemoryHigh", "z")]) != [iid]  # a new alert is not swallowed by a dead one
+
+
+async def test_wall_cap_during_an_op_records_it_as_tried_with_unknown_result(tmp_path):
+    clock, ops, m = setup(tmp_path, wall_cap_s=0.2)
+
+    async def hang(p):
+        await asyncio.sleep(3600)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.on_run["switch_back"] = hang
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert [e["data"]["status"] for e in evs if e["type"] == "op_result"] == ["unknown"]
+    assert types(evs).count("outcome") == 1 and len(ops.pages) == 1

@@ -21,7 +21,7 @@ PASS, FAIL, NODATA = "pass", "fail", "unknown"
 
 OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq}
 # Queries that take no color (fleet-wide or customer-side). Everything else named active_* reads the active color.
-COLORLESS = {"client_success_ratio", "client_checkout_p95_s", "payments_up", "payments_up_min_1m", "log_volume_ratio"}
+COLORLESS = {"client_success_ratio", "client_checkout_p95_s", "payments_up", "payments_up_min_1m"}
 
 POLL_S = 2.0
 MAX_S = 120.0
