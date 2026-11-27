@@ -15,8 +15,10 @@ or transparent text, text the color of the background it sits on (its own,
 else the page's or the parent's). Stylesheet rules with a simple selector
 (a class, an id, a tag, a tag with a class) are applied to these checks,
 wherever the style element sits in the file; a hiding rule under any other
-selector, and a linked stylesheet, give a warning. The same section flags script, style,
-noscript and template content, alt and title attributes, and the value of
+selector, and a linked stylesheet, give a warning. The same section flags a
+details element that is not open (all but its summary), script, style,
+noscript, template, iframe, noembed and noframes content, alt and title
+attributes, and the value of
 an input when the input is hidden (type hidden, its own style or an ancestor's).
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
@@ -775,7 +777,7 @@ _BLOCK_TAGS = {
     "blockquote", "pre", "dd", "dt", "caption", "figcaption", "tr",
     "body", "article", "section", "header", "footer", "main", "aside",
 }
-_SKIP_TEXT_TAGS = {"script", "style", "noscript", "template"}
+_SKIP_TEXT_TAGS = {"script", "style", "noscript", "template", "iframe", "noembed", "noframes"}
 _VOID_TAGS = {
     "img", "br", "hr", "input", "meta", "link", "area", "source",
     "wbr", "col", "embed", "track", "base",
@@ -1064,10 +1066,15 @@ class _HtmlCollector(HTMLParser):
         # A reason a child cannot reset passes down; a resettable one is worked
         # out again for each child from the properties it inherits or sets.
         passed_down = [r for r in parent.reasons if r not in _PROPERTY_REASONS]
+        if tag == "summary":
+            # The summary is the one part of collapsed details that is shown.
+            passed_down = [r for r in passed_down if r != "collapsed details"]
         if tag in _SKIP_TEXT_TAGS:
             reasons = passed_down + [f"{tag} tag"]
         else:
             reasons = passed_down + _own_reasons(eff, attrs, bg, font_size)
+        if tag == "details" and "open" not in attrs:
+            reasons = reasons + ["collapsed details"]
         frame = _Frame(tag, tuple(dict.fromkeys(reasons)), bg, font_size, inherited)
         if tag == "input":
             # An input's value is shown in its control, so it is hidden under

@@ -1253,3 +1253,18 @@ def test_r2_11_stylesheet_rules_are_applied():
     assert doc.warnings == [], doc.warnings
     doc = parse_bytes("style6.html", b'<html><head><link rel="stylesheet" href="x.css"></head><body><p>text</p></body></html>')
     assert len([w for w in doc.warnings if "stylesheet" in w]) == 1, doc.warnings
+
+
+def test_r2_12_collapsed_details_and_fallback_containers_are_hidden():
+    raw = (b"<details><summary>shown summary</summary>"
+           b"<div>secret details text</div>more secret details text</details>")
+    doc = parse_bytes("details.html", raw)
+    assert hidden_reason(doc, "secret details text") == "collapsed details"
+    assert "collapsed details" in hidden_reason(doc, "more secret details text")
+    visible(doc, "shown summary")
+    doc = parse_bytes("details-open.html",
+                      b"<details open><summary>summary text</summary><p>open details text</p></details>")
+    visible(doc, "open details text")
+    for tag in ("iframe", "noembed", "noframes", "template"):
+        doc = parse_bytes("container.html", f"<{tag}><p>fallback text</p></{tag}>".encode())
+        assert hidden_reason(doc, "fallback text") == f"{tag} tag", tag
