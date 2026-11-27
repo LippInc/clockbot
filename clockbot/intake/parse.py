@@ -741,9 +741,10 @@ def _stylesheet_rules(css: str) -> tuple[list[tuple[str | None, str, tuple]], bo
             if opening < 0:
                 break
             if _AT_RULE.match(clean, i):
-                # An at-rule that ends with ; (@import, @charset) has no block.
-                semicolon = clean.find(";", i)
-                if 0 <= semicolon < opening:
+                # An at-rule that ends with ; (@import, @charset) has no
+                # block. The ; is looked for only up to the next {.
+                semicolon = clean.find(";", i, opening)
+                if semicolon >= 0:
                     i = semicolon + 1
                     continue
             head = clean[i:opening]

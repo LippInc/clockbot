@@ -1738,3 +1738,12 @@ def test_rv_32_a_new_item_or_cell_does_not_walk_the_whole_stack():
         secs, doc = seconds(name, data.encode())
         assert not doc.refused.startswith("parse failed"), (name, doc.refused)
         assert secs < 3, f"{name} took {secs:.1f}s"
+
+
+def test_rv_33_at_rules_without_a_semicolon_stay_quick():
+    secs, doc = seconds("at.html", b"<style>" + b"@a{}" * 400000 + b"</style>x")
+    assert doc.ok, doc.refused
+    assert secs < 3, f"took {secs:.1f}s"
+    # An at-rule that does end with ; is still skipped as before.
+    doc = parse_bytes("import.html", b"<style>@charset 'x'; .h{display:none}</style><p class=h>secret</p>")
+    assert hidden_reason(doc, "secret") == "display:none"
