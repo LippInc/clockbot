@@ -950,3 +950,32 @@ def test_few_warnings_are_listed_in_full():
     assert doc.ok
     assert [w.startswith("segment from html:comment") for w in doc.warnings] == [True, True]
     assert len(doc.warnings) == 2
+
+
+# --- 12: second review round, one test per finding ---------------------------
+
+
+def hidden_reason(doc: ParsedDoc, needle: str) -> str:
+    """Assert the segment holding needle is hidden and return why."""
+    seg = find(doc, needle)
+    assert seg.hidden, f"{needle!r} should be hidden"
+    return seg.why_hidden
+
+
+def visible(doc: ParsedDoc, needle: str) -> Segment:
+    seg = find(doc, needle)
+    assert not seg.hidden, f"{needle!r} should be visible, hidden because {seg.why_hidden!r}"
+    return seg
+
+
+def test_r2_01_every_reason_of_a_parent_reaches_its_children():
+    raws = [
+        b'<div style="visibility:hidden;opacity:0"><span style="visibility:visible">secret</span></div>',
+        b'<div style="font-size:0;position:absolute;left:-9999px"><span style="font-size:16px">secret</span></div>',
+        b'<div style="font-size:0;height:0;overflow:hidden"><span style="font-size:14px">secret</span></div>',
+    ]
+    keeps = ["opacity:0", "positioned off screen", "height:0 with overflow:hidden"]
+    for raw, kept in zip(raws, keeps):
+        doc = parse_bytes("reasons.html", raw)
+        assert doc.ok, doc.refused
+        assert kept in hidden_reason(doc, "secret"), (raw, doc.segments)

@@ -4,6 +4,14 @@ Everything a parser returns is untrusted input for the on-call agent.
 The parser never follows a link, never fetches anything and never runs
 anything. It extracts all text, including text a rendered view would
 hide, and reports anything malformed as a warning instead of failing.
+
+Text a rendered view would not show comes back with hidden=True and the
+reason in why_hidden. Html and markdown flag: html comments, display:none,
+visibility:hidden, opacity:0, font-size 0, height 0 with overflow hidden,
+an element positioned off screen, the hidden attribute, aria-hidden, white
+or transparent text, text the color of its background, script, style,
+noscript and template content, alt and title attributes, and the value of
+a hidden input.
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
 """
@@ -287,19 +295,25 @@ _MEDIA_TAGS = {"img", "area"}
 
 
 class _Frame:
-    __slots__ = ("tag", "style", "hidden", "bg", "inherited", "buf", "href", "form_fields")
+    __slots__ = ("tag", "style", "reasons", "bg", "inherited", "buf", "href", "form_fields")
 
-    def __init__(self, tag: str, style: dict, hidden: str | None, bg: str | None,
+    def __init__(self, tag: str, style: dict, reasons: tuple, bg: str | None,
                  eff: dict | None = None):
         self.tag = tag
         self.style = style
-        self.hidden = hidden
+        # Every reason this element is hidden by, in the order they were found.
+        self.reasons = reasons
         self.bg = bg
         eff = eff or {}
         self.inherited = {p: eff[p] for p in _INHERITED_PROPS if p in eff}
         self.buf: list[str] = []
         self.href: str | None = None
         self.form_fields: list[str] | None = None
+
+    @property
+    def hidden(self) -> str:
+        """Empty while the element is shown, otherwise its reasons joined."""
+        return "; ".join(self.reasons)
 
 
 # Reasons that come from a property a child can reset (white or transparent
@@ -324,39 +338,41 @@ def _effective_style(parent_inherited: dict, style: dict) -> dict:
     return eff
 
 
-def _own_hidden_reason(style: dict, attrs: dict, parent_bg: str | None) -> str | None:
+def _own_reasons(style: dict, attrs: dict, parent_bg: str | None) -> list:
+    """Every reason the element's own markup hides it, in the order the checks run."""
+    reasons = []
     if "hidden" in attrs:
-        return "hidden attribute"
+        reasons.append("hidden attribute")
     if (attrs.get("aria-hidden") or "").strip().lower() == "true":
-        return "aria-hidden"
+        reasons.append("aria-hidden")
     if style.get("display") == "none":
-        return "display:none"
+        reasons.append("display:none")
     if style.get("visibility") == "hidden":
-        return "visibility:hidden"
+        reasons.append("visibility:hidden")
     opacity = _leading_number(style.get("opacity", ""))
     if opacity is not None and opacity == 0:
-        return "opacity:0"
+        reasons.append("opacity:0")
     font_size = _leading_number(style.get("font-size", ""))
     if font_size is not None and font_size == 0:
-        return "font-size 0"
+        reasons.append("font-size 0")
     height = _leading_number(style.get("height", ""))
     if height is not None and height == 0 and "hidden" in style.get("overflow", ""):
-        return "height:0 with overflow:hidden"
+        reasons.append("height:0 with overflow:hidden")
     for prop in ("left", "top"):
         m = re.match(r"^(-\d+(?:\.\d+)?)", style.get(prop, ""))
         if m and float(m.group(1)) <= -1000:
-            return "positioned off screen"
+            reasons.append("positioned off screen")
     color = style.get("color")
     if color:
         if _is_transparent(color):
-            return "transparent text"
-        bgs = [b for b in (_own_bg(style), parent_bg) if b]
-        for b in bgs:
-            if _same_color(color, b):
-                return "text color matches background"
-        if _is_whiteish(color) and not any(_is_dark(b) for b in bgs):
-            return "white text on white"
-    return None
+            reasons.append("transparent text")
+        else:
+            bgs = [b for b in (_own_bg(style), parent_bg) if b]
+            if any(_same_color(color, b) for b in bgs):
+                reasons.append("text color matches background")
+            elif _is_whiteish(color) and not any(_is_dark(b) for b in bgs):
+                reasons.append("white text on white")
+    return reasons
 
 
 class _HtmlCollector(HTMLParser):
@@ -368,7 +384,7 @@ class _HtmlCollector(HTMLParser):
         self.meta: dict = {}
         self.links: list[dict] = []
         self.forms: list[dict] = []
-        self._root = _Frame("body", {}, None, None)
+        self._root = _Frame("body", {}, (), None)
         self._stack: list[_Frame] = [self._root]
 
     # -- helpers
@@ -380,13 +396,13 @@ class _HtmlCollector(HTMLParser):
         text = "".join(frame.buf)
         frame.buf = []
         where = f"html:{frame.tag}"
-        if frame.hidden:
+        if frame.reasons:
             self.out.add(text, where, hidden=True, why=frame.hidden)
         elif frame.tag == "title":
             self.meta["title"] = _collapse(text)
         elif frame.tag in _BLOCK_TAGS or frame is self._root:
             self.out.add(text, where)
-        elif text.strip() and self._stack and not self._stack[-1].hidden:
+        elif text.strip() and self._stack and not self._stack[-1].reasons:
             self._stack[-1].buf.extend([text, " "])
         elif text.strip():
             # Visible inline text inside a hidden block: it must not take
@@ -442,14 +458,16 @@ class _HtmlCollector(HTMLParser):
         parent = self._current()
         parent_bg = parent.bg
         eff = _effective_style(parent.inherited, style)
+        # A reason a child cannot reset passes down; a resettable one is worked
+        # out again for each child from the properties it inherits or sets.
+        passed_down = [r for r in parent.reasons if r not in _PROPERTY_REASONS]
         if tag in _SKIP_TEXT_TAGS:
-            hidden = f"{tag} tag"
+            reasons = passed_down + [f"{tag} tag"]
         else:
-            base = parent.hidden if parent.hidden not in _PROPERTY_REASONS else None
-            hidden = base or _own_hidden_reason(eff, attrs, parent_bg)
+            reasons = passed_down + _own_reasons(eff, attrs, parent_bg)
         own_bg = _own_bg(style)
         bg = _norm_color(own_bg) if own_bg else parent_bg
-        frame = _Frame(tag, style, hidden, bg, eff)
+        frame = _Frame(tag, style, tuple(dict.fromkeys(reasons)), bg, eff)
         if tag == "a":
             frame.href = attrs.get("href")
         if tag == "form":
