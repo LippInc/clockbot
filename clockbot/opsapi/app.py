@@ -282,6 +282,12 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 prior = {**prior, **_job_view(runner.results[prior["job_id"]])}
             return JSONResponse(prior, prior.get("_status", 200))
         async with op_lock:
+            if req.idempotency_key in idem:
+                # A retry that arrived while the first request was still being checked: never a second run.
+                prior = idem[req.idempotency_key]
+                if prior.get("job_id") in runner.results:
+                    prior = {**prior, **_job_view(runner.results[prior["job_id"]])}
+                return JSONResponse(prior, prior.get("_status", 200))
             if lockdown.locked:
                 return refuse(op, "lockdown", "locked down; a human must unlock", 409, incident_id=req.incident_id)
             if runner.busy:

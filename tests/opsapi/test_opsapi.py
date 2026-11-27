@@ -287,6 +287,26 @@ async def test_same_idempotency_key_runs_once(env):
     assert len([c for c in world.calls if c[1] == "platform/switch-back"]) == 1
 
 
+async def test_a_retry_that_lands_while_the_first_request_runs_gets_the_first_job(env, monkeypatch):
+    # Review finding: the key was only checked before the op lock, so a concurrent retry was refused as busy
+    # (or, for an op that can pass twice, could run again).
+    app, client, world, clock, _ = env
+    s1_world(world, clock)
+    await fire(client, "ShopErrorRateHigh")
+    from clockbot.opsapi import preconditions as pre
+    real = pre.switch_back
+
+    async def slow(*a, **kw):  # hold the first request inside the lock long enough for the retry to arrive
+        await asyncio.sleep(0.05)
+        return await real(*a, **kw)
+    monkeypatch.setattr(pre, "switch_back", slow)
+    r1, r2 = await asyncio.gather(client.post("/v1/ops/switch_back", json=op_body(), headers=AGENT),
+                                  client.post("/v1/ops/switch_back", json=op_body(), headers=AGENT))
+    assert r1.status_code == r2.status_code == 200, (r1.text, r2.text)
+    assert r1.json()["job_id"] == r2.json()["job_id"]
+    assert [k for k, *_ in log_kinds(app)].count("job_started") == 1
+
+
 async def test_kill_during_health_wait_means_no_flip(env, monkeypatch):
     app, client, world, clock, _ = env
     monkeypatch.setattr(config, "SWITCH_PROBE_GAP_S", 5.0)
