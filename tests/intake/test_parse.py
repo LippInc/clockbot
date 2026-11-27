@@ -1929,3 +1929,17 @@ def test_rv_21_a_stylesheet_wrapped_in_comment_marks_is_applied():
     doc = parse_bytes("cdo.html", b'<style><!-- .x{display:none} --></style><p class="x">secret</p>')
     all_hidden(doc, "secret")
     assert not any("<!--" in w for w in doc.warnings), doc.warnings
+
+
+def test_rv_11_stylesheet_rules_rank_by_specificity_then_order():
+    all_hidden(parse_bytes("spec.html", b'<style>#a{display:none} div{display:block}</style><div id="a">secret</div>'),
+               "secret")
+    all_hidden(parse_bytes("spec2.html", b'<style>.x{color:#fff} p{color:#000}</style><p class="x">secret</p>'),
+               "secret")
+    all_hidden(parse_bytes("spec3.html", b'<style>p.x{color:#fff} .x{color:#000}</style><p class="x">secret</p>'),
+               "secret")
+    # Among rules of one specificity the later wins; !important beats specificity.
+    visible(parse_bytes("spec-ok.html", b'<style>.x{color:#fff} .y{color:#000}</style><p class="x y">shown</p>'),
+            "shown")
+    raw = b'<style>p{color:#fff !important} #a{color:#000}</style><p id="a">secret</p>'
+    all_hidden(parse_bytes("spec-imp.html", raw), "secret")

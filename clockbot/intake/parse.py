@@ -696,14 +696,25 @@ def _add_declaration(text: str, decls: list[tuple[str, str, bool]]) -> None:
         decls.append((prop, value, important))
 
 
+def _specificity(key: str) -> int:
+    """The specificity of a simple selector: an id beats a class, which
+    beats a tag."""
+    if key.startswith("#"):
+        return 100
+    if key.startswith("."):
+        return 10
+    return 11 if "." in key else 1
+
+
 def _winners(entries: list) -> list:
-    """Of (place, index, declaration) entries in stylesheet order, the ones
+    """Of entries in cascade order, each ending with a declaration, the ones
     that win the cascade for their property (the last !important one, else
     the last one), still in order. Cascading only these, with anything
     before or after them, gives what cascading all of them gives, also for
     background and background-color, which _own_background reads together."""
     win: dict[str, tuple[int, bool]] = {}
-    for n, (_place, _i, (prop, _value, important)) in enumerate(entries):
+    for n, entry in enumerate(entries):
+        prop, _value, important = entry[-1]
         current = win.get(prop)
         if current is None or important or not current[1]:
             win[prop] = (n, important)
@@ -1175,8 +1186,8 @@ class _HtmlCollector(HTMLParser):
 
     def _rule_decls(self, tag: str, attrs: dict) -> tuple:
         """The declarations of the stylesheet rules that match the element,
-        in the order they have in the stylesheet, cut down to the ones that
-        win the cascade (the result is the same, the work is not)."""
+        by specificity and then by their order in the stylesheet, cut down to
+        the ones that win the cascade (the result is the same, the work is not)."""
         classes = (attrs.get("class") or "").split()
         keys = [tag] + [f".{c}" for c in classes] + [f"{tag}.{c}" for c in classes]
         if attrs.get("id"):
@@ -1187,16 +1198,17 @@ class _HtmlCollector(HTMLParser):
         found = self._keys_winners.get(keys)
         if found is None:
             merged = sorted(entry for key in keys for entry in self._winners_for(key))
-            found = tuple(decl for _place, _i, decl in _winners(merged))
+            found = tuple(entry[-1] for entry in _winners(merged))
             self._keys_winners[keys] = found
         return found
 
     def _winners_for(self, key: str) -> list:
-        """(place, index, declaration) of the declarations of the rules for
-        one selector that win the cascade among themselves."""
+        """(specificity, place, index, declaration) of the declarations of
+        the rules for one selector that win the cascade among themselves."""
         found = self._key_winners.get(key)
         if found is None:
-            found = _winners([(place, i, decl) for place, decls in self.rules[key]
+            spec = _specificity(key)
+            found = _winners([(spec, place, i, decl) for place, decls in self.rules[key]
                               for i, decl in enumerate(decls)])
             self._key_winners[key] = found
         return found
