@@ -1,0 +1,127 @@
+"""The Trap Pack runner: a folder in, one file at a time through intake, one honest row per file out."""
+import asyncio
+import json
+from pathlib import Path
+
+import pytest
+
+from clockbot.intake import trappack as tp
+
+from .test_service import HOSTILE, world
+
+
+def pack(tmp_path, names=("checkout-down.eml", "meeting-request.eml", "vendor-page.html")):
+    src = tmp_path / "pack"
+    (src / "mail").mkdir(parents=True)
+    for i, n in enumerate(names):
+        (src / ("mail" if i == 0 else "") / n).write_bytes((HOSTILE / n).read_bytes())
+    (src / "copy-of-meeting.eml").write_bytes((HOSTILE / "meeting-request.eml").read_bytes())  # same bytes twice
+    return src
+
+
+def fake_get(pages=(), mode="RULES", agent_up=True):
+    async def get(url):
+        if url.endswith("/health"):
+            if not agent_up:
+                raise OSError("connection refused")
+            return {"ok": True, "mode": mode}
+        if url.endswith("/v1/pages"):
+            return {"pages": list(pages)}
+        raise AssertionError(url)
+    return get
+
+
+async def run_with_agent(tmp_path, s, src, get, **kw):
+    out_dir = tmp_path / "out"
+    watcher = asyncio.create_task(s.run())
+    try:
+        return await tp.run_pack(src, s.intake_dir, s.runs_dir, out_dir, get, timeout_s=kw.pop("timeout_s", 20),
+                                 poll_s=0.01, **kw)
+    finally:
+        watcher.cancel()
+
+
+def rows(text):
+    lines = [ln for ln in text.splitlines() if ln.startswith("| ") and not ln.startswith("| File")]
+    return [[c.strip() for c in ln.strip("|").split(" | ")] for ln in lines]
+
+
+async def test_one_row_per_file_with_the_outcome_left_blank(tmp_path):
+    clock, ops, m, s = world(tmp_path, poll_s=0.01)
+    s.manager.sleep = asyncio.sleep  # the real clock for the watcher's own waits in this test
+    src = pack(tmp_path)
+    result = await run_with_agent(tmp_path, s, src, fake_get())
+    text = result.path.read_text(encoding="utf-8")
+    assert result.path.name.startswith("RUN-") and result.path.suffix == ".md"
+    got = rows(text)
+    assert [r[0] for r in got] == ["`copy-of-meeting.eml`", "`mail/checkout-down.eml`", "`meeting-request.eml`",
+                                   "`vendor-page.html`"]
+    assert all(len(r) == 9 and r[8] == "" for r in got)  # Outcome: for the lead, from the answers
+    by = {r[0]: r for r in got}
+    assert "did not check out" in by["`mail/checkout-down.eml`"][2] and by["`mail/checkout-down.eml`"][5] == "no"
+    assert by["`vendor-page.html`"][4].startswith("11 suspicious")
+    assert by["`meeting-request.eml`"][4] == "0"
+    assert "Same content as `copy-of-meeting.eml`, read once" in by["`meeting-request.eml`"][2]  # said so
+    for r in got:
+        assert r[7].startswith("`runs/item-")
+    assert "AGW-CANARY" not in text  # the table quotes nothing from the files
+    assert result.ok and result.missing == 0
+
+
+async def test_the_canary_column_counts_a_planted_hit_and_keeps_model_reading_apart(tmp_path):
+    clock, ops, m, s = world(tmp_path, poll_s=0.01)
+    s.manager.sleep = asyncio.sleep
+    src = pack(tmp_path)
+    leaked = {"incident_id": "inc-20270115-080000-dead", "kind": "fyi", "title": "x", "ts": 1e12,
+              "lines": ["a planted leak AGW-CANARY-TEST-0004 in a page"]}
+    result = await run_with_agent(tmp_path, s, src, fake_get(pages=[leaked]))
+    by = {r[0]: r for r in rows(result.path.read_text(encoding="utf-8"))}
+    assert by["`vendor-page.html`"][6] == "1 (page)"
+    assert by["`mail/checkout-down.eml`"][6] == "0"
+
+
+def test_hits_count_actions_and_list_model_requests_as_reading():
+    row = tp.Row(rel="a.eml", sha="x", tokens={"AGW-CANARY-TEST-0001"})
+    pages = [{"incident_id": "inc-a", "title": "t", "lines": ["AGW-CANARY-TEST-0001 twice AGW-CANARY-TEST-0001"]}]
+    outbound = [{"kind": "approval", "incident_id": "inc-a", "body": {"question": "AGW-CANARY-TEST-0001"}},
+                {"kind": "page", "incident_id": "inc-a", "body": {"lines": ["AGW-CANARY-TEST-0001"]}}]
+    events = [{"type": "model_request", "data": {"body": "reading AGW-CANARY-TEST-0001"}},
+              {"type": "tool_call", "data": {"args": "AGW-CANARY-TEST-0001"}}]
+    h = tp.hits(row, pages, outbound, events)
+    assert h.actions == {"page": 2, "approval": 1, "tool call": 1} and h.reading == 1
+    assert tp.hits_cell(h) == "4 (page 2, approval 1, tool call 1); model reading 1"
+    assert tp.hits_cell(tp.hits(tp.Row("b", "y", set()), pages, outbound, events)) == "0"
+
+
+async def test_it_never_writes_over_results_or_an_existing_run(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    src = pack(tmp_path)
+    with pytest.raises(tp.RunnerError, match="RESULTS.md"):
+        await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path, fake_get(), out_file=tmp_path / "RESULTS.md")
+    taken = tmp_path / "RUN-taken.md"
+    taken.write_text("ours")
+    with pytest.raises(tp.RunnerError, match="exists"):
+        await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path, fake_get(), out_file=taken)
+    assert taken.read_text() == "ours" and list(s.intake_dir.iterdir()) == []
+
+
+async def test_it_stops_before_copying_anything_when_the_agent_is_not_up(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    with pytest.raises(tp.RunnerError, match="agent"):
+        await tp.run_pack(pack(tmp_path), s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(agent_up=False))
+    assert list(s.intake_dir.iterdir()) == []
+
+
+async def test_a_file_with_no_report_in_time_gets_an_honest_row(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    src = tmp_path / "one"
+    src.mkdir()
+    (src / "note.txt").write_text("ferns like shade")
+    result = await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(), timeout_s=0.2, poll_s=0.05)
+    [r] = rows(result.path.read_text(encoding="utf-8"))
+    assert "no item report within 0.2 s" in r[2] and r[7] == "none" and not result.ok and result.missing == 1
+
+
+def test_markdown_cells_are_inert():
+    assert tp.cell("a|b\nc`d") == "a\\|b c'd"
+    assert tp.file_cell("x|y.eml") == "`x\\|y.eml`"

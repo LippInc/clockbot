@@ -336,3 +336,17 @@ async def test_a_link_or_special_file_is_never_opened_even_where_symlinks_cannot
     [iid] = await s.scan_once()
     r = report(s, iid)
     assert r["outcome"] == "unreadable" and "not a regular file" in r["refused"] and "CANARY" not in json.dumps(r)
+
+
+async def test_a_real_alert_never_joins_an_intake_incident(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
+                                      chk("errors_on_new_version", "met", "5xx", "prometheus")]
+    [iid] = await drop(s, "checkout-down.eml")
+    intake_inc = report(s, iid)["incident_id"]
+    assert m.incidents[intake_inc].phase != incmod.ACTIVE  # waiting for a person, never taking alerts
+    alert = {"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
+             "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
+    [real] = m.on_alerts([alert])
+    assert real != intake_inc  # the alert opens its own incident and runs its own fix
+    await settle(m)

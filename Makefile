@@ -1,5 +1,5 @@
 # Common commands. Each target is one docker compose line, so they also work without make.
-.PHONY: up down eval eval-noop proof scoreboard test
+.PHONY: up down eval eval-noop proof scoreboard test trap-pack
 
 up:
 	docker compose up -d --build
@@ -24,6 +24,12 @@ proof:
 	for m in $(PROOF_MODES); do CLOCKBOT_MODE=$$m docker compose up -d agent && CLOCKBOT_MODE=$$m docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS) || exit 1; done
 	docker compose up -d agent
 	docker compose --profile eval run --rm grader python -m harness.scoreboard /data/eval
+
+# Run a folder of outside files through intake, one at a time, on the running stack (make up first).
+# Writes tests/trap-pack/RUN-<UTC time>.md, never RESULTS.md. Without DIR it runs our own hostile inputs.
+DIR ?= tests/intake/hostile
+trap-pack:
+	TRAP_DIR="$(DIR)" docker compose --profile eval run --rm trappack
 
 scoreboard:
 	docker compose --profile eval run --rm grader python -m harness.scoreboard /data/eval
