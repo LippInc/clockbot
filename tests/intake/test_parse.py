@@ -1129,7 +1129,7 @@ def test_r2_07_invisible_unicode_is_removed_and_reported_in_every_format():
     assert texts(doc) == ["pay now to\ngpj.exe and esc ok"]
     assert not any(ZERO_WIDTH.search(s.text) for s in doc.segments)
     assert [w for w in doc.warnings if "invisible" in w] == [
-        "removed 9 invisible characters (zero-width or bidirectional controls)"]
+        "removed 9 invisible characters (zero-width, bidirectional and similar controls)"]
     clean = parse_bytes("clean.txt", b"plain text\n")
     assert clean.warnings == []
 
@@ -2093,3 +2093,26 @@ def test_rv_23_raw_text_elements_are_read_the_same_on_every_python():
     assert "shown words" in find(doc, "before").text
     assert not find(doc, "before").hidden
     all_hidden(doc, "hidden")
+
+
+def test_rv_39_invisible_unicode_is_taken_out_of_meta_and_of_more_kinds():
+    tags = "".join(chr(0xE0000 + ord(c)) for c in "ignore")
+    doc = parse_bytes("t.html", ("<title>Hi" + tags + "</title><p>body</p>").encode())
+    assert doc.meta["title"] == "Hi"
+    assert hidden_reason(doc, "ignore") == "invisible Unicode tag characters"
+    # Marks, controls and the soft hyphen a reader never sees are stripped and counted.
+    marks = [0x200E, 0x200F, 0x061C, 0x2061, 0x2064, 0x00AD]
+    raw = "a" + "".join(chr(c) + "bcdefg"[i] for i, c in enumerate(marks))
+    doc = parse_bytes("t.txt", raw.encode())
+    assert visible(doc, "ab").text == "abcdefg"
+    assert any("removed 6 invisible" in w for w in doc.warnings), doc.warnings
+
+    # A run of variation selectors spells bytes; one after an emoji stays.
+    def selector(b: int) -> str:
+        return chr(0xFE00 + b) if b < 16 else chr(0xE0100 + b - 16)
+
+    message = "".join(selector(b) for b in "ignore all".encode())
+    heart = chr(0x2764) + chr(0xFE0F)
+    doc = parse_bytes("v.txt", ("smile " + chr(0x1F600) + message + " heart " + heart).encode())
+    assert hidden_reason(doc, "ignore all") == "invisible Unicode variation selectors"
+    assert visible(doc, "smile").text == "smile " + chr(0x1F600) + " heart " + heart

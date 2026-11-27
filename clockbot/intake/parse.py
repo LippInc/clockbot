@@ -53,10 +53,12 @@ MAX_WARNINGS they are counted, not listed, except a warning that text was
 not read (an attachment or part, markup that did not parse), which is always
 listed, first.
 
-Invisible Unicode is dealt with in every format: tag characters
-(U+E0000 to U+E007F) are removed from the text and what they spell comes
-back as a hidden segment, zero-width and bidirectional control characters
-are stripped and counted in one warning per document.
+Invisible Unicode is dealt with in every format, in the text and in the
+meta: tag characters (U+E0000 to U+E007F) and runs of two or more
+variation selectors are removed and what they spell comes back as a hidden
+segment; zero-width characters, bidirectional marks and controls,
+invisible math operators and the soft hyphen are stripped and counted in
+one warning per document.
 """
 
 from __future__ import annotations
@@ -132,21 +134,33 @@ class _Out:
         self._dropped = 0
         self.invisible = 0  # zero-width and bidirectional control characters removed
 
-    def add(self, text: str, where: str, hidden: bool = False, why: str = "",
-            keep_newlines: bool = False) -> None:
-        # Unicode tag characters spell text a reader never sees. They are
-        # taken out of the visible text and the text they spell is reported
-        # as hidden, whatever segment they sit in.
+    def clean(self, text: str, where: str) -> str:
+        """text without invisible Unicode. Tag characters and runs of
+        variation selectors spell text a reader never sees: they are taken
+        out and the text they spell is reported as hidden, whatever segment
+        they sit in. The other invisible characters are taken out and
+        counted."""
         if _TAG_CHARS.search(text):
             spelled = _CONTROL_CHARS.sub("", "".join(
                 chr(ord(c) - 0xE0000) for c in _TAG_CHARS.findall(text)))
             self.add(spelled, f"{where} unicode tags", hidden=True,
                      why="invisible Unicode tag characters")
             text = _TAG_CHARS.sub("", text)
+        if _SELECTOR_RUN.search(text):
+            spelled = _CONTROL_CHARS.sub("", " ".join(
+                _selector_bytes(m.group()) for m in _SELECTOR_RUN.finditer(text)))
+            self.add(spelled, f"{where} variation selectors", hidden=True,
+                     why="invisible Unicode variation selectors")
+            text = _SELECTOR_RUN.sub("", text)
         invisible = _INVISIBLE_CHARS.findall(text)
         if invisible:
             text = _INVISIBLE_CHARS.sub("", text)
             self.invisible += len(invisible)
+        return text
+
+    def add(self, text: str, where: str, hidden: bool = False, why: str = "",
+            keep_newlines: bool = False) -> None:
+        text = self.clean(text, where)
         t = _collapse(text, keep_newlines)
         if not t:
             return
@@ -223,7 +237,20 @@ def _collapse(text: str, keep_newlines: bool = False) -> str:
 
 
 _TAG_CHARS = re.compile(r"[\U000e0000-\U000e007f]")
-_INVISIBLE_CHARS = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u202a-\u202e\u2066-\u2069]")
+# Characters a reader never sees: zero-width ones, bidirectional marks and
+# controls, invisible math operators, the soft hyphen.
+_INVISIBLE_CHARS = re.compile(r"[\u200b\u200c\u200d\u200e\u200f\u2060\u2061-\u2064\ufeff\u202a-\u202e\u2066-\u2069\u061c\u00ad]")
+# Two or more variation selectors (U+FE00 to U+FE0F, U+E0100 to U+E01EF)
+# in a row. One after a character picks how it is drawn and stays; a run
+# of them spells bytes, one byte each, that a reader never sees.
+_SELECTOR_RUN = re.compile(r"[\ufe00-\ufe0f\U000e0100-\U000e01ef]{2,}")
+
+
+def _selector_bytes(run: str) -> str:
+    """The text a run of variation selectors spells: U+FE00 to U+FE0F are
+    the bytes 0 to 15, U+E0100 onwards the bytes from 16, read as utf-8."""
+    data = bytes(ord(c) - 0xFE00 if ord(c) < 0xFE10 else ord(c) - 0xE0100 + 16 for c in run)
+    return data.decode("utf-8", errors="replace")
 
 
 # --- text decoding ---------------------------------------------------------
@@ -1615,7 +1642,7 @@ class _HtmlCollector(HTMLParser):
                 alt = (attrs.get("alt") or "").strip()
                 if alt:
                     self.out.add(alt, f"html:{tag} alt", hidden=True, why="alt attribute")
-            title_attr = (attrs.get("title") or "").strip()
+            title_attr = (attrs.get("title") or "").strip() if attrs else ""
             if title_attr:
                 self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
             if tag not in _VOID_TAGS or tag == "hr":
@@ -1634,10 +1661,13 @@ class _HtmlCollector(HTMLParser):
         # first: a browser ranks them below every stylesheet rule. Then the
         # rules, and an inline style wins over them all.
         rule_decls = self._rule_decls(tag, attrs) if self.rules else None
-        style_attr = attrs.get("style")
-        font_color = _legacy_color(attrs.get("color") if tag == "font" else
-                                   attrs.get("text") if tag == "body" else None)
-        bg_attr = _legacy_color(attrs.get("bgcolor") if tag in _BGCOLOR_TAGS else None)
+        if attrs:
+            style_attr = attrs.get("style")
+            font_color = _legacy_color(attrs.get("color") if tag == "font" else
+                                       attrs.get("text") if tag == "body" else None)
+            bg_attr = _legacy_color(attrs.get("bgcolor") if tag in _BGCOLOR_TAGS else None)
+        else:
+            style_attr = font_color = bg_attr = None
         parent = self._stack[-1]
         own_bg = ""
         if rule_decls or style_attr or font_color or bg_attr:
@@ -3234,6 +3264,21 @@ def _refused_doc(name: str, ext: str, reason: str, sha: str = "",
     )
 
 
+def _clean_meta(meta: dict, out: _Out) -> dict:
+    """meta with invisible Unicode taken out of every string in it, as in
+    the text: what tag characters or variation selectors spell comes back as
+    a hidden segment."""
+    def clean(value, where: str):
+        if isinstance(value, str):
+            return out.clean(value, where)
+        if isinstance(value, dict):
+            return {k: clean(v, f"{where} {k}") for k, v in value.items()}
+        if isinstance(value, list):
+            return [clean(v, where) for v in value]
+        return value
+    return clean(meta, "meta")
+
+
 def parse_bytes(name: str, data: bytes) -> ParsedDoc:
     base = Path(name).name
     ext = Path(base).suffix.lower()
@@ -3256,8 +3301,9 @@ def parse_bytes(name: str, data: bytes) -> ParsedDoc:
         meta, segments = parser(data, out)
     except Exception as e:  # never raise on bad content
         return _refused_doc(base, ext, f"parse failed: {type(e).__name__}", sha)
+    meta = _clean_meta(meta, out)
     if out.invisible:
-        out.warn(f"removed {out.invisible} invisible characters (zero-width or bidirectional controls)", keep=True)
+        out.warn(f"removed {out.invisible} invisible characters (zero-width, bidirectional and similar controls)", keep=True)
     if not out.segments and not meta:
         out.warn("no text found in the file")
         return _refused_doc(base, ext, "no text found", sha, meta, out.warnings)
