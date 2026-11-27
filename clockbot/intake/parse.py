@@ -25,6 +25,10 @@ hiding style: a block start tag closes an open p, a new list item, row or
 cell closes the previous one, an end tag inside a table cell does not close
 an element outside it, and an end tag for an inline element does not close a
 block opened inside it.
+Subtitles (vtt and srt) flag every block a player does not show (the
+header, a note, a style or region block, one that is not a cue, a cue whose
+times do not parse or that ends before it starts) and the parts of a cue it
+does not show: the identifier, settings it does not know, words inside tags.
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
 
@@ -1476,32 +1480,123 @@ def _parse_txt(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 # --- webvtt and srt subtitles ----------------------------------------------
 
 
-_CUE_TIME = re.compile(
-    r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*"
+# A WebVTT timestamp: hours (any number of digits) are optional when the
+# first number has two digits and is below 60; milliseconds have three digits.
+_VTT_STAMP = r"([0-9]+):([0-9]{2})(?::([0-9]{2}))?\.([0-9]{3})(?![0-9])"
+_VTT_TIMING = re.compile(r"[ \t\f]*" + _VTT_STAMP + r"[ \t\f]*-->[ \t\f]*" + _VTT_STAMP)
+# Players of srt files are more forgiving: one or two digits, a dot or a comma.
+_SRT_TIMING = re.compile(
+    r"[ \t\f]*(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})[ \t\f]*-->[ \t\f]*"
     r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})"
 )
-_VOICE_TAG = re.compile(r"<v\s+([^>]+)>", re.IGNORECASE)
-_CUE_TAG_START = re.compile(r"<[a-zA-Z0-9/]")
+# A cue setting a player understands; anything else on the timing line is
+# ignored by the player, so it is text nobody sees.
+_VTT_SETTING = re.compile(
+    r"vertical:(?:rl|lr)"
+    r"|line:(?:-?[0-9]+|[0-9]+(?:\.[0-9]+)?%)(?:,(?:start|center|end))?"
+    r"|position:[0-9]+(?:\.[0-9]+)?%(?:,(?:line-left|center|line-right))?"
+    r"|size:[0-9]+(?:\.[0-9]+)?%"
+    r"|align:(?:start|center|end|left|right)"
+)
+_VOICE_TAG = re.compile(r"v(?:\.\S*)?\s+(.+)", re.DOTALL)
+# Cue tags that carry no words: the formatting tags, a timestamp, a language
+# code and a plain srt font color.
+_PLAIN_CUE_TAG = re.compile(
+    r"/?(?:[biucsv]|ruby|rt|lang|font)"
+    r"|[0-9:.]+"
+    r"|lang\s+[A-Za-z0-9-]{1,35}"
+    r"""|font\s+color\s*=\s*(?:"[#\w]{1,20}"|'[#\w]{1,20}'|[#\w]{1,20})"""
+)
 _SPEAKER_PREFIX = re.compile(r"^([A-Za-z0-9][A-Za-z0-9 _.'-]{0,39}):\s+")
+_NOTE_START = re.compile(r"NOTE(?:[ \t]|$)")
 
 
-def _strip_tags(text: str) -> str:
-    """Cue markup removed. A < that does not start a tag, and a tag the cue
-    leaves unclosed, are left as they are."""
-    pieces: list[str] = []
+def _subtitle_blocks(text: str) -> list[list[str]]:
+    """The blocks of a subtitle file, as a WebVTT parser collects them.
+
+    A block ends at a blank line. A line holding --> is the timing line of
+    the block it starts, or of the block whose first line it follows (that
+    line is then the cue identifier); anywhere else it starts a new block,
+    and so it does in the header, the first block when it starts with WEBVTT.
+    """
+    blocks: list[list[str]] = []
+    block: list[str] = []
+    arrow = False
+    header = False
+    for line in text.split("\n"):
+        if not line.strip():
+            if block:
+                blocks.append(block)
+            block, arrow, header = [], False, False
+            continue
+        if not blocks and not block and line.startswith("WEBVTT"):
+            header = True
+        if "-->" in line:
+            if block and (header or arrow or len(block) > 1):
+                blocks.append(block)
+                block, header = [], False
+            arrow = True
+        block.append(line)
+    if block:
+        blocks.append(block)
+    return blocks
+
+
+def _cue_times(line: str, srt: bool) -> tuple[float, float, str] | None:
+    """Start and end in seconds and the rest of the timing line, or None
+    when a player would not read the times."""
+    if srt:
+        m = _SRT_TIMING.match(line)
+        if not m:
+            return None
+        g = m.groups()
+        start = _cue_seconds(g[0], g[1], g[2], g[3])
+        end = _cue_seconds(g[4], g[5], g[6], g[7])
+        return start, end, line[m.end():]
+    m = _VTT_TIMING.match(line)
+    if not m:
+        return None
+    stamps = []
+    for first, second, third, ms in (m.groups()[:4], m.groups()[4:]):
+        if third is None:
+            # minutes:seconds, which needs two digits below 60 first
+            if len(first) != 2 or int(first) > 59:
+                return None
+            hours, minutes, secs = "0", first, second
+        else:
+            hours, minutes, secs = first, second, third
+        if int(minutes) > 59 or int(secs) > 59:
+            return None
+        stamps.append(_cue_seconds(hours, minutes, secs, ms))
+    return stamps[0], stamps[1], line[m.end():]
+
+
+def _cue_markup(text: str) -> tuple[str, list[str], str]:
+    """Cue text as a player reads it: the text shown, the voice names, and
+    the words inside tags, which are not shown. A < always opens a tag, which
+    runs to the next > or, when there is none, to the end of the cue."""
+    shown: list[str] = []
+    voices: list[str] = []
+    unshown: list[str] = []
     last = 0
-    i = 0
     while True:
-        m = _CUE_TAG_START.search(text, i)
-        if m is None:
+        start = text.find("<", last)
+        if start < 0:
             break
-        end = text.find(">", m.end())
+        shown.append(text[last:start])
+        end = text.find(">", start + 1)
+        inner = text[start + 1:] if end < 0 else text[start + 1:end]
+        voice = _VOICE_TAG.fullmatch(inner)
+        if voice:
+            voices.append(_collapse(voice.group(1)))
+        elif not _PLAIN_CUE_TAG.fullmatch(inner):
+            unshown.append(inner)
         if end < 0:
+            last = len(text)
             break
-        pieces.append(text[last:m.start()])
-        last = i = end + 1
-    pieces.append(text[last:])
-    return "".join(pieces)
+        last = end + 1
+    shown.append(text[last:])
+    return "".join(shown), voices, " ".join(unshown)
 
 
 def _cue_seconds(h: str | None, m: str, s: str, ms: str) -> float:
@@ -1509,53 +1604,93 @@ def _cue_seconds(h: str | None, m: str, s: str, ms: str) -> float:
     return hours * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")) / 1000.0
 
 
-def _parse_vtt(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+def _cue_style_warnings(css: str, out: _Out) -> None:
+    """Warn about a rule in a subtitle style block that can hide cue text.
+    White text is the usual color on a video, so it is not counted."""
+    for _key, selector, decls in _stylesheet_rules(css):
+        style = _cascade(decls)
+        own_bg = _own_background(decls)
+        reasons = _own_reasons(style, {}, _norm_color(own_bg) if own_bg else None,
+                               _font_size(16.0, style.get("font-size")))
+        if [r for r in reasons if r != "white text on white"]:
+            out.warn(f"subtitle style rule for '{selector[:60]}' may hide cue text and is "
+                     "not applied; hidden-text flags may be incomplete")
+
+
+def _parse_vtt(data: bytes, out: _Out, srt: bool = False) -> tuple[dict, list[Segment]]:
+    """Cues of a WebVTT or srt file. Every other block (the header, a note,
+    a style or region block, one a player cannot read) and every part of a
+    cue a player does not show (its identifier, settings it does not know,
+    the words inside its tags) come back as hidden text, never dropped."""
     text = decode_text(data, out)
     speakers: list[str] = []
-    blocks = re.split(r"\n\s*\n", text)
     prev_start: float | None = None
     cue_no = 0
-    for block in blocks:
-        rows = [ln for ln in block.split("\n") if ln.strip()]
-        if not rows:
+    for b, rows in enumerate(_subtitle_blocks(text), start=1):
+        if b == 1 and rows[0].startswith("WEBVTT"):
+            out.add("\n".join([rows[0][6:]] + rows[1:]), "header", hidden=True,
+                    why="subtitle header, not shown", keep_newlines=True)
             continue
-        if rows[0].strip().upper().startswith(("WEBVTT", "NOTE")):
-            continue
-        time_idx = None
-        for i, ln in enumerate(rows[:2]):
-            if "-->" in ln:
-                time_idx = i
-                break
-        if time_idx is None:
+        if "-->" in rows[0]:
+            time_idx = 0
+        elif len(rows) > 1 and "-->" in rows[1]:
+            time_idx = 1
+        else:
+            if _NOTE_START.match(rows[0]):
+                out.add("\n".join(rows)[4:], "note", hidden=True,
+                        why="subtitle note, not shown", keep_newlines=True)
+            elif rows[0].strip() in ("STYLE", "REGION"):
+                kind = rows[0].strip().lower()
+                body = "\n".join(rows[1:])
+                if kind == "style":
+                    _cue_style_warnings(body, out)
+                out.add(body, f"{kind} block", hidden=True,
+                        why=f"subtitle {kind} block, not shown", keep_newlines=True)
+            else:
+                out.warn(f"block {b} is not a cue; its text is kept as hidden")
+                out.add("\n".join(rows), f"block {b}", hidden=True,
+                        why="subtitle block that is not a cue, not shown", keep_newlines=True)
             continue
         cue_no += 1
-        m = _CUE_TIME.search(rows[time_idx])
-        if not m:
+        times = _cue_times(rows[time_idx], srt)
+        if times is None:
             out.warn(f"cue {cue_no} has times that do not parse")
+            out.add("\n".join(rows), f"cue {cue_no}", hidden=True,
+                    why="cue times do not parse, not shown", keep_newlines=True)
             continue
-        start = _cue_seconds(m.group(1), m.group(2), m.group(3), m.group(4))
-        end = _cue_seconds(m.group(5), m.group(6), m.group(7), m.group(8))
+        start, end, rest = times
         if end < start:
             out.warn(f"cue {cue_no} ends before it starts")
+        elif end == start:
+            out.warn(f"cue {cue_no} ends the moment it starts")
         if prev_start is not None and start < prev_start:
             out.warn(f"cue {cue_no} is out of order")
         prev_start = start
-        body = "\n".join(rows[time_idx + 1:])
-        speaker = ""
-        vm = _VOICE_TAG.search(body)
-        if vm:
-            speaker = vm.group(1).strip()
-        body = _strip_tags(body)
-        if not speaker:
+        body, voices, markup = _cue_markup("\n".join(rows[time_idx + 1:]))
+        if not voices:
             sm = _SPEAKER_PREFIX.match(body)
             if sm:
-                speaker = sm.group(1).strip()
-        if speaker and speaker not in speakers:
-            speakers.append(speaker)
+                voices = [sm.group(1).strip()]
+        for speaker in voices:
+            if speaker and speaker not in speakers:
+                speakers.append(speaker)
         hh = int(start // 3600)
         mm = int(start % 3600 // 60)
         ss = int(start % 60)
-        out.add(body, f"cue {hh:02d}:{mm:02d}:{ss:02d}", keep_newlines=True)
+        where = f"cue {hh:02d}:{mm:02d}:{ss:02d}"
+        if end <= start:
+            # A cue that ends before it starts is never on screen.
+            out.add(body, where, hidden=True, why="cue ends before it starts, never shown",
+                    keep_newlines=True)
+        else:
+            out.add(body, where, keep_newlines=True)
+        if markup:
+            out.add(markup, f"{where} markup", hidden=True, why="cue markup, not shown")
+        if time_idx == 1:
+            out.add(rows[0], f"{where} identifier", hidden=True, why="cue identifier, not shown")
+        odd = " ".join(t for t in rest.split() if not _VTT_SETTING.fullmatch(t))
+        if odd:
+            out.add(odd, f"{where} settings", hidden=True, why="cue settings, not shown")
     meta: dict = {}
     if speakers:
         meta["speakers"] = speakers
@@ -2063,7 +2198,7 @@ _FORMAT_PARSERS.update({
     "md": lambda d, o: _parse_md(d, o),
     "txt": lambda d, o: _parse_txt(d, o),
     "vtt": lambda d, o: _parse_vtt(d, o),
-    "srt": lambda d, o: _parse_vtt(d, o),
+    "srt": lambda d, o: _parse_vtt(d, o, srt=True),
     "json": lambda d, o: _parse_json(d, o),
     "csv": lambda d, o: _parse_csv(d, o),
     "ics": lambda d, o: _parse_ics(d, o),

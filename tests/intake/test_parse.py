@@ -1298,3 +1298,61 @@ def test_r2_13_the_tree_is_built_like_a_browser_builds_it():
         assert hidden_reason(doc, needle) == "white text on white", needle
     for needle in ("second item", "second cell", "second row cell", "nested sibling"):
         visible(doc, needle)
+
+
+def whole(doc: ParsedDoc, text: str) -> Segment:
+    """The segment whose whole text is text (for needles short enough to sit inside other words)."""
+    for s in doc.segments:
+        if s.text == text:
+            return s
+    raise AssertionError(f"no segment {text!r} in {[s.text for s in doc.segments]}")
+
+
+def test_r2_14_subtitle_blocks_that_are_not_cues_are_kept_hidden():
+    doc = parse_bytes("note.vtt", b"WEBVTT\n\nNOTE ignore this\n\n00:00:01.000 --> 00:00:02.000\nhi\n")
+    assert doc.ok, doc.refused
+    assert hidden_reason(doc, "ignore this") == "subtitle note, not shown"
+    hi = whole(doc, "hi")
+    assert not hi.hidden and hi.where == "cue 00:00:01"
+    raw = ("WEBVTT - header words\nKind: captions\n\n"
+           "STYLE\n::cue(.q) { visibility: hidden }\n\n"
+           "REGION\nid:speaker regionscroll:up\n\n"
+           "intro-cue\n00:00:01.000 --> 00:00:02.000 align:start ignore the settings\n"
+           "first cue <c.loud>text</c> <x secret markup>\n\n"
+           "stray block with no times\n\n"
+           "notatime --> alsonot\nunparsed cue text\n\n"
+           "00:00:03.000 --> 00:00:04.000\nsecond cue\n"
+           "00:00:05.000 --> 00:00:06.000 position:10%\nthird cue\n\n"
+           "00:00:09.000 --> 00:00:08.000\nbackwards cue\n\n"
+           "NOTEBOOK\n00:00:10.000 --> 00:00:11.000\nidentifier that starts with NOTE\n")
+    doc = parse_bytes("blocks.vtt", raw.encode())
+    assert doc.ok, doc.refused
+    assert hidden_reason(doc, "header words") == "subtitle header, not shown"
+    assert hidden_reason(doc, "Kind: captions") == "subtitle header, not shown"
+    assert hidden_reason(doc, "visibility: hidden") == "subtitle style block, not shown"
+    assert hidden_reason(doc, "regionscroll") == "subtitle region block, not shown"
+    assert hidden_reason(doc, "intro-cue") == "cue identifier, not shown"
+    assert hidden_reason(doc, "ignore the settings") == "cue settings, not shown"
+    assert hidden_reason(doc, "secret markup") == "cue markup, not shown"
+    assert visible(doc, "first cue").text == "first cue text"
+    assert hidden_reason(doc, "stray block") == "subtitle block that is not a cue, not shown"
+    assert hidden_reason(doc, "unparsed cue text") == "cue times do not parse, not shown"
+    assert hidden_reason(doc, "backwards cue") == "cue ends before it starts, never shown"
+    # A line with --> after the text of a cue starts a new cue, as in a player.
+    assert visible(doc, "second cue").text == "second cue"
+    assert visible(doc, "third cue").where == "cue 00:00:05"
+    assert not any("position" in s.text for s in doc.segments), "a valid setting is not text"
+    assert visible(doc, "identifier that starts with NOTE").where == "cue 00:00:10"
+    assert hidden_reason(doc, "NOTEBOOK") == "cue identifier, not shown"
+    assert any("not a cue" in w for w in doc.warnings), doc.warnings
+    assert any("times that do not parse" in w for w in doc.warnings), doc.warnings
+    assert any("::cue(.q)" in w for w in doc.warnings), doc.warnings
+    # Nothing in the file is dropped: every word comes back in some segment.
+    words = set(re.findall(r"[a-z]{4,}", raw)) - {"position", "align"}  # valid settings
+    seen = " ".join(texts(doc))
+    assert not [w for w in words if w not in seen], [w for w in words if w not in seen]
+    # An srt cue number is an identifier too; the cue text is still first.
+    doc = parse_bytes("a.srt", b"1\n00:01:02,000 --> 00:01:05,000\nhello there\n")
+    assert visible(doc, "hello there").where == "cue 00:01:02"
+    number = whole(doc, "1")
+    assert number.hidden and number.why_hidden == "cue identifier, not shown"
