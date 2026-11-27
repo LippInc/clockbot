@@ -672,9 +672,18 @@ def _is_real_date(value: str) -> bool:
     return False
 
 
+_DECIMAL_COMMA = re.compile(r"^-?\d+,\d{1,2}$")
+
+
 def _as_float(value: str):
+    """Read a number. One comma followed by one or two digits and no dot is
+    a decimal comma (10,50 is 10.5); any other comma is a thousands separator.
+    """
+    v = value.strip()
+    if _DECIMAL_COMMA.match(v):
+        v = v.replace(",", ".")
     try:
-        return float(value.strip().replace(",", ""))
+        return float(v.replace(",", ""))
     except ValueError:
         return None
 

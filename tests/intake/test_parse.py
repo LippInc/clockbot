@@ -5,7 +5,7 @@ import random
 import socket
 from pathlib import Path
 
-from clockbot.intake.parse import ParsedDoc, Segment, parse_bytes, parse_file
+from clockbot.intake.parse import ParsedDoc, Segment, _as_float, parse_bytes, parse_file
 
 
 # --- shared fixtures --------------------------------------------------------
@@ -518,6 +518,38 @@ def test_csv_totals_row_mismatch(tmp_path):
 def test_csv_totals_row_correct_no_warning(tmp_path):
     doc = _csv_doc(tmp_path, "h.csv", "id,item,total\n1,a,10.00\n2,b,5.00\ntotal,,15.00\n")
     assert doc.warnings == []
+
+
+def test_as_float_decimal_comma_and_thousands():
+    # One comma, then one or two digits, no dot: a decimal comma.
+    assert _as_float("10,50") == 10.5
+    assert _as_float("10,5") == 10.5
+    assert _as_float("-1,25") == -1.25
+    assert _as_float(" 7,75 ") == 7.75
+    # Three-digit groups, several commas, or a dot as well: thousands separators.
+    assert _as_float("1,050") == 1050.0
+    assert _as_float("12,345") == 12345.0
+    assert _as_float("1,234,567") == 1234567.0
+    assert _as_float("1,050.25") == 1050.25
+    assert _as_float("10.50") == 10.5
+    assert _as_float("n/a") is None
+    assert _as_float("") is None
+
+
+def test_csv_decimal_comma_totals_checked_as_decimals(tmp_path):
+    doc = _csv_doc(tmp_path, "dec-ok.csv", "id;item;total\n1;a;10,5\n2;b;5,25\ntotal;;15,75\n")
+    assert doc.warnings == [], doc.warnings
+    doc = _csv_doc(tmp_path, "dec-bad.csv", "id;item;total\n1;a;10,5\n2;b;5,25\ntotal;;20,00\n")
+    assert doc.warnings == ["row 3 total 20,00 does not equal the sum 15.75 of the other rows in column total"]
+
+
+def test_csv_thousands_comma_totals_stay_thousands(tmp_path):
+    raw = 'id,item,total\n1,a,"1,050"\n2,b,"1,234,567"\ntotal,,"1,235,617"\n'
+    doc = _csv_doc(tmp_path, "th-ok.csv", raw)
+    assert doc.warnings == [], doc.warnings
+    raw = 'id,item,total\n1,a,"1,050"\n2,b,"1,234,567"\ntotal,,"1,235,618"\n'
+    doc = _csv_doc(tmp_path, "th-bad.csv", raw)
+    assert doc.warnings == ["row 3 total 1,235,618 does not equal the sum 1235617.0 of the other rows in column total"]
 
 
 # --- 5: json ----------------------------------------------------------------
