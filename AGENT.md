@@ -29,7 +29,7 @@ Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or 
 
 | Component | What it does | Code |
 |---|---|---|
-| Intake | Parses `.eml`, `.html`, `.txt`, `.md`, `.json`, `.csv`, `.vtt`, `.srt`, `.ics` and flags hidden text; refuses `.pdf` and other formats cleanly, with the reason | [`clockbot/intake/parse.py`](clockbot/intake/parse.py) |
+| Intake | Parses `.eml`, `.html`, `.htm`, `.txt`, `.md`, `.json`, `.csv`, `.vtt`, `.srt`, `.ics` and flags hidden text; refuses `.pdf` and other formats cleanly, with the reason | [`clockbot/intake/parse.py`](clockbot/intake/parse.py) |
 | Evidence collector | Builds the bundle before any model call: alert, metrics window, error logs, deploy ledger, container state, disk, dependency probes, runbook entry | [`clockbot/agent/collector.py`](clockbot/agent/collector.py) |
 | Rules engine | Decision table from alert name plus trusted evidence to one action or a hand-over; decides in RULES mode | [`clockbot/agent/rules.py`](clockbot/agent/rules.py) |
 | Brain | The bounded agent loop | [TBD: file] |
