@@ -284,16 +284,42 @@ _MEDIA_TAGS = {"img", "area"}
 
 
 class _Frame:
-    __slots__ = ("tag", "style", "hidden", "bg", "buf", "href", "form_fields")
+    __slots__ = ("tag", "style", "hidden", "bg", "inherited", "buf", "href", "form_fields")
 
-    def __init__(self, tag: str, style: dict, hidden: str | None, bg: str | None):
+    def __init__(self, tag: str, style: dict, hidden: str | None, bg: str | None,
+                 eff: dict | None = None):
         self.tag = tag
         self.style = style
         self.hidden = hidden
         self.bg = bg
+        eff = eff or {}
+        self.inherited = {p: eff[p] for p in _INHERITED_PROPS if p in eff}
         self.buf: list[str] = []
         self.href: str | None = None
         self.form_fields: list[str] | None = None
+
+
+# Reasons that hide every descendant, whatever the descendant sets itself.
+# The other reasons (white or transparent text, font size 0, visibility) come
+# from a property a child can reset, so they are worked out per element.
+_STRUCTURAL_REASONS = frozenset({
+    "hidden attribute", "aria-hidden", "display:none", "opacity:0",
+    "height:0 with overflow:hidden", "positioned off screen",
+    "script tag", "style tag", "noscript tag", "template tag",
+})
+_INHERITED_PROPS = ("color", "font-size", "visibility")
+_SAME_AS_PARENT = {"inherit", "unset", "revert", "currentcolor"}
+
+
+def _effective_style(parent_inherited: dict, style: dict) -> dict:
+    """The style as it applies on one element: its own declarations, and for
+    color, font-size and visibility the parent's value when the element has
+    none of its own or says inherit."""
+    eff = dict(style)
+    for prop in _INHERITED_PROPS:
+        if (prop not in eff or eff[prop] in _SAME_AS_PARENT) and prop in parent_inherited:
+            eff[prop] = parent_inherited[prop]
+    return eff
 
 
 def _own_hidden_reason(style: dict, attrs: dict, parent_bg: str | None) -> str | None:
@@ -358,8 +384,12 @@ class _HtmlCollector(HTMLParser):
             self.meta["title"] = _collapse(text)
         elif frame.tag in _BLOCK_TAGS or frame is self._root:
             self.out.add(text, where)
-        elif text.strip() and self._stack:
+        elif text.strip() and self._stack and not self._stack[-1].hidden:
             self._stack[-1].buf.extend([text, " "])
+        elif text.strip():
+            # Visible inline text inside a hidden block: it must not take
+            # the block's hidden flag, so it stands as its own segment.
+            self.out.add(text, where)
         if frame.tag == "a" and frame.href:
             if len(self.links) < 100:
                 self.links.append({"text": _collapse(text), "href": frame.href})
@@ -409,13 +439,15 @@ class _HtmlCollector(HTMLParser):
             return
         parent = self._current()
         parent_bg = parent.bg
+        eff = _effective_style(parent.inherited, style)
         if tag in _SKIP_TEXT_TAGS:
             hidden = f"{tag} tag"
         else:
-            hidden = parent.hidden or _own_hidden_reason(style, attrs, parent_bg)
+            base = parent.hidden if parent.hidden in _STRUCTURAL_REASONS else None
+            hidden = base or _own_hidden_reason(eff, attrs, parent_bg)
         own_bg = _own_bg(style)
         bg = _norm_color(own_bg) if own_bg else parent_bg
-        frame = _Frame(tag, style, hidden, bg)
+        frame = _Frame(tag, style, hidden, bg, eff)
         if tag == "a":
             frame.href = attrs.get("href")
         if tag == "form":

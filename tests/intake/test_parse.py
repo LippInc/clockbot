@@ -268,6 +268,36 @@ def test_html_css_comment_does_not_defeat_hidden_checks(tmp_path):
     assert find(doc, "comment white text").why_hidden == "white text on white"
 
 
+def test_html_child_that_resets_an_inherited_property_is_not_hidden(tmp_path):
+    raw = (b'<div style="font-size:0"><span style="font-size:14px">reset font text</span>'
+           b"<span>still zero text</span></div>"
+           b'<div style="color:#fff"><span style="color:#000">reset color text</span>'
+           b"<span>still white text</span>"
+           b'<span style="color:inherit">inherit color text</span></div>'
+           b'<div style="color:transparent"><span style="color:#000">reset transparent text</span></div>'
+           b'<div style="visibility:hidden"><span style="visibility:visible">reset visibility text</span>'
+           b"<span>still invisible text</span></div>"
+           b'<div style="display:none"><span style="color:#000">under display none text</span></div>'
+           b'<div style="color:#fff"><div style="background:#000">'
+           b"<span>white on dark inside text</span></div></div>")
+    doc = parse_bytes("override.html", raw)
+    assert doc.ok
+    visible = ("reset font text", "reset color text", "reset transparent text",
+               "reset visibility text", "white on dark inside text")
+    for needle in visible:
+        assert not find(doc, needle).hidden, f"{needle!r} is visible in a browser"
+    hidden = {
+        "still zero text": "font-size 0",
+        "still white text": "white text on white",
+        "inherit color text": "white text on white",
+        "still invisible text": "visibility:hidden",
+        "under display none text": "display:none",
+    }
+    for needle, why in hidden.items():
+        seg = find(doc, needle)
+        assert seg.hidden and seg.why_hidden == why, f"{needle!r}: got {seg.why_hidden!r}"
+
+
 def test_html_meta_links_forms(tmp_path):
     raw = ('<html><head><title>Shop page</title>'
            '<meta name="description" content="a small shop"></head><body>'
