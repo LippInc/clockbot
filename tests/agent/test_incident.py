@@ -348,3 +348,25 @@ async def test_holding_closes_when_someone_already_switched_degraded_mode_off(tm
     await finish(m)
     assert [e["data"]["outcome"] for e in events(m) if e["type"] == "outcome"] == [rep.HOLDING, rep.RESOLVED]
     assert ops.ran() == ["set_flag:degraded_mode=on"]
+
+
+async def test_noop_mode_collects_evidence_but_never_acts_or_pages(tmp_path):
+    # NOOP is the grader's planted do-nothing agent: it must fail every scenario that needs a fix
+    clock, ops, m = setup(tmp_path)
+    m = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="NOOP")
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert ops.ran() == [] and ops.pages == []
+    assert "evidence" in types(evs)
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"] == [rep.NO_ACTION]
+    assert evs[0]["data"]["mode"] == "NOOP"
+    assert any(a["incident_id"] == iid for a in ops.anchors)  # the grader still sees the close
+
+
+def test_unknown_mode_is_refused():
+    import pytest
+    for bad in ("LIVE", "rules ", "", "DROP"):
+        with pytest.raises(ValueError):
+            incmod.Manager(None, BOOKS, ".", mode=bad)

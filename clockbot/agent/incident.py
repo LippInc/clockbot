@@ -31,6 +31,12 @@ ACTIVE, VERIFYING, HOLDING_PHASE, CLOSED = "active", "verifying", "holding", "cl
 # verified or held, opens its own incident, so no alert is ever attached where nothing will read it.
 MAX_FIXES = 3
 
+# CLOCKBOT_MODE. RULES is the product's $0 mode. NOOP is an evaluation instrument, never a product mode: the
+# planted do-nothing agent the grader must fail on every scenario that needs a fix (TESTING section 5).
+RULES_MODE, NOOP = "RULES", "NOOP"
+MODES = (RULES_MODE, NOOP)
+NOOP_REASON = "planted do-nothing mode (evaluation only): evidence collected, no action taken"
+
 
 @dataclass
 class Limits:
@@ -86,6 +92,8 @@ class Manager:
         self.clock, self.sleep = clock, sleep
         self.limits = limits or Limits()
         self.secrets = secrets
+        if mode not in MODES:
+            raise ValueError(f"unknown CLOCKBOT_MODE {mode!r}; this build has {', '.join(MODES)}")
         self.mode = mode
         self.incidents: dict[str, Incident] = {}
         self.generation = 0          # bumped by reset: a kill that started before a reset stops writing
@@ -190,6 +198,10 @@ class Manager:
         if rb is not None:
             start = await verifier.snapshot(self.ops, rb, self.clock)
             inc.audit.append("start_state", **start.as_dict())
+
+        if self.mode == NOOP:
+            inc.audit.append("decision", kind=rules.NO_ACTION, reason=NOOP_REASON)
+            return ("finish", rep.NO_ACTION, NOOP_REASON)
 
         active = bundle.active_color
         disk_ev = bundle.get("disk")

@@ -35,7 +35,8 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
         ops = OpsClient(os.environ.get("OPS_URL", "http://opsapi:7000"), key)
         books = load_runbooks(os.environ.get("RUNBOOK_DIR") or None)
         manager = Manager(ops, books, runs, limits=Limits(), secrets=tuple(
-            v for v in (key, os.environ.get("ANTHROPIC_API_KEY", "")) if v))
+            v for v in (key, os.environ.get("ANTHROPIC_API_KEY", "")) if v),
+            mode=os.environ.get("CLOCKBOT_MODE", "RULES"))  # an unknown mode stops the start, never falls back
     app = FastAPI(title="Clockbot agent", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.manager = manager
     background: set[asyncio.Task] = set()
