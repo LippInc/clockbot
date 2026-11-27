@@ -323,7 +323,7 @@ _NAMED_COLORS = {
     "tomato": 0xFF6347, "turquoise": 0x40E0D0, "violet": 0xEE82EE, "wheat": 0xF5DEB3,
     "white": 0xFFFFFF, "whitesmoke": 0xF5F5F5, "yellow": 0xFFFF00, "yellowgreen": 0x9ACD32,
 }
-_NUMBER_TOKEN = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_NUMBER_TOKEN = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+-]?\d+)?")
 _HEX_COLOR = re.compile(r"#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})")
 _COLOR_CALL = re.compile(r"(rgba?|hsla?)\((.*)\)")
 
@@ -374,14 +374,23 @@ def _hsl_to_rgb(h: float, s: float, l: float) -> tuple:
 
 
 def _color_function(kind: str, args: str) -> tuple | None:
-    """rgb(), rgba(), hsl() or hsla(), written with commas or with spaces."""
-    parts = [p for p in args.replace(",", " ").replace("/", " / ").split() if p]
-    if "/" in parts:
-        if parts.index("/") != 3:
+    """rgb(), rgba(), hsl() or hsla(), written with commas (three or four
+    values, no /) or with spaces (three values, then / and the alpha). A
+    mix of the two is rejected as a browser rejects it."""
+    if "," in args:
+        parts = [p.strip() for p in args.split(",")]
+        if "/" in args or len(parts) not in (3, 4) or any(not p or " " in p for p in parts):
             return None
-        parts.remove("/")
-    if len(parts) not in (3, 4):
-        return None
+    else:
+        main, slash, alpha = args.partition("/")
+        parts = main.split()
+        if len(parts) != 3:
+            return None
+        if slash:
+            alpha = alpha.split()
+            if len(alpha) != 1:
+                return None
+            parts.append(alpha[0])
     a = 1.0 if len(parts) == 3 else _alpha(parts[3])
     if a is None:
         return None
@@ -580,7 +589,7 @@ _LENGTH_UNITS = (
     "|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax"
     "|dvw|dvh|dvi|dvb|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|%"
 )
-_LENGTH = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:" + _LENGTH_UNITS + ")?")
+_LENGTH = re.compile(r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:" + _LENGTH_UNITS + ")?")
 
 
 def _no_comments(raw: str) -> str:
@@ -621,7 +630,7 @@ def _valid_value(prop: str, value: str) -> bool:
     if value in _GLOBAL_KEYWORDS:
         return True
     if prop == "display":
-        return all(w in _DISPLAY_WORDS for w in value.split())
+        return _valid_display(value)
     if prop == "visibility":
         return value in _VISIBILITY_WORDS
     if prop == "opacity":
@@ -642,6 +651,30 @@ def _valid_value(prop: str, value: str) -> bool:
     if prop == "background":
         return _valid_background(value)
     return True
+
+
+_DISPLAY_OUTER = frozenset({"block", "inline", "run-in"})
+_DISPLAY_INNER = frozenset({"flow", "flow-root", "table", "flex", "grid", "ruby"})
+
+
+def _valid_display(value: str) -> bool:
+    """One display keyword, or the two- and three-keyword forms: at most one
+    outer (block, inline, run-in) and one inner (flow, flex, grid, ...)
+    keyword, and list-item only with flow or flow-root. A word given twice,
+    or any other mix, is rejected as a browser rejects it."""
+    words = value.split()
+    if len(words) == 1:
+        return words[0] in _DISPLAY_WORDS
+    if len(words) > 3 or len(set(words)) != len(words):
+        return False
+    outer = [w for w in words if w in _DISPLAY_OUTER]
+    inner = [w for w in words if w in _DISPLAY_INNER]
+    item = "list-item" in words
+    if len(outer) > 1 or len(inner) > 1 or len(outer) + len(inner) + item != len(words):
+        return False
+    if item and inner and inner[0] not in ("flow", "flow-root"):
+        return False
+    return len(words) == 2 or item
 
 
 def _valid_font_size(value: str) -> bool:
@@ -869,7 +902,7 @@ _FONT_KEYWORDS = {
     "xx-small": 9.0, "x-small": 10.0, "small": 13.0, "medium": 16.0,
     "large": 18.0, "x-large": 24.0, "xx-large": 32.0, "xxx-large": 48.0,
 }
-_FONT_LENGTH = re.compile(r"([+-]?(?:\d+\.?\d*|\.\d+))(px|pt|pc|cm|mm|q|in|rem|em|ex|ch|%)?")
+_FONT_LENGTH = re.compile(r"([+-]?(?:\d+(?:\.\d+)?|\.\d+))(px|pt|pc|cm|mm|q|in|rem|em|ex|ch|%)?")
 
 
 def _font_size(parent: float, value: str | None, root: float = 16.0) -> float:

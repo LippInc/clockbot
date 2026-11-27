@@ -2026,3 +2026,21 @@ def test_rv_22_rem_follows_the_root_font_size():
     all_hidden(parse_bytes("rem2.html", b"<style>html{font-size:0}</style><p style='font-size:2rem'>secret</p>"), "secret")
     raw = b'<html style="font-size:10px"><body><div style="font-size:0"><p style="font-size:1rem">shown</p></div></body></html>'
     visible(parse_bytes("rem-ok.html", raw), "shown")
+
+
+def test_rv_13_a_later_value_a_browser_rejects_does_not_cancel_a_hide():
+    for raw in (b'<div style="display:none;display:block block">secret</div>',
+                b'<div style="opacity:0;opacity:1.">secret</div>',
+                b'<div style="font-size:0"><span style="font-size:16.px">secret</span></div>',
+                b'<p style="color:#fff;color:rgb(0,0 0)">secret</p>',
+                b'<p style="color:#fff;color:rgb(0,,0,0)">secret</p>',
+                b'<p style="color:#fff;color:rgb(0 0 0 1)">secret</p>',
+                b'<p style="color:#fff;color:rgb(0 0 0 / 1 2)">secret</p>',
+                b'<div style="display:none;display:inline block list-item flow">secret</div>'):
+        all_hidden(parse_bytes("valid.html", raw), "secret")
+    for raw in (b'<div style="display:none;display:block flow">shown</div>',
+                b'<div style="display:none;display:inline list-item">shown</div>',
+                b'<p style="color:#fff;color:rgb(0 0 0 / 1)">shown</p>',
+                b'<p style="color:#fff;color:rgba(0, 0, 0, 1)">shown</p>',
+                b'<div style="opacity:0;opacity:1.0">shown</div>'):
+        visible(parse_bytes("valid-ok.html", raw), "shown")
