@@ -976,6 +976,9 @@ _IMPLIED_END = {
 }
 # How many special elements the walk for an implied end passes at most.
 _MAX_IMPLIED_WALK = 256
+# Input types whose value attribute is never drawn as text (a password is
+# drawn as dots, a file input shows the chosen file).
+_UNDRAWN_INPUTS = frozenset({"password", "checkbox", "radio", "image", "color", "range", "file"})
 # The elements whose bgcolor attribute a browser paints.
 _BGCOLOR_TAGS = frozenset({"body", "table", "thead", "tbody", "tfoot", "tr", "td", "th"})
 # Formatting elements: one closed by anything but its own end tag is opened
@@ -1558,6 +1561,7 @@ class _HtmlCollector(HTMLParser):
                                    attrs.get("text") if tag == "body" else None)
         bg_attr = _legacy_color(attrs.get("bgcolor") if tag in _BGCOLOR_TAGS else None)
         parent = self._stack[-1]
+        own_bg = ""
         if rule_decls or style_attr or font_color or bg_attr:
             decls: list[tuple[str, str, bool]] = []
             if font_color:
@@ -1602,10 +1606,16 @@ class _HtmlCollector(HTMLParser):
             # the same rules as any text; a type hidden input is never shown.
             value = (attrs.get("value") or "").strip()
             if value:
-                if (attrs.get("type") or "").strip().lower() == "hidden":
+                kind = (attrs.get("type") or "").strip().lower()
+                if kind == "hidden":
                     reasons = ["hidden input"] + list(frame.reasons)
+                elif kind in _UNDRAWN_INPUTS:
+                    reasons = [f"{kind} input, its value is not drawn"] + list(frame.reasons)
                 else:
-                    reasons = list(frame.reasons)
+                    # The control paints its own field, white unless it sets
+                    # one, so the text is compared with that background.
+                    field = _norm_color(own_bg) if own_bg else "#ffffff"
+                    reasons = passed_down + _own_reasons(eff, attrs, field, font_size)
                 self.out.add(value, "html:input value", hidden=bool(reasons),
                              why="; ".join(dict.fromkeys(reasons)))
         frame.form = parent.form

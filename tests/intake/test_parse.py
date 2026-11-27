@@ -1970,3 +1970,14 @@ def test_rv_18_legacy_color_attributes_are_read_as_a_browser_reads_them():
     visible(parse_bytes("legacy-ok.html", raw), "shown")
     # A browser reads "fff" without # as the dark #0f0f0f, so it is shown.
     visible(parse_bytes("legacy-dark.html", b'<font color="fff">shown dark</font>'), "shown dark")
+
+
+def test_rv_17_an_input_value_is_hidden_where_the_control_does_not_show_it():
+    all_hidden(parse_bytes("field.html", b'<div style="background:#000"><input style="color:#fff" value="secret"></div>'),
+               "secret")
+    for kind in ("password", "checkbox", "radio", "image", "color", "range", "file", "PASSWORD"):
+        doc = parse_bytes("kind.html", f'<input type="{kind}" value="secret">'.encode())
+        all_hidden(doc, "secret")
+    for raw in (b'<input value="shown">', b'<input type="submit" value="shown">', b'<input type="search" value="shown">',
+                b'<div style="background:#000"><input style="color:#fff;background:#000" value="shown"></div>'):
+        visible(parse_bytes("shown.html", raw), "shown")
