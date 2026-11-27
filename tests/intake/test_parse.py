@@ -1855,3 +1855,22 @@ def test_r2_24_meta_cdata_instructions_doctype_and_a_second_title_are_kept():
     # The plain html5 doctype is no text.
     doc = parse_bytes("plain.html", b"<!DOCTYPE html><p>hi</p>")
     assert texts(doc) == ["hi"], texts(doc)
+
+
+def test_r2_25_not_read_warnings_are_never_folded_and_every_part_gets_one():
+    raw = (b"From: a@shop.example\nSubject: s\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="b"\n\n'
+           b"--b\nContent-Type: text/html\n\n" + unapplied_rules(60) + b"<p>body</p>\n"
+           b'--b\nContent-Type: application/zip\nContent-Disposition: attachment; filename="data.zip"\n\nPK\n'
+           b"--b\nContent-Type: application/octet-stream\nContent-Disposition: attachment\n\nbinary\n"
+           b"--b--\n")
+    doc = parse_bytes("many-warnings.eml", raw)
+    assert doc.ok, doc.refused
+    assert doc.warnings[-1].endswith("more warnings left out"), doc.warnings[-3:]
+    assert "attachment data.zip (application/zip) is not read" in doc.warnings
+    assert any("part-3" in w and "application/octet-stream" in w and "not read" in w
+               for w in doc.warnings), doc.warnings
+    # Fewer warnings: the same lines, nothing counted.
+    doc = parse_bytes("few.eml", raw.replace(unapplied_rules(60), b""))
+    assert not any("left out" in w for w in doc.warnings), doc.warnings
+    assert any("part-3" in w for w in doc.warnings), doc.warnings

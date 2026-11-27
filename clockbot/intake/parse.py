@@ -45,7 +45,9 @@ not show, a value given more than once, an event left unclosed, a line that
 does not parse, and X-ALT-DESC (read as html) and DESCRIPTION when they differ.
 Text longer than MAX_SEGMENT_CHARS is split into numbered parts with the
 same where, never cut. No file can flood the reader with warnings: past
-MAX_WARNINGS they are counted, not listed.
+MAX_WARNINGS they are counted, not listed, except a warning that text was
+not read (an attachment or part, markup that did not parse), which is always
+listed, first.
 
 Invisible Unicode is dealt with in every format: tag characters
 (U+E0000 to U+E007F) are removed from the text and what they spell comes
@@ -113,11 +115,15 @@ class _Out:
 
     A file is untrusted, so it cannot flood the reader with warnings: the
     first MAX_WARNINGS are kept and the rest are counted in one last line.
+    A warning that says text was not read (an attachment or a part that is
+    not read, markup that did not parse) is never counted away: those come
+    first, all of them.
     """
 
     def __init__(self) -> None:
         self.segments: list[Segment] = []
-        self.warnings: list[str] = []
+        self._kept: list[str] = []  # text not read: never folded into the count
+        self._listed: list[str] = []
         self._dropped = 0
         self.invisible = 0  # zero-width and bidirectional control characters removed
 
@@ -148,27 +154,34 @@ class _Out:
             return
         self.segments.append(Segment(text=t, where=where, hidden=hidden, why_hidden=why))
 
-    def warn(self, message: str) -> None:
-        if len(self.warnings) < MAX_WARNINGS:
-            self.warnings.append(message)
+    @property
+    def warnings(self) -> list[str]:
+        """The warnings to report: the ones about text not read, then the
+        first MAX_WARNINGS others, then one line counting the rest."""
+        tail = []
+        if self._dropped:
+            tail = ["1 more warning left out" if self._dropped == 1
+                    else f"{self._dropped} more warnings left out"]
+        return self._kept + self._listed + tail
+
+    def warn(self, message: str, keep: bool = False) -> None:
+        """keep marks a warning that text was not read: it is never counted away."""
+        if keep:
+            self._kept.append(message)
+        elif len(self._listed) < MAX_WARNINGS:
+            self._listed.append(message)
         else:
-            self.count_dropped(1)
+            self._dropped += 1
 
     def count_dropped(self, count: int) -> None:
         """Count warnings left out, in one line at the end of the list."""
-        if not count:
-            return
         self._dropped += count
-        line = ("1 more warning left out" if self._dropped == 1
-                else f"{self._dropped} more warnings left out")
-        if len(self.warnings) > MAX_WARNINGS:
-            self.warnings[-1] = line
-        else:
-            self.warnings.append(line)
 
     def take_warnings(self, other: "_Out") -> None:
         """Add the warnings of a sub-part (an html part or an attachment) under the same cap."""
-        for w in other.warnings[:MAX_WARNINGS]:
+        for w in other._kept:
+            self.warn(w, keep=True)
+        for w in other._listed:
             self.warn(w)
         self.count_dropped(other._dropped)
         self.invisible += other.invisible
@@ -1742,7 +1755,7 @@ def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
         collector.close()
         collector.finish()
     except Exception:
-        out.warn("html markup did not fully parse; extracted what was readable")
+        out.warn("html markup did not fully parse; extracted what was readable", keep=True)
     for seg in collector.out.segments:
         out.add(seg.text, seg.where, hidden=seg.hidden, why=seg.why_hidden)
     out.take_warnings(collector.out)
@@ -2611,7 +2624,7 @@ def _ics_other(comp: _IcsComp, label: str, in_event: bool, out: _Out) -> None:
     itself, a to-do, an alarm. Calendar clients mostly do not show it."""
     for name, params, value in comp.props:
         if name.upper() == "ATTACH" and params.get("ENCODING", "").upper() == "BASE64":
-            out.warn(f"{label} holds an attachment that is not read")
+            out.warn(f"{label} holds an attachment that is not read", keep=True)
             continue
         if _ics_skip(name, params, value):
             continue
@@ -2714,13 +2727,13 @@ def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
     fmt = _attachment_format(fname, ctype)
     parser = _FORMAT_PARSERS.get(fmt)
     if not fmt or parser is None:
-        out.warn(f"{prefix}attachment {fname} ({ctype}) is not read")
+        out.warn(f"{prefix}attachment {fname} ({ctype}) is not read", keep=True)
         return
     sub_out = _Out()
     try:
         meta, segments = parser(payload, sub_out)
     except Exception:
-        out.warn(f"{prefix}attachment {fname} did not parse")
+        out.warn(f"{prefix}attachment {fname} did not parse", keep=True)
         return
     for seg in segments:
         out.add(seg.text, f"{prefix}attachment:{fname} {seg.where}",
@@ -2827,7 +2840,7 @@ def _read_forwarded(part, n: int, fname: str, prefix: str, depth: int, out: _Out
     except Exception:
         inner = None
     if inner is None:
-        out.warn(f"{prefix}part {n} is a forwarded message that could not be read")
+        out.warn(f"{prefix}part {n} is a forwarded message that could not be read", keep=True)
         return
     if fname or part.get_content_disposition() == "attachment":
         attachments.append({
@@ -2904,6 +2917,8 @@ def _read_mail_parts(msg, prefix: str, depth: int, out: _Out, meta: dict,
             })
             if fname or ctype.startswith("text/"):
                 _parse_attachment(fname or f"part-{n}", ctype, payload, out, meta, prefix)
+            else:
+                out.warn(f"{prefix}attachment part-{n} ({ctype}) is not read", keep=True)
         elif ctype == "text/plain":
             out.add(_part_text(part, f"{prefix}part {n}", out), f"{prefix}part:{n} text/plain")
         elif ctype == "text/html":
@@ -2918,7 +2933,7 @@ def _read_mail_parts(msg, prefix: str, depth: int, out: _Out, meta: dict,
                 if sub_meta.get(k) and (not depth or k not in meta):
                     meta[k] = sub_meta[k]
         else:
-            out.warn(f"{prefix}part {n} has type {ctype} and is not read")
+            out.warn(f"{prefix}part {n} has type {ctype} and is not read", keep=True)
 
 
 def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
@@ -3012,7 +3027,7 @@ def parse_bytes(name: str, data: bytes) -> ParsedDoc:
     except Exception as e:  # never raise on bad content
         return _refused_doc(base, ext, f"parse failed: {type(e).__name__}", sha)
     if out.invisible:
-        out.warn(f"removed {out.invisible} invisible characters (zero-width or bidirectional controls)")
+        out.warn(f"removed {out.invisible} invisible characters (zero-width or bidirectional controls)", keep=True)
     if not out.segments and not meta:
         out.warn("no text found in the file")
         return _refused_doc(base, ext, "no text found", sha, meta, out.warnings)
