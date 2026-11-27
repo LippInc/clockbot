@@ -887,9 +887,9 @@ _IMPLIED_END = {
     "li": (("li",), _ITEM_STOP),
     "dt": (("dt", "dd"), _ITEM_STOP),
     "dd": (("dt", "dd"), _ITEM_STOP),
-    "option": (("option",), ()),
-    "optgroup": (("optgroup",), ("select",)),
 }
+# How many special elements the walk for an implied end passes at most.
+_MAX_IMPLIED_WALK = 256
 # The elements whose bgcolor attribute a browser paints.
 _BGCOLOR_TAGS = frozenset({"body", "table", "thead", "tbody", "tfoot", "tr", "td", "th"})
 # Formatting elements: one closed by anything but its own end tag is opened
@@ -948,6 +948,8 @@ class _Frame:
     run_below = None  # the open tags above the scope boundary this element is
     inline_below = None  # the inline elements open above this block element
     is_open = False  # on the stack of open elements
+    index = 0  # its place on the stack while open
+    special: "_Frame"  # the nearest element at or below it of the special kind
 
     @property
     def hidden(self) -> str:
@@ -1064,6 +1066,7 @@ class _HtmlCollector(HTMLParser):
         self._events: list[tuple[tuple[int, int], bool, bool]] | None = [] if markdown else None
         self._root = _Frame("body", (), None, 16.0, {})
         self._root.is_open = True
+        self._root.special = self._root
         # The open elements, the root of the document at the bottom.
         self._stack: list[_Frame] = [self._root]
         # The formatting elements a browser would open again around later
@@ -1116,6 +1119,9 @@ class _HtmlCollector(HTMLParser):
     def _push(self, frame: _Frame) -> None:
         tag = frame.tag
         frame.is_open = True
+        frame.index = len(self._stack)
+        frame.special = (frame if tag in _SPECIAL_TAGS or tag in _SCOPE_STOP
+                         else self._stack[-1].special)
         self._stack.append(frame)
         self._open[tag] = self._open.get(tag, 0) + 1
         if tag in _SCOPE_STOP:
@@ -1264,26 +1270,37 @@ class _HtmlCollector(HTMLParser):
             _old, tag, attrs = act[j]
             act[j] = [self._start(tag, list(attrs), again=True), tag, attrs]
 
-    def _close_implied(self, names: tuple, stop: tuple) -> None:
+    def _close_implied(self, names: tuple, stop) -> None:
         """End the nearest open element named in names, as a browser does
         without an end tag. Nothing happens when an element named in stop,
-        or a scope boundary, lies above it."""
-        i = len(self._stack) - 1
-        while i:
-            tag = self._stack[i].tag
-            if tag in names:
-                break
-            if tag in stop or tag in _SCOPE_STOP:
+        or a scope boundary, lies above it.
+
+        Every name is of the special kind, so the walk jumps from one special
+        element to the next and never steps through inline elements one by
+        one. Past _MAX_IMPLIED_WALK special elements it gives up and leaves
+        the element open, which only nests more under it."""
+        stack = self._stack
+        frame = stack[-1].special
+        for _ in range(_MAX_IMPLIED_WALK):
+            if frame.tag in names:
+                self._pop_until(names)
                 return
-            i -= 1
-        else:
-            return
-        self._pop_until(names)
+            if frame is self._root or frame.tag in stop or frame.tag in _SCOPE_STOP:
+                return
+            frame = stack[frame.index - 1].special
 
     def _end_implied(self, tag: str) -> None:
         """Close what a browser closes by itself when the start tag arrives."""
         if tag in _P_CLOSERS and self._scope.get("p"):
             self._close_implied(("p",), ())
+        if tag in ("option", "optgroup"):
+            # Only an option that is the current element is closed; an
+            # optgroup also closes an optgroup that is.
+            if self._current().tag == "option":
+                self._pop_until(("option",))
+            if tag == "optgroup" and self._current().tag == "optgroup":
+                self._pop_until(("optgroup",))
+            return
         rule = _IMPLIED_END.get(tag)
         if rule and any(self._scope.get(t) for t in rule[0]):
             self._close_implied(*rule)

@@ -1729,3 +1729,12 @@ def test_rv_31_deeply_nested_at_rules_do_not_refuse_the_file():
     assert any(".x" in w for w in doc.warnings), doc.warnings
     doc = parse_bytes("media.vtt", b"WEBVTT\n\nSTYLE\n" + b"@media{" * 1000 + b"\n\n00:00:01.000 --> 00:00:02.000\nhi\n")
     assert doc.ok, doc.refused
+
+
+def test_rv_32_a_new_item_or_cell_does_not_walk_the_whole_stack():
+    n = 20000
+    for name, data in (("li.html", "<ul><li><ul>" + "<b>" * n + "<li></li>" * n),
+                       ("td.html", "<table><tr><td><table>" + "<b>" * n + "<td></td>" * n)):
+        secs, doc = seconds(name, data.encode())
+        assert not doc.refused.startswith("parse failed"), (name, doc.refused)
+        assert secs < 3, f"{name} took {secs:.1f}s"
