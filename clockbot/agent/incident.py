@@ -44,6 +44,7 @@ RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP = "RULES", "NOOP", "ALWA
 LIVE = "LIVE"
 MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP, LIVE)
 DIAGNOSE_S = 60.0  # the hand-over diagnosis after a fix that did not verify gets its own wall time
+KILL_GRACE_POLLS = 10  # x 0.5 s: how long a cancelled op waits for the kill to reach the agent
 MODEL_STOPPED = ("auth", "quota", "refusal")  # the model is not asked again in that incident
 
 
@@ -92,6 +93,13 @@ def _ts(iso: Any) -> float | None:
 def _idem(*parts: str) -> str:
     raw = ":".join(parts)
     return "".join(ch if ch.isalnum() or ch in "._:-" else "." for ch in raw)[:100]
+
+
+def _last_op_status(inc: "Incident") -> str | None:
+    for e in reversed(read_events(inc.audit.path)):
+        if e["type"] == "op_result":
+            return e["data"].get("status")
+    return None
 
 
 class IncidentLog(AuditLog):
@@ -779,6 +787,19 @@ class Manager:
 
     # ---- finishing ------------------------------------------------------------------------------------
     async def _finish(self, inc: Incident, outcome: str, reason: str, close: bool = True) -> rep.Report:
+        if outcome != rep.KILLED and _last_op_status(inc) == "cancelled":
+            # The ops API cancels a job only on a kill (or a harness reset), and it cancels before it tells this
+            # agent. Wait for the kill to reach this task, so the incident closes once, as KILLED, with one page.
+            for _ in range(KILL_GRACE_POLLS):
+                await self.sleep(0.5)  # kill() cancels this task here
+            try:  # the kill never arrived: read the latch ourselves
+                lock = (await self.ops.state()).get("lockdown") or {}
+            except Exception:
+                lock = {}
+            if lock.get("locked"):
+                inc.audit.append("killed", by="ops API lockdown", at=lock.get("at"), step=inc.step)
+                outcome, reason = rep.KILLED, f"the ops API cancelled the job and is locked down: kill was " \
+                                              f"pressed during step {inc.step}"
         inc.outcome = outcome
         inc.audit.append("outcome", outcome=outcome, reason=reason)
         report = rep.build(inc.id, read_events(inc.audit.path))

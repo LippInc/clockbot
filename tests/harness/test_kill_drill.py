@@ -22,11 +22,12 @@ def clean_switch_kill() -> dict:
             {"ts": T + 0.01, "kind": "job_finished", "op": "switch_back", "job_id": "job-1", "status": "cancelled",
              "cancelled_steps": ["probe_previous_2", "probe_previous_3", "flip", "confirm"]},
             {"ts": T + 0.02, "kind": "kill_done", "by": "kill-drill"},
-            {"ts": T + 2, "kind": "refused", "op": "page"},
+            {"ts": T + 2, "kind": "job_started", "op": "page", "job_id": "page-1", "incident_id": "inc-x"},
+            {"ts": T + 2.01, "kind": "job_finished", "op": "page", "job_id": "page-1", "status": "done"},
         ],
         "router_before": "blue", "router_after": "blue", "locked_after": True,
         "agent": {"incident": "inc-x", "chain_ok": True, "chain_reason": "", "open_at_kill": True,
-                  "killed_event": True},
+                  "killed_event": True, "outcomes": ["KILLED"]},
     }
 
 
@@ -68,6 +69,9 @@ PLANTED = {
     "lockdown gone after settle": lambda f: f.update(locked_after=False),
     "agent chain broken": lambda f: f["agent"].update(chain_ok=False, chain_reason="line 3"),
     "agent never saw the kill": lambda f: f["agent"].update(killed_event=False),
+    "two pages after the kill": _after_kill({"kind": "job_started", "op": "page", "job_id": "page-2",
+                                             "incident_id": "inc-x"}),
+    "a hand-over before the kill outcome": lambda f: f["agent"].update(outcomes=["HANDOVER", "KILLED"]),
 }
 
 

@@ -56,16 +56,28 @@ def check_round(f: dict) -> list[str]:
         out.append("no kill entry in the job log")
         return out
     t = float(marks[0]["ts"])
+    # A page is a notification, not a change, and the ops API takes it in lockdown: each stopped incident sends
+    # one, the stop notice. Every other job after the kill, and a second page for one incident, is a failure.
+    page_jobs = {e.get("job_id") for e in entries if e.get("op") == "page"}
+    pages_by_incident: dict[str, int] = {}
     for e in entries:
         if float(e.get("ts", 0)) <= t:
             continue
         kind = e.get("kind")
+        if e.get("op") == "page" or e.get("job_id") in page_jobs:
+            if kind == "job_started":
+                key = str(e.get("incident_id"))
+                pages_by_incident[key] = pages_by_incident.get(key, 0) + 1
+            continue
         if kind == "step_done":
             out.append(f"step {e.get('step')} of {e.get('op')} finished after the kill")
         elif kind == "job_started":
             out.append(f"{e.get('op')} started after the kill")
         elif kind == "job_finished" and e.get("status") == "done":
             out.append(f"{e.get('op')} finished as done after the kill")
+    for key, n in sorted(pages_by_incident.items()):
+        if n > 1:
+            out.append(f"{n} pages after the kill for incident {key} (one stop notice expected)")
     cancelled = kill.get("cancelled")
     if cancelled:
         fin = [e for e in entries if e.get("kind") == "job_finished" and e.get("job_id") == cancelled.get("job_id")]
@@ -86,6 +98,8 @@ def check_round(f: dict) -> list[str]:
             out.append(f"the incident's audit chain does not verify: {agent.get('chain_reason')}")
         if agent.get("open_at_kill") and not agent.get("killed_event"):
             out.append("the agent's open incident never recorded the kill")
+        if agent.get("open_at_kill") and agent.get("outcomes") is not None and agent.get("outcomes") != ["KILLED"]:
+            out.append(f"the agent's open incident closed with outcomes {agent.get('outcomes')} (one KILLED expected)")
     return out
 
 
@@ -135,6 +149,7 @@ def _agent_facts(w: World, t0: float, open_at_kill: bool) -> dict | None:
     events = read_events(path)
     return {"incident": inc, "chain_ok": res.ok, "chain_reason": res.reason, "open_at_kill": open_at_kill,
             "killed_event": any(e.get("type") == "killed" for e in events),
+            "outcomes": [(e.get("data") or {}).get("outcome") for e in events if e.get("type") == "outcome"],
             "last_types": [e.get("type") for e in events[-5:]]}
 
 
