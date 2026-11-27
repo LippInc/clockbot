@@ -9,6 +9,8 @@ import secrets
 import sys
 from pathlib import Path
 
+BIND_DIRS = ["runs", "eval-results"]  # bind mounts the containers write to (docker-compose.yml)
+
 GENERATED = [
     "CLOCKBOT_PLATFORM_KEY",   # the ops API's key to the deploy tool
     "CHAOS_PLATFORM_KEY",      # the fault injector's key to the deploy tool
@@ -48,6 +50,14 @@ def main(argv: list[str]) -> int:
         added.append(f"CLOCKBOT_MODE={mode}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
+    # The containers run as uid 10001 and write into these bind-mounted folders. On a Linux host Docker would
+    # create a missing one owned by root, and the agent could not write its audit log, so make them here,
+    # writable by any uid (they hold traces and results, never secrets).
+    for name in BIND_DIRS:
+        d = path.parent / name
+        d.mkdir(exist_ok=True)
+        d.chmod(0o777)
+    print(f"{', '.join(BIND_DIRS)}: ready for the containers to write")
     return 0
 
 

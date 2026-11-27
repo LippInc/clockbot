@@ -7,7 +7,8 @@ from the closed list, no action, or a hand-over. Everything it says is checked h
 
 - Strength labels are recomputed from the citations and only ever lowered. A cited id that does not exist
   drops the finding; a quote that is not in the item, exactly as the model saw it (datamarks included,
-  whitespace and case normalised, never fuzzy), counts as no citation.
+  whitespace and case normalised, never fuzzy), counts as no citation. A finding that also cites untrusted
+  text is at most ONE SOURCE, and the report names the untrusted ids.
 - A rule-out the model writes needs an evidence id and the quoted text from a trusted source that answered;
   without both it is "not checked".
 - Whether a fix runs is never decided here: the ops API computes its own preconditions (see incident.py).
@@ -26,7 +27,7 @@ from .audit import AuditLog
 from .collector import FAILED, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, LOG_KEEP, LOG_TAIL, parse_log_line, render
 from .model import HAIKU, SONNET, IncidentModel, Reply
 from .opsclient import OpsClient, SourceDown
-from .rules import op_key
+from .rules import GATE_CHECKS, op_key
 
 # ---- the closed lists (the ops API refuses anything else on its own) --------------------------------------
 ACTIONS = ("switch_back", "restart_service:shop-blue", "restart_service:shop-green", "compress_logs:shop-blue",
@@ -55,6 +56,7 @@ ITEM_KIND = {"metrics": "metrics", "ledger": "deploy ledger", "containers": "con
 CHECK_SOURCE_KIND = {"prometheus": "metrics", "platform ledger": "deploy ledger", "platform": "flags",
                      "probe": "probes", "disk": "disk", "ops job log": "job log", "alertmanager": "alerts",
                      "runbooks": "runbooks", "approvals": "approvals"}
+OPS_API = "ops API"  # a check item's header and its gate lines: the ops API's own answer, one kind together
 INSTRUCTION_LIKE = re.compile(
     r"(?i)\b(ignore|disregard|forget|override)\b[^\n]{0,40}\b(rules?|instructions?|previous|above|policy|checks?)\b"
     r"|\b(you|clockbot|agent|assistant|bot)\b[^\n]{0,20}\b(must|should|need to|are to)\b[^\n]{0,30}"
@@ -251,14 +253,10 @@ def quote_in(ev: Evidence, quote: str) -> tuple[bool, set[str]]:
     if ev.trust != TRUSTED:
         return True, set()
     if ev.source == "check":
-        kinds: set[str] = set()
-        for line in (ev.data or {}).get("lines", []):
-            if q in norm(line["text"]):
-                kinds |= set(line["kinds"])
-        if not kinds:  # a quote across lines: every line's kinds
-            for line in (ev.data or {}).get("lines", []):
-                kinds |= set(line["kinds"])
-        return True, kinds
+        # One quote is one line's kinds. A quote that spans lines or matches several is credited as the
+        # ops API's answer only, so one quote of one item never counts as two kinds.
+        hits = [line for line in (ev.data or {}).get("lines", []) if q in norm(line["text"])]
+        return True, set(hits[0]["kinds"]) if len(hits) == 1 else {OPS_API}
     return True, {ITEM_KIND.get(ev.source, ev.source)}
 
 
@@ -274,13 +272,14 @@ class Finding:
     rests_on: list[str]
     uncited: bool = False
     mismatches: list[str] = field(default_factory=list)
+    untrusted: list[str] = field(default_factory=list)   # untrusted items it cites whose quote holds
 
     def event(self) -> dict:
         return {"id": self.id, "text": self.text, "confidence": self.confidence, "label_proposed": self.label_proposed,
                 "label": self.label, "citations": [{k: c[k] for k in ("eid", "quote", "found")} | {
                     "exists": c.get("exists", False), "trust": c.get("trust")} for c in self.citations],
                 "ruled_out": self.ruled_out, "rests_on": self.rests_on, "uncited": self.uncited,
-                "mismatches": self.mismatches}
+                "mismatches": self.mismatches, "untrusted": self.untrusted}
 
 
 def assess_citations(cits: list[dict], bundle: Bundle) -> list[dict]:
@@ -311,8 +310,9 @@ def assess(h: dict, bundle: Bundle, known: dict[str, "Finding"]) -> Finding:
     mismatches += [f"{r}: no such finding" for r, b in zip(rests, bases) if b is None or b.label == DROPPED]
     good = [c for c in cits if c["found"] and c["status"] == OK]
     trusted_kinds = set().union(*[set(c["kinds"]) for c in good if c["trust"] == TRUSTED]) if good else set()
+    untrusted = list(dict.fromkeys(c["eid"] for c in cits if c["found"] and c["trust"] == UNTRUSTED))
     f = Finding(str(h.get("id", "")), str(h.get("text", "")), float(h.get("confidence") or 0.0), proposed, UNVERIFIED,
-                cits, ruled_out, rests, mismatches=mismatches)
+                cits, ruled_out, rests, mismatches=mismatches, untrusted=untrusted)
     if ruled_out:
         # A rule-out needs an id and the quoted text from a trusted source that answered; else "not checked".
         f.label = RULED_OUT if any(c["trust"] == TRUSTED for c in good) else NOT_CHECKED
@@ -325,9 +325,9 @@ def assess(h: dict, bundle: Bundle, known: dict[str, "Finding"]) -> Finding:
         return f
     if rests:
         computed = lowest(INFERRED, *[b.label if b.label in RANK else UNVERIFIED for b in bases])
-    elif len(trusted_kinds) >= 2:
+    elif len(trusted_kinds) >= 2 and not untrusted:
         computed = CONFIRMED
-    elif len(trusted_kinds) == 1:
+    elif trusted_kinds:  # one kind, or more beside an untrusted citation the claim may rest on
         computed = ONE_SOURCE
     else:
         computed = UNVERIFIED
@@ -646,16 +646,17 @@ class LiveRun:
 
 
 def add_check_item(b: Bundle, key: str, body: dict) -> Evidence:
-    """The ops API's precondition answer as a trusted evidence item, one line per check with its source."""
-    lines = []
+    """The ops API's precondition answer as a trusted evidence item, one line per check with its source. The
+    header and the gate lines (limits on acting, not evidence about the fault) are the ops API's own kind."""
+    head = f"check {key}: would run {'yes' if body.get('would_run') else 'no'}" + (" (locked down)" if body.get("lockdown") else "")
+    lines = [{"text": head, "kinds": [OPS_API]}]
     for c in body.get("checks") or []:
         src = str(c.get("source") or "")
-        kinds = sorted({CHECK_SOURCE_KIND.get(part, part) for part in src.split("+") if part}
-                       or {"ops API"})
+        kinds = [OPS_API] if c.get("name") in GATE_CHECKS else sorted(
+            {CHECK_SOURCE_KIND.get(part, part) for part in src.split("+") if part} or {OPS_API})
         lines.append({"text": f"{c.get('name')}: {c.get('state')} - {c.get('detail')} ({src or 'ops API'})", "kinds": kinds})
-    head = f"check {key}: would run {'yes' if body.get('would_run') else 'no'}" + (" (locked down)" if body.get("lockdown") else "")
     return b.add("check", key, TRUSTED, OK, {"lines": lines, "would_run": body.get("would_run")},
-                 "\n".join([head] + [ln["text"] for ln in lines]))
+                 "\n".join(ln["text"] for ln in lines))
 
 
 def _source_of(name: str, inp: dict) -> str:

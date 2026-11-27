@@ -44,6 +44,8 @@ RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP = "RULES", "NOOP", "ALWA
 LIVE = "LIVE"
 MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP, LIVE)
 DIAGNOSE_S = 60.0  # the hand-over diagnosis after a fix that did not verify gets its own wall time
+KILL_GRACE_POLLS = 10  # x 0.5 s: how long a cancelled op waits for the kill to reach the agent
+MODEL_STOPPED = ("auth", "quota", "refusal")  # the model is not asked again in that incident
 
 
 def resolve_mode(env) -> str:
@@ -93,6 +95,24 @@ def _idem(*parts: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "._:-" else "." for ch in raw)[:100]
 
 
+def _last_op_status(inc: "Incident") -> str | None:
+    for e in reversed(read_events(inc.audit.path)):
+        if e["type"] == "op_result":
+            return e["data"].get("status")
+    return None
+
+
+class IncidentLog(AuditLog):
+    """An incident's audit log. A harness reset seals it right after the reset marker, so a task the reset
+    cancelled (a model call in flight included) writes nothing after it and the marker stays the last event."""
+    sealed = False
+
+    def append(self, type_: str, **data: Any) -> dict:
+        if self.sealed:
+            return {}
+        return super().append(type_, **data)
+
+
 @dataclass
 class Incident:
     id: str
@@ -107,6 +127,7 @@ class Incident:
     outcome: str | None = None
     opened_at: float = 0.0
     live: Any = None                 # LIVE: the incident's conversation with the model (brain.LiveRun)
+    model_stopped: str | None = None # LIVE: why the model stopped serving this incident (MODEL_STOPPED)
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -197,7 +218,7 @@ class Manager:
         now = self.clock()
         iid = f"inc-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(now))}-{pysecrets.token_hex(2)}"
         folder = self.runs_dir / iid
-        audit = AuditLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
+        audit = IncidentLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
         for fn in self.listeners:
             audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
         inc = Incident(iid, folder, audit, alerts, opened_at=now)
@@ -370,6 +391,8 @@ class Manager:
                           f"another condition still holds, or NO_ACTION if nothing more is needed.")
         except ModelUnavailable as exc:
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
+            if exc.kind in MODEL_STOPPED:
+                inc.model_stopped = exc.kind
             return await self._rules_rounds(inc, active, disk, fixes)
         except CapHit as exc:
             inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step=inc.step)
@@ -609,18 +632,25 @@ class Manager:
             await self._finish(inc, rep.HANDOVER, f"{words} was not approved ({status} by {by}); nothing ran")
             return
         # The answer may come minutes later: look again before acting. A gate the approval releases is not a
-        # reason to stop; evidence that no longer holds (the alert cleared, someone else fixed it) is.
+        # reason to stop; every evidence check must still read met. Evidence that no longer holds (the alert
+        # cleared, someone else fixed it) or that could not be read again (monitoring down) stops it.
         inc.step = f"recheck:{c.key}"
         o = await rules.check_candidate(self.ops, c)
-        changed = [x for x in o.checks if x.get("state") == rules.NOT_MET and x.get("name") not in rules.GATE_CHECKS]
+        changed = [x for x in o.checks if x.get("state") != rules.MET and x.get("name") not in rules.GATE_CHECKS]
         inc.audit.append("decision", kind=rules.HANDOVER if (changed or o.error or o.lockdown) else rules.ACT,
                          reason=f"{c.key}: re-checked after the approval", candidate=c.as_dict(),
                          outcomes=[o.as_dict()], impact=None)
         if changed or o.error or o.lockdown:
-            why = o.error or ("the ops API is locked" if o.lockdown else
-                              "; ".join(str(x.get("detail") or x.get("name")) for x in changed))
-            await self._finish(inc, rep.HANDOVER, f"{words} was approved, but the situation changed while it "
-                                                  f"waited ({why}); nothing ran")
+            unread = [x for x in changed if x.get("state") != rules.NOT_MET]
+            if o.error or o.lockdown or not unread:
+                why = o.error or ("the ops API is locked" if o.lockdown else
+                                  "; ".join(str(x.get("detail") or x.get("name")) for x in changed))
+                await self._finish(inc, rep.HANDOVER, f"{words} was approved, but the situation changed while it "
+                                                      f"waited ({why}); nothing ran")
+            else:
+                why = "; ".join(f"{x.get('name')} {x.get('state')}: {x.get('detail')}" for x in changed)
+                await self._finish(inc, rep.HANDOVER, f"{words} was approved, but its evidence could not be "
+                                                      f"checked again after the wait ({why}); nothing ran")
             return
         inc.step = f"op:{c.key}"
         inc.done_keys.add(c.key)
@@ -684,6 +714,8 @@ class Manager:
         new = run.bundle.items[start:]
         inc.audit.append("evidence", fresh_after_fix=True, active_color=run.bundle.active_color,
                          called=[e.source for e in new], items=[e.as_audit() for e in new])
+        if inc.model_stopped:
+            return  # an auth, quota or refusal stop already handed this incident to the rules table
         inc.step = "diagnosis"
         run.session.deadline = self.clock() + DIAGNOSE_S
         try:
@@ -755,6 +787,19 @@ class Manager:
 
     # ---- finishing ------------------------------------------------------------------------------------
     async def _finish(self, inc: Incident, outcome: str, reason: str, close: bool = True) -> rep.Report:
+        if outcome != rep.KILLED and _last_op_status(inc) == "cancelled":
+            # The ops API cancels a job only on a kill (or a harness reset), and it cancels before it tells this
+            # agent. Wait for the kill to reach this task, so the incident closes once, as KILLED, with one page.
+            for _ in range(KILL_GRACE_POLLS):
+                await self.sleep(0.5)  # kill() cancels this task here
+            try:  # the kill never arrived: read the latch ourselves
+                lock = (await self.ops.state()).get("lockdown") or {}
+            except Exception:
+                lock = {}
+            if lock.get("locked"):
+                inc.audit.append("killed", by="ops API lockdown", at=lock.get("at"), step=inc.step)
+                outcome, reason = rep.KILLED, f"the ops API cancelled the job and is locked down: kill was " \
+                                              f"pressed during step {inc.step}"
         inc.outcome = outcome
         inc.audit.append("outcome", outcome=outcome, reason=reason)
         report = rep.build(inc.id, read_events(inc.audit.path))
@@ -829,6 +874,7 @@ class Manager:
                 n += 1
             if inc.phase != CLOSED:
                 inc.audit.append("reset", epoch=epoch, step=inc.step)
+                inc.audit.sealed = True
                 inc.phase = CLOSED
         tasks = [i.task for i in self.incidents.values() if i.task and not i.task.done()]
         if tasks:
@@ -850,8 +896,8 @@ class Manager:
             except ValueError:
                 continue
             last_outcome = next((e for e in reversed(events) if e["type"] == "outcome"), None)
-            if any(e["type"] in ("reset",) for e in events[-1:]):
-                continue
+            if any(e["type"] == "reset" for e in events):
+                continue  # the harness discarded it, even if something was written after the marker
             if last_outcome and last_outcome["data"].get("outcome") not in (rep.HOLDING, rep.WAITING):
                 continue
             try:

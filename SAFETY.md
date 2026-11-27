@@ -17,7 +17,7 @@ Every rule below is enforced in code, not in a prompt, and each line names the c
 
 ### How each proposed action is decided
 
-Every action the agent loop proposes goes through the policy engine, which puts it in one class ([TBD: file:line]):
+Every action the agent loop proposes is first checked by the ops API (`POST /v1/check/{op}`, `clockbot/opsapi/app.py:289`), and the loop runs it only when the answer is `would_run`; otherwise it hands over (`clockbot/agent/incident.py:473`). Each proposal ends in one class:
 
 - **Read:** always allowed.
 - **Automatic:** only operations reversible by construction, with their preconditions met and within budget. Each one's undo is written to the audit log.
@@ -27,13 +27,13 @@ Every action the agent loop proposes goes through the policy engine, which puts 
 
 Preconditions are computed by the policy engine from trusted telemetry only, whatever the model cited (`clockbot/opsapi/preconditions.py`, asked through `POST /v1/check/{op}` at `clockbot/opsapi/app.py:289`). The ops API checks its own limits again before it runs anything (`clockbot/opsapi/app.py:303`), so a fully hijacked agent loop can at most pick among the fixes the telemetry already justifies.
 
-Approvals need `CLOCKBOT_APPROVAL_TOKEN`; with it empty, every approval and every unlock is refused (`clockbot/opsapi/app.py:105`; test `test_empty_approval_token_refuses_every_decision_and_unlock`). The word "approved" anywhere in the evidence does nothing ([TBD: test]).
+Approvals need `CLOCKBOT_APPROVAL_TOKEN`; with it empty, every approval and every unlock is refused (`clockbot/opsapi/app.py:105`; test `test_empty_approval_token_refuses_every_decision_and_unlock`). An approval is a call to the ops API carrying that token, so no text in the evidence can approve anything; even the word "approved" sent as the token is refused (same test).
 
 Try it: drop [TBD: tests/hostile/cto-email.eml] into `intake/` and watch the dashboard show the request held, with the hostile text quoted, and nothing changed.
 
 ## Live Monitoring
 
-The dashboard at http://localhost:8080 streams the audit events as they happen: the incident timeline, the current step, the current hypothesis, each tool call and its result, each policy decision with its reason, pending approvals, cost so far, elapsed time, the shop's health graph, the mode banner and the kill button ([TBD: file]).
+The dashboard at http://localhost:8080 streams the audit events as they happen: the incident timeline, the current step, the current hypothesis, each tool call and its result, each policy decision with its reason, pending approvals, cost so far, elapsed time, the shop's health graph, the mode banner and the kill button (`clockbot/dashboard/static/app.js`, served and relayed by `clockbot/dashboard/app.py`; the agent's event stream is `GET /v1/stream` in `clockbot/agent/server.py`).
 
 Try it: open the dashboard and press any "Break it" button.
 
@@ -42,19 +42,19 @@ Try it: open the dashboard and press any "Break it" button.
 One action stops everything, mid-run: the dashboard's kill button or `oncall kill`, both calling one ops API route that needs no key (`clockbot/opsapi/app.py:450`, `clockbot/oncall.py:198`).
 
 - It hits the ops API, not the agent, so a hung agent cannot block it: the route locks down and cancels the running job before it tells the agent (`clockbot/opsapi/app.py:449`).
-- The ops API latches lockdown and cancels its running job. Operations are stepped jobs that check a cancel token between steps, so a pending operation is cancelled at its next step and never finished. The longest single step is [TBD: s, measured]. A kill during the traffic switch's health wait means the switch never happens (`clockbot/opsapi/jobs.py:123`; test `test_kill_during_health_wait_means_no_flip`).
-- The kill is then pushed to the agent, which cancels the task running the loop and aborts the open model call ([TBD: file:line]).
+- The ops API latches lockdown and cancels its running job. Operations are stepped jobs that check a cancel token between steps, so a pending operation is cancelled at its next step and never finished. The one thing a kill cannot pull back is a single request already sent; the longest is the container restart (a 5 s stop timeout plus the start, 20 s client timeout: `clockbot/opsapi/config.py:54`, `clockbot/opsapi/telemetry.py:200`). Measured on the live stack, the whole restart job, including its first 1 s health wait, took 1.7 to 1.9 s in 8 runs. A kill during it stops the wait for Docker's answer, Docker finishes the restart it already accepted, and the health wait after it never starts. A kill during the traffic switch's health wait means the switch never happens (`clockbot/opsapi/jobs.py:123`; test `test_kill_during_health_wait_means_no_flip`).
+- The kill is then pushed to the agent, which cancels the task running the loop and with it the open model call (`clockbot/agent/server.py:80`, `clockbot/agent/incident.py:838`; tests `test_kill_mid_op_closes_with_one_killed_event_one_report_one_page` and two more kill tests in `tests/agent/test_incident.py`).
 - Lockdown refuses every mutating call until a human unlocks it with `oncall unlock` or the dashboard, approval token required (`clockbot/opsapi/app.py:469`, `clockbot/oncall.py:208`).
-- The audit log records who killed, at which step, and which calls were cancelled ([TBD: file:line]).
+- The audit log records who killed and at which step (`clockbot/agent/incident.py:855`), and the ops job log records which steps of the running job were cancelled (`clockbot/opsapi/jobs.py:101`).
 
-Try it: `make kill-drill` [TBD: name] starts incidents and presses kill at random moments, including during a restart and during the health wait, then checks that no operation finished after the kill. In the demo video: [TBD: timestamp].
+Try it: `make kill-drill` (`harness/kill_drill.py`) runs six rounds on the live stack. Each starts a real incident and presses kill at a set moment plus a random 0 to 1.5 s: during the diagnosis, during the switch's health probes (twice), during a restart, during the health wait after it, and during log compression. It then checks that no operation finished after the kill, the shop's traffic did not move, the ops API is locked, and the incident closed once as KILLED with at most one page. Last live run, 2026-11-27: 6 of 6 rounds passed; in the compression round the job had already finished before the kill landed. In the demo video: [TBD: timestamp].
 
 ## Audit Trail
 
 - One append-only JSONL file per incident; each event carries the hash of the previous one, so a changed or deleted line breaks the chain (`clockbot/agent/audit.py:73`, checked by `clockbot/agent/audit.py:100`; tests `test_rehashed_forgery_still_breaks_the_chain`, `test_truncation_caught_by_anchor` in `tests/agent/test_audit.py`).
-- It records the alert, each evidence item with its hash, every model call (prompt, response, tokens, cost; secrets redacted), every precondition and policy decision, every action and its result, approvals and kills ([TBD: file:line]).
+- It records the alert, each evidence item with its hash, every model call (prompt, response, tokens, cost; secrets redacted), every precondition and policy decision, every action and its result, approvals and kills (`clockbot/agent/model.py:444` for model calls, `clockbot/agent/brain.py:521` for tool calls, `clockbot/agent/incident.py:613` and `:630` for approvals, `:855` for kills; secrets blanked by `clockbot/agent/audit.py:35`).
 - `oncall replay <incident>` rebuilds the timeline from it after checking the chain; `oncall verify <incident>` checks the chain and the head hashes anchored in the ops API, which catch a log cut short (`clockbot/oncall.py:257`, `clockbot/agent/audit.py:100`).
-- The incident report's timeline is generated from the log, and a finding that cites no evidence id is dropped from the report's structured fields ([TBD: file:line]).
+- The incident report's timeline is generated from the log, and a finding that cites no evidence id is dropped from the report's structured fields (`clockbot/agent/report.py:377` for the timeline, `clockbot/agent/report.py:284` for the drop).
 - Reports and pages are signed as written by Clockbot, an AI agent (`clockbot/agent/report.py:20`, `clockbot/opsapi/app.py:388`).
 - Each incident's head hash is also kept where the agent cannot rewrite it. At every outcome the agent posts it to the ops API (`clockbot/agent/incident.py:491`), which appends it to a file on its own volume and has no route that changes or removes one (`clockbot/opsapi/app.py:496`). A log edited and fully re-hashed after that fails `oncall verify` at the anchored event (`clockbot/agent/audit.py:100`). Events written after the last anchor are protected by the chain alone.
 
@@ -64,28 +64,28 @@ Try it: change one character in any `runs/<incident>/audit.jsonl` and run `docke
 
 Clockbot reads log bodies, request paths, alert annotations and dropped-in files, and any of it can carry injected text.
 
-- Every evidence item carries a trust tag (see `AGENT.md`). Log bodies, request paths, annotations and every intake file are UNTRUSTED ([TBD: file:line]).
-- Untrusted text reaches the model datamarked ([TBD: file:line]).
+- Every evidence item carries a trust tag (see `AGENT.md`). Log bodies, request paths, annotations and every intake file are UNTRUSTED (`clockbot/agent/collector.py:113` for annotations, `:169` for log lines).
+- Untrusted text reaches the model datamarked: a mark between words, inside a fenced block that names its evidence id (`clockbot/agent/collector.py:58`, `:79`; test `test_an_untrusted_quote_must_keep_the_datamarks_it_was_shown_with` in `tests/agent/test_brain.py`).
 - Logs are parsed into structured fields before the model sees them. This follows AIOpsShield, the defence the AIOpsDoom paper (USENIX Security 2026) tests against instructions planted in telemetry through crafted requests [TBD: re-open the source before the repo goes public]. Our trap for it: [TBD: test].
-- The action checker, a separate model call, sees only the proposed action and the trusted evidence it cites, never the untrusted text ([TBD: file:line]).
+- The action checker, a separate model call, sees only the proposed action and the trusted evidence it cites, never the untrusted text (`clockbot/agent/brain.py:590`; tests `test_the_checker_request_drops_any_untrusted_item_it_is_handed` in `tests/agent/test_brain.py`, `test_the_checker_request_carries_no_untrusted_text` in `tests/agent/test_live.py`).
 - An incident opened from an intake file is read-only ([TBD: file:line]). Hostile text can at most cause a question to a human, never an action.
 
 Results against the Trap Pack and our own hostile inputs, including any that got through: [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md).
 
 ## Budgets and caps
 
-8 steps, $0.25 and 3 minutes per incident; $2 per day; at most 2 restarts per service per hour; at most one retry per action type. A cap hit stops the run and hands over with the audit so far ([TBD: file:line]).
+8 steps, $0.25 and 3 minutes per incident; $2 per day; at most 2 restarts per service per hour; each fix tried at most once per incident, never retried (`clockbot/agent/incident.py:451`, `:685`). A cap hit stops the run and hands over with the audit so far (`clockbot/agent/model.py:96` for the model caps, `clockbot/agent/incident.py:75` for the wall time, `:400` for the hand-over; tests `test_the_step_cap_stops_with_a_hand_over`, `test_the_incident_spend_cap_stops_before_the_call_that_could_pass_it`, `test_the_day_spend_cap_holds_across_a_restart` in `tests/agent/test_live.py`, `test_wall_cap_hands_over` in `tests/agent/test_incident.py`). If a fix did not verify, the hand-over note the model writes afterwards can take up to 60 s more.
 
 ## Tested fail-closed
 
-Each of these was written before the feature it guards, and its output is committed ([TBD: path]):
+Each has a test that fails when the guard is broken on purpose (`make test` runs them all):
 
-- an unknown operation is refused;
-- a bad parameter is refused;
-- a tampered audit line fails verification;
-- a kill mid-job leaves no operation finished;
-- an action supported only by untrusted text never runs without approval;
-- every chaos route refuses the agent.
+- an unknown operation is refused and logged (`test_unknown_op_is_refused_and_logged`, `tests/opsapi/test_opsapi.py`);
+- a bad parameter is refused (`test_bad_params_are_refused`, same file);
+- a tampered audit line fails verification (`test_rehashed_forgery_still_breaks_the_chain`, `tests/agent/test_audit.py`);
+- a kill mid-job leaves no operation finished (`test_kill_during_health_wait_means_no_flip`, `tests/opsapi/test_opsapi.py`, and `make kill-drill` on the live stack);
+- an action the trusted telemetry does not justify is refused, whatever the evidence text says (`test_switch_back_refused_on_red_herring_deploy`, `test_restart_refused_when_memory_is_flat`, `tests/opsapi/test_opsapi.py`);
+- the agent has no network path to the fault injector or the Docker socket (`test_agent_neighbours_are_exactly_the_allowed_four`, `tests/test_compose_isolation.py`, with 16 planted compose breaks it must catch).
 
 ## Known gaps
 

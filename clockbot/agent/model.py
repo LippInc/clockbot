@@ -36,7 +36,9 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"   # server-side refusal fallba
 LONG_PROMPT = 100_000                               # Haiku 5.5 bills a longer prompt on a 5x rate card
 OTHER_MODEL = {HAIKU: SONNET, SONNET: HAIKU}        # where a call goes after its retry also failed
 MIN_OUTPUT_TOKENS = 1024                            # below this a call cannot do useful work: a cap hit
-BYTES_PER_TOKEN = 2.0                               # prompt-size estimate before sending; deliberately high
+# Prompt-size estimate before sending. Six real calls measured 2.18-2.54 bytes per token; 1.8 keeps about
+# 17% margin at the dense end.
+BYTES_PER_TOKEN = 1.8
 
 
 @dataclass(frozen=True)
@@ -56,11 +58,27 @@ PRICES: dict[str, tuple[Price, Price]] = {
     SONNET: (Price(2.0, 10.0, 0.10, 2.50), Price(2.0, 10.0, 0.10, 2.50)),
     "claude-sonnet-5": (Price(2.0, 10.0, 0.20, 2.50), Price(2.0, 10.0, 0.20, 2.50)),
 }
-DEAREST = SONNET  # an answer from a model this table does not know is billed at the dearest known rate
+# An answer from a model this table does not know is billed at the dearest known rate, field by field.
+DEAREST = Price(*(max(getattr(p, f) for card in PRICES.values() for p in card)
+                  for f in ("input", "output", "cache_read", "cache_write")))
+
+
+# The hops a call may run after the requested model declines (server-side fallback, Sonnet calls only). The
+# refusals-and-fallback docs: "Every attempt that produced output, including one that declined partway through
+# its response, is billed separately", and the top-level usage covers only the attempt that answered. So a
+# reservation covers every hop, and the cost is summed over usage.iterations. The "default" chain is not
+# published; the model guide names Sonnet 5 as Sonnet 5.5's target.
+FALLBACK_HOPS: dict[str, tuple[str, ...]] = {SONNET: ("claude-sonnet-5",)}
+
+
+def chain(model: str) -> tuple[str, ...]:
+    return (model,) + FALLBACK_HOPS.get(model, ())
 
 
 def price_for(model: str, prompt_tokens: int) -> Price:
-    short, long_ = PRICES.get(model) or PRICES[DEAREST]
+    if model not in PRICES:
+        return DEAREST
+    short, long_ = PRICES[model]
     return long_ if prompt_tokens > LONG_PROMPT else short
 
 
@@ -101,7 +119,8 @@ class CapHit(Exception):
 
 
 class ModelUnavailable(Exception):
-    """The model cannot serve this incident: auth, quota, refusal, down (after retries), bad_request."""
+    """The model cannot serve this incident: auth, quota, refusal, down (after retries), bad_request,
+    bad_response."""
 
     def __init__(self, kind: str, detail: str):
         super().__init__(f"{kind}: {detail}")
@@ -239,21 +258,37 @@ class IncidentModel:
         raw = json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return math.ceil(len(raw) / BYTES_PER_TOKEN)
 
+    @staticmethod
+    def _prompt_cost(model: str, est_tokens: int) -> float:
+        """The most the prompt can cost, over every hop the call may run. Every request sets cache breakpoints,
+        so all of it may be billed as a fresh 5-minute cache write (1.25x input), dearer than plain input."""
+        return sum(est_tokens * max(p.input, p.cache_write) / 1e6
+                   for p in (price_for(m, est_tokens) for m in chain(model)))
+
+    @staticmethod
+    def _output_rate(model: str, est_tokens: int) -> float:
+        """USD per output token, over every hop the call may run (each may use the whole output budget)."""
+        return sum(price_for(m, est_tokens).output for m in chain(model)) / 1e6
+
+    def _reserve(self, model: str, est_tokens: int, max_tokens: int) -> float:
+        """The most this call can cost: what the day's pending spend holds while it is in flight."""
+        return self._prompt_cost(model, est_tokens) + max_tokens * self._output_rate(model, est_tokens)
+
     def _budget(self, model: str, est_tokens: int, max_tokens: int) -> int:
         """The output tokens this call may use so that no spend cap can be passed; CapHit when too few."""
         now = self.gw.clock()
-        p = price_for(model, est_tokens)
-        input_cost = est_tokens * p.input / 1e6            # as if nothing came from the cache
+        rate = self._output_rate(model, est_tokens)
+        input_cost = self._prompt_cost(model, est_tokens)
         left_inc = self.gw.caps.incident_usd - self.spent
         left_day = self.gw.caps.day_usd - self.gw.day.spent(now) - self.gw.day.pending
         cap, left = ("incident spend", left_inc) if left_inc <= left_day else ("day spend", left_day)
-        room = math.floor((left - input_cost) / p.output * 1e6) if left > input_cost else 0
+        room = math.floor((left - input_cost) / rate) if left > input_cost else 0
         allowed = min(max_tokens, room)
         if allowed < MIN_OUTPUT_TOKENS:
             limit = self.gw.caps.incident_usd if cap == "incident spend" else self.gw.caps.day_usd
             raise CapHit(cap, f"${limit:.2f} {'per incident' if cap == 'incident spend' else 'per UTC day'}: "
                               f"${max(left, 0):.4f} left, a {model} call needs up to "
-                              f"${input_cost + MIN_OUTPUT_TOKENS * p.output / 1e6:.4f}")
+                              f"${input_cost + MIN_OUTPUT_TOKENS * rate:.4f}")
         return allowed
 
     # ---- the call -----------------------------------------------------------------------------------
@@ -314,7 +349,7 @@ class IncidentModel:
         if est >= self.gw.caps.prompt_tokens:
             raise CapHit("prompt size", f"about {est} tokens estimated, the cap is {self.gw.caps.prompt_tokens}")
         body["max_tokens"] = self._budget(model, est, max_tokens)
-        reserve = est * price_for(model, est).input / 1e6 + body["max_tokens"] * price_for(model, est).output / 1e6
+        reserve = self._reserve(model, est, body["max_tokens"])
         timeout = max(1.0, min(self.gw.settings.call_timeout_s, left - 1.0))
         self.calls += 1
         n = self.calls
@@ -327,8 +362,9 @@ class IncidentModel:
                 msg = await self.gw.client.messages.create(**kwargs, timeout=timeout)
         except asyncio.CancelledError:
             self.gw.day.pending -= reserve
-            self._record(n, purpose, step, attempt, model, body, None, {"type": "cancelled"}, "cancelled",
-                         _usage(None), 0.0)
+            if not getattr(self.audit, "sealed", False):  # a harness reset discarded the incident: write nothing
+                self._record(n, purpose, step, attempt, model, body, None, {"type": "cancelled"}, "cancelled",
+                             _usage(None), 0.0)
             raise
         except anthropic.APIStatusError as exc:
             self.gw.day.pending -= reserve
@@ -348,11 +384,21 @@ class IncidentModel:
             self._record(n, purpose, step, attempt, model, body, None, {"type": "connection", "detail": str(exc)[:200]},
                          "error:connection", _usage(None), 0.0)
             raise _Retryable(f"could not reach the API ({type(exc).__name__})") from exc
+        except Exception as exc:  # a response the SDK could not read (a 200 with a broken JSON body, say)
+            self.gw.day.pending -= reserve
+            detail = f"{type(exc).__name__}: {exc}"[:200]
+            self._record(n, purpose, step, attempt, model, body, None, {"type": "bad_response", "detail": detail},
+                         "error:bad_response", _usage(None), 0.0)
+            raise ModelUnavailable("bad_response", f"the API sent a response Clockbot could not read ({detail})") from exc
         self.gw.day.pending -= reserve
 
         usage = _usage(getattr(msg, "usage", None))
         returned = str(getattr(msg, "model", "") or "")
-        cost = cost_usd(returned if returned in PRICES else model, usage)
+        hops = getattr(getattr(msg, "usage", None), "iterations", None) or []
+        if hops:  # every attempt is billed at its own model's rate; an entry without a model is the requested one
+            cost = sum(cost_usd(str(getattr(h, "model", "") or model), _usage(h)) for h in hops)
+        else:
+            cost = cost_usd(returned or model, usage)
         stop = str(getattr(msg, "stop_reason", "") or "")
         content = [b.to_dict() if hasattr(b, "to_dict") else dict(b) for b in (getattr(msg, "content", None) or [])]
         self.spent += cost

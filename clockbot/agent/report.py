@@ -19,6 +19,10 @@ RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTI
 WAITING = "WAITING"  # a held op waits for a human's approval; still open, the page asks for the decision
 CONFIRMED, ONE_SOURCE, UNVERIFIED, INFERRED = "CONFIRMED", "ONE SOURCE", "UNVERIFIED", "INFERRED"
 SIGNATURE = "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+PAGE_LINES = 80           # the page client sends at most this many lines (opsclient.py)
+PAGE_MODEL_FINDINGS = 10  # model findings on the page; the report keeps them all
+# When a page would still pass PAGE_LINES, sections are cut in this order; "Model" and the signature never are.
+PAGE_CUT_ORDER = ("Findings:", "Ruled out:", "Other reading:", "Held back by a limit:", "Not checked:")
 
 NEED_NOTHING = "What I need from you: nothing, this is for your information."
 NEED_TURN = "What I need from you: your turn."
@@ -46,6 +50,7 @@ MODEL_PROBLEM = {
     "refusal": "The model declined this incident (a refusal). The rules table ran it.",
     "down": "The model API did not answer after one retry and the other model. The rules table ran this incident.",
     "bad_request": "The model API rejected Clockbot's request. The rules table ran this incident.",
+    "bad_response": "The model API sent a response Clockbot could not read. The rules table ran this incident.",
 }
 PAGE_ON_MODEL_PROBLEM = ("auth", "quota", "refusal")
 
@@ -111,19 +116,35 @@ class Report:
     other_readings: list[str] = field(default_factory=list)   # LIVE: the dissenting reading, when there is one
     model: dict = field(default_factory=dict)                 # LIVE: calls, cost, who answered, problems
     model_lines: list[str] = field(default_factory=list)
+    model_findings: int = 0          # how many of the findings, at the end of the list, the model wrote
 
     def page_lines(self) -> list[str]:
+        """The page, always inside the page client's PAGE_LINES: at most PAGE_MODEL_FINDINGS model findings, and
+        if it is still too long, sections are cut (with "N more in the report") so that "Not checked", "Model"
+        and the signature are always on it."""
+        code = len(self.findings) - self.model_findings
+        sections = [["Findings:", self.findings, min(len(self.findings), code + PAGE_MODEL_FINDINGS)],
+                    ["Ruled out:", self.ruled_out, len(self.ruled_out)],
+                    ["Held back by a limit:", self.held_back, len(self.held_back)],
+                    ["Other reading:", self.other_readings, len(self.other_readings)],
+                    ["Not checked:", self.not_checked, len(self.not_checked)]]
+        fixed = 3 + (1 + len(self.model_lines) if self.model_lines else 0)  # title, need, signature, Model
+
+        def size(sec: list) -> int:
+            return 1 + sec[2] + (sec[2] < len(sec[1])) if sec[1] else 0
+        for head in PAGE_CUT_ORDER:
+            over = fixed + sum(size(x) for x in sections) - PAGE_LINES
+            if over <= 0:
+                break
+            sec = next(x for x in sections if x[0] == head)
+            if sec[1]:
+                sec[2] = max(1, min(sec[2], size(sec) - 2 - over))  # heading and the "more" line stay
         lines = [f"{self.title}: {self.state_now}", self.need]
-        if self.findings:
-            lines += ["Findings:"] + [f"- {f}" for f in self.findings]
-        if self.ruled_out:
-            lines += ["Ruled out:"] + [f"- {r}" for r in self.ruled_out]
-        if self.held_back:
-            lines += ["Held back by a limit:"] + [f"- {h}" for h in self.held_back]
-        if self.other_readings:
-            lines += ["Other reading:"] + [f"- {r}" for r in self.other_readings]
-        if self.not_checked:
-            lines += ["Not checked:"] + [f"- {n}" for n in self.not_checked]
+        for head, items, shown in sections:
+            if items:
+                lines += [head] + [f"- {x}" for x in items[:shown]]
+                if shown < len(items):
+                    lines.append(f"- {len(items) - shown} more in the report")
         if self.model_lines:
             lines += ["Model:"] + [f"- {m}" for m in self.model_lines]
         lines.append(SIGNATURE)
@@ -255,6 +276,7 @@ def build(incident_id: str, events: list[dict]) -> Report:
     latest: dict[str, dict] = {}
     for ev in by_type.get("hypothesis", []):
         latest[str(ev["data"].get("id"))] = ev["data"]
+    before = len(findings)
     for h in latest.values():
         text = strip_clock_times(str(h.get("text", "")))
         found = [c for c in h.get("citations", []) if c.get("found")]
@@ -269,10 +291,14 @@ def build(incident_id: str, events: list[dict]) -> Report:
                                    f"from a trusted source)")
             continue
         eids = ", ".join(dict.fromkeys(str(c.get("eid")) for c in found))
-        line = f"[{h.get('label')}] {text}" + (f" ({eids})" if eids else "")
+        label = str(h.get("label"))
+        if h.get("untrusted") and label != UNVERIFIED:
+            label += f", part untrusted: {', '.join(h['untrusted'])}"
+        line = f"[{label}] {text}" + (f" ({eids})" if eids else "")
         if h.get("uncited"):
             line += " (uncited: no quote matched its evidence)"
         findings.append(line)
+    model_findings = len(findings) - before
     for ev in by_type.get("decision", []):
         other_readings += [str(r) for r in ev["data"].get("other_readings") or []]
     for ev in by_type.get("approval_requested", []):
@@ -357,7 +383,8 @@ def build(incident_id: str, events: list[dict]) -> Report:
     cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
                       impacts[-1]["state"] if impacts else None)
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
-                  not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines)
+                  not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
+                  model_findings)
 
 
 def _summary(ev: dict) -> str:

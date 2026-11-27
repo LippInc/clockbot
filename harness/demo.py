@@ -50,8 +50,11 @@ def run_cost(runs: Path, verdict: dict) -> float | None:
         rep = json.loads((runs / inc / "report.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    cost = rep.get("cost_usd", (rep.get("cost") or {}).get("usd") if isinstance(rep.get("cost"), dict) else None)
-    return float(cost) if isinstance(cost, (int, float)) else None
+    model = rep.get("model") if isinstance(rep.get("model"), dict) else {}
+    cost = model.get("cost_usd")  # where a LIVE report keeps it
+    if cost is None:
+        cost = rep.get("cost_usd", (rep.get("cost") or {}).get("usd") if isinstance(rep.get("cost"), dict) else None)
+    return float(cost) if isinstance(cost, (int, float)) and not isinstance(cost, bool) else None
 
 
 def _money(values: list[float | None], modes: set[str]) -> str:

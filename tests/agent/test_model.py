@@ -89,6 +89,19 @@ async def test_a_different_model_answering_is_recorded(tmp_path):
     assert ev["model_requested"] == HAIKU and ev["model_returned"] == "claude-haiku-4-5" and ev["model_matches"] is False
 
 
+async def test_an_answer_from_a_model_the_table_does_not_know_is_billed_at_the_dearest_rate_on_the_call_path(tmp_path):
+    usage = {"input_tokens": 50_000, "output_tokens": 2000, "cache_read_input_tokens": 10_000,
+             "cache_creation_input_tokens": 1000}
+    script = Script(brain=[message(use("verdict", verdict="yes"), model="claude-opus-5", usage=usage)])
+    clock, gw, s, audit = session(tmp_path, script, caps=Caps(prompt_tokens=200_000))
+    reply = await ask(s)  # a Haiku request
+    # the dearest known rates, field by field: $2 input, $10 output, $0.20 cache reads, $2.50 cache writes
+    dearest = (50_000 * 2.0 + 2000 * 10.0 + 10_000 * 0.20 + 1000 * 2.50) / 1e6
+    [ev] = events(audit)
+    assert reply.cost == pytest.approx(dearest) and ev["cost_usd"] == pytest.approx(dearest)
+    assert s.spent == pytest.approx(dearest)
+
+
 # ---- caps before sending ---------------------------------------------------------------------------------
 async def test_the_output_budget_is_cut_so_no_call_can_pass_the_incident_cap(tmp_path):
     script = Script(brain=[message(use("verdict", verdict="yes"))])
@@ -97,6 +110,103 @@ async def test_the_output_budget_is_cut_so_no_call_can_pass_the_incident_cap(tmp
     sent = script.requests[0]["body"]["max_tokens"]
     est_input = s._estimate_tokens(script.requests[0]["body"])
     assert sent < 16000 and est_input * 0.10 / 1e6 + sent * 0.50 / 1e6 <= 0.003 + 1e-9
+
+
+# Six real calls of one LIVE incident (runs/inc-20261127-215608-773f/calls/1-6.json, all Haiku): the request's
+# size in bytes as the estimator measures it, its max_tokens, and the usage the API billed
+# (input, cache_read, cache_write, output).
+REAL_CALLS = [(21559, 16000, 4, 4492, 5397, 2901), (3951, 2048, 4, 686, 1024, 138),
+              (29962, 16000, 2, 9889, 3399, 355), (32470, 16000, 4, 13288, 404, 482),
+              (35628, 16000, 2, 13692, 702, 881), (38982, 16000, 2, 14394, 977, 320)]
+
+
+def request_bytes(s, model, system, tools, messages, max_tokens) -> int:
+    body = s._request(model, system, tools, messages, max_tokens, "medium")
+    return len(json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+
+
+@pytest.mark.parametrize("nbytes,max_tokens,n_in,n_read,n_write,n_out", REAL_CALLS)
+async def test_the_reservation_covers_each_real_call_even_on_a_cold_cache(tmp_path, nbytes, max_tokens, n_in, n_read,
+                                                                          n_write, n_out):
+    seen = {}
+
+    def answer(body):
+        seen["reserved"], seen["max_tokens"] = gw.day.pending, body["max_tokens"]
+        return message(use("verdict", verdict="yes"), usage={"input_tokens": n_in, "output_tokens": n_out,
+                                                             "cache_read_input_tokens": n_read,
+                                                             "cache_creation_input_tokens": n_write})
+    script = Script(brain=[answer])
+    clock, gw, s, audit = session(tmp_path, script)
+    msgs = [{"role": "user", "content": "hello"}]
+    system = "x" * (nbytes - request_bytes(s, HAIKU, "", [TOOL], msgs, max_tokens))  # the real call's size
+    assert request_bytes(s, HAIKU, system, [TOOL], msgs, max_tokens) == nbytes
+    reply = await s.call(purpose="brain", step=1, model=HAIKU, system=system, tools=[TOOL], messages=msgs,
+                         max_tokens=max_tokens, effort="medium", counts_as_step=True)
+    assert seen["max_tokens"] == max_tokens and reply.cost == pytest.approx(
+        cost_usd(HAIKU, {"input": n_in, "cache_read": n_read, "cache_write": n_write, "output": n_out}))
+    # the worst case the reservation must hold: the same prompt as a fresh cache write, the whole output budget used
+    cold = cost_usd(HAIKU, {"cache_write": n_in + n_read + n_write, "output": max_tokens})
+    assert seen["reserved"] >= reply.cost and seen["reserved"] >= cold
+
+
+async def test_a_sonnet_call_whose_prompt_is_all_cache_writes_cannot_pass_the_incident_cap(tmp_path):
+    def answer(body):
+        # billed at the densest real ratio (2.18 bytes per token), the whole prompt a fresh cache write,
+        # and the reply uses its whole output budget
+        nbytes = request_bytes(s, SONNET, body["system"][0]["text"], body["tools"], body["messages"], body["max_tokens"])
+        return message(use("verdict", verdict="yes"),
+                       usage={"input_tokens": 0, "output_tokens": body["max_tokens"], "cache_read_input_tokens": 0,
+                              "cache_creation_input_tokens": int(nbytes / 2.18)})
+    script = Script(brain=[answer])
+    clock, gw, s, audit = session(tmp_path, script, caps=Caps(incident_usd=0.25))
+    s.spent = 0.18  # earlier calls of this incident spent $0.18
+    try:  # a ~32 KB request, the size of the largest real brain call
+        await s.call(purpose="escalation", step=5, model=SONNET, system="You are a test. " * 2000, tools=[TOOL],
+                     messages=[{"role": "user", "content": "hi"}], max_tokens=8000, effort="medium",
+                     counts_as_step=True)
+    except CapHit:
+        assert script.requests == []  # refused before sending is fine; passing the cap is not
+    assert s.spent <= 0.25
+
+
+def fallback_served(n_declined_out: int, n_out: int, prompt: int) -> dict:
+    """A Sonnet turn that Sonnet 5.5 declined partway through and Sonnet 5 answered (server-side fallback)."""
+    hop = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": prompt}
+    out = message(use("verdict", verdict="yes"), model="claude-sonnet-5",
+                  usage={**hop, "output_tokens": n_out,
+                         "iterations": [{"type": "message", "model": SONNET, **hop, "output_tokens": n_declined_out},
+                                        {"type": "fallback_message", "model": "claude-sonnet-5", **hop,
+                                         "output_tokens": n_out}]})
+    out["content"].insert(0, {"type": "fallback", "from": {"model": SONNET}, "to": {"model": "claude-sonnet-5"},
+                              "trigger": {"type": "refusal", "category": "cyber"}})
+    return out
+
+
+async def test_a_fallback_served_call_is_billed_for_every_hop(tmp_path):
+    script = Script(brain=[fallback_served(1500, 300, 5000)])
+    clock, gw, s, audit = session(tmp_path, script)
+    reply = await ask(s, model=SONNET)
+    declined = (5000 * 2.50 + 1500 * 10.0) / 1e6   # Sonnet 5.5's attempt, declined partway: billed too
+    served = (5000 * 2.50 + 300 * 10.0) / 1e6      # Sonnet 5's answer: the only hop the top-level usage counts
+    assert reply.model_returned == "claude-sonnet-5" and reply.cost == pytest.approx(declined + served)
+    assert events(audit)[0]["cost_usd"] == pytest.approx(declined + served)
+
+
+async def test_a_sonnet_reservation_covers_every_hop_of_the_fallback_chain(tmp_path):
+    seen = {}
+
+    def answer(body):
+        seen["reserved"], seen["max_tokens"] = gw.day.pending, body["max_tokens"]
+        # the worst case: both hops write the whole prompt to the cache and use the whole output budget
+        seen["prompt"] = int(request_bytes(s, SONNET, body["system"][0]["text"], body["tools"], body["messages"],
+                                           body["max_tokens"]) / 2.18)
+        return fallback_served(body["max_tokens"], body["max_tokens"], seen["prompt"])
+    script = Script(brain=[answer])
+    clock, gw, s, audit = session(tmp_path, script, caps=Caps(incident_usd=0.25))
+    s.spent = 0.05
+    await ask(s, model=SONNET, max_tokens=8000)
+    both_hops = 2 * (seen["prompt"] * 2.50 + seen["max_tokens"] * 10.0) / 1e6
+    assert seen["reserved"] >= both_hops and s.spent <= 0.25
 
 
 async def test_the_step_cap_counts_brain_calls_only(tmp_path):

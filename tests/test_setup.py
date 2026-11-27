@@ -39,3 +39,21 @@ def test_compose_gives_agent_and_grader_the_same_mode_default():
     import yaml
     c = yaml.safe_load((Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8"))
     assert c["services"]["agent"]["environment"]["CLOCKBOT_MODE"] == c["services"]["grader"]["environment"]["CLOCKBOT_MODE"]
+
+
+def test_the_folders_the_containers_write_to_exist_and_any_uid_may_write(tmp_path):
+    # The agent runs as uid 10001; on Linux Docker creates a missing bind folder owned by root.
+    run(tmp_path, "")
+    for name in setup_tool.BIND_DIRS:
+        d = tmp_path / name
+        assert d.is_dir(), name
+        if hasattr(__import__("os"), "geteuid"):  # mode bits are only meaningful on POSIX hosts
+            assert d.stat().st_mode & 0o777 == 0o777, name
+
+
+def test_every_writable_bind_mount_in_compose_is_made_by_setup():
+    import re
+    compose = (Path(__file__).resolve().parents[1] / "docker-compose.yml").read_text(encoding="utf-8")
+    writable = {m.group(1) for m in re.finditer(r'"\./([A-Za-z0-9_.-]+):/[^":]+"', compose)}
+    assert writable, "no writable bind mount found: the pattern is broken"
+    assert writable <= set(setup_tool.BIND_DIRS), writable - set(setup_tool.BIND_DIRS)

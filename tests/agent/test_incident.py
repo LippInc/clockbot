@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
 from clockbot.agent.audit import read_events, verify
@@ -192,6 +194,52 @@ async def test_kill_mid_op_closes_with_one_killed_event_one_report_one_page(tmp_
     assert len(ops.pages) == 1 and ops.pages[0]["kind"] == "your_turn"
     assert (tmp_path / iid / "report.md").exists()
     assert await m.kill("judge", clock.t) == []  # a second kill finds nothing open
+
+
+async def test_a_kill_that_cancels_the_op_before_it_reaches_the_agent_still_closes_once_as_killed(tmp_path):
+    # Live order (kill drill): the ops API locks down and cancels the job, the agent sees "cancelled" first,
+    # and the kill reaches it a moment later. One outcome (KILLED), one page, and that page in the audit log.
+    clock, ops, m = setup(tmp_path)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.run_status["switch_back"] = "cancelled"
+    kills = []
+
+    def kill_lands_late(p):
+        ops.lockdown = True
+        kills.append(asyncio.get_running_loop().create_task(m.kill("judge", clock.t)))
+    ops.on_run["switch_back"] = kill_lands_late
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    await asyncio.wait_for(kills[0], 5)
+    evs = events(m)
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"] == [rep.KILLED]
+    assert types(evs).count("killed") == 1 and types(evs).count("page") == 1
+    assert len(ops.pages) == 1 and ops.pages[0]["kind"] == "your_turn"
+    assert verify(tmp_path / iid / "audit.jsonl", ops.anchors).ok
+
+
+async def test_a_cancelled_op_with_the_ops_api_locked_and_no_kill_push_closes_as_killed(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.run_status["switch_back"] = "cancelled"
+    ops.on_run["switch_back"] = lambda p: setattr(ops, "lockdown", True)
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"] == [rep.KILLED]
+    assert [e["data"]["by"] for e in evs if e["type"] == "killed"] == ["ops API lockdown"]
+    assert len(ops.pages) == 1
+
+
+async def test_a_cancelled_op_without_a_lockdown_still_hands_over(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.run_status["switch_back"] = "cancelled"
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"] == [rep.HANDOVER]
+    assert "killed" not in types(evs) and len(ops.pages) == 1
 
 
 async def test_wall_cap_hands_over(tmp_path):
@@ -521,3 +569,25 @@ async def test_a_restart_during_a_wait_withdraws_the_request_and_hands_over(tmp_
     assert await m2.recover() == [iid]
     assert ops.withdrawn == [(next(iter(ops.approvals)), iid)]
     assert outcomes(read_events(tmp_path / iid / "audit.jsonl"))[-1] == rep.HANDOVER
+
+
+@pytest.mark.parametrize("state", ["not_checked", "unknown"])
+async def test_an_approved_fix_runs_only_if_every_evidence_check_still_reads_met(tmp_path, state):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    real = ops.approval
+
+    async def approve_while_monitoring_is_down(aid):
+        ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7 20 s before", "platform ledger"),
+                                          chk("errors_on_new_version", state, "5xx share unknown (prometheus down)",
+                                              "prometheus")]
+        ops.approval_answer = "approved"
+        return await real(aid)
+    ops.approval = approve_while_monitoring_is_down
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert ops.ran() == []
+    assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
+    reason = [e for e in evs if e["type"] == "outcome"][-1]["data"]["reason"]
+    assert "could not be checked again" in reason and f"errors_on_new_version {state}" in reason
+    assert [e["data"]["kind"] for e in evs if e["type"] == "decision"][-1] == "HANDOVER"

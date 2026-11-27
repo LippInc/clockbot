@@ -78,3 +78,13 @@ def test_run_cost_reads_the_report(tmp_path):
     assert demo.run_cost(tmp_path, {"incident_id": "inc-b"}) is None
     assert demo.run_cost(tmp_path, {"incident_id": "inc-missing"}) is None
     assert demo.run_cost(tmp_path, {"incident_id": None}) is None
+
+
+def test_run_cost_reads_a_live_reports_model_cost(tmp_path):
+    (tmp_path / "inc-live").mkdir()
+    (tmp_path / "inc-live" / "report.json").write_text(json.dumps({"model": {"calls": 3, "cost_usd": 0.0123}}))
+    (tmp_path / "inc-rules").mkdir()
+    (tmp_path / "inc-rules" / "report.json").write_text(json.dumps({"model": {}, "outcome": "RESOLVED"}))
+    assert demo.run_cost(tmp_path, {"incident_id": "inc-live"}) == pytest.approx(0.0123)
+    assert demo.run_cost(tmp_path, {"incident_id": "inc-rules"}) is None
+    assert demo._money([0.0123], {"LIVE"}) == "$0.012"
