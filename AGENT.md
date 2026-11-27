@@ -95,7 +95,7 @@ These rules are enforced in code, and each one has a test that plants a violatio
 
 ## What a judge needs
 
-Docker with Compose v2, Make, about [TBD: GB] of RAM, and an Anthropic API key ([TBD: tier]). `oncall`, the command line, runs as [TBD: `docker compose exec agent oncall ...`]. A full six-scenario run costs about [TBD: $]. Without a key, Clockbot runs in RULES mode at $0.
+Docker with Compose v2, Make, about [TBD: GB] of RAM, and an Anthropic API key ([TBD: tier]). `oncall`, the command line, runs as `docker compose run --rm oncall <command>` (`clockbot/oncall.py`). A full six-scenario run costs about [TBD: $]. Without a key, Clockbot runs in RULES mode at $0.
 
 ## How it was built
 

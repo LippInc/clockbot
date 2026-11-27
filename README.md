@@ -42,7 +42,7 @@ docker compose up
 
 Open http://localhost:8080. You see the demo shop's health, Clockbot's live view and one "Break it" button per scenario. Press one and watch: the alert fires, Clockbot works the incident on screen with its cost and elapsed time, the report appears, the shop is healthy again, and the grader shows whether the real state matches the expected outcome. Each run writes its trace to [TBD: path]. `make reset` puts everything back.
 
-`oncall` is Clockbot's command line, run as [TBD: `docker compose exec agent oncall ...`].
+`oncall` is Clockbot's command line, run as `docker compose run --rm oncall <command>`: `status`, `incidents`, `kill`, `unlock`, `approve <id>`, `deny <id>`, `replay <incident>`, `verify <incident>`. It holds no key and no token; `unlock`, `approve` and `deny` ask for the approval token at a hidden prompt.
 
 First pull and build: [TBD: minutes, measured on a cold cache].
 

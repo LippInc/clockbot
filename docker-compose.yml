@@ -180,6 +180,20 @@ services:
       <<: *health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=2)"]
 
+  # ---- oncall, the human's command line: `docker compose run --rm oncall <command>`. No key, no token; runs read-only ----
+  oncall:
+    <<: *py
+    profiles: ["tools"]
+    restart: "no"
+    entrypoint: ["python", "-m", "clockbot.oncall"]
+    command: ["--help"]
+    environment:
+      OPS_URL: http://opsapi:7000
+      AGENT_URL: http://agent:7100
+      RUNS_DIR: /data/runs
+    volumes: ["./runs:/data/runs:ro"]
+    networks: [opsnet]
+
   egress:
     <<: *py
     command: ["python", "-m", "clockbot.egress"]

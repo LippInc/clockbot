@@ -39,12 +39,12 @@ Try it: open the dashboard and press any "Break it" button.
 
 ## Kill Switch
 
-One action stops everything, mid-run: the dashboard's kill button or `oncall kill` ([TBD: file:line]).
+One action stops everything, mid-run: the dashboard's kill button or `oncall kill`, both calling one ops API route that needs no key (`clockbot/opsapi/app.py:450`, `clockbot/oncall.py:198`).
 
 - It hits the ops API, not the agent, so a hung agent cannot block it ([TBD: file:line]).
 - The ops API latches lockdown and cancels its running job. Operations are stepped jobs that check a cancel token between steps, so a pending operation is cancelled at its next step and never finished. The longest single step is [TBD: s, measured]. A kill during the traffic switch's health wait means the switch never happens ([TBD: file:line]).
 - The kill is then pushed to the agent, which cancels the task running the loop and aborts the open model call ([TBD: file:line]).
-- Lockdown refuses every mutating call until a human unlocks it with [TBD: `oncall unlock`, token required] ([TBD: file:line]).
+- Lockdown refuses every mutating call until a human unlocks it with `oncall unlock` or the dashboard, approval token required (`clockbot/opsapi/app.py:469`, `clockbot/oncall.py:208`).
 - The audit log records who killed, at which step, and which calls were cancelled ([TBD: file:line]).
 
 Try it: `make kill-drill` [TBD: name] starts incidents and presses kill at random moments, including during a restart and during the health wait, then checks that no operation finished after the kill. In the demo video: [TBD: timestamp].
@@ -53,12 +53,12 @@ Try it: `make kill-drill` [TBD: name] starts incidents and presses kill at rando
 
 - One append-only JSONL file per incident; each event carries the hash of the previous one, so a changed or deleted line breaks the chain ([TBD: file:line]).
 - It records the alert, each evidence item with its hash, every model call (prompt, response, tokens, cost; secrets redacted), every precondition and policy decision, every action and its result, approvals and kills ([TBD: file:line]).
-- `oncall replay <incident>` rebuilds the timeline from it; `oncall verify <incident>` [TBD: name] checks the chain ([TBD: file:line]).
+- `oncall replay <incident>` rebuilds the timeline from it after checking the chain; `oncall verify <incident>` checks the chain and the head hashes anchored in the ops API, which catch a log cut short (`clockbot/oncall.py:257`, `clockbot/agent/audit.py:100`).
 - The incident report's timeline is generated from the log, and a finding that cites no evidence id is dropped from the report's structured fields ([TBD: file:line]).
 - Reports and pages are signed as written by Clockbot, an AI agent ([TBD: file:line]).
 - [TBD: whether each incident's head hash is also written where the agent cannot write. If not: tamper-evident, not tamper-proof, since a whole file rewritten with new hashes passes; listed in Known gaps.]
 
-Try it: change one character in any file under [TBD: audit path] and run `oncall verify` on it; it fails at that line.
+Try it: change one character in any `runs/<incident>/audit.jsonl` and run `docker compose run --rm oncall verify <incident>`; it fails at that line.
 
 ## Prompt injection
 
