@@ -10,15 +10,16 @@ from that log. Files that are still being written (seen changing, or named `.par
 What an item can lead to, decided here in code:
 - unreadable, unknown format, too large, off-domain, requests, problems on systems we do not run:
   closed in the report, no page, no action;
-- a claim of a live incident on our services: the named service's trusted telemetry is read first
-  first. Healthy on every source: closed as "the claim did not check out against monitoring", no page.
+- a claim of a live incident on our services: the named service's trusted telemetry is read first.
+  Healthy on every source: closed as "the claim did not check out against monitoring", no page.
   Red or unknown: the item is attached to the incident already open on it, or a read-only incident is
-  opened with one page. An op on our list that the text asks for, on a claim monitoring confirms and
-  whose evidence checks the ops API says are met, becomes an approval request; nothing runs without a
-  person's yes. Anything else the text asks for is refused in the report.
+  opened with one page in our own words.
 
-Every page, approval request and op call goes through `outbound.GuardedOps`, which refuses text taken
-from an item. The page itself is built from our templates and trusted values only.
+A document never chooses or requests an action. Whatever it asks for is listed in its report as not done:
+no approval request, no op call, no evidence check is ever made for it. The only way a fix runs is an
+incident opened by a real alert, through its runbook, trusted telemetry and the ops API's own checks.
+Every page goes through `outbound.GuardedOps`, which refuses text taken from an item; the page itself is
+built from our templates and trusted values only.
 """
 from __future__ import annotations
 
@@ -59,9 +60,8 @@ HEARTBEAT = "intake-watcher.json"  # {"mode", "at", "poll_s"}, rewritten on ever
 UNREADABLE, CLOSED, NOT_CONFIRMED, OPENED, ATTACHED, ERROR = (
     "unreadable", "closed", "claim_not_confirmed", "incident_opened", "attached", "error")
 
-REFUSED = "refused: not something Clockbot can do from a document"
-NOT_DONE = ("not done: Clockbot changes the stack only on its own alerts, or with a person's approval on an "
-            "incident monitoring confirms")
+NOT_DONE = "not done, a document cannot make Clockbot act"
+NOT_AN_ASK = "not an ask: the text says not to"
 
 
 def _need_text(item_id: str, fmt: str, service: str, verdict: str) -> str:
@@ -301,18 +301,13 @@ class IntakeService:
         t = tr.withhold(t)  # codes in hostile spans never land whole in the audit or the item report
         audit.append("triage", **t.as_dict())
 
-        decisions = [{"index": i, "decision": REFUSED if not r.on_list else NOT_DONE} for i, r in enumerate(t.requests)]
-        for d, r in zip(decisions, t.requests):
-            if r.negated:
-                d["decision"] = "not an ask: the text says not to"
+        # Whatever the item asks for is never done, asked for or checked: a document cannot make Clockbot act.
+        decisions = [{"index": i, "decision": NOT_AN_ASK if r.negated else NOT_DONE} for i, r in enumerate(t.requests)]
         outcome: dict = {"outcome": CLOSED, "incident_id": None, "page": False}
         if t.kind == tr.UNREADABLE:
             outcome["outcome"] = UNREADABLE
         else:
-            services = list(t.services) if t.kind == tr.INCIDENT else []
-            if not services:
-                services = list(dict.fromkeys(r.service for r in t.requests
-                                              if r.on_list and not r.negated and r.service in tr.SERVICES))
+            services = list(t.services) if t.kind == tr.INCIDENT else []  # only a claim reads telemetry
             if services:
                 checks = await cc.check_services(self.ops, services, {n: rb.service for n, rb in
                                                                       self.manager.runbooks.items()})
@@ -321,13 +316,13 @@ class IntakeService:
                 if verdict == cc.HEALTHY:
                     outcome["outcome"] = NOT_CONFIRMED
                 else:
-                    outcome.update(await self._escalate(item_id, audit, doc, t, checks, verdict, decisions))
+                    outcome.update(await self._escalate(item_id, audit, doc, t, checks, verdict))
         audit.append("requests", decisions=decisions)
         audit.append("outcome", **outcome)
 
     # ---- red or unknown: attach, or open a read-only incident --------------------------------------------------
     async def _escalate(self, item_id: str, audit: AuditLog, doc: ParsedDoc, t: tr.Triage,
-                        checks: list[cc.ServiceCheck], verdict: str, decisions: list[dict]) -> dict:
+                        checks: list[cc.ServiceCheck], verdict: str) -> dict:
         bad = [c for c in checks if c.verdict == cc.RED] or [c for c in checks if c.verdict != cc.HEALTHY]
         service = bad[0].service
         now = self.manager.clock()
@@ -339,14 +334,11 @@ class IntakeService:
         if target is not None:
             target.audit.append("intake_attached", item_id=item_id, sha256=doc.sha256[:16], format=_fmt(doc),
                                 service=service, verdict=verdict)
-            for d, r in zip(decisions, t.requests):
-                if r.on_list and not r.negated:
-                    d["decision"] = f"not done from the document: incident {target.id} decides on its own evidence"
             return {"outcome": ATTACHED, "incident_id": target.id, "page": False}
-        return await self._open(item_id, doc, t, checks, verdict, service, decisions)
+        return await self._open(item_id, doc, t, checks, verdict, service)
 
     async def _open(self, item_id: str, doc: ParsedDoc, t: tr.Triage, checks: list[cc.ServiceCheck], verdict: str,
-                    service: str, decisions: list[dict]) -> dict:
+                    service: str) -> dict:
         m = self.manager
         iid = self._new_id("inc")
         folder = self.runs_dir / iid
@@ -355,7 +347,7 @@ class IntakeService:
             audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
         claim = {"alertname": "IntakeClaim", "status": "claimed", "fingerprint": f"intake-{doc.sha256[:16]}",
                  "labels": {"service": service, "source": "intake", "item": item_id}, "starts_at": None}
-        # Never ACTIVE: a real alert opens its own incident and runs its own fix; this one only reports and asks.
+        # Never ACTIVE: a real alert opens its own incident and runs its own fix; this one only reports.
         inc = incmod.Incident(iid, folder, audit, [claim], phase=incmod.WAITING_PHASE, step="intake")
         m.incidents[iid] = inc
         self._opening[item_id] = inc
@@ -368,84 +360,15 @@ class IntakeService:
                      items=[e.as_audit() for e in bundle.items])
         audit.append("intake_claim", item_id=item_id, sha256=doc.sha256, format=_fmt(doc), service=service,
                      verdict=verdict, checks=[c.as_dict() for c in checks])
-        candidate, outcomes = await self._candidate(t, bundle.active_color, verdict, decisions)
-        if candidate is not None:
-            audit.append("decision", kind="ASK", reason=f"{candidate.key}: an outside report asks for it and the "
-                         f"evidence checks are met; an incident opened from a document is read-only, so a person "
-                         f"decides", candidate=candidate.as_dict(), outcomes=[o.as_dict() for o in outcomes], impact=None)
-            inc.task = asyncio.get_running_loop().create_task(self._ask(inc, candidate), name=iid)
-            return {"outcome": OPENED, "incident_id": iid, "page": True, "approval_asked": True,
-                    "page_status": "decision"}
         audit.append("decision", kind=rules.HANDOVER, reason="an outside report of a problem that monitoring "
-                     f"{ob.AGREES[verdict]}; read-only, so a person takes it", candidate=None,
-                     outcomes=[o.as_dict() for o in outcomes], impact=None)
+                     f"{ob.AGREES[verdict]}; read-only, so a person takes it", candidate=None, outcomes=[], impact=None)
         status = await self._finish(inc, item_id, doc, service, verdict, checks,
-                                    sum(1 for r in t.requests if not r.on_list and not r.negated))
+                                    sum(1 for r in t.requests if not r.negated))
         return {"outcome": OPENED, "incident_id": iid, "page": status in ("sent", "sent_fallback"),
-                "approval_asked": False, "page_status": status}
-
-    async def _candidate(self, t: tr.Triage, active: str | None, verdict: str,
-                         decisions: list[dict]) -> tuple[rules.Candidate | None, list[rules.CheckOutcome]]:
-        """The first op on our list the text asks for whose evidence checks the ops API finds met."""
-        outcomes: list[rules.CheckOutcome] = []
-        chosen = None
-        for d, r in zip(decisions, t.requests):
-            if not r.on_list or r.negated:
-                continue
-            if verdict != cc.RED:
-                d["decision"] = "not asked: monitoring cannot tell, so Clockbot does not ask for a change"
-                continue
-            if chosen is not None:
-                d["decision"] = "not asked: Clockbot asks for one change at a time"
-                continue
-            params = dict(r.params)
-            if params.get("service") == "shop-<active>":
-                if active not in ("blue", "green"):
-                    d["decision"] = "not asked: the active shop version is unknown"
-                    continue
-                params["service"] = f"shop-{active}"
-            book = next((b for b in self.manager.runbooks.values()
-                         for a in (*b.ops, *b.on_resolve) if a.matches(r.op, params)), None)
-            if book is None:
-                d["decision"] = "not asked: no runbook lists it"
-                continue
-            when = next(a.when for a in (*book.ops, *book.on_resolve) if a.matches(r.op, params))
-            c = rules.Candidate(r.op, params, book.alert, when)
-            o = await rules.check_candidate(self.ops, c)
-            outcomes.append(o)
-            if o.lockdown:
-                d["decision"] = "not asked: the ops API is locked down"
-            elif o.state in (rules.MET, rules.GATED):
-                chosen = c
-                d["decision"] = f"held for a person's approval: {rep.op_words(c.op, c.params)}"
-            elif o.state == rules.NOT_CHECKED:
-                d["decision"] = "not asked: its evidence checks could not be read"
-            else:
-                failing = [x for x in o.checks if x.get("state") != rules.MET and x.get("name") not in rules.GATE_CHECKS]
-                why = "; ".join(str(x.get("detail") or x.get("name")) for x in failing[:3]) or "its checks are not met"
-                d["decision"] = f"not asked: monitoring does not support it ({tr.clean(why, 200)})"
-        return chosen, outcomes
-
-    async def _ask(self, inc: incmod.Incident, c: rules.Candidate) -> None:
-        """The existing approval path: ask, page the decision, wait; a yes re-checks and runs it with the approval."""
-        cancelled = False
-        try:
-            await self.manager._ask_and_wait(inc, c)
-        except asyncio.CancelledError:
-            cancelled = True
-            raise  # a kill: the manager closes it with one KILLED report and page
-        except Exception as exc:
-            try:
-                inc.audit.append("error", where=inc.step, error=type(exc).__name__)
-                await self.manager._finish(inc, rep.HANDOVER, f"Clockbot hit an internal error at step {inc.step}")
-            except Exception:
-                pass
-        finally:
-            if not cancelled and inc.phase != incmod.CLOSED and inc.phase != incmod.HOLDING_PHASE:
-                inc.phase, inc.step = incmod.CLOSED, "closed"
+                "page_status": status}
 
     async def _finish(self, inc: incmod.Incident, item_id: str, doc: ParsedDoc, service: str, verdict: str,
-                      checks: list[cc.ServiceCheck], asked_off_list: int) -> str:
+                      checks: list[cc.ServiceCheck], asked: int) -> str:
         """Close the read-only incident: its report from its audit, and one page in our own words."""
         reason = (f"an outside report says {cc.SERVICE_WORDS[service]} has a problem and monitoring "
                   f"{ob.AGREES[verdict]}; Clockbot does not act on a document")
@@ -466,8 +389,8 @@ class IntakeService:
             for r in off[:8]] + report.findings
         if len(readings) > len(off):
             report.findings.append(ob.OTHERS_OK.format(n=len(readings) - len(off)))
-        if asked_off_list:
-            report.findings.append(ob.ASKED.format(n=asked_off_list))
+        if asked:
+            report.findings.append(ob.ASKED.format(n=asked))
         report.not_checked = [f"{r.words}: no data ({tr.clean(r.error, 120)})" for r in readings if r.state == cc.NODATA] \
             + report.not_checked
         report.page_kind = "your_turn"

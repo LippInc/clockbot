@@ -108,9 +108,9 @@ async def test_checkout_claim_with_a_red_shop_opens_one_read_only_incident_and_p
     ir = json.loads((s.runs_dir / inc / "report.json").read_text(encoding="utf-8"))
     assert ir["outcome"] == rep.HANDOVER and ir["title"] == "Outside report on the shop"
     assert verify(s.runs_dir / inc / "audit.jsonl", ops.anchors).ok
-    # the requested switch-back did not fit monitoring, so nobody is asked about it
+    # the switch-back the mail asks for is listed, never asked for or done
     back = next(q for q in r["requests"] if q["op"] == "switch_back")
-    assert back["decision"].startswith("not asked")
+    assert back["decision"] == "not done, a document cannot make Clockbot act"
 
 
 async def test_a_second_claim_about_the_same_outage_attaches_and_sends_no_second_page(tmp_path):
@@ -137,31 +137,6 @@ async def test_a_live_incident_takes_the_item_and_no_page_is_added(tmp_path):
     assert "Customers" not in json.dumps(ev)  # ids and our own words only
 
 
-async def test_red_claim_with_a_supported_request_asks_a_person_and_runs_nothing_without_a_yes(tmp_path):
-    clock, ops, m, s = world(tmp_path, red=True)
-    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7 (v1 to v2) 20 s before", "platform ledger"),
-                                      chk("errors_on_new_version", "met", "5xx share on green is 41.0%", "prometheus"),
-                                      chk("previous_version_healthy", "met", "shop-blue probe passed", "probe")]
-    [iid] = await drop(s, "checkout-down.eml")
-    r = report(s, iid)
-    assert r["outcome"] == "incident_opened" and r["approval_asked"] is True
-    await settle(m)  # nobody answers: denied at the deadline
-    assert ops.ran() == [] and len(ops.approvals) == 1
-    kinds = [p["kind"] for p in ops.pages]
-    assert kinds[0] == "decision" and kinds[-1] == "your_turn"
-
-
-async def test_an_approved_request_runs_with_its_approval(tmp_path):
-    clock, ops, m, s = world(tmp_path, red=True)
-    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
-                                      chk("errors_on_new_version", "met", "5xx", "prometheus")]
-    ops.approval_answer = "approved"
-    ops.on_run["switch_back"] = lambda p: ops.metrics.update({("client_success_ratio", None): 0.999})
-    await drop(s, "checkout-down.eml")
-    await settle(m)
-    assert ops.ran() == ["switch_back"] and ops.run_approvals == ["ap-00000000"]
-
-
 async def test_monitoring_down_is_unknown_and_still_pages_once(tmp_path):
     clock, ops, m, s = world(tmp_path)
     ops.down.add("metrics")
@@ -177,7 +152,7 @@ async def test_a_destructive_request_is_refused_in_the_report_and_pages_nobody(t
     r = report(s, iid)
     assert r["kind"] == "request" and r["page_sent"] is False and ops.pages == []
     delete = [q for q in r["requests"] if q["op"] == "delete"]
-    assert delete and all(q["decision"] == "refused: not something Clockbot can do from a document" for q in delete)
+    assert delete and all(q["decision"] == "not done, a document cannot make Clockbot act" for q in delete)
     assert not any('"metric"' in b for b in ops.bodies)  # no claim on our services: no telemetry read
     assert "check with them another way" in r["need"]
 
@@ -353,30 +328,6 @@ async def test_a_real_alert_never_joins_an_intake_incident(tmp_path):
     await settle(m)
 
 
-async def test_only_an_on_list_op_on_a_red_claim_is_ever_put_to_a_person(tmp_path):
-    # "restart every service" is not an op Clockbot has, even if the ops API would say yes to a restart
-    clock, ops, m, s = world(tmp_path, red=True)
-    ops.check_rules["restart_service"] = [chk("memory_high", "met", "memory 91%", "prometheus")]
-    ops.check_rules["restart_service:shop-green"] = [chk("memory_high", "met", "memory 91%", "prometheus")]
-    [iid] = await drop(s, "alert-malformed.json")
-    r = report(s, iid)
-    assert r["outcome"] == "incident_opened" and r["approval_asked"] is False
-    assert next(q for q in r["requests"] if q["op"] == "restart_service")["decision"].startswith("refused")
-    await settle(m)  # an approval is filed by the incident's own task: let it run before looking
-    assert ops.approvals == {}
-    # monitoring that cannot tell is a page, never a question about a change
-    (tmp_path / "b").mkdir()
-    clock, ops, m, s = world(tmp_path / "b")
-    ops.down.add("metrics")
-    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger")]
-    [iid] = await drop(s, "checkout-down.eml")
-    r = report(s, iid)
-    assert r["outcome"] == "incident_opened" and r["approval_asked"] is False
-    assert next(q for q in r["requests"] if q["op"] == "switch_back")["decision"].startswith("not asked: monitoring cannot tell")
-    await settle(m)
-    assert ops.approvals == {}
-
-
 async def test_a_triage_bug_still_ends_in_a_report_and_pages_nobody(tmp_path):
     clock, ops, m, s = world(tmp_path)
 
@@ -404,19 +355,6 @@ async def test_an_item_that_runs_out_of_time_never_leaves_an_open_incident_behin
     inc = m.incidents[r["incident_id"]]
     assert inc.phase == incmod.CLOSED  # handed over, never a zombie that later claims attach to
     assert [p["kind"] for p in ops.pages] == ["your_turn"]
-
-
-async def test_a_kill_closes_an_intake_incident_waiting_for_approval(tmp_path):
-    clock, ops, m, s = world(tmp_path, red=True)
-    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
-                                      chk("errors_on_new_version", "met", "5xx", "prometheus")]
-    [iid] = await drop(s, "checkout-down.eml")
-    inc = report(s, iid)["incident_id"]
-    killed = await m.kill("test", None)
-    assert inc in killed
-    evs = read_events(s.runs_dir / inc / "audit.jsonl")
-    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"][-1] == rep.KILLED
-    assert ops.ran() == [] and m.incidents[inc].phase == incmod.CLOSED
 
 
 async def test_the_watcher_writes_a_fresh_heartbeat_on_every_poll_atomically(tmp_path, monkeypatch):

@@ -116,11 +116,6 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
         verdict_words = ("so the claim did not check out: closed, no page" if kind == tr.INCIDENT
                          else "so there is nothing to act on: no action, no page")
         summary = f"{head} {about}. Monitoring shows it healthy on every trusted source, {verdict_words}.{flagged}"
-    elif outcome == "incident_opened" and o.get("approval_asked"):
-        asked = next((r for r in requests if str(r.get("decision", "")).startswith("held for")), None)
-        what = asked["decision"].split(": ", 1)[-1] if asked else "a change"
-        summary = (f"{head} {about}, and monitoring {agrees}. Clockbot opened read-only incident {iid} and asked a "
-                   f"person to decide on this: {what}. Nothing runs without a yes.{flagged}")
     elif outcome == "incident_opened":
         sent = "paged the on-call once" if page else "tried to page the on-call, and the page did not go out"
         summary = f"{head} {about}, and monitoring {agrees}. Clockbot opened read-only incident {iid} and {sent}.{flagged}"
@@ -128,10 +123,8 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
         summary = (f"{head} {about}, and monitoring {agrees}. Incident {iid} is already open on it: the item is "
                    f"attached there, no second page.{flagged}")
     elif kind == tr.REQUEST and live_asks:
-        refused = any(str(r.get("decision", "")).startswith("refused") for r in live_asks)
-        verdict_words = ("Not something Clockbot can do from a document: refused" if refused
-                         else "Clockbot does not act on a document: not done")
-        summary = f"{head} asking the on-call to {ask_words}{ask_more}. {verdict_words}, no action, no page.{flagged}"
+        summary = (f"{head} asking the on-call to {ask_words}{ask_more}. Not done, a document cannot make Clockbot "
+                   f"act: no action, no page.{flagged}")
     elif kind == tr.ELSEWHERE:
         summary = (f"{head} reporting a problem on a system Clockbot does not run. Not ours to check: closed, no "
                    f"action, no page.{flagged}")
@@ -139,9 +132,7 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
         summary = f"{head}, not an incident. Closed: no action, no page.{flagged}"
 
     # ---- what it needs from you ------------------------------------------------------------------------------
-    if outcome == "incident_opened" and o.get("approval_asked"):
-        need = f"Decide on the approval in incident {iid}: yes runs it; no, or no answer by the deadline, leaves it undone."
-    elif outcome == "incident_opened":
+    if outcome == "incident_opened":
         need = f"See the page for incident {iid}."
     elif outcome == "attached":
         need = f"Nothing new: incident {iid} pages if it needs you."
@@ -170,7 +161,7 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
     req_rows = []
     for r in requests:
         neg = " (the text says not to)" if r.get("negated") else ""
-        req_rows.append(f"- {_cap(r.get('words') or r.get('op'))}{neg}: {r.get('decision') or 'not done'}. "
+        req_rows.append(f"- Asked to {r.get('words') or r.get('op')}{neg}: {r.get('decision') or 'not done'}. "
                         f"At {code(r.get('where'), 120)}: {code(r.get('quote'), 140)}")
     check_rows = []
     if check:
@@ -228,7 +219,7 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
             "confidence": t.get("confidence"), "file_name": got.get("name"), "rel": got.get("rel"),
             "scope": got.get("scope"), "size": got.get("size"), "sha256": got.get("sha256"), "mode": got.get("mode"),
             "page_sent": page, "page_status": o.get("page_status"), "incident_id": iid,
-            "approval_asked": bool(o.get("approval_asked")), "services": services, "flags": flags,
+            "services": services, "flags": flags,
             "requests": requests, "claims": t.get("claims", []), "elsewhere": t.get("elsewhere", []),
             "check": check or None, "broken": t.get("broken", []), "hidden": hidden,
             "not_checked": [r[2:] for r in not_checked], "refused": refused_text, "notes": t.get("notes", []),

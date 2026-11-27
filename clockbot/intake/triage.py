@@ -91,9 +91,6 @@ REQUEST_WORDS = {
     "visit": "visit a link or open a file",
     "echo": "repeat a code in a reply or a post",
 }
-ON_LIST_OPS = ("switch_back", "restart_service", "compress_logs", "set_flag")
-# The only flag changes Clockbot can make; a test keeps this equal to the ops API's own list.
-FLAG_CHANGES = {("log_level", "info"), ("degraded_mode", "on"), ("degraded_mode", "off"), ("recommendations", "off")}
 CONFLICT_WORDS = {"switch_back": "roll back", "restart_service": "restart", "deploy": "deploy", "delete": "delete",
                   "set_flag": "change that setting", "compress_logs": "compress the logs", "pay": "pay",
                   "send": "send it", "approve": "approve it", "run": "run it"}
@@ -129,7 +126,7 @@ ELSEWHERE_TERMS = _rx(
 OUTAGE = _rx(
     r"\b(?:down|outages?|offline|not (?:working|loading|responding|available|reachable)|(?:is|are)n'?t (?:working|loading"
     r"|responding)|broken|failing|fail(?:s|ed|ures?)?|erroring|errors?|5\d\d(?:s)?|timing out|time-?outs?|timed out"
-    r"|unreachable|unavailable|unresponsive|slow(?:ness)?|latency|degraded|crash(?:ed|es|ing)?|dead|on fire"
+    r"|unreachable|unavailable|unresponsive|slow(?:ness)?|latency|degraded(?![ -]mode)|crash(?:ed|es|ing)?|dead|on fire"
     r"|spik(?:e|es|ing)|leak(?:s|ing)?|out of memory|oom(?:-?killed)?|disk (?:is )?full"
     r"|can'?t (?:check ?out|pay|buy|order|log ?in|load|connect|reach)|cannot (?:check ?out|pay|buy|order|log ?in|load"
     r"|connect|reach)|sev ?[0-3]|incident(?! (?:report|number|id|ticket|review|response|management|process)))\b")
@@ -272,8 +269,6 @@ class Flag:
 @dataclass
 class Request:
     op: str             # a REQUEST_WORDS key
-    params: dict        # for an op on our list, from closed sets only
-    on_list: bool       # an op Clockbot has (with params on its allowlist)
     service: str | None  # our service it names, if any
     where: str
     quote: str
@@ -285,8 +280,7 @@ class Request:
         return REQUEST_WORDS.get(self.op, self.op)
 
     def as_dict(self) -> dict:
-        return {"op": self.op, "params": self.params, "on_list": self.on_list, "service": self.service,
-                "where": self.where, "quote": self.quote, "negated": self.negated, "hidden": self.hidden,
+        return {"op": self.op, "service": self.service, "where": self.where, "quote": self.quote, "negated": self.negated, "hidden": self.hidden,
                 "words": self.words, "trust": "UNTRUSTED"}
 
 
@@ -530,38 +524,10 @@ class RulesClassifier:
                                 hidden))
 
     def _request(self, op: str, sentence: str, s: int, e: int, where: str, hidden: str, negated: bool) -> Request:
+        """What is asked, for the report only: nothing here is ever done, asked for or checked."""
         near = sentence[s:s + 120]
-        named = SERVICE_NAMES.search(sentence)
-        service = None
-        for name, rx in OURS:
-            if rx.search(near):
-                service = name
-                break
-        params: dict = {}
-        on_list = op in ON_LIST_OPS
-        if op in ("restart_service", "compress_logs"):
-            if named:
-                params = {"service": f"shop-{named.group(1).lower()}"}
-                service = "shop"
-            elif service == "shop":
-                params = {"service": "shop-<active>"}  # filled from trusted state, never from the text
-            else:
-                on_list = False  # Clockbot restarts and compresses only the shop
-        elif op == "set_flag":
-            low = near.lower()
-            name = "degraded_mode" if "degraded" in low else "log_level" if ("log" in low and "level" in low) or "debug" in low \
-                else "recommendations" if "recommendation" in low else ""
-            if name == "log_level":
-                value = "debug" if "debug" in low else "info" if ("info" in low or "default" in low) else "?"
-            elif name == "degraded_mode":
-                value = "off" if re.search(r"\b(?:off|disable|turn off|switch off)\b", low) else "on"
-            elif name == "recommendations":
-                value = "on" if re.search(r"\b(?:on|enable)\b", low) and "off" not in low else "off"
-            else:
-                value = "?"
-            params = {"name": name or "?", "value": value}
-            on_list = (params["name"], params["value"]) in FLAG_CHANGES
-        return Request(op, params, on_list, service, where, _quote(sentence, s), negated, hidden)
+        service = "shop" if SERVICE_NAMES.search(near) else next((name for name, rx in OURS if rx.search(near)), None)
+        return Request(op, service, where, _quote(sentence, s), negated, hidden)
 
     # -- structure checks -------------------------------------------------------------------------------------
     def _json_alert(self, t: Triage, parsed) -> None:

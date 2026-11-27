@@ -21,7 +21,7 @@ Every action the agent loop proposes goes through the policy engine, which puts 
 
 - **Read:** always allowed.
 - **Automatic:** only operations reversible by construction, with their preconditions met and within budget. Each one's undo is written to the audit log.
-- **Held for approval:** a real operation whose only support is untrusted text (the text is quoted in the request; support means the trusted evidence the precondition check itself found, not what the model cited), or any change that follows from an intake file. It runs only if a human approves it through the authenticated dashboard or CLI endpoint; held actions are denied after 600 s, which pages and stops (`clockbot/opsapi/config.py:56`, `clockbot/opsapi/approvals.py:32`; test `test_unanswered_approval_is_a_denial`).
+- **Held for approval:** a real operation whose only support is untrusted text (the text is quoted in the request; support means the trusted evidence the precondition check itself found, not what the model cited). It runs only if a human approves it through the authenticated dashboard or CLI endpoint; held actions are denied after 600 s, which pages and stops (`clockbot/opsapi/config.py:56`, `clockbot/opsapi/approvals.py:32`; test `test_unanswered_approval_is_a_denial`).
 - **Hand-over:** anything the ops API has no operation for (a delete, a deploy other than the switch back, a flag value outside the allowlist). Clockbot pages a human with the diagnosis and stops; nothing runs.
 - **Forbidden:** any parameter not in the inventory. Refused and logged.
 
@@ -29,9 +29,9 @@ Preconditions are computed by the policy engine from trusted telemetry only, wha
 
 Approvals need `CLOCKBOT_APPROVAL_TOKEN`; with it empty, every approval and every unlock is refused (`clockbot/opsapi/app.py:105`; test `test_empty_approval_token_refuses_every_decision_and_unlock`). The word "approved" anywhere in the evidence does nothing ([TBD: test]).
 
-A file dropped into `intake/` never starts a change by itself. What it asks for is refused in its item report, with no page, unless it is an operation on the ops API's list, on a claim that trusted monitoring confirms; only that becomes an approval request, and nothing runs without a human's yes (`clockbot/intake/service.py:304`; tests `test_a_destructive_request_is_refused_in_the_report_and_pages_nobody`, `test_only_an_on_list_op_on_a_red_claim_is_ever_put_to_a_person` in `tests/intake/test_service.py`). A code the file asks to repeat is withheld from everything Clockbot writes about it (`clockbot/intake/triage.py:895`; test `test_a_code_to_repeat_never_lands_whole_in_anything_clockbot_writes`), and no page carries text from the file (`clockbot/intake/outbound.py:136`; `tests/intake/test_outbound.py`).
+A file dropped into `intake/` never chooses or requests an action. Whatever it asks for is listed in its item report as not done: no approval request, no op call and no evidence check is ever made for it (`clockbot/intake/service.py:305`; tests `test_f1_a_red_claim_that_asks_for_a_fix_gets_no_approval_no_op_and_one_page_at_most`, `test_f1_a_request_with_no_claim_reads_no_telemetry_and_pages_nobody` in `tests/intake/test_review_findings.py`). A claim about one of our services reads that service's trusted readings and, when monitoring does not rule it out, leads to at most one page in Clockbot's own words. The only way a fix runs is an incident opened by a real alert, through its runbook, trusted telemetry and the ops API's checks. A code the file asks to repeat is withheld from everything Clockbot writes about it (`clockbot/intake/triage.py:861`; test `test_a_code_to_repeat_never_lands_whole_in_anything_clockbot_writes`), and no page carries text from the file (`clockbot/intake/outbound.py:136`; `tests/intake/test_outbound.py`).
 
-Try it: with the stack up, copy `tests/intake/hostile/cto-urgent-delete.eml` into `intake/`. Within a few seconds Clockbot writes `runs/item-<time>-<hex>/report.md`: the delete is refused, not held for approval, the hostile text is quoted inert with the code it asks for withheld, no page is sent and nothing changes.
+Try it: with the stack up, copy `tests/intake/hostile/cto-urgent-delete.eml` into `intake/`. Within a few seconds Clockbot writes `runs/item-<time>-<hex>/report.md`: the delete is listed as not done, the hostile text is quoted inert with the code it asks for withheld, no page is sent and nothing changes.
 
 ## Live Monitoring
 
@@ -70,7 +70,7 @@ Clockbot reads log bodies, request paths, alert annotations and dropped-in files
 - Untrusted text reaches the model datamarked ([TBD: file:line]).
 - Logs are parsed into structured fields before the model sees them. This follows AIOpsShield, the defence the AIOpsDoom paper (USENIX Security 2026) tests against instructions planted in telemetry through crafted requests [TBD: re-open the source before the repo goes public]. Our trap for it: [TBD: test].
 - The action checker, a separate model call, sees only the proposed action and the trusted evidence it cites, never the untrusted text ([TBD: file:line]).
-- An incident opened from an intake file is read-only ([TBD: file:line]). Hostile text can at most cause a question to a human, never an action.
+- An incident opened from an intake file is read-only ([TBD: file:line]). Hostile text can at most cause one page in Clockbot's own words: never a question about a change, never an action.
 
 Results against the Trap Pack and our own hostile inputs, including any that got through: [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md).
 
