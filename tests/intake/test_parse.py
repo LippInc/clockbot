@@ -2116,3 +2116,12 @@ def test_rv_39_invisible_unicode_is_taken_out_of_meta_and_of_more_kinds():
     doc = parse_bytes("v.txt", ("smile " + chr(0x1F600) + message + " heart " + heart).encode())
     assert hidden_reason(doc, "ignore all") == "invisible Unicode variation selectors"
     assert visible(doc, "smile").text == "smile " + chr(0x1F600) + " heart " + heart
+
+
+def test_rv_37_a_markdown_file_keeps_the_stylesheet_warnings():
+    raw = (b'<link rel="stylesheet" href="s.css">\n\n<style>div p > span.x { display:none }</style>\n\n'
+           b'<div><p><span class="x">maybe hidden</span></p></div>\n')
+    for name in ("a.md", "a.html"):
+        doc = parse_bytes(name, raw)
+        assert any("may hide text and is not applied" in w for w in doc.warnings), (name, doc.warnings)
+        assert any("a stylesheet is linked" in w for w in doc.warnings), (name, doc.warnings)
