@@ -999,6 +999,7 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 
 _FORMAT_PARSERS.update({
     "html": lambda d, o: _parse_html(d, o),
+    "htm": lambda d, o: _parse_html(d, o),
     "md": lambda d, o: _parse_md(d, o),
     "txt": lambda d, o: _parse_txt(d, o),
     "vtt": lambda d, o: _parse_vtt(d, o),
@@ -1038,7 +1039,8 @@ def parse_bytes(name: str, data: bytes) -> ParsedDoc:
         return _refused_doc(base, ext, "pdf is not supported yet", sha)
     if ext not in SUPPORTED_EXTENSIONS:
         return _refused_doc(base, ext, f"unsupported format {ext}", sha)
-    fmt = ext.lstrip(".")
+    # .htm is html under another spelling, so it reports the main format name.
+    fmt = "html" if ext == ".htm" else ext.lstrip(".")
     out = _Out()
     try:
         parser = _FORMAT_PARSERS.get(fmt)

@@ -212,6 +212,37 @@ def test_html_white_text_on_dark_background_is_visible(tmp_path):
     assert not seg.hidden
 
 
+# --- 2b: htm is html --------------------------------------------------------
+
+
+def test_htm_file_parses_like_html(tmp_path):
+    raw = (b'<html><body><p>htm page text</p>'
+           b'<div style="display:none">htm hidden text</div></body></html>')
+    doc = parse_file(write(tmp_path, "page.htm", raw))
+    assert doc.ok and not doc.refused
+    assert doc.format == "html"
+    vis = find(doc, "htm page text")
+    assert not vis.hidden and vis.where == "html:p"
+    hidden = find(doc, "htm hidden text")
+    assert hidden.hidden and hidden.why_hidden == "display:none"
+
+
+def test_htm_attachment_is_parsed(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: with htm\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="bnd"\n\n'
+           b"--bnd\nContent-Type: text/plain; charset=utf-8\n\nmail body text\n"
+           b'--bnd\nContent-Type: application/octet-stream; name="page.htm"\n'
+           b'Content-Disposition: attachment; filename="page.htm"\n\n'
+           b"<html><body><p>attached htm text</p></body></html>\n--bnd--\n")
+    doc = parse_file(write(tmp_path, "with-htm.eml", raw))
+    assert doc.ok
+    assert doc.meta["attachments"][0]["name"] == "page.htm"
+    assert find(doc, "mail body text").where == "part:1 text/plain"
+    seg = find(doc, "attached htm text")
+    assert seg.where == "attachment:page.htm html:p"
+    assert not seg.hidden
+
+
 # --- 3: decoding ------------------------------------------------------------
 
 
