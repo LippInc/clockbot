@@ -179,6 +179,21 @@ def _norm_color(value: str) -> str:
     return v
 
 
+def _is_transparent(value: str) -> bool:
+    """True for `transparent` and for an rgba color whose alpha is zero."""
+    v = re.sub(r"\s+", "", (value or "")).lower()
+    if v.startswith("transparent"):
+        return True
+    m = re.fullmatch(r"rgba\(\d+,\d+,\d+,(?:0(?:\.0*)?|\.0+)\)", v)
+    return bool(m)
+
+
+def _own_bg(style: dict) -> str:
+    """The element's own background color, empty when it sets none or a transparent one."""
+    bg = style.get("background") or style.get("background-color") or ""
+    return "" if _is_transparent(bg) else bg
+
+
 def _is_whiteish(value: str) -> bool:
     rgb = _color_rgb(value)
     return rgb is not None and all(c >= 250 for c in rgb)
@@ -279,8 +294,9 @@ def _own_hidden_reason(style: dict, attrs: dict, parent_bg: str | None) -> str |
             return "positioned off screen"
     color = style.get("color")
     if color:
-        own_bg = style.get("background") or style.get("background-color") or ""
-        bgs = [b for b in (own_bg, parent_bg) if b]
+        if _is_transparent(color):
+            return "transparent text"
+        bgs = [b for b in (_own_bg(style), parent_bg) if b]
         for b in bgs:
             if _same_color(color, b):
                 return "text color matches background"
@@ -364,7 +380,7 @@ class _HtmlCollector(HTMLParser):
             hidden = f"{tag} tag"
         else:
             hidden = parent.hidden or _own_hidden_reason(style, attrs, parent_bg)
-        own_bg = style.get("background") or style.get("background-color") or ""
+        own_bg = _own_bg(style)
         bg = _norm_color(own_bg) if own_bg else parent_bg
         frame = _Frame(tag, style, hidden, bg)
         if tag == "a":

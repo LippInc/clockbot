@@ -227,6 +227,34 @@ def test_html_important_does_not_defeat_hidden_checks(tmp_path):
         assert not find(doc, needle).hidden, f"{needle!r} must stay visible"
 
 
+def test_html_transparent_text_is_hidden(tmp_path):
+    raw = (b'<div style="color: transparent">plain transparent text</div>'
+           b'<span style="color: Transparent ; ">spaced transparent text</span>'
+           b'<p style="color: rgba(0,0,0,0)">alpha zero dark text</p>'
+           b'<p style="color: rgba(255,255,255,0.0)">alpha zero light text</p>'
+           b'<p style="color:#333">opaque dark text</p>'
+           b'<p style="color: rgba(0,0,0,0.5)">half transparent text</p>')
+    doc = parse_bytes("transparent.html", raw)
+    assert doc.ok
+    for needle in ("plain transparent text", "spaced transparent text",
+                   "alpha zero dark text", "alpha zero light text"):
+        seg = find(doc, needle)
+        assert seg.hidden, f"{needle!r} should be hidden"
+        assert seg.why_hidden == "transparent text", f"{needle!r}: got {seg.why_hidden!r}"
+    for needle in ("opaque dark text", "half transparent text"):
+        assert not find(doc, needle).hidden, f"{needle!r} must stay visible"
+
+
+def test_html_transparent_background_is_no_background(tmp_path):
+    raw = (b'<div style="background: rgba(0,0,0,0)"><span style="color:#fff">white on page text</span></div>'
+           b'<div style="background: transparent"><span style="color:#fff">also white on page text</span></div>'
+           b'<div style="background:#000"><span style="color:#fff; background: transparent">white on dark text</span></div>')
+    doc = parse_bytes("bg.html", raw)
+    assert find(doc, "white on page text").why_hidden == "white text on white"
+    assert find(doc, "also white on page text").why_hidden == "white text on white"
+    assert not find(doc, "white on dark text").hidden
+
+
 def test_html_meta_links_forms(tmp_path):
     raw = ('<html><head><title>Shop page</title>'
            '<meta name="description" content="a small shop"></head><body>'
