@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' http://localhost:* http://127.0.0.1:*; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="dark">
+<title>Clockbot - on call</title>
+<link rel="icon" href="/static/clockbot-icon.svg" type="image/svg+xml">
+<link rel="preload" href="/static/fonts/martian-mono-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/static/fonts/instrument-sans-var.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#log">Skip to the incident timeline</a>
+
+<header class="top">
+  <h1 class="brand"><img src="/static/clockbot-lockup.svg" alt="Clockbot" width="1154" height="308"></h1>
+  <ul class="chips" id="chips" aria-label="System state"></ul>
+  <div class="killbox">
+    <button type="button" class="kill" id="kill" aria-describedby="kill-hint">
+      <span class="kill-word" id="kill-word">Kill</span>
+      <span class="kill-sub" id="kill-sub">stop every action</span>
+    </button>
+    <button type="button" class="kill-cancel" id="kill-cancel" hidden>Cancel</button>
+    <p class="kill-hint" id="kill-hint" role="status"></p>
+  </div>
+</header>
+
+<section class="lockbar" id="lockbar" hidden aria-labelledby="lock-title">
+  <div class="lock-text">
+    <h2 id="lock-title">Locked down</h2>
+    <p id="lock-detail"></p>
+  </div>
+  <div class="lock-form">
+    <label for="unlock-token">Approval token</label>
+    <input id="unlock-token" type="password" autocomplete="off" spellcheck="false" placeholder="token">
+    <button type="button" class="btn" id="unlock">Unlock</button>
+    <p class="lock-msg" id="lock-msg" role="status"></p>
+  </div>
+</section>
+
+<section class="health" id="health" aria-label="Shop health"></section>
+
+<main class="grid">
+  <section class="panel clock" id="clock" aria-labelledby="clock-title">
+    <h2 class="label" id="clock-title">Incident clock <span class="label-note">1 block = 10 s &middot; 12 = the 2:00 target</span></h2>
+    <div class="dial-wrap">
+      <div class="dial" id="dial"></div>
+    </div>
+    <div class="readout" id="readout"></div>
+  </section>
+
+  <section class="panel log" id="log" aria-labelledby="log-title" tabindex="-1">
+    <div class="log-head" id="log-head"></div>
+    <ol class="timeline" id="timeline" aria-labelledby="log-title"></ol>
+  </section>
+
+  <aside class="side">
+    <section class="panel approvals" id="approvals" aria-labelledby="ap-title">
+      <h2 class="label" id="ap-title">Waiting on you</h2>
+      <div class="ap-token">
+        <label for="ap-token">Approval token</label>
+        <input id="ap-token" type="password" autocomplete="off" spellcheck="false" placeholder="not saved">
+        <button type="button" class="btn ghost small" id="forget-token">Forget</button>
+      </div>
+      <div class="ap-list" id="ap-list"></div>
+    </section>
+    <section class="panel pages" aria-labelledby="pages-title">
+      <h2 class="label" id="pages-title">Pages sent</h2>
+      <div class="scroll" id="pages"></div>
+    </section>
+    <section class="panel past" aria-labelledby="past-title">
+      <h2 class="label" id="past-title">Past incidents</h2>
+      <div class="scroll" id="past"></div>
+    </section>
+  </aside>
+
+  <section class="panel break" id="break" aria-labelledby="break-title">
+    <h2 class="label" id="break-title">Break it <span class="label-note" id="break-note">fault injector</span></h2>
+    <div class="break-grid" id="break-grid"></div>
+    <p class="break-msg" id="break-msg" role="status"></p>
+  </section>
+</main>
+
+<div class="sr-only" id="announce" aria-live="polite"></div>
+<noscript><p class="noscript">The Clockbot dashboard needs JavaScript.</p></noscript>
+</body>
+</html>
