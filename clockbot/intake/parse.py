@@ -851,6 +851,8 @@ _IMPLIED_END = {
     "option": (("option",), ()),
     "optgroup": (("optgroup",), ("select",)),
 }
+# The elements whose bgcolor attribute a browser paints.
+_BGCOLOR_TAGS = frozenset({"body", "table", "thead", "tbody", "tfoot", "tr", "td", "th"})
 # Formatting elements: one closed by anything but its own end tag is opened
 # again, with the same attributes, around the text that follows, as a browser
 # does ("reconstruct the active formatting elements").
@@ -1329,7 +1331,7 @@ class _HtmlCollector(HTMLParser):
         rule_decls = self._rule_decls(tag, attrs) if self.rules else None
         style_attr = attrs.get("style")
         font_color = attrs.get("color") if tag == "font" else None
-        bg_attr = attrs.get("bgcolor")
+        bg_attr = attrs.get("bgcolor") if tag in _BGCOLOR_TAGS else None
         parent = self._stack[-1]
         if rule_decls or style_attr or font_color or bg_attr:
             decls: list[tuple[str, str, bool]] = list(rule_decls) if rule_decls else []

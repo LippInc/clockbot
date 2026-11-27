@@ -1631,3 +1631,19 @@ def test_rv_02_a_new_list_item_does_not_close_one_outside_a_block():
     for wrapper in (b"div", b"p", b"address"):
         raw = b'<ul><li style="color:#fff">a<' + wrapper + b">b<li>shown</ul>"
         visible(parse_bytes("li-ok.html", raw), "shown")
+
+
+def test_rv_03_bgcolor_counts_only_where_a_browser_reads_it():
+    for tag in ("div", "p", "span", "font"):
+        raw = f'<{tag} bgcolor="#000" style="color:#fff">secret</{tag}>'.encode()
+        all_hidden(parse_bytes("bgcolor.html", raw), "secret")
+    for wrap in ("<body bgcolor='#000'>{}</body>",
+                 "<table bgcolor='#000'><tr><td>{}</td></tr></table>",
+                 "<table><tbody bgcolor='#000'><tr><td>{}</td></tr></tbody></table>",
+                 "<table><thead bgcolor='#000'><tr><td>{}</td></tr></thead></table>",
+                 "<table><tfoot bgcolor='#000'><tr><td>{}</td></tr></tfoot></table>",
+                 "<table><tr bgcolor='#000'><td>{}</td></tr></table>",
+                 "<table><tr><th bgcolor='#000'>{}</th></tr></table>",
+                 "<table><tr><td bgcolor='#000'>{}</td></tr></table>"):
+        raw = wrap.format('<font color="#fff">shown</font>').encode()
+        visible(parse_bytes("bgcolor-ok.html", raw), "shown")
