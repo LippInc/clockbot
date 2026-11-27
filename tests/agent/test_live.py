@@ -902,3 +902,10 @@ async def test_a_fix_proposed_again_after_it_ran_is_never_run_twice(tmp_path):
     assert ops.ran() == ["switch_back"]
     assert "already tried in this incident" in json.dumps(script.of("brain")[2]["body"]["messages"][-1])
     assert outcomes(events_of(tmp_path, iid)) == [rep.RESOLVED]
+
+
+def test_the_docs_say_the_hand_over_note_can_take_the_diagnosis_time_past_the_wall_cap():
+    root = Path(__file__).resolve().parents[2]
+    sentence = f"the hand-over note the model writes afterwards can take up to {incmod.DIAGNOSE_S:.0f} s more"
+    for doc in ("SAFETY.md", "AGENT.md"):
+        assert sentence in (root / doc).read_text(encoding="utf-8"), doc

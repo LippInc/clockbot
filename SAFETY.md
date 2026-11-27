@@ -74,7 +74,7 @@ Results against the Trap Pack and our own hostile inputs, including any that got
 
 ## Budgets and caps
 
-8 steps, $0.25 and 3 minutes per incident; $2 per day; at most 2 restarts per service per hour; at most one retry per action type. A cap hit stops the run and hands over with the audit so far ([TBD: file:line]).
+8 steps, $0.25 and 3 minutes per incident; $2 per day; at most 2 restarts per service per hour; at most one retry per action type. A cap hit stops the run and hands over with the audit so far ([TBD: file:line]). If a fix did not verify, the hand-over note the model writes afterwards can take up to 60 s more.
 
 ## Tested fail-closed
 

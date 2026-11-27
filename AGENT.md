@@ -66,7 +66,7 @@ Every service-changing operation must also be listed in the runbook entry of the
 
 Claude Opus is not called at run time. Escalation signals, all checked in code: a cited evidence id that does not exist or does not contain the cited text; evidence that contradicts the hypothesis; a proposed action that differs from the rules table's concrete answer; a failed precondition; a checker "no"; a fix that did not move the metric; flagged text on the decision path. The model's own confidence is recorded in the trace and never used as a gate.
 
-Caps, enforced in code ([TBD: file:line]): 8 steps per incident, $0.25 per incident, $2 per day, 3 minutes of wall time per incident, prompts under 100K tokens. A cap hit stops the run and hands over with the audit so far.
+Caps, enforced in code ([TBD: file:line]): 8 steps per incident, $0.25 per incident, $2 per day, 3 minutes of wall time per incident, prompts under 100K tokens. A cap hit stops the run and hands over with the audit so far. If a fix did not verify, the hand-over note the model writes afterwards can take up to 60 s more.
 
 Calls go through the Anthropic Messages API with our own loop, so the kill switch, the budgets and the no-key RULES and REPLAY modes all live in this repo's code.
 
