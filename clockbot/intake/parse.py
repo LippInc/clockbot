@@ -208,29 +208,149 @@ def decode_text(data: bytes, out: _Out) -> str:
 # --- color and inline style helpers ----------------------------------------
 
 
+# The css color keywords.
 _NAMED_COLORS = {
-    "white": (255, 255, 255),
-    "black": (0, 0, 0),
-    "transparent": None,
+    "aliceblue": 0xF0F8FF, "antiquewhite": 0xFAEBD7, "aqua": 0x00FFFF, "aquamarine": 0x7FFFD4,
+    "azure": 0xF0FFFF, "beige": 0xF5F5DC, "bisque": 0xFFE4C4, "black": 0x000000,
+    "blanchedalmond": 0xFFEBCD, "blue": 0x0000FF, "blueviolet": 0x8A2BE2, "brown": 0xA52A2A,
+    "burlywood": 0xDEB887, "cadetblue": 0x5F9EA0, "chartreuse": 0x7FFF00, "chocolate": 0xD2691E,
+    "coral": 0xFF7F50, "cornflowerblue": 0x6495ED, "cornsilk": 0xFFF8DC, "crimson": 0xDC143C,
+    "cyan": 0x00FFFF, "darkblue": 0x00008B, "darkcyan": 0x008B8B, "darkgoldenrod": 0xB8860B,
+    "darkgray": 0xA9A9A9, "darkgreen": 0x006400, "darkgrey": 0xA9A9A9, "darkkhaki": 0xBDB76B,
+    "darkmagenta": 0x8B008B, "darkolivegreen": 0x556B2F, "darkorange": 0xFF8C00,
+    "darkorchid": 0x9932CC, "darkred": 0x8B0000, "darksalmon": 0xE9967A, "darkseagreen": 0x8FBC8F,
+    "darkslateblue": 0x483D8B, "darkslategray": 0x2F4F4F, "darkslategrey": 0x2F4F4F,
+    "darkturquoise": 0x00CED1, "darkviolet": 0x9400D3, "deeppink": 0xFF1493,
+    "deepskyblue": 0x00BFFF, "dimgray": 0x696969, "dimgrey": 0x696969, "dodgerblue": 0x1E90FF,
+    "firebrick": 0xB22222, "floralwhite": 0xFFFAF0, "forestgreen": 0x228B22,
+    "fuchsia": 0xFF00FF, "gainsboro": 0xDCDCDC, "ghostwhite": 0xF8F8FF, "gold": 0xFFD700,
+    "goldenrod": 0xDAA520, "gray": 0x808080, "green": 0x008000, "greenyellow": 0xADFF2F,
+    "grey": 0x808080, "honeydew": 0xF0FFF0, "hotpink": 0xFF69B4, "indianred": 0xCD5C5C,
+    "indigo": 0x4B0082, "ivory": 0xFFFFF0, "khaki": 0xF0E68C, "lavender": 0xE6E6FA,
+    "lavenderblush": 0xFFF0F5, "lawngreen": 0x7CFC00, "lemonchiffon": 0xFFFACD,
+    "lightblue": 0xADD8E6, "lightcoral": 0xF08080, "lightcyan": 0xE0FFFF,
+    "lightgoldenrodyellow": 0xFAFAD2, "lightgray": 0xD3D3D3, "lightgreen": 0x90EE90,
+    "lightgrey": 0xD3D3D3, "lightpink": 0xFFB6C1, "lightsalmon": 0xFFA07A, "lightseagreen": 0x20B2AA,
+    "lightskyblue": 0x87CEFA, "lightslategray": 0x778899, "lightslategrey": 0x778899,
+    "lightsteelblue": 0xB0C4DE, "lightyellow": 0xFFFFE0, "lime": 0x00FF00, "limegreen": 0x32CD32,
+    "linen": 0xFAF0E6, "magenta": 0xFF00FF, "maroon": 0x800000, "mediumaquamarine": 0x66CDAA,
+    "mediumblue": 0x0000CD, "mediumorchid": 0xBA55D3, "mediumpurple": 0x9370DB,
+    "mediumseagreen": 0x3CB371, "mediumslateblue": 0x7B68EE, "mediumspringgreen": 0x00FA9A,
+    "mediumturquoise": 0x48D1CC, "mediumvioletred": 0xC71585, "midnightblue": 0x191970,
+    "mintcream": 0xF5FFFA, "mistyrose": 0xFFE4E1, "moccasin": 0xFFE4B5, "navajowhite": 0xFFDEAD,
+    "navy": 0x000080, "oldlace": 0xFDF5E6, "olive": 0x808000, "olivedrab": 0x6B8E23,
+    "orange": 0xFFA500, "orangered": 0xFF4500, "orchid": 0xDA70D6, "palegoldenrod": 0xEEE8AA,
+    "palegreen": 0x98FB98, "paleturquoise": 0xAFEEEE, "palevioletred": 0xDB7093,
+    "papayawhip": 0xFFEFD5, "peachpuff": 0xFFDAB9, "peru": 0xCD853F, "pink": 0xFFC0CB,
+    "plum": 0xDDA0DD, "powderblue": 0xB0E0E6, "purple": 0x800080, "rebeccapurple": 0x663399,
+    "red": 0xFF0000, "rosybrown": 0xBC8F8F, "royalblue": 0x4169E1, "saddlebrown": 0x8B4513,
+    "salmon": 0xFA8072, "sandybrown": 0xF4A460, "seagreen": 0x2E8B57, "seashell": 0xFFF5EE,
+    "sienna": 0xA0522D, "silver": 0xC0C0C0, "skyblue": 0x87CEEB, "slateblue": 0x6A5ACD,
+    "slategray": 0x708090, "slategrey": 0x708090, "snow": 0xFFFAFA, "springgreen": 0x00FF7F,
+    "steelblue": 0x4682B4, "tan": 0xD2B48C, "teal": 0x008080, "thistle": 0xD8BFD8,
+    "tomato": 0xFF6347, "turquoise": 0x40E0D0, "violet": 0xEE82EE, "wheat": 0xF5DEB3,
+    "white": 0xFFFFFF, "whitesmoke": 0xF5F5F5, "yellow": 0xFFFF00, "yellowgreen": 0x9ACD32,
 }
+_NUMBER_TOKEN = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?")
+_HEX_COLOR = re.compile(r"#([0-9a-f]{3}|[0-9a-f]{4}|[0-9a-f]{6}|[0-9a-f]{8})")
+_COLOR_CALL = re.compile(r"(rgba?|hsla?)\((.*)\)")
+
+
+def _number(text: str) -> float | None:
+    """A css number, or None when the text is not one."""
+    m = _NUMBER_TOKEN.fullmatch(text)
+    return float(m.group()) if m else None
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def _channel(text: str) -> float | None:
+    """A channel of rgb(): a number from 0 to 255, or a percentage."""
+    if text.endswith("%"):
+        n = _number(text[:-1])
+        return None if n is None else n * 2.55
+    return _number(text)
+
+
+def _alpha(text: str) -> float | None:
+    """An alpha, a saturation or a lightness: a number from 0 to 1, or a percentage."""
+    if text.endswith("%"):
+        n = _number(text[:-1])
+        return None if n is None else n / 100
+    return _number(text)
+
+
+def _hue(text: str) -> float | None:
+    """A hue in degrees: a number, or one with deg, turn, grad or rad."""
+    lower = text.lower()
+    for suffix, factor in (("turn", 360.0), ("grad", 0.9), ("rad", 57.29577951308232),
+                           ("deg", 1.0), ("", 1.0)):
+        if lower.endswith(suffix):
+            n = _number(lower[: len(lower) - len(suffix)])
+            return None if n is None else n * factor
+    return None
+
+
+def _hsl_to_rgb(h: float, s: float, l: float) -> tuple:
+    c = (1 - abs(2 * l - 1)) * s
+    x = c * (1 - abs((h / 60) % 2 - 1))
+    r, g, b = ((c, x, 0), (x, c, 0), (0, c, x), (0, x, c), (x, 0, c), (c, 0, x))[int(h // 60) % 6]
+    m = l - c / 2
+    return ((r + m) * 255, (g + m) * 255, (b + m) * 255)
+
+
+def _color_function(kind: str, args: str) -> tuple | None:
+    """rgb(), rgba(), hsl() or hsla(), written with commas or with spaces."""
+    parts = [p for p in args.replace(",", " ").replace("/", " / ").split() if p]
+    if "/" in parts:
+        if parts.index("/") != 3:
+            return None
+        parts.remove("/")
+    if len(parts) not in (3, 4):
+        return None
+    a = 1.0 if len(parts) == 3 else _alpha(parts[3])
+    if a is None:
+        return None
+    if kind in ("rgb", "rgba"):
+        channels = [_channel(p) for p in parts[:3]]
+        if None in channels:
+            return None
+        r, g, b = (_clamp(c, 0, 255) for c in channels)
+        return (r, g, b, a)
+    h, s, l = _hue(parts[0]), _alpha(parts[1]), _alpha(parts[2])
+    if h is None or s is None or l is None:
+        return None
+    return _hsl_to_rgb(h % 360, _clamp(s, 0, 1), _clamp(l, 0, 1)) + (a,)
+
+
+def _color(value: str) -> tuple | None:
+    """Red, green and blue (0 to 255) and alpha (0 to 1) of a css color, or
+    None when it is not a color this code understands."""
+    v = (value or "").lower()
+    if v in _NAMED_COLORS:
+        n = _NAMED_COLORS[v]
+        return ((n >> 16) & 255, (n >> 8) & 255, n & 255, 1.0)
+    if v == "transparent":
+        return (0.0, 0.0, 0.0, 0.0)
+    m = _HEX_COLOR.fullmatch(v)
+    if m:
+        h = m.group(1)
+        if len(h) < 5:
+            h = "".join(c * 2 for c in h)
+        a = int(h[6:8], 16) / 255 if len(h) == 8 else 1.0
+        return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16), a)
+    m = _COLOR_CALL.fullmatch(v)
+    if m:
+        return _color_function(m.group(1), m.group(2))
+    return None
 
 
 def _color_rgb(value: str):
-    v = re.sub(r"\s+", "", (value or "").lower())
-    if v in _NAMED_COLORS:
-        return _NAMED_COLORS[v]
-    m = re.fullmatch(r"#([0-9a-f]{6})", v)
-    if m:
-        h = m.group(1)
-        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
-    m = re.fullmatch(r"#([0-9a-f]{3})", v)
-    if m:
-        h = m.group(1)
-        return tuple(int(c * 2, 16) for c in h)
-    m = re.fullmatch(r"rgba?\((\d+),(\d+),(\d+)(?:,[^)]*)?\)", v)
-    if m:
-        return tuple(int(m.group(i)) for i in (1, 2, 3))
-    return None
+    """Red, green and blue of an opaque color, else None."""
+    c = _color(value)
+    return None if c is None or c[3] == 0 else c[:3]
 
 
 def _norm_color(value: str) -> str:
@@ -242,12 +362,9 @@ def _norm_color(value: str) -> str:
 
 
 def _is_transparent(value: str) -> bool:
-    """True for `transparent` and for an rgba color whose alpha is zero."""
-    v = re.sub(r"\s+", "", (value or "")).lower()
-    if v.startswith("transparent"):
-        return True
-    m = re.fullmatch(r"rgba\(\d+,\d+,\d+,(?:0(?:\.0*)?|\.0+)\)", v)
-    return bool(m)
+    """True for `transparent` and for any color whose alpha is zero."""
+    c = _color(value)
+    return c is not None and c[3] == 0
 
 
 def _own_bg(style: dict) -> str:
@@ -271,6 +388,13 @@ def _same_color(a: str, b: str) -> bool:
     if ra is not None and rb is not None:
         return ra == rb
     return _norm_color(a) == _norm_color(b) and bool(_norm_color(a))
+
+
+def _opacity(value: str) -> float | None:
+    """opacity as a number from 0 to 1 (a percentage is divided by 100),
+    clamped as a browser clamps it."""
+    n = _number(value[:-1]) if value.endswith("%") else _number(value)
+    return None if n is None else _clamp(n / 100 if value.endswith("%") else n, 0.0, 1.0)
 
 
 _CSS_MARK = re.compile(r"""["']|/\*""")
@@ -329,7 +453,7 @@ def _valid_value(prop: str, value: str) -> bool:
     if prop == "visibility":
         return value in _VISIBILITY_WORDS
     if prop == "opacity":
-        return _leading_number(value) is not None
+        return _opacity(value) is not None
     if prop == "font-size":
         return _valid_font_size(value)
     if prop in ("height", "max-height", "width", "max-width"):
@@ -394,7 +518,8 @@ def _add_declaration(text: str, decls: list[tuple[str, str, bool]]) -> None:
     prop, value = text.split(":", 1)
     prop = prop.strip().lower()
     important = _IMPORTANT.search(value) is not None
-    value = re.sub(r"\s+", "", _IMPORTANT.sub("", value)).lower()
+    # Runs of spaces become one space: rgb(255 255 255) needs them to be read.
+    value = re.sub(r"\s+", " ", _IMPORTANT.sub("", value)).strip().lower()
     if prop and value and _valid_value(prop, value):
         decls.append((prop, value, important))
 
@@ -524,7 +649,7 @@ class _Frame:
 # other reason hides all descendants, whatever the descendant sets itself.
 _PROPERTY_REASONS = frozenset({
     "white text on white", "text color matches background", "transparent text",
-    "font-size 0", "visibility:hidden",
+    "font-size 0", "visibility:hidden", "visibility:collapse",
 })
 _INHERITED_PROPS = ("color", "font-size", "visibility")
 _SAME_AS_PARENT = {"inherit", "unset", "revert", "currentcolor"}
@@ -550,10 +675,9 @@ def _own_reasons(style: dict, attrs: dict, parent_bg: str | None, font_size: flo
         reasons.append("aria-hidden")
     if style.get("display") == "none":
         reasons.append("display:none")
-    if style.get("visibility") == "hidden":
-        reasons.append("visibility:hidden")
-    opacity = _leading_number(style.get("opacity", ""))
-    if opacity is not None and opacity == 0:
+    if style.get("visibility") in ("hidden", "collapse"):
+        reasons.append(f"visibility:{style['visibility']}")
+    if _opacity(style.get("opacity", "")) == 0:
         reasons.append("opacity:0")
     if font_size == 0:
         reasons.append("font-size 0")
@@ -635,6 +759,14 @@ class _HtmlCollector(HTMLParser):
     def handle_starttag(self, tag: str, attrs) -> None:  # type: ignore[override]
         attrs = _first_attrs(attrs)
         style = _parse_style(attrs.get("style", ""))
+        # The color of a font element and bgcolor, still common in mail, feed
+        # the same checks; an inline style wins over them.
+        presentational = [("bgcolor", "background")]
+        if tag == "font":
+            presentational.append(("color", "color"))
+        for attr, prop in presentational:
+            if attrs.get(attr):
+                style.setdefault(prop, re.sub(r"\s+", "", attrs[attr]).lower())
         if tag == "meta":
             name = (attrs.get("name") or "").strip().lower()
             content = attrs.get("content") or ""

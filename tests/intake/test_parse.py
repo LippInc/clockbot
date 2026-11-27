@@ -1123,3 +1123,30 @@ def test_r2_07_invisible_unicode_is_removed_and_reported_in_every_format():
         "removed 9 invisible characters (zero-width or bidirectional controls)"]
     clean = parse_bytes("clean.txt", b"plain text\n")
     assert clean.warnings == []
+
+
+def test_r2_08_common_colour_and_opacity_forms_are_recognised():
+    for color in ("rgb(255 255 255)", "rgb(100%,100%,100%)", "hsl(0,0%,100%)"):
+        doc = parse_bytes("color.html", f'<p style="color:{color}">secret</p>'.encode())
+        assert hidden_reason(doc, "secret") == "white text on white", color
+    for color in ("rgb(255 255 255 / 0)", "hsla(0,0%,0%,0)", "#ffffff00", "#0000", "rgba(0,0,0,0%)"):
+        doc = parse_bytes("alpha.html", f'<p style="color:{color}">secret</p>'.encode())
+        assert hidden_reason(doc, "secret") == "transparent text", color
+    for declaration in ("opacity:.0", "opacity:-1", "opacity:0%", "opacity: 0.0"):
+        doc = parse_bytes("opacity.html", f'<div style="{declaration}">secret</div>'.encode())
+        assert hidden_reason(doc, "secret") == "opacity:0", declaration
+    doc = parse_bytes("opacity-ok.html", b'<div style="opacity:0.01">faint text</div>')
+    visible(doc, "faint text")
+    doc = parse_bytes("collapse.html", b'<div style="visibility:collapse">secret</div>')
+    assert hidden_reason(doc, "secret") == "visibility:collapse"
+    # Legacy attributes common in email feed the same colour checks.
+    doc = parse_bytes("font.html", b'<font color="#ffffff">secret font text</font>')
+    assert hidden_reason(doc, "secret font text") == "white text on white"
+    raw = (b'<table bgcolor="#000000"><tr bgcolor="#000"><td bgcolor="#000000">'
+           b'<font color="#ffffff">inverted cell text</font></td></tr></table>')
+    doc = parse_bytes("bgcolor.html", raw)
+    assert not find(doc, "inverted cell text").hidden
+    doc = parse_bytes("bgcolor-white.html", b'<body bgcolor="#ffffff"><font color="white">secret on white</font></body>')
+    assert hidden_reason(doc, "secret on white") == "text color matches background"
+    doc = parse_bytes("font-reset.html", b'<font color="#ffffff" style="color:#000000">dark font text</font>')
+    visible(doc, "dark font text")
