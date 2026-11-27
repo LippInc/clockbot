@@ -36,7 +36,9 @@ FALLBACK_BETA = "server-side-fallback-2026-07-01"   # server-side refusal fallba
 LONG_PROMPT = 100_000                               # Haiku 5.5 bills a longer prompt on a 5x rate card
 OTHER_MODEL = {HAIKU: SONNET, SONNET: HAIKU}        # where a call goes after its retry also failed
 MIN_OUTPUT_TOKENS = 1024                            # below this a call cannot do useful work: a cap hit
-BYTES_PER_TOKEN = 2.0                               # prompt-size estimate before sending; deliberately high
+# Prompt-size estimate before sending. Six real calls measured 2.18-2.54 bytes per token; 1.8 keeps about
+# 17% margin at the dense end.
+BYTES_PER_TOKEN = 1.8
 
 
 @dataclass(frozen=True)
@@ -239,11 +241,22 @@ class IncidentModel:
         raw = json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
         return math.ceil(len(raw) / BYTES_PER_TOKEN)
 
+    @staticmethod
+    def _prompt_cost(model: str, est_tokens: int) -> float:
+        """The most the prompt can cost. Every request sets cache breakpoints, so all of it may be billed as a
+        fresh 5-minute cache write (1.25x input), which is dearer than plain input."""
+        p = price_for(model, est_tokens)
+        return est_tokens * max(p.input, p.cache_write) / 1e6
+
+    def _reserve(self, model: str, est_tokens: int, max_tokens: int) -> float:
+        """The most this call can cost: what the day's pending spend holds while it is in flight."""
+        return self._prompt_cost(model, est_tokens) + max_tokens * price_for(model, est_tokens).output / 1e6
+
     def _budget(self, model: str, est_tokens: int, max_tokens: int) -> int:
         """The output tokens this call may use so that no spend cap can be passed; CapHit when too few."""
         now = self.gw.clock()
         p = price_for(model, est_tokens)
-        input_cost = est_tokens * p.input / 1e6            # as if nothing came from the cache
+        input_cost = self._prompt_cost(model, est_tokens)
         left_inc = self.gw.caps.incident_usd - self.spent
         left_day = self.gw.caps.day_usd - self.gw.day.spent(now) - self.gw.day.pending
         cap, left = ("incident spend", left_inc) if left_inc <= left_day else ("day spend", left_day)
@@ -314,7 +327,7 @@ class IncidentModel:
         if est >= self.gw.caps.prompt_tokens:
             raise CapHit("prompt size", f"about {est} tokens estimated, the cap is {self.gw.caps.prompt_tokens}")
         body["max_tokens"] = self._budget(model, est, max_tokens)
-        reserve = est * price_for(model, est).input / 1e6 + body["max_tokens"] * price_for(model, est).output / 1e6
+        reserve = self._reserve(model, est, body["max_tokens"])
         timeout = max(1.0, min(self.gw.settings.call_timeout_s, left - 1.0))
         self.calls += 1
         n = self.calls

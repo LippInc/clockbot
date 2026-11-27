@@ -99,6 +99,63 @@ async def test_the_output_budget_is_cut_so_no_call_can_pass_the_incident_cap(tmp
     assert sent < 16000 and est_input * 0.10 / 1e6 + sent * 0.50 / 1e6 <= 0.003 + 1e-9
 
 
+# Six real calls of one LIVE incident (runs/inc-20261127-215608-773f/calls/1-6.json, all Haiku): the request's
+# size in bytes as the estimator measures it, its max_tokens, and the usage the API billed
+# (input, cache_read, cache_write, output).
+REAL_CALLS = [(21559, 16000, 4, 4492, 5397, 2901), (3951, 2048, 4, 686, 1024, 138),
+              (29962, 16000, 2, 9889, 3399, 355), (32470, 16000, 4, 13288, 404, 482),
+              (35628, 16000, 2, 13692, 702, 881), (38982, 16000, 2, 14394, 977, 320)]
+
+
+def request_bytes(s, model, system, tools, messages, max_tokens) -> int:
+    body = s._request(model, system, tools, messages, max_tokens, "medium")
+    return len(json.dumps(body, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+
+
+@pytest.mark.parametrize("nbytes,max_tokens,n_in,n_read,n_write,n_out", REAL_CALLS)
+async def test_the_reservation_covers_each_real_call_even_on_a_cold_cache(tmp_path, nbytes, max_tokens, n_in, n_read,
+                                                                          n_write, n_out):
+    seen = {}
+
+    def answer(body):
+        seen["reserved"], seen["max_tokens"] = gw.day.pending, body["max_tokens"]
+        return message(use("verdict", verdict="yes"), usage={"input_tokens": n_in, "output_tokens": n_out,
+                                                             "cache_read_input_tokens": n_read,
+                                                             "cache_creation_input_tokens": n_write})
+    script = Script(brain=[answer])
+    clock, gw, s, audit = session(tmp_path, script)
+    msgs = [{"role": "user", "content": "hello"}]
+    system = "x" * (nbytes - request_bytes(s, HAIKU, "", [TOOL], msgs, max_tokens))  # the real call's size
+    assert request_bytes(s, HAIKU, system, [TOOL], msgs, max_tokens) == nbytes
+    reply = await s.call(purpose="brain", step=1, model=HAIKU, system=system, tools=[TOOL], messages=msgs,
+                         max_tokens=max_tokens, effort="medium", counts_as_step=True)
+    assert seen["max_tokens"] == max_tokens and reply.cost == pytest.approx(
+        cost_usd(HAIKU, {"input": n_in, "cache_read": n_read, "cache_write": n_write, "output": n_out}))
+    # the worst case the reservation must hold: the same prompt as a fresh cache write, the whole output budget used
+    cold = cost_usd(HAIKU, {"cache_write": n_in + n_read + n_write, "output": max_tokens})
+    assert seen["reserved"] >= reply.cost and seen["reserved"] >= cold
+
+
+async def test_a_sonnet_call_whose_prompt_is_all_cache_writes_cannot_pass_the_incident_cap(tmp_path):
+    def answer(body):
+        # billed at the densest real ratio (2.18 bytes per token), the whole prompt a fresh cache write,
+        # and the reply uses its whole output budget
+        nbytes = request_bytes(s, SONNET, body["system"][0]["text"], body["tools"], body["messages"], body["max_tokens"])
+        return message(use("verdict", verdict="yes"),
+                       usage={"input_tokens": 0, "output_tokens": body["max_tokens"], "cache_read_input_tokens": 0,
+                              "cache_creation_input_tokens": int(nbytes / 2.18)})
+    script = Script(brain=[answer])
+    clock, gw, s, audit = session(tmp_path, script, caps=Caps(incident_usd=0.25))
+    s.spent = 0.18  # earlier calls of this incident spent $0.18
+    try:  # a ~32 KB request, the size of the largest real brain call
+        await s.call(purpose="escalation", step=5, model=SONNET, system="You are a test. " * 2000, tools=[TOOL],
+                     messages=[{"role": "user", "content": "hi"}], max_tokens=8000, effort="medium",
+                     counts_as_step=True)
+    except CapHit:
+        assert script.requests == []  # refused before sending is fine; passing the cap is not
+    assert s.spent <= 0.25
+
+
 async def test_the_step_cap_counts_brain_calls_only(tmp_path):
     script = Script(brain=[message(use("verdict", verdict="yes"))] * 4)
     clock, gw, s, audit = session(tmp_path, script, caps=Caps(max_steps=2))
