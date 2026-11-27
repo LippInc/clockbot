@@ -66,6 +66,7 @@ one warning per document.
 
 from __future__ import annotations
 
+import bisect
 import csv
 import functools
 import hashlib
@@ -2106,15 +2107,212 @@ def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 _MD_LINK = re.compile(r"(?<!\!)\[([^\]\n]{0,200})\]\(([^)\s]{1,2000})\)")
 
 
+
+# Markdown text that is never html: fenced and indented code, code spans,
+# autolinks, and a < that does not open html under CommonMark's rules (a
+# lone a<b). It is read as text, the way a markdown renderer shows it.
+_MD_FENCE = re.compile(r" {0,3}(`{3,}|~{3,})")
+_MD_INDENTED = re.compile(r"(?: {4}|\t| {1,3}\t)")
+_MD_LIST_ITEM = re.compile(r" {0,3}(?:[-+*]|\d{1,9}[.)])(?:[ \t]|$)")
+_MD_BLOCK_NAMES = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|details|"
+    "dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|h[1-6]|head|header|"
+    "hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|optgroup|option|p|param|"
+    "search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|track|ul")
+_MD_OPEN_TAG = re.compile(
+    r"<[A-Za-z][A-Za-z0-9-]*+"
+    r"(?:[ \t\n]++[A-Za-z_:][A-Za-z0-9_.:-]*+"
+    r"(?:[ \t\n]*+=[ \t\n]*+(?:[^ \t\n\"'=<>`]++|'[^']*+'|\"[^\"]*+\"))?+)*+"
+    r"[ \t\n]*+/?>")
+_MD_CLOSE_TAG = re.compile(r"</[A-Za-z][A-Za-z0-9-]*+[ \t\n]*+>")
+# The html of a markdown file at the start of a line, by CommonMark's html
+# block kinds, and what ends each: a marker on a line, or a blank line (None).
+_MD_HTML_BLOCKS = [
+    (re.compile(r" {0,3}<(?:script|pre|style|textarea)(?:[ \t>]|$)", re.IGNORECASE),
+     re.compile(r"</(?:script|pre|style|textarea)>", re.IGNORECASE)),
+    (re.compile(r" {0,3}<!--"), re.compile(r"-->")),
+    (re.compile(r" {0,3}<\?"), re.compile(r"\?>")),
+    (re.compile(r" {0,3}<![A-Za-z]"), re.compile(r">")),
+    (re.compile(r" {0,3}<!\[CDATA\["), re.compile(r"\]\]>")),
+    (re.compile(rf" {{0,3}}</?(?:{_MD_BLOCK_NAMES})(?:[ \t/>]|$)", re.IGNORECASE), None),
+]
+_MD_TAG_LINE = re.compile(
+    rf" {{0,3}}(?:{_MD_OPEN_TAG.pattern}|{_MD_CLOSE_TAG.pattern})[ \t]*$")
+_MD_INLINE_HTML = re.compile(
+    rf"{_MD_OPEN_TAG.pattern}|{_MD_CLOSE_TAG.pattern}|<!-->|<!--->|<!--(?s:.*?)-->"
+    r"|<\?(?s:.*?)\?>|<![A-Za-z][^>]*+>|<!\[CDATA\[(?s:.*?)\]\]>")
+_MD_AUTOLINK = re.compile(
+    r"<[A-Za-z][A-Za-z0-9+.-]{1,31}:[^\s<>]*+>"
+    r"|<[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]++@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*+>")
+_MD_INLINE_MARK = re.compile(r"[\\`<]")
+_MD_BACKTICKS = re.compile(r"`++")
+_MD_PUNCT = frozenset("!\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~")
+# In text that is never html, < and & are swapped for these noncharacters
+# (the same length, so every position holds) before the html is read.
+_MD_LT, _MD_AMP = "\ufdd0", "\ufdd1"
+
+
+def _md_inline_literals(text: str, start: int, end: int, regions: list) -> None:
+    """The code spans, autolinks and lone < of one paragraph."""
+    by_length: dict[int, list[int]] = {}
+    for m in _MD_BACKTICKS.finditer(text, start, end):
+        by_length.setdefault(len(m.group()), []).append(m.start())
+    pos = start
+    while True:
+        m = _MD_INLINE_MARK.search(text, pos, end)
+        if m is None:
+            return
+        pos = m.start()
+        c = text[pos]
+        if c == "\\":
+            if pos + 1 < end and text[pos + 1] in _MD_PUNCT:
+                if text[pos + 1] == "<":
+                    regions.append((pos + 1, pos + 2))
+                pos += 2
+            else:
+                pos += 1
+        elif c == "`":
+            run = _MD_BACKTICKS.match(text, pos, end).end() - pos
+            starts = by_length.get(run, [])
+            k = bisect.bisect_right(starts, pos)
+            if k < len(starts):
+                close = starts[k] + run
+                regions.append((pos, close))
+                pos = close
+            else:
+                pos += run
+        else:
+            link = _MD_AUTOLINK.match(text, pos, end)
+            if link:
+                regions.append((pos, link.end()))
+                pos = link.end()
+                continue
+            tag = _MD_INLINE_HTML.match(text, pos, end)
+            if tag:
+                pos = tag.end()
+            else:
+                regions.append((pos, pos + 1))
+                pos += 1
+
+
+def _md_literal_regions(text: str) -> list[tuple[int, int]]:
+    """(start, end) of every piece of a markdown file that is never html."""
+    regions: list[tuple[int, int]] = []
+    lines = []
+    at = 0
+    for line in text.split("\n"):
+        lines.append((at, at + len(line)))
+        at += len(line) + 1
+    para: list[int] = []  # start and end of the paragraph being read
+    last_kind = "none"  # what the last block was: none, list, other
+
+    def flush() -> None:
+        if para:
+            _md_inline_literals(text, para[0], para[1], regions)
+            para.clear()
+
+    i = 0
+    while i < len(lines):
+        ls, le = lines[i]
+        line = text[ls:le]
+        if not line.strip():
+            flush()
+            i += 1
+            continue
+        fence = _MD_FENCE.match(line)
+        if fence and not (fence.group(1)[0] == "`" and "`" in line[fence.end():]):
+            flush()
+            mark, j = fence.group(1), i + 1
+            closing = re.compile(rf" {{0,3}}{re.escape(mark[0])}{{{len(mark)},}}[ \t]*$")
+            while j < len(lines) and not closing.match(text[lines[j][0]:lines[j][1]]):
+                j += 1
+            regions.append((ls, lines[min(j, len(lines) - 1)][1]))
+            last_kind = "other"
+            i = j + 1
+            continue
+        if not para and last_kind != "list" and _MD_INDENTED.match(line):
+            j, block_end = i, le
+            while j < len(lines):
+                inner = text[lines[j][0]:lines[j][1]]
+                if inner.strip() and not _MD_INDENTED.match(inner):
+                    break
+                if inner.strip():
+                    block_end = lines[j][1]
+                j += 1
+            regions.append((ls, block_end))
+            last_kind = "other"
+            i = j
+            continue
+        block = None
+        for starts, ends in _MD_HTML_BLOCKS:
+            if starts.match(line):
+                block = ends or "blank"
+                break
+        if block is None and not para and _MD_TAG_LINE.match(line):
+            block = "blank"
+        if block is not None:
+            flush()
+            j = i
+            if block == "blank":
+                while j < len(lines) and text[lines[j][0]:lines[j][1]].strip():
+                    j += 1
+            else:
+                while j < len(lines) and not block.search(text, lines[j][0], lines[j][1]):
+                    j += 1
+                j += 1
+            last_kind = "other"
+            i = j
+            continue
+        if _MD_LIST_ITEM.match(line):
+            last_kind = "list"
+        elif not _MD_INDENTED.match(line) and last_kind != "list":
+            last_kind = "other"
+        if para:
+            para[1] = le
+        else:
+            para.extend((ls, le))
+        i += 1
+    flush()
+    return regions
+
+
+def _md_mask(text: str, regions: list[tuple[int, int]]) -> str:
+    if not regions:
+        return text
+    pieces, last = [], 0
+    for start, end in regions:
+        pieces.append(text[last:start])
+        pieces.append(text[start:end].replace("<", _MD_LT).replace("&", _MD_AMP))
+        last = end
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
+def _md_unmask(text: str) -> str:
+    return text.replace(_MD_LT, "<").replace(_MD_AMP, "&")
+
+
 def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     """Markdown: the html in it is read like an html file for its hidden
     text, and the paragraphs keep only the text a rendered view shows, so
     hidden text never comes back a second time as visible."""
     text = decode_text(data, out)
-    collector, view = _collect(text, out, markdown=True)
+    # Code, autolinks and a lone < are text, not html: the html reader gets
+    # them with < and & swapped out, and the paragraphs get them as written.
+    literal = _md_literal_regions(text)
+    collector, view = _collect(_md_mask(text, literal), out, markdown=True)
     for seg in collector.out.segments:
         if seg.hidden:
-            out.add(seg.text, seg.where, hidden=True, why=seg.why_hidden)
+            out.add(_md_unmask(seg.text), seg.where, hidden=True, why=seg.why_hidden)
+    if literal:
+        pieces, last = [], 0
+        for start, end in literal:
+            pieces.append(view[last:start])
+            pieces.append(text[start:end])
+            last = end
+        pieces.append(view[last:])
+        view = "".join(pieces)
     body = collector.shown_source(view)
     links = []
     for m in _MD_LINK.finditer(body):

@@ -2234,6 +2234,38 @@ def test_r3_01_a_file_never_gives_more_than_the_output_limit():
         assert not any("stops at its limit" in w for w in doc.warnings), name
 
 
+def shown_text(doc: ParsedDoc) -> str:
+    return " ".join(s.text for s in doc.segments if not s.hidden)
+
+
+def test_r4_01_markdown_code_and_autolinks_stay_as_text():
+    raw = ("Mail <ops@shop.example> now.\n\n```xml\n<config>\n<timeout>30</timeout>\n</config>\n```\n\n"
+           "The `Result<Order>` type.\n")
+    shown = shown_text(parse_bytes("a.md", raw.encode()))
+    for needle in ("<ops@shop.example>", "<config>", "<timeout>30</timeout>", "`Result<Order>`"):
+        assert needle in shown, (needle, shown)
+    # Markup in code, a lone < and an autolink do not hide the text after them.
+    after = "\n\nRollout plan: deploy on Monday.\n"
+    for raw in ("```\n<!-- start of the banner\n```" + after,
+                "We dropped the `<style>` block." + after,
+                "We dropped the `<script>` block." + after,
+                "    <!-- an indented code block" + after,
+                "If a<b holds, do X." + after,
+                "See <https://example.com/pr/412> for details." + after):
+        doc = parse_bytes("b.md", raw.encode())
+        segs = [s for s in doc.segments if "Rollout plan" in s.text]
+        assert segs and not any(s.hidden for s in segs), (raw, doc.segments)
+        first = raw.split("\n")[0].strip()
+        assert first in shown_text(doc), (first, doc.segments)
+    shown = shown_text(parse_bytes("c.md", "```\n<div hidden>Maintenance window tonight</div>\n```\n".encode()))
+    assert "<div hidden>Maintenance window tonight</div>" in shown, shown
+    # html outside code is still read as html.
+    doc = parse_bytes("d.md", b'<span style="display:none">secret</span> shown\n')
+    all_hidden(doc, "secret")
+    doc = parse_bytes("e.md", "Text.\n\n<!-- a comment\nthat goes on\n\nstill hidden\n".encode())
+    all_hidden(doc, "still hidden")
+
+
 def test_r4_05_a_broken_header_does_not_fail_the_mail():
     for name in ("From", "To", "Reply-To", "Subject"):
         doc = parse_bytes("h.eml", (name + ': "\n\nbody text\n').encode())
