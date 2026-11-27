@@ -158,6 +158,7 @@ def create_app(
         if not st.platform_key:
             return JSONResponse({"error": "PLATFORM_KEY not set"}, status_code=500)
         body: dict = {}
+        parsed = None  # the panel's own buttons post with no body
         with contextlib.suppress(Exception):
             parsed = await request.json()
         if isinstance(parsed, dict):

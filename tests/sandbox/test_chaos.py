@@ -446,3 +446,10 @@ async def test_panel_lists_all_templates(tmp_path):
     assert "/break/" in r.text and "/reset" in r.text
     scen = (await client.get("/scenarios")).json()["scenarios"]
     assert {s["name"] for s in scen} == set(TEMPLATES)
+
+
+async def test_break_with_no_body_works(tmp_path):
+    # The panel's buttons send a POST with no body at all.
+    app, clock, calls, client, st = make_app(tmp_path)
+    r = await client.post("/break/false-alarm")
+    assert r.status_code == 200, r.text
