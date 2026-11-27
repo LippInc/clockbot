@@ -1105,6 +1105,34 @@ def _own_reasons(style: dict, attrs: dict, bg: str | None, font_size: float) -> 
     return reasons
 
 
+def _legacy_color(value: str | None) -> str | None:
+    """The color of a color attribute (font color, bgcolor, body text) read
+    by the html rules for a legacy color value: a color keyword, #rgb, and
+    any other text turned into #rrggbb as a browser turns it (ffffff without
+    the # is white, fff is #0f0f0f). None when it sets no color."""
+    v = (value or "").strip()
+    if not v or v.lower() == "transparent":
+        return None
+    if v.lower() in _NAMED_COLORS:
+        return v.lower()
+    if len(v) == 4 and v[0] == "#" and all(c in "0123456789abcdefABCDEF" for c in v[1:]):
+        return "#" + "".join(c * 2 for c in v[1:].lower())
+    v = "".join("00" if ord(c) > 0xFFFF else c for c in v)[:128]
+    if v.startswith("#"):
+        v = v[1:]
+    v = "".join(c if c in "0123456789abcdefABCDEF" else "0" for c in v)
+    while not v or len(v) % 3:
+        v += "0"
+    size = len(v) // 3
+    parts = [v[k * size:(k + 1) * size] for k in range(3)]
+    if size > 8:
+        parts = [part[size - 8:] for part in parts]
+    while len(parts[0]) > 2 and all(part[0] == "0" for part in parts):
+        parts = [part[1:] for part in parts]
+    parts = [part[:2].rjust(2, "0") if len(part) == 1 else part[:2] for part in parts]
+    return "#" + "".join(parts).lower()
+
+
 def _first_attrs(pairs) -> dict:
     """Attribute name -> value. Of two attributes with one name a browser
     keeps the first."""
@@ -1526,15 +1554,16 @@ class _HtmlCollector(HTMLParser):
         # rules, and an inline style wins over them all.
         rule_decls = self._rule_decls(tag, attrs) if self.rules else None
         style_attr = attrs.get("style")
-        font_color = attrs.get("color") if tag == "font" else None
-        bg_attr = attrs.get("bgcolor") if tag in _BGCOLOR_TAGS else None
+        font_color = _legacy_color(attrs.get("color") if tag == "font" else
+                                   attrs.get("text") if tag == "body" else None)
+        bg_attr = _legacy_color(attrs.get("bgcolor") if tag in _BGCOLOR_TAGS else None)
         parent = self._stack[-1]
         if rule_decls or style_attr or font_color or bg_attr:
             decls: list[tuple[str, str, bool]] = []
             if font_color:
-                decls.append(("color", font_color.strip().lower(), False))
+                decls.append(("color", font_color, False))
             if bg_attr:
-                decls.append(("background", bg_attr.strip().lower(), False))
+                decls.append(("background", bg_attr, False))
             if rule_decls:
                 decls.extend(rule_decls)
             if style_attr:

@@ -1958,3 +1958,15 @@ def test_rv_38_an_imported_stylesheet_gives_a_warning():
     assert [w for w in doc.warnings if "import" in w and "incomplete" in w], doc.warnings
     doc = parse_bytes("noimport.html", b"<style>p{color:red}</style><p>text</p>")
     assert doc.warnings == [], doc.warnings
+
+
+def test_rv_18_legacy_color_attributes_are_read_as_a_browser_reads_them():
+    all_hidden(parse_bytes("legacy.html", b'<font color="ffffff">secret</font>'), "secret")
+    all_hidden(parse_bytes("legacy2.html", b'<body text="#ffffff">secret</body>'), "secret")
+    all_hidden(parse_bytes("legacy3.html", b'<body text="white"><p>secret</p></body>'), "secret")
+    raw = b'<table bgcolor="000000"><tr><td><font color="000000">secret</font></td></tr></table>'
+    all_hidden(parse_bytes("legacy4.html", raw), "secret")
+    raw = b'<table bgcolor="000000"><tr><td><font color="ffffff">shown</font></td></tr></table>'
+    visible(parse_bytes("legacy-ok.html", raw), "shown")
+    # A browser reads "fff" without # as the dark #0f0f0f, so it is shown.
+    visible(parse_bytes("legacy-dark.html", b'<font color="fff">shown dark</font>'), "shown dark")
