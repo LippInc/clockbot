@@ -38,13 +38,14 @@ def _color_selector(color: str) -> str:
 
 # Named queries: the only PromQL the ops API runs. `{c}` is replaced by a validated color selector.
 QUERIES: dict[str, str] = {
-    "error_ratio_5xx": 'sum(rate(shop_http_requests_total{{{c},status=~"5.."}}[1m])) / sum(rate(shop_http_requests_total{{{c}}}[1m]))',
-    "error_ratio_all": 'sum(rate(shop_http_requests_total{{{c},status=~"[45].."}}[1m])) / sum(rate(shop_http_requests_total{{{c}}}[1m]))',
-    "error_ratio_4xx": 'sum(rate(shop_http_requests_total{{{c},status=~"4.."}}[1m])) / sum(rate(shop_http_requests_total{{{c}}}[1m]))',
+    # A numerator with no series yet is a real zero (`or vector(0)`); an empty denominator (no scrape) stays no data.
+    "error_ratio_5xx": '(sum(rate(shop_http_requests_total{{{c},status=~"5.."}}[1m])) or vector(0)) / sum(rate(shop_http_requests_total{{{c}}}[1m]))',
+    "error_ratio_all": '(sum(rate(shop_http_requests_total{{{c},status=~"[45].."}}[1m])) or vector(0)) / sum(rate(shop_http_requests_total{{{c}}}[1m]))',
+    "error_ratio_4xx": '(sum(rate(shop_http_requests_total{{{c},status=~"4.."}}[1m])) or vector(0)) / sum(rate(shop_http_requests_total{{{c}}}[1m]))',
     "request_rate": 'sum(rate(shop_http_requests_total{{{c}}}[1m]))',
     "checkout_p95_s": 'histogram_quantile(0.95, sum by (le) (rate(shop_http_request_duration_seconds_bucket{{{c},route="/checkout"}}[1m])))',
     "payments_p95_s": 'histogram_quantile(0.95, sum by (le) (rate(shop_payments_request_duration_seconds_bucket{{{c}}}[1m])))',
-    "payments_error_rate": 'sum(rate(shop_payments_errors_total{{{c}}}[1m]))',
+    "payments_error_rate": 'sum(rate(shop_payments_errors_total{{{c}}}[1m])) or (0 * sum(rate(shop_http_requests_total{{{c}}}[1m])))',
     "memory_ratio": 'max(shop_memory_rss_bytes{{{c}}}) / max(shop_memory_limit_bytes{{{c}}} > 0)',
     "memory_rss_bytes": 'max(shop_memory_rss_bytes{{{c}}})',
     "memory_growth_bytes_per_s": 'max(deriv(shop_memory_rss_bytes{{{c}}}[2m]))',
@@ -52,7 +53,7 @@ QUERIES: dict[str, str] = {
     "payments_up": 'min(up{{job="payments"}})',
     "payments_up_min_1m": 'min(min_over_time(up{{job="payments"}}[1m]))',
     "client_success_ratio": 'sum(rate(client_requests_total{{outcome="success"}}[30s])) / sum(rate(client_requests_total{{outcome!="dropped"}}[30s]))',
-    "client_checkout_p95_s": 'histogram_quantile(0.95, sum by (le) (rate(client_request_duration_seconds_bucket{{route="/checkout"}}[30s])))',
+    "client_checkout_p95_s": 'histogram_quantile(0.95, sum by (le) (rate(client_request_duration_seconds_bucket{{route="checkout"}}[30s])))',
 }
 COLORLESS = {"payments_up", "payments_up_min_1m", "client_success_ratio", "client_checkout_p95_s"}
 
