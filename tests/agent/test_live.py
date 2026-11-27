@@ -707,6 +707,46 @@ async def test_a_kill_during_a_model_call_closes_the_incident_and_records_the_ca
     assert len(ops.pages) == 1 and ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
 
 
+async def test_a_reset_during_a_model_call_writes_nothing_after_its_marker_and_a_restart_recovers_nothing(tmp_path):
+    started = asyncio.Event()
+
+    async def hang(request):
+        started.set()
+        await asyncio.sleep(3600)
+    clock = FakeClock()
+    ops = FakeOps(clock)
+    s1(ops)
+    client = anthropic.AsyncAnthropic(api_key="sk-ant-fake-key", max_retries=0,
+                                      http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(hang)))
+    gw = ModelGateway(client, tmp_path, clock=clock, sleep=clock.sleep)
+    m = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=incmod.Limits(settle_s=1),
+                       mode="LIVE", model=gw)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await asyncio.wait_for(started.wait(), 5)
+    await m.reset("e-next")
+    evs = events_of(tmp_path, iid)
+    assert evs[-1]["type"] == "reset" and of_type(evs, "model_call") == []
+    assert not (tmp_path / iid / "calls").exists() and gw.day.pending == pytest.approx(0.0, abs=1e-12)
+    # the agent restarts: a new Manager on the same runs folder, as server startup does
+    ops2 = FakeOps(clock)
+    m2 = incmod.Manager(ops2, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, mode="RULES")
+    assert await m2.recover() == [] and ops2.pages == []
+    assert events_of(tmp_path, iid)[-1]["type"] == "reset"
+
+
+async def test_recover_skips_a_log_with_a_reset_even_when_an_event_follows_it(tmp_path):
+    # the shape the old code left behind: a cancelled model call recorded after the reset marker
+    from clockbot.agent.audit import AuditLog
+    clock = FakeClock()
+    log = AuditLog(tmp_path / "inc-20270115-080000-abcd" / "audit.jsonl", clock=clock)
+    log.append("incident_opened", alerts=[], mode="LIVE", onset_ts=None)
+    log.append("reset", epoch="e-next", step="brain:1")
+    log.append("model_call", purpose="brain", stop_reason="cancelled")
+    ops = FakeOps(clock)
+    m = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, mode="RULES")
+    assert await m.recover() == [] and ops.pages == []
+
+
 async def test_a_fix_that_does_not_verify_gets_a_diagnosis_from_fresh_evidence_and_nothing_more_runs(tmp_path):
     def diagnosis(body):
         last = json.dumps(body["messages"][-1], ensure_ascii=False)

@@ -93,6 +93,17 @@ def _idem(*parts: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "._:-" else "." for ch in raw)[:100]
 
 
+class IncidentLog(AuditLog):
+    """An incident's audit log. A harness reset seals it right after the reset marker, so a task the reset
+    cancelled (a model call in flight included) writes nothing after it and the marker stays the last event."""
+    sealed = False
+
+    def append(self, type_: str, **data: Any) -> dict:
+        if self.sealed:
+            return {}
+        return super().append(type_, **data)
+
+
 @dataclass
 class Incident:
     id: str
@@ -197,7 +208,7 @@ class Manager:
         now = self.clock()
         iid = f"inc-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(now))}-{pysecrets.token_hex(2)}"
         folder = self.runs_dir / iid
-        audit = AuditLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
+        audit = IncidentLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
         for fn in self.listeners:
             audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
         inc = Incident(iid, folder, audit, alerts, opened_at=now)
@@ -829,6 +840,7 @@ class Manager:
                 n += 1
             if inc.phase != CLOSED:
                 inc.audit.append("reset", epoch=epoch, step=inc.step)
+                inc.audit.sealed = True
                 inc.phase = CLOSED
         tasks = [i.task for i in self.incidents.values() if i.task and not i.task.done()]
         if tasks:
@@ -850,8 +862,8 @@ class Manager:
             except ValueError:
                 continue
             last_outcome = next((e for e in reversed(events) if e["type"] == "outcome"), None)
-            if any(e["type"] in ("reset",) for e in events[-1:]):
-                continue
+            if any(e["type"] == "reset" for e in events):
+                continue  # the harness discarded it, even if something was written after the marker
             if last_outcome and last_outcome["data"].get("outcome") not in (rep.HOLDING, rep.WAITING):
                 continue
             try:

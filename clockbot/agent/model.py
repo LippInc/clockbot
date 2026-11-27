@@ -361,8 +361,9 @@ class IncidentModel:
                 msg = await self.gw.client.messages.create(**kwargs, timeout=timeout)
         except asyncio.CancelledError:
             self.gw.day.pending -= reserve
-            self._record(n, purpose, step, attempt, model, body, None, {"type": "cancelled"}, "cancelled",
-                         _usage(None), 0.0)
+            if not getattr(self.audit, "sealed", False):  # a harness reset discarded the incident: write nothing
+                self._record(n, purpose, step, attempt, model, body, None, {"type": "cancelled"}, "cancelled",
+                             _usage(None), 0.0)
             raise
         except anthropic.APIStatusError as exc:
             self.gw.day.pending -= reserve
