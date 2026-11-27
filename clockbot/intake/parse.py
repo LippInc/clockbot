@@ -470,6 +470,10 @@ def _own_background(decls: list[tuple[str, str, bool]]) -> str:
         if winner is None or important or not winner[1]:
             winner = (color, important)
     color = winner[0] if winner else ""
+    if color in _GLOBAL_KEYWORDS:
+        # initial, unset and revert are transparent; inherit takes the
+        # parent's background. Either way the parent's shows through.
+        return ""
     return "" if _is_transparent(color) else color
 
 
@@ -562,6 +566,8 @@ def _valid_value(prop: str, value: str) -> bool:
         return all(w in _OVERFLOW_WORDS for w in value.split())
     if prop in ("left", "top", "right", "bottom", "text-indent"):
         return value == "auto" or _LENGTH.fullmatch(value) is not None
+    if prop == "background-color" and value == "currentcolor":
+        return True
     if prop in ("color", "background-color"):
         return _is_transparent(value) or _color_rgb(value) is not None
     if prop == "background":
@@ -1350,6 +1356,8 @@ class _HtmlCollector(HTMLParser):
             font_size = _font_size(parent.font_size, style.get("font-size"))
             # An element's own background replaces the parent's for its own text.
             own_bg = _own_background(decls)
+            if own_bg == "currentcolor":
+                own_bg = eff.get("color") or "#000000"
             bg = _norm_color(own_bg) if own_bg else parent.bg
         else:
             # Without declarations an element starts from what it inherited.

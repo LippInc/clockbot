@@ -1658,3 +1658,16 @@ def test_rv_04_bgcolor_and_font_color_rank_below_stylesheet_rules():
     # Without a rule the attribute still counts.
     visible(parse_bytes("hint-ok.html", b'<table><tr><td bgcolor="#000" style="color:#fff">shown</td></tr></table>'),
             "shown")
+
+
+def test_rv_05_a_keyword_background_lets_the_parent_background_show():
+    all_hidden(parse_bytes("kw.html", b'<p style="color:#fff;background-color:initial">secret</p>'), "secret")
+    for kw in (b"inherit", b"unset", b"revert"):
+        raw = b'<div style="background:#fff"><p style="background-color:' + kw + b';color:#fff">secret</p></div>'
+        all_hidden(parse_bytes("kw2.html", raw), "secret")
+    raw = b'<div style="background:#000"><p style="background:inherit;color:#000">secret</p></div>'
+    all_hidden(parse_bytes("kw3.html", raw), "secret")
+    raw = b'<div style="background:#000"><p style="color:#fff;background-color:currentcolor">secret</p></div>'
+    all_hidden(parse_bytes("kw4.html", raw), "secret")
+    raw = b'<div style="background:#000"><p style="background-color:inherit;color:#fff">shown</p></div>'
+    visible(parse_bytes("kw-ok.html", raw), "shown")
