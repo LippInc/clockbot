@@ -1875,7 +1875,7 @@ _START_TAG = re.compile(
 # text. The scan steps over each run in one match.
 _RAW_NAMES = "|".join(_RAW_TEXT)
 _PLAIN_RUN = re.compile(
-    rf"(?>[^<]++|<(?![a-zA-Z/!?])|(?s:<!--.*?-->)|</[a-zA-Z][^>]*+>"
+    rf"(?>[^<]++|<(?![a-zA-Z/!?])|(?s:<!--(?!-?>).*?-->)|</[a-zA-Z][^>]*+>"
     rf"|(?!<(?i:{_RAW_NAMES})[\s/>]){_START_TAG.pattern})*+")
 
 
@@ -1925,7 +1925,14 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
         if start >= n:
             break
         after = text[start + 1:start + 2]
-        if text.startswith("<!--", start):
+        if text.startswith(("<!-->", "<!--->"), start):
+            # An empty comment closed at once, as a browser reads it: it
+            # holds nothing and hides nothing. The parser gets spaces.
+            end = start + (5 if text.startswith("<!-->", start) else 6)
+            pieces.append(text[last:start])
+            pieces.append(" " * (end - start))
+            last = i = end
+        elif text.startswith("<!--", start):
             end = text.find("-->", start + 4)
             if end >= 0:
                 i = end + 3

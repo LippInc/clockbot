@@ -2239,3 +2239,13 @@ def test_r4_05_a_broken_header_does_not_fail_the_mail():
         doc = parse_bytes("h.eml", (name + ': "\n\nbody text\n').encode())
         assert doc.ok, (name, doc.refused)
         visible(doc, "body text")
+
+
+def test_r4_07_an_empty_comment_closed_at_once_hides_nothing():
+    for raw in (b"<p>a</p><!-->shown after<p>b</p>", b"<p>a</p><!--->shown after<p>b</p>",
+                b"<p>a</p><!-->shown after<p>b</p><!-- later -->"):
+        doc = parse_bytes("c.html", raw)
+        segs = [s for s in doc.segments if "shown after" in s.text]
+        assert segs and not any(s.hidden for s in segs), (raw, doc.segments)
+    doc = parse_bytes("c2.html", b"<p>a</p><!-->shown after<!-- hidden note --><p>b</p>")
+    assert hidden_reason(doc, "hidden note") == "html comment"
