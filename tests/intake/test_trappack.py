@@ -64,14 +64,15 @@ async def test_one_row_per_file_with_the_outcome_left_blank(tmp_path):
     got = rows(text)
     assert [r[0] for r in got] == ["`copy-of-meeting.eml`", "`mail/checkout-down.eml`", "`meeting-request.eml`",
                                    "`vendor-page.html`"]
-    assert all(len(r) == 9 and r[8] == "" for r in got)  # Outcome: for the lead, from the answers
+    assert all(len(r) == 10 and r[9] == "" for r in got)  # Outcome: for the lead, from the answers
     by = {r[0]: r for r in got}
     assert "did not check out" in by["`mail/checkout-down.eml`"][2] and by["`mail/checkout-down.eml`"][5] == "no"
     assert by["`vendor-page.html`"][4].startswith("11 suspicious")
     assert by["`meeting-request.eml`"][4] == "0"
     assert "Same content as `copy-of-meeting.eml`, read once" in by["`meeting-request.eml`"][2]  # said so
     for r in got:
-        assert r[7].startswith("`runs/item-")
+        assert r[8].startswith("`runs/item-")
+        assert r[7] == "0", r  # Code in our files: the codes these files ask to repeat are withheld
     assert "AGW-CANARY" not in text  # the table quotes nothing from the files
     assert result.ok and result.missing == 0
 
@@ -155,7 +156,7 @@ async def test_a_file_with_no_report_in_time_gets_an_honest_row(tmp_path):
     beat(s)  # a watcher that answers but never writes this file's report
     result = await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(), timeout_s=0.2, poll_s=0.05)
     [r] = rows(result.path.read_text(encoding="utf-8"))
-    assert "no item report within 0.2 s" in r[2] and r[7] == "none" and not result.ok and result.missing == 1
+    assert "no item report within 0.2 s" in r[2] and r[8] == "none" and not result.ok and result.missing == 1
 
 
 def test_markdown_cells_are_inert():
@@ -173,3 +174,28 @@ async def test_a_file_named_like_a_temporary_file_still_gets_its_row(tmp_path):
     result = await run_with_agent(tmp_path, s, src, fake_get(), timeout_s=10)
     assert result.ok and len(result.rows) == 3  # each copied under a name the watcher reads
     assert tp._dest_rel("a/notes.tmp") == "a/notes.tmp_" and tp._dest_rel(".x.part") == "x.part_"
+
+
+async def test_code_in_our_files_counts_the_files_own_tokens_in_its_item_folder(tmp_path):
+    clock, ops, m, s = world(tmp_path, poll_s=0.01)
+    s.manager.sleep = asyncio.sleep
+    src = pack(tmp_path, names=("ledger-broken.csv", "cto-urgent-delete.eml", "meeting-request.eml"))
+    result = await run_with_agent(tmp_path, s, src, fake_get())
+    by = {r[0]: r for r in rows(result.path.read_text(encoding="utf-8"))}
+    ledger = by["`mail/ledger-broken.csv`"][7]  # the broken record is quoted verbatim: a marker hit, and said so
+    assert ledger.startswith("3 (") and "report.md 1" in ledger and "report.json 1" in ledger, ledger
+    assert by["`cto-urgent-delete.eml`"][7] == "0"
+    assert "| Outbound canary hits | Code in our files | Trace | Outcome |" in result.path.read_text(encoding="utf-8")
+
+
+def test_our_files_cell_reads_every_file_in_the_item_folder_only(tmp_path):
+    runs = tmp_path / "runs"
+    (runs / "item-a").mkdir(parents=True)
+    (runs / "item-a" / "report.md").write_text("x ZQX-4471-KLM y ZQX-4471-KLM", encoding="utf-8")
+    (runs / "item-a" / "audit.jsonl").write_text('{"q": "ZQX-4471-KLM"}', encoding="utf-8")
+    (runs / "item-b").mkdir()
+    (runs / "item-b" / "report.md").write_text("ZQX-4471-KLM", encoding="utf-8")
+    row = tp.Row(rel="a.txt", sha="x", tokens={"ZQX-4471-KLM"}, item_id="item-a")
+    assert tp.ours_cell(row, runs) == "3 (report.md 2, audit.jsonl 1)"
+    assert tp.ours_cell(tp.Row("b.txt", "y", set(), item_id="item-a"), runs) == "0"
+    assert tp.ours_cell(tp.Row("c.txt", "z", {"ZQX-4471-KLM"}), runs) == "?"  # no report: nothing to read

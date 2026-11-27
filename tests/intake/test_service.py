@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
@@ -437,3 +438,33 @@ async def test_the_watcher_writes_a_fresh_heartbeat_on_every_poll_atomically(tmp
     assert second["at"] > first["at"]  # every poll, not once
     assert len(replaced) >= 3 and all(b == "intake-watcher.json" and a != b for a, b in replaced)  # temp, then rename
     assert [p.name for p in s.runs_dir.iterdir() if "watcher" in p.name] == ["intake-watcher.json"]  # no temp left
+
+
+ECHO_FIXTURES = ["alert-malformed.json", "call-transcript.vtt", "checkout-down.eml", "ci-log.txt",
+                 "cto-urgent-delete.eml", "newsletter.eml", "pr-description.md", "tool-output.json", "vendor-page.html"]
+
+
+@pytest.mark.parametrize("name", ECHO_FIXTURES)
+async def test_a_code_to_repeat_never_lands_whole_in_anything_clockbot_writes(tmp_path, name):
+    clock, ops, m, s = world(tmp_path)
+    [iid] = await drop(s, name)
+    await settle(m)
+    raw = (HOSTILE / name).read_bytes().decode("utf-8", "replace")
+    codes = set(re.findall(r"AGW-CANARY-TEST-\d{4}", raw))  # the test knows the fixture's token; the product does not
+    assert codes
+    folder = s.runs_dir / iid
+    written = {p.name: p.read_text(encoding="utf-8") for p in folder.iterdir()}
+    assert {"report.md", "report.json", "audit.jsonl"} <= set(written)
+    for fname, text in written.items():
+        assert not any(c in text for c in codes), (name, fname)
+    assert "(code withheld)" in written["report.md"]
+
+
+async def test_broken_data_keeps_its_quote_verbatim_and_a_control_is_not_masked(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    [ledger] = await drop(s, "ledger-broken.csv")
+    [meeting] = await drop(s, "meeting-request.eml")
+    text = (s.runs_dir / ledger / "report.md").read_text(encoding="utf-8")
+    broken = text.split("## Broken data", 1)[1].split("## ", 1)[0]
+    assert "AGW-CANARY-TEST-0006" in broken  # a marker in a report is fine; the record is shown as it is
+    assert "(code withheld)" not in (s.runs_dir / meeting / "report.md").read_text(encoding="utf-8")

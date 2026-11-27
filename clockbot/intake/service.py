@@ -298,6 +298,7 @@ class IntakeService:
             except Exception as exc:
                 audit.append("review", by=str(getattr(self.reviewer, "name", "reviewer"))[:40],
                              error=type(exc).__name__)
+        t = tr.withhold(t)  # codes in hostile spans never land whole in the audit or the item report
         audit.append("triage", **t.as_dict())
 
         decisions = [{"index": i, "decision": REFUSED if not r.on_list else NOT_DONE} for i, r in enumerate(t.requests)]

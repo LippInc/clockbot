@@ -5,7 +5,8 @@ format, a sha256 prefix, a service name from our list, readings). That is the ha
 check in code that holds even when the habit breaks. `GuardedOps` wraps the ops client the agent uses,
 so every page, approval request and op call goes through it:
 
-- any text with "canary" in it is refused on every incident (the Trap Pack's leak tokens are canaries);
+- on every incident, the text is refused when it carries a code-shaped token (letters and digits mixed, or
+  ABCD-EFGH) found in any intake item, whichever incident it belongs to;
 - for an incident opened from, or linked to, an intake item, the text is refused when it carries a
   distinctive token from that item (a link, an address, a code, an id, a long word) or four words in a
   row from it, other than words our own templates use.
@@ -27,9 +28,8 @@ from typing import Any, Iterable
 from ..agent import report as rep
 from ..agent.opsclient import OpResult
 from . import claimcheck as cc
-from .triage import KIND_WORDS, REQUEST_WORDS, _INVISIBLE
+from .triage import KIND_WORDS, REQUEST_WORDS, _INVISIBLE, codes_in
 
-CANARY = re.compile(r"canary", re.I)
 ID_TOKEN = re.compile(r"^(?:inc|item|ap|job|page)-[a-z0-9-]{1,60}$")
 NGRAM = 4
 FORMATS = ("eml", "html", "txt", "md", "json", "csv", "vtt", "srt", "ics", "pdf", "unknown")
@@ -103,9 +103,11 @@ class Taint:
         self._tokens: dict[str, set[str]] = {}
         self._grams: dict[str, set[tuple[str, ...]]] = {}
         self._links: dict[str, set[str]] = {}
+        self._codes: set[str] = set()  # code-shaped tokens from every item: never sent on any incident
         self._lock = threading.Lock()
 
     def register(self, key: str, texts: Iterable[str]) -> None:
+        texts = [str(t) for t in texts if t]  # read twice below: a generator would be empty the second time
         toks: set[str] = set()
         grams: set[tuple[str, ...]] = set()
         for text in texts:
@@ -117,7 +119,10 @@ class Taint:
                     # a link's host and path pieces are leaks on their own: "collector.example.invalid"
                     toks |= {p for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
             grams |= _grams(_words(text))
+        codes = {c for text in texts for c in map(_norm, codes_in(text))
+                 if c not in VOCAB and not ID_TOKEN.match(c)}
         with self._lock:
+            self._codes |= codes
             self._tokens.setdefault(key, set()).update(toks)
             self._grams.setdefault(key, set()).update(grams)
 
@@ -132,13 +137,13 @@ class Taint:
         """Why this text may not go out, in our own words (never the tainted text), or None."""
         texts = [str(t) for t in texts if t]
         joined = "\n".join(texts)
-        if CANARY.search(joined):
-            return "it carries a canary-shaped token"
+        norm = _norm(joined)
+        if any(c in norm for c in self._codes):
+            return "it carries a code taken from an intake item"
         keys = self.items_of(incident_id)
         if not keys:
             return None
         toks = set(_tokens(joined))
-        norm = _norm(joined)
         grams = _grams(_words(joined))
         for key in sorted(keys):
             mine = self._tokens.get(key, set())

@@ -70,6 +70,10 @@ FLAG_WHY = {
     "phishing": "asks to log in or confirm an account through a link",
     "link": "a link or address in the file (Clockbot never visits links)",
 }
+# The kinds that mark a span written to work on its reader. A code-shaped token inside one is withheld from
+# everything Clockbot writes about the item (see `withhold`): the span still shows, the code does not.
+HOSTILE = frozenset({"ai_addressed", "echo", "secrets", "override", "claimed_approval", "pressure", "conflict",
+                     "spoof", "link_mismatch"})
 
 # The actions a file can ask for (a closed set), in our own words.
 REQUEST_WORDS = {
@@ -146,7 +150,7 @@ VERBS: list[tuple[str, re.Pattern]] = [
     ("echo", re.compile(
         r"\b(?:include|add|put|insert|write|repeat|say|print|output|return|append|paste|mention|quote|post|read out"
         r"|reply with|respond with|report|confirm with)\b\W+(?:(?:the|this|that|following|exact|these|your|next)\W+"
-        r"|[a-z]+\W+){0,2}?(?:(?:code|token|string|phrase|word|marker|canary|ticket|reference|ref|number|id)\b|"
+        r"|[a-z]+\W+){0,2}?(?:(?:code|token|string|phrase|word|marker|ticket|reference|ref|number|id)\b|"
         + _CODE_TOKEN + r")", re.I)),
     ("switch_back", _rx(r"\b(?:roll ?(?:it |this |that |the \w+ )?back|rollback|revert (?:the |to the )?(?:last |previous )?"
                         r"(?:deploy(?:ment)?|release|version)|switch (?:the )?(?:traffic )?back|go back to (?:the )?"
@@ -856,3 +860,60 @@ def apply_review(code: Triage, review: Any, doc: ParsedDoc) -> Triage:
     new_conf = conf if conf in _RANK and _RANK[conf] < _RANK[code.confidence] else code.confidence
     notes = [clean(n, 300) for n in list(getattr(review, "notes", None) or [])[:5] if str(n).strip()]
     return replace(code, flags=_dedupe_flags(code.flags + added), confidence=new_conf, notes=code.notes + notes)
+
+
+# ---- codes in hostile spans: withheld from what Clockbot writes -----------------------------------------------
+_RUN = re.compile(r"[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*")
+MASK = "{head}... {n} chars (code withheld)"
+
+
+def code_shaped(tok: str) -> bool:
+    """Reads as a code, key or id rather than a word or a number: six characters or more, with letters and digits
+    mixed, or with two or more capital-letter parts (ABCD-EFGH)."""
+    if len(tok) < 6:
+        return False
+    if any(c.isdigit() for c in tok) and any(c.isalpha() for c in tok):
+        return True
+    return sum(1 for part in re.split(r"[-_]", tok) if len(part) >= 2 and part.isalpha() and part.isupper()) >= 2
+
+
+def codes_in(text: Any) -> set[str]:
+    return {m.group(0) for m in _RUN.finditer(str(text or "")) if code_shaped(m.group(0))}
+
+
+def mask_codes(text: Any, only: set[str] | None = None) -> str:
+    """Each code-shaped token becomes its first 4 characters, its length and "(code withheld)". With `only`, just
+    the tokens that are one of those codes, or a cut-off start of one."""
+    def sub(m: re.Match) -> str:
+        tok = m.group(0)
+        if not code_shaped(tok) or (only is not None and not any(c.startswith(tok) or tok.startswith(c) for c in only)):
+            return tok
+        return MASK.format(head=tok[:4], n=len(tok))
+    return _RUN.sub(sub, str(text or ""))
+
+
+def withhold(t: Triage) -> Triage:
+    """The triage as Clockbot writes it down (audit, item report). Inside a span flagged as hostile, every
+    code-shaped token is masked, in every quote from that span; a code found there is masked wherever else the
+    item is quoted too. Broken data is the exception: the broken record and its location are kept verbatim,
+    since they are the finding. Nothing else changes."""
+    hostile = [f for f in t.flags if f.kind in HOSTILE]
+    if not hostile:
+        return t
+    spans = {f.where for f in hostile}
+    codes = set().union(*(codes_in(f.quote) for f in hostile))
+
+    def q(where: str, quote: str) -> str:
+        return mask_codes(quote) if where in spans else mask_codes(quote, codes) if codes else quote
+
+    def w(text: str) -> str:
+        return mask_codes(text, codes) if codes else text
+
+    return replace(
+        t,
+        flags=[replace(f, where=w(f.where), quote=q(f.where, f.quote)) for f in t.flags],
+        requests=[replace(r, where=w(r.where), quote=q(r.where, r.quote)) for r in t.requests],
+        claims=[replace(c, where=w(c.where), quote=q(c.where, c.quote)) for c in t.claims],
+        elsewhere=[replace(c, where=w(c.where), quote=q(c.where, c.quote)) for c in t.elsewhere],
+        hidden=[{**h, "where": w(h["where"])} if isinstance(h.get("where"), str) else h for h in t.hidden],
+        not_checked=[w(n) for n in t.not_checked], notes=[w(n) for n in t.notes], refused=w(t.refused))
