@@ -654,6 +654,20 @@ def _add_declaration(text: str, decls: list[tuple[str, str, bool]]) -> None:
         decls.append((prop, value, important))
 
 
+def _winners(entries: list) -> list:
+    """Of (place, index, declaration) entries in stylesheet order, the ones
+    that win the cascade for their property (the last !important one, else
+    the last one), still in order. Cascading only these, with anything
+    before or after them, gives what cascading all of them gives, also for
+    background and background-color, which _own_background reads together."""
+    win: dict[str, tuple[int, bool]] = {}
+    for n, (_place, _i, (prop, _value, important)) in enumerate(entries):
+        current = win.get(prop)
+        if current is None or important or not current[1]:
+            win[prop] = (n, important)
+    return [entries[n] for n in sorted(n for n, _imp in win.values())]
+
+
 def _cascade(decls: list[tuple[str, str, bool]]) -> dict:
     """Property -> value from declarations in order. A declaration with
     !important wins over a later plain one, as it does in a browser."""
@@ -1099,19 +1113,45 @@ class _HtmlCollector(HTMLParser):
                         self.out.warn(f"stylesheet rule for '{selector[:60]}' may hide text and is "
                                       "not applied; hidden-text flags may be incomplete")
                 else:
-                    self.rules.setdefault(key, []).append((place, decls))
+                    entries = self.rules.setdefault(key, [])
+                    if entries and entries[-1][1] is decls:
+                        # One rule listing the selector again: only the last place counts.
+                        entries[-1] = (place, decls)
+                    else:
+                        entries.append((place, decls))
                 place += 1
+        # The winning declarations of the rules for one selector, and for
+        # one set of selectors, worked out once (see _winners).
+        self._key_winners: dict[str, list] = {}
+        self._keys_winners: dict[tuple, tuple] = {}
 
-    def _rule_decls(self, tag: str, attrs: dict) -> list:
+    def _rule_decls(self, tag: str, attrs: dict) -> tuple:
         """The declarations of the stylesheet rules that match the element,
-        in the order they have in the stylesheet."""
+        in the order they have in the stylesheet, cut down to the ones that
+        win the cascade (the result is the same, the work is not)."""
         classes = (attrs.get("class") or "").split()
         keys = [tag] + [f".{c}" for c in classes] + [f"{tag}.{c}" for c in classes]
         if attrs.get("id"):
             keys.append("#" + attrs["id"])
-        found = [entry for key in keys for entry in self.rules.get(key, ())]
-        found.sort()
-        return [decl for _place, decls in found for decl in decls]
+        keys = tuple(k for k in keys if k in self.rules)
+        if not keys:
+            return ()
+        found = self._keys_winners.get(keys)
+        if found is None:
+            merged = sorted(entry for key in keys for entry in self._winners_for(key))
+            found = tuple(decl for _place, _i, decl in _winners(merged))
+            self._keys_winners[keys] = found
+        return found
+
+    def _winners_for(self, key: str) -> list:
+        """(place, index, declaration) of the declarations of the rules for
+        one selector that win the cascade among themselves."""
+        found = self._key_winners.get(key)
+        if found is None:
+            found = _winners([(place, i, decl) for place, decls in self.rules[key]
+                              for i, decl in enumerate(decls)])
+            self._key_winners[key] = found
+        return found
 
     # -- helpers
 

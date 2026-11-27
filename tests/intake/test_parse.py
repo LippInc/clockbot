@@ -1756,3 +1756,26 @@ def test_rv_34_a_long_selector_list_reads_its_declarations_once():
     assert doc.ok, doc.refused
     assert secs < 3, f"took {secs:.1f}s"
     visible(doc, "shown")
+
+
+def test_rv_35_matching_rules_are_worked_out_once_per_set_of_selectors():
+    cases = [
+        ("many-decls.html", "<style>p{" + "color:red;" * 8000 + "}</style>" + "<p>" * 20000 + "end"),
+        ("many-rules.html", "<style>" + "p{color:red}" * 8000 + "</style>" + "<p>x</p>" * 8000),
+        ("long-list.html", "<style>" + "a," * 4000 + "a{" + "color:red;" * 4000 + "}</style><a>link text</a>"),
+    ]
+    for name, data in cases:
+        secs, doc = seconds(name, data.encode())
+        assert doc.ok, (name, doc.refused)
+        assert secs < 3, f"{name} took {secs:.1f}s"
+    # The rules still combine as a cascade does.
+    doc = parse_bytes("order.html", b"<style>p{color:#fff} p{color:#000} .w{color:#fff}</style>"
+                                    b"<p>dark text</p><p class=w>secret</p>")
+    visible(doc, "dark text")
+    all_hidden(doc, "secret")
+    all_hidden(parse_bytes("imp.html", b"<style>p{color:#fff !important} p{color:#000}</style><p>secret</p>"),
+               "secret")
+    raw = b"<style>p{background:#000} p{background-color:#fff}</style><p style='color:#fff'>secret</p>"
+    all_hidden(parse_bytes("bgpair.html", raw), "secret")
+    raw = b"<style>p{background-color:#fff} p{background:#000}</style><p style='color:#fff'>shown</p>"
+    visible(parse_bytes("bgpair2.html", raw), "shown")
