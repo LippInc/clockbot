@@ -37,7 +37,7 @@ Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or 
 | Action checker | Second look at any mutating action, quarantined from untrusted text | [TBD: file] |
 | Ops API | Executes operations, enforces its own limits, holds the kill switch | [`clockbot/opsapi/`](clockbot/opsapi/) |
 | Verifier and reporter | Checks recovery on the metric, writes the report from the audit log | [`clockbot/agent/verifier.py`](clockbot/agent/verifier.py), [`clockbot/agent/report.py`](clockbot/agent/report.py); the incident runner is [`clockbot/agent/incident.py`](clockbot/agent/incident.py) |
-| Dashboard | Live view, approvals, kill button | [TBD: file] |
+| Dashboard | Live view, approvals, kill button | [`clockbot/dashboard/app.py`](clockbot/dashboard/app.py) (thin API in front of the ops API and the agent, no key or token of its own), [`clockbot/dashboard/static/`](clockbot/dashboard/static/) (the page) |
 | Grader | Independent verdict after each run, on the chaos network, never visible to the agent | [`harness/verdict.py`](harness/verdict.py) (the judge), [`harness/world.py`](harness/world.py) (its own read of the real state), [`harness/run.py`](harness/run.py) (break, wait, judge), [`harness/scoreboard.py`](harness/scoreboard.py); expected outcomes in [`harness/truth.yaml`](harness/truth.yaml) |
 
 ## Tools and permissions
