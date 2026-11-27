@@ -23,8 +23,9 @@ an input when the input is hidden (type hidden, its own style or an ancestor's).
 The tree is built as a browser builds it where it changes what inherits a
 hiding style: a block start tag closes an open p, a new list item, row or
 cell closes the previous one, an end tag inside a table cell does not close
-an element outside it, and an end tag for an inline element does not close a
-block opened inside it.
+an element outside it, an end tag for an inline element does not close a
+block opened inside it, and a formatting element (b, font, ...) closed by
+anything but its own end tag is opened again around the text after it.
 A markdown paragraph keeps only the text a rendered view shows: tags,
 comments and the text of hidden html are taken out of it, and the words in
 a tag's attributes come back as hidden text.
@@ -53,6 +54,7 @@ are stripped and counted in one warning per document.
 from __future__ import annotations
 
 import csv
+import functools
 import hashlib
 import io
 import json
@@ -577,7 +579,14 @@ def _valid_font_size(value: str) -> bool:
     return m.group(2) is not None or float(m.group(1)) == 0
 
 
-def _declarations(raw: str) -> list[tuple[str, str, bool]]:
+@functools.lru_cache(maxsize=4096)
+def _declarations(raw: str) -> tuple[tuple[str, str, bool], ...]:
+    """The declarations of a style attribute or a rule, read once per text
+    (mail repeats the same style on many elements)."""
+    return tuple(_read_declarations(raw))
+
+
+def _read_declarations(raw: str) -> list[tuple[str, str, bool]]:
     """The declarations of a style attribute or a rule, in order, each as
     (property, value, important): property and value lowercased, spaces removed.
 
@@ -839,6 +848,25 @@ _IMPLIED_END = {
     "option": (("option",), ()),
     "optgroup": (("optgroup",), ("select",)),
 }
+# Formatting elements: one closed by anything but its own end tag is opened
+# again, with the same attributes, around the text that follows, as a browser
+# does ("reconstruct the active formatting elements").
+_FORMATTING_TAGS = frozenset({
+    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong",
+    "tt", "u",
+})
+# These start afresh: formatting from outside them is not carried in.
+_FORMATTING_MARKERS = frozenset({"applet", "object", "marquee", "template", "td", "th", "caption"})
+# Start tags that do not carry formatting on; text and every other start tag do.
+_NO_RECONSTRUCT = _P_CLOSERS | frozenset({
+    "dd", "dt", "li", "table", "hr", "textarea", "iframe", "noembed", "noframes", "noscript",
+    "plaintext", "html", "body", "head", "frameset", "frame", "title", "style", "script",
+    "meta", "link", "base", "basefont", "bgsound", "template", "caption", "col", "colgroup",
+    "tbody", "thead", "tfoot", "tr", "td", "th",
+})
+# How many formatting elements are remembered per cell; past this the
+# oldest is forgotten, with a warning.
+_MAX_FORMATTING = 32
 # The same for the parts of a table, which reach across the cells of one table.
 _TABLE_PARTS = {
     "tr": (("tr",), ("table",)),
@@ -875,6 +903,7 @@ class _Frame:
     form_method = "get"
     run_below = None  # the open tags above the scope boundary this element is
     inline_below = None  # the inline elements open above this block element
+    is_open = False  # on the stack of open elements
 
     @property
     def hidden(self) -> str:
@@ -990,8 +1019,14 @@ class _HtmlCollector(HTMLParser):
         # it is text, and whether that text is shown: (position, is text, shown).
         self._events: list[tuple[tuple[int, int], bool, bool]] | None = [] if markdown else None
         self._root = _Frame("body", (), None, 16.0, {})
+        self._root.is_open = True
         # The open elements, the root of the document at the bottom.
         self._stack: list[_Frame] = [self._root]
+        # The formatting elements a browser would open again around later
+        # text: [frame, tag, attributes], and None where a cell or the like
+        # starts afresh.
+        self._active: list = []
+        self._formatting_warned = False
         # How many open elements carry each tag name, so an end tag for an
         # element that is not open is dropped without a walk down the stack.
         # The same for the elements inside the current scope (a cell, a
@@ -1033,6 +1068,7 @@ class _HtmlCollector(HTMLParser):
 
     def _push(self, frame: _Frame) -> None:
         tag = frame.tag
+        frame.is_open = True
         self._stack.append(frame)
         self._open[tag] = self._open.get(tag, 0) + 1
         if tag in _SCOPE_STOP:
@@ -1049,8 +1085,13 @@ class _HtmlCollector(HTMLParser):
 
     def _pop(self) -> _Frame:
         frame = self._stack.pop()
+        frame.is_open = False
         tag = frame.tag
         self._open[tag] -= 1
+        if tag in _FORMATTING_MARKERS:
+            # Formatting from inside a cell does not reach past it.
+            while self._active and self._active.pop() is not None:
+                pass
         if frame.run_below is not None:
             self._scope, self._inline = frame.run_below
         elif tag in _SPECIAL_TAGS:
@@ -1094,14 +1135,14 @@ class _HtmlCollector(HTMLParser):
                 "fields": frame.form_fields,
             })
 
-    def _pop_until(self, names: tuple) -> None:
+    def _pop_until(self, names: tuple) -> _Frame:
         """End elements from the top of the stack until one named in names
-        has ended, and every element opened inside them."""
+        has ended, and every element opened inside them. Returns that one."""
         while True:
             frame = self._pop()
             self._flush_frame(frame, self._current())
             if frame.tag in names:
-                return
+                return frame
 
     def _close(self, tag: str) -> None:
         """Do what an end tag does. It ends the nearest open element named
@@ -1109,7 +1150,14 @@ class _HtmlCollector(HTMLParser):
         none: also when it lies outside the current scope (an end tag inside
         a cell never closes the table), or when it names an inline element
         and a block element was opened inside it. The root of the document
-        is never ended."""
+        is never ended.
+
+        A formatting element that is no longer open is only forgotten, so it
+        is not opened again around later text."""
+        entry = self._formatting_entry(tag) if tag in _FORMATTING_TAGS else None
+        if entry is not None and not self._active[entry][0].is_open:
+            del self._active[entry]
+            return
         if tag in _SCOPE_STOP:
             if not self._open.get(tag):
                 return
@@ -1118,7 +1166,56 @@ class _HtmlCollector(HTMLParser):
                 return
         elif not self._inline.get(tag):
             return
-        self._pop_until((tag,))
+        frame = self._pop_until((tag,))
+        if entry is not None and self._active[entry][0] is frame:
+            del self._active[entry]
+
+    def _formatting_entry(self, tag: str) -> int | None:
+        """Where the newest formatting element named tag sits in the list of
+        active ones, looking no further back than the last cell start."""
+        act = self._active
+        for i in range(len(act) - 1, -1, -1):
+            if act[i] is None:
+                return None
+            if act[i][1] == tag:
+                return i
+        return None
+
+    def _remember_formatting(self, frame: _Frame, attrs) -> None:
+        """Add a formatting element to the active list. Of three alike (same
+        tag and attributes) since the last cell start the oldest is dropped,
+        as a browser does; past _MAX_FORMATTING the oldest is forgotten."""
+        act = self._active
+        key = (frame.tag, attrs)
+        alike = []
+        start = len(act)
+        while start and act[start - 1] is not None:
+            start -= 1
+            if (act[start][1], act[start][2]) == key:
+                alike.append(start)
+        if len(alike) >= 3:
+            del act[alike[-1]]
+        if len(act) - start >= _MAX_FORMATTING:
+            del act[start]
+            if not self._formatting_warned:
+                self._formatting_warned = True
+                self.out.warn(f"more than {_MAX_FORMATTING} formatting elements are open at once; "
+                              "hidden-text flags may be incomplete")
+        act.append([frame, frame.tag, attrs])
+
+    def _reconstruct(self) -> None:
+        """Open again every formatting element that was closed by something
+        other than its own end tag, inside the current element, as a browser
+        does before it inserts text or most elements."""
+        act = self._active
+        if not act or act[-1] is None or act[-1][0].is_open:
+            return
+        i = len(act) - 1
+        while i and act[i - 1] is not None and not act[i - 1][0].is_open:
+            i -= 1
+        for j in range(i, len(act)):
+            _old, tag, attrs = act[j]
+            act[j] = [self._start(tag, list(attrs), again=True), tag, attrs]
 
     def _close_implied(self, names: tuple, stop: tuple) -> None:
         """End the nearest open element named in names, as a browser does
@@ -1189,32 +1286,41 @@ class _HtmlCollector(HTMLParser):
                 # words in its attributes come back as hidden text.
                 self.out.add(self.get_starttag_text() or "", f"html:{tag} tag", hidden=True,
                              why="html tag, not shown")
-        attrs = _first_attrs(attrs)
-        if tag == "meta":
-            name = (attrs.get("name") or "").strip().lower()
-            content = attrs.get("content") or ""
-            if name == "description":
-                self.meta["description"] = _collapse(content)
-            elif name:
-                self.meta.setdefault("meta_tags", {})[name] = content
-            return
-        if tag == "img" or tag == "area":
-            alt = (attrs.get("alt") or "").strip()
-            if alt:
-                self.out.add(alt, f"html:{tag} alt", hidden=True, why="alt attribute")
-        title_attr = (attrs.get("title") or "").strip()
-        if title_attr:
-            self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
-        if tag == "br":
-            self._current().parts.append(" ")
-            return
-        if tag not in _VOID_TAGS:
-            self._end_implied(tag)
-        if (tag == "link" and not self._linked_stylesheet
-                and "stylesheet" in (attrs.get("rel") or "").lower()):
-            self._linked_stylesheet = True
-            self.out.warn("a stylesheet is linked from the file and was not read; "
-                          "hidden-text flags may be incomplete")
+        self._start(tag, attrs)
+
+    def _start(self, tag: str, raw_attrs, again: bool = False) -> _Frame | None:
+        """Do what a start tag does. again is set when a browser opens a
+        formatting element a second time around later text: its attribute
+        text was reported the first time."""
+        attrs = _first_attrs(raw_attrs)
+        if not again:
+            if tag == "meta":
+                name = (attrs.get("name") or "").strip().lower()
+                content = attrs.get("content") or ""
+                if name == "description":
+                    self.meta["description"] = _collapse(content)
+                elif name:
+                    self.meta.setdefault("meta_tags", {})[name] = content
+                return None
+            if tag == "img" or tag == "area":
+                alt = (attrs.get("alt") or "").strip()
+                if alt:
+                    self.out.add(alt, f"html:{tag} alt", hidden=True, why="alt attribute")
+            title_attr = (attrs.get("title") or "").strip()
+            if title_attr:
+                self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
+            if tag not in _VOID_TAGS:
+                self._end_implied(tag)
+            if tag not in _NO_RECONSTRUCT:
+                self._reconstruct()
+            if tag == "br":
+                self._current().parts.append(" ")
+                return None
+            if (tag == "link" and not self._linked_stylesheet
+                    and "stylesheet" in (attrs.get("rel") or "").lower()):
+                self._linked_stylesheet = True
+                self.out.warn("a stylesheet is linked from the file and was not read; "
+                              "hidden-text flags may be incomplete")
         # Stylesheet rules come first, then the color of a font element and
         # bgcolor, still common in mail; an inline style wins over them all.
         rule_decls = self._rule_decls(tag, attrs) if self.rules else None
@@ -1278,6 +1384,11 @@ class _HtmlCollector(HTMLParser):
             frame.href = attrs.get("href")
         if tag not in _VOID_TAGS:
             self._push(frame)
+            if tag in _FORMATTING_TAGS and not again:
+                self._remember_formatting(frame, tuple(raw_attrs))
+            elif tag in _FORMATTING_MARKERS:
+                self._active.append(None)
+        return frame
 
     def handle_startendtag(self, tag: str, attrs) -> None:  # type: ignore[override]
         # Browsers ignore the slash on a non-void element: <div/> only opens
@@ -1293,6 +1404,7 @@ class _HtmlCollector(HTMLParser):
 
     def handle_data(self, data: str) -> None:
         if data:
+            self._reconstruct()
             frame = self._current()
             if self._events is not None:
                 self._event(True, shown=not frame.reasons)

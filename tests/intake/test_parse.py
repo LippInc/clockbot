@@ -1592,3 +1592,31 @@ def test_r2_21_calendar_text_is_never_dropped():
                             "description that continues on the next line</p>\n")
     doc = parse_bytes("same.ics", same.encode())
     visible(doc, "very long description")
+
+
+# --- 14: review of findings 1 to 13, one test per review finding -------------
+
+
+def all_hidden(doc: ParsedDoc, needle: str) -> None:
+    """Assert some segment holds needle and every segment that does is hidden."""
+    segs = [s for s in doc.segments if needle in s.text]
+    assert segs, f"no segment holds {needle!r}: {texts(doc)}"
+    shown = [s for s in segs if not s.hidden]
+    assert not shown, f"{needle!r} shown in {shown}"
+
+
+def test_rv_01_a_formatting_element_closed_early_carries_on_to_later_text():
+    for raw in (b'<p><b style="display:none">x<div>secret</div>',
+                b'<ul><li><b style="display:none">x<li>secret</ul>',
+                b'<p><font color="#ffffff">x<div>secret</div>',
+                b'<div><b style="display:none">x</div>secret',
+                b'<span><b style="display:none">x</span>secret'):
+        all_hidden(parse_bytes("fmt.html", raw), "secret")
+    # Closed by its own end tag it does not carry on, and a table cell starts afresh.
+    visible(parse_bytes("fmt-ok.html", b'<p><b style="display:none">x</b><div>shown</div>'), "shown")
+    visible(parse_bytes("fmt-ok2.html", b'<b style="display:none">x</b>after'), "after")
+    doc = parse_bytes("fmt-cell.html", b'<p><b style="display:none">x<table><tr><td>cell</td></tr></table>')
+    visible(doc, "cell")
+    # Many open formatting elements stay quick.
+    secs, doc = seconds("many-b.html", (b'<p><b style="display:none">x<div>y</div>' * 8000))
+    assert secs < 3 and not doc.refused, secs
