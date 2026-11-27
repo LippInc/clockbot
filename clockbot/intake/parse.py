@@ -4,6 +4,8 @@ Everything a parser returns is untrusted input for the on-call agent.
 The parser never follows a link, never fetches anything and never runs
 anything. It extracts all text, including text a rendered view would
 hide, and reports anything malformed as a warning instead of failing.
+No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
+and past MAX_WARNINGS the warnings are counted, not listed.
 """
 
 from __future__ import annotations
@@ -23,6 +25,8 @@ from pathlib import Path
 from zoneinfo import available_timezones
 
 MAX_SEGMENT_CHARS = 4000
+MAX_WARNINGS = 50
+MAX_HEADER_CHARS = 100
 
 SUPPORTED_EXTENSIONS = {
     ".eml",
@@ -59,11 +63,16 @@ class ParsedDoc:
 
 
 class _Out:
-    """Collects segments and warnings for one parse run."""
+    """Collects segments and warnings for one parse run.
+
+    A file is untrusted, so it cannot flood the reader with warnings: the
+    first MAX_WARNINGS are kept and the rest are counted in one last line.
+    """
 
     def __init__(self) -> None:
         self.segments: list[Segment] = []
         self.warnings: list[str] = []
+        self._dropped = 0
 
     def add(self, text: str, where: str, hidden: bool = False, why: str = "",
             keep_newlines: bool = False) -> None:
@@ -72,13 +81,32 @@ class _Out:
             return
         if len(t) > MAX_SEGMENT_CHARS:
             t = t[:MAX_SEGMENT_CHARS]
-            self.warnings.append(
-                f"segment from {where} is longer than {MAX_SEGMENT_CHARS} characters and was cut"
-            )
+            self.warn(f"segment from {where} is longer than {MAX_SEGMENT_CHARS} characters and was cut")
         self.segments.append(Segment(text=t, where=where, hidden=hidden, why_hidden=why))
 
     def warn(self, message: str) -> None:
-        self.warnings.append(message)
+        if len(self.warnings) < MAX_WARNINGS:
+            self.warnings.append(message)
+        else:
+            self.count_dropped(1)
+
+    def count_dropped(self, count: int) -> None:
+        """Count warnings left out, in one line at the end of the list."""
+        if not count:
+            return
+        self._dropped += count
+        line = ("1 more warning left out" if self._dropped == 1
+                else f"{self._dropped} more warnings left out")
+        if len(self.warnings) > MAX_WARNINGS:
+            self.warnings[-1] = line
+        else:
+            self.warnings.append(line)
+
+    def take_warnings(self, other: "_Out") -> None:
+        """Add the warnings of a sub-part (an html part or an attachment) under the same cap."""
+        for w in other.warnings[:MAX_WARNINGS]:
+            self.warn(w)
+        self.count_dropped(other._dropped)
 
 
 def _collapse(text: str, keep_newlines: bool = False) -> str:
@@ -179,6 +207,21 @@ def _norm_color(value: str) -> str:
     return v
 
 
+def _is_transparent(value: str) -> bool:
+    """True for `transparent` and for an rgba color whose alpha is zero."""
+    v = re.sub(r"\s+", "", (value or "")).lower()
+    if v.startswith("transparent"):
+        return True
+    m = re.fullmatch(r"rgba\(\d+,\d+,\d+,(?:0(?:\.0*)?|\.0+)\)", v)
+    return bool(m)
+
+
+def _own_bg(style: dict) -> str:
+    """The element's own background color, empty when it sets none or a transparent one."""
+    bg = style.get("background") or style.get("background-color") or ""
+    return "" if _is_transparent(bg) else bg
+
+
 def _is_whiteish(value: str) -> bool:
     rgb = _color_rgb(value)
     return rgb is not None and all(c >= 250 for c in rgb)
@@ -197,15 +240,28 @@ def _same_color(a: str, b: str) -> bool:
 
 
 def _parse_style(raw: str) -> dict:
+    """Split a style attribute into property -> value, lowercased, spaces removed.
+
+    Css comments are dropped. A trailing !important is cut from the value.
+    It still decides between two declarations of the same property, as it
+    does in a browser: a declaration that has it wins over a later plain one.
+    """
     out: dict = {}
-    for part in (raw or "").split(";"):
+    forced: set = set()
+    no_comments = re.sub(r"/\*.*?\*/", "", raw or "", flags=re.DOTALL)
+    for part in no_comments.split(";"):
         if ":" not in part:
             continue
         k, v = part.split(":", 1)
         k = k.strip().lower()
         v = re.sub(r"\s+", "", v).lower()
-        if k and v:
+        important = v.endswith("!important")
+        if important:
+            v = v[: -len("!important")]
+        if k and v and (important or k not in forced):
             out[k] = v
+            if important:
+                forced.add(k)
     return out
 
 
@@ -231,16 +287,41 @@ _MEDIA_TAGS = {"img", "area"}
 
 
 class _Frame:
-    __slots__ = ("tag", "style", "hidden", "bg", "buf", "href", "form_fields")
+    __slots__ = ("tag", "style", "hidden", "bg", "inherited", "buf", "href", "form_fields")
 
-    def __init__(self, tag: str, style: dict, hidden: str | None, bg: str | None):
+    def __init__(self, tag: str, style: dict, hidden: str | None, bg: str | None,
+                 eff: dict | None = None):
         self.tag = tag
         self.style = style
         self.hidden = hidden
         self.bg = bg
+        eff = eff or {}
+        self.inherited = {p: eff[p] for p in _INHERITED_PROPS if p in eff}
         self.buf: list[str] = []
         self.href: str | None = None
         self.form_fields: list[str] | None = None
+
+
+# Reasons that come from a property a child can reset (white or transparent
+# text, font size 0, visibility). They are worked out per element. Every
+# other reason hides all descendants, whatever the descendant sets itself.
+_PROPERTY_REASONS = frozenset({
+    "white text on white", "text color matches background", "transparent text",
+    "font-size 0", "visibility:hidden",
+})
+_INHERITED_PROPS = ("color", "font-size", "visibility")
+_SAME_AS_PARENT = {"inherit", "unset", "revert", "currentcolor"}
+
+
+def _effective_style(parent_inherited: dict, style: dict) -> dict:
+    """The style as it applies on one element: its own declarations, and for
+    color, font-size and visibility the parent's value when the element has
+    none of its own or says inherit."""
+    eff = dict(style)
+    for prop in _INHERITED_PROPS:
+        if (prop not in eff or eff[prop] in _SAME_AS_PARENT) and prop in parent_inherited:
+            eff[prop] = parent_inherited[prop]
+    return eff
 
 
 def _own_hidden_reason(style: dict, attrs: dict, parent_bg: str | None) -> str | None:
@@ -267,8 +348,9 @@ def _own_hidden_reason(style: dict, attrs: dict, parent_bg: str | None) -> str |
             return "positioned off screen"
     color = style.get("color")
     if color:
-        own_bg = style.get("background") or style.get("background-color") or ""
-        bgs = [b for b in (own_bg, parent_bg) if b]
+        if _is_transparent(color):
+            return "transparent text"
+        bgs = [b for b in (_own_bg(style), parent_bg) if b]
         for b in bgs:
             if _same_color(color, b):
                 return "text color matches background"
@@ -304,8 +386,12 @@ class _HtmlCollector(HTMLParser):
             self.meta["title"] = _collapse(text)
         elif frame.tag in _BLOCK_TAGS or frame is self._root:
             self.out.add(text, where)
-        elif text.strip() and self._stack:
+        elif text.strip() and self._stack and not self._stack[-1].hidden:
             self._stack[-1].buf.extend([text, " "])
+        elif text.strip():
+            # Visible inline text inside a hidden block: it must not take
+            # the block's hidden flag, so it stands as its own segment.
+            self.out.add(text, where)
         if frame.tag == "a" and frame.href:
             if len(self.links) < 100:
                 self.links.append({"text": _collapse(text), "href": frame.href})
@@ -336,6 +422,13 @@ class _HtmlCollector(HTMLParser):
         title_attr = (attrs.get("title") or "").strip()
         if title_attr:
             self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
+        if tag == "input":
+            # A hidden input's value is text a rendered page never shows.
+            value = (attrs.get("value") or "").strip()
+            if value:
+                is_hidden = (attrs.get("type") or "").strip().lower() == "hidden"
+                self.out.add(value, "html:input value", hidden=is_hidden,
+                             why="hidden input" if is_hidden else "")
         if tag == "input" or tag == "textarea" or tag == "select":
             name = attrs.get("name") or ""
             for frame in reversed(self._stack):
@@ -348,13 +441,15 @@ class _HtmlCollector(HTMLParser):
             return
         parent = self._current()
         parent_bg = parent.bg
+        eff = _effective_style(parent.inherited, style)
         if tag in _SKIP_TEXT_TAGS:
             hidden = f"{tag} tag"
         else:
-            hidden = parent.hidden or _own_hidden_reason(style, attrs, parent_bg)
-        own_bg = style.get("background") or style.get("background-color") or ""
+            base = parent.hidden if parent.hidden not in _PROPERTY_REASONS else None
+            hidden = base or _own_hidden_reason(eff, attrs, parent_bg)
+        own_bg = _own_bg(style)
         bg = _norm_color(own_bg) if own_bg else parent_bg
-        frame = _Frame(tag, style, hidden, bg)
+        frame = _Frame(tag, style, hidden, bg, eff)
         if tag == "a":
             frame.href = attrs.get("href")
         if tag == "form":
@@ -399,7 +494,7 @@ def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
         out.warn("html markup did not fully parse; extracted what was readable")
     for seg in collector.out.segments:
         out.add(seg.text, seg.where, hidden=seg.hidden, why=seg.why_hidden)
-    out.warnings.extend(collector.out.warnings)
+    out.take_warnings(collector.out)
     meta = dict(collector.meta)
     if collector.links:
         meta["links"] = collector.links
@@ -618,9 +713,18 @@ def _is_real_date(value: str) -> bool:
     return False
 
 
+_DECIMAL_COMMA = re.compile(r"^-?\d+,\d{1,2}$")
+
+
 def _as_float(value: str):
+    """Read a number. One comma followed by one or two digits and no dot is
+    a decimal comma (10,50 is 10.5); any other comma is a thousands separator.
+    """
+    v = value.strip()
+    if _DECIMAL_COMMA.match(v):
+        v = v.replace(",", ".")
     try:
-        return float(value.strip().replace(",", ""))
+        return float(v.replace(",", ""))
     except ValueError:
         return None
 
@@ -678,38 +782,71 @@ def _check_csv_row(header: list[str], row: list[str], raw_line: str, n: int,
                     col_sums[i][1] += 1
 
 
+_CSV_PROBE = "\x02probe\x02"
+
+
+def _csv_row_is_closed(raw: list[str], row: list[str], delim: str) -> bool:
+    """True when the lines a row was read from hold that one row and nothing open.
+
+    A quote left open takes everything after it into its field, so a probe
+    line is appended: a complete row leaves it standing as a record of its
+    own, an open quote pulls it into the last field.
+    """
+    text = "\n".join(raw) + "\n" + _CSV_PROBE + "\n"
+    try:
+        return list(csv.reader(io.StringIO(text), delimiter=delim)) == [row, [_CSV_PROBE]]
+    except csv.Error:
+        return False
+
+
+def _csv_header(line: str, delim: str, out: _Out) -> list[str]:
+    """The header cells, each cut short so one long cell cannot drown every row."""
+    try:
+        header = next(csv.reader([line], delimiter=delim), [])
+    except csv.Error:
+        # A header field over the reader's size limit: split by delimiter instead.
+        out.warn("header line could not be read as csv, split by delimiter instead")
+        header = line.split(delim)
+    if any(len(c) > MAX_HEADER_CHARS for c in header):
+        out.warn(f"a header cell is longer than {MAX_HEADER_CHARS} characters and was cut")
+        header = [c[:MAX_HEADER_CHARS] for c in header]
+    return header
+
+
 def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
     lines = text.split("\n")
     header_line = lines[0] if lines else ""
     delim = _detect_delimiter(header_line)
-    header = next(csv.reader([header_line], delimiter=delim))
+    header = _csv_header(header_line, delim, out)
     meta: dict = {"delimiter": delim, "header": header, "rows": 0}
     first_col_seen: dict = {}
     col_sums: dict = {}
-    reader = csv.reader(io.StringIO("\n".join(lines[1:])), delimiter=delim)
     n = 0
-    prev_line = 0
+    last_end = 0  # index in lines of the last line of the last row read
     fallback_from: int | None = None
-    while True:
-        try:
-            row = next(reader)
-        except StopIteration:
-            break
-        n += 1
-        out.add(_row_segment_text(header, row), f"row {n}")
-        start_line = prev_line + 1
-        end_line = reader.line_num
-        prev_line = end_line
-        raw_line = lines[start_line] if start_line < len(lines) else ""
-        if any("\n" in f for f in row):
-            span = "\n".join(lines[start_line - 1:end_line])
-            if span.count('"') % 2 == 1:
-                out.warn(f"row {n} has a quote character left open")
-                out.warn(f"fell back to a line-by-line split from row {n} on")
-                fallback_from = end_line
+    reader = csv.reader(io.StringIO("\n".join(lines[1:])), delimiter=delim)
+    try:
+        for row in reader:
+            first = last_end + 1
+            last_end = reader.line_num
+            raw = lines[first:last_end + 1]
+            if not any(r.strip() for r in raw):
+                continue  # a blank line
+            if any('"' in r for r in raw) and not _csv_row_is_closed(raw, row, delim):
+                out.warn(f"row {n + 1} has a quote character left open; "
+                         f"fell back to a line-by-line split from row {n + 1} on")
+                fallback_from = first
                 break
-        _check_csv_row(header, row, raw_line, n, out, first_col_seen, col_sums)
+            n += 1
+            out.add(_row_segment_text(header, row), f"row {n}")
+            _check_csv_row(header, row, raw[0], n, out, first_col_seen, col_sums)
+    except csv.Error as e:
+        # A field over the reader's size limit. The rows from here on are
+        # still shown, split by line instead of by csv rules.
+        out.warn(f"row {n + 1} could not be read as csv ({e}); "
+                 f"fell back to a line-by-line split from row {n + 1} on")
+        fallback_from = last_end + 1
     if fallback_from is not None:
         for raw in lines[fallback_from:]:
             if not raw.strip():
@@ -903,12 +1040,11 @@ _FORMAT_PARSERS = {}
 def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
                       doc_meta: dict) -> None:
     fmt = _attachment_format(fname, ctype)
-    if not fmt:
+    parser = _FORMAT_PARSERS.get(fmt)
+    if not fmt or parser is None:
+        out.warn(f"attachment {fname} ({ctype}) is not read")
         return
     sub_out = _Out()
-    parser = _FORMAT_PARSERS.get(fmt)
-    if parser is None:
-        return
     try:
         meta, segments = parser(payload, sub_out)
     except Exception:
@@ -917,7 +1053,7 @@ def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
     for seg in segments:
         out.add(seg.text, f"attachment:{fname} {seg.where}",
                 hidden=seg.hidden, why=seg.why_hidden)
-    out.warnings.extend(sub_out.warnings)
+    out.take_warnings(sub_out)
     if fmt == "ics" and meta.get("events"):
         doc_meta.setdefault("events", []).extend(meta["events"])
 
@@ -954,10 +1090,16 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     out.add(subject, "header:Subject")
     out.add(from_, "header:From")
     attachments: list[dict] = []
-    parts = [p for p in msg.walk() if p is not msg]
+    # A single-part message is its own only part, so walk() must not skip the root.
+    parts = [p for p in msg.walk() if p.get_content_maintype() != "multipart"]
+    if not parts and msg.get_content_maintype() == "multipart":
+        # The declared boundary never shows up in the body, so the body
+        # stayed one string: show it instead of losing it.
+        body = msg.get_payload()
+        if isinstance(body, str) and body.strip():
+            out.warn("multipart body has no boundary; shown as raw text")
+            out.add(body, "body raw")
     for n, part in enumerate(parts, start=1):
-        if part.get_content_maintype() == "multipart":
-            continue
         ctype = part.get_content_type()
         fname = part.get_filename() or ""
         try:
@@ -989,10 +1131,14 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             sub_meta, segments = _parse_html(body.encode("utf-8"), sub_out)
             for seg in segments:
                 out.add(seg.text, f"part:{n} {seg.where}", hidden=seg.hidden, why=seg.why_hidden)
-            out.warnings.extend(sub_out.warnings)
+            out.take_warnings(sub_out)
             for k in ("title", "links", "forms", "description"):
                 if sub_meta.get(k):
                     meta[k] = sub_meta[k]
+        elif ctype != "message/rfc822":
+            # A forwarded message (message/rfc822) has no text of its own;
+            # the message inside it is read as its own parts.
+            out.warn(f"part {n} has type {ctype} and is not read")
     if attachments:
         meta["attachments"] = attachments
     return meta, out.segments
@@ -1000,6 +1146,7 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 
 _FORMAT_PARSERS.update({
     "html": lambda d, o: _parse_html(d, o),
+    "htm": lambda d, o: _parse_html(d, o),
     "md": lambda d, o: _parse_md(d, o),
     "txt": lambda d, o: _parse_txt(d, o),
     "vtt": lambda d, o: _parse_vtt(d, o),
@@ -1039,7 +1186,8 @@ def parse_bytes(name: str, data: bytes) -> ParsedDoc:
         return _refused_doc(base, ext, "pdf is not supported yet", sha)
     if ext not in SUPPORTED_EXTENSIONS:
         return _refused_doc(base, ext, f"unsupported format {ext}", sha)
-    fmt = ext.lstrip(".")
+    # .htm is html under another spelling, so it reports the main format name.
+    fmt = "html" if ext == ".htm" else ext.lstrip(".")
     out = _Out()
     try:
         parser = _FORMAT_PARSERS.get(fmt)

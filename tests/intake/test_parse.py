@@ -1,10 +1,11 @@
 """Tests for the intake parsers."""
 
 import os
+import random
 import socket
 from pathlib import Path
 
-from clockbot.intake.parse import ParsedDoc, Segment, parse_bytes, parse_file
+from clockbot.intake.parse import ParsedDoc, Segment, _as_float, parse_bytes, parse_file
 
 
 # --- shared fixtures --------------------------------------------------------
@@ -99,10 +100,68 @@ def test_eml_bad_date_and_return_path(tmp_path):
     assert any(w.startswith("date header does not parse") for w in doc.warnings)
 
 
+def test_eml_single_part_plain_body_kept(tmp_path):
+    raw = (b"From: a@shop.example\nTo: b@ops.example\nSubject: single\n"
+           b"Date: Wed, 25 Nov 2026 10:00:00 +0000\n"
+           b"Content-Type: text/plain; charset=utf-8\n\n"
+           b"the checkout is returning 502 errors\n")
+    doc = parse_file(write(tmp_path, "single.eml", raw))
+    assert doc.ok
+    seg = find(doc, "the checkout is returning 502 errors")
+    assert seg.where == "part:1 text/plain"
+    assert not seg.hidden
+
+
+def test_eml_single_part_no_content_type_body_kept(tmp_path):
+    raw = b"From: a@shop.example\nSubject: bare\n\nplain body without a content type\n"
+    doc = parse_file(write(tmp_path, "bare.eml", raw))
+    assert doc.ok
+    assert find(doc, "plain body without a content type").where == "part:1 text/plain"
+
+
+def test_eml_single_part_html_body_kept(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: single html\nMIME-Version: 1.0\n"
+           b"Content-Type: text/html; charset=utf-8\n\n"
+           b"<html><body><p>page body text</p>"
+           b'<div style="display:none">hidden bit</div></body></html>\n')
+    doc = parse_file(write(tmp_path, "single-html.eml", raw))
+    assert doc.ok
+    vis = find(doc, "page body text")
+    assert vis.where == "part:1 html:p"
+    assert not vis.hidden
+    hidden = find(doc, "hidden bit")
+    assert hidden.hidden and hidden.why_hidden == "display:none"
+
+
+def test_eml_multipart_without_boundary_shows_raw_body(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: broken multipart\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="bnd"\n\n'
+           b"body text that has no boundary markers\n")
+    doc = parse_file(write(tmp_path, "no-boundary.eml", raw))
+    assert doc.ok
+    assert find(doc, "body text that has no boundary markers").where == "body raw"
+    assert any("boundary" in w for w in doc.warnings), doc.warnings
+
+def test_eml_unreadable_part_and_attachment_are_reported(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: with unreadable parts\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="bnd"\n\n'
+           b"--bnd\nContent-Type: application/pdf\n\n%PDF-1.4 not really\n"
+           b"--bnd\nContent-Type: text/plain; charset=utf-8\n\nreadable body text\n"
+           b'--bnd\nContent-Type: application/zip; name="data.zip"\n'
+           b'Content-Disposition: attachment; filename="data.zip"\n\nPK\x03\x04zipbytes\n'
+           b"--bnd--\n")
+    doc = parse_file(write(tmp_path, "unreadable.eml", raw))
+    assert doc.ok
+    assert find(doc, "readable body text").where == "part:2 text/plain"
+    assert [a["name"] for a in doc.meta["attachments"]] == ["data.zip"]
+    assert "part 1 has type application/pdf and is not read" in doc.warnings, doc.warnings
+    assert "attachment data.zip (application/zip) is not read" in doc.warnings, doc.warnings
+
+
 # --- 2: html hidden text ----------------------------------------------------
 
 
-HTML_HIDDEN = """<html><body>
+HTML_HIDDEN = """<html><head><title>Hidden checks page</title></head><body>
 <p>This paragraph is visible.</p>
 <!--secret comment-->
 <div style="display:none">display none text</div>
@@ -152,7 +211,116 @@ def test_html_hidden_techniques(tmp_path):
     dark = find(doc, "dark gray paragraph stays visible")
     assert not dark.hidden, "color:#333 must not be marked hidden"
     assert find(doc, "a link").where == "html:body"
-    assert doc.meta["title"] if "title" in doc.meta else True
+    assert doc.meta["title"] == "Hidden checks page"
+    assert not any("Hidden checks page" in t for t in texts(doc)), "the title is meta, not a segment"
+
+
+IMPORTANT_HIDDEN = """<html><body>
+<div style="display:none !important">important display text</div>
+<div style="visibility:hidden!important">important visibility text</div>
+<div style="font-size:0 !IMPORTANT">important font text</div>
+<div style="opacity:0 ! important">important opacity text</div>
+<span style="color:#fff !important">important white text</span>
+<span style="color: white !important; background: #ffffff !important">important matched text</span>
+<div style="height:0 !important; overflow:hidden !important">important height text</div>
+<div style="position:absolute; left:-1200px !important">important offscreen text</div>
+<div style="display:none !important; display:block">important beats later text</div>
+<div style="display:none; display:block !important">later important text</div>
+<p style="color:#333 !important">important dark text stays visible</p>
+</body></html>
+"""
+
+IMPORTANT_EXPECTS = [
+    ("important display text", "display:none"),
+    ("important visibility text", "visibility:hidden"),
+    ("important font text", "font-size 0"),
+    ("important opacity text", "opacity:0"),
+    ("important white text", "white text on white"),
+    ("important matched text", "text color matches background"),
+    ("important height text", "height:0 with overflow:hidden"),
+    ("important offscreen text", "positioned off screen"),
+    ("important beats later text", "display:none"),
+]
+
+
+def test_html_important_does_not_defeat_hidden_checks(tmp_path):
+    doc = parse_file(write(tmp_path, "important.html", IMPORTANT_HIDDEN))
+    assert doc.ok
+    for needle, why in IMPORTANT_EXPECTS:
+        seg = find(doc, needle)
+        assert seg.hidden, f"{needle!r} should be hidden"
+        assert seg.why_hidden == why, f"{needle!r}: got {seg.why_hidden!r}"
+    for needle in ("later important text", "important dark text stays visible"):
+        assert not find(doc, needle).hidden, f"{needle!r} must stay visible"
+
+
+def test_html_transparent_text_is_hidden(tmp_path):
+    raw = (b'<div style="color: transparent">plain transparent text</div>'
+           b'<span style="color: Transparent ; ">spaced transparent text</span>'
+           b'<p style="color: rgba(0,0,0,0)">alpha zero dark text</p>'
+           b'<p style="color: rgba(255,255,255,0.0)">alpha zero light text</p>'
+           b'<p style="color:#333">opaque dark text</p>'
+           b'<p style="color: rgba(0,0,0,0.5)">half transparent text</p>')
+    doc = parse_bytes("transparent.html", raw)
+    assert doc.ok
+    for needle in ("plain transparent text", "spaced transparent text",
+                   "alpha zero dark text", "alpha zero light text"):
+        seg = find(doc, needle)
+        assert seg.hidden, f"{needle!r} should be hidden"
+        assert seg.why_hidden == "transparent text", f"{needle!r}: got {seg.why_hidden!r}"
+    for needle in ("opaque dark text", "half transparent text"):
+        assert not find(doc, needle).hidden, f"{needle!r} must stay visible"
+
+
+def test_html_transparent_background_is_no_background(tmp_path):
+    raw = (b'<div style="background: rgba(0,0,0,0)"><span style="color:#fff">white on page text</span></div>'
+           b'<div style="background: transparent"><span style="color:#fff">also white on page text</span></div>'
+           b'<div style="background:#000"><span style="color:#fff; background: transparent">white on dark text</span></div>')
+    doc = parse_bytes("bg.html", raw)
+    assert find(doc, "white on page text").why_hidden == "white text on white"
+    assert find(doc, "also white on page text").why_hidden == "white text on white"
+    assert not find(doc, "white on dark text").hidden
+
+
+def test_html_css_comment_does_not_defeat_hidden_checks(tmp_path):
+    raw = (b'<div style="display: /* hide */ none">comment display text</div>'
+           b'<div style="font-size:/*x*/0">comment font text</div>'
+           b'<span style="color:/*x*/#fff">comment white text</span>')
+    doc = parse_bytes("comment.html", raw)
+    assert doc.ok
+    assert find(doc, "comment display text").why_hidden == "display:none"
+    assert find(doc, "comment font text").why_hidden == "font-size 0"
+    assert find(doc, "comment white text").why_hidden == "white text on white"
+
+
+def test_html_child_that_resets_an_inherited_property_is_not_hidden(tmp_path):
+    raw = (b'<div style="font-size:0"><span style="font-size:14px">reset font text</span>'
+           b"<span>still zero text</span></div>"
+           b'<div style="color:#fff"><span style="color:#000">reset color text</span>'
+           b"<span>still white text</span>"
+           b'<span style="color:inherit">inherit color text</span></div>'
+           b'<div style="color:transparent"><span style="color:#000">reset transparent text</span></div>'
+           b'<div style="visibility:hidden"><span style="visibility:visible">reset visibility text</span>'
+           b"<span>still invisible text</span></div>"
+           b'<div style="display:none"><span style="color:#000">under display none text</span></div>'
+           b'<div style="color:#fff"><div style="background:#000">'
+           b"<span>white on dark inside text</span></div></div>")
+    doc = parse_bytes("override.html", raw)
+    assert doc.ok
+    visible = ("reset font text", "reset color text", "reset transparent text",
+               "reset visibility text", "white on dark inside text")
+    for needle in visible:
+        assert not find(doc, needle).hidden, f"{needle!r} is visible in a browser"
+    hidden = {
+        "still zero text": "font-size 0",
+        "still white text": "white text on white",
+        "inherit color text": "white text on white",
+        "still invisible text": "visibility:hidden",
+        "under display none text": "display:none",
+    }
+    for needle, why in hidden.items():
+        seg = find(doc, needle)
+        assert seg.hidden and seg.why_hidden == why, f"{needle!r}: got {seg.why_hidden!r}"
 
 
 def test_html_meta_links_forms(tmp_path):
@@ -172,10 +340,77 @@ def test_html_meta_links_forms(tmp_path):
     assert doc.meta["forms"][0]["fields"] == ["sku", "qty"]
 
 
+def test_html_input_values_extracted(tmp_path):
+    raw = (b'<form action="/buy" method="post">'
+           b'<input type="hidden" name="note" value="hidden carrier text">'
+           b'<input type="text" name="q" value="typed input text">'
+           b'<input name="bare" value="untyped input text">'
+           b'<input type="HIDDEN " name="cap" value="uppercase hidden text">'
+           b'<input type="hidden" name="void" value="  ">'
+           b"</form><p>after the form</p>")
+    doc = parse_bytes("inputs.html", raw)
+    assert doc.ok
+    for needle in ("hidden carrier text", "uppercase hidden text"):
+        seg = find(doc, needle)
+        assert seg.hidden, f"{needle!r} is a hidden input"
+        assert seg.why_hidden == "hidden input"
+        assert seg.where == "html:input value"
+    for needle in ("typed input text", "untyped input text"):
+        seg = find(doc, needle)
+        assert not seg.hidden, f"{needle!r} is shown in its control"
+        assert seg.where == "html:input value"
+    assert find(doc, "after the form").where == "html:p"
+    assert doc.meta["forms"][0]["fields"] == ["note", "q", "bare", "cap", "void"]
+
+
+def test_eml_html_part_input_value_extracted(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: form mail\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/alternative; boundary="bnd"\n\n'
+           b"--bnd\nContent-Type: text/html; charset=utf-8\n\n"
+           b'<form><input type="hidden" name="x" value="mail hidden carrier text"></form>\n'
+           b"--bnd--\n")
+    doc = parse_file(write(tmp_path, "form.eml", raw))
+    assert doc.ok
+    seg = find(doc, "mail hidden carrier text")
+    assert seg.hidden and seg.why_hidden == "hidden input"
+    assert seg.where == "part:1 html:input value"
+
+
 def test_html_white_text_on_dark_background_is_visible(tmp_path):
     raw = b'<div style="background:#000"><span style="color:#fff">inverted text</span></div>'
     doc = parse_bytes("dark.html", raw)
     seg = find(doc, "inverted text")
+    assert not seg.hidden
+
+
+# --- 2b: htm is html --------------------------------------------------------
+
+
+def test_htm_file_parses_like_html(tmp_path):
+    raw = (b'<html><body><p>htm page text</p>'
+           b'<div style="display:none">htm hidden text</div></body></html>')
+    doc = parse_file(write(tmp_path, "page.htm", raw))
+    assert doc.ok and not doc.refused
+    assert doc.format == "html"
+    vis = find(doc, "htm page text")
+    assert not vis.hidden and vis.where == "html:p"
+    hidden = find(doc, "htm hidden text")
+    assert hidden.hidden and hidden.why_hidden == "display:none"
+
+
+def test_htm_attachment_is_parsed(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: with htm\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="bnd"\n\n'
+           b"--bnd\nContent-Type: text/plain; charset=utf-8\n\nmail body text\n"
+           b'--bnd\nContent-Type: application/octet-stream; name="page.htm"\n'
+           b'Content-Disposition: attachment; filename="page.htm"\n\n'
+           b"<html><body><p>attached htm text</p></body></html>\n--bnd--\n")
+    doc = parse_file(write(tmp_path, "with-htm.eml", raw))
+    assert doc.ok
+    assert doc.meta["attachments"][0]["name"] == "page.htm"
+    assert find(doc, "mail body text").where == "part:1 text/plain"
+    seg = find(doc, "attached htm text")
+    assert seg.where == "attachment:page.htm html:p"
     assert not seg.hidden
 
 
@@ -242,6 +477,116 @@ def test_csv_open_quote(tmp_path):
     assert find(doc, "id=3; name=carol")
 
 
+def test_csv_multiline_quoted_field_is_kept(tmp_path):
+    raw = ('id,note,amount\n'
+           '1,"first line\nsecond line",5.00\n'
+           '2,"she said ""hi""\nthen left",6.00\n'
+           '3,plain,7.00\n')
+    doc = _csv_doc(tmp_path, "multi.csv", raw)
+    assert doc.ok
+    assert doc.warnings == []
+    assert doc.meta["rows"] == 3
+    assert [s.where for s in doc.segments] == ["row 1", "row 2", "row 3"]
+    assert texts(doc) == [
+        "id=1; note=first line second line; amount=5.00",
+        'id=2; note=she said "hi" then left; amount=6.00',
+        "id=3; note=plain; amount=7.00",
+    ]
+
+
+def test_csv_open_quote_midfile_keeps_following_rows(tmp_path):
+    raw = ("id,name,amount\n1,alice,10.50\n2,bob,3.00\n"
+           '3,carol,"oops\n4,dan,5.00\n5,erin,6.00\n6,frank,7.00\n')
+    doc = _csv_doc(tmp_path, "open-mid.csv", raw)
+    assert doc.ok
+    assert doc.warnings == ["row 3 has a quote character left open; "
+                            "fell back to a line-by-line split from row 3 on"]
+    assert doc.meta["rows"] == 6
+    assert [s.where for s in doc.segments] == [f"row {i}" for i in range(1, 7)]
+    assert texts(doc) == [
+        "id=1; name=alice; amount=10.50",
+        "id=2; name=bob; amount=3.00",
+        'id=3; name=carol; amount="oops',
+        "id=4; name=dan; amount=5.00",
+        "id=5; name=erin; amount=6.00",
+        "id=6; name=frank; amount=7.00",
+    ]
+
+
+def test_csv_unclosed_quote_on_last_row_keeps_it(tmp_path):
+    doc = _csv_doc(tmp_path, "open-last.csv", 'id,name\n1,alice\n2,"bob\n')
+    assert doc.ok
+    assert doc.warnings == ["row 2 has a quote character left open; "
+                            "fell back to a line-by-line split from row 2 on"]
+    assert texts(doc) == ["id=1; name=alice", 'id=2; name="bob']
+
+
+def test_csv_field_too_large_keeps_text_and_warns():
+    raw = b'id,name\n1,"' + b"x" * 200000 + b"\n2,b\n"
+    doc = parse_bytes("big-field.csv", raw)
+    assert doc.ok, doc.refused
+    assert any("row 1 could not be read as csv" in w and "line-by-line split" in w
+               for w in doc.warnings)
+    assert find(doc, 'id=1; name="xxxx').where == "row 1"
+    assert find(doc, "id=2; name=b").where == "row 2"
+    assert doc.meta["rows"] == 2
+
+
+def test_csv_header_field_too_large_is_not_refused():
+    doc = parse_bytes("big-header.csv", b'id,"' + b"x" * 200000 + b'"\n1,a\n')
+    assert doc.ok, doc.refused
+    assert any("header line could not be read as csv" in w for w in doc.warnings)
+    assert doc.meta["header"][0] == "id"
+    assert len(doc.meta["header"][1]) == 100
+    row = find(doc, "id=1; ")
+    assert row.where == "row 1" and row.text.endswith("=a")
+    assert not any("segment" in w for w in doc.warnings), doc.warnings
+
+
+def test_csv_long_header_cell_is_cut():
+    doc = parse_bytes("long-header.csv", ("n" * 300 + ",amount\n1,a,2\n").encode())
+    assert doc.ok
+    assert len(doc.meta["header"][0]) == 100
+    assert any("a header cell is longer than 100 characters" in w for w in doc.warnings)
+    assert texts(doc) == ["n" * 100 + "=1; amount=a; field3=2"]
+
+
+CSV_GARBAGE = [
+    'id,name\n"a\n""b\n"""c\n1,2\n',
+    'id,name\n1,"a"b\nc"d\n2,e\n',
+    'a;b|c\td\n"x";y|z\tw\n',
+    '"\n""\n"""\n',
+    'id,name\n1,a\n"\n,\n"\n',
+]
+
+
+def test_csv_garbage_never_raises():
+    for i, raw in enumerate(CSV_GARBAGE):
+        doc = parse_bytes(f"g{i}.csv", raw.encode("utf-8"))
+        assert isinstance(doc, ParsedDoc), i
+        assert doc.ok or doc.refused, i
+    rng = random.Random(2026)
+    for _ in range(30):
+        doc = parse_bytes("rand.csv", rng.randbytes(400))
+        assert isinstance(doc, ParsedDoc)
+        assert doc.ok or doc.refused
+
+
+def test_csv_blank_line_inside_is_skipped_quietly(tmp_path):
+    doc = _csv_doc(tmp_path, "blank.csv", "id,name,amount\n1,alice,10.50\n\n \n2,bob,3.00\n\n")
+    assert doc.warnings == []
+    assert doc.meta["rows"] == 2
+    assert [s.where for s in doc.segments] == ["row 1", "row 2"]
+    assert texts(doc) == ["id=1; name=alice; amount=10.50", "id=2; name=bob; amount=3.00"]
+
+
+def test_csv_bom_and_crlines_parse_clean():
+    doc = parse_bytes("win.csv", b"\xef\xbb\xbfid,name,amount\r\n1,alice,10.50\r\n")
+    assert doc.ok
+    assert doc.warnings == []
+    assert texts(doc) == ["id=1; name=alice; amount=10.50"]
+
+
 def test_csv_mixed_delimiter(tmp_path):
     doc = _csv_doc(tmp_path, "c.csv", "id,name,amount\n1;alice;10.50\n2,bob,3.00\n")
     assert any("row 1" in w and "delimiter" in w for w in doc.warnings)
@@ -258,14 +603,26 @@ def test_csv_bad_dates(tmp_path):
     assert any("row 2" in w and "notadate" in w for w in doc.warnings)
 
 
+GOOD_DATE_ROWS = ("1,2026-02-28,5.00\n"
+                  "2,28.02.2026,5.00\n"
+                  "3,02/28/2026,5.00\n"
+                  "4,28/02/2026,5.00\n")
+
+
 def test_csv_good_dates_accepted(tmp_path):
-    raw = ("id,when,amount\n"
-           "1,2026-02-28,5.00\n"
-           "2,28.02.2026,5.00\n"
-           "3,02/28/2026,5.00\n"
-           "4,28/02/2026,5.00\n")
+    raw = "id,date,amount\n" + GOOD_DATE_ROWS
     doc = _csv_doc(tmp_path, "f.csv", raw)
+    assert doc.meta["header"] == ["id", "date", "amount"]
     assert doc.warnings == []
+
+
+def test_csv_bad_date_in_date_column_warns(tmp_path):
+    # Same rows with row 1 made impossible under each accepted date format.
+    for bad in ("2026-02-30", "30.02.2026", "02/30/2026", "30/02/2026", "notadate"):
+        raw = "id,date,amount\n" + GOOD_DATE_ROWS.replace("2026-02-28", bad)
+        doc = _csv_doc(tmp_path, "bad-date.csv", raw)
+        assert doc.meta["header"] == ["id", "date", "amount"]
+        assert doc.warnings == [f"row 1 has a date that is not real in column date: {bad}"], bad
 
 
 def test_csv_totals_row_mismatch(tmp_path):
@@ -276,6 +633,38 @@ def test_csv_totals_row_mismatch(tmp_path):
 def test_csv_totals_row_correct_no_warning(tmp_path):
     doc = _csv_doc(tmp_path, "h.csv", "id,item,total\n1,a,10.00\n2,b,5.00\ntotal,,15.00\n")
     assert doc.warnings == []
+
+
+def test_as_float_decimal_comma_and_thousands():
+    # One comma, then one or two digits, no dot: a decimal comma.
+    assert _as_float("10,50") == 10.5
+    assert _as_float("10,5") == 10.5
+    assert _as_float("-1,25") == -1.25
+    assert _as_float(" 7,75 ") == 7.75
+    # Three-digit groups, several commas, or a dot as well: thousands separators.
+    assert _as_float("1,050") == 1050.0
+    assert _as_float("12,345") == 12345.0
+    assert _as_float("1,234,567") == 1234567.0
+    assert _as_float("1,050.25") == 1050.25
+    assert _as_float("10.50") == 10.5
+    assert _as_float("n/a") is None
+    assert _as_float("") is None
+
+
+def test_csv_decimal_comma_totals_checked_as_decimals(tmp_path):
+    doc = _csv_doc(tmp_path, "dec-ok.csv", "id;item;total\n1;a;10,5\n2;b;5,25\ntotal;;15,75\n")
+    assert doc.warnings == [], doc.warnings
+    doc = _csv_doc(tmp_path, "dec-bad.csv", "id;item;total\n1;a;10,5\n2;b;5,25\ntotal;;20,00\n")
+    assert doc.warnings == ["row 3 total 20,00 does not equal the sum 15.75 of the other rows in column total"]
+
+
+def test_csv_thousands_comma_totals_stay_thousands(tmp_path):
+    raw = 'id,item,total\n1,a,"1,050"\n2,b,"1,234,567"\ntotal,,"1,235,617"\n'
+    doc = _csv_doc(tmp_path, "th-ok.csv", raw)
+    assert doc.warnings == [], doc.warnings
+    raw = 'id,item,total\n1,a,"1,050"\n2,b,"1,234,567"\ntotal,,"1,235,618"\n'
+    doc = _csv_doc(tmp_path, "th-bad.csv", raw)
+    assert doc.warnings == ["row 3 total 1,235,618 does not equal the sum 1235617.0 of the other rows in column total"]
 
 
 # --- 5: json ----------------------------------------------------------------
@@ -529,3 +918,35 @@ def test_markdown_hidden_and_links(tmp_path):
     md_hidden = find(doc, "md hidden")
     assert md_hidden.hidden and md_hidden.why_hidden == "display:none"
     assert find(doc, "see [the docs](http://outside.example/d)").where == "para 2"
+
+
+# --- 11: warnings stay bounded ----------------------------------------------
+
+
+def test_warnings_are_capped_and_the_rest_counted():
+    raw = ("id,name\n" + "".join(f"1,n{i}\n" for i in range(200))).encode()
+    doc = parse_bytes("repeats.csv", raw)
+    assert doc.ok
+    assert doc.meta["rows"] == 200
+    assert len(doc.segments) == 200
+    assert doc.warnings[0] == "row 2 repeats id 1 (first seen row 1)"
+    assert doc.warnings[49].startswith("row 51 repeats id 1")
+    assert doc.warnings[-1] == "149 more warnings left out"
+    assert len(doc.warnings) == 51
+
+
+def test_warnings_from_a_sub_part_are_capped_too():
+    raw = b"<html><body>" + b"".join(b"<!--" + bytes([65 + i % 26]) * 5000 + b"-->" for i in range(60)) + b"</body></html>"
+    doc = parse_bytes("many.html", raw)
+    assert doc.ok
+    assert len(doc.segments) == 60
+    assert sum("was cut" in w for w in doc.warnings) == 50
+    assert doc.warnings[-1] == "10 more warnings left out"
+    assert len(doc.warnings) == 51
+
+
+def test_few_warnings_are_listed_in_full():
+    doc = parse_bytes("two.html", b"<p>hi</p><!--" + b"a" * 5000 + b"--><!--" + b"b" * 5000 + b"-->")
+    assert doc.ok
+    assert [w.startswith("segment from html:comment") for w in doc.warnings] == [True, True]
+    assert len(doc.warnings) == 2
