@@ -1455,11 +1455,15 @@ class _HtmlCollector(HTMLParser):
 _TAG_START = re.compile(r"<[a-zA-Z]")
 _TAG_NAME = re.compile(r"[a-zA-Z][^\s/>]*")
 _TAG_MARK = re.compile("[\"'>]")
+# The end tag of raw text: </ right before the name, and a space, / or >
+# right after it. </ script or </scripty is text.
 _RAW_TEXT_END = {
-    "script": re.compile(r"</\s*script", re.IGNORECASE),
-    "style": re.compile(r"</\s*style", re.IGNORECASE),
+    "script": re.compile(r"</script(?=[\s/>])", re.IGNORECASE),
+    "style": re.compile(r"</style(?=[\s/>])", re.IGNORECASE),
 }
-_SCAN_NEEDED = re.compile(r"<!--|<style[\s/>]", re.IGNORECASE)
+_SCAN_NEEDED = re.compile(r"<!--|<(?:style|script)[\s/>]", re.IGNORECASE)
+# Every character but a newline, to blank text out of the parser's view.
+_BLANKED = re.compile("[^\n]")
 
 
 def _tag_end(text: str, start: int) -> int:
@@ -1486,21 +1490,23 @@ def _tag_end(text: str, start: int) -> int:
         i += 1
 
 
-def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str]], list[str]]:
-    """Keep an unclosed html comment away from html.parser.
+def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], list[str]]:
+    """Keep an unclosed html comment and the raw text of script and style
+    away from html.parser.
 
-    What the parser makes of a file that ends inside a comment differs
-    between Python versions, so the comment is found here first. The text
-    comes back with it replaced by spaces (newlines kept, so every position
-    holds), together with the start, end, content and reason of each one,
-    and with the text of every style element. Text with neither a comment
-    nor a style element is returned as it is, without a scan.
+    What the parser makes of a file that ends inside a comment, and where it
+    ends a script or a style, differs between Python versions, so both are
+    found here first. The text comes back with them replaced by spaces
+    (newlines kept, so every position holds), together with the start, end,
+    content, reason and place of each one, and with the text of every style
+    element. Text with no comment, script or style is returned as it is,
+    without a scan.
     """
     if not _SCAN_NEEDED.search(text):
         return text, [], []
     n = len(text)
     pieces: list[str] = []
-    spans: list[tuple[int, int, str, str]] = []
+    spans: list[tuple[int, int, str, str, str]] = []
     styles: list[str] = []
     last = 0  # start of the text not copied to pieces yet
     i = 0
@@ -1516,7 +1522,7 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str]], list[
                 continue
             pieces.append(text[last:start])
             pieces.append(re.sub(r"[^\n]", " ", text[start:]))
-            spans.append((start, n, text[start + 4:], "unclosed comment"))
+            spans.append((start, n, text[start + 4:], "unclosed comment", "html:comment"))
             last = i = n
         elif after in ("!", "?", "/"):
             # A declaration, a processing instruction or an end tag ends at its >.
@@ -1533,19 +1539,26 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str]], list[
             stop = _RAW_TEXT_END.get(name)
             if stop is not None and not text[start:end][:-1].rstrip().endswith("/"):
                 # The content of script and style is raw text up to its end
-                # tag, which is spelled in lower case in the text handed to
-                # the parser, so every parser version finds it where a
-                # browser does.
+                # tag, or to the end of the file. The parser gets spaces in
+                # its place and the end tag spelled in lower case, so no
+                # parser version reads markup in it; the text itself comes
+                # back as hidden.
                 m = stop.search(text, end)
+                close = m.start() if m else n
+                content = text[end:close]
+                if name == "style":
+                    styles.append(content)
+                if content.strip():
+                    pieces.append(text[last:end])
+                    pieces.append(_BLANKED.sub(" ", content))
+                    spans.append((end, close, content, f"{name} tag", f"html:{name}"))
+                    last = close
                 if m is None:
                     break
-                if name == "style":
-                    styles.append(text[end:m.start()])
                 i = m.end()
-                spelled = text[m.start():m.end()]
-                if spelled != "</" + name:
+                if text[m.start():i] != "</" + name:
                     pieces.append(text[last:m.start()])
-                    pieces.append(("</" + name).ljust(len(spelled)))
+                    pieces.append("</" + name)
                     last = i
     pieces.append(text[last:])
     return "".join(pieces), spans, styles
@@ -1555,9 +1568,9 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
     """Feed the view to the collector. Each construct kept from the parser is
     added as a hidden segment in its place."""
     last = 0
-    for start, _end, hidden_text, why in spans:
+    for start, _end, hidden_text, why, where in spans:
         collector.feed(view[last:start])
-        out.add(hidden_text, "html:comment", hidden=True, why=why)
+        out.add(hidden_text, where, hidden=True, why=why)
         last = start
     collector.feed(view[last:])
 

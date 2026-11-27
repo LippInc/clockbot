@@ -1703,3 +1703,17 @@ def test_rv_09_every_css_length_unit_is_read():
         all_hidden(parse_bytes("units.html", raw), "secret")
     raw = b'<div style="height:0svh;overflow:hidden">secret</div>'
     all_hidden(parse_bytes("units2.html", raw), "secret")
+
+
+def test_rv_10_script_and_style_end_only_at_a_real_end_tag():
+    for raw in (b"<style></ style><p>secret</p></style>",
+                b"<!-- c --><script></ script><p>secret</p></script>",
+                b"<script></ script><p>secret</p></script>",
+                b"<script></scripty><p>secret</p></script>",
+                b"<p>shown</p><script><p>secret</p>"):
+        doc = parse_bytes("raw.html", raw)
+        all_hidden(doc, "secret")
+    doc = parse_bytes("raw-ok.html", b"<script>var a = 1;</SCRIPT ><p>after</p><style>p{}</style\n>tail")
+    visible(doc, "after")
+    visible(doc, "tail")
+    assert hidden_reason(doc, "var a = 1;") == "script tag"
