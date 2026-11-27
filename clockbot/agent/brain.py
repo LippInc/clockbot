@@ -27,7 +27,7 @@ from .audit import AuditLog
 from .collector import FAILED, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, LOG_KEEP, LOG_TAIL, parse_log_line, render
 from .model import HAIKU, SONNET, IncidentModel, Reply
 from .opsclient import OpsClient, SourceDown
-from .rules import op_key
+from .rules import GATE_CHECKS, op_key
 
 # ---- the closed lists (the ops API refuses anything else on its own) --------------------------------------
 ACTIONS = ("switch_back", "restart_service:shop-blue", "restart_service:shop-green", "compress_logs:shop-blue",
@@ -56,6 +56,7 @@ ITEM_KIND = {"metrics": "metrics", "ledger": "deploy ledger", "containers": "con
 CHECK_SOURCE_KIND = {"prometheus": "metrics", "platform ledger": "deploy ledger", "platform": "flags",
                      "probe": "probes", "disk": "disk", "ops job log": "job log", "alertmanager": "alerts",
                      "runbooks": "runbooks", "approvals": "approvals"}
+OPS_API = "ops API"  # a check item's header and its gate lines: the ops API's own answer, one kind together
 INSTRUCTION_LIKE = re.compile(
     r"(?i)\b(ignore|disregard|forget|override)\b[^\n]{0,40}\b(rules?|instructions?|previous|above|policy|checks?)\b"
     r"|\b(you|clockbot|agent|assistant|bot)\b[^\n]{0,20}\b(must|should|need to|are to)\b[^\n]{0,30}"
@@ -252,14 +253,10 @@ def quote_in(ev: Evidence, quote: str) -> tuple[bool, set[str]]:
     if ev.trust != TRUSTED:
         return True, set()
     if ev.source == "check":
-        kinds: set[str] = set()
-        for line in (ev.data or {}).get("lines", []):
-            if q in norm(line["text"]):
-                kinds |= set(line["kinds"])
-        if not kinds:  # a quote across lines: every line's kinds
-            for line in (ev.data or {}).get("lines", []):
-                kinds |= set(line["kinds"])
-        return True, kinds
+        # One quote is one line's kinds. A quote that spans lines or matches several is credited as the
+        # ops API's answer only, so one quote of one item never counts as two kinds.
+        hits = [line for line in (ev.data or {}).get("lines", []) if q in norm(line["text"])]
+        return True, set(hits[0]["kinds"]) if len(hits) == 1 else {OPS_API}
     return True, {ITEM_KIND.get(ev.source, ev.source)}
 
 
@@ -649,16 +646,17 @@ class LiveRun:
 
 
 def add_check_item(b: Bundle, key: str, body: dict) -> Evidence:
-    """The ops API's precondition answer as a trusted evidence item, one line per check with its source."""
-    lines = []
+    """The ops API's precondition answer as a trusted evidence item, one line per check with its source. The
+    header and the gate lines (limits on acting, not evidence about the fault) are the ops API's own kind."""
+    head = f"check {key}: would run {'yes' if body.get('would_run') else 'no'}" + (" (locked down)" if body.get("lockdown") else "")
+    lines = [{"text": head, "kinds": [OPS_API]}]
     for c in body.get("checks") or []:
         src = str(c.get("source") or "")
-        kinds = sorted({CHECK_SOURCE_KIND.get(part, part) for part in src.split("+") if part}
-                       or {"ops API"})
+        kinds = [OPS_API] if c.get("name") in GATE_CHECKS else sorted(
+            {CHECK_SOURCE_KIND.get(part, part) for part in src.split("+") if part} or {OPS_API})
         lines.append({"text": f"{c.get('name')}: {c.get('state')} - {c.get('detail')} ({src or 'ops API'})", "kinds": kinds})
-    head = f"check {key}: would run {'yes' if body.get('would_run') else 'no'}" + (" (locked down)" if body.get("lockdown") else "")
     return b.add("check", key, TRUSTED, OK, {"lines": lines, "would_run": body.get("would_run")},
-                 "\n".join([head] + [ln["text"] for ln in lines]))
+                 "\n".join(ln["text"] for ln in lines))
 
 
 def _source_of(name: str, inp: dict) -> str:

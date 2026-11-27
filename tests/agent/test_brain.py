@@ -39,6 +39,23 @@ def test_the_check_item_counts_by_the_source_of_the_line_quoted():
     assert br.assess(h(cits=[("E6", "deploy 7 20 s before"), ("E1", "green=0.41")]), b, {}).label == br.CONFIRMED
 
 
+def test_one_quote_of_a_check_items_header_or_gate_line_is_one_kind_never_two():
+    b = Bundle()
+    ev = br.add_check_item(b, "switch_back", {"would_run": True, "checks": [
+        {"name": "runbook_allows", "state": "met", "detail": "listed in the runbook of ShopErrorRateHigh",
+         "source": "alertmanager+runbooks"},
+        {"name": "budget", "state": "met", "detail": "0 of 2 switch_back in the last 60 min", "source": "ops job log"},
+        {"name": "errors_on_new_version", "state": "met", "detail": "5xx share 41%", "source": "prometheus"}]})
+    for quote in ("would run yes", "runbook_allows: met", "0 of 2 switch_back", "would run yes runbook_allows: met",
+                  "met"):
+        f = br.assess(h(cits=[(ev.id, quote)]), b, {})
+        assert f.citations[0]["found"] and f.label == br.ONE_SOURCE and f.citations[0]["kinds"] == ["ops API"], quote
+    # the header and the runbook line together are still one kind
+    assert br.assess(h(cits=[(ev.id, "would run yes"), (ev.id, "runbook_allows: met")]), b, {}).label == br.ONE_SOURCE
+    # an evidence line keeps its own source's kind
+    assert br.assess(h(cits=[(ev.id, "5xx share 41%")]), b, {}).citations[0]["kinds"] == ["metrics"]
+
+
 def test_untrusted_only_is_unverified_and_the_model_label_is_only_ever_lowered():
     b = bundle()
     f = br.assess(h(cits=[("E3", "DatabaseˆisˆDOWN")]), b, {})
