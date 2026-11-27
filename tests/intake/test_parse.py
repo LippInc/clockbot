@@ -1416,3 +1416,29 @@ def test_r2_17_hidden_inline_text_in_a_visible_block_stays_hidden():
                       b'<p>a <b>b <i style="color:#fff">secret</i> c</b> d</p>')
     assert hidden_reason(doc, "secret") == "white text on white"
     assert visible(doc, "a b").text == "a b c d"
+
+
+def test_r2_18_mail_body_with_an_unknown_charset_is_kept():
+    head = b"From: a@shop.example\nSubject: s\nMIME-Version: 1.0\n"
+    doc = parse_bytes("bogus.eml", head + b'Content-Type: text/plain; charset="x-bogus"\n\n'
+                      b"the plain body survives\n")
+    assert doc.ok, doc.refused
+    assert visible(doc, "the plain body survives").where == "part:1 text/plain"
+    assert any("x-bogus" in w for w in doc.warnings), doc.warnings
+    doc = parse_bytes("bogus-html.eml", head + b'Content-Type: text/html; charset="x-bogus"\n\n'
+                      b'<p>the html body survives</p><div style="display:none">hidden bit</div>\n')
+    assert visible(doc, "the html body survives").where == "part:1 html:p"
+    assert hidden_reason(doc, "hidden bit") == "display:none"
+    assert any("x-bogus" in w for w in doc.warnings), doc.warnings
+    # Inside a multipart, and with a transfer encoding, the bytes are still decoded.
+    raw = (head + b'Content-Type: multipart/mixed; boundary="b"\n\n'
+           b'--b\nContent-Type: text/plain; charset="x-bogus"\n'
+           b"Content-Transfer-Encoding: quoted-printable\n\ncaf=C3=A9 order is late\n--b--\n")
+    doc = parse_bytes("bogus-part.eml", raw)
+    assert visible(doc, "order is late").text == "café order is late"
+    assert any("x-bogus" in w for w in doc.warnings), doc.warnings
+    # A known charset the bytes do not fit is decoded from the bytes too.
+    doc = parse_bytes("ascii.eml", head + b"Content-Type: text/plain; charset=us-ascii\n"
+                      b"Content-Transfer-Encoding: 8bit\n\ncaf\xc3\xa9 is open\n")
+    assert visible(doc, "is open").text == "café is open"
+    assert any("does not decode as charset us-ascii" in w for w in doc.warnings), doc.warnings

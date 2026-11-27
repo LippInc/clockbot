@@ -2141,6 +2141,32 @@ def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
         doc_meta.setdefault("events", []).extend(meta["events"])
 
 
+def _part_text(part, n: int, out: _Out) -> str:
+    """The text of a text part. When its charset is one Python does not
+    know, or the bytes do not decode under it, the raw bytes are decoded as
+    any text file is, with a warning, so the body is never lost."""
+    charset = str(part.get_param("charset") or "")
+    text = None
+    try:
+        text = str(part.get_content())
+    except Exception:
+        pass
+    if text is not None and "�" not in text:
+        return text
+    try:
+        raw = part.get_payload(decode=True) or b""
+    except Exception:
+        payload = part.get_payload()
+        raw = payload.encode("utf-8", "replace") if isinstance(payload, str) else b""
+    if text is None:
+        out.warn(f"part {n} has charset {charset or 'none'}, which is not known; "
+                 "decoded from its bytes")
+    else:
+        out.warn(f"part {n} does not decode as charset {charset or 'us-ascii'}; "
+                 "decoded from its bytes")
+    return decode_text(raw, out)
+
+
 def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     msg = BytesParser(policy=policy.default).parsebytes(data)
     meta: dict = {}
@@ -2200,16 +2226,9 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             if fname or ctype.startswith("text/"):
                 _parse_attachment(fname or f"part-{n}", ctype, payload, out, meta)
         elif ctype == "text/plain":
-            try:
-                body = str(part.get_content())
-            except Exception:
-                body = ""
-            out.add(body, f"part:{n} text/plain")
+            out.add(_part_text(part, n, out), f"part:{n} text/plain")
         elif ctype == "text/html":
-            try:
-                body = str(part.get_content())
-            except Exception:
-                body = ""
+            body = _part_text(part, n, out)
             sub_out = _Out()
             sub_meta, segments = _parse_html(body.encode("utf-8"), sub_out)
             for seg in segments:
