@@ -50,6 +50,8 @@ class FakeOps:
         self.calls: list[tuple] = []
         self.pages: list[dict] = []
         self.anchors: list[dict] = []
+        self.approvals: dict[str, dict] = {}
+        self.approval_answer: str | None = None                # None = nobody answers (denied at the deadline)
 
     def _down(self, source: str):
         if source in self.down:
@@ -134,6 +136,21 @@ class FakeOps:
     async def anchor(self, incident_id, seq, digest):
         self.anchors.append({"incident_id": incident_id, "seq": seq, "hash": digest})
         return OpResult(200, {"ok": True})
+
+    async def request_approval(self, incident_id, op, params, question, pick, readings):
+        aid = f"ap-{len(self.approvals):08x}"
+        self.approvals[aid] = {"id": aid, "incident_id": incident_id, "op": op, "params": params, "question": question,
+                               "status": "pending", "decided_by": None, "expires_at": self.clock() + 600}
+        return OpResult(200, dict(self.approvals[aid]))
+
+    async def approval(self, aid):
+        self._down("approvals")
+        a = self.approvals[aid]
+        if a["status"] == "pending" and self.approval_answer:
+            a.update(status=self.approval_answer, decided_by="on-call")
+        elif a["status"] == "pending" and self.clock() >= a["expires_at"]:
+            a.update(status="denied", decided_by="timeout")
+        return dict(a)
 
     def ran(self) -> list[str]:
         return [c[1] for c in self.calls if c[0] == "run_op"]

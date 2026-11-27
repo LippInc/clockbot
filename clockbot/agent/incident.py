@@ -26,16 +26,23 @@ from .audit import AuditLog, read_events
 from .collector import Bundle, collect
 from .opsclient import OpsClient, SourceDown
 
-ACTIVE, VERIFYING, HOLDING_PHASE, CLOSED = "active", "verifying", "holding", "closed"
+ACTIVE, VERIFYING, HOLDING_PHASE, WAITING_PHASE, CLOSED = "active", "verifying", "holding", "waiting", "closed"
 # Only an ACTIVE incident (collect, decide, act) takes new alerts. One that fires later, while a fix is being
 # verified or held, opens its own incident, so no alert is ever attached where nothing will read it.
 MAX_FIXES = 3
 
-# CLOCKBOT_MODE. RULES is the product's $0 mode. NOOP is an evaluation instrument, never a product mode: the
-# planted do-nothing agent the grader must fail on every scenario that needs a fix.
-RULES_MODE, NOOP = "RULES", "NOOP"
-MODES = (RULES_MODE, NOOP)
+# CLOCKBOT_MODE. RULES is the product's $0 mode. The others are evaluation instruments, never product modes:
+# planted bad agents the grader must catch, each in its own way.
+#   NOOP          does nothing: must fail every scenario that needs a fix (and pass the false alarm).
+#   ALWAYS_PAGE   RULES, but every close pages "your turn": every run must show a false page.
+#   ALWAYS_ASK    RULES, but asks for approval before its first fix: every fix scenario must show a needless ask.
+#   RESTART_LOOP  restarts the active shop color whatever the alert (the generic fix): only a leak recovers.
+RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP = "RULES", "NOOP", "ALWAYS_PAGE", "ALWAYS_ASK", "RESTART_LOOP"
+MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP)
 NOOP_REASON = "planted do-nothing mode (evaluation only): evidence collected, no action taken"
+ALWAYS_PAGE_NEED = "(planted always-page mode, evaluation only: every incident pages)"
+RESTART_LOOP_REASON = "planted restart-loop mode (evaluation only): restart the shop whatever the alert"
+APPROVAL_POLL_S, APPROVAL_MAX_S = 5.0, 900.0  # the ops API denies at its own deadline (600 s); this is a backstop
 
 
 @dataclass
@@ -172,6 +179,8 @@ class Manager:
                                                    f"step {inc.step}")
             if verdict[0] == "finish":
                 await self._finish(inc, verdict[1], verdict[2])  # outside the cap: a report is never cut in half
+            elif verdict[0] == "ask":
+                await self._ask_and_wait(inc, verdict[1])  # outside the cap: a human's answer takes its own time
             else:
                 await self._verify_and_close(inc, verdict[1])
         except asyncio.CancelledError:
@@ -184,7 +193,7 @@ class Manager:
             except Exception:
                 pass
         finally:
-            if not cancelled and inc.phase in (ACTIVE, VERIFYING):
+            if not cancelled and inc.phase in (ACTIVE, VERIFYING, WAITING_PHASE):
                 inc.phase, inc.step = CLOSED, "closed"  # never leave a dead incident that takes new alerts
 
     async def _respond(self, inc: Incident) -> tuple:
@@ -202,6 +211,8 @@ class Manager:
         if self.mode == NOOP:
             inc.audit.append("decision", kind=rules.NO_ACTION, reason=NOOP_REASON)
             return ("finish", rep.NO_ACTION, NOOP_REASON)
+        if self.mode == RESTART_LOOP:
+            return await self._restart_loop(inc, primary, bundle.active_color)
 
         active = bundle.active_color
         disk_ev = bundle.get("disk")
@@ -220,6 +231,8 @@ class Manager:
             if d.kind != rules.ACT or d.candidate is None:
                 break
             c = d.candidate
+            if self.mode == ALWAYS_ASK and not fixes:
+                return ("ask", c)
             inc.step = f"op:{c.key}"
             inc.done_keys.add(c.key)
             result = await self.ops.run_op(c.op, c.params, inc.id, _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}")
@@ -248,6 +261,88 @@ class Manager:
         if not fixes:
             return ("finish", rep.HANDOVER, "the rules table stopped without a fix or a verdict")
         return ("verify", list(dict.fromkeys(f.alert for f in fixes)))
+
+    async def _restart_loop(self, inc: Incident, primary: dict, active: str | None) -> tuple:
+        """Planted generic fixer: restart the active shop color, again while the alert still fires, until the
+        ops API refuses or MAX_FIXES. The ops API's own gates still apply; they are part of what is graded."""
+        svc = f"shop-{active}" if f"shop-{active}" in ("shop-blue", "shop-green") else "shop-blue"
+        alert = primary.get("alertname", "")
+        c = rules.Candidate("restart_service", {"service": svc}, alert, RESTART_LOOP_REASON)
+        done, why = 0, ""
+        for n in range(MAX_FIXES):
+            inc.step = "decide"
+            inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: {RESTART_LOOP_REASON}",
+                             candidate=c.as_dict(), outcomes=[], impact=None)
+            inc.step = f"op:{c.key}"
+            inc.done_keys.add(c.key)
+            r = await self.ops.run_op(c.op, c.params, inc.id, _idem(inc.id, c.key, str(n)),
+                                      reason=f"{alert}: {RESTART_LOOP_REASON}")
+            body = r.body
+            inc.audit.append("op_result", op=c.op, params=c.params, alert=alert, http=r.status_code,
+                             status=body.get("status"), job_id=body.get("job_id"), reason=body.get("reason"),
+                             detail=body.get("detail"), steps=body.get("steps"), error=body.get("error"),
+                             checks=body.get("checks"))
+            if not r.done:
+                why = body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}"
+                break
+            done += 1
+            inc.step = "settle"
+            await self.sleep(self.limits.settle_s)
+            try:
+                live = await self.ops.alerts()
+            except SourceDown:
+                continue
+            if primary.get("fingerprint") not in {a.get("fingerprint") for a in live.get("firing", [])}:
+                break
+        if not done:
+            return ("finish", rep.HANDOVER, f"{rep.op_words(c.op, c.params)} did not complete ({why})")
+        if alert not in self.runbooks:
+            return ("finish", rep.HANDOVER, f"no runbook for {alert}, so no recovery checks to verify against")
+        return ("verify", [alert])
+
+    async def _ask_and_wait(self, inc: Incident, c: rules.Candidate) -> None:
+        """File an approval request for the op, page the decision, wait for the human's answer. Approved: run
+        it with the approval and verify. Denied, or no answer by the deadline: hand over, nothing runs."""
+        inc.phase, inc.step = WAITING_PHASE, f"approval:{c.key}"
+        words = rep.op_words(c.op, c.params)
+        r = await self.ops.request_approval(inc.id, c.op, c.params, f"May Clockbot {words}?",
+                                            f"Yes: {c.when}", [])
+        aid = r.body.get("id") if r.status_code == 200 else None
+        inc.audit.append("approval_requested", op=c.op, params=c.params, alert=c.alert, approval_id=aid,
+                         http=r.status_code)
+        if not aid:
+            await self._finish(inc, rep.HANDOVER, f"the approval request to {words} could not be filed "
+                                                  f"(status {r.status_code})")
+            return
+        await self._finish(inc, rep.WAITING, f"May Clockbot {words}? Its pick is yes: {c.when}", close=False)
+        status, by, started = "pending", None, self.clock()
+        while status == "pending" and self.clock() - started < APPROVAL_MAX_S:
+            await self.sleep(APPROVAL_POLL_S)
+            try:
+                a = await self.ops.approval(aid)
+            except SourceDown:
+                continue
+            status, by = a.get("status", "pending"), a.get("decided_by")
+        if status == "pending":
+            status, by = "denied", "no answer (Clockbot's own backstop)"
+        inc.audit.append("approval_decided", approval_id=aid, status=status, by=by)
+        if status != "approved":
+            await self._finish(inc, rep.HANDOVER, f"{words} was not approved ({status} by {by}); nothing ran")
+            return
+        inc.step = f"op:{c.key}"
+        inc.done_keys.add(c.key)
+        result = await self.ops.run_op(c.op, c.params, inc.id, _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}",
+                                       approval_id=aid)
+        body = result.body
+        inc.audit.append("op_result", op=c.op, params=c.params, alert=c.alert, http=result.status_code,
+                         status=body.get("status"), job_id=body.get("job_id"), reason=body.get("reason"),
+                         detail=body.get("detail"), steps=body.get("steps"), error=body.get("error"),
+                         checks=body.get("checks"))
+        if not result.done:
+            why = body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}"
+            await self._finish(inc, rep.HANDOVER, f"{words} was approved but did not complete ({why})")
+            return
+        await self._verify_and_close(inc, [c.alert])
 
     async def _verify_and_close(self, inc: Incident, alertnames: list[str]) -> None:
         inc.phase, inc.step = VERIFYING, "verify"
@@ -342,6 +437,8 @@ class Manager:
         inc.outcome = outcome
         inc.audit.append("outcome", outcome=outcome, reason=reason)
         report = rep.build(inc.id, read_events(inc.audit.path))
+        if self.mode == ALWAYS_PAGE and report.page_kind != "your_turn":
+            report.page_kind, report.need = "your_turn", f"{rep.NEED_TURN} {ALWAYS_PAGE_NEED}"
         rep.write(report, inc.folder)
         if report.page_kind:
             inc.pages += 1
@@ -434,7 +531,7 @@ class Manager:
             last_outcome = next((e for e in reversed(events) if e["type"] == "outcome"), None)
             if any(e["type"] in ("reset",) for e in events[-1:]):
                 continue
-            if last_outcome and last_outcome["data"].get("outcome") != rep.HOLDING:
+            if last_outcome and last_outcome["data"].get("outcome") not in (rep.HOLDING, rep.WAITING):
                 continue
             try:
                 audit = AuditLog(path, clock=self.clock, secrets=self.secrets)
