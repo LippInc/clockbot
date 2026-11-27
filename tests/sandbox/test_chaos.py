@@ -355,6 +355,8 @@ async def test_reset_full_order(tmp_path):
                                    "com.docker.compose.project=clockdemo"]
     ops = by_url(calls, "POST", "/harness/reset")[0]
     assert ops["headers"]["x-harness-key"] == "k-harness"
+    plat = [c for c in calls if c["url"] == "http://platform:8081/reset"][0]
+    assert plat["headers"].get("x-platform-key") == "k-chaos"  # the platform refuses a keyless reset
     assert ops["json"]["epoch"] == body["epoch"]
     assert not (logs / "blue" / "app.log.5").exists()
     assert not (logs / "green" / "app.log.3").exists()

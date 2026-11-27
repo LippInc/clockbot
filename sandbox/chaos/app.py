@@ -222,7 +222,7 @@ def create_app(
             return "defaults written"
 
         async def platform_reset() -> str:
-            r = await rt.http.post(f"{st.platform_url}/reset")
+            r = await rt.http.post(f"{st.platform_url}/reset", headers=inject.platform_headers(st, "deploy-bot"))
             r.raise_for_status()
             return "platform reset"
 
