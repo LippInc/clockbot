@@ -1356,3 +1356,19 @@ def test_r2_14_subtitle_blocks_that_are_not_cues_are_kept_hidden():
     assert visible(doc, "hello there").where == "cue 00:01:02"
     number = whole(doc, "1")
     assert number.hidden and number.why_hidden == "cue identifier, not shown"
+
+
+def test_r2_15_a_stray_end_tag_for_the_root_keeps_later_text():
+    raws = [
+        b"<p>a</p></body>tail text",
+        b"<body>x</body></body>tail text",
+        b"<p>a</p></html>tail text",
+        b"<html><body>x</body></html></html></body>tail text",
+        b'<div style="display:none"></body></html>secret tail</div>',
+    ]
+    for raw in raws[:4]:
+        doc = parse_bytes("stray.html", raw)
+        assert doc.ok, (raw, doc.refused)
+        visible(doc, "tail text")
+    doc = parse_bytes("stray-hidden.html", raws[4])
+    assert hidden_reason(doc, "secret tail") == "display:none"
