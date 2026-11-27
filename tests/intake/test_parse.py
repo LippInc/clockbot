@@ -1828,3 +1828,30 @@ def test_r2_23_json_keys_are_text_and_a_huge_number_is_kept():
     find(doc, "first value")
     find(doc, "second value")
     assert doc.meta["top_level_type"] == "object"
+
+
+def test_r2_24_meta_cdata_instructions_doctype_and_a_second_title_are_kept():
+    raw = (b'<html><head><meta property="og:description" content="og words">'
+           b'<meta name="keywords" content="first keywords"><meta name="keywords" content="second keywords">'
+           b"<title>first title</title><title>second title words</title></head><body><p>x</p></body></html>")
+    doc = parse_bytes("meta.html", raw)
+    assert doc.ok, doc.refused
+    assert doc.meta["meta_tags"]["og:description"] == "og words"
+    for needle in ("og words", "first keywords", "second keywords"):
+        assert "meta" in hidden_reason(doc, needle), needle
+    assert doc.meta["title"] == "first title"
+    assert "title" in hidden_reason(doc, "second title words")
+    raw = (b"<p>a</p><![CDATA[cdata words]]><?xml-stylesheet pi words?>"
+           b'<!DOCTYPE html PUBLIC "doctype words"><!weird declaration words></ bogus end words>'
+           b"<p>after all of them</p>")
+    for name in ("decl.html", "decl.md"):
+        doc = parse_bytes(name, raw)
+        assert doc.ok, doc.refused
+        for needle in ("cdata words", "pi words", "doctype words", "weird declaration words", "bogus end words"):
+            all_hidden(doc, needle)
+        visible(doc, "after all of them")
+    doc = parse_bytes("unclosed-cdata.html", b"<p>a</p><![CDATA[ unclosed cdata words")
+    all_hidden(doc, "unclosed cdata words")
+    # The plain html5 doctype is no text.
+    doc = parse_bytes("plain.html", b"<!DOCTYPE html><p>hi</p>")
+    assert texts(doc) == ["hi"], texts(doc)

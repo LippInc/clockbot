@@ -18,8 +18,9 @@ wherever the style element sits in the file; a hiding rule under any other
 selector, and a linked stylesheet, give a warning. The same section flags a
 details element that is not open (all but its summary), script, style,
 noscript, template, iframe, noembed and noframes content, alt and title
-attributes, and the value of
-an input when the input is hidden (type hidden, its own style or an ancestor's).
+attributes, the value of an input when the input is hidden (type hidden,
+its own style or an ancestor's), the content of meta tags, a second title,
+CDATA sections, processing instructions, doctype text and other <! markup.
 The tree is built as a browser builds it where it changes what inherits a
 hiding style: a block start tag closes an open p, a new list item, row or
 cell closes the previous one, an end tag inside a table cell does not close
@@ -1027,6 +1028,8 @@ def _own_reasons(style: dict, attrs: dict, bg: str | None, font_size: float) -> 
     """Every reason the element's own markup hides it, in the order the checks
     run. bg is the background its text sits on: its own, else the parent's;
     None is the white page."""
+    if not attrs and not style:
+        return []
     reasons = []
     if "hidden" in attrs:
         reasons.append("hidden attribute")
@@ -1064,6 +1067,8 @@ def _own_reasons(style: dict, attrs: dict, bg: str | None, font_size: float) -> 
 def _first_attrs(pairs) -> dict:
     """Attribute name -> value. Of two attributes with one name a browser
     keeps the first."""
+    if not pairs:
+        return {}
     out = dict(pairs)
     if len(out) != len(pairs):
         first: dict = {}
@@ -1232,7 +1237,11 @@ class _HtmlCollector(HTMLParser):
             text = _flatten(frame)
             self.out.add(text, where, hidden=True, why=frame.hidden)
         elif frame.tag == "title":
-            self.meta["title"] = _collapse(_flatten(frame))
+            # The first title names the page; a later one is never shown.
+            if "title" in self.meta:
+                self.out.add(_flatten(frame), where, hidden=True, why="second title, not shown")
+            else:
+                self.meta["title"] = _collapse(_flatten(frame))
         elif frame.tag in _BLOCK_TAGS or frame is self._root:
             self.out.add(_flatten(frame), where)
         elif not frame.has_text:
@@ -1429,12 +1438,22 @@ class _HtmlCollector(HTMLParser):
         attrs = _first_attrs(raw_attrs)
         if not again:
             if tag == "meta":
-                name = (attrs.get("name") or "").strip().lower()
+                # A meta tag is named by name, property (Open Graph),
+                # http-equiv or itemprop. Its content is never shown on the
+                # page, so it also comes back as hidden text: a name given
+                # twice loses nothing.
+                name = ""
+                for key in ("name", "property", "http-equiv", "itemprop"):
+                    name = (attrs.get(key) or "").strip().lower()
+                    if name:
+                        break
                 content = attrs.get("content") or ""
                 if name == "description":
-                    self.meta["description"] = _collapse(content)
+                    self.meta.setdefault("description", _collapse(content))
                 elif name:
-                    self.meta.setdefault("meta_tags", {})[name] = content
+                    self.meta.setdefault("meta_tags", {}).setdefault(name, content)
+                self.out.add(content, f"html:meta {name}".rstrip(), hidden=True,
+                             why="meta tag content, not shown")
                 return None
             if tag == "img" or tag == "area":
                 alt = (attrs.get("alt") or "").strip()
@@ -1489,7 +1508,8 @@ class _HtmlCollector(HTMLParser):
             bg = parent.bg
         # A reason a child cannot reset passes down; a resettable one is worked
         # out again for each child from the properties it inherits or sets.
-        passed_down = [r for r in parent.reasons if r not in _PROPERTY_REASONS]
+        passed_down = ([r for r in parent.reasons if r not in _PROPERTY_REASONS]
+                       if parent.reasons else [])
         if tag == "summary":
             # The summary is the one part of collapsed details that is shown.
             passed_down = [r for r in passed_down if r != "collapsed details"]
@@ -1499,7 +1519,8 @@ class _HtmlCollector(HTMLParser):
             reasons = passed_down + _own_reasons(eff, attrs, bg, font_size)
         if tag == "details" and "open" not in attrs:
             reasons = reasons + ["collapsed details"]
-        frame = _Frame(tag, tuple(dict.fromkeys(reasons)), bg, font_size, inherited)
+        frame = _Frame(tag, tuple(dict.fromkeys(reasons)) if reasons else (), bg, font_size,
+                       inherited)
         if tag == "input":
             # An input's value is shown in its control, so it is hidden under
             # the same rules as any text; a type hidden input is never shown.
@@ -1561,6 +1582,7 @@ class _HtmlCollector(HTMLParser):
             self._flush_frame(self._pop(), self._current())
         self._flush_frame(self._root, self._root)
 _TAG_START = re.compile(r"<[a-zA-Z]")
+_END_TAG_START = re.compile(r"</[a-zA-Z]")
 _TAG_NAME = re.compile(r"[a-zA-Z][^\s/>]*")
 _TAG_MARK = re.compile("[\"'>]")
 # The end tag of raw text: </ right before the name, and a space, / or >
@@ -1569,7 +1591,7 @@ _RAW_TEXT_END = {
     "script": re.compile(r"</script(?=[\s/>])", re.IGNORECASE),
     "style": re.compile(r"</style(?=[\s/>])", re.IGNORECASE),
 }
-_SCAN_NEEDED = re.compile(r"<!--|<(?:style|script)[\s/>]", re.IGNORECASE)
+_SCAN_NEEDED = re.compile(r"<[!?]|</[^a-zA-Z]|<(?:style|script)[\s/>]", re.IGNORECASE)
 # Every character but a newline, to blank text out of the parser's view.
 _BLANKED = re.compile("[^\n]")
 
@@ -1599,12 +1621,13 @@ def _tag_end(text: str, start: int) -> int:
 
 
 def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], list[str]]:
-    """Keep an unclosed html comment and the raw text of script and style
+    """Keep an unclosed html comment, the raw text of script and style, and
+    doctypes, CDATA sections, processing instructions and other <! markup
     away from html.parser.
 
-    What the parser makes of a file that ends inside a comment, and where it
-    ends a script or a style, differs between Python versions, so both are
-    found here first. The text comes back with them replaced by spaces
+    What the parser makes of a file that ends inside a comment, where it
+    ends a script or a style, and how it reads the rest, differs between
+    Python versions, so all of them are found here first. The text comes back with them replaced by spaces
     (newlines kept, so every position holds), together with the start, end,
     content, reason and place of each one, and with the text of every style
     element. Text with no comment, script or style is returned as it is,
@@ -1632,10 +1655,37 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
             pieces.append(re.sub(r"[^\n]", " ", text[start:]))
             spans.append((start, n, text[start + 4:], "unclosed comment", "html:comment"))
             last = i = n
-        elif after in ("!", "?", "/"):
-            # A declaration, a processing instruction or an end tag ends at its >.
+        elif after == "/" and _END_TAG_START.match(text, start):
+            # An end tag ends at its >.
             end = text.find(">", start + 2)
             i = n if end < 0 else end + 1
+        elif after in ("!", "?", "/"):
+            # A doctype, a CDATA section, a processing instruction, and any
+            # other <! or a </ with no name: a browser shows none of them
+            # (all but the doctype are read as comments). What html.parser
+            # makes of them differs between Python versions, so they are
+            # kept from it and come back as hidden text.
+            if text.startswith("<![CDATA[", start):
+                close = text.find("]]>", start + 9)
+                end = n if close < 0 else close + 3
+                inner = text[start + 9:n if close < 0 else close]
+                why, where = "cdata section, not shown", "html:cdata"
+            else:
+                close = text.find(">", start + 2)
+                end = n if close < 0 else close + 1
+                inner = text[start + 2:n if close < 0 else close]
+                if after == "!" and inner[:7].lower() == "doctype":
+                    why, where = "doctype, not shown", "html:doctype"
+                elif after == "?":
+                    why, where = "processing instruction, not shown", "html:instruction"
+                else:
+                    why, where = "markup declaration, not shown", "html:declaration"
+            pieces.append(text[last:start])
+            pieces.append(_BLANKED.sub(" ", text[start:end]))
+            plain_doctype = where == "html:doctype" and _collapse(inner).lower() in ("doctype", "doctype html")
+            if inner.strip() and not plain_doctype:
+                spans.append((start, end, inner, why, where))
+            last = i = end
         elif not _TAG_START.match(text, start):
             i = start + 1
         else:
