@@ -165,6 +165,21 @@ services:
       <<: *health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7100/health', timeout=2)"]
 
+  # ---- the dashboard: holds no key and no token; reads the ops API and the agent, relays kill and decisions ----
+  dashboard:
+    <<: *py
+    command: ["python", "-m", "clockbot.dashboard"]
+    environment:
+      OPS_URL: http://opsapi:7000
+      AGENT_URL: http://agent:7100
+      CHAOS_PUBLIC_URL: http://localhost:8090
+    networks: [front, opsnet]
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on: [opsapi, agent]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=2)"]
+
   egress:
     <<: *py
     command: ["python", "-m", "clockbot.egress"]
