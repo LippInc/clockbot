@@ -1,9 +1,10 @@
 """The grader's own read-only view of the sandbox.
 
 It reads the world directly: the platform's admin API, Docker through the chaos network's socket proxy,
-the shared log volume, Toxiproxy and Prometheus. It never uses the ops API's read routes (those are
-what the agent sees), and it only ever sends GET requests here. The ops API's job log is read from
-`/v1/oplog`, which the ops API process writes and the agent cannot.
+the shared log volume, Toxiproxy and Prometheus. It never uses the ops API's telemetry read routes
+(those are what the agent sees), and it only ever sends GET requests here. From the ops API it reads only
+the records that process writes itself and the agent cannot: the job log (`/v1/oplog`) and the audit
+anchors (`/v1/audit/anchors/<id>`).
 """
 from __future__ import annotations
 
@@ -102,8 +103,9 @@ class World:
         return None if v != v else v  # NaN (no traffic) is no data
 
     def firing_alerts(self) -> int | None:
-        v = self.prom('count(ALERTS{alertstate="firing"})')
-        return 0 if v is None else int(v)
+        """How many alerts fire; None when Prometheus cannot be read (never read as zero)."""
+        v = self.prom('count(ALERTS{alertstate="firing"}) or vector(0)')
+        return None if v is None else int(v)
 
     def oplog(self, since: float | None = None) -> dict:
         return self._get(f"{self.urls.opsapi}/v1/oplog", **({"since": since} if since is not None else {}))

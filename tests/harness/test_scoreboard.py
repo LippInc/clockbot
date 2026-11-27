@@ -14,7 +14,8 @@ def v(template, mode, success, h="h1", outcome="RESOLVED", **extra):
 
 
 def proven(h="h1"):
-    return [v("bad-deploy", "NOOP", False, h), v("false-alarm", "NOOP", True, h),
+    return [v("bad-deploy", "NOOP", False, h, outcome="FAILED", outcome_reason="unhealthy after close: router_active"),
+            v("false-alarm", "NOOP", False, h, outcome="NO_ACTION", outcome_ok=True),
             v("bad-deploy", "RULES", True, h), v("false-alarm", "RULES", True, h)]
 
 
@@ -39,14 +40,21 @@ def test_validation_passes_when_noop_fails_and_rules_passes():
 
 def test_a_noop_that_passes_a_fix_template_is_unproven():
     runs = proven()
-    runs[0]["success"] = True
-    assert any("NOOP passed bad-deploy" in m for m in sb.validation(runs, TEMPLATES, "h1"))
+    runs[0].update(success=True, outcome="RESOLVED", outcome_reason="the recovery checks held")
+    assert any("NOOP was not failed by the recovery checks on bad-deploy" in m for m in sb.validation(runs, TEMPLATES, "h1"))
 
 
-def test_a_noop_that_fails_false_alarm_is_unproven():
+def test_a_noop_failed_only_by_the_cap_or_a_broken_chain_does_not_prove_the_recovery_checks():
+    for why in ("no close before the 300 s time cap", "the audit chain is broken"):
+        runs = proven()
+        runs[0]["outcome_reason"] = why
+        assert sb.validation(runs, TEMPLATES, "h1"), why
+
+
+def test_a_noop_that_is_not_no_action_on_false_alarm_is_unproven():
     runs = proven()
-    runs[1]["success"] = False
-    assert any("NOOP failed false-alarm" in m for m in sb.validation(runs, TEMPLATES, "h1"))
+    runs[1].update(outcome="FAILED", outcome_ok=False)
+    assert any("NOOP did not come out" in m and "false-alarm" in m for m in sb.validation(runs, TEMPLATES, "h1"))
 
 
 def test_validation_on_an_older_grader_does_not_count():

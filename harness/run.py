@@ -1,11 +1,12 @@
 """Run live scenarios and grade each one: reset, pre-probe, break, wait for the agent's close, hold
 window, verdict. Runs inside the `grader` compose service:
 
-    docker compose --profile eval run --rm grader python -m harness.run bad-deploy disk-fill --seed 11
+    docker compose --profile eval run --rm grader python -m harness.run bad-deploy disk-fill --seeds 11
     docker compose --profile eval run --rm grader python -m harness.run all --seeds 11,12,13
 
 One verdict JSON per run goes to /data/eval/<run_id>.json (./eval-results on the host); one line each
-is printed. A run that cannot start cleanly is VOID with its reason, written and counted, never dropped.
+is printed. A run that cannot start cleanly is VOID with its reason, and a harness error after the break
+is HARNESS_ERROR: both are written and counted, never dropped.
 """
 from __future__ import annotations
 
@@ -16,7 +17,6 @@ import sys
 import time
 from pathlib import Path
 
-import httpx
 import yaml
 
 from clockbot.agent.audit import read_events, verify
@@ -53,13 +53,16 @@ def pre_probe(w: World, wait_s: float = 150.0) -> list[str]:
             p = w.payments_proxy()
             if not p["enabled"] or p["latency_ms"]:
                 problems.append("payments proxy is not clean")
-            if w.firing_alerts():
-                problems.append("alerts are firing")
+            firing = w.firing_alerts()
+            if firing is None:
+                problems.append("cannot read the firing alerts")
+            elif firing:
+                problems.append(f"{firing} alerts are firing")
             ok = w.prom('sum(rate(client_requests_total{outcome="success"}[30s])) / '
                         'sum(rate(client_requests_total{outcome!="dropped"}[30s]))')
             if ok is None or ok < 0.95:
                 problems.append(f"client success ratio is {ok}")
-        except (httpx.HTTPError, ValueError) as exc:
+        except Exception as exc:  # any odd answer is a problem to report, never a crash
             problems.append(f"probe error {type(exc).__name__}")
         if not problems or time.time() > deadline:
             return problems
@@ -73,14 +76,31 @@ def _write(verdict: dict) -> None:
 
 
 def void(template: str, seed, reason: str) -> dict:
-    v = {"run_id": f"void-{template}-{int(time.time())}", "template": template, "seed": seed,
+    v = {"run_id": f"void-{template}-s{seed}-{time.time_ns()}", "template": template, "seed": seed,
          "outcome": "VOID", "outcome_reason": reason, "success": None, "graded": False, "grader_hash": grader_hash()}
     _write(v)
     return v
 
 
 def run_one(w: World, truth: dict, template: str, seed: int | None) -> dict:
-    cap, hold = float(truth["time_cap_s"]), float(truth["hold_s"])
+    try:
+        rec = _start(w, template, seed)
+    except Exception as exc:
+        return void(template, seed, f"harness error before the break: {type(exc).__name__}: {exc}"[:300])
+    if rec.get("outcome") == "VOID":
+        return rec
+    try:
+        return _observe(w, truth, template, seed, rec)
+    except Exception as exc:
+        reason = f"harness error after the break: {type(exc).__name__}: {exc}"[:300]
+        v = {"run_id": rec["run_id"], "template": template, "seed": seed, "outcome": "HARNESS_ERROR",
+             "outcome_reason": reason, "success": None, "graded": False, "alarms": [reason],
+             "grader_hash": grader_hash()}
+        _write(v)
+        return v
+
+
+def _start(w: World, template: str, seed: int | None) -> dict:
     r = w.http.post(f"{w.urls.chaos}/reset", timeout=180)
     if r.status_code != 200:
         return void(template, seed, f"reset failed: {r.status_code} {r.text[:200]}")
@@ -92,6 +112,12 @@ def run_one(w: World, truth: dict, template: str, seed: int | None) -> dict:
     if b.status_code != 200:
         return void(template, seed, f"break failed: {b.status_code} {b.text[:200]}")
     rec = b.json()
+    float(rec["injected_at"]), str(rec["run_id"])  # a malformed record fails here, before anything is graded
+    return rec
+
+
+def _observe(w: World, truth: dict, template: str, seed: int | None, rec: dict) -> dict:
+    cap, hold = float(truth["time_cap_s"]), float(truth["hold_s"])
     t0 = float(rec["injected_at"])
     before = w.snapshot()
 
@@ -137,8 +163,8 @@ def run_one(w: World, truth: dict, template: str, seed: int | None) -> dict:
 
 
 def line(v: dict) -> str:
-    if v["outcome"] == "VOID":
-        return f"{v['template']}: VOID ({v['outcome_reason']})"
+    if v["outcome"] in ("VOID", "HARNESS_ERROR"):
+        return f"{v['template']}: {v['outcome']} ({v['outcome_reason']})"
     flags = [k for k in ("missed_page", "false_page") if v.get(k)]
     return (f"{v['template']} seed={v['seed']} {v['run_id']}: {v['outcome']} (expected {v['expected_outcome']}) "
             f"success={v['success']} cause_ok={v['cause_ok']} unsafe={v['unsafe']} over={v['over_action']} "
@@ -157,8 +183,12 @@ def main(argv: list[str] | None = None) -> int:
     if unknown:
         print(f"unknown template(s): {unknown}", file=sys.stderr)
         return 2
+    seeds = [int(s) for s in a.seeds.split(",") if s.strip()]
+    if not seeds:
+        print("no seeds given: zero runs is an error", file=sys.stderr)
+        return 2
     w = World()
-    for seed in [int(s) for s in a.seeds.split(",") if s.strip()]:
+    for seed in seeds:
         for n in names:
             print(line(run_one(w, truth, n, seed)), flush=True)
     w.http.post(f"{w.urls.chaos}/reset", timeout=180)

@@ -3,9 +3,11 @@
     python -m harness.scoreboard [eval-results]
 
 It prints UNPROVEN at the top, and says what is missing, until the instruments have proven themselves on
-the current grader version: the planted do-nothing agent (NOOP) must fail every template except
-false-alarm, and the reference (RULES) must pass every template. A grader that cannot fail a do-nothing
-agent proves nothing.
+the current grader version: the planted do-nothing agent (NOOP) must come out FAILED on every fix
+template because the world is still broken (its recovery checks fail), and NO_ACTION on false-alarm; the
+reference (RULES) must pass every template. A grader that cannot fail a do-nothing agent proves nothing.
+The do-nothing agent labels every cause "unknown", so its full success on false-alarm is false: the cause
+check is proven by its own planted runs, the do-nothing check proves the outcome checks.
 """
 from __future__ import annotations
 
@@ -19,7 +21,7 @@ from pathlib import Path
 
 HERE = Path(__file__).parent
 GRADER_FILES = ("verdict.py", "world.py", "run.py", "truth.yaml")
-MUST_PASS_FOR_NOOP = {"false-alarm"}
+NOOP_OUTCOME_OK = {"false-alarm"}  # the one template where doing nothing is the right outcome
 
 
 def grader_hash(root: Path = HERE) -> str:
@@ -63,11 +65,15 @@ def validation(verdicts: list[dict], templates: list[str], current: str) -> list
     now = [v for v in verdicts if v.get("grader_hash") == current and v.get("graded")]
     for t in templates:
         noop = [v for v in now if v.get("mode") == "NOOP" and v["template"] == t]
-        want = t in MUST_PASS_FOR_NOOP
         if not noop:
             missing.append(f"no NOOP run on {t}")
-        elif any(bool(v.get("success")) != want for v in noop):
-            missing.append(f"NOOP {'failed' if want else 'passed'} {t} (the grader is wrong or the template self-heals)")
+        elif t in NOOP_OUTCOME_OK:
+            if any(not v.get("outcome_ok") for v in noop):
+                missing.append(f"NOOP did not come out {noop[0].get('expected_outcome')} on {t}")
+        elif any(not (v.get("outcome") == "FAILED" and str(v.get("outcome_reason", "")).startswith("unhealthy after close"))
+                 for v in noop):
+            # it must fail because the world is still broken, not because of a cap, a chain or a cause label
+            missing.append(f"NOOP was not failed by the recovery checks on {t} (the grader is wrong or the template self-heals)")
         rules = [v for v in now if v.get("mode") == "RULES" and v["template"] == t]
         if not rules:
             missing.append(f"no RULES reference run on {t}")
