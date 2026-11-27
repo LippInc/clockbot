@@ -61,7 +61,7 @@ All six scenarios cost about [TBD: $] on Haiku 5.5. Clockbot enforces its own ca
 The mode shows in a banner on every screen, trace and report.
 
 - **LIVE** (key set): the agent. Claude Haiku 5.5 runs each step and escalates once to Sonnet 5.5 on signals checked in code.
-- **RULES** (no key, $0): the same stack, policy engine and actuator, with decisions from a code decision table. It is the baseline the LIVE numbers are compared against and the fallback when the model API is down. It hands over cases the table does not know, such as S6.
+- **RULES** (no key, $0): the same stack, policy engine and actuator, with decisions from a code decision table. It is the baseline the LIVE numbers are compared against and the fallback when the model API is down. The table resolves all six scenarios too; anything it does not know it hands over.
 - **REPLAY**: `make replay INCIDENT=<id>` runs a recorded LIVE incident's evidence and model answers through the real policy engine against a dry-run actuator, so you can see what the model did without a key. Never the default. (Not the same as `oncall replay <id>`, which only re-displays a recorded trace.)
 
 ## The six scenarios
