@@ -44,6 +44,7 @@ RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP = "RULES", "NOOP", "ALWA
 LIVE = "LIVE"
 MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP, LIVE)
 DIAGNOSE_S = 60.0  # the hand-over diagnosis after a fix that did not verify gets its own wall time
+MODEL_STOPPED = ("auth", "quota", "refusal")  # the model is not asked again in that incident
 
 
 def resolve_mode(env) -> str:
@@ -118,6 +119,7 @@ class Incident:
     outcome: str | None = None
     opened_at: float = 0.0
     live: Any = None                 # LIVE: the incident's conversation with the model (brain.LiveRun)
+    model_stopped: str | None = None # LIVE: why the model stopped serving this incident (MODEL_STOPPED)
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -381,6 +383,8 @@ class Manager:
                           f"another condition still holds, or NO_ACTION if nothing more is needed.")
         except ModelUnavailable as exc:
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
+            if exc.kind in MODEL_STOPPED:
+                inc.model_stopped = exc.kind
             return await self._rules_rounds(inc, active, disk, fixes)
         except CapHit as exc:
             inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step=inc.step)
@@ -695,6 +699,8 @@ class Manager:
         new = run.bundle.items[start:]
         inc.audit.append("evidence", fresh_after_fix=True, active_color=run.bundle.active_color,
                          called=[e.source for e in new], items=[e.as_audit() for e in new])
+        if inc.model_stopped:
+            return  # an auth, quota or refusal stop already handed this incident to the rules table
         inc.step = "diagnosis"
         run.session.deadline = self.clock() + DIAGNOSE_S
         try:

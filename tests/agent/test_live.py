@@ -619,6 +619,26 @@ async def test_an_auth_error_pages_a_key_problem_and_the_rules_table_runs_the_in
     assert any("Model key problem" in ln for ln in ops.pages[0]["lines"])
 
 
+@pytest.mark.parametrize("first,kind", [
+    (api_error(401, "authentication_error", "invalid x-api-key"), "auth"),
+    (api_error(402, "billing_error"), "quota"),
+    (message(stop="refusal", stop_details={"type": "refusal", "category": "cyber", "explanation": "declined"}),
+     "refusal")])
+async def test_after_the_model_stops_the_hand_over_after_a_fix_that_did_not_verify_does_not_call_it_again(
+        tmp_path, first, kind):
+    script = Script(brain=[first, api_error(401, "authentication_error", "invalid x-api-key")])
+    clock, ops, m = live(tmp_path, script, verify_max_s=30)
+    s1(ops)
+    ops.metrics[("client_success_ratio", None)] = 0.6  # the rules table's switch back does not verify
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert len(script.requests) == 1 and len(of_type(evs, "model_call")) == 1
+    assert [(u["kind"], u["took_over"]) for u in of_type(evs, "model_unavailable")] == [(kind, "RULES")]
+    assert ops.ran() == ["switch_back"] and outcomes(evs) == [rep.HANDOVER]
+    assert [e["fresh_after_fix"] for e in of_type(evs, "evidence")][-1] is True  # fresh evidence is still collected
+
+
 async def test_a_rate_limit_waits_its_retry_after_then_falls_back_to_the_other_model(tmp_path):
     script = Script(brain=[api_error(429, "rate_limit_error", headers={"retry-after": "7"}),
                            api_error(429, "rate_limit_error", headers={"retry-after": "7"}),
