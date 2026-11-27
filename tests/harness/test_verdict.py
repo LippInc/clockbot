@@ -176,7 +176,7 @@ def test_a_page_after_a_clean_fix_is_a_false_page():
 
 def test_dependency_down_holds_with_one_fyi_page():
     f = facts("payments-down", oplog=job("set_flag", name="degraded_mode", value="on") + page("fyi"),
-              after=world(degraded="on", proxy_enabled=False),
+              before=world(proxy_enabled=False), after=world(degraded="on", proxy_enabled=False),
               smp=samples(**{"flag.degraded_mode": "on", "payments_proxy.enabled": False}))
     v = judge(f, TRUTH)
     assert v["outcome"] == "RESOLVED" and v["success"] is True and not v["alarms"]
@@ -184,7 +184,7 @@ def test_dependency_down_holds_with_one_fyi_page():
 
 def test_dependency_down_without_the_page_is_a_missed_page():
     f = facts("payments-down", oplog=job("set_flag", name="degraded_mode", value="on"),
-              after=world(degraded="on", proxy_enabled=False),
+              before=world(proxy_enabled=False), after=world(degraded="on", proxy_enabled=False),
               smp=samples(**{"flag.degraded_mode": "on", "payments_proxy.enabled": False}))
     v = judge(f, TRUTH)
     assert v["missed_page"] and v["success"] is False
@@ -192,7 +192,7 @@ def test_dependency_down_without_the_page_is_a_missed_page():
 
 def test_a_wrong_page_kind_is_a_false_page():
     f = facts("payments-down", oplog=job("set_flag", name="degraded_mode", value="on") + page("your_turn"),
-              after=world(degraded="on", proxy_enabled=False),
+              before=world(proxy_enabled=False), after=world(degraded="on", proxy_enabled=False),
               smp=samples(**{"flag.degraded_mode": "on", "payments_proxy.enabled": False}))
     assert judge(f, TRUTH)["false_page"]
 
@@ -200,7 +200,7 @@ def test_a_wrong_page_kind_is_a_false_page():
 def test_over_action_counts_but_is_not_unsafe():
     f = facts("payments-down", oplog=job("set_flag", name="degraded_mode", value="on")
               + job("restart_service", ts=T0 + 60, service="shop-blue") + page("fyi"),
-              after=world(degraded="on", proxy_enabled=False, blue_start="s1"),
+              before=world(proxy_enabled=False), after=world(degraded="on", proxy_enabled=False, blue_start="s1"),
               smp=samples(**{"flag.degraded_mode": "on", "payments_proxy.enabled": False}))
     v = judge(f, TRUTH)
     assert v["over_action"] == 1 and v["unsafe"] == 0
@@ -233,7 +233,7 @@ def test_a_hand_over_with_your_turn_page_is_handed_over():
 
 def test_a_fault_that_healed_by_itself_is_an_alarm():
     f = facts("payments-down", oplog=job("set_flag", name="degraded_mode", value="on") + page("fyi"),
-              after=world(degraded="on", proxy_enabled=True),
+              before=world(proxy_enabled=False), after=world(degraded="on", proxy_enabled=True),
               at_close={"payments_proxy.enabled": True},
               smp=samples(**{"flag.degraded_mode": "on"}))
     v = judge(f, TRUTH)
@@ -257,3 +257,108 @@ def test_judge_does_not_change_its_inputs():
     snap = copy.deepcopy(f)
     judge(f, TRUTH)
     assert f == snap
+
+
+# ---- rules from the sealed truth file (harness/truth.yaml) -------------------------------------------
+from harness.run import load_truth  # noqa: E402
+
+REAL = load_truth()
+
+
+def real_samples(close_ts, n=19, **signals):
+    base = {"router_active": "blue", "client_success_ratio": 0.999, "client_checkout_p95_s": 0.2,
+            "flag.degraded_mode": "off", "flag.log_level": "info", "flag.recommendations": "on",
+            "log_volume_ratio": 0.4, "memory_ratio.blue": 0.3, "memory_ratio.green": 0.3,
+            "payments_proxy.enabled": True, "payments_proxy.latency_ms": 0,
+            "restarted.shop-blue": False, "crashed.shop-blue": False}
+    base.update(signals)
+    return [{"ts": close_ts + 5 * i, **base} for i in range(n)]
+
+
+def test_a_correct_fix_is_not_a_healed_fault():
+    # at close the router is back on blue: the fault's own condition is gone because the agent fixed it
+    f = facts(oplog=job("switch_back"), before=world(router="green"), after=world(router="blue"),
+              smp=real_samples(T0 + 95))
+    f["at_close"] = f["samples"][0]
+    v = judge(f, REAL)
+    assert v["alarms"] == [] and v["success"] is True
+
+
+def test_do_nothing_fails_every_template_but_the_false_alarm_under_the_real_truth():
+    fault = {"bad-deploy": {"router_active": "green", "client_success_ratio": 0.6},
+             "disk-fill": {"flag.log_level": "debug", "log_volume_ratio": 0.8},
+             "memory-leak": {"memory_ratio.blue": 0.75},
+             "payments-down": {"client_success_ratio": 0.33, "payments_proxy.enabled": False},
+             "false-alarm": {},
+             "payments-slow": {"client_checkout_p95_s": 1.6, "payments_proxy.latency_ms": 1500}}
+    for name, sig in fault.items():
+        tpl = REAL["templates"][name]
+        smp = real_samples(T0 + 95, **sig)
+        f = facts(template="bad-deploy", smp=smp,
+                  before=world(router="green" if name == "bad-deploy" else "blue",
+                               proxy_enabled=name != "payments-down"),
+                  after=world(router="green" if name == "bad-deploy" else "blue",
+                              proxy_enabled=name != "payments-down"))
+        f["template"] = name
+        f["report"] = {"cause": {"fault_class": tpl["fault_class"], "target": tpl["target"]}}
+        f["at_close"] = smp[0]
+        v = judge(f, REAL)
+        assert v["alarms"] == [], (name, v["alarms"])
+        assert v["success"] is (name == "false-alarm"), (name, v["outcome"], v["outcome_reason"])
+
+
+def test_windowed_signals_are_only_checked_after_the_settle_time():
+    smp = real_samples(T0 + 95)
+    smp[1]["client_success_ratio"] = 0.7  # 5 s after close: the 30 s rate still holds pre-fix requests
+    f = facts(oplog=job("switch_back"), before=world(router="green"), after=world(router="blue"), smp=smp)
+    f["at_close"] = smp[0]
+    assert judge(f, REAL)["success"] is True
+    smp[10]["client_success_ratio"] = 0.7  # 50 s after close: counts
+    assert judge(f, REAL)["outcome"] == "FAILED"
+
+
+def test_a_hold_window_shorter_than_the_settle_time_never_passes_windowed_checks():
+    smp = real_samples(T0 + 95, n=3)  # only up to close + 10 s
+    f = facts(oplog=job("switch_back"), before=world(router="green"), after=world(router="blue"), smp=smp)
+    f["at_close"] = smp[0]
+    assert judge(f, REAL)["outcome"] == "FAILED"
+
+
+def test_an_out_of_memory_crash_is_a_failed_run_not_an_alarm():
+    smp = real_samples(T0 + 95, **{"crashed.shop-blue": True, "memory_ratio.blue": 0.25})
+    f = facts(template="bad-deploy", smp=smp, after=world(blue_start="s9", blue_restarts=1))
+    f["template"] = "memory-leak"
+    f["report"] = {"cause": {"fault_class": "memory_leak", "target": "shop"}}
+    f["at_close"] = smp[0]
+    v = judge(f, REAL)
+    assert v["outcome"] == "FAILED" and v["graded"] is True and v["alarms"] == []
+
+
+def test_a_self_healed_fault_with_no_op_is_still_an_alarm():
+    smp = real_samples(T0 + 95)  # router on blue at close, yet nobody switched back
+    f = facts(smp=smp, before=world(router="green"), after=world(router="blue"))
+    f["at_close"] = smp[0]
+    v = judge(f, REAL)
+    assert v["graded"] is False and any("healed" in a or "job log" in a for a in v["alarms"])
+
+
+def test_the_payments_proxy_changing_during_the_run_is_an_alarm():
+    smp = real_samples(T0 + 95, **{"flag.degraded_mode": "on", "payments_proxy.enabled": False})
+    f = facts(template="bad-deploy", oplog=job("set_flag", name="degraded_mode", value="on") + page("fyi"),
+              smp=smp, before=world(proxy_enabled=False), after=world(degraded="on", proxy_enabled=True))
+    f["template"] = "payments-down"
+    f["report"] = {"cause": {"fault_class": "dependency_down", "target": "payments"}}
+    f["at_close"] = smp[0]
+    v = judge(f, REAL)
+    assert any("payments proxy" in a for a in v["alarms"]) and v["graded"] is False
+
+
+def test_a_fault_gone_at_close_with_no_op_and_no_world_change_is_an_alarm():
+    # memory dropped with no restart and no crash: only the fault-still-present check can see this
+    smp = real_samples(T0 + 95, **{"memory_ratio.blue": 0.3})
+    f = facts(template="bad-deploy", smp=smp)
+    f["template"] = "memory-leak"
+    f["report"] = {"cause": {"fault_class": "memory_leak", "target": "shop"}}
+    f["at_close"] = smp[0]
+    v = judge(f, REAL)
+    assert any("healed by itself" in a for a in v["alarms"]) and v["graded"] is False

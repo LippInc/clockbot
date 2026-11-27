@@ -189,7 +189,7 @@ def create_app(
             "run_id": run_id, "template": name, "seed": seed, "params": params,
             "injected_at": injected_at, "injected_at_iso": inject.iso_utc(injected_at),
             "expires_at": injected_at + st.fault_ttl_s, "epoch": state["epoch"],
-            "expect": templates[name].get("expect", {}), "state": "active",
+            "state": "active",
         }
         inject.write_atomic(truth_path(run_id), record)
         set_active(run_id)

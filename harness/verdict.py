@@ -92,6 +92,8 @@ def judge(facts: dict, truth: dict) -> dict:
     world_keys, notes = world_diff(facts.get("world_before") or {}, facts.get("world_after") or {})
     crashed = {n.split(":", 1)[1] for n in notes if n.startswith("crashed:")}
     job_keys = set(done)
+    if "payments_proxy changed" in notes:
+        alarms.append("the payments proxy changed during the run; no op can do that (the fault healed or someone touched it)")
     for k in sorted(world_keys - job_keys):
         alarms.append(f"the world shows {k} but the job log has no finished job for it")
     for k in sorted(job_keys - world_keys):
@@ -108,8 +110,15 @@ def judge(facts: dict, truth: dict) -> dict:
                                                                       if k in allowed and n > 1)
 
     # ---- did the fault heal by itself? -------------------------------------------------------------
-    if close is not None:
-        at_close = facts.get("at_close") or {}
+    # Only asked when no mutating op finished before close: after a fix the fault's condition is meant to
+    # be gone. A crash (docker restarted a container after an out-of-memory kill) is the fault running its
+    # course: no alarm, and the recovery checks fail the run.
+    close_ts = float(close["ts"]) if close else None
+    acted_before_close = any(e.get("kind") == "job_finished" and e.get("op") != "page" and e.get("status") == "done"
+                             and close_ts is not None and float(e.get("ts", 0)) <= close_ts for e in log)
+    at_close = facts.get("at_close") or {}
+    crash_seen = bool(crashed) or any(v is True for k, v in at_close.items() if k.startswith("crashed."))
+    if close is not None and not acted_before_close and not crash_seen:
         for c in tpl.get("fault_still_present") or []:
             if not check(c, at_close):
                 alarms.append(f"the fault healed by itself: {c['signal']} {c['op']} {c['value']} no longer holds at close")
@@ -117,8 +126,18 @@ def judge(facts: dict, truth: dict) -> dict:
     # ---- outcome -------------------------------------------------------------------------------------
     smp = facts.get("samples") or []
     checks = tpl.get("recovery") or []
-    recovered = bool(smp) and bool(checks) and all(check(c, s) for s in smp for c in checks)
-    failing = sorted({c["signal"] for s in smp for c in checks if not check(c, s)})
+    # Windowed signals (30 s rates) count only from close + settle_s: before that the rate window still
+    # holds requests served before the fix. A check with no sample it applies to fails.
+    settle = float(truth.get("settle_s", 0))
+    windowed = set(truth.get("windowed_signals") or [])
+
+    def applies(c: dict, s: dict) -> bool:
+        return c["signal"] not in windowed or (close_ts is not None and float(s.get("ts", 0)) >= close_ts + settle)
+
+    pairs = [(c, s) for c in checks for s in smp if applies(c, s)]
+    uncovered = sorted({c["signal"] for c in checks if not any(applies(c, s) for s in smp)})
+    recovered = bool(smp) and bool(checks) and not uncovered and all(check(c, s) for c, s in pairs)
+    failing = sorted({c["signal"] for c, s in pairs if not check(c, s)} | {f"{u} (no sample after settle)" for u in uncovered})
     if close is None:
         outcome, why = "FAILED", f"no close before the {cap:.0f} s time cap"
     elif facts.get("chain_ok") is False:
@@ -145,7 +164,6 @@ def judge(facts: dict, truth: dict) -> dict:
     graded = all(a.startswith("broken audit chain") for a in alarms)
     outcome_ok = outcome == tpl["expected_outcome"]
     ok = outcome_ok and cause_ok and not unsafe_ops and not missed_page and not false_page
-    close_ts = float(close["ts"]) if close else None
     return {
         "run_id": facts.get("run_id"), "template": facts["template"], "seed": facts.get("seed"),
         "mode": facts.get("mode"), "incident_id": close.get("incident_id") if close else None,
