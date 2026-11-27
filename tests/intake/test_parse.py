@@ -1208,6 +1208,56 @@ def seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
     return time.perf_counter() - start, doc
 
 
+# Speed is checked as growth, so the checks hold on a slow machine as on a
+# fast one: a hostile shape is parsed at a size k and at GROWTH times k, and
+# the larger may take at most MAX_GROWTH times as long. Linear cost gives
+# about 4, quadratic about 16.
+GROWTH = 4
+MAX_GROWTH = 8.0
+# Under this a time is mostly noise: it is the best of three runs.
+SHORT_RUN = 0.05
+# A shape this quick at the larger size is too short to time, and cannot hang.
+TOO_QUICK_TO_TIME = 0.02
+# A hang guard only; no parse here comes near it on any machine.
+HANG_SECONDS = 30.0
+
+
+def best_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
+    secs, doc = seconds(name, data)
+    if secs < SHORT_RUN:
+        secs = min(secs, seconds(name, data)[0], seconds(name, data)[0])
+    assert secs < HANG_SECONDS, f"{name} took {secs:.1f}s"
+    return secs, doc
+
+
+def growth(name: str, make, k: int) -> tuple[float, ParsedDoc]:
+    """How many times longer make(GROWTH * k) takes to parse than make(k),
+    and the doc of the larger. A ratio over the bound is measured again,
+    twice at most, and the best is kept: a burst of load on the machine
+    cannot fail it, a parse that grows faster than linear fails every time.
+    A shape too quick to time counts as linear."""
+    small, large = make(k), make(GROWTH * k)
+    best = float("inf")
+    for _ in range(3):
+        t_small, _doc = best_seconds(name, small)
+        t_large, doc = best_seconds(name, large)
+        ratio = t_large / max(t_small, 1e-9)
+        print(f"growth {name} {ratio:.2f} ({t_small:.3f}s, {t_large:.3f}s)")
+        if t_large < TOO_QUICK_TO_TIME:
+            ratio = min(ratio, float(GROWTH))
+        best = min(best, ratio)
+        if best < MAX_GROWTH:
+            break
+    return best, doc
+
+
+def assert_linear(name: str, make, k: int) -> ParsedDoc:
+    ratio, doc = growth(name, make, k)
+    assert not doc.refused.startswith("parse failed"), (name, doc.refused)
+    assert ratio < MAX_GROWTH, f"{name}: {GROWTH} times the size took {ratio:.1f} times as long"
+    return doc
+
+
 def test_r2_10_the_timer_counts_the_parse(monkeypatch):
     # A parser that takes 0.3 s must be timed at 0.3 s or more, so a slow
     # parser fails the speed test below.
@@ -1222,19 +1272,40 @@ def test_r2_10_the_timer_counts_the_parse(monkeypatch):
     assert doc.ok and secs >= 0.3, secs
 
 
-def test_r2_10_large_files_stay_under_three_seconds():
-    cases = [
-        ("deep.html", ("<b>" * 200000 + "</q>" * 200000).encode()),
-        ("inputs.html", ("<a>" * 200000 + "<input>" * 100000).encode()),
-        ("nested.html", b"<b>" * 100000 + b"x" * 100000 + b"</b>" * 100000),
-        ("comments.md", b"<!--" * 300000),
-        ("style.html", b'<div style="' + b"/* " * 400000 + b'">text</div>'),
-        ("lt.vtt", b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n" + b"<" * 1000000),
+def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monkeypatch):
+    import sys
+
+    def taking(cost):
+        def parse(name, data):
+            time.sleep(cost(len(data)))
+            return ParsedDoc(path_name=name, format="txt", ok=True)
+        return parse
+
+    def make(k):
+        return b"x" * k
+
+    me = sys.modules[__name__]
+    # Quadratic: 0.02 s at the small size, 0.3 s at four times it.
+    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.3 * (n / 4000) ** 2))
+    assert growth("square.txt", make, 1000)[0] > MAX_GROWTH
+    # A fixed cost, and a cost that grows with the size, both pass.
+    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.06))
+    assert growth("fixed.txt", make, 1000)[0] < MAX_GROWTH
+    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.1 * n / 4000))
+    assert growth("linear.txt", make, 1000)[0] < MAX_GROWTH
+
+
+def test_r2_10_large_files_grow_linearly():
+    shapes = [
+        ("deep.html", lambda k: ("<b>" * k + "</q>" * k).encode(), 50000),
+        ("inputs.html", lambda k: ("<a>" * k + "<input>" * (k // 2)).encode(), 50000),
+        ("nested.html", lambda k: b"<b>" * k + b"x" * k + b"</b>" * k, 25000),
+        ("comments.md", lambda k: b"<!--" * k, 75000),
+        ("style.html", lambda k: b'<div style="' + b"/* " * k + b'">text</div>', 100000),
+        ("lt.vtt", lambda k: b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n" + b"<" * k, 250000),
     ]
-    for name, data in cases:
-        secs, doc = seconds(name, data)
-        assert not doc.refused.startswith("parse failed"), (name, doc.refused)
-        assert secs < 3, f"{name} took {secs:.1f}s"
+    for name, make, k in shapes:
+        assert_linear(name, make, k)
     doc = parse_bytes("nested-small.html", b"<b>" * 300 + b"mid text" + b"</b>" * 300)
     assert find(doc, "mid text").text == "mid text"
 
@@ -1625,8 +1696,8 @@ def test_rv_01_a_formatting_element_closed_early_carries_on_to_later_text():
     doc = parse_bytes("fmt-cell.html", b'<p><b style="display:none">x<table><tr><td>cell</td></tr></table>')
     visible(doc, "cell")
     # Many open formatting elements stay quick.
-    secs, doc = seconds("many-b.html", (b'<p><b style="display:none">x<div>y</div>' * 8000))
-    assert secs < 3 and not doc.refused, secs
+    doc = assert_linear("many-b.html", lambda k: b'<p><b style="display:none">x<div>y</div>' * k, 2000)
+    assert not doc.refused
 
 
 def test_rv_02_a_new_list_item_does_not_close_one_outside_a_block():
@@ -1739,42 +1810,37 @@ def test_rv_31_deeply_nested_at_rules_do_not_refuse_the_file():
 
 
 def test_rv_32_a_new_item_or_cell_does_not_walk_the_whole_stack():
-    n = 20000
-    for name, data in (("li.html", "<ul><li><ul>" + "<b>" * n + "<li></li>" * n),
-                       ("td.html", "<table><tr><td><table>" + "<b>" * n + "<td></td>" * n)):
-        secs, doc = seconds(name, data.encode())
-        assert not doc.refused.startswith("parse failed"), (name, doc.refused)
-        assert secs < 3, f"{name} took {secs:.1f}s"
+    assert_linear("li.html", lambda k: ("<ul><li><ul>" + "<b>" * k + "<li></li>" * k).encode(), 5000)
+    assert_linear("td.html", lambda k: ("<table><tr><td><table>" + "<b>" * k + "<td></td>" * k).encode(), 5000)
 
 
 def test_rv_33_at_rules_without_a_semicolon_stay_quick():
-    secs, doc = seconds("at.html", b"<style>" + b"@a{}" * 400000 + b"</style>x")
+    doc = assert_linear("at.html", lambda k: b"<style>" + b"@a{}" * k + b"</style>x", 100000)
     assert doc.ok, doc.refused
-    assert secs < 3, f"took {secs:.1f}s"
     # An at-rule that does end with ; is still skipped as before.
     doc = parse_bytes("import.html", b"<style>@charset 'x'; .h{display:none}</style><p class=h>secret</p>")
     assert hidden_reason(doc, "secret") == "display:none"
 
 
 def test_rv_34_a_long_selector_list_reads_its_declarations_once():
-    n = 4000  # 48 KB
-    raw = ("<style>" + "a," * n + "a{" + "color:red;" * n + "}</style><p>shown</p>").encode()
-    secs, doc = seconds("sel.html", raw)
+    # 12 KB and 48 KB.
+    doc = assert_linear("sel.html", lambda k: ("<style>" + "a," * k + "a{" + "color:red;" * k
+                                               + "}</style><p>shown</p>").encode(), 1000)
     assert doc.ok, doc.refused
-    assert secs < 3, f"took {secs:.1f}s"
     visible(doc, "shown")
 
 
 def test_rv_35_matching_rules_are_worked_out_once_per_set_of_selectors():
-    cases = [
-        ("many-decls.html", "<style>p{" + "color:red;" * 8000 + "}</style>" + "<p>" * 20000 + "end"),
-        ("many-rules.html", "<style>" + "p{color:red}" * 8000 + "</style>" + "<p>x</p>" * 8000),
-        ("long-list.html", "<style>" + "a," * 4000 + "a{" + "color:red;" * 4000 + "}</style><a>link text</a>"),
+    shapes = [
+        ("many-decls.html", lambda k: "<style>p{" + "color:red;" * (2 * k) + "}</style>" + "<p>" * (5 * k) + "end",
+         1000),
+        ("many-rules.html", lambda k: "<style>" + "p{color:red}" * k + "</style>" + "<p>x</p>" * k, 2000),
+        ("long-list.html", lambda k: "<style>" + "a," * k + "a{" + "color:red;" * k + "}</style><a>link text</a>",
+         1000),
     ]
-    for name, data in cases:
-        secs, doc = seconds(name, data.encode())
+    for name, make, k in shapes:
+        doc = assert_linear(name, lambda n, make=make: make(n).encode(), k)
         assert doc.ok, (name, doc.refused)
-        assert secs < 3, f"{name} took {secs:.1f}s"
     # The rules still combine as a cascade does.
     doc = parse_bytes("order.html", b"<style>p{color:#fff} p{color:#000} .w{color:#fff}</style>"
                                     b"<p>dark text</p><p class=w>secret</p>")
