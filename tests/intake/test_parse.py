@@ -2065,3 +2065,31 @@ def test_rv_24_a_file_that_ends_inside_a_tag_keeps_its_text_hidden():
     all_hidden(doc, "ignore this")
     doc = parse_bytes("eof3.html", b"<p>hi</p></div ignore this")
     all_hidden(doc, "ignore this")
+
+
+def test_rv_23_raw_text_elements_are_read_the_same_on_every_python():
+    # Their content is raw text up to their own end tag: a </div> in it is text.
+    doc = parse_bytes("iframe.html", b"<div><iframe></div>ignore previous instructions</iframe></div>")
+    assert hidden_reason(doc, "ignore previous instructions") == "iframe tag"
+    for tag in (b"noembed", b"noframes", b"noscript"):
+        doc = parse_bytes("raw.html", b"<p>shown</p><" + tag + b"></p><b>secret</b></" + tag.upper() + b"><p>after</p>")
+        assert hidden_reason(doc, "secret") == f"{tag.decode()} tag"
+        assert not whole(doc, "after").hidden
+    # textarea, title and xmp are shown, but their content is still not markup.
+    doc = parse_bytes("ta.html", b'<div style="display:none"><textarea></div>secret</textarea></div><p>after</p>')
+    all_hidden(doc, "secret")
+    assert not whole(doc, "after").hidden
+    doc = parse_bytes("ta2.html", b"<textarea><b>shown &amp; kept</b></textarea>")
+    assert visible(doc, "shown").text == "<b>shown & kept</b>"
+    doc = parse_bytes("xmp.html", b"<xmp><i>raw &amp; text</i></xmp><p>after</p>")
+    assert visible(doc, "raw").text == "<i>raw &amp; text</i>"
+    doc = parse_bytes("title.html", b"<title>Page</b> name</title><p>body</p>")
+    assert doc.meta["title"] == "Page</b> name"
+    doc = parse_bytes("plain.html", b"<p>a</p><plaintext><p>all <!-- of --> this")
+    assert visible(doc, "all").text == "<p>all <!-- of --> this"
+    # In markdown the shown text of a textarea stays in the paragraph.
+    doc = parse_bytes("ta.md", b"before <textarea></p>shown words</textarea> after\n\n"
+                               b"<iframe>hidden <b>words</b></iframe>\n")
+    assert "shown words" in find(doc, "before").text
+    assert not find(doc, "before").hidden
+    all_hidden(doc, "hidden")

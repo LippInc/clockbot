@@ -22,7 +22,9 @@ attributes, the value of an input when the input is hidden (type hidden,
 its own style or an ancestor's), the content of meta tags, a second title,
 CDATA sections, processing instructions, doctype text and other <! markup,
 and a tag the file ends inside, from its < to the end (a browser drops it).
-The tree is built as a browser builds it where it changes what inherits a
+The content of script, style, textarea, title, iframe, noembed, noframes,
+noscript, xmp and plaintext is read as raw text, never as markup, on every
+Python version. The tree is built as a browser builds it where it changes what inherits a
 hiding style: a block start tag closes an open p, a new list item, row or
 cell closes the previous one, an end tag inside a table cell does not close
 an element outside it (only a table part's end tag reaches past the cell),
@@ -62,6 +64,7 @@ from __future__ import annotations
 import csv
 import functools
 import hashlib
+import html as _html
 import io
 import json
 import re
@@ -1756,13 +1759,24 @@ class _HtmlCollector(HTMLParser):
 _TAG_START = re.compile(r"<[a-zA-Z]")
 _END_TAG_START = re.compile(r"</[a-zA-Z]")
 _TAG_NAME = re.compile(r"[a-zA-Z][^\s/>]*")
+# The characters html counts as space.
+_SPACE = "\\t\\n\\f\\r "
+# Elements whose content a browser reads as raw text, up to their own end
+# tag (plaintext: to the end of the file), and the reason it is not shown.
+# None: the content is shown, as text. In textarea and title a character
+# reference is read; in the others it stays as written.
+_RAW_TEXT = {
+    "script": "script tag", "style": "style tag", "iframe": "iframe tag",
+    "noembed": "noembed tag", "noframes": "noframes tag", "noscript": "noscript tag",
+    "textarea": None, "title": None, "xmp": None, "plaintext": None,
+}
+_RAW_TEXT_REFS = {"textarea", "title"}
 # The end tag of raw text: </ right before the name, and a space, / or >
 # right after it. </ script or </scripty is text.
 _RAW_TEXT_END = {
-    "script": re.compile(r"</script(?=[\s/>])", re.IGNORECASE),
-    "style": re.compile(r"</style(?=[\s/>])", re.IGNORECASE),
+    name: re.compile(rf"</{name}(?=[{_SPACE}/>])", re.IGNORECASE)
+    for name in _RAW_TEXT if name != "plaintext"
 }
-_SCAN_NEEDED = re.compile(r"<[!?]|</[^a-zA-Z]|<(?:style|script)[\s/>]", re.IGNORECASE)
 # Every character but a newline, to blank text out of the parser's view.
 _BLANKED = re.compile("[^\n]")
 
@@ -1773,17 +1787,19 @@ _BLANKED = re.compile("[^\n]")
 # value then runs to the same quote. Every part is possessive, so a tag the
 # file ends inside is found in one pass, without backtracking. The match
 # fails exactly when the file ends inside the tag.
-_SPACE = "\\t\\n\\f\\r "
 _START_TAG = re.compile(
     rf"<[a-zA-Z][^{_SPACE}/>]*+"
     rf"(?>[{_SPACE}/]++"
     rf"|(?>=[^{_SPACE}/>=]*+|[^{_SPACE}/>=]++)"
     rf"(?:[{_SPACE}]*+=[{_SPACE}]*+(?>\"[^\"]*+\"|'[^']*+'|(?![\"'])[^{_SPACE}>]*+)"
     rf"|(?![{_SPACE}]*=)))*+>")
-# The whole of a file that holds only text, start tags and end tags, each
-# tag closed. A file that does not match it is scanned.
-_ALL_TAGS_CLOSED = re.compile(
-    rf"(?>[^<]++|<(?![a-zA-Z/])|</(?![a-zA-Z])|</[a-zA-Z][^>]*+>|{_START_TAG.pattern})*+")
+# A run of the file that every Python version parses alike: text, a closed
+# comment, a closed end tag, and a closed start tag that does not open raw
+# text. The scan steps over each run in one match.
+_RAW_NAMES = "|".join(_RAW_TEXT)
+_PLAIN_RUN = re.compile(
+    rf"(?>[^<]++|<(?![a-zA-Z/!?])|(?s:<!--.*?-->)|</[a-zA-Z][^>]*+>"
+    rf"|(?!<(?i:{_RAW_NAMES})[\s/>]){_START_TAG.pattern})*+")
 
 
 def _tag_end(text: str, start: int) -> int:
@@ -1816,20 +1832,20 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
     Python versions, so all of them are found here first. The text comes back with them replaced by spaces
     (newlines kept, so every position holds), together with the start, end,
     content, reason and place of each one, and with the text of every style
-    element. Text with none of them (no comment, script or style, and every
-    tag closed) is returned as it is, without a scan.
+    element. Text with none of them is returned as it is. The scan steps
+    over each run of plain text and ordinary closed tags in one match.
     """
-    if not _SCAN_NEEDED.search(text) and _ALL_TAGS_CLOSED.fullmatch(text):
-        return text, [], []
     n = len(text)
+    i = _PLAIN_RUN.match(text).end()
+    if i == n:
+        return text, [], []
     pieces: list[str] = []
     spans: list[tuple[int, int, str, str, str]] = []
     styles: list[str] = []
     last = 0  # start of the text not copied to pieces yet
-    i = 0
     while i < n:
-        start = text.find("<", i)
-        if start < 0:
+        start = _PLAIN_RUN.match(text, i).end()
+        if start >= n:
             break
         after = text[start + 1:start + 2]
         if text.startswith("<!--", start):
@@ -1886,24 +1902,28 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
                 break
             name = _TAG_NAME.match(text, start + 1).group(0).lower()
             i = end
-            stop = _RAW_TEXT_END.get(name)
             # A browser ignores the slash of <style/> and <script/>: the
             # raw text runs on to the end tag all the same.
-            if stop is not None:
-                # The content of script and style is raw text up to its end
-                # tag, or to the end of the file. The parser gets spaces in
-                # its place and the end tag spelled in lower case, so no
-                # parser version reads markup in it; the text itself comes
-                # back as hidden.
-                m = stop.search(text, end)
+            if name in _RAW_TEXT:
+                # The content of script, style, textarea and the rest is raw
+                # text up to its end tag, or to the end of the file. The
+                # parser gets spaces in its place and the end tag spelled in
+                # lower case, so no parser version reads markup in it. Text
+                # that is not shown comes back as hidden; text that is
+                # (textarea, title, xmp, plaintext) is given to the
+                # collector as text in its place (why None).
+                stop = _RAW_TEXT_END.get(name)
+                m = stop.search(text, end) if stop is not None else None
                 close = m.start() if m else n
                 content = text[end:close]
                 if name == "style":
                     styles.append(content)
                 if content.strip():
+                    why = _RAW_TEXT[name]
+                    shown = _html.unescape(content) if name in _RAW_TEXT_REFS else content
                     pieces.append(text[last:end])
                     pieces.append(_BLANKED.sub(" ", content))
-                    spans.append((end, close, content, f"{name} tag", f"html:{name}"))
+                    spans.append((end, close, content if why else shown, why, f"html:{name}"))
                     last = close
                 if m is None:
                     break
@@ -1918,13 +1938,33 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
 
 def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
     """Feed the view to the collector. Each construct kept from the parser is
-    added as a hidden segment in its place."""
+    added as a hidden segment in its place, or, for the shown raw text of a
+    textarea and the like, given to the collector as text in its place."""
     last = 0
-    for start, _end, hidden_text, why, where in spans:
+    for start, _end, span_text, why, where in spans:
         collector.feed(view[last:start])
-        out.add(hidden_text, where, hidden=True, why=why)
+        if why is None:
+            collector.handle_data(span_text)
+        else:
+            out.add(span_text, where, hidden=True, why=why)
         last = start
     collector.feed(view[last:])
+
+
+def _shown_view(text: str, view: str, spans: list) -> str:
+    """The view with the shown raw text (textarea, title, xmp, plaintext)
+    put back, so a markdown paragraph keeps it."""
+    pieces = []
+    last = 0
+    for start, end, _text, why, _where in spans:
+        if why is None:
+            pieces.append(view[last:start])
+            pieces.append(text[start:end])
+            last = end
+    if not pieces:
+        return view
+    pieces.append(view[last:])
+    return "".join(pieces)
 
 
 def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollector, str]:
@@ -1947,7 +1987,7 @@ def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollect
             collector.finish()
         except Exception:
             out.warn("html markup did not fully parse; extracted what was readable", keep=True)
-    return collector, view
+    return collector, _shown_view(text, view, spans)
 
 
 def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
