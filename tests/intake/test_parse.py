@@ -1912,3 +1912,9 @@ def test_r2_26_no_input_crashes_a_parser_and_a_crash_mid_feed_keeps_the_text(mon
         find(doc, "open paragraph words")
         all_hidden(doc, "open hidden words")
         assert any("did not fully parse" in w for w in doc.warnings), (name, doc.warnings)
+
+
+def test_rv_20_a_self_closing_style_or_script_still_holds_raw_text():
+    doc = parse_bytes("selfclose-style.html", b'<style/>.x{display:none}</style><p class="x">secret</p>')
+    all_hidden(doc, "secret")
+    all_hidden(parse_bytes("selfclose-script.html", b"<script/><p>secret</p></script>"), "secret")

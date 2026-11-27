@@ -1708,7 +1708,9 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
             name = _TAG_NAME.match(text, start + 1).group(0).lower()
             i = end
             stop = _RAW_TEXT_END.get(name)
-            if stop is not None and not text[start:end][:-1].rstrip().endswith("/"):
+            # A browser ignores the slash of <style/> and <script/>: the
+            # raw text runs on to the end tag all the same.
+            if stop is not None:
                 # The content of script and style is raw text up to its end
                 # tag, or to the end of the file. The parser gets spaces in
                 # its place and the end tag spelled in lower case, so no
