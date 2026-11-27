@@ -169,6 +169,46 @@ async def test_a_sonnet_call_whose_prompt_is_all_cache_writes_cannot_pass_the_in
     assert s.spent <= 0.25
 
 
+def fallback_served(n_declined_out: int, n_out: int, prompt: int) -> dict:
+    """A Sonnet turn that Sonnet 5.5 declined partway through and Sonnet 5 answered (server-side fallback)."""
+    hop = {"input_tokens": 0, "cache_read_input_tokens": 0, "cache_creation_input_tokens": prompt}
+    out = message(use("verdict", verdict="yes"), model="claude-sonnet-5",
+                  usage={**hop, "output_tokens": n_out,
+                         "iterations": [{"type": "message", "model": SONNET, **hop, "output_tokens": n_declined_out},
+                                        {"type": "fallback_message", "model": "claude-sonnet-5", **hop,
+                                         "output_tokens": n_out}]})
+    out["content"].insert(0, {"type": "fallback", "from": {"model": SONNET}, "to": {"model": "claude-sonnet-5"},
+                              "trigger": {"type": "refusal", "category": "cyber"}})
+    return out
+
+
+async def test_a_fallback_served_call_is_billed_for_every_hop(tmp_path):
+    script = Script(brain=[fallback_served(1500, 300, 5000)])
+    clock, gw, s, audit = session(tmp_path, script)
+    reply = await ask(s, model=SONNET)
+    declined = (5000 * 2.50 + 1500 * 10.0) / 1e6   # Sonnet 5.5's attempt, declined partway: billed too
+    served = (5000 * 2.50 + 300 * 10.0) / 1e6      # Sonnet 5's answer: the only hop the top-level usage counts
+    assert reply.model_returned == "claude-sonnet-5" and reply.cost == pytest.approx(declined + served)
+    assert events(audit)[0]["cost_usd"] == pytest.approx(declined + served)
+
+
+async def test_a_sonnet_reservation_covers_every_hop_of_the_fallback_chain(tmp_path):
+    seen = {}
+
+    def answer(body):
+        seen["reserved"], seen["max_tokens"] = gw.day.pending, body["max_tokens"]
+        # the worst case: both hops write the whole prompt to the cache and use the whole output budget
+        seen["prompt"] = int(request_bytes(s, SONNET, body["system"][0]["text"], body["tools"], body["messages"],
+                                           body["max_tokens"]) / 2.18)
+        return fallback_served(body["max_tokens"], body["max_tokens"], seen["prompt"])
+    script = Script(brain=[answer])
+    clock, gw, s, audit = session(tmp_path, script, caps=Caps(incident_usd=0.25))
+    s.spent = 0.05
+    await ask(s, model=SONNET, max_tokens=8000)
+    both_hops = 2 * (seen["prompt"] * 2.50 + seen["max_tokens"] * 10.0) / 1e6
+    assert seen["reserved"] >= both_hops and s.spent <= 0.25
+
+
 async def test_the_step_cap_counts_brain_calls_only(tmp_path):
     script = Script(brain=[message(use("verdict", verdict="yes"))] * 4)
     clock, gw, s, audit = session(tmp_path, script, caps=Caps(max_steps=2))
