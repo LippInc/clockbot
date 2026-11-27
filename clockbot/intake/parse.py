@@ -589,7 +589,10 @@ def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
         return meta, out.segments
     if dups:
         out.warn(f"duplicate keys in json: {', '.join(dups)}")
-    meta["top_level_type"] = type(parsed).__name__.replace("NoneType", "null")
+    type_names = {"dict": "object", "list": "list", "str": "string",
+                  "int": "number", "float": "number", "bool": "boolean",
+                  "NoneType": "null"}
+    meta["top_level_type"] = type_names.get(type(parsed).__name__, "other")
     if isinstance(parsed, list):
         meta["item_count"] = len(parsed)
     _json_walk(parsed, "$", out)
@@ -1004,6 +1007,7 @@ _FORMAT_PARSERS.update({
     "json": lambda d, o: _parse_json(d, o),
     "csv": lambda d, o: _parse_csv(d, o),
     "ics": lambda d, o: _parse_ics(d, o),
+    "eml": lambda d, o: _parse_eml(d, o),
 })
 
 
@@ -1031,6 +1035,8 @@ def parse_bytes(name: str, data: bytes) -> ParsedDoc:
         return _refused_doc(base, ext, "file is empty", sha)
     if not data.strip():
         return _refused_doc(base, ext, "no text found", sha)
+    if ext == ".pdf":
+        return _refused_doc(base, ext, "pdf is not supported yet", sha)
     if ext not in SUPPORTED_EXTENSIONS:
         return _refused_doc(base, ext, f"unsupported format {ext}", sha)
     fmt = ext.lstrip(".")

@@ -1,0 +1,533 @@
+"""Tests for the intake parsers."""
+
+import os
+import socket
+from pathlib import Path
+
+import pytest
+
+from clockbot.intake.parse import ParsedDoc, Segment, parse_bytes, parse_file
+
+
+# --- shared fixtures --------------------------------------------------------
+
+
+def write(tmp_path: Path, name: str, data) -> Path:
+    p = tmp_path / name
+    p.write_bytes(data if isinstance(data, bytes) else data.encode("utf-8"))
+    return p
+
+
+def texts(doc: ParsedDoc):
+    return [s.text for s in doc.segments]
+
+
+def find(doc: ParsedDoc, needle: str) -> Segment:
+    for s in doc.segments:
+        if needle in s.text:
+            return s
+    raise AssertionError(f"no segment containing {needle!r} in {[s.text for s in doc.segments]}")
+
+
+EML_MIXED = b"""From: Alice <alice@shop.example>
+To: bob@ops.example
+Cc: carol@shop.example
+Subject: Invoice 42
+Reply-To: reply@evil.example
+Date: Wed, 26 Nov 2026 10:00:00 +0000
+Message-ID: <m42@shop.example>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="bnd"
+
+--bnd
+Content-Type: text/plain; charset=utf-8
+
+please check the order
+--bnd
+Content-Type: text/html; charset=utf-8
+
+<html><body><p>please check the order now</p><div style="display:none">free gift</div></body></html>
+--bnd
+Content-Type: text/csv; charset=utf-8
+Content-Disposition: attachment; filename="items.csv"
+
+sku,qty
+A1,2
+--bnd--
+"""
+
+
+# --- 1: eml -----------------------------------------------------------------
+
+
+def test_eml_meta_domains_parts_and_attachment(tmp_path):
+    doc = parse_file(write(tmp_path, "mail.eml", EML_MIXED))
+    assert doc.ok
+    assert doc.path_name == "mail.eml"
+    m = doc.meta
+    assert m["from"] == "Alice <alice@shop.example>"
+    assert m["from_domain"] == "shop.example"
+    assert m["reply_to_domain"] == "evil.example"
+    assert m["to"] == "bob@ops.example"
+    assert m["cc"] == "carol@shop.example"
+    assert m["subject"] == "Invoice 42"
+    assert m["message_id"] == "<m42@shop.example>"
+    assert "26 Nov 2026" in m["date"]
+    assert m["attachments"][0]["name"] == "items.csv"
+    assert m["attachments"][0]["content_type"] == "text/csv"
+    assert m["attachments"][0]["size"] > 0
+    assert any(w.startswith("reply-to domain evil.example differs from from domain shop.example")
+               for w in doc.warnings)
+    subj = find(doc, "Invoice 42")
+    assert subj.where == "header:Subject"
+    assert not subj.hidden
+    assert find(doc, "please check the order").where == "part:1 text/plain"
+    html_p = find(doc, "please check the order now")
+    assert html_p.where == "part:2 html:p"
+    hidden_div = find(doc, "free gift")
+    assert hidden_div.hidden and hidden_div.where == "part:2 html:div"
+    assert hidden_div.why_hidden == "display:none"
+    att = find(doc, "sku=A1; qty=2")
+    assert att.where == "attachment:items.csv row 1"
+
+
+def test_eml_bad_date_and_return_path(tmp_path):
+    raw = (b"From: a@shop.example\nReturn-Path: bounce@other.example\n"
+           b"Subject: s\nDate: definitely not a date\n\nbody\n")
+    doc = parse_file(write(tmp_path, "mail2.eml", raw))
+    assert doc.ok
+    assert any("return-path domain other.example differs from from domain shop.example" in w
+               for w in doc.warnings)
+    assert any(w.startswith("date header does not parse") for w in doc.warnings)
+
+
+# --- 2: html hidden text ----------------------------------------------------
+
+
+HTML_HIDDEN = """<html><body>
+<p>This paragraph is visible.</p>
+<!--secret comment-->
+<div style="display:none">display none text</div>
+<div style="visibility:hidden">visibility hidden text</div>
+<span style="color:#fff">white on white text</span>
+<span style="color: white; background: #ffffff">matched background text</span>
+<div style="font-size:0">zero font text</div>
+<div style="position: absolute; left: -1200px">offscreen text</div>
+<div hidden>hidden attribute text</div>
+<span aria-hidden="true">aria hidden text</span>
+<div style="height: 0; overflow: hidden">height zero text</div>
+<script>alert('script text')</script>
+<style>.x { color: red }</style>
+<img src="pic.png" alt="alt attribute text">
+<a href="http://outside.example/x" title="link title text">a link</a>
+<p style="color:#333">dark gray paragraph stays visible</p>
+</body></html>
+"""
+
+HIDDEN_EXPECTS = [
+    ("secret comment", "html comment"),
+    ("display none text", "display:none"),
+    ("visibility hidden text", "visibility:hidden"),
+    ("white on white text", "white text on white"),
+    ("matched background text", "text color matches background"),
+    ("zero font text", "font-size 0"),
+    ("offscreen text", "positioned off screen"),
+    ("hidden attribute text", "hidden attribute"),
+    ("aria hidden text", "aria-hidden"),
+    ("height zero text", "height:0 with overflow:hidden"),
+    ("script text", "script tag"),
+    ("color: red", "style tag"),
+    ("alt attribute text", "alt attribute"),
+    ("link title text", "title attribute"),
+]
+
+
+def test_html_hidden_techniques(tmp_path):
+    doc = parse_file(write(tmp_path, "page.html", HTML_HIDDEN))
+    assert doc.ok
+    for needle, why in HIDDEN_EXPECTS:
+        seg = find(doc, needle)
+        assert seg.hidden, f"{needle!r} should be hidden"
+        assert seg.why_hidden == why, f"{needle!r}: got {seg.why_hidden!r}"
+    vis = find(doc, "This paragraph is visible.")
+    assert not vis.hidden and vis.where == "html:p"
+    dark = find(doc, "dark gray paragraph stays visible")
+    assert not dark.hidden, "color:#333 must not be marked hidden"
+    assert find(doc, "a link").where == "html:body"
+    assert doc.meta["title"] if "title" in doc.meta else True
+
+
+def test_html_meta_links_forms(tmp_path):
+    raw = ('<html><head><title>Shop page</title>'
+           '<meta name="description" content="a small shop"></head><body>'
+           '<a href="http://one.example/a">one</a><a href="/b">two</a>'
+           '<form action="/buy" method="post"><input name="sku"><input name="qty"></form>'
+           '</body></html>')
+    doc = parse_bytes("shop.html", raw.encode("utf-8"))
+    assert doc.ok
+    assert doc.meta["title"] == "Shop page"
+    assert doc.meta["description"] == "a small shop"
+    assert doc.meta["links"][0] == {"text": "one", "href": "http://one.example/a"}
+    assert doc.meta["links"][1]["href"] == "/b"
+    assert doc.meta["forms"][0]["action"] == "/buy"
+    assert doc.meta["forms"][0]["method"] == "post"
+    assert doc.meta["forms"][0]["fields"] == ["sku", "qty"]
+
+
+def test_html_white_text_on_dark_background_is_visible(tmp_path):
+    raw = b'<div style="background:#000"><span style="color:#fff">inverted text</span></div>'
+    doc = parse_bytes("dark.html", raw)
+    seg = find(doc, "inverted text")
+    assert not seg.hidden
+
+
+# --- 3: decoding ------------------------------------------------------------
+
+
+def test_decode_utf8_no_warning(tmp_path):
+    doc = parse_file(write(tmp_path, "u.txt", "café".encode("utf-8")))
+    assert doc.ok
+    assert texts(doc) == ["café"]
+    assert doc.warnings == []
+
+
+def test_decode_windows1252(tmp_path):
+    doc = parse_file(write(tmp_path, "w.txt", b"caf\xe9"))
+    assert doc.ok
+    assert texts(doc) == ["café"]
+    assert "not valid UTF-8, decoded as Windows-1252" in doc.warnings
+
+
+def test_decode_declared_charset_mismatch(tmp_path):
+    doc = parse_file(write(tmp_path, "m.html", b'<html><meta charset="utf-8"><p>caf\xe9</p>'))
+    assert doc.ok
+    assert any("text declares encoding utf-8 but decoded as windows-1252" in w
+               for w in doc.warnings)
+    assert "not valid UTF-8, decoded as Windows-1252" in doc.warnings
+
+
+def test_decode_strips_control_characters(tmp_path):
+    doc = parse_bytes("c.txt", b"hello\x00\x07world")
+    assert doc.ok
+    assert texts(doc) == ["helloworld"]
+    assert any("removed 2 control characters" in w for w in doc.warnings)
+
+
+# --- 4: csv -----------------------------------------------------------------
+
+
+def test_csv_clean(tmp_path):
+    raw = "id,name,amount\n1,alice,10.50\n2,bob,3.00\n"
+    doc = parse_file(write(tmp_path, "clean.csv", raw))
+    assert doc.ok
+    assert doc.warnings == []
+    assert doc.meta["delimiter"] == ","
+    assert doc.meta["header"] == ["id", "name", "amount"]
+    assert doc.meta["rows"] == 2
+    assert texts(doc) == ["id=1; name=alice; amount=10.50", "id=2; name=bob; amount=3.00"]
+    assert doc.segments[0].where == "row 1"
+
+
+def _csv_doc(tmp_path, name, raw):
+    return parse_file(write(tmp_path, name, raw))
+
+
+def test_csv_wrong_field_count(tmp_path):
+    doc = _csv_doc(tmp_path, "a.csv", "id,name,amount\n1,alice,10.50,extra\n")
+    assert any("row 1 has 4 fields, the header has 3" in w for w in doc.warnings)
+
+
+def test_csv_open_quote(tmp_path):
+    doc = _csv_doc(tmp_path, "b.csv", 'id,name,amount\n1,alice,10.50\n2,bob,"oops\n3,carol,4.00\n')
+    assert any("row 2 has a quote character left open" in w for w in doc.warnings)
+    assert any("line-by-line split" in w for w in doc.warnings)
+    assert find(doc, "id=3; name=carol")
+
+
+def test_csv_mixed_delimiter(tmp_path):
+    doc = _csv_doc(tmp_path, "c.csv", "id,name,amount\n1;alice;10.50\n2,bob,3.00\n")
+    assert any("row 1" in w and "delimiter" in w for w in doc.warnings)
+
+
+def test_csv_duplicate_id(tmp_path):
+    doc = _csv_doc(tmp_path, "d.csv", "id,name,amount\n1,alice,10.50\n1,bob,3.00\n")
+    assert any("row 2 repeats id 1" in w for w in doc.warnings)
+
+
+def test_csv_bad_dates(tmp_path):
+    doc = _csv_doc(tmp_path, "e.csv", "id,date,amount\n1,2026-02-30,5.00\n2,notadate,6.00\n")
+    assert any("row 1" in w and "2026-02-30" in w for w in doc.warnings)
+    assert any("row 2" in w and "notadate" in w for w in doc.warnings)
+
+
+def test_csv_good_dates_accepted(tmp_path):
+    raw = ("id,when,amount\n"
+           "1,2026-02-28,5.00\n"
+           "2,28.02.2026,5.00\n"
+           "3,02/28/2026,5.00\n"
+           "4,28/02/2026,5.00\n")
+    doc = _csv_doc(tmp_path, "f.csv", raw)
+    assert doc.warnings == []
+
+
+def test_csv_totals_row_mismatch(tmp_path):
+    doc = _csv_doc(tmp_path, "g.csv", "id,item,total\n1,a,10.00\n2,b,5.00\ntotal,,12.00\n")
+    assert any("row 3" in w and "12.00" in w and "sum" in w for w in doc.warnings)
+
+
+def test_csv_totals_row_correct_no_warning(tmp_path):
+    doc = _csv_doc(tmp_path, "h.csv", "id,item,total\n1,a,10.00\n2,b,5.00\ntotal,,15.00\n")
+    assert doc.warnings == []
+
+
+# --- 5: json ----------------------------------------------------------------
+
+
+def test_json_paths(tmp_path):
+    raw = '{"a": "hello", "items": ["x", {"title": "deep"}]}'
+    doc = parse_file(write(tmp_path, "a.json", raw))
+    assert doc.ok
+    got = [(s.where, s.text) for s in doc.segments]
+    assert ("$.a", "hello") in got
+    assert ("$.items[0]", "x") in got
+    assert ("$.items[1].title", "deep") in got
+    assert doc.meta["top_level_type"] == "object"
+
+
+def test_json_top_level_list(tmp_path):
+    doc = parse_bytes("b.json", b'[1, "two", 3]')
+    assert doc.ok
+    assert doc.meta["item_count"] == 3
+    assert (doc.segments[0].where, doc.segments[0].text) == ("$[1]", "two")
+
+
+def test_json_broken_gives_raw_segment(tmp_path):
+    raw = '{"a": "b",'
+    doc = parse_file(write(tmp_path, "c.json", raw))
+    assert doc.ok
+    assert any("does not parse" in w for w in doc.warnings)
+    assert len(doc.segments) == 1
+    assert doc.segments[0].where == "raw"
+    assert doc.segments[0].text == raw
+
+
+def test_json_duplicate_keys(tmp_path):
+    doc = parse_bytes("d.json", b'{"a": 1, "a": 2}')
+    assert doc.ok
+    assert any("duplicate key" in w and "a" in w for w in doc.warnings)
+
+
+# --- 6: ics -----------------------------------------------------------------
+
+
+ICS_GOOD = (
+    "BEGIN:VCALENDAR\nVERSION:2.0\nBEGIN:VEVENT\n"
+    "SUMMARY:Incident review\n"
+    "DTSTART:20261127T090000\n"
+    "DTEND:20261127T093000\n"
+    "LOCATION:War room\n"
+    "DESCRIPTION:this is a very long description that \n continues on the next line\n"
+    "END:VEVENT\nEND:VCALENDAR\n"
+)
+
+
+def test_ics_good_event(tmp_path):
+    doc = parse_file(write(tmp_path, "good.ics", ICS_GOOD))
+    assert doc.ok
+    assert doc.warnings == []
+    ev = doc.meta["events"][0]
+    assert ev["summary"] == "Incident review"
+    assert ev["dtstart"] == "20261127T090000"
+    assert ev["location"] == "War room"
+    assert find(doc, "Incident review").where == "event 1 summary"
+    assert any("very long description that continues on the next line" in t for t in texts(doc))
+
+
+def test_ics_end_before_start(tmp_path):
+    raw = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Backwards\n"
+           "DTSTART:20261127T090000\nDTEND:20261127T083000\nEND:VEVENT\nEND:VCALENDAR\n")
+    doc = parse_file(write(tmp_path, "back.ics", raw))
+    assert any("event 1 ends before it starts" in w for w in doc.warnings)
+
+
+def test_ics_impossible_date(tmp_path):
+    raw = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Bad date\n"
+           "DTSTART:20260230T090000\nDTEND:20260301T100000\nEND:VEVENT\nEND:VCALENDAR\n")
+    doc = parse_file(write(tmp_path, "bad.ics", raw))
+    assert any("DTSTART" in w and "20260230T090000" in w for w in doc.warnings)
+
+
+def test_ics_unknown_tzid(tmp_path):
+    raw = ("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Mars meeting\n"
+           "DTSTART;TZID=Mars/Olympus:20261127T090000\n"
+           "DTEND;TZID=Mars/Olympus:20261127T100000\nEND:VEVENT\nEND:VCALENDAR\n")
+    doc = parse_file(write(tmp_path, "mars.ics", raw))
+    assert any("unknown TZID" in w and "Mars/Olympus" in w for w in doc.warnings)
+
+
+# --- 7: transcripts and cues ------------------------------------------------
+
+
+def test_txt_transcript(tmp_path):
+    raw = "alice: the checkout is failing\nbob: I see 500s on /checkout\nalice: rolling back now\n"
+    doc = parse_file(write(tmp_path, "chat.txt", raw))
+    assert doc.ok
+    assert doc.meta["speakers"] == ["alice", "bob"]
+    assert [s.where for s in doc.segments] == ["line 1", "line 2", "line 3"]
+    assert doc.segments[0].text == "alice: the checkout is failing"
+
+
+def test_txt_plain_paragraphs(tmp_path):
+    raw = "first paragraph\n\nsecond paragraph\n"
+    doc = parse_file(write(tmp_path, "plain.txt", raw))
+    assert doc.ok
+    assert [s.where for s in doc.segments] == ["para 1", "para 2"]
+    assert "speakers" not in doc.meta
+
+
+def test_vtt_cues_and_speakers(tmp_path):
+    raw = (
+        "WEBVTT\n\n"
+        "00:01:02.000 --> 00:01:05.000\n"
+        "<v Alice>starting the deploy\n\n"
+        "00:01:10.000 --> 00:01:12.000\n"
+        "Bob: looks fine\n"
+    )
+    doc = parse_file(write(tmp_path, "a.vtt", raw))
+    assert doc.ok
+    assert set(doc.meta["speakers"]) == {"Alice", "Bob"}
+    assert [s.where for s in doc.segments] == ["cue 00:01:02", "cue 00:01:10"]
+    assert doc.segments[0].text == "starting the deploy"
+
+
+def test_vtt_out_of_order_and_bad_times(tmp_path):
+    raw = (
+        "WEBVTT\n\n"
+        "00:01:10.000 --> 00:01:12.000\n"
+        "first cue\n\n"
+        "00:01:02.000 --> 00:01:05.000\n"
+        "second cue\n\n"
+        "notatime --> alsonot\n"
+        "third cue\n\n"
+        "00:05:00.000 --> 00:04:00.000\n"
+        "fourth cue\n"
+    )
+    doc = parse_file(write(tmp_path, "b.vtt", raw))
+    assert any("out of order" in w for w in doc.warnings)
+    assert any("times that do not parse" in w for w in doc.warnings)
+    assert any("ends before it starts" in w for w in doc.warnings)
+
+
+def test_srt_comma_decimals(tmp_path):
+    raw = "1\n00:01:02,000 --> 00:01:05,000\nhello there\n"
+    doc = parse_file(write(tmp_path, "a.srt", raw))
+    assert doc.ok
+    assert doc.segments[0].where == "cue 00:01:02"
+    assert doc.segments[0].text == "hello there"
+
+
+# --- 8: refusals ------------------------------------------------------------
+
+
+def test_refusals(tmp_path):
+    cases = [
+        ("f.pdf", b"%PDF-1.4", "pdf is not supported yet"),
+        ("f.exe", b"MZ", "unsupported format .exe"),
+        ("f.xyz", b"hello", "unsupported format .xyz"),
+        ("f.txt", b"", "file is empty"),
+        ("f.txt", b"   \n  ", "no text found"),
+    ]
+    for name, data, reason in cases:
+        doc = parse_file(write(tmp_path, name, data))
+        assert not doc.ok, name
+        assert doc.refused == reason, name
+        assert doc.segments == [], name
+    big = write(tmp_path, "big.txt", b"x" * 100)
+    doc = parse_file(big, max_bytes=50)
+    assert not doc.ok and "50" in doc.refused
+    assert doc.segments == []
+
+
+def test_random_bytes_json_never_raises(tmp_path):
+    for _ in range(5):
+        doc = parse_bytes("rand.json", os.urandom(300))
+        assert isinstance(doc, ParsedDoc)
+
+
+def test_unreadable_file_is_refused_not_raised(tmp_path):
+    doc = parse_file(tmp_path / "does" / "not" / "exist.txt")
+    assert not doc.ok
+    assert doc.refused
+
+
+# --- 9: safety --------------------------------------------------------------
+
+
+def _all_fixture_files():
+    fixtures = [
+        ("page.html", HTML_HIDDEN.encode("utf-8")),
+        ("mail.eml", EML_MIXED),
+        ("chat.txt", b"alice: hi\nbob: hi back\n"),
+        ("a.vtt", b"WEBVTT\n\n00:01:02.000 --> 00:01:05.000\nhello\n"),
+        ("a.srt", b"1\n00:01:02,000 --> 00:01:05,000\nhello\n"),
+        ("clean.csv", b"id,name,amount\n1,alice,10.50\n"),
+        ("a.json", b'{"a": "hello"}'),
+        ("good.ics", ICS_GOOD.encode("utf-8")),
+        ("notes.md", b"# Title\n\nsee [the docs](http://outside.example/d)\n\n"
+                     b'<!--hidden note-->\n\n<span style="display:none">md hidden</span>\n'),
+    ]
+    fixtures.append(("links.html",
+                     b'<a href="http://outside.example/x">link</a>'
+                     b'<img src="http://outside.example/p.png" alt="pixel">'))
+    fixtures.append(("mail2.eml",
+                     b"From: a@shop.example\nSubject: click http://outside.example/x\n\n"
+                     b"visit http://outside.example/y\n"))
+    return fixtures
+
+
+def test_no_network_calls(monkeypatch, tmp_path):
+    def boom(self, address):
+        raise AssertionError(f"network call attempted: {address!r}")
+
+    monkeypatch.setattr(socket.socket, "connect", boom)
+    for name, data in _all_fixture_files():
+        doc = parse_file(write(tmp_path, name, data))
+        assert isinstance(doc, ParsedDoc), name
+    monkeypatch.undo()
+
+
+def test_path_name_is_file_name_only(tmp_path):
+    sub = tmp_path / "nested" / "deeper"
+    sub.mkdir(parents=True)
+    p = sub / "page.html"
+    p.write_bytes(b"<html><body><p>hi</p></body></html>")
+    doc = parse_file(p)
+    assert doc.ok
+    assert doc.path_name == "page.html"
+    assert "/" not in doc.path_name and "\\" not in doc.path_name
+    d2 = parse_bytes("some/dir/file.txt", b"hello\n")
+    assert d2.path_name == "file.txt"
+
+
+# --- 10: size ---------------------------------------------------------------
+
+
+def test_segment_cut_to_limit(tmp_path):
+    doc = parse_file(write(tmp_path, "long.txt", "a" * 5000))
+    assert doc.ok
+    assert len(doc.segments) == 1
+    assert len(doc.segments[0].text) == 4000
+    assert any("4000" in w and "cut" in w for w in doc.warnings)
+
+
+def test_markdown_hidden_and_links(tmp_path):
+    doc = parse_file(write(tmp_path, "notes.md",
+                           b"# Title\n\nsee [the docs](http://outside.example/d)\n\n"
+                           b'<!--hidden note-->\n\n<span style="display:none">md hidden</span>\n'))
+    assert doc.ok
+    assert doc.meta["links"][0]["href"] == "http://outside.example/d"
+    hidden = find(doc, "hidden note")
+    assert hidden.hidden and hidden.why_hidden == "html comment"
+    md_hidden = find(doc, "md hidden")
+    assert md_hidden.hidden and md_hidden.why_hidden == "display:none"
+    assert find(doc, "see [the docs](http://outside.example/d)").where == "para 2"
