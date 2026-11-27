@@ -785,7 +785,9 @@ def _stylesheet_rules(css: str) -> tuple[list[tuple[str | None, str, tuple]], bo
     loop, never with recursion, down to _MAX_CSS_NESTING levels.
     """
     rules: list[tuple[str | None, str, tuple]] = []
-    clean = _no_comments(css)
+    # <!-- and -->, which mail wraps around a stylesheet, are no part of a
+    # selector: css drops them.
+    clean = _no_comments(css).replace("<!--", "    ").replace("-->", "   ")
     cut = False
     work = [(0, len(clean), 0)]  # (start, end, depth) of each block still to read
     while work:
