@@ -11,7 +11,8 @@ unclosed at the end of the file), display:none,
 visibility:hidden, opacity:0, font-size 0 (a relative size under it stays 0),
 height 0 with overflow hidden,
 an element positioned off screen, the hidden attribute, aria-hidden, white
-or transparent text, text the color of its background, script, style,
+or transparent text, text the color of the background it sits on (its own,
+else the page's or the parent's), script, style,
 noscript and template content, alt and title attributes, and the value of
 an input when the input is hidden (type hidden, its own style or an ancestor's).
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
@@ -367,10 +368,81 @@ def _is_transparent(value: str) -> bool:
     return c is not None and c[3] == 0
 
 
-def _own_bg(style: dict) -> str:
-    """The element's own background color, empty when it sets none or a transparent one."""
-    bg = style.get("background") or style.get("background-color") or ""
-    return "" if _is_transparent(bg) else bg
+def _top_level_tokens(value: str) -> list[str]:
+    """A css value split on the spaces outside quotes and parentheses. A /
+    outside them is a token of its own."""
+    tokens: list[str] = []
+    depth = 0
+    quote = ""
+    start = 0
+    for i, c in enumerate(value):
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(depth - 1, 0)
+        elif not depth and c in "/ \t\n":
+            if i > start:
+                tokens.append(value[start:i])
+            if c == "/":
+                tokens.append("/")
+            start = i + 1
+    if start < len(value):
+        tokens.append(value[start:])
+    return tokens
+
+
+_BG_WORDS = {
+    "none", "repeat", "repeat-x", "repeat-y", "no-repeat", "space", "round",
+    "scroll", "fixed", "local", "border-box", "padding-box", "content-box",
+    "left", "right", "top", "bottom", "center",
+}
+
+
+def _valid_background(value: str) -> bool:
+    """True when every token of a background shorthand is one a browser
+    accepts: a color, an image, a position or size, a repeat, an attachment
+    or a box."""
+    tokens = _top_level_tokens(value)
+    for token in tokens:
+        if (token == "/" or token in _BG_WORDS or _color(token) is not None
+                or _LENGTH.fullmatch(token) is not None or _number(token) is not None
+                or ("(" in token and token.endswith(")"))):
+            continue
+        return False
+    return bool(tokens)
+
+
+def _shorthand_color(value: str) -> str:
+    """The color named in a background shorthand ("#fff url(a.png)" is #fff),
+    "" when it names none and so resets the background to transparent."""
+    colors = [t for t in _top_level_tokens(value) if _color(t) is not None]
+    return colors[-1] if colors else ""
+
+
+def _own_background(decls: list[tuple[str, str, bool]]) -> str:
+    """The background color an element's own declarations set for its text:
+    "" when they set none or a transparent one.
+
+    background and background-color take part in one cascade: the later one
+    wins unless an earlier one is !important.
+    """
+    winner: tuple[str, bool] | None = None
+    for prop, value, important in decls:
+        if prop == "background":
+            color = _shorthand_color(value)
+        elif prop == "background-color":
+            color = value
+        else:
+            continue
+        if winner is None or important or not winner[1]:
+            winner = (color, important)
+    color = winner[0] if winner else ""
+    return "" if _is_transparent(color) else color
 
 
 def _is_whiteish(value: str) -> bool:
@@ -464,6 +536,8 @@ def _valid_value(prop: str, value: str) -> bool:
         return value == "auto" or _LENGTH.fullmatch(value) is not None
     if prop in ("color", "background-color"):
         return _is_transparent(value) or _color_rgb(value) is not None
+    if prop == "background":
+        return _valid_background(value)
     return True
 
 
@@ -524,14 +598,12 @@ def _add_declaration(text: str, decls: list[tuple[str, str, bool]]) -> None:
         decls.append((prop, value, important))
 
 
-def _parse_style(raw: str) -> dict:
-    """Split a style attribute into property -> value. A trailing !important
-    is cut from the value but still decides between two declarations of the
-    same property, as it does in a browser: a declaration that has it wins
-    over a later plain one."""
+def _cascade(decls: list[tuple[str, str, bool]]) -> dict:
+    """Property -> value from declarations in order. A declaration with
+    !important wins over a later plain one, as it does in a browser."""
     out: dict = {}
     forced: set = set()
-    for prop, value, important in _declarations(raw):
+    for prop, value, important in decls:
         if important or prop not in forced:
             out[prop] = value
             if important:
@@ -666,8 +738,10 @@ def _effective_style(parent_inherited: dict, style: dict) -> dict:
     return eff
 
 
-def _own_reasons(style: dict, attrs: dict, parent_bg: str | None, font_size: float) -> list:
-    """Every reason the element's own markup hides it, in the order the checks run."""
+def _own_reasons(style: dict, attrs: dict, bg: str | None, font_size: float) -> list:
+    """Every reason the element's own markup hides it, in the order the checks
+    run. bg is the background its text sits on: its own, else the parent's;
+    None is the white page."""
     reasons = []
     if "hidden" in attrs:
         reasons.append("hidden attribute")
@@ -692,12 +766,11 @@ def _own_reasons(style: dict, attrs: dict, parent_bg: str | None, font_size: flo
     if color:
         if _is_transparent(color):
             reasons.append("transparent text")
-        else:
-            bgs = [b for b in (_own_bg(style), parent_bg) if b]
-            if any(_same_color(color, b) for b in bgs):
-                reasons.append("text color matches background")
-            elif _is_whiteish(color) and not any(_is_dark(b) for b in bgs):
-                reasons.append("white text on white")
+        elif bg and _same_color(color, bg):
+            reasons.append("text color matches background")
+        elif _is_whiteish(color) and (bg is None or _is_whiteish(bg)):
+            # No background means the white page.
+            reasons.append("white text on white")
     return reasons
 
 
@@ -758,15 +831,15 @@ class _HtmlCollector(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs) -> None:  # type: ignore[override]
         attrs = _first_attrs(attrs)
-        style = _parse_style(attrs.get("style", ""))
-        # The color of a font element and bgcolor, still common in mail, feed
-        # the same checks; an inline style wins over them.
-        presentational = [("bgcolor", "background")]
-        if tag == "font":
-            presentational.append(("color", "color"))
-        for attr, prop in presentational:
-            if attrs.get(attr):
-                style.setdefault(prop, re.sub(r"\s+", "", attrs[attr]).lower())
+        # The color of a font element and bgcolor, still common in mail, are
+        # the lowest declarations; an inline style wins over them.
+        decls: list[tuple[str, str, bool]] = []
+        if tag == "font" and attrs.get("color"):
+            decls.append(("color", attrs["color"].strip().lower(), False))
+        if attrs.get("bgcolor"):
+            decls.append(("background", attrs["bgcolor"].strip().lower(), False))
+        decls.extend(_declarations(attrs.get("style", "")))
+        style = _cascade(decls)
         if tag == "meta":
             name = (attrs.get("name") or "").strip().lower()
             content = attrs.get("content") or ""
@@ -786,18 +859,18 @@ class _HtmlCollector(HTMLParser):
             self._current().buf.append(" ")
             return
         parent = self._current()
-        parent_bg = parent.bg
         eff = _effective_style(parent.inherited, style)
         font_size = _font_size(parent.font_size, style.get("font-size"))
+        # An element's own background replaces the parent's for its own text.
+        own_bg = _own_background(decls)
+        bg = _norm_color(own_bg) if own_bg else parent.bg
         # A reason a child cannot reset passes down; a resettable one is worked
         # out again for each child from the properties it inherits or sets.
         passed_down = [r for r in parent.reasons if r not in _PROPERTY_REASONS]
         if tag in _SKIP_TEXT_TAGS:
             reasons = passed_down + [f"{tag} tag"]
         else:
-            reasons = passed_down + _own_reasons(eff, attrs, parent_bg, font_size)
-        own_bg = _own_bg(style)
-        bg = _norm_color(own_bg) if own_bg else parent_bg
+            reasons = passed_down + _own_reasons(eff, attrs, bg, font_size)
         frame = _Frame(tag, style, tuple(dict.fromkeys(reasons)), bg, eff, font_size)
         if tag == "input":
             # An input's value is shown in its control, so it is hidden under

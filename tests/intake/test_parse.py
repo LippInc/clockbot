@@ -1150,3 +1150,41 @@ def test_r2_08_common_colour_and_opacity_forms_are_recognised():
     assert hidden_reason(doc, "secret on white") == "text color matches background"
     doc = parse_bytes("font-reset.html", b'<font color="#ffffff" style="color:#000000">dark font text</font>')
     visible(doc, "dark font text")
+
+
+def test_r2_09_background_order_and_shorthand():
+    # Of background and background-color the last one wins, whatever the order.
+    doc = parse_bytes("bg-order.html",
+                      b'<p style="background:#000;background-color:#fff;color:#fff">secret</p>')
+    assert hidden_reason(doc, "secret") == "text color matches background"
+    doc = parse_bytes("bg-order2.html",
+                      b'<p style="background-color:#fff;background:#000;color:#fff">shown</p>')
+    visible(doc, "shown")
+    doc = parse_bytes("bg-order3.html",
+                      b'<p style="background:#000 !important;background-color:#fff;color:#fff">shown too</p>')
+    visible(doc, "shown too")
+    # A shorthand with more tokens than the color still reads as that color.
+    doc = parse_bytes("bg-shorthand.html",
+                      b'<p style="background:#fff url(a.png);color:#ffffff">secret</p>')
+    assert hidden_reason(doc, "secret") == "text color matches background"
+    doc = parse_bytes("bg-shorthand2.html",
+                      b'<div style="background:#000"><p style="background:url(a.png) no-repeat #fff;color:#fff">secret</p></div>')
+    assert hidden_reason(doc, "secret") == "text color matches background"
+    # A shorthand that names no color resets the background, so the parent's shows through.
+    doc = parse_bytes("bg-shorthand3.html",
+                      b'<div style="background:#000"><p style="background:url(a.png);color:#fff">white over black</p></div>')
+    visible(doc, "white over black")
+    # An element's own background replaces the parent's for its own text.
+    doc = parse_bytes("bg-own.html", b'<div style="background:#000"><p style="color:#fff;background:#000">seen</p></div>')
+    visible(doc, "seen")
+    doc = parse_bytes("bg-own2.html", b'<p style="color:#fff;background:#000">seen</p>')
+    visible(doc, "seen")
+    doc = parse_bytes("bg-own3.html",
+                      b'<div style="background:#fff"><p style="color:#fff;background:#000">shown on own black</p></div>')
+    visible(doc, "shown on own black")
+    doc = parse_bytes("bg-own4.html",
+                      b'<div style="background:#000"><p style="color:#fff;background:#fff">secret on own white</p></div>')
+    assert hidden_reason(doc, "secret on own white") == "text color matches background"
+    # White text on a colored background is shown.
+    doc = parse_bytes("bg-red.html", b'<p style="background:red;color:#fff">white on red</p>')
+    visible(doc, "white on red")
