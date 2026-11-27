@@ -1687,3 +1687,10 @@ def test_rv_07_a_background_shorthand_with_two_colors_is_dropped():
     raw = b'<div style="background:#000"><p style="background:#000 #fff;color:#000">secret</p></div>'
     all_hidden(parse_bytes("two2.html", raw), "secret")
     visible(parse_bytes("one.html", b'<p style="background:#000 url(a.png) no-repeat;color:#fff">shown</p>'), "shown")
+
+
+def test_rv_08_color_currentcolor_is_the_inherited_color():
+    raw = b'<div style="color:#fff"><span style="color:#000;color:currentcolor">secret</span></div>'
+    all_hidden(parse_bytes("cc.html", raw), "secret")
+    raw = b'<div style="color:#000"><span style="color:#fff;color:currentColor">shown</span></div>'
+    visible(parse_bytes("cc-ok.html", raw), "shown")

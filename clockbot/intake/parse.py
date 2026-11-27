@@ -573,7 +573,8 @@ def _valid_value(prop: str, value: str) -> bool:
         return all(w in _OVERFLOW_WORDS for w in value.split())
     if prop in ("left", "top", "right", "bottom", "text-indent"):
         return value == "auto" or _LENGTH.fullmatch(value) is not None
-    if prop == "background-color" and value == "currentcolor":
+    if prop in ("color", "background-color") and value == "currentcolor":
+        # On color it means the inherited color, on a background the text color.
         return True
     if prop in ("color", "background-color"):
         return _is_transparent(value) or _color_rgb(value) is not None
