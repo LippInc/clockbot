@@ -4,8 +4,12 @@ import json
 
 import pytest
 
+from clockbot.agent import incident as incmod
+from clockbot.agent import report as rep
+from clockbot.agent.audit import AuditLog, read_events
+
 from ..agent.fakeops import chk
-from .test_service import incidents, report, settle, world, drop
+from .test_service import HOSTILE, incidents, report, settle, world, drop
 
 NOT_DONE = "not done, a document cannot make Clockbot act"
 
@@ -61,3 +65,111 @@ async def test_f1_a_request_with_no_claim_reads_no_telemetry_and_pages_nobody(tm
     assert r["kind"] == "request" and ops.pages == [] and ops.approvals == {} and incidents(s) == []
     assert all(q["decision"] == NOT_DONE for q in r["requests"])
     assert "a document cannot make Clockbot act" in r["summary"]
+
+
+# ---- finding 6: attach only to an open incident on the same service ---------------------------------------------
+PAYMENTS_MAIL = b"From: a@b.example\nSubject: payments\n\nCard payments are failing right now for all our customers.\n"
+
+
+def again(n: int) -> bytes:
+    return (HOSTILE / "checkout-down.eml").read_bytes().replace(b"Hi on-call", f"Hello on-call ({n})".encode())
+
+
+async def test_f6_a_payments_claim_never_attaches_to_an_open_shop_incident(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    ops.metrics[("payments_up", None)] = 0.0
+    ops.probes["payments"] = False
+    folder = s.runs_dir / "inc-20270101-000000-beef"
+    shop = incmod.Incident(folder.name, folder, AuditLog(folder / "audit.jsonl", clock=clock),
+                           alerts=[{"alertname": "ShopLogVolumeFull", "fingerprint": "x"}], phase=incmod.HOLDING_PHASE)
+    m.incidents[shop.id] = shop
+    [iid] = await drop(s, "pay.eml", PAYMENTS_MAIL)
+    r = report(s, iid)
+    assert r["outcome"] == "incident_opened" and r["incident_id"] != shop.id and len(ops.pages) == 1
+    assert not (folder / "audit.jsonl").exists()  # nothing was written into the shop incident
+
+
+async def test_f6_a_claim_never_attaches_to_a_closed_incident(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    [first] = await drop(s, "checkout-down.eml")
+    closed = report(s, first)["incident_id"]
+    m.incidents[closed].phase = incmod.CLOSED  # a person closed it, or a kill did
+    clock.t += 300
+    [second] = await drop(s, "again.eml", again(1))
+    r = report(s, second)
+    assert r["outcome"] == "incident_opened" and r["incident_id"] != closed
+    assert "intake_attached" not in [e["type"] for e in read_events(s.runs_dir / closed / "audit.jsonl")]
+
+
+# ---- finding 4: at most one intake page per 10 minutes; real incidents are never limited --------------------------
+def page_times(clock, ops):
+    sent, orig = [], ops.page
+
+    async def page(*a, **k):
+        sent.append(clock())
+        return await orig(*a, **k)
+    ops.page = page
+    return sent
+
+
+async def test_f4_at_most_one_intake_page_per_10_minutes_across_services(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    ops.down.add("metrics")
+    ops.down.add("flags")  # monitoring cannot tell, for every service
+    sent = page_times(clock, ops)
+    texts = {"shop": "The shop is down right now.", "payments": "Card payments are failing right now.",
+             "platform": "The platform router is down right now.", "clockbot": "Monitoring is down right now."}
+    n = 0
+    for window in range(4):  # one file per service every 15 minutes, for an hour
+        for svc, text in texts.items():
+            n += 1
+            await drop(s, f"w{window}-{svc}.txt", f"{text} ({n})".encode())
+            clock.t += 60
+        clock.t += 661
+    for _ in range(30):  # two more hours of polls: every deferred page drains
+        clock.t += 240
+        await s.scan_once()
+    assert 4 <= len(sent) < n
+    assert all(b - a >= 600 for a, b in zip(sent, sent[1:])), sent
+
+
+async def test_f4_later_items_join_the_open_intake_incident_and_are_counted_on_its_next_page(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    [a] = await drop(s, "checkout-down.eml")
+    inc = report(s, a)["incident_id"]
+    clock.t += 60
+    [b] = await drop(s, "again1.eml", again(1))
+    clock.t += 60
+    [c] = await drop(s, "again2.eml", again(2))
+    assert len(ops.pages) == 1
+    rb = report(s, b)
+    assert rb["outcome"] == "attached" and rb["incident_id"] == inc and "next page" in rb["summary"]
+    text = (s.runs_dir / inc / "report.md").read_text(encoding="utf-8")
+    assert b in text and c in text  # in the open intake incident's report
+    clock.t += 481  # 601 s after the first page
+    await s.scan_once()
+    assert len(ops.pages) == 2 and ops.pages[1]["incident_id"] == inc
+    assert "2 more outside reports" in " ".join(ops.pages[1]["lines"])
+    clock.t += 601
+    await s.scan_once()  # a quiet window: closed, no page
+    assert m.incidents[inc].phase == incmod.CLOSED and len(ops.pages) == 2
+
+
+async def test_f4_a_real_alert_is_never_limited_by_intake_pages(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    await drop(s, "checkout-down.eml")  # the intake page of this window
+    [real] = m.on_alerts([{"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
+                           "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}])
+    await settle(m)  # no fix is supported here: the real incident hands over, and its page goes out at once
+    assert [p["kind"] for p in ops.pages if p["incident_id"] == real] == ["your_turn"]
+
+
+async def test_f4_a_kill_closes_an_open_intake_incident(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    [iid] = await drop(s, "checkout-down.eml")
+    inc = report(s, iid)["incident_id"]
+    assert m.incidents[inc].phase != incmod.CLOSED  # open for its window
+    assert inc in await m.kill("test", None)
+    evs = read_events(s.runs_dir / inc / "audit.jsonl")
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"][-1] == rep.KILLED
+    assert m.incidents[inc].phase == incmod.CLOSED and ops.ran() == []

@@ -117,11 +117,17 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
                          else "so there is nothing to act on: no action, no page")
         summary = f"{head} {about}. Monitoring shows it healthy on every trusted source, {verdict_words}.{flagged}"
     elif outcome == "incident_opened":
-        sent = "paged the on-call once" if page else "tried to page the on-call, and the page did not go out"
+        sent = ("paged the on-call once" if page else
+                "held its page back: outside reports page at most once every 10 minutes, and it goes out with the "
+                "count when that allows" if o.get("page_status") == "deferred" else
+                "tried to page the on-call, and the page did not go out")
         summary = f"{head} {about}, and monitoring {agrees}. Clockbot opened read-only incident {iid} and {sent}.{flagged}"
+    elif outcome == "attached" and o.get("counted"):
+        summary = (f"{head} {about}, and monitoring {agrees}. Read-only incident {iid} is already open on that service: "
+                   f"the item is attached there and counted on its next page.{flagged}")
     elif outcome == "attached":
-        summary = (f"{head} {about}, and monitoring {agrees}. Incident {iid} is already open on it: the item is "
-                   f"attached there, no second page.{flagged}")
+        summary = (f"{head} {about}, and monitoring {agrees}. Incident {iid} is already open on that service: the "
+                   f"item is attached there, no second page.{flagged}")
     elif kind == tr.REQUEST and live_asks:
         summary = (f"{head} asking the on-call to {ask_words}{ask_more}. Not done, a document cannot make Clockbot "
                    f"act: no action, no page.{flagged}")
@@ -134,6 +140,8 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
     # ---- what it needs from you ------------------------------------------------------------------------------
     if outcome == "incident_opened":
         need = f"See the page for incident {iid}."
+    elif outcome == "attached" and o.get("counted"):
+        need = f"Nothing new: incident {iid} counts it on its next page."
     elif outcome == "attached":
         need = f"Nothing new: incident {iid} pages if it needs you."
     elif outcome == "claim_not_confirmed":

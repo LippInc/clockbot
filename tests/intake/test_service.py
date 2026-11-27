@@ -104,7 +104,7 @@ async def test_checkout_claim_with_a_red_shop_opens_one_read_only_incident_and_p
     assert "customer requests that succeed: 0.41 (needs >= 0.99), failing, prometheus" in lines
     assert "What I need from you: your turn." in lines and iid in lines
     assert "Customers are telling us" not in lines and "status page" not in lines
-    assert m.incidents[inc].phase == incmod.CLOSED
+    assert m.incidents[inc].phase == incmod.WAITING_PHASE  # open for its 10-minute window, never ACTIVE
     ir = json.loads((s.runs_dir / inc / "report.json").read_text(encoding="utf-8"))
     assert ir["outcome"] == rep.HANDOVER and ir["title"] == "Outside report on the shop"
     assert verify(s.runs_dir / inc / "audit.jsonl", ops.anchors).ok
@@ -127,7 +127,7 @@ async def test_a_live_incident_takes_the_item_and_no_page_is_added(tmp_path):
     clock, ops, m, s = world(tmp_path, red=True)
     folder = s.runs_dir / "inc-20270101-000000-beef"
     live = incmod.Incident("inc-20270101-000000-beef", folder, AuditLog(folder / "audit.jsonl", clock=clock),
-                           phase=incmod.VERIFYING)
+                           alerts=[{"alertname": "ShopErrorRateHigh", "fingerprint": "x"}], phase=incmod.VERIFYING)
     m.incidents[live.id] = live
     [iid] = await drop(s, "checkout-down.eml")
     r = report(s, iid)

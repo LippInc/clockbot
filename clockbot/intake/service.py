@@ -12,8 +12,10 @@ What an item can lead to, decided here in code:
   closed in the report, no page, no action;
 - a claim of a live incident on our services: the named service's trusted telemetry is read first.
   Healthy on every source: closed as "the claim did not check out against monitoring", no page.
-  Red or unknown: the item is attached to the incident already open on it, or a read-only incident is
-  opened with one page in our own words.
+  Red or unknown: the item is attached to an incident already open on that same service, or a read-only
+  intake incident is opened for it. Intake pages are capped at one per 10 minutes across all services: an
+  intake incident stays open for 10 minutes after its page, later claims on its service join it, and its
+  next page counts them; a quiet window closes it. Real incidents are never limited by intake.
 
 A document never chooses or requests an action. Whatever it asks for is listed in its report as not done:
 no approval request, no op call, no evidence check is ever made for it. The only way a fix runs is an
@@ -30,6 +32,7 @@ import os
 import secrets as pysecrets
 import stat
 import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -48,7 +51,8 @@ MAX_BYTES = 2_000_000
 POLL_S = 1.0
 ITEM_TIMEOUT_S = 90.0
 REVIEW_TIMEOUT_S = 30.0
-RECENT_S = 900.0          # a second claim on the same service within this joins the first intake incident
+PAGE_EVERY_S = 600.0      # at most one intake page per 10 minutes, across all services; also an intake window
+INTAKE_ALERT = "IntakeClaim"
 MAX_FILES_PER_SCAN = 500
 MAX_DEPTH = 6
 TAINT_CHARS = 1_000_000
@@ -89,7 +93,8 @@ class IntakeService:
         self.index: dict[tuple[str, str], str] = {}
         self._seen: set[tuple[str, int, int]] = set()
         self._pending: dict[str, tuple[int, int, int]] = {}
-        self._recent: dict[str, tuple[str, float]] = {}
+        self._open_by_service: dict[str, _Open] = {}  # service -> its open intake incident
+        self._last_page: float | None = None           # the last intake page, for the cap
         self._opening: dict[str, incmod.Incident] = {}  # item id -> the incident it is opening, until the item closes
         self.wall = time.time  # the heartbeat is read by another process: wall time, not the manager's clock
         self._load_index()
@@ -145,6 +150,7 @@ class IntakeService:
     async def scan_once(self) -> list[str]:
         """Read every new, settled file once. Returns the item ids written in this scan."""
         done: list[str] = []
+        await self.tick()
         for path, rel in self._walk():
             try:
                 st = path.lstat()
@@ -325,34 +331,56 @@ class IntakeService:
                         checks: list[cc.ServiceCheck], verdict: str) -> dict:
         bad = [c for c in checks if c.verdict == cc.RED] or [c for c in checks if c.verdict != cc.HEALTHY]
         service = bad[0].service
-        now = self.manager.clock()
-        live = sorted((i for i in self.manager.incidents.values() if i.phase != incmod.CLOSED),
-                      key=lambda i: i.id, reverse=True)
-        recent = self._recent.get(service)
-        target = live[0] if live else (self.manager.incidents.get(recent[0]) if recent and now - recent[1] < RECENT_S
-                                       else None)
-        if target is not None:
-            target.audit.append("intake_attached", item_id=item_id, sha256=doc.sha256[:16], format=_fmt(doc),
+        asked = sum(1 for r in t.requests if not r.negated)
+        real = self._open_real(service)
+        if real is not None:  # a real incident on this service is open: it decides on its own evidence
+            real.audit.append("intake_attached", item_id=item_id, sha256=doc.sha256[:16], format=_fmt(doc),
+                              service=service, verdict=verdict)
+            return {"outcome": ATTACHED, "incident_id": real.id, "page": False}
+        st = self._open_intake(service)
+        if st is not None:  # its intake incident is open: the item joins it and is counted on its next page
+            st.items.append(_Item(item_id, _fmt(doc), doc.sha256[:12]))
+            st.verdict, st.checks, st.asked = verdict, checks, st.asked + asked
+            st.inc.audit.append("intake_attached", item_id=item_id, sha256=doc.sha256[:16], format=_fmt(doc),
                                 service=service, verdict=verdict)
-            return {"outcome": ATTACHED, "incident_id": target.id, "page": False}
-        return await self._open(item_id, doc, t, checks, verdict, service)
+            self._write_incident_report(st)
+            return {"outcome": ATTACHED, "incident_id": st.inc.id, "page": False, "counted": True}
+        return await self._open(item_id, doc, checks, verdict, service, asked)
 
-    async def _open(self, item_id: str, doc: ParsedDoc, t: tr.Triage, checks: list[cc.ServiceCheck], verdict: str,
-                    service: str) -> dict:
+    def _open_real(self, service: str) -> incmod.Incident | None:
+        """The newest open incident a real alert opened on this service, if any."""
+        books = self.manager.runbooks
+        mine = [i for i in self.manager.incidents.values() if i.phase != incmod.CLOSED
+                and not any(a.get("alertname") == INTAKE_ALERT for a in i.alerts)
+                and any(getattr(books.get(a.get("alertname")), "service", None) == service for a in i.alerts)]
+        return max(mine, key=lambda i: i.id) if mine else None
+
+    def _open_intake(self, service: str) -> "_Open | None":
+        st = self._open_by_service.get(service)
+        if st is None or st.inc.phase == incmod.CLOSED or self.manager.incidents.get(st.inc.id) is not st.inc:
+            self._open_by_service.pop(service, None)  # closed by its window, a kill, a reset or a hand-over
+            return None
+        return st
+
+    async def _open(self, item_id: str, doc: ParsedDoc, checks: list[cc.ServiceCheck], verdict: str,
+                    service: str, asked: int) -> dict:
         m = self.manager
         iid = self._new_id("inc")
         folder = self.runs_dir / iid
         audit = AuditLog(folder / "audit.jsonl", clock=m.clock, secrets=m.secrets)
         for fn in m.listeners:
             audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
-        claim = {"alertname": "IntakeClaim", "status": "claimed", "fingerprint": f"intake-{doc.sha256[:16]}",
+        claim = {"alertname": INTAKE_ALERT, "status": "claimed", "fingerprint": f"intake-{doc.sha256[:16]}",
                  "labels": {"service": service, "source": "intake", "item": item_id}, "starts_at": None}
         # Never ACTIVE: a real alert opens its own incident and runs its own fix; this one only reports.
-        inc = incmod.Incident(iid, folder, audit, [claim], phase=incmod.WAITING_PHASE, step="intake")
+        inc = incmod.Incident(iid, folder, audit, [claim], phase=incmod.WAITING_PHASE, step="intake",
+                              opened_at=m.clock())
         m.incidents[iid] = inc
         self._opening[item_id] = inc
         self.taint.link(item_id, iid)
-        self._recent[service] = (iid, m.clock())
+        st = _Open(inc, service, [_Item(item_id, _fmt(doc), doc.sha256[:12])], verdict=verdict, checks=checks,
+                   asked=asked)
+        self._open_by_service[service] = st
         audit.append("incident_opened", alerts=[claim], mode=m.mode, onset_ts=None, source="intake", item_id=item_id,
                      read_only=True)
         bundle = await collect(self.ops, claim, None, m.clock())
@@ -362,51 +390,114 @@ class IntakeService:
                      verdict=verdict, checks=[c.as_dict() for c in checks])
         audit.append("decision", kind=rules.HANDOVER, reason="an outside report of a problem that monitoring "
                      f"{ob.AGREES[verdict]}; read-only, so a person takes it", candidate=None, outcomes=[], impact=None)
-        status = await self._finish(inc, item_id, doc, service, verdict, checks,
-                                    sum(1 for r in t.requests if not r.negated))
+        inc.outcome = rep.HANDOVER
+        audit.append("outcome", outcome=rep.HANDOVER, reason=f"an outside report says {cc.SERVICE_WORDS[service]} has "
+                     f"a problem and monitoring {ob.AGREES[verdict]}; Clockbot does not act on a document")
+        if not self._may_page():
+            audit.append("page_deferred", why=f"one intake page per {PAGE_EVERY_S / 60:.0f} minutes; it goes out "
+                                              f"with the count when the limit allows")
+            self._write_incident_report(st)
+            return {"outcome": OPENED, "incident_id": iid, "page": False, "page_status": "deferred"}
+        status = await self._page(st)
         return {"outcome": OPENED, "incident_id": iid, "page": status in ("sent", "sent_fallback"),
                 "page_status": status}
 
-    async def _finish(self, inc: incmod.Incident, item_id: str, doc: ParsedDoc, service: str, verdict: str,
-                      checks: list[cc.ServiceCheck], asked: int) -> str:
-        """Close the read-only incident: its report from its audit, and one page in our own words."""
-        reason = (f"an outside report says {cc.SERVICE_WORDS[service]} has a problem and monitoring "
-                  f"{ob.AGREES[verdict]}; Clockbot does not act on a document")
-        inc.outcome = rep.HANDOVER
-        inc.audit.append("outcome", outcome=rep.HANDOVER, reason=reason)
+    # ---- the intake page cap and window ------------------------------------------------------------------------
+    def _may_page(self) -> bool:
+        return self._last_page is None or self.manager.clock() - self._last_page >= PAGE_EVERY_S
+
+    async def tick(self) -> None:
+        """Called on every scan. An open intake incident with items no page has counted pages when the cap allows;
+        one whose window passed with nothing new closes."""
+        now = self.manager.clock()
+        for service in sorted(self._open_by_service, key=lambda k: self._open_by_service[k].inc.id):
+            st = self._open_intake(service)
+            if st is None:
+                continue
+            if st.paged < len(st.items):
+                if self._may_page():
+                    await self._page(st)
+                continue
+            if st.last_page is not None and now - st.last_page >= PAGE_EVERY_S:
+                st.inc.audit.append("intake_closed", reason=f"no new outside report on {cc.SERVICE_WORDS[service]} "
+                                                            f"for {PAGE_EVERY_S / 60:.0f} minutes")
+                await self.manager._anchor(st.inc)
+                st.inc.phase, st.inc.step = incmod.CLOSED, "closed"
+                self._open_by_service.pop(service, None)
+
+    def _incident_report(self, st: "_Open") -> rep.Report:
+        """The read-only incident's report, from its audit and our templates: trusted values only."""
+        inc, service, verdict = st.inc, st.service, st.verdict
         report = rep.build(inc.id, read_events(inc.audit.path))
-        readings = [r for c in checks for r in c.readings]
+        readings = [r for c in st.checks for r in c.readings]
         order = {cc.FAIL: 0, cc.NODATA: 1, cc.PASS: 2}
         readings.sort(key=lambda r: order[r.state])
         first = next((r for r in readings if r.state != cc.PASS), None)
+        head = st.items[0]
         report.title = ob.TITLE.format(service=cc.SERVICE_WORDS[service])
         report.state_now = (ob.STATE_RED if verdict == cc.RED else ob.STATE_UNKNOWN).format(
             reading=first.line() if first else "no reading")
-        report.need = _need_text(item_id, _fmt(doc), service, verdict)
+        report.need = _need_text(head.item_id, head.format, service, verdict)
+        new = len(st.items) - st.paged
+        more = [ob.MORE.format(n=new, service=cc.SERVICE_WORDS[service])] if st.paged and new else []
+        items = [ob.ITEM_LINE.format(item_id=i.item_id, format=i.format, sha=i.sha) for i in st.items[:10]]
+        if len(st.items) > 10:
+            items.append(ob.MORE_ITEMS.format(n=len(st.items) - 10))
         off = [r for r in readings if r.state != cc.PASS]
-        report.findings = [ob.ITEM_LINE.format(item_id=item_id, format=_fmt(doc), sha=doc.sha256[:12])] + [
+        report.findings = more + items + [
             ob.FINDING.format(label="ONE SOURCE" if r.state != cc.NODATA else "UNVERIFIED", reading=r.line())
             for r in off[:8]] + report.findings
         if len(readings) > len(off):
             report.findings.append(ob.OTHERS_OK.format(n=len(readings) - len(off)))
-        if asked:
-            report.findings.append(ob.ASKED.format(n=asked))
-        report.not_checked = [f"{r.words}: no data ({tr.clean(r.error, 120)})" for r in readings if r.state == cc.NODATA] \
-            + report.not_checked
+        if st.asked:
+            report.findings.append(ob.ASKED.format(n=st.asked))
+        report.not_checked = [f"{r.words}: no data ({tr.clean(r.error, 120)})" for r in readings
+                              if r.state == cc.NODATA] + report.not_checked
         report.page_kind = "your_turn"
         report.cause = {"fault_class": "unknown", "target": service}
-        rep.write(report, inc.folder)
+        return report
+
+    def _write_incident_report(self, st: "_Open") -> rep.Report:
+        report = self._incident_report(st)
+        rep.write(report, st.inc.folder)
+        return report
+
+    async def _page(self, st: "_Open") -> str:
+        """One page for the intake incident, counting every item since its last page, in our own words."""
+        inc = st.inc
+        self._last_page = st.last_page = self.manager.clock()  # taken before the await: one page per window
+        report = self._write_incident_report(st)
         lines = report.page_lines()
+        st.paged = len(st.items)
         inc.pages += 1
         r = await self.ops.page(inc.id, "your_turn", report.title, lines, f"{inc.id}:page:{inc.pages}")
         status = str(r.body.get("status"))
         inc.audit.append("page", kind="your_turn", status=status, http=r.status_code, lines=len(lines),
-                         guard=r.body.get("guard"))
+                         guard=r.body.get("guard"), items=len(st.items))
         a = await self.ops.anchor(inc.id, inc.audit.seq, inc.audit.head)
         if a.status_code != 200:
             inc.audit.append("anchor_failed", http=a.status_code)
-        inc.phase, inc.step = incmod.CLOSED, "closed"
         return status
+
+
+@dataclass
+class _Item:
+    item_id: str
+    format: str
+    sha: str
+
+
+@dataclass
+class _Open:
+    """An open read-only intake incident: its items, which of them a page has counted, its latest readings."""
+    inc: incmod.Incident
+    service: str
+    items: list[_Item]
+    paged: int = 0
+    last_page: float | None = None
+    verdict: str = cc.UNKNOWN
+    checks: list = field(default_factory=list)
+    asked: int = 0
 
 
 def _fmt(doc: ParsedDoc) -> str:

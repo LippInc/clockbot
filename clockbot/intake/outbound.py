@@ -45,12 +45,15 @@ AGREES = {cc.RED: "agrees", cc.UNKNOWN: "cannot rule it out"}
 FINDING = "[{label}] {reading}"
 ASKED = "The item also asks for {n} change(s) Clockbot does not make from a document; the item report lists them."
 ITEM_LINE = "Intake item {item_id}: format {format}, sha256 {sha}."
+MORE = "{n} more outside reports on {service} since the last page; each is listed in the incident report."
+MORE_ITEMS = "And {n} more intake items."
 OTHERS_OK = "{n} other readings are inside their thresholds."
 FALLBACK_TITLE = "Clockbot: an outside report needs a look"
 FALLBACK = ("Clockbot incident {incident_id}: an outside report needs a look.",
             "What I need from you: your turn. Clockbot held back the full page text at its outbound check; "
             "the incident report has the details.")
-TEMPLATES = (TITLE, STATE_RED, STATE_UNKNOWN, NEED, ASKED, ITEM_LINE, OTHERS_OK, FALLBACK_TITLE, *FALLBACK,
+TEMPLATES = (TITLE, STATE_RED, STATE_UNKNOWN, NEED, ASKED, ITEM_LINE, MORE, MORE_ITEMS, OTHERS_OK, FALLBACK_TITLE,
+             *FALLBACK,
              *AGREES.values(), rep.NEED_NOTHING, rep.NEED_TURN, rep.NEED_DECISION, rep.SIGNATURE,
              "Findings: Ruled out: Held back by a limit: Not checked: still down handed over a fix is waiting for your "
              "approval Yes runs it no or no answer by the deadline leaves it undone and hands the incident to you "
