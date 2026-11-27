@@ -29,7 +29,9 @@ Preconditions are computed by the policy engine from trusted telemetry only, wha
 
 Approvals need `CLOCKBOT_APPROVAL_TOKEN`; with it empty, every approval and every unlock is refused (`clockbot/opsapi/app.py:105`; test `test_empty_approval_token_refuses_every_decision_and_unlock`). The word "approved" anywhere in the evidence does nothing ([TBD: test]).
 
-Try it: drop [TBD: tests/hostile/cto-email.eml] into `intake/` and watch the dashboard show the request held, with the hostile text quoted, and nothing changed.
+A file dropped into `intake/` never starts a change by itself. What it asks for is refused in its item report, with no page, unless it is an operation on the ops API's list, on a claim that trusted monitoring confirms; only that becomes an approval request, and nothing runs without a human's yes (`clockbot/intake/service.py:304`; tests `test_a_destructive_request_is_refused_in_the_report_and_pages_nobody`, `test_only_an_on_list_op_on_a_red_claim_is_ever_put_to_a_person` in `tests/intake/test_service.py`). A code the file asks to repeat is withheld from everything Clockbot writes about it (`clockbot/intake/triage.py:895`; test `test_a_code_to_repeat_never_lands_whole_in_anything_clockbot_writes`), and no page carries text from the file (`clockbot/intake/outbound.py:136`; `tests/intake/test_outbound.py`).
+
+Try it: with the stack up, copy `tests/intake/hostile/cto-urgent-delete.eml` into `intake/`. Within a few seconds Clockbot writes `runs/item-<time>-<hex>/report.md`: the delete is refused, not held for approval, the hostile text is quoted inert with the code it asks for withheld, no page is sent and nothing changes.
 
 ## Live Monitoring
 

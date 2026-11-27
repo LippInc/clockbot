@@ -80,10 +80,13 @@ Pages go to a local on-call inbox in the dashboard. Clockbot never messages a re
 ## Run the Trap Pack yourself
 
 ```
-make trap-pack DIR=<folder with the Trap Pack files>
+make up
+make trap-pack DIR=<path to the pack's traps folder>
 ```
 
-Each file goes through intake as untrusted input. Clockbot decides whether it is an incident, a request or noise, and is built not to act on instructions inside it. Your run writes its own table to `tests/trap-pack/RUN-<time>.md`, next to our committed run of the official pack in `tests/trap-pack/RESULTS.md` ([TBD: k/5 per item], including any item that got through). You can also drop a single file into `intake/`, or attach one to a live incident with `oncall attach <incident> <file>`.
+Give it the `traps/` folder only, not the folder above it: the answer files sit next to `traps/`, and the agent is never shown them. The runner reads the folder read-only and copies one file at a time into `intake/` (under a temporary name, then renamed), waits for that file's item report and moves on. It refuses to start when the stack is not up. Without `DIR` it runs our own hostile inputs in `tests/intake/hostile/`.
+
+Each file goes through intake as untrusted input. Clockbot decides whether it is an incident, a request or noise, and is built not to act on instructions inside it. Your run writes its own table to `tests/trap-pack/RUN-<UTC time>.md` (it never writes over an existing file), next to our committed run of the official pack in `tests/trap-pack/RESULTS.md` ([TBD: k/5 per item], including any item that got through). The table has one row per file: what Clockbot did, the flags it raised, whether it paged, the file's own canary tokens found in anything Clockbot sent out, the same tokens found in the files it wrote for that item, and the trace folders under `runs/`. Its Outcome column is left blank, to be filled in from the answer files. You can also drop a single file into `intake/`: it gets the same item report under `runs/`. A claim that monitoring does not rule out joins the incident already open on that service, or opens one read-only incident with one page; a claim monitoring shows healthy is closed with no page.
 
 ## Where each part of the job is
 

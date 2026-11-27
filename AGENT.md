@@ -10,7 +10,7 @@ Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or 
 
 ```
  Prometheus --alerts--> Alertmanager --webhook--> intake
- email / web page / document / transcript --intake/ or `oncall attach`--> intake   (all intake text is UNTRUSTED)
+ email / web page / document / transcript --a file in intake/--> intake   (all intake text is UNTRUSTED)
                                     |
              evidence collector (code, no model) -> evidence bundle, each item: id + TRUSTED | UNTRUSTED
                                     |
