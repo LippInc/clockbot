@@ -591,6 +591,21 @@ async def test_server_errors_after_the_retry_and_the_fallback_hand_the_incident_
     assert any("did not answer" in ln for ln in report_of(tmp_path, iid)["page_lines"])
 
 
+async def test_a_200_with_a_broken_json_body_is_recorded_releases_its_reservation_and_rules_takes_over(tmp_path):
+    bad = httpx2.Response(200, content=b'{"id": "msg_1", "type": "mess', headers={"content-type": "application/json"})
+    script = Script(brain=[bad])
+    clock, ops, m, iid = await run_s1(tmp_path, script)
+    evs = events_of(tmp_path, iid)
+    [call] = of_type(evs, "model_call")
+    assert call["stop_reason"] == "error:bad_response" and call["cost_usd"] == 0
+    record = json.loads((tmp_path / iid / call["call_file"]).read_text(encoding="utf-8"))
+    assert record["error"]["type"] == "bad_response" and "JSONDecodeError" in record["error"]["detail"]
+    assert m.model.day.pending == pytest.approx(0.0, abs=1e-12)
+    assert [(u["kind"], u["took_over"]) for u in of_type(evs, "model_unavailable")] == [("bad_response", "RULES")]
+    assert of_type(evs, "error") == [] and ops.ran() == ["switch_back"] and outcomes(evs) == [rep.RESOLVED]
+    assert any("could not read" in ln for ln in report_of(tmp_path, iid)["page_lines"])
+
+
 async def test_a_spend_limit_429_is_a_quota_problem_never_retried(tmp_path):
     script = Script(brain=[api_error(429, "rate_limit_error", details={"error_code": "enforced_spend_limit_reached"})])
     clock, ops, m, iid = await run_s1(tmp_path, script)

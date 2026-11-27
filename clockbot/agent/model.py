@@ -119,7 +119,8 @@ class CapHit(Exception):
 
 
 class ModelUnavailable(Exception):
-    """The model cannot serve this incident: auth, quota, refusal, down (after retries), bad_request."""
+    """The model cannot serve this incident: auth, quota, refusal, down (after retries), bad_request,
+    bad_response."""
 
     def __init__(self, kind: str, detail: str):
         super().__init__(f"{kind}: {detail}")
@@ -383,6 +384,12 @@ class IncidentModel:
             self._record(n, purpose, step, attempt, model, body, None, {"type": "connection", "detail": str(exc)[:200]},
                          "error:connection", _usage(None), 0.0)
             raise _Retryable(f"could not reach the API ({type(exc).__name__})") from exc
+        except Exception as exc:  # a response the SDK could not read (a 200 with a broken JSON body, say)
+            self.gw.day.pending -= reserve
+            detail = f"{type(exc).__name__}: {exc}"[:200]
+            self._record(n, purpose, step, attempt, model, body, None, {"type": "bad_response", "detail": detail},
+                         "error:bad_response", _usage(None), 0.0)
+            raise ModelUnavailable("bad_response", f"the API sent a response Clockbot could not read ({detail})") from exc
         self.gw.day.pending -= reserve
 
         usage = _usage(getattr(msg, "usage", None))

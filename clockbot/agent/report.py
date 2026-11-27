@@ -46,6 +46,7 @@ MODEL_PROBLEM = {
     "refusal": "The model declined this incident (a refusal). The rules table ran it.",
     "down": "The model API did not answer after one retry and the other model. The rules table ran this incident.",
     "bad_request": "The model API rejected Clockbot's request. The rules table ran this incident.",
+    "bad_response": "The model API sent a response Clockbot could not read. The rules table ran this incident.",
 }
 PAGE_ON_MODEL_PROBLEM = ("auth", "quota", "refusal")
 
