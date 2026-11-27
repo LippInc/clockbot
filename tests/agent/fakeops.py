@@ -54,6 +54,7 @@ class FakeOps:
         self.approval_answer: str | None = None                # None = nobody answers (denied at the deadline)
         self.run_approvals: list[str | None] = []              # the approval id each run_op carried
         self.withdrawn: list[tuple[str, str]] = []
+        self.log_lines: dict[str, list[str]] = {}               # service -> raw docker log lines
 
     def _down(self, source: str):
         if source in self.down:
@@ -92,7 +93,7 @@ class FakeOps:
 
     async def logs(self, service, tail=200):
         self._down(f"logs:{service}")
-        return {"service": service, "lines": []}
+        return {"service": service, "lines": list(self.log_lines.get(service, []))}
 
     async def probe(self, service):
         self.calls.append(("probe", service))
