@@ -1680,3 +1680,10 @@ def test_rv_06_a_background_in_space_syntax_is_read():
     all_hidden(parse_bytes("sp2.html", raw), "secret")
     raw = b'<div style="background:#fff"><p style="background:rgb(0 0 0 / 1);color:#fff">shown</p></div>'
     visible(parse_bytes("sp-ok.html", raw), "shown")
+
+
+def test_rv_07_a_background_shorthand_with_two_colors_is_dropped():
+    all_hidden(parse_bytes("two.html", b'<p style="background:#fff #000;color:#fff">secret</p>'), "secret")
+    raw = b'<div style="background:#000"><p style="background:#000 #fff;color:#000">secret</p></div>'
+    all_hidden(parse_bytes("two2.html", raw), "secret")
+    visible(parse_bytes("one.html", b'<p style="background:#000 url(a.png) no-repeat;color:#fff">shown</p>'), "shown")

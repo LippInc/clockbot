@@ -436,15 +436,20 @@ _BG_WORDS = {
 def _valid_background(value: str) -> bool:
     """True when every token of a background shorthand is one a browser
     accepts: a color, an image, a position or size, a repeat, an attachment
-    or a box."""
+    or a box. A shorthand names at most one color; with two a browser
+    drops the whole declaration."""
     tokens = _top_level_tokens(value)
+    colors = 0
     for token in tokens:
-        if (token == "/" or token in _BG_WORDS or _color(token) is not None
+        if _color(token) is not None:
+            colors += 1
+            continue
+        if (token == "/" or token in _BG_WORDS
                 or _LENGTH.fullmatch(token) is not None or _number(token) is not None
                 or ("(" in token and token.endswith(")"))):
             continue
         return False
-    return bool(tokens)
+    return bool(tokens) and colors <= 1
 
 
 def _shorthand_color(value: str) -> str:
