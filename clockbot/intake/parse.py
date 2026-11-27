@@ -756,6 +756,8 @@ def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             first = last_end + 1
             last_end = reader.line_num
             raw = lines[first:last_end + 1]
+            if not any(r.strip() for r in raw):
+                continue  # a blank line
             if any('"' in r for r in raw) and not _csv_row_is_closed(raw, row, delim):
                 out.warn(f"row {n + 1} has a quote character left open; "
                          f"fell back to a line-by-line split from row {n + 1} on")

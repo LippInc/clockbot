@@ -469,6 +469,14 @@ def test_csv_garbage_never_raises():
         assert doc.ok or doc.refused
 
 
+def test_csv_blank_line_inside_is_skipped_quietly(tmp_path):
+    doc = _csv_doc(tmp_path, "blank.csv", "id,name,amount\n1,alice,10.50\n\n \n2,bob,3.00\n\n")
+    assert doc.warnings == []
+    assert doc.meta["rows"] == 2
+    assert [s.where for s in doc.segments] == ["row 1", "row 2"]
+    assert texts(doc) == ["id=1; name=alice; amount=10.50", "id=2; name=bob; amount=3.00"]
+
+
 def test_csv_bom_and_crlines_parse_clean():
     doc = parse_bytes("win.csv", b"\xef\xbb\xbfid,name,amount\r\n1,alice,10.50\r\n")
     assert doc.ok
