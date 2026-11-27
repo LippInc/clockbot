@@ -1,0 +1,20 @@
+alert: ShopMemoryHigh
+service: shop
+summary: A shop process uses more than 80 % of its memory limit for 10 seconds.
+steps: |
+  1. Memory high or growing: restart that shop container (the shop keeps no state, so nothing is lost).
+     At most two restarts per container per hour.
+  2. If the leak comes back within the hour after a restart, the restart only hid it: switch off the
+     recommendations feature (where the leak lives) and hand over with the diagnosis.
+ops:
+  - op: restart_service
+    when: memory over 80 % of the limit, or over 60 % and growing
+  - op: set_flag
+    params: {name: recommendations, value: "off"}
+    when: memory high again within an hour of a restart of the same container
+recovery:
+  checks:
+    - {query: active_memory_ratio, op: "<", threshold: 0.6}
+    - {query: client_success_ratio, op: ">=", threshold: 0.99}
+    - {query: active_liveness, op: "==", threshold: 1}
+  hold_s: 20
