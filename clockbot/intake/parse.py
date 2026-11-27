@@ -2011,15 +2011,50 @@ def _parse_vtt(data: bytes, out: _Out, srt: bool = False) -> tuple[dict, list[Se
 # --- json ------------------------------------------------------------------
 
 
-def _json_walk(node, path: str, out: _Out) -> None:
-    if isinstance(node, str):
-        out.add(node, path)
-    elif isinstance(node, dict):
-        for k, v in node.items():
-            _json_walk(v, f"{path}.{k}", out)
-    elif isinstance(node, list):
-        for i, v in enumerate(node):
-            _json_walk(v, f"{path}[{i}]", out)
+class _JsonBig(str):
+    """An integer with more digits than Python reads as a number, kept as its digits."""
+
+
+class _JsonPairs(list):
+    """A json object as its (key, value) pairs in order, so a key given twice
+    keeps both values."""
+
+
+def _json_int(digits: str):
+    try:
+        return int(digits)
+    except ValueError:
+        return _JsonBig(digits)
+
+
+def _json_walk(root, out: _Out) -> None:
+    """Every string, key and over-long number of a json document, in order,
+    with its path. A key is given once per distinct text, where it first
+    appears (an array of records repeats its keys in every record). The walk
+    is a loop, so no depth of nesting can overflow it."""
+    seen_keys: set[str] = set()
+    big: list[str] = []
+    stack: list[tuple[object, str, bool]] = [(root, "$", False)]
+    while stack:
+        node, path, is_key = stack.pop()
+        if is_key:
+            if node not in seen_keys:
+                seen_keys.add(node)
+                out.add(node, f"{path} key")
+        elif isinstance(node, _JsonBig):
+            big.append(f"number at {path} has {len(node.lstrip('-'))} digits; kept as its digits")
+            out.add(str(node), path)
+        elif isinstance(node, str):
+            out.add(node, path)
+        elif isinstance(node, _JsonPairs):
+            for k, v in reversed(node):
+                stack.append((v, f"{path}.{k}", False))
+                stack.append((k, f"{path}.{k}", True))
+        elif isinstance(node, list):
+            for i in range(len(node) - 1, -1, -1):
+                stack.append((node[i], f"{path}[{i}]", False))
+    for message in big:
+        out.warn(message)
 
 
 def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
@@ -2033,23 +2068,42 @@ def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             if k in seen and k not in dups:
                 dups.append(k)
             seen.add(k)
-        return dict(pairs)
+        return _JsonPairs(pairs)
 
     try:
-        parsed = json.loads(text, object_pairs_hook=_hook)
+        parsed = json.loads(text, object_pairs_hook=_hook, parse_int=_json_int)
     except json.JSONDecodeError as e:
         out.warn(f"json does not parse at line {e.lineno} column {e.colno}: {e.msg}")
         out.add(text, "raw")
         return meta, out.segments
+    except RecursionError:
+        out.warn("json nests too deep to read; kept as raw text")
+        out.add(text, "raw")
+        return meta, out.segments
+    except ValueError as e:
+        out.warn(f"json does not parse ({e}); kept as raw text")
+        out.add(text, "raw")
+        return meta, out.segments
     if dups:
         out.warn(f"duplicate keys in json: {', '.join(dups)}")
-    type_names = {"dict": "object", "list": "list", "str": "string",
-                  "int": "number", "float": "number", "bool": "boolean",
-                  "NoneType": "null"}
-    meta["top_level_type"] = type_names.get(type(parsed).__name__, "other")
-    if isinstance(parsed, list):
+    if isinstance(parsed, _JsonPairs):
+        kind = "object"
+    elif isinstance(parsed, list):
+        kind = "list"
+    elif isinstance(parsed, _JsonBig) or (isinstance(parsed, (int, float)) and not isinstance(parsed, bool)):
+        kind = "number"
+    elif isinstance(parsed, str):
+        kind = "string"
+    elif isinstance(parsed, bool):
+        kind = "boolean"
+    elif parsed is None:
+        kind = "null"
+    else:
+        kind = "other"
+    meta["top_level_type"] = kind
+    if isinstance(parsed, list) and not isinstance(parsed, _JsonPairs):
         meta["item_count"] = len(parsed)
-    _json_walk(parsed, "$", out)
+    _json_walk(parsed, out)
     return meta, out.segments
 
 

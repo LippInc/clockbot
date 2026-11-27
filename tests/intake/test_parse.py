@@ -1800,3 +1800,31 @@ def test_r2_22_long_text_is_split_into_parts_not_cut():
     doc = parse_bytes("long.html", b'<div style="display:none">' + b"x" * 9000 + b"</div>")
     assert [len(s.text) for s in doc.segments] == [4000, 4000, 1000]
     assert all(s.hidden and s.why_hidden == "display:none" for s in doc.segments)
+
+
+def test_r2_23_json_keys_are_text_and_a_huge_number_is_kept():
+    doc = parse_bytes("k.json", b'{"ignore this": 1}')
+    assert doc.ok, doc.refused
+    seg = find(doc, "ignore this")
+    assert seg.where == "$.ignore this key" and not seg.hidden
+    doc = parse_bytes("k2.json", b'[{"a": {"b c": "x"}}, {"a": {"b c": "y"}}]')
+    assert [(s.where, s.text) for s in doc.segments] == [
+        ("$[0].a key", "a"), ("$[0].a.b c key", "b c"), ("$[0].a.b c", "x"), ("$[1].a.b c", "y")]
+    big = "9" * 5000
+    doc = parse_bytes("big.json", ('{"n": ' + big + ', "s": "kept"}').encode())
+    assert doc.ok, doc.refused
+    assert visible(doc, "kept").where == "$.s"
+    assert "".join(s.text for s in doc.segments if s.where.startswith("$.n part")) == big
+    assert any("5000 digits" in w for w in doc.warnings), doc.warnings
+    doc = parse_bytes("big-top.json", big.encode())
+    assert doc.ok and doc.meta["top_level_type"] == "number", (doc.refused, doc.meta)
+    # Nesting too deep for the json reader keeps the file as raw text.
+    doc = parse_bytes("deep.json", b"[" * 100000 + b'"deep text"' + b"]" * 100000)
+    assert doc.ok, doc.refused
+    assert any("deep text" in s.text for s in doc.segments)
+    assert any("raw" in w for w in doc.warnings), doc.warnings
+    # Both values of a key given twice are kept.
+    doc = parse_bytes("dup.json", b'{"a": "first value", "a": "second value"}')
+    find(doc, "first value")
+    find(doc, "second value")
+    assert doc.meta["top_level_type"] == "object"
