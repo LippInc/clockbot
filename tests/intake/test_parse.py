@@ -1197,7 +1197,22 @@ def test_r2_09_background_order_and_shorthand():
 
 def seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
     start = time.perf_counter()
-    return time.perf_counter() - start, parse_bytes(name, data)
+    doc = parse_bytes(name, data)
+    return time.perf_counter() - start, doc
+
+
+def test_r2_10_the_timer_counts_the_parse(monkeypatch):
+    # A parser that takes 0.3 s must be timed at 0.3 s or more, so a slow
+    # parser fails the speed test below.
+    import sys
+
+    def slow(name, data):
+        time.sleep(0.3)
+        return ParsedDoc(path_name=name, format="txt", ok=True)
+
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", slow)
+    secs, doc = seconds("slow.txt", b"x")
+    assert doc.ok and secs >= 0.3, secs
 
 
 def test_r2_10_large_files_stay_under_three_seconds():
