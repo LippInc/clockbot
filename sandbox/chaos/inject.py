@@ -29,12 +29,13 @@ FLAG_DEFAULTS = {"log_level": "info", "degraded_mode": "off", "recommendations":
 LOG_FILE_BYTES = 1_000_000
 MAX_PREFILL_FILES = 64
 PREFILL_TAG = "chaos-prefill"
+DUMP_CHUNK = 256 * 1024
 
 # Swap point for tests: the volume usage probe used by prefill_logs.
 disk_usage: Callable[[str], Any] = shutil.disk_usage
 
 # Inject kinds run in this order; reverts run in reverse.
-ORDER = ["faults", "flags", "prefill_logs", "deploy", "toxiproxy", "scanner_burst"]
+ORDER = ["faults", "flags", "prefill_logs", "dump_file", "deploy", "toxiproxy", "scanner_burst"]
 
 
 @dataclass
@@ -90,6 +91,12 @@ class Runtime:
 def load_templates(path: str) -> dict:
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     return data.get("templates", {})
+
+
+def load_variants(path: str) -> dict:
+    """The fault variants: breakable like the templates, listed apart from them."""
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return data.get("variants") or {}
 
 
 def iso_utc(now: float) -> str:
@@ -250,6 +257,38 @@ async def apply_prefill_logs(rt: Runtime, params: dict, epoch: str) -> dict:
     return {}
 
 
+def _dump_target(rt: Runtime, color: str, name: str) -> Path:
+    if not name or Path(name).name != name or name.startswith(".") or name.startswith("app.log"):
+        raise ValueError(f"bad dump file name {name!r}")
+    return Path(rt.settings.log_dir) / color / name
+
+
+async def apply_dump_file(rt: Runtime, params: dict, epoch: str) -> dict:
+    """A large file left in the active color's log folder, written until the volume reaches fill_ratio.
+    The bytes are random, so no compressor can shrink it: only deleting it frees the space."""
+    cfg = params.get("dump_file", {}) or {}
+    fill = float(cfg.get("fill_ratio", 0.9))
+    cap = int(float(cfg.get("max_mb", 30)) * 1024 * 1024)
+    target = _dump_target(rt, await active_color(rt), str(cfg.get("name", "")))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    written = 0
+    try:
+        with target.open("wb") as fh:
+            while written < cap and used_ratio(rt.settings.log_dir) < fill:
+                fh.write(os.urandom(DUMP_CHUNK))
+                fh.flush()
+                written += DUMP_CHUNK
+    except OSError:
+        target.unlink(missing_ok=True)  # a failed step is not in the revert list: clean up here
+        raise
+    return {"path": str(target)}
+
+
+async def revert_dump_file(rt: Runtime, ctx: dict) -> None:
+    if ctx.get("path"):
+        Path(ctx["path"]).unlink(missing_ok=True)
+
+
 async def apply_deploy(rt: Runtime, params: dict, epoch: str) -> dict:
     st = rt.settings
     cfg = params.get("deploy", {}) or {}
@@ -340,6 +379,7 @@ APPLY = {
     "faults": apply_faults,
     "flags": apply_flags,
     "prefill_logs": apply_prefill_logs,
+    "dump_file": apply_dump_file,
     "deploy": apply_deploy,
     "toxiproxy": apply_toxiproxy,
     "scanner_burst": apply_scanner_burst,
@@ -347,6 +387,7 @@ APPLY = {
 REVERT = {
     "faults": revert_faults,
     "flags": revert_flags,
+    "dump_file": revert_dump_file,
     "toxiproxy": revert_toxiproxy,
     "scanner_burst": revert_scanner_burst,
 }

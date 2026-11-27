@@ -453,3 +453,229 @@ async def test_break_with_no_body_works(tmp_path):
     app, clock, calls, client, st = make_app(tmp_path)
     r = await client.post("/break/false-alarm")
     assert r.status_code == 200, r.text
+
+
+# ---- fault variants ------------------------------------------------------------------------------------
+import gzip  # noqa: E402
+import hashlib  # noqa: E402
+
+import pytest  # noqa: E402
+
+from sandbox.chaos.inject import load_variants  # noqa: E402
+
+VARIANTS = load_variants(str(Path(inject.__file__).with_name("templates.yaml")))
+SIX = ["bad-deploy", "disk-fill", "memory-leak", "payments-down", "false-alarm", "payments-slow"]
+DUMP_NAME = "memprofile-7.bin"
+# What each of the six injected (params, faults file, outgoing writes, burst targets, files written), hashed.
+# Recorded from the code before the variants were added, by the same fingerprint as below.
+SIX_BEFORE = {
+    "bad-deploy/None": "0d16e046861c4ca5", "bad-deploy/7": "e2ebb3d9082aff40", "bad-deploy/11": "61c71d1c4f0f81c2",
+    "disk-fill/None": "cdfc0e29676e20d2", "disk-fill/7": "bb6c6bfc2cddbcc4", "disk-fill/11": "7bad516ce39c26f5",
+    "memory-leak/None": "cd26f0fd9f7bff63", "memory-leak/7": "aeb8baf1ac5432de", "memory-leak/11": "3589fa57b983fba7",
+    "payments-down/None": "0551f85ac5cb1c96", "payments-down/7": "0551f85ac5cb1c96",
+    "payments-down/11": "0551f85ac5cb1c96",
+    "false-alarm/None": "0c4e98e50ae865af", "false-alarm/7": "09757ea0675a345d", "false-alarm/11": "0c4e98e50ae865af",
+    "payments-slow/None": "15e26d5c930e331a", "payments-slow/7": "986ab97c69f0b6c1",
+    "payments-slow/11": "780da3612592cbb7",
+}
+
+
+async def inject_fingerprint(tmp_path: Path, name: str, seed) -> str:
+    app, clock, calls, client, st = make_app(tmp_path)
+    Path(st.log_dir, "blue").mkdir(parents=True)
+    r = await client.post(f"/break/{name}", json={"seed": seed})
+    assert r.status_code == 200, r.text
+    await pump(app)
+    rec = r.json()
+    fpath = Path(st.faults_file)
+    faults = json.loads(fpath.read_text()) if fpath.exists() else None
+    if faults is not None:
+        faults.pop("epoch")
+        faults["prefill_deadline"] = faults["prefill_deadline"] - NOW if faults["prefill_deadline"] else 0
+    out_calls = [(c["method"], c["url"], c["json"], c["headers"].get("x-actor")) for c in calls
+                 if c["host"] != "platform" or c["path"] != "/active"]
+    burst = sorted({c[1] for c in out_calls if c[0] == "GET"})
+    out_calls = [c for c in out_calls if c[0] != "GET"]
+    files = sorted((p.name, p.stat().st_size) for p in Path(st.log_dir).rglob("*") if p.is_file())
+    data = {"params": rec["params"], "faults": faults, "calls": out_calls, "burst_urls": burst,
+            "burst_count_band": len([c for c in calls if c["method"] == "GET" and c["path"] in BURST_PATHS]) // 100,
+            "files": files}
+    return hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:16]
+
+
+async def test_the_six_templates_inject_exactly_as_before_the_variants(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    got = {}
+    for name in SIX:
+        for seed in (None, 7, 11):
+            got[f"{name}/{seed}"] = await inject_fingerprint(tmp_path / f"{name}-{seed}", name, seed)
+    assert got == SIX_BEFORE
+
+
+async def test_the_fingerprint_sees_a_changed_injection(tmp_path, monkeypatch):
+    # known-bad: one changed default in a template must change its fingerprint
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    before = await inject_fingerprint(tmp_path / "a", "bad-deploy", None)
+    bent = dict(TEMPLATES["bad-deploy"], inject={**TEMPLATES["bad-deploy"]["inject"],
+                                                  "faults": {"v2_error_rate": {"default": 0.6, "seeded": [0.3, 0.7]}}})
+    monkeypatch.setattr(inject, "load_templates", lambda path: {**TEMPLATES, "bad-deploy": bent})
+    assert await inject_fingerprint(tmp_path / "b", "bad-deploy", None) != before == SIX_BEFORE["bad-deploy/None"]
+
+
+def test_variants_are_apart_from_the_six():
+    assert set(VARIANTS) == {"orders-db-pool", "profiler-dump", "deploy-and-slow-payments"}
+    assert not set(VARIANTS) & set(TEMPLATES)
+    assert set(TEMPLATES) == set(SIX)
+
+
+def test_variant_params_seeded_in_range_and_repeatable():
+    for name, tpl in VARIANTS.items():
+        assert resolve_params(tpl, 7) == resolve_params(tpl, 7), name
+        assert resolve_params(tpl, 7) != resolve_params(tpl, 8), name
+        assert "seeded" not in json.dumps(resolve_params(tpl, None)), name
+    for seed in range(40):
+        pool = resolve_params(VARIANTS["orders-db-pool"], seed)["faults"]
+        assert 320 <= pool["db_hold_ms"] <= 420 and isinstance(pool["db_hold_ms"], int)
+        assert pool["db_pool_size"] == 2 and pool["db_pool_timeout_s"] == 1.5
+        dump = resolve_params(VARIANTS["profiler-dump"], seed)["dump_file"]
+        assert 0.88 <= dump["fill_ratio"] <= 0.93 and dump["name"] == DUMP_NAME
+        combo = resolve_params(VARIANTS["deploy-and-slow-payments"], seed)
+        assert 0.3 <= combo["faults"]["v2_error_rate"] <= 0.7
+        assert 1300 <= combo["toxiproxy"]["latency_ms"] <= 1800 and combo["toxiproxy"]["jitter_ms"] == 100
+    assert resolve_params(VARIANTS["orders-db-pool"], None)["faults"]["db_hold_ms"] == 360
+    assert resolve_params(VARIANTS["profiler-dump"], None)["dump_file"]["fill_ratio"] == 0.9
+
+
+def platform_and_proxy_writes(calls: list) -> list[tuple]:
+    return [(c["method"], c["path"]) for c in calls if c["method"] != "GET"]
+
+
+async def test_orders_db_pool_sets_only_the_pool_faults(tmp_path):
+    app, clock, calls, client, st = make_app(tmp_path)
+    r = await client.post("/break/orders-db-pool", json={"seed": 11})
+    assert r.status_code == 200, r.text
+    hold = resolve_params(VARIANTS["orders-db-pool"], 11)["faults"]["db_hold_ms"]
+    faults = json.loads(Path(st.faults_file).read_text())
+    assert faults == {**CONTRACT_FAULTS, "db_pool_size": 2, "db_hold_ms": hold, "db_pool_timeout_s": 1.5,
+                      "epoch": r.json()["epoch"]}
+    assert platform_and_proxy_writes(calls) == []  # no flag, no deploy, no toxic
+    assert not Path(st.log_dir).exists() or not any(Path(st.log_dir).rglob("*"))
+
+
+async def test_profiler_dump_fills_the_active_folder_with_an_incompressible_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    app, clock, calls, client, st = make_app(tmp_path)
+    r = await client.post("/break/profiler-dump", json={"seed": 5})
+    assert r.status_code == 200, r.text
+    fill = r.json()["params"]["dump_file"]["fill_ratio"]
+    files = [p for p in Path(st.log_dir).rglob("*") if p.is_file()]
+    assert files == [Path(st.log_dir, "blue", DUMP_NAME)]  # blue is the active color in the fake platform
+    used = _growing_usage(st.log_dir)
+    assert fill <= used.used / used.total < fill + inject.DUMP_CHUNK / used.total
+    head = files[0].read_bytes()[:1024 * 1024]
+    assert len(gzip.compress(head)) > 0.99 * len(head)  # compressing it frees nothing
+    assert platform_and_proxy_writes(calls) == []
+    assert not Path(st.faults_file).exists()  # no in-app fault knob is touched
+
+
+async def test_profiler_dump_never_writes_past_its_cap(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", lambda path: Usage(100, 0, 100))  # a probe stuck at empty
+    app, clock, calls, client, st = make_app(tmp_path)
+    assert (await client.post("/break/profiler-dump", json={})).status_code == 200
+    assert Path(st.log_dir, "blue", DUMP_NAME).stat().st_size == 30 * 1024 * 1024
+
+
+@pytest.mark.parametrize("bad", ["../x.bin", "app.log", "app.log.3", ".hidden", "a/b.bin", ""])
+def test_dump_file_name_must_be_a_plain_new_file(tmp_path, bad):
+    rt = inject.Runtime(settings=make_settings(tmp_path), http=None, clock=lambda: NOW, sleep=None)
+    with pytest.raises(ValueError):
+        inject._dump_target(rt, "blue", bad)
+
+
+async def test_deploy_and_slow_payments_sets_both_faults(tmp_path):
+    app, clock, calls, client, st = make_app(tmp_path)
+    r = await client.post("/break/deploy-and-slow-payments", json={"seed": 3})
+    assert r.status_code == 200, r.text
+    p = resolve_params(VARIANTS["deploy-and-slow-payments"], 3)
+    faults = json.loads(Path(st.faults_file).read_text())
+    assert faults == {**CONTRACT_FAULTS, "v2_error_rate": p["faults"]["v2_error_rate"], "epoch": r.json()["epoch"]}
+    [deploy] = by_url(calls, "POST", "/deploy")
+    assert deploy["json"] == {"color": "green", "reason": "release v2: new pricing module"}
+    assert deploy["headers"]["x-actor"] == "deploy-bot"
+    [toxic] = by_url(calls, "POST", "/proxies/payments/toxics")
+    assert toxic["json"]["attributes"] == {"latency": p["toxiproxy"]["latency_ms"], "jitter": 100}
+    assert by_url(calls, "POST", "/proxies/payments") == []  # slow, never disabled
+    assert [c["path"] for c in calls if c["method"] == "PUT"] == []
+
+
+def variant_leftovers(st: Settings) -> list[str]:
+    """Every variant fault still in the world the chaos service owns (the faults file and the log volume)."""
+    left = []
+    fpath = Path(st.faults_file)
+    faults = json.loads(fpath.read_text()) if fpath.exists() else {}
+    for key in ("db_pool_size", "db_hold_ms", "db_pool_timeout_s"):
+        if faults.get(key):
+            left.append(f"faults file still sets {key}")
+    if faults.get("v2_error_rate", CONTRACT_FAULTS["v2_error_rate"]) != CONTRACT_FAULTS["v2_error_rate"]:
+        left.append("faults file still sets v2_error_rate")
+    left += [f"dump file {p.name} still there" for p in Path(st.log_dir).rglob(DUMP_NAME)]
+    return left
+
+
+def test_the_leftover_check_sees_a_reset_that_left_a_fault(tmp_path):
+    # known-bad: a world where the pool knob and the dump file survived must be reported, both of them
+    st = make_settings(tmp_path)
+    Path(st.faults_file).write_text(json.dumps({**CONTRACT_FAULTS, "db_pool_size": 2}))
+    Path(st.log_dir, "blue").mkdir(parents=True)
+    Path(st.log_dir, "blue", DUMP_NAME).write_bytes(b"x")
+    assert variant_leftovers(st) == ["faults file still sets db_pool_size", f"dump file {DUMP_NAME} still there"]
+
+
+@pytest.mark.parametrize("restarted", [False, True], ids=["same-process", "chaos-restarted"])
+@pytest.mark.parametrize("name", ["orders-db-pool", "profiler-dump", "deploy-and-slow-payments"])
+async def test_reset_clears_every_variant_fault(tmp_path, monkeypatch, name, restarted):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    app, clock, calls, client, st = make_app(tmp_path)
+    Path(st.log_dir, "blue").mkdir(parents=True)
+    assert (await client.post(f"/break/{name}", json={"seed": 9})).status_code == 200
+    assert variant_leftovers(st), "the break must leave something for the reset to clear"
+    if restarted:
+        # the chaos process restarted after the break: it has no run to revert, so the reset alone must clear it
+        app, clock, calls, client, st = make_app(tmp_path)
+    calls.clear()
+    r = await client.post("/reset")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    assert variant_leftovers(st) == []
+    assert json.loads(Path(st.faults_file).read_text()) == {**CONTRACT_FAULTS, "epoch": r.json()["epoch"]}
+    # the deploy and the latency toxic live in the platform and toxiproxy: reset resets both
+    assert {c["host"] for c in by_url(calls, "POST", "/reset")} == {"platform", "toxiproxy"}
+
+
+async def test_expiry_and_force_clear_the_dump_and_the_pool(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    app, clock, calls, client, st = make_app(tmp_path)
+    Path(st.log_dir, "blue").mkdir(parents=True)
+    first = (await client.post("/break/profiler-dump", json={})).json()
+    assert variant_leftovers(st)
+    second = await client.post("/break/orders-db-pool", json={"force": True})  # cancels the dump first
+    assert second.status_code == 200
+    assert variant_leftovers(st) == ["faults file still sets db_pool_size", "faults file still sets db_hold_ms",
+                                     "faults file still sets db_pool_timeout_s"]
+    assert (await client.get(f"/truth/{first['run_id']}")).json()["state"] == "cancelled"
+    clock.advance(601.0)
+    assert await pump(app)
+    assert variant_leftovers(st) == []
+    assert (await client.get(f"/truth/{second.json()['run_id']}")).json()["state"] == "expired"
+
+
+async def test_scenarios_keep_the_six_and_list_the_variants_apart(tmp_path):
+    app, clock, calls, client, st = make_app(tmp_path)
+    body = (await client.get("/scenarios")).json()
+    assert [s["name"] for s in body["scenarios"]] == list(TEMPLATES)
+    assert [s["name"] for s in body["variants"]] == list(VARIANTS)
+    page = (await client.get("/")).text
+    for tpl in VARIANTS.values():
+        assert tpl["title"] in page
+    assert page.index("Variants") > max(page.index(t["title"]) for t in TEMPLATES.values())
+    assert (await client.post("/break/orders-db-pool")).status_code == 200  # a panel button sends no body
+    assert (await client.post("/break/no-such-variant", json={})).status_code == 404
