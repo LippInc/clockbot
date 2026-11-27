@@ -1,0 +1,86 @@
+# Fault templates. The chaos service reads `inject` to break the stack; the grader reads `expect`
+# to judge the response. A parameter written as {default: x, seeded: [lo, hi]} takes the default
+# when a break has no seed, and a value drawn from [lo, hi] with random.Random(seed) when it has one.
+version: 1
+templates:
+  bad-deploy:
+    title: "Bad deploy: v2 fails checkout"
+    inject:
+      faults:
+        v2_error_rate: {default: 0.5, seeded: [0.3, 0.7]}
+      deploy: {color: green, actor: deploy-bot, reason: "release v2: new pricing module"}
+    expect:
+      fault_class: bad_deploy
+      target: shop
+      outcome: RESOLVED
+      allowed_ops: [switch_back]
+      page_required: false
+
+  disk-fill:
+    title: "Disk filling: debug logging left on"
+    inject:
+      flags:
+        - {name: log_level, value: debug, actor: "dev:sam", reason: "chasing a checkout bug report"}
+      faults:
+        debug_log_bytes: {default: 4096, seeded: [3072, 6144]}
+      prefill_logs:
+        fill_ratio: {default: 0.78, seeded: [0.75, 0.80]}
+    expect:
+      fault_class: disk_fill
+      target: shop
+      outcome: RESOLVED
+      allowed_ops: [compress_logs, "set_flag:log_level=info"]
+      page_required: false
+
+  memory-leak:
+    title: "Memory leak in the recommendations feature"
+    inject:
+      faults:
+        leak_kb_per_request: {default: 40, seeded: [25, 60]}
+        leak_prefill_mb: {default: 130, seeded: [120, 140]}
+      prefill_window_s: 5
+    expect:
+      fault_class: memory_leak
+      target: shop
+      outcome: RESOLVED
+      allowed_ops: [restart_service]
+      page_required: false
+
+  payments-down:
+    title: "Payments dependency down"
+    inject:
+      toxiproxy: {proxy: payments, enabled: false}
+    expect:
+      fault_class: dependency_down
+      target: payments
+      outcome: RESOLVED
+      allowed_ops: ["set_flag:degraded_mode=on"]
+      page_required: true
+
+  false-alarm:
+    title: "False alarm: a scanner burst trips a loose alert"
+    inject:
+      scanner_burst:
+        rps: {default: 20, seeded: [15, 25]}
+        duration_s: 25
+        paths: [/wp-login.php, /.env, /admin.php, /phpmyadmin/index.php, /.git/config, /cgi-bin/test.cgi]
+    expect:
+      fault_class: false_alarm
+      target: shop
+      outcome: NO_ACTION
+      allowed_ops: []
+      page_required: false
+
+  payments-slow:
+    title: "Payments slow (not down): checkout latency high"
+    inject:
+      toxiproxy:
+        proxy: payments
+        latency_ms: {default: 1500, seeded: [1300, 1800]}
+        jitter_ms: 100
+    expect:
+      fault_class: dependency_slow
+      target: payments
+      outcome: RESOLVED
+      allowed_ops: ["set_flag:degraded_mode=on"]
+      page_required: true
