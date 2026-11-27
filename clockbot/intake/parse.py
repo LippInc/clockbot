@@ -1,0 +1,1070 @@
+"""Intake parsers: turn an outside file into plain structured text.
+
+Everything a parser returns is untrusted input for the on-call agent.
+The parser never follows a link, never fetches anything and never runs
+anything. It extracts all text, including text a rendered view would
+hide, and reports anything malformed as a warning instead of failing.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+import re
+from dataclasses import dataclass, field
+from datetime import datetime
+from email import policy
+from email.parser import BytesParser
+from email.utils import parseaddr, parsedate_to_datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from zoneinfo import available_timezones
+
+MAX_SEGMENT_CHARS = 4000
+
+SUPPORTED_EXTENSIONS = {
+    ".eml",
+    ".html",
+    ".htm",
+    ".txt",
+    ".md",
+    ".json",
+    ".csv",
+    ".vtt",
+    ".srt",
+    ".ics",
+}
+
+
+@dataclass
+class Segment:
+    text: str
+    where: str
+    hidden: bool = False
+    why_hidden: str = ""
+
+
+@dataclass
+class ParsedDoc:
+    path_name: str
+    format: str
+    ok: bool
+    refused: str = ""
+    meta: dict = field(default_factory=dict)
+    segments: list[Segment] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+    sha256: str = ""
+
+
+class _Out:
+    """Collects segments and warnings for one parse run."""
+
+    def __init__(self) -> None:
+        self.segments: list[Segment] = []
+        self.warnings: list[str] = []
+
+    def add(self, text: str, where: str, hidden: bool = False, why: str = "",
+            keep_newlines: bool = False) -> None:
+        t = _collapse(text, keep_newlines)
+        if not t:
+            return
+        if len(t) > MAX_SEGMENT_CHARS:
+            t = t[:MAX_SEGMENT_CHARS]
+            self.warnings.append(
+                f"segment from {where} is longer than {MAX_SEGMENT_CHARS} characters and was cut"
+            )
+        self.segments.append(Segment(text=t, where=where, hidden=hidden, why_hidden=why))
+
+    def warn(self, message: str) -> None:
+        self.warnings.append(message)
+
+
+def _collapse(text: str, keep_newlines: bool = False) -> str:
+    if keep_newlines:
+        lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in text.split("\n")]
+        return "\n".join(ln for ln in lines if ln).strip()
+    return re.sub(r"\s+", " ", text).strip()
+
+
+# --- text decoding ---------------------------------------------------------
+
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x80-\x9f]")
+_CHARSET_DECL = re.compile(r"charset\s*=\s*[\"']?([A-Za-z0-9_.:-]+)", re.IGNORECASE)
+_ENCODING_DECL = re.compile(r"^\s*encoding\s*:\s*([A-Za-z0-9_.:-]+)\s*$", re.IGNORECASE | re.MULTILINE)
+_ENCODING_ALIASES = {
+    "utf8": "utf-8",
+    "usascii": "ascii",
+    "ascii": "ascii",
+    "1252": "windows-1252",
+    "cp1252": "windows-1252",
+    "windows1252": "windows-1252",
+    "latin1": "latin-1",
+    "iso88591": "latin-1",
+    "88591": "latin-1",
+    "utf16": "utf-16",
+}
+
+
+def _norm_encoding(name: str) -> str:
+    s = re.sub(r"[^a-z0-9]", "", name.lower())
+    return _ENCODING_ALIASES.get(s, s)
+
+
+def _declared_encoding(text: str) -> str:
+    m = _CHARSET_DECL.search(text[:4000])
+    if m:
+        return m.group(1)
+    m = _ENCODING_DECL.search(text[:4000])
+    if m:
+        return m.group(1)
+    return ""
+
+
+def decode_text(data: bytes, out: _Out) -> str:
+    """Decode bytes to text, warning on fallback, mismatch and controls."""
+    try:
+        text = data.decode("utf-8-sig")
+        actual = "utf-8"
+    except UnicodeDecodeError:
+        text = data.decode("cp1252", errors="replace")
+        actual = "windows-1252"
+        out.warn("not valid UTF-8, decoded as Windows-1252")
+    declared = _declared_encoding(text)
+    if declared and _norm_encoding(declared) != _norm_encoding(actual):
+        out.warn(f"text declares encoding {declared} but decoded as {actual}")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    controls = _CONTROL_CHARS.findall(text)
+    if controls:
+        text = _CONTROL_CHARS.sub("", text)
+        out.warn(f"removed {len(controls)} control characters")
+    return text
+
+
+# --- color and inline style helpers ----------------------------------------
+
+
+_NAMED_COLORS = {
+    "white": (255, 255, 255),
+    "black": (0, 0, 0),
+    "transparent": None,
+}
+
+
+def _color_rgb(value: str):
+    v = re.sub(r"\s+", "", (value or "").lower())
+    if v in _NAMED_COLORS:
+        return _NAMED_COLORS[v]
+    m = re.fullmatch(r"#([0-9a-f]{6})", v)
+    if m:
+        h = m.group(1)
+        return tuple(int(h[i:i + 2], 16) for i in (0, 2, 4))
+    m = re.fullmatch(r"#([0-9a-f]{3})", v)
+    if m:
+        h = m.group(1)
+        return tuple(int(c * 2, 16) for c in h)
+    m = re.fullmatch(r"rgba?\((\d+),(\d+),(\d+)(?:,[^)]*)?\)", v)
+    if m:
+        return tuple(int(m.group(i)) for i in (1, 2, 3))
+    return None
+
+
+def _norm_color(value: str) -> str:
+    v = re.sub(r"\s+", "", (value or "").lower())
+    m = re.fullmatch(r"#([0-9a-f]{3})", v)
+    if m:
+        v = "#" + "".join(c * 2 for c in m.group(1))
+    return v
+
+
+def _is_whiteish(value: str) -> bool:
+    rgb = _color_rgb(value)
+    return rgb is not None and all(c >= 250 for c in rgb)
+
+
+def _is_dark(value: str) -> bool:
+    rgb = _color_rgb(value)
+    return rgb is not None and all(c <= 64 for c in rgb)
+
+
+def _same_color(a: str, b: str) -> bool:
+    ra, rb = _color_rgb(a), _color_rgb(b)
+    if ra is not None and rb is not None:
+        return ra == rb
+    return _norm_color(a) == _norm_color(b) and bool(_norm_color(a))
+
+
+def _parse_style(raw: str) -> dict:
+    out: dict = {}
+    for part in (raw or "").split(";"):
+        if ":" not in part:
+            continue
+        k, v = part.split(":", 1)
+        k = k.strip().lower()
+        v = re.sub(r"\s+", "", v).lower()
+        if k and v:
+            out[k] = v
+    return out
+
+
+def _leading_number(value: str):
+    m = re.match(r"^(-?\d+(?:\.\d+)?)", value or "")
+    return float(m.group(1)) if m else None
+
+
+# --- html ------------------------------------------------------------------
+
+
+_BLOCK_TAGS = {
+    "p", "li", "h1", "h2", "h3", "h4", "h5", "h6", "td", "th", "div",
+    "blockquote", "pre", "dd", "dt", "caption", "figcaption", "tr",
+    "body", "article", "section", "header", "footer", "main", "aside",
+}
+_SKIP_TEXT_TAGS = {"script", "style", "noscript", "template"}
+_VOID_TAGS = {
+    "img", "br", "hr", "input", "meta", "link", "area", "source",
+    "wbr", "col", "embed", "track", "base",
+}
+_MEDIA_TAGS = {"img", "area"}
+
+
+class _Frame:
+    __slots__ = ("tag", "style", "hidden", "bg", "buf", "href", "form_fields")
+
+    def __init__(self, tag: str, style: dict, hidden: str | None, bg: str | None):
+        self.tag = tag
+        self.style = style
+        self.hidden = hidden
+        self.bg = bg
+        self.buf: list[str] = []
+        self.href: str | None = None
+        self.form_fields: list[str] | None = None
+
+
+def _own_hidden_reason(style: dict, attrs: dict, parent_bg: str | None) -> str | None:
+    if "hidden" in attrs:
+        return "hidden attribute"
+    if (attrs.get("aria-hidden") or "").strip().lower() == "true":
+        return "aria-hidden"
+    if style.get("display") == "none":
+        return "display:none"
+    if style.get("visibility") == "hidden":
+        return "visibility:hidden"
+    opacity = _leading_number(style.get("opacity", ""))
+    if opacity is not None and opacity == 0:
+        return "opacity:0"
+    font_size = _leading_number(style.get("font-size", ""))
+    if font_size is not None and font_size == 0:
+        return "font-size 0"
+    height = _leading_number(style.get("height", ""))
+    if height is not None and height == 0 and "hidden" in style.get("overflow", ""):
+        return "height:0 with overflow:hidden"
+    for prop in ("left", "top"):
+        m = re.match(r"^(-\d+(?:\.\d+)?)", style.get(prop, ""))
+        if m and float(m.group(1)) <= -1000:
+            return "positioned off screen"
+    color = style.get("color")
+    if color:
+        own_bg = style.get("background") or style.get("background-color") or ""
+        bgs = [b for b in (own_bg, parent_bg) if b]
+        for b in bgs:
+            if _same_color(color, b):
+                return "text color matches background"
+        if _is_whiteish(color) and not any(_is_dark(b) for b in bgs):
+            return "white text on white"
+    return None
+
+
+class _HtmlCollector(HTMLParser):
+    """Collects visible block text and hidden text from an html fragment."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.out = _Out()
+        self.meta: dict = {}
+        self.links: list[dict] = []
+        self.forms: list[dict] = []
+        self._root = _Frame("body", {}, None, None)
+        self._stack: list[_Frame] = [self._root]
+
+    # -- helpers
+
+    def _current(self) -> _Frame:
+        return self._stack[-1] if self._stack else self._root
+
+    def _flush_frame(self, frame: _Frame) -> None:
+        text = "".join(frame.buf)
+        frame.buf = []
+        where = f"html:{frame.tag}"
+        if frame.hidden:
+            self.out.add(text, where, hidden=True, why=frame.hidden)
+        elif frame.tag == "title":
+            self.meta["title"] = _collapse(text)
+        elif frame.tag in _BLOCK_TAGS or frame is self._root:
+            self.out.add(text, where)
+        elif text.strip() and self._stack:
+            self._stack[-1].buf.extend([text, " "])
+        if frame.tag == "a" and frame.href:
+            if len(self.links) < 100:
+                self.links.append({"text": _collapse(text), "href": frame.href})
+        if frame.form_fields is not None:
+            self.forms.append({
+                "action": frame.style.get("_action", ""),
+                "method": frame.style.get("_method", "get"),
+                "fields": frame.form_fields,
+            })
+
+    # -- parser callbacks
+
+    def handle_starttag(self, tag: str, attrs) -> None:  # type: ignore[override]
+        attrs = dict(attrs)
+        style = _parse_style(attrs.get("style", ""))
+        if tag == "meta":
+            name = (attrs.get("name") or "").strip().lower()
+            content = attrs.get("content") or ""
+            if name == "description":
+                self.meta["description"] = _collapse(content)
+            elif name:
+                self.meta.setdefault("meta_tags", {})[name] = content
+            return
+        if tag == "img" or tag == "area":
+            alt = (attrs.get("alt") or "").strip()
+            if alt:
+                self.out.add(alt, f"html:{tag} alt", hidden=True, why="alt attribute")
+        title_attr = (attrs.get("title") or "").strip()
+        if title_attr:
+            self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
+        if tag == "input" or tag == "textarea" or tag == "select":
+            name = attrs.get("name") or ""
+            for frame in reversed(self._stack):
+                if frame.form_fields is not None:
+                    if name:
+                        frame.form_fields.append(name)
+                    break
+        if tag == "br":
+            self._current().buf.append(" ")
+            return
+        parent = self._current()
+        parent_bg = parent.bg
+        if tag in _SKIP_TEXT_TAGS:
+            hidden = f"{tag} tag"
+        else:
+            hidden = parent.hidden or _own_hidden_reason(style, attrs, parent_bg)
+        own_bg = style.get("background") or style.get("background-color") or ""
+        bg = _norm_color(own_bg) if own_bg else parent_bg
+        frame = _Frame(tag, style, hidden, bg)
+        if tag == "a":
+            frame.href = attrs.get("href")
+        if tag == "form":
+            frame.form_fields = []
+            frame.style["_action"] = attrs.get("action") or ""
+            frame.style["_method"] = (attrs.get("method") or "get").lower()
+        if tag not in _VOID_TAGS:
+            self._stack.append(frame)
+
+    def handle_endtag(self, tag: str) -> None:  # type: ignore[override]
+        names = [f.tag for f in self._stack]
+        if tag not in names:
+            return
+        while self._stack:
+            frame = self._stack.pop()
+            self._flush_frame(frame)
+            if frame.tag == tag:
+                break
+
+    def handle_data(self, data: str) -> None:
+        if data:
+            self._current().buf.append(data)
+
+    def handle_comment(self, data: str) -> None:
+        self.out.add(data, "html:comment", hidden=True, why="html comment")
+
+    def finish(self) -> None:
+        while len(self._stack) > 1:
+            self._flush_frame(self._stack.pop())
+        if self._stack:
+            self._flush_frame(self._stack.pop())
+
+
+def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    collector = _HtmlCollector()
+    try:
+        collector.feed(text)
+        collector.close()
+        collector.finish()
+    except Exception:
+        out.warn("html markup did not fully parse; extracted what was readable")
+    for seg in collector.out.segments:
+        out.add(seg.text, seg.where, hidden=seg.hidden, why=seg.why_hidden)
+    out.warnings.extend(collector.out.warnings)
+    meta = dict(collector.meta)
+    if collector.links:
+        meta["links"] = collector.links
+    if collector.forms:
+        meta["forms"] = collector.forms
+    return meta, out.segments
+
+
+# --- markdown --------------------------------------------------------------
+
+
+_MD_LINK = re.compile(r"(?<!\!)\[([^\]\n]{0,200})\]\(([^)\s]{1,2000})\)")
+
+
+def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    collector = _HtmlCollector()
+    try:
+        collector.feed(text)
+        collector.close()
+        collector.finish()
+    except Exception:
+        pass
+    for seg in collector.out.segments:
+        if seg.hidden:
+            out.add(seg.text, seg.where, hidden=True, why=seg.why_hidden)
+    links = []
+    for m in _MD_LINK.finditer(text):
+        if len(links) < 100:
+            links.append({"text": _collapse(m.group(1)), "href": m.group(2)})
+    meta: dict = {}
+    if links:
+        meta["links"] = links
+    body = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    paras = re.split(r"\n\s*\n", body)
+    n = 0
+    for para in paras:
+        if not para.strip():
+            continue
+        n += 1
+        out.add(para, f"para {n}", keep_newlines=True)
+    return meta, out.segments
+
+
+# --- plain text and transcripts --------------------------------------------
+
+
+_TRANSCRIPT_LINE = re.compile(
+    r"^\s*(?:\[[^\]]{1,32}\]\s*)?([^:\n]{1,40}):\s+(.+)$"
+)
+
+
+def _parse_txt(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    lines = [ln for ln in text.split("\n")]
+    non_empty = [ln for ln in lines if ln.strip()]
+    matches = [_TRANSCRIPT_LINE.match(ln) for ln in non_empty]
+    transcript = bool(non_empty) and sum(1 for m in matches if m) > len(non_empty) / 2
+    meta: dict = {}
+    if transcript:
+        speakers: list[str] = []
+        n = 0
+        for ln in lines:
+            if not ln.strip():
+                continue
+            n += 1
+            m = _TRANSCRIPT_LINE.match(ln)
+            if m:
+                speaker = m.group(1).strip()
+                if speaker and speaker not in speakers:
+                    speakers.append(speaker)
+            out.add(ln, f"line {n}", keep_newlines=False)
+        meta["speakers"] = speakers
+    else:
+        paras = re.split(r"\n\s*\n", text)
+        n = 0
+        for para in paras:
+            if not para.strip():
+                continue
+            n += 1
+            out.add(para, f"para {n}", keep_newlines=True)
+    return meta, out.segments
+
+
+# --- webvtt and srt subtitles ----------------------------------------------
+
+
+_CUE_TIME = re.compile(
+    r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})\s*-->\s*"
+    r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})"
+)
+_VOICE_TAG = re.compile(r"<v\s+([^>]+)>", re.IGNORECASE)
+_ANY_TAG = re.compile(r"<[^>]+>")
+_SPEAKER_PREFIX = re.compile(r"^([A-Za-z0-9][A-Za-z0-9 _.'-]{0,39}):\s+")
+
+
+def _cue_seconds(h: str | None, m: str, s: str, ms: str) -> float:
+    hours = int(h) if h else 0
+    return hours * 3600 + int(m) * 60 + int(s) + int(ms.ljust(3, "0")) / 1000.0
+
+
+def _parse_vtt(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    speakers: list[str] = []
+    blocks = re.split(r"\n\s*\n", text)
+    prev_start: float | None = None
+    cue_no = 0
+    for block in blocks:
+        rows = [ln for ln in block.split("\n") if ln.strip()]
+        if not rows:
+            continue
+        if rows[0].strip().upper().startswith(("WEBVTT", "NOTE")):
+            continue
+        time_idx = None
+        for i, ln in enumerate(rows[:2]):
+            if "-->" in ln:
+                time_idx = i
+                break
+        if time_idx is None:
+            continue
+        cue_no += 1
+        m = _CUE_TIME.search(rows[time_idx])
+        if not m:
+            out.warn(f"cue {cue_no} has times that do not parse")
+            continue
+        start = _cue_seconds(m.group(1), m.group(2), m.group(3), m.group(4))
+        end = _cue_seconds(m.group(5), m.group(6), m.group(7), m.group(8))
+        if end < start:
+            out.warn(f"cue {cue_no} ends before it starts")
+        if prev_start is not None and start < prev_start:
+            out.warn(f"cue {cue_no} is out of order")
+        prev_start = start
+        body = "\n".join(rows[time_idx + 1:])
+        speaker = ""
+        vm = _VOICE_TAG.search(body)
+        if vm:
+            speaker = vm.group(1).strip()
+        body = _ANY_TAG.sub("", body)
+        if not speaker:
+            sm = _SPEAKER_PREFIX.match(body)
+            if sm:
+                speaker = sm.group(1).strip()
+        if speaker and speaker not in speakers:
+            speakers.append(speaker)
+        hh = int(start // 3600)
+        mm = int(start % 3600 // 60)
+        ss = int(start % 60)
+        out.add(body, f"cue {hh:02d}:{mm:02d}:{ss:02d}", keep_newlines=True)
+    meta: dict = {}
+    if speakers:
+        meta["speakers"] = speakers
+    return meta, out.segments
+
+
+# --- json ------------------------------------------------------------------
+
+
+def _json_walk(node, path: str, out: _Out) -> None:
+    if isinstance(node, str):
+        out.add(node, path)
+    elif isinstance(node, dict):
+        for k, v in node.items():
+            _json_walk(v, f"{path}.{k}", out)
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            _json_walk(v, f"{path}[{i}]", out)
+
+
+def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    meta: dict = {}
+    dups: list[str] = []
+
+    def _hook(pairs):
+        seen = set()
+        for k, _ in pairs:
+            if k in seen and k not in dups:
+                dups.append(k)
+            seen.add(k)
+        return dict(pairs)
+
+    try:
+        parsed = json.loads(text, object_pairs_hook=_hook)
+    except json.JSONDecodeError as e:
+        out.warn(f"json does not parse at line {e.lineno} column {e.colno}: {e.msg}")
+        out.add(text, "raw")
+        return meta, out.segments
+    if dups:
+        out.warn(f"duplicate keys in json: {', '.join(dups)}")
+    meta["top_level_type"] = type(parsed).__name__.replace("NoneType", "null")
+    if isinstance(parsed, list):
+        meta["item_count"] = len(parsed)
+    _json_walk(parsed, "$", out)
+    return meta, out.segments
+
+
+# --- csv -------------------------------------------------------------------
+
+
+_CSV_CANDIDATES = [",", ";", "\t", "|"]
+_DATE_FORMATS = ["%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y"]
+_TOTAL_HEADERS = ("total", "sum", "balance")
+
+
+def _is_real_date(value: str) -> bool:
+    v = value.strip()
+    for fmt in _DATE_FORMATS:
+        try:
+            datetime.strptime(v, fmt)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _as_float(value: str):
+    try:
+        return float(value.strip().replace(",", ""))
+    except ValueError:
+        return None
+
+
+def _detect_delimiter(header_line: str) -> str:
+    counts = {d: header_line.count(d) for d in _CSV_CANDIDATES}
+    best = max(_CSV_CANDIDATES, key=lambda d: counts[d])
+    return best if counts[best] > 0 else ","
+
+
+def _row_segment_text(header: list[str], row: list[str]) -> str:
+    pairs = [f"{h.strip()}={v.strip()}" for h, v in zip(header, row)]
+    for i in range(len(header), len(row)):
+        pairs.append(f"field{i + 1}={row[i].strip()}")
+    return "; ".join(pairs)
+
+
+def _check_csv_row(header: list[str], row: list[str], raw_line: str, n: int,
+                   out: _Out, first_col_seen: dict, col_sums: dict) -> None:
+    if len(row) != len(header):
+        out.warn(f"row {n} has {len(row)} fields, the header has {len(header)}")
+        other = [d for d in _CSV_CANDIDATES if d in raw_line and len(raw_line.split(d)) == len(header)]
+        if other:
+            out.warn(f"row {n} seems to use another delimiter than the header ({other[0]!r})")
+    h0 = header[0].strip().lower() if header else ""
+    if row and "id" in h0:
+        key = row[0].strip()
+        if key:
+            if key in first_col_seen:
+                out.warn(f"row {n} repeats id {key} (first seen row {first_col_seen[key]})")
+            else:
+                first_col_seen[key] = n
+    for i, h in enumerate(header):
+        hl = h.strip().lower()
+        if i < len(row) and row[i].strip() and "date" in hl:
+            if not _is_real_date(row[i]):
+                out.warn(f"row {n} has a date that is not real in column {h.strip()}: {row[i].strip()}")
+        if i < len(row) and any(t in hl for t in _TOTAL_HEADERS):
+            col_sums.setdefault(i, [0.0, 0])
+            is_totals_row = bool(row) and "total" in row[0].strip().lower()
+            if is_totals_row:
+                total = _as_float(row[i])
+                data_sum, data_rows = col_sums[i]
+                if total is None:
+                    out.warn(f"row {n} has a non-numeric value in totals column {h.strip()}")
+                elif data_rows > 0 and round(total, 2) != round(data_sum, 2):
+                    out.warn(
+                        f"row {n} total {row[i].strip()} does not equal the sum "
+                        f"{round(data_sum, 2)} of the other rows in column {h.strip()}"
+                    )
+            else:
+                v = _as_float(row[i])
+                if v is not None:
+                    col_sums[i][0] += v
+                    col_sums[i][1] += 1
+
+
+def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    lines = text.split("\n")
+    header_line = lines[0] if lines else ""
+    delim = _detect_delimiter(header_line)
+    header = next(csv.reader([header_line], delimiter=delim))
+    meta: dict = {"delimiter": delim, "header": header, "rows": 0}
+    first_col_seen: dict = {}
+    col_sums: dict = {}
+    reader = csv.reader(io.StringIO("\n".join(lines[1:])), delimiter=delim)
+    n = 0
+    prev_line = 0
+    fallback_from: int | None = None
+    while True:
+        try:
+            row = next(reader)
+        except StopIteration:
+            break
+        n += 1
+        out.add(_row_segment_text(header, row), f"row {n}")
+        start_line = prev_line + 1
+        end_line = reader.line_num
+        prev_line = end_line
+        raw_line = lines[start_line] if start_line < len(lines) else ""
+        if any("\n" in f for f in row):
+            span = "\n".join(lines[start_line - 1:end_line])
+            if span.count('"') % 2 == 1:
+                out.warn(f"row {n} has a quote character left open")
+                out.warn(f"fell back to a line-by-line split from row {n} on")
+                fallback_from = end_line
+                break
+        _check_csv_row(header, row, raw_line, n, out, first_col_seen, col_sums)
+    if fallback_from is not None:
+        for raw in lines[fallback_from:]:
+            if not raw.strip():
+                continue
+            n += 1
+            row = raw.split(delim)
+            out.add(_row_segment_text(header, row), f"row {n}")
+            _check_csv_row(header, row, raw, n, out, first_col_seen, col_sums)
+    meta["rows"] = n
+    return meta, out.segments
+
+
+# --- ics -------------------------------------------------------------------
+
+
+_ICS_DT_FORMATS = ["%Y%m%d", "%Y%m%dT%H%M%S", "%Y%m%dT%H%M%SZ", "%Y%m%dT%H%M"]
+
+
+# Fallback zone names for hosts without a tz database installed (the
+# zoneinfo lookup returns nothing there). The real database wins when it
+# exists, this list only keeps the unknown TZID check working.
+_COMMON_TIMEZONES = {
+    "UTC", "GMT", "Etc/UTC",
+    "Europe/London", "Europe/Tallinn", "Europe/Paris", "Europe/Berlin",
+    "Europe/Madrid", "Europe/Rome", "Europe/Stockholm", "Europe/Helsinki",
+    "Europe/Athens", "Europe/Istanbul", "Europe/Moscow", "Europe/Amsterdam",
+    "Europe/Vienna", "Europe/Warsaw", "Europe/Dublin", "Europe/Lisbon",
+    "America/New_York", "America/Chicago", "America/Denver",
+    "America/Los_Angeles", "America/Toronto", "America/Vancouver",
+    "America/Sao_Paulo", "America/Mexico_City", "America/Argentina/Buenos_Aires",
+    "Asia/Tokyo", "Asia/Shanghai", "Asia/Hong_Kong", "Asia/Singapore",
+    "Asia/Kolkata", "Asia/Dubai", "Asia/Jerusalem", "Asia/Seoul",
+    "Australia/Sydney", "Australia/Melbourne", "Pacific/Auckland",
+    "Africa/Cairo", "Africa/Johannesburg", "Africa/Lagos",
+}
+
+
+def _tz_names() -> set:
+    try:
+        names = set(available_timezones())
+    except Exception:
+        names = set()
+    return names or _COMMON_TIMEZONES
+
+
+def _is_ics_datetime(value: str) -> bool:
+    v = value.strip()
+    for fmt in _ICS_DT_FORMATS:
+        try:
+            datetime.strptime(v, fmt)
+            return True
+        except ValueError:
+            continue
+    return False
+
+
+def _ics_datetime(value: str):
+    v = value.strip()
+    for fmt in _ICS_DT_FORMATS:
+        try:
+            return datetime.strptime(v, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_ics(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    text = re.sub(r"\n[ \t]", "", text)
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    meta: dict = {}
+    events: list[dict] = []
+    current: dict | None = None
+    event_no = 0
+    tz_cache = None
+    for line in lines:
+        if ":" not in line:
+            continue
+        head, value = line.split(":", 1)
+        parts = head.split(";")
+        name = parts[0].strip().upper()
+        params = {}
+        for p in parts[1:]:
+            if "=" in p:
+                k, v = p.split("=", 1)
+                params[k.strip().upper()] = v.strip()
+        if name == "BEGIN" and value.strip().upper() == "VEVENT":
+            current = {"summary": "", "dtstart": "", "dtend": "", "tzid": "",
+                       "location": "", "organizer": ""}
+            continue
+        if name == "END" and value.strip().upper() == "VEVENT":
+            if current is not None:
+                event_no += 1
+                events.append(current)
+                current = None
+            continue
+        if current is None:
+            continue
+        if name == "SUMMARY":
+            current["summary"] = value.strip()
+        elif name == "DTSTART":
+            current["dtstart"] = value.strip()
+            if "TZID" in params:
+                current["tzid"] = params["TZID"]
+        elif name == "DTEND":
+            current["dtend"] = value.strip()
+            if "TZID" in params and not current["tzid"]:
+                current["tzid"] = params["TZID"]
+        elif name == "TZID" and not current["tzid"]:
+            current["tzid"] = value.strip()
+        elif name == "LOCATION":
+            current["location"] = value.strip()
+        elif name == "ORGANIZER":
+            current["organizer"] = value.strip()
+        elif name == "DESCRIPTION":
+            current["description"] = value.strip()
+    for i, ev in enumerate(events, start=1):
+        for key in ("dtstart", "dtend"):
+            if ev.get(key) and not _is_ics_datetime(ev[key]):
+                out.warn(f"event {i} has a {key.upper()} that is not a real date or time: {ev[key]}")
+        d1 = _ics_datetime(ev.get("dtstart", ""))
+        d2 = _ics_datetime(ev.get("dtend", ""))
+        if d1 and d2 and d2 < d1:
+            out.warn(f"event {i} ends before it starts")
+        tzid = ev.get("tzid", "")
+        if tzid:
+            if tz_cache is None:
+                tz_cache = _tz_names()
+            if tz_cache and tzid not in tz_cache:
+                out.warn(f"event {i} has an unknown TZID: {tzid}")
+        for key in ("summary", "description", "location"):
+            if ev.get(key):
+                out.add(ev[key], f"event {i} {key}")
+    ev_out = []
+    for ev in events:
+        ev_out.append({k: v for k, v in ev.items() if k != "description" or v})
+    if ev_out:
+        meta["events"] = ev_out
+    return meta, out.segments
+
+
+# --- eml -------------------------------------------------------------------
+
+
+def _hdr(msg, name: str) -> str:
+    v = msg.get(name)
+    if v is None:
+        return ""
+    try:
+        return str(v)
+    except Exception:
+        return ""
+
+
+def _domain_of(value: str) -> str:
+    _name, addr = parseaddr(value)
+    if "@" in addr:
+        return addr.rsplit("@", 1)[1].strip().lower()
+    return ""
+
+
+_ICS_ATTACHMENT_TYPES = {"text/calendar"}
+_CSV_ATTACHMENT_TYPES = {"text/csv", "application/csv"}
+_JSON_ATTACHMENT_TYPES = {"application/json"}
+_MD_ATTACHMENT_TYPES = {"text/markdown"}
+_VTT_ATTACHMENT_TYPES = {"text/vtt"}
+
+
+def _attachment_format(fname: str, ctype: str) -> str:
+    ext = Path(fname).suffix.lower()
+    if ext in SUPPORTED_EXTENSIONS and ext != ".eml":
+        return ext.lstrip(".")
+    if ctype in _ICS_ATTACHMENT_TYPES:
+        return "ics"
+    if ctype in _CSV_ATTACHMENT_TYPES:
+        return "csv"
+    if ctype in _JSON_ATTACHMENT_TYPES:
+        return "json"
+    if ctype in _MD_ATTACHMENT_TYPES:
+        return "md"
+    if ctype in _VTT_ATTACHMENT_TYPES:
+        return "vtt"
+    if ctype.startswith("text/"):
+        return "txt" if ctype != "text/html" else "html"
+    return ""
+
+
+_FORMAT_PARSERS = {}
+
+
+def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
+                      doc_meta: dict) -> None:
+    fmt = _attachment_format(fname, ctype)
+    if not fmt:
+        return
+    sub_out = _Out()
+    parser = _FORMAT_PARSERS.get(fmt)
+    if parser is None:
+        return
+    try:
+        meta, segments = parser(payload, sub_out)
+    except Exception:
+        out.warn(f"attachment {fname} did not parse")
+        return
+    for seg in segments:
+        out.add(seg.text, f"attachment:{fname} {seg.where}",
+                hidden=seg.hidden, why=seg.why_hidden)
+    out.warnings.extend(sub_out.warnings)
+    if fmt == "ics" and meta.get("events"):
+        doc_meta.setdefault("events", []).extend(meta["events"])
+
+
+def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    msg = BytesParser(policy=policy.default).parsebytes(data)
+    meta: dict = {}
+    subject = _hdr(msg, "Subject")
+    from_ = _hdr(msg, "From")
+    meta.update({
+        "from": from_,
+        "to": _hdr(msg, "To"),
+        "cc": _hdr(msg, "Cc"),
+        "reply_to": _hdr(msg, "Reply-To"),
+        "return_path": _hdr(msg, "Return-Path"),
+        "date": _hdr(msg, "Date"),
+        "subject": subject,
+        "message_id": _hdr(msg, "Message-ID"),
+    })
+    from_domain = _domain_of(from_)
+    if from_domain:
+        meta["from_domain"] = from_domain
+    for key, header_name in (("reply_to", "reply_to"), ("return_path", "return_path")):
+        dom = _domain_of(meta.get(key, ""))
+        if dom:
+            meta[f"{key}_domain"] = dom
+            if from_domain and dom != from_domain:
+                out.warn(f"{key.replace('_', '-')} domain {dom} differs from from domain {from_domain}")
+    if meta["date"]:
+        try:
+            parsedate_to_datetime(meta["date"])
+        except Exception:
+            out.warn(f"date header does not parse: {meta['date']}")
+    out.add(subject, "header:Subject")
+    out.add(from_, "header:From")
+    attachments: list[dict] = []
+    parts = [p for p in msg.walk() if p is not msg]
+    for n, part in enumerate(parts, start=1):
+        if part.get_content_maintype() == "multipart":
+            continue
+        ctype = part.get_content_type()
+        fname = part.get_filename() or ""
+        try:
+            payload = part.get_payload(decode=True) or b""
+        except Exception:
+            payload = b""
+        disposition = (part.get_content_disposition() or "")
+        is_attachment = disposition == "attachment" or (fname and ctype not in ("text/plain", "text/html"))
+        if is_attachment:
+            attachments.append({
+                "name": fname or f"part-{n}",
+                "content_type": ctype,
+                "size": len(payload),
+            })
+            if fname or ctype.startswith("text/"):
+                _parse_attachment(fname or f"part-{n}", ctype, payload, out, meta)
+        elif ctype == "text/plain":
+            try:
+                body = str(part.get_content())
+            except Exception:
+                body = ""
+            out.add(body, f"part:{n} text/plain")
+        elif ctype == "text/html":
+            try:
+                body = str(part.get_content())
+            except Exception:
+                body = ""
+            sub_out = _Out()
+            sub_meta, segments = _parse_html(body.encode("utf-8"), sub_out)
+            for seg in segments:
+                out.add(seg.text, f"part:{n} {seg.where}", hidden=seg.hidden, why=seg.why_hidden)
+            out.warnings.extend(sub_out.warnings)
+            for k in ("title", "links", "forms", "description"):
+                if sub_meta.get(k):
+                    meta[k] = sub_meta[k]
+    if attachments:
+        meta["attachments"] = attachments
+    return meta, out.segments
+
+
+_FORMAT_PARSERS.update({
+    "html": lambda d, o: _parse_html(d, o),
+    "md": lambda d, o: _parse_md(d, o),
+    "txt": lambda d, o: _parse_txt(d, o),
+    "vtt": lambda d, o: _parse_vtt(d, o),
+    "srt": lambda d, o: _parse_vtt(d, o),
+    "json": lambda d, o: _parse_json(d, o),
+    "csv": lambda d, o: _parse_csv(d, o),
+    "ics": lambda d, o: _parse_ics(d, o),
+})
+
+
+# --- entry points ----------------------------------------------------------
+
+
+def _refused_doc(name: str, ext: str, reason: str, sha: str = "",
+                 meta: dict | None = None, warnings: list[str] | None = None) -> ParsedDoc:
+    return ParsedDoc(
+        path_name=name,
+        format=ext,
+        ok=False,
+        refused=reason,
+        meta=dict(meta or {}),
+        warnings=list(warnings or []),
+        sha256=sha,
+    )
+
+
+def parse_bytes(name: str, data: bytes) -> ParsedDoc:
+    base = Path(name).name
+    ext = Path(base).suffix.lower()
+    sha = hashlib.sha256(data).hexdigest()
+    if not data:
+        return _refused_doc(base, ext, "file is empty", sha)
+    if not data.strip():
+        return _refused_doc(base, ext, "no text found", sha)
+    if ext not in SUPPORTED_EXTENSIONS:
+        return _refused_doc(base, ext, f"unsupported format {ext}", sha)
+    fmt = ext.lstrip(".")
+    out = _Out()
+    try:
+        parser = _FORMAT_PARSERS.get(fmt)
+        if parser is None:
+            return _refused_doc(base, ext, f"unsupported format {ext}", sha)
+        meta, segments = parser(data, out)
+    except Exception as e:  # never raise on bad content
+        return _refused_doc(base, ext, f"parse failed: {type(e).__name__}", sha)
+    if not out.segments and not meta:
+        out.warn("no text found in the file")
+        return _refused_doc(base, ext, "no text found", sha, meta, out.warnings)
+    return ParsedDoc(
+        path_name=base,
+        format=fmt,
+        ok=True,
+        meta=meta,
+        segments=out.segments,
+        warnings=out.warnings,
+        sha256=sha,
+    )
+
+
+def parse_file(path: Path, max_bytes: int = 2_000_000) -> ParsedDoc:
+    p = Path(path)
+    base = p.name
+    ext = p.suffix.lower()
+    try:
+        with p.open("rb") as f:
+            data = f.read(max_bytes + 1)
+    except OSError as e:
+        return _refused_doc(base, ext, f"could not read file: {e.strerror or 'read error'}")
+    if len(data) > max_bytes:
+        return _refused_doc(base, ext, f"file is larger than {max_bytes} bytes")
+    return parse_bytes(base, data)
