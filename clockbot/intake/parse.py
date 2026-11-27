@@ -313,9 +313,11 @@ def _font_size(parent: float, value: str | None) -> float:
     unit = m.group(2) or ""
     if n < 0:
         return parent
-    if unit in ("", "px"):
+    if unit == "":
         # Only 0 may come without a unit.
         return n if n == 0 else parent
+    if unit == "px":
+        return n
     if unit == "pt":
         return n * 4 / 3
     if unit == "pc":
