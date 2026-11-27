@@ -111,7 +111,7 @@ def make_transport(calls: list, flags: dict) -> httpx.MockTransport:
             if path.startswith("/containers/") and path.endswith("/json"):
                 return httpx.Response(200, json={
                     "Id": "selfid",
-                    "Labels": {"com.docker.compose.project": "clockdemo"},
+                    "Config": {"Labels": {"com.docker.compose.project": "clockdemo"}},
                 })
             if "/restart" in path:
                 return httpx.Response(200, json={"ok": True})

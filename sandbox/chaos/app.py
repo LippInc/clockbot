@@ -69,8 +69,12 @@ async def _compose_project(rt: Runtime) -> str:
     st = rt.settings
     r = await rt.http.get(f"{st.docker_url}/containers/{socket.gethostname()}/json")
     r.raise_for_status()
-    labels = r.json().get("Labels", {})
-    return labels.get("com.docker.compose.project", "")
+    # Container inspect keeps labels under Config (the list endpoint has them at the top level).
+    labels = r.json().get("Config", {}).get("Labels") or {}
+    project = labels.get("com.docker.compose.project", "")
+    if not project:
+        raise RuntimeError("compose project label not found on our own container")
+    return project
 
 
 def create_app(
@@ -256,7 +260,10 @@ def create_app(
                 ]})
                 r = await rt.http.get(f"{st.docker_url}/containers/json", params={"filters": filters})
                 r.raise_for_status()
-                for item in r.json():
+                items = r.json()
+                if len(items) != 1:
+                    raise RuntimeError(f"{len(items)} containers for {svc} in project {project!r}")
+                for item in items:
                     cid = item["Id"]
                     rr = await rt.http.post(f"{st.docker_url}/containers/{cid}/restart", params={"t": 2})
                     rr.raise_for_status()
