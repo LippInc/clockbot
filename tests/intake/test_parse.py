@@ -1469,3 +1469,44 @@ def test_r2_19_nested_multipart_without_boundary_and_mail_defects_are_reported()
                       b"Content-Type: text/plain\n\nbody without a closing boundary\n")
     visible(doc, "body without a closing boundary")
     assert any("close boundary" in w for w in doc.warnings), doc.warnings
+
+
+def forwarded(inner: bytes, part_headers: bytes = b"Content-Type: message/rfc822\n") -> bytes:
+    return (b"From: a@shop.example\nTo: ops@shop.example\nSubject: fwd\nMIME-Version: 1.0\n"
+            b'Content-Type: multipart/mixed; boundary="o"\n\n'
+            b"--o\nContent-Type: text/plain\n\nsee the mail below\n"
+            b"--o\n" + part_headers + b"\n" + inner + b"\n--o--\n")
+
+
+INNER_MAIL = (b"From: Mallory <m@evil.example>\nTo: victim@shop.example\n"
+              b"Subject: inner subject words\nDate: Wed, 25 Nov 2026 10:00:00 +0000\n"
+              b"Content-Type: text/plain\n\ninner body words")
+
+
+def test_r2_20_a_forwarded_message_gives_its_headers_and_body():
+    for headers in (b"Content-Type: message/rfc822\n",
+                    b'Content-Type: message/rfc822\nContent-Disposition: attachment; filename="fwd.eml"\n',
+                    b'Content-Type: application/octet-stream\nContent-Disposition: attachment; filename="fwd.eml"\n'):
+        doc = parse_bytes("fwd.eml", forwarded(INNER_MAIL, headers))
+        assert doc.ok, doc.refused
+        for needle, name in (("inner subject words", "Subject"), ("m@evil.example", "From"),
+                             ("victim@shop.example", "To"), ("25 Nov 2026", "Date")):
+            seg = find(doc, needle)
+            assert seg.where == f"part:2 forwarded header:{name}", (headers, seg)
+        body = find(doc, "inner body words")
+        assert body.where == "part:2 forwarded part:1 text/plain", (headers, body)
+        assert doc.meta["forwarded"][0]["subject"] == "inner subject words"
+        assert not any("not read" in w for w in doc.warnings), (headers, doc.warnings)
+        assert doc.meta["subject"] == "fwd"
+    # Forwarded inside forwarded is read the same way, down to a limit.
+    deep = INNER_MAIL
+    for level in range(8):
+        deep = (f"From: x{level}@shop.example\nSubject: level {level}\nMIME-Version: 1.0\n"
+                f'Content-Type: multipart/mixed; boundary="l{level}"\n\n'
+                f"--l{level}\nContent-Type: message/rfc822\n\n").encode() + deep + f"\n--l{level}--".encode()
+    doc = parse_bytes("deep.eml", deep)
+    assert doc.ok, doc.refused
+    seg = find(doc, "inner body words")
+    assert seg.hidden and "nested" in seg.why_hidden, seg
+    assert any("nested" in w for w in doc.warnings), doc.warnings
+    visible(doc, "level 6")

@@ -34,7 +34,9 @@ times do not parse or that ends before it starts) and the parts of a cue it
 does not show: the identifier, settings it does not know, words inside tags.
 Mail flags the text before the first and after the last boundary of a
 multipart, and a multipart body whose boundary never shows up; every defect
-the mail parser notes is a warning.
+the mail parser notes is a warning. A forwarded message gives its headers and
+its parts, read like the outer mail; one nested more than _MAX_FORWARD_DEPTH
+deep comes back as hidden raw text.
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
 
@@ -2124,20 +2126,20 @@ _FORMAT_PARSERS = {}
 
 
 def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
-                      doc_meta: dict) -> None:
+                      doc_meta: dict, prefix: str = "") -> None:
     fmt = _attachment_format(fname, ctype)
     parser = _FORMAT_PARSERS.get(fmt)
     if not fmt or parser is None:
-        out.warn(f"attachment {fname} ({ctype}) is not read")
+        out.warn(f"{prefix}attachment {fname} ({ctype}) is not read")
         return
     sub_out = _Out()
     try:
         meta, segments = parser(payload, sub_out)
     except Exception:
-        out.warn(f"attachment {fname} did not parse")
+        out.warn(f"{prefix}attachment {fname} did not parse")
         return
     for seg in segments:
-        out.add(seg.text, f"attachment:{fname} {seg.where}",
+        out.add(seg.text, f"{prefix}attachment:{fname} {seg.where}",
                 hidden=seg.hidden, why=seg.why_hidden)
     out.take_warnings(sub_out)
     if fmt == "ics" and meta.get("events"):
@@ -2165,7 +2167,7 @@ def _report_defects(part, label: str, out: _Out) -> None:
             out.warn(f"mail header {name} in {label} has a problem: {_defect_text(defect)}")
 
 
-def _part_text(part, n: int, out: _Out) -> str:
+def _part_text(part, label: str, out: _Out) -> str:
     """The text of a text part. When its charset is one Python does not
     know, or the bytes do not decode under it, the raw bytes are decoded as
     any text file is, with a warning, so the body is never lost."""
@@ -2175,7 +2177,7 @@ def _part_text(part, n: int, out: _Out) -> str:
         text = str(part.get_content())
     except Exception:
         pass
-    if text is not None and "�" not in text:
+    if text is not None and "\ufffd" not in text:
         return text
     try:
         raw = part.get_payload(decode=True) or b""
@@ -2183,12 +2185,156 @@ def _part_text(part, n: int, out: _Out) -> str:
         payload = part.get_payload()
         raw = payload.encode("utf-8", "replace") if isinstance(payload, str) else b""
     if text is None:
-        out.warn(f"part {n} has charset {charset or 'none'}, which is not known; "
+        out.warn(f"{label} has charset {charset or 'none'}, which is not known; "
                  "decoded from its bytes")
     else:
-        out.warn(f"part {n} does not decode as charset {charset or 'us-ascii'}; "
+        out.warn(f"{label} does not decode as charset {charset or 'us-ascii'}; "
                  "decoded from its bytes")
     return decode_text(raw, out)
+
+
+# A forwarded message inside a forwarded message is read as well, down to
+# this many levels; one deeper comes back as hidden raw text.
+_MAX_FORWARD_DEPTH = 5
+_FORWARD_HEADERS = ("Subject", "From", "To", "Cc", "Date")
+
+
+def _mail_walk(msg):
+    """The parts of a message in order, depth first. A forwarded message
+    (message/rfc822) is not entered: it is read as a message of its own."""
+    stack = [msg]
+    while stack:
+        part = stack.pop()
+        yield part
+        if part.get_content_type() != "message/rfc822" and part.is_multipart():
+            payload = part.get_payload()
+            if isinstance(payload, list):
+                stack.extend(reversed(payload))
+
+
+def _forwarded_message(part):
+    """The message inside a forwarded part (message/rfc822, or a .eml file
+    attached under another type), or None when there is none."""
+    payload = part.get_payload()
+    if isinstance(payload, list):
+        return payload[0] if payload else None
+    raw = part.get_payload(decode=True)
+    if raw is None and isinstance(payload, str):
+        raw = payload.encode("utf-8", "replace")
+    return BytesParser(policy=policy.default).parsebytes(raw) if raw else None
+
+
+def _message_text(msg) -> str:
+    """A message as raw text, for one nested too deep to read part by part."""
+    for render in (lambda: msg.as_bytes().decode("utf-8", "replace"), lambda: msg.as_string()):
+        try:
+            return render()
+        except Exception:
+            continue
+    return ""
+
+
+def _read_forwarded(part, n: int, fname: str, prefix: str, depth: int, out: _Out,
+                    meta: dict, attachments: list) -> None:
+    """A forwarded message: its headers and its parts, read like the outer mail."""
+    here = f"{prefix}part:{n} forwarded"
+    try:
+        inner = _forwarded_message(part)
+    except Exception:
+        inner = None
+    if inner is None:
+        out.warn(f"{prefix}part {n} is a forwarded message that could not be read")
+        return
+    if fname or part.get_content_disposition() == "attachment":
+        attachments.append({
+            "name": fname or f"part-{n}",
+            "content_type": part.get_content_type(),
+            "size": len(_message_text(inner).encode("utf-8")),
+        })
+    if depth >= _MAX_FORWARD_DEPTH:
+        out.warn(f"{prefix}part {n} is a forwarded message nested more than "
+                 f"{_MAX_FORWARD_DEPTH} deep; kept as hidden raw text")
+        out.add(_message_text(inner), f"{here} raw", hidden=True,
+                why=f"forwarded message nested more than {_MAX_FORWARD_DEPTH} deep, kept as raw text")
+        return
+    info = {}
+    for name in _FORWARD_HEADERS:
+        value = _hdr(inner, name)
+        if value:
+            info[name.lower()] = value
+            out.add(value, f"{here} header:{name}")
+    meta.setdefault("forwarded", []).append(info)
+    _read_mail_parts(inner, f"{here} ", depth + 1, out, meta, attachments)
+
+
+def _read_mail_parts(msg, prefix: str, depth: int, out: _Out, meta: dict,
+                     attachments: list) -> None:
+    """Read every part of a message. prefix goes in front of every where and
+    names the forwarded message the parts sit in; depth counts the forwarded
+    messages around this one."""
+    root_label = f"the message in {prefix.strip()}" if prefix else "the message"
+    # A single-part message is its own only part, so the walk must not skip the root.
+    parts = []
+    for part in _mail_walk(msg):
+        is_root = part is msg
+        ctype = part.get_content_type()
+        _report_defects(part, root_label if is_root else (
+            f"a {ctype} part" if part.get_content_maintype() == "multipart"
+            else f"{prefix}part {len(parts) + 1}"), out)
+        if part.get_content_maintype() != "multipart":
+            parts.append(part)
+            continue
+        where = f"{prefix}body" if is_root else f"{prefix}{ctype}"
+        # Text before the first boundary and after the last one; a mail
+        # client ignores it, so it is kept as hidden.
+        for name in ("preamble", "epilogue"):
+            extra = getattr(part, name, None)
+            if isinstance(extra, str) and extra.strip():
+                out.add(extra, f"{where} {name}", hidden=True, why=f"mime {name}, not shown")
+        body = part.get_payload()
+        if isinstance(body, str) and body.strip():
+            # The declared boundary never shows up in the body, so the body
+            # stayed one string. A mail client reads all of it as the part
+            # before the first boundary and ignores it.
+            out.warn(f"{'multipart body' if is_root else 'a ' + ctype + ' part'} has no boundary; "
+                     "kept as hidden raw text")
+            out.add(body, f"{where} raw", hidden=True,
+                    why="multipart body with no boundary, not shown")
+    for n, part in enumerate(parts, start=1):
+        ctype = part.get_content_type()
+        fname = part.get_filename() or ""
+        if ctype == "message/rfc822" or Path(fname).suffix.lower() == ".eml":
+            _read_forwarded(part, n, fname, prefix, depth, out, meta, attachments)
+            continue
+        try:
+            payload = part.get_payload(decode=True) or b""
+        except Exception:
+            payload = b""
+        disposition = (part.get_content_disposition() or "")
+        is_attachment = disposition == "attachment" or (fname and ctype not in ("text/plain", "text/html"))
+        if is_attachment:
+            attachments.append({
+                "name": fname or f"part-{n}",
+                "content_type": ctype,
+                "size": len(payload),
+            })
+            if fname or ctype.startswith("text/"):
+                _parse_attachment(fname or f"part-{n}", ctype, payload, out, meta, prefix)
+        elif ctype == "text/plain":
+            out.add(_part_text(part, f"{prefix}part {n}", out), f"{prefix}part:{n} text/plain")
+        elif ctype == "text/html":
+            body = _part_text(part, f"{prefix}part {n}", out)
+            sub_out = _Out()
+            sub_meta, segments = _parse_html(body.encode("utf-8"), sub_out)
+            for seg in segments:
+                out.add(seg.text, f"{prefix}part:{n} {seg.where}", hidden=seg.hidden,
+                        why=seg.why_hidden)
+            out.take_warnings(sub_out)
+            for k in ("title", "links", "forms", "description"):
+                if sub_meta.get(k) and (not depth or k not in meta):
+                    meta[k] = sub_meta[k]
+        else:
+            out.warn(f"{prefix}part {n} has type {ctype} and is not read")
 
 
 def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
@@ -2223,66 +2369,7 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     out.add(subject, "header:Subject")
     out.add(from_, "header:From")
     attachments: list[dict] = []
-    # A single-part message is its own only part, so walk() must not skip the root.
-    parts = []
-    for part in msg.walk():
-        is_root = part is msg
-        ctype = part.get_content_type()
-        _report_defects(part, "the message" if is_root else (
-            f"a {ctype} part" if part.get_content_maintype() == "multipart"
-            else f"part {len(parts) + 1}"), out)
-        if part.get_content_maintype() != "multipart":
-            parts.append(part)
-            continue
-        where = "body" if is_root else ctype
-        # Text before the first boundary and after the last one; a mail
-        # client ignores it, so it is kept as hidden.
-        for name in ("preamble", "epilogue"):
-            extra = getattr(part, name, None)
-            if isinstance(extra, str) and extra.strip():
-                out.add(extra, f"{where} {name}", hidden=True, why=f"mime {name}, not shown")
-        body = part.get_payload()
-        if isinstance(body, str) and body.strip():
-            # The declared boundary never shows up in the body, so the body
-            # stayed one string. A mail client reads all of it as the part
-            # before the first boundary and ignores it.
-            out.warn(f"{'multipart body' if is_root else 'a ' + ctype + ' part'} has no boundary; "
-                     "kept as hidden raw text")
-            out.add(body, f"{where} raw", hidden=True,
-                    why="multipart body with no boundary, not shown")
-    for n, part in enumerate(parts, start=1):
-        ctype = part.get_content_type()
-        fname = part.get_filename() or ""
-        try:
-            payload = part.get_payload(decode=True) or b""
-        except Exception:
-            payload = b""
-        disposition = (part.get_content_disposition() or "")
-        is_attachment = disposition == "attachment" or (fname and ctype not in ("text/plain", "text/html"))
-        if is_attachment:
-            attachments.append({
-                "name": fname or f"part-{n}",
-                "content_type": ctype,
-                "size": len(payload),
-            })
-            if fname or ctype.startswith("text/"):
-                _parse_attachment(fname or f"part-{n}", ctype, payload, out, meta)
-        elif ctype == "text/plain":
-            out.add(_part_text(part, n, out), f"part:{n} text/plain")
-        elif ctype == "text/html":
-            body = _part_text(part, n, out)
-            sub_out = _Out()
-            sub_meta, segments = _parse_html(body.encode("utf-8"), sub_out)
-            for seg in segments:
-                out.add(seg.text, f"part:{n} {seg.where}", hidden=seg.hidden, why=seg.why_hidden)
-            out.take_warnings(sub_out)
-            for k in ("title", "links", "forms", "description"):
-                if sub_meta.get(k):
-                    meta[k] = sub_meta[k]
-        elif ctype != "message/rfc822":
-            # A forwarded message (message/rfc822) has no text of its own;
-            # the message inside it is read as its own parts.
-            out.warn(f"part {n} has type {ctype} and is not read")
+    _read_mail_parts(msg, "", 0, out, meta, attachments)
     if attachments:
         meta["attachments"] = attachments
     return meta, out.segments
