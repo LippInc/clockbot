@@ -1396,3 +1396,23 @@ def test_r2_16_markdown_never_repeats_hidden_html_as_visible():
     doc = parse_bytes("hidden-link.md", b'<span style="display:none">[x](http://evil.example)</span>\n\nok\n')
     assert "links" not in doc.meta, doc.meta
     assert hidden_reason(doc, "http://evil.example") == "display:none"
+
+
+def test_r2_17_hidden_inline_text_in_a_visible_block_stays_hidden():
+    for style, why in (("color:#fff", "white text on white"),
+                       ("color:transparent", "transparent text"),
+                       ("color:#fff !important", "white text on white"),
+                       ("display:none", "display:none")):
+        raw = f'<p>shown <span style="{style}">white</span> after</p>'.encode()
+        for name in ("inline.html", "inline.md"):
+            doc = parse_bytes(name, raw)
+            assert doc.ok, doc.refused
+            assert hidden_reason(doc, "white") == why, (style, name)
+            assert not any("white" in s.text and not s.hidden for s in doc.segments), (style, name)
+            seg = visible(doc, "shown")
+            assert "after" in seg.text, (style, name, seg)
+    # Deeper: hidden text nested in a shown inline element, then shown text.
+    doc = parse_bytes("inline2.html",
+                      b'<p>a <b>b <i style="color:#fff">secret</i> c</b> d</p>')
+    assert hidden_reason(doc, "secret") == "white text on white"
+    assert visible(doc, "a b").text == "a b c d"
