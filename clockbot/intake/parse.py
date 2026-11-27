@@ -954,10 +954,9 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     out.add(subject, "header:Subject")
     out.add(from_, "header:From")
     attachments: list[dict] = []
-    parts = [p for p in msg.walk() if p is not msg]
+    # A single-part message is its own only part, so walk() must not skip the root.
+    parts = [p for p in msg.walk() if p.get_content_maintype() != "multipart"]
     for n, part in enumerate(parts, start=1):
-        if part.get_content_maintype() == "multipart":
-            continue
         ctype = part.get_content_type()
         fname = part.get_filename() or ""
         try:

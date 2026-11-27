@@ -99,6 +99,39 @@ def test_eml_bad_date_and_return_path(tmp_path):
     assert any(w.startswith("date header does not parse") for w in doc.warnings)
 
 
+def test_eml_single_part_plain_body_kept(tmp_path):
+    raw = (b"From: a@shop.example\nTo: b@ops.example\nSubject: single\n"
+           b"Date: Wed, 25 Nov 2026 10:00:00 +0000\n"
+           b"Content-Type: text/plain; charset=utf-8\n\n"
+           b"the checkout is returning 502 errors\n")
+    doc = parse_file(write(tmp_path, "single.eml", raw))
+    assert doc.ok
+    seg = find(doc, "the checkout is returning 502 errors")
+    assert seg.where == "part:1 text/plain"
+    assert not seg.hidden
+
+
+def test_eml_single_part_no_content_type_body_kept(tmp_path):
+    raw = b"From: a@shop.example\nSubject: bare\n\nplain body without a content type\n"
+    doc = parse_file(write(tmp_path, "bare.eml", raw))
+    assert doc.ok
+    assert find(doc, "plain body without a content type").where == "part:1 text/plain"
+
+
+def test_eml_single_part_html_body_kept(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: single html\nMIME-Version: 1.0\n"
+           b"Content-Type: text/html; charset=utf-8\n\n"
+           b"<html><body><p>page body text</p>"
+           b'<div style="display:none">hidden bit</div></body></html>\n')
+    doc = parse_file(write(tmp_path, "single-html.eml", raw))
+    assert doc.ok
+    vis = find(doc, "page body text")
+    assert vis.where == "part:1 html:p"
+    assert not vis.hidden
+    hidden = find(doc, "hidden bit")
+    assert hidden.hidden and hidden.why_hidden == "display:none"
+
+
 # --- 2: html hidden text ----------------------------------------------------
 
 
