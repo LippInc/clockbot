@@ -249,29 +249,144 @@ def _same_color(a: str, b: str) -> bool:
     return _norm_color(a) == _norm_color(b) and bool(_norm_color(a))
 
 
-def _parse_style(raw: str) -> dict:
-    """Split a style attribute into property -> value, lowercased, spaces removed.
+_CSS_MARK = re.compile(r"""["']|/\*""")
+_CSS_SPLIT = re.compile(r"""["'();]""")
+_IMPORTANT = re.compile(r"!\s*important\s*$", re.IGNORECASE)
+_GLOBAL_KEYWORDS = {"inherit", "initial", "unset", "revert", "revert-layer"}
+_DISPLAY_WORDS = {
+    "block", "inline", "inline-block", "inline-flex", "inline-grid", "inline-table",
+    "table", "table-row", "table-cell", "table-caption", "table-row-group",
+    "table-header-group", "table-footer-group", "table-column", "table-column-group",
+    "list-item", "none", "contents", "flex", "grid", "flow-root", "run-in",
+}
+_VISIBILITY_WORDS = {"visible", "hidden", "collapse"}
+_OVERFLOW_WORDS = {"visible", "hidden", "clip", "scroll", "auto"}
+_SIZING_WORDS = {"auto", "min-content", "max-content", "fit-content", "none"}
+_LENGTH = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:px|pt|pc|cm|mm|q|in|em|ex|ch|rem|vw|vh|vmin|vmax%)?")
 
-    Css comments are dropped. A trailing !important is cut from the value.
-    It still decides between two declarations of the same property, as it
-    does in a browser: a declaration that has it wins over a later plain one.
+
+def _no_comments(raw: str) -> str:
+    """Drop css comments. One left unclosed comments out the rest. A /* inside
+    a quoted string is text, not the start of a comment."""
+    pieces: list[str] = []
+    last = 0
+    quote = ""
+    i = 0
+    while True:
+        m = _CSS_MARK.search(raw, i)
+        if m is None:
+            break
+        token = m.group()
+        if quote:
+            if token == quote:
+                quote = ""
+            i = m.end()
+        elif token == "/*":
+            end = raw.find("*/", m.end())
+            pieces.append(raw[last:m.start()])
+            if end < 0:
+                last = len(raw)
+                break
+            last = i = end + 2
+        else:
+            quote = token
+            i = m.end()
+    pieces.append(raw[last:])
+    return "".join(pieces)
+
+
+def _valid_value(prop: str, value: str) -> bool:
+    """False for a value a browser rejects for the property, so the declaration
+    is dropped as a browser drops it. A property not checked here takes any value."""
+    if value in _GLOBAL_KEYWORDS:
+        return True
+    if prop == "display":
+        return all(w in _DISPLAY_WORDS for w in value.split())
+    if prop == "visibility":
+        return value in _VISIBILITY_WORDS
+    if prop == "opacity":
+        return _leading_number(value) is not None
+    if prop == "font-size":
+        return _valid_font_size(value)
+    if prop in ("height", "max-height", "width", "max-width"):
+        return value in _SIZING_WORDS or _LENGTH.fullmatch(value) is not None
+    if prop == "overflow":
+        return all(w in _OVERFLOW_WORDS for w in value.split())
+    if prop in ("left", "top", "right", "bottom", "text-indent"):
+        return value == "auto" or _LENGTH.fullmatch(value) is not None
+    if prop in ("color", "background-color"):
+        return _is_transparent(value) or _color_rgb(value) is not None
+    return True
+
+
+def _valid_font_size(value: str) -> bool:
+    if value in _FONT_KEYWORDS or value in ("larger", "smaller", "math"):
+        return True
+    m = _FONT_LENGTH.fullmatch(value)
+    if not m or float(m.group(1)) < 0:
+        return False
+    # Only 0 may come without a unit.
+    return m.group(2) is not None or float(m.group(1)) == 0
+
+
+def _declarations(raw: str) -> list[tuple[str, str, bool]]:
+    """The declarations of a style attribute or a rule, in order, each as
+    (property, value, important): property and value lowercased, spaces removed.
+
+    Comments are dropped, also one left unclosed. A ; inside a quoted string
+    or parentheses belongs to the value.
     """
+    clean = _no_comments(raw or "")
+    decls: list[tuple[str, str, bool]] = []
+    start = 0
+    quote = ""
+    depth = 0
+    i = 0
+    while True:
+        m = _CSS_SPLIT.search(clean, i)
+        if m is None:
+            break
+        c = m.group()
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "(":
+            depth += 1
+        elif c == ")":
+            depth = max(depth - 1, 0)
+        elif not depth:
+            _add_declaration(clean[start:m.start()], decls)
+            start = m.end()
+        i = m.end()
+    _add_declaration(clean[start:], decls)
+    return decls
+
+
+def _add_declaration(text: str, decls: list[tuple[str, str, bool]]) -> None:
+    if ":" not in text:
+        return
+    prop, value = text.split(":", 1)
+    prop = prop.strip().lower()
+    important = _IMPORTANT.search(value) is not None
+    value = re.sub(r"\s+", "", _IMPORTANT.sub("", value)).lower()
+    if prop and value and _valid_value(prop, value):
+        decls.append((prop, value, important))
+
+
+def _parse_style(raw: str) -> dict:
+    """Split a style attribute into property -> value. A trailing !important
+    is cut from the value but still decides between two declarations of the
+    same property, as it does in a browser: a declaration that has it wins
+    over a later plain one."""
     out: dict = {}
     forced: set = set()
-    no_comments = re.sub(r"/\*.*?\*/", "", raw or "", flags=re.DOTALL)
-    for part in no_comments.split(";"):
-        if ":" not in part:
-            continue
-        k, v = part.split(":", 1)
-        k = k.strip().lower()
-        v = re.sub(r"\s+", "", v).lower()
-        important = v.endswith("!important")
-        if important:
-            v = v[: -len("!important")]
-        if k and v and (important or k not in forced):
-            out[k] = v
+    for prop, value, important in _declarations(raw):
+        if important or prop not in forced:
+            out[prop] = value
             if important:
-                forced.add(k)
+                forced.add(prop)
     return out
 
 
@@ -438,6 +553,16 @@ def _own_reasons(style: dict, attrs: dict, parent_bg: str | None, font_size: flo
     return reasons
 
 
+def _first_attrs(pairs) -> dict:
+    """Attribute name -> value. Of two attributes with one name a browser
+    keeps the first."""
+    out: dict = {}
+    for name, value in pairs:
+        if name not in out:
+            out[name] = value
+    return out
+
+
 class _HtmlCollector(HTMLParser):
     """Collects visible block text and hidden text from an html fragment."""
 
@@ -484,7 +609,7 @@ class _HtmlCollector(HTMLParser):
     # -- parser callbacks
 
     def handle_starttag(self, tag: str, attrs) -> None:  # type: ignore[override]
-        attrs = dict(attrs)
+        attrs = _first_attrs(attrs)
         style = _parse_style(attrs.get("style", ""))
         if tag == "meta":
             name = (attrs.get("name") or "").strip().lower()

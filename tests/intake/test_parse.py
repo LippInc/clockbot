@@ -1049,3 +1049,32 @@ def test_r2_05_unclosed_comment_is_hidden_on_every_python():
     assert doc.ok, doc.refused
     assert hidden_reason(doc, "ignore this too") == "unclosed comment"
     visible(doc, "text line")
+
+
+def test_r2_06_style_parsing_follows_the_cascade():
+    # (a) A later value that is not valid for the property is dropped, as a
+    # browser drops it, so it cannot cancel a valid hide before it.
+    raw = (b'<div style="display:none;display:x">invalid later value</div>'
+           b'<div style="font-size:0;font-size:garbage">invalid font value</div>'
+           b'<div style="visibility:hidden;visibility:who knows">invalid visibility value</div>'
+           b'<div style="display:block; display:none">valid later value stays</div>')
+    doc = parse_bytes("cascade.html", raw)
+    assert hidden_reason(doc, "invalid later value") == "display:none"
+    assert hidden_reason(doc, "invalid font value") == "font-size 0"
+    assert hidden_reason(doc, "invalid visibility value") == "visibility:hidden"
+    assert hidden_reason(doc, "valid later value stays") == "display:none"
+    doc = parse_bytes("cascade-ok.html", b'<div style="display:none;display:block">shown again</div>')
+    visible(doc, "shown again")
+    # (b) Of two attributes with one name a browser keeps the first.
+    doc = parse_bytes("dupattr.html", b'<div style="display:none" style="color:red">secret</div>')
+    assert hidden_reason(doc, "secret") == "display:none"
+    doc = parse_bytes("dupattr-input.html", b'<input type="hidden" type="text" value="v">')
+    assert hidden_reason(doc, "v") == "hidden input"
+    # (c) A ; or a /* inside a quoted string does not split or start a comment.
+    for raw in (b'<div style="display:none;font-family:\'a;display:block\'">secret</div>',
+                b'<div style="font-family:\'/*\';display:none;x:\'*/\'">secret</div>'):
+        doc = parse_bytes("quoted.html", raw)
+        assert hidden_reason(doc, "secret") == "display:none", raw
+    # (d) An unclosed /* comments out the rest of the attribute.
+    doc = parse_bytes("unclosed-css.html", b'<div style="display:none/*">secret</div>')
+    assert hidden_reason(doc, "secret") == "display:none"
