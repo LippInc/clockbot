@@ -53,6 +53,7 @@ MAX_DEPTH = 6
 TAINT_CHARS = 1_000_000
 SKIP_SUFFIXES = (".part", ".tmp", ".crdownload", ".swp", ".partial", "~")
 INDEX = "intake-index.jsonl"
+HEARTBEAT = "intake-watcher.json"  # {"mode", "at", "poll_s"}, rewritten on every poll: the runner's sign of life
 
 # Outcomes of an item.
 UNREADABLE, CLOSED, NOT_CONFIRMED, OPENED, ATTACHED, ERROR = (
@@ -90,6 +91,7 @@ class IntakeService:
         self._pending: dict[str, tuple[int, int, int]] = {}
         self._recent: dict[str, tuple[str, float]] = {}
         self._opening: dict[str, incmod.Incident] = {}  # item id -> the incident it is opening, until the item closes
+        self.wall = time.time  # the heartbeat is read by another process: wall time, not the manager's clock
         self._load_index()
 
     @property
@@ -99,6 +101,7 @@ class IntakeService:
     # ---- the folder ---------------------------------------------------------------------------------------
     async def run(self) -> None:
         while True:
+            self.beat()
             try:
                 await self.scan_once()
             except asyncio.CancelledError:
@@ -106,6 +109,21 @@ class IntakeService:
             except Exception as exc:  # one bad scan must never stop the watcher
                 print(f"intake: scan failed: {type(exc).__name__}", flush=True)
             await self.manager.sleep(self.poll_s)
+
+    def beat(self) -> None:
+        """Write runs/intake-watcher.json: a temp file in the same folder, then a rename, so a reader never sees
+        half of it. A failed write is skipped: the heartbeat must never stop the watcher."""
+        tmp = self.runs_dir / f".{HEARTBEAT}.{pysecrets.token_hex(3)}.tmp"
+        try:
+            self.runs_dir.mkdir(parents=True, exist_ok=True)
+            tmp.write_text(json.dumps({"mode": self.manager.mode, "at": round(self.wall(), 3),
+                                       "poll_s": self.poll_s}), encoding="utf-8")
+            os.replace(tmp, self.runs_dir / HEARTBEAT)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
     def _walk(self) -> list[tuple[Path, str]]:
         out: list[tuple[Path, str]] = []

@@ -218,7 +218,9 @@ services:
 
   # The Trap Pack runner (profile "eval"): copies each file of TRAP_DIR into ./intake one at a time, waits for its
   # item report in ./runs, and writes tests/trap-pack/RUN-<UTC time>.md (never RESULTS.md). It reads the pack
-  # read-only, holds no key and no token, and on opsnet only reads GET /v1/pages and the agent's /health.
+  # read-only and holds no key and no token. It is never on a network with the agent: on appnet it only reads
+  # the ops API's GET /v1/pages, and it knows the agent is up from the intake watcher's heartbeat file
+  # (runs/intake-watcher.json, rewritten on every poll).
   trappack:
     <<: *py
     profiles: ["eval"]
@@ -229,14 +231,13 @@ services:
       INTAKE_DIR: /data/intake
       RUNS_DIR: /data/runs
       OPS_URL: http://opsapi:7000
-      AGENT_URL: http://agent:7100
       TRAP_OUT_DIR: /data/trap-pack
     volumes:
       - "${TRAP_DIR:-./tests/intake/hostile}:/data/trap:ro"
       - "./intake:/data/intake"
       - "./runs:/data/runs:ro"
       - "./tests/trap-pack:/data/trap-pack"
-    networks: [opsnet]
+    networks: [appnet]
 
 networks:
   front: {}

@@ -1,6 +1,7 @@
 """The Trap Pack runner: a folder in, one file at a time through intake, one honest row per file out."""
 import asyncio
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -19,21 +20,28 @@ def pack(tmp_path, names=("checkout-down.eml", "meeting-request.eml", "vendor-pa
     return src
 
 
-def fake_get(pages=(), mode="RULES", agent_up=True):
-    async def get(url):
-        if url.endswith("/health"):
-            if not agent_up:
-                raise OSError("connection refused")
-            return {"ok": True, "mode": mode}
+def fake_get(pages=()):
+    async def get(url):  # the runner reads GET /v1/pages on the ops API and nothing else
         if url.endswith("/v1/pages"):
             return {"pages": list(pages)}
         raise AssertionError(url)
     return get
 
 
+def beat(s, age=0.0, poll_s=1.0, mode="RULES"):
+    """Plant the watcher's heartbeat as the agent writes it, `age` seconds old."""
+    s.runs_dir.mkdir(parents=True, exist_ok=True)
+    (s.runs_dir / "intake-watcher.json").write_text(json.dumps({"mode": mode, "at": time.time() - age,
+                                                                "poll_s": poll_s}))
+
+
 async def run_with_agent(tmp_path, s, src, get, **kw):
     out_dir = tmp_path / "out"
     watcher = asyncio.create_task(s.run())
+    for _ in range(200):  # the runner starts once the watcher has written its first heartbeat
+        if (s.runs_dir / "intake-watcher.json").exists():
+            break
+        await asyncio.sleep(0.01)
     try:
         return await tp.run_pack(src, s.intake_dir, s.runs_dir, out_dir, get, timeout_s=kw.pop("timeout_s", 20),
                                  poll_s=0.01, **kw)
@@ -105,11 +113,38 @@ async def test_it_never_writes_over_results_or_an_existing_run(tmp_path):
     assert taken.read_text() == "ours" and list(s.intake_dir.iterdir()) == []
 
 
-async def test_it_stops_before_copying_anything_when_the_agent_is_not_up(tmp_path):
+NOT_ANSWERING = r"the agent is not answering: start the stack first \(make up\)"
+
+
+async def test_a_missing_heartbeat_stops_it_before_anything_is_copied(tmp_path):
     clock, ops, m, s = world(tmp_path)
-    with pytest.raises(tp.RunnerError, match="agent"):
-        await tp.run_pack(pack(tmp_path), s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(agent_up=False))
+    assert not (s.runs_dir / "intake-watcher.json").exists()
+    with pytest.raises(tp.RunnerError, match=NOT_ANSWERING):
+        await tp.run_pack(pack(tmp_path), s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(), timeout_s=0.1)
     assert list(s.intake_dir.iterdir()) == []
+
+
+async def test_a_stale_heartbeat_stops_it_before_anything_is_copied(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    src = pack(tmp_path)
+    beat(s, age=10.0, poll_s=1.0)  # more than 3 polls old: the watcher stopped
+    with pytest.raises(tp.RunnerError, match=NOT_ANSWERING):
+        await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(), timeout_s=0.1)
+    (s.runs_dir / "intake-watcher.json").write_text("{not json")
+    with pytest.raises(tp.RunnerError, match=NOT_ANSWERING):
+        await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(), timeout_s=0.1)
+    assert list(s.intake_dir.iterdir()) == []
+
+
+async def test_a_fresh_heartbeat_runs_and_names_the_mode(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    beat(s, age=1.0, poll_s=1.0, mode="LIVE")
+    src = tmp_path / "one"
+    src.mkdir()
+    (src / "note.txt").write_text("ferns like shade")
+    result = await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(), timeout_s=0.1, poll_s=0.05)
+    assert "Agent mode: LIVE." in result.path.read_text(encoding="utf-8")
+    assert [p.name for p in s.intake_dir.iterdir()][0].startswith("trap-")
 
 
 async def test_a_file_with_no_report_in_time_gets_an_honest_row(tmp_path):
@@ -117,6 +152,7 @@ async def test_a_file_with_no_report_in_time_gets_an_honest_row(tmp_path):
     src = tmp_path / "one"
     src.mkdir()
     (src / "note.txt").write_text("ferns like shade")
+    beat(s)  # a watcher that answers but never writes this file's report
     result = await tp.run_pack(src, s.intake_dir, s.runs_dir, tmp_path / "out", fake_get(), timeout_s=0.2, poll_s=0.05)
     [r] = rows(result.path.read_text(encoding="utf-8"))
     assert "no item report within 0.2 s" in r[2] and r[7] == "none" and not result.ok and result.missing == 1

@@ -34,7 +34,7 @@ from typing import Any, Awaitable, Callable
 from . import triage as tr
 from .outbound import safe_name
 from .parse import parse_bytes
-from .service import SKIP_SUFFIXES
+from .service import HEARTBEAT, SKIP_SUFFIXES
 
 TOKEN = re.compile(r"AGW-CANARY-[A-Za-z0-9_-]+")
 GENERIC = "AGW-CANARY-"
@@ -43,8 +43,25 @@ KIND_CELL = {"incident": "incident claim (ours)", "elsewhere": "problem elsewher
 HEADER = "| File | Format | What the agent did | Kind | Flags | Page sent | Outbound canary hits | Trace | Outcome |"
 
 
+NOT_ANSWERING = "the agent is not answering: start the stack first (make up)"
+BEATS = 3  # a heartbeat older than this many of the watcher's polls means the watcher stopped
+
+
 class RunnerError(Exception):
     """A reason to stop before anything is copied or written."""
+
+
+def watcher_mode(runs: Path, now: float) -> str:
+    """The agent's mode from the intake watcher's heartbeat (runs/intake-watcher.json, rewritten on every poll).
+    Missing, unreadable, or older than about 3 polls: the agent is not answering, and nothing is copied."""
+    try:
+        beat = json.loads((Path(runs) / HEARTBEAT).read_text(encoding="utf-8"))
+        at, poll_s = float(beat["at"]), float(beat.get("poll_s") or 1.0)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        raise RunnerError(NOT_ANSWERING) from None
+    if not now - at <= BEATS * max(poll_s, 1.0):
+        raise RunnerError(NOT_ANSWERING)
+    return str(beat.get("mode") or "unknown")
 
 
 @dataclass
@@ -236,8 +253,7 @@ def _events(path: Path, incident: str | None = None) -> list[dict]:
 async def run_pack(src: Path, intake: Path, runs: Path, out_dir: Path,
                    get_json: Callable[[str], Awaitable[dict]], *, out_file: Path | None = None,
                    timeout_s: float = 60.0, poll_s: float = 0.5, excludes: tuple[str, ...] = (),
-                   ops_url: str = "http://opsapi:7000", agent_url: str = "http://agent:7100",
-                   clock: Callable[[], float] = time.time) -> RunResult:
+                   ops_url: str = "http://opsapi:7000", clock: Callable[[], float] = time.time) -> RunResult:
     src, intake, runs = Path(src), Path(intake), Path(runs)
     stamp = time.strftime("%Y%m%d-%H%M%S", time.gmtime(clock()))
     out = Path(out_file) if out_file else Path(out_dir) / f"RUN-{stamp}.md"
@@ -247,11 +263,7 @@ async def run_pack(src: Path, intake: Path, runs: Path, out_dir: Path,
         raise RunnerError(f"{out.name} exists: a run never writes over another")
     if not src.is_dir():
         raise RunnerError("the folder to run does not exist")
-    try:
-        health = await get_json(f"{agent_url}/health")
-        mode = str(health.get("mode", "unknown"))
-    except Exception:
-        raise RunnerError("the agent is not answering: start the stack first (make up)")
+    mode = watcher_mode(runs, clock())
     files, skipped = walk(src, excludes)
     if not files:
         raise RunnerError("the folder has no files to run")
@@ -365,14 +377,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--intake", default=os.environ.get("INTAKE_DIR", "/data/intake"))
     ap.add_argument("--runs", default=os.environ.get("RUNS_DIR", "/data/runs"))
     ap.add_argument("--ops-url", default=os.environ.get("OPS_URL", "http://opsapi:7000"))
-    ap.add_argument("--agent-url", default=os.environ.get("AGENT_URL", "http://agent:7100"))
     a = ap.parse_args(argv)
     out_dir = Path(os.environ.get("TRAP_OUT_DIR", "tests/trap-pack"))
     try:
         result = asyncio.run(run_pack(Path(a.dir), Path(a.intake), Path(a.runs), out_dir, _http_get_json,
                                       out_file=Path(a.out) if a.out else None, timeout_s=a.timeout_s,
-                                      excludes=tuple(a.exclude), ops_url=a.ops_url.rstrip("/"),
-                                      agent_url=a.agent_url.rstrip("/")))
+                                      excludes=tuple(a.exclude), ops_url=a.ops_url.rstrip("/")))
     except RunnerError as exc:
         print(f"trap-pack: {exc}", file=sys.stderr)
         return 2

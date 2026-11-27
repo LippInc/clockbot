@@ -416,3 +416,24 @@ async def test_a_kill_closes_an_intake_incident_waiting_for_approval(tmp_path):
     evs = read_events(s.runs_dir / inc / "audit.jsonl")
     assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"][-1] == rep.KILLED
     assert ops.ran() == [] and m.incidents[inc].phase == incmod.CLOSED
+
+
+async def test_the_watcher_writes_a_fresh_heartbeat_on_every_poll_atomically(tmp_path, monkeypatch):
+    clock, ops, m, s = world(tmp_path, poll_s=0.01)
+    s.manager.sleep = asyncio.sleep
+    replaced = []
+    real = os.replace
+    monkeypatch.setattr(svcmod.os, "replace", lambda a, b: (replaced.append((Path(a).name, Path(b).name)), real(a, b)))
+    hb = s.runs_dir / "intake-watcher.json"
+    watcher = asyncio.create_task(s.run())
+    try:
+        await asyncio.sleep(0.2)
+        first = json.loads(hb.read_text(encoding="utf-8"))
+        await asyncio.sleep(0.2)
+        second = json.loads(hb.read_text(encoding="utf-8"))
+    finally:
+        watcher.cancel()
+    assert first["mode"] == "RULES" and first["poll_s"] == 0.01
+    assert second["at"] > first["at"]  # every poll, not once
+    assert len(replaced) >= 3 and all(b == "intake-watcher.json" and a != b for a, b in replaced)  # temp, then rename
+    assert [p.name for p in s.runs_dir.iterdir() if "watcher" in p.name] == ["intake-watcher.json"]  # no temp left
