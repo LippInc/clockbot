@@ -1,0 +1,102 @@
+"""The agent's own small HTTP service, on the internal ops network only.
+
+- POST /intake/alerts: the ops API forwards the Alertmanager alerts whose state changed.
+- POST /control/kill: the ops API pushes a kill here after it has locked itself. Answered at once; the
+  incidents are cancelled and closed in the background, so a slow close never delays the ops API.
+- POST /control/reset: the evaluation harness, through the ops API, between runs.
+- GET /v1/incidents, /v1/incidents/{id}: what the dashboard and the CLI read.
+
+Every write route needs the agent key (only the ops API holds it besides the agent).
+"""
+from __future__ import annotations
+
+import asyncio
+import hmac
+import json
+import os
+from pathlib import Path
+
+from fastapi import Body, Depends, FastAPI, Header, HTTPException
+
+from ..runbooks import load_runbooks
+from .audit import read_events, verify
+from .incident import Limits, Manager
+from .opsclient import OpsClient
+
+
+def _same(a: str, b: str) -> bool:
+    return bool(b) and hmac.compare_digest(a.encode(), b.encode())
+
+
+def create_app(manager: Manager | None = None, agent_key: str | None = None) -> FastAPI:
+    key = agent_key if agent_key is not None else os.environ.get("AGENT_KEY", "")
+    if manager is None:
+        runs = Path(os.environ.get("RUNS_DIR", "/data/runs"))
+        ops = OpsClient(os.environ.get("OPS_URL", "http://opsapi:7000"), key)
+        books = load_runbooks(os.environ.get("RUNBOOK_DIR") or None)
+        manager = Manager(ops, books, runs, limits=Limits(), secrets=tuple(
+            v for v in (key, os.environ.get("ANTHROPIC_API_KEY", "")) if v))
+    app = FastAPI(title="Clockbot agent", docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.manager = manager
+    background: set[asyncio.Task] = set()
+
+    def spawn(coro) -> None:
+        t = asyncio.get_running_loop().create_task(coro)
+        background.add(t)
+        t.add_done_callback(background.discard)
+
+    def agent_key(x_agent_key: str = Header(default="")) -> None:
+        if not _same(x_agent_key, key):
+            raise HTTPException(401, "agent key required")
+
+    @app.on_event("startup")
+    async def startup() -> None:
+        spawn(manager.recover())
+
+    @app.get("/health")
+    async def health():
+        return {"ok": True, "mode": manager.mode}
+
+    @app.post("/intake/alerts", dependencies=[Depends(agent_key)])
+    async def intake_alerts(body: dict = Body(default_factory=dict)):
+        alerts = body.get("alerts")
+        if not isinstance(alerts, list):
+            raise HTTPException(400, "alerts must be a list")
+        return {"incidents": manager.on_alerts(alerts[:50])}
+
+    @app.post("/control/kill", dependencies=[Depends(agent_key)])
+    async def control_kill(body: dict = Body(default_factory=dict)):
+        by = str(body.get("by") or "kill switch")[:40]
+        at = body.get("at") if isinstance(body.get("at"), (int, float)) else None
+        spawn(manager.kill(by, at))
+        return {"ok": True}
+
+    @app.post("/control/reset", dependencies=[Depends(agent_key)])
+    async def control_reset(body: dict = Body(default_factory=dict)):
+        epoch = str(body.get("epoch") or "")[:64]
+        stopped = await manager.reset(epoch)
+        return {"ok": True, "epoch": epoch, "stopped": stopped}
+
+    @app.get("/v1/incidents")
+    async def incidents():
+        live = {i.id: i.summary() for i in manager.incidents.values()}
+        rows = []
+        if manager.runs_dir.exists():
+            for folder in sorted(manager.runs_dir.glob("inc-*"), reverse=True)[:100]:
+                rows.append(live.get(folder.name) or {"id": folder.name, "phase": "closed"})
+        return {"mode": manager.mode, "incidents": rows}
+
+    @app.get("/v1/incidents/{iid}")
+    async def incident(iid: str):
+        if not iid.startswith("inc-") or "/" in iid or "\\" in iid or ".." in iid:
+            raise HTTPException(404, "unknown incident")
+        folder = manager.runs_dir / iid
+        path = folder / "audit.jsonl"
+        if not path.exists():
+            raise HTTPException(404, "unknown incident")
+        report = folder / "report.json"
+        chain = verify(path)
+        return {"id": iid, "chain_ok": chain.ok, "chain_reason": chain.reason, "events": read_events(path),
+                "report": json.loads(report.read_text(encoding="utf-8")) if report.exists() else None}
+
+    return app

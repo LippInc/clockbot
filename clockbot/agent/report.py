@@ -1,0 +1,281 @@
+"""The reporter: the incident report and the page, written only from the audit log.
+
+Nothing here reads the world or a model's prose about times. Every time comes from audit timestamps.
+The "ruled out" lines come from the ops API's own precondition checks, so they always name a value and
+a source; a check that could not look goes under "Not checked", never under "ruled out". The page has
+one fixed shape: what broke and its state now, what Clockbot needs from you, then the findings.
+"""
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+
+RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTION", "HANDOVER", "KILLED"
+CONFIRMED, ONE_SOURCE, UNVERIFIED, INFERRED = "CONFIRMED", "ONE SOURCE", "UNVERIFIED", "INFERRED"
+SIGNATURE = "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+
+NEED_NOTHING = "What I need from you: nothing, this is for your information."
+NEED_TURN = "What I need from you: your turn."
+NEED_DECISION = "What I need from you: a decision."
+
+# The standard evidence bundle, by source. A source missing here was never read; the report says so.
+STANDARD_SOURCES = ("alert", "flags", "containers", "ledger", "disk", "oplog", "metrics", "logs", "runbook")
+
+# Trusted source kinds, for the strength label: two slices of one kind count once.
+SOURCE_KIND = {"prometheus": "metrics", "platform ledger": "ledger", "platform": "platform", "probe": "probes",
+               "prometheus+probe": "metrics+probes", "disk": "disk", "ops job log": "job log",
+               "alertmanager+runbooks": "runbooks", "alertmanager": "alerts"}
+
+OP_WORDS = {
+    "switch_back": "switch traffic back to the previous version",
+    "restart_service": "restart {service}",
+    "compress_logs": "compress the rotated logs of {service}",
+    "set_flag": "set {name} to {value}",
+}
+
+
+def op_words(op: str, params: dict) -> str:
+    try:
+        return OP_WORDS.get(op, op).format(**params)
+    except (KeyError, IndexError):
+        return op
+
+
+def clock_time(ts: float | None) -> str:
+    if ts is None:
+        return "unknown"
+    return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def strength(checks: list[dict]) -> str:
+    kinds = set()
+    for c in checks:
+        if c.get("name") in ("runbook_allows", "budget", "day_cap", "approved"):
+            continue  # gates, not evidence about the fault
+        for part in SOURCE_KIND.get(c.get("source", ""), c.get("source", "")).split("+"):
+            if part:
+                kinds.add(part)
+    if len(kinds) >= 2:
+        return CONFIRMED
+    if len(kinds) == 1:
+        return ONE_SOURCE
+    return UNVERIFIED
+
+
+@dataclass
+class Report:
+    incident_id: str
+    outcome: str
+    title: str
+    state_now: str
+    need: str
+    page_kind: str | None            # None = no page (a clean fix wakes nobody)
+    alerts: list[str] = field(default_factory=list)
+    timeline: list[str] = field(default_factory=list)
+    findings: list[str] = field(default_factory=list)
+    ruled_out: list[str] = field(default_factory=list)
+    not_checked: list[str] = field(default_factory=list)
+    actions: list[dict] = field(default_factory=list)
+    times: dict = field(default_factory=dict)
+    seen_before: list[str] = field(default_factory=list)
+
+    def page_lines(self) -> list[str]:
+        lines = [f"{self.title}: {self.state_now}", self.need]
+        if self.findings:
+            lines += ["Findings:"] + [f"- {f}" for f in self.findings]
+        if self.ruled_out:
+            lines += ["Ruled out:"] + [f"- {r}" for r in self.ruled_out]
+        if self.not_checked:
+            lines += ["Not checked:"] + [f"- {n}" for n in self.not_checked]
+        lines.append(SIGNATURE)
+        return lines
+
+    def markdown(self) -> str:
+        out = [f"# Incident {self.incident_id}: {self.outcome}", "", f"**{self.title}: {self.state_now}**", "",
+               self.need, ""]
+        if self.times:
+            out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
+        for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out),
+                           ("Not checked", self.not_checked or ["nothing: every standard source answered"]),
+                           ("Seen before", self.seen_before), ("Timeline", self.timeline)):
+            if rows:
+                out += [f"## {head}", ""] + [f"- {r}" for r in rows] + [""]
+        out.append(f"_{SIGNATURE}_")
+        return "\n".join(out) + "\n"
+
+    def as_dict(self) -> dict:
+        return {"incident_id": self.incident_id, "outcome": self.outcome, "title": self.title,
+                "state_now": self.state_now, "need": self.need, "page_kind": self.page_kind, "alerts": self.alerts,
+                "times": self.times, "findings": self.findings, "ruled_out": self.ruled_out,
+                "not_checked": self.not_checked, "actions": self.actions, "timeline": self.timeline,
+                "seen_before": self.seen_before, "page_lines": self.page_lines()}
+
+
+def _failing(checks: list[dict]) -> list[dict]:
+    return [c for c in checks if c.get("state") != "met" and c.get("name") not in ("budget", "day_cap")]
+
+
+def build(incident_id: str, events: list[dict]) -> Report:
+    by_type: dict[str, list[dict]] = {}
+    for ev in events:
+        by_type.setdefault(ev["type"], []).append(ev)
+    first = lambda t: (by_type.get(t) or [None])[0]  # noqa: E731
+    opened = first("incident_opened")
+    alerts = []
+    for ev in by_type.get("incident_opened", []) + by_type.get("alert_attached", []):
+        for a in ev["data"].get("alerts", []):
+            if a.get("alertname") and a["alertname"] not in alerts:
+                alerts.append(a["alertname"])
+    closed = (by_type.get("outcome") or [None])[-1]
+    outcome = closed["data"]["outcome"] if closed else HANDOVER
+    reason = closed["data"].get("reason", "") if closed else "the incident stopped without an outcome"
+
+    # ---- actions and their results ---------------------------------------------------------------------
+    actions = []
+    for ev in by_type.get("op_result", []):
+        d = ev["data"]
+        actions.append({"op": d.get("op"), "params": d.get("params", {}), "status": d.get("status"),
+                        "at": clock_time(ev["ts"]), "words": op_words(d.get("op", ""), d.get("params", {}))})
+    done = [a for a in actions if a["status"] == "done"]
+
+    # ---- findings: the preconditions that justified each fix ------------------------------------------
+    findings, ruled_out, not_checked = [], [], []
+    seen_rule_out: set[str] = set()
+    for ev in by_type.get("decision", []):
+        d = ev["data"]
+        for o in d.get("outcomes", []):
+            words = op_words(o["op"], o.get("params", {}))
+            if o["state"] == "met":
+                facts = [c["detail"] for c in o.get("checks", []) if c.get("name") not in ("budget", "day_cap")]
+                findings.append(f"[{strength(o.get('checks', []))}] {words}: " + "; ".join(facts))
+            elif o["state"] == "not_met":
+                bad = _failing(o.get("checks", []))
+                line = f"{words}: ruled out, " + "; ".join(f"{c['detail']} ({c.get('source') or 'ops API'})" for c in bad)
+                if words not in seen_rule_out:
+                    seen_rule_out.add(words)
+                    ruled_out.append(line)
+            else:
+                why = o.get("error") or "; ".join(c["detail"] for c in o.get("checks", []) if c.get("state") == "not_checked")
+                not_checked.append(f"{words}: could not check ({why})")
+        imp = d.get("impact")
+        if imp:
+            if imp["state"] == "none":
+                findings.append(f"[ONE SOURCE] customers are fine: success ratio {imp['success_ratio']:.3f}, "
+                                f"checkout p95 {imp['checkout_p95_s']:.2f} s (client metrics)")
+            elif imp["state"] == "impact":
+                findings.append(f"[ONE SOURCE] customers are affected: success ratio {imp['success_ratio']:.3f}, "
+                                f"checkout p95 {imp['checkout_p95_s']:.2f} s (client metrics)")
+            else:
+                not_checked.append("customer impact: " + ("; ".join(imp.get("errors") or []) or "monitoring gave no data"))
+
+    # ---- not checked: walk the standard bundle -----------------------------------------------------------
+    ev_items = []
+    for ev in by_type.get("evidence", []):
+        ev_items += ev["data"].get("items", [])
+    if not by_type.get("evidence"):
+        not_checked.append("the evidence bundle was never collected")
+    else:
+        sources = {i.get("source") for i in ev_items}
+        for s in STANDARD_SOURCES:
+            if s not in sources:
+                not_checked.append(f"{s}: never read")
+        for i in ev_items:
+            if i.get("status") == "failed":
+                not_checked.append(f"{i['source']} {i['title']}: failed ({i.get('error') or 'no answer'})")
+            elif i.get("status") == "empty" and i.get("source") == "metrics":
+                not_checked.append(f"metric {i['title']}: no data")
+    for ev in by_type.get("cap_hit", []):
+        not_checked.append(f"stopped early: {ev['data'].get('cap')} cap hit ({ev['data'].get('detail', '')})")
+    verify_ev = (by_type.get("verify_result") or [None])[-1]
+    if verify_ev and verify_ev["data"].get("status") == "UNKNOWN":
+        not_checked.append(f"recovery: {verify_ev['data'].get('reason')}")
+
+    # ---- recovery finding ------------------------------------------------------------------------------
+    if verify_ev:
+        v = verify_ev["data"]
+        reads = (v.get("last") or {}).get("reads", [])
+        shown = ", ".join(f"{r['query']} {r['value'] if r['value'] is not None else 'no data'}" for r in reads)
+        label = CONFIRMED if len({r['query'] for r in reads if r.get('state') == 'pass'}) >= 2 and v["status"] == "RECOVERED" else ONE_SOURCE
+        findings.append(f"[{label}] recovery check: {v['status'].lower().replace('_', ' ')}, {v.get('reason')} ({shown})")
+
+    # ---- the state now and what is needed --------------------------------------------------------------
+    title = " + ".join(alerts) or "Unknown alert"
+    flags_on = [a for a in done if a["op"] == "set_flag" and (a["params"].get("name"), a["params"].get("value"))
+                in (("degraded_mode", "on"), ("recommendations", "off"))]
+    off_again = [a for a in done if a["op"] == "set_flag" and a["params"].get("name") == "degraded_mode"
+                 and a["params"].get("value") == "off"]
+    fixes = ", ".join(a["words"] for a in done)
+    if outcome == RESOLVED:
+        if flags_on and not off_again:
+            state_now = f"fixed but running with a safety switch on ({fixes})"
+            need, page_kind = NEED_NOTHING, "fyi"
+        elif off_again:
+            state_now = f"fixed; the dependency is back and degraded mode is off again ({fixes})"
+            need, page_kind = NEED_NOTHING, "fyi"
+        else:
+            state_now = f"fixed ({fixes}); customers back inside the SLO"
+            need, page_kind = NEED_NOTHING, None
+    elif outcome == HOLDING:
+        state_now = f"holding in degraded mode ({fixes}); orders are queued and charged when payments is back"
+        need, page_kind = NEED_NOTHING, "fyi"
+    elif outcome == NO_ACTION:
+        state_now = f"nothing to fix: {reason}"
+        need, page_kind = NEED_NOTHING, None
+    elif outcome == KILLED:
+        state_now = f"stopped by the kill switch: {reason}"
+        need, page_kind = f"{NEED_TURN} Clockbot stopped at a kill; the ops API is locked until a human unlocks it.", "your_turn"
+    else:
+        state_now = f"still down, handed over: {reason}" + (f" (tried: {fixes})" if fixes else "")
+        need, page_kind = f"{NEED_TURN} {reason}", "your_turn"
+
+    # ---- times, from the audit log only ----------------------------------------------------------------
+    times = {}
+    if opened:
+        times["opened"] = clock_time(opened["ts"])
+        onset = opened["data"].get("onset_ts")
+        if onset:
+            times["alert began"] = clock_time(onset)
+    if done:
+        first_fix = next(ev for ev in by_type["op_result"] if ev["data"].get("status") == "done")
+        times["first fix done"] = clock_time(first_fix["ts"])
+    if verify_ev and verify_ev["data"].get("status") == "RECOVERED":
+        times["recovered (hold passed)"] = clock_time(verify_ev["ts"])
+        if opened and opened["data"].get("onset_ts"):
+            times["alert to recovered"] = f"{verify_ev['ts'] - opened['data']['onset_ts']:.0f} s"
+    if closed:
+        times["closed"] = clock_time(closed["ts"])
+
+    timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev) for ev in events
+                if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
+                                  "holding", "resolved_alert", "killed", "cap_hit", "outcome")]
+    seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
+    return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
+                  not_checked, actions, times, seen_before)
+
+
+def _summary(ev: dict) -> str:
+    d = ev["data"]
+    t = ev["type"]
+    if t == "decision":
+        return f": {d.get('kind')} - {d.get('reason')}"
+    if t == "op_result":
+        return f": {op_words(d.get('op', ''), d.get('params', {}))} -> {d.get('status')}"
+    if t == "verify_result":
+        return f": {d.get('status')} - {d.get('reason')}"
+    if t == "outcome":
+        return f": {d.get('outcome')}"
+    if t in ("incident_opened", "alert_attached"):
+        return ": " + ", ".join(a.get("alertname", "?") for a in d.get("alerts", []))
+    if t == "page":
+        return f": {d.get('kind')}"
+    if t == "killed":
+        return f": by {d.get('by')} at step {d.get('step')}"
+    return ""
+
+
+def write(report: Report, folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "report.md").write_text(report.markdown(), encoding="utf-8", newline="\n")
+    (folder / "report.json").write_text(json.dumps(report.as_dict(), indent=2), encoding="utf-8", newline="\n")

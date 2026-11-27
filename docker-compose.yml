@@ -145,6 +145,26 @@ services:
       - ./sandbox/config/dockguard.cfg:/usr/local/etc/haproxy/dockguard.cfg:ro
     networks: [dockops]
 
+  # ---- the agent: only on the internal ops network; its one way out is the egress proxy ----
+  agent:
+    <<: *py
+    command: ["python", "-m", "clockbot.agent"]
+    environment:
+      AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"
+      OPS_URL: http://opsapi:7000
+      RUNS_DIR: /data/runs
+      RUNBOOK_DIR: /app/runbooks
+      CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      HTTPS_PROXY: http://egress:3128
+      NO_PROXY: opsapi,localhost
+    volumes: ["./runs:/data/runs"]
+    networks: [opsnet]
+    depends_on: [opsapi, egress]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7100/health', timeout=2)"]
+
   egress:
     <<: *py
     command: ["python", "-m", "clockbot.egress"]

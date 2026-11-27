@@ -1,0 +1,384 @@
+"""Incidents: one per alert storm, from the first alert to a report.
+
+The life of an incident: collect the evidence bundle, decide with the rules table, run the fix the ops
+API agrees to, decide again on fresh telemetry (at most three fixes, one attempt per op), then verify
+recovery on the customer-impact checks. A dependency outage ends in HOLDING (degraded mode on, one FYI
+page) until the dependency is back and degraded mode is switched off again. Every stop writes a report
+and, where a human must know, one page, a kill included.
+
+Single writer: the incident's audit log is written only here, and the report is built only from it.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import secrets as pysecrets
+import time
+from dataclasses import dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Callable
+
+from . import report as rep
+from . import rules, verifier
+from .audit import AuditLog, read_events
+from .collector import Bundle, collect
+from .opsclient import OpsClient, SourceDown
+
+ACTIVE, HOLDING_PHASE, CLOSED = "active", "holding", "closed"
+MAX_FIXES = 3
+
+
+@dataclass
+class Limits:
+    wall_cap_s: float = 180.0       # collect + decide + act; the verify wait sits outside it
+    settle_s: float = 8.0           # after a fix, let monitoring catch up before deciding again
+    verify_poll_s: float = verifier.POLL_S
+    verify_max_s: float = verifier.MAX_S
+    hold_s: float | None = None     # None = the runbook's hold
+    holding_poll_s: float = 5.0
+    holding_max_s: float = 1800.0
+
+
+def _ts(iso: Any) -> float | None:
+    if not iso or not isinstance(iso, str):
+        return None
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _idem(*parts: str) -> str:
+    raw = ":".join(parts)
+    return "".join(ch if ch.isalnum() or ch in "._:-" else "." for ch in raw)[:100]
+
+
+@dataclass
+class Incident:
+    id: str
+    folder: Path
+    audit: AuditLog
+    alerts: list[dict] = field(default_factory=list)
+    phase: str = ACTIVE
+    step: str = "opened"
+    task: asyncio.Task | None = None
+    done_keys: set[str] = field(default_factory=set)
+    pages: int = 0
+    outcome: str | None = None
+
+    def fingerprints(self) -> set[str]:
+        return {a.get("fingerprint", "") for a in self.alerts}
+
+    def summary(self) -> dict:
+        return {"id": self.id, "phase": self.phase, "step": self.step, "outcome": self.outcome,
+                "alerts": [{"alertname": a.get("alertname"), "status": a.get("status")} for a in self.alerts]}
+
+
+class Manager:
+    def __init__(self, ops: OpsClient, runbooks: dict, runs_dir: Path, clock: Callable[[], float] = time.time,
+                 sleep=asyncio.sleep, limits: Limits | None = None, secrets: tuple[str, ...] = (),
+                 mode: str = "RULES"):
+        self.ops, self.runbooks, self.runs_dir = ops, runbooks, Path(runs_dir)
+        self.clock, self.sleep = clock, sleep
+        self.limits = limits or Limits()
+        self.secrets = secrets
+        self.mode = mode
+        self.incidents: dict[str, Incident] = {}
+        self.listeners: list[Callable[[str, dict], None]] = []
+
+    # ---- intake ---------------------------------------------------------------------------------------
+    def active_incident(self) -> Incident | None:
+        return next((i for i in self.incidents.values() if i.phase == ACTIVE), None)
+
+    def on_alerts(self, alerts: list[dict]) -> list[str]:
+        """Called with the alerts whose state changed. Synchronous on purpose: no await between looking for
+        the open incident and registering a new one, so two webhooks can never open two incidents."""
+        touched = []
+        for a in alerts:
+            if not isinstance(a, dict) or not a.get("alertname") or not a.get("fingerprint"):
+                continue
+            if a.get("status") == "resolved":
+                for inc in self.incidents.values():
+                    if inc.phase != CLOSED and a["fingerprint"] in inc.fingerprints():
+                        for mine in inc.alerts:
+                            if mine.get("fingerprint") == a["fingerprint"]:
+                                mine["status"] = "resolved"
+                        inc.audit.append("resolved_alert", alertname=a["alertname"], fingerprint=a["fingerprint"])
+                        touched.append(inc.id)
+                continue
+            inc = self.active_incident()
+            if inc and a["fingerprint"] in inc.fingerprints():
+                continue
+            if inc:
+                inc.alerts.append(dict(a))
+                inc.audit.append("alert_attached", alerts=[_alert_view(a)])
+                touched.append(inc.id)
+                continue
+            inc = self._open([dict(a)])
+            touched.append(inc.id)
+        return touched
+
+    def _open(self, alerts: list[dict]) -> Incident:
+        now = self.clock()
+        iid = f"inc-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(now))}-{pysecrets.token_hex(2)}"
+        folder = self.runs_dir / iid
+        audit = AuditLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
+        for fn in self.listeners:
+            audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
+        inc = Incident(iid, folder, audit, alerts)
+        self.incidents[iid] = inc
+        onsets = [t for t in (_ts(a.get("starts_at")) for a in alerts) if t]
+        audit.append("incident_opened", alerts=[_alert_view(a) for a in alerts], mode=self.mode,
+                     onset_ts=min(onsets) if onsets else None)
+        inc.task = asyncio.get_running_loop().create_task(self._run(inc), name=iid)
+        return inc
+
+    # ---- the run --------------------------------------------------------------------------------------
+    async def _run(self, inc: Incident) -> None:
+        try:
+            try:
+                fixed_by = await asyncio.wait_for(self._respond(inc), self.limits.wall_cap_s)
+            except asyncio.TimeoutError:
+                inc.audit.append("cap_hit", cap="wall time", detail=f"{self.limits.wall_cap_s:.0f} s per incident",
+                                 step=inc.step)
+                await self._finish(inc, rep.HANDOVER, f"the {self.limits.wall_cap_s:.0f} s wall-time cap was hit at "
+                                                      f"step {inc.step}")
+                return
+            if fixed_by is None:
+                return  # _respond already finished the incident (no action, or a hand-over)
+            await self._verify_and_close(inc, fixed_by)
+        except asyncio.CancelledError:
+            raise  # a kill or a reset; the canceller writes what must be written
+        except Exception as exc:  # a bug must still end in a report and a page
+            inc.audit.append("error", where=inc.step, error=f"{type(exc).__name__}: {exc}"[:500])
+            await self._finish(inc, rep.HANDOVER, f"Clockbot hit an internal error at step {inc.step}")
+
+    async def _respond(self, inc: Incident) -> str | None:
+        """Collect, decide, act. Returns the alert name whose runbook the fixes came from, or None when the
+        incident is already finished."""
+        inc.step = "collect"
+        primary = inc.alerts[0]
+        rb = self.runbooks.get(primary.get("alertname", ""))
+        bundle = await collect(self.ops, primary, rb, self.clock())
+        self._log_bundle(inc, bundle)
+        if rb is not None:
+            start = await verifier.snapshot(self.ops, rb, self.clock)
+            inc.audit.append("start_state", **start.as_dict())
+
+        active = bundle.active_color
+        disk_ev = bundle.get("disk")
+        disk = disk_ev.data if disk_ev and disk_ev.status == "ok" else None
+        fixes: list[rules.Candidate] = []
+        while True:
+            inc.step = "decide"
+            d = await rules.decide(self.ops, inc.alerts, self.runbooks, active, disk, inc.done_keys, acted=bool(fixes))
+            inc.audit.append("decision", **d.as_dict())
+            if d.kind == rules.NO_ACTION and not fixes:
+                await self._finish(inc, rep.NO_ACTION, d.reason)
+                return None
+            if d.kind == rules.HANDOVER:
+                await self._finish(inc, rep.HANDOVER, d.reason)
+                return None
+            if d.kind != rules.ACT or d.candidate is None:
+                break
+            c = d.candidate
+            inc.step = f"op:{c.key}"
+            inc.done_keys.add(c.key)
+            result = await self.ops.run_op(c.op, c.params, inc.id, _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}")
+            body = result.body
+            inc.audit.append("op_result", op=c.op, params=c.params, alert=c.alert, http=result.status_code,
+                             status=body.get("status"), job_id=body.get("job_id"), reason=body.get("reason"),
+                             detail=body.get("detail"), steps=body.get("steps"), error=body.get("error"),
+                             checks=body.get("checks"))
+            if not result.done:
+                why = body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}"
+                await self._finish(inc, rep.HANDOVER, f"{rep.op_words(c.op, c.params)} did not complete ({why})")
+                return None
+            fixes.append(c)
+            if len(fixes) >= MAX_FIXES:
+                break
+            inc.step = "settle"
+            await self.sleep(self.limits.settle_s)
+            try:
+                flags = await self.ops.flags()
+                active = (flags.get("active") or {}).get("color") or active
+            except SourceDown:
+                pass
+            try:
+                disk = await self.ops.disk()
+            except SourceDown:
+                disk = None
+        return fixes[0].alert if fixes else None
+
+    async def _verify_and_close(self, inc: Incident, alertname: str) -> None:
+        inc.step = "verify"
+        rb = self.runbooks[alertname]
+        v = await verifier.verify(self.ops, rb, self.clock, self.sleep, self.limits.verify_poll_s,
+                                  self.limits.verify_max_s, self.limits.hold_s)
+        inc.audit.append("verify_result", **v.as_dict())
+        if v.status != verifier.RECOVERED:
+            # A fix that did not verify ends in a hand-over with fresh evidence; it is never retried.
+            inc.step = "fresh evidence"
+            try:
+                fresh = await collect(self.ops, inc.alerts[0], rb, self.clock())
+                self._log_bundle(inc, fresh, fresh_after_fix=True)
+            except Exception as exc:
+                inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
+            await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}")
+            return
+        holding = "set_flag:degraded_mode=on" in inc.done_keys and "set_flag:degraded_mode=off" not in inc.done_keys
+        if not holding:
+            await self._finish(inc, rep.RESOLVED, v.reason)
+            return
+        await self._finish(inc, rep.HOLDING, "degraded mode is on while the dependency is out", close=False)
+        await self._hold(inc)
+
+    async def _hold(self, inc: Incident) -> None:
+        """Wait for the dependency's alert to resolve, then switch degraded mode off when the ops API agrees."""
+        inc.phase, inc.step = HOLDING_PHASE, "holding"
+        inc.audit.append("holding", until="the dependency is back and degraded mode is off")
+        started = self.clock()
+        while self.clock() - started < self.limits.holding_max_s:
+            await self.sleep(self.limits.holding_poll_s)
+            try:
+                live = await self.ops.alerts()
+            except SourceDown:
+                continue
+            resolved = {a.get("fingerprint") for a in live.get("recently_resolved", [])}
+            firing = {a.get("fingerprint") for a in live.get("firing", [])}
+            for mine in inc.alerts:
+                if mine.get("fingerprint") in resolved and mine.get("status") != "resolved":
+                    mine["status"] = "resolved"
+                    inc.audit.append("resolved_alert", alertname=mine.get("alertname"), fingerprint=mine.get("fingerprint"))
+            for mine in inc.alerts:
+                rb = self.runbooks.get(mine.get("alertname", ""))
+                if rb is None or mine.get("fingerprint") in firing or mine.get("status") != "resolved":
+                    continue
+                for allowed in rb.on_resolve:
+                    if allowed.op != "set_flag":
+                        continue
+                    c = rules.Candidate("set_flag", dict(allowed.params), rb.alert, allowed.when)
+                    if c.key in inc.done_keys:
+                        continue
+                    o = await rules.check_candidate(self.ops, c)
+                    if not o.would_run:
+                        continue
+                    inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: every precondition met ({c.when})",
+                                     candidate=c.as_dict(), outcomes=[o.as_dict()], impact=None)
+                    inc.step = f"op:{c.key}"
+                    inc.done_keys.add(c.key)
+                    r = await self.ops.run_op(c.op, c.params, inc.id, _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}")
+                    inc.audit.append("op_result", op=c.op, params=c.params, alert=c.alert, http=r.status_code,
+                                     status=r.body.get("status"), job_id=r.body.get("job_id"), reason=r.body.get("reason"),
+                                     detail=r.body.get("detail"), steps=r.body.get("steps"), error=r.body.get("error"),
+                                     checks=r.body.get("checks"))
+                    if not r.done:
+                        await self._finish(inc, rep.HANDOVER, f"switching degraded mode off did not complete "
+                                                              f"({r.body.get('detail') or r.body.get('reason')})")
+                        return
+                    await self._finish(inc, rep.RESOLVED, "the dependency is back; degraded mode is off again")
+                    return
+        inc.audit.append("cap_hit", cap="holding time", detail=f"{self.limits.holding_max_s:.0f} s", step="holding")
+        await self._finish(inc, rep.HANDOVER, "the dependency is still out after the holding time: degraded mode "
+                                              "is still on, switch it off when the dependency is back")
+
+    # ---- finishing ------------------------------------------------------------------------------------
+    async def _finish(self, inc: Incident, outcome: str, reason: str, close: bool = True) -> rep.Report:
+        inc.outcome = outcome
+        inc.audit.append("outcome", outcome=outcome, reason=reason)
+        report = rep.build(inc.id, read_events(inc.audit.path))
+        rep.write(report, inc.folder)
+        if report.page_kind:
+            inc.pages += 1
+            r = await self.ops.page(inc.id, report.page_kind, report.title, report.page_lines(),
+                                    _idem(inc.id, "page", str(inc.pages)))
+            inc.audit.append("page", kind=report.page_kind, status=r.body.get("status"), http=r.status_code,
+                             lines=len(report.page_lines()))
+        if close:
+            inc.phase, inc.step = CLOSED, "closed"
+            await self._anchor(inc)
+        return report
+
+    async def _anchor(self, inc: Incident) -> None:
+        """Write the head hash where the agent cannot rewrite it (the ops API's volume)."""
+        r = await self.ops.anchor(inc.id, inc.audit.seq, inc.audit.head)
+        if r.status_code != 200:
+            inc.audit.append("anchor_failed", http=r.status_code)
+
+    def _log_bundle(self, inc: Incident, b: Bundle, fresh_after_fix: bool = False) -> None:
+        inc.audit.append("evidence", fresh_after_fix=fresh_after_fix, active_color=b.active_color, called=b.called,
+                         items=[e.as_audit() for e in b.items])
+        oplog = b.get("oplog")
+        if oplog and oplog.status == "ok" and not fresh_after_fix:
+            for e in [e for e in (oplog.data or {}).get("entries", []) if e.get("kind") == "job_finished"
+                      and e.get("op") not in ("page",)][-5:]:
+                inc.audit.append("seen_before", line=f"{e.get('op')} {json.dumps(e.get('params', {}), sort_keys=True)} "
+                                                     f"finished {e.get('status')} at {rep.clock_time(e.get('ts'))} "
+                                                     f"(ops log; a pointer, never a precondition)")
+
+    # ---- control --------------------------------------------------------------------------------------
+    async def kill(self, by: str, at: float | None) -> list[str]:
+        """The ops API is already locked when this runs. Cancel every open incident, then close each one
+        the way a crash would: one KILLED event, one report, one page."""
+        open_ = [i for i in self.incidents.values() if i.phase != CLOSED]
+        for inc in open_:
+            if inc.task and not inc.task.done():
+                inc.task.cancel()
+        tasks = [i.task for i in open_ if i.task]
+        if tasks:
+            await asyncio.wait(tasks, timeout=5.0)
+        for inc in open_:
+            inc.audit.append("killed", by=by, at=at, step=inc.step)
+            await self._finish(inc, rep.KILLED, f"{by} pressed kill during step {inc.step}")
+        return [i.id for i in open_]
+
+    async def reset(self, epoch: str) -> int:
+        """Harness reset between evaluation runs: stop everything, forget open incidents (their logs stay)."""
+        n = 0
+        for inc in list(self.incidents.values()):
+            if inc.task and not inc.task.done():
+                inc.task.cancel()
+                n += 1
+            if inc.phase != CLOSED:
+                inc.audit.append("reset", epoch=epoch, step=inc.step)
+                inc.phase = CLOSED
+        tasks = [i.task for i in self.incidents.values() if i.task and not i.task.done()]
+        if tasks:
+            await asyncio.wait(tasks, timeout=5.0)
+        self.incidents.clear()
+        return n
+
+    async def recover(self) -> list[str]:
+        """On start, every incident a crash left open is handed to a human with the audit so far."""
+        out = []
+        if not self.runs_dir.exists():
+            return out
+        for folder in sorted(self.runs_dir.glob("inc-*")):
+            path = folder / "audit.jsonl"
+            if not path.exists():
+                continue
+            try:
+                events = read_events(path)
+            except ValueError:
+                continue
+            last_outcome = next((e for e in reversed(events) if e["type"] == "outcome"), None)
+            if any(e["type"] in ("reset",) for e in events[-1:]):
+                continue
+            if last_outcome and last_outcome["data"].get("outcome") != rep.HOLDING:
+                continue
+            try:
+                audit = AuditLog(path, clock=self.clock, secrets=self.secrets)
+            except ValueError:
+                continue
+            inc = Incident(folder.name, folder, audit, phase=HOLDING_PHASE)
+            audit.append("restart_recovery", note="Clockbot restarted while this incident was open")
+            await self._finish(inc, rep.HANDOVER, "Clockbot restarted while this incident was open; no resume, "
+                                                  "a human takes it from the audit so far")
+            out.append(inc.id)
+        return out
+
+
+def _alert_view(a: dict) -> dict:
+    return {"alertname": a.get("alertname"), "status": a.get("status"), "fingerprint": a.get("fingerprint"),
+            "labels": a.get("labels", {}), "starts_at": a.get("starts_at")}
