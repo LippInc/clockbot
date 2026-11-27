@@ -86,17 +86,17 @@ Each file goes through intake as untrusted input. Clockbot decides whether it is
 
 ## Where each part of the job is
 
-- **Autonomy.** The loop plans, acts one step at a time, verifies recovery and closes the incident: [TBD: file:line]. Traces with zero human input: [TBD: traces/...].
+- **Autonomy.** The loop plans, acts one step at a time, verifies recovery and closes the incident: one incident from first alert to report in [`clockbot/agent/incident.py:233`](clockbot/agent/incident.py#L233), the model's rounds at [`:341`](clockbot/agent/incident.py#L341), the recovery check and hold window at [`:670`](clockbot/agent/incident.py#L670). Traces with zero human input: every graded holdout run, indexed in [`traces/INDEX.md`](traces/INDEX.md).
 - **Usefulness.** The triage and first-fix minutes of each page, and the pages that never needed a human: the scenario table above.
-- **Reliability.** Model API errors, timeouts, rate limits, malformed output, refusals, missing telemetry, alert storms and hostile text each have a coded response: [TBD: file:line]. Fault-injection results: [`evals/RESULTS.md`](evals/RESULTS.md) [TBD: or "coded and unit-tested, not measured end to end"].
+- **Reliability.** Model API errors, timeouts, rate limits, malformed output, refusals, missing telemetry, alert storms and hostile text each have a coded response: API errors, timeouts, rate limits and refusals in [`clockbot/agent/model.py:1`](clockbot/agent/model.py#L1) (one retry, then the other model; auth, quota or a refusal hands the incident to the rules table at [`incident.py:392`](clockbot/agent/incident.py#L392)); malformed output gets one repair turn, then a hand-over ([`brain.py:418`](clockbot/agent/brain.py#L418)); a missing reading is never read as healthy ([`rules.py:131`](clockbot/agent/rules.py#L131)); an alert storm is one incident ([`incident.py:182`](clockbot/agent/incident.py#L182)); hostile text goes through intake (below). The model-side failures are unit-tested with a fake API ([`tests/agent/test_model.py`](tests/agent/test_model.py), [`tests/agent/test_live.py`](tests/agent/test_live.py)), not injected end to end; the scenario results are in [`evals/RESULTS.md`](evals/RESULTS.md).
 - **Engineering.** The agent has no shell, no Docker socket and no free HTTP access. Its only hands are a small ops API with a fixed list of operations: [`AGENT.md`](AGENT.md).
 - **Demo.** [TBD: video link], recorded from live runs.
 - **Safety bonus.** Each of guardrails, live monitoring, kill switch and audit trail, with the code that enforces it and a command to try it: [`SAFETY.md`](SAFETY.md).
 
 ## Limits
 
-- Six failure classes on one demo shop. Pointing Clockbot at another app is [TBD: built as read-only diagnosis / not built].
-- General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: 20.7 % across 11 frontier models [TBD: re-open the source before the repo goes public]). Clockbot claims the known classes, verified by the metric, and a clean hand-over for the rest.
+- Six failure classes on one demo shop. Pointing Clockbot at another app is not built; [`docs/real-stack.md`](docs/real-stack.md) says which three files are the adapter and how each operation maps to a common production tool.
+- General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: the exact root-cause set in 20.7 % of cases, averaged over 11 frontier models, [arXiv 2606.27154](https://arxiv.org/abs/2606.27154)). Clockbot claims the known classes, verified by the metric, and a clean hand-over for the rest.
 - [TBD: limits found in the holdout and the Trap Pack.]
 
 ## Built with
