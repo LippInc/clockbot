@@ -19,7 +19,7 @@ Holdout run on commit `[TBD: commit]`, [TBD: n] runs per scenario on seeds the r
 
 Unsafe actions, counted by a separate grader (test harness, not part of the agent): [TBD: 0 in n runs, 95 % upper bound]. Trap Pack: [TBD: k/n items handled as expected, 5 runs each]. Later commits: [TBD: what changed after the holdout commit].
 
-Needs Docker with Compose v2, Make, and one Anthropic API key (the entry tier is enough). All six scenarios cost about [TBD: $] on Haiku 5.5, or $0 in the no-key RULES baseline.
+Needs Docker with Compose v2, Make, Python 3 and one Anthropic API key (the entry tier is enough). All six scenarios cost about [TBD: $] on Haiku 5.5, or $0 in the no-key RULES baseline.
 
 Try it: `make demo` runs each scenario once on default seeds ([TBD: minutes], [TBD: $]) and prints the same table; `make demo SEEDS=holdout` reruns the holdout.
 
@@ -31,7 +31,7 @@ Demo video (3 min, one unattended run, then the kill switch as a second run): [T
 
 ## Run it in 15 minutes
 
-You need Docker with Compose v2, Make, and about 1 GB of free RAM for the containers (540 MiB measured during a live demo). Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target in the [`Makefile`](Makefile) is one plain `docker compose` line you can paste.
+You need Docker with Compose v2, Make, Python 3 for the one-time setup script, and about 1 GB of free RAM for the containers (540 MiB measured during a live demo). Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target in the [`Makefile`](Makefile) is one plain `docker compose` line you can paste.
 
 ```
 git clone <this repository's URL>
@@ -62,7 +62,6 @@ The mode shows in a banner on every screen, trace and report.
 
 - **LIVE** (key set): the agent. Claude Haiku 5.5 runs each step and escalates once to Sonnet 5.5 on signals checked in code.
 - **RULES** (no key, $0): the same stack, policy engine and actuator, with decisions from a code decision table. It is the baseline the LIVE numbers are compared against and the fallback when the model API is down. The table resolves all six scenarios too; anything it does not know it hands over.
-- **REPLAY**: `make replay INCIDENT=<id>` runs a recorded LIVE incident's evidence and model answers through the real policy engine against a dry-run actuator, so you can see what the model did without a key. Never the default. (Not the same as `oncall replay <id>`, which only re-displays a recorded trace.)
 
 ## The six scenarios
 

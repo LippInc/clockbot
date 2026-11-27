@@ -68,7 +68,7 @@ Claude Opus is not called at run time. Escalation signals, all checked in code: 
 
 Caps, enforced in code (`clockbot/agent/model.py:96` for steps, spend and prompt size, `clockbot/agent/incident.py:75` for wall time): 8 steps per incident, $0.25 per incident, $2 per day, 3 minutes of wall time per incident, prompts under 100K tokens. A cap hit stops the run and hands over with the audit so far. If a fix did not verify, the hand-over note the model writes afterwards can take up to 60 s more.
 
-Calls go through the Anthropic Messages API with our own loop, so the kill switch, the budgets and the no-key RULES and REPLAY modes all live in this repo's code.
+Calls go through the Anthropic Messages API with our own loop, so the kill switch, the budgets and the no-key RULES mode all live in this repo's code.
 
 ## Trust model
 
