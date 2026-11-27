@@ -32,6 +32,9 @@ Subtitles (vtt and srt) flag every block a player does not show (the
 header, a note, a style or region block, one that is not a cue, a cue whose
 times do not parse or that ends before it starts) and the parts of a cue it
 does not show: the identifier, settings it does not know, words inside tags.
+Mail flags the text before the first and after the last boundary of a
+multipart, and a multipart body whose boundary never shows up; every defect
+the mail parser notes is a warning.
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
 
@@ -2141,6 +2144,27 @@ def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
         doc_meta.setdefault("events", []).extend(meta["events"])
 
 
+def _defect_text(defect) -> str:
+    """A mail parser defect in words: the first line of its description."""
+    line = (type(defect).__doc__ or "").strip().split("\n")[0].strip().rstrip(".")
+    line = line or type(defect).__name__
+    return line[:1].lower() + line[1:]
+
+
+def _report_defects(part, label: str, out: _Out) -> None:
+    """Warn about every problem the mail parser noted in a part and in its headers."""
+    for defect in getattr(part, "defects", ()):
+        out.warn(f"mail structure problem in {label}: {_defect_text(defect)}")
+    try:
+        headers = part.items()
+    except Exception:
+        out.warn(f"the headers of {label} could not be read")
+        return
+    for name, value in headers:
+        for defect in getattr(value, "defects", ()):
+            out.warn(f"mail header {name} in {label} has a problem: {_defect_text(defect)}")
+
+
 def _part_text(part, n: int, out: _Out) -> str:
     """The text of a text part. When its charset is one Python does not
     know, or the bytes do not decode under it, the raw bytes are decoded as
@@ -2200,14 +2224,32 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     out.add(from_, "header:From")
     attachments: list[dict] = []
     # A single-part message is its own only part, so walk() must not skip the root.
-    parts = [p for p in msg.walk() if p.get_content_maintype() != "multipart"]
-    if not parts and msg.get_content_maintype() == "multipart":
-        # The declared boundary never shows up in the body, so the body
-        # stayed one string: show it instead of losing it.
-        body = msg.get_payload()
+    parts = []
+    for part in msg.walk():
+        is_root = part is msg
+        ctype = part.get_content_type()
+        _report_defects(part, "the message" if is_root else (
+            f"a {ctype} part" if part.get_content_maintype() == "multipart"
+            else f"part {len(parts) + 1}"), out)
+        if part.get_content_maintype() != "multipart":
+            parts.append(part)
+            continue
+        where = "body" if is_root else ctype
+        # Text before the first boundary and after the last one; a mail
+        # client ignores it, so it is kept as hidden.
+        for name in ("preamble", "epilogue"):
+            extra = getattr(part, name, None)
+            if isinstance(extra, str) and extra.strip():
+                out.add(extra, f"{where} {name}", hidden=True, why=f"mime {name}, not shown")
+        body = part.get_payload()
         if isinstance(body, str) and body.strip():
-            out.warn("multipart body has no boundary; shown as raw text")
-            out.add(body, "body raw")
+            # The declared boundary never shows up in the body, so the body
+            # stayed one string. A mail client reads all of it as the part
+            # before the first boundary and ignores it.
+            out.warn(f"{'multipart body' if is_root else 'a ' + ctype + ' part'} has no boundary; "
+                     "kept as hidden raw text")
+            out.add(body, f"{where} raw", hidden=True,
+                    why="multipart body with no boundary, not shown")
     for n, part in enumerate(parts, start=1):
         ctype = part.get_content_type()
         fname = part.get_filename() or ""

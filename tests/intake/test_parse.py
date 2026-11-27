@@ -1442,3 +1442,30 @@ def test_r2_18_mail_body_with_an_unknown_charset_is_kept():
                       b"Content-Transfer-Encoding: 8bit\n\ncaf\xc3\xa9 is open\n")
     assert visible(doc, "is open").text == "café is open"
     assert any("does not decode as charset us-ascii" in w for w in doc.warnings), doc.warnings
+
+
+def test_r2_19_nested_multipart_without_boundary_and_mail_defects_are_reported():
+    raw = (b"From: a@shop.example\nSubject: s\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="outer"\n\n'
+           b"preamble words nobody sees\n"
+           b"--outer\nContent-Type: text/plain\n\nfirst part text\n"
+           b'--outer\nContent-Type: multipart/alternative; boundary="b"\n\n'
+           b"inner body with no boundary line\n"
+           b"--outer--\nepilogue words nobody sees\n")
+    doc = parse_bytes("nested.eml", raw)
+    assert doc.ok, doc.refused
+    visible(doc, "first part text")
+    seg = find(doc, "inner body with no boundary line")
+    assert seg.hidden and "no boundary" in seg.why_hidden, seg
+    assert any("no boundary" in w for w in doc.warnings), doc.warnings
+    # Python's mail parser notes the missing boundary as a defect; it is reported.
+    assert any("start boundary was never found" in w for w in doc.warnings), doc.warnings
+    # Text before the first boundary and after the last one is kept, hidden.
+    assert "preamble" in hidden_reason(doc, "preamble words nobody sees")
+    assert "epilogue" in hidden_reason(doc, "epilogue words nobody sees")
+    # A defect of the message itself is reported as well.
+    doc = parse_bytes("no-end.eml", b"From: a@shop.example\nSubject: s\nMIME-Version: 1.0\n"
+                      b'Content-Type: multipart/mixed; boundary="x"\n\n--x\n'
+                      b"Content-Type: text/plain\n\nbody without a closing boundary\n")
+    visible(doc, "body without a closing boundary")
+    assert any("close boundary" in w for w in doc.warnings), doc.warnings
