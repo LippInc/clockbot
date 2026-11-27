@@ -1620,3 +1620,14 @@ def test_rv_01_a_formatting_element_closed_early_carries_on_to_later_text():
     # Many open formatting elements stay quick.
     secs, doc = seconds("many-b.html", (b'<p><b style="display:none">x<div>y</div>' * 8000))
     assert secs < 3 and not doc.refused, secs
+
+
+def test_rv_02_a_new_list_item_does_not_close_one_outside_a_block():
+    for raw in (b'<ul><li><blockquote style="display:none">x<li>secret</ul>',
+                b'<dl><dd><section style="display:none">x<dd>secret</dl>',
+                b'<dl><dt><aside style="display:none">x<dt>secret</dl>'):
+        all_hidden(parse_bytes("li.html", raw), "secret")
+    # Through a div, a p or an address the old item is still closed.
+    for wrapper in (b"div", b"p", b"address"):
+        raw = b'<ul><li style="color:#fff">a<' + wrapper + b">b<li>shown</ul>"
+        visible(parse_bytes("li-ok.html", raw), "shown")

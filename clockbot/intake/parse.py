@@ -840,11 +840,14 @@ _P_CLOSERS = frozenset({
     "ol", "p", "plaintext", "pre", "search", "section", "summary", "table", "ul", "xmp",
 })
 # A start tag closes an open element named in the first tuple without an end
-# tag, unless an element named in the second lies above it.
+# tag, unless an element named in the second lies above it. A list item is
+# closed through inline elements, div, p and address, but no other element
+# of the special kind (a blockquote, a section, a list, ...).
+_ITEM_STOP = _SPECIAL_TAGS - {"address", "div", "p"}
 _IMPLIED_END = {
-    "li": (("li",), ("ul", "ol")),
-    "dt": (("dt", "dd"), ("dl",)),
-    "dd": (("dt", "dd"), ("dl",)),
+    "li": (("li",), _ITEM_STOP),
+    "dt": (("dt", "dd"), _ITEM_STOP),
+    "dd": (("dt", "dd"), _ITEM_STOP),
     "option": (("option",), ()),
     "optgroup": (("optgroup",), ("select",)),
 }
