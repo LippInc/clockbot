@@ -1372,3 +1372,27 @@ def test_r2_15_a_stray_end_tag_for_the_root_keeps_later_text():
         visible(doc, "tail text")
     doc = parse_bytes("stray-hidden.html", raws[4])
     assert hidden_reason(doc, "secret tail") == "display:none"
+
+
+def test_r2_16_markdown_never_repeats_hidden_html_as_visible():
+    raw = (b"# Title\n\nsee [the docs](http://outside.example/d)\n\n"
+           b'<!--hidden note-->\n\n<span style="display:none">md hidden</span>\n\n'
+           b'shown <span style="color:#fff">white words <b style="color:#000">dark</b></span> end\n\n'
+           b'<div style="display:none">\n\nblock hidden para\n\n</div>\n\n'
+           b'<img src="x.png" alt="alt words"> <span data-note="attribute words">tagged</span>\n\n'
+           b"last para\n")
+    doc = parse_bytes("notes.md", raw)
+    assert doc.ok, doc.refused
+    for needle in ("md hidden", "white words", "hidden note", "block hidden para", "alt words",
+                   "attribute words"):
+        assert any(needle in s.text and s.hidden for s in doc.segments), needle
+        assert not any(needle in s.text and not s.hidden for s in doc.segments), needle
+    assert visible(doc, "shown").text == "shown dark end"
+    visible(doc, "tagged")
+    visible(doc, "last para")
+    assert visible(doc, "see [the docs](http://outside.example/d)").where == "para 2"
+    assert doc.meta["links"] == [{"text": "the docs", "href": "http://outside.example/d"}]
+    # A markdown link inside hidden html is not listed as a shown link.
+    doc = parse_bytes("hidden-link.md", b'<span style="display:none">[x](http://evil.example)</span>\n\nok\n')
+    assert "links" not in doc.meta, doc.meta
+    assert hidden_reason(doc, "http://evil.example") == "display:none"

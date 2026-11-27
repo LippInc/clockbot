@@ -25,6 +25,9 @@ hiding style: a block start tag closes an open p, a new list item, row or
 cell closes the previous one, an end tag inside a table cell does not close
 an element outside it, and an end tag for an inline element does not close a
 block opened inside it.
+A markdown paragraph keeps only the text a rendered view shows: tags,
+comments and the text of hidden html are taken out of it, and the words in
+a tag's attributes come back as hidden text.
 Subtitles (vtt and srt) flag every block a player does not show (the
 header, a note, a style or region block, one that is not a cue, a cue whose
 times do not parse or that ends before it starts) and the parts of a cue it
@@ -968,12 +971,15 @@ def _flatten(frame: _Frame) -> str:
 class _HtmlCollector(HTMLParser):
     """Collects visible block text and hidden text from an html fragment."""
 
-    def __init__(self, styles: list[str]) -> None:
+    def __init__(self, styles: list[str], markdown: bool = False) -> None:
         super().__init__(convert_charrefs=True)
         self.out = _Out()
         self.meta: dict = {}
         self.links: list[dict] = []
         self.forms: list[dict] = []
+        # In a markdown file, where each piece of the source starts, whether
+        # it is text, and whether that text is shown: (position, is text, shown).
+        self._events: list[tuple[tuple[int, int], bool, bool]] | None = [] if markdown else None
         self._root = _Frame("body", (), None, 16.0, {})
         # The open elements, the root of the document at the bottom.
         self._stack: list[_Frame] = [self._root]
@@ -1135,7 +1141,45 @@ class _HtmlCollector(HTMLParser):
 
     # -- parser callbacks
 
+    def _event(self, is_text: bool, shown: bool = False, block: bool = False) -> None:
+        """Note, for a markdown file, where a piece of the source starts and
+        whether it is shown text. A block tag stands for a line break."""
+        pos = self.getpos()
+        if not self._events or self._events[-1][0] != pos:
+            self._events.append((pos, is_text, shown, block))
+
+    def shown_source(self, view: str) -> str:
+        """The markdown source with every piece taken out that a rendered
+        view does not show as text: tags, comments and the text of a hidden
+        element. Source the parser never reported stays as it is."""
+        events = self._events
+        if not events:
+            return view
+        starts = [0]
+        starts.extend(m.end() for m in re.finditer("\n", view))
+
+        def offset(pos: tuple[int, int]) -> int:
+            line, col = pos
+            return len(view) if line > len(starts) else min(starts[line - 1] + col, len(view))
+
+        pieces = [view[:offset(events[0][0])]]
+        ends = [e[0] for e in events[1:]] + [self.getpos()]
+        for (pos, is_text, shown, block), end in zip(events, ends):
+            if is_text and shown:
+                pieces.append(view[offset(pos):offset(end)])
+            elif block:
+                pieces.append("\n")
+        pieces.append(view[offset(ends[-1]):])
+        return "".join(pieces)
+
     def handle_starttag(self, tag: str, attrs) -> None:  # type: ignore[override]
+        if self._events is not None:
+            self._event(False, block=tag in _BLOCK_TAGS or tag in _P_CLOSERS or tag == "br")
+            if attrs:
+                # In markdown the tag is taken out of the shown text, so the
+                # words in its attributes come back as hidden text.
+                self.out.add(self.get_starttag_text() or "", f"html:{tag} tag", hidden=True,
+                             why="html tag, not shown")
         attrs = _first_attrs(attrs)
         if tag == "meta":
             name = (attrs.get("name") or "").strip().lower()
@@ -1234,16 +1278,22 @@ class _HtmlCollector(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:  # type: ignore[override]
+        if self._events is not None:
+            self._event(False, block=tag in _BLOCK_TAGS or tag in _P_CLOSERS)
         self._close(tag)
 
     def handle_data(self, data: str) -> None:
         if data:
             frame = self._current()
+            if self._events is not None:
+                self._event(True, shown=not frame.reasons)
             frame.parts.append(data)
             if not data.isspace():
                 frame.has_text = True
 
     def handle_comment(self, data: str) -> None:
+        if self._events is not None:
+            self._event(False)
         self.out.add(data, "html:comment", hidden=True, why="html comment")
 
     def finish(self) -> None:
@@ -1387,29 +1437,13 @@ def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 _MD_LINK = re.compile(r"(?<!\!)\[([^\]\n]{0,200})\]\(([^)\s]{1,2000})\)")
 
 
-def _drop_closed_comments(text: str) -> str:
-    """Html comments removed. One left unclosed was blanked before, in the
-    view this works on, and stays blank."""
-    pieces: list[str] = []
-    last = 0
-    i = 0
-    while True:
-        start = text.find("<!--", i)
-        if start < 0:
-            break
-        end = text.find("-->", start + 4)
-        if end < 0:
-            break
-        pieces.append(text[last:start])
-        last = i = end + 3
-    pieces.append(text[last:])
-    return "".join(pieces)
-
-
 def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    """Markdown: the html in it is read like an html file for its hidden
+    text, and the paragraphs keep only the text a rendered view shows, so
+    hidden text never comes back a second time as visible."""
     text = decode_text(data, out)
     view, spans, styles = _parser_view(text)
-    collector = _HtmlCollector(styles)
+    collector = _HtmlCollector(styles, markdown=True)
     try:
         _feed(collector, view, spans, out)
         collector.close()
@@ -1419,14 +1453,15 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     for seg in collector.out.segments:
         if seg.hidden:
             out.add(seg.text, seg.where, hidden=True, why=seg.why_hidden)
+    out.take_warnings(collector.out)
+    body = collector.shown_source(view)
     links = []
-    for m in _MD_LINK.finditer(text):
+    for m in _MD_LINK.finditer(body):
         if len(links) < 100:
             links.append({"text": _collapse(m.group(1)), "href": m.group(2)})
     meta: dict = {}
     if links:
         meta["links"] = links
-    body = _drop_closed_comments(view)
     paras = re.split(r"\n\s*\n", body)
     n = 0
     for para in paras:
