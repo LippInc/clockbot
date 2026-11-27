@@ -41,6 +41,11 @@ def main(argv: list[str]) -> int:
     if "ANTHROPIC_API_KEY" not in values:
         lines.append("ANTHROPIC_API_KEY=")
         added.append("ANTHROPIC_API_KEY (empty: RULES mode)")
+    if "CLOCKBOT_MODE" not in values:
+        # The agent and the grader read this one value, so a graded run always knows which mode ran.
+        mode = "LIVE" if values.get("ANTHROPIC_API_KEY") else "RULES"
+        lines.append(f"CLOCKBOT_MODE={mode}")
+        added.append(f"CLOCKBOT_MODE={mode}")
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
     return 0

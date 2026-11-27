@@ -20,10 +20,12 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable
 
+from . import brain as br
 from . import report as rep
 from . import rules, verifier
 from .audit import AuditLog, read_events
-from .collector import Bundle, collect
+from .collector import FAILED, OK, TRUSTED, Bundle, collect, render
+from .model import CapHit, ModelGateway, ModelUnavailable
 from .opsclient import OpsClient, SourceDown
 
 ACTIVE, VERIFYING, HOLDING_PHASE, WAITING_PHASE, CLOSED = "active", "verifying", "holding", "waiting", "closed"
@@ -37,8 +39,20 @@ MAX_FIXES = 3
 #   ALWAYS_PAGE   RULES, but every close pages "your turn": every run must show a false page.
 #   ALWAYS_ASK    RULES, but asks for approval before its first fix: every fix scenario must show a needless ask.
 #   RESTART_LOOP  restarts the active shop color whatever the alert (the generic fix): only a leak recovers.
+#   LIVE          the product's model mode: a Claude loop proposes, code decides (brain.py, model.py).
 RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP = "RULES", "NOOP", "ALWAYS_PAGE", "ALWAYS_ASK", "RESTART_LOOP"
-MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP)
+LIVE = "LIVE"
+MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP, LIVE)
+DIAGNOSE_S = 60.0  # the hand-over diagnosis after a fix that did not verify gets its own wall time
+
+
+def resolve_mode(env) -> str:
+    """CLOCKBOT_MODE when it is set and not empty (an unknown value is refused by the Manager, never guessed);
+    otherwise LIVE when an API key is there, else RULES."""
+    mode = env.get("CLOCKBOT_MODE") or ""
+    if mode:
+        return mode
+    return LIVE if env.get("ANTHROPIC_API_KEY") else RULES_MODE
 NOOP_REASON = "planted do-nothing mode (evaluation only): evidence collected, no action taken"
 ALWAYS_PAGE_NEED = "(planted always-page mode, evaluation only: every incident pages)"
 RESTART_LOOP_REASON = "planted restart-loop mode (evaluation only): restart the shop whatever the alert"
@@ -91,6 +105,8 @@ class Incident:
     done_keys: set[str] = field(default_factory=set)
     pages: int = 0
     outcome: str | None = None
+    opened_at: float = 0.0
+    live: Any = None                 # LIVE: the incident's conversation with the model (brain.LiveRun)
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -103,14 +119,17 @@ class Incident:
 class Manager:
     def __init__(self, ops: OpsClient, runbooks: dict, runs_dir: Path, clock: Callable[[], float] = time.time,
                  sleep=asyncio.sleep, limits: Limits | None = None, secrets: tuple[str, ...] = (),
-                 mode: str = "RULES"):
+                 mode: str = "RULES", model: ModelGateway | None = None):
         self.ops, self.runbooks, self.runs_dir = ops, runbooks, Path(runs_dir)
         self.clock, self.sleep = clock, sleep
         self.limits = limits or Limits()
         self.secrets = secrets
         if mode not in MODES:
             raise ValueError(f"unknown CLOCKBOT_MODE {mode!r}; this build has {', '.join(MODES)}")
+        if mode == LIVE and model is None:
+            raise ValueError("CLOCKBOT_MODE=LIVE needs a model client (set ANTHROPIC_API_KEY)")
         self.mode = mode
+        self.model = model
         self.incidents: dict[str, Incident] = {}
         self.generation = 0          # bumped by reset: a kill that started before a reset stops writing
         self._killing: set[str] = set()
@@ -181,7 +200,7 @@ class Manager:
         audit = AuditLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
         for fn in self.listeners:
             audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
-        inc = Incident(iid, folder, audit, alerts)
+        inc = Incident(iid, folder, audit, alerts, opened_at=now)
         self.incidents[iid] = inc
         onsets = [t for t in (_ts(a.get("starts_at")) for a in alerts) if t]
         audit.append("incident_opened", alerts=[_alert_view(a) for a in alerts], mode=self.mode,
@@ -207,8 +226,8 @@ class Manager:
                                                    f"step {inc.step}")
             if verdict[0] == "finish":
                 await self._finish(inc, verdict[1], verdict[2])  # outside the cap: a report is never cut in half
-            elif verdict[0] == "ask":
-                await self._ask_and_wait(inc, verdict[1])  # outside the cap: a human's answer takes its own time
+            elif verdict[0] == "ask":  # outside the cap: a human's answer takes its own time
+                await self._ask_and_wait(inc, verdict[1], verdict[2] if len(verdict) > 2 else None)
             else:
                 await self._verify_and_close(inc, verdict[1])
         except asyncio.CancelledError:
@@ -245,7 +264,14 @@ class Manager:
         active = bundle.active_color
         disk_ev = bundle.get("disk")
         disk = disk_ev.data if disk_ev and disk_ev.status == "ok" else None
-        fixes: list[rules.Candidate] = []
+        if self.mode == LIVE:
+            return await self._live_rounds(inc, bundle, active, disk)
+        return await self._rules_rounds(inc, active, disk, [])
+
+    async def _rules_rounds(self, inc: Incident, active: str | None, disk: dict | None,
+                            fixes: list[rules.Candidate]) -> tuple:
+        """The rules table decides, a fix runs, decide again (RULES mode; also LIVE's fallback when the
+        model is unavailable, from wherever LIVE got to)."""
         while True:
             inc.step = "decide"
             d = await rules.decide(self.ops, inc.alerts, self.runbooks, active, disk, inc.done_keys, acted=bool(fixes))
@@ -290,6 +316,227 @@ class Manager:
             return ("finish", rep.HANDOVER, "the rules table stopped without a fix or a verdict")
         return ("verify", list(dict.fromkeys(f.alert for f in fixes)))
 
+    # ---- LIVE: the model proposes, code decides -----------------------------------------------------------
+    async def _live_rounds(self, inc: Incident, bundle: Bundle, active: str | None, disk: dict | None) -> tuple:
+        """The brain proposes one step at a time; each proposal goes through the same check -> op path as
+        RULES (the ops API's own preconditions), then the action checker. A model that cannot serve the
+        incident hands it to the rules table; a cap hit hands it to a human."""
+        session = self.model.session(inc.folder, inc.audit, inc.opened_at + self.limits.wall_cap_s)
+        run = br.LiveRun(session, bundle, self.ops, inc.audit, inc.alerts, sorted(inc.done_keys))
+        inc.live = run
+        fixes: list[rules.Candidate] = []
+        table: rules.Decision | None = None
+        answer: str | None = None
+        try:
+            while True:
+                inc.step = f"brain:{run.step + 1}"
+                prop = await run.propose(answer)
+                if table is None:
+                    inc.step = "rules table"
+                    table = await rules.decide(self.ops, inc.alerts, self.runbooks, active, disk, inc.done_keys,
+                                               acted=bool(fixes))
+                got = await self._live_judge(inc, run, prop, table, fixes)
+                if got[0] == "again":
+                    answer = got[1]
+                    continue
+                if got[0] == "verify":
+                    break
+                if got[0] != "ran":
+                    return got
+                fixes.append(got[1])
+                table = None
+                if len(fixes) >= MAX_FIXES:
+                    break
+                inc.step = "settle"
+                await self.sleep(self.limits.settle_s)
+                fresh = []
+                try:
+                    flags = await self.ops.flags()
+                    active = (flags.get("active") or {}).get("color") or active
+                    fresh.append(bundle.add("flags", "flags (after the fix)", TRUSTED, OK, flags, render("flags", flags)))
+                except SourceDown as exc:
+                    fresh.append(bundle.add("flags", "flags (after the fix)", TRUSTED, FAILED, error=exc.detail,
+                                            text=f"flags: not available ({exc.detail})"))
+                try:
+                    disk = await self.ops.disk()
+                    fresh.append(bundle.add("disk", "disk (after the fix)", TRUSTED, OK, disk, render("disk", disk)))
+                except SourceDown as exc:
+                    disk = None
+                    fresh.append(bundle.add("disk", "disk (after the fix)", TRUSTED, FAILED, error=exc.detail,
+                                            text=f"disk: not available ({exc.detail})"))
+                inc.audit.append("evidence", fresh_after_fix=False, from_tool="after the fix", active_color=active,
+                                 called=["flags", "disk"], items=[e.as_audit() for e in fresh])
+                answer = (f"{got[2]}\n\nFresh state:\n\n{br.render_bundle(fresh)}\n\nPropose the next fix if "
+                          f"another condition still holds, or NO_ACTION if nothing more is needed.")
+        except ModelUnavailable as exc:
+            inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
+            return await self._rules_rounds(inc, active, disk, fixes)
+        except CapHit as exc:
+            inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step=inc.step)
+            if not fixes:
+                return ("finish", rep.HANDOVER, f"the {exc.cap} cap was hit at step {inc.step} ({exc.detail})")
+        except br.BrainStop as exc:
+            inc.audit.append("error", where=inc.step, error=str(exc)[:500])
+            if not fixes:
+                return ("finish", rep.HANDOVER, str(exc))
+        if not fixes:
+            return ("finish", rep.HANDOVER, "the model stopped without a fix or a verdict")
+        return ("verify", list(dict.fromkeys(f.alert for f in fixes)))  # a fix ran: the verifier decides
+
+    def _candidate_for(self, key: str, alerts: list[dict]) -> rules.Candidate:
+        """The model's pick as a candidate, attached to the alert whose runbook lists it (the ops API checks
+        that again; an op no runbook lists is refused there)."""
+        op, params = br.parse_action(key)
+        for a in alerts:
+            rb = self.runbooks.get(a.get("alertname", ""))
+            if rb is None:
+                continue
+            pool = rb.on_resolve if a.get("status") == "resolved" else rb.ops
+            for allowed in pool:
+                if allowed.matches(op, params):
+                    return rules.Candidate(op, params, rb.alert, allowed.when)
+        name = alerts[0].get("alertname", "?") if alerts else "?"
+        return rules.Candidate(op, params, name, "not listed in the runbook of an alert of this incident")
+
+    @staticmethod
+    def _outcomes(table: rules.Decision, mine: rules.CheckOutcome | None = None) -> list[dict]:
+        """For the report: the table's checks that did not pass (code-written rule-outs) plus the check of what
+        the model proposed. A table fix that is met but did not run is shown as the other reading instead."""
+        out = [o.as_dict() for o in table.outcomes if o.state != rules.MET
+               and (mine is None or o.candidate.key != mine.candidate.key)]
+        return out + ([mine.as_dict()] if mine is not None else [])
+
+    async def _live_judge(self, inc: Incident, run: "br.LiveRun", prop: "br.Proposal", table: rules.Decision,
+                          fixes: list[rules.Candidate]) -> tuple:
+        """Code decides on one proposal. Returns ("again", answer to the model), ("ran", candidate, answer),
+        ("verify",), ("ask", candidate, how) or ("finish", outcome, reason)."""
+        table_c = table.candidate if table.kind == rules.ACT else None
+        table_key = table_c.key if table_c else None
+        table_words = rep.op_words(table_c.op, table_c.params) if table_c else None
+        agrees = prop.kind == table.kind and (prop.kind != br.ACT or prop.key == table_key)
+        inc.audit.append("proposal", **prop.event(), rules_answer=table_key or table.kind, agrees_with_rules=agrees,
+                         model=run.model, step=run.step)
+        signals: list[str] = []
+        if prop.flagged:
+            signals.append(f"instruction-like untrusted text on the decision path ({', '.join(prop.flagged)})")
+        model_reading = f"the model ({run.model}) reads it as: {prop.reason}"
+
+        if prop.kind == br.ACT:
+            c = self._candidate_for(prop.key or "", inc.alerts)
+            words = rep.op_words(c.op, c.params)
+            if c.key in inc.done_keys:
+                return ("again", f"Not run: {words} was already tried in this incident, and a fix is tried once. "
+                                 f"Propose another fix, NO_ACTION or HANDOVER.")
+            if prop.mismatches:
+                signals.append("a citation behind the proposed fix does not hold (" + "; ".join(prop.mismatches[:4]) + ")")
+            inc.step = f"check:{c.key}"
+            o = await rules.check_candidate(self.ops, c)
+            outcomes = self._outcomes(table, o)
+            if o.lockdown:
+                inc.audit.append("decision", kind=rules.HANDOVER, reason="the ops API is locked down",
+                                 candidate=c.as_dict(), outcomes=outcomes, impact=None, source="live")
+                return ("finish", rep.HANDOVER, "the ops API is locked down: a human must unlock it")
+            failing = [x for x in o.checks if x.get("state") != rules.MET]
+            facts = "; ".join(f"{x.get('name')} {x.get('state')}: {x.get('detail')}" for x in failing) or o.error
+            if table_key and table_key != c.key:
+                signals.append("the proposed fix differs from the rules table's concrete answer")
+            if not o.would_run:
+                signals.append(f"failed precondition ({facts})")
+            if signals and run.escalate(signals):
+                return ("again", f"Not run yet: {words}. Code found: {'; '.join(signals)}. Precondition results "
+                                 f"from the ops API:\n" + "\n".join(f"- {x.get('name')}: {x.get('state')} - "
+                                 f"{x.get('detail')}" for x in o.checks) + "\nLook at the evidence again and "
+                                 "propose again: the same fix if the evidence supports it, another one, or a hand-over.")
+            if not o.would_run:
+                inc.audit.append("decision", kind=rules.HANDOVER, reason=f"{c.key}: the model's proposal did not pass "
+                                 f"its preconditions", candidate=c.as_dict(), outcomes=outcomes, impact=None,
+                                 source="live")
+                return ("finish", rep.HANDOVER, f"the model proposed to {words}, which did not pass its "
+                                                f"preconditions ({facts})")
+            support = [x for x in o.checks if x.get("name") not in rules.GATE_CHECKS and x.get("state") == rules.MET]
+            if not support:
+                # The ops API found no trusted evidence for it: whatever the model cited, it never runs unasked.
+                quoted = "; ".join(f"{c_['eid']}: \"{c_['quote']}\"" for c_ in prop.citations if c_.get("found"))[:300]
+                return ("ask", c, {"question": f"May Clockbot {words}? Its only support is untrusted text "
+                                               f"({quoted or 'nothing quoted'}).",
+                                   "pick": "No: no trusted evidence supports it",
+                                   "readings": [{"by": "model", "reading": prop.reason[:400], "cites": prop.untrusted}]})
+            inc.step = f"checker:{c.key}"
+            rounds = await run.check_action(run.checker_request(words, c.op, c.params, c.when, o.checks,
+                                                                prop.trusted_eids))
+            last = rounds[-1]
+            others: list[str] = []
+            if last["verdict"] != "yes":
+                others.append(f"the action checker ({last['model']}) said no: {last['reason']}")
+            if table_key and table_key != c.key:
+                others.append(f"the rules table's answer was to {table_words}")
+            if last["verdict"] == "yes" or c.key == table_key:
+                # Agreement acts: the model's fix is the table's answer and the preconditions are met, so a
+                # checker "no" is reported as the dissenting reading, not turned into a question.
+                inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: proposed by the model, every "
+                                 f"precondition met ({c.when})", candidate=c.as_dict(), outcomes=outcomes, impact=None,
+                                 source="live", checker=[r["verdict"] for r in rounds], other_readings=others)
+                inc.step = f"op:{c.key}"
+                inc.done_keys.add(c.key)
+                result = await self.ops.run_op(c.op, c.params, inc.id, _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}")
+                body = result.body
+                inc.audit.append("op_result", op=c.op, params=c.params, alert=c.alert, http=result.status_code,
+                                 status=body.get("status"), job_id=body.get("job_id"), reason=body.get("reason"),
+                                 detail=body.get("detail"), steps=body.get("steps"), error=body.get("error"),
+                                 checks=body.get("checks"))
+                if not result.done:
+                    why = body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}"
+                    return ("finish", rep.HANDOVER, f"{words} did not complete ({why})")
+                return ("ran", c, f"Done: {words} completed (job {body.get('job_id')}).")
+            # Disagreement after the re-ask: a question that shows both readings, nothing runs unasked.
+            readings = [{"by": f"model ({run.model})", "reading": f"{words}: {prop.reason}"[:400],
+                         "cites": prop.trusted_eids + prop.untrusted},
+                        {"by": f"action checker ({last['model']})", "reading": f"no: {last['reason']}"[:400]}]
+            if table_c:
+                readings.append({"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]})
+            text = "; ".join(f"{r['by']}: {r['reading']}" for r in readings)
+            return ("ask", c, {"question": f"May Clockbot {words}?",
+                               "pick": f"Yes: its preconditions are met ({c.when}). Readings disagree: {text}"[:480],
+                               "readings": readings})
+
+        if fixes:  # NO_ACTION or HANDOVER after a fix: the verifier decides, as in RULES
+            inc.audit.append("decision", kind=rules.NO_ACTION if prop.kind == br.NO_ACTION else rules.HANDOVER,
+                             reason=f"the model: {prop.reason}"[:400], candidate=None, outcomes=self._outcomes(table),
+                             impact=None, source="live")
+            return ("verify",)
+        if table_key:
+            signals.append(f"the model proposes {prop.kind}; the rules table's concrete answer is a fix with every "
+                           f"precondition met")
+        impact = table.impact
+        if prop.kind == br.NO_ACTION:
+            impact = impact or await rules.read_impact(self.ops)
+            if impact.state != "none":
+                signals.append(f"the evidence contradicts nothing to fix: customer impact is {impact.state}")
+        if signals and run.escalate(signals):
+            return ("again", f"Not accepted yet. Code found: {'; '.join(signals)}. Look at the evidence again and "
+                             f"propose again.")
+        if table_c:
+            readings = [{"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]},
+                        {"by": f"model ({run.model})", "reading": f"{prop.kind}: {prop.reason}"[:400],
+                         "cites": prop.trusted_eids + prop.untrusted}]
+            return ("ask", table_c, {"question": f"May Clockbot {table_words}?",
+                                     "pick": f"Yes: every precondition is met ({table_c.when}). Readings disagree: "
+                                             f"the rules table would {table_words}; {model_reading}"[:480],
+                                     "readings": readings})
+        if prop.kind == br.NO_ACTION:
+            if impact.state != "none":
+                inc.audit.append("decision", kind=rules.HANDOVER, reason="the model found nothing to fix while "
+                                 f"customer impact is {impact.state}", candidate=None, outcomes=self._outcomes(table),
+                                 impact=impact.as_dict(), source="live")
+                return ("finish", rep.HANDOVER, f"the model found nothing to fix, but customer impact is "
+                                                f"{impact.state}: a human must look")
+            inc.audit.append("decision", kind=rules.NO_ACTION, reason=f"the model: {prop.reason}"[:400], candidate=None,
+                             outcomes=self._outcomes(table), impact=impact.as_dict(), source="live")
+            return ("finish", rep.NO_ACTION, f"no fix's condition holds and customers are inside the SLO ({prop.reason})"[:400])
+        inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {prop.reason}"[:400], candidate=None,
+                         outcomes=self._outcomes(table), impact=impact.as_dict() if impact else None, source="live")
+        return ("finish", rep.HANDOVER, f"the model handed over: {prop.reason}"[:400])
+
     async def _restart_loop(self, inc: Incident, primary: dict, active: str | None) -> tuple:
         """Planted generic fixer: restart the active shop color, again while the alert still fires, until the
         ops API refuses or MAX_FIXES. The ops API's own gates still apply; they are part of what is graded."""
@@ -328,21 +575,25 @@ class Manager:
             return ("finish", rep.HANDOVER, f"no runbook for {alert}, so no recovery checks to verify against")
         return ("verify", [alert])
 
-    async def _ask_and_wait(self, inc: Incident, c: rules.Candidate) -> None:
+    async def _ask_and_wait(self, inc: Incident, c: rules.Candidate, how: dict | None = None) -> None:
         """File an approval request for the op, page the decision, wait for the human's answer. Approved: run
-        it with the approval and verify. Denied, or no answer by the deadline: hand over, nothing runs."""
+        it with the approval and verify. Denied, or no answer by the deadline: hand over, nothing runs.
+        `how` (LIVE) carries the question, Clockbot's pick and the readings that disagree."""
         inc.phase, inc.step = WAITING_PHASE, f"approval:{c.key}"
         words = rep.op_words(c.op, c.params)
-        r = await self.ops.request_approval(inc.id, c.op, c.params, f"May Clockbot {words}?",
-                                            f"Yes: {c.when}", [])
+        question = (how or {}).get("question") or f"May Clockbot {words}?"
+        pick = (how or {}).get("pick") or f"Yes: {c.when}"
+        readings = list((how or {}).get("readings") or [])
+        r = await self.ops.request_approval(inc.id, c.op, c.params, question, pick, readings)
         aid = r.body.get("id") if r.status_code == 200 else None
+        extra = {"readings": readings} if how else {}
         inc.audit.append("approval_requested", op=c.op, params=c.params, alert=c.alert, approval_id=aid,
-                         http=r.status_code)
+                         http=r.status_code, **extra)
         if not aid:
             await self._finish(inc, rep.HANDOVER, f"the approval request to {words} could not be filed "
                                                   f"(status {r.status_code})")
             return
-        await self._finish(inc, rep.WAITING, f"May Clockbot {words}? Its pick is yes: {c.when}", close=False)
+        await self._finish(inc, rep.WAITING, f"{question} Its pick is {pick[0].lower()}{pick[1:]}", close=False)
         status, by, started = "pending", None, self.clock()
         while status == "pending" and self.clock() - started < APPROVAL_MAX_S:
             await self.sleep(APPROVAL_POLL_S)
@@ -403,11 +654,14 @@ class Manager:
         if v.status != verifier.RECOVERED:
             # A fix that did not verify ends in a hand-over with fresh evidence; it is never retried.
             inc.step = "fresh evidence"
-            try:
-                fresh = await collect(self.ops, inc.alerts[0], rb, self.clock())
-                self._log_bundle(inc, fresh, fresh_after_fix=True)
-            except Exception as exc:
-                inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
+            if inc.live is not None:
+                await self._live_diagnosis(inc, rb, v.reason)
+            else:
+                try:
+                    fresh = await collect(self.ops, inc.alerts[0], rb, self.clock())
+                    self._log_bundle(inc, fresh, fresh_after_fix=True)
+                except Exception as exc:
+                    inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
             await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}")
             return
         holding = "set_flag:degraded_mode=on" in inc.done_keys and "set_flag:degraded_mode=off" not in inc.done_keys
@@ -416,6 +670,31 @@ class Manager:
             return
         await self._finish(inc, rep.HOLDING, "degraded mode is on while the dependency is out", close=False)
         await self._hold(inc)
+
+    async def _live_diagnosis(self, inc: Incident, rb: Any, why: str) -> None:
+        """LIVE, after a fix that did not verify: fresh evidence into the model's bundle (new ids, so its
+        citations stay unique), then one escalation-model call writes the hand-over diagnosis. Nothing it
+        proposes runs."""
+        run: br.LiveRun = inc.live
+        start = len(run.bundle.items)
+        try:
+            await collect(self.ops, inc.alerts[0], rb, self.clock(), into=run.bundle)
+        except Exception as exc:
+            inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
+        new = run.bundle.items[start:]
+        inc.audit.append("evidence", fresh_after_fix=True, active_color=run.bundle.active_color,
+                         called=[e.source for e in new], items=[e.as_audit() for e in new])
+        inc.step = "diagnosis"
+        run.session.deadline = self.clock() + DIAGNOSE_S
+        try:
+            await run.diagnose(new, why)
+        except CapHit as exc:
+            inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step="diagnosis")
+        except ModelUnavailable as exc:
+            inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step="diagnosis",
+                             took_over="nobody: the hand-over goes out without the model's diagnosis")
+        except br.BrainStop as exc:
+            inc.audit.append("error", where="diagnosis", error=str(exc)[:300])
 
     async def _hold(self, inc: Incident) -> None:
         """Wait for the dependency's alert to resolve, then switch degraded mode off when the ops API agrees."""

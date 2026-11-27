@@ -100,9 +100,10 @@ def _num(v: Any) -> str:
     return "no data" if v is None else (f"{v:.4g}" if isinstance(v, float) else str(v))
 
 
-async def collect(ops: OpsClient, alert: dict, runbook: Any, now: float) -> Bundle:
-    """The standard bundle for an alert. Reads only; nothing here changes the world."""
-    b = Bundle()
+async def collect(ops: OpsClient, alert: dict, runbook: Any, now: float, into: Bundle | None = None) -> Bundle:
+    """The standard bundle for an alert. Reads only; nothing here changes the world. `into` appends to an
+    existing bundle (LIVE's fresh evidence after a fix keeps the ids the model already cites unique)."""
+    b = into if into is not None else Bundle()
     labels = alert.get("labels", {})
     b.add("alert", alert.get("alertname", "?"), TRUSTED, OK, {"alertname": alert.get("alertname"), "labels": labels,
           "starts_at": alert.get("starts_at"), "status": alert.get("status"), "fingerprint": alert.get("fingerprint")},

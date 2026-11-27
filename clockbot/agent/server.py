@@ -23,7 +23,8 @@ from fastapi.responses import StreamingResponse
 from ..intake.service import install as install_intake
 from ..runbooks import load_runbooks
 from .audit import read_events, verify
-from .incident import Limits, Manager
+from .incident import LIVE, Limits, Manager, resolve_mode
+from .model import ModelGateway
 from .opsclient import OpsClient
 
 
@@ -44,9 +45,11 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
         runs = Path(os.environ.get("RUNS_DIR", "/data/runs"))
         ops = OpsClient(os.environ.get("OPS_URL", "http://opsapi:7000"), key)
         books = load_runbooks(os.environ.get("RUNBOOK_DIR") or None)
-        manager = Manager(ops, books, runs, limits=Limits(), secrets=tuple(
-            v for v in (key, os.environ.get("ANTHROPIC_API_KEY", "")) if v),
-            mode=os.environ.get("CLOCKBOT_MODE", "RULES"))  # an unknown mode stops the start, never falls back
+        api_key = os.environ.get("ANTHROPIC_API_KEY", "")
+        mode = resolve_mode(os.environ)  # an unknown mode stops the start, never falls back
+        model = ModelGateway.from_key(api_key, runs) if mode == LIVE and api_key else None
+        manager = Manager(ops, books, runs, limits=Limits(), secrets=tuple(v for v in (key, api_key) if v),
+                          mode=mode, model=model)  # LIVE without a key stops the start too
     app = FastAPI(title="Clockbot agent", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.manager = manager
     # The outbound guard goes on the ops client; the intake folder is watched when INTAKE_DIR is set.

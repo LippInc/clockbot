@@ -8,7 +8,7 @@ An on-call first responder for small web services, for teams without a 24/7 on-c
 
 Holdout run on commit `[TBD: commit]`, [TBD: n] runs per scenario on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the alert clears and the shop's probes pass with no human touch; S4 and S6 end in degraded mode by design.
 
-| Scenario | Resolved | Median time to verified recovery | Median model cost |
+| Scenario | Resolved | Median time from the fault to verified recovery | Median model cost |
 |---|---|---|---|
 | S1 bad deploy | [TBD: k/n] | [TBD: s] | [TBD: $] |
 | S2 disk filling | [TBD: k/n] | [TBD: s] | [TBD: $] |
@@ -31,16 +31,17 @@ Demo video (3 min, one unattended run, then the kill switch as a second run): [T
 
 ## Run it in 15 minutes
 
-You need Docker with Compose v2, Make, and about [TBD: GB] of free RAM. Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target's `docker compose` command is in [TBD: Makefile section or docs file].
+You need Docker with Compose v2, Make, and about [TBD: GB] of free RAM. Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target in the [`Makefile`](Makefile) is one plain `docker compose` line you can paste.
 
 ```
-git clone [TBD: repo URL]
+git clone <this repository's URL>
 cd clockbot
-cp .env.example .env        # add ANTHROPIC_API_KEY, see below
+cp .env.example .env        # put your ANTHROPIC_API_KEY in it, see below
+python tools/setup.py       # adds the stack's own keys to .env, keeps yours
 docker compose up
 ```
 
-Open http://localhost:8080. You see the demo shop's health, Clockbot's live view and one "Break it" button per scenario. Press one and watch: the alert fires, Clockbot works the incident on screen with its cost and elapsed time, the report appears, the shop is healthy again, and the grader shows whether the real state matches the expected outcome. Each run writes its trace to [TBD: path]. `make reset` puts everything back.
+Open http://localhost:8080. You see the demo shop's health, Clockbot's live view and one "Break it" button per scenario. Press one and watch: the alert fires, Clockbot works the incident on screen with its cost and elapsed time, the report appears, the shop is healthy again, and the grader shows whether the real state matches the expected outcome. Each incident writes its trace to `runs/<incident>/` (`audit.jsonl`, the hash-chained log of every step, plus `report.md` and `report.json`), and each graded run writes its verdict to `eval-results/<run>.json`. `make reset` puts everything back.
 
 `oncall` is Clockbot's command line, run as `docker compose run --rm oncall <command>`: `status`, `incidents`, `kill`, `unlock`, `approve <id>`, `deny <id>`, `replay <incident>`, `verify <incident>`. It holds no key and no token; `unlock`, `approve` and `deny` ask for the approval token at a hidden prompt.
 

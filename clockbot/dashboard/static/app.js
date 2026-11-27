@@ -1,0 +1,1636 @@
+/* Clockbot dashboard.
+ *
+ * Reads /api/status (polled), /api/incidents and /api/incidents/{id}, and the live audit stream /api/stream.
+ * Writes only through /api/kill, /api/approvals/{id}/decide and /api/unlock (every POST carries X-Clockbot: 1).
+ * The "Break it" buttons call the fault injector straight from this browser, at the chaos_url from /api/config.
+ *
+ * Everything that comes from the agent, the ops API or the injector is untrusted text: it only ever reaches
+ * the page through textContent / createTextNode / setAttribute on harmless attributes. No innerHTML anywhere.
+ * The approval token lives in one variable in this tab; it is never written to storage or a cookie.
+ */
+"use strict";
+
+(() => {
+  // ---- constants ------------------------------------------------------------------------------------------
+  const BLOCK_S = 10;                 // one dial block
+  const TARGET_S = 120;               // twelve blocks: the 2-minute target to verified recovery
+  const STATUS_EVERY_MS = 2500;
+  const CHAOS_EVERY_MS = 5000;
+  const RECENT_S = 15 * 60;           // a closed incident stays on the dial this long
+  const RANGE_S = 600;                // trend window for the shop readings
+  const OPEN_OUTCOMES = new Set(["WAITING", "HOLDING"]);
+  const MODES = {
+    RULES: "product mode: the rules table, no model",
+    LIVE: "product mode: the model",
+    NOOP: "planted test mode: does nothing",
+    ALWAYS_PAGE: "planted test mode: every incident pages",
+    ALWAYS_ASK: "planted test mode: asks before the first fix",
+    RESTART_LOOP: "planted test mode: restarts whatever the alert",
+  };
+  // Shop readings, in /v1/summary signals. Limits are the runbooks' recovery checks (runbooks/*.yaml).
+  const READINGS = [
+    { key: "client_success_ratio", name: "Customer success", short: "Success", fmt: "pct", limit: { op: ">=", v: 0.99, text: "needs at least 99%" }, series: true },
+    { key: "client_checkout_p95_s", name: "Checkout p95", short: "p95", fmt: "sec", limit: { op: "<", v: 1.0, text: "needs under 1.00 s" }, series: true },
+    { key: "payments_up", name: "Payments", fmt: "updown" },
+    { key: "error_ratio_5xx", name: "5xx share", short: "5xx", fmt: "pct", colored: true },
+    { key: "memory_ratio", name: "Memory", short: "Memory", fmt: "pct", colored: true, limit: { op: "<", v: 0.6, text: "recovered under 60%" } },
+    { key: "log_volume_ratio", name: "Log volume", short: "Log volume", fmt: "pct", colored: true, limit: { op: "<", v: 0.7, text: "recovered under 70%" } },
+  ];
+  const QUERY_NAMES = {
+    client_success_ratio: "customer success", client_checkout_p95_s: "checkout p95", active_liveness: "shop liveness",
+    log_volume_ratio: "log volume", active_memory_ratio: "memory", memory_ratio: "memory", payments_up: "payments up",
+  };
+  const OP_WORDS = {
+    switch_back: () => "switch traffic back to the previous version",
+    restart_service: (p) => `restart ${p.service}`,
+    compress_logs: (p) => `compress the rotated logs of ${p.service}`,
+    set_flag: (p) => `set ${p.name} to ${p.value}`,
+  };
+  const PAGE_KINDS = { your_turn: "Your turn", decision: "Decision needed", fyi: "FYI" };
+
+  // ---- state ----------------------------------------------------------------------------------------------
+  const S = {
+    chaosUrl: null,
+    status: null, statusErr: null, statusAt: 0,
+    skew: 0, skews: [],
+    mode: null,
+    incidents: new Map(),       // id -> incident record
+    list: [], listErr: null,
+    pinned: null,               // a past incident the person opened
+    shown: null,                // id on the dial and timeline right now
+    stream: { es: null, state: "connecting", wait: 1000, timer: null, reason: "" },
+    token: "",                  // the approval token: memory only
+    scenarios: null, chaosErr: null, chaosRun: null, lastBreak: null, breaking: false,
+    killArmedAt: 0, killTimer: null,
+  };
+
+  // ---- small helpers --------------------------------------------------------------------------------------
+  const $ = (id) => document.getElementById(id);
+  const SVGNS = "http://www.w3.org/2000/svg";
+
+  function h(tag, props, ...kids) {
+    const el = document.createElement(tag);
+    setProps(el, props);
+    for (const kid of kids.flat(Infinity)) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      el.append(kid instanceof Node ? kid : String(kid));
+    }
+    return el;
+  }
+  function sv(tag, props, ...kids) {
+    const el = document.createElementNS(SVGNS, tag);
+    setProps(el, props);
+    for (const kid of kids.flat(Infinity)) {
+      if (kid === null || kid === undefined || kid === false) continue;
+      el.append(kid instanceof Node ? kid : String(kid));
+    }
+    return el;
+  }
+  function setProps(el, props) {
+    if (!props) return;
+    for (const [k, v] of Object.entries(props)) {
+      if (v === null || v === undefined || v === false) continue;
+      if (k === "class") el.setAttribute("class", v);
+      else if (k === "text") el.textContent = String(v);
+      else if (k.startsWith("on") && typeof v === "function") el.addEventListener(k.slice(2), v);
+      else el.setAttribute(k, v === true ? "" : String(v));
+    }
+  }
+  // replaceChildren turns null into the text "null": drop the empties first
+  function put(el, ...kids) { el.replaceChildren(...kids.flat(Infinity).filter((k) => k !== null && k !== undefined && k !== false)); }
+  const nowS = () => Date.now() / 1000 + S.skew;       // the server's clock, as best we know it
+  const pad = (n) => String(n).padStart(2, "0");
+  function dur(s) {
+    if (s === null || s === undefined || !isFinite(s)) return "-:--";
+    s = Math.max(0, Math.floor(s));
+    const hh = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+    return hh ? `${hh}:${pad(m)}:${pad(ss)}` : `${m}:${pad(ss)}`;
+  }
+  function utc(ts, withZone) {
+    if (typeof ts !== "number" || !isFinite(ts)) return "unknown";
+    const d = new Date(ts * 1000);
+    const t = `${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())}`;
+    return withZone ? `${t} UTC` : t;
+  }
+  function utcDate(ts) {
+    const d = new Date(ts * 1000);
+    return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+  }
+  function ago(s) {
+    if (s < 60) return `${Math.max(0, Math.round(s))} s ago`;
+    if (s < 3600) return `${Math.round(s / 60)} min ago`;
+    if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+    return `${Math.round(s / 86400)} d ago`;
+  }
+  const str = (v) => (v === null || v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v));
+  function clip(s, n) { s = str(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
+  function opWords(op, params) {
+    const f = OP_WORDS[op];
+    try { return f ? f(params || {}) : String(op || "an op"); } catch (e) { return String(op); }
+  }
+  function pct(v, digits) {
+    if (typeof v !== "number" || !isFinite(v)) return null;
+    const x = v * 100;
+    if (x >= 99.95 && x <= 100.0001) return "100%";
+    if (x === 0) return "0%";
+    return `${x.toFixed(digits === undefined ? (x < 10 ? 2 : 1) : digits)}%`;
+  }
+  function fmtValue(v, fmt) {
+    if (typeof v !== "number" || !isFinite(v)) return null;
+    if (fmt === "pct") return pct(v);
+    if (fmt === "sec") return `${v.toFixed(2)} s`;
+    if (fmt === "updown") return v >= 1 ? "up" : v <= 0 ? "down" : `${Math.round(v * 100)}% up`;
+    return String(v);
+  }
+  function usd(v) {
+    if (typeof v !== "number" || !isFinite(v)) return null;
+    if (v > 0 && v < 0.001) return "<$0.001";
+    return `$${v.toFixed(v < 1 ? 3 : 2)}`;
+  }
+  function meets(v, lim) {
+    if (!lim || typeof v !== "number") return null;
+    return lim.op === ">=" ? v >= lim.v : lim.op === "<" ? v < lim.v : lim.op === "==" ? v === lim.v : null;
+  }
+  function idTime(id) {  // inc-YYYYMMDD-HHMMSS-xxxx is UTC
+    const m = /^inc-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(id || "");
+    return m ? Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], +m[6]) / 1000 : null;
+  }
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+  function announce(text) {
+    const a = $("announce");
+    a.textContent = "";
+    setTimeout(() => { a.textContent = text; }, 30);
+  }
+
+  async function getJSON(url, opts) {
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), (opts && opts.timeout) || 8000);
+    try {
+      const r = await fetch(url, { cache: "no-store", credentials: "same-origin", ...(opts || {}), signal: ctl.signal });
+      let body = null;
+      try { body = await r.json(); } catch (e) { body = null; }
+      return { ok: r.ok, status: r.status, body };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  function post(url, body, headers) {
+    return getJSON(url, {
+      method: "POST", timeout: 35000,
+      headers: { "X-Clockbot": "1", "Content-Type": "application/json", ...(headers || {}) },
+      body: JSON.stringify(body || {}),
+    });
+  }
+  function detailOf(body) {
+    if (!body) return "";
+    const d = body.detail !== undefined ? body.detail : body.error;
+    return clip(typeof d === "string" ? d : str(d), 200);
+  }
+
+  // ---- incidents ------------------------------------------------------------------------------------------
+  function rec(id) {
+    let r = S.incidents.get(id);
+    if (!r) {
+      r = { id, events: [], loaded: false, loading: null, buffer: [], summary: null, report: null,
+            chainOk: null, chainReason: "", linkWarn: "", d: null };
+      S.incidents.set(id, r);
+    }
+    return r;
+  }
+
+  async function load(id) {
+    const r = rec(id);
+    if (r.loading) return r.loading;
+    r.loading = (async () => {
+      r.loaded = false;            // stream events wait in the buffer until the read is in
+      try {
+        const res = await getJSON(`/api/incidents/${encodeURIComponent(id)}`);
+        if (!res.ok || !res.body || !Array.isArray(res.body.events)) {
+          r.loadErr = res.status === 503 ? "agent unreachable" : `status ${res.status}`;
+          return r;
+        }
+        r.loadErr = null;
+        r.events = res.body.events.slice();
+        r.report = res.body.report || null;
+        r.chainOk = res.body.chain_ok;
+        r.verifiedCount = res.body.events.length;
+        r.chainReason = res.body.chain_reason || "";
+        r.linkWarn = "";
+        r.loaded = true;
+        const buffered = r.buffer.splice(0);
+        for (const ev of buffered) addEvent(r, ev, true);
+        derive(r);
+      } catch (e) {
+        r.loadErr = "dashboard unreachable";
+      } finally {
+        r.loading = null;
+      }
+      onIncidentChanged(r, null, true);
+      return r;
+    })();
+    return r.loading;
+  }
+
+  function addEvent(r, ev, quiet) {
+    const last = r.events[r.events.length - 1];
+    const lastSeq = last ? last.seq : -1;
+    if (typeof ev.seq !== "number" || ev.seq <= lastSeq) return false;     // already have it
+    if (ev.seq !== lastSeq + 1 || (last && ev.prev !== last.hash)) {       // a gap or a broken link: re-read
+      r.linkWarn = ev.seq !== lastSeq + 1 ? `events ${lastSeq + 1}-${ev.seq - 1} missed on the stream`
+                                          : `event ${ev.seq} does not link to event ${lastSeq}`;
+      r.loaded = false;
+      r.buffer.push(ev);
+      load(r.id);
+      return false;
+    }
+    r.events.push(ev);
+    derive(r);
+    if (!quiet) onIncidentChanged(r, ev, false);
+    return true;
+  }
+
+  function onAudit(iid, ev) {
+    if (!iid || !ev || typeof ev !== "object") return;
+    const r = rec(iid);
+    if (!r.loaded) {
+      if (ev.seq === 0 && !r.loading && r.events.length === 0) {
+        r.loaded = true;                       // a brand new incident: the stream has all of it
+        r.chainOk = null;
+      } else {
+        r.buffer.push(ev);
+        load(iid);
+        return;
+      }
+    }
+    addEvent(r, ev, false);
+  }
+
+  // What the audit log says about an incident, for the dial and the lists.
+  function derive(r) {
+    const ev = r.events;
+    const d = { opened: null, onset: null, alerts: [], mode: null, recovered: null, outcome: null, outcomeEv: null,
+                reset: null, killed: null, verify: null, endTs: null, state: "running", open: true,
+                markers: [], modelCalls: 0, lastModel: null, cost: null, hypos: new Map(), lastDecision: null,
+                proposal: null, checker: null };
+    let activity = "Diagnosing", fixed = false;
+    for (const e of ev) {
+      const x = e.data || {};
+      if (e.type === "decision") activity = x.kind === "ACT" ? "Fixing" : fixed ? "Verifying" : "Deciding";
+      else if (e.type === "op_result") { if (x.status === "done") fixed = true; activity = "Fixing"; }
+      else if (e.type === "approval_decided") activity = x.status === "approved" ? "Fixing" : "Handing over";
+      else if (e.type === "verify_result") activity = "Wrapping up";
+      else if (e.type === "holding") activity = "Holding";
+      switch (e.type) {
+        case "incident_opened":
+          d.opened = e;
+          d.onset = typeof x.onset_ts === "number" ? x.onset_ts : e.ts;
+          d.onsetFromAlert = typeof x.onset_ts === "number";
+          d.mode = x.mode || null;
+          for (const a of x.alerts || []) if (a && a.alertname && !d.alerts.includes(a.alertname)) d.alerts.push(a.alertname);
+          break;
+        case "alert_attached":
+          for (const a of x.alerts || []) if (a && a.alertname && !d.alerts.includes(a.alertname)) d.alerts.push(a.alertname);
+          break;
+        case "verify_result":
+          d.verify = e;
+          if (x.status === "RECOVERED" && !d.recovered) d.recovered = e;
+          break;
+        case "outcome": d.outcome = x.outcome; d.outcomeEv = e; d.answered = false; break;
+        case "approval_decided": d.answered = true; break;
+        case "reset": d.reset = e; break;
+        case "killed": d.killed = e; d.markers.push({ ts: e.ts, kind: "kill", text: "kill switch" }); break;
+        case "op_result":
+          d.markers.push({ ts: e.ts, kind: x.status === "done" ? "op" : "refused",
+                           text: `${x.status === "done" ? "ran" : x.status || "refused"}: ${opWords(x.op, x.params)}` });
+          break;
+        case "approval_requested": d.markers.push({ ts: e.ts, kind: "ask", text: `asked: ${opWords(x.op, x.params)}` }); break;
+        case "page": d.markers.push({ ts: e.ts, kind: x.kind === "fyi" ? "fyi" : "page", text: `paged: ${PAGE_KINDS[x.kind] || x.kind}` }); break;
+        case "decision": d.lastDecision = e; break;
+        case "model_call":
+          d.modelCalls += 1;
+          d.lastModel = e;
+          if (typeof x.incident_cost_usd === "number") d.cost = x.incident_cost_usd;
+          break;
+        case "hypothesis": if (x.id !== undefined) d.hypos.set(String(x.id), e); else d.hypos.set(`#${e.seq}`, e); break;
+        case "proposal": d.proposal = e; break;
+        case "checker": d.checker = e; break;
+        default: break;
+      }
+    }
+    d.activity = activity;
+    if (d.onset === null && ev.length) d.onset = ev[0].ts;
+    const o = d.outcome;
+    if (d.recovered) {
+      d.state = o === "HOLDING" ? "holding" : "recovered";
+      d.endTs = d.recovered.ts;
+    } else if (o && !OPEN_OUTCOMES.has(o)) {
+      d.state = { KILLED: "killed", HANDOVER: "handover", NO_ACTION: "noaction", RESOLVED: "recovered" }[o] || "handover";
+      d.endTs = d.outcomeEv.ts;
+    } else if (d.reset) {
+      d.state = "reset"; d.endTs = d.reset.ts;
+    } else if (d.killed) {
+      d.state = "killed"; d.endTs = d.killed.ts;
+    } else if (o === "WAITING" && !d.answered) {
+      d.state = "waiting";
+    }
+    // the outcome to show next to the incident: a WAITING that was answered is history, not the state
+    d.shownOutcome = o === "WAITING" && d.answered ? null : o;
+    // Open until an outcome that closes it (WAITING and HOLDING keep it open), or a harness reset.
+    d.open = !((o && !OPEN_OUTCOMES.has(o)) || d.reset);
+    if (!ev.length && r.summary && r.summary.phase === "closed") d.open = false;
+    r.d = d;
+    return d;
+  }
+
+  function currentHypothesis(d) {
+    if (!d || !d.hypos.size) return null;
+    const all = [...d.hypos.values()].sort((a, b) => a.seq - b.seq);
+    const standing = all.filter((e) => String((e.data || {}).label || "").toUpperCase() !== "RULED OUT");
+    const pick = (standing.length ? standing : all).reduce((best, e) => {
+      const c = Number((e.data || {}).confidence);
+      const bc = best ? Number((best.data || {}).confidence) : -1;
+      return !best || (isFinite(c) ? c : 0) >= (isFinite(bc) ? bc : 0) ? e : best;
+    }, null);
+    return { main: pick, others: all.filter((e) => e !== pick) };
+  }
+
+  // Which incident the dial shows: the one the person opened, else an open one, else a recent one.
+  function pickShown() {
+    if (S.pinned && S.incidents.has(S.pinned)) return S.pinned;
+    let open = null, recent = null;
+    for (const r of S.incidents.values()) {
+      const phaseOpen = r.summary && r.summary.phase && r.summary.phase !== "closed";
+      const isOpen = r.d ? r.d.open : phaseOpen;
+      if (isOpen && (r.events.length || phaseOpen)) {
+        if (!open || r.id > open.id) open = r;
+      } else if (r.d && r.d.endTs && nowS() - r.d.endTs < RECENT_S) {
+        if (!recent || r.id > recent.id) recent = r;
+      }
+    }
+    return open ? open.id : recent ? recent.id : null;
+  }
+
+  let listTimer = null;
+  function refreshListSoon(ms) {
+    clearTimeout(listTimer);
+    listTimer = setTimeout(loadList, ms === undefined ? 600 : ms);
+  }
+
+  function onIncidentChanged(r, ev, reloaded) {
+    if (ev && ev.type === "incident_opened") {
+      if (S.pinned && S.pinned !== r.id) {
+        S.pinned = null;
+        flash(`New incident ${r.id}: showing it live.`);
+      }
+      announce(`New incident: ${(r.d && r.d.alerts.join(", ")) || r.id}. The clock is running.`);
+      refreshListSoon();
+    }
+    if (ev) {
+      const x = ev.data || {};
+      if (ev.type === "op_result") announce(`Clockbot ran: ${opWords(x.op, x.params)}, ${x.status || "no status"}.`);
+      if (ev.type === "verify_result") announce(x.status === "RECOVERED" ? "Recovery verified." : `Recovery not verified: ${clip(x.reason, 120)}`);
+      if (ev.type === "outcome") { announce(`Outcome: ${x.outcome}.`); refreshListSoon(); }
+      if (ev.type === "page") announce(`Clockbot paged on-call: ${PAGE_KINDS[x.kind] || x.kind}.`);
+    }
+    const before = S.shown;
+    S.shown = pickShown();
+    if (S.shown !== before || (reloaded && S.shown === r.id)) {
+      renderIncident(true);
+    } else if (S.shown === r.id && ev) {
+      appendEvent(r, ev);
+      renderLogHead();
+    }
+    renderDial();
+    renderChips();
+    updatePastRow(r);
+  }
+
+  async function loadList() {
+    try {
+      const res = await getJSON("/api/incidents");
+      if (!res.ok || !res.body) { S.listErr = res.status === 503 ? `agent unreachable (${detailOf(res.body) || res.status})` : `status ${res.status}`; renderPast(); return; }
+      S.listErr = null;
+      if (res.body.mode) S.mode = res.body.mode;
+      S.list = Array.isArray(res.body.incidents) ? res.body.incidents : [];
+      for (const row of S.list) {
+        if (!row || !row.id) continue;
+        const r = rec(row.id);
+        r.summary = row;
+        if (row.phase && row.phase !== "closed" && !r.loaded && !r.loading) load(row.id);
+      }
+      // the newest incident, so the dial can show one that closed in the last few minutes
+      const newest = S.list[0];
+      if (newest && newest.id && !rec(newest.id).loaded && !rec(newest.id).loading) {
+        const t = idTime(newest.id);
+        if (t && nowS() - t < RECENT_S + 3600) load(newest.id);
+      }
+      renderPast();
+      S.shown = pickShown();
+      renderIncident(true);
+      renderDial();
+    } catch (e) {
+      S.listErr = "dashboard unreachable";
+      renderPast();
+    }
+  }
+
+  // ---- the stream -----------------------------------------------------------------------------------------
+  function connect() {
+    clearTimeout(S.stream.timer);
+    if (S.stream.es) { S.stream.es.close(); S.stream.es = null; }
+    S.stream.state = "connecting";
+    renderChips();
+    let es;
+    try { es = new EventSource("/api/stream"); } catch (e) { return reconnect("could not open the stream"); }
+    S.stream.es = es;
+    es.addEventListener("hello", (m) => {
+      S.stream.state = "live"; S.stream.wait = 1000; S.stream.reason = "";
+      const data = parse(m.data);
+      if (data) {
+        if (data.mode) S.mode = data.mode;
+        for (const sum of data.incidents || []) {
+          if (!sum || !sum.id) continue;
+          const r = rec(sum.id);
+          r.summary = sum;
+          if (sum.phase !== "closed") load(sum.id);   // catch up on what we missed while away
+        }
+      }
+      renderChips();
+    });
+    es.addEventListener("audit", (m) => {
+      const data = parse(m.data);
+      if (data) onAudit(data.incident, data.event);
+    });
+    es.addEventListener("resync", (m) => {
+      const data = parse(m.data) || {};
+      reconnect(`resync: ${clip(data.reason || "the agent asked", 80)}`);
+    });
+    es.addEventListener("agent_down", (m) => {
+      const data = parse(m.data) || {};
+      reconnect(`agent down (${clip(data.reason || "no reason", 60)})`);
+    });
+    es.onerror = () => { if (S.stream.es === es) reconnect("stream dropped"); };
+  }
+  function reconnect(reason) {
+    if (S.stream.es) { S.stream.es.close(); S.stream.es = null; }
+    S.stream.state = reason.startsWith("agent down") ? "down" : "retry";
+    S.stream.reason = reason;
+    const wait = S.stream.wait;
+    S.stream.wait = Math.min(15000, wait * 2);
+    S.stream.retryAt = Date.now() + wait;
+    renderChips();
+    refreshListSoon(0);
+    for (const r of S.incidents.values()) if (r.d && r.d.open) { r.loaded = false; load(r.id); }
+    clearTimeout(S.stream.timer);
+    S.stream.timer = setTimeout(connect, wait);
+  }
+  function parse(s) { try { return JSON.parse(s); } catch (e) { return null; } }
+
+  // ---- status poll ----------------------------------------------------------------------------------------
+  async function pollStatus() {
+    const t0 = Date.now();
+    try {
+      const res = await getJSON(`/api/status?range_s=${RANGE_S}`, { timeout: 6000 });
+      const t1 = Date.now();
+      if (!res.ok || !res.body) throw new Error(`status ${res.status}`);
+      S.status = res.body;
+      S.statusErr = null;
+      S.statusAt = t1;
+      const at = res.body.summary && res.body.summary.at;
+      if (typeof at === "number" && t1 - t0 < 1500) {   // the ops API's clock, for the incident clock
+        S.skews.push(at - (t0 + t1) / 2000);
+        if (S.skews.length > 7) S.skews.shift();
+        const sorted = S.skews.slice().sort((a, b) => a - b);
+        const med = sorted[Math.floor(sorted.length / 2)];
+        S.skew = Math.abs(med) > 0.5 ? med : 0;
+      }
+      if (res.body.agent && res.body.agent.mode) S.mode = res.body.agent.mode;
+    } catch (e) {
+      S.statusErr = e && e.name === "AbortError" ? "the dashboard did not answer in 6 s" : "the dashboard API is unreachable";
+    }
+    renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages();
+    setTimeout(pollStatus, STATUS_EVERY_MS);
+  }
+
+  // ---- header ---------------------------------------------------------------------------------------------
+  function chip(label, value, tone, title) {
+    return h("li", { class: `chip ${tone || ""}`, title: title || null },
+      h("span", { class: "chip-label", text: label }), h("span", { class: "chip-value", text: value }));
+  }
+  function renderChips() {
+    const ul = $("chips");
+    const st = S.status || {};
+    const errs = st.errors || {};
+    const items = [];
+    const mode = S.mode || (st.agent && st.agent.mode);
+    if (errs.agent) items.push(chip("Agent", "unreachable", "bad", `agent: ${errs.agent}`));
+    else if (mode) items.push(chip("Agent", mode, MODES[mode] && MODES[mode].startsWith("product") ? "ok" : "warn", MODES[mode] || "a mode this page does not know"));
+    else items.push(chip("Agent", "...", "", "waiting for the first answer"));
+    const lock = st.state && st.state.lockdown;
+    if (errs.state) items.push(chip("Ops API", "no answer", "bad", `state: ${errs.state}`));
+    else if (lock) items.push(chip("Ops API", lock.locked ? "LOCKED" : "unlocked", lock.locked ? "bad" : "ok", lock.locked ? "kill switch or lockdown on" : "ops can run"));
+    const job = st.state && st.state.running_job;
+    if (job) items.push(chip("Running", job.op || job.job_id, "busy", `${job.job_id}: ${(job.pending || []).length} step(s) to go`));
+    const ss = S.stream;
+    const streamText = ss.state === "live" ? "live" : ss.state === "connecting" ? "connecting" : ss.state === "down" ? "agent down" : "reconnecting";
+    items.push(chip("Stream", streamText, ss.state === "live" ? "ok" : "warn", ss.reason || "the agent's audit events, as they are written"));
+    const shown = S.shown && S.incidents.get(S.shown);
+    if (shown && shown.d && shown.d.modelCalls) {
+      const mc = shown.d.lastModel.data || {};
+      const got = mc.model_returned || mc.model_requested || "model";
+      items.push(chip("Model", mc.purpose ? `${got} · ${mc.purpose}` : got, mc.model_requested && mc.model_returned && mc.model_requested !== mc.model_returned ? "warn" : "",
+        `the model that answered the last call (${shown.d.modelCalls} call${shown.d.modelCalls > 1 ? "s" : ""} this incident)` +
+        (mc.model_requested && mc.model_returned !== mc.model_requested ? `; asked for ${mc.model_requested}` : "")));
+      const c = usd(shown.d.cost);
+      if (c) items.push(chip(shown.d.open ? "Cost so far" : "Incident cost", c, "", `this incident; today: ${usd(mc.day_cost_usd) || "unknown"}`));
+    }
+    const down = Object.keys(errs).filter((k) => k !== "agent" && k !== "state");
+    if (S.statusErr) items.push(chip("Dashboard", "unreachable", "bad", S.statusErr));
+    else if (down.length) items.push(chip("Not answering", down.join(", "), "warn", down.map((k) => `${k}: ${errs[k]}`).join("; ")));
+    ul.replaceChildren(...items);
+  }
+
+  // ---- kill and lockdown ----------------------------------------------------------------------------------
+  function armKill(on) {
+    const btn = $("kill");
+    clearTimeout(S.killTimer);
+    S.killArmedAt = on ? Date.now() : 0;
+    btn.classList.toggle("armed", on);
+    $("kill-word").textContent = on ? "Confirm kill" : "Kill";
+    $("kill-sub").textContent = on ? "click again to stop everything" : "stop every action";
+    $("kill-cancel").hidden = !on;
+    if (on) S.killTimer = setTimeout(() => { armKill(false); $("kill-hint").textContent = ""; }, 6000);
+  }
+  async function onKill() {
+    if (!S.killArmedAt) {
+      armKill(true);
+      $("kill-hint").textContent = "Confirm within 6 s. No token needed.";
+      return;
+    }
+    if (Date.now() - S.killArmedAt < 350) return;          // a double-click is not a confirmation
+    armKill(false);
+    const btn = $("kill");
+    btn.disabled = true;
+    $("kill-word").textContent = "Killing";
+    $("kill-hint").textContent = "Pressing the kill switch...";
+    try {
+      const res = await post("/api/kill", {});
+      if (res.ok) {
+        const n = res.body && res.body.cancelled;
+        $("kill-hint").textContent = `Kill switch on at ${utc(res.body && res.body.at, true)}.` + (n ? ` Cancelled ${str(n)}.` : "");
+        announce("Kill switch on. The ops API is locked.");
+      } else {
+        $("kill-hint").textContent = `Kill failed: ${detailOf(res.body) || "status " + res.status}. Try again.`;
+      }
+    } catch (e) {
+      $("kill-hint").textContent = "Kill failed: the dashboard did not answer. Try again.";
+    }
+    btn.disabled = false;
+    $("kill-word").textContent = "Kill";
+    pollNow();
+  }
+  let pollNowTimer = null;
+  function pollNow() {
+    clearTimeout(pollNowTimer);
+    pollNowTimer = setTimeout(async () => {
+      try {
+        const res = await getJSON(`/api/status?range_s=${RANGE_S}`);
+        if (res.ok && res.body) { S.status = res.body; S.statusErr = null; }
+      } catch (e) { /* the regular poll reports it */ }
+      renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages();
+    }, 150);
+  }
+
+  function renderLock() {
+    const st = S.status;
+    const lock = st && st.state && st.state.lockdown;
+    const bar = $("lockbar");
+    const locked = !!(lock && lock.locked);
+    bar.hidden = !locked;
+    document.body.classList.toggle("is-locked", locked);
+    if (!locked) return;
+    const parts = [];
+    parts.push(`${lock.reason === "kill button" ? "The kill switch was pressed" : "Locked"}`);
+    if (lock.by) parts.push(` by ${lock.by}`);
+    if (typeof lock.at === "number") parts.push(` at ${utc(lock.at, true)} (${ago(nowS() - lock.at)})`);
+    if (lock.reason && lock.reason !== "kill button") parts.push(`: ${lock.reason}`);
+    parts.push(". No op can run and every pending approval was denied. A human unlocks it with the approval token.");
+    $("lock-detail").textContent = parts.join("");
+  }
+  async function onUnlock() {
+    const msg = $("lock-msg");
+    syncToken($("unlock-token").value);
+    if (!S.token) { msg.textContent = "Type the approval token first."; $("unlock-token").focus(); return; }
+    $("unlock").disabled = true;
+    msg.textContent = "Unlocking...";
+    try {
+      const res = await post("/api/unlock", {}, { "X-Approval-Token": S.token });
+      if (res.ok) { msg.textContent = ""; $("kill-hint").textContent = "Unlocked. Clockbot can run ops again."; announce("Unlocked."); }
+      else if (res.status === 401 || res.status === 403) msg.textContent = `Wrong token: the ops API refused it (${res.status}: ${detailOf(res.body) || "no detail"}).`;
+      else msg.textContent = `Unlock failed: ${detailOf(res.body) || "status " + res.status}.`;
+    } catch (e) {
+      msg.textContent = "Unlock failed: the dashboard did not answer.";
+    }
+    $("unlock").disabled = false;
+    pollNow();
+  }
+  function syncToken(v) {
+    S.token = (v || "").trim();
+    for (const id of ["ap-token", "unlock-token"]) if ($(id).value !== v) $(id).value = v;
+  }
+
+  // ---- shop health ----------------------------------------------------------------------------------------
+  const healthEls = {};
+  function buildHealth() {
+    const root = $("health");
+    const head = h("div", { class: "health-head" },
+      h("h2", { class: "label", text: "Shop" }),
+      h("p", { class: "health-live", id: "health-live" }),
+      h("ul", { class: "flags", id: "flags", "aria-label": "Feature flags" }));
+    const row = h("div", { class: "readings" });
+    for (const def of READINGS) {
+      const val = h("span", { class: "r-val" });
+      const verdict = h("span", { class: "r-verdict" });
+      const sub = h("span", { class: "r-sub" });
+      const spark = def.series ? h("span", { class: "r-spark", "aria-hidden": "true" }) : null;
+      const name = h("span", { class: "r-name" });
+      const el = h("div", { class: "reading", role: "group", "aria-label": def.name },
+        h("div", { class: "r-top" }, name, verdict), h("div", { class: "r-mid" }, val, spark), sub);
+      healthEls[def.key] = { el, val, verdict, sub, spark, name };
+      row.append(el);
+    }
+    const err = h("p", { class: "health-err", id: "health-err", hidden: true });
+    root.replaceChildren(head, row, err);
+  }
+  function renderHealth() {
+    const st = S.status;
+    const errs = (st && st.errors) || {};
+    const sum = st && st.summary;
+    const err = $("health-err");
+    if (S.statusErr || !sum) {
+      err.hidden = false;
+      err.textContent = S.statusErr ? `No shop readings: ${S.statusErr}.` :
+        errs.summary ? `No shop readings: the ops API summary did not answer (${errs.summary}).` : "Waiting for the first reading...";
+    } else err.hidden = true;
+    const se = (sum && sum.errors) || {};
+    const active = sum && sum.active;
+    $("health-live").textContent = !sum ? "" : active ? `serving ${active}` : `serving: unknown${se.platform ? ` (${se.platform})` : ""}`;
+    $("health-live").className = `health-live ${active ? "c-" + active : "bad"}`;
+    const flags = $("flags");
+    const fl = sum && sum.flags;
+    if (fl && typeof fl === "object") {
+      const lis = Object.keys(fl).sort().map((k) => {
+        const v = str(fl[k]);
+        const odd = (k === "degraded_mode" && v === "on") || (k === "log_level" && v !== "info") || (k === "recommendations" && v === "off");
+        return h("li", { class: `flag ${odd ? "odd" : ""}`, title: odd ? "not the default" : null }, h("span", { text: k.replace(/_/g, " ") }), " ", h("b", { text: v }));
+      });
+      flags.replaceChildren(...lis);
+    } else flags.replaceChildren(sum ? h("li", { class: "flag bad", text: "flags: no data" }) : "");
+    for (const def of READINGS) {
+      const E = healthEls[def.key];
+      const v = sum && sum.signals ? sum.signals[def.key] : undefined;
+      const text = fmtValue(v, def.fmt);
+      const nameKids = [h("span", { class: "r-full", text: def.name }), h("span", { class: "r-short", text: def.short || def.name })];
+      if (def.colored && active) nameKids.push(h("span", { class: "r-color", text: ` · ${active}` }));
+      E.name.replaceChildren(...nameKids);
+      let tone = "", verdict = "";
+      if (text === null) {
+        E.val.textContent = "no data";
+        tone = "nodata";
+        const why = se[def.key] || (def.colored && !active ? "the serving colour is unknown" : sum ? "monitoring returned nothing" : "");
+        E.sub.textContent = why ? clip(why, 70) : "";
+        E.sub.title = why || "";
+      } else {
+        E.val.textContent = text;
+        if (def.fmt === "updown") { tone = v >= 1 ? "good" : "bad"; E.val.textContent = v >= 1 ? "Up" : v <= 0 ? "Down" : text; }
+        const ok = meets(v, def.limit);
+        if (ok !== null) { tone = ok ? "good" : "bad"; verdict = ok ? "ok" : "outside"; }
+        E.sub.textContent = def.limit ? def.limit.text : def.fmt === "updown" ? "payments health" : "share of responses";
+        E.sub.title = "";
+      }
+      E.verdict.textContent = verdict;
+      E.el.className = `reading ${tone}`;
+      if (E.spark) drawSpark(E.spark, sum, def, se);
+    }
+  }
+  function drawSpark(holder, sum, def, se) {
+    const W = 120, H = 30;
+    const pts = sum && sum.series && sum.series[def.key];
+    const serr = se && se[`${def.key} series`];
+    if (!Array.isArray(pts) || !pts.length) {
+      holder.replaceChildren(h("span", { class: "spark-none", text: serr ? "no trend" : "" }));
+      holder.title = serr ? `trend: ${serr}` : "";
+      return;
+    }
+    holder.title = `last ${Math.round(RANGE_S / 60)} min`;
+    const vals = pts.map((p) => (Array.isArray(p) && typeof p[1] === "number" ? p[1] : null));
+    const ts = pts.map((p) => (Array.isArray(p) ? Number(p[0]) : NaN));
+    const nums = vals.filter((v) => v !== null);
+    let lo = Math.min(...nums), hi = Math.max(...nums);
+    if (def.limit) { lo = Math.min(lo, def.limit.v); hi = Math.max(hi, def.limit.v); }
+    if (def.fmt === "pct" && def.key === "client_success_ratio") { hi = Math.max(hi, 1); lo = Math.min(lo, 0.95); }
+    if (def.fmt === "sec") lo = 0;
+    if (!(hi > lo)) { hi = lo + 1; }
+    const t0 = ts[0], t1 = ts[ts.length - 1] || t0 + 1;
+    const x = (t) => ((t - t0) / Math.max(1, t1 - t0)) * (W - 4) + 2;
+    const y = (v) => H - 3 - ((v - lo) / (hi - lo)) * (H - 6);
+    const svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "spark" });
+    if (def.limit) svg.append(sv("line", { x1: 0, x2: W, y1: y(def.limit.v), y2: y(def.limit.v), class: "spark-limit" }));
+    let seg = [];
+    const segs = [];
+    vals.forEach((v, i) => {
+      if (v === null || !isFinite(ts[i])) { if (seg.length) segs.push(seg); seg = []; return; }
+      seg.push(`${x(ts[i]).toFixed(1)},${y(v).toFixed(1)}`);
+    });
+    if (seg.length) segs.push(seg);
+    for (const s of segs) {
+      if (s.length === 1) { const [px, py] = s[0].split(","); svg.append(sv("circle", { cx: px, cy: py, r: 1.4, class: "spark-dot" })); }
+      else svg.append(sv("polyline", { points: s.join(" "), class: "spark-line" }));
+    }
+    const lastI = vals.map((v, i) => (v === null ? -1 : i)).filter((i) => i >= 0).pop();
+    if (lastI !== undefined) svg.append(sv("circle", { cx: x(ts[lastI]).toFixed(1), cy: y(vals[lastI]).toFixed(1), r: 2, class: "spark-end" }));
+    holder.replaceChildren(svg);
+  }
+
+  // ---- the dial -------------------------------------------------------------------------------------------
+  const dialEls = { blocks: [], markers: null, svg: null };
+  function buildDial() {
+    const svg = sv("svg", { viewBox: "-4 -4 72 72", class: "dial-svg", role: "img", "aria-labelledby": "dial-label" });
+    const defs = sv("defs", null,
+      sv("filter", { id: "glow", filterUnits: "userSpaceOnUse", x: "-16", y: "-16", width: "96", height: "96" },
+        sv("feGaussianBlur", { stdDeviation: "1.5", result: "b" }),
+        sv("feMerge", null, sv("feMergeNode", { in: "b" }), sv("feMergeNode", { in: "b" }), sv("feMergeNode", { in: "SourceGraphic" }))),
+      sv("filter", { id: "soft", filterUnits: "userSpaceOnUse", x: "-16", y: "-16", width: "96", height: "96" },
+        sv("feGaussianBlur", { stdDeviation: "1.1", result: "b" }),
+        sv("feMerge", null, sv("feMergeNode", { in: "b" }), sv("feMergeNode", { in: "SourceGraphic" }))),
+      sv("radialGradient", { id: "face", cx: "50%", cy: "50%", r: "50%" },
+        sv("stop", { offset: "0%", "stop-color": "#0E1430" }), sv("stop", { offset: "100%", "stop-color": "#070A16" })));
+    svg.append(sv("title", { id: "dial-label", text: "Incident clock" }), defs);
+    svg.append(sv("circle", { cx: 32, cy: 32, r: 16.2, fill: "url(#face)", class: "face" }));
+    svg.append(sv("circle", { cx: 32, cy: 32, r: 31.2, class: "bezel" }));
+    for (let i = 0; i < 12; i++) {
+      const rot = `rotate(${i * 30} 32 32)`;
+      const base = sv("rect", { x: 29.4, y: 3.6, width: 5.2, height: 11.4, transform: rot, class: "blk-base" });
+      const fill = sv("rect", { x: 29.4, y: 15, width: 5.2, height: 0, transform: rot, class: "blk-fill" });
+      const over = sv("rect", { x: 29.4, y: 15, width: 5.2, height: 0, transform: rot, class: "blk-over" });
+      const stop = sv("rect", { x: 29.4, y: 3.6, width: 5.2, height: 11.4, transform: rot, class: "blk-stop", visibility: "hidden" });
+      svg.append(base, fill, over, stop);
+      dialEls.blocks.push({ base, fill, over, stop });
+    }
+    dialEls.markers = sv("g", { class: "markers" });
+    svg.append(dialEls.markers);
+    dialEls.svg = svg;
+    const center = h("div", { class: "dial-center", "aria-hidden": "true" },
+      h("span", { class: "dc-top", id: "dc-top" }), h("span", { class: "dc-time", id: "dc-time" }),
+      h("span", { class: "dc-word", id: "dc-word" }), h("span", { class: "dc-sub", id: "dc-sub" }));
+    $("dial").replaceChildren(svg, center);
+  }
+  function setBlock(rect, frac, color, opacity) {
+    const f = Math.max(0, Math.min(1, frac));
+    rect.setAttribute("y", (15 - 11.4 * f).toFixed(3));
+    rect.setAttribute("height", (11.4 * f).toFixed(3));
+    rect.setAttribute("fill", color || "none");
+    rect.setAttribute("opacity", String(opacity === undefined ? 1 : opacity));
+  }
+  const RAMP = [1, 0.88, 0.64, 0.42];  // the logo's ramp: the newest block brightest
+  function rampOpacity(age) { return RAMP[Math.min(age, 3)]; }
+
+  let lastDialKey = "";
+  function renderDial() {
+    if (!dialEls.svg) return;
+    const r = S.shown && S.incidents.get(S.shown);
+    const d = r && r.d && r.events.length ? r.d : null;
+    const wrap = $("dial");
+    const top = $("dc-top"), time = $("dc-time"), word = $("dc-word"), sub = $("dc-sub");
+    let state = "idle", elapsed = 0, ended = false;
+    if (d && d.onset) {
+      const end = d.endTs !== null ? d.endTs : nowS();
+      elapsed = Math.max(0, end - d.onset);
+      ended = d.endTs !== null;
+      state = d.state;
+    }
+    const over = elapsed >= TARGET_S;
+    const cur = Math.floor(elapsed / BLOCK_S);              // the block the clock is in (0-based, can pass 11)
+    const frac = (elapsed % BLOCK_S) / BLOCK_S;
+    const stopColors = { recovered: "#6EE7A8", holding: "#6EE7A8", killed: "#FF4D5E", handover: "#E6E9F5", noaction: "#9AAEFF", reset: "#6F7AA3" };
+    for (let i = 0; i < 12; i++) {
+      const b = dialEls.blocks[i];
+      b.stop.setAttribute("visibility", "hidden");
+      b.stop.removeAttribute("filter");
+      b.stop.setAttribute("class", "blk-stop");
+      if (state === "idle") { setBlock(b.fill, 0); setBlock(b.over, 0); b.base.setAttribute("class", "blk-base idle"); continue; }
+      b.base.setAttribute("class", "blk-base");
+      // lap one, in blue
+      let f1 = 0, age1 = 0;
+      if (cur >= 12 || i < cur) { f1 = 1; age1 = over ? 3 : cur - i; }
+      else if (i === cur) { f1 = ended ? 1 : frac; age1 = 0; }
+      setBlock(b.fill, f1, "#3354FF", f1 ? rampOpacity(age1) : 0);
+      // overtime laps, in amber, over the blue
+      let f2 = 0, age2 = 0;
+      if (over) {
+        const oc = cur - 12;
+        if (oc >= 12 || i < oc) { f2 = 1; age2 = oc >= 12 ? 3 : oc - i; }
+        else if (i === oc) { f2 = ended ? 1 : frac; age2 = 0; }
+      }
+      setBlock(b.over, f2, "#FFB547", f2 ? 0.45 + 0.55 * (rampOpacity(age2) - 0.42) / 0.58 : 0);
+    }
+    const blockNo = cur % 12;
+    if (state !== "idle" && ended) {
+      const b = dialEls.blocks[blockNo];
+      const col = stopColors[state] || "#E6E9F5";
+      setBlock(b.fill, 0); setBlock(b.over, 0);
+      b.stop.setAttribute("visibility", "visible");
+      b.stop.setAttribute("fill", state === "handover" ? "none" : col);
+      b.stop.setAttribute("class", `blk-stop s-${state}`);
+      if (state === "recovered" || state === "holding" || state === "killed") b.stop.setAttribute("filter", "url(#glow)");
+    } else if (state !== "idle") {
+      const b = dialEls.blocks[blockNo];
+      b.stop.setAttribute("visibility", "hidden");
+      (over ? b.over : b.fill).setAttribute("class", over ? "blk-over live" : "blk-fill live");
+      for (let i = 0; i < 12; i++) if (i !== blockNo) { dialEls.blocks[i].fill.setAttribute("class", "blk-fill"); dialEls.blocks[i].over.setAttribute("class", "blk-over"); }
+    }
+    if (state === "idle" || ended) for (const b of dialEls.blocks) { b.fill.setAttribute("class", "blk-fill"); b.over.setAttribute("class", "blk-over"); }
+
+    // event marks round the outside, at the time they happened
+    const mkey = d ? `${r.id}:${d.markers.length}` : "none";
+    if (mkey !== lastDialKey) {
+      lastDialKey = mkey;
+      const marks = [];
+      if (d) for (const m of d.markers) {
+        const t = m.ts - d.onset;
+        if (!isFinite(t) || t < 0) continue;
+        const a = ((t % TARGET_S) / TARGET_S) * 2 * Math.PI;
+        const cx = 32 + 31.2 * Math.sin(a), cy = 32 - 31.2 * Math.cos(a);
+        marks.push(sv("circle", { cx: cx.toFixed(2), cy: cy.toFixed(2), r: 1.15, class: `mark m-${m.kind}` },
+          sv("title", { text: `+${dur(t)} ${m.text}` })));
+      }
+      dialEls.markers.replaceChildren(...marks);
+    }
+
+    // the words in the middle: colour is never the only signal
+    wrap.className = `dial st-${state}${over && !ended ? " over" : ""}${over ? " has-over" : ""}`;
+    if (state === "idle") {
+      top.textContent = "on call";
+      time.textContent = utc(nowS()).slice(0, 5);
+      word.textContent = "All quiet";
+      sub.textContent = "UTC · no open incident";
+    } else {
+      top.textContent = ended ? (state === "recovered" || state === "holding" ? "alert to verified" : "alert to stop") : "since the alert";
+      time.textContent = dur(elapsed);
+      const words = { running: over ? "Overtime" : d.activity || "Working", waiting: "Waiting for you", recovered: "Recovered", holding: "Recovered",
+                      killed: "Killed", handover: "Handed over", noaction: "No action needed", reset: "Reset" };
+      word.textContent = words[state] || state;
+      if (over) sub.textContent = `+${dur(elapsed - TARGET_S)} over 2:00`;
+      else if (ended) sub.textContent = state === "recovered" || state === "holding" ? `${dur(TARGET_S - elapsed)} inside 2:00` : "target 2:00";
+      else sub.textContent = `${dur(TARGET_S - elapsed)} left of 2:00`;
+    }
+    // the accessible name moves in 10 s steps (one block), not every second
+    const coarse = ended ? elapsed : Math.floor(elapsed / BLOCK_S) * BLOCK_S;
+    const label = state === "idle" ? "Incident clock: no open incident." :
+      `Incident clock: ${ended ? "" : "about "}${dur(coarse)} since the alert, ${word.textContent}, ${Math.min(cur, 11) + 1} of 12 blocks${over ? `, ${dur(coarse - TARGET_S)} over the 2 minute target` : ""}.`;
+    const t = $("dial-label");
+    if (t.textContent !== label) t.textContent = label;
+    renderReadout(r, d, state, elapsed);
+  }
+
+  let readoutKey = "";
+  function renderReadout(r, d, state, elapsed) {
+    const box = $("readout");
+    const key = r && d ? `${r.id}|${r.events.length}|${state}|${d.alerts.join()}|${S.pinned}|${r.summary && r.summary.step}|${S.lastBreak && S.lastBreak.run_id}` : `idle|${S.list.length}|${lastClosedKey()}`;
+    if (key === readoutKey) return;
+    readoutKey = key;
+    if (!r || !d) {
+      const last = lastClosed();
+      put(box,
+        h("p", { class: "ro-title", text: "Nothing is on fire." }),
+        h("p", { class: "ro-line", text: "When an alert fires, the clock starts at twelve and fills one block every 10 s until Clockbot verifies the shop has recovered." }),
+        last ? h("p", { class: "ro-line dim" }, "Last: ", h("button", { type: "button", class: "linkish", onclick: () => openIncident(last.id), text: `${(last.d.alerts || []).join(", ") || last.id}` }),
+          ` · ${outcomeWord(last.d)} · ${ago(nowS() - (last.d.endTs || last.d.onset))}`) : null);
+      return;
+    }
+    const kids = [];
+    kids.push(h("p", { class: "ro-title" }, d.alerts.length ? d.alerts.join(" + ") : "Unknown alert"));
+    const meta = [h("span", { class: "mono", text: r.id })];
+    if (d.mode && d.mode !== "RULES") meta.push(h("span", { class: `tag ${d.mode === "LIVE" ? "t-live" : "t-warn"}`, text: d.mode }));
+    if (r.summary && r.summary.phase && d.open) meta.push(h("span", { class: "tag", text: r.summary.step ? `${r.summary.phase} · ${r.summary.step}` : r.summary.phase }));
+    if (!d.open) meta.push(h("span", { class: "tag", text: "closed" }));
+    kids.push(h("p", { class: "ro-meta" }, meta));
+    const lines = [d.onsetFromAlert ? `Clock started when the alert began, ${utc(d.onset, true)}.`
+                                    : `Clock started when the incident opened, ${utc(d.onset, true)} (the alert gave no start time).`];
+    const lb = S.lastBreak;
+    if (lb && typeof lb.injected_at === "number" && d.onset - lb.injected_at > 0 && d.onset - lb.injected_at < 300) {
+      lines.push(`The fault (${lb.template}) went in ${Math.round(d.onset - lb.injected_at)} s before that.`);
+    }
+    kids.push(rail(r, d));
+    kids.push(h("p", { class: "ro-line dim", text: lines.join(" ") }));
+    if (S.pinned) kids.push(h("p", { class: "ro-line" }, h("button", { type: "button", class: "btn ghost small", onclick: backToLive, text: "Back to live" })));
+    box.replaceChildren(...kids);
+  }
+  // Where the incident is, in five stages, each with the time it was reached (from the audit log).
+  function rail(r, d) {
+    const ev = r.events;
+    const first = (pred) => ev.find(pred);
+    const diag = first((e) => e.type === "decision" || e.type === "hypothesis");
+    const fix = first((e) => e.type === "op_result" && (e.data || {}).status === "done");
+    const tried = first((e) => e.type === "op_result");
+    const ask = first((e) => e.type === "approval_requested");
+    const end = d.recovered || d.outcomeEv;
+    const fin = d.recovered ? "good" : d.state === "killed" ? "bad" : d.state === "noaction" ? "done" : d.outcomeEv && !d.open ? "warn" : "";
+    const stages = [
+      { k: "Alert", e: d.opened, t: d.onset },
+      { k: "Opened", e: d.opened },
+      { k: "Diagnosed", e: diag },
+      { k: fix ? "Fix ran" : ask && !tried ? "Asked" : tried ? "Fix failed" : d.state === "noaction" ? "No fix" : "Fix", e: fix || tried || ask, tone: !fix && tried ? "warn" : "" },
+      { k: d.recovered ? "Verified" : d.state === "killed" ? "Killed" : d.state === "handover" ? "Handed over" : d.state === "noaction" ? "Closed" : d.state === "holding" ? "Verified" : "Verified", e: end && (d.recovered || !d.open) ? end : null, tone: fin },
+    ];
+    let reachedNow = false;
+    return h("ol", { class: "rail", "aria-label": "Stages" }, stages.map((s, i) => {
+      const at = s.t !== undefined ? s.t : s.e ? s.e.ts : null;
+      const reached = at !== null && at !== undefined;
+      let cls = reached ? (s.tone || "done") : "";
+      if (!reached && !reachedNow && d.open) { cls = "now"; reachedNow = true; }
+      return h("li", { class: cls },
+        h("span", { class: "rail-bar" }),
+        h("span", { class: "rail-k", text: s.k }),
+        h("span", { class: "rail-t", text: reached ? `+${dur(at - d.onset)}` : i === 4 && d.open ? "..." : "-" }));
+    }));
+  }
+  function lastClosed() {
+    let best = null;
+    for (const r of S.incidents.values()) if (r.d && r.events.length && !r.d.open && (!best || r.id > best.id)) best = r;
+    return best;
+  }
+  function lastClosedKey() { const l = lastClosed(); return l ? `${l.id}:${l.d.state}` : ""; }
+  function outcomeWord(d) {
+    if (!d) return "";
+    if (d.state === "recovered") return `recovered in ${dur(d.endTs - d.onset)}`;
+    if (d.state === "holding") return `recovered in ${dur(d.endTs - d.onset)}, holding`;
+    return { killed: "killed", handover: "handed over", noaction: "no action needed", reset: "reset", waiting: "waiting for a decision", running: "open" }[d.state] || d.state;
+  }
+
+  // ---- the timeline ---------------------------------------------------------------------------------------
+  const VERB_TONE = {
+    SAW: "t-saw", READ: "t-read", CHECKED: "t-read", DECIDED: "t-think", THINKS: "t-think", PROPOSED: "t-think",
+    LOOKED: "t-read", MODEL: "t-model", ESCALATED: "t-warn", CHECKER: "t-think", ASKED: "t-warn", ANSWER: "t-warn",
+    RAN: "t-ran", REFUSED: "t-warn", VERIFIED: "t-good", UNVERIFIED: "t-warn", OUTCOME: "t-out", PAGED: "t-warn",
+    HOLDING: "t-good", KILLED: "t-bad", LIMIT: "t-warn", ERROR: "t-bad", RESET: "t-dim", EVENT: "t-dim",
+  };
+  function label(text, cls) { return h("span", { class: `badge ${cls || ""}`, text }); }
+  function strengthClass(l) {
+    const u = String(l || "").toUpperCase();
+    return u === "CONFIRMED" ? "b-good" : u === "RULED OUT" ? "b-dim" : u === "ONE SOURCE" ? "b-blue" : "b-warn";
+  }
+  function quote(text) { return h("q", { class: "untrusted", text: clip(text, 400) }); }
+  function readsLine(reads) {
+    return (reads || []).map((x) => {
+      const name = QUERY_NAMES[x.query] || x.query;
+      const v = x.value === null || x.value === undefined ? "no data" : typeof x.value === "number" ? +x.value.toFixed(4) : str(x.value);
+      return `${name} ${v} (needs ${x.op} ${x.threshold}): ${x.state === "pass" ? "pass" : x.state === "fail" ? "FAIL" : "unknown"}`;
+    }).join(" · ");
+  }
+  function checksList(checks) {
+    if (!Array.isArray(checks) || !checks.length) return null;
+    return h("ul", { class: "checks" }, checks.map((c) => {
+      const st = c.state === "met" ? "met" : c.state === "not_met" ? "not met" : c.state === "gated" ? "held by a limit" : c.state === "not_checked" ? "not checked" : str(c.state);
+      return h("li", { class: `ck ck-${String(c.state || "").replace(/[^a-z_]/g, "")}` },
+        h("span", { class: "ck-state", text: st }), " ", h("span", { text: c.detail || c.name }),
+        c.source ? h("span", { class: "ck-src", text: ` · ${c.source}` }) : null);
+    }));
+  }
+  function kv(pairs) {
+    return h("dl", { class: "kv" }, pairs.filter((p) => p && p[1] !== undefined && p[1] !== null && p[1] !== "").map(([k, v]) => [h("dt", { text: k }), h("dd", {}, v instanceof Node ? v : str(v))]));
+  }
+
+  // A sentence for each audit event, from its fields. Unknown types fall back to their name and raw data.
+  function describe(e, d) {
+    const x = e.data || {};
+    const out = { verb: "EVENT", title: e.type, sub: "", more: null, compact: false, tone: "" };
+    switch (e.type) {
+      case "incident_opened": {
+        const a = (x.alerts || [])[0] || {};
+        out.verb = "SAW";
+        out.title = `${(x.alerts || []).map((y) => y.alertname).filter(Boolean).join(", ") || "An alert"} fired. Incident opened.`;
+        const lab = a.labels || {};
+        out.sub = [x.onset_ts ? `alert began ${utc(x.onset_ts, true)}` : null, lab.severity ? `severity ${lab.severity}` : null,
+                   lab.service ? `service ${lab.service}` : null, x.mode ? `mode ${x.mode}` : null].filter(Boolean).join(" · ");
+        out.more = () => kv((x.alerts || []).map((y) => [y.alertname || "alert", `${y.status || ""} since ${y.starts_at || "?"} · labels ${str(y.labels)}`]));
+        break;
+      }
+      case "alert_attached":
+        out.verb = "SAW"; out.title = `Another alert joined: ${(x.alerts || []).map((y) => y.alertname).join(", ")}.`; break;
+      case "alert_refired":
+        out.verb = "SAW"; out.title = `${x.alertname || "The alert"} fired again.`; break;
+      case "resolved_alert":
+        out.verb = "SAW"; out.title = `${x.alertname || "An alert"} stopped firing.`;
+        out.sub = "A cleared alert is not recovery: the recovery checks decide."; out.compact = true; break;
+      case "evidence": {
+        const items = x.items || [];
+        const src = [...new Set(items.map((i) => i.source))];
+        const untrusted = items.filter((i) => i.trust === "UNTRUSTED").length;
+        const failed = items.filter((i) => i.status === "failed");
+        const empty = items.filter((i) => i.status === "empty").length;
+        out.verb = "READ";
+        out.title = x.fresh_after_fix ? `Read fresh evidence after the fix: ${items.length} items.` : `Read the evidence: ${items.length} items from ${src.length} sources.`;
+        out.sub = [src.join(", "), untrusted ? `${untrusted} untrusted, kept apart` : null, failed.length ? `${failed.length} failed` : null, empty ? `${empty} empty` : null].filter(Boolean).join(" · ");
+        if (failed.length) out.tone = "warn";
+        out.compact = true;
+        out.more = () => h("ul", { class: "evid" }, items.map((i) => h("li", { class: `ev-item ${i.trust === "UNTRUSTED" ? "untr" : ""} st-${i.status}` },
+          h("span", { class: "ev-id", text: i.id }), h("span", { class: "ev-src", text: `${i.source} · ${i.title}` }),
+          h("span", { class: "ev-flags", text: [i.trust === "UNTRUSTED" ? "untrusted" : null, i.status !== "ok" ? i.status : null].filter(Boolean).join(" · ") }),
+          i.text ? h("span", { class: "ev-text", text: clip(i.text, 600) }) : null,
+          i.error ? h("span", { class: "ev-err", text: clip(i.error, 200) }) : null)));
+        break;
+      }
+      case "seen_before":
+        out.verb = "READ"; out.title = "Seen before, in the ops log:"; out.sub = clip(x.line, 240); out.compact = true; break;
+      case "start_state":
+        out.verb = "CHECKED";
+        out.title = `Shop at the start: ${x.state === "pass" ? "inside the recovery checks" : x.state === "fail" ? "failing a recovery check" : "not fully readable"}.`;
+        out.sub = readsLine(x.reads); out.compact = true;
+        out.more = () => kv((x.reads || []).map((y) => [QUERY_NAMES[y.query] || y.query, `${y.value ?? "no data"} (needs ${y.op} ${y.threshold}) ${y.state}${y.error ? " · " + y.error : ""}`]));
+        break;
+      case "decision": {
+        out.verb = "DECIDED";
+        const c = x.candidate;
+        const outs = x.outcomes || [];
+        const ruled = outs.filter((o) => o.state === "not_met");
+        const held = outs.filter((o) => o.state === "gated");
+        if (x.kind === "ACT" && c) {
+          const recheck = /re-checked/.test(x.reason || "");
+          out.title = recheck ? `Re-checked after the approval: still ${opWords(c.op, c.params)}.` : `Diagnosis: ${c.when || c.key}.`;
+          const met = outs.find((o) => o.key === c.key);
+          out.sub = `Fix: ${opWords(c.op, c.params)}` + (met && met.checks ? ` · ${met.checks.filter((k) => k.state === "met").length} of ${met.checks.length} preconditions met` : "");
+        } else if (x.kind === "NO_ACTION") {
+          out.title = /verifier decides/.test(x.reason || "") ? "No further fix needed: now the recovery checks decide." : `Nothing to fix: ${x.reason || "no fix is met"}.`;
+          if (ruled.length) out.sub = "Ruled out: " + ruled.map((o) => `${opWords(o.op, o.params)} (${(o.checks || []).filter((k) => k.state !== "met" && !["budget", "day_cap"].includes(k.name)).map((k) => k.detail).join("; ") || "not met"})`).join("; ");
+          out.compact = /verifier decides/.test(x.reason || "");
+        } else if (x.kind === "HANDOVER") {
+          out.title = `Hand over to a human: ${x.reason || ""}`; out.tone = "warn";
+        } else {
+          out.title = `${x.kind || "Decision"}: ${x.reason || ""}`;
+        }
+        if (held.length) out.sub += (out.sub ? " · " : "") + "Held back: " + held.map((o) => opWords(o.op, o.params)).join(", ");
+        if (x.impact && x.impact.state) {
+          const im = x.impact;
+          const t = im.state === "none" ? "customers fine" : im.state === "impact" ? "customers affected" : "customer impact unknown";
+          out.sub += (out.sub ? " · " : "") + `${t}${typeof im.success_ratio === "number" ? `: success ${pct(im.success_ratio)}` : ""}${typeof im.checkout_p95_s === "number" ? `, checkout p95 ${im.checkout_p95_s.toFixed(2)} s` : ""}`;
+        }
+        out.more = () => h("div", null, h("p", { class: "more-line", text: x.reason || "" }),
+          outs.map((o) => h("div", { class: "outc" }, h("p", { class: "outc-h" }, h("b", { text: opWords(o.op, o.params) }), ` · ${o.state}${o.would_run ? " · would run" : ""}${o.error ? " · " + o.error : ""}`), checksList(o.checks))));
+        break;
+      }
+      case "op_result": {
+        const w = opWords(x.op, x.params);
+        if (x.status === "done") {
+          out.verb = "RAN"; out.title = `Ran: ${w}.`;
+          const steps = x.steps || [];
+          out.sub = [`done`, x.job_id, steps.length ? `${steps.filter((s) => s.ok).length} of ${steps.length} steps ok` : null, x.http && x.http !== 200 ? `HTTP ${x.http}` : null].filter(Boolean).join(" · ");
+        } else if (x.status === "refused") {
+          out.verb = "REFUSED"; out.title = `The ops API refused: ${w}.`; out.sub = [x.reason, x.detail, x.http ? `HTTP ${x.http}` : null].filter(Boolean).join(" · "); out.tone = "warn";
+        } else {
+          out.verb = "RAN"; out.title = `${w}: ${x.status || "no answer"}.`; out.sub = [x.error, x.detail, x.reason].filter(Boolean).map((s) => clip(s, 200)).join(" · "); out.tone = "warn";
+        }
+        out.more = () => h("div", null,
+          (x.steps || []).length ? h("ol", { class: "steps" }, x.steps.map((s) => h("li", { class: s.ok ? "ok" : "bad" }, h("b", { text: s.step || "step" }), ` ${s.ok ? "ok" : "failed"}`, s.error ? ` · ${clip(s.error, 160)}` : ""))) : null,
+          checksList(x.checks));
+        break;
+      }
+      case "verify_result": {
+        const st = x.status;
+        out.verb = st === "RECOVERED" ? "VERIFIED" : "UNVERIFIED";
+        out.title = st === "RECOVERED" ? `Verified recovery: ${x.reason || ""}.` : st === "UNKNOWN" ? `Could not verify: ${x.reason || ""}.` : `Not recovered: ${x.reason || ""}.`;
+        out.sub = readsLine((x.last || {}).reads) + (typeof x.polls === "number" ? ` · ${x.polls} polls` : "");
+        out.tone = st === "RECOVERED" ? "good" : "warn";
+        out.more = () => h("ol", { class: "steps" }, (x.history || []).map((p) => h("li", { class: p.state === "pass" ? "ok" : "bad" }, h("b", { text: utc(p.at) }), ` ${p.state}: ${readsLine(p.reads)}`)));
+        break;
+      }
+      case "approval_requested":
+        out.verb = "ASKED";
+        out.title = x.approval_id ? `Asked a human: may Clockbot ${opWords(x.op, x.params)}?` : `Could not file the approval request (HTTP ${x.http}).`;
+        out.sub = x.approval_id ? `approval ${x.approval_id}${x.alert ? " · for " + x.alert : ""}` : "";
+        break;
+      case "approval_decided":
+        out.verb = "ANSWER"; out.title = `Answer: ${x.status || "?"}${x.by ? " by " + x.by : ""}.`; out.tone = x.status === "approved" ? "good" : "warn"; break;
+      case "outcome": {
+        out.verb = "OUTCOME";
+        const words = { RESOLVED: "Resolved", HOLDING: "Holding", NO_ACTION: "No action", HANDOVER: "Handed over", KILLED: "Stopped by the kill switch", WAITING: "Waiting for a decision" };
+        out.title = `${words[x.outcome] || x.outcome}: ${x.reason || ""}`;
+        out.tone = x.outcome === "RESOLVED" || x.outcome === "HOLDING" ? "good" : x.outcome === "KILLED" ? "bad" : x.outcome === "NO_ACTION" ? "" : "warn";
+        break;
+      }
+      case "page":
+        out.verb = "PAGED"; out.title = `Paged on-call: ${PAGE_KINDS[x.kind] || x.kind}.`;
+        out.sub = [typeof x.lines === "number" ? `${x.lines} lines` : null, x.status, x.http && x.http !== 200 ? `HTTP ${x.http}` : null].filter(Boolean).join(" · ");
+        out.tone = x.kind === "fyi" ? "" : "warn"; break;
+      case "holding":
+        out.verb = "HOLDING"; out.title = `Holding until ${x.until || "the dependency is back"}.`; break;
+      case "killed":
+        out.verb = "KILLED"; out.title = `Kill switch: ${x.by || "someone"} pressed kill during step ${x.step || "?"}.`; out.tone = "bad"; break;
+      case "cap_hit":
+        out.verb = "LIMIT"; out.title = `Hit the ${x.cap || "?"} cap (${x.detail || ""}) at step ${x.step || "?"}.`; out.tone = "warn"; break;
+      case "error":
+        out.verb = "ERROR"; out.title = `Internal error at ${x.where || "?"}.`; out.sub = clip(x.error, 300); out.tone = "bad"; break;
+      case "reset":
+        out.verb = "RESET"; out.title = `Reset by the evaluation harness during step ${x.step || "?"}.`; out.sub = x.epoch ? `epoch ${x.epoch}` : ""; break;
+      case "restart_recovery":
+        out.verb = "RESET"; out.title = x.note || "Clockbot restarted while this incident was open."; break;
+      case "anchor_failed":
+        out.verb = "ERROR"; out.title = `Could not anchor the audit head in the ops API (HTTP ${x.http}).`; out.tone = "warn"; break;
+      // ---- LIVE mode (the model) ----
+      case "model_call": {
+        const p = { brain: "Model thinking", checker: "Checker model", escalation: "Escalated model" }[x.purpose] || `Model (${x.purpose || "?"})`;
+        out.verb = "MODEL";
+        const got = x.model_returned || x.model_requested || "a model";
+        out.title = `${p}: ${got} answered${x.stop_reason ? ` (${x.stop_reason})` : ""}.`;
+        out.sub = [x.model_requested && x.model_returned && x.model_requested !== x.model_returned ? `asked for ${x.model_requested}` : null,
+          typeof x.input_tokens === "number" ? `${x.input_tokens} in / ${x.output_tokens} out tokens` : null,
+          usd(x.cost_usd) ? `${usd(x.cost_usd)} this call` : null, usd(x.incident_cost_usd) ? `${usd(x.incident_cost_usd)} this incident` : null,
+          usd(x.day_cost_usd) ? `${usd(x.day_cost_usd)} today` : null].filter(Boolean).join(" · ");
+        if (x.model_requested && x.model_returned && x.model_requested !== x.model_returned) out.tone = "warn";
+        out.compact = true;
+        break;
+      }
+      case "hypothesis": {
+        out.verb = "THINKS";
+        out.title = x.text ? clip(x.text, 400) : "(no text)";
+        out.badge = x.label ? label(String(x.label), strengthClass(x.label)) : null;
+        const cites = Array.isArray(x.citations) ? x.citations : [];
+        const missing = cites.filter((c) => !c.found);
+        out.sub = [x.id !== undefined ? `hypothesis ${x.id}` : null, typeof x.confidence === "number" ? `confidence ${Math.round(x.confidence * 100)}%` : null,
+          cites.length ? `${cites.length} citation${cites.length > 1 ? "s" : ""}${missing.length ? `, ${missing.length} NOT found in the evidence` : ", all found in the evidence"}` : "no citations"].filter(Boolean).join(" · ");
+        if (missing.length) out.tone = "warn";
+        if (String(x.label).toUpperCase() === "RULED OUT") out.tone = "dim";
+        out.untrustedTitle = true;
+        out.more = () => citeList(cites);
+        break;
+      }
+      case "tool_call":
+        out.verb = "LOOKED";
+        out.title = `Used ${x.name || "a tool"}${x.input && typeof x.input === "object" ? ` (${clip(Object.entries(x.input).map(([k, v]) => `${k} ${str(v)}`).join(", "), 120)})` : ""}.`;
+        out.sub = x.error ? `error: ${clip(x.error, 200)}` : Array.isArray(x.evidence_ids_added) && x.evidence_ids_added.length ? `added ${x.evidence_ids_added.join(", ")}` : "added no evidence";
+        if (x.error) out.tone = "warn";
+        out.compact = true;
+        break;
+      case "proposal": {
+        out.verb = "PROPOSED";
+        const what = x.kind === "ACT" ? opWords(x.op, x.params) : x.kind === "HANDOVER" ? "hand over to a human" : x.kind === "NO_ACTION" ? "no action" : str(x.kind);
+        out.title = `The model proposes: ${what}.`;
+        const ra = x.rules_answer && typeof x.rules_answer === "object" ? [x.rules_answer.kind, x.rules_answer.op].filter(Boolean).join(" ") : str(x.rules_answer);
+        out.sub = [x.reason ? clip(x.reason, 300) : null, ra ? `rules table: ${ra}` : null,
+          x.agrees_with_rules === true ? "agrees with the rules" : x.agrees_with_rules === false ? "DISAGREES with the rules" : null].filter(Boolean).join(" · ");
+        if (x.agrees_with_rules === false) out.tone = "warn";
+        out.untrustedSub = true;
+        break;
+      }
+      case "escalation":
+        out.verb = "ESCALATED"; out.title = `Escalated to ${x.to || "a bigger model"}.`;
+        out.sub = Array.isArray(x.signals) ? x.signals.map((s) => clip(s, 120)).join(" · ") : str(x.signals); break;
+      case "checker":
+        out.verb = "CHECKER";
+        out.title = `Checker${x.model ? " (" + x.model + ")" : ""} says ${x.verdict === "yes" ? "yes" : x.verdict === "no" ? "NO" : str(x.verdict)}${x.round ? `, round ${x.round}` : ""}.`;
+        out.sub = clip(x.reason, 300); out.tone = x.verdict === "yes" ? "good" : "warn"; out.untrustedSub = true; break;
+      default:
+        out.title = e.type;
+        out.compact = true;
+    }
+    return out;
+  }
+  function citeList(cites) {
+    if (!cites.length) return h("p", { class: "more-line", text: "No citations." });
+    return h("ul", { class: "cites" }, cites.map((c) => h("li", { class: c.found ? "found" : "missing" },
+      h("span", { class: "ev-id", text: str(c.eid) }), h("span", { class: "cite-state", text: c.found ? "found" : "NOT found" }), " ", quote(c.quote))));
+  }
+
+  let rowSeq = 0;
+  function row(e, d) {
+    const info = describe(e, d);
+    const t = d && d.onset ? e.ts - d.onset : null;
+    const li = h("li", { class: `ev ${VERB_TONE[info.verb] || "t-dim"} ${info.compact ? "compact" : ""} ${info.tone ? "tone-" + info.tone : ""}`, "data-seq": e.seq });
+    const time = h("span", { class: "ev-time", title: `${utcDate(e.ts)} ${utc(e.ts, true)} · event ${e.seq}` }, t === null ? utc(e.ts) : `${t < 0 ? "-" : "+"}${dur(Math.abs(t))}`);
+    const verb = h("span", { class: "ev-verb", text: info.verb });
+    const title = h("p", { class: `ev-title ${info.untrustedTitle ? "untrusted-text" : ""}` }, info.badge || null, info.badge ? " " : null, info.title);
+    const body = h("div", { class: "ev-body" }, title, info.sub ? h("p", { class: `ev-sub ${info.untrustedSub ? "untrusted-text" : ""}`, text: info.sub }) : null);
+    const id = `evd-${++rowSeq}`;
+    const panel = h("div", { class: "ev-more", id, hidden: true });
+    const btn = h("button", { type: "button", class: "ev-toggle", "aria-expanded": "false", "aria-controls": id, title: "Show the detail of this event",
+      "aria-label": `Details of event ${e.seq}: ${info.verb.toLowerCase()}${t === null ? "" : ` at plus ${dur(Math.abs(t))}`}` }, "Details");
+    btn.addEventListener("click", () => {
+      const open = btn.getAttribute("aria-expanded") !== "true";
+      btn.setAttribute("aria-expanded", String(open));
+      if (open && !panel.childNodes.length) {
+        if (info.more) { try { panel.append(info.more()); } catch (err) { panel.append(h("p", { class: "more-line", text: "Could not lay out this detail; the raw event is below." })); } }
+        let raw = "";
+        try { raw = JSON.stringify(e.data, null, 2); } catch (err) { raw = String(e.data); }
+        panel.append(h("details", { class: "raw" }, h("summary", { text: `Raw event ${e.seq} (${e.type}) · hash ${String(e.hash || "").slice(0, 12)}` }), h("pre", { text: clip(raw, 40000) })));
+      }
+      panel.hidden = !open;
+    });
+    body.append(btn, panel);
+    li.append(time, verb, body);
+    return li;
+  }
+
+  let shownKey = "";
+  let shownId = null;
+  function renderIncident(force) {
+    const r = S.shown && S.incidents.get(S.shown);
+    const key = r ? `${r.id}:${r.events.length}:${r.chainOk}` : "none";
+    if (!force && key === shownKey) return;
+    shownKey = key;
+    renderLogHead();
+    const ol = $("timeline");
+    if (!r || !r.events.length) {
+      ol.replaceChildren(h("li", { class: "empty" },
+        h("p", { class: "empty-title", text: r && r.loadErr ? `Could not read ${r.id}: ${r.loadErr}.` : r ? "Loading the audit log..." : "No incident right now." }),
+        h("p", { class: "empty-line", text: r ? "" : "Press a Break it button to inject a fault. Each step Clockbot takes shows up here as it writes it to its audit log: what it saw, what it thinks, what it checked, what it ran, and whether the shop recovered." })));
+      return;
+    }
+    const nearBottom = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 80;
+    const keep = ol.scrollTop;
+    ol.replaceChildren(...r.events.map((e) => row(e, r.d)));
+    if (r.report && !r.d.open) ol.append(reportRow(r));
+    if (S.pinned) ol.scrollTop = force && shownId !== r.id ? 0 : keep;   // a past incident reads from the top
+    else if (nearBottom || shownId !== r.id) ol.scrollTop = ol.scrollHeight;
+    shownId = r.id;
+  }
+  function appendEvent(r, ev) {
+    const ol = $("timeline");
+    if (ol.querySelector(".empty") || !ol.querySelector(".ev")) { renderIncident(true); return; }
+    const nearBottom = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 120;
+    const li = row(ev, r.d);
+    li.classList.add("new");
+    ol.append(li);
+    shownKey = `${r.id}:${r.events.length}:${r.chainOk}`;
+    if (nearBottom) ol.scrollTo({ top: ol.scrollHeight, behavior: reduced.matches ? "auto" : "smooth" });
+    if (ev.type === "outcome" && !r.d.open) setTimeout(() => load(r.id), 600);  // fetch the report and the verified chain
+  }
+  function reportRow(r) {
+    const rp = r.report;
+    const times = rp.times && typeof rp.times === "object" ? Object.entries(rp.times) : [];
+    return h("li", { class: "report" },
+      h("p", { class: "label", text: "Report" }),
+      h("p", { class: "rp-state" }, h("b", { text: `${rp.title || ""}: ` }), rp.state_now || ""),
+      rp.need ? h("p", { class: "rp-need", text: rp.need }) : null,
+      times.length ? h("dl", { class: "kv rp-times" }, times.map(([k, v]) => [h("dt", { text: k }), h("dd", { text: str(v) })])) : null,
+      rp.findings && rp.findings.length ? h("details", { class: "raw" }, h("summary", { text: `Findings (${rp.findings.length})` }), h("ul", { class: "plain" }, rp.findings.map((f) => h("li", { text: f })))) : null);
+  }
+  function renderLogHead() {
+    const head = $("log-head");
+    const r = S.shown && S.incidents.get(S.shown);
+    const kids = [h("h2", { class: "label", id: "log-title" }, "Shift log", h("span", { class: "label-note", text: r ? (S.pinned ? "a past incident" : r.d && r.d.open ? "live, as the agent writes it" : "the last incident") : "the agent's audit events, live" }))];
+    if (r && r.d && r.events.length) {
+      const d = r.d;
+      const line = h("div", { class: "lh-row" });
+      line.append(h("span", { class: "lh-alert", text: d.alerts.join(" + ") || r.id }));
+      const out = d.shownOutcome ? h("span", { class: `badge ${{ RESOLVED: "b-good", HOLDING: "b-good", KILLED: "b-bad", NO_ACTION: "b-blue" }[d.shownOutcome] || "b-warn"}`, text: d.shownOutcome }) : h("span", { class: "badge b-blue", text: d.open ? "open" : "closed" });
+      line.append(out);
+      const extra = r.events.length - (r.verifiedCount || 0);
+      if (r.chainOk === true) line.append(h("span", { class: "chain ok", title: "the server re-checked every hash of this incident's audit log when it was read; later events from the stream link to it by hash", text: `audit chain verified (${r.verifiedCount} events${extra > 0 ? `, +${extra} linked live` : ""})` }));
+      else if (r.chainOk === false) line.append(h("span", { class: "chain bad", text: `audit chain broken: ${clip(r.chainReason, 120)}` }));
+      else line.append(h("span", { class: "chain", title: "events from the stream link to each other by hash; the full check runs when the incident is re-read", text: `${r.events.length} events, hash-linked` }));
+      if (r.linkWarn) line.append(h("span", { class: "chain bad", text: `re-read: ${r.linkWarn}` }));
+      kids.push(line);
+      const think = thinking(d);
+      if (think) kids.push(think);
+    }
+    if (S.pinned) kids.push(h("p", { class: "pinned" }, "You are looking at a past incident. ", h("button", { type: "button", class: "btn ghost small", onclick: backToLive, text: "Back to live" })));
+    head.replaceChildren(...kids);
+  }
+  // "What it thinks and why": the model's current hypothesis in LIVE mode, the rules table's pick otherwise.
+  function thinking(d) {
+    const hy = currentHypothesis(d);
+    if (hy && hy.main) {
+      const x = hy.main.data || {};
+      const cites = Array.isArray(x.citations) ? x.citations : [];
+      const missing = cites.filter((c) => !c.found).length;
+      const box = h("div", { class: "think live" },
+        h("p", { class: "think-k" }, "What it thinks ", x.label ? label(String(x.label), strengthClass(x.label)) : null,
+          typeof x.confidence === "number" ? h("span", { class: "think-conf", text: `confidence ${Math.round(x.confidence * 100)}%` }) : null),
+        h("p", { class: "think-text untrusted-text", text: clip(x.text || "", 400) }),
+        cites.length ? h("p", { class: "think-why" }, `Why: ${cites.length} citation${cites.length > 1 ? "s" : ""}`, missing ? h("b", { class: "warn-text", text: `, ${missing} not found in the evidence` }) : ", every quote found in the evidence") : h("p", { class: "think-why warn-text", text: "No citations." }));
+      const ruled = hy.others.filter((e) => String((e.data || {}).label || "").toUpperCase() === "RULED OUT");
+      if (ruled.length) box.append(h("p", { class: "think-why dim" }, "Ruled out: ", ...ruled.map((e, i) => [i ? "; " : "", h("span", { class: "untrusted-text", text: clip((e.data || {}).text, 120) })])));
+      const pr = d.proposal && d.proposal.data;
+      const ck = d.checker && d.checker.data;
+      if (pr || ck) box.append(h("p", { class: "think-why" },
+        pr ? `Proposes ${pr.kind === "ACT" ? opWords(pr.op, pr.params) : String(pr.kind || "").toLowerCase().replace("_", " ")}${pr.agrees_with_rules === false ? " (DISAGREES with the rules)" : pr.agrees_with_rules ? " (the rules agree)" : ""}` : "",
+        pr && ck ? " · " : "", ck ? `checker says ${ck.verdict}` : ""));
+      return box;
+    }
+    const dec = d.lastDecision && d.lastDecision.data;
+    if (dec && dec.kind === "ACT" && dec.candidate) {
+      return h("div", { class: "think" }, h("p", { class: "think-k" }, "What it thinks ", label("RULES", "b-blue")),
+        h("p", { class: "think-text", text: dec.candidate.when || dec.reason || "" }),
+        h("p", { class: "think-why", text: `So: ${opWords(dec.candidate.op, dec.candidate.params)}. Every precondition was checked by the ops API on its own telemetry.` }));
+    }
+    return null;
+  }
+
+  // ---- approvals ------------------------------------------------------------------------------------------
+  const apCards = new Map();
+  function renderApprovals() {
+    const list = $("ap-list");
+    const panel = $("approvals");
+    const st = S.status;
+    const errs = (st && st.errors) || {};
+    const pending = (st && Array.isArray(st.approvals)) ? st.approvals : [];
+    panel.classList.toggle("has-pending", pending.length > 0);
+    const seen = new Set();
+    for (const a of pending) {
+      if (!a || !a.id) continue;
+      seen.add(a.id);
+      let c = apCards.get(a.id);
+      if (!c) { c = apCard(a); apCards.set(a.id, c); list.append(c.el); announce(`Clockbot asks for approval: ${a.question || opWords(a.op, a.params)}`); }
+      const left = typeof a.expires_at === "number" ? a.expires_at - nowS() : null;
+      c.timer.textContent = left === null ? "" : left > 0 ? `no answer = denied in ${dur(left)}` : "expired: denied";
+    }
+    for (const [id, c] of apCards) if (!seen.has(id) && !c.keep) { c.el.remove(); apCards.delete(id); }
+    let note = list.querySelector(".ap-none");
+    const msg = errs.approvals ? `Approvals unreadable: the ops API did not answer (${errs.approvals}).` : S.statusErr ? "Approvals unknown: the dashboard is unreachable." : "Nothing is waiting for a decision.";
+    if (!apCards.size) {
+      if (!note) { note = h("p", { class: "ap-none" }); list.append(note); }
+      note.textContent = msg;
+      note.className = `ap-none ${errs.approvals || S.statusErr ? "warn-text" : ""}`;
+    } else if (note) note.remove();
+    $("ap-title").textContent = apCards.size ? `Waiting on you (${pending.length})` : "Waiting on you";
+  }
+  function apCard(a) {
+    const msg = h("p", { class: "ap-msg", role: "status" });
+    const timer = h("span", { class: "ap-timer" });
+    const approve = h("button", { type: "button", class: "btn approve", text: "Approve" });
+    const deny = h("button", { type: "button", class: "btn deny", text: "Deny" });
+    const el = h("article", { class: "ap-card", "aria-label": `Approval ${a.id}` },
+      h("p", { class: "ap-q", text: a.question || `May Clockbot ${opWords(a.op, a.params)}?` }),
+      a.pick ? h("p", { class: "ap-pick", text: a.pick }) : null,
+      h("dl", { class: "kv" },
+        h("dt", { text: "op" }), h("dd", { class: "mono", text: `${a.op} ${str(a.params || {})}` }),
+        h("dt", { text: "incident" }), h("dd", null, h("button", { type: "button", class: "linkish mono", onclick: () => openIncident(a.incident_id), text: a.incident_id })),
+        h("dt", { text: "asked" }), h("dd", { text: typeof a.created_at === "number" ? `${utc(a.created_at, true)} · ${a.id}` : a.id })),
+      Array.isArray(a.readings) && a.readings.length ? h("ul", { class: "plain" }, a.readings.map((x) => h("li", { text: clip(str(x), 160) }))) : null,
+      h("div", { class: "ap-actions" }, approve, deny, timer), msg);
+    const c = { el, msg, timer, keep: false };
+    const decide = async (decision) => {
+      syncToken($("ap-token").value);
+      if (!S.token) { msg.textContent = "Type the approval token above first."; $("ap-token").focus(); return; }
+      approve.disabled = deny.disabled = true;
+      msg.textContent = decision === "approve" ? "Approving..." : "Denying...";
+      try {
+        const res = await post(`/api/approvals/${encodeURIComponent(a.id)}/decide`, { decision }, { "X-Approval-Token": S.token });
+        if (res.ok) {
+          c.keep = true;
+          el.classList.add(decision === "approve" ? "done-ok" : "done-no");
+          msg.textContent = decision === "approve" ? "Approved. Clockbot sees it on its next check (every 5 s) and re-checks before it runs the op." : "Denied. Nothing runs; Clockbot hands the incident over.";
+          setTimeout(() => { c.keep = false; renderApprovals(); }, 9000);
+          announce(decision === "approve" ? "Approved." : "Denied.");
+        } else if (res.status === 401 || res.status === 403) {
+          msg.textContent = `Wrong token: the ops API refused it (${res.status}: ${detailOf(res.body) || "no detail"}). Nothing was decided.`;
+          msg.className = "ap-msg warn-text";
+        } else if (res.status === 409) {
+          msg.textContent = `Not pending any more: ${detailOf(res.body) || "already decided or expired"}.`;
+        } else {
+          msg.textContent = `Could not decide: ${detailOf(res.body) || "status " + res.status}.`;
+        }
+      } catch (e) {
+        msg.textContent = "Could not decide: the dashboard did not answer.";
+      }
+      if (!c.keep) approve.disabled = deny.disabled = false;
+      pollNow();
+    };
+    approve.addEventListener("click", () => decide("approve"));
+    deny.addEventListener("click", () => decide("deny"));
+    return c;
+  }
+
+  // ---- pages ----------------------------------------------------------------------------------------------
+  let pagesKey = null;
+  function renderPages() {
+    const box = $("pages");
+    const st = S.status;
+    const errs = (st && st.errors) || {};
+    const pages = (st && Array.isArray(st.pages)) ? st.pages : [];
+    const key = errs.pages ? `err:${errs.pages}` : S.statusErr ? "down" : pages.map((p) => `${p.incident_id}:${p.ts}:${p.kind}`).join("|");
+    if (key === pagesKey) return;
+    pagesKey = key;
+    if (errs.pages) { box.replaceChildren(h("p", { class: "none warn-text", text: `Pages unreadable: the ops API did not answer (${errs.pages}).` })); return; }
+    if (!pages.length) { box.replaceChildren(h("p", { class: "none", text: S.statusErr ? "Pages unknown: the dashboard is unreachable." : "No pages sent. A clean fix wakes nobody." })); return; }
+    box.replaceChildren(...pages.map((p) => {
+      const lines = Array.isArray(p.lines) ? p.lines.map(str) : [];
+      const first = lines.slice(0, 2), rest = lines.slice(2);
+      return h("article", { class: `page k-${String(p.kind).replace(/[^a-z_]/g, "")}` },
+        h("p", { class: "pg-head" }, h("span", { class: `badge ${p.kind === "fyi" ? "b-blue" : p.kind === "decision" ? "b-warn" : "b-bad"}`, text: PAGE_KINDS[p.kind] || str(p.kind) }),
+          h("span", { class: "pg-time", text: typeof p.ts === "number" ? `${utc(p.ts, true)} · ${ago(nowS() - p.ts)}` : "" })),
+        h("p", { class: "pg-title" }, h("button", { type: "button", class: "linkish", onclick: () => openIncident(p.incident_id), text: p.title || p.incident_id })),
+        first.map((l) => h("p", { class: "pg-line", text: l })),
+        rest.length ? h("details", { class: "raw" }, h("summary", { text: `The whole page (${lines.length} lines)` }), rest.map((l) => h("p", { class: "pg-line", text: l })),
+          h("p", { class: "pg-sig", text: [p.signed, p.sink].filter(Boolean).join(" · ") })) : null);
+    }));
+  }
+
+  // ---- past incidents -------------------------------------------------------------------------------------
+  const pastRows = new Map();
+  let observer = null;
+  const enrichQueue = [];
+  let enriching = 0;
+  function renderPast() {
+    const box = $("past");
+    if (S.listErr) {
+      let e = box.querySelector(".none.warn-text");
+      if (!e) { e = h("p", { class: "none warn-text" }); box.prepend(e); }
+      e.textContent = `Incident list unreadable: ${S.listErr}.`;
+    } else { const e = box.querySelector(".none.warn-text"); if (e) e.remove(); }
+    if (!S.list.length && !S.listErr) { if (!box.querySelector(".none")) box.replaceChildren(h("p", { class: "none", text: "No incidents yet." })); return; }
+    const want = S.list.filter((x) => x && x.id).map((x) => x.id);
+    let ul = box.querySelector("ul.past-list");
+    if (!ul) { ul = h("ul", { class: "past-list" }); box.replaceChildren(ul); }
+    const wantSet = new Set(want);
+    for (const [id, el] of pastRows) if (!wantSet.has(id)) { el.remove(); pastRows.delete(id); }
+    let prev = null;
+    for (const id of want) {
+      let li = pastRows.get(id);
+      if (!li) {
+        li = h("li", { "data-id": id });
+        pastRows.set(id, li);
+        if (observer) observer.observe(li);
+      }
+      if (prev ? prev.nextSibling !== li : ul.firstChild !== li) ul.insertBefore(li, prev ? prev.nextSibling : ul.firstChild);
+      prev = li;
+      updatePastRow(rec(id));
+    }
+  }
+  function updatePastRow(r) {
+    const li = pastRows.get(r.id);
+    if (!li) return;
+    const t = idTime(r.id);
+    const d = r.d && r.events.length ? r.d : null;
+    const sum = r.summary || {};
+    const alerts = d ? d.alerts.join(" + ") : (sum.alerts || []).map((a) => a.alertname).join(" + ");
+    const outcome = d ? (d.shownOutcome || (d.open ? "open" : "")) : sum.outcome || (sum.phase && sum.phase !== "closed" ? sum.phase : "");
+    const took = d && d.endTs && d.onset ? dur(d.endTs - d.onset) : "";
+    const tone = { RESOLVED: "b-good", HOLDING: "b-good", KILLED: "b-bad", NO_ACTION: "b-blue", HANDOVER: "b-warn", WAITING: "b-warn" }[outcome] || "b-dim";
+    const current = S.shown === r.id;
+    const btn = h("button", { type: "button", class: `past-row ${current ? "current" : ""}`, "aria-current": current ? "true" : null, onclick: () => openIncident(r.id) },
+      h("span", { class: "pr-time", title: t ? `${utcDate(t)} ${utc(t, true)}` : null, text: t ? (utcDate(t) === utcDate(nowS()) ? utc(t) : `${utcDate(t).slice(5)} ${utc(t).slice(0, 5)}`) : r.id }),
+      h("span", { class: "pr-alert" }, alerts || (r.loadErr ? `unreadable (${r.loadErr})` : "…"),
+        d && d.mode && d.mode !== "RULES" ? h("span", { class: "pr-mode", text: d.mode }) : null),
+      outcome ? h("span", { class: `badge ${tone}`, text: outcome }) : h("span", { class: "badge b-dim", text: "closed" }),
+      h("span", { class: "pr-took", text: took, title: took ? (d.state === "recovered" || d.state === "holding" ? "alert to verified recovery" : "alert to the end") : null }));
+    li.replaceChildren(btn);
+  }
+  function enrich(id) {
+    const r = rec(id);
+    if (r.loaded || r.loading || r.enrichQueued) return;
+    r.enrichQueued = true;
+    enrichQueue.push(id);
+    pump();
+  }
+  function pump() {
+    while (enriching < 3 && enrichQueue.length) {
+      const id = enrichQueue.shift();
+      enriching++;
+      load(id).finally(() => { enriching--; rec(id).enrichQueued = false; pump(); });
+    }
+  }
+  async function openIncident(id) {
+    if (!id) return;
+    const r = rec(id);
+    if (!r.loaded) await load(id);
+    const live = pickShownIgnoringPin();
+    S.pinned = id === live ? null : id;
+    S.shown = pickShown();
+    renderIncident(true); renderDial(); renderChips();
+    for (const x of S.incidents.values()) updatePastRow(x);
+    $("log").focus({ preventScroll: false });
+  }
+  function pickShownIgnoringPin() { const p = S.pinned; S.pinned = null; const v = pickShown(); S.pinned = p; return v; }
+  function backToLive() {
+    S.pinned = null;
+    S.shown = pickShown();
+    renderIncident(true); renderDial(); renderChips();
+    for (const x of S.incidents.values()) updatePastRow(x);
+  }
+  function flash(text) { $("kill-hint").textContent = text; }
+
+  // ---- break it -------------------------------------------------------------------------------------------
+  async function loadScenarios() {
+    if (!S.chaosUrl) return;
+    try {
+      const res = await getJSON(`${S.chaosUrl}/scenarios`, { credentials: "omit", timeout: 5000 });
+      if (!res.ok || !res.body || !Array.isArray(res.body.scenarios)) throw new Error(`status ${res.status}`);
+      S.scenarios = res.body.scenarios;
+      S.chaosErr = null;
+    } catch (e) {
+      S.chaosErr = `Can't reach the fault injector at ${S.chaosUrl}. Is the chaos service up?`;
+      setTimeout(loadScenarios, 10000);
+    }
+    renderBreak();
+  }
+  async function pollChaos() {
+    if (S.chaosUrl && S.scenarios) {
+      try {
+        const res = await getJSON(`${S.chaosUrl}/status`, { credentials: "omit", timeout: 4000 });
+        if (res.ok && res.body) { S.chaosRun = res.body.active_run || null; if (S.chaosErr && S.chaosErr.startsWith("Can't reach")) S.chaosErr = null; }
+      } catch (e) {
+        S.chaosErr = `Can't reach the fault injector at ${S.chaosUrl}.`;
+      }
+      renderBreakState();
+    }
+    setTimeout(pollChaos, CHAOS_EVERY_MS);
+  }
+  function renderBreak() {
+    const grid = $("break-grid");
+    if (!S.scenarios) {
+      grid.replaceChildren(h("p", { class: "none warn-text", text: S.chaosErr || "Asking the fault injector for its scenarios..." }));
+      return;
+    }
+    grid.replaceChildren(...S.scenarios.filter((s) => s && s.name).map((s) => {
+      const title = String(s.title || s.name);
+      const cut = title.indexOf(":");
+      const head = cut > 0 ? title.slice(0, cut) : title;
+      const tail = cut > 0 ? title.slice(cut + 1).trim() : "";
+      const b = h("button", { type: "button", class: "brk", "data-name": s.name, title: `${title} (${s.name})` },
+        h("span", { class: "brk-h", text: head }), tail ? h("span", { class: "brk-t", text: tail }) : null);
+      b.addEventListener("click", () => breakIt(s.name, title));
+      return b;
+    }));
+    renderBreakState();
+  }
+  function renderBreakState() {
+    const note = $("break-note");
+    note.textContent = S.chaosErr && S.scenarios ? "injector unreachable" : S.chaosRun ? `fault running: ${S.chaosRun}` : S.scenarios ? "pick a fault to inject" : "fault injector";
+    note.className = `label-note ${S.chaosErr ? "warn-text" : S.chaosRun ? "busy-text" : ""}`;
+    for (const b of $("break-grid").querySelectorAll("button.brk")) b.disabled = S.breaking;
+  }
+  async function breakIt(name, title) {
+    const msg = $("break-msg");
+    S.breaking = true; renderBreakState();
+    msg.className = "break-msg";
+    msg.textContent = `Injecting "${title}"...`;
+    try {
+      // a plain POST with no body: a simple cross-origin request, the injector's CORS answers it
+      const r = await fetch(`${S.chaosUrl}/break/${encodeURIComponent(name)}`, { method: "POST", credentials: "omit", cache: "no-store" });
+      let body = null;
+      try { body = await r.json(); } catch (e) { body = null; }
+      if (r.ok && body) {
+        S.lastBreak = { ...body, template: body.template || name };
+        S.chaosRun = body.run_id || S.chaosRun;
+        msg.textContent = `Injected ${name} at ${utc(body.injected_at, true)} (${body.run_id || "run"}). The clock starts when the alert fires.`;
+        msg.className = "break-msg ok-text";
+        announce(`Fault injected: ${title}.`);
+      } else if (r.status === 409) {
+        msg.textContent = `A fault is already running${body && body.active_run ? ` (${body.active_run})` : ""}. Wait for it to end, then try again.`;
+        msg.className = "break-msg warn-text";
+        if (body && body.active_run) S.chaosRun = body.active_run;
+      } else {
+        msg.textContent = `The injector refused: ${detailOf(body) || "status " + r.status}${body && body.failed_step ? ` (step ${body.failed_step})` : ""}.`;
+        msg.className = "break-msg warn-text";
+      }
+    } catch (e) {
+      msg.textContent = `Can't reach the fault injector at ${S.chaosUrl}. Is the chaos service up?`;
+      msg.className = "break-msg warn-text";
+    }
+    S.breaking = false; renderBreakState();
+  }
+
+  // ---- start ----------------------------------------------------------------------------------------------
+  function tick() {
+    renderDial();
+    const r = S.shown && S.incidents.get(S.shown);
+    if (apCards.size) renderApprovals();
+    const fast = r && r.d && r.d.endTs === null && !reduced.matches;
+    setTimeout(tick, fast ? 200 : 1000);
+  }
+
+  async function start() {
+    buildHealth();
+    buildDial();
+    renderChips(); renderIncident(true); renderDial(); renderApprovals(); renderPages(); renderBreak();
+    $("kill").addEventListener("click", onKill);
+    $("kill-cancel").addEventListener("click", () => { armKill(false); $("kill-hint").textContent = "Kill cancelled."; $("kill").focus(); });
+    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.killArmedAt) { armKill(false); $("kill-hint").textContent = "Kill cancelled."; } });
+    $("unlock").addEventListener("click", onUnlock);
+    $("unlock-token").addEventListener("input", (e) => syncToken(e.target.value));
+    $("unlock-token").addEventListener("keydown", (e) => { if (e.key === "Enter") onUnlock(); });
+    $("ap-token").addEventListener("input", (e) => syncToken(e.target.value));
+    $("forget-token").addEventListener("click", () => { syncToken(""); $("ap-token").focus(); });
+    if ("IntersectionObserver" in window) {
+      observer = new IntersectionObserver((entries) => {
+        for (const en of entries) if (en.isIntersecting) { enrich(en.target.getAttribute("data-id")); observer.unobserve(en.target); }
+      }, { root: $("past"), rootMargin: "120px" });
+    }
+    pollStatus();
+    try {
+      const res = await getJSON("/api/config");
+      S.chaosUrl = res.ok && res.body && typeof res.body.chaos_url === "string" ? res.body.chaos_url.replace(/\/+$/, "") : null;
+    } catch (e) { S.chaosUrl = null; }
+    if (!S.chaosUrl) { S.chaosErr = "The dashboard did not say where the fault injector is (/api/config)."; renderBreak(); }
+    else { loadScenarios(); setTimeout(pollChaos, 1500); }
+    await loadList();
+    connect();
+    tick();
+    setInterval(() => refreshListSoon(0), 30000);
+  }
+
+  if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+  else start();
+})();

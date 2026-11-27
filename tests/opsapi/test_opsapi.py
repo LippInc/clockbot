@@ -593,3 +593,39 @@ async def test_only_the_asking_incident_can_withdraw_and_then_nobody_can_approve
     r = await client.post(f"/v1/approvals/{aid}/withdraw", json={"incident_id": "inc-test-1"}, headers=AGENT)
     assert r.status_code == 200 and r.json()["status"] == "withdrawn"
     assert (await client.post(f"/v1/approvals/{aid}/decide", json={"decision": "approve"}, headers=TOKEN)).status_code == 409
+
+
+# ---- the closed op list and the approval token (SAFETY.md, guardrails table) ----------------
+
+def test_the_op_list_is_closed_to_four_reversible_ops():
+    four = {"switch_back", "restart_service", "compress_logs", "set_flag"}
+    assert set(opsapp.OP_PARAMS) == four
+    assert set(config.MUTATING_OPS) == four
+
+
+@pytest.mark.parametrize("op", ["delete", "delete_file", "pay", "refund", "deploy", "rollback", "send_email",
+                                "exec", "scale", "set_flag_any"])
+async def test_no_route_deletes_pays_deploys_or_sends(env, op):
+    app, client, *_ = env
+    r = await client.post(f"/v1/ops/{op}", json=op_body(), headers=AGENT)
+    assert r.status_code == 404
+    assert not [e for e in app.state.log.entries() if e["kind"] == "job_started"]
+
+
+async def test_empty_approval_token_refuses_every_decision_and_unlock(env, tmp_path):
+    _, _, world, clock, s = env
+    s2 = config.Settings(data_dir=tmp_path / "d3", log_root=s.log_root, agent_key="agent-test-key",
+                         approval_token="", harness_key="harness-test-key", webhook_token="hook-test-token")
+    app = opsapp.create_app(s2, http=httpx.AsyncClient(transport=httpx.MockTransport(world.handle)), clock=clock,
+                            runbooks=load_runbooks())
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://opsapi")
+    before = (await c.get("/v1/state")).json()["lockdown"]
+    assert (await c.post("/v1/kill", json={"by": "test"})).status_code == 200
+    locked = (await c.get("/v1/state")).json()["lockdown"]
+    assert locked != before
+    for token in ("", "approved", "anything"):
+        h = {"X-Approval-Token": token}
+        assert (await c.post("/v1/unlock", json={"by": "test"}, headers=h)).status_code == 401
+        r = await c.post("/v1/approvals/apr-0000000000000000/decide", json={"decision": "approve", "by": "t"}, headers=h)
+        assert r.status_code == 401
+    assert (await c.get("/v1/state")).json()["lockdown"] == locked

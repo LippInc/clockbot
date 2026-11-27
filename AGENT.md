@@ -37,8 +37,8 @@ Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or 
 | Action checker | Second look at any mutating action, quarantined from untrusted text | [TBD: file] |
 | Ops API | Executes operations, enforces its own limits, holds the kill switch | [`clockbot/opsapi/`](clockbot/opsapi/) |
 | Verifier and reporter | Checks recovery on the metric, writes the report from the audit log | [`clockbot/agent/verifier.py`](clockbot/agent/verifier.py), [`clockbot/agent/report.py`](clockbot/agent/report.py); the incident runner is [`clockbot/agent/incident.py`](clockbot/agent/incident.py) |
-| Dashboard | Live view, approvals, kill button | [TBD: file] |
-| Grader | Independent verdict after each run, on the chaos network, never visible to the agent | [TBD: file] |
+| Dashboard | Live view, approvals, kill button | [`clockbot/dashboard/app.py`](clockbot/dashboard/app.py) (thin API in front of the ops API and the agent, no key or token of its own), [`clockbot/dashboard/static/`](clockbot/dashboard/static/) (the page) |
+| Grader | Independent verdict after each run, on the chaos network, never visible to the agent | [`harness/verdict.py`](harness/verdict.py) (the judge), [`harness/world.py`](harness/world.py) (its own read of the real state), [`harness/run.py`](harness/run.py) (break, wait, judge), [`harness/scoreboard.py`](harness/scoreboard.py); expected outcomes in [`harness/truth.yaml`](harness/truth.yaml) |
 
 ## Tools and permissions
 
@@ -54,7 +54,7 @@ The agent container has no Docker socket, no shell tool, no free HTTP fetch and 
 | page the on-call (a local inbox fixed in config) | notify | always allowed; the address is never model-chosen |
 | lock down | control | always allowed |
 
-Every service-changing operation must also be listed in the runbook entry of the firing alert. Fault injection is not on this API: it lives in the chaos service, on a network the agent is not on, and a test asserts the agent is refused on every chaos route ([TBD: test file]). The ops API reaches Docker only through a socket proxy that allows the container calls these operations need ([TBD: config file]).
+Every service-changing operation must also be listed in the runbook entry of the firing alert. Fault injection is not on this API: it lives in the chaos service, on a network the agent is not on, and the agent shares no network with it, the grader or either Docker socket proxy, and holds no approval, harness, platform or webhook secret; [`tests/test_compose_isolation.py`](tests/test_compose_isolation.py) checks this in `docker-compose.yml` and catches 16 planted breaks. The ops API reaches Docker only through a socket proxy that allows the container calls these operations need ([`sandbox/config/dockguard.cfg`](sandbox/config/dockguard.cfg): list containers, inspect, logs and restart; create, exec, images, kill and archive are refused).
 
 ## Models
 
