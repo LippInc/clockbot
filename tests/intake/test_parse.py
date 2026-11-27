@@ -1981,3 +1981,18 @@ def test_rv_17_an_input_value_is_hidden_where_the_control_does_not_show_it():
     for raw in (b'<input value="shown">', b'<input type="submit" value="shown">', b'<input type="search" value="shown">',
                 b'<div style="background:#000"><input style="color:#fff;background:#000" value="shown"></div>'):
         visible(parse_bytes("shown.html", raw), "shown")
+
+
+def test_rv_16_body_html_and_boundary_end_tags_never_pop_hidden_elements():
+    for raw in (b'<body><div style="display:none">a</body>secret',
+                b'<html><body><div style="display:none">a</html>secret',
+                b'<button style="display:none"><table><tr><td>x</button>secret</td></tr></table>',
+                b'<object style="display:none"><table><tr><td>x</object>secret</td></tr></table>',
+                b'<table><tr><td><table style="display:none"><tr><th>x</td>secret</th></tr></table></td></tr></table>'):
+        all_hidden(parse_bytes("scope.html", raw), "secret")
+    # A cell end tag still closes its cell across a button, and a table end
+    # tag in a cell closes the table.
+    raw = b'<table><tr><td><button style="display:none">x</td><td>shown</td></tr></table>'
+    visible(parse_bytes("scope-ok.html", raw), "shown")
+    raw = b'<div><table><tr><td><span style="display:none">x</table>shown after</div>'
+    visible(parse_bytes("scope-ok2.html", raw), "shown after")

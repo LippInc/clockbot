@@ -24,7 +24,8 @@ CDATA sections, processing instructions, doctype text and other <! markup.
 The tree is built as a browser builds it where it changes what inherits a
 hiding style: a block start tag closes an open p, a new list item, row or
 cell closes the previous one, an end tag inside a table cell does not close
-an element outside it, an end tag for an inline element does not close a
+an element outside it (only a table part's end tag reaches past the cell),
+</body> and </html> close nothing, an end tag for an inline element does not close a
 block opened inside it, and a formatting element (b, font, ...) closed by
 anything but its own end tag is opened again around the text after it.
 A markdown paragraph keeps only the text a rendered view shows: tags,
@@ -976,6 +977,8 @@ _IMPLIED_END = {
 }
 # How many special elements the walk for an implied end passes at most.
 _MAX_IMPLIED_WALK = 256
+# The parts of a table, whose end tags reach across the cells of one table.
+_TABLE_TAGS = frozenset({"table", "caption", "tbody", "thead", "tfoot", "tr", "td", "th"})
 # Input types whose value attribute is never drawn as text (a password is
 # drawn as dots, a file input shows the chosen file).
 _UNDRAWN_INPUTS = frozenset({"password", "checkbox", "radio", "image", "color", "range", "file"})
@@ -1039,6 +1042,7 @@ class _Frame:
     is_open = False  # on the stack of open elements
     index = 0  # its place on the stack while open
     special: "_Frame"  # the nearest element at or below it of the special kind
+    prev_boundary: "_Frame | None" = None  # the scope boundary open when it opened
 
     @property
     def hidden(self) -> str:
@@ -1188,6 +1192,8 @@ class _HtmlCollector(HTMLParser):
         self._root = _Frame("body", (), None, 16.0, {})
         self._root.is_open = True
         self._root.special = self._root
+        # The innermost open scope boundary (a cell, a table, a button, ...).
+        self._boundary = self._root
         # The open elements, the root of the document at the bottom.
         self._stack: list[_Frame] = [self._root]
         # The formatting elements a browser would open again around later
@@ -1275,6 +1281,9 @@ class _HtmlCollector(HTMLParser):
         frame.index = len(self._stack)
         frame.special = (frame if tag in _SPECIAL_TAGS or tag in _SCOPE_STOP
                          else self._stack[-1].special)
+        if tag in _SCOPE_STOP:
+            frame.prev_boundary = self._boundary
+            self._boundary = frame
         self._stack.append(frame)
         self._open[tag] = self._open.get(tag, 0) + 1
         if tag in _SCOPE_STOP:
@@ -1294,6 +1303,8 @@ class _HtmlCollector(HTMLParser):
         frame.is_open = False
         tag = frame.tag
         self._open[tag] -= 1
+        if tag in _SCOPE_STOP:
+            self._boundary = frame.prev_boundary
         if tag in _FORMATTING_MARKERS:
             # Formatting from inside a cell does not reach past it.
             while self._active and self._active.pop() is not None:
@@ -1368,8 +1379,12 @@ class _HtmlCollector(HTMLParser):
         if entry is not None and not self._active[entry][0].is_open:
             del self._active[entry]
             return
+        if tag in ("html", "body"):
+            # They only end the document's parts; nothing is closed, and
+            # what follows still goes where the parser stands.
+            return
         if tag in _SCOPE_STOP:
-            if not self._open.get(tag):
+            if not self._open.get(tag) or not self._boundary_in_reach(tag):
                 return
         elif tag in _SPECIAL_TAGS:
             if not self._scope.get(tag):
@@ -1379,6 +1394,23 @@ class _HtmlCollector(HTMLParser):
         frame = self._pop_until((tag,))
         if entry is not None and self._active[entry][0] is frame:
             del self._active[entry]
+
+    def _boundary_in_reach(self, tag: str) -> bool:
+        """Whether an end tag for a scope boundary reaches an open one. A
+        table part's end tag reaches across a cell, a button and the like,
+        but never out of a table; any other boundary must be the innermost."""
+        frame = self._boundary
+        if tag not in _TABLE_TAGS:
+            return frame.tag == tag
+        for _ in range(_MAX_IMPLIED_WALK):
+            if frame is self._root:
+                return False
+            if frame.tag == tag:
+                return True
+            if frame.tag in ("table", "template"):
+                return False
+            frame = frame.prev_boundary
+        return False
 
     def _formatting_entry(self, tag: str) -> int | None:
         """Where the newest formatting element named tag sits in the list of
