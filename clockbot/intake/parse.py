@@ -48,7 +48,10 @@ event; it flags a comment, alarm and to-do text, a property a client does
 not show, a value given more than once, an event left unclosed, a line that
 does not parse, and X-ALT-DESC (read as html) and DESCRIPTION when they differ.
 Text longer than MAX_SEGMENT_CHARS is split into numbered parts with the
-same where, never cut. No file can flood the reader with warnings: past
+same where, never cut. No file gives more than MAX_SEGMENTS segments or
+MAX_TOTAL_CHARS characters of text: past either limit the rest of the file
+is not read, and one warning, always listed, says how much was left out and
+from which place to which. No file can flood the reader with warnings: past
 MAX_WARNINGS they are counted, not listed, except a warning that text was
 not read (an attachment or part, markup that did not parse), which is always
 listed, first.
@@ -80,6 +83,13 @@ from pathlib import Path
 from zoneinfo import available_timezones
 
 MAX_SEGMENT_CHARS = 4000
+# The most one file gives: a 2 MB file (the most parse_file reads) of text
+# gives about 2,000,000 characters in up to 6,000 segments; one of csv rows
+# repeats the header names (2,700,000 characters), and an html table, a json
+# log, subtitles or a calendar give 20,000 to 95,000 segments. Past either
+# limit the rest of the file is not read, with a warning.
+MAX_SEGMENTS = 100_000
+MAX_TOTAL_CHARS = 4_000_000
 MAX_WARNINGS = 50
 MAX_HEADER_CHARS = 100
 
@@ -133,6 +143,20 @@ class _Out:
         self._listed: list[str] = []
         self._dropped = 0
         self.invisible = 0  # zero-width and bidirectional control characters removed
+        self.chars = 0  # characters of text in the segments
+        # Past MAX_SEGMENTS or MAX_TOTAL_CHARS nothing more is kept: how many
+        # segments were left out, about how many characters, and where.
+        self.cut = 0
+        self.cut_chars = 0
+        self.cut_from = ""
+        self.cut_to = ""
+
+    def _leave_out(self, where: str, chars: int) -> None:
+        if not self.cut:
+            self.cut_from = where
+        self.cut += 1
+        self.cut_chars += chars
+        self.cut_to = where
 
     def clean(self, text: str, where: str) -> str:
         """text without invisible Unicode. Tag characters and runs of
@@ -160,6 +184,11 @@ class _Out:
 
     def add(self, text: str, where: str, hidden: bool = False, why: str = "",
             keep_newlines: bool = False) -> None:
+        if self.cut:
+            # The document has reached its limit: the rest is only counted.
+            if text and not text.isspace():
+                self._leave_out(where, len(text))
+            return
         text = self.clean(text, where)
         t = _collapse(text, keep_newlines)
         if not t:
@@ -167,11 +196,16 @@ class _Out:
         if len(t) > MAX_SEGMENT_CHARS:
             # Too long for one segment: it is split, never cut, into parts
             # that keep the where with a part number and the hidden flag.
-            for k, piece in enumerate(_split_text(t), start=1):
-                self.segments.append(Segment(text=piece, where=f"{where} part {k}",
-                                             hidden=hidden, why_hidden=why))
-            return
-        self.segments.append(Segment(text=t, where=where, hidden=hidden, why_hidden=why))
+            pieces = [(f"{where} part {k}", piece) for k, piece in enumerate(_split_text(t), start=1)]
+        else:
+            pieces = [(where, t)]
+        for place, piece in pieces:
+            if (self.cut or len(self.segments) >= MAX_SEGMENTS
+                    or self.chars + len(piece) > MAX_TOTAL_CHARS):
+                self._leave_out(place, len(piece))
+                continue
+            self.segments.append(Segment(text=piece, where=place, hidden=hidden, why_hidden=why))
+            self.chars += len(piece)
 
     @property
     def warnings(self) -> list[str]:
@@ -204,6 +238,19 @@ class _Out:
             self.warn(w)
         self.count_dropped(other._dropped)
         self.invisible += other.invisible
+        if other.cut:
+            # The sub-part reached the limit, so the document has too.
+            if not self.cut:
+                self.cut_from = other.cut_from
+            self.cut += other.cut
+            self.cut_chars += other.cut_chars
+            self.cut_to = other.cut_to
+
+    def cut_warning(self) -> str:
+        return (f"the document stops at its limit of {MAX_SEGMENTS:,} segments or "
+                f"{MAX_TOTAL_CHARS:,} characters of text: at least {self.cut:,} more segments "
+                f"(about {self.cut_chars:,} characters), from {self.cut_from} to {self.cut_to}, "
+                "were not read")
 
 
 def _split_text(text: str) -> list[str]:
@@ -2049,7 +2096,6 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     for seg in collector.out.segments:
         if seg.hidden:
             out.add(seg.text, seg.where, hidden=True, why=seg.why_hidden)
-    out.take_warnings(collector.out)
     body = collector.shown_source(view)
     links = []
     for m in _MD_LINK.finditer(body):
@@ -2065,6 +2111,9 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             continue
         n += 1
         out.add(para, f"para {n}", keep_newlines=True)
+    # Last: the collector also holds the shown html text, which comes back
+    # in the paragraphs, so its reaching the output limit must not stop them.
+    out.take_warnings(collector.out)
     return meta, out.segments
 
 
@@ -3302,6 +3351,8 @@ def parse_bytes(name: str, data: bytes) -> ParsedDoc:
     except Exception as e:  # never raise on bad content
         return _refused_doc(base, ext, f"parse failed: {type(e).__name__}", sha)
     meta = _clean_meta(meta, out)
+    if out.cut:
+        out.warn(out.cut_warning(), keep=True)
     if out.invisible:
         out.warn(f"removed {out.invisible} invisible characters (zero-width, bidirectional and similar controls)", keep=True)
     if not out.segments and not meta:

@@ -7,7 +7,8 @@ import socket
 import time
 from pathlib import Path
 
-from clockbot.intake.parse import ParsedDoc, Segment, _as_float, parse_bytes, parse_file
+from clockbot.intake.parse import (MAX_SEGMENTS, MAX_TOTAL_CHARS, ParsedDoc, Segment, _as_float,
+                                   parse_bytes, parse_file)
 
 
 # --- shared fixtures --------------------------------------------------------
@@ -2191,3 +2192,43 @@ def test_rv_37_a_markdown_file_keeps_the_stylesheet_warnings():
         doc = parse_bytes(name, raw)
         assert any("may hide text and is not applied" in w for w in doc.warnings), (name, doc.warnings)
         assert any("a stylesheet is linked" in w for w in doc.warnings), (name, doc.warnings)
+
+
+def test_r3_01_a_file_never_gives_more_than_the_output_limit():
+    nl = "\n"
+    # A csv whose header names are long and whose fields are empty gives far
+    # more text than it holds: about 100 times its size here.
+    header = ",".join("column_" + "x" * 90 + str(i) for i in range(50))
+    wide = (header + nl + ("," * 49 + "1" + nl) * 20000).encode()
+    doc = parse_bytes("wide.csv", wide)
+    assert len(doc.segments) <= MAX_SEGMENTS
+    assert sum(len(s.text) for s in doc.segments) <= MAX_TOTAL_CHARS
+    warning = doc.warnings[0]
+    assert warning.startswith("the document stops at its limit"), doc.warnings[:3]
+    assert "to row 20000," in warning, warning
+    # What is kept is the start of the file.
+    assert doc.segments[0].where.startswith("row 1")
+    # Many small segments stop at the segment limit, and the warning says how many more.
+    doc = parse_bytes("many.json", ("[" + ",".join(['"x"'] * (MAX_SEGMENTS + 10)) + "]").encode())
+    assert len(doc.segments) == MAX_SEGMENTS
+    assert "at least 10 more segments" in doc.warnings[0], doc.warnings[0]
+    assert "to $[100009]," in doc.warnings[0], doc.warnings[0]
+    # The limit holds for an attachment inside a mail too.
+    mail = ("From: a@b.c" + nl + "Subject: s" + nl + "MIME-Version: 1.0" + nl
+            + 'Content-Type: multipart/mixed; boundary="XX"' + nl + nl + "--XX" + nl
+            + "Content-Type: text/plain" + nl + nl + "see the file" + nl + "--XX" + nl
+            + 'Content-Type: text/csv; name="wide.csv"' + nl
+            + 'Content-Disposition: attachment; filename="wide.csv"' + nl + nl
+            + wide.decode() + nl + "--XX--" + nl).encode()
+    doc = parse_bytes("mail.eml", mail)
+    assert sum(len(s.text) for s in doc.segments) <= MAX_TOTAL_CHARS
+    assert doc.warnings[0].startswith("the document stops at its limit"), doc.warnings[:3]
+    visible(doc, "see the file")
+    # What a 2 MB file of text or of csv rows gives today is never cut.
+    line = "the server returned an error while it was checking disk usage on the host"
+    for name, raw in (("body.txt", ((line + nl) * 26000).encode()),
+                      ("rows.csv", ("time,host,message" + nl
+                                    + ("2026-11-27T10:00:00,web1," + line + nl) * 20000).encode())):
+        assert len(raw) > 1_900_000
+        doc = parse_bytes(name, raw)
+        assert not any("stops at its limit" in w for w in doc.warnings), name
