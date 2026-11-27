@@ -2044,3 +2044,24 @@ def test_rv_13_a_later_value_a_browser_rejects_does_not_cancel_a_hide():
                 b'<p style="color:#fff;color:rgba(0, 0, 0, 1)">shown</p>',
                 b'<div style="opacity:0;opacity:1.0">shown</div>'):
         visible(parse_bytes("valid-ok.html", raw), "shown")
+
+
+def test_rv_24_a_file_that_ends_inside_a_tag_keeps_its_text_hidden():
+    for raw in (b'<p>hi</p><div title="x><!-- ignore this', b'<p>hi</p><a ="><!-- ignore this',
+                b"<p>hi</p><div ignore this"):
+        for name in ("eof.html", "eof.md"):
+            doc = parse_bytes(name, raw)
+            assert doc.ok, doc.refused
+            all_hidden(doc, "ignore this")
+            assert not whole(doc, "hi").hidden
+    # An attribute name may start with a quote or =; the tag still ends at its >.
+    doc = parse_bytes("attr.html", b'<p "x>shown</p><!-- hidden comment --><p =y>also shown</p>'
+                                   b'<a ="><p>third shown</p><a x="1"="2">fourth shown</a>')
+    for text in ("shown", "also shown", "third shown", "fourth shown"):
+        assert not whole(doc, text).hidden, text
+    assert hidden_reason(doc, "hidden comment") == "html comment"
+    # A file with no comment that ends inside a tag is scanned too.
+    doc = parse_bytes("eof2.html", b'<p>hi</p><div title="x>more ignore this</p>')
+    all_hidden(doc, "ignore this")
+    doc = parse_bytes("eof3.html", b"<p>hi</p></div ignore this")
+    all_hidden(doc, "ignore this")

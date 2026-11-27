@@ -20,7 +20,8 @@ details element that is not open (all but its summary), script, style,
 noscript, template, iframe, noembed and noframes content, alt and title
 attributes, the value of an input when the input is hidden (type hidden,
 its own style or an ancestor's), the content of meta tags, a second title,
-CDATA sections, processing instructions, doctype text and other <! markup.
+CDATA sections, processing instructions, doctype text and other <! markup,
+and a tag the file ends inside, from its < to the end (a browser drops it).
 The tree is built as a browser builds it where it changes what inherits a
 hiding style: a block start tag closes an open p, a new list item, row or
 cell closes the previous one, an end tag inside a table cell does not close
@@ -1755,7 +1756,6 @@ class _HtmlCollector(HTMLParser):
 _TAG_START = re.compile(r"<[a-zA-Z]")
 _END_TAG_START = re.compile(r"</[a-zA-Z]")
 _TAG_NAME = re.compile(r"[a-zA-Z][^\s/>]*")
-_TAG_MARK = re.compile("[\"'>]")
 # The end tag of raw text: </ right before the name, and a space, / or >
 # right after it. </ script or </scripty is text.
 _RAW_TEXT_END = {
@@ -1767,44 +1767,59 @@ _SCAN_NEEDED = re.compile(r"<[!?]|</[^a-zA-Z]|<(?:style|script)[\s/>]", re.IGNOR
 _BLANKED = re.compile("[^\n]")
 
 
+# A start tag read the way a browser reads it: the name, then attributes
+# up to the >. An attribute name may start with = and may hold quotes; a
+# quote opens a value only right after the = that follows a name, and the
+# value then runs to the same quote. Every part is possessive, so a tag the
+# file ends inside is found in one pass, without backtracking. The match
+# fails exactly when the file ends inside the tag.
+_SPACE = "\\t\\n\\f\\r "
+_START_TAG = re.compile(
+    rf"<[a-zA-Z][^{_SPACE}/>]*+"
+    rf"(?>[{_SPACE}/]++"
+    rf"|(?>=[^{_SPACE}/>=]*+|[^{_SPACE}/>=]++)"
+    rf"(?:[{_SPACE}]*+=[{_SPACE}]*+(?>\"[^\"]*+\"|'[^']*+'|(?![\"'])[^{_SPACE}>]*+)"
+    rf"|(?![{_SPACE}]*=)))*+>")
+# The whole of a file that holds only text, start tags and end tags, each
+# tag closed. A file that does not match it is scanned.
+_ALL_TAGS_CLOSED = re.compile(
+    rf"(?>[^<]++|<(?![a-zA-Z/])|</(?![a-zA-Z])|</[a-zA-Z][^>]*+>|{_START_TAG.pattern})*+")
+
+
 def _tag_end(text: str, start: int) -> int:
-    """Index just past the > that closes the tag starting at start, or -1
-    when the file ends inside the tag."""
-    i = start + 1
-    while True:
-        m = _TAG_MARK.search(text, i)
-        if m is None:
-            return -1
-        if m.group() == ">":
-            return m.end()
-        # A quote opens a value only right after an equals sign; inside an
-        # unquoted value it is an ordinary character.
-        j = m.start() - 1
-        while j >= 0 and text[j] in " \t\n\r\f":
-            j -= 1
-        if j < 0 or text[j] != "=":
-            i = m.end()
-            continue
-        i = text.find(m.group(), m.end())
-        if i < 0:
-            return -1
-        i += 1
+    """Index just past the > that closes the start tag at start, or -1 when
+    the file ends inside the tag."""
+    m = _START_TAG.match(text, start)
+    return m.end() if m else -1
+
+
+_UNCLOSED_TAG = "tag the file ends inside, not shown"
+
+
+def _unclosed_tag(text: str, start: int, last: int, pieces: list[str], spans: list) -> None:
+    """Blank a tag the file ends inside, from its < to the end of the file,
+    and keep that text as a hidden span. A browser drops the tag and all
+    that follows it; what html.parser does with it differs between Python
+    versions (one drops it, one shows it as text)."""
+    pieces.append(text[last:start])
+    pieces.append(_BLANKED.sub(" ", text[start:]))
+    spans.append((start, len(text), text[start:], _UNCLOSED_TAG, "html:tag"))
 
 
 def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], list[str]]:
-    """Keep an unclosed html comment, the raw text of script and style, and
-    doctypes, CDATA sections, processing instructions and other <! markup
-    away from html.parser.
+    """Keep an unclosed html comment, the raw text of script and style,
+    doctypes, CDATA sections, processing instructions, other <! markup and a
+    tag the file ends inside away from html.parser.
 
     What the parser makes of a file that ends inside a comment, where it
     ends a script or a style, and how it reads the rest, differs between
     Python versions, so all of them are found here first. The text comes back with them replaced by spaces
     (newlines kept, so every position holds), together with the start, end,
     content, reason and place of each one, and with the text of every style
-    element. Text with no comment, script or style is returned as it is,
-    without a scan.
+    element. Text with none of them (no comment, script or style, and every
+    tag closed) is returned as it is, without a scan.
     """
-    if not _SCAN_NEEDED.search(text):
+    if not _SCAN_NEEDED.search(text) and _ALL_TAGS_CLOSED.fullmatch(text):
         return text, [], []
     n = len(text)
     pieces: list[str] = []
@@ -1829,7 +1844,11 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
         elif after == "/" and _END_TAG_START.match(text, start):
             # An end tag ends at its >.
             end = text.find(">", start + 2)
-            i = n if end < 0 else end + 1
+            if end < 0:
+                _unclosed_tag(text, start, last, pieces, spans)
+                last = i = n
+            else:
+                i = end + 1
         elif after in ("!", "?", "/"):
             # A doctype, a CDATA section, a processing instruction, and any
             # other <! or a </ with no name: a browser shows none of them
@@ -1862,6 +1881,8 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
         else:
             end = _tag_end(text, start)
             if end < 0:
+                _unclosed_tag(text, start, last, pieces, spans)
+                last = i = n
                 break
             name = _TAG_NAME.match(text, start + 1).group(0).lower()
             i = end
