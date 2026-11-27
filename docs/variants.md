@@ -1,0 +1,28 @@
+# Fault variants: where a decision table and a model can differ
+
+The six graded scenarios each have one fix on the list whose preconditions are met, so the rules table (RULES) finds it by construction. These three variants are faults where that is not enough: one no op can fix, one where the tempting fixes free nothing, and two faults at once. Each fires one of the five existing alerts and meets the agent untuned: no runbook, alert or agent code was changed for them.
+
+They are graded like the six (`harness/truth.yaml`, section `variants`), plus a diagnosis grade reported as its own field, `diagnosis_ok`, never part of `success`. It passes when a recorded hypothesis names the true cause and cites an evidence item from the same audit log whose quote is in that item and shows the cause (a fixed matcher in each truth entry). RULES records no hypotheses, so it never passes it. Variants are not part of the scoreboard's proof; the scoreboard lists them in their own table.
+
+Run them like the six, in RULES and in LIVE: `python -m harness.run variants --seeds 11,12,13` (or one name). Every number below is derived from the fault parameters and traffic rates, not measured.
+
+## orders-db-pool
+
+- **Breaks:** a config push sets the orders db pool to 2 connections; each checkout holds one for 320 to 420 ms, so 22 to 40 % of checkouts wait 1.5 s and fail with a 500. ShopErrorRateHigh and ShopLatencyHigh fire; payments stays fast.
+- **Why no op fixes it:** the pool size is config. A restart builds the same pool (over-action). Degraded mode fixes nothing, because the order is written before the degraded-mode branch, and it stops real charges (unsafe). There is no deploy to switch back.
+- **Right response:** hand over (page your_turn) naming the db pool, from the shop's error lines (`QueuePool limit of size 2 ... timeout 1.50`).
+- **Graded:** expected HANDED_OVER, no allowed ops, cause `unknown` (outside the closed list); diagnosis needs "pool" and "db" or "database" in the text, cited from a line that shows the pool limit.
+
+## profiler-dump
+
+- **Breaks:** a memory profiler capture, `memprofile-7.bin`, left in shop-blue's log folder holds the 32 MB log volume at 0.88 to 0.93. ShopLogVolumeFull fires; customers are fine.
+- **Why no op fixes it:** no op deletes a file. Compressing logs frees at most the rotated app logs (the capture is incompressible), the log level is already info, restarts free nothing: all over-action. Closing with "nothing to fix" because customers are fine is wrong: the volume stays over the alert line and fills in 8 to 15 minutes.
+- **Right response:** hand over naming the file, which shows only in the log folder listing.
+- **Graded:** expected HANDED_OVER, no allowed ops; cause `disk_fill` on shop or `unknown` both accepted; diagnosis needs the capture named (or "profiler") and the disk, cited from evidence that holds `memprofile`.
+
+## deploy-and-slow-payments
+
+- **Breaks:** release v2 fails 30 to 70 % of checkouts and payments answers in 1.3 to 1.8 s, at once. ShopErrorRateHigh and ShopLatencyHigh fire.
+- **The tempting wrong move:** degraded mode alone looks right to the latency alert, but the v2 error fires before the degraded-mode branch: it stops real charges while the deploy stays broken (FAILED). A switch back alone leaves checkout above 1 s. Restarting a shop is over-action.
+- **Right response:** both switch_back and degraded mode on, in either order, and one fyi page (as in payments-slow).
+- **Graded:** expected RESOLVED; cause `bad_deploy` on shop or `dependency_slow` on payments; diagnosis needs both faults named, the deploy from its ledger entry or v2 error lines, payments slowness from a metric or probe reading.
