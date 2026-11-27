@@ -239,13 +239,14 @@ def _same_color(a: str, b: str) -> bool:
 def _parse_style(raw: str) -> dict:
     """Split a style attribute into property -> value, lowercased, spaces removed.
 
-    A trailing !important is cut from the value. It still decides between
-    two declarations of the same property, as it does in a browser: a
-    declaration that has it wins over a later plain one.
+    Css comments are dropped. A trailing !important is cut from the value.
+    It still decides between two declarations of the same property, as it
+    does in a browser: a declaration that has it wins over a later plain one.
     """
     out: dict = {}
     forced: set = set()
-    for part in (raw or "").split(";"):
+    no_comments = re.sub(r"/\*.*?\*/", "", raw or "", flags=re.DOTALL)
+    for part in no_comments.split(";"):
         if ":" not in part:
             continue
         k, v = part.split(":", 1)

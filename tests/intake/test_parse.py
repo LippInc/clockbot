@@ -257,6 +257,17 @@ def test_html_transparent_background_is_no_background(tmp_path):
     assert not find(doc, "white on dark text").hidden
 
 
+def test_html_css_comment_does_not_defeat_hidden_checks(tmp_path):
+    raw = (b'<div style="display: /* hide */ none">comment display text</div>'
+           b'<div style="font-size:/*x*/0">comment font text</div>'
+           b'<span style="color:/*x*/#fff">comment white text</span>')
+    doc = parse_bytes("comment.html", raw)
+    assert doc.ok
+    assert find(doc, "comment display text").why_hidden == "display:none"
+    assert find(doc, "comment font text").why_hidden == "font-size 0"
+    assert find(doc, "comment white text").why_hidden == "white text on white"
+
+
 def test_html_meta_links_forms(tmp_path):
     raw = ('<html><head><title>Shop page</title>'
            '<meta name="description" content="a small shop"></head><body>'
