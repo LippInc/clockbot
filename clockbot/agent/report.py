@@ -211,7 +211,9 @@ def build(incident_id: str, events: list[dict]) -> Report:
         v = verify_ev["data"]
         reads = (v.get("last") or {}).get("reads", [])
         shown = ", ".join(f"{r['query']} {r['value'] if r['value'] is not None else 'no data'}" for r in reads)
-        label = CONFIRMED if len({r['query'] for r in reads if r.get('state') == 'pass'}) >= 2 and v["status"] == "RECOVERED" else ONE_SOURCE
+        # Recovered always rests on two kinds (customer metrics and the shop's own probe); no data is unverified.
+        kinds = {"probes" if r["query"] == "active_liveness" else "metrics" for r in reads if r.get("value") is not None}
+        label = CONFIRMED if v["status"] == "RECOVERED" and len(kinds) >= 2 else ONE_SOURCE if kinds else UNVERIFIED
         findings.append(f"[{label}] recovery check: {v['status'].lower().replace('_', ' ')}, {v.get('reason')} ({shown})")
 
     # ---- the state now and what is needed --------------------------------------------------------------

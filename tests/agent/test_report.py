@@ -89,3 +89,10 @@ def test_a_fix_that_ran_later_is_not_also_ruled_out():
                 [chk("rotated_files_present", "not_met", "0 rotated files", "disk")])],
         extra=[("op_result", {"op": "compress_logs", "params": {"service": "shop-green"}, "status": "done"})])
     assert rep.build("inc-x", evs).ruled_out == []
+
+
+def test_a_recovery_read_with_no_data_is_unverified():
+    r = rep.build("inc-x", base(outcome="HANDOVER", extra=[("verify_result", {
+        "status": "UNKNOWN", "reason": "no data", "last": {"reads": [{"query": "client_success_ratio", "value": None},
+                                                                    {"query": "active_liveness", "value": None}]}})]))
+    assert any(f.startswith("[UNVERIFIED] recovery check") for f in r.findings)

@@ -96,7 +96,8 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
             raise HTTPException(404, "unknown incident")
         report = folder / "report.json"
         chain = verify(path)
-        return {"id": iid, "chain_ok": chain.ok, "chain_reason": chain.reason, "events": read_events(path),
+        events = chain.events  # the lines up to the first bad one; a broken chain is shown, never a 500
+        return {"id": iid, "chain_ok": chain.ok, "chain_reason": chain.reason, "events": events,
                 "report": json.loads(report.read_text(encoding="utf-8")) if report.exists() else None}
 
     return app

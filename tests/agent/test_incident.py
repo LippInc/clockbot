@@ -335,3 +335,16 @@ async def test_wall_cap_during_an_op_records_it_as_tried_with_unknown_result(tmp
     evs = events(m)
     assert [e["data"]["status"] for e in evs if e["type"] == "op_result"] == ["unknown"]
     assert types(evs).count("outcome") == 1 and len(ops.pages) == 1
+
+
+async def test_holding_closes_when_someone_already_switched_degraded_mode_off(tmp_path):
+    clock, ops, m = setup(tmp_path, holding_poll_s=5)
+    a = alert("PaymentsUnreachable", service="payments")
+    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "met", "payments failed", "probe")]
+    ops.live_alerts = {"firing": [], "recently_resolved": [{**a, "status": "resolved"}]}
+    ops.check_rules["set_flag:degraded_mode=off"] = [chk("flag_differs", "not_met", "degraded_mode is off", "platform"),
+                                                     chk("dependency_healthy_window", "met", "payments up", "prometheus+probe")]
+    m.on_alerts([a])
+    await finish(m)
+    assert [e["data"]["outcome"] for e in events(m) if e["type"] == "outcome"] == [rep.HOLDING, rep.RESOLVED]
+    assert ops.ran() == ["set_flag:degraded_mode=on"]

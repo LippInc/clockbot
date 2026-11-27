@@ -297,6 +297,14 @@ class Manager:
                         continue
                     o = await rules.check_candidate(self.ops, c)
                     if not o.would_run:
+                        unmet = [x for x in o.checks if x.get("state") != "met"]
+                        if unmet and all(x.get("name") == "flag_differs" for x in unmet):
+                            # Someone already set it back (a human, say): nothing left to undo.
+                            inc.audit.append("decision", kind=rules.NO_ACTION, reason=f"{c.key}: already in place",
+                                             candidate=c.as_dict(), outcomes=[o.as_dict()], impact=None)
+                            await self._finish(inc, rep.RESOLVED, f"{rep.op_words(c.op, c.params)} was already done "
+                                                                  f"by someone else; the dependency is back")
+                            return
                         continue
                     inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: every precondition met ({c.when})",
                                      candidate=c.as_dict(), outcomes=[o.as_dict()], impact=None)
@@ -421,9 +429,12 @@ class Manager:
             except ValueError:
                 continue
             inc = Incident(folder.name, folder, audit, phase=HOLDING_PHASE)
-            audit.append("restart_recovery", note="Clockbot restarted while this incident was open")
-            await self._finish(inc, rep.HANDOVER, "Clockbot restarted while this incident was open; no resume, "
-                                                  "a human takes it from the audit so far")
+            try:
+                audit.append("restart_recovery", note="Clockbot restarted while this incident was open")
+                await self._finish(inc, rep.HANDOVER, "Clockbot restarted while this incident was open; no resume, "
+                                                      "a human takes it from the audit so far")
+            except Exception:  # one broken folder must not leave the other open incidents unannounced
+                continue
             out.append(inc.id)
         return out
 
