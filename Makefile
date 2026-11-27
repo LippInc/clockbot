@@ -1,5 +1,5 @@
 # Common commands. Each target is one docker compose line, so they also work without make.
-.PHONY: up down eval eval-noop proof scoreboard kill-drill test
+.PHONY: up down reset demo eval eval-noop proof scoreboard kill-drill test
 
 up:
 	docker compose up -d --build
@@ -9,6 +9,15 @@ down:
 
 # Grade the running agent on every scenario: make eval SEEDS=11,12,13
 SEEDS ?= 11
+
+# Put the shop, the fault injector and the ops API back to a clean start (also clears a lockdown)
+reset:
+	docker compose --profile eval run --rm grader python -m harness.demo --reset
+
+# Every scenario once per seed through the grader, then the README's table: make demo SEEDS=holdout
+demo:
+	docker compose --profile eval run --rm grader python -m harness.demo --seeds $(SEEDS)
+
 eval:
 	docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS)
 
