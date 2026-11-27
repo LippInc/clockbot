@@ -1,0 +1,345 @@
+"""Chaos service: routes, run records, expiry, reset and the Break it panel."""
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import html
+import json
+import re
+import socket
+import time
+from pathlib import Path
+from typing import Callable
+
+import httpx
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+
+from . import inject
+from .inject import Runtime, Settings, resolve_params
+
+RUN_ID_RE = re.compile(r"^r-\d{8}T\d{6}Z-[0-9a-f]{4}$")
+SHOP_HEALTH = ["http://shop-blue:8000/health/live", "http://shop-green:8000/health/live"]
+RESET_WAIT_S = 60.0
+SHOP_SERVICES = ["shop-blue", "shop-green"]
+
+
+def _panel_html(templates: dict) -> str:
+    buttons = "\n".join(
+        f'<button class="brk" onclick="go(\'/break/{html.escape(name)}\')">{html.escape(t.get("title", name))}</button>'
+        for name, t in templates.items()
+    )
+    return f"""<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Break it</title>
+<style>
+body {{ font-family: system-ui, sans-serif; margin: 2rem; }}
+button {{ display: block; margin: 0.4rem 0; padding: 0.5rem 1rem; font-size: 1rem; }}
+#reset {{ margin-top: 1.5rem; }}
+#out {{ white-space: pre-wrap; }}
+</style>
+</head>
+<body>
+<h1>Break it</h1>
+<p id="status">ready</p>
+{buttons}
+<button id="reset" onclick="go('/reset')">Reset</button>
+<pre id="out"></pre>
+<script>
+async function go(url) {{
+  const out = document.getElementById('out');
+  const status = document.getElementById('status');
+  try {{
+    const r = await fetch(url, {{method: 'POST'}});
+    out.textContent = await r.text();
+    status.textContent = (r.ok ? 'done: ' : 'failed: ') + r.status;
+  }} catch (e) {{
+    status.textContent = 'error: ' + e;
+  }}
+}}
+</script>
+</body>
+</html>"""
+
+
+async def _compose_project(rt: Runtime) -> str:
+    st = rt.settings
+    r = await rt.http.get(f"{st.docker_url}/containers/{socket.gethostname()}/json")
+    r.raise_for_status()
+    labels = r.json().get("labels", {})
+    return labels.get("com.docker.compose.project", "")
+
+
+def create_app(
+    settings: Settings | None = None,
+    http: httpx.AsyncClient | None = None,
+    clock: Callable[[], float] = time.time,
+    sleep: Callable[[float], object] = asyncio.sleep,
+) -> FastAPI:
+    st = settings or Settings.from_env()
+    rt = Runtime(settings=st, http=http or httpx.AsyncClient(), clock=clock, sleep=sleep)
+    templates = inject.load_templates(st.templates)
+    state = {"active_run": None, "steps": [], "expiry": None, "epoch": inject.new_id("e", clock())}
+
+    app = FastAPI()
+    app.state.tasks = rt.tasks
+    app.state.chaos = state
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=[o.strip() for o in st.cors_origins.split(",") if o.strip()],
+        allow_methods=["GET", "POST"],
+    )
+
+    def truth_path(run_id: str) -> Path:
+        return Path(st.truth_dir) / f"{run_id}.json"
+
+    def read_run(run_id: str) -> dict | None:
+        p = truth_path(run_id)
+        if not p.is_file():
+            return None
+        with contextlib.suppress(OSError, ValueError):
+            return json.loads(p.read_text(encoding="utf-8"))
+        return None
+
+    def set_active(run_id: str | None) -> None:
+        state["active_run"] = run_id
+        inject.write_atomic(Path(st.truth_dir) / "active.json", {"run_id": run_id})
+
+    async def cancel_active() -> str:
+        run_id = state["active_run"]
+        if not run_id:
+            return "no active run"
+        task = state["expiry"]
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        await inject.revert_all(rt, state["steps"])
+        rec = read_run(run_id) or {"run_id": run_id}
+        rec["state"] = "cancelled"
+        inject.write_atomic(truth_path(run_id), rec)
+        set_active(None)
+        state["steps"] = []
+        state["expiry"] = None
+        return f"cancelled {run_id}"
+
+    async def expiry_loop(run_id: str, steps: list) -> None:
+        rec = read_run(run_id) or {}
+        deadline = rec.get("expires_at", clock() + st.fault_ttl_s)
+        while clock() < deadline:
+            await rt.sleep(min(1.0, deadline - clock()))
+        await inject.revert_all(rt, steps)
+        rec = read_run(run_id) or {"run_id": run_id}
+        rec["state"] = "expired"
+        inject.write_atomic(truth_path(run_id), rec)
+        if state["active_run"] == run_id:
+            set_active(None)
+
+    @app.get("/")
+    async def panel() -> HTMLResponse:
+        return HTMLResponse(_panel_html(templates))
+
+    @app.get("/scenarios")
+    async def scenarios() -> dict:
+        return {"scenarios": [{"name": n, "title": t.get("title", n)} for n, t in templates.items()]}
+
+    @app.post("/break/{name}")
+    async def break_it(name: str, request: Request) -> JSONResponse:
+        if name not in templates:
+            return JSONResponse({"error": f"unknown scenario {name}"}, status_code=404)
+        if not st.platform_key:
+            return JSONResponse({"error": "PLATFORM_KEY not set"}, status_code=500)
+        body: dict = {}
+        with contextlib.suppress(Exception):
+            parsed = await request.json()
+        if isinstance(parsed, dict):
+            body = parsed
+        seed = body.get("seed")
+        force = bool(body.get("force"))
+        if state["active_run"] and not force:
+            return JSONResponse({"error": "a run is already active", "active_run": state["active_run"]},
+                                status_code=409)
+        if state["active_run"]:
+            await cancel_active()
+
+        params = resolve_params(templates[name], seed)
+        steps: list[tuple[str, dict]] = []
+        for kind in inject.ORDER:
+            if kind not in params:
+                continue
+            try:
+                ctx = await inject.APPLY[kind](rt, params, state["epoch"])
+            except Exception as exc:
+                await inject.revert_all(rt, steps)
+                return JSONResponse({"error": str(exc), "failed_step": kind}, status_code=502)
+            steps.append((kind, ctx))
+
+        injected_at = clock()
+        run_id = inject.new_id("r", injected_at)
+        record = {
+            "run_id": run_id, "template": name, "seed": seed, "params": params,
+            "injected_at": injected_at, "injected_at_iso": inject.iso_utc(injected_at),
+            "expires_at": injected_at + st.fault_ttl_s, "epoch": state["epoch"],
+            "expect": templates[name].get("expect", {}), "state": "active",
+        }
+        inject.write_atomic(truth_path(run_id), record)
+        set_active(run_id)
+        state["steps"] = steps
+        task = asyncio.create_task(expiry_loop(run_id, steps))
+        state["expiry"] = task
+        rt.tasks.add(task)
+        task.add_done_callback(rt.tasks.discard)
+        return JSONResponse(record)
+
+    @app.post("/reset")
+    async def reset() -> JSONResponse:
+        if not st.harness_key:
+            return JSONResponse({"error": "HARNESS_KEY not set"}, status_code=500)
+        steps: list[dict] = []
+        failed: str | None = None
+        error: str | None = None
+
+        async def run_step(name: str, fn: Callable) -> None:
+            nonlocal failed, error
+            try:
+                detail = await fn()
+                steps.append({"step": name, "ok": True, "detail": detail or ""})
+            except Exception as exc:
+                steps.append({"step": name, "ok": False, "error": str(exc)})
+                if failed is None:
+                    failed, error = name, str(exc)
+
+        new_epoch = {"value": state["epoch"]}
+
+        async def faults_default() -> str:
+            new_epoch["value"] = inject.new_id("e", clock())
+            await inject.apply_faults(rt, {}, new_epoch["value"])
+            state["epoch"] = new_epoch["value"]
+            return "defaults written"
+
+        async def platform_reset() -> str:
+            r = await rt.http.post(f"{st.platform_url}/reset")
+            r.raise_for_status()
+            return "platform reset"
+
+        async def toxiproxy_reset() -> str:
+            r = await rt.http.post(f"{st.toxiproxy_url}/reset")
+            r.raise_for_status()
+            return "toxiproxy reset"
+
+        async def clear_logs() -> str:
+            removed = 0
+            for sub in Path(st.log_dir).glob("*"):
+                if not sub.is_dir():
+                    continue
+                for f in sub.iterdir():
+                    if not f.is_file():
+                        continue
+                    if f.name == "app.log":
+                        f.write_bytes(b"")
+                    else:
+                        f.unlink()
+                        removed += 1
+            return f"removed {removed} files"
+
+        async def restart_shops() -> str:
+            project = await _compose_project(rt)
+            ids = []
+            for svc in SHOP_SERVICES:
+                filters = json.dumps({"label": [
+                    f"com.docker.compose.service={svc}",
+                    f"com.docker.compose.project={project}",
+                ]})
+                r = await rt.http.get(f"{st.docker_url}/containers/json", params={"filters": filters})
+                r.raise_for_status()
+                for item in r.json():
+                    cid = item["Id"]
+                    rr = await rt.http.post(f"{st.docker_url}/containers/{cid}/restart", params={"t": 2})
+                    rr.raise_for_status()
+                    ids.append(cid)
+            return f"restarted {', '.join(ids)}"
+
+        async def opsapi_reset() -> str:
+            r = await rt.http.post(
+                f"{st.opsapi_url}/harness/reset",
+                headers={"X-Harness-Key": st.harness_key},
+                json={"epoch": state["epoch"]},
+            )
+            r.raise_for_status()
+            return "opsapi reset"
+
+        async def wait_healthy() -> str:
+            deadline = clock() + RESET_WAIT_S
+            while True:
+                if await _all_healthy(rt):
+                    return "healthy"
+                if clock() >= deadline:
+                    raise RuntimeError("stack not healthy after 60s")
+                await rt.sleep(1)
+
+        await run_step("cancel_run", cancel_active)
+        await run_step("faults_default", faults_default)
+        await run_step("platform_reset", platform_reset)
+        await run_step("toxiproxy_reset", toxiproxy_reset)
+        await run_step("clear_logs", clear_logs)
+        await run_step("restart_shops", restart_shops)
+        await run_step("opsapi_reset", opsapi_reset)
+        if failed is None:
+            await run_step("wait_healthy", wait_healthy)
+        if failed is not None:
+            return JSONResponse({"ok": False, "failed_step": failed, "error": error, "steps": steps},
+                                status_code=503)
+        return JSONResponse({"ok": True, "epoch": state["epoch"], "steps": steps})
+
+    @app.get("/truth/{run_id}")
+    async def truth(run_id: str) -> JSONResponse:
+        if not RUN_ID_RE.match(run_id):
+            return JSONResponse({"error": "bad run id"}, status_code=400)
+        rec = read_run(run_id)
+        if rec is None:
+            return JSONResponse({"error": "run not found"}, status_code=404)
+        return JSONResponse(rec)
+
+    @app.get("/runs")
+    async def runs() -> dict:
+        found = []
+        for p in Path(st.truth_dir).glob("r-*.json"):
+            rec = read_run(p.stem)
+            if rec:
+                found.append((rec.get("injected_at", 0), rec))
+        found.sort(key=lambda pair: pair[0], reverse=True)
+        return {"runs": [{"run_id": r.get("run_id"), "template": r.get("template"), "state": r.get("state")}
+                         for _, r in found]}
+
+    @app.get("/status")
+    async def status() -> dict:
+        return {"active_run": state["active_run"], "epoch": state["epoch"]}
+
+    return app
+
+
+async def _all_healthy(rt: Runtime) -> bool:
+    for url in SHOP_HEALTH:
+        try:
+            r = await rt.http.get(url)
+            if r.status_code != 200:
+                return False
+        except Exception:
+            return False
+    try:
+        r = await rt.http.get(
+            f"{rt.settings.alertmanager_url}/api/v2/alerts",
+            params={"active": "true", "silenced": "false", "inhibited": "false"},
+        )
+        if r.status_code != 200:
+            return False
+        data = r.json()
+        if isinstance(data, dict):
+            data = data.get("data", [])
+        return data == []
+    except Exception:
+        return False
