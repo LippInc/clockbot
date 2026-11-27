@@ -389,6 +389,13 @@ class _HtmlCollector(HTMLParser):
         title_attr = (attrs.get("title") or "").strip()
         if title_attr:
             self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
+        if tag == "input":
+            # A hidden input's value is text a rendered page never shows.
+            value = (attrs.get("value") or "").strip()
+            if value:
+                is_hidden = (attrs.get("type") or "").strip().lower() == "hidden"
+                self.out.add(value, "html:input value", hidden=is_hidden,
+                             why="hidden input" if is_hidden else "")
         if tag == "input" or tag == "textarea" or tag == "select":
             name = attrs.get("name") or ""
             for frame in reversed(self._stack):

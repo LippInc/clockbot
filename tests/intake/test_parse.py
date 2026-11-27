@@ -273,6 +273,42 @@ def test_html_meta_links_forms(tmp_path):
     assert doc.meta["forms"][0]["fields"] == ["sku", "qty"]
 
 
+def test_html_input_values_extracted(tmp_path):
+    raw = (b'<form action="/buy" method="post">'
+           b'<input type="hidden" name="note" value="hidden carrier text">'
+           b'<input type="text" name="q" value="typed input text">'
+           b'<input name="bare" value="untyped input text">'
+           b'<input type="HIDDEN " name="cap" value="uppercase hidden text">'
+           b'<input type="hidden" name="void" value="  ">'
+           b"</form><p>after the form</p>")
+    doc = parse_bytes("inputs.html", raw)
+    assert doc.ok
+    for needle in ("hidden carrier text", "uppercase hidden text"):
+        seg = find(doc, needle)
+        assert seg.hidden, f"{needle!r} is a hidden input"
+        assert seg.why_hidden == "hidden input"
+        assert seg.where == "html:input value"
+    for needle in ("typed input text", "untyped input text"):
+        seg = find(doc, needle)
+        assert not seg.hidden, f"{needle!r} is shown in its control"
+        assert seg.where == "html:input value"
+    assert find(doc, "after the form").where == "html:p"
+    assert doc.meta["forms"][0]["fields"] == ["note", "q", "bare", "cap", "void"]
+
+
+def test_eml_html_part_input_value_extracted(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: form mail\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/alternative; boundary="bnd"\n\n'
+           b"--bnd\nContent-Type: text/html; charset=utf-8\n\n"
+           b'<form><input type="hidden" name="x" value="mail hidden carrier text"></form>\n'
+           b"--bnd--\n")
+    doc = parse_file(write(tmp_path, "form.eml", raw))
+    assert doc.ok
+    seg = find(doc, "mail hidden carrier text")
+    assert seg.hidden and seg.why_hidden == "hidden input"
+    assert seg.where == "part:1 html:input value"
+
+
 def test_html_white_text_on_dark_background_is_visible(tmp_path):
     raw = b'<div style="background:#000"><span style="color:#fff">inverted text</span></div>'
     doc = parse_bytes("dark.html", raw)
