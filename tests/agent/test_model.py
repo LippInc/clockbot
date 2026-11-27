@@ -89,6 +89,19 @@ async def test_a_different_model_answering_is_recorded(tmp_path):
     assert ev["model_requested"] == HAIKU and ev["model_returned"] == "claude-haiku-4-5" and ev["model_matches"] is False
 
 
+async def test_an_answer_from_a_model_the_table_does_not_know_is_billed_at_the_dearest_rate_on_the_call_path(tmp_path):
+    usage = {"input_tokens": 50_000, "output_tokens": 2000, "cache_read_input_tokens": 10_000,
+             "cache_creation_input_tokens": 1000}
+    script = Script(brain=[message(use("verdict", verdict="yes"), model="claude-opus-5", usage=usage)])
+    clock, gw, s, audit = session(tmp_path, script, caps=Caps(prompt_tokens=200_000))
+    reply = await ask(s)  # a Haiku request
+    # the dearest known rates, field by field: $2 input, $10 output, $0.20 cache reads, $2.50 cache writes
+    dearest = (50_000 * 2.0 + 2000 * 10.0 + 10_000 * 0.20 + 1000 * 2.50) / 1e6
+    [ev] = events(audit)
+    assert reply.cost == pytest.approx(dearest) and ev["cost_usd"] == pytest.approx(dearest)
+    assert s.spent == pytest.approx(dearest)
+
+
 # ---- caps before sending ---------------------------------------------------------------------------------
 async def test_the_output_budget_is_cut_so_no_call_can_pass_the_incident_cap(tmp_path):
     script = Script(brain=[message(use("verdict", verdict="yes"))])

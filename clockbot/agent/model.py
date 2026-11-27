@@ -58,11 +58,15 @@ PRICES: dict[str, tuple[Price, Price]] = {
     SONNET: (Price(2.0, 10.0, 0.10, 2.50), Price(2.0, 10.0, 0.10, 2.50)),
     "claude-sonnet-5": (Price(2.0, 10.0, 0.20, 2.50), Price(2.0, 10.0, 0.20, 2.50)),
 }
-DEAREST = SONNET  # an answer from a model this table does not know is billed at the dearest known rate
+# An answer from a model this table does not know is billed at the dearest known rate, field by field.
+DEAREST = Price(*(max(getattr(p, f) for card in PRICES.values() for p in card)
+                  for f in ("input", "output", "cache_read", "cache_write")))
 
 
 def price_for(model: str, prompt_tokens: int) -> Price:
-    short, long_ = PRICES.get(model) or PRICES[DEAREST]
+    if model not in PRICES:
+        return DEAREST
+    short, long_ = PRICES[model]
     return long_ if prompt_tokens > LONG_PROMPT else short
 
 
@@ -365,7 +369,7 @@ class IncidentModel:
 
         usage = _usage(getattr(msg, "usage", None))
         returned = str(getattr(msg, "model", "") or "")
-        cost = cost_usd(returned if returned in PRICES else model, usage)
+        cost = cost_usd(returned or model, usage)
         stop = str(getattr(msg, "stop_reason", "") or "")
         content = [b.to_dict() if hasattr(b, "to_dict") else dict(b) for b in (getattr(msg, "content", None) or [])]
         self.spent += cost
