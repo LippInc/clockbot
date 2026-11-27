@@ -1,6 +1,9 @@
 """Regression tests for the independent review of the intake pipeline, one block per finding. Each test failed on the
 code before its fix."""
+import asyncio
 import json
+import os
+import time
 
 import pytest
 
@@ -198,3 +201,87 @@ def test_f5_every_service_names_its_key_readings_from_its_own_specs():
     assert set(cc.KEY) == set(cc.SPECS)
     for service, keys in cc.KEY.items():
         assert keys and keys <= {s.name for s in cc.SPECS[service]}
+
+
+# ---- finding 2: parsing and triage never block the event loop; hard size and time limits -------------------------
+async def _ticker(gaps, stop):
+    last = time.perf_counter()
+    while not stop.is_set():
+        await asyncio.sleep(0.01)
+        now = time.perf_counter()
+        gaps.append(now - last)
+        last = now
+
+
+DEEP_HTML = b"<div>" * 40_000 + b"The shop is down right now." + b"</div>" * 40_000  # about 14 s to parse
+
+
+async def test_f2_a_slow_file_closes_on_the_timeout_while_a_real_alert_runs_its_fix(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    s.read_timeout_s = 2.0
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
+                                      chk("errors_on_new_version", "met", "5xx 41%"),
+                                      chk("previous_version_healthy", "met", "blue ok", "probe")]
+    ops.on_run["switch_back"] = lambda p: ops.metrics.update({("client_success_ratio", None): 0.999})
+    (s.intake_dir / "deep.html").write_bytes(DEEP_HTML)
+    gaps, stop = [], asyncio.Event()
+    tick = asyncio.create_task(_ticker(gaps, stop))
+    t0 = time.perf_counter()
+    scan = asyncio.create_task(s.scan_once())
+    await asyncio.sleep(0.05)
+    [real] = m.on_alerts([{"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
+                           "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}])
+    await settle(m)
+    fixed_after = time.perf_counter() - t0
+    [iid] = await scan
+    stop.set()
+    await tick
+    r = report(s, iid)
+    assert ops.ran() == ["switch_back"] and fixed_after < 2.0  # the real fix ran while the file was being read
+    assert max(gaps) < 1.0, max(gaps)  # the loop never stalled
+    assert r["outcome"] == "unreadable" and "too slow to read safely" in r["summary"]
+    assert not any(p["incident_id"] != real for p in ops.pages)  # the slow file paged nobody
+
+
+async def test_f2_a_file_over_1_mb_is_refused_without_being_read(tmp_path, monkeypatch):
+    clock, ops, m, s = world(tmp_path)
+    big = s.intake_dir / "big.txt"
+    big.write_bytes(b"The shop is down right now. " * 40_000)  # 1.1 MB
+    opened = []
+    real_open = os.open
+
+    def spy(path, *a, **k):
+        opened.append(str(path))
+        return real_open(path, *a, **k)
+    monkeypatch.setattr(os, "open", spy)
+    [iid] = await s.scan_once()
+    r = report(s, iid)
+    assert r["outcome"] == "unreadable" and "larger than 1 MB" in r["summary"] and ops.pages == []
+    assert not any(p.endswith("big.txt") for p in opened)  # refused from its size alone: nothing read
+
+
+async def test_f2_many_quiet_files_in_one_scan_never_stall_the_loop(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    body = ("Standup notes. Yesterday I reviewed the invoice batch. Today I pair on the cart page copy. " * 1500).encode()
+    for i in range(40):
+        (s.intake_dir / f"note-{i:03}.txt").write_bytes(body + str(i).encode())
+    gaps, stop = [], asyncio.Event()
+    tick = asyncio.create_task(_ticker(gaps, stop))
+    got = await s.scan_once()
+    stop.set()
+    await tick
+    assert len(got) == 40 and gaps and max(gaps) < 0.5, gaps[-3:]
+
+
+# ---- finding 3: the watcher never goes blind ----------------------------------------------------------------------
+async def test_f3_600_read_files_and_one_new_one_get_the_new_one_read(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    for i in range(600):
+        (s.intake_dir / f"old-{i:04}.txt").write_bytes(f"quiet note {i}".encode())
+    seen = []
+    for _ in range(3):
+        seen += await s.scan_once()
+    assert len(seen) == 600
+    (s.intake_dir / "zz-new.txt").write_bytes(b"a new quiet note")  # sorts after every old one
+    [new] = await s.scan_once()
+    assert report(s, new)["file_name"] == "zz-new.txt"

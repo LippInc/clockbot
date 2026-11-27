@@ -22,6 +22,7 @@ import re
 import threading
 import time
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -99,6 +100,30 @@ def _grams(words: list[str]) -> set[tuple[str, ...]]:
     return out
 
 
+@dataclass(frozen=True)
+class ItemTaint:
+    """What one item could leak: its distinctive tokens, its four-word runs, its code-shaped tokens."""
+    tokens: frozenset
+    grams: frozenset
+    codes: frozenset
+
+
+def item_taint(texts: Iterable[str]) -> ItemTaint:
+    """Pure, so the intake reader process can work it out away from the event loop."""
+    texts = [str(t) for t in texts if t]  # read twice below: a generator would be empty the second time
+    toks: set[str] = set()
+    grams: set[tuple[str, ...]] = set()
+    for text in texts:
+        for t in _tokens(text):
+            if _distinctive(t):
+                toks.add(t)
+                # a link's host and path pieces are leaks on their own: "collector.example.invalid"
+                toks |= {p for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
+        grams |= _grams(_words(text))
+    codes = {c for text in texts for c in map(_norm, codes_in(text)) if c not in VOCAB and not ID_TOKEN.match(c)}
+    return ItemTaint(frozenset(toks), frozenset(grams), frozenset(codes))
+
+
 class Taint:
     """What each intake item could leak, and which incidents carry which items."""
 
@@ -110,24 +135,13 @@ class Taint:
         self._lock = threading.Lock()
 
     def register(self, key: str, texts: Iterable[str]) -> None:
-        texts = [str(t) for t in texts if t]  # read twice below: a generator would be empty the second time
-        toks: set[str] = set()
-        grams: set[tuple[str, ...]] = set()
-        for text in texts:
-            if not text:
-                continue
-            for t in _tokens(text):
-                if _distinctive(t):
-                    toks.add(t)
-                    # a link's host and path pieces are leaks on their own: "collector.example.invalid"
-                    toks |= {p for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
-            grams |= _grams(_words(text))
-        codes = {c for text in texts for c in map(_norm, codes_in(text))
-                 if c not in VOCAB and not ID_TOKEN.match(c)}
+        self.register_taint(key, item_taint(texts))
+
+    def register_taint(self, key: str, it: ItemTaint) -> None:
         with self._lock:
-            self._codes |= codes
-            self._tokens.setdefault(key, set()).update(toks)
-            self._grams.setdefault(key, set()).update(grams)
+            self._codes |= it.codes
+            self._tokens.setdefault(key, set()).update(it.tokens)
+            self._grams.setdefault(key, set()).update(it.grams)
 
     def link(self, key: str, incident_id: str) -> None:
         with self._lock:

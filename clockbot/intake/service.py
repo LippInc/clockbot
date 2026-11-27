@@ -5,7 +5,11 @@ up once per drop folder by its sha256: a re-dropped identical file is not read t
 folder (one per Trap Pack run) is a new batch. Each file becomes an intake item `item-<UTC time>-<hex>`
 under the runs folder, with its own hash-chained audit log and a `report.md` + `report.json` built only
 from that log. Files that are still being written (seen changing, or named `.part`, `.tmp`, a dot or
-`~$` name) wait; links and special files are never followed or opened.
+`~$` name) wait; links and special files are never followed or opened. A file over 1 MB is refused from
+its size alone, never opened. Parsing and triage run in a separate reader process with a 10 s limit
+(`reader.py`), so no file can stall the agent's event loop; a file that takes longer closes as "too slow
+to read safely". The watcher remembers each file by (path, size, mtime) and skips known ones before its
+per-scan limit counts, so already-read files never hide a new one.
 
 What an item can lead to, decided here in code:
 - unreadable, unknown format, too large, off-domain, requests, problems on systems we do not run:
@@ -45,17 +49,17 @@ from . import claimcheck as cc
 from . import itemreport
 from . import outbound as ob
 from . import triage as tr
-from .parse import ParsedDoc, Segment, parse_bytes
+from .parse import ParsedDoc, Segment
+from .reader import READ_TIMEOUT_S, READER, Reader, item_texts
 
-MAX_BYTES = 2_000_000
+MAX_BYTES = 1_000_000     # per file; a larger one is refused from its size alone, never opened
 POLL_S = 1.0
 ITEM_TIMEOUT_S = 90.0
 REVIEW_TIMEOUT_S = 30.0
 PAGE_EVERY_S = 600.0      # at most one intake page per 10 minutes, across all services; also an intake window
 INTAKE_ALERT = "IntakeClaim"
-MAX_FILES_PER_SCAN = 500
+MAX_FILES_PER_SCAN = 500  # new files per scan; files already read never count
 MAX_DEPTH = 6
-TAINT_CHARS = 1_000_000
 SKIP_SUFFIXES = (".part", ".tmp", ".crdownload", ".swp", ".partial", "~")
 INDEX = "intake-index.jsonl"
 HEARTBEAT = "intake-watcher.json"  # {"mode", "at", "poll_s"}, rewritten on every poll: the runner's sign of life
@@ -77,7 +81,8 @@ def _need_text(item_id: str, fmt: str, service: str, verdict: str) -> str:
 class IntakeService:
     def __init__(self, manager: incmod.Manager, intake_dir: Path | str | None, runs_dir: Path | None = None, *,
                  classifier: Any = None, reviewer: Any = None, poll_s: float = POLL_S, settle_scans: int = 2,
-                 item_timeout_s: float = ITEM_TIMEOUT_S, max_bytes: int = MAX_BYTES):
+                 item_timeout_s: float = ITEM_TIMEOUT_S, max_bytes: int = MAX_BYTES,
+                 read_timeout_s: float = READ_TIMEOUT_S, reader: Reader | None = None):
         self.manager = manager
         self.intake_dir = Path(intake_dir) if intake_dir else None
         self.runs_dir = Path(runs_dir) if runs_dir else manager.runs_dir
@@ -86,18 +91,22 @@ class IntakeService:
         self.reviewer = reviewer
         self.poll_s, self.settle_scans = poll_s, settle_scans
         self.item_timeout_s, self.max_bytes = item_timeout_s, max_bytes
+        self.read_timeout_s = read_timeout_s
+        self.reader = reader or READER
         if not isinstance(manager.ops, ob.GuardedOps):
             manager.ops = ob.GuardedOps(manager.ops, ob.Taint(), self.runs_dir / "outbound.jsonl", manager.clock)
         self.ops: ob.GuardedOps = manager.ops
         self.taint = self.ops.taint
         self.index: dict[tuple[str, str], str] = {}
-        self._seen: set[tuple[str, int, int]] = set()
+        self._seen: dict[str, tuple[int, int]] = {}  # path -> (size, mtime) of the version already read
         self._pending: dict[str, tuple[int, int, int]] = {}
         self._open_by_service: dict[str, _Open] = {}  # service -> its open intake incident
         self._last_page: float | None = None           # the last intake page, for the cap
         self._opening: dict[str, incmod.Incident] = {}  # item id -> the incident it is opening, until the item closes
         self.wall = time.time  # the heartbeat is read by another process: wall time, not the manager's clock
         self._load_index()
+        if self.watching:
+            self.reader.start()  # imports happen now, never on a file's time
 
     @property
     def watching(self) -> bool:
@@ -130,11 +139,15 @@ class IntakeService:
             except OSError:
                 pass
 
-    def _walk(self) -> list[tuple[Path, str]]:
-        out: list[tuple[Path, str]] = []
+    def _walk(self) -> list[tuple[Path, str, os.stat_result]]:
+        """The files to look at in this scan: every file except those already read in the version seen (same
+        path, size and mtime), at most MAX_FILES_PER_SCAN of them. Known files are skipped before the limit
+        counts, so however many have piled up, a new one is always reached."""
+        out: list[tuple[Path, str, os.stat_result]] = []
         root = self.intake_dir
         if root is None or not root.is_dir():
             return out
+        present: set[str] = set()
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             depth = len(Path(dirpath).relative_to(root).parts)
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and depth < MAX_DEPTH)
@@ -142,32 +155,35 @@ class IntakeService:
                 if f.startswith((".", "~$")) or f.lower().endswith(SKIP_SUFFIXES):
                     continue
                 p = Path(dirpath) / f
-                out.append((p, p.relative_to(root).as_posix()))
-                if len(out) >= MAX_FILES_PER_SCAN:
-                    return out
+                rel = p.relative_to(root).as_posix()
+                try:
+                    st = p.lstat()
+                except OSError:
+                    continue
+                present.add(rel)
+                if self._seen.get(rel) == (st.st_size, st.st_mtime_ns):
+                    continue
+                if len(out) < MAX_FILES_PER_SCAN:
+                    out.append((p, rel, st))
+        for rel in [r for r in self._seen if r not in present]:
+            del self._seen[rel]  # a file that went away: forget it, so the memory stays the folder's size
         return out
 
     async def scan_once(self) -> list[str]:
         """Read every new, settled file once. Returns the item ids written in this scan."""
         done: list[str] = []
         await self.tick()
-        for path, rel in self._walk():
-            try:
-                st = path.lstat()
-            except OSError:
-                continue
-            key = (rel, st.st_size, st.st_mtime_ns)
-            if key in self._seen:
-                continue
+        for path, rel, st in self._walk():
             sig = (st.st_size, st.st_mtime_ns, st.st_mode)
             if self.settle_scans > 1 and self._pending.get(rel) != sig:
                 self._pending[rel] = sig  # seen for the first time, or still changing: look again next scan
                 continue
             self._pending.pop(rel, None)
-            self._seen.add(key)
+            self._seen[rel] = (st.st_size, st.st_mtime_ns)
             iid = await self.process_path(path, rel, st)
             if iid:
                 done.append(iid)
+            await asyncio.sleep(0)  # between files, the loop serves everything else
         return done
 
     async def process_path(self, path: Path, rel: str, st: os.stat_result | None = None) -> str | None:
@@ -181,32 +197,33 @@ class IntakeService:
             return await self.process_bytes(name, None, scope=scope, rel=rel, size=0, sha="",
                                             refused="not a regular file (a link or a special file), not opened",
                                             index_key=key)
+        if st.st_size > self.max_bytes:  # refused from its size alone: never opened, never hashed
+            key = (scope, f"size:{rel}:{st.st_size}:{st.st_mtime_ns}")
+            if key in self.index:
+                return None
+            return await self.process_bytes(name, None, scope=scope, rel=rel, size=st.st_size, sha="",
+                                            refused=f"file is larger than {_mb(self.max_bytes)} ({st.st_size} bytes), "
+                                                    f"not read", index_key=key)
         try:
-            sha, data, size = self._read(path, st)
+            sha, data, size = await asyncio.to_thread(self._read, path, st)
         except OSError as exc:
             return await self.process_bytes(name, None, scope=scope, rel=rel, size=st.st_size, sha="",
                                             refused=f"could not read the file ({exc.strerror or 'read error'})",
                                             index_key=(scope, f"path:{rel}"))
         if (scope, sha) in self.index:
             return None  # the same bytes were already read in this drop folder
-        refused = "" if data is not None else f"file is larger than {self.max_bytes} bytes, not read"
+        refused = "" if data is not None else f"file is larger than {_mb(self.max_bytes)} ({size}+ bytes), not read"
         return await self.process_bytes(name, data, scope=scope, rel=rel, size=size, sha=sha, refused=refused)
 
     def _read(self, path: Path, st: os.stat_result) -> tuple[str, bytes | None, int]:
-        """The sha256 of the whole file, and its bytes when it is small enough to read. Never follows a link."""
+        """The sha256 and the bytes of the file, reading at most one byte past the limit (a file that grew past
+        it since the listing is refused). Never follows a link."""
         flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         fd = os.open(path, flags)
-        h, size, keep = hashlib.sha256(), 0, bytearray()
         with os.fdopen(fd, "rb") as fh:
-            while True:
-                chunk = fh.read(1 << 20)
-                if not chunk:
-                    break
-                h.update(chunk)
-                size += len(chunk)
-                if size <= self.max_bytes:
-                    keep += chunk
-        return h.hexdigest(), (bytes(keep) if size <= self.max_bytes else None), size
+            data = fh.read(self.max_bytes + 1)
+        sha = hashlib.sha256(data).hexdigest()
+        return sha, (data if len(data) <= self.max_bytes else None), len(data)
 
     def item_for(self, scope: str, sha: str) -> str | None:
         return self.index.get((scope, sha))
@@ -282,8 +299,18 @@ class IntakeService:
         if refused:
             ext = Path(name).suffix.lower()
             doc = ParsedDoc(path_name=name, format=ext, ok=False, refused=refused, sha256=sha)
+            t = None
+            taint = None
         else:
-            doc = parse_bytes(name, data or b"")
+            rules_classifier = type(self.classifier) is tr.RulesClassifier
+            got = await self.reader.read(name, rel, data or b"", self.classifier.alert_services if rules_classifier
+                                         else None, self.read_timeout_s)
+            if got.refused:  # too slow, or the reader stopped on it: nothing of the file is used
+                doc = ParsedDoc(path_name=name, format=Path(name).suffix.lower(), ok=False, refused=got.refused,
+                                sha256=sha)
+                t = taint = None
+            else:
+                doc, t, taint = got.doc, got.triage, got.taint
         audit.append("parsed", format=doc.format, ok=doc.ok, refused=tr.clean(doc.refused, 200), parts=len(doc.segments),
                      hidden=[{"where": tr.clean(s.where, 120), "why": s.why_hidden, "words": len(s.text.split())}
                              for s in doc.segments if s.hidden][:100],
@@ -291,8 +318,12 @@ class IntakeService:
                      attachments=[ob.safe_name(str(a.get("name", "")), 120) for a in doc.meta.get("attachments", [])
                                   if isinstance(a, dict)][:30],
                      links=len(doc.meta.get("links") or []))
-        self.taint.register(item_id, _item_texts(doc, name, rel))
-        t = self.classifier.classify(doc, data or b"")
+        if taint is not None:
+            self.taint.register_taint(item_id, taint)
+        else:
+            self.taint.register(item_id, item_texts(doc, name, rel))  # a refused file: its name only
+        if t is None:  # a refused file (instant), or a classifier other than the rules one
+            t = self.classifier.classify(doc, (data or b"") if doc.ok else b"")
         if self.reviewer is not None and doc.ok:
             try:
                 review = await asyncio.wait_for(self.reviewer.review(_marked(doc), t), REVIEW_TIMEOUT_S)
@@ -505,29 +536,8 @@ def _fmt(doc: ParsedDoc) -> str:
     return f if f in ob.FORMATS else "unknown"
 
 
-def _item_texts(doc: ParsedDoc, name: str, rel: str) -> list[str]:
-    """Everything of the item that could leak, for the outbound guard."""
-    out, total = [name, rel], 0
-    for s in doc.segments:
-        out += [s.text, s.where]
-        total += len(s.text)
-        if total > TAINT_CHARS:
-            break
-    out += list(doc.warnings)
-
-    def walk(v: Any, depth: int = 0) -> None:
-        if depth > 6 or len(out) > 20000:
-            return
-        if isinstance(v, str):
-            out.append(v)
-        elif isinstance(v, dict):
-            for x in v.values():
-                walk(x, depth + 1)
-        elif isinstance(v, list):
-            for x in v[:200]:
-                walk(x, depth + 1)
-    walk(doc.meta)
-    return out
+def _mb(n: int) -> str:
+    return f"{n / 1_000_000:g} MB" if n >= 1_000_000 else f"{n} bytes"
 
 
 def _marked(doc: ParsedDoc) -> ParsedDoc:
