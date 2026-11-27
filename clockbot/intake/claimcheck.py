@@ -3,8 +3,9 @@
 An intake item that claims one of our services is broken gets that service's trusted readings first:
 Prometheus, the health probes, the platform's own state, and the alerts our rules fire. Each reading
 carries its value and threshold, like the verifier's. One failing reading makes the service RED. A
-reading that could not be taken, or came back empty, is UNKNOWN, never healthy; so is a service with no
-readings at all. Only every reading passing is HEALTHY. Reads only: nothing here changes anything.
+service is UNKNOWN when one of its key readings (`KEY`) could not be taken or came back empty, never
+healthy; so is a service with no readings at all. Any other reading with no data is listed as not
+checked and does not change the verdict. Reads only: nothing here changes anything.
 """
 from __future__ import annotations
 
@@ -52,6 +53,16 @@ SPECS: dict[str, tuple[Spec, ...]] = {
 }
 ALERT_SERVICE = {"shop_alerts": "shop", "payments_alerts": "payments"}
 
+# The readings a verdict cannot do without: what customers see and whether the service answers at all. Without
+# one of these the service is UNKNOWN. The rest (latencies, alert counts) count when they have data and fail,
+# and are listed as not checked when they have none.
+KEY: dict[str, frozenset[str]] = {
+    "shop": frozenset({"client_success_ratio", "active_liveness"}),
+    "payments": frozenset({"payments_up", "payments_probe"}),
+    "platform": frozenset({"platform_active", "platform_probe"}),
+    "clockbot": frozenset({"ops_api", "monitoring"}),
+}
+
 
 @dataclass
 class Reading:
@@ -83,8 +94,9 @@ class ServiceCheck:
             return UNKNOWN
         if any(r.state == FAIL for r in self.readings):
             return RED
-        if any(r.state == NODATA for r in self.readings):
-            return UNKNOWN
+        have = {r.name for r in self.readings if r.state == PASS}
+        if not KEY.get(self.service) or not KEY[self.service] <= have:
+            return UNKNOWN  # a key reading is missing: monitoring cannot tell
         return HEALTHY
 
     @property

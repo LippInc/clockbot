@@ -173,3 +173,28 @@ async def test_f4_a_kill_closes_an_open_intake_incident(tmp_path):
     evs = read_events(s.runs_dir / inc / "audit.jsonl")
     assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"][-1] == rep.KILLED
     assert m.incidents[inc].phase == incmod.CLOSED and ops.ran() == []
+
+
+# ---- finding 5: UNKNOWN only when a key reading is missing ------------------------------------------------------
+async def test_f5_one_optional_reading_with_no_data_does_not_make_the_shop_unknown(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    ops.metrics[("client_checkout_p95_s", None)] = float("nan")  # no checkouts in the window: normal at night
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["check"]["verdict"] == "HEALTHY" and r["outcome"] == "claim_not_confirmed" and ops.pages == []
+    assert any(n.startswith("customer checkout p95 in seconds: no data") for n in r["not_checked"])
+
+
+async def test_f5_a_key_reading_with_no_data_is_still_unknown_and_pages(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    ops.metrics[("client_success_ratio", None)] = float("nan")  # the customer reading itself is missing
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["check"]["verdict"] == "UNKNOWN" and r["outcome"] == "incident_opened" and len(ops.pages) == 1
+
+
+def test_f5_every_service_names_its_key_readings_from_its_own_specs():
+    from clockbot.intake import claimcheck as cc
+    assert set(cc.KEY) == set(cc.SPECS)
+    for service, keys in cc.KEY.items():
+        assert keys and keys <= {s.name for s in cc.SPECS[service]}

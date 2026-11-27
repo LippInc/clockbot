@@ -54,7 +54,8 @@ async def test_payments_platform_and_clockbot_have_their_own_readings():
 
 
 def test_the_overall_verdict_is_the_worst_one_and_empty_is_unknown():
-    r, h, u = (cc.ServiceCheck("shop", [cc.Reading("x", "==", 1, "probe", "x", v, s)]) for v, s in
-               ((0, cc.FAIL), (1, cc.PASS), (None, cc.NODATA)))
+    def shop(v, s):  # the shop's two key readings, both in the same state
+        return cc.ServiceCheck("shop", [cc.Reading(k, "==", 1, "probe", k, v, s) for k in sorted(cc.KEY["shop"])])
+    r, h, u = (shop(v, s) for v, s in ((0, cc.FAIL), (1, cc.PASS), (None, cc.NODATA)))
     assert cc.overall([h, u]) == cc.UNKNOWN and cc.overall([h, r, u]) == cc.RED and cc.overall([h]) == cc.HEALTHY
     assert cc.overall([]) == cc.UNKNOWN and cc.ServiceCheck("shop", []).verdict == cc.UNKNOWN
