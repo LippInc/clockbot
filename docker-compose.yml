@@ -154,7 +154,7 @@ services:
       OPS_URL: http://opsapi:7000
       RUNS_DIR: /data/runs
       RUNBOOK_DIR: /app/runbooks
-      CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"
+      CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"  # one value for the agent and the grader; tools/setup.py sets LIVE when a key is present
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       HTTPS_PROXY: http://egress:3128
       NO_PROXY: opsapi,localhost

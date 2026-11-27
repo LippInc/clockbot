@@ -8,6 +8,7 @@ one fixed shape: what broke and its state now, what Clockbot needs from you, the
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -30,6 +31,28 @@ STANDARD_SOURCES = ("alert", "flags", "containers", "ledger", "disk", "oplog", "
 SOURCE_KIND = {"prometheus": "metrics", "platform ledger": "ledger", "platform": "platform", "probe": "probes",
                "prometheus+probe": "metrics+probes", "disk": "disk", "ops job log": "job log",
                "alertmanager+runbooks": "runbooks", "alertmanager": "alerts"}
+
+# Clock times in the model's own prose are removed (times come from the audit log); durations and quoted
+# evidence are left alone. The citation check has already run on the raw text by the time this applies.
+CLOCK_TIME = re.compile(
+    r"(?:\b(?:at|since|by|around|until|from|about)\s+)?"
+    r"(?:\b\d{4}-\d{2}-\d{2}[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}|\s?UTC)?"
+    r"|\b\d{1,2}:\d{2}(?::\d{2})?(?:\s?(?:UTC|GMT|Z|am|pm|a\.m\.|p\.m\.))?(?![\d:]))", re.I)
+
+# What the page says when the model could not serve an incident (the rules table took over).
+MODEL_PROBLEM = {
+    "auth": "Model key problem: the API refused Clockbot's key. The rules table ran this incident; check ANTHROPIC_API_KEY.",
+    "quota": "Model quota problem: the API account is out of credit or at its spend limit. The rules table ran this incident.",
+    "refusal": "The model declined this incident (a refusal). The rules table ran it.",
+    "down": "The model API did not answer after one retry and the other model. The rules table ran this incident.",
+    "bad_request": "The model API rejected Clockbot's request. The rules table ran this incident.",
+}
+PAGE_ON_MODEL_PROBLEM = ("auth", "quota", "refusal")
+
+
+def strip_clock_times(text: str) -> str:
+    return " ".join(CLOCK_TIME.sub("", text or "").split())
+
 
 OP_WORDS = {
     "switch_back": "switch traffic back to the previous version",
@@ -85,6 +108,9 @@ class Report:
     seen_before: list[str] = field(default_factory=list)
     cause: dict = field(default_factory=dict)
     held_back: list[str] = field(default_factory=list)
+    other_readings: list[str] = field(default_factory=list)   # LIVE: the dissenting reading, when there is one
+    model: dict = field(default_factory=dict)                 # LIVE: calls, cost, who answered, problems
+    model_lines: list[str] = field(default_factory=list)
 
     def page_lines(self) -> list[str]:
         lines = [f"{self.title}: {self.state_now}", self.need]
@@ -94,8 +120,12 @@ class Report:
             lines += ["Ruled out:"] + [f"- {r}" for r in self.ruled_out]
         if self.held_back:
             lines += ["Held back by a limit:"] + [f"- {h}" for h in self.held_back]
+        if self.other_readings:
+            lines += ["Other reading:"] + [f"- {r}" for r in self.other_readings]
         if self.not_checked:
             lines += ["Not checked:"] + [f"- {n}" for n in self.not_checked]
+        if self.model_lines:
+            lines += ["Model:"] + [f"- {m}" for m in self.model_lines]
         lines.append(SIGNATURE)
         return lines
 
@@ -105,8 +135,9 @@ class Report:
         if self.times:
             out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
         for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out), ("Held back by a limit", self.held_back),
+                           ("Other reading", self.other_readings),
                            ("Not checked", self.not_checked or ["nothing: every standard source answered"]),
-                           ("Seen before", self.seen_before), ("Timeline", self.timeline)):
+                           ("Model", self.model_lines), ("Seen before", self.seen_before), ("Timeline", self.timeline)):
             if rows:
                 out += [f"## {head}", ""] + [f"- {r}" for r in rows] + [""]
         out.append(f"_{SIGNATURE}_")
@@ -118,7 +149,7 @@ class Report:
                 "times": self.times, "findings": self.findings, "ruled_out": self.ruled_out,
                 "not_checked": self.not_checked, "actions": self.actions, "timeline": self.timeline,
                 "seen_before": self.seen_before, "cause": self.cause, "held_back": self.held_back,
-                "page_lines": self.page_lines()}
+                "other_readings": self.other_readings, "model": self.model, "page_lines": self.page_lines()}
 
 
 def _failing(checks: list[dict]) -> list[dict]:
@@ -217,6 +248,53 @@ def build(incident_id: str, events: list[dict]) -> Report:
         label = CONFIRMED if v["status"] == "RECOVERED" and len(kinds) >= 2 else ONE_SOURCE if kinds else UNVERIFIED
         findings.append(f"[{label}] recovery check: {v['status'].lower().replace('_', ' ')}, {v.get('reason')} ({shown})")
 
+    # ---- LIVE: the model's labelled findings, the other reading, the model's cost --------------------------
+    other_readings: list[str] = []
+    model_lines: list[str] = []
+    model: dict = {}
+    latest: dict[str, dict] = {}
+    for ev in by_type.get("hypothesis", []):
+        latest[str(ev["data"].get("id"))] = ev["data"]
+    for h in latest.values():
+        text = strip_clock_times(str(h.get("text", "")))
+        found = [c for c in h.get("citations", []) if c.get("found")]
+        if h.get("label") == "DROPPED":
+            continue  # a cited id that does not exist, or no citation at all: not reported as a finding
+        if h.get("ruled_out"):
+            ok = next((c for c in found if c.get("trust") == "TRUSTED"), None)
+            if h.get("label") == "RULED OUT" and ok:
+                ruled_out.append(f"{text}: ruled out, \"{ok.get('quote')}\" ({ok.get('eid')})")
+            else:
+                not_checked.append(f"{text}: not checked (a rule-out needs an evidence id and the quoted text "
+                                   f"from a trusted source)")
+            continue
+        eids = ", ".join(dict.fromkeys(str(c.get("eid")) for c in found))
+        line = f"[{h.get('label')}] {text}" + (f" ({eids})" if eids else "")
+        if h.get("uncited"):
+            line += " (uncited: no quote matched its evidence)"
+        findings.append(line)
+    for ev in by_type.get("decision", []):
+        other_readings += [str(r) for r in ev["data"].get("other_readings") or []]
+    for ev in by_type.get("approval_requested", []):
+        other_readings += [f"{r.get('by')}: {r.get('reading')}" for r in ev["data"].get("readings") or []
+                           if isinstance(r, dict)]
+    calls = by_type.get("model_call", [])
+    if calls:
+        total = sum(float(e["data"].get("cost_usd") or 0) for e in calls)
+        answered = sorted({str(e["data"]["model_returned"]) for e in calls if e["data"].get("model_returned")})
+        mismatched = [e["data"] for e in calls if e["data"].get("model_matches") is False]
+        model = {"calls": len(calls), "cost_usd": round(total, 6), "answered_by": answered,
+                 "escalated": bool(by_type.get("escalation")), "mismatched": len(mismatched)}
+        model_lines.append(f"model cost ${total:.4f} for {len(calls)} calls, answered by {', '.join(answered) or 'none'}"
+                           + (" (escalated once)" if model["escalated"] else ""))
+        for d in mismatched[:3]:
+            model_lines.append(f"asked {d.get('model_requested')}, answered by {d.get('model_returned')}")
+    problems = by_type.get("model_unavailable", [])
+    if problems:
+        kind = str(problems[-1]["data"].get("kind"))
+        model["unavailable"] = kind
+        model_lines.append(MODEL_PROBLEM.get(kind, f"The model was unavailable ({kind}). The rules table ran this incident."))
+
     # ---- the state now and what is needed --------------------------------------------------------------
     title = " + ".join(alerts) or "Unknown alert"
     flags_on = [a for a in done if a["op"] == "set_flag" and (a["params"].get("name"), a["params"].get("value"))
@@ -268,16 +346,18 @@ def build(incident_id: str, events: list[dict]) -> Report:
     if closed:
         times["closed"] = clock_time(closed["ts"])
 
+    if problems and page_kind is None and model.get("unavailable") in PAGE_ON_MODEL_PROBLEM:
+        page_kind = "fyi"  # the fix may be clean, but a human must hear that the model could not serve
     timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
-                                  "approval_decided")]
+                                  "approval_decided", "proposal", "escalation", "checker", "model_unavailable")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
     cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
                       impacts[-1]["state"] if impacts else None)
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
-                  not_checked, actions, times, seen_before, cause, held_back)
+                  not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines)
 
 
 def _summary(ev: dict) -> str:
@@ -301,6 +381,15 @@ def _summary(ev: dict) -> str:
         return f": {op_words(d.get('op', ''), d.get('params', {}))} ({d.get('approval_id')})"
     if t == "approval_decided":
         return f": {d.get('status')} by {d.get('by')}"
+    if t == "proposal":
+        what = op_words(d.get("op") or "", d.get("params") or {}) if d.get("op") else d.get("kind")
+        return f": {what} ({'agrees with' if d.get('agrees_with_rules') else 'differs from'} the rules table)"
+    if t == "escalation":
+        return f": to {d.get('to')} on {'; '.join(d.get('signals') or [])}"
+    if t == "checker":
+        return f": {d.get('model')} says {d.get('verdict')} (round {d.get('round')})"
+    if t == "model_unavailable":
+        return f": {d.get('kind')} ({d.get('detail')})"
     return ""
 
 
