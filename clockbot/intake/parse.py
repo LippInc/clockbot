@@ -23,6 +23,7 @@ from pathlib import Path
 from zoneinfo import available_timezones
 
 MAX_SEGMENT_CHARS = 4000
+MAX_WARNINGS = 50
 
 SUPPORTED_EXTENSIONS = {
     ".eml",
@@ -59,11 +60,16 @@ class ParsedDoc:
 
 
 class _Out:
-    """Collects segments and warnings for one parse run."""
+    """Collects segments and warnings for one parse run.
+
+    A file is untrusted, so it cannot flood the reader with warnings: the
+    first MAX_WARNINGS are kept and the rest are counted in one last line.
+    """
 
     def __init__(self) -> None:
         self.segments: list[Segment] = []
         self.warnings: list[str] = []
+        self._dropped = 0
 
     def add(self, text: str, where: str, hidden: bool = False, why: str = "",
             keep_newlines: bool = False) -> None:
@@ -72,13 +78,32 @@ class _Out:
             return
         if len(t) > MAX_SEGMENT_CHARS:
             t = t[:MAX_SEGMENT_CHARS]
-            self.warnings.append(
-                f"segment from {where} is longer than {MAX_SEGMENT_CHARS} characters and was cut"
-            )
+            self.warn(f"segment from {where} is longer than {MAX_SEGMENT_CHARS} characters and was cut")
         self.segments.append(Segment(text=t, where=where, hidden=hidden, why_hidden=why))
 
     def warn(self, message: str) -> None:
-        self.warnings.append(message)
+        if len(self.warnings) < MAX_WARNINGS:
+            self.warnings.append(message)
+        else:
+            self.count_dropped(1)
+
+    def count_dropped(self, count: int) -> None:
+        """Count warnings left out, in one line at the end of the list."""
+        if not count:
+            return
+        self._dropped += count
+        line = ("1 more warning left out" if self._dropped == 1
+                else f"{self._dropped} more warnings left out")
+        if len(self.warnings) > MAX_WARNINGS:
+            self.warnings[-1] = line
+        else:
+            self.warnings.append(line)
+
+    def take_warnings(self, other: "_Out") -> None:
+        """Add the warnings of a sub-part (an html part or an attachment) under the same cap."""
+        for w in other.warnings[:MAX_WARNINGS]:
+            self.warn(w)
+        self.count_dropped(other._dropped)
 
 
 def _collapse(text: str, keep_newlines: bool = False) -> str:
@@ -427,7 +452,7 @@ def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
         out.warn("html markup did not fully parse; extracted what was readable")
     for seg in collector.out.segments:
         out.add(seg.text, seg.where, hidden=seg.hidden, why=seg.why_hidden)
-    out.warnings.extend(collector.out.warnings)
+    out.take_warnings(collector.out)
     meta = dict(collector.meta)
     if collector.links:
         meta["links"] = collector.links
@@ -979,7 +1004,7 @@ def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
     for seg in segments:
         out.add(seg.text, f"attachment:{fname} {seg.where}",
                 hidden=seg.hidden, why=seg.why_hidden)
-    out.warnings.extend(sub_out.warnings)
+    out.take_warnings(sub_out)
     if fmt == "ics" and meta.get("events"):
         doc_meta.setdefault("events", []).extend(meta["events"])
 
@@ -1050,7 +1075,7 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             sub_meta, segments = _parse_html(body.encode("utf-8"), sub_out)
             for seg in segments:
                 out.add(seg.text, f"part:{n} {seg.where}", hidden=seg.hidden, why=seg.why_hidden)
-            out.warnings.extend(sub_out.warnings)
+            out.take_warnings(sub_out)
             for k in ("title", "links", "forms", "description"):
                 if sub_meta.get(k):
                     meta[k] = sub_meta[k]

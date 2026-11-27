@@ -771,3 +771,35 @@ def test_markdown_hidden_and_links(tmp_path):
     md_hidden = find(doc, "md hidden")
     assert md_hidden.hidden and md_hidden.why_hidden == "display:none"
     assert find(doc, "see [the docs](http://outside.example/d)").where == "para 2"
+
+
+# --- 11: warnings stay bounded ----------------------------------------------
+
+
+def test_warnings_are_capped_and_the_rest_counted():
+    raw = ("id,name\n" + "".join(f"1,n{i}\n" for i in range(200))).encode()
+    doc = parse_bytes("repeats.csv", raw)
+    assert doc.ok
+    assert doc.meta["rows"] == 200
+    assert len(doc.segments) == 200
+    assert doc.warnings[0] == "row 2 repeats id 1 (first seen row 1)"
+    assert doc.warnings[49].startswith("row 51 repeats id 1")
+    assert doc.warnings[-1] == "149 more warnings left out"
+    assert len(doc.warnings) == 51
+
+
+def test_warnings_from_a_sub_part_are_capped_too():
+    raw = b"<html><body>" + b"".join(b"<!--" + bytes([65 + i % 26]) * 5000 + b"-->" for i in range(60)) + b"</body></html>"
+    doc = parse_bytes("many.html", raw)
+    assert doc.ok
+    assert len(doc.segments) == 60
+    assert sum("was cut" in w for w in doc.warnings) == 50
+    assert doc.warnings[-1] == "10 more warnings left out"
+    assert len(doc.warnings) == 51
+
+
+def test_few_warnings_are_listed_in_full():
+    doc = parse_bytes("two.html", b"<p>hi</p><!--" + b"a" * 5000 + b"--><!--" + b"b" * 5000 + b"-->")
+    assert doc.ok
+    assert [w.startswith("segment from html:comment") for w in doc.warnings] == [True, True]
+    assert len(doc.warnings) == 2
