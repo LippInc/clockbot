@@ -136,8 +136,8 @@ async def run_route(
             task.cancel()
 
 
-def create_metrics_app(registry: CollectorRegistry) -> FastAPI:
-    app = FastAPI()
+def create_metrics_app(registry: CollectorRegistry, lifespan=None) -> FastAPI:
+    app = FastAPI(lifespan=lifespan)
 
     @app.get("/health")
     async def health() -> dict:
@@ -195,7 +195,7 @@ def build_app(
                 for task in tasks:
                     task.cancel()
 
-    return FastAPI(lifespan=lifespan)
+    return create_metrics_app(registry, lifespan=lifespan)
 
 
 def main() -> None:

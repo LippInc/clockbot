@@ -155,3 +155,14 @@ def test_checkout_bodies_are_always_valid():
             assert isinstance(item["qty"], int)
             assert 1 <= item["qty"] <= 3
         assert body["card"] == CARD
+
+
+def test_built_app_serves_metrics_and_health():
+    # The app main() runs must expose the routes Prometheus scrapes (a bare app gave 404 in the stack).
+    from fastapi.testclient import TestClient
+    from sandbox.traffic.app import build_app
+
+    client = TestClient(build_app("http://127.0.0.1:9", 0, 0, 1.0, 10))
+    assert client.get("/health").status_code == 200
+    r = client.get("/metrics")
+    assert r.status_code == 200
