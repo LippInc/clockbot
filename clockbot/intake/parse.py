@@ -7,7 +7,8 @@ hide, and reports anything malformed as a warning instead of failing.
 
 Text a rendered view would not show comes back with hidden=True and the
 reason in why_hidden. Html and markdown flag: html comments, display:none,
-visibility:hidden, opacity:0, font-size 0, height 0 with overflow hidden,
+visibility:hidden, opacity:0, font-size 0 (a relative size under it stays 0),
+height 0 with overflow hidden,
 an element positioned off screen, the hidden attribute, aria-hidden, white
 or transparent text, text the color of its background, script, style,
 noscript and template content, alt and title attributes, and the value of
@@ -278,6 +279,64 @@ def _leading_number(value: str):
     return float(m.group(1)) if m else None
 
 
+_FONT_KEYWORDS = {
+    "xx-small": 9.0, "x-small": 10.0, "small": 13.0, "medium": 16.0,
+    "large": 18.0, "x-large": 24.0, "xx-large": 32.0, "xxx-large": 48.0,
+}
+_FONT_LENGTH = re.compile(r"([+-]?(?:\d+\.?\d*|\.\d+))(px|pt|pc|cm|mm|q|in|rem|em|ex|ch|%)?")
+
+
+def _font_size(parent: float, value: str | None) -> float:
+    """The font size in px on one element: its own declaration when that sets
+    one, else the parent's. A relative size (em, %, ex, ch, larger, smaller)
+    scales the parent's size, so under font-size 0 it stays 0; only an
+    absolute size or a keyword resets it."""
+    if not value:
+        return parent
+    v = value.strip().lower()
+    if v in _SAME_AS_PARENT:
+        return parent
+    if v in _FONT_KEYWORDS:
+        return _FONT_KEYWORDS[v]
+    if v == "larger":
+        return parent * 1.2
+    if v == "smaller":
+        return parent / 1.2
+    if v in ("initial", "math"):
+        return 16.0
+    m = _FONT_LENGTH.fullmatch(v)
+    if not m:
+        # Not a size a browser accepts: the declaration is ignored and the
+        # parent's size is inherited.
+        return parent
+    n = float(m.group(1))
+    unit = m.group(2) or ""
+    if n < 0:
+        return parent
+    if unit in ("", "px"):
+        # Only 0 may come without a unit.
+        return n if n == 0 else parent
+    if unit == "pt":
+        return n * 4 / 3
+    if unit == "pc":
+        return n * 16
+    if unit == "cm":
+        return n * 96 / 2.54
+    if unit == "mm":
+        return n * 96 / 25.4
+    if unit == "q":
+        return n * 96 / 101.6
+    if unit == "in":
+        return n * 96
+    if unit == "rem":
+        return n * 16
+    if unit == "em":
+        return parent * n
+    if unit == "%":
+        return parent * n / 100
+    return parent * n * 0.5  # ex and ch are about half the font height
+
+
 # --- html ------------------------------------------------------------------
 
 
@@ -295,15 +354,17 @@ _MEDIA_TAGS = {"img", "area"}
 
 
 class _Frame:
-    __slots__ = ("tag", "style", "reasons", "bg", "inherited", "buf", "href", "form_fields")
+    __slots__ = ("tag", "style", "reasons", "bg", "font_size", "inherited", "buf", "href",
+                 "form_fields")
 
     def __init__(self, tag: str, style: dict, reasons: tuple, bg: str | None,
-                 eff: dict | None = None):
+                 eff: dict | None = None, font_size: float = 16.0):
         self.tag = tag
         self.style = style
         # Every reason this element is hidden by, in the order they were found.
         self.reasons = reasons
         self.bg = bg
+        self.font_size = font_size
         eff = eff or {}
         self.inherited = {p: eff[p] for p in _INHERITED_PROPS if p in eff}
         self.buf: list[str] = []
@@ -338,7 +399,7 @@ def _effective_style(parent_inherited: dict, style: dict) -> dict:
     return eff
 
 
-def _own_reasons(style: dict, attrs: dict, parent_bg: str | None) -> list:
+def _own_reasons(style: dict, attrs: dict, parent_bg: str | None, font_size: float) -> list:
     """Every reason the element's own markup hides it, in the order the checks run."""
     reasons = []
     if "hidden" in attrs:
@@ -352,8 +413,7 @@ def _own_reasons(style: dict, attrs: dict, parent_bg: str | None) -> list:
     opacity = _leading_number(style.get("opacity", ""))
     if opacity is not None and opacity == 0:
         reasons.append("opacity:0")
-    font_size = _leading_number(style.get("font-size", ""))
-    if font_size is not None and font_size == 0:
+    if font_size == 0:
         reasons.append("font-size 0")
     height = _leading_number(style.get("height", ""))
     if height is not None and height == 0 and "hidden" in style.get("overflow", ""):
@@ -458,16 +518,17 @@ class _HtmlCollector(HTMLParser):
         parent = self._current()
         parent_bg = parent.bg
         eff = _effective_style(parent.inherited, style)
+        font_size = _font_size(parent.font_size, style.get("font-size"))
         # A reason a child cannot reset passes down; a resettable one is worked
         # out again for each child from the properties it inherits or sets.
         passed_down = [r for r in parent.reasons if r not in _PROPERTY_REASONS]
         if tag in _SKIP_TEXT_TAGS:
             reasons = passed_down + [f"{tag} tag"]
         else:
-            reasons = passed_down + _own_reasons(eff, attrs, parent_bg)
+            reasons = passed_down + _own_reasons(eff, attrs, parent_bg, font_size)
         own_bg = _own_bg(style)
         bg = _norm_color(own_bg) if own_bg else parent_bg
-        frame = _Frame(tag, style, tuple(dict.fromkeys(reasons)), bg, eff)
+        frame = _Frame(tag, style, tuple(dict.fromkeys(reasons)), bg, eff, font_size)
         if tag == "a":
             frame.href = attrs.get("href")
         if tag == "form":

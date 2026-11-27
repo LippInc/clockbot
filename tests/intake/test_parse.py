@@ -979,3 +979,24 @@ def test_r2_01_every_reason_of_a_parent_reaches_its_children():
         doc = parse_bytes("reasons.html", raw)
         assert doc.ok, doc.refused
         assert kept in hidden_reason(doc, "secret"), (raw, doc.segments)
+
+
+def test_r2_02_relative_font_size_under_zero_stays_zero():
+    raw = (b'<div style="font-size:0">'
+           b'<span style="font-size:1em">secret em</span>'
+           b'<span style="font-size:150%">secret percent</span>'
+           b'<span style="font-size:larger">secret larger</span>'
+           b'<span style="font-size:smaller">secret smaller</span>'
+           b'<span style="font-size:1ex">secret ex</span>'
+           b'<span style="font-size:1ch">secret ch</span>'
+           b'<span style="font-size:16px">reset px</span>'
+           b'<span style="font-size:1rem">reset rem</span>'
+           b'<span style="font-size:medium">reset medium</span>'
+           b"</div>")
+    doc = parse_bytes("relative.html", raw)
+    assert doc.ok, doc.refused
+    for needle in ("secret em", "secret percent", "secret larger", "secret smaller",
+                   "secret ex", "secret ch"):
+        assert hidden_reason(doc, needle) == "font-size 0", needle
+    for needle in ("reset px", "reset rem", "reset medium"):
+        visible(doc, needle)
