@@ -1000,3 +1000,19 @@ def test_r2_02_relative_font_size_under_zero_stays_zero():
         assert hidden_reason(doc, needle) == "font-size 0", needle
     for needle in ("reset px", "reset rem", "reset medium"):
         visible(doc, needle)
+
+
+def test_r2_03_input_value_takes_its_hiding_context():
+    raw = (b'<div style="display:none"><input value="x1"></div>'
+           b'<input style="display:none" value="x2">'
+           b'<div style="visibility:hidden"><input value="x3"></div>'
+           b'<input type="hidden" value="x4">'
+           b'<input value="x5">')
+    doc = parse_bytes("inputs-hidden.html", raw)
+    assert doc.ok, doc.refused
+    assert hidden_reason(doc, "x1") == "display:none"
+    assert hidden_reason(doc, "x2") == "display:none"
+    assert hidden_reason(doc, "x3") == "visibility:hidden"
+    assert hidden_reason(doc, "x4") == "hidden input"
+    assert find(doc, "x4").where == "html:input value"
+    visible(doc, "x5")

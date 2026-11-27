@@ -12,7 +12,7 @@ height 0 with overflow hidden,
 an element positioned off screen, the hidden attribute, aria-hidden, white
 or transparent text, text the color of its background, script, style,
 noscript and template content, alt and title attributes, and the value of
-a hidden input.
+an input when the input is hidden (type hidden, its own style or an ancestor's).
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
 """
@@ -500,20 +500,6 @@ class _HtmlCollector(HTMLParser):
         title_attr = (attrs.get("title") or "").strip()
         if title_attr:
             self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
-        if tag == "input":
-            # A hidden input's value is text a rendered page never shows.
-            value = (attrs.get("value") or "").strip()
-            if value:
-                is_hidden = (attrs.get("type") or "").strip().lower() == "hidden"
-                self.out.add(value, "html:input value", hidden=is_hidden,
-                             why="hidden input" if is_hidden else "")
-        if tag == "input" or tag == "textarea" or tag == "select":
-            name = attrs.get("name") or ""
-            for frame in reversed(self._stack):
-                if frame.form_fields is not None:
-                    if name:
-                        frame.form_fields.append(name)
-                    break
         if tag == "br":
             self._current().buf.append(" ")
             return
@@ -531,6 +517,24 @@ class _HtmlCollector(HTMLParser):
         own_bg = _own_bg(style)
         bg = _norm_color(own_bg) if own_bg else parent_bg
         frame = _Frame(tag, style, tuple(dict.fromkeys(reasons)), bg, eff, font_size)
+        if tag == "input":
+            # An input's value is shown in its control, so it is hidden under
+            # the same rules as any other text; a type hidden input is never shown.
+            value = (attrs.get("value") or "").strip()
+            if value:
+                if (attrs.get("type") or "").strip().lower() == "hidden":
+                    reasons = ["hidden input"] + list(frame.reasons)
+                else:
+                    reasons = list(frame.reasons)
+                self.out.add(value, "html:input value", hidden=bool(reasons),
+                             why="; ".join(dict.fromkeys(reasons)))
+        if tag == "input" or tag == "textarea" or tag == "select":
+            name = attrs.get("name") or ""
+            for frame_in_form in reversed(self._stack):
+                if frame_in_form.form_fields is not None:
+                    if name:
+                        frame_in_form.form_fields.append(name)
+                    break
         if tag == "a":
             frame.href = attrs.get("href")
         if tag == "form":
