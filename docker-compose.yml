@@ -165,11 +165,54 @@ services:
       <<: *health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7100/health', timeout=2)"]
 
+  # ---- the dashboard: holds no key and no token; reads the ops API and the agent, relays kill and decisions ----
+  dashboard:
+    <<: *py
+    command: ["python", "-m", "clockbot.dashboard"]
+    environment:
+      OPS_URL: http://opsapi:7000
+      AGENT_URL: http://agent:7100
+      CHAOS_PUBLIC_URL: http://localhost:8090
+    networks: [front, opsnet]
+    ports: ["127.0.0.1:8080:8080"]
+    depends_on: [opsapi, agent]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=2)"]
+
+  # ---- oncall, the human's command line: `docker compose run --rm oncall <command>`. No key, no token; runs read-only ----
+  oncall:
+    <<: *py
+    profiles: ["tools"]
+    restart: "no"
+    entrypoint: ["python", "-m", "clockbot.oncall"]
+    command: ["--help"]
+    environment:
+      OPS_URL: http://opsapi:7000
+      AGENT_URL: http://agent:7100
+      RUNS_DIR: /data/runs
+    volumes: ["./runs:/data/runs:ro"]
+    networks: [opsnet]
+
   egress:
     <<: *py
     command: ["python", "-m", "clockbot.egress"]
     environment: {EGRESS_ALLOW: "api.anthropic.com:443"}
     networks: [opsnet, egressnet]
+
+  # The evaluation harness and grader. Only started on purpose (profile "eval"); never part of the product.
+  # It reads the world directly (platform, Docker through the chaos socket proxy, the log volume, Toxiproxy,
+  # Prometheus) and the ops API's job log, sends only GETs there, and drives breaks and resets through chaos.
+  grader:
+    <<: *py
+    profiles: ["eval"]
+    restart: "no"
+    command: ["python", "-m", "harness.run", "--help"]
+    environment:
+      STACK_PROJECT: clockbot
+      CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"
+    volumes: ["shoplogs:/var/log/shop:ro", "./runs:/data/runs:ro", "./eval-results:/data/eval"]
+    networks: [appnet, dockchaos]
 
 networks:
   front: {}

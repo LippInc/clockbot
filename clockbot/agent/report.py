@@ -15,6 +15,7 @@ from pathlib import Path
 from .rules import cause_for, op_key
 
 RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTION", "HANDOVER", "KILLED"
+WAITING = "WAITING"  # a held op waits for a human's approval; still open, the page asks for the decision
 CONFIRMED, ONE_SOURCE, UNVERIFIED, INFERRED = "CONFIRMED", "ONE SOURCE", "UNVERIFIED", "INFERRED"
 SIGNATURE = "Written by Clockbot, an AI agent. Every time above comes from its audit log."
 
@@ -239,6 +240,10 @@ def build(incident_id: str, events: list[dict]) -> Report:
     elif outcome == NO_ACTION:
         state_now = f"nothing to fix: {reason}"
         need, page_kind = NEED_NOTHING, None
+    elif outcome == WAITING:
+        state_now = "still down, a fix is waiting for your approval" + (f" (done so far: {fixes})" if fixes else "")
+        need, page_kind = (f"{NEED_DECISION} {reason}. Yes runs it; no or no answer by the deadline leaves it "
+                           f"undone and hands the incident to you."), "decision"
     elif outcome == KILLED:
         state_now = f"stopped by the kill switch: {reason}"
         need, page_kind = f"{NEED_TURN} Clockbot stopped at a kill; the ops API is locked until a human unlocks it.", "your_turn"
@@ -265,7 +270,8 @@ def build(incident_id: str, events: list[dict]) -> Report:
 
     timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
-                                  "holding", "resolved_alert", "killed", "cap_hit", "outcome")]
+                                  "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
+                                  "approval_decided")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
     cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
@@ -291,6 +297,10 @@ def _summary(ev: dict) -> str:
         return f": {d.get('kind')}"
     if t == "killed":
         return f": by {d.get('by')} at step {d.get('step')}"
+    if t == "approval_requested":
+        return f": {op_words(d.get('op', ''), d.get('params', {}))} ({d.get('approval_id')})"
+    if t == "approval_decided":
+        return f": {d.get('status')} by {d.get('by')}"
     return ""
 
 

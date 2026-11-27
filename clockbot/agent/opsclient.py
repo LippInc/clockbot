@@ -137,6 +137,9 @@ class OpsClient:
                                                  "question": question[:500], "pick": pick[:500],
                                                  "readings": readings[:4]})
 
+    async def withdraw_approval(self, aid: str, incident_id: str) -> OpResult:
+        return await self.post(f"/v1/approvals/{aid}/withdraw", {"incident_id": incident_id})
+
     async def approval(self, aid: str) -> dict:
         return await self.get(f"/v1/approvals/{aid}", "approvals")
 

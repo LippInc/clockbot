@@ -5,6 +5,7 @@
   incidents are cancelled and closed in the background, so a slow close never delays the ops API.
 - POST /control/reset: the evaluation harness, through the ops API, between runs.
 - GET /v1/incidents, /v1/incidents/{id}: what the dashboard and the CLI read.
+- GET /v1/stream: every audit event as it is written (server-sent events), for the dashboard's live view.
 
 Every write route needs the agent key (only the ops API holds it besides the agent).
 """
@@ -17,11 +18,19 @@ import os
 from pathlib import Path
 
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
+from fastapi.responses import StreamingResponse
 
 from ..runbooks import load_runbooks
 from .audit import read_events, verify
 from .incident import Limits, Manager
 from .opsclient import OpsClient
+
+
+STREAM_PING_S = 15.0
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
 
 def _same(a: str, b: str) -> bool:
@@ -77,6 +86,30 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
         epoch = str(body.get("epoch") or "")[:64]
         stopped = await manager.reset(epoch)
         return {"ok": True, "epoch": epoch, "stopped": stopped}
+
+    @app.get("/v1/stream")
+    async def stream():
+        sub = manager.subscribe()
+
+        async def events():
+            try:
+                yield _sse("hello", {"mode": manager.mode,
+                                     "incidents": [i.summary() for i in manager.incidents.values()]})
+                while True:
+                    if sub.dropped:  # it fell behind; the client reconnects and re-reads the incidents
+                        yield _sse("resync", {"reason": "the reader fell behind"})
+                        return
+                    try:
+                        item = await asyncio.wait_for(sub.queue.get(), STREAM_PING_S)
+                    except asyncio.TimeoutError:
+                        yield ": ping\n\n"
+                        continue
+                    yield _sse("audit", item)
+            finally:
+                manager.unsubscribe(sub)
+
+        return StreamingResponse(events(), media_type="text/event-stream",
+                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
     @app.get("/v1/incidents")
     async def incidents():

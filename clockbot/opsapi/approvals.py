@@ -60,6 +60,26 @@ class Approvals:
         self._save()
         return a
 
+    def withdraw(self, aid: str, incident_id: str) -> dict | None:
+        """The asking side takes its own request back (it will never run it). Only lowers what can happen."""
+        a = self.get(aid)
+        if not a or a["status"] != "pending" or a["incident_id"] != incident_id:
+            return None
+        a.update(status="withdrawn", decided_by="clockbot", decided_at=self.clock())
+        self._save()
+        return a
+
+    def deny_pending(self, by: str) -> list[str]:
+        """The kill switch: every pending request is denied, so nobody approves an op nothing will run."""
+        ids = []
+        for a in list(self.items.values()):
+            if self._expire(a)["status"] == "pending":
+                a.update(status="denied", decided_by=by, decided_at=self.clock())
+                ids.append(a["id"])
+        if ids:
+            self._save()
+        return ids
+
     def consume(self, aid: str, op: str, params: dict) -> tuple[bool, str]:
         a = self.get(aid)
         if not a:

@@ -12,11 +12,12 @@ RUN pip install -r requirements.txt
 
 # Mount points are created here, owned by the service user, so named volumes start with the right owner.
 RUN useradd --uid 10001 --create-home app \
- && mkdir -p /var/log/shop /faults /truth /data/runs \
+ && mkdir -p /var/log/shop /faults /truth /data/runs /data/eval \
  && chown -R app:app /var/log/shop /faults /truth /data
 
 COPY clockbot ./clockbot
 COPY sandbox ./sandbox
 COPY runbooks ./runbooks
+COPY harness ./harness
 
 USER app

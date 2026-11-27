@@ -169,7 +169,7 @@ async def test_bad_deploy(tmp_path):
     assert r.status_code == 200
     rec = r.json()
     assert rec["state"] == "active" and rec["seed"] is None
-    assert rec["expect"] == TEMPLATES["bad-deploy"]["expect"]
+    assert rec["template"] == "bad-deploy" and "expect" not in rec  # the truth lives with the grader
     assert rec["expires_at"] == rec["injected_at"] + 600.0
     deploys = by_url(calls, "POST", "/deploy")
     assert len(deploys) == 1
@@ -181,7 +181,7 @@ async def test_bad_deploy(tmp_path):
     faults = json.loads(Path(st.faults_file).read_text())
     assert faults["v2_error_rate"] == 0.5 and faults["epoch"] == rec["epoch"]
     got = await client.get(f"/truth/{rec['run_id']}")
-    assert got.status_code == 200 and got.json()["expect"]["fault_class"] == "bad_deploy"
+    assert got.status_code == 200 and got.json()["template"] == "bad-deploy"
 
 
 # 3. disk-fill

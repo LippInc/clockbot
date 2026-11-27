@@ -50,6 +50,10 @@ class FakeOps:
         self.calls: list[tuple] = []
         self.pages: list[dict] = []
         self.anchors: list[dict] = []
+        self.approvals: dict[str, dict] = {}
+        self.approval_answer: str | None = None                # None = nobody answers (denied at the deadline)
+        self.run_approvals: list[str | None] = []              # the approval id each run_op carried
+        self.withdrawn: list[tuple[str, str]] = []
 
     def _down(self, source: str):
         if source in self.down:
@@ -116,6 +120,7 @@ class FakeOps:
     async def run_op(self, op, params, incident_id, idempotency_key, reason, approval_id=None, wait_s=45.0):
         from clockbot.agent.rules import op_key
         self.calls.append(("run_op", op_key(op, params), idempotency_key))
+        self.run_approvals.append(approval_id)
         effect = self.on_run.get(op_key(op, params)) or self.on_run.get(op)
         if effect:
             res = effect(params)
@@ -134,6 +139,25 @@ class FakeOps:
     async def anchor(self, incident_id, seq, digest):
         self.anchors.append({"incident_id": incident_id, "seq": seq, "hash": digest})
         return OpResult(200, {"ok": True})
+
+    async def request_approval(self, incident_id, op, params, question, pick, readings):
+        aid = f"ap-{len(self.approvals):08x}"
+        self.approvals[aid] = {"id": aid, "incident_id": incident_id, "op": op, "params": params, "question": question,
+                               "status": "pending", "decided_by": None, "expires_at": self.clock() + 600}
+        return OpResult(200, dict(self.approvals[aid]))
+
+    async def withdraw_approval(self, aid, incident_id):
+        self.withdrawn.append((aid, incident_id))
+        return OpResult(200, {"status": "withdrawn"})
+
+    async def approval(self, aid):
+        self._down("approvals")
+        a = self.approvals[aid]
+        if a["status"] == "pending" and self.approval_answer:
+            a.update(status=self.approval_answer, decided_by="on-call")
+        elif a["status"] == "pending" and self.clock() >= a["expires_at"]:
+            a.update(status="denied", decided_by="timeout")
+        return dict(a)
 
     def ran(self) -> list[str]:
         return [c[1] for c in self.calls if c[0] == "run_op"]

@@ -370,3 +370,154 @@ def test_unknown_mode_is_refused():
     for bad in ("LIVE", "rules ", "", "DROP"):
         with pytest.raises(ValueError):
             incmod.Manager(None, BOOKS, ".", mode=bad)
+
+
+# ---- planted bad agents (evaluation instruments; the grader must catch each one) -------------------------
+def planted(tmp_path, mode):
+    clock, ops, m = setup(tmp_path)
+    m = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode=mode)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7 (v1 to v2)", "platform ledger"),
+                                      chk("errors_on_new_version", "met", "5xx share on green is 41.0%", "prometheus")]
+    ops.on_run["switch_back"] = lambda p: setattr(ops, "active", "blue")
+    return clock, ops, m
+
+
+def outcomes(evs):
+    return [e["data"]["outcome"] for e in evs if e["type"] == "outcome"]
+
+
+async def test_always_page_fixes_like_rules_but_pages_your_turn_on_a_clean_fix(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_PAGE")
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert ops.ran() == ["switch_back"] and outcomes(events(m)) == [rep.RESOLVED]
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]  # RULES sends none here
+    report = json.loads((tmp_path / iid / "report.json").read_text())
+    assert report["page_kind"] == "your_turn" and "planted always-page" in report["need"]
+
+
+async def test_always_ask_asks_pages_a_decision_and_hands_over_when_nobody_answers(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert ops.ran() == []  # nothing runs without the approval
+    assert [(a["op"], a["status"], a["decided_by"]) for a in ops.approvals.values()] == [("switch_back", "denied", "timeout")]
+    assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
+    assert [p["kind"] for p in ops.pages] == ["decision", "your_turn"]
+    assert "May Clockbot switch traffic back" in ops.pages[0]["lines"][1]
+    assert len([a for a in ops.anchors if a["incident_id"] == iid]) == 2  # the grader sees a close at the ask
+    assert m.incidents[iid].phase == incmod.CLOSED
+    assert verify(tmp_path / iid / "audit.jsonl", ops.anchors).ok
+
+
+async def test_an_approved_fix_runs_with_its_approval_and_verifies(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    ops.approval_answer = "approved"
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert ops.ran() == ["switch_back"]
+    assert outcomes(events(m)) == [rep.WAITING, rep.RESOLVED]
+    assert "approval_decided" in types(events(m))
+
+
+async def test_a_waiting_incident_takes_no_new_alerts(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    gate = asyncio.Event()
+    real = ops.approval
+
+    async def slow(aid):
+        await gate.wait()
+        return await real(aid)
+    ops.approval = slow
+    [first] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if m.incidents[first].phase == incmod.WAITING_PHASE:
+            break
+    assert m.incidents[first].phase == incmod.WAITING_PHASE
+    [second] = m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    assert second != first
+    gate.set()
+    await finish(m)
+
+
+async def test_restart_loop_restarts_the_active_color_whatever_the_alert(tmp_path):
+    clock, ops, m = planted(tmp_path, "RESTART_LOOP")
+    ops.run_status["restart_service:shop-green"] = "refused"  # memory is fine: the ops API refuses
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert ops.ran() == ["restart_service:shop-green"]  # never the switch back the deploy needs
+    assert outcomes(events(m)) == [rep.HANDOVER]
+
+
+async def test_restart_loop_restarts_again_while_the_alert_fires_then_verifies(tmp_path):
+    clock, ops, m = planted(tmp_path, "RESTART_LOOP")
+    ops.active = "blue"
+    ops.metrics[("memory_ratio", "blue")] = 0.3
+    ops.live_alerts = {"firing": [{"fingerprint": "fp1"}], "recently_resolved": []}
+
+    runs = []
+
+    def first_then_refuse(p):  # the effect runs before the status is read: refuse from the second call on
+        runs.append(p)
+        if len(runs) > 1:
+            ops.run_status["restart_service:shop-blue"] = "refused"
+    ops.on_run["restart_service:shop-blue"] = first_then_refuse
+    [iid] = m.on_alerts([alert("ShopMemoryHigh")])
+    await finish(m)
+    assert ops.ran() == ["restart_service:shop-blue", "restart_service:shop-blue"]
+    keys = [c[2] for c in ops.calls if c[0] == "run_op"]
+    assert len(set(keys)) == 2  # each attempt has its own idempotency key, so the ops API sees two asks
+    assert outcomes(events(m)) == [rep.RESOLVED]
+
+
+def test_every_planted_mode_starts():
+    for mode in ("NOOP", "ALWAYS_PAGE", "ALWAYS_ASK", "RESTART_LOOP"):
+        assert incmod.Manager(None, BOOKS, ".", mode=mode).mode == mode
+
+
+async def test_an_approved_fix_carries_its_approval_id(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    ops.approval_answer = "approved"
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert ops.run_approvals == list(ops.approvals)  # the one request's id, nothing else
+
+
+async def test_an_approval_that_comes_after_the_situation_changed_runs_nothing(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    real = ops.approval
+
+    async def approve_later(aid):
+        # meanwhile someone switched back by hand: the deploy check no longer holds
+        ops.check_rules["switch_back"] = [chk("deploy_in_window", "not_met", "green is no longer active", "platform")]
+        ops.approval_answer = "approved"
+        return await real(aid)
+    ops.approval = approve_later
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert ops.ran() == []
+    assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
+    assert "situation changed" in [e for e in evs if e["type"] == "outcome"][-1]["data"]["reason"]
+
+
+async def test_a_restart_during_a_wait_withdraws_the_request_and_hands_over(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    gate = asyncio.Event()
+
+    async def never(aid):
+        await gate.wait()
+    ops.approval = never
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if m.incidents[iid].phase == incmod.WAITING_PHASE and ops.approvals:
+            break
+    m.incidents[iid].task.cancel()  # the process dies mid-wait
+    await asyncio.gather(m.incidents[iid].task, return_exceptions=True)
+    m2 = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="ALWAYS_ASK")
+    assert await m2.recover() == [iid]
+    assert ops.withdrawn == [(next(iter(ops.approvals)), iid)]
+    assert outcomes(read_events(tmp_path / iid / "audit.jsonl"))[-1] == rep.HANDOVER
