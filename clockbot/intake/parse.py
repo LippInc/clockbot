@@ -1887,6 +1887,7 @@ def _tag_end(text: str, start: int) -> int:
 
 
 _UNCLOSED_TAG = "tag the file ends inside, not shown"
+_OPEN_TITLE = "title never closed, not shown on the page"
 
 
 def _unclosed_tag(text: str, start: int, last: int, pieces: list[str], spans: list) -> None:
@@ -2007,6 +2008,11 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
                     shown = _html.unescape(content) if name in _RAW_TEXT_REFS else content
                     pieces.append(text[last:end])
                     pieces.append(_BLANKED.sub(" ", content))
+                    if name == "title" and m is None:
+                        # A title never closed takes the rest of the file,
+                        # which a browser does not show on the page: that
+                        # text also comes back hidden, with a warning.
+                        spans.append((end, close, content, _OPEN_TITLE, "html:title"))
                     spans.append((end, close, content if why else shown, why, f"html:{name}"))
                     last = close
                 if m is None:
@@ -2030,6 +2036,10 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
         if why is None:
             collector.handle_data(span_text)
         else:
+            if why == _OPEN_TITLE:
+                out.warn("the title is never closed, so the rest of the file after <title> is the "
+                         "page title, which a browser does not show on the page; kept as hidden text",
+                         keep=True)
             out.add(span_text, where, hidden=True, why=why)
         last = start
     collector.feed(view[last:])
@@ -2037,11 +2047,13 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
 
 def _shown_view(text: str, view: str, spans: list) -> str:
     """The view with the shown raw text (textarea, title, xmp, plaintext)
-    put back, so a markdown paragraph keeps it."""
+    put back, so a markdown paragraph keeps it. A title never closed also
+    comes back hidden, so it is not put back."""
     pieces = []
     last = 0
+    open_title = {start for start, _e, _t, why, _w in spans if why == _OPEN_TITLE}
     for start, end, _text, why, _where in spans:
-        if why is None:
+        if why is None and start not in open_title:
             pieces.append(view[last:start])
             pieces.append(text[start:end])
             last = end
