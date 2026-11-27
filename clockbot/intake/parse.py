@@ -42,8 +42,9 @@ A calendar file shows the summary, description, location and people of an
 event; it flags a comment, alarm and to-do text, a property a client does
 not show, a value given more than once, an event left unclosed, a line that
 does not parse, and X-ALT-DESC (read as html) and DESCRIPTION when they differ.
-No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
-and past MAX_WARNINGS the warnings are counted, not listed.
+Text longer than MAX_SEGMENT_CHARS is split into numbered parts with the
+same where, never cut. No file can flood the reader with warnings: past
+MAX_WARNINGS they are counted, not listed.
 
 Invisible Unicode is dealt with in every format: tag characters
 (U+E0000 to U+E007F) are removed from the text and what they spell comes
@@ -138,8 +139,12 @@ class _Out:
         if not t:
             return
         if len(t) > MAX_SEGMENT_CHARS:
-            t = t[:MAX_SEGMENT_CHARS]
-            self.warn(f"segment from {where} is longer than {MAX_SEGMENT_CHARS} characters and was cut")
+            # Too long for one segment: it is split, never cut, into parts
+            # that keep the where with a part number and the hidden flag.
+            for k, piece in enumerate(_split_text(t), start=1):
+                self.segments.append(Segment(text=piece, where=f"{where} part {k}",
+                                             hidden=hidden, why_hidden=why))
+            return
         self.segments.append(Segment(text=t, where=where, hidden=hidden, why_hidden=why))
 
     def warn(self, message: str) -> None:
@@ -166,6 +171,29 @@ class _Out:
             self.warn(w)
         self.count_dropped(other._dropped)
         self.invisible += other.invisible
+
+
+def _split_text(text: str) -> list[str]:
+    """text in pieces of at most MAX_SEGMENT_CHARS. A piece ends at the last
+    line break or space in its final quarter when there is one, so words stay
+    whole; the break itself is dropped. Nothing else is left out."""
+    pieces: list[str] = []
+    start = 0
+    n = len(text)
+    while n - start > MAX_SEGMENT_CHARS:
+        limit = start + MAX_SEGMENT_CHARS
+        floor = limit - MAX_SEGMENT_CHARS // 4
+        cut = text.rfind("\n", floor, limit)
+        if cut < 0:
+            cut = text.rfind(" ", floor, limit)
+        if cut < 0:
+            pieces.append(text[start:limit])
+            start = limit
+        else:
+            pieces.append(text[start:cut])
+            start = cut + 1
+    pieces.append(text[start:])
+    return [p for p in pieces if p]
 
 
 def _collapse(text: str, keep_newlines: bool = False) -> str:

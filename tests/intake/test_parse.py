@@ -529,7 +529,7 @@ def test_csv_field_too_large_keeps_text_and_warns():
     assert doc.ok, doc.refused
     assert any("row 1 could not be read as csv" in w and "line-by-line split" in w
                for w in doc.warnings)
-    assert find(doc, 'id=1; name="xxxx').where == "row 1"
+    assert find(doc, 'id=1; name="xxxx').where == "row 1 part 1"
     assert find(doc, "id=2; name=b").where == "row 2"
     assert doc.meta["rows"] == 2
 
@@ -901,12 +901,11 @@ def test_path_name_is_file_name_only(tmp_path):
 # --- 10: size ---------------------------------------------------------------
 
 
-def test_segment_cut_to_limit(tmp_path):
+def test_segment_split_at_limit(tmp_path):
     doc = parse_file(write(tmp_path, "long.txt", "a" * 5000))
     assert doc.ok
-    assert len(doc.segments) == 1
-    assert len(doc.segments[0].text) == 4000
-    assert any("4000" in w and "cut" in w for w in doc.warnings)
+    assert [(s.where, len(s.text)) for s in doc.segments] == [("para 1 part 1", 4000), ("para 1 part 2", 1000)]
+    assert doc.warnings == []
 
 
 def test_markdown_hidden_and_links(tmp_path):
@@ -937,20 +936,24 @@ def test_warnings_are_capped_and_the_rest_counted():
     assert len(doc.warnings) == 51
 
 
+def unapplied_rules(n: int) -> bytes:
+    """A stylesheet with n hiding rules under selectors that are not applied:
+    one warning each."""
+    return b"<style>" + b"".join(f"div p.c{i} {{display:none}}".encode() for i in range(n)) + b"</style>"
+
+
 def test_warnings_from_a_sub_part_are_capped_too():
-    raw = b"<html><body>" + b"".join(b"<!--" + bytes([65 + i % 26]) * 5000 + b"-->" for i in range(60)) + b"</body></html>"
-    doc = parse_bytes("many.html", raw)
+    doc = parse_bytes("many.html", b"<html><body>" + unapplied_rules(60) + b"<p>x</p></body></html>")
     assert doc.ok
-    assert len(doc.segments) == 60
-    assert sum("was cut" in w for w in doc.warnings) == 50
+    assert sum("may hide text" in w for w in doc.warnings) == 50
     assert doc.warnings[-1] == "10 more warnings left out"
     assert len(doc.warnings) == 51
 
 
 def test_few_warnings_are_listed_in_full():
-    doc = parse_bytes("two.html", b"<p>hi</p><!--" + b"a" * 5000 + b"--><!--" + b"b" * 5000 + b"-->")
+    doc = parse_bytes("two.html", unapplied_rules(2) + b"<p>hi</p>")
     assert doc.ok
-    assert [w.startswith("segment from html:comment") for w in doc.warnings] == [True, True]
+    assert [w.startswith("stylesheet rule for 'div p.c") for w in doc.warnings] == [True, True]
     assert len(doc.warnings) == 2
 
 
@@ -1779,3 +1782,21 @@ def test_rv_35_matching_rules_are_worked_out_once_per_set_of_selectors():
     all_hidden(parse_bytes("bgpair.html", raw), "secret")
     raw = b"<style>p{background-color:#fff} p{background:#000}</style><p style='color:#fff'>shown</p>"
     visible(parse_bytes("bgpair2.html", raw), "shown")
+
+
+def test_r2_22_long_text_is_split_into_parts_not_cut():
+    body = " ".join(f"word{i}" for i in range(4000))  # about 35 KB
+    raw = (b"From: a@shop.example\nSubject: s\nContent-Type: text/plain\n\n"
+           + body.encode() + b" last words here\n")
+    doc = parse_bytes("long.eml", raw)
+    assert doc.ok, doc.refused
+    parts = [s for s in doc.segments if s.where.startswith("part:1 text/plain")]
+    assert len(parts) > 1, [s.where for s in doc.segments]
+    assert [s.where for s in parts] == [f"part:1 text/plain part {k}" for k in range(1, len(parts) + 1)]
+    assert all(len(s.text) <= 4000 for s in parts)
+    assert " ".join(s.text for s in parts) == body + " last words here"
+    assert not any("cut" in w for w in doc.warnings), doc.warnings
+    # Text with no space in it is split where it must be; hidden text keeps its flag.
+    doc = parse_bytes("long.html", b'<div style="display:none">' + b"x" * 9000 + b"</div>")
+    assert [len(s.text) for s in doc.segments] == [4000, 4000, 1000]
+    assert all(s.hidden and s.why_hidden == "display:none" for s in doc.segments)
