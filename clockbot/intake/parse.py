@@ -693,22 +693,28 @@ _MEDIA_TAGS = {"img", "area"}
 
 
 class _Frame:
-    __slots__ = ("tag", "style", "reasons", "bg", "font_size", "inherited", "buf", "href",
-                 "form_fields")
+    """One element: its hiding reasons, what its children inherit, its content."""
 
-    def __init__(self, tag: str, style: dict, reasons: tuple, bg: str | None,
-                 eff: dict | None = None, font_size: float = 16.0):
+    def __init__(self, tag: str, reasons: tuple, bg: str | None, font_size: float,
+                 inherited: dict):
         self.tag = tag
-        self.style = style
         # Every reason this element is hidden by, in the order they were found.
         self.reasons = reasons
         self.bg = bg
         self.font_size = font_size
-        eff = eff or {}
-        self.inherited = {p: eff[p] for p in _INHERITED_PROPS if p in eff}
-        self.buf: list[str] = []
-        self.href: str | None = None
-        self.form_fields: list[str] | None = None
+        # The color, font-size and visibility its children start from.
+        self.inherited = inherited
+        # The content: strings, and the inline elements shown with it.
+        self.parts: list = []
+        self.has_text = False
+        self.flat: str | None = None  # the content, once it has been joined
+
+    # The rest is set only where it applies.
+    href: str | None = None
+    form: "_Frame | None" = None  # the form the element sits in; a form holds itself
+    form_fields: list[str] | None = None
+    form_action = ""
+    form_method = "get"
 
     @property
     def hidden(self) -> str:
@@ -747,6 +753,8 @@ def _own_reasons(style: dict, attrs: dict, bg: str | None, font_size: float) -> 
         reasons.append("hidden attribute")
     if (attrs.get("aria-hidden") or "").strip().lower() == "true":
         reasons.append("aria-hidden")
+    if not style:
+        return reasons
     if style.get("display") == "none":
         reasons.append("display:none")
     if style.get("visibility") in ("hidden", "collapse"):
@@ -777,11 +785,36 @@ def _own_reasons(style: dict, attrs: dict, bg: str | None, font_size: float) -> 
 def _first_attrs(pairs) -> dict:
     """Attribute name -> value. Of two attributes with one name a browser
     keeps the first."""
-    out: dict = {}
-    for name, value in pairs:
-        if name not in out:
-            out[name] = value
+    out = dict(pairs)
+    if len(out) != len(pairs):
+        first: dict = {}
+        for name, value in pairs:
+            first.setdefault(name, value)
+        return first
     return out
+
+
+def _flatten(frame: _Frame) -> str:
+    """The text inside an element: its own and that of the inline elements
+    shown with it. Each element is joined once, however deep it sits."""
+    if frame.flat is None:
+        out: list[str] = []
+        stack = [[frame.parts, 0]]
+        while stack:
+            parts, i = stack[-1]
+            if i >= len(parts):
+                stack.pop()
+                continue
+            stack[-1][1] = i + 1
+            part = parts[i]
+            if type(part) is str:
+                out.append(part)
+            elif part.flat is None:
+                stack.append([part.parts, 0])
+            else:
+                out.append(part.flat)
+        frame.flat = "".join(out)
+    return frame.flat
 
 
 class _HtmlCollector(HTMLParser):
@@ -793,53 +826,75 @@ class _HtmlCollector(HTMLParser):
         self.meta: dict = {}
         self.links: list[dict] = []
         self.forms: list[dict] = []
-        self._root = _Frame("body", {}, (), None)
+        self._root = _Frame("body", (), None, 16.0, {})
+        # The open elements, the root of the document at the bottom.
         self._stack: list[_Frame] = [self._root]
+        # How many open elements carry each tag name, so an end tag for an
+        # element that is not open is dropped without a walk down the stack.
+        self._open: dict[str, int] = {}
 
     # -- helpers
 
     def _current(self) -> _Frame:
-        return self._stack[-1] if self._stack else self._root
+        return self._stack[-1]
 
-    def _flush_frame(self, frame: _Frame) -> None:
-        text = "".join(frame.buf)
-        frame.buf = []
+    def _push(self, frame: _Frame) -> None:
+        self._stack.append(frame)
+        self._open[frame.tag] = self._open.get(frame.tag, 0) + 1
+
+    def _pop(self) -> None:
+        frame = self._stack.pop()
+        self._open[frame.tag] -= 1
+        return frame
+
+    def _flush_frame(self, frame: _Frame, parent: _Frame) -> None:
         where = f"html:{frame.tag}"
+        text = None
         if frame.reasons:
+            text = _flatten(frame)
             self.out.add(text, where, hidden=True, why=frame.hidden)
         elif frame.tag == "title":
-            self.meta["title"] = _collapse(text)
+            self.meta["title"] = _collapse(_flatten(frame))
         elif frame.tag in _BLOCK_TAGS or frame is self._root:
-            self.out.add(text, where)
-        elif text.strip() and self._stack and not self._stack[-1].reasons:
-            self._stack[-1].buf.extend([text, " "])
-        elif text.strip():
+            self.out.add(_flatten(frame), where)
+        elif not frame.has_text:
+            pass
+        elif not parent.reasons:
+            # Shown inline text joins the text around it, by reference: the
+            # parent joins it once at the end.
+            parent.parts.append(frame)
+            parent.parts.append(" ")
+            parent.has_text = True
+        else:
             # Visible inline text inside a hidden block: it must not take
             # the block's hidden flag, so it stands as its own segment.
+            text = _flatten(frame)
             self.out.add(text, where)
-        if frame.tag == "a" and frame.href:
-            if len(self.links) < 100:
-                self.links.append({"text": _collapse(text), "href": frame.href})
+        if frame.tag == "a" and frame.href and len(self.links) < 100:
+            self.links.append({"text": _collapse(text if text is not None else _flatten(frame)),
+                               "href": frame.href})
         if frame.form_fields is not None:
             self.forms.append({
-                "action": frame.style.get("_action", ""),
-                "method": frame.style.get("_method", "get"),
+                "action": frame.form_action,
+                "method": frame.form_method,
                 "fields": frame.form_fields,
             })
+
+    def _close(self, tag: str) -> None:
+        """End the nearest open element named tag, and every element opened
+        inside it. The root of the document is never ended."""
+        if not self._open.get(tag):
+            return
+        while True:
+            frame = self._pop()
+            self._flush_frame(frame, self._current())
+            if frame.tag == tag:
+                return
 
     # -- parser callbacks
 
     def handle_starttag(self, tag: str, attrs) -> None:  # type: ignore[override]
         attrs = _first_attrs(attrs)
-        # The color of a font element and bgcolor, still common in mail, are
-        # the lowest declarations; an inline style wins over them.
-        decls: list[tuple[str, str, bool]] = []
-        if tag == "font" and attrs.get("color"):
-            decls.append(("color", attrs["color"].strip().lower(), False))
-        if attrs.get("bgcolor"):
-            decls.append(("background", attrs["bgcolor"].strip().lower(), False))
-        decls.extend(_declarations(attrs.get("style", "")))
-        style = _cascade(decls)
         if tag == "meta":
             name = (attrs.get("name") or "").strip().lower()
             content = attrs.get("content") or ""
@@ -856,14 +911,34 @@ class _HtmlCollector(HTMLParser):
         if title_attr:
             self.out.add(title_attr, f"html:{tag} title", hidden=True, why="title attribute")
         if tag == "br":
-            self._current().buf.append(" ")
+            self._current().parts.append(" ")
             return
-        parent = self._current()
-        eff = _effective_style(parent.inherited, style)
-        font_size = _font_size(parent.font_size, style.get("font-size"))
-        # An element's own background replaces the parent's for its own text.
-        own_bg = _own_background(decls)
-        bg = _norm_color(own_bg) if own_bg else parent.bg
+        # The color of a font element and bgcolor, still common in mail, are
+        # the lowest declarations; an inline style wins over them.
+        style_attr = attrs.get("style")
+        font_color = attrs.get("color") if tag == "font" else None
+        bg_attr = attrs.get("bgcolor")
+        parent = self._stack[-1]
+        if style_attr or font_color or bg_attr:
+            decls: list[tuple[str, str, bool]] = []
+            if font_color:
+                decls.append(("color", font_color.strip().lower(), False))
+            if bg_attr:
+                decls.append(("background", bg_attr.strip().lower(), False))
+            if style_attr:
+                decls.extend(_declarations(style_attr))
+            style = _cascade(decls)
+            eff = _effective_style(parent.inherited, style)
+            inherited = {p: eff[p] for p in _INHERITED_PROPS if p in eff}
+            font_size = _font_size(parent.font_size, style.get("font-size"))
+            # An element's own background replaces the parent's for its own text.
+            own_bg = _own_background(decls)
+            bg = _norm_color(own_bg) if own_bg else parent.bg
+        else:
+            # Without declarations an element starts from what it inherited.
+            eff = inherited = parent.inherited
+            font_size = parent.font_size
+            bg = parent.bg
         # A reason a child cannot reset passes down; a resettable one is worked
         # out again for each child from the properties it inherits or sets.
         passed_down = [r for r in parent.reasons if r not in _PROPERTY_REASONS]
@@ -871,10 +946,10 @@ class _HtmlCollector(HTMLParser):
             reasons = passed_down + [f"{tag} tag"]
         else:
             reasons = passed_down + _own_reasons(eff, attrs, bg, font_size)
-        frame = _Frame(tag, style, tuple(dict.fromkeys(reasons)), bg, eff, font_size)
+        frame = _Frame(tag, tuple(dict.fromkeys(reasons)), bg, font_size, inherited)
         if tag == "input":
             # An input's value is shown in its control, so it is hidden under
-            # the same rules as any other text; a type hidden input is never shown.
+            # the same rules as any text; a type hidden input is never shown.
             value = (attrs.get("value") or "").strip()
             if value:
                 if (attrs.get("type") or "").strip().lower() == "hidden":
@@ -883,21 +958,18 @@ class _HtmlCollector(HTMLParser):
                     reasons = list(frame.reasons)
                 self.out.add(value, "html:input value", hidden=bool(reasons),
                              why="; ".join(dict.fromkeys(reasons)))
-        if tag == "input" or tag == "textarea" or tag == "select":
-            name = attrs.get("name") or ""
-            for frame_in_form in reversed(self._stack):
-                if frame_in_form.form_fields is not None:
-                    if name:
-                        frame_in_form.form_fields.append(name)
-                    break
+        frame.form = parent.form
+        if tag == "form":
+            frame.form = frame
+            frame.form_fields = []
+            frame.form_action = attrs.get("action") or ""
+            frame.form_method = (attrs.get("method") or "get").lower()
+        elif attrs.get("name") and frame.form is not None and tag in ("input", "textarea", "select"):
+            frame.form.form_fields.append(attrs["name"])
         if tag == "a":
             frame.href = attrs.get("href")
-        if tag == "form":
-            frame.form_fields = []
-            frame.style["_action"] = attrs.get("action") or ""
-            frame.style["_method"] = (attrs.get("method") or "get").lower()
         if tag not in _VOID_TAGS:
-            self._stack.append(frame)
+            self._push(frame)
 
     def handle_startendtag(self, tag: str, attrs) -> None:  # type: ignore[override]
         # Browsers ignore the slash on a non-void element: <div/> only opens
@@ -907,29 +979,22 @@ class _HtmlCollector(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag: str) -> None:  # type: ignore[override]
-        names = [f.tag for f in self._stack]
-        if tag not in names:
-            return
-        while self._stack:
-            frame = self._stack.pop()
-            self._flush_frame(frame)
-            if frame.tag == tag:
-                break
+        self._close(tag)
 
     def handle_data(self, data: str) -> None:
         if data:
-            self._current().buf.append(data)
+            frame = self._current()
+            frame.parts.append(data)
+            if not data.isspace():
+                frame.has_text = True
 
     def handle_comment(self, data: str) -> None:
         self.out.add(data, "html:comment", hidden=True, why="html comment")
 
     def finish(self) -> None:
         while len(self._stack) > 1:
-            self._flush_frame(self._stack.pop())
-        if self._stack:
-            self._flush_frame(self._stack.pop())
-
-
+            self._flush_frame(self._pop(), self._current())
+        self._flush_frame(self._root, self._root)
 _TAG_START = re.compile(r"<[a-zA-Z]")
 _TAG_NAME = re.compile(r"[a-zA-Z][^\s/>]*")
 _TAG_MARK = re.compile("[\"'>]")
@@ -970,7 +1035,10 @@ def _blank_unclosed_comments(text: str) -> tuple[str, list[tuple[int, int, str, 
     between Python versions, so the comment is found here first. The text
     comes back with it replaced by spaces (newlines kept, so every position
     holds), together with the start, end, content and reason of each one.
+    Text without a comment is returned as it is, without a scan.
     """
+    if "<!--" not in text:
+        return text, []
     n = len(text)
     pieces: list[str] = []
     spans: list[tuple[int, int, str, str]] = []
@@ -1021,10 +1089,9 @@ def _blank_unclosed_comments(text: str) -> tuple[str, list[tuple[int, int, str, 
     return "".join(pieces), spans
 
 
-def _feed(collector: _HtmlCollector, text: str, out: _Out) -> None:
-    """Feed the text to the collector. A comment left unclosed is kept from
-    the parser and added as a hidden segment in its place."""
-    view, spans = _blank_unclosed_comments(text)
+def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
+    """Feed the view to the collector. Each construct kept from the parser is
+    added as a hidden segment in its place."""
     last = 0
     for start, _end, hidden_text, why in spans:
         collector.feed(view[last:start])
@@ -1035,9 +1102,10 @@ def _feed(collector: _HtmlCollector, text: str, out: _Out) -> None:
 
 def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
+    view, spans = _blank_unclosed_comments(text)
     collector = _HtmlCollector()
     try:
-        _feed(collector, text, out)
+        _feed(collector, view, spans, out)
         collector.close()
         collector.finish()
     except Exception:
@@ -1059,11 +1127,31 @@ def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 _MD_LINK = re.compile(r"(?<!\!)\[([^\]\n]{0,200})\]\(([^)\s]{1,2000})\)")
 
 
+def _drop_closed_comments(text: str) -> str:
+    """Html comments removed. One left unclosed was blanked before, in the
+    view this works on, and stays blank."""
+    pieces: list[str] = []
+    last = 0
+    i = 0
+    while True:
+        start = text.find("<!--", i)
+        if start < 0:
+            break
+        end = text.find("-->", start + 4)
+        if end < 0:
+            break
+        pieces.append(text[last:start])
+        last = i = end + 3
+    pieces.append(text[last:])
+    return "".join(pieces)
+
+
 def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
+    view, spans = _blank_unclosed_comments(text)
     collector = _HtmlCollector()
     try:
-        _feed(collector, text, out)
+        _feed(collector, view, spans, out)
         collector.close()
         collector.finish()
     except Exception:
@@ -1078,7 +1166,7 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     meta: dict = {}
     if links:
         meta["links"] = links
-    body = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+    body = _drop_closed_comments(view)
     paras = re.split(r"\n\s*\n", body)
     n = 0
     for para in paras:
@@ -1137,8 +1225,27 @@ _CUE_TIME = re.compile(
     r"(?:(\d{1,2}):)?(\d{1,2}):(\d{2})[.,](\d{1,3})"
 )
 _VOICE_TAG = re.compile(r"<v\s+([^>]+)>", re.IGNORECASE)
-_ANY_TAG = re.compile(r"<[^>]+>")
+_CUE_TAG_START = re.compile(r"<[a-zA-Z0-9/]")
 _SPEAKER_PREFIX = re.compile(r"^([A-Za-z0-9][A-Za-z0-9 _.'-]{0,39}):\s+")
+
+
+def _strip_tags(text: str) -> str:
+    """Cue markup removed. A < that does not start a tag, and a tag the cue
+    leaves unclosed, are left as they are."""
+    pieces: list[str] = []
+    last = 0
+    i = 0
+    while True:
+        m = _CUE_TAG_START.search(text, i)
+        if m is None:
+            break
+        end = text.find(">", m.end())
+        if end < 0:
+            break
+        pieces.append(text[last:m.start()])
+        last = i = end + 1
+    pieces.append(text[last:])
+    return "".join(pieces)
 
 
 def _cue_seconds(h: str | None, m: str, s: str, ms: str) -> float:
@@ -1182,7 +1289,7 @@ def _parse_vtt(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
         vm = _VOICE_TAG.search(body)
         if vm:
             speaker = vm.group(1).strip()
-        body = _ANY_TAG.sub("", body)
+        body = _strip_tags(body)
         if not speaker:
             sm = _SPEAKER_PREFIX.match(body)
             if sm:

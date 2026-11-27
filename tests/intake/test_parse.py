@@ -4,6 +4,7 @@ import os
 import random
 import re
 import socket
+import time
 from pathlib import Path
 
 from clockbot.intake.parse import ParsedDoc, Segment, _as_float, parse_bytes, parse_file
@@ -1050,6 +1051,7 @@ def test_r2_05_unclosed_comment_is_hidden_on_every_python():
     assert doc.ok, doc.refused
     assert hidden_reason(doc, "ignore this too") == "unclosed comment"
     visible(doc, "text line")
+    assert not any("ignore this too" in s.text and not s.hidden for s in doc.segments)
 
 
 def test_r2_06_style_parsing_follows_the_cascade():
@@ -1188,3 +1190,28 @@ def test_r2_09_background_order_and_shorthand():
     # White text on a colored background is shown.
     doc = parse_bytes("bg-red.html", b'<p style="background:red;color:#fff">white on red</p>')
     visible(doc, "white on red")
+
+
+# --- 13: linear time on large files ------------------------------------------
+
+
+def seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
+    start = time.perf_counter()
+    return time.perf_counter() - start, parse_bytes(name, data)
+
+
+def test_r2_10_large_files_stay_under_three_seconds():
+    cases = [
+        ("deep.html", ("<b>" * 200000 + "</q>" * 200000).encode()),
+        ("inputs.html", ("<a>" * 200000 + "<input>" * 100000).encode()),
+        ("nested.html", b"<b>" * 100000 + b"x" * 100000 + b"</b>" * 100000),
+        ("comments.md", b"<!--" * 300000),
+        ("style.html", b'<div style="' + b"/* " * 400000 + b'">text</div>'),
+        ("lt.vtt", b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\n" + b"<" * 1000000),
+    ]
+    for name, data in cases:
+        secs, doc = seconds(name, data)
+        assert not doc.refused.startswith("parse failed"), (name, doc.refused)
+        assert secs < 3, f"{name} took {secs:.1f}s"
+    doc = parse_bytes("nested-small.html", b"<b>" * 300 + b"mid text" + b"</b>" * 300)
+    assert find(doc, "mid text").text == "mid text"
