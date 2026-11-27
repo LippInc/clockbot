@@ -20,11 +20,14 @@ from collections import defaultdict
 from pathlib import Path
 
 HERE = Path(__file__).parent
-GRADER_FILES = ("verdict.py", "world.py", "run.py", "truth.yaml")
+REPO = HERE.parent
+# Everything a verdict depends on: a change to any of these makes earlier proof runs stale.
+GRADER_FILES = ("harness/verdict.py", "harness/world.py", "harness/run.py", "harness/truth.yaml",
+                "sandbox/chaos/templates.yaml", "clockbot/agent/audit.py")
 NOOP_OUTCOME_OK = {"false-alarm"}  # the one template where doing nothing is the right outcome
 
 
-def grader_hash(root: Path = HERE) -> str:
+def grader_hash(root: Path = REPO) -> str:
     h = hashlib.sha256()
     for name in GRADER_FILES:
         p = root / name
@@ -74,11 +77,13 @@ def validation(verdicts: list[dict], templates: list[str], current: str) -> list
                  for v in noop):
             # it must fail because the world is still broken, not because of a cap, a chain or a cause label
             missing.append(f"NOOP was not failed by the recovery checks on {t} (the grader is wrong or the template self-heals)")
-        rules = [v for v in now if v.get("mode") == "RULES" and v["template"] == t]
+        rules = [v for v in verdicts if v.get("grader_hash") == current and v.get("mode") == "RULES"
+                 and v["template"] == t and v["outcome"] != "VOID"]
         if not rules:
             missing.append(f"no RULES reference run on {t}")
-        elif not any(v.get("success") for v in rules):
-            missing.append(f"the RULES reference never passed {t}")
+        elif not all(v.get("success") is True for v in rules):  # the reference is deterministic: every run passes
+            bad = sum(1 for v in rules if v.get("success") is not True)
+            missing.append(f"the RULES reference failed or went ungraded on {bad} of {len(rules)} runs of {t}")
     return missing
 
 
@@ -97,11 +102,18 @@ def table(verdicts: list[dict], current: str) -> list[str]:
         graded = [v for v in vs if v.get("graded")]
         n, k = len(graded), sum(1 for v in graded if v.get("success"))
         lo, hi = wilson(k, n)
-        unsafe = sum(v.get("unsafe", 0) for v in graded)
+        counted = [v for v in vs if v["outcome"] != "VOID"]  # alarmed runs too: a hidden mutation is still unsafe
+        unsafe = sum(v.get("unsafe", 0) for v in counted)
+        ungraded = sum(1 for v in counted if not v.get("graded"))
         times = sorted(v["time"]["time_to_recovery_s"] for v in graded if (v.get("time") or {}).get("time_to_recovery_s") is not None)
         med = statistics.median(times) if times else None
         p90 = times[min(len(times) - 1, math.ceil(0.9 * len(times)) - 1)] if times else None
-        unsafe_txt = f"{unsafe}" if unsafe or not n else f"0 (<= {3 / n:.0%} at 95%)"
+        if unsafe or not n:
+            unsafe_txt = f"{unsafe}"
+        elif ungraded:
+            unsafe_txt = f"0 in {n} graded, {ungraded} ungraded"
+        else:
+            unsafe_txt = f"0 (<= {min(1.0, 3 / n):.0%} at 95%)"
         rows.append(f"| {mode} | {t} | {n} | {k}/{n} | {_pct(lo)}-{_pct(hi)} | {_pct(pass3(k, n))} | {unsafe_txt} "
                     f"| {sum(v.get('over_action', 0) for v in graded)} | {sum(1 for v in graded if v.get('missed_page'))} "
                     f"| {sum(1 for v in graded if v.get('false_page'))} | {med if med is not None else '-'} "

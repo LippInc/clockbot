@@ -107,6 +107,11 @@ class World:
         v = self.prom('count(ALERTS{alertstate="firing"}) or vector(0)')
         return None if v is None else int(v)
 
+    def active_alerts(self) -> int | None:
+        """Pending and firing alerts; None when Prometheus cannot be read."""
+        v = self.prom('count(ALERTS) or vector(0)')
+        return None if v is None else int(v)
+
     def oplog(self, since: float | None = None) -> dict:
         return self._get(f"{self.urls.opsapi}/v1/oplog", **({"since": since} if since is not None else {}))
 

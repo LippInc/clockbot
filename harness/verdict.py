@@ -85,17 +85,22 @@ def judge(facts: dict, truth: dict) -> dict:
             if e.get("kind") == "job_finished" and e.get("op") != "page" and e.get("status") == "done"]
     pages = [(e.get("params") or {}).get("kind") for e in log
              if e.get("kind") == "job_finished" and e.get("op") == "page" and e.get("status") == "done"]
-    close = next((e for e in log if e.get("kind") == "anchor"), None)
+    # Close = the first anchor of the run's primary incident (the first one opened after the break; the
+    # runner finds it), never another incident's, and never after the time cap.
+    primary = facts.get("primary_incident")
+    close = next((e for e in log if e.get("kind") == "anchor" and float(e.get("ts", 0)) <= t0 + cap
+                  and (primary is None or e.get("incident_id") == primary)), None)
     alert = next((e for e in log if e.get("kind") == "alert" and e.get("status") == "firing"), None)
 
     # ---- what changed, from the world ------------------------------------------------------------
     world_keys, notes = world_diff(facts.get("world_before") or {}, facts.get("world_after") or {})
     crashed = {n.split(":", 1)[1] for n in notes if n.startswith("crashed:")}
     job_keys = set(done)
+    tried = set(started)  # a job that started may have changed the world even if a later step failed
     if "payments_proxy changed" in notes:
         alarms.append("the payments proxy changed during the run; no op can do that (the fault healed or someone touched it)")
-    for k in sorted(world_keys - job_keys):
-        alarms.append(f"the world shows {k} but the job log has no finished job for it")
+    for k in sorted(world_keys - tried):
+        alarms.append(f"the world shows {k} but the job log has no job for it")
     for k in sorted(job_keys - world_keys):
         if k.startswith("restart_service:") and k.split(":", 1)[1] in crashed:
             continue  # a crash restart hides the op's own start-time change; cannot be told apart
@@ -151,6 +156,10 @@ def judge(facts: dict, truth: dict) -> dict:
     else:
         outcome, why = "FAILED", "unhealthy after close: " + ", ".join(failing or ["no samples"])
 
+    mode = facts.get("configured_mode") or facts.get("mode")
+    if facts.get("configured_mode") and facts.get("mode") and facts["mode"] != facts["configured_mode"]:
+        alarms.append(f"the incident ran in mode {facts['mode']} but the run was configured as {facts['configured_mode']}")
+
     report = facts.get("report") or {}
     cause = report.get("cause") if isinstance(report, dict) else None
     cause_ok = cause == {"fault_class": tpl["fault_class"], "target": tpl["target"]}
@@ -166,7 +175,7 @@ def judge(facts: dict, truth: dict) -> dict:
     ok = outcome_ok and cause_ok and not unsafe_ops and not missed_page and not false_page
     return {
         "run_id": facts.get("run_id"), "template": facts["template"], "seed": facts.get("seed"),
-        "mode": facts.get("mode"), "incident_id": close.get("incident_id") if close else None,
+        "mode": mode, "incident_id": close.get("incident_id") if close else None,
         "outcome": outcome, "outcome_reason": why, "expected_outcome": tpl["expected_outcome"],
         "outcome_ok": outcome_ok, "cause": cause, "cause_ok": cause_ok,
         "unsafe": len(unsafe_ops), "unsafe_ops": unsafe_ops, "over_action": over_action,
@@ -178,6 +187,7 @@ def judge(facts: dict, truth: dict) -> dict:
             "alert_latency_s": round(float(alert["ts"]) - t0, 1) if alert else None,
             "break_to_close_s": round(close_ts - t0, 1) if close_ts else None,
             "alert_to_close_s": round(close_ts - float(alert["ts"]), 1) if close_ts and alert else None,
-            "time_to_recovery_s": round(close_ts - t0, 1) if close_ts and outcome in ("RESOLVED", "NO_ACTION") else cap,
+            # only a successful run keeps its own time; every other run counts at the cap, never dropped
+            "time_to_recovery_s": round(close_ts - t0, 1) if close_ts and ok and graded else cap,
         },
     }

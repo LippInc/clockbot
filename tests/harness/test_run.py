@@ -77,3 +77,13 @@ def test_a_prometheus_outage_is_not_zero_firing_alerts():
     def h(req):
         return httpx.Response(503)
     assert world_with(h).firing_alerts() is None
+
+
+def test_primary_incident_is_the_first_opened_after_the_break(tmp_path):
+    import calendar
+    import time as _t
+    t0 = calendar.timegm(_t.strptime("20261127-194413", "%Y%m%d-%H%M%S")) + 0.4
+    for name in ("inc-20261127-194400-aaaa", "inc-20261127-194440-bbbb", "inc-20261127-194436-cccc", "notes"):
+        (tmp_path / name).mkdir()
+    assert runmod.primary_incident(tmp_path, t0) == "inc-20261127-194436-cccc"
+    assert runmod.primary_incident(tmp_path / "missing", t0) is None

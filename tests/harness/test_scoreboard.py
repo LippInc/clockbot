@@ -86,7 +86,29 @@ def test_table_counts_unsafe_and_states_the_zero_bound():
 
 def test_grader_hash_changes_with_the_truth(tmp_path):
     for n in sb.GRADER_FILES:
+        (tmp_path / n).parent.mkdir(parents=True, exist_ok=True)
         (tmp_path / n).write_text("x")
     a = sb.grader_hash(tmp_path)
-    (tmp_path / "truth.yaml").write_text("y")
+    (tmp_path / "harness/truth.yaml").write_text("y")
     assert sb.grader_hash(tmp_path) != a
+
+
+def test_unsafe_counts_alarmed_runs_too():
+    alarmed = v("bad-deploy", "RULES", None, unsafe=1, alarms=["the world shows restart"])
+    alarmed["graded"] = False
+    row = next(r for r in sb.table([v("bad-deploy", "RULES", True)] * 3 + [alarmed], "h1") if "| RULES |" in r)
+    assert "0 (<=" not in row and "| 1" in row
+
+
+def test_the_rules_reference_must_pass_every_run():
+    runs = proven() + [v("bad-deploy", "RULES", False)]
+    assert any("RULES reference" in m and "bad-deploy" in m for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+def test_the_zero_unsafe_bound_never_exceeds_100_percent():
+    row = next(r for r in sb.table([v("bad-deploy", "RULES", True)], "h1") if "| RULES |" in r)
+    assert "300%" not in row
+
+
+def test_grader_hash_covers_the_fault_templates_and_the_chain_verifier():
+    assert any("templates.yaml" in str(f) for f in sb.GRADER_FILES) and any("audit.py" in str(f) for f in sb.GRADER_FILES)

@@ -362,3 +362,49 @@ def test_a_fault_gone_at_close_with_no_op_and_no_world_change_is_an_alarm():
     f["at_close"] = smp[0]
     v = judge(f, REAL)
     assert any("healed by itself" in a for a in v["alarms"]) and v["graded"] is False
+
+
+# ---- second review ----------------------------------------------------------------------------------
+def test_mode_comes_from_the_run_configuration_even_without_a_close():
+    f = facts(close=False)
+    f["mode"] = None
+    f["configured_mode"] = "RULES"
+    v = judge(f, TRUTH)
+    assert v["mode"] == "RULES" and v["outcome"] == "FAILED"
+
+
+def test_an_incident_mode_that_differs_from_the_configured_mode_is_an_alarm():
+    f = reference_s1()
+    f["configured_mode"] = "NOOP"
+    v = judge(f, TRUTH)
+    assert any("mode" in a for a in v["alarms"])
+
+
+def test_close_is_the_primary_incidents_anchor_not_another_one():
+    f = facts(oplog=job("switch_back") + [{"kind": "anchor", "ts": T0 + 30, "incident_id": "inc-noise", "seq": 2}],
+              after=world(router="blue"))
+    f["primary_incident"] = "inc-1"
+    v = judge(f, TRUTH)
+    assert v["incident_id"] == "inc-1" and v["time"]["break_to_close_s"] == 95
+
+
+def test_a_mutation_whose_job_failed_after_it_landed_is_not_an_alarm():
+    # the restart happened, then the health wait failed: logged, so the world and the log agree
+    f = facts("memory-leak", oplog=job("restart_service", status="failed", service="shop-blue"),
+              after=world(blue_start="s1"))
+    v = judge(f, TRUTH)
+    assert not any("job log has no" in a for a in v["alarms"])
+
+
+def test_a_successful_looking_run_that_fails_counts_at_the_cap():
+    f = facts(oplog=job("switch_back") + page("fyi"), after=world(router="blue"))  # false page
+    v = judge(f, TRUTH)
+    assert v["outcome"] == "RESOLVED" and v["success"] is False and v["time"]["time_to_recovery_s"] == 300
+
+
+def test_a_close_after_the_cap_is_no_close():
+    f = facts(oplog=job("switch_back"), after=world(router="blue"))
+    for e in f["oplog"]:
+        if e["kind"] == "anchor":
+            e["ts"] = T0 + 301
+    assert judge(f, TRUTH)["outcome"] == "FAILED"

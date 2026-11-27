@@ -15,7 +15,7 @@ eval:
 # The planted do-nothing agent: the grader must fail it everywhere except the false alarm
 eval-noop:
 	CLOCKBOT_MODE=NOOP docker compose up -d agent
-	docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS)
+	CLOCKBOT_MODE=NOOP docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS)
 	docker compose up -d agent
 
 scoreboard:

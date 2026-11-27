@@ -181,6 +181,7 @@ services:
     command: ["python", "-m", "harness.run", "--help"]
     environment:
       STACK_PROJECT: clockbot
+      CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"
     volumes: ["shoplogs:/var/log/shop:ro", "./runs:/data/runs:ro", "./eval-results:/data/eval"]
     networks: [appnet, dockchaos]
 

@@ -11,6 +11,7 @@ is HARNESS_ERROR: both are written and counted, never dropped.
 from __future__ import annotations
 
 import argparse
+import calendar
 import json
 import os
 import sys
@@ -29,6 +30,22 @@ TEMPLATES = ["bad-deploy", "disk-fill", "memory-leak", "payments-down", "false-a
 BASELINE_FLAGS = {"log_level": "info", "degraded_mode": "off", "recommendations": "on"}
 TRUTH_PATH = Path(__file__).with_name("truth.yaml")
 OUT = Path(os.environ.get("EVAL_DIR", "/data/eval"))
+# The mode the agent was started in, passed to the grader by compose from the same variable the agent
+# reads. Recorded on every verdict, so a run that never closes still counts in its mode's row.
+CONFIGURED_MODE = os.environ.get("CLOCKBOT_MODE", "RULES")
+
+
+def primary_incident(runs: Path, t0: float) -> str | None:
+    """The first incident opened after the break, from the incident folder names (inc-YYYYmmdd-HHMMSS-xxxx, UTC)."""
+    found = []
+    for d in runs.glob("inc-*") if runs.exists() else []:
+        try:
+            opened = calendar.timegm(time.strptime(d.name[4:19], "%Y%m%d-%H%M%S"))
+        except ValueError:
+            continue
+        if opened >= int(t0):
+            found.append((opened, d.name))
+    return min(found)[1] if found else None
 
 
 def load_truth(path: Path = TRUTH_PATH) -> dict:
@@ -53,11 +70,11 @@ def pre_probe(w: World, wait_s: float = 150.0) -> list[str]:
             p = w.payments_proxy()
             if not p["enabled"] or p["latency_ms"]:
                 problems.append("payments proxy is not clean")
-            firing = w.firing_alerts()
-            if firing is None:
-                problems.append("cannot read the firing alerts")
-            elif firing:
-                problems.append(f"{firing} alerts are firing")
+            active = w.active_alerts()  # pending ones too: one that fires right after the break is noise
+            if active is None:
+                problems.append("cannot read the alerts")
+            elif active:
+                problems.append(f"{active} alerts are pending or firing")
             ok = w.prom('sum(rate(client_requests_total{outcome="success"}[30s])) / '
                         'sum(rate(client_requests_total{outcome!="dropped"}[30s]))')
             if ok is None or ok < 0.95:
@@ -121,11 +138,14 @@ def _observe(w: World, truth: dict, template: str, seed: int | None, rec: dict) 
     t0 = float(rec["injected_at"])
     before = w.snapshot()
 
-    close = None
+    close, primary = None, None
     while time.time() < t0 + cap:
-        close = next((e for e in w.oplog(t0).get("entries", []) if e.get("kind") == "anchor"), None)
-        if close:
-            break
+        primary = primary or primary_incident(Path(w.urls.runs), t0)
+        if primary:
+            close = next((e for e in w.oplog(t0).get("entries", []) if e.get("kind") == "anchor"
+                          and e.get("incident_id") == primary), None)
+            if close:
+                break
         time.sleep(3)
     at_close = w.sample(before, time.time())
     samples = []
@@ -154,7 +174,8 @@ def _observe(w: World, truth: dict, template: str, seed: int | None, rec: dict) 
 
     facts = {"run_id": rec["run_id"], "template": template, "seed": seed, "injected_at": t0, "oplog": oplog,
              "world_before": before, "world_after": after, "at_close": at_close, "samples": samples,
-             "report": report, "chain_ok": chain_ok, "mode": mode}
+             "report": report, "chain_ok": chain_ok, "mode": mode, "primary_incident": primary,
+             "configured_mode": CONFIGURED_MODE}
     verdict = judge(facts, truth)
     verdict["grader_hash"] = grader_hash()
     verdict["facts"] = facts  # kept beside the verdict, so any reading can be checked by hand
