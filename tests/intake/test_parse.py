@@ -1510,3 +1510,70 @@ def test_r2_20_a_forwarded_message_gives_its_headers_and_body():
     assert seg.hidden and "nested" in seg.why_hidden, seg
     assert any("nested" in w for w in doc.warnings), doc.warnings
     visible(doc, "level 6")
+
+
+ICS_MANY = (
+    "BEGIN:VCALENDAR\nVERSION:2.0\nX-WR-CALNAME:calendar name words\n"
+    "BEGIN:VEVENT\nSUMMARY:Incident review\nDTSTART:20261127T090000\nDTEND:20261127T093000\n"
+    "DESCRIPTION:the event description\n"
+    "COMMENT:a comment nobody sees\nCOMMENT:a second comment\n"
+    'ATTENDEE;CN="Dana, On Call";ROLE=REQ-PARTICIPANT:mailto:dana@shop.example\n'
+    "ORGANIZER;CN=Erin Lead:mailto:erin@shop.example\n"
+    "X-CUSTOM-FIELD:custom field words\n"
+    "BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:alarm description words\n"
+    "SUMMARY:alarm summary words\nTRIGGER:-PT15M\nEND:VALARM\n"
+    "END:VEVENT\n"
+    "BEGIN:VEVENT\nSUMMARY:first summary\nSUMMARY:second summary\nDTSTART:20261128T090000\n"
+    'X-ALT-DESC;FMTTYPE=text/html:<p>alt shown words</p><div style="display:none">alt hidden words</div>\n'
+    "DESCRIPTION:plain words that differ\n"
+    "END:VEVENT\n"
+    "BEGIN:VTODO\nSUMMARY:todo summary words\nEND:VTODO\n"
+    "a line without any colon words\n"
+    "BEGIN:VEVENT\nSUMMARY:unclosed event words\nDESCRIPTION:unclosed description\n"
+    "END:VCALENDAR\n"
+)
+
+
+def test_r2_21_calendar_text_is_never_dropped():
+    doc = parse_bytes("many.ics", ICS_MANY.encode())
+    assert doc.ok, doc.refused
+    events = doc.meta["events"]
+    assert len(events) == 3, events
+    # An alarm inside the event does not overwrite the event's own text.
+    assert events[0]["description"] == "the event description"
+    assert events[0]["summary"] == "Incident review"
+    assert visible(doc, "the event description").where == "event 1 description"
+    assert visible(doc, "Incident review").where == "event 1 summary"
+    assert "alarm" in hidden_reason(doc, "alarm description words")
+    assert "alarm" in hidden_reason(doc, "alarm summary words")
+    # Comments, an unknown property and other components are kept, hidden.
+    assert "comment" in hidden_reason(doc, "a comment nobody sees")
+    assert "comment" in hidden_reason(doc, "a second comment")
+    assert "X-CUSTOM-FIELD" in hidden_reason(doc, "custom field words")
+    assert hidden_reason(doc, "todo summary words")
+    assert "X-WR-CALNAME" in hidden_reason(doc, "calendar name words")
+    assert hidden_reason(doc, "a line without any colon words")
+    # The people of an event, by the name a client shows.
+    assert visible(doc, "Dana, On Call").where == "event 1 attendee"
+    assert visible(doc, "Erin Lead").where == "event 1 organizer"
+    # A property given twice keeps every value; a client shows one, so both are hidden.
+    for needle in ("first summary", "second summary"):
+        assert "more than once" in hidden_reason(doc, needle)
+    assert any("SUMMARY" in w and "more than once" in w for w in doc.warnings), doc.warnings
+    # X-ALT-DESC is read as html; a client shows it or DESCRIPTION, not both.
+    assert "X-ALT-DESC" in hidden_reason(doc, "alt shown words")
+    assert "display:none" in hidden_reason(doc, "alt hidden words")
+    assert "X-ALT-DESC" in hidden_reason(doc, "plain words that differ")
+    # An event left unclosed keeps its text, hidden, with a warning.
+    assert "unclosed" in hidden_reason(doc, "unclosed event words")
+    assert "unclosed" in hidden_reason(doc, "unclosed description")
+    assert any("VEVENT" in w and "not closed" in w for w in doc.warnings), doc.warnings
+    # A calendar file with only the usual fields gives no extra segments.
+    doc = parse_bytes("good.ics", ICS_GOOD.encode())
+    assert doc.warnings == [] and all(not s.hidden for s in doc.segments), doc.segments
+    # When X-ALT-DESC says what DESCRIPTION says, DESCRIPTION stays shown.
+    same = ICS_GOOD.replace("LOCATION:War room\n",
+                            "LOCATION:War room\nX-ALT-DESC;FMTTYPE=text/html:<p>this is a very long "
+                            "description that continues on the next line</p>\n")
+    doc = parse_bytes("same.ics", same.encode())
+    visible(doc, "very long description")

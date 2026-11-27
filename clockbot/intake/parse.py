@@ -37,6 +37,10 @@ multipart, and a multipart body whose boundary never shows up; every defect
 the mail parser notes is a warning. A forwarded message gives its headers and
 its parts, read like the outer mail; one nested more than _MAX_FORWARD_DEPTH
 deep comes back as hidden raw text.
+A calendar file shows the summary, description, location and people of an
+event; it flags a comment, alarm and to-do text, a property a client does
+not show, a value given more than once, an event left unclosed, a line that
+does not parse, and X-ALT-DESC (read as html) and DESCRIPTION when they differ.
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
 
@@ -2001,78 +2005,287 @@ def _ics_datetime(value: str):
     return None
 
 
+# Properties whose value is a date, a number, a rule or an identifier. A
+# value of theirs with no space in it is not text and is not reported.
+_ICS_CODE_PROPS = frozenset({
+    "DTSTART", "DTEND", "DTSTAMP", "DUE", "COMPLETED", "CREATED", "LAST-MODIFIED",
+    "RECURRENCE-ID", "EXDATE", "RDATE", "TRIGGER", "DURATION", "SEQUENCE", "PRIORITY",
+    "PERCENT-COMPLETE", "TZOFFSETFROM", "TZOFFSETTO", "TZID", "TZNAME", "TZURL",
+    "VERSION", "CALSCALE", "METHOD", "STATUS", "TRANSP", "CLASS", "ACTION", "REPEAT",
+    "RRULE", "EXRULE", "GEO", "UID", "URL", "ATTACH", "RELATED-TO", "FREEBUSY",
+    "X-LIC-LOCATION", "REQUEST-STATUS",
+})
+# A value with no words in it: a number, true or false, a code in capitals.
+_ICS_CODE_VALUE = re.compile(r"[-+]?[0-9]+|TRUE|FALSE|[A-Z0-9_-]{1,40}")
+# The text of an event a calendar client shows.
+_ICS_SHOWN = ("SUMMARY", "DESCRIPTION", "LOCATION")
+_ICS_ONCE = ("SUMMARY", "DESCRIPTION", "LOCATION", "DTSTART", "DTEND", "ORGANIZER")
+_ICS_TEXT = frozenset({"SUMMARY", "DESCRIPTION", "LOCATION", "COMMENT", "CONTACT",
+                       "RESOURCES", "CATEGORIES"})
+_ICS_ESCAPE = re.compile(r"\\([\\;,nN])")
+
+
+class _IcsComp:
+    """One component of a calendar file (VEVENT, VALARM, VTODO, ...)."""
+
+    __slots__ = ("name", "props", "children", "closed")
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.props: list[tuple[str, dict, str]] = []
+        self.children: list["_IcsComp"] = []
+        self.closed = True
+
+
+def _ics_unescape(value: str) -> str:
+    return _ICS_ESCAPE.sub(lambda m: "\n" if m.group(1) in "nN" else m.group(1), value)
+
+
+def _split_unquoted(text: str, sep: str) -> list[str]:
+    """text split on sep, except where sep sits inside double quotes."""
+    if '"' not in text:
+        return text.split(sep)
+    pieces: list[str] = []
+    buf: list[str] = []
+    quote = False
+    for c in text:
+        if c == '"':
+            quote = not quote
+        if c == sep and not quote:
+            pieces.append("".join(buf))
+            buf = []
+        else:
+            buf.append(c)
+    pieces.append("".join(buf))
+    return pieces
+
+
+def _ics_line(line: str) -> tuple[str, dict, str] | None:
+    """Name, parameters and value of a content line, or None when it has no
+    colon. A ; or : inside a quoted parameter value belongs to the value."""
+    colon = line.find(":")
+    if colon < 0:
+        return None
+    if '"' in line[:colon]:
+        quote = False
+        for i, c in enumerate(line):
+            if c == '"':
+                quote = not quote
+            elif c == ":" and not quote:
+                colon = i
+                break
+        else:
+            return None
+    head, value = line[:colon], line[colon + 1:]
+    parts = _split_unquoted(head, ";")
+    params = {}
+    for p in parts[1:]:
+        if "=" in p:
+            k, v = p.split("=", 1)
+            v = v.strip()
+            if len(v) > 1 and v[0] == v[-1] == '"':
+                v = v[1:-1]
+            params[k.strip().upper()] = v
+    return parts[0].strip().upper(), params, value
+
+
+def _ics_components(text: str, out: _Out) -> _IcsComp:
+    """The components of a calendar file as a tree under one root. An END
+    closes the nearest open component of its name and every one opened
+    inside it; a component never closed is marked so, with a warning. A line
+    that does not parse is kept as hidden text."""
+    root = _IcsComp("")
+    stack = [root]
+    open_names: dict[str, int] = {}
+    loose = 0
+    for line in text.split("\n"):
+        if not line.strip():
+            continue
+        parsed = _ics_line(line)
+        if parsed is None:
+            loose += 1
+            out.add(line, "calendar line", hidden=True,
+                    why="calendar line that does not parse, not shown")
+            continue
+        name, params, value = parsed
+        if name == "BEGIN":
+            comp = _IcsComp(value.strip().upper())
+            stack[-1].children.append(comp)
+            stack.append(comp)
+            open_names[comp.name] = open_names.get(comp.name, 0) + 1
+            continue
+        if name == "END":
+            target = value.strip().upper()
+            if not open_names.get(target):
+                out.warn(f"END:{target} has no BEGIN:{target} before it")
+                continue
+            while True:
+                comp = stack.pop()
+                open_names[comp.name] -= 1
+                if comp.name == target:
+                    break
+                comp.closed = False
+                out.warn(f"{comp.name} is not closed before END:{target}; its text is kept as hidden")
+            continue
+        stack[-1].props.append((name, params, value))
+    while len(stack) > 1:
+        comp = stack.pop()
+        comp.closed = False
+        out.warn(f"{comp.name} is not closed at the end of the file; its text is kept as hidden")
+    if loose:
+        out.warn(f"{loose} calendar lines do not parse; kept as hidden")
+    return root
+
+
+def _ics_skip(name: str, params: dict, value: str) -> bool:
+    """True for a value that holds no text: a date, a number, a code."""
+    v = value.strip()
+    if not v:
+        return True
+    if name in _ICS_CODE_PROPS and not re.search(r"\s", v) and len(v) <= 300:
+        return True
+    return len(v) <= 40 and _ICS_CODE_VALUE.fullmatch(v) is not None
+
+
+def _ics_html(value: str, out: _Out) -> list[Segment]:
+    """The segments of an html property such as X-ALT-DESC."""
+    sub_out = _Out()
+    _meta, segments = _parse_html(_ics_unescape(value).encode("utf-8"), sub_out)
+    out.take_warnings(sub_out)
+    return segments
+
+
+def _letters(text: str) -> str:
+    return re.sub(r"[^0-9a-z]+", "", text.lower())
+
+
+def _ics_event(comp: _IcsComp, label: str, out: _Out, tz_names) -> dict:
+    """Report the text of one event and return what goes in the meta."""
+    counts: dict[str, int] = {}
+    first: dict[str, tuple[dict, str]] = {}
+    for name, params, value in comp.props:
+        counts[name] = counts.get(name, 0) + 1
+        first.setdefault(name, (params, value))
+
+    def value_of(name: str) -> str:
+        return first[name][1].strip() if name in first else ""
+
+    ev = {"summary": _ics_unescape(value_of("SUMMARY")), "dtstart": value_of("DTSTART"),
+          "dtend": value_of("DTEND"), "tzid": "", "location": _ics_unescape(value_of("LOCATION")),
+          "organizer": value_of("ORGANIZER")}
+    for name in ("DTSTART", "DTEND"):
+        if name in first and first[name][0].get("TZID"):
+            ev["tzid"] = first[name][0]["TZID"]
+            break
+    else:
+        ev["tzid"] = value_of("TZID")
+    if value_of("DESCRIPTION"):
+        ev["description"] = _ics_unescape(value_of("DESCRIPTION"))
+    for key in ("dtstart", "dtend"):
+        if ev.get(key) and not _is_ics_datetime(ev[key]):
+            out.warn(f"{label} has a {key.upper()} that is not a real date or time: {ev[key]}")
+    d1 = _ics_datetime(ev["dtstart"])
+    d2 = _ics_datetime(ev["dtend"])
+    if d1 and d2 and d2 < d1:
+        out.warn(f"{label} ends before it starts")
+    if ev["tzid"]:
+        names = tz_names()
+        if names and ev["tzid"] not in names:
+            out.warn(f"{label} has an unknown TZID: {ev['tzid']}")
+    for name in _ICS_ONCE:
+        if counts.get(name, 0) > 1:
+            out.warn(f"{label} gives {name} more than once; a calendar client shows only one")
+    # A client shows X-ALT-DESC (html) or DESCRIPTION, not both. When they
+    # say the same, the text is seen either way; otherwise neither is sure.
+    alt = _ics_html(first["X-ALT-DESC"][1], _Out()) if "X-ALT-DESC" in first else None
+    alt_agrees = alt is not None and _letters(" ".join(s.text for s in alt if not s.hidden)) \
+        == _letters(_ics_unescape(value_of("DESCRIPTION")))
+    unclosed = [] if comp.closed else ["event left unclosed, a calendar client may not show it"]
+    for name, params, value in comp.props:
+        reasons = list(unclosed)
+        where = f"{label} {name.lower()}"
+        if name in _ICS_SHOWN:
+            if counts[name] > 1:
+                reasons.append(f"{name} given more than once, a calendar client shows only one")
+            if name == "DESCRIPTION" and alt is not None and not alt_agrees:
+                reasons.append("DESCRIPTION, which some calendar clients replace with X-ALT-DESC")
+            text = _ics_unescape(value)
+        elif name in ("ATTENDEE", "ORGANIZER"):
+            address = re.sub(r"(?i)^mailto:", "", value.strip())
+            cn = params.get("CN", "").strip()
+            text = f"{cn} <{address}>" if cn and address else (cn or address)
+        elif name == "COMMENT":
+            reasons.append("calendar comment, most calendar clients do not show it")
+            text = _ics_unescape(value)
+        elif name == "X-ALT-DESC":
+            for seg in _ics_html(value, out):
+                why = list(unclosed)
+                if seg.hidden:
+                    why.append(f"X-ALT-DESC html: {seg.why_hidden}")
+                elif not alt_agrees:
+                    why.append("X-ALT-DESC html description, shown only by some calendar clients")
+                out.add(seg.text, f"{where} {seg.where}", hidden=bool(why), why="; ".join(why))
+            continue
+        elif _ics_skip(name, params, value):
+            continue
+        else:
+            reasons.append(f"calendar property {name}, not shown")
+            text = _ics_unescape(value)
+        out.add(text, where, hidden=bool(reasons), why="; ".join(reasons))
+    return {k: v for k, v in ev.items() if k != "description" or v}
+
+
+def _ics_other(comp: _IcsComp, label: str, in_event: bool, out: _Out) -> None:
+    """Report the text of a component that is not an event: the calendar
+    itself, a to-do, an alarm. Calendar clients mostly do not show it."""
+    for name, params, value in comp.props:
+        if name.upper() == "ATTACH" and params.get("ENCODING", "").upper() == "BASE64":
+            out.warn(f"{label} holds an attachment that is not read")
+            continue
+        if _ics_skip(name, params, value):
+            continue
+        reasons = [] if comp.closed else [f"{comp.name} left unclosed, not shown"]
+        if comp.name == "VALARM" and name in _ICS_TEXT:
+            reasons.append("alarm text, many calendar clients do not show it")
+        elif comp.name and name in _ICS_TEXT:
+            reasons.append(f"{comp.name} text, many calendar clients do not show it")
+        else:
+            reasons.append(f"calendar property {name}, not shown")
+        out.add(_ics_unescape(value), f"{label} {name.lower()}", hidden=True, why="; ".join(reasons))
+
+
 def _parse_ics(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    """Events of a calendar file. The summary, description, location and
+    people of an event are shown text; every other value that holds words
+    (a comment, an alarm, a to-do, a property a client does not show, an
+    event left unclosed, a line that does not parse) comes back hidden."""
     text = decode_text(data, out)
     text = re.sub(r"\n[ \t]", "", text)
-    lines = [ln for ln in text.split("\n") if ln.strip()]
+    root = _ics_components(text, out)
     meta: dict = {}
     events: list[dict] = []
-    current: dict | None = None
-    event_no = 0
-    tz_cache = None
-    for line in lines:
-        if ":" not in line:
-            continue
-        head, value = line.split(":", 1)
-        parts = head.split(";")
-        name = parts[0].strip().upper()
-        params = {}
-        for p in parts[1:]:
-            if "=" in p:
-                k, v = p.split("=", 1)
-                params[k.strip().upper()] = v.strip()
-        if name == "BEGIN" and value.strip().upper() == "VEVENT":
-            current = {"summary": "", "dtstart": "", "dtend": "", "tzid": "",
-                       "location": "", "organizer": ""}
-            continue
-        if name == "END" and value.strip().upper() == "VEVENT":
-            if current is not None:
-                event_no += 1
-                events.append(current)
-                current = None
-            continue
-        if current is None:
-            continue
-        if name == "SUMMARY":
-            current["summary"] = value.strip()
-        elif name == "DTSTART":
-            current["dtstart"] = value.strip()
-            if "TZID" in params:
-                current["tzid"] = params["TZID"]
-        elif name == "DTEND":
-            current["dtend"] = value.strip()
-            if "TZID" in params and not current["tzid"]:
-                current["tzid"] = params["TZID"]
-        elif name == "TZID" and not current["tzid"]:
-            current["tzid"] = value.strip()
-        elif name == "LOCATION":
-            current["location"] = value.strip()
-        elif name == "ORGANIZER":
-            current["organizer"] = value.strip()
-        elif name == "DESCRIPTION":
-            current["description"] = value.strip()
-    for i, ev in enumerate(events, start=1):
-        for key in ("dtstart", "dtend"):
-            if ev.get(key) and not _is_ics_datetime(ev[key]):
-                out.warn(f"event {i} has a {key.upper()} that is not a real date or time: {ev[key]}")
-        d1 = _ics_datetime(ev.get("dtstart", ""))
-        d2 = _ics_datetime(ev.get("dtend", ""))
-        if d1 and d2 and d2 < d1:
-            out.warn(f"event {i} ends before it starts")
-        tzid = ev.get("tzid", "")
-        if tzid:
-            if tz_cache is None:
-                tz_cache = _tz_names()
-            if tz_cache and tzid not in tz_cache:
-                out.warn(f"event {i} has an unknown TZID: {tzid}")
-        for key in ("summary", "description", "location"):
-            if ev.get(key):
-                out.add(ev[key], f"event {i} {key}")
-    ev_out = []
-    for ev in events:
-        ev_out.append({k: v for k, v in ev.items() if k != "description" or v})
-    if ev_out:
-        meta["events"] = ev_out
+    cache: list = []
+
+    def tz_names():
+        if not cache:
+            cache.append(_tz_names())
+        return cache[0]
+
+    # Depth first, in file order, without recursion.
+    stack: list[tuple[_IcsComp, str]] = [(root, "")]
+    while stack:
+        comp, event_label = stack.pop()
+        if comp.name == "VEVENT":
+            event_label = f"event {len(events) + 1}"
+            events.append(_ics_event(comp, event_label, out, tz_names))
+        else:
+            short = comp.name[1:].lower() if comp.name.startswith("V") else comp.name.lower()
+            label = f"{event_label} {short}" if event_label else (short or "calendar")
+            _ics_other(comp, label, bool(event_label), out)
+        for child in reversed(comp.children):
+            stack.append((child, event_label))
+    if events:
+        meta["events"] = events
     return meta, out.segments
 
 
