@@ -1,0 +1,169 @@
+# The demo stack. The contract for every service, network and volume is docs/sandbox.md.
+# Keys come from .env (python tools/setup.py writes them). Only two ports are published, both on localhost.
+name: clockbot
+
+x-py: &py
+  build: .
+  image: clockbot-py:dev
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
+x-health-http: &health
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 5s
+
+services:
+  # ---- the demo shop and its world (appnet, internal) ----
+  shop-blue:
+    <<: *py
+    command: ["python", "-m", "sandbox.shop"]
+    environment: {SHOP_COLOR: blue, SHOP_VERSION: v1}
+    volumes: ["shoplogs:/var/log/shop", "faults:/faults:ro"]
+    networks: [appnet]
+    mem_limit: 256m
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=2)"]
+
+  shop-green:
+    <<: *py
+    command: ["python", "-m", "sandbox.shop"]
+    environment: {SHOP_COLOR: green, SHOP_VERSION: v2}
+    volumes: ["shoplogs:/var/log/shop", "faults:/faults:ro"]
+    networks: [appnet]
+    mem_limit: 256m
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health/live', timeout=2)"]
+
+  platform:
+    <<: *py
+    command: ["python", "-m", "sandbox.platform"]
+    environment:
+      PLATFORM_KEYS: "clockbot=${CLOCKBOT_PLATFORM_KEY:?run python tools/setup.py},chaos=${CHAOS_PLATFORM_KEY:?run python tools/setup.py}"
+    volumes: ["platformdata:/data"]
+    networks: [appnet]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/active', timeout=2)"]
+
+  payments:
+    <<: *py
+    command: ["python", "-m", "sandbox.payments"]
+    networks: [appnet]
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    restart: unless-stopped
+    command: ["-host=0.0.0.0", "-config=/config/toxiproxy.json"]
+    volumes: ["./sandbox/config/toxiproxy.json:/config/toxiproxy.json:ro"]
+    networks: [appnet]
+    depends_on: [payments]
+
+  traffic:
+    <<: *py
+    command: ["python", "-m", "sandbox.traffic"]
+    networks: [appnet]
+    depends_on:
+      platform: {condition: service_healthy}
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    restart: unless-stopped
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=6h
+      - --web.listen-address=:9090
+    volumes:
+      - ./sandbox/config/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./sandbox/config/alerts.yml:/etc/prometheus/alerts.yml:ro
+    networks: [appnet]
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    restart: unless-stopped
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - printf '%s' "$$ALERT_WEBHOOK_TOKEN" > /tmp/webhook-token && exec /bin/alertmanager --config.file=/etc/alertmanager/alertmanager.yml --storage.path=/tmp/am
+    environment:
+      ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:?run python tools/setup.py}"
+    volumes: ["./sandbox/config/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
+    networks: [appnet]
+
+  # ---- the fault injector and grader (never on opsnet: the agent cannot reach it) ----
+  chaos:
+    <<: *py
+    command: ["python", "-m", "sandbox.chaos"]
+    environment:
+      PLATFORM_KEY: "${CHAOS_PLATFORM_KEY:?run python tools/setup.py}"
+      HARNESS_KEY: "${HARNESS_KEY:?run python tools/setup.py}"
+      DOCKER_URL: http://sockproxy-chaos:2375
+    volumes: ["faults:/faults", "truth:/truth", "shoplogs:/var/log/shop"]
+    networks: [front, appnet, dockchaos]
+    ports: ["127.0.0.1:8090:8090"]
+    depends_on:
+      platform: {condition: service_healthy}
+
+  sockproxy-chaos:
+    image: tecnativa/docker-socket-proxy:v0.4.1
+    restart: unless-stopped
+    entrypoint: ["haproxy", "-f", "/usr/local/etc/haproxy/dockguard.cfg"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./sandbox/config/dockguard.cfg:/usr/local/etc/haproxy/dockguard.cfg:ro
+    networks: [dockchaos]
+
+  # ---- Clockbot ----
+  opsapi:
+    <<: *py
+    command: ["python", "-m", "clockbot.opsapi"]
+    environment:
+      PLATFORM_KEY: "${CLOCKBOT_PLATFORM_KEY:?run python tools/setup.py}"
+      AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"
+      APPROVAL_TOKEN: "${CLOCKBOT_APPROVAL_TOKEN:-}"
+      HARNESS_KEY: "${HARNESS_KEY:?run python tools/setup.py}"
+      ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:?run python tools/setup.py}"
+      RUNBOOK_DIR: /app/runbooks
+      DOCKER_URL: http://sockproxy-ops:2375
+    volumes: ["shoplogs:/var/log/shop", "opsdata:/data"]
+    networks: [opsnet, appnet, dockops]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7000/health', timeout=2)"]
+
+  sockproxy-ops:
+    image: tecnativa/docker-socket-proxy:v0.4.1
+    restart: unless-stopped
+    entrypoint: ["haproxy", "-f", "/usr/local/etc/haproxy/dockguard.cfg"]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - ./sandbox/config/dockguard.cfg:/usr/local/etc/haproxy/dockguard.cfg:ro
+    networks: [dockops]
+
+  egress:
+    <<: *py
+    command: ["python", "-m", "clockbot.egress"]
+    environment: {EGRESS_ALLOW: "api.anthropic.com:443"}
+    networks: [opsnet, egressnet]
+
+networks:
+  front: {}
+  egressnet: {}
+  opsnet: {internal: true}
+  appnet: {internal: true}
+  dockops: {internal: true}
+  dockchaos: {internal: true}
+
+volumes:
+  shoplogs:
+    driver: local
+    driver_opts: {type: tmpfs, device: tmpfs, o: "size=32m,uid=10001,gid=10001,mode=0755"}
+  faults: {}
+  truth: {}
+  platformdata: {}
+  opsdata: {}

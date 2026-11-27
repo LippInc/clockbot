@@ -1,0 +1,50 @@
+"""Write the stack's keys into .env (run once before `docker compose up`).
+
+Existing values are kept, so running it again never rotates a key you already use.
+ANTHROPIC_API_KEY is optional: without it Clockbot runs in RULES mode at no cost.
+"""
+from __future__ import annotations
+
+import secrets
+import sys
+from pathlib import Path
+
+GENERATED = [
+    "CLOCKBOT_PLATFORM_KEY",   # the ops API's key to the deploy tool
+    "CHAOS_PLATFORM_KEY",      # the fault injector's key to the deploy tool
+    "AGENT_KEY",               # the agent's key to the ops API
+    "CLOCKBOT_APPROVAL_TOKEN", # a human's key for approving held actions and unlocking (empty = refuse all)
+    "HARNESS_KEY",             # the test harness's key for resetting the ops API between runs
+    "ALERT_WEBHOOK_TOKEN",     # Alertmanager's bearer token to the ops API
+]
+
+
+def read_env(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.lstrip().startswith("#"):
+                key, _, value = line.partition("=")
+                values[key.strip()] = value.strip()
+    return values
+
+
+def main(argv: list[str]) -> int:
+    path = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent / ".env"
+    values = read_env(path)
+    added = []
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    for key in GENERATED:
+        if key not in values:
+            lines.append(f"{key}={secrets.token_urlsafe(24)}")
+            added.append(key)
+    if "ANTHROPIC_API_KEY" not in values:
+        lines.append("ANTHROPIC_API_KEY=")
+        added.append("ANTHROPIC_API_KEY (empty: RULES mode)")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))

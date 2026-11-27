@@ -1,0 +1,8 @@
+[
+  {
+    "name": "payments",
+    "listen": "0.0.0.0:8666",
+    "upstream": "payments:9000",
+    "enabled": true
+  }
+]

@@ -1,0 +1,46 @@
+groups:
+  - name: shop
+    rules:
+      # Counts 4xx on purpose: a loose alert like the ones real teams ship, so a scanner burst pages at night.
+      - alert: ShopErrorRateHigh
+        expr: |
+          sum(rate(shop_http_requests_total{status=~"[45].."}[30s]))
+            / sum(rate(shop_http_requests_total[30s])) > 0.05
+        for: 10s
+        labels: {service: shop, severity: page}
+        annotations:
+          summary: "More than 5 % of shop responses are errors (4xx or 5xx) over 30 s"
+
+      - alert: ShopLatencyHigh
+        expr: |
+          histogram_quantile(0.95,
+            sum by (le) (rate(shop_http_request_duration_seconds_bucket{route="/checkout"}[30s]))) > 1
+        for: 10s
+        labels: {service: shop, severity: page}
+        annotations:
+          summary: "Checkout p95 latency is above 1 s over 30 s"
+
+      - alert: ShopMemoryHigh
+        expr: |
+          (shop_memory_rss_bytes / (shop_memory_limit_bytes > 0)) > 0.8
+        for: 10s
+        labels: {service: shop, severity: page}
+        annotations:
+          summary: "shop-{{ $labels.color }} uses more than 80 % of its memory limit"
+
+      - alert: ShopLogVolumeFull
+        expr: |
+          max(shop_log_volume_used_ratio) > 0.85
+        for: 5s
+        labels: {service: shop, severity: page}
+        annotations:
+          summary: "The shop log volume is more than 85 % full"
+
+  - name: payments
+    rules:
+      - alert: PaymentsUnreachable
+        expr: up{job="payments"} == 0
+        for: 10s
+        labels: {service: payments, severity: page}
+        annotations:
+          summary: "The payments provider cannot be reached from the shop network"
