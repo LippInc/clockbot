@@ -4,8 +4,6 @@ import os
 import socket
 from pathlib import Path
 
-import pytest
-
 from clockbot.intake.parse import ParsedDoc, Segment, parse_bytes, parse_file
 
 
