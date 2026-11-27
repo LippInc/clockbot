@@ -133,6 +133,15 @@ def test_eml_single_part_html_body_kept(tmp_path):
     assert hidden.hidden and hidden.why_hidden == "display:none"
 
 
+def test_eml_multipart_without_boundary_shows_raw_body(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: broken multipart\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="bnd"\n\n'
+           b"body text that has no boundary markers\n")
+    doc = parse_file(write(tmp_path, "no-boundary.eml", raw))
+    assert doc.ok
+    assert find(doc, "body text that has no boundary markers").where == "body raw"
+    assert any("boundary" in w for w in doc.warnings), doc.warnings
+
 # --- 2: html hidden text ----------------------------------------------------
 
 

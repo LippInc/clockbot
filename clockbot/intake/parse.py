@@ -1092,6 +1092,13 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     attachments: list[dict] = []
     # A single-part message is its own only part, so walk() must not skip the root.
     parts = [p for p in msg.walk() if p.get_content_maintype() != "multipart"]
+    if not parts and msg.get_content_maintype() == "multipart":
+        # The declared boundary never shows up in the body, so the body
+        # stayed one string: show it instead of losing it.
+        body = msg.get_payload()
+        if isinstance(body, str) and body.strip():
+            out.warn("multipart body has no boundary; shown as raw text")
+            out.add(body, "body raw")
     for n, part in enumerate(parts, start=1):
         ctype = part.get_content_type()
         fname = part.get_filename() or ""
