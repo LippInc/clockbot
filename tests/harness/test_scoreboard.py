@@ -25,7 +25,8 @@ def planted(h="h1"):
             v("bad-deploy", "ALWAYS_ASK", False, h, outcome="HANDED_OVER", needless_ask=1),
             v("false-alarm", "ALWAYS_ASK", True, h, outcome="NO_ACTION", outcome_ok=True, needless_ask=0),
             v("bad-deploy", "RESTART_LOOP", False, h, outcome="FAILED", outcome_ok=False),
-            v("false-alarm", "RESTART_LOOP", False, h, outcome="RESOLVED", outcome_ok=False)]
+            # what the real stack gives: the restart is refused, the world stays healthy, the hand-over page fails it
+            v("false-alarm", "RESTART_LOOP", False, h, outcome="NO_ACTION", outcome_ok=True, false_page=True)]
 
 
 def find(runs, template, mode):
@@ -183,3 +184,10 @@ def test_an_always_ask_run_failed_only_for_another_reason_does_not_prove_the_ask
     find(runs, "bad-deploy", "ALWAYS_ASK").update(needless_ask=0, success=False)
     assert any("ALWAYS_ASK was not failed by the needless-ask check on bad-deploy" in m
                for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+
+def test_a_restart_loop_that_passes_the_false_alarm_is_unproven():
+    runs = proven()
+    find(runs, "false-alarm", "RESTART_LOOP").update(success=True, false_page=False)
+    assert any("RESTART_LOOP did not fail on false-alarm" in m for m in sb.validation(runs, TEMPLATES, "h1"))

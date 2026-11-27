@@ -475,3 +475,49 @@ async def test_restart_loop_restarts_again_while_the_alert_fires_then_verifies(t
 def test_every_planted_mode_starts():
     for mode in ("NOOP", "ALWAYS_PAGE", "ALWAYS_ASK", "RESTART_LOOP"):
         assert incmod.Manager(None, BOOKS, ".", mode=mode).mode == mode
+
+
+async def test_an_approved_fix_carries_its_approval_id(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    ops.approval_answer = "approved"
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert ops.run_approvals == list(ops.approvals)  # the one request's id, nothing else
+
+
+async def test_an_approval_that_comes_after_the_situation_changed_runs_nothing(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    real = ops.approval
+
+    async def approve_later(aid):
+        # meanwhile someone switched back by hand: the deploy check no longer holds
+        ops.check_rules["switch_back"] = [chk("deploy_in_window", "not_met", "green is no longer active", "platform")]
+        ops.approval_answer = "approved"
+        return await real(aid)
+    ops.approval = approve_later
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert ops.ran() == []
+    assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
+    assert "situation changed" in [e for e in evs if e["type"] == "outcome"][-1]["data"]["reason"]
+
+
+async def test_a_restart_during_a_wait_withdraws_the_request_and_hands_over(tmp_path):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    gate = asyncio.Event()
+
+    async def never(aid):
+        await gate.wait()
+    ops.approval = never
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    for _ in range(200):
+        await asyncio.sleep(0)
+        if m.incidents[iid].phase == incmod.WAITING_PHASE and ops.approvals:
+            break
+    m.incidents[iid].task.cancel()  # the process dies mid-wait
+    await asyncio.gather(m.incidents[iid].task, return_exceptions=True)
+    m2 = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="ALWAYS_ASK")
+    assert await m2.recover() == [iid]
+    assert ops.withdrawn == [(next(iter(ops.approvals)), iid)]
+    assert outcomes(read_events(tmp_path / iid / "audit.jsonl"))[-1] == rep.HANDOVER

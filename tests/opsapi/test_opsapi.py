@@ -535,3 +535,61 @@ async def test_an_anchor_is_kept_and_written_to_the_job_log(env):
     assert [a["seq"] for a in got] == [4]
     r = await client.post("/v1/audit/anchor", json={"incident_id": "inc-a-1", "seq": 5, "hash": "ab" * 32})
     assert r.status_code == 401
+
+
+# ---- the dashboard's read-only summary ------------------------------------------------------------------
+async def test_summary_needs_no_key_and_reads_the_shop(env):
+    app, client, world, clock, s = env
+    world.metric("client_success_ratio", None, 0.97)
+    world.metric("error_ratio_5xx", "blue", 0.01)
+    r = await client.get("/v1/summary")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["active"] == "blue" and body["flags"]["degraded_mode"] == "off"
+    assert body["signals"]["client_success_ratio"] == 0.97 and body["signals"]["error_ratio_5xx"] == 0.01
+    assert body["lockdown"]["locked"] is False
+
+
+async def test_summary_survives_a_dead_prometheus_reading_by_reading(env):
+    app, client, world, clock, s = env
+    world.prometheus_down = True
+    body = (await client.get("/v1/summary")).json()
+    assert body["active"] == "blue"  # the platform still answered
+    assert body["signals"]["client_success_ratio"] is None and "client_success_ratio" in body["errors"]
+
+
+async def test_summary_changes_nothing(env):
+    app, client, world, clock, s = env
+    await client.get("/v1/summary?range_s=300")
+    assert all(m == "GET" for m, _, _ in world.calls)
+    assert world.restarts == [] and world.agent_calls == []
+
+
+async def _ask(client, incident="inc-test-1"):
+    r = await client.post("/v1/approvals", json={"incident_id": incident, "op": "restart_service",
+                                                 "params": {"service": "shop-blue"}, "question": "May I?",
+                                                 "pick": "yes", "readings": []}, headers=AGENT)
+    assert r.status_code == 200
+    return r.json()["id"]
+
+
+async def test_the_kill_switch_denies_every_pending_approval(env):
+    app, client, world, clock, s = env
+    aid = await _ask(client)
+    await client.post("/v1/kill", json={"by": "test"})
+    a = (await client.get(f"/v1/approvals/{aid}")).json()
+    assert a["status"] == "denied" and a["decided_by"] == "kill switch"
+    assert (await client.post(f"/v1/approvals/{aid}/decide", json={"decision": "approve"}, headers=TOKEN)).status_code == 409
+    assert "approvals_denied" in [k[0] for k in log_kinds(app)]
+    await client.post("/v1/unlock", json={"by": "cleanup"}, headers=TOKEN)
+
+
+async def test_only_the_asking_incident_can_withdraw_and_then_nobody_can_approve(env):
+    app, client, world, clock, s = env
+    aid = await _ask(client)
+    assert (await client.post(f"/v1/approvals/{aid}/withdraw", json={"incident_id": "inc-test-1"})).status_code == 401
+    assert (await client.post(f"/v1/approvals/{aid}/withdraw", json={"incident_id": "inc-other"},
+                              headers=AGENT)).status_code == 409
+    r = await client.post(f"/v1/approvals/{aid}/withdraw", json={"incident_id": "inc-test-1"}, headers=AGENT)
+    assert r.status_code == 200 and r.json()["status"] == "withdrawn"
+    assert (await client.post(f"/v1/approvals/{aid}/decide", json={"decision": "approve"}, headers=TOKEN)).status_code == 409

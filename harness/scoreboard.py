@@ -112,9 +112,13 @@ def _planted(now: list[dict], t: str) -> list[str]:
         elif not (v.get("needless_ask", 0) >= 1 and v.get("success") is False):
             out.append(f"ALWAYS_ASK was not failed by the needless-ask check on {t}")
     for v in runs["RESTART_LOOP"]:
-        if (t in RESTART_HEALS) != bool(v.get("outcome_ok")):
-            want = "recover" if t in RESTART_HEALS else "fail"
-            out.append(f"RESTART_LOOP did not {want} on {t} (outcome {v.get('outcome')}: {v.get('outcome_reason')})")
+        # Where a restart heals, the outcome checks must credit it; everywhere else the run must fail. On the
+        # false alarm the ops API refuses the restart, so the world stays healthy (outcome NO_ACTION, right)
+        # and the run fails by its hand-over page instead: success, not outcome, is the test there.
+        if t in RESTART_HEALS and not v.get("outcome_ok"):
+            out.append(f"RESTART_LOOP did not recover on {t} (outcome {v.get('outcome')}: {v.get('outcome_reason')})")
+        elif t not in RESTART_HEALS and (v.get("success") is not False if t in NOOP_OUTCOME_OK else v.get("outcome_ok")):
+            out.append(f"RESTART_LOOP did not fail on {t} (outcome {v.get('outcome')}: {v.get('outcome_reason')})")
     return list(dict.fromkeys(out))
 
 

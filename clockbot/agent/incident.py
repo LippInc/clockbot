@@ -45,6 +45,15 @@ RESTART_LOOP_REASON = "planted restart-loop mode (evaluation only): restart the 
 APPROVAL_POLL_S, APPROVAL_MAX_S = 5.0, 900.0  # the ops API denies at its own deadline (600 s); this is a backstop
 
 
+STREAM_QUEUE = 2000  # events buffered per live-stream reader before it is dropped
+
+
+@dataclass(eq=False)
+class Subscriber:
+    queue: asyncio.Queue
+    dropped: bool = False
+
+
 @dataclass
 class Limits:
     wall_cap_s: float = 180.0       # collect + decide + act; the verify wait sits outside it
@@ -106,6 +115,25 @@ class Manager:
         self.generation = 0          # bumped by reset: a kill that started before a reset stops writing
         self._killing: set[str] = set()
         self.listeners: list[Callable[[str, dict], None]] = []
+        self._subs: set[Subscriber] = set()
+        self.listeners.append(self._dispatch)  # the live stream (dashboard); never blocks an incident
+
+    # ---- the live stream ------------------------------------------------------------------------------
+    def subscribe(self) -> "Subscriber":
+        sub = Subscriber(asyncio.Queue(STREAM_QUEUE))
+        self._subs.add(sub)
+        return sub
+
+    def unsubscribe(self, sub: "Subscriber") -> None:
+        self._subs.discard(sub)
+
+    def _dispatch(self, iid: str, ev: dict) -> None:
+        for sub in list(self._subs):
+            try:
+                sub.queue.put_nowait({"incident": iid, "event": ev})
+            except asyncio.QueueFull:  # a reader that stopped reading: drop it; its client re-syncs on reconnect
+                sub.dropped = True
+                self._subs.discard(sub)
 
     # ---- intake ---------------------------------------------------------------------------------------
     def active_incident(self) -> Incident | None:
@@ -329,6 +357,20 @@ class Manager:
         if status != "approved":
             await self._finish(inc, rep.HANDOVER, f"{words} was not approved ({status} by {by}); nothing ran")
             return
+        # The answer may come minutes later: look again before acting. A gate the approval releases is not a
+        # reason to stop; evidence that no longer holds (the alert cleared, someone else fixed it) is.
+        inc.step = f"recheck:{c.key}"
+        o = await rules.check_candidate(self.ops, c)
+        changed = [x for x in o.checks if x.get("state") == rules.NOT_MET and x.get("name") not in rules.GATE_CHECKS]
+        inc.audit.append("decision", kind=rules.HANDOVER if (changed or o.error or o.lockdown) else rules.ACT,
+                         reason=f"{c.key}: re-checked after the approval", candidate=c.as_dict(),
+                         outcomes=[o.as_dict()], impact=None)
+        if changed or o.error or o.lockdown:
+            why = o.error or ("the ops API is locked" if o.lockdown else
+                              "; ".join(str(x.get("detail") or x.get("name")) for x in changed))
+            await self._finish(inc, rep.HANDOVER, f"{words} was approved, but the situation changed while it "
+                                                  f"waited ({why}); nothing ran")
+            return
         inc.step = f"op:{c.key}"
         inc.done_keys.add(c.key)
         result = await self.ops.run_op(c.op, c.params, inc.id, _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}",
@@ -538,6 +580,13 @@ class Manager:
             except ValueError:
                 continue
             inc = Incident(folder.name, folder, audit, phase=HOLDING_PHASE)
+            if last_outcome and last_outcome["data"].get("outcome") == rep.WAITING:
+                asked = [e for e in events if e["type"] == "approval_requested" and e["data"].get("approval_id")]
+                if asked:  # nobody may approve an op this restart will never run
+                    try:
+                        await self.ops.withdraw_approval(asked[-1]["data"]["approval_id"], inc.id)
+                    except Exception:
+                        pass
             try:
                 audit.append("restart_recovery", note="Clockbot restarted while this incident was open")
                 await self._finish(inc, rep.HANDOVER, "Clockbot restarted while this incident was open; no resume, "

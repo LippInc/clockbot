@@ -166,6 +166,39 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 "running_job": cur and {"job_id": cur["job_id"], "op": cur["state"]["op"],
                                         "pending": cur["state"]["pending"]}}
 
+    # Read-only, no key: what the dashboard shows of the shop. Each reading fails on its own (None plus the
+    # reason), so one dead source never blanks the panel. Nothing here can change anything.
+    SUMMARY_SIGNALS = ("client_success_ratio", "client_checkout_p95_s", "payments_up")
+    SUMMARY_ACTIVE = ("error_ratio_5xx", "memory_ratio", "log_volume_ratio")
+    SERIES = ("client_success_ratio", "client_checkout_p95_s")
+
+    @app.get("/v1/summary")
+    async def summary(range_s: int = 0):
+        out: dict = {"at": clock(), "lockdown": lockdown.state, "signals": {}, "errors": {}, "series": {}}
+        try:
+            out["active"] = (await tel.active()).get("color")
+            out["flags"] = await tel.flags()
+        except SourceError as exc:
+            out["active"], out["flags"] = None, None
+            out["errors"]["platform"] = str(exc)[:200]
+        for name in SUMMARY_SIGNALS + SUMMARY_ACTIVE:
+            color = out["active"] if name in SUMMARY_ACTIVE else None
+            if name in SUMMARY_ACTIVE and color not in ("blue", "green"):
+                out["signals"][name] = None
+                continue
+            try:
+                out["signals"][name] = await tel.query(name, color)
+            except (SourceError, ValueError) as exc:
+                out["signals"][name] = None
+                out["errors"][name] = str(exc)[:200]
+        if range_s:
+            for name in SERIES:
+                try:
+                    out["series"][name] = await tel.query_range(name, None, min(max(range_s, 60), 900))
+                except (SourceError, ValueError) as exc:
+                    out["errors"][f"{name} series"] = str(exc)[:200]
+        return out
+
     @app.get("/v1/services", dependencies=[Depends(agent_key)])
     async def services():
         out = []
@@ -396,6 +429,14 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             raise HTTPException(404, "unknown approval")
         return a
 
+    @app.post("/v1/approvals/{aid}/withdraw", dependencies=[Depends(agent_key)])
+    async def withdraw(aid: str, body: dict = Body(default_factory=dict)):
+        a = approvals.withdraw(aid, str(body.get("incident_id") or ""))
+        if not a:
+            raise HTTPException(409, "not a pending request of that incident")
+        log.append("approval_withdrawn", approval_id=aid, incident_id=a["incident_id"])
+        return a
+
     @app.post("/v1/approvals/{aid}/decide", dependencies=[Depends(approval_token)])
     async def decide(aid: str, d: Decision):
         a = approvals.decide(aid, d.decision, d.by)
@@ -410,6 +451,9 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         t_kill = clock()
         lockdown.lock(a.by, a.reason or "kill switch")
         log.append("kill", by=a.by, reason=a.reason, at=t_kill)
+        denied = approvals.deny_pending("kill switch")
+        if denied:
+            log.append("approvals_denied", by="kill switch", approval_ids=denied)
         cancelled = await runner.kill()
         log.append("kill_done", by=a.by, cancelled=cancelled)
         fire_and_forget(tell_agent("/control/kill", {"by": a.by, "at": t_kill}))
