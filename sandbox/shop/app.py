@@ -306,7 +306,8 @@ class ShopState:
         path = scope.get("path", "")
         if path == "/metrics":
             return
-        flags = await self.get_flags()
+        # Use the cached flags so routes like /health/live never call out.
+        flags = self.flags
         self.logger.setLevel(LEVELS.get(flags["log_level"], logging.INFO))
         route = route_label(scope.get("method", "GET"), path)
         duration_ms = round((self.clock() - start) * 1000, 3)
