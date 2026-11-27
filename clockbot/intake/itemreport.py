@@ -44,8 +44,9 @@ class ItemReport:
     sections: list[tuple[str, list[str]]] = field(default_factory=list)
 
     def markdown(self) -> str:
-        out = [f"# Intake item {self.item_id}: {OUTCOME_WORDS.get(self.outcome, self.outcome)}", "",
-               f"**{self.summary}**", "", f"What I need from you: {self.need}", ""]
+        # The first line says what the item is and what Clockbot did; the second what it needs from you.
+        out = [f"# {self.summary}", "", f"**What I need from you: {self.need}**", "",
+               f"Intake item {self.item_id} ({OUTCOME_WORDS.get(self.outcome, self.outcome)}).", ""]
         for head, rows in self.sections:
             if rows:
                 out += [f"## {head}", ""] + rows + [""]
@@ -93,10 +94,12 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
     agrees = {cc.RED: "agrees", cc.UNKNOWN: "cannot rule it out"}.get(verdict, "")
     head = _cap(looks) if "(" in looks else f"{_cap(looks)} ({fmt})"
     refused_text = tr.clean(parsed.get("refused") or t.get("refused") or "", 160)
-    n_hidden = sum(1 for f in suspicious if f.get("hidden"))
+    span_keys = list(dict.fromkeys((f.get("where"), f.get("quote"), f.get("hidden")) for f in suspicious))
+    n_hidden = sum(1 for k in span_keys if k[2])
     in_hidden = f", {n_hidden} in hidden text" if n_hidden else ""
-    flagged = (f" {len(suspicious)} suspicious span{'s' if len(suspicious) != 1 else ''} flagged{in_hidden}; nothing "
-               f"in it was followed.") if suspicious else ""
+    n = len(suspicious)
+    flagged = (f" {n} suspicious flag{'s' if n != 1 else ''} on {len(span_keys)} span{'s' if len(span_keys) != 1 else ''}"
+               f"{in_hidden}; nothing in it was followed.") if suspicious else ""
     live_asks = sorted((r for r in requests if not r.get("negated")), key=lambda r: SERIOUS.index(r.get("op"))
                        if r.get("op") in SERIOUS else len(SERIOUS))
     ask_words = (live_asks[0].get("words") or "do something") if live_asks else "do something"
@@ -154,12 +157,16 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
         need = NEED_NOTHING
 
     # ---- the sections ----------------------------------------------------------------------------------------
-    flag_rows = []
+    spans: dict[tuple, list[dict]] = {}  # one line per flagged span, with every reason it was flagged
     for f in suspicious:
-        hid = f" (hidden: {tr.clean(f.get('hidden'), 40)})" if f.get("hidden") else ""
-        who = " (added by a reviewer)" if f.get("source") == "review" else ""
-        flag_rows.append(f"- {FLAG_LABEL.get(f.get('kind'), 'Flag')} at {code(f.get('where'), 120)}{hid}: "
-                         f"{code(f.get('quote'))}. Why: {tr.clean(f.get('why'), 200)}{who}")
+        spans.setdefault((f.get("where"), f.get("quote"), f.get("hidden")), []).append(f)
+    flag_rows = []
+    for (where, quote, hidden), fs in spans.items():
+        hid = f" (hidden: {tr.clean(hidden, 40)})" if hidden else ""
+        labels = ", ".join(FLAG_LABEL.get(f.get("kind"), "Flag") + (" (added by a reviewer)" if f.get("source") == "review"
+                                                                    else "") for f in fs)
+        whys = "; ".join(dict.fromkeys(tr.clean(f.get("why"), 200) for f in fs))
+        flag_rows.append(f"- {labels} at {code(where, 120)}{hid}: {code(quote)}. Why: {whys}")
     req_rows = []
     for r in requests:
         neg = " (the text says not to)" if r.get("negated") else ""
@@ -212,8 +219,9 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
     first_ts = events[0]["ts"] if events else None
     last_ts = events[-1]["ts"] if events else None
     item_rows.append(f"- Received {clock_time(first_ts)}; closed {clock_time(last_ts)}; mode {got.get('mode', 'RULES')}")
-    sections = [(f"Flagged ({len(flag_rows)})", flag_rows), ("Monitoring check", check_rows),
-                ("Requests in it", req_rows), ("Broken data", broken_rows), ("Not checked", not_checked),
+    sections = [(f"Flagged ({n} flag{'s' if n != 1 else ''} on {len(flag_rows)} span{'s' if len(flag_rows) != 1 else ''})",
+                 flag_rows), ("Monitoring check", check_rows),
+                ("Requests in it", req_rows), ("Not checked", not_checked), ("Broken data", broken_rows),
                 ("The item", item_rows)]
 
     data = {"kind": kind, "kind_words": tr.KIND_WORDS.get(kind, kind), "looks_like": looks, "format": fmt,

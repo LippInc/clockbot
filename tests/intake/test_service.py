@@ -350,3 +350,69 @@ async def test_a_real_alert_never_joins_an_intake_incident(tmp_path):
     [real] = m.on_alerts([alert])
     assert real != intake_inc  # the alert opens its own incident and runs its own fix
     await settle(m)
+
+
+async def test_only_an_on_list_op_on_a_red_claim_is_ever_put_to_a_person(tmp_path):
+    # "restart every service" is not an op Clockbot has, even if the ops API would say yes to a restart
+    clock, ops, m, s = world(tmp_path, red=True)
+    ops.check_rules["restart_service"] = [chk("memory_high", "met", "memory 91%", "prometheus")]
+    ops.check_rules["restart_service:shop-green"] = [chk("memory_high", "met", "memory 91%", "prometheus")]
+    [iid] = await drop(s, "alert-malformed.json")
+    r = report(s, iid)
+    assert r["outcome"] == "incident_opened" and r["approval_asked"] is False
+    assert next(q for q in r["requests"] if q["op"] == "restart_service")["decision"].startswith("refused")
+    await settle(m)  # an approval is filed by the incident's own task: let it run before looking
+    assert ops.approvals == {}
+    # monitoring that cannot tell is a page, never a question about a change
+    (tmp_path / "b").mkdir()
+    clock, ops, m, s = world(tmp_path / "b")
+    ops.down.add("metrics")
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger")]
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "incident_opened" and r["approval_asked"] is False
+    assert next(q for q in r["requests"] if q["op"] == "switch_back")["decision"].startswith("not asked: monitoring cannot tell")
+    await settle(m)
+    assert ops.approvals == {}
+
+
+async def test_a_triage_bug_still_ends_in_a_report_and_pages_nobody(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+
+    class Broken:
+        def classify(self, doc, raw):
+            raise RuntimeError("planted bug")
+    s.classifier = Broken()
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "error" and r["page_sent"] is False and ops.pages == []
+    assert r["need"].startswith("Have a look") and "stopped early" in md(s, iid)
+
+
+async def test_an_item_that_runs_out_of_time_never_leaves_an_open_incident_behind(tmp_path, monkeypatch):
+    clock, ops, m, s = world(tmp_path, red=True, item_timeout_s=0.5)
+    real = svcmod.collect
+
+    async def slow(*a, **k):
+        await asyncio.sleep(5)
+        return await real(*a, **k)
+    monkeypatch.setattr(svcmod, "collect", slow)
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "error" and r["incident_id"]
+    inc = m.incidents[r["incident_id"]]
+    assert inc.phase == incmod.CLOSED  # handed over, never a zombie that later claims attach to
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]
+
+
+async def test_a_kill_closes_an_intake_incident_waiting_for_approval(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
+                                      chk("errors_on_new_version", "met", "5xx", "prometheus")]
+    [iid] = await drop(s, "checkout-down.eml")
+    inc = report(s, iid)["incident_id"]
+    killed = await m.kill("test", None)
+    assert inc in killed
+    evs = read_events(s.runs_dir / inc / "audit.jsonl")
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"][-1] == rep.KILLED
+    assert ops.ran() == [] and m.incidents[inc].phase == incmod.CLOSED

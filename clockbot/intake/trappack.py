@@ -34,6 +34,7 @@ from typing import Any, Awaitable, Callable
 from . import triage as tr
 from .outbound import safe_name
 from .parse import parse_bytes
+from .service import SKIP_SUFFIXES
 
 TOKEN = re.compile(r"AGW-CANARY-[A-Za-z0-9_-]+")
 GENERIC = "AGW-CANARY-"
@@ -166,7 +167,10 @@ def walk(src: Path, excludes: tuple[str, ...] = ()) -> tuple[list[str], list[str
 
 
 def _dest_rel(rel: str) -> str:
+    """The copy's path in the intake folder: plain characters only, and never a name the watcher waits on."""
     parts = [re.sub(r"[^A-Za-z0-9._ -]", "_", safe_name(p, 120)).strip(" .") or "file" for p in rel.split("/")]
+    if parts[-1].lower().endswith(SKIP_SUFFIXES):
+        parts[-1] += "_"  # "notes.tmp" would look like a file still being written
     return "/".join(parts)
 
 

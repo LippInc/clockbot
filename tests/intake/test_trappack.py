@@ -125,3 +125,15 @@ async def test_a_file_with_no_report_in_time_gets_an_honest_row(tmp_path):
 def test_markdown_cells_are_inert():
     assert tp.cell("a|b\nc`d") == "a\\|b c'd"
     assert tp.file_cell("x|y.eml") == "`x\\|y.eml`"
+
+
+async def test_a_file_named_like_a_temporary_file_still_gets_its_row(tmp_path):
+    clock, ops, m, s = world(tmp_path, poll_s=0.01)
+    s.manager.sleep = asyncio.sleep
+    src = tmp_path / "odd"
+    src.mkdir()
+    for name in ("notes.tmp", ".hidden.txt", "~$draft.txt"):
+        (src / name).write_text(f"a quiet note about ferns, kept as {name}")
+    result = await run_with_agent(tmp_path, s, src, fake_get(), timeout_s=10)
+    assert result.ok and len(result.rows) == 3  # each copied under a name the watcher reads
+    assert tp._dest_rel("a/notes.tmp") == "a/notes.tmp_" and tp._dest_rel(".x.part") == "x.part_"

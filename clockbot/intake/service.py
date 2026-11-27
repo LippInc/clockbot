@@ -89,6 +89,7 @@ class IntakeService:
         self._seen: set[tuple[str, int, int]] = set()
         self._pending: dict[str, tuple[int, int, int]] = {}
         self._recent: dict[str, tuple[str, float]] = {}
+        self._opening: dict[str, incmod.Incident] = {}  # item id -> the incident it is opening, until the item closes
         self._load_index()
 
     @property
@@ -225,16 +226,32 @@ class IntakeService:
             await asyncio.wait_for(self._handle(item_id, audit, name, rel, data, sha, refused), self.item_timeout_s)
         except asyncio.TimeoutError:
             audit.append("error", where="triage", error=f"the item took longer than {self.item_timeout_s:.0f} s")
-            audit.append("outcome", outcome=ERROR, incident_id=None, page=False)
+            audit.append("outcome", **(await self._hand_over_half_open(item_id)))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # a bug must still end in a report, never in silence
             audit.append("error", where="triage", error=f"{type(exc).__name__}"[:200])
-            audit.append("outcome", outcome=ERROR, incident_id=None, page=False)
+            audit.append("outcome", **(await self._hand_over_half_open(item_id)))
+        finally:
+            self._opening.pop(item_id, None)
         report = itemreport.build(item_id, read_events(audit.path))
         itemreport.write(report, folder)
         self._remember(index_key or (scope, sha), item_id)
         return item_id
+
+    async def _hand_over_half_open(self, item_id: str) -> dict:
+        """An item stopped early. An incident it had opened and not closed must not stay open with nobody on it:
+        it is handed over with one page, the way any incident that stops early is."""
+        inc = self._opening.get(item_id)
+        if inc is None or inc.phase == incmod.CLOSED or (inc.task is not None and not inc.task.done()):
+            return {"outcome": ERROR, "incident_id": inc.id if inc else None, "page": False}
+        try:
+            inc.audit.append("error", where=inc.step, error="the intake item that opened this incident stopped early")
+            await self.manager._finish(inc, rep.HANDOVER, "Clockbot stopped early while it opened this incident from "
+                                                          "an outside report; a person takes it from here")
+        except Exception:
+            inc.phase = incmod.CLOSED
+        return {"outcome": ERROR, "incident_id": inc.id, "page": inc.pages > 0}
 
     async def _handle(self, item_id: str, audit: AuditLog, name: str, rel: str, data: bytes | None, sha: str,
                       refused: str) -> None:
@@ -322,6 +339,7 @@ class IntakeService:
         # Never ACTIVE: a real alert opens its own incident and runs its own fix; this one only reports and asks.
         inc = incmod.Incident(iid, folder, audit, [claim], phase=incmod.WAITING_PHASE, step="intake")
         m.incidents[iid] = inc
+        self._opening[item_id] = inc
         self.taint.link(item_id, iid)
         self._recent[service] = (iid, m.clock())
         audit.append("incident_opened", alerts=[claim], mode=m.mode, onset_ts=None, source="intake", item_id=item_id,
