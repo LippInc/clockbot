@@ -648,6 +648,8 @@ async def test_the_checker_request_carries_no_untrusted_text(tmp_path):
     assert "green=0.41" in raw and "deploy by deploy-bot" in raw  # the trusted items it cites are there
     assert "5xx share on green is 41.0%" in raw                   # and the ops API's precondition results
     assert checker["body"]["tools"][0]["name"] == "verdict" and len(checker["body"]["messages"]) == 1
+    prop = of_type(events_of(tmp_path, iid), "proposal")[0]
+    assert prop["untrusted_on_path"] and not set(prop["untrusted_on_path"]) & set(prop["trusted_cited"])
     assert ops.ran() == ["switch_back"]
 
 
@@ -755,3 +757,14 @@ def test_compose_lets_the_agent_pick_its_mode_and_leaves_the_grader_alone():
     grader = text_.split("\n  grader:\n", 1)[1]
     assert 'CLOCKBOT_MODE: "${CLOCKBOT_MODE:-}"' in agent
     assert 'CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"' in grader
+
+
+async def test_a_fix_proposed_again_after_it_ran_is_never_run_twice(tmp_path):
+    def again(body):
+        return [propose("ACT", "switch_back", "Switch back again to be sure.")]
+    script = Script(brain=[s1_turn(), turn(again), message(propose("NO_ACTION", reason="done"))],
+                    checker=[verdict("yes")] * 3)
+    clock, ops, m, iid = await run_s1(tmp_path, script)
+    assert ops.ran() == ["switch_back"]
+    assert "already tried in this incident" in json.dumps(script.of("brain")[2]["body"]["messages"][-1])
+    assert outcomes(events_of(tmp_path, iid)) == [rep.RESOLVED]

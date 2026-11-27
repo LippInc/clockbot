@@ -355,7 +355,7 @@ class Proposal:
         return {"kind": self.kind, "op": self.op, "params": self.params, "reason": self.reason,
                 "citations": [{k: c[k] for k in ("eid", "quote", "found")} for c in self.citations],
                 "based_on": self.based_on, "citation_problems": self.mismatches, "untrusted_on_path": self.untrusted,
-                "flagged": self.flagged}
+                "flagged": self.flagged, "trusted_cited": self.trusted_eids}
 
 
 class BrainStop(Exception):

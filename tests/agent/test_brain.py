@@ -41,7 +41,8 @@ def test_the_check_item_counts_by_the_source_of_the_line_quoted():
 
 def test_untrusted_only_is_unverified_and_the_model_label_is_only_ever_lowered():
     b = bundle()
-    assert br.assess(h(cits=[("E3", "Database is DOWN")]), b, {}).label == br.UNVERIFIED
+    f = br.assess(h(cits=[("E3", "DatabaseˆisˆDOWN")]), b, {})
+    assert f.label == br.UNVERIFIED and f.citations[0]["found"]
     assert br.assess(h(label="UNVERIFIED", cits=[("E1", "green=0.41"), ("E2", "deploy")]), b, {}).label == br.UNVERIFIED
     assert br.assess(h(label="ONE SOURCE", cits=[("E1", "green=0.41"), ("E2", "deploy")]), b, {}).label == br.ONE_SOURCE
 
@@ -72,7 +73,8 @@ def test_a_rule_out_needs_a_trusted_quote_that_holds():
     b = bundle()
     assert br.assess(h(cits=[("E1", "blue=0.001")], ruled_out=True), b, {}).label == br.RULED_OUT
     assert br.assess(h(cits=[], ruled_out=True), b, {}).label == br.NOT_CHECKED
-    assert br.assess(h(cits=[("E3", "Database is DOWN")], ruled_out=True), b, {}).label == br.NOT_CHECKED
+    r = br.assess(h(cits=[("E3", "DatabaseˆisˆDOWN")], ruled_out=True), b, {})
+    assert r.citations[0]["found"] and r.label == br.NOT_CHECKED  # the quote holds, but the source is untrusted
     assert br.assess(h(cits=[("E2", "no entries")], ruled_out=True), b, {}).label == br.NOT_CHECKED
 
 
@@ -143,3 +145,24 @@ def test_the_system_prompt_states_each_rule_and_the_closed_list():
 
 def test_the_checker_prompt_never_asks_for_or_mentions_outside_text():
     assert "Nothing you see comes from outside text" in br.CHECKER_PROMPT and "untrusted" not in br.CHECKER_PROMPT.lower()
+
+
+def test_an_untrusted_quote_must_keep_the_datamarks_it_was_shown_with():
+    b = bundle()
+    assert b.by_id("E3").text.startswith("<<untrusted E3")
+    assert br.quote_in(b.by_id("E3"), "DatabaseˆisˆDOWN")[0]
+    assert not br.quote_in(b.by_id("E3"), "Database is DOWN")[0]
+
+
+def test_the_checker_request_drops_any_untrusted_item_it_is_handed():
+    b = bundle()
+    run = br.LiveRun(None, b, None, None, [])
+    text = run.checker_request("switch traffic back", "switch_back", {}, "a deploy just before", [
+        {"name": "deploy_in_window", "state": "met", "detail": "deploy 7", "source": "platform ledger"}], ["E1", "E3", "E99"])
+    assert "green=0.41" in text and "Database" not in text and "ˆ" not in text and "untrusted" not in text
+
+
+def test_an_untrusted_item_never_counts_as_a_kind_of_source():
+    b = bundle()
+    assert br.quote_in(b.by_id("E3"), "DatabaseˆisˆDOWN") == (True, set())
+    assert br.quote_in(b.by_id("E1"), "green=0.41") == (True, {"metrics"})
