@@ -2008,3 +2008,13 @@ def test_rv_15_only_the_first_summary_child_of_a_details_is_shown():
     visible(doc, "shown summary")
     doc = parse_bytes("summary-ok2.html", b"<details open><summary>a</summary><details><summary>inner shown</summary></details></details>")
     visible(doc, "inner shown")
+
+
+def test_rv_19_body_and_html_rules_apply_without_a_body_tag():
+    for raw in (b"<style>body{color:#fff}</style>secret",
+                b"<style>html{color:#fff}</style><p>secret</p>",
+                b"<style>body{display:none}</style><p>secret</p>"):
+        all_hidden(parse_bytes("root.html", raw), "secret")
+    visible(parse_bytes("root-ok.html", b"<style>body{color:#000}</style>shown"), "shown")
+    visible(parse_bytes("root-ok2.html", b"<style>body{color:#fff;background:#000}</style><body><p>shown</p></body>"),
+            "shown")

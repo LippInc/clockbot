@@ -1242,6 +1242,11 @@ class _HtmlCollector(HTMLParser):
         # one set of selectors, worked out once (see _winners).
         self._key_winners: dict[str, list] = {}
         self._keys_winners: dict[tuple, tuple] = {}
+        # A browser makes the html and body elements itself when the file
+        # has no tags for them, and the rules for them apply all the same.
+        for tag in ("html", "body"):
+            if tag in self.rules:
+                self._start(tag, [], again=True)
 
     def _rule_decls(self, tag: str, attrs: dict) -> tuple:
         """The declarations of the stylesheet rules that match the element,
