@@ -23,7 +23,7 @@ FLAG_CHOICES = {
     "degraded_mode": {"on", "off"},
     "recommendations": {"on", "off"},
 }
-HOP_BY_HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade"}
+HOP_BY_HOP = {"host", "content-length", "connection", "keep-alive", "transfer-encoding", "upgrade", "content-encoding"}
 ACTOR_RE = re.compile(r"^[a-z0-9:_-]{1,40}$")
 PROXY_METHODS = ["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"]
 STATE_FILE = "platform.json"
