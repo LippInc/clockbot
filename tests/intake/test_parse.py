@@ -1671,3 +1671,12 @@ def test_rv_05_a_keyword_background_lets_the_parent_background_show():
     all_hidden(parse_bytes("kw4.html", raw), "secret")
     raw = b'<div style="background:#000"><p style="background-color:inherit;color:#fff">shown</p></div>'
     visible(parse_bytes("kw-ok.html", raw), "shown")
+
+
+def test_rv_06_a_background_in_space_syntax_is_read():
+    all_hidden(parse_bytes("sp.html", b'<p style="background-color:rgb(255 255 255);color:white">secret</p>'),
+               "secret")
+    raw = b'<div style="background:#000"><p style="background:hsl(0 0% 100%);color:#fff">secret</p></div>'
+    all_hidden(parse_bytes("sp2.html", raw), "secret")
+    raw = b'<div style="background:#fff"><p style="background:rgb(0 0 0 / 1);color:#fff">shown</p></div>'
+    visible(parse_bytes("sp-ok.html", raw), "shown")

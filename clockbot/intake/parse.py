@@ -383,7 +383,9 @@ def _color_rgb(value: str):
 
 
 def _norm_color(value: str) -> str:
-    v = re.sub(r"\s+", "", (value or "").lower())
+    """A color lowercased, with runs of spaces made one: rgb(255 255 255)
+    needs its spaces to be read."""
+    v = re.sub(r"\s+", " ", (value or "").lower()).strip()
     m = re.fullmatch(r"#([0-9a-f]{3})", v)
     if m:
         v = "#" + "".join(c * 2 for c in m.group(1))
