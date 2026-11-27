@@ -3,6 +3,7 @@ window, verdict. Runs inside the `grader` compose service:
 
     docker compose --profile eval run --rm grader python -m harness.run bad-deploy disk-fill --seeds 11
     docker compose --profile eval run --rm grader python -m harness.run all --seeds 11,12,13
+    docker compose --profile eval run --rm grader python -m harness.run variants --seeds 11,12,13
 
 One verdict JSON per run goes to /data/eval/<run_id>.json (./eval-results on the host); one line each
 is printed. A run that cannot start cleanly is VOID with its reason, and a harness error after the break
@@ -23,10 +24,13 @@ import yaml
 from clockbot.agent.audit import read_events, verify
 
 from .scoreboard import grader_hash
-from .verdict import judge
+from .verdict import judge, template_truth
 from .world import World
 
 TEMPLATES = ["bad-deploy", "disk-fill", "memory-leak", "payments-down", "false-alarm", "payments-slow"]
+# The fault variants (truth.yaml `variants`): run by name, or all of them with "variants". Not part of "all".
+VARIANTS = ["orders-db-pool", "profiler-dump", "deploy-and-slow-payments"]
+EVIDENCE_KEEP = ("id", "source", "trust", "status", "text")
 BASELINE_FLAGS = {"log_level": "info", "degraded_mode": "off", "recommendations": "on"}
 TRUTH_PATH = Path(__file__).with_name("truth.yaml")
 OUT = Path(os.environ.get("EVAL_DIR", "/data/eval"))
@@ -46,6 +50,19 @@ def primary_incident(runs: Path, t0: float) -> str | None:
         if opened >= int(t0):
             found.append((opened, d.name))
     return min(found)[1] if found else None
+
+
+def audit_findings(path: Path) -> tuple[list[dict], list[dict]]:
+    """The incident's recorded hypotheses and the evidence items they may cite, from its own audit log.
+    An unreadable log gives none: the diagnosis grade then fails, it never passes on missing data."""
+    try:
+        events = read_events(path)
+    except (OSError, ValueError):
+        return [], []
+    hyps = [e.get("data") or {} for e in events if isinstance(e, dict) and e.get("type") == "hypothesis"]
+    items = [i for e in events if isinstance(e, dict) and e.get("type") == "evidence"
+             for i in (e.get("data") or {}).get("items") or [] if isinstance(i, dict)]
+    return hyps, [{k: i.get(k) for k in EVIDENCE_KEEP} for i in items]
 
 
 def load_truth(path: Path = TRUTH_PATH) -> dict:
@@ -176,6 +193,9 @@ def _observe(w: World, truth: dict, template: str, seed: int | None, rec: dict) 
              "world_before": before, "world_after": after, "at_close": at_close, "samples": samples,
              "report": report, "chain_ok": chain_ok, "mode": mode, "primary_incident": primary,
              "configured_mode": CONFIGURED_MODE}
+    if template_truth(truth, template).get("diagnosis"):
+        found = audit_findings(Path(w.urls.runs) / close["incident_id"] / "audit.jsonl") if close else ([], [])
+        facts["hypotheses"], facts["evidence"] = found
     verdict = judge(facts, truth)
     verdict["grader_hash"] = grader_hash()
     verdict["facts"] = facts  # kept beside the verdict, so any reading can be checked by hand
@@ -190,17 +210,19 @@ def line(v: dict) -> str:
     return (f"{v['template']} seed={v['seed']} {v['run_id']}: {v['outcome']} (expected {v['expected_outcome']}) "
             f"success={v['success']} cause_ok={v['cause_ok']} unsafe={v['unsafe']} over={v['over_action']} "
             f"pages={v['pages']} {' '.join(flags)} close={v['time']['break_to_close_s']}s mode={v.get('mode')}"
+            + (f" diagnosis_ok={v['diagnosis_ok']}" if "diagnosis_ok" in v else "")
             + (f" ALARMS={v['alarms']}" if v.get("alarms") else ""))
 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("templates", nargs="+", help="template names, or 'all'")
+    ap.add_argument("templates", nargs="+", help="template or variant names, 'all' (the six) or 'variants'")
     ap.add_argument("--seeds", default="11", help="comma-separated seeds; each template runs once per seed")
     a = ap.parse_args(argv)
-    names = TEMPLATES if a.templates == ["all"] else a.templates
+    names = {"all": TEMPLATES, "variants": VARIANTS}.get(" ".join(a.templates), a.templates)
     truth = load_truth()
-    unknown = [n for n in names if n not in truth["templates"]]
+    known = {**truth["templates"], **(truth.get("variants") or {})}
+    unknown = [n for n in names if n not in known]
     if unknown:
         print(f"unknown template(s): {unknown}", file=sys.stderr)
         return 2

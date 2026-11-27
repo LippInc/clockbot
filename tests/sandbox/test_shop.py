@@ -360,3 +360,83 @@ def test_every_log_line_is_contract_json(tmp_path):
         assert line["version"] == "v1"
         assert line["request_id"]
         assert line["ts"]
+
+
+# ---- fault variant orders-db-pool: the orders db pool hook (off by default) ----------------------------
+def pool_app(root: Path, faults: dict[str, Any], flags: dict[str, str] | None = None,
+             sleep=None) -> tuple[Any, FakeUpstream, Path]:
+    """An app like Bench's, with an injectable sleep, for the async pool tests."""
+    root.mkdir(parents=True, exist_ok=True)
+    upstream = FakeUpstream()
+    if flags:
+        upstream.flags.update(flags)
+    faults_file = root / "faults.json"
+    data = {"v2_error_rate": 0.0, "leak_kb_per_request": 0, "leak_prefill_mb": 0,
+            "prefill_deadline": 0, "debug_log_bytes": 8192, "epoch": "", **faults}
+    faults_file.write_text(json.dumps(data), encoding="utf-8")
+    settings = Settings(color="blue", version="v1", payments_url="http://payments.test",
+                        platform_url="http://platform.test", log_dir=str(root / "shoplogs"),
+                        faults_file=str(faults_file))
+    kwargs = {"sleep": sleep} if sleep is not None else {}
+    app = create_app(settings=settings, http=httpx.AsyncClient(transport=httpx.MockTransport(upstream)),
+                     clock=FakeClock(), rng=random.Random(7), **kwargs)
+    return app, upstream, root / "shoplogs" / "blue" / "app.log"
+
+
+async def two_checkouts(app) -> list[int]:
+    import asyncio
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://shop") as c:
+        rs = await asyncio.gather(c.post("/checkout", json=BODY), c.post("/checkout", json=BODY))
+    return sorted(r.status_code for r in rs)
+
+
+def read_log(path: Path) -> list[dict[str, Any]]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+async def test_orders_db_pool_is_off_by_default(tmp_path):
+    slept: list[float] = []
+
+    async def record(seconds: float) -> None:
+        slept.append(seconds)
+    app, upstream, log = pool_app(tmp_path, {}, sleep=record)
+    assert await two_checkouts(app) == [200, 200]
+    assert slept == [] and upstream.charge_calls == 2
+    assert not any("orders_db" in line["msg"] or "QueuePool" in line["msg"] for line in read_log(log))
+
+
+async def test_orders_db_pool_exhausted_times_out_with_the_pool_error(tmp_path):
+    app, upstream, log = pool_app(tmp_path, {"db_pool_size": 1, "db_hold_ms": 300, "db_pool_timeout_s": 0.05})
+    assert await two_checkouts(app) == [200, 500]
+    lines = read_log(log)
+    errors = [x for x in lines if x["level"] == "error"]
+    assert [x["msg"] for x in errors] == [
+        "orders db: QueuePool limit of size 1 overflow 0 reached, connection timed out, timeout 0.05"]
+    assert errors[0]["status"] == 500 and errors[0]["path"] == "/checkout"
+    reloads = [x for x in lines if x["msg"] == "config reload: orders_db.pool_size=1"]
+    assert len(reloads) == 1 and reloads[0]["level"] == "warning" and reloads[0]["request_id"]
+    assert upstream.charge_calls == 1  # the timed-out order never reached payments
+
+
+async def test_orders_db_pool_known_bad_size_zero_never_waits(tmp_path):
+    # the same hold and timeout with size 0 must not limit anything: a hook that is on by accident fails here
+    app, upstream, log = pool_app(tmp_path, {"db_pool_size": 0, "db_hold_ms": 300, "db_pool_timeout_s": 0.05})
+    assert await two_checkouts(app) == [200, 200]
+
+
+async def test_degraded_mode_does_not_bypass_the_orders_db(tmp_path):
+    app, upstream, log = pool_app(tmp_path, {"db_pool_size": 1, "db_hold_ms": 300, "db_pool_timeout_s": 0.05},
+                                  flags={"degraded_mode": "on"})
+    assert await two_checkouts(app) == [202, 500]
+    assert upstream.charge_calls == 0
+
+
+def test_orders_db_fault_keys_parse_and_fall_back(tmp_path):
+    from sandbox.shop.app import load_faults
+    path = tmp_path / "f.json"
+    path.write_text(json.dumps({"db_pool_size": 2.7, "db_hold_ms": "360", "db_pool_timeout_s": -1}), encoding="utf-8")
+    got = load_faults(str(path))
+    assert (got["db_pool_size"], got["db_hold_ms"], got["db_pool_timeout_s"]) == (2, 360.0, 0.0)
+    path.write_text("{}", encoding="utf-8")
+    got = load_faults(str(path))
+    assert (got["db_pool_size"], got["db_hold_ms"], got["db_pool_timeout_s"]) == (0, 0.0, 0.0)

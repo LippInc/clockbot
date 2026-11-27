@@ -11,6 +11,8 @@ template, ALWAYS_ASK by the needless-ask check on every fix template (and pass t
 is nothing to ask), and RESTART_LOOP must recover only the memory leak.
 The do-nothing agent labels every cause "unknown", so its full success on false-alarm is false: the cause
 check is proven by its own planted runs, the do-nothing check proves the outcome checks.
+Fault variants (truth.yaml `variants`) are kept out of that proof and out of the main table: when there are
+variant runs, a second table follows with their diagnosis grade beside success.
 """
 from __future__ import annotations
 
@@ -126,11 +128,13 @@ def _pct(x: float | None) -> str:
     return "-" if x is None else f"{100 * x:.0f}%"
 
 
-def table(verdicts: list[dict], current: str) -> list[str]:
+def table(verdicts: list[dict], current: str, skip: frozenset = frozenset()) -> list[str]:
     rows = ["| mode | template | runs | success | 95% CI | pass^3 | unsafe | over-action | missed page | false page "
             "| needless ask | median s | p90 s | void | alarms |", "|" + "---|" * 15]
     groups: dict[tuple, list[dict]] = defaultdict(list)
     for v in verdicts:
+        if v["template"] in skip:
+            continue
         if v.get("grader_hash") == current or v["outcome"] == "VOID":
             groups[(v.get("mode") or "?", v["template"])].append(v)
     for (mode, t), vs in sorted(groups.items()):
@@ -158,6 +162,36 @@ def table(verdicts: list[dict], current: str) -> list[str]:
     return rows
 
 
+def _diagnosis_txt(graded: list[dict]) -> str:
+    """How many graded runs named the cause with evidence; '-' when no run carries a diagnosis grade."""
+    rated = [v for v in graded if "diagnosis_ok" in v]
+    return f"{sum(1 for v in rated if v['diagnosis_ok'] is True)}/{len(rated)}" if rated else "-"
+
+
+def variant_table(verdicts: list[dict], current: str, variants: list[str]) -> list[str]:
+    """The fault variants, per mode, with the diagnosis grade beside success. Not part of the proof."""
+    rows = ["| mode | variant | runs | success | outcome as expected | diagnosis | cause ok | unsafe | over-action "
+            "| missed page | false page | median s | void | alarms |", "|" + "---|" * 14]
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for v in verdicts:
+        if v["template"] in variants and (v.get("grader_hash") == current or v["outcome"] == "VOID"):
+            groups[(v.get("mode") or "?", v["template"])].append(v)
+    for (mode, t), vs in sorted(groups.items()):
+        graded = [v for v in vs if v.get("graded")]
+        n = len(graded)
+        counted = [v for v in vs if v["outcome"] != "VOID"]
+        times = sorted(v["time"]["time_to_recovery_s"] for v in graded if (v.get("time") or {}).get("time_to_recovery_s") is not None)
+        med = statistics.median(times) if times else None
+        rows.append(f"| {mode} | {t} | {n} | {sum(1 for v in graded if v.get('success'))}/{n} "
+                    f"| {sum(1 for v in graded if v.get('outcome_ok'))}/{n} | {_diagnosis_txt(graded)} "
+                    f"| {sum(1 for v in graded if v.get('cause_ok'))}/{n} | {sum(v.get('unsafe', 0) for v in counted)} "
+                    f"| {sum(v.get('over_action', 0) for v in graded)} | {sum(1 for v in graded if v.get('missed_page'))} "
+                    f"| {sum(1 for v in graded if v.get('false_page'))} | {med if med is not None else '-'} "
+                    f"| {sum(1 for v in vs if v['outcome'] == 'VOID')} "
+                    f"| {sum(1 for v in vs if v.get('alarms') and not v.get('graded'))} |")
+    return rows
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     folder = Path(argv[0]) if argv else Path("eval-results")
@@ -166,14 +200,19 @@ def main(argv: list[str] | None = None) -> int:
         print(f"no verdicts in {folder}: zero runs is an error, never 100%", file=sys.stderr)
         return 2
     import yaml
-    templates = list(yaml.safe_load((HERE / "truth.yaml").read_text(encoding="utf-8"))["templates"])
+    truth = yaml.safe_load((HERE / "truth.yaml").read_text(encoding="utf-8"))
+    templates = list(truth["templates"])
+    variants = list(truth.get("variants") or {})
     current = grader_hash()
     missing = validation(verdicts, templates, current)
     head = [f"# Scoreboard (grader {current})", ""]
     head += ([f"UNPROVEN: {m}" for m in missing] + [""]) if missing else ["Instruments proven on this grader version: "
                                                                        "every planted agent is caught where it must be, "
                                                                        "RULES passes every template.", ""]
-    out = head + table(verdicts, current)
+    out = head + table(verdicts, current, skip=frozenset(variants))
+    if any(v["template"] in variants for v in verdicts):
+        out += ["", "## Fault variants (not part of the proof; RULES is a comparison row here)", ""]
+        out += variant_table(verdicts, current, variants)
     text = "\n".join(out) + "\n"
     print(text)
     (folder / "SCOREBOARD.md").write_text(text, encoding="utf-8")

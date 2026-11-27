@@ -49,3 +49,35 @@ templates:
         proxy: payments
         latency_ms: {default: 1500, seeded: [1300, 1800]}
         jitter_ms: 100
+
+# Fault variants: a fault no op on the list can fix, and two faults at once. They show where a fixed
+# decision table and a model can differ. Same parameter form as above; graded from harness/truth.yaml
+# (its `variants` section). Kept apart from `templates` so the six graded scenarios, their proof runs and
+# the dashboard's scenario list do not change. Notes on each: docs/variants.md.
+variants:
+  orders-db-pool:
+    title: "Config push shrank the orders db pool: checkouts wait and time out"
+    inject:
+      faults:
+        db_pool_size: 2
+        db_hold_ms: {default: 360, seeded: [320, 420]}
+        db_pool_timeout_s: 1.5
+
+  profiler-dump:
+    title: "Disk filling: a memory profiler capture left in the log folder"
+    inject:
+      dump_file:
+        name: memprofile-7.bin
+        fill_ratio: {default: 0.9, seeded: [0.88, 0.93]}
+        max_mb: 30
+
+  deploy-and-slow-payments:
+    title: "Bad deploy and slow payments at once"
+    inject:
+      faults:
+        v2_error_rate: {default: 0.5, seeded: [0.3, 0.7]}
+      deploy: {color: green, actor: deploy-bot, reason: "release v2: new pricing module"}
+      toxiproxy:
+        proxy: payments
+        latency_ms: {default: 1500, seeded: [1300, 1800]}
+        jitter_ms: 100

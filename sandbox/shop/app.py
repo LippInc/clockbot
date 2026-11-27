@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -12,7 +13,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 import httpx
 from fastapi import FastAPI, Request, Response
@@ -35,6 +36,10 @@ FAULT_DEFAULTS: dict[str, Any] = {
     "prefill_deadline": 0,
     "debug_log_bytes": 8192,
     "epoch": "",
+    # The orders db pool (fault variant orders-db-pool). Size 0 means no pool is simulated: off.
+    "db_pool_size": 0,
+    "db_hold_ms": 0,
+    "db_pool_timeout_s": 0,
 }
 FLAG_DEFAULTS = {"log_level": "info", "degraded_mode": "off", "recommendations": "on"}
 FLAG_ENUMS = {
@@ -138,6 +143,9 @@ def load_faults(path: str) -> dict[str, Any]:
     faults["debug_log_bytes"] = _num(raw.get("debug_log_bytes"), 8192)
     epoch = raw.get("epoch")
     faults["epoch"] = epoch if isinstance(epoch, str) else ""
+    faults["db_pool_size"] = max(0, int(_num(raw.get("db_pool_size"), 0)))
+    faults["db_hold_ms"] = max(0.0, _num(raw.get("db_hold_ms"), 0))
+    faults["db_pool_timeout_s"] = max(0.0, _num(raw.get("db_pool_timeout_s"), 0))
     return faults
 
 
@@ -213,11 +221,13 @@ class ShopState:
         rng: random.Random,
         logger: logging.Logger,
         registry: CollectorRegistry,
+        sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
     ) -> None:
         self.settings = settings
         self.http = http
         self.clock = clock
         self.rng = rng
+        self.sleep = sleep
         self.logger = logger
         self.color = settings.color
         self.version = settings.version
@@ -226,6 +236,8 @@ class ShopState:
         self.flags_at: float | None = None
         self.faults: dict[str, Any] = dict(FAULT_DEFAULTS)
         self.faults_at: float | None = None
+        self.db_pool: asyncio.Semaphore | None = None
+        self.db_pool_size = 0
         self._build_metrics(registry)
 
     def _build_metrics(self, registry: CollectorRegistry) -> None:
@@ -292,6 +304,14 @@ class ShopState:
                 if raw.get(key) in allowed:
                     self.flags[key] = raw[key]
         return self.flags
+
+    def orders_db_pool(self, size: int, request_id: str) -> asyncio.Semaphore:
+        """The pool for this size; a new size (a config push) builds a new pool and says so once."""
+        if self.db_pool is None or size != self.db_pool_size:
+            self.db_pool = asyncio.Semaphore(size)
+            self.db_pool_size = size
+            self.log(logging.WARNING, f"config reload: orders_db.pool_size={size}", request_id, "/checkout")
+        return self.db_pool
 
     def get_faults(self) -> dict[str, Any]:
         now = self.clock()
@@ -380,11 +400,33 @@ def maybe_prefill(faults: dict[str, Any], flags: dict[str, str], state: ShopStat
     _PREFILLED = True
 
 
+async def write_order(state: ShopState, faults: dict[str, Any], request_id: str) -> str | None:
+    """Write the order row before any charge or queueing. Off unless the faults file sets db_pool_size:
+    then each checkout holds one of that many connections for db_hold_ms and gives up after waiting
+    db_pool_timeout_s for one. Returns the error to log, or None when the write went through."""
+    size = int(faults["db_pool_size"])
+    if size <= 0:
+        return None
+    pool = state.orders_db_pool(size, request_id)
+    timeout = float(faults["db_pool_timeout_s"])
+    try:
+        await asyncio.wait_for(pool.acquire(), timeout)
+    except asyncio.TimeoutError:
+        return (f"orders db: QueuePool limit of size {size} overflow 0 reached, "
+                f"connection timed out, timeout {timeout:.2f}")
+    try:
+        await state.sleep(float(faults["db_hold_ms"]) / 1000)
+    finally:
+        pool.release()
+    return None
+
+
 def create_app(
     settings: Settings | None = None,
     http: httpx.AsyncClient | None = None,
     clock: Callable[[], float] = time.time,
     rng: random.Random | None = None,
+    sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
 ) -> FastAPI:
     global _logger_seq
     settings = settings or Settings.from_env()
@@ -411,7 +453,7 @@ def create_app(
     logger.addHandler(file_handler)
     logger.addHandler(stdout_handler)
 
-    state = ShopState(settings, http or httpx.AsyncClient(), clock, rng, logger, registry)
+    state = ShopState(settings, http or httpx.AsyncClient(), clock, rng, logger, registry, sleep)
     app = FastAPI()
     app.add_middleware(RequestLogger, state=state)
 
@@ -437,6 +479,10 @@ def create_app(
         if settings.version == "v2" and state.rng.random() < faults["v2_error_rate"]:
             state.log(logging.ERROR, V2_ERROR_MSG, request_id, "/checkout", 500)
             return JSONResponse({"error": V2_ERROR_MSG}, status_code=500)
+        db_error = await write_order(state, faults, request_id)
+        if db_error is not None:
+            state.log(logging.ERROR, db_error, request_id, "/checkout", 500)
+            return JSONResponse({"error": "orders db unavailable"}, status_code=500)
         if flags["recommendations"] == "on" and faults["leak_kb_per_request"] > 0:
             LEAK.append(bytearray(b"x" * int(faults["leak_kb_per_request"]) * 1024))
         if flags["degraded_mode"] == "on":
