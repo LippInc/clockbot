@@ -2232,3 +2232,10 @@ def test_r3_01_a_file_never_gives_more_than_the_output_limit():
         assert len(raw) > 1_900_000
         doc = parse_bytes(name, raw)
         assert not any("stops at its limit" in w for w in doc.warnings), name
+
+
+def test_r4_05_a_broken_header_does_not_fail_the_mail():
+    for name in ("From", "To", "Reply-To", "Subject"):
+        doc = parse_bytes("h.eml", (name + ': "\n\nbody text\n').encode())
+        assert doc.ok, (name, doc.refused)
+        visible(doc, "body text")

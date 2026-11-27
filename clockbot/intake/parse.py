@@ -2986,11 +2986,21 @@ def _parse_ics(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 
 
 def _hdr(msg, name: str) -> str:
-    v = msg.get(name)
-    if v is None:
-        return ""
+    """A header's value. One the mail parser cannot read (it raises on a
+    lone quote) is given as written."""
     try:
-        return str(v)
+        v = msg.get(name)
+        return "" if v is None else str(v)
+    except Exception:
+        for key, raw in msg.raw_items():
+            if key.lower() == name.lower():
+                return str(raw).strip()
+        return ""
+
+
+def _filename(part) -> str:
+    try:
+        return part.get_filename() or ""
     except Exception:
         return ""
 
@@ -3208,7 +3218,7 @@ def _read_mail_parts(msg, prefix: str, depth: int, out: _Out, meta: dict,
                     why="multipart body with no boundary, not shown")
     for n, part in enumerate(parts, start=1):
         ctype = part.get_content_type()
-        fname = part.get_filename() or ""
+        fname = _filename(part)
         if ctype == "message/rfc822" or Path(fname).suffix.lower() == ".eml":
             _read_forwarded(part, n, fname, prefix, depth, out, meta, attachments)
             continue
