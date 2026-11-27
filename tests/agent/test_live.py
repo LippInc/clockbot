@@ -751,11 +751,13 @@ def test_live_without_a_model_client_refuses_to_start(monkeypatch, tmp_path):
         server.create_app(agent_key="k" * 16)
 
 
-def test_compose_lets_the_agent_pick_its_mode_and_leaves_the_grader_alone():
+def test_compose_gives_the_agent_and_the_grader_one_explicit_mode():
+    # An agent that picks its own mode while the grader assumes another leaves every run ungraded;
+    # tools/setup.py writes CLOCKBOT_MODE=LIVE when a key is present (tests/test_setup.py).
     text_ = (Path(__file__).resolve().parents[2] / "docker-compose.yml").read_text(encoding="utf-8")
     agent = text_.split("\n  agent:\n", 1)[1].split("\n  dashboard:\n", 1)[0]
     grader = text_.split("\n  grader:\n", 1)[1]
-    assert 'CLOCKBOT_MODE: "${CLOCKBOT_MODE:-}"' in agent
+    assert 'CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"' in agent
     assert 'CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"' in grader
 
 
