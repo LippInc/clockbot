@@ -20,6 +20,7 @@ from pathlib import Path
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
+from ..intake.service import install as install_intake
 from ..runbooks import load_runbooks
 from .audit import read_events, verify
 from .incident import Limits, Manager
@@ -48,6 +49,8 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
             mode=os.environ.get("CLOCKBOT_MODE", "RULES"))  # an unknown mode stops the start, never falls back
     app = FastAPI(title="Clockbot agent", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.manager = manager
+    # The outbound guard goes on the ops client; the intake folder is watched when INTAKE_DIR is set.
+    app.state.intake = intake = install_intake(manager, os.environ.get("INTAKE_DIR") or None)
     background: set[asyncio.Task] = set()
 
     def spawn(coro) -> None:
@@ -62,6 +65,8 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
     @app.on_event("startup")
     async def startup() -> None:
         spawn(manager.recover())
+        if intake.watching:
+            spawn(intake.run())
 
     @app.get("/health")
     async def health():

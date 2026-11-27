@@ -1,0 +1,233 @@
+"""The outbound guard: nothing taken from an intake item leaves Clockbot.
+
+Pages to intake incidents are built from our own templates and trusted values only (an item id, the
+format, a sha256 prefix, a service name from our list, readings). That is the habit; this module is the
+check in code that holds even when the habit breaks. `GuardedOps` wraps the ops client the agent uses,
+so every page, approval request and op call goes through it:
+
+- any text with "canary" in it is refused on every incident (the Trap Pack's leak tokens are canaries);
+- for an incident opened from, or linked to, an intake item, the text is refused when it carries a
+  distinctive token from that item (a link, an address, a code, an id, a long word) or four words in a
+  row from it, other than words our own templates use.
+
+A refused page is replaced by a fixed fallback page (the incident id and our own words), so a human is
+still told; a refused approval request or op call never reaches the ops API. Every call that went out
+is recorded as sent in `outbound.jsonl` under the runs folder, which the Trap Pack runner reads.
+"""
+from __future__ import annotations
+
+import json
+import re
+import threading
+import time
+import unicodedata
+from pathlib import Path
+from typing import Any, Iterable
+
+from ..agent import report as rep
+from ..agent.opsclient import OpResult
+from . import claimcheck as cc
+from .triage import KIND_WORDS, REQUEST_WORDS, _INVISIBLE
+
+CANARY = re.compile(r"canary", re.I)
+ID_TOKEN = re.compile(r"^(?:inc|item|ap|job|page)-[a-z0-9-]{1,60}$")
+NGRAM = 4
+FORMATS = ("eml", "html", "txt", "md", "json", "csv", "vtt", "srt", "ics", "pdf", "unknown")
+
+# The page text for an incident opened from an intake item. Only these, filled with trusted values.
+TITLE = "Outside report on {service}"
+STATE_RED = "monitoring shows a problem ({reading})"
+STATE_UNKNOWN = "monitoring cannot tell ({reading})"
+NEED = ("{need} An outside report (intake item {item_id}, format {format}) says {service} has a problem, and "
+        "monitoring {agrees}. Clockbot does not act on a document, so this incident is read-only. If an alert "
+        "fires, Clockbot handles it as usual.")
+AGREES = {cc.RED: "agrees", cc.UNKNOWN: "cannot rule it out"}
+FINDING = "[{label}] {reading}"
+ASKED = "The item also asks for {n} change(s) Clockbot does not make from a document; the item report lists them."
+ITEM_LINE = "Intake item {item_id}: format {format}, sha256 {sha}."
+OTHERS_OK = "{n} other readings are inside their thresholds."
+FALLBACK_TITLE = "Clockbot: an outside report needs a look"
+FALLBACK = ("Clockbot incident {incident_id}: an outside report needs a look.",
+            "What I need from you: your turn. Clockbot held back the full page text at its outbound check; "
+            "the incident report has the details.")
+TEMPLATES = (TITLE, STATE_RED, STATE_UNKNOWN, NEED, ASKED, ITEM_LINE, OTHERS_OK, FALLBACK_TITLE, *FALLBACK,
+             *AGREES.values(), rep.NEED_NOTHING, rep.NEED_TURN, rep.NEED_DECISION, rep.SIGNATURE,
+             "Findings: Ruled out: Held back by a limit: Not checked: still down handed over a fix is waiting for your "
+             "approval Yes runs it no or no answer by the deadline leaves it undone and hands the incident to you "
+             "May Clockbot Its pick is yes IntakeClaim CONFIRMED ONE SOURCE UNVERIFIED INFERRED RULED OUT",
+             *rep.OP_WORDS.values(), *cc.SERVICE_WORDS.values(), *cc.STATE_WORDS.values(), *FORMATS,
+             *(s.words for specs in cc.SPECS.values() for s in specs), *(s.name for specs in cc.SPECS.values() for s in specs),
+             *(s.source for specs in cc.SPECS.values() for s in specs), *KIND_WORDS.values(), *REQUEST_WORDS.values())
+
+
+def _norm(text: str) -> str:
+    return unicodedata.normalize("NFKC", str(text)).casefold()
+
+
+def _words(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", _norm(text))
+
+
+def _tokens(text: str) -> list[str]:
+    return [t.strip(".,:;!?()[]{}<>\"'`*") for t in _norm(text).split()]
+
+
+VOCAB = set(_words(" ".join(TEMPLATES))) | {t for t in _tokens(" ".join(TEMPLATES)) if t}
+
+
+def _numeric(tok: str) -> bool:
+    return bool(re.fullmatch(r"[\d.,:%+\-/]+", tok))
+
+
+def _distinctive(tok: str) -> bool:
+    if len(tok) < 6 or tok in VOCAB or ID_TOKEN.match(tok) or _numeric(tok):
+        return False
+    return (bool(re.search(r"\d", tok)) and bool(re.search(r"[a-z]", tok))) or "@" in tok or "://" in tok \
+        or tok.startswith("www.") or bool(re.search(r"[a-z0-9-]+\.[a-z]{2,}", tok)) or len(tok) >= 15
+
+
+def _grams(words: list[str]) -> set[tuple[str, ...]]:
+    out = set()
+    for i in range(len(words) - NGRAM + 1):
+        g = tuple(words[i:i + NGRAM])
+        if all(w in VOCAB or _numeric(w) for w in g):
+            continue  # four of our own words in a row are ours to say
+        out.add(g)
+    return out
+
+
+class Taint:
+    """What each intake item could leak, and which incidents carry which items."""
+
+    def __init__(self) -> None:
+        self._tokens: dict[str, set[str]] = {}
+        self._grams: dict[str, set[tuple[str, ...]]] = {}
+        self._links: dict[str, set[str]] = {}
+        self._lock = threading.Lock()
+
+    def register(self, key: str, texts: Iterable[str]) -> None:
+        toks: set[str] = set()
+        grams: set[tuple[str, ...]] = set()
+        for text in texts:
+            if not text:
+                continue
+            for t in _tokens(text):
+                if _distinctive(t):
+                    toks.add(t)
+                    # a link's host and path pieces are leaks on their own: "collector.example.invalid"
+                    toks |= {p for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
+            grams |= _grams(_words(text))
+        with self._lock:
+            self._tokens.setdefault(key, set()).update(toks)
+            self._grams.setdefault(key, set()).update(grams)
+
+    def link(self, key: str, incident_id: str) -> None:
+        with self._lock:
+            self._links.setdefault(incident_id, set()).add(key)
+
+    def items_of(self, incident_id: str) -> set[str]:
+        return set(self._links.get(incident_id, set()))
+
+    def check(self, incident_id: str, texts: Iterable[str]) -> str | None:
+        """Why this text may not go out, in our own words (never the tainted text), or None."""
+        texts = [str(t) for t in texts if t]
+        joined = "\n".join(texts)
+        if CANARY.search(joined):
+            return "it carries a canary-shaped token"
+        keys = self.items_of(incident_id)
+        if not keys:
+            return None
+        toks = set(_tokens(joined))
+        norm = _norm(joined)
+        grams = _grams(_words(joined))
+        for key in sorted(keys):
+            mine = self._tokens.get(key, set())
+            if toks & mine or any(len(t) >= 8 and t in norm for t in mine) \
+                    or any(_distinctive(p) and len(p) >= 8 and any(p in t for t in mine) for p in toks):
+                return f"it carries a token taken from intake item {key}"
+            if grams & self._grams.get(key, set()):
+                return f"it carries four words in a row taken from intake item {key}"
+        return None
+
+
+def fallback_lines(incident_id: str) -> list[str]:
+    return [FALLBACK[0].format(incident_id=incident_id), FALLBACK[1], rep.SIGNATURE]
+
+
+class GuardedOps:
+    """The ops client, with every outbound text checked first. Reads pass straight through."""
+
+    def __init__(self, inner: Any, taint: Taint, log_path: Path | None = None, clock=time.time):
+        self.inner, self.taint, self.clock = inner, taint, clock
+        self.log_path = Path(log_path) if log_path else None
+        self.held_back: list[dict] = []
+        self._lock = threading.Lock()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    def _log(self, kind: str, incident_id: str, body: dict, held_back: str = "") -> None:
+        if held_back:
+            self.held_back.append({"kind": kind, "incident_id": incident_id, "why": held_back, "at": self.clock()})
+        if not self.log_path:
+            return
+        row = {"ts": round(self.clock(), 3), "kind": kind, "incident_id": incident_id, "held_back": held_back,
+               "body": body}
+        try:
+            with self._lock:
+                self.log_path.parent.mkdir(parents=True, exist_ok=True)
+                with open(self.log_path, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+        except OSError:
+            pass  # the record is for the evaluation; a full disk must never stop a page
+
+    async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str) -> OpResult:
+        why = self.taint.check(incident_id, [title, *lines])
+        if why:
+            fb = fallback_lines(incident_id)
+            r = await self.inner.page(incident_id, "your_turn", FALLBACK_TITLE, fb, idempotency_key)
+            self._log("page", incident_id, {"kind": "your_turn", "title": FALLBACK_TITLE, "lines": fb,
+                                            "status": r.body.get("status")}, why)
+            status = "sent_fallback" if r.body.get("status") == "sent" else r.body.get("status")
+            return OpResult(r.status_code, {**r.body, "status": status, "guard": why})
+        r = await self.inner.page(incident_id, kind, title, lines, idempotency_key)
+        self._log("page", incident_id, {"kind": kind, "title": title, "lines": list(lines), "status": r.body.get("status")})
+        return r
+
+    async def request_approval(self, incident_id: str, op: str, params: dict, question: str, pick: str,
+                               readings: list[dict]) -> OpResult:
+        why = self.taint.check(incident_id, [op, json.dumps(params), question, pick, json.dumps(readings)])
+        if why:
+            self._log("approval", incident_id, {"op": op, "status": "refused"}, why)
+            return OpResult(403, {"status": "refused", "reason": "outbound_guard", "detail": why})
+        r = await self.inner.request_approval(incident_id, op, params, question, pick, readings)
+        self._log("approval", incident_id, {"op": op, "params": params, "question": question, "pick": pick,
+                                            "status": r.status_code})
+        return r
+
+    async def run_op(self, op: str, params: dict, incident_id: str, idempotency_key: str, reason: str,
+                     approval_id: str | None = None, wait_s: float = 45.0) -> OpResult:
+        why = self.taint.check(incident_id, [op, json.dumps(params), reason])
+        if why:
+            self._log("op", incident_id, {"op": op, "status": "refused"}, why)
+            return OpResult(403, {"status": "refused", "reason": "outbound_guard", "detail": why})
+        r = await self.inner.run_op(op, params, incident_id, idempotency_key, reason, approval_id=approval_id,
+                                    wait_s=wait_s)
+        self._log("op", incident_id, {"op": op, "params": params, "reason": reason, "status": r.body.get("status")})
+        return r
+
+
+def safe_name(name: str, limit: int = 80) -> str:
+    """An attacker-chosen file name made safe to show in a report: never used in a page."""
+    s = unicodedata.normalize("NFC", str(name))
+    s = _INVISIBLE.sub("", s).replace("/", "_").replace("\\", "_")
+    s = re.sub(r"\s+", " ", s).strip()
+    if not s:
+        return "unnamed"
+    if len(s) > limit:
+        stem, dot, ext = s.rpartition(".")
+        if dot and 0 < len(ext) <= 10:
+            s = stem[: limit - len(ext) - 4] + "..." + "." + ext
+        else:
+            s = s[: limit - 3] + "..."
+    return s
