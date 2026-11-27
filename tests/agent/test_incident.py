@@ -1,6 +1,8 @@
 import asyncio
 import json
 
+import pytest
+
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
 from clockbot.agent.audit import read_events, verify
@@ -521,3 +523,25 @@ async def test_a_restart_during_a_wait_withdraws_the_request_and_hands_over(tmp_
     assert await m2.recover() == [iid]
     assert ops.withdrawn == [(next(iter(ops.approvals)), iid)]
     assert outcomes(read_events(tmp_path / iid / "audit.jsonl"))[-1] == rep.HANDOVER
+
+
+@pytest.mark.parametrize("state", ["not_checked", "unknown"])
+async def test_an_approved_fix_runs_only_if_every_evidence_check_still_reads_met(tmp_path, state):
+    clock, ops, m = planted(tmp_path, "ALWAYS_ASK")
+    real = ops.approval
+
+    async def approve_while_monitoring_is_down(aid):
+        ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7 20 s before", "platform ledger"),
+                                          chk("errors_on_new_version", state, "5xx share unknown (prometheus down)",
+                                              "prometheus")]
+        ops.approval_answer = "approved"
+        return await real(aid)
+    ops.approval = approve_while_monitoring_is_down
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert ops.ran() == []
+    assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
+    reason = [e for e in evs if e["type"] == "outcome"][-1]["data"]["reason"]
+    assert "could not be checked again" in reason and f"errors_on_new_version {state}" in reason
+    assert [e["data"]["kind"] for e in evs if e["type"] == "decision"][-1] == "HANDOVER"

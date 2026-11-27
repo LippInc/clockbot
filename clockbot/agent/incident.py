@@ -624,18 +624,25 @@ class Manager:
             await self._finish(inc, rep.HANDOVER, f"{words} was not approved ({status} by {by}); nothing ran")
             return
         # The answer may come minutes later: look again before acting. A gate the approval releases is not a
-        # reason to stop; evidence that no longer holds (the alert cleared, someone else fixed it) is.
+        # reason to stop; every evidence check must still read met. Evidence that no longer holds (the alert
+        # cleared, someone else fixed it) or that could not be read again (monitoring down) stops it.
         inc.step = f"recheck:{c.key}"
         o = await rules.check_candidate(self.ops, c)
-        changed = [x for x in o.checks if x.get("state") == rules.NOT_MET and x.get("name") not in rules.GATE_CHECKS]
+        changed = [x for x in o.checks if x.get("state") != rules.MET and x.get("name") not in rules.GATE_CHECKS]
         inc.audit.append("decision", kind=rules.HANDOVER if (changed or o.error or o.lockdown) else rules.ACT,
                          reason=f"{c.key}: re-checked after the approval", candidate=c.as_dict(),
                          outcomes=[o.as_dict()], impact=None)
         if changed or o.error or o.lockdown:
-            why = o.error or ("the ops API is locked" if o.lockdown else
-                              "; ".join(str(x.get("detail") or x.get("name")) for x in changed))
-            await self._finish(inc, rep.HANDOVER, f"{words} was approved, but the situation changed while it "
-                                                  f"waited ({why}); nothing ran")
+            unread = [x for x in changed if x.get("state") != rules.NOT_MET]
+            if o.error or o.lockdown or not unread:
+                why = o.error or ("the ops API is locked" if o.lockdown else
+                                  "; ".join(str(x.get("detail") or x.get("name")) for x in changed))
+                await self._finish(inc, rep.HANDOVER, f"{words} was approved, but the situation changed while it "
+                                                      f"waited ({why}); nothing ran")
+            else:
+                why = "; ".join(f"{x.get('name')} {x.get('state')}: {x.get('detail')}" for x in changed)
+                await self._finish(inc, rep.HANDOVER, f"{words} was approved, but its evidence could not be "
+                                                      f"checked again after the wait ({why}); nothing ran")
             return
         inc.step = f"op:{c.key}"
         inc.done_keys.add(c.key)
