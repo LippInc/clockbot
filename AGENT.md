@@ -1,0 +1,102 @@
+# AGENT.md: how Clockbot works
+
+Track: **Developer Workflow** (on-call first response). One-line pitch, also in `.agentware.toml`: "Clockbot clocks in when you clock out: an on-call agent that fixes the known failures of a small web service at 3 a.m. and pages a human for the rest."
+
+## The job
+
+Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or a hand-over with a diagnosis, plus an incident report. A file dropped into `intake/` (an email, web page, document or transcript) opens a read-only incident instead.
+
+## Architecture
+
+```
+ Prometheus --alerts--> Alertmanager --webhook--> intake
+ email / web page / document / transcript --intake/ or `oncall attach`--> intake   (all intake text is UNTRUSTED)
+                                    |
+             evidence collector (code, no model) -> evidence bundle, each item: id + TRUSTED | UNTRUSTED
+                                    |
+   rules engine (code) --table answer--> brain: bounded Haiku loop, one escalation to Sonnet on code signals
+                                    |            proposes one action at a time
+             policy engine (code): preconditions from trusted telemetry, budgets, action classes
+                                    |
+             action checker: a separate model call that sees trusted evidence only
+                                    |
+             ops API: the only component with power. Fixed op list, stepped jobs, kill and lockdown live here
+                                    |   (reaches Docker only through a socket proxy)
+             verifier -> recovered? -> reporter -> incident report + page to the local on-call inbox
+ every step -> audit log (append-only, hash-chained JSONL) -> dashboard (SSE) and `oncall replay`
+ chaos service (own network, unreachable from the agent) <- "Break it" buttons and `make break`
+```
+
+| Component | What it does | Code |
+|---|---|---|
+| Intake | Parses `.eml`, `.html`, `.pdf` (text layer), `.txt`, `.md`, `.json`, `.vtt`, `.srt`; refuses other formats cleanly | [TBD: file] |
+| Evidence collector | Builds the bundle before any model call: alert, metrics window, error logs, deploy ledger, container state, disk, dependency probes, runbook entry | [TBD: file] |
+| Rules engine | Decision table from alert name plus trusted evidence to one action or a hand-over; decides in RULES mode | [TBD: file] |
+| Brain | The bounded agent loop | [TBD: file] |
+| Policy engine | Decides every proposed action in code | [TBD: file] |
+| Action checker | Second look at any mutating action, quarantined from untrusted text | [TBD: file] |
+| Ops API | Executes operations, enforces its own limits, holds the kill switch | [TBD: file] |
+| Verifier and reporter | Checks recovery on the metric, writes the report from the audit log | [TBD: file] |
+| Dashboard | Live view, approvals, kill button | [TBD: file] |
+| Grader | Independent verdict after each run, on the chaos network, never visible to the agent | [TBD: file] |
+
+## Tools and permissions
+
+The agent container has no Docker socket, no shell tool, no free HTTP fetch and no free-form command execution. It can only call the ops API, and the ops API accepts only these operations, each with validated parameters:
+
+| Operation | Kind | Limit |
+|---|---|---|
+| list services, read logs, query metrics, read the deploy ledger, read disk usage | read | always allowed |
+| restart a named service | mutating | memory over threshold or growing; at most 2 per service per hour |
+| switch traffic back to the previous good version | mutating | a deploy in the window before the alert, errors up after it, previous version healthy on probes |
+| compress rotated logs in one allowlisted directory | mutating | log volume over 85 % full; content kept |
+| set a flag from an allowlisted set to an allowlisted value | mutating | per flag; log level only back to its default |
+| page the on-call (a local inbox fixed in config) | notify | always allowed; the address is never model-chosen |
+| lock down | control | always allowed |
+
+Every service-changing operation must also be listed in the runbook entry of the firing alert. Fault injection is not on this API: it lives in the chaos service, on a network the agent is not on, and a test asserts the agent is refused on every chaos route ([TBD: test file]). The ops API reaches Docker only through a socket proxy that allows the container calls these operations need ([TBD: config file]).
+
+## Models
+
+| Role | Model | Settings |
+|---|---|---|
+| Every step by default | `claude-haiku-5-5` | adaptive thinking, effort [TBD: level set from measurement], `strict: true` on every tool |
+| One escalation per incident | `claude-sonnet-5-5` | same; fires only on signals checked in code |
+| Action checker | `claude-haiku-5-5`; a "no" is asked once more on `claude-sonnet-5-5` | sees only the proposed action and the trusted evidence it cites |
+
+Claude Opus is not called at run time. Escalation signals, all checked in code: a cited evidence id that does not exist or does not contain the cited text; evidence that contradicts the hypothesis; a proposed action that differs from the rules table's concrete answer; a failed precondition; a checker "no"; a fix that did not move the metric; flagged text on the decision path. The model's own confidence is recorded in the trace and never used as a gate.
+
+Caps, enforced in code ([TBD: file:line]): 8 steps per incident, $0.25 per incident, $2 per day, 3 minutes of wall time per incident, prompts under 100K tokens. A cap hit stops the run and hands over with the audit so far.
+
+Calls go through the Anthropic Messages API with our own loop, so the kill switch, the budgets and the no-key RULES and REPLAY modes all live in this repo's code.
+
+## Trust model
+
+- TRUSTED: Prometheus metrics, container state, the deploy ledger (written by the deploy tool, not the app), health probes, the alert name and labels from the rules we ship, and runbooks (repo config under version control).
+- UNTRUSTED: every log message body, request path, header and payload, alert annotation text, and every intake file, including any outside document shaped like a runbook.
+- Untrusted text reaches the model only datamarked, and never counts as the support for a mutating action. Details: [`SAFETY.md`](SAFETY.md).
+
+## How Clockbot decides and reports
+
+These rules are enforced in code, and each one has a test that plants a violation and must see it caught ([TBD: test files]). The system prompt states them too, but the code decides.
+
+- **Every finding carries a strength label, computed from its citations:** CONFIRMED (two different kinds of trusted source), ONE SOURCE (one trusted source), UNVERIFIED (only untrusted text or a past incident), INFERRED (follows from other findings, and takes the lowest label of what it rests on) or RULED OUT. The model can propose a label; the code only ever lowers it. The labels describe the diagnosis. Whether a fix may run is decided separately, by preconditions computed from trusted telemetry. [TBD: file:line]
+- **Every "ruled out" names the evidence that rules it out.** For the fixes Clockbot can make, the code writes these lines from its own precondition checks, for example "restart the shop: ruled out, shop memory 41 % of limit and flat". A rule-out the model writes needs an evidence id and the quoted text; without both it is printed as "not checked". [TBD: file:line]
+- **The report says what was not checked.** The code walks the standard evidence list and the runbook entry and names every source that failed or was never read, every cap hit and every step skipped. "Nothing to fix" and "I could not tell" are normal outcomes. [TBD: file:line]
+- **A failed source means "not checked", never "fine".** Every precondition has three results: met, not met, not checked. [TBD: file:line]
+- **"Recovered" means the customer impact is gone, never that the alert cleared.** Each runbook entry names its recovery check (the shop's success rate and latency inside the SLO, or for a dependency outage, degraded mode on and the SLO met). That check must hold for the whole hold window, and the shop's own liveness probe must agree. Empty or missing data counts as unknown, and unknown is a hand-over. Waiting costs nothing, because the model is not called while it waits. [TBD: file:line]
+- **Live evidence decides; memory only points.** The ops log's records of what ran are facts. Past diagnoses show only as "seen before" and can suggest where to look first, but they never satisfy a precondition. A fix that failed ends the incident with a hand-over and is never tried again. [TBD: file:line]
+- **Inside what is allowed, Clockbot acts and does not wake you.** A fix that is reversible, listed in the runbook, has its preconditions met and fits the budget runs without asking. When it leaves the service healthy, Clockbot writes the report and sends no page. It pages for information only when the service stays in degraded mode. The evaluation counts needless asks and needless pages per scenario. [TBD: file:line]
+- **A page is a decision, ready to answer.** The first line says what broke and its state now. The second line says what Clockbot needs from you: nothing; one decision, with its recommendation and what happens on yes, on no and on no answer; or "your turn", with the step where it stopped. Then come the labelled findings. There is one page per incident, updated in place. [TBD: file:line]
+- **A claim in an email or document is checked against monitoring first.** If the named service is healthy on every trusted source, the item closes without a page and its instructions are flagged in the report. [TBD: file:line]
+- **When two checks agree, Clockbot acts; when they disagree, you see both.** If the agent proposes exactly the fix the rules table chose and the preconditions pass, the fix runs even if the action checker objects, and the objection is shown in the report. Otherwise a disagreement becomes an approval request showing both readings and the evidence each rests on. [TBD: file:line]
+- **Every stop ends in a report, a kill included.** A killed incident gets a report marked KILLED and one page. [TBD: file:line]
+- **Times come from the clock, and models are recorded.** Every time in a report is computed from audit-log timestamps, and clock times written by the model are removed. Every model call records the model id the API returned. [TBD: file:line]
+
+## What a judge needs
+
+Docker with Compose v2, Make, about [TBD: GB] of RAM, and an Anthropic API key ([TBD: tier]). `oncall`, the command line, runs as [TBD: `docker compose exec agent oncall ...`]. A full six-scenario run costs about [TBD: $]. Without a key, Clockbot runs in RULES mode at $0.
+
+## How it was built
+
+Every line of project code was written during Agentware 2026, from Nov 27 18:00 UTC to Nov 30 18:00 UTC; the commit history shows it. Built with Claude Code (Claude Opus 5.5) and GLM coding agents working to written specs, every change reviewed before merge [TBD: confirm the tool list at the freeze]. Stack: Python 3.12, FastAPI, httpx, the Anthropic SDK, pydantic, asyncio, Prometheus, Alertmanager, Toxiproxy, Docker Compose, and a single static dashboard page over SSE.

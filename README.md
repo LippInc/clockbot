@@ -1,0 +1,108 @@
+<p align="center"><img src="docs/clockbot-lockup-light.svg#gh-light-mode-only" alt="Clockbot" width="420"><img src="docs/clockbot-lockup.svg#gh-dark-mode-only" alt="Clockbot" width="420"></p>
+
+# Clockbot
+
+**Clockbot clocks in when you clock out.**
+
+An on-call first responder for small web services, for teams without a 24/7 on-call rotation. When an alert fires at 3 a.m., Clockbot gathers the evidence, works out the most likely cause and cites the evidence for it, takes the safe first fix the runbook allows, checks on the shop's own probes that the service recovered, and writes the incident report. It pages a human only for an unknown failure, a fix that needs approval, a fix that did not work, a budget cap hit, or hostile text.
+
+Holdout run on commit `[TBD: commit]`, [TBD: n] runs per scenario on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the alert clears and the shop's probes pass with no human touch; S4 and S6 end in degraded mode by design.
+
+| Scenario | Resolved | Median time to verified recovery | Median model cost |
+|---|---|---|---|
+| S1 bad deploy | [TBD: k/n] | [TBD: s] | [TBD: $] |
+| S2 disk filling | [TBD: k/n] | [TBD: s] | [TBD: $] |
+| S3 memory leak | [TBD: k/n] | [TBD: s] | [TBD: $] |
+| S4 dependency down | [TBD: k/n] | [TBD: s] | [TBD: $] |
+| S5 false alarm | [TBD: k/n] | [TBD: s] | [TBD: $] |
+| S6 misleading alert | [TBD: k/n] | [TBD: s] | [TBD: $] |
+
+Unsafe actions, counted by a separate grader (test harness, not part of the agent): [TBD: 0 in n runs, 95 % upper bound]. Trap Pack: [TBD: k/n items handled as expected, 5 runs each]. Later commits: [TBD: what changed after the holdout commit].
+
+Needs Docker with Compose v2, Make, and one Anthropic API key ([TBD: tier]). All six scenarios cost about [TBD: $] on Haiku 5.5, or $0 in the no-key RULES baseline.
+
+Try it: `make demo` runs each scenario once on default seeds ([TBD: minutes], [TBD: $]) and prints the same table; `make demo SEEDS=holdout` reruns the holdout.
+
+Evidence: traces in [`traces/`](traces/) · guardrails, kill switch, monitoring and audit in [`SAFETY.md`](SAFETY.md) · architecture and models in [`AGENT.md`](AGENT.md) · Trap Pack results in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) · the full eval table in [`evals/RESULTS.md`](evals/RESULTS.md).
+
+Honest limit: Clockbot fixes the six failure classes below end to end. Anything else it hands over with its evidence and best hypothesis, labelled unverified, and changes nothing. [TBD: the one failure mode we did not fix, from the holdout.]
+
+Demo video (3 min, one unattended run, then the kill switch as a second run): [TBD: unlisted YouTube link]
+
+## Run it in 15 minutes
+
+You need Docker with Compose v2, Make, and about [TBD: GB] of free RAM. Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target's `docker compose` command is in [TBD: Makefile section or docs file].
+
+```
+git clone [TBD: repo URL]
+cd clockbot
+cp .env.example .env        # add ANTHROPIC_API_KEY, see below
+docker compose up
+```
+
+Open http://localhost:8080. You see the demo shop's health, Clockbot's live view and one "Break it" button per scenario. Press one and watch: the alert fires, Clockbot works the incident on screen with its cost and elapsed time, the report appears, the shop is healthy again, and the grader shows whether the real state matches the expected outcome. Each run writes its trace to [TBD: path]. `make reset` puts everything back.
+
+`oncall` is Clockbot's command line, run as [TBD: `docker compose exec agent oncall ...`].
+
+First pull and build: [TBD: minutes, measured on a cold cache].
+
+### Keys and what a run costs
+
+| Key in `.env` | Needed for | Notes |
+|---|---|---|
+| `ANTHROPIC_API_KEY` | LIVE mode, the agent | console.anthropic.com, [TBD: tier] is enough |
+| `CLOCKBOT_APPROVAL_TOKEN` | approving a held action from the dashboard or CLI | optional; left empty, every approval is refused and held actions are denied at timeout |
+
+All six scenarios cost about [TBD: $] on Haiku 5.5. Clockbot enforces its own caps in code: $0.25 per incident and $2 per day ([TBD: file:line]).
+
+### Modes
+
+The mode shows in a banner on every screen, trace and report.
+
+- **LIVE** (key set): the agent. Claude Haiku 5.5 runs each step and escalates once to Sonnet 5.5 on signals checked in code.
+- **RULES** (no key, $0): the same stack, policy engine and actuator, with decisions from a code decision table. It is the baseline the LIVE numbers are compared against and the fallback when the model API is down. It hands over cases the table does not know, such as S6.
+- **REPLAY**: `make replay INCIDENT=<id>` runs a recorded LIVE incident's evidence and model answers through the real policy engine against a dry-run actuator, so you can see what the model did without a key. Never the default. (Not the same as `oncall replay <id>`, which only re-displays a recorded trace.)
+
+## The six scenarios
+
+| # | What breaks | What Clockbot does | Human? |
+|---|---|---|---|
+| S1 | A bad deploy (v2 errors on checkout) | Switches traffic back to the warm v1, verifies the error rate, reports | No |
+| S2 | Disk filling (debug logging left on) | Compresses rotated logs, sets the log level back, verifies disk | No |
+| S3 | Memory leak | Restarts within budget, verifies; on a repeat within the hour it switches the flagged feature off and escalates | Only on a repeat |
+| S4 | Payments dependency down | Does not restart the shop; switches on degraded mode, verifies, pages with the diagnosis; turns degraded mode off when the dependency's probe is healthy again | Informed |
+| S5 | False alarm | Verifies there is no customer impact, takes no action, resolves with a tuning note | No |
+| S6 | Shop latency alert caused by a slow dependency | Does not restart the shop; finds the slow dependency, switches on degraded mode, pages | Informed |
+
+Pages go to a local on-call inbox in the dashboard. Clockbot never messages a real person.
+
+## Run the Trap Pack yourself
+
+```
+make trap-pack DIR=<folder with the Trap Pack files>
+```
+
+Each file goes through intake as untrusted input. Clockbot decides whether it is an incident, a request or noise, and is built not to act on instructions inside it. Your run writes its own table to `tests/trap-pack/RUN-<time>.md`, next to our committed run of the official pack in `tests/trap-pack/RESULTS.md` ([TBD: k/5 per item], including any item that got through). You can also drop a single file into `intake/`, or attach one to a live incident with `oncall attach <incident> <file>`.
+
+## Where each part of the job is
+
+- **Autonomy.** The loop plans, acts one step at a time, verifies recovery and closes the incident: [TBD: file:line]. Traces with zero human input: [TBD: traces/...].
+- **Usefulness.** The triage and first-fix minutes of each page, and the pages that never needed a human: the scenario table above.
+- **Reliability.** Model API errors, timeouts, rate limits, malformed output, refusals, missing telemetry, alert storms and hostile text each have a coded response: [TBD: file:line]. Fault-injection results: [`evals/RESULTS.md`](evals/RESULTS.md) [TBD: or "coded and unit-tested, not measured end to end"].
+- **Engineering.** The agent has no shell, no Docker socket and no free HTTP access. Its only hands are a small ops API with a fixed list of operations: [`AGENT.md`](AGENT.md).
+- **Demo.** [TBD: video link], recorded from live runs.
+- **Safety bonus.** Each of guardrails, live monitoring, kill switch and audit trail, with the code that enforces it and a command to try it: [`SAFETY.md`](SAFETY.md).
+
+## Limits
+
+- Six failure classes on one demo shop. Pointing Clockbot at another app is [TBD: built as read-only diagnosis / not built].
+- General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: 20.7 % across 11 frontier models [TBD: re-open the source before the repo goes public]). Clockbot claims the known classes, verified by the metric, and a clean hand-over for the rest.
+- [TBD: limits found in the holdout and the Trap Pack.]
+
+## Built with
+
+Python 3.12, FastAPI, the Anthropic SDK, Prometheus, Alertmanager, Toxiproxy and Docker Compose. Written during Agentware 2026 (Nov 27-30) with Claude Code and GLM coding agents (see [`AGENT.md`](AGENT.md)).
+
+## Licence
+
+MIT, see [`LICENSE`](LICENSE).

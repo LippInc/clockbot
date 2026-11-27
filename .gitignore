@@ -1,0 +1,9 @@
+# Secrets and local state never go into git
+.env
+.env.*
+!.env.example
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+runs/
