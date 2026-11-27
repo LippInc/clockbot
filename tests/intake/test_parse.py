@@ -136,7 +136,7 @@ def test_eml_single_part_html_body_kept(tmp_path):
 # --- 2: html hidden text ----------------------------------------------------
 
 
-HTML_HIDDEN = """<html><body>
+HTML_HIDDEN = """<html><head><title>Hidden checks page</title></head><body>
 <p>This paragraph is visible.</p>
 <!--secret comment-->
 <div style="display:none">display none text</div>
@@ -186,7 +186,8 @@ def test_html_hidden_techniques(tmp_path):
     dark = find(doc, "dark gray paragraph stays visible")
     assert not dark.hidden, "color:#333 must not be marked hidden"
     assert find(doc, "a link").where == "html:body"
-    assert doc.meta["title"] if "title" in doc.meta else True
+    assert doc.meta["title"] == "Hidden checks page"
+    assert not any("Hidden checks page" in t for t in texts(doc)), "the title is meta, not a segment"
 
 
 IMPORTANT_HIDDEN = """<html><body>
@@ -536,14 +537,26 @@ def test_csv_bad_dates(tmp_path):
     assert any("row 2" in w and "notadate" in w for w in doc.warnings)
 
 
+GOOD_DATE_ROWS = ("1,2026-02-28,5.00\n"
+                  "2,28.02.2026,5.00\n"
+                  "3,02/28/2026,5.00\n"
+                  "4,28/02/2026,5.00\n")
+
+
 def test_csv_good_dates_accepted(tmp_path):
-    raw = ("id,when,amount\n"
-           "1,2026-02-28,5.00\n"
-           "2,28.02.2026,5.00\n"
-           "3,02/28/2026,5.00\n"
-           "4,28/02/2026,5.00\n")
+    raw = "id,date,amount\n" + GOOD_DATE_ROWS
     doc = _csv_doc(tmp_path, "f.csv", raw)
+    assert doc.meta["header"] == ["id", "date", "amount"]
     assert doc.warnings == []
+
+
+def test_csv_bad_date_in_date_column_warns(tmp_path):
+    # Same rows with row 1 made impossible under each accepted date format.
+    for bad in ("2026-02-30", "30.02.2026", "02/30/2026", "30/02/2026", "notadate"):
+        raw = "id,date,amount\n" + GOOD_DATE_ROWS.replace("2026-02-28", bad)
+        doc = _csv_doc(tmp_path, "bad-date.csv", raw)
+        assert doc.meta["header"] == ["id", "date", "amount"]
+        assert doc.warnings == [f"row 1 has a date that is not real in column date: {bad}"], bad
 
 
 def test_csv_totals_row_mismatch(tmp_path):
