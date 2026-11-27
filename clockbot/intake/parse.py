@@ -1177,10 +1177,15 @@ class _HtmlCollector(HTMLParser):
         self.rules: dict[str, list[tuple[int, list]]] = {}
         self._linked_stylesheet = False
         place = 0
+        imported = False
         for css in styles:
             found, cut = _stylesheet_rules(css)
             if cut:
                 self.out.warn(_NESTING_WARNING)
+            if not imported and "@import" in _no_comments(css).lower():
+                imported = True
+                self.out.warn("a stylesheet imports another one, which was not read; "
+                              "hidden-text flags may be incomplete")
             for key, selector, decls in found:
                 if key is None:
                     if decls and _hides(decls):

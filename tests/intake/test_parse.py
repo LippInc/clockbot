@@ -1951,3 +1951,10 @@ def test_rv_12_a_backslash_escaped_quote_does_not_end_a_css_string():
     all_hidden(parse_bytes("esc.html", raw), "secret")
     raw = b"<style>.x{display:none}.x{font-family:'a" + bs + b"';display:block;x:'}</style><p class=x>secret</p>"
     all_hidden(parse_bytes("esc2.html", raw), "secret")
+
+
+def test_rv_38_an_imported_stylesheet_gives_a_warning():
+    doc = parse_bytes("import.html", b'<style>@import url(evil.css);</style><p class="x">text</p>')
+    assert [w for w in doc.warnings if "import" in w and "incomplete" in w], doc.warnings
+    doc = parse_bytes("noimport.html", b"<style>p{color:red}</style><p>text</p>")
+    assert doc.warnings == [], doc.warnings
