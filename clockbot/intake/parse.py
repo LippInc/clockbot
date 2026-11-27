@@ -12,7 +12,10 @@ visibility:hidden, opacity:0, font-size 0 (a relative size under it stays 0),
 height 0 with overflow hidden,
 an element positioned off screen, the hidden attribute, aria-hidden, white
 or transparent text, text the color of the background it sits on (its own,
-else the page's or the parent's), script, style,
+else the page's or the parent's). Stylesheet rules with a simple selector
+(a class, an id, a tag, a tag with a class) are applied to these checks,
+wherever the style element sits in the file; a hiding rule under any other
+selector, and a linked stylesheet, give a warning. The same section flags script, style,
 noscript and template content, alt and title attributes, and the value of
 an input when the input is hidden (type hidden, its own style or an ancestor's).
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
@@ -611,6 +614,94 @@ def _cascade(decls: list[tuple[str, str, bool]]) -> dict:
     return out
 
 
+_SEL_TAG = re.compile(r"[a-zA-Z][a-zA-Z0-9-]*")
+_SEL_CLASS = re.compile(r"\.[-\w]+")
+_SEL_ID = re.compile(r"#[-\w]+")
+_SEL_TAG_CLASS = re.compile(r"([a-zA-Z][a-zA-Z0-9-]*)\.([-\w]+)")
+_AT_RULE = re.compile(r"\s*@")
+_CSS_BLOCK_MARK = re.compile(r"""[{}'"]""")
+
+
+def _selector_key(selector: str) -> str | None:
+    """What a simple selector is matched on: a tag name, .class, #id or
+    tag.class. None for any other selector, which is then not applied."""
+    s = selector.strip()
+    if _SEL_CLASS.fullmatch(s) or _SEL_ID.fullmatch(s):
+        return s
+    m = _SEL_TAG.fullmatch(s)
+    if m:
+        return s.lower()
+    m = _SEL_TAG_CLASS.fullmatch(s)
+    return f"{m.group(1).lower()}.{m.group(2)}" if m else None
+
+
+def _block_end(text: str, opening: int) -> int:
+    """Index of the } that closes the block opened at opening, or the end of
+    the text when the block is left unclosed."""
+    depth = 1
+    quote = ""
+    i = opening + 1
+    while True:
+        m = _CSS_BLOCK_MARK.search(text, i)
+        if m is None:
+            return len(text)
+        c = m.group()
+        if quote:
+            if c == quote:
+                quote = ""
+        elif c in "'\"":
+            quote = c
+        elif c == "{":
+            depth += 1
+        else:
+            depth -= 1
+            if not depth:
+                return m.start()
+        i = m.end()
+
+
+def _stylesheet_rules(css: str, nested: bool = False) -> list[tuple[str | None, str, list]]:
+    """(key, selector, declarations) of each rule of a stylesheet, in order.
+
+    A rule inside an at-rule such as @media gets key None: whether it holds
+    depends on the reader's screen, so it is not applied.
+    """
+    rules: list[tuple[str | None, str, list]] = []
+    clean = _no_comments(css)
+    i = 0
+    while True:
+        opening = clean.find("{", i)
+        if opening < 0:
+            break
+        if _AT_RULE.match(clean, i):
+            # An at-rule that ends with ; (@import, @charset) has no block.
+            semicolon = clean.find(";", i)
+            if 0 <= semicolon < opening:
+                i = semicolon + 1
+                continue
+        head = clean[i:opening]
+        if head.count('"') % 2 or head.count("'") % 2:
+            i = opening + 1  # the { sits inside a quoted string
+            continue
+        selector = head.strip()
+        end = _block_end(clean, opening)
+        body = clean[opening + 1:end]
+        if selector.startswith("@"):
+            rules.extend(_stylesheet_rules(body, nested=True))
+        else:
+            for part in selector.split(","):
+                key = None if nested else _selector_key(part)
+                rules.append((key, part.strip(), _declarations(body)))
+        i = end + 1
+    return rules
+
+
+def _hides(decls: list) -> bool:
+    """True when the declarations hide an element on a white page."""
+    style = _cascade(decls)
+    return bool(_own_reasons(style, {}, None, _font_size(16.0, style.get("font-size"))))
+
+
 def _leading_number(value: str):
     m = re.match(r"^(-?\d+(?:\.\d+)?)", value or "")
     return float(m.group(1)) if m else None
@@ -820,7 +911,7 @@ def _flatten(frame: _Frame) -> str:
 class _HtmlCollector(HTMLParser):
     """Collects visible block text and hidden text from an html fragment."""
 
-    def __init__(self) -> None:
+    def __init__(self, styles: list[str]) -> None:
         super().__init__(convert_charrefs=True)
         self.out = _Out()
         self.meta: dict = {}
@@ -832,6 +923,31 @@ class _HtmlCollector(HTMLParser):
         # How many open elements carry each tag name, so an end tag for an
         # element that is not open is dropped without a walk down the stack.
         self._open: dict[str, int] = {}
+        # Stylesheet rules with a simple selector, by what they are matched
+        # on. Each entry is (place in the stylesheet, declarations).
+        self.rules: dict[str, list[tuple[int, list]]] = {}
+        self._linked_stylesheet = False
+        place = 0
+        for css in styles:
+            for key, selector, decls in _stylesheet_rules(css):
+                if key is None:
+                    if decls and _hides(decls):
+                        self.out.warn(f"stylesheet rule for '{selector[:60]}' may hide text and is "
+                                      "not applied; hidden-text flags may be incomplete")
+                else:
+                    self.rules.setdefault(key, []).append((place, decls))
+                place += 1
+
+    def _rule_decls(self, tag: str, attrs: dict) -> list:
+        """The declarations of the stylesheet rules that match the element,
+        in the order they have in the stylesheet."""
+        classes = (attrs.get("class") or "").split()
+        keys = [tag] + [f".{c}" for c in classes] + [f"{tag}.{c}" for c in classes]
+        if attrs.get("id"):
+            keys.append("#" + attrs["id"])
+        found = [entry for key in keys for entry in self.rules.get(key, ())]
+        found.sort()
+        return [decl for _place, decls in found for decl in decls]
 
     # -- helpers
 
@@ -913,14 +1029,20 @@ class _HtmlCollector(HTMLParser):
         if tag == "br":
             self._current().parts.append(" ")
             return
-        # The color of a font element and bgcolor, still common in mail, are
-        # the lowest declarations; an inline style wins over them.
+        if (tag == "link" and not self._linked_stylesheet
+                and "stylesheet" in (attrs.get("rel") or "").lower()):
+            self._linked_stylesheet = True
+            self.out.warn("a stylesheet is linked from the file and was not read; "
+                          "hidden-text flags may be incomplete")
+        # Stylesheet rules come first, then the color of a font element and
+        # bgcolor, still common in mail; an inline style wins over them all.
+        rule_decls = self._rule_decls(tag, attrs) if self.rules else None
         style_attr = attrs.get("style")
         font_color = attrs.get("color") if tag == "font" else None
         bg_attr = attrs.get("bgcolor")
         parent = self._stack[-1]
-        if style_attr or font_color or bg_attr:
-            decls: list[tuple[str, str, bool]] = []
+        if rule_decls or style_attr or font_color or bg_attr:
+            decls: list[tuple[str, str, bool]] = list(rule_decls) if rule_decls else []
             if font_color:
                 decls.append(("color", font_color.strip().lower(), False))
             if bg_attr:
@@ -1002,6 +1124,7 @@ _RAW_TEXT_END = {
     "script": re.compile(r"</\s*script", re.IGNORECASE),
     "style": re.compile(r"</\s*style", re.IGNORECASE),
 }
+_SCAN_NEEDED = re.compile(r"<!--|<style[\s/>]", re.IGNORECASE)
 
 
 def _tag_end(text: str, start: int) -> int:
@@ -1028,20 +1151,22 @@ def _tag_end(text: str, start: int) -> int:
         i += 1
 
 
-def _blank_unclosed_comments(text: str) -> tuple[str, list[tuple[int, int, str, str]]]:
+def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str]], list[str]]:
     """Keep an unclosed html comment away from html.parser.
 
     What the parser makes of a file that ends inside a comment differs
     between Python versions, so the comment is found here first. The text
     comes back with it replaced by spaces (newlines kept, so every position
-    holds), together with the start, end, content and reason of each one.
-    Text without a comment is returned as it is, without a scan.
+    holds), together with the start, end, content and reason of each one,
+    and with the text of every style element. Text with neither a comment
+    nor a style element is returned as it is, without a scan.
     """
-    if "<!--" not in text:
-        return text, []
+    if not _SCAN_NEEDED.search(text):
+        return text, [], []
     n = len(text)
     pieces: list[str] = []
     spans: list[tuple[int, int, str, str]] = []
+    styles: list[str] = []
     last = 0  # start of the text not copied to pieces yet
     i = 0
     while i < n:
@@ -1079,6 +1204,8 @@ def _blank_unclosed_comments(text: str) -> tuple[str, list[tuple[int, int, str, 
                 m = stop.search(text, end)
                 if m is None:
                     break
+                if name == "style":
+                    styles.append(text[end:m.start()])
                 i = m.end()
                 spelled = text[m.start():m.end()]
                 if spelled != "</" + name:
@@ -1086,7 +1213,7 @@ def _blank_unclosed_comments(text: str) -> tuple[str, list[tuple[int, int, str, 
                     pieces.append(("</" + name).ljust(len(spelled)))
                     last = i
     pieces.append(text[last:])
-    return "".join(pieces), spans
+    return "".join(pieces), spans, styles
 
 
 def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
@@ -1102,8 +1229,8 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
 
 def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
-    view, spans = _blank_unclosed_comments(text)
-    collector = _HtmlCollector()
+    view, spans, styles = _parser_view(text)
+    collector = _HtmlCollector(styles)
     try:
         _feed(collector, view, spans, out)
         collector.close()
@@ -1148,8 +1275,8 @@ def _drop_closed_comments(text: str) -> str:
 
 def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
-    view, spans = _blank_unclosed_comments(text)
-    collector = _HtmlCollector()
+    view, spans, styles = _parser_view(text)
+    collector = _HtmlCollector(styles)
     try:
         _feed(collector, view, spans, out)
         collector.close()

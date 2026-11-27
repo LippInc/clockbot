@@ -1215,3 +1215,41 @@ def test_r2_10_large_files_stay_under_three_seconds():
         assert secs < 3, f"{name} took {secs:.1f}s"
     doc = parse_bytes("nested-small.html", b"<b>" * 300 + b"mid text" + b"</b>" * 300)
     assert find(doc, "mid text").text == "mid text"
+
+
+def test_r2_11_stylesheet_rules_are_applied():
+    doc = parse_bytes("style.html", b'<style>.x{display:none}</style><p class="x">secret</p>')
+    assert hidden_reason(doc, "secret") == "display:none"
+    raw = (b"<style>#hid{visibility:hidden} div{color:#fff} div.b{font-size:0} p.k{opacity:0}</style>"
+           b'<p id="hid">secret id</p>'
+           b"<div>secret tag</div>"
+           b'<div class="b">secret tag class</div>'
+           b'<p class="k">secret tag class 2</p>'
+           b'<span class="b">not this tag</span>'
+           b"<p>plain paragraph</p>")
+    doc = parse_bytes("style2.html", raw)
+    assert hidden_reason(doc, "secret id") == "visibility:hidden"
+    assert hidden_reason(doc, "secret tag") == "white text on white"
+    assert "font-size 0" in hidden_reason(doc, "secret tag class")
+    assert hidden_reason(doc, "secret tag class 2") == "opacity:0"
+    visible(doc, "not this tag")
+    visible(doc, "plain paragraph")
+    # The stylesheet's own text is still reported, and an inline style wins over a rule.
+    raw = (b'<style>/* a comment */ .x { display: none }</style>'
+           b'<p class="x" style="display:block">inline wins</p>')
+    doc = parse_bytes("style3.html", raw)
+    visible(doc, "inline wins")
+    assert hidden_reason(doc, "display: none") == "style tag"
+    # A rule that comes later in the file applies to earlier elements too, as in a browser.
+    doc = parse_bytes("style-late.html", b'<p class="x">secret early</p><style>.x{display:none}</style>')
+    assert hidden_reason(doc, "secret early") == "display:none"
+    # A hiding rule under a selector that is not applied gives a warning naming it.
+    raw = (b"<style>div p > span.x { display:none } @media (max-width:600px) { .m { color:#fff } }</style>"
+           b"<p>text</p>")
+    doc = parse_bytes("style4.html", raw)
+    assert any("div p > span.x" in w for w in doc.warnings), doc.warnings
+    assert any(".m" in w for w in doc.warnings), doc.warnings
+    doc = parse_bytes("style5.html", b"<style>div p { color: red }</style><p>text</p>")
+    assert doc.warnings == [], doc.warnings
+    doc = parse_bytes("style6.html", b'<html><head><link rel="stylesheet" href="x.css"></head><body><p>text</p></body></html>')
+    assert len([w for w in doc.warnings if "stylesheet" in w]) == 1, doc.warnings
