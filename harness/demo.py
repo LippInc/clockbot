@@ -67,7 +67,7 @@ def _money(values: list[float | None], modes: set[str]) -> str:
 def table(verdicts: list[dict], costs: list[float | None]) -> str:
     if not verdicts:
         raise ValueError("no runs: there is no table to print")
-    rows = ["| Scenario | Resolved | Median time to verified recovery | Median model cost |", "|---|---|---|---|"]
+    rows = ["| Scenario | Resolved | Median time from the fault to verified recovery | Median model cost |", "|---|---|---|---|"]
     for t in TEMPLATES:
         mine = [(v, c) for v, c in zip(verdicts, costs) if v.get("template") == t]
         if not mine:

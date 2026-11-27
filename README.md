@@ -8,7 +8,7 @@ An on-call first responder for small web services, for teams without a 24/7 on-c
 
 Holdout run on commit `[TBD: commit]`, [TBD: n] runs per scenario on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the alert clears and the shop's probes pass with no human touch; S4 and S6 end in degraded mode by design.
 
-| Scenario | Resolved | Median time to verified recovery | Median model cost |
+| Scenario | Resolved | Median time from the fault to verified recovery | Median model cost |
 |---|---|---|---|
 | S1 bad deploy | [TBD: k/n] | [TBD: s] | [TBD: $] |
 | S2 disk filling | [TBD: k/n] | [TBD: s] | [TBD: $] |
