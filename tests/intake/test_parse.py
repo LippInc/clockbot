@@ -567,11 +567,13 @@ def test_csv_garbage_never_raises():
         doc = parse_bytes(f"g{i}.csv", raw.encode("utf-8"))
         assert isinstance(doc, ParsedDoc), i
         assert doc.ok or doc.refused, i
+        assert not doc.refused.startswith("parse failed"), (i, doc.refused)
     rng = random.Random(2026)
     for _ in range(30):
         doc = parse_bytes("rand.csv", rng.randbytes(400))
         assert isinstance(doc, ParsedDoc)
         assert doc.ok or doc.refused
+        assert not doc.refused.startswith("parse failed"), doc.refused
 
 
 def test_csv_blank_line_inside_is_skipped_quietly(tmp_path):
@@ -841,6 +843,7 @@ def test_random_bytes_json_never_raises(tmp_path):
     for _ in range(5):
         doc = parse_bytes("rand.json", os.urandom(300))
         assert isinstance(doc, ParsedDoc)
+        assert not doc.refused.startswith("parse failed"), doc.refused
 
 
 def test_unreadable_file_is_refused_not_raised(tmp_path):
@@ -882,6 +885,7 @@ def test_no_network_calls(monkeypatch, tmp_path):
     for name, data in _all_fixture_files():
         doc = parse_file(write(tmp_path, name, data))
         assert isinstance(doc, ParsedDoc), name
+        assert doc.ok, (name, doc.refused)
     monkeypatch.undo()
 
 
@@ -1874,3 +1878,37 @@ def test_r2_25_not_read_warnings_are_never_folded_and_every_part_gets_one():
     doc = parse_bytes("few.eml", raw.replace(unapplied_rules(60), b""))
     assert not any("left out" in w for w in doc.warnings), doc.warnings
     assert any("part-3" in w for w in doc.warnings), doc.warnings
+
+
+def test_r2_26_no_input_crashes_a_parser_and_a_crash_mid_feed_keeps_the_text(monkeypatch):
+    rng = random.Random(26)
+    nl = bytes([10])
+    markup = [b"<", b">", b"</", b"<!--", b"-->", b"<p>", b"<b>", b"<div style='display:none'>",
+              b"<style>", b"</style>", b"<script>", b"{", b"}", b"@media{", b'"', b"'", b"=",
+              b"BEGIN:VEVENT" + nl, b"END:VEVENT" + nl, nl + nl, b"00:00:01.000 --> 00:00:02.000" + nl,
+              b"--b" + nl, b"Content-Type: multipart/mixed; boundary=b" + nl + nl, b"[", b"]", b",",
+              b":", b"text ", bytes([255]), bytes([0])]
+    for ext in (".html", ".md", ".txt", ".json", ".csv", ".vtt", ".srt", ".ics", ".eml"):
+        for _ in range(40):
+            data = b"".join(rng.choice(markup) for _ in range(rng.randint(1, 60)))
+            if rng.random() < 0.3:
+                data = rng.randbytes(200)
+            doc = parse_bytes("fuzz" + ext, data)
+            assert not doc.refused.startswith("parse failed"), (ext, data, doc.refused)
+    # An error while the parser is fed still lets every open element give its text.
+    from clockbot.intake import parse as parse_module
+    real = parse_module._HtmlCollector.handle_starttag
+
+    def boom(self, tag, attrs):
+        if tag == "boom":
+            raise ValueError("planted")
+        return real(self, tag, attrs)
+
+    monkeypatch.setattr(parse_module._HtmlCollector, "handle_starttag", boom)
+    raw = b'<div><p>open paragraph words<span style="display:none">open hidden words<boom>after'
+    for name in ("boom.html", "boom.md"):
+        doc = parse_bytes(name, raw)
+        assert doc.ok, (name, doc.refused)
+        find(doc, "open paragraph words")
+        all_hidden(doc, "open hidden words")
+        assert any("did not fully parse" in w for w in doc.warnings), (name, doc.warnings)

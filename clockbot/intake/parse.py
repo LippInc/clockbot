@@ -1746,16 +1746,32 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
     collector.feed(view[last:])
 
 
-def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
-    text = decode_text(data, out)
+def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollector, str]:
+    """Run the html collector over text. Whatever goes wrong while it is fed,
+    every element still open gives its text (finish always runs), and the
+    failure is a warning, never a refused file."""
     view, spans, styles = _parser_view(text)
-    collector = _HtmlCollector(styles)
+    try:
+        collector = _HtmlCollector(styles, markdown=markdown)
+    except Exception:
+        out.warn("the stylesheets could not be read; hidden-text flags may be incomplete", keep=True)
+        collector = _HtmlCollector([], markdown=markdown)
     try:
         _feed(collector, view, spans, out)
         collector.close()
-        collector.finish()
     except Exception:
         out.warn("html markup did not fully parse; extracted what was readable", keep=True)
+    finally:
+        try:
+            collector.finish()
+        except Exception:
+            out.warn("html markup did not fully parse; extracted what was readable", keep=True)
+    return collector, view
+
+
+def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
+    text = decode_text(data, out)
+    collector, _view = _collect(text, out)
     for seg in collector.out.segments:
         out.add(seg.text, seg.where, hidden=seg.hidden, why=seg.why_hidden)
     out.take_warnings(collector.out)
@@ -1778,14 +1794,7 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text, and the paragraphs keep only the text a rendered view shows, so
     hidden text never comes back a second time as visible."""
     text = decode_text(data, out)
-    view, spans, styles = _parser_view(text)
-    collector = _HtmlCollector(styles, markdown=True)
-    try:
-        _feed(collector, view, spans, out)
-        collector.close()
-        collector.finish()
-    except Exception:
-        pass
+    collector, view = _collect(text, out, markdown=True)
     for seg in collector.out.segments:
         if seg.hidden:
             out.add(seg.text, seg.where, hidden=True, why=seg.why_hidden)
