@@ -96,3 +96,25 @@ def test_a_recovery_read_with_no_data_is_unverified():
         "status": "UNKNOWN", "reason": "no data", "last": {"reads": [{"query": "client_success_ratio", "value": None},
                                                                     {"query": "active_liveness", "value": None}]}})]))
     assert any(f.startswith("[UNVERIFIED] recovery check") for f in r.findings)
+
+
+def test_a_page_flooded_with_model_rule_outs_and_findings_still_fits_and_keeps_not_checked_model_and_signature():
+    hyps = [("hypothesis", {"id": f"R{i}", "text": f"cause {i} is ruled out", "label": "NOT CHECKED", "ruled_out": True,
+                            "citations": []}) for i in range(75)]
+    hyps += [("hypothesis", {"id": f"H{i}", "text": f"finding {i}", "label": "UNVERIFIED", "ruled_out": False,
+                             "citations": [{"eid": "E3", "quote": "x", "found": True, "trust": "UNTRUSTED"}]})
+             for i in range(60)]
+    calls = [("model_call", {"cost_usd": 0.01, "model_returned": "claude-haiku-5-5", "model_matches": True})]
+    r = rep.build("inc-x", base(outcome="HANDOVER", extra=hyps + calls))
+    lines = r.page_lines()
+    assert len(lines) <= 80 and lines[-1] == rep.SIGNATURE  # the page client sends 80 lines
+    assert "Not checked:" in lines and "Model:" in lines and any(ln.startswith("- model cost") for ln in lines)
+    assert sum(1 for ln in lines if ln.startswith("- finding ")) <= 10
+    assert any(ln.endswith("more in the report") for ln in lines[lines.index("Not checked:"):])
+    assert len(r.findings) == 60 and len(r.not_checked) == 75  # the report itself keeps them all
+
+
+def test_a_page_that_fits_is_unchanged_by_the_page_limit():
+    r = rep.build("inc-x", base(outcome="HANDOVER", items=[]))
+    assert r.page_lines() == ([f"{r.title}: {r.state_now}", r.need, "Not checked:"]
+                              + [f"- {n}" for n in r.not_checked] + [rep.SIGNATURE])

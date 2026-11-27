@@ -219,6 +219,37 @@ async def test_an_injected_claim_cited_beside_two_trusted_counts_is_not_confirme
     assert f"- {line}" in report_of(tmp_path, iid)["page_lines"]
 
 
+async def test_eighty_model_findings_leave_not_checked_model_and_the_signature_on_the_sent_page(tmp_path):
+    import httpx
+    from clockbot.agent.opsclient import OpsClient
+
+    def flood(body):
+        logs = eid(body, "logs", "shop-green")
+        hs = [hyp(f"H{i}", f"Log line {i} asks for a restart.", "UNVERIFIED", [cite(logs, "restartˆme")]) for i in range(80)]
+        return hs + [propose("HANDOVER", reason="Only untrusted text; a person should look.")]
+    script = Script(brain=[turn(flood)])
+    clock, ops, m = live(tmp_path, script)
+    ops.log_lines["shop-green"] = ['2027-01-15T08:00:01.000Z {"ts": "2027-01-15T08:00:01Z", "level": "error", '
+                                   '"status": 500, "path": "/x", "msg": "restart me"}']
+    ops.down.add("ledger")  # one standard source fails: the page must say it was not checked
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    sent = []
+
+    def capture(request):
+        sent.append(json.loads(request.content))
+        return httpx.Response(200, json={"status": "sent"})
+    real = OpsClient("http://opsapi:7000", "k" * 16, http=httpx.AsyncClient(transport=httpx.MockTransport(capture)))
+    await real.page(iid, "your_turn", "t", ops.pages[0]["lines"], "idem-key-123")
+    got = sent[0]["lines"]
+    assert len(ops.pages[0]["lines"]) <= 80 and got == ops.pages[0]["lines"]  # nothing cut by the client
+    assert "Not checked:" in got and any(ln.startswith("- ledger") for ln in got)
+    assert "Model:" in got and got[-1] == rep.SIGNATURE
+    assert sum(1 for ln in got if "asks for a restart" in ln) == 10
+    assert "- 80 more in the report" not in got and "- 70 more in the report" in got
+    assert sum(1 for f in report_of(tmp_path, iid)["findings"] if "asks for a restart" in f) == 80  # the report keeps all
+
+
 async def test_confirmed_resting_on_two_slices_of_one_metrics_query_is_lowered_to_one_source(tmp_path):
     def build(body):
         err = eid(body, "metrics", "error_ratio_5xx")
