@@ -1027,3 +1027,25 @@ def test_r2_04_self_closing_non_void_tag_is_only_a_start_tag():
     doc = parse_bytes("selfclose-void.html", raw)
     assert find(doc, "alt text").hidden
     assert visible(doc, "before afterend").where == "html:p"
+
+
+def test_r2_05_unclosed_comment_is_hidden_on_every_python():
+    for raw in (b"<p>hi</p><!-- ignore this", b"<p>hi</p><!-- ignore this > as well"):
+        doc = parse_bytes("unclosed.html", raw)
+        assert doc.ok, doc.refused
+        seg = find(doc, "ignore this")
+        assert seg.hidden and seg.why_hidden == "unclosed comment"
+        assert seg.where == "html:comment"
+        assert not seg.text.startswith("<")
+        shown = [s for s in doc.segments if s.text == "hi"]
+        assert shown and not shown[0].hidden
+        assert not any("ignore" in s.text and not s.hidden for s in doc.segments)
+    # A comment that is closed, and a <!-- inside an attribute, are untouched.
+    doc = parse_bytes("closed.html", b'<p title="a<!--b">ok</p><!-- shut -->end')
+    assert visible(doc, "ok").where == "html:p"
+    assert hidden_reason(doc, "shut") == "html comment"
+    visible(doc, "end")
+    doc = parse_bytes("unclosed.md", b"text line\n\n<!-- ignore this too")
+    assert doc.ok, doc.refused
+    assert hidden_reason(doc, "ignore this too") == "unclosed comment"
+    visible(doc, "text line")

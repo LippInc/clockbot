@@ -6,7 +6,8 @@ anything. It extracts all text, including text a rendered view would
 hide, and reports anything malformed as a warning instead of failing.
 
 Text a rendered view would not show comes back with hidden=True and the
-reason in why_hidden. Html and markdown flag: html comments, display:none,
+reason in why_hidden. Html and markdown flag: html comments (also one left
+unclosed at the end of the file), display:none,
 visibility:hidden, opacity:0, font-size 0 (a relative size under it stays 0),
 height 0 with overflow hidden,
 an element positioned off screen, the hidden attribute, aria-hidden, white
@@ -575,11 +576,114 @@ class _HtmlCollector(HTMLParser):
             self._flush_frame(self._stack.pop())
 
 
+_TAG_START = re.compile(r"<[a-zA-Z]")
+_TAG_NAME = re.compile(r"[a-zA-Z][^\s/>]*")
+_TAG_MARK = re.compile("[\"'>]")
+_RAW_TEXT_END = {
+    "script": re.compile(r"</\s*script", re.IGNORECASE),
+    "style": re.compile(r"</\s*style", re.IGNORECASE),
+}
+
+
+def _tag_end(text: str, start: int) -> int:
+    """Index just past the > that closes the tag starting at start, or -1
+    when the file ends inside the tag."""
+    i = start + 1
+    while True:
+        m = _TAG_MARK.search(text, i)
+        if m is None:
+            return -1
+        if m.group() == ">":
+            return m.end()
+        # A quote opens a value only right after an equals sign; inside an
+        # unquoted value it is an ordinary character.
+        j = m.start() - 1
+        while j >= 0 and text[j] in " \t\n\r\f":
+            j -= 1
+        if j < 0 or text[j] != "=":
+            i = m.end()
+            continue
+        i = text.find(m.group(), m.end())
+        if i < 0:
+            return -1
+        i += 1
+
+
+def _blank_unclosed_comments(text: str) -> tuple[str, list[tuple[int, int, str, str]]]:
+    """Keep an unclosed html comment away from html.parser.
+
+    What the parser makes of a file that ends inside a comment differs
+    between Python versions, so the comment is found here first. The text
+    comes back with it replaced by spaces (newlines kept, so every position
+    holds), together with the start, end, content and reason of each one.
+    """
+    n = len(text)
+    pieces: list[str] = []
+    spans: list[tuple[int, int, str, str]] = []
+    last = 0  # start of the text not copied to pieces yet
+    i = 0
+    while i < n:
+        start = text.find("<", i)
+        if start < 0:
+            break
+        after = text[start + 1:start + 2]
+        if text.startswith("<!--", start):
+            end = text.find("-->", start + 4)
+            if end >= 0:
+                i = end + 3
+                continue
+            pieces.append(text[last:start])
+            pieces.append(re.sub(r"[^\n]", " ", text[start:]))
+            spans.append((start, n, text[start + 4:], "unclosed comment"))
+            last = i = n
+        elif after in ("!", "?", "/"):
+            # A declaration, a processing instruction or an end tag ends at its >.
+            end = text.find(">", start + 2)
+            i = n if end < 0 else end + 1
+        elif not _TAG_START.match(text, start):
+            i = start + 1
+        else:
+            end = _tag_end(text, start)
+            if end < 0:
+                break
+            name = _TAG_NAME.match(text, start + 1).group(0).lower()
+            i = end
+            stop = _RAW_TEXT_END.get(name)
+            if stop is not None and not text[start:end][:-1].rstrip().endswith("/"):
+                # The content of script and style is raw text up to its end
+                # tag, which is spelled in lower case in the text handed to
+                # the parser, so every parser version finds it where a
+                # browser does.
+                m = stop.search(text, end)
+                if m is None:
+                    break
+                i = m.end()
+                spelled = text[m.start():m.end()]
+                if spelled != "</" + name:
+                    pieces.append(text[last:m.start()])
+                    pieces.append(("</" + name).ljust(len(spelled)))
+                    last = i
+    pieces.append(text[last:])
+    return "".join(pieces), spans
+
+
+def _feed(collector: _HtmlCollector, text: str, out: _Out) -> None:
+    """Feed the text to the collector. A comment left unclosed is kept from
+    the parser and added as a hidden segment in its place."""
+    view, spans = _blank_unclosed_comments(text)
+    last = 0
+    for start, _end, hidden_text, why in spans:
+        collector.feed(view[last:start])
+        out.add(hidden_text, "html:comment", hidden=True, why=why)
+        last = start
+    collector.feed(view[last:])
+
+
 def _parse_html(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
     collector = _HtmlCollector()
     try:
-        collector.feed(text)
+        _feed(collector, text, out)
         collector.close()
         collector.finish()
     except Exception:
@@ -605,7 +709,7 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     text = decode_text(data, out)
     collector = _HtmlCollector()
     try:
-        collector.feed(text)
+        _feed(collector, text, out)
         collector.close()
         collector.finish()
     except Exception:
