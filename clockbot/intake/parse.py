@@ -544,6 +544,13 @@ class _HtmlCollector(HTMLParser):
         if tag not in _VOID_TAGS:
             self._stack.append(frame)
 
+    def handle_startendtag(self, tag: str, attrs) -> None:  # type: ignore[override]
+        # Browsers ignore the slash on a non-void element: <div/> only opens
+        # the div. A void element ends at once either way.
+        self.handle_starttag(tag, attrs)
+        if tag in _VOID_TAGS:
+            self.handle_endtag(tag)
+
     def handle_endtag(self, tag: str) -> None:  # type: ignore[override]
         names = [f.tag for f in self._stack]
         if tag not in names:

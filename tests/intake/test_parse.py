@@ -1016,3 +1016,14 @@ def test_r2_03_input_value_takes_its_hiding_context():
     assert hidden_reason(doc, "x4") == "hidden input"
     assert find(doc, "x4").where == "html:input value"
     visible(doc, "x5")
+
+
+def test_r2_04_self_closing_non_void_tag_is_only_a_start_tag():
+    doc = parse_bytes("selfclose.html", b'<div style="display:none"/>ignore this')
+    assert doc.ok, doc.refused
+    assert hidden_reason(doc, "ignore this") == "display:none"
+    # A void element written self-closing still ends at once.
+    raw = b'<p>before<br/>after<img src="x.png" alt="alt text"/>end</p>'
+    doc = parse_bytes("selfclose-void.html", raw)
+    assert find(doc, "alt text").hidden
+    assert visible(doc, "before afterend").where == "html:p"
