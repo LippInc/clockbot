@@ -1039,12 +1039,11 @@ _FORMAT_PARSERS = {}
 def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
                       doc_meta: dict) -> None:
     fmt = _attachment_format(fname, ctype)
-    if not fmt:
+    parser = _FORMAT_PARSERS.get(fmt)
+    if not fmt or parser is None:
+        out.warn(f"attachment {fname} ({ctype}) is not read")
         return
     sub_out = _Out()
-    parser = _FORMAT_PARSERS.get(fmt)
-    if parser is None:
-        return
     try:
         meta, segments = parser(payload, sub_out)
     except Exception:
@@ -1135,6 +1134,10 @@ def _parse_eml(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             for k in ("title", "links", "forms", "description"):
                 if sub_meta.get(k):
                     meta[k] = sub_meta[k]
+        elif ctype != "message/rfc822":
+            # A forwarded message (message/rfc822) has no text of its own;
+            # the message inside it is read as its own parts.
+            out.warn(f"part {n} has type {ctype} and is not read")
     if attachments:
         meta["attachments"] = attachments
     return meta, out.segments

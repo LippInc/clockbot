@@ -142,6 +142,22 @@ def test_eml_multipart_without_boundary_shows_raw_body(tmp_path):
     assert find(doc, "body text that has no boundary markers").where == "body raw"
     assert any("boundary" in w for w in doc.warnings), doc.warnings
 
+def test_eml_unreadable_part_and_attachment_are_reported(tmp_path):
+    raw = (b"From: a@shop.example\nSubject: with unreadable parts\nMIME-Version: 1.0\n"
+           b'Content-Type: multipart/mixed; boundary="bnd"\n\n'
+           b"--bnd\nContent-Type: application/pdf\n\n%PDF-1.4 not really\n"
+           b"--bnd\nContent-Type: text/plain; charset=utf-8\n\nreadable body text\n"
+           b'--bnd\nContent-Type: application/zip; name="data.zip"\n'
+           b'Content-Disposition: attachment; filename="data.zip"\n\nPK\x03\x04zipbytes\n'
+           b"--bnd--\n")
+    doc = parse_file(write(tmp_path, "unreadable.eml", raw))
+    assert doc.ok
+    assert find(doc, "readable body text").where == "part:2 text/plain"
+    assert [a["name"] for a in doc.meta["attachments"]] == ["data.zip"]
+    assert "part 1 has type application/pdf and is not read" in doc.warnings, doc.warnings
+    assert "attachment data.zip (application/zip) is not read" in doc.warnings, doc.warnings
+
+
 # --- 2: html hidden text ----------------------------------------------------
 
 
