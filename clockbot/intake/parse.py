@@ -1326,19 +1326,22 @@ class _HtmlCollector(HTMLParser):
                 self._linked_stylesheet = True
                 self.out.warn("a stylesheet is linked from the file and was not read; "
                               "hidden-text flags may be incomplete")
-        # Stylesheet rules come first, then the color of a font element and
-        # bgcolor, still common in mail; an inline style wins over them all.
+        # The color of a font element and bgcolor, still common in mail, come
+        # first: a browser ranks them below every stylesheet rule. Then the
+        # rules, and an inline style wins over them all.
         rule_decls = self._rule_decls(tag, attrs) if self.rules else None
         style_attr = attrs.get("style")
         font_color = attrs.get("color") if tag == "font" else None
         bg_attr = attrs.get("bgcolor") if tag in _BGCOLOR_TAGS else None
         parent = self._stack[-1]
         if rule_decls or style_attr or font_color or bg_attr:
-            decls: list[tuple[str, str, bool]] = list(rule_decls) if rule_decls else []
+            decls: list[tuple[str, str, bool]] = []
             if font_color:
                 decls.append(("color", font_color.strip().lower(), False))
             if bg_attr:
                 decls.append(("background", bg_attr.strip().lower(), False))
+            if rule_decls:
+                decls.extend(rule_decls)
             if style_attr:
                 decls.extend(_declarations(style_attr))
             style = _cascade(decls)

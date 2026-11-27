@@ -1647,3 +1647,14 @@ def test_rv_03_bgcolor_counts_only_where_a_browser_reads_it():
                  "<table><tr><td bgcolor='#000'>{}</td></tr></table>"):
         raw = wrap.format('<font color="#fff">shown</font>').encode()
         visible(parse_bytes("bgcolor-ok.html", raw), "shown")
+
+
+def test_rv_04_bgcolor_and_font_color_rank_below_stylesheet_rules():
+    raw = (b'<style>td{background:#fff}</style>'
+           b'<table><tr><td bgcolor="#000" style="color:#fff">secret</td></tr></table>')
+    all_hidden(parse_bytes("hint.html", raw), "secret")
+    all_hidden(parse_bytes("hint2.html", b'<style>.x{color:#fff}</style><font class="x" color="#000">secret</font>'),
+               "secret")
+    # Without a rule the attribute still counts.
+    visible(parse_bytes("hint-ok.html", b'<table><tr><td bgcolor="#000" style="color:#fff">shown</td></tr></table>'),
+            "shown")
