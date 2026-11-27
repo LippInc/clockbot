@@ -20,6 +20,11 @@ details element that is not open (all but its summary), script, style,
 noscript, template, iframe, noembed and noframes content, alt and title
 attributes, and the value of
 an input when the input is hidden (type hidden, its own style or an ancestor's).
+The tree is built as a browser builds it where it changes what inherits a
+hiding style: a block start tag closes an open p, a new list item, row or
+cell closes the previous one, an end tag inside a table cell does not close
+an element outside it, and an end tag for an inline element does not close a
+block opened inside it.
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
 
@@ -783,6 +788,50 @@ _VOID_TAGS = {
     "wbr", "col", "embed", "track", "base",
 }
 _MEDIA_TAGS = {"img", "area"}
+# Elements that are not inline (the html "special" category without the void
+# elements and without a). An end tag for an inline element never closes one
+# of these that was opened inside it.
+_SPECIAL_TAGS = frozenset({
+    "address", "article", "aside", "blockquote", "body", "button", "caption", "center",
+    "colgroup", "dd", "details", "dialog", "dir", "div", "dl", "dt", "fieldset",
+    "figcaption", "figure", "footer", "form", "frameset", "h1", "h2", "h3", "h4", "h5",
+    "h6", "head", "header", "hgroup", "html", "iframe", "li", "listing", "main",
+    "marquee", "menu", "nav", "noembed", "noframes", "noscript", "object", "ol", "p",
+    "plaintext", "pre", "script", "search", "section", "select", "style", "summary",
+    "table", "tbody", "td", "template", "textarea", "tfoot", "th", "thead", "title",
+    "tr", "ul", "xmp",
+})
+# An end tag for an element outside one of these is ignored: a browser never
+# closes its way out of a cell, a table, a button and the like.
+_SCOPE_STOP = frozenset({
+    "html", "table", "caption", "td", "th", "tr", "tbody", "thead", "tfoot", "template",
+    "button", "select", "object", "marquee", "applet",
+})
+# A start tag for one of these closes an open p element.
+_P_CLOSERS = frozenset({
+    "address", "article", "aside", "blockquote", "center", "details", "dialog", "dir", "div",
+    "dl", "dd", "dt", "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2",
+    "h3", "h4", "h5", "h6", "header", "hgroup", "li", "listing", "main", "menu", "nav",
+    "ol", "p", "plaintext", "pre", "search", "section", "summary", "table", "ul", "xmp",
+})
+# A start tag closes an open element named in the first tuple without an end
+# tag, unless an element named in the second lies above it.
+_IMPLIED_END = {
+    "li": (("li",), ("ul", "ol")),
+    "dt": (("dt", "dd"), ("dl",)),
+    "dd": (("dt", "dd"), ("dl",)),
+    "option": (("option",), ()),
+    "optgroup": (("optgroup",), ("select",)),
+}
+# The same for the parts of a table, which reach across the cells of one table.
+_TABLE_PARTS = {
+    "tr": (("tr",), ("table",)),
+    "td": (("td", "th"), ("tr", "table")),
+    "th": (("td", "th"), ("tr", "table")),
+    "tbody": (("tbody", "thead", "tfoot"), ("table",)),
+    "thead": (("tbody", "thead", "tfoot"), ("table",)),
+    "tfoot": (("tbody", "thead", "tfoot"), ("table",)),
+}
 
 
 class _Frame:
@@ -808,6 +857,8 @@ class _Frame:
     form_fields: list[str] | None = None
     form_action = ""
     form_method = "get"
+    run_below = None  # the open tags above the scope boundary this element is
+    inline_below = None  # the inline elements open above this block element
 
     @property
     def hidden(self) -> str:
@@ -924,7 +975,12 @@ class _HtmlCollector(HTMLParser):
         self._stack: list[_Frame] = [self._root]
         # How many open elements carry each tag name, so an end tag for an
         # element that is not open is dropped without a walk down the stack.
+        # The same for the elements inside the current scope (a cell, a
+        # table, a button and the like start a new one), and for the inline
+        # elements above the newest block element.
         self._open: dict[str, int] = {}
+        self._scope: dict[str, int] = {}
+        self._inline: dict[str, int] = {}
         # Stylesheet rules with a simple selector, by what they are matched
         # on. Each entry is (place in the stylesheet, declarations).
         self.rules: dict[str, list[tuple[int, list]]] = {}
@@ -957,12 +1013,33 @@ class _HtmlCollector(HTMLParser):
         return self._stack[-1]
 
     def _push(self, frame: _Frame) -> None:
+        tag = frame.tag
         self._stack.append(frame)
-        self._open[frame.tag] = self._open.get(frame.tag, 0) + 1
+        self._open[tag] = self._open.get(tag, 0) + 1
+        if tag in _SCOPE_STOP:
+            frame.run_below = (self._scope, self._inline)
+            self._scope = {}
+            self._inline = {}
+        elif tag in _SPECIAL_TAGS:
+            frame.inline_below = self._inline
+            self._inline = {}
+            self._scope[tag] = self._scope.get(tag, 0) + 1
+        else:
+            self._scope[tag] = self._scope.get(tag, 0) + 1
+            self._inline[tag] = self._inline.get(tag, 0) + 1
 
-    def _pop(self) -> None:
+    def _pop(self) -> _Frame:
         frame = self._stack.pop()
-        self._open[frame.tag] -= 1
+        tag = frame.tag
+        self._open[tag] -= 1
+        if frame.run_below is not None:
+            self._scope, self._inline = frame.run_below
+        elif tag in _SPECIAL_TAGS:
+            self._scope[tag] -= 1
+            self._inline = frame.inline_below
+        else:
+            self._scope[tag] -= 1
+            self._inline[tag] -= 1
         return frame
 
     def _flush_frame(self, frame: _Frame, parent: _Frame) -> None:
@@ -998,16 +1075,59 @@ class _HtmlCollector(HTMLParser):
                 "fields": frame.form_fields,
             })
 
-    def _close(self, tag: str) -> None:
-        """End the nearest open element named tag, and every element opened
-        inside it. The root of the document is never ended."""
-        if not self._open.get(tag):
-            return
+    def _pop_until(self, names: tuple) -> None:
+        """End elements from the top of the stack until one named in names
+        has ended, and every element opened inside them."""
         while True:
             frame = self._pop()
             self._flush_frame(frame, self._current())
-            if frame.tag == tag:
+            if frame.tag in names:
                 return
+
+    def _close(self, tag: str) -> None:
+        """Do what an end tag does. It ends the nearest open element named
+        tag and every element opened inside it, and is ignored when there is
+        none: also when it lies outside the current scope (an end tag inside
+        a cell never closes the table), or when it names an inline element
+        and a block element was opened inside it. The root of the document
+        is never ended."""
+        if tag in _SCOPE_STOP:
+            if not self._open.get(tag):
+                return
+        elif tag in _SPECIAL_TAGS:
+            if not self._scope.get(tag):
+                return
+        elif not self._inline.get(tag):
+            return
+        self._pop_until((tag,))
+
+    def _close_implied(self, names: tuple, stop: tuple) -> None:
+        """End the nearest open element named in names, as a browser does
+        without an end tag. Nothing happens when an element named in stop,
+        or a scope boundary, lies above it."""
+        i = len(self._stack) - 1
+        while i:
+            tag = self._stack[i].tag
+            if tag in names:
+                break
+            if tag in stop or tag in _SCOPE_STOP:
+                return
+            i -= 1
+        else:
+            return
+        self._pop_until(names)
+
+    def _end_implied(self, tag: str) -> None:
+        """Close what a browser closes by itself when the start tag arrives."""
+        if tag in _P_CLOSERS and self._scope.get("p"):
+            self._close_implied(("p",), ())
+        rule = _IMPLIED_END.get(tag)
+        if rule and any(self._scope.get(t) for t in rule[0]):
+            self._close_implied(*rule)
+            return
+        rule = _TABLE_PARTS.get(tag)
+        if rule and any(self._open.get(t) for t in rule[0]):
+            self._close_implied(*rule)
 
     # -- parser callbacks
 
@@ -1031,6 +1151,8 @@ class _HtmlCollector(HTMLParser):
         if tag == "br":
             self._current().parts.append(" ")
             return
+        if tag not in _VOID_TAGS:
+            self._end_implied(tag)
         if (tag == "link" and not self._linked_stylesheet
                 and "stylesheet" in (attrs.get("rel") or "").lower()):
             self._linked_stylesheet = True

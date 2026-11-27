@@ -1268,3 +1268,33 @@ def test_r2_12_collapsed_details_and_fallback_containers_are_hidden():
     for tag in ("iframe", "noembed", "noframes", "template"):
         doc = parse_bytes("container.html", f"<{tag}><p>fallback text</p></{tag}>".encode())
         assert hidden_reason(doc, "fallback text") == f"{tag} tag", tag
+
+
+def test_r2_13_the_tree_is_built_like_a_browser_builds_it():
+    # (a) A block start tag closes an open p, so the block is not inside it.
+    doc = parse_bytes("p-block.html",
+                      b'<p style="background:#000"><div style="color:#fff">secret</div></p>')
+    assert hidden_reason(doc, "secret") == "white text on white"
+    doc = parse_bytes("p-block2.html", b"<p>first paragraph<div>second block</div>")
+    assert find(doc, "first paragraph").where == "html:p"
+    assert find(doc, "second block").where == "html:div"
+    # (b) An end tag for an inline element does not close a block opened inside it.
+    doc = parse_bytes("inline-end.html", b'<span style="display:none"><div>a</span>secret</div>')
+    assert hidden_reason(doc, "secret") == "display:none"
+    doc = parse_bytes("inline-end-ok.html", b'<span style="display:none"><div>a</div></span>after')
+    assert hidden_reason(doc, "a") == "display:none"
+    visible(doc, "after")
+    # An end tag inside a table cell does not close an element outside the cell.
+    doc = parse_bytes("cell.html",
+                      b'<div style="display:none"><table><tr><td></div>secret</td></tr></table></div>')
+    assert hidden_reason(doc, "secret") == "display:none"
+    # A new list item, row or cell closes the one before it.
+    raw = (b'<ul><li style="color:#fff">first item<li>second item</ul>'
+           b"<table><tr><td style=\"color:#fff\">first cell<td>second cell</table>"
+           b'<table><tr style="color:#fff"><td>first row cell</td><tr><td>second row cell</td></table>'
+           b"<ul><li><ul><li style=\"color:#fff\">nested item<li>nested sibling</ul></ul>")
+    doc = parse_bytes("lists.html", raw)
+    for needle in ("first item", "first cell", "first row cell", "nested item"):
+        assert hidden_reason(doc, needle) == "white text on white", needle
+    for needle in ("second item", "second cell", "second row cell", "nested sibling"):
+        visible(doc, needle)
