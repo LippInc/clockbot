@@ -16,6 +16,11 @@ noscript and template content, alt and title attributes, and the value of
 an input when the input is hidden (type hidden, its own style or an ancestor's).
 No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
 and past MAX_WARNINGS the warnings are counted, not listed.
+
+Invisible Unicode is dealt with in every format: tag characters
+(U+E0000 to U+E007F) are removed from the text and what they spell comes
+back as a hidden segment, zero-width and bidirectional control characters
+are stripped and counted in one warning per document.
 """
 
 from __future__ import annotations
@@ -83,9 +88,23 @@ class _Out:
         self.segments: list[Segment] = []
         self.warnings: list[str] = []
         self._dropped = 0
+        self.invisible = 0  # zero-width and bidirectional control characters removed
 
     def add(self, text: str, where: str, hidden: bool = False, why: str = "",
             keep_newlines: bool = False) -> None:
+        # Unicode tag characters spell text a reader never sees. They are
+        # taken out of the visible text and the text they spell is reported
+        # as hidden, whatever segment they sit in.
+        if _TAG_CHARS.search(text):
+            spelled = _CONTROL_CHARS.sub("", "".join(
+                chr(ord(c) - 0xE0000) for c in _TAG_CHARS.findall(text)))
+            self.add(spelled, f"{where} unicode tags", hidden=True,
+                     why="invisible Unicode tag characters")
+            text = _TAG_CHARS.sub("", text)
+        invisible = _INVISIBLE_CHARS.findall(text)
+        if invisible:
+            text = _INVISIBLE_CHARS.sub("", text)
+            self.invisible += len(invisible)
         t = _collapse(text, keep_newlines)
         if not t:
             return
@@ -117,6 +136,7 @@ class _Out:
         for w in other.warnings[:MAX_WARNINGS]:
             self.warn(w)
         self.count_dropped(other._dropped)
+        self.invisible += other.invisible
 
 
 def _collapse(text: str, keep_newlines: bool = False) -> str:
@@ -124,6 +144,10 @@ def _collapse(text: str, keep_newlines: bool = False) -> str:
         lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in text.split("\n")]
         return "\n".join(ln for ln in lines if ln).strip()
     return re.sub(r"\s+", " ", text).strip()
+
+
+_TAG_CHARS = re.compile(r"[\U000e0000-\U000e007f]")
+_INVISIBLE_CHARS = re.compile("[\u200b\u200c\u200d\u2060\ufeff\u202a-\u202e\u2066-\u2069]")
 
 
 # --- text decoding ---------------------------------------------------------
@@ -1517,6 +1541,8 @@ def parse_bytes(name: str, data: bytes) -> ParsedDoc:
         meta, segments = parser(data, out)
     except Exception as e:  # never raise on bad content
         return _refused_doc(base, ext, f"parse failed: {type(e).__name__}", sha)
+    if out.invisible:
+        out.warn(f"removed {out.invisible} invisible characters (zero-width or bidirectional controls)")
     if not out.segments and not meta:
         out.warn("no text found in the file")
         return _refused_doc(base, ext, "no text found", sha, meta, out.warnings)
