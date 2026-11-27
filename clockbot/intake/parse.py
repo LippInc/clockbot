@@ -759,10 +759,11 @@ def _stylesheet_rules(css: str) -> tuple[list[tuple[str | None, str, tuple]], bo
                 else:
                     inner.append((opening + 1, end, depth + 1))
             else:
-                body = clean[opening + 1:end]
+                # Read once for the whole selector list.
+                decls = _declarations(clean[opening + 1:end])
                 for part in selector.split(","):
                     key = None if depth else _selector_key(part)
-                    rules.append((key, part.strip(), _declarations(body)))
+                    rules.append((key, part.strip(), decls))
             i = end + 1
         work.extend(reversed(inner))
     return rules, cut

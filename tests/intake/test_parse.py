@@ -1747,3 +1747,12 @@ def test_rv_33_at_rules_without_a_semicolon_stay_quick():
     # An at-rule that does end with ; is still skipped as before.
     doc = parse_bytes("import.html", b"<style>@charset 'x'; .h{display:none}</style><p class=h>secret</p>")
     assert hidden_reason(doc, "secret") == "display:none"
+
+
+def test_rv_34_a_long_selector_list_reads_its_declarations_once():
+    n = 4000  # 48 KB
+    raw = ("<style>" + "a," * n + "a{" + "color:red;" * n + "}</style><p>shown</p>").encode()
+    secs, doc = seconds("sel.html", raw)
+    assert doc.ok, doc.refused
+    assert secs < 3, f"took {secs:.1f}s"
+    visible(doc, "shown")
