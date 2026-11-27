@@ -252,7 +252,7 @@ def create_apps(
         actor = resolve_actor(settings, request, role)
         body = await read_json(request)
         color = body.get("color")
-        if color not in state.colors:
+        if not isinstance(color, str) or color not in state.colors:
             raise ApiError(400, "unknown color")
         if color == state.active_color:
             raise ApiError(409, "color already active")
@@ -283,7 +283,7 @@ def create_apps(
         if stored is not None:
             return JSONResponse(stored["payload"], status_code=stored["status"])
         to_color = body.get("to_color")
-        if not to_color:
+        if not isinstance(to_color, str) or not to_color:
             raise ApiError(400, "to_color required")
         last_deploy = next((e for e in reversed(state.ledger) if e["kind"] == "deploy"), None)
         if last_deploy is None:
@@ -324,7 +324,7 @@ def create_apps(
         value = body.get("value")
         if name not in FLAG_CHOICES:
             raise ApiError(400, "unknown flag")
-        if value not in FLAG_CHOICES[name]:
+        if not isinstance(value, str) or value not in FLAG_CHOICES[name]:
             raise ApiError(400, "invalid flag value")
         old = state.flags.get(name)
         state.flags[name] = value

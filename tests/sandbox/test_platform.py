@@ -344,3 +344,14 @@ def test_metrics_active_color(tmp_path):
     metrics = a.get("/metrics").text
     assert 'platform_active_color{color="green"} 1.0' in metrics
     assert 'platform_active_color{color="blue"} 0.0' in metrics
+
+
+def test_non_string_inputs_are_400(tmp_path):
+    proxy, admin, seen, clock = make_apps(tmp_path)
+    a = TestClient(admin, raise_server_exceptions=False)
+    assert a.post("/deploy", json={"color": []}, headers=chaos()).status_code == 400
+    assert a.put("/flags/log_level", json={"value": ["debug"], "idempotency_key": "n1"},
+                 headers=clockbot()).status_code == 400
+    assert a.post("/deploy", json={"color": "green"}, headers=chaos()).status_code == 200
+    assert a.post("/switch-back", json={"to_color": {"c": 1}, "idempotency_key": "n2"},
+                  headers=clockbot()).status_code == 400
