@@ -1694,3 +1694,12 @@ def test_rv_08_color_currentcolor_is_the_inherited_color():
     all_hidden(parse_bytes("cc.html", raw), "secret")
     raw = b'<div style="color:#000"><span style="color:#fff;color:currentColor">shown</span></div>'
     visible(parse_bytes("cc-ok.html", raw), "shown")
+
+
+def test_rv_09_every_css_length_unit_is_read():
+    for value in ("left:-9999%", "top:-9999%", "left:-9999svw", "left:-9999dvh", "top:-9999vmax",
+                  "left:-9999cqw", "top:-9999lh", "left:-9999PX"):
+        raw = f'<p style="position:absolute;{value}">secret</p>'.encode()
+        all_hidden(parse_bytes("units.html", raw), "secret")
+    raw = b'<div style="height:0svh;overflow:hidden">secret</div>'
+    all_hidden(parse_bytes("units2.html", raw), "secret")

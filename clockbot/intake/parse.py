@@ -521,7 +521,14 @@ _DISPLAY_WORDS = {
 _VISIBILITY_WORDS = {"visible", "hidden", "collapse"}
 _OVERFLOW_WORDS = {"visible", "hidden", "clip", "scroll", "auto"}
 _SIZING_WORDS = {"auto", "min-content", "max-content", "fit-content", "none"}
-_LENGTH = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:px|pt|pc|cm|mm|q|in|em|ex|ch|rem|vw|vh|vmin|vmax%)?")
+# Every css length unit: absolute, font-relative, viewport (also the small,
+# large and dynamic ones) and container units, and a percentage.
+_LENGTH_UNITS = (
+    "px|pt|pc|cm|mm|q|in|em|rem|ex|rex|ch|rch|cap|rcap|ic|ric|lh|rlh"
+    "|vw|vh|vi|vb|vmin|vmax|svw|svh|svi|svb|svmin|svmax|lvw|lvh|lvi|lvb|lvmin|lvmax"
+    "|dvw|dvh|dvi|dvb|dvmin|dvmax|cqw|cqh|cqi|cqb|cqmin|cqmax|%"
+)
+_LENGTH = re.compile(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:" + _LENGTH_UNITS + ")?")
 
 
 def _no_comments(raw: str) -> str:
