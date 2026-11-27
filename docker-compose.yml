@@ -171,6 +171,19 @@ services:
     environment: {EGRESS_ALLOW: "api.anthropic.com:443"}
     networks: [opsnet, egressnet]
 
+  # The evaluation harness and grader. Only started on purpose (profile "eval"); never part of the product.
+  # It reads the world directly (platform, Docker through the chaos socket proxy, the log volume, Toxiproxy,
+  # Prometheus) and the ops API's job log, sends only GETs there, and drives breaks and resets through chaos.
+  grader:
+    <<: *py
+    profiles: ["eval"]
+    restart: "no"
+    command: ["python", "-m", "harness.run", "--help"]
+    environment:
+      STACK_PROJECT: clockbot
+    volumes: ["shoplogs:/var/log/shop:ro", "./runs:/data/runs:ro", "./eval-results:/data/eval"]
+    networks: [appnet, dockchaos]
+
 networks:
   front: {}
   egressnet: {}

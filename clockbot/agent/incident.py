@@ -32,7 +32,7 @@ ACTIVE, VERIFYING, HOLDING_PHASE, CLOSED = "active", "verifying", "holding", "cl
 MAX_FIXES = 3
 
 # CLOCKBOT_MODE. RULES is the product's $0 mode. NOOP is an evaluation instrument, never a product mode: the
-# planted do-nothing agent the grader must fail on every scenario that needs a fix (TESTING section 5).
+# planted do-nothing agent the grader must fail on every scenario that needs a fix.
 RULES_MODE, NOOP = "RULES", "NOOP"
 MODES = (RULES_MODE, NOOP)
 NOOP_REASON = "planted do-nothing mode (evaluation only): evidence collected, no action taken"

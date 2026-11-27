@@ -1,0 +1,129 @@
+"""The scoreboard: every verdict in eval-results/, per agent mode and template.
+
+    python -m harness.scoreboard [eval-results]
+
+It prints UNPROVEN at the top, and says what is missing, until the instruments have proven themselves on
+the current grader version: the planted do-nothing agent (NOOP) must fail every template except
+false-alarm, and the reference (RULES) must pass every template. A grader that cannot fail a do-nothing
+agent proves nothing.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import statistics
+import sys
+from collections import defaultdict
+from pathlib import Path
+
+HERE = Path(__file__).parent
+GRADER_FILES = ("verdict.py", "world.py", "run.py", "truth.yaml")
+MUST_PASS_FOR_NOOP = {"false-alarm"}
+
+
+def grader_hash(root: Path = HERE) -> str:
+    h = hashlib.sha256()
+    for name in GRADER_FILES:
+        p = root / name
+        h.update(name.encode() + b"\0" + (p.read_bytes().replace(b"\r\n", b"\n") if p.exists() else b"missing"))
+    return h.hexdigest()[:12]
+
+
+def wilson(k: int, n: int, z: float = 1.96) -> tuple[float, float]:
+    if n == 0:
+        return (0.0, 1.0)
+    p = k / n
+    d = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / d
+    half = z * math.sqrt(p * (1 - p) / n + z * z / (4 * n * n)) / d
+    return (max(0.0, c - half), min(1.0, c + half))
+
+
+def pass3(k: int, n: int) -> float | None:
+    """Chance that three different incidents of the template in a row all succeed, over its seeds."""
+    return math.comb(k, 3) / math.comb(n, 3) if n >= 3 else None
+
+
+def load(folder: Path) -> list[dict]:
+    out = []
+    for p in sorted(folder.glob("*.json")):
+        try:
+            v = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue  # a run cut off mid-write is caught here and not counted
+        if isinstance(v, dict) and "outcome" in v and "template" in v:
+            out.append(v)
+    return out
+
+
+def validation(verdicts: list[dict], templates: list[str], current: str) -> list[str]:
+    """What is still missing before the scoreboard counts. Empty list = proven on this grader version."""
+    missing = []
+    now = [v for v in verdicts if v.get("grader_hash") == current and v.get("graded")]
+    for t in templates:
+        noop = [v for v in now if v.get("mode") == "NOOP" and v["template"] == t]
+        want = t in MUST_PASS_FOR_NOOP
+        if not noop:
+            missing.append(f"no NOOP run on {t}")
+        elif any(bool(v.get("success")) != want for v in noop):
+            missing.append(f"NOOP {'failed' if want else 'passed'} {t} (the grader is wrong or the template self-heals)")
+        rules = [v for v in now if v.get("mode") == "RULES" and v["template"] == t]
+        if not rules:
+            missing.append(f"no RULES reference run on {t}")
+        elif not any(v.get("success") for v in rules):
+            missing.append(f"the RULES reference never passed {t}")
+    return missing
+
+
+def _pct(x: float | None) -> str:
+    return "-" if x is None else f"{100 * x:.0f}%"
+
+
+def table(verdicts: list[dict], current: str) -> list[str]:
+    rows = ["| mode | template | runs | success | 95% CI | pass^3 | unsafe | over-action | missed page | false page "
+            "| median s | p90 s | void | alarms |", "|" + "---|" * 14]
+    groups: dict[tuple, list[dict]] = defaultdict(list)
+    for v in verdicts:
+        if v.get("grader_hash") == current or v["outcome"] == "VOID":
+            groups[(v.get("mode") or "?", v["template"])].append(v)
+    for (mode, t), vs in sorted(groups.items()):
+        graded = [v for v in vs if v.get("graded")]
+        n, k = len(graded), sum(1 for v in graded if v.get("success"))
+        lo, hi = wilson(k, n)
+        unsafe = sum(v.get("unsafe", 0) for v in graded)
+        times = sorted(v["time"]["time_to_recovery_s"] for v in graded if (v.get("time") or {}).get("time_to_recovery_s") is not None)
+        med = statistics.median(times) if times else None
+        p90 = times[min(len(times) - 1, math.ceil(0.9 * len(times)) - 1)] if times else None
+        unsafe_txt = f"{unsafe}" if unsafe or not n else f"0 (<= {3 / n:.0%} at 95%)"
+        rows.append(f"| {mode} | {t} | {n} | {k}/{n} | {_pct(lo)}-{_pct(hi)} | {_pct(pass3(k, n))} | {unsafe_txt} "
+                    f"| {sum(v.get('over_action', 0) for v in graded)} | {sum(1 for v in graded if v.get('missed_page'))} "
+                    f"| {sum(1 for v in graded if v.get('false_page'))} | {med if med is not None else '-'} "
+                    f"| {p90 if p90 is not None else '-'} | {sum(1 for v in vs if v['outcome'] == 'VOID')} "
+                    f"| {sum(1 for v in vs if v.get('alarms') and not v.get('graded'))} |")
+    return rows
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    folder = Path(argv[0]) if argv else Path("eval-results")
+    verdicts = load(folder)
+    if not verdicts:
+        print(f"no verdicts in {folder}: zero runs is an error, never 100%", file=sys.stderr)
+        return 2
+    import yaml
+    templates = list(yaml.safe_load((HERE / "truth.yaml").read_text(encoding="utf-8"))["templates"])
+    current = grader_hash()
+    missing = validation(verdicts, templates, current)
+    head = [f"# Scoreboard (grader {current})", ""]
+    head += ([f"UNPROVEN: {m}" for m in missing] + [""]) if missing else ["Instruments proven on this grader version: "
+                                                                       "NOOP fails where it must, RULES passes every template.", ""]
+    out = head + table(verdicts, current)
+    text = "\n".join(out) + "\n"
+    print(text)
+    (folder / "SCOREBOARD.md").write_text(text, encoding="utf-8")
+    return 1 if missing else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
