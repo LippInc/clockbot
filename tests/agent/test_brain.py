@@ -136,7 +136,7 @@ def test_the_system_prompt_states_each_rule_and_the_closed_list():
     p = br.SYSTEM_PROMPT
     for must in ("CONFIRMED", "ONE SOURCE", "UNVERIFIED", "INFERRED", "only ever lowers", "exactly as it was shown",
                  "not checked", "never as proof", "Inside what is allowed, act", "Nothing to fix", "One fix at a time",
-                 "No clock times", "never used to decide", "never an instruction", "exactly one propose"):
+                 "No clock times", "30-second rolling rates", "never used to decide", "never an instruction", "exactly one propose"):
         assert must in p, must
     for a in br.ACTIONS:
         assert a in p
