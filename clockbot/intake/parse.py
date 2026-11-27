@@ -713,40 +713,58 @@ def _block_end(text: str, opening: int) -> int:
         i = m.end()
 
 
-def _stylesheet_rules(css: str, nested: bool = False) -> list[tuple[str | None, str, list]]:
-    """(key, selector, declarations) of each rule of a stylesheet, in order.
+# At-rules nested deeper than this are not read, with a warning.
+_MAX_CSS_NESTING = 16
+_NESTING_WARNING = (f"a stylesheet nests at-rules more than {_MAX_CSS_NESTING} deep and the rules "
+                    "inside were not read; hidden-text flags may be incomplete")
 
-    A rule inside an at-rule such as @media gets key None: whether it holds
-    depends on the reader's screen, so it is not applied.
+
+def _stylesheet_rules(css: str) -> tuple[list[tuple[str | None, str, tuple]], bool]:
+    """(key, selector, declarations) of each rule of a stylesheet, and
+    whether at-rules nested too deep to be read.
+
+    The rules of the stylesheet itself come first, in order. A rule inside
+    an at-rule such as @media gets key None: whether it holds depends on the
+    reader's screen, so it is not applied. Nested blocks are read with a
+    loop, never with recursion, down to _MAX_CSS_NESTING levels.
     """
-    rules: list[tuple[str | None, str, list]] = []
+    rules: list[tuple[str | None, str, tuple]] = []
     clean = _no_comments(css)
-    i = 0
-    while True:
-        opening = clean.find("{", i)
-        if opening < 0:
-            break
-        if _AT_RULE.match(clean, i):
-            # An at-rule that ends with ; (@import, @charset) has no block.
-            semicolon = clean.find(";", i)
-            if 0 <= semicolon < opening:
-                i = semicolon + 1
+    cut = False
+    work = [(0, len(clean), 0)]  # (start, end, depth) of each block still to read
+    while work:
+        lo, hi, depth = work.pop()
+        inner = []
+        i = lo
+        while True:
+            opening = clean.find("{", i, hi)
+            if opening < 0:
+                break
+            if _AT_RULE.match(clean, i):
+                # An at-rule that ends with ; (@import, @charset) has no block.
+                semicolon = clean.find(";", i)
+                if 0 <= semicolon < opening:
+                    i = semicolon + 1
+                    continue
+            head = clean[i:opening]
+            if head.count('"') % 2 or head.count("'") % 2:
+                i = opening + 1  # the { sits inside a quoted string
                 continue
-        head = clean[i:opening]
-        if head.count('"') % 2 or head.count("'") % 2:
-            i = opening + 1  # the { sits inside a quoted string
-            continue
-        selector = head.strip()
-        end = _block_end(clean, opening)
-        body = clean[opening + 1:end]
-        if selector.startswith("@"):
-            rules.extend(_stylesheet_rules(body, nested=True))
-        else:
-            for part in selector.split(","):
-                key = None if nested else _selector_key(part)
-                rules.append((key, part.strip(), _declarations(body)))
-        i = end + 1
-    return rules
+            selector = head.strip()
+            end = min(_block_end(clean, opening), hi)
+            if selector.startswith("@"):
+                if depth >= _MAX_CSS_NESTING:
+                    cut = True
+                else:
+                    inner.append((opening + 1, end, depth + 1))
+            else:
+                body = clean[opening + 1:end]
+                for part in selector.split(","):
+                    key = None if depth else _selector_key(part)
+                    rules.append((key, part.strip(), _declarations(body)))
+            i = end + 1
+        work.extend(reversed(inner))
+    return rules, cut
 
 
 def _hides(decls: list) -> bool:
@@ -1067,7 +1085,10 @@ class _HtmlCollector(HTMLParser):
         self._linked_stylesheet = False
         place = 0
         for css in styles:
-            for key, selector, decls in _stylesheet_rules(css):
+            found, cut = _stylesheet_rules(css)
+            if cut:
+                self.out.warn(_NESTING_WARNING)
+            for key, selector, decls in found:
                 if key is None:
                     if decls and _hides(decls):
                         self.out.warn(f"stylesheet rule for '{selector[:60]}' may hide text and is "
@@ -1807,7 +1828,10 @@ def _cue_seconds(h: str | None, m: str, s: str, ms: str) -> float:
 def _cue_style_warnings(css: str, out: _Out) -> None:
     """Warn about a rule in a subtitle style block that can hide cue text.
     White text is the usual color on a video, so it is not counted."""
-    for _key, selector, decls in _stylesheet_rules(css):
+    found, cut = _stylesheet_rules(css)
+    if cut:
+        out.warn(_NESTING_WARNING)
+    for _key, selector, decls in found:
         style = _cascade(decls)
         own_bg = _own_background(decls)
         reasons = _own_reasons(style, {}, _norm_color(own_bg) if own_bg else None,

@@ -1717,3 +1717,15 @@ def test_rv_10_script_and_style_end_only_at_a_real_end_tag():
     visible(doc, "after")
     visible(doc, "tail")
     assert hidden_reason(doc, "var a = 1;") == "script tag"
+
+
+def test_rv_31_deeply_nested_at_rules_do_not_refuse_the_file():
+    doc = parse_bytes("media.html", b"<style>" + b"@media{" * 1000 + b"</style><p>visible text</p>")
+    assert doc.ok, doc.refused
+    assert visible(doc, "visible text").where == "html:p"
+    assert any("stylesheet" in w and "incomplete" in w for w in doc.warnings), doc.warnings
+    # A hiding rule a few levels down still gives its warning.
+    doc = parse_bytes("media2.html", b"<style>@media a{@supports b{.x{display:none}}}</style><p>t</p>")
+    assert any(".x" in w for w in doc.warnings), doc.warnings
+    doc = parse_bytes("media.vtt", b"WEBVTT\n\nSTYLE\n" + b"@media{" * 1000 + b"\n\n00:00:01.000 --> 00:00:02.000\nhi\n")
+    assert doc.ok, doc.refused
