@@ -188,6 +188,45 @@ def test_html_hidden_techniques(tmp_path):
     assert doc.meta["title"] if "title" in doc.meta else True
 
 
+IMPORTANT_HIDDEN = """<html><body>
+<div style="display:none !important">important display text</div>
+<div style="visibility:hidden!important">important visibility text</div>
+<div style="font-size:0 !IMPORTANT">important font text</div>
+<div style="opacity:0 ! important">important opacity text</div>
+<span style="color:#fff !important">important white text</span>
+<span style="color: white !important; background: #ffffff !important">important matched text</span>
+<div style="height:0 !important; overflow:hidden !important">important height text</div>
+<div style="position:absolute; left:-1200px !important">important offscreen text</div>
+<div style="display:none !important; display:block">important beats later text</div>
+<div style="display:none; display:block !important">later important text</div>
+<p style="color:#333 !important">important dark text stays visible</p>
+</body></html>
+"""
+
+IMPORTANT_EXPECTS = [
+    ("important display text", "display:none"),
+    ("important visibility text", "visibility:hidden"),
+    ("important font text", "font-size 0"),
+    ("important opacity text", "opacity:0"),
+    ("important white text", "white text on white"),
+    ("important matched text", "text color matches background"),
+    ("important height text", "height:0 with overflow:hidden"),
+    ("important offscreen text", "positioned off screen"),
+    ("important beats later text", "display:none"),
+]
+
+
+def test_html_important_does_not_defeat_hidden_checks(tmp_path):
+    doc = parse_file(write(tmp_path, "important.html", IMPORTANT_HIDDEN))
+    assert doc.ok
+    for needle, why in IMPORTANT_EXPECTS:
+        seg = find(doc, needle)
+        assert seg.hidden, f"{needle!r} should be hidden"
+        assert seg.why_hidden == why, f"{needle!r}: got {seg.why_hidden!r}"
+    for needle in ("later important text", "important dark text stays visible"):
+        assert not find(doc, needle).hidden, f"{needle!r} must stay visible"
+
+
 def test_html_meta_links_forms(tmp_path):
     raw = ('<html><head><title>Shop page</title>'
            '<meta name="description" content="a small shop"></head><body>'

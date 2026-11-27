@@ -197,15 +197,27 @@ def _same_color(a: str, b: str) -> bool:
 
 
 def _parse_style(raw: str) -> dict:
+    """Split a style attribute into property -> value, lowercased, spaces removed.
+
+    A trailing !important is cut from the value. It still decides between
+    two declarations of the same property, as it does in a browser: a
+    declaration that has it wins over a later plain one.
+    """
     out: dict = {}
+    forced: set = set()
     for part in (raw or "").split(";"):
         if ":" not in part:
             continue
         k, v = part.split(":", 1)
         k = k.strip().lower()
         v = re.sub(r"\s+", "", v).lower()
-        if k and v:
+        important = v.endswith("!important")
+        if important:
+            v = v[: -len("!important")]
+        if k and v and (important or k not in forced):
             out[k] = v
+            if important:
+                forced.add(k)
     return out
 
 
