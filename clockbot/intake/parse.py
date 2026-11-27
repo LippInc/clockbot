@@ -4,6 +4,8 @@ Everything a parser returns is untrusted input for the on-call agent.
 The parser never follows a link, never fetches anything and never runs
 anything. It extracts all text, including text a rendered view would
 hide, and reports anything malformed as a warning instead of failing.
+No file can flood the reader: a segment is cut at MAX_SEGMENT_CHARS,
+and past MAX_WARNINGS the warnings are counted, not listed.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ from zoneinfo import available_timezones
 
 MAX_SEGMENT_CHARS = 4000
 MAX_WARNINGS = 50
+MAX_HEADER_CHARS = 100
 
 SUPPORTED_EXTENSIONS = {
     ".eml",
@@ -299,13 +302,12 @@ class _Frame:
         self.form_fields: list[str] | None = None
 
 
-# Reasons that hide every descendant, whatever the descendant sets itself.
-# The other reasons (white or transparent text, font size 0, visibility) come
-# from a property a child can reset, so they are worked out per element.
-_STRUCTURAL_REASONS = frozenset({
-    "hidden attribute", "aria-hidden", "display:none", "opacity:0",
-    "height:0 with overflow:hidden", "positioned off screen",
-    "script tag", "style tag", "noscript tag", "template tag",
+# Reasons that come from a property a child can reset (white or transparent
+# text, font size 0, visibility). They are worked out per element. Every
+# other reason hides all descendants, whatever the descendant sets itself.
+_PROPERTY_REASONS = frozenset({
+    "white text on white", "text color matches background", "transparent text",
+    "font-size 0", "visibility:hidden",
 })
 _INHERITED_PROPS = ("color", "font-size", "visibility")
 _SAME_AS_PARENT = {"inherit", "unset", "revert", "currentcolor"}
@@ -443,7 +445,7 @@ class _HtmlCollector(HTMLParser):
         if tag in _SKIP_TEXT_TAGS:
             hidden = f"{tag} tag"
         else:
-            base = parent.hidden if parent.hidden in _STRUCTURAL_REASONS else None
+            base = parent.hidden if parent.hidden not in _PROPERTY_REASONS else None
             hidden = base or _own_hidden_reason(eff, attrs, parent_bg)
         own_bg = _own_bg(style)
         bg = _norm_color(own_bg) if own_bg else parent_bg
@@ -696,7 +698,6 @@ def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 
 
 _CSV_CANDIDATES = [",", ";", "\t", "|"]
-MAX_HEADER_CHARS = 100
 _DATE_FORMATS = ["%Y-%m-%d", "%d.%m.%Y", "%d/%m/%Y", "%m/%d/%Y"]
 _TOTAL_HEADERS = ("total", "sum", "balance")
 
