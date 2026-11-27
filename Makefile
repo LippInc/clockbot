@@ -1,5 +1,5 @@
 # Common commands. Each target is one docker compose line, so they also work without make.
-.PHONY: up down eval eval-noop proof scoreboard test
+.PHONY: up down eval eval-noop proof scoreboard kill-drill test
 
 up:
 	docker compose up -d --build
@@ -27,6 +27,10 @@ proof:
 
 scoreboard:
 	docker compose --profile eval run --rm grader python -m harness.scoreboard /data/eval
+
+# Press kill at six chosen moments of real incidents and check that nothing ran after it
+kill-drill:
+	docker compose --profile eval run --rm grader python -m harness.kill_drill
 
 test:
 	python -m pytest -q
