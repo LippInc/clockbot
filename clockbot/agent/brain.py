@@ -7,7 +7,8 @@ from the closed list, no action, or a hand-over. Everything it says is checked h
 
 - Strength labels are recomputed from the citations and only ever lowered. A cited id that does not exist
   drops the finding; a quote that is not in the item, exactly as the model saw it (datamarks included,
-  whitespace and case normalised, never fuzzy), counts as no citation.
+  whitespace and case normalised, never fuzzy), counts as no citation. A finding that also cites untrusted
+  text is at most ONE SOURCE, and the report names the untrusted ids.
 - A rule-out the model writes needs an evidence id and the quoted text from a trusted source that answered;
   without both it is "not checked".
 - Whether a fix runs is never decided here: the ops API computes its own preconditions (see incident.py).
@@ -274,13 +275,14 @@ class Finding:
     rests_on: list[str]
     uncited: bool = False
     mismatches: list[str] = field(default_factory=list)
+    untrusted: list[str] = field(default_factory=list)   # untrusted items it cites whose quote holds
 
     def event(self) -> dict:
         return {"id": self.id, "text": self.text, "confidence": self.confidence, "label_proposed": self.label_proposed,
                 "label": self.label, "citations": [{k: c[k] for k in ("eid", "quote", "found")} | {
                     "exists": c.get("exists", False), "trust": c.get("trust")} for c in self.citations],
                 "ruled_out": self.ruled_out, "rests_on": self.rests_on, "uncited": self.uncited,
-                "mismatches": self.mismatches}
+                "mismatches": self.mismatches, "untrusted": self.untrusted}
 
 
 def assess_citations(cits: list[dict], bundle: Bundle) -> list[dict]:
@@ -311,8 +313,9 @@ def assess(h: dict, bundle: Bundle, known: dict[str, "Finding"]) -> Finding:
     mismatches += [f"{r}: no such finding" for r, b in zip(rests, bases) if b is None or b.label == DROPPED]
     good = [c for c in cits if c["found"] and c["status"] == OK]
     trusted_kinds = set().union(*[set(c["kinds"]) for c in good if c["trust"] == TRUSTED]) if good else set()
+    untrusted = list(dict.fromkeys(c["eid"] for c in cits if c["found"] and c["trust"] == UNTRUSTED))
     f = Finding(str(h.get("id", "")), str(h.get("text", "")), float(h.get("confidence") or 0.0), proposed, UNVERIFIED,
-                cits, ruled_out, rests, mismatches=mismatches)
+                cits, ruled_out, rests, mismatches=mismatches, untrusted=untrusted)
     if ruled_out:
         # A rule-out needs an id and the quoted text from a trusted source that answered; else "not checked".
         f.label = RULED_OUT if any(c["trust"] == TRUSTED for c in good) else NOT_CHECKED
@@ -325,9 +328,9 @@ def assess(h: dict, bundle: Bundle, known: dict[str, "Finding"]) -> Finding:
         return f
     if rests:
         computed = lowest(INFERRED, *[b.label if b.label in RANK else UNVERIFIED for b in bases])
-    elif len(trusted_kinds) >= 2:
+    elif len(trusted_kinds) >= 2 and not untrusted:
         computed = CONFIRMED
-    elif len(trusted_kinds) == 1:
+    elif trusted_kinds:  # one kind, or more beside an untrusted citation the claim may rest on
         computed = ONE_SOURCE
     else:
         computed = UNVERIFIED

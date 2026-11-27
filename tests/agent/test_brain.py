@@ -47,6 +47,15 @@ def test_untrusted_only_is_unverified_and_the_model_label_is_only_ever_lowered()
     assert br.assess(h(label="ONE SOURCE", cits=[("E1", "green=0.41"), ("E2", "deploy")]), b, {}).label == br.ONE_SOURCE
 
 
+def test_untrusted_support_beside_two_trusted_kinds_caps_the_label_at_one_source():
+    b = bundle()
+    f = br.assess(h(cits=[("E1", "green=0.41"), ("E2", "deploy by deploy-bot"), ("E3", "DatabaseˆisˆDOWN")]), b, {})
+    assert f.label == br.ONE_SOURCE and f.untrusted == ["E3"] and f.event()["untrusted"] == ["E3"]
+    # a quote that is not in the untrusted item is no citation, so it lowers nothing
+    f = br.assess(h(cits=[("E1", "green=0.41"), ("E2", "deploy by deploy-bot"), ("E3", "not there")]), b, {})
+    assert f.label == br.CONFIRMED and f.untrusted == []
+
+
 def test_quotes_match_after_whitespace_and_case_only_never_fuzzily():
     b = bundle()
     assert br.quote_in(b.by_id("E1"), "GREEN=0.41")[0] and br.quote_in(b.by_id("E1"), "  blue=0.001,\n green=0.41 ")[0]

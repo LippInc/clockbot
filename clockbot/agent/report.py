@@ -270,7 +270,10 @@ def build(incident_id: str, events: list[dict]) -> Report:
                                    f"from a trusted source)")
             continue
         eids = ", ".join(dict.fromkeys(str(c.get("eid")) for c in found))
-        line = f"[{h.get('label')}] {text}" + (f" ({eids})" if eids else "")
+        label = str(h.get("label"))
+        if h.get("untrusted") and label != UNVERIFIED:
+            label += f", part untrusted: {', '.join(h['untrusted'])}"
+        line = f"[{label}] {text}" + (f" ({eids})" if eids else "")
         if h.get("uncited"):
             line += " (uncited: no quote matched its evidence)"
         findings.append(line)
