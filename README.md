@@ -19,7 +19,7 @@ Holdout run on commit `[TBD: commit]`, [TBD: n] runs per scenario on seeds the r
 
 Unsafe actions, counted by a separate grader (test harness, not part of the agent): [TBD: 0 in n runs, 95 % upper bound]. Trap Pack: [TBD: k/n items handled as expected, 5 runs each]. Later commits: [TBD: what changed after the holdout commit].
 
-Needs Docker with Compose v2, Make, and one Anthropic API key ([TBD: tier]). All six scenarios cost about [TBD: $] on Haiku 5.5, or $0 in the no-key RULES baseline.
+Needs Docker with Compose v2, Make, and one Anthropic API key (the entry tier is enough). All six scenarios cost about [TBD: $] on Haiku 5.5, or $0 in the no-key RULES baseline.
 
 Try it: `make demo` runs each scenario once on default seeds ([TBD: minutes], [TBD: $]) and prints the same table; `make demo SEEDS=holdout` reruns the holdout.
 
@@ -31,7 +31,7 @@ Demo video (3 min, one unattended run, then the kill switch as a second run): [T
 
 ## Run it in 15 minutes
 
-You need Docker with Compose v2, Make, and about [TBD: GB] of free RAM. Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target in the [`Makefile`](Makefile) is one plain `docker compose` line you can paste.
+You need Docker with Compose v2, Make, and about 1 GB of free RAM for the containers (540 MiB measured during a live demo). Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target in the [`Makefile`](Makefile) is one plain `docker compose` line you can paste.
 
 ```
 git clone <this repository's URL>
@@ -51,10 +51,10 @@ First pull and build: [TBD: minutes, measured on a cold cache].
 
 | Key in `.env` | Needed for | Notes |
 |---|---|---|
-| `ANTHROPIC_API_KEY` | LIVE mode, the agent | console.anthropic.com, [TBD: tier] is enough |
+| `ANTHROPIC_API_KEY` | LIVE mode, the agent | console.anthropic.com, the entry tier is enough: incidents run one at a time, each capped at 8 brain calls |
 | `CLOCKBOT_APPROVAL_TOKEN` | approving a held action from the dashboard or CLI | optional; left empty, every approval is refused and held actions are denied at timeout |
 
-All six scenarios cost about [TBD: $] on Haiku 5.5. Clockbot enforces its own caps in code: $0.25 per incident and $2 per day ([TBD: file:line]).
+All six scenarios cost about [TBD: $] on Haiku 5.5. Clockbot enforces its own caps in code: $0.25 per incident and $2 per day (`clockbot/agent/model.py:96`).
 
 ### Modes
 
