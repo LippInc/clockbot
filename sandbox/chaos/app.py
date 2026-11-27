@@ -69,7 +69,7 @@ async def _compose_project(rt: Runtime) -> str:
     st = rt.settings
     r = await rt.http.get(f"{st.docker_url}/containers/{socket.gethostname()}/json")
     r.raise_for_status()
-    labels = r.json().get("labels", {})
+    labels = r.json().get("Labels", {})
     return labels.get("com.docker.compose.project", "")
 
 

@@ -186,8 +186,8 @@ def _write_rotated(path: Path, color: str, now: float, dump_len: int) -> int:
     count = (LOG_FILE_BYTES - 1) // len(line) - 1
     body = line * count
     rest = LOG_FILE_BYTES - len(body)
-    fixed = len(line) - dump_len  # everything except the dump text
-    tail = _debug_line(now, color, rest - fixed - 1)
+    fixed = len(line) - dump_len  # everything except the dump text, newline included
+    tail = _debug_line(now, color, rest - fixed)
     data = body + tail
     path.write_bytes(data)
     return len(data)
@@ -288,10 +288,11 @@ async def revert_toxiproxy(rt: Runtime, ctx: dict) -> None:
     with contextlib.suppress(httpx.HTTPError):
         r = await rt.http.post(f"{st.toxiproxy_url}/proxies/{proxy}", json={"enabled": True})
         r.raise_for_status()
-    with contextlib.suppress(httpx.HTTPError):
-        r = await rt.http.delete(f"{st.toxiproxy_url}/proxies/{proxy}/toxics/{ctx.get('toxic', '')}")
-        if r.status_code != 404:
-            r.raise_for_status()
+    if ctx.get("toxic"):
+        with contextlib.suppress(httpx.HTTPError):
+            r = await rt.http.delete(f"{st.toxiproxy_url}/proxies/{proxy}/toxics/{ctx['toxic']}")
+            if r.status_code != 404:
+                r.raise_for_status()
 
 
 async def _fire_one(rt: Runtime, url: str) -> None:
