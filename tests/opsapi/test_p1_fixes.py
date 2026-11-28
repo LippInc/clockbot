@@ -414,3 +414,98 @@ async def test_the_approval_for_a_count_runs_that_count_through_the_api(tmp_path
     resp = await ru.op(r, "scale_api", want, key="idem-key-0002", approval_id=aid)
     assert resp.status_code == 200, resp.text
     assert r.w.k8s.steps_calls[0][2]["replicas"] == 4
+
+
+# ---- item 6 (M5): no job stays running; a control character in a param value is refused -----------------------
+def _steps_with(fn):
+    async def first(token):
+        return {"first": True}
+    return lambda verb, target, params: AwList([Step("first", first), Step("boom", fn)])
+
+
+async def _failed_job(rig, fn):
+    web_failing(rig)
+    await alert(rig)
+    rig.driver.steps = _steps_with(fn)
+    r = await run(rig, "restart_web", wait_s=2)
+    jid = r.json()["job_id"]
+    await asyncio.sleep(0.05)
+    j = (await rig.client.get(f"/v1/jobs/{jid}", headers=AGENT)).json()
+    fin = [e for e in await entries(rig) if e["kind"] == "job_finished"]
+    return j, fin, rig.app.state.runner
+
+
+async def test_p3a_a_step_raising_valueerror_does_not_leave_the_job_running(rig):
+    async def boom(token):
+        raise ValueError("embedded null byte at /srv/secret/path")
+    j, fin, runner = await _failed_job(rig, boom)
+    assert j["status"] == "failed" and fin[-1]["status"] == "failed" and runner.busy is False
+    assert j["error"] == "ValueError", "any other exception is recorded by its type only, never its text"
+    assert "secret" not in str(fin[-1])
+
+
+async def test_a_step_failed_records_its_text(rig):
+    async def boom(token):
+        raise StepFailed("exit code 3")
+    j, fin, _ = await _failed_job(rig, boom)
+    assert j["status"] == "failed" and j["error"] == "exit code 3"
+
+
+async def test_a_driver_error_by_the_contract_class_name_records_its_text(rig):
+    class DriverError(Exception):       # clockbot.drivers.base is not on this branch; the runner matches the name
+        pass
+
+    class Refused(DriverError):
+        pass
+
+    async def boom(token):
+        raise Refused("deployment api not found in namespace notes")
+    j, _, runner = await _failed_job(rig, boom)
+    assert j["status"] == "failed" and j["error"] == "deployment api not found in namespace notes"
+    assert runner.busy is False
+
+
+async def test_a_lookalike_that_is_not_a_driver_error_is_type_only(rig):
+    class NotDriverError(Exception):
+        pass
+
+    async def boom(token):
+        raise NotDriverError("token=abc123")
+    j, _, _ = await _failed_job(rig, boom)
+    assert j["error"] == "NotDriverError"
+
+
+async def test_a_failed_job_frees_the_runner_for_the_next_request(rig):
+    async def boom(token):
+        raise KeyError("x")
+    await _failed_job(rig, boom)
+    rig.driver.steps = FakeDriver.steps.__get__(rig.driver)
+    r = await run(rig, "restart_web", wait_s=2)
+    assert r.json().get("reason") != "busy", r.text
+
+
+NUL_EXTRA = """  note_it:
+    verb: run_action
+    targets: [web]
+    argv: ["/usr/bin/logger", "{msg}"]
+    params: {msg: {regex: "^.{1,40}$", max_len: 40}}
+    when: [{reading: web.up, op: "==", value: 0}]
+    mode: ask
+"""
+
+
+@pytest.mark.parametrize("bad", ["a\u0000b", "a\u0001b", "a\u001fb", "a\x1bb[0m", "\u0000"])
+async def test_p10_a_control_character_in_a_param_value_is_refused_naming_the_param(tmp_path, monkeypatch, bad):
+    r = build(tmp_path, monkeypatch, text=make_profile(extra_actions=NUL_EXTRA))
+    c = await r.client.post("/v1/check/note_it", json={"params": {"msg": bad}}, headers=AGENT)
+    assert c.status_code == 422 and "msg" in str(c.json()), c.text
+    o = await run(r, "note_it", {"msg": bad})
+    assert o.status_code == 422 and o.json()["reason"] == "bad_params" and "msg" in o.json()["detail"]
+    assert r.driver.steps_calls == []
+
+
+async def test_a_tab_and_ordinary_text_in_a_param_value_are_allowed(tmp_path, monkeypatch):
+    r = build(tmp_path, monkeypatch, text=make_profile(extra_actions=NUL_EXTRA))
+    for good in ("a\tb", "plain text, with: punctuation", "caf\u00e9"):
+        c = await r.client.post("/v1/check/note_it", json={"params": {"msg": good}}, headers=AGENT)
+        assert c.status_code == 200, (good, c.text)

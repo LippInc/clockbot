@@ -30,6 +30,12 @@ class StepFailed(Exception):
     pass
 
 
+def _is_driver_error(exc: BaseException) -> bool:
+    """A `DriverError` of the drivers' shared base (contract section 6), matched by its class name: this module
+    must not import the drivers package."""
+    return any(c.__name__ == "DriverError" for c in type(exc).__mro__)
+
+
 class CancelToken:
     def __init__(self) -> None:
         self._ev = asyncio.Event()
@@ -96,7 +102,15 @@ class JobRunner:
         except (StepFailed, SourceError, httpx.HTTPError, OSError) as exc:
             state["status"] = "failed"
             state["error"] = str(exc)
+        except Exception as exc:
+            # A driver's own error carries text written for this (it names why and never holds a secret);
+            # anything else is recorded by its type only, so no stray text reaches the record.
+            state["status"] = "failed"
+            state["error"] = str(exc) if _is_driver_error(exc) else type(exc).__name__
         finally:
+            if state["status"] == "running":  # a job never stays running, whatever ended it
+                state["status"] = "failed"
+                state.setdefault("error", "the job ended unexpectedly")
             self.log.append("job_finished", job_id=job_id, op=op, params=params, status=state["status"],
                             cancelled_steps=list(state["pending"]) if state["status"] == "cancelled" else [],
                             error=state.get("error"))

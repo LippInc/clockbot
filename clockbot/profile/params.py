@@ -16,6 +16,8 @@ def value_problem(name: str, spec: Param, value: object, show_value: bool = Fals
     only when the caller says so (the loader does, for a value the owner wrote)."""
     if not isinstance(value, str):
         return f"param `{name}` must be a string"
+    if any(ord(ch) < 32 and ch != "\t" for ch in value):
+        return f"param `{name}` holds a control character (NUL or another C0 character; only tab is allowed)"
     what = f"param `{name}` {echo(value)}" if show_value else f"param `{name}`"
     if spec.enum is not None:
         if value in spec.enum:

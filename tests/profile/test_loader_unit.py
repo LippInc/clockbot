@@ -1289,3 +1289,12 @@ def test_a_bad_prometheus_block_does_not_also_say_it_is_missing(tmp_path):
 
 def test_prometheus_is_a_top_level_key_and_the_sample_declares_it():
     assert load(EXAMPLES / "clockbot.yaml").prometheus is not None
+
+
+def test_check_request_refuses_a_control_character_except_tab_naming_the_param(acts):
+    for bad in ("a\u0000b", "a\u0001", "\u001f", "x\u001b[0m"):
+        r = cr(acts, "free", {"flag": "a", "n": bad})
+        assert any("`n`" in x and "control character" in x for x in r), (bad, r)
+        assert not any(bad in x for x in r), "a reason never repeats the request's value"
+    assert cr(acts, "free", {"flag": "b", "n": "a\tb"}) == [] or all("control character" not in x
+                                                                    for x in cr(acts, "free", {"flag": "b", "n": "a\tb"}))
