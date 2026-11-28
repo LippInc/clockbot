@@ -96,7 +96,7 @@ class TestHungSyncDrivers:
             await http.aclose()
             server.close()
         assert up.value == 1 and latency.state == OK, (up, latency)
-        assert grown <= runtime_mod.POOL_WORKERS + 2, f"{grown} threads grew for 40 hung drivers"
+        assert grown <= 40 + 2, f"{grown} threads grew for 40 hung drivers (one per source, no more)"
 
     async def test_one_call_in_flight_per_source_and_the_rest_read_busy(self, monkeypatch):
         """Known-bad: a new thread for every poll of a source whose last call is still running."""

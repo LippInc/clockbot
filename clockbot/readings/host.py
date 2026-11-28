@@ -47,6 +47,21 @@ def _builtin_disks(profile) -> list[tuple[str, bool]]:
     return out
 
 
+def _compress_folders(action) -> list[str]:
+    """The folder of each target of a compress_logs action, exactly as the loader stored it: the
+    action's `folder` is one path or a map {target: path} (z11), so each target is asked
+    (`folder_for`); a target the map does not name has none. Never stripped or re-read here, so the
+    disk reading is named by the value the triggers ask for. A schema without `folder_for` has a
+    plain string `folder`."""
+    if action.verb != "compress_logs":
+        return []
+    folder_for = getattr(action, "folder_for", None)
+    if folder_for is not None and getattr(action, "targets", None):
+        return [f for f in map(folder_for, action.targets) if f]
+    folder = getattr(action, "folder", None)
+    return [folder] if isinstance(folder, str) and folder else []
+
+
 def kit_disk_paths(profile) -> list[str]:
     """The builtin source's `{path, from: kit}` disks, in file order."""
     return [path for path, kit in _builtin_disks(profile) if kit]
@@ -66,8 +81,9 @@ def declared_disk_paths(profile) -> list[str]:
         if m and m.group(1) not in out:
             out.append(m.group(1))
     for action in profile.actions.values():
-        if action.verb == "compress_logs" and action.folder and action.folder not in out:
-            out.append(action.folder)
+        for folder in _compress_folders(action):
+            if folder not in out:
+                out.append(folder)
     for path, kit in _builtin_disks(profile):
         if not kit and path not in out:
             out.append(path)

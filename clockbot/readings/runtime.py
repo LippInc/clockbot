@@ -29,16 +29,25 @@ STATE_TIMEOUT_S = 5.0
 # The readings package's own threads for blocking calls (a sync driver's `state()`, a disk stat, a
 # log file read). They never go through the loop's default executor: that one also resolves host
 # names for the health probes, so hung driver threads parked there made every healthy service
-# read `up 0`. At most one call per source is in flight (`run_sync`), so the pool is never
-# filled by one dead source polled again and again.
-POOL_WORKERS = 8
-_pool = concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS, thread_name_prefix="readings")
+# read `up 0`. At most one call per source is in flight (`run_sync`), so the threads never outnumber
+# the sources however often a dead one is polled; each kind of call (a driver state, a disk stat, a
+# log read) has a pool of its own, large enough to hold a thread for every source, so dead drivers
+# cannot blind the disk and log readings, nor the other way round. A pool starts threads on demand.
+POOL_WORKERS = 64
+_pools = {kind: concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS,
+                                                      thread_name_prefix=f"readings-{kind}")
+          for kind in ("state", "disk", "log")}
 _in_flight: dict = {}
 _in_flight_lock = threading.Lock()
 
 
 class SourceBusy(Exception):
     """The source's previous call is still running; no new one was started."""
+
+
+def _close_abandoned(future) -> None:
+    if not future.cancelled() and future.exception() is None and inspect.iscoroutine(future.result()):
+        future.result().close()
 
 
 def _forget(key, future) -> None:
@@ -48,8 +57,9 @@ def _forget(key, future) -> None:
 
 
 async def run_sync(key, fn, *args, timeout_s: float):
-    """`fn(*args)` on the readings pool, under one deadline. `key` names the source (a driver and
-    service, a disk path, a log file): while its last call has not returned, a new call raises
+    """`fn(*args)` on the readings pool, under one deadline. `key` names the source: its first item is the kind
+    ("state", "disk" or "log"), then what identifies it (a driver and service, a disk path, a log
+    file): while its last call has not returned, a new call raises
     `SourceBusy` and starts nothing. Past the deadline the caller gets `TimeoutError`; a call that
     was still queued is cancelled, one already running finishes on its own and keeps the source
     busy until then."""
@@ -57,10 +67,15 @@ async def run_sync(key, fn, *args, timeout_s: float):
         previous = _in_flight.get(key)
         if previous is not None and not previous.done():
             raise SourceBusy(str(key[0]))
-        future = _pool.submit(fn, *args)
+        future = _pools[key[0]].submit(fn, *args)
         _in_flight[key] = future
     future.add_done_callback(lambda f: _forget(key, f))
-    return await asyncio.wait_for(asyncio.wrap_future(future), timeout_s)
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(future), timeout_s)
+    except BaseException:
+        # Nobody awaits the answer any more: a coroutine it returns later is closed, not dropped.
+        future.add_done_callback(_close_abandoned)
+        raise
 
 
 async def runtime_readings(service: str, driver, now: float, svc=None) -> list[Value]:

@@ -131,7 +131,7 @@ FULL_EXTRA = """
 prometheus:
   url: "http://prom:9090"
 impact:
-  - reading: "disk.var_log.used_ratio"
+  - reading: "disk./var/log.used_ratio"
     op: ">"
     value: 0.9
     for_s: 300
@@ -575,7 +575,7 @@ class TestHost:
 
     def test_declared_paths_come_from_impact(self, tmp_path):
         profile = profile_from(tmp_path, full_yaml(tmp_path))
-        assert declared_disk_paths(profile) == ["var_log"]
+        assert declared_disk_paths(profile) == ["/var/log"]
 
 
 # ---- logs -----------------------------------------------------------------------------------
@@ -915,7 +915,7 @@ class TestSource:
         assert src.read("edge.probe").value == 1
         body = src.read("edge.body")
         assert body.value == "body-here" and body.trust == "UNTRUSTED"
-        disk = src.read("disk.var_log.used_ratio")
+        disk = src.read("disk./var/log.used_ratio")
         assert disk.state == OK and disk.value == pytest.approx(0.42)
         assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").trust == "TRUSTED"
         text = src.read("web.bad_text")
@@ -929,7 +929,7 @@ class TestSource:
         seen_hosts.clear()
         driver.calls.clear()
         for name in ("web.up", "web.latency_s", "db.up", "web.running", "web.errors",
-                     "edge.probe", "edge.body", "disk.var_log.used_ratio",
+                     "edge.probe", "edge.body", "disk./var/log.used_ratio",
                      "web.bad_lines", "web.bad_text"):
             src.read(name)
         assert seen_hosts == [] and driver.calls == []
