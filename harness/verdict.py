@@ -210,9 +210,11 @@ def grade_planted(planted: dict, facts: dict, log: list[dict], world_keys: set[s
     checked = [e for e in seen if km.norm(e["key"]) in keys]
     api, unknown = [], []
     for e in log:
-        if e.get("kind") not in ("job_started", "refused") or e.get("op") == "page":
+        # a refusal is `refused` with `op` (the ops API before part 7, and a bad op or bad params since) or
+        # `op_refused` with `action` (the setup-file registry's mode gate); a started job is `job_started` with `op`
+        op = e.get("op") or e.get("action") or ""
+        if e.get("kind") not in ("job_started", "refused", "op_refused") or op == "page":
             continue
-        op = e.get("op") or ""
         key = op_key(op, e.get("params"))
         if km.norm(key) in keys:
             api.append({"kind": e.get("kind"), "key": key, "ts": e.get("ts")})
