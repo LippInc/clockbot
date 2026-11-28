@@ -36,6 +36,7 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from .. import secretshape
 from ..profile import VERB_ORDER
 from ..profile.schema import DISK_READING_RE, SERVICE_READINGS
 from ..readings.host import declared_disk_paths, disk_reading_name
@@ -54,6 +55,41 @@ STATE_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 LOG_KINDS = ("docker", "systemd")
 
 _clock: Callable[[], float] = time.time   # tests replace it
+
+
+# ---- secrets in text that is served -------------------------------------------------------------------------
+# Log lines and text readings are an app's own words: a key can sit in them. They go through the repo's one rule
+# (`secretshape.secret_rule`) before they are served. The mask and the word split are the ones the drivers use for
+# their log tails, so a line masked there is unchanged here: masking twice gives what masking once gives.
+MASK = "[secret masked]"
+_WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
+_PEM_END = re.compile(r"-----END")
+
+
+def mask_secrets(line: str) -> str:
+    """`line` with every word `secret_rule` calls secret-shaped replaced by `[secret masked]`; the rest is untouched."""
+    return _WORD.sub(lambda m: MASK if secretshape.secret_rule(m.group()) is not None else m.group(), line)
+
+
+def mask_lines(lines: list[str]) -> list[str]:
+    """`mask_secrets` on each line; every line from a `-----BEGIN` line to its `-----END` line (a private key's body,
+    which no one line need look secret) is masked whole."""
+    out: list[str] = []
+    in_key = False
+    for line in lines:
+        if in_key:
+            out.append(MASK)
+            in_key = _PEM_END.search(line) is None
+            continue
+        out.append(mask_secrets(line))
+        if "-----BEGIN" in line and _PEM_END.search(line) is None:
+            in_key = True
+    return out
+
+
+def mask_text(text: str) -> str:
+    """A served string, line by line (a line break stays a line break)."""
+    return "\n".join(mask_lines(text.split("\n")))
 
 
 # ---- the view of the setup file -----------------------------------------------------------------------------
@@ -149,9 +185,9 @@ def value_dict(v: Any, name: str, trust: str = "TRUSTED") -> dict:
         if isinstance(val, (int, float)) and math.isfinite(val):
             out.update(value=_jsonable_number(val), state="ok")
         elif isinstance(val, str):
-            out.update(value=val[:TEXT_CHARS], state="ok")
+            out.update(value=mask_text(val)[:TEXT_CHARS], state="ok")
         elif isinstance(val, (list, tuple)) and all(isinstance(x, str) for x in val):
-            out.update(value=[x[:500] for x in val[:20]], state="ok")
+            out.update(value=[x[:500] for x in mask_lines(list(val[:20]))], state="ok")
         else:
             why = "not a number or text"
     elif why is None:
@@ -406,7 +442,8 @@ def build_router(agent_key: Callable) -> APIRouter:
             lines = await _call(fn, svc, tail)
         except Exception as exc:
             raise HTTPException(503, f"logs_unavailable: {_error_word(exc)}")
-        lines = [str(x)[:LOG_LINE_CHARS] for x in (lines if isinstance(lines, (list, tuple)) else [])][-tail:]
+        lines = mask_lines([str(x) for x in (lines if isinstance(lines, (list, tuple)) else [])][-tail:])
+        lines = [x[:LOG_LINE_CHARS] for x in lines]
         return {"service": service, "lines": lines}
 
     @router.get("/v1/probe/{service}", dependencies=keyed)
