@@ -6,7 +6,7 @@ import threading
 
 import pytest
 
-from clockbot.opsapi.preconditions import MET, NOT_MET
+from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET  # N2: NOT_CHECKED
 from clockbot.profile.schema import Service
 from tests.opsapi import test_registry_unit as ru
 from tests.opsapi.test_profile_ops import AGENT, AwList, alert, build, run, states, web_failing
@@ -129,7 +129,7 @@ async def test_compress_logs_is_not_met_when_the_disk_is_under_the_ratio_or_unre
     assert checks["folder_disk_over_ratio"].state == NOT_MET
     w.readings.values.pop("disk./var/log/notes.used_ratio")
     checks, _ = await w.prepare("squeeze")
-    assert checks["folder_disk_over_ratio"].state == NOT_MET and "not checked" in checks["folder_disk_over_ratio"].detail
+    assert checks["folder_disk_over_ratio"].state == NOT_CHECKED and "not checked" in checks["folder_disk_over_ratio"].detail  # N2: unread reads not_checked, still blocks
 
 
 # ---- item 9: a page-verb action through /v1/ops is refused with a page_action check -----------------------------

@@ -289,14 +289,14 @@ async def test_restart_with_a_dead_reading_says_not_checked_and_never_met(tmp_pa
         w.readings.dead.add(name.replace("__", "."))
         checks, _ = await w.prepare("restart_api")
         blocked = "not_crash_looping" if name.startswith("api") else "dependencies_healthy"
-        assert checks[blocked].state == NOT_MET and "not checked" in checks[blocked].detail, name
+        assert checks[blocked].state == NOT_CHECKED and "not checked" in checks[blocked].detail, name  # N2: dead reads not_checked
         w.readings.dead.clear()
     # a dead trigger source alone is also not met, and says so
     healthy(w)
     for n in ("api.up", "api.memory_ratio", "api.oom"):
         w.readings.dead.add(n)
     checks, _ = await w.prepare("restart_api")
-    assert checks["trigger"].state == NOT_MET and "not checked" in checks["trigger"].detail
+    assert checks["trigger"].state == NOT_CHECKED and "not checked" in checks["trigger"].detail  # N2: not_checked, still blocks
 
 
 async def test_restart_trusts_only_trusted_readings(tmp_path):
@@ -305,7 +305,7 @@ async def test_restart_trusts_only_trusted_readings(tmp_path):
     w.set(api__up=0)
     w.readings.untrusted.add("api.up")
     checks, _ = await w.prepare("restart_api")
-    assert checks["trigger"].state == NOT_MET, "an untrusted 'down' reading is not a trigger"
+    assert checks["trigger"].state == NOT_CHECKED, "an untrusted 'down' reading is not a trigger"  # N2: not_checked, still blocks
 
 
 async def test_a_driver_that_cannot_report_its_state_or_resolve_blocks_the_run(tmp_path):
@@ -314,7 +314,7 @@ async def test_a_driver_that_cannot_report_its_state_or_resolve_blocks_the_run(t
     w.set(api__up=0)
     w.k8s.state_raises = True
     checks, _ = await w.prepare("restart_api")
-    assert checks["platform_idle"].state == NOT_MET and "not checked" in checks["platform_idle"].detail
+    assert checks["platform_idle"].state == NOT_CHECKED and "not checked" in checks["platform_idle"].detail  # N2: not_checked, still blocks
     w.k8s.state_raises = False
     w.k8s.fail_resolve = True
     checks, _ = await w.prepare("restart_api")
@@ -376,11 +376,11 @@ async def test_rollback_a_key_the_driver_left_out_reads_not_checked_never_met(tm
     del w.k8s.state_map["api"][key]
     checks, _ = await w.prepare("rollback_api")
     assert [n for n, c in checks.items() if c.state != MET] == [blocked]
-    assert checks[blocked].state == NOT_MET and "not checked" in checks[blocked].detail
+    assert checks[blocked].state == NOT_CHECKED and "not checked" in checks[blocked].detail  # N2: not_checked, still blocks
     w.k8s.state_raises = True  # no state at all
     checks, _ = await w.prepare("rollback_api")
-    assert all(checks[n].state == NOT_MET for n in ("deploy_in_window", "previous_live_long_enough",
-                                                      "previous_release_pinned", "previous_release_available"))
+    assert all(checks[n].state == NOT_CHECKED for n in ("deploy_in_window", "previous_live_long_enough",
+                                                      "previous_release_pinned", "previous_release_available"))  # N2: no state reads not_checked
 
 
 async def test_rollback_wants_the_service_healthy_before_the_release_where_samples_reach_back(tmp_path):
@@ -420,7 +420,7 @@ async def test_scale_needs_saturation_and_room_and_asks_the_driver_for_the_reque
     assert checks["room_to_scale"].state == NOT_MET, "the target is the count it already has"
     w.k8s.state_map["api"] = {}
     checks, _ = await w.prepare_raw("scale_api", {"replicas": "3"})
-    assert checks["room_to_scale"].state == NOT_MET and "not checked" in checks["room_to_scale"].detail
+    assert checks["room_to_scale"].state == NOT_CHECKED and "not checked" in checks["room_to_scale"].detail  # N2: not_checked, still blocks
     w.k8s.state_map["api"] = {"replicas": 2}
     w.set(api__memory_ratio=0.5)
     checks, _ = await w.prepare_raw("scale_api", {"replicas": "3"})
@@ -456,14 +456,14 @@ async def test_a_when_line_on_an_untrusted_or_dead_reading_is_not_met(tmp_path):
     w.set(db__up=1)
     w.readings.untrusted.add("db.up")
     checks, _ = await w.prepare("flip_back")
-    assert [c for n, c in checks.items() if n.startswith("when")][0].state == NOT_MET
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == NOT_CHECKED  # N2: an untrusted reading reads not_checked
     w.readings.untrusted.clear()
     checks, _ = await w.prepare("flip_back")
     assert [c for n, c in checks.items() if n.startswith("when")][0].state == MET
     w.readings.dead.add("db.up")
     checks, _ = await w.prepare("flip_back")
     when = [c for n, c in checks.items() if n.startswith("when")][0]
-    assert when.state == NOT_MET and "not checked" in when.detail
+    assert when.state == NOT_CHECKED and "not checked" in when.detail  # N2: not_checked, still blocks
 
 
 async def test_params_fill_only_a_whole_token_and_only_from_the_checked_value(tmp_path):
@@ -495,7 +495,7 @@ async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path):
     w.set(**{"disk./var/log/notes.used_ratio": 0.95})
     w.readings.dead.add("disk./var/log/notes.used_ratio")
     checks, _ = await w.prepare("squeeze")
-    assert checks["folder_disk_over_ratio"].state == NOT_MET and "not checked" in checks["folder_disk_over_ratio"].detail
+    assert checks["folder_disk_over_ratio"].state == NOT_CHECKED and "not checked" in checks["folder_disk_over_ratio"].detail  # N2: not_checked, still blocks
 
 
 # ---- the registry and the gate ------------------------------------------------------------------------------
