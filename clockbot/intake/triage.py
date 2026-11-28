@@ -501,7 +501,7 @@ def _phrases(sid: str, aka=()) -> list[str]:
     return list(dict.fromkeys(p.strip().lower() for p in out if p and p.strip()))
 
 
-# A service id is one word: "shop-blue" is never also "shop". The same rule the name test uses for identifiers.
+# A service id is one word: "web-2" is never also "web". The same rule the name test uses for identifiers.
 _WORD_L, _WORD_R = r"(?<![\w-])(?:", r")(?![\w-])"
 
 
@@ -740,17 +740,18 @@ class RulesClassifier:
                 if v is not None and not _real_time(v):
                     t.broken.append(Broken(f"{loc}.{key}", f"alerts[{i}] {key} {clean(v, 60)!r} is not a real time"))
             if isinstance(name, str) and name in (self.known.get("alerts") or []):
-                svc = self._alert_service(labels)
+                svc = self._alert_service(a)
                 t.claims.append(Claim(svc, loc, clean(f"alert {name} {status}", 120),
                                       live=(status == "firing" or top_status == "firing")))
             elif isinstance(name, str) and name.strip():
                 t.elsewhere.append(Claim("an alert Clockbot does not ship", loc, clean(name, 80), status == "firing"))
 
-    def _alert_service(self, labels) -> str:
-        """Which of our services an outside alert payload is about: the `service` its labels name when that is a
-        service the app declares, else the app's only service, else the app as a whole."""
+    def _alert_service(self, alert: dict) -> str:
+        """Which of our services an outside alert payload is about: the alert's own top-level `service` when that
+        is a service the app declares (labels are never read for it), else the app's only service, else the app as
+        a whole."""
         services = self.known.get("services") or {}
-        named = labels.get("service") if isinstance(labels, dict) else None
+        named = alert.get("service")
         if isinstance(named, str) and named in services:
             return named
         if len(services) == 1:
