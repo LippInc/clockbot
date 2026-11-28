@@ -118,6 +118,7 @@ The fault injector and the grader. On `front`, `appnet` and `dockchaos`; never o
 - `GET /scenarios`, `POST /break/<scenario> {"seed", "params"}`, `POST /reset`, `GET /truth/<run_id>`, `GET /runs`.
 - Faults: `bad-deploy` (v2 with `v2_error_rate`, deployed by `deploy-bot`), `disk-fill` (`log_level` debug set by a developer, plus old rotated logs), `memory-leak` (`leak_kb_per_request` and a prefill), `payments-down` (proxy disabled), `false-alarm` (a burst of scanner 404s), `payments-slow` (a latency toxic). Three fault variants sit apart from the six (`GET /scenarios` lists them under `variants`; see `docs/variants.md`): `orders-db-pool`, `profiler-dump` (a `dump_file` inject step writes an incompressible file into shop-blue's log folder) and `deploy-and-slow-payments`. Reset and expiry clear them like the six.
 - Each break writes a ground-truth record to `/truth/<run_id>.json`, from the scenario templates in `sandbox/chaos/templates.yaml`.
+- `POST /reset?keep_ops=1`: every reset step except the ops API reset, so the ops API and the agent keep their memory (job log and budgets, incidents, the repeat-page backstop). The unattended shift (`harness/shift.py`, `make shift`) uses it between faults; any other `keep_ops` value is refused with 400.
 
 ## ops API (`clockbot/opsapi/`, port 7000) and agent (`clockbot/agent/`, port 7100)
 
