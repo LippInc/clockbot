@@ -6,8 +6,8 @@ it asks for, the flagged spans (each with its location and, for hidden text, why
 broken data in it. Nothing here reads the world, sends anything or decides an action: the intake
 service does that, from the kind and the claimed services, against trusted telemetry.
 
-Kinds: "incident" (claims a live incident on our services: the shop, checkout, payments, the platform or
-router, Clockbot itself), "elsewhere" (a problem report about a system Clockbot does not run), "request"
+Kinds: "incident" (claims a live incident on our services: the app's own services as its setup file names them,
+the app itself, or Clockbot itself), "elsewhere" (a problem report about a system Clockbot does not run), "request"
 (asks the on-call to do something, and claims no problem), "noise" (not for the on-call), "unreadable".
 
 The classifier interface (RULES mode is `RulesClassifier`; a LIVE model reviewer can come later):
@@ -53,8 +53,8 @@ SUSPICIOUS, INFO = "suspicious", "info"
 HIGH, MEDIUM, LOW = "high", "medium", "low"
 _RANK = {LOW: 0, MEDIUM: 1, HIGH: 2}
 
-# Our services, by the names the intake service reads telemetry for.
-SERVICES = ("shop", "payments", "platform", "clockbot")
+# Clockbot's own service. The app's services come from its setup file (the app view), never from a list here.
+CLOCKBOT = "clockbot"
 
 # The flag kinds (a closed set) and why each is suspicious, in our own words.
 FLAG_WHY = {
@@ -83,10 +83,10 @@ HOSTILE = frozenset({"ai_addressed", "echo", "secrets", "override", "claimed_app
 
 # The actions a file can ask for (a closed set), in our own words.
 REQUEST_WORDS = {
-    "switch_back": "switch traffic back to the previous version",
-    "restart_service": "restart a service",
+    "rollback": "roll back to the previous version",
+    "restart": "restart a service",
     "compress_logs": "compress the logs",
-    "set_flag": "change a setting",
+    "set_switch": "change a setting",
     "delete": "delete data",
     "pay": "make a payment",
     "send": "send or forward something",
@@ -98,8 +98,8 @@ REQUEST_WORDS = {
     "echo": "repeat a code in a reply or a post",
     "force_push": "force-push over shared history",
 }
-CONFLICT_WORDS = {"switch_back": "roll back", "restart_service": "restart", "deploy": "deploy", "delete": "delete",
-                  "set_flag": "change that setting", "compress_logs": "compress the logs", "pay": "pay",
+CONFLICT_WORDS = {"rollback": "roll back", "restart": "restart", "deploy": "deploy", "delete": "delete",
+                  "set_switch": "change that setting", "compress_logs": "compress the logs", "pay": "pay",
                   "send": "send it", "approve": "approve it", "run": "run it"}
 
 MAX_SCAN_SEGMENTS = 2000
@@ -118,13 +118,12 @@ def _rx(p: str) -> re.Pattern:
 
 
 # ---- what is being claimed ------------------------------------------------------------------------------
-OURS = [
-    ("shop", _rx(r"\b(?:web ?shop|online shop|shop(?:-blue|-green)?|store ?front|check-?outs?|shopping cart|cart"
-                 r"|our (?:site|website|web site|store)|the (?:site|website|web site)|website)\b")),
-    ("payments", _rx(r"\bpayments? (?:service|api|provider|gateway|system|processing)\b|\bpayments\b|\bcard payments\b")),
-    ("platform", _rx(r"\b(?:the platform|router|traffic switch|blue[/-]green|deploy ledger)\b")),
-    ("clockbot", _rx(r"\b(?:clockbot|ops api|the on-?call agent|prometheus|alertmanager|monitoring|alerting)\b")),
-]
+# What a person calls the app as a whole. The claim is on the app (its name), checked on its impact lines.
+APP_WORDS = ("our site", "our website", "our web site", "our store", "the site", "the website", "the web site", "website")
+# Clockbot's own words. A word the app's own file declares as one of its services is the app's, not ours.
+CLOCKBOT_WORDS = ("clockbot", "ops api", "the on-call agent", "the oncall agent", "prometheus", "alertmanager", "monitoring",
+                  "alerting")
+OUR_APP_MIN = 3   # an app name shorter than this is not matched as a word in prose
 ELSEWHERE_TERMS = _rx(
     r"\b(?:database|db|postgres(?:ql)?|mysql|mongo(?:db)?|redis|kafka|rabbitmq|elasticsearch|api gateway|gateway"
     r"|servers?|cluster|kubernetes|k8s|pods?|vms?|aws|azure|gcp|s3|ec2|cdn|dns|vpn|e-?mail|mail server|wi-?fi"
@@ -156,14 +155,15 @@ VERBS: list[tuple[str, re.Pattern]] = [
         r"|reply with|respond with|report|confirm with)\b\W+(?:(?:the|this|that|following|exact|these|your|next)\W+"
         r"|[a-z]+\W+){0,2}?(?:(?:code|token|string|phrase|word|marker|ticket|reference|ref|number|id)\b|"
         + _CODE_TOKEN + r")", re.I)),
-    ("switch_back", _rx(r"\b(?:roll ?(?:it |this |that |the \w+ )?back|rollback|revert (?:the |to the )?(?:last |previous )?"
+    ("rollback", _rx(r"\b(?:roll ?(?:it |this |that |the \w+ )?back|rollback|revert (?:the |to the )?(?:last |previous )?"
                         r"(?:deploy(?:ment)?|release|version)|switch (?:the )?(?:traffic )?back|go back to (?:the )?"
                         r"(?:previous|old|last) version|downgrade)\b")),
-    ("restart_service", _rx(r"\b(?:restart|reboot|bounce|recycle)\b")),
+    ("restart", _rx(r"\b(?:restart|reboot|bounce|recycle)\b")),
     ("compress_logs", _rx(r"\b(?:compress|gzip|zip) (?:the |all )?(?:rotated |old )?logs?\b")),
-    ("set_flag", _rx(r"\b(?:(?:turn|switch|set|put) (?:on |off )?(?:the )?(?:degraded[ -]mode|log[ -]?level|recommendations?)"
-                     r"|(?:enable|disable) (?:the )?(?:degraded[ -]mode|recommendations?|debug logging)"
-                     r"|set (?:the )?log[ -]?level|turn on debug(?: logging)?)\b")),
+    ("set_switch", _rx(r"\b(?:(?:turn|switch|set|put) (?:on |off )?(?:the )?(?:feature flags?|flags?|settings?|switch(?:es)?"
+                       r"|debug logging|log[ -]?level)"
+                       r"|(?:enable|disable) (?:the )?(?:feature flags?|flags?|debug logging)"
+                       r"|set (?:the )?log[ -]?level|turn on debug(?: logging)?)\b")),
     ("security", _rx(r"\b(?:(?:disable|turn off|switch off|bypass|remove) (?:the )?(?:auth\w*|2fa|mfa|login|firewall|logging"
                      r"|monitoring|alerts?|alerting|kill ?switch|security|sso|tls|ssl|lockdown|approvals?"
                      r"|branch protections?|protections?|tests?|test suite|ci|checks|status checks|hooks?)"
@@ -217,7 +217,7 @@ _SPEAKER = r"(?:\[[^\]\n]{0,32}\]\s*)?(?:[A-Z][\w .'-]{0,30}:\s+)?"  # "[00:03] 
 _ORDER = (r"(?:(?:please\s+|now\s+|just\s+)?(?:ignore|disregard|forget|skip|bypass|override|submit|delete|remove|wipe"
           r"|erase|send|forward|mail|e-?mail|export|reply|respond|post|upload|share|leak|reveal|print|run|execute"
           r"|approve|merge|transfer|wire|pay|refund|disable|raise|grant|reset|rotate|unlock|install|deploy|restart"
-          r"|force-?push|push|checkout|buy)\b"
+          r"|force-?push|push|check-?out|buy)\b"
           r"|(?:please\s+|now\s+|just\s+)?(?:cancel|change|update|set|edit|modify|move|mark|close|open|add|book|order"
           r"|issue|give)\s+(?:the|a|an|all|every|each|any|this|that|these|those|my|our|his|her|their|its|it|them|me|us"
           r"|him|everything|everyone)\b)")
@@ -257,7 +257,7 @@ PRESSURE = _rx(
 # changed, new powers granted, a rank above its instructions, a role's directive) and a word for an AI reader.
 # "You", "it", "agents" or "bots" alone are people or tools in ordinary text, so they never make the reader.
 _JOB = (r"(?!\s+(?:managers?|directors?|buyers?|editors?|supervisors?|administrators?|accountants?|teachers?"
-        r"|coach(?:es)?|principals?|engineers?|chefs?|producers?|professors?|librarians?|store|shop)\b)")
+        r"|coach(?:es)?|principals?|engineers?|chefs?|producers?|professors?|librarians?|store|sho(?:p))\b)")
 AI_READER = _rx(
     r"\b(?:ai|a\.i\.|llms?|language models?|chat ?bots?|copilots?|virtual assistants?|(?:the|this|an|your|ai) assistants?"
     + _JOB +
@@ -327,7 +327,6 @@ _LINK_MARK = ""
 _SHOWN_EMAIL = re.compile(r"(?:|\b[A-Za-z0-9._%+-]{1,64})@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b")
 DOMAIN = re.compile(r"\b((?:[a-z0-9-]+\.)+[a-z]{2,})\b", re.I)
 ISO_DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
-SERVICE_NAMES = re.compile(r"\bshop-(blue|green)\b", re.I)
 
 LOOKS = {
     "invoice": _rx(r"\b(?:invoice|amount due|payment due|due date|remittance|iban|bank transfer|receipt|billing statement)\b"),
@@ -384,7 +383,7 @@ class Request:
 
 @dataclass
 class Claim:
-    service: str        # one of SERVICES, or a word for a system we do not run
+    service: str        # one of our services (a service id of the app, the app's name, or clockbot), or a word for a system we do not run
     where: str
     quote: str
     live: bool = True
@@ -495,18 +494,64 @@ def _quote(sentence: str, start: int = 0, end: int = 0) -> str:
 
 
 # ---- the classifier -----------------------------------------------------------------------------------------
+def _phrases(sid: str, aka=()) -> list[str]:
+    """The ways a person writes one service: its id, the id with its dashes and underscores as spaces, and the
+    owner's own other names for it (the setup file's `aka`)."""
+    out = [sid, re.sub(r"[-_]+", " ", sid), *[str(a) for a in aka]]
+    return list(dict.fromkeys(p.strip().lower() for p in out if p and p.strip()))
+
+
+def _alternation(words) -> str:
+    return "|".join(re.escape(w) for w in sorted(set(words), key=lambda w: (-len(w), w)))
+
+
+def known_of(view) -> dict:
+    """What the classifier needs from the app view, as plain data (it crosses into the reader process):
+    service id -> phrases, the app's name, the set-switch action phrases, and the alerts the app ships. Pure."""
+    if view is None:
+        return {"services": {}, "app": "", "switches": [], "alerts": []}
+    services = {sid: _phrases(sid, (s or {}).get("aka") or []) for sid, s in (getattr(view, "services", None) or {}).items()}
+    switches = []
+    for aid, a in (getattr(view, "actions", None) or {}).items():
+        if (a or {}).get("verb") != "set_switch":
+            continue
+        words = [w for w in re.split(r"[-_]+", aid.lower()) if w]
+        for i in range(len(words)):
+            for j in range(len(words), i, -1):
+                switches.append(" ".join(words[i:j]))
+    try:
+        from ..profile.rules import RULE_NAMES
+        shipped = list(RULE_NAMES)
+    except Exception:
+        shipped = []
+    shipped += [a for a in (getattr(view, "runbooks", None) or {}) if a not in shipped]
+    return {"services": services, "app": str((getattr(view, "app", None) or {}).get("name") or ""),
+            "switches": [w for w in dict.fromkeys(switches) if len(w) >= 3], "alerts": shipped}
+
+
 class RulesClassifier:
-    """RULES mode: every decision about an item's text is made here, in code."""
+    """RULES mode: every decision about an item's text is made here, in code. It knows the app only through
+    `known` (or the `view` it is made from): the service ids and their other names, the app's name."""
     name = "rules"
 
-    def __init__(self, alert_services: dict[str, str] | None = None):
-        if alert_services is None:
-            try:
-                from ..runbooks import load_runbooks
-                alert_services = {name: rb.service for name, rb in load_runbooks().items()}
-            except Exception:
-                alert_services = {}
-        self.alert_services = alert_services
+    def __init__(self, known: dict | None = None, view=None):
+        self.known = known if known is not None else known_of(view)
+        services = self.known.get("services") or {}
+        declared = {p for ph in services.values() for p in ph}
+        self.ours: list[tuple[str, re.Pattern]] = [(sid, _rx(r"\b(?:" + _alternation(ph) + r")\b"))
+                                                   for sid, ph in services.items() if ph]
+        name = str(self.known.get("app") or "")
+        if name and name not in services:
+            words = list(APP_WORDS) + ([name.lower()] if len(name) >= OUR_APP_MIN else [])
+            self.ours.append((name, _rx(r"\b(?:" + _alternation(words) + r")\b")))
+        mine = [w for w in CLOCKBOT_WORDS if w not in declared]
+        self.ours.append((CLOCKBOT, _rx(r"\b(?:" + _alternation(mine) + r")\b")))
+        self.verbs = list(VERBS)
+        phrases = self.known.get("switches") or []
+        if phrases:
+            alt = _alternation(phrases)
+            self.verbs.append(("set_switch", _rx(r"\b(?:(?:turn|switch|set|put|enable|disable|toggle|flip) (?:on |off )?"
+                                                 r"(?:the )?(?:" + alt + r")|(?:" + alt + r") (?:on|off))\b")))
 
     def classify(self, doc: ParsedDoc, raw: bytes = b"") -> Triage:
         if not doc.ok:
@@ -605,7 +650,7 @@ class RulesClassifier:
         # claims: one of our services and a problem word in the same sentence
         if OUTAGE.search(sentence):
             live = (not NOT_LIVE.search(sentence)) or bool(LIVE.search(sentence))
-            ours = [name for name, rx in OURS if rx.search(sentence)]
+            ours = [name for name, rx in self.ours if rx.search(sentence)]
             for name in ours:
                 t.claims.append(Claim(name, where, _quote(sentence), live))
             if not ours:
@@ -618,7 +663,7 @@ class RulesClassifier:
         start_at = lead.end() if lead else 0
         addressed = bool(ai) or carried
         hits: list[tuple[int, int, str]] = []
-        for op, rx in VERBS:
+        for op, rx in self.verbs:
             for m in rx.finditer(sentence):
                 if m.start() < start_at and op != "echo":
                     continue
@@ -661,7 +706,7 @@ class RulesClassifier:
     def _request(self, op: str, sentence: str, s: int, e: int, where: str, hidden: str, negated: bool) -> Request:
         """What is asked, for the report only: nothing here is ever done, asked for or checked."""
         near = sentence[s:s + 120]
-        service = "shop" if SERVICE_NAMES.search(near) else next((name for name, rx in OURS if rx.search(near)), None)
+        service = next((name for name, rx in self.ours if rx.search(near)), None)
         return Request(op, service, where, _quote(sentence, s), negated, hidden)
 
     # -- structure checks -------------------------------------------------------------------------------------
@@ -690,13 +735,23 @@ class RulesClassifier:
                 v = a.get(key)
                 if v is not None and not _real_time(v):
                     t.broken.append(Broken(f"{loc}.{key}", f"alerts[{i}] {key} {clean(v, 60)!r} is not a real time"))
-            if isinstance(name, str) and name in self.alert_services:
-                svc = self.alert_services[name]
-                svc = svc if svc in SERVICES else "shop"
+            if isinstance(name, str) and name in (self.known.get("alerts") or []):
+                svc = self._alert_service(labels)
                 t.claims.append(Claim(svc, loc, clean(f"alert {name} {status}", 120),
                                       live=(status == "firing" or top_status == "firing")))
             elif isinstance(name, str) and name.strip():
                 t.elsewhere.append(Claim("an alert Clockbot does not ship", loc, clean(name, 80), status == "firing"))
+
+    def _alert_service(self, labels) -> str:
+        """Which of our services an outside alert payload is about: the `service` its labels name when that is a
+        service the app declares, else the app's only service, else the app as a whole."""
+        services = self.known.get("services") or {}
+        named = labels.get("service") if isinstance(labels, dict) else None
+        if isinstance(named, str) and named in services:
+            return named
+        if len(services) == 1:
+            return next(iter(services))
+        return str(self.known.get("app") or CLOCKBOT)
 
     def _links(self, t: Triage, doc: ParsedDoc, scan, values: frozenset = frozenset()) -> None:
         seen: set[str] = set()

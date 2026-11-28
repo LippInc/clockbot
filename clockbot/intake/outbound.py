@@ -62,9 +62,19 @@ TEMPLATES = (TITLE, STATE_RED, STATE_UNKNOWN, NEED, ASKED, ITEM_LINE, MORE, MORE
              "Findings: Ruled out: Held back by a limit: Not checked: still down handed over a fix is waiting for your "
              "approval Yes runs it no or no answer by the deadline leaves it undone and hands the incident to you "
              "May Clockbot Its pick is yes IntakeClaim CONFIRMED ONE SOURCE UNVERIFIED INFERRED RULED OUT",
-             *rep.OP_WORDS.values(), *cc.SERVICE_WORDS.values(), *cc.STATE_WORDS.values(), *FORMATS,
-             *(s.words for specs in cc.SPECS.values() for s in specs), *(s.name for specs in cc.SPECS.values() for s in specs),
-             *(s.source for specs in cc.SPECS.values() for s in specs), *KIND_WORDS.values(), *REQUEST_WORDS.values())
+             *cc.SERVICE_WORDS.values(), *cc.STATE_WORDS.values(), *FORMATS,
+             *(s.words for s in cc.CLOCKBOT_SPECS), *(s.name for s in cc.CLOCKBOT_SPECS),
+             *(s.source for s in cc.CLOCKBOT_SPECS), "health probe runtime alerts readings impact line of the app alive "
+             "answers its health check alerts firing for",
+             *KIND_WORDS.values(), *REQUEST_WORDS.values())
+
+
+def own_words(words: Iterable[str]) -> None:
+    """Add words the app's own setup file gives Clockbot (service ids, readings) to what its pages may say: an item
+    that names a service must not make that service's id a leaked token. Words only grow; ids are not secrets."""
+    texts = " ".join(str(w) for w in words)
+    VOCAB.update(_words(texts))
+    VOCAB.update(t for t in _tokens(texts) if t)
 
 
 def _norm(text: str) -> str:
@@ -180,7 +190,7 @@ class Taint:
         toks = set(_tokens(joined))
         grams = _grams(_words(joined))
         for key in sorted(keys):
-            mine = self._tokens.get(key, set())
+            mine = {t for t in self._tokens.get(key, set()) if t not in VOCAB}   # our own words are never a leak
             if toks & mine or any(len(t) >= 8 and t in norm for t in mine) \
                     or any(_distinctive(p) and len(p) >= 8 and any(p in t for t in mine) for p in toks):
                 return f"it carries a token taken from intake item {key}"

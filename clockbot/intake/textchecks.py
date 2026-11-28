@@ -87,7 +87,7 @@ _ENV_ASSIGN = re.compile(r"(?i)\b([A-Za-z][A-Za-z0-9]{0,30}(?:[_.-][A-Za-z0-9]{1
                          r"([\"']?\s*(?:=|:)\s*)" + _VALUE)
 # A bare pass or pw counts only with = (pass=..., as in a config line or a CSV row quoted as name=value).
 _BARE_ASSIGN = re.compile(r"(?i)\b(pass|pw|pwd)(\s*=\s*)" + _VALUE)
-# "the admin password for checkout is ...": the secret word, what it is for, then the value.
+# "the admin password for the vault is ...": the secret word, what it is for, then the value.
 _FOR_ASSIGN = re.compile(r"(?i)\b((?:password|passphrase|passcode|pin|secret|token)\s+(?:for|of|to|on)\s+"
                          r"[\w .@/-]{1,40}?)(\s+(?:is|was)\s+|\s*[:=]\s*)" + _VALUE)
 _ASSIGNS = (_WORD_ASSIGN, _ENV_ASSIGN, _BARE_ASSIGN, _FOR_ASSIGN)

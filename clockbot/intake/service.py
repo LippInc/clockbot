@@ -76,19 +76,20 @@ NOT_AN_ASK = "not an ask: the text says not to"
 def _need_text(item_id: str, fmt: str, service: str, verdict: str) -> str:
     """The page's "What I need from you" line: our template, trusted values only."""
     return ob.NEED.format(need=rep.NEED_TURN, item_id=item_id, format=fmt if fmt in ob.FORMATS else "unknown",
-                          service=cc.SERVICE_WORDS[service], agrees=ob.AGREES[verdict])
+                          service=cc.SERVICE_WORDS.get(service, service), agrees=ob.AGREES[verdict])
 
 
 class IntakeService:
     def __init__(self, manager: incmod.Manager, intake_dir: Path | str | None, runs_dir: Path | None = None, *,
                  classifier: Any = None, reviewer: Any = None, poll_s: float = POLL_S, settle_scans: int = 2,
                  item_timeout_s: float = ITEM_TIMEOUT_S, max_bytes: int = MAX_BYTES,
-                 read_timeout_s: float = READ_TIMEOUT_S, reader: Reader | None = None):
+                 read_timeout_s: float = READ_TIMEOUT_S, reader: Reader | None = None, view: Any = None):
         self.manager = manager
+        # The app view (the setup file as the ops API shows it): which services are the app's, and their readings.
+        self.view = view if view is not None else getattr(manager, "view", None)
         self.intake_dir = Path(intake_dir) if intake_dir else None
         self.runs_dir = Path(runs_dir) if runs_dir else manager.runs_dir
-        self.classifier = classifier or tr.RulesClassifier(
-            {n: rb.service for n, rb in manager.runbooks.items()})
+        self.classifier = classifier or tr.RulesClassifier(view=self.view)
         self.reviewer = reviewer
         self.poll_s, self.settle_scans = poll_s, settle_scans
         self.item_timeout_s, self.max_bytes = item_timeout_s, max_bytes
@@ -103,6 +104,7 @@ class IntakeService:
         # on intake's own page budget at the ops API, never on the one kept for real incidents.
         self.ops: ob.GuardedOps = ob.GuardedOps(raw, ob.Taint(), log, manager.clock, page_source="intake")
         self.taint = self.ops.taint
+        ob.own_words(self.own_words())
         self.index: dict[tuple[str, str], str] = {}
         self._seen: dict[str, tuple[int, int]] = {}  # path -> (size, mtime) of the version already read
         self._pending: dict[str, tuple[int, int, int]] = {}
@@ -337,6 +339,19 @@ class IntakeService:
             inc.phase = incmod.CLOSED
         return {"outcome": ERROR, "incident_id": inc.id, "page": paged}
 
+    def own_words(self) -> list[str]:
+        """The words of the app's own setup file that an intake page may carry: its service ids, the other names it
+        gives them, its app name and the readings it declares. They are Clockbot's to say, never an item's."""
+        known = getattr(self.classifier, "known", None) or {}
+        words = [str(known.get("app") or "")]
+        for sid, phrases in (known.get("services") or {}).items():
+            words += [sid, *phrases]
+        view = self.view
+        words += [str(x.get("reading")) for x in (getattr(view, "impact_lines", None) or [])]
+        words += [f"{sid}.{n}" for sid, s in (getattr(view, "services", None) or {}).items()
+                  for n in ("up", "running")]
+        return [w for w in words if w]
+
     async def _handle(self, item_id: str, audit: AuditLog, name: str, rel: str, data: bytes | None, sha: str,
                       refused: str) -> None:
         if refused:
@@ -345,7 +360,7 @@ class IntakeService:
             t = taint = parsed = None
         else:
             rules_classifier = type(self.classifier) is tr.RulesClassifier
-            got = await self.reader.read(name, rel, data or b"", self.classifier.alert_services if rules_classifier
+            got = await self.reader.read(name, rel, data or b"", self.classifier.known if rules_classifier
                                          else None, self.read_timeout_s,
                                          keep_doc=self.reviewer is not None or not rules_classifier)
             if got.refused:  # too slow, or the reader stopped on it: nothing of the file is used
@@ -388,8 +403,7 @@ class IntakeService:
         else:
             services = list(t.services) if t.kind == tr.INCIDENT else []  # only a claim reads telemetry
             if services:
-                checks = await cc.check_services(self.ops, services, {n: rb.service for n, rb in
-                                                                      self.manager.runbooks.items()})
+                checks = await cc.check_services(self.ops, services, self.view)
                 verdict = cc.overall(checks)
                 audit.append("claim_check", verdict=verdict, services=[c.as_dict() for c in checks])
                 if verdict == cc.HEALTHY:
@@ -423,10 +437,9 @@ class IntakeService:
 
     def _open_real(self, service: str) -> incmod.Incident | None:
         """The newest open incident a real alert opened on this service, if any."""
-        books = self.manager.runbooks
         mine = [i for i in self.manager.incidents.values() if i.phase != incmod.CLOSED
                 and not any(a.get("alertname") == INTAKE_ALERT for a in i.alerts)
-                and any(getattr(books.get(a.get("alertname")), "service", None) == service for a in i.alerts)]
+                and any(a.get("service") == service for a in i.alerts)]   # the alert's own top-level `service`
         return max(mine, key=lambda i: i.id) if mine else None
 
     def _open_intake(self, service: str) -> "_Open | None":
@@ -445,7 +458,7 @@ class IntakeService:
         for fn in m.listeners:
             audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
         claim = {"alertname": INTAKE_ALERT, "status": "claimed", "fingerprint": f"intake-{doc.sha256[:16]}",
-                 "labels": {"service": service, "source": "intake", "item": item_id}, "starts_at": None}
+                 "service": service, "labels": {"service": service, "source": "intake", "item": item_id}, "starts_at": None}
         # Never ACTIVE: a real alert opens its own incident and runs its own fix; this one only reports.
         inc = incmod.Incident(iid, folder, audit, [claim], phase=incmod.WAITING_PHASE, step="intake",
                               opened_at=m.clock())
@@ -457,15 +470,15 @@ class IntakeService:
         self._open_by_service[service] = st
         audit.append("incident_opened", alerts=[claim], mode=m.mode, onset_ts=None, source="intake", item_id=item_id,
                      read_only=True)
-        bundle = await collect(self.ops, claim, None, m.clock())
-        audit.append("evidence", fresh_after_fix=False, active_color=bundle.active_color, called=bundle.called,
+        bundle = await collect(self.ops, claim, self.view, m.clock())
+        audit.append("evidence", fresh_after_fix=False, resolved=getattr(bundle, "resolved", None) or {}, called=bundle.called,
                      items=[e.as_audit() for e in bundle.items])
         audit.append("intake_claim", item_id=item_id, sha256=doc.sha256, format=_fmt(doc), service=service,
                      verdict=verdict, checks=[c.as_dict() for c in checks])
         audit.append("decision", kind=rules.HANDOVER, reason="an outside report of a problem that monitoring "
                      f"{ob.AGREES[verdict]}; read-only, so a person takes it", candidate=None, outcomes=[], impact=None)
         inc.outcome = rep.HANDOVER
-        audit.append("outcome", outcome=rep.HANDOVER, reason=f"an outside report says {cc.SERVICE_WORDS[service]} has "
+        audit.append("outcome", outcome=rep.HANDOVER, reason=f"an outside report says {cc.SERVICE_WORDS.get(service, service)} has "
                      f"a problem and monitoring {ob.AGREES[verdict]}; Clockbot does not act on a document")
         if not self._may_page():
             audit.append("page_deferred", why=f"one intake page per {PAGE_EVERY_S / 60:.0f} minutes; it goes out "
@@ -493,7 +506,7 @@ class IntakeService:
                     await self._page(st)
                 continue
             if st.last_page is not None and now - st.last_page >= PAGE_EVERY_S:
-                st.inc.audit.append("intake_closed", reason=f"no new outside report on {cc.SERVICE_WORDS[service]} "
+                st.inc.audit.append("intake_closed", reason=f"no new outside report on {cc.SERVICE_WORDS.get(service, service)} "
                                                             f"for {PAGE_EVERY_S / 60:.0f} minutes")
                 await self.manager._anchor(st.inc)
                 st.inc.phase, st.inc.step = incmod.CLOSED, "closed"
@@ -502,13 +515,13 @@ class IntakeService:
     def _incident_report(self, st: "_Open") -> rep.Report:
         """The read-only incident's report, from its audit and our templates: trusted values only."""
         inc, service, verdict = st.inc, st.service, st.verdict
-        report = rep.build(inc.id, read_events(inc.audit.path))
+        report = rep.build(inc.id, read_events(inc.audit.path), view=self.view)
         readings = [r for c in st.checks for r in c.readings]
         order = {cc.FAIL: 0, cc.NODATA: 1, cc.PASS: 2}
         readings.sort(key=lambda r: order[r.state])
         first = next((r for r in readings if r.state != cc.PASS), None)
         head = st.items[0]
-        report.title = ob.TITLE.format(service=cc.SERVICE_WORDS[service])
+        report.title = ob.TITLE.format(service=cc.SERVICE_WORDS.get(service, service))
         report.state_now = (ob.STATE_RED if verdict == cc.RED else ob.STATE_UNKNOWN).format(
             reading=first.line() if first else "no reading")
         report.need = _need_text(head.item_id, head.format, service, verdict)
