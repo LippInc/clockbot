@@ -1069,6 +1069,7 @@
    "AGENT_RETRY_WAIT_S": 15.0,
    "ALERT_RECENT_S": 900,
    "APPROVAL_HOLD_S": 600,
+   "APPROVAL_USE_S": 900,
    "BUDGETS": {
     "compress_logs": [
      3,
