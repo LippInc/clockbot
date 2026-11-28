@@ -561,7 +561,7 @@ async def test_the_gate_needs_an_alert_on_the_service_whose_runbook_lists_the_ac
     book2 = AlertBook(w.clock)  # the same alert, naming db: its runbook lists restart_api, but not for db
     book2.ingest({"alerts": [{"status": "firing", "fingerprint": "f2", "labels": {"alertname": "Slow",
                                                                                    "app_part": "db"}}]})
-    assert gate(book2).state == NOT_MET
+    assert gate(book2).state == MET  # G1: an alert's own runbook covers its dependants, and api depends on db
     book3 = AlertBook(w.clock)  # a different alert on api: no runbook of its own, so the service's actions
     book3.ingest({"alerts": [{"status": "firing", "fingerprint": "f3", "labels": {"alertname": "Other",
                                                                                    "app_part": "api"}}]})
