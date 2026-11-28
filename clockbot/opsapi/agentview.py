@@ -19,7 +19,7 @@ Routes
                                   like the dashboard's read of the built-in table was).
 
 The seam (set by the app in profile mode): `app.state.profile` (a loaded `Profile`), `app.state.readings` (an
-object with `read(name) -> Value`, sync or async), `app.state.drivers` (platform kind -> driver). Optional:
+object with `read(name) -> Value`, sync or async), `app.state.drivers` (service id -> that service's driver). Optional:
 `app.state.lockdown` (its `.state` is echoed by the summary). `app.state.registry` is not read here.
 """
 from __future__ import annotations
@@ -370,7 +370,7 @@ def build_router(agent_key: Callable) -> APIRouter:
 
         async def row(sid: str, svc: Any) -> dict:
             kind = svc.platform.kind
-            driver = drivers.get(kind)
+            driver = drivers.get(sid)       # the app keys its drivers by service id
             out = {"service": sid, "kind": kind, "state": {}, "probe": None, "resolved": None, "error": None}
             if svc.health is not None:
                 out["probe"] = {"up": await read(readings, f"{sid}.up"),
@@ -399,7 +399,7 @@ def build_router(agent_key: Callable) -> APIRouter:
         if svc is None or svc.logs not in LOG_KINDS:
             raise HTTPException(404, "unknown service")
         tail = max(1, min(tail, LOG_TAIL_MAX))
-        fn = getattr(drivers.get(svc.platform.kind), "logs", None)
+        fn = getattr(drivers.get(service), "logs", None)
         if fn is None:
             raise HTTPException(503, "logs_unavailable")
         try:
@@ -472,7 +472,7 @@ def build_router(agent_key: Callable) -> APIRouter:
                 switches[aid] = trusted_number(await read(readings, a.already.reading, trust)) if known else None
 
         async def resolve(sid: str, svc: Any) -> tuple[str, str | None]:
-            member, _ = await _resolved_member(drivers.get(svc.platform.kind), svc)
+            member, _ = await _resolved_member(drivers.get(sid), svc)
             return sid, member
 
         pairs = await asyncio.gather(*(resolve(sid, s) for sid, s in profile.services.items() if s.members))
