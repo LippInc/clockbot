@@ -1,0 +1,41 @@
+{
+ "clockbot/agent/audit.py": {
+  "checkout": 1
+ },
+ "clockbot/agent/collector.py": {
+  "active_color": 3,
+  "blue": 4,
+  "green": 4,
+  "payments": 1,
+  "shop": 3
+ },
+ "clockbot/agent/incident.py": {
+  "active_color": 9,
+  "checkout": 1,
+  "degraded_mode": 3,
+  "payments": 1,
+  "shop": 7,
+  "shop-blue": 2,
+  "shop-green": 1,
+  "switch_back": 3
+ },
+ "clockbot/agent/rules.py": {
+  "active_color": 5,
+  "blue": 2,
+  "checkout": 1,
+  "degraded_mode": 2,
+  "green": 2,
+  "payments": 6,
+  "recommendations": 3,
+  "shop": 9,
+  "shop-blue": 2,
+  "shop-green": 1,
+  "switch_back": 4
+ },
+ "clockbot/agent/verifier.py": {
+  "active_color": 3,
+  "blue": 2,
+  "green": 2,
+  "shop": 1
+ }
+}
