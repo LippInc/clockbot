@@ -224,9 +224,14 @@ def create_app(
         return JSONResponse(record)
 
     @app.post("/reset")
-    async def reset() -> JSONResponse:
+    async def reset(keep_ops: str | None = None) -> JSONResponse:
         if not st.harness_key:
             return JSONResponse({"error": "HARNESS_KEY not set"}, status_code=500)
+        if keep_ops not in (None, "0", "1"):
+            return JSONResponse({"error": "keep_ops must be 0 or 1"}, status_code=400)
+        # keep_ops=1 (the unattended shift, harness/shift.py): every step but the ops API's reset, so the ops API
+        # and the agent keep their memory (job log and budgets, incidents, the repeat-page backstop).
+        keep = keep_ops == "1"
         steps: list[dict] = []
         failed: str | None = None
         error: str | None = None
@@ -318,13 +323,17 @@ def create_app(
         await run_step("toxiproxy_reset", toxiproxy_reset)
         await run_step("clear_logs", clear_logs)
         await run_step("restart_shops", restart_shops)
-        await run_step("opsapi_reset", opsapi_reset)
+        if keep:
+            steps.append({"step": "opsapi_reset", "ok": True, "skipped": True, "detail": "kept (keep_ops=1)"})
+        else:
+            await run_step("opsapi_reset", opsapi_reset)
         if failed is None:
             await run_step("wait_healthy", wait_healthy)
+        kept = {"kept_ops": True} if keep else {}
         if failed is not None:
-            return JSONResponse({"ok": False, "failed_step": failed, "error": error, "steps": steps},
+            return JSONResponse({"ok": False, "failed_step": failed, "error": error, "steps": steps, **kept},
                                 status_code=503)
-        return JSONResponse({"ok": True, "epoch": state["epoch"], "steps": steps})
+        return JSONResponse({"ok": True, "epoch": state["epoch"], "steps": steps, **kept})
 
     @app.get("/truth/{run_id}")
     async def truth(run_id: str) -> JSONResponse:
