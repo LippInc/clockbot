@@ -1,0 +1,77 @@
+"""Page text hygiene: every sink gets the same clean, capped copy of a page.
+
+Page text is UNTRUSTED input (alert annotations, intake questions), and part of it ends
+up in HTTP headers and single-line payloads, so control characters go first and every
+field is capped: one runaway page can flood a phone or a webhook consumer, and a title
+that kept a newline could split into a forged header on a sink that uses the header form.
+When content is dropped the page says so (` (cut)`, and for lines the count plus where
+the full page lives), so nobody mistakes a trimmed copy for the whole page.
+"""
+from __future__ import annotations
+
+import re
+from typing import Iterable
+
+TITLE_MAX = 200
+LINE_MAX = 300
+MAX_LINES = 30
+MESSAGE_MAX = 3500
+
+CUT = " (cut)"
+CUT_NOTE = " (cut: {n} more lines, full page in the dashboard)"
+
+# Every C0/C1 control except \n — tab (\x09) and \r included: pages ride inside headers
+# and one-line JSON payloads, where only \n is ever wanted (and never in a title).
+#
+# Also dropped: characters that hide or fake text in an untrusted page. U+200B zero-width
+# space, U+00AD soft hyphen, U+3164 Hangul filler and U+2060-2064 (word joiner and the
+# invisible operators) show nothing; U+2028/U+2029 are line breaks a "single-line" title
+# would carry; the bidi overrides U+202A-202E and isolates U+2066-2069 reorder what a
+# human reads; U+FEFF is a byte-order mark; U+E0000-E007F are tag characters (invisible
+# "ASCII smuggling" text). The joiners U+200C/U+200D and the direction marks U+200E/U+200F
+# stay: emoji sequences and right-to-left scripts need them. (The pattern is written with
+# escapes on purpose: a raw invisible character in a source file breaks readers, and
+# U+2028 splits the line in some tools.)
+_CONTROLS = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u00ad\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\U000e0000-\U000e007f]")
+
+# Lone surrogates (unpaired UTF-16 code units, e.g. from a bad decode upstream) cannot
+# encode to UTF-8; they become the canonical replacement character, not '?'.
+_SURROGATES = re.compile("[\ud800-\udfff]")
+
+
+def clean_text(s: str, max_len: int, *, single_line: bool = False) -> str:
+    """Drop control characters (\\n kept unless `single_line`, which titles use), replace
+    lone surrogates with U+FFFD, and cut to `max_len` with ` (cut)`."""
+    text = _CONTROLS.sub("", s)
+    if single_line:
+        text = text.replace("\n", "")
+    text = _SURROGATES.sub("�", text)
+    if len(text) > max_len:
+        keep = max_len - len(CUT)
+        text = (text[:keep] + CUT) if keep > 0 else text[:max_len]
+    return text
+
+
+def clean_page(title: str, lines: Iterable[str]) -> tuple[str, list[str], int]:
+    """(title, kept lines, dropped count): the title per `clean_text(..., single_line)`,
+    each line cleaned to LINE_MAX, at most MAX_LINES lines kept, and the kept lines then
+    trimmed until the whole message (the cut note included) fits MESSAGE_MAX. `dropped`
+    counts every line a sink must mention; 0 means nothing was dropped."""
+    clean_title = clean_text(title, TITLE_MAX, single_line=True)
+    # A newline inside one line makes more visual lines, so every piece counts toward the cap.
+    pieces = [piece for line in lines for piece in clean_text(line, LINE_MAX).split("\n")]
+    kept = pieces[:MAX_LINES]
+    dropped = max(0, len(pieces) - MAX_LINES)
+    while True:
+        joined = "\n".join(kept)
+        note = CUT_NOTE.format(n=dropped) if dropped else ""
+        if len(joined) + len(note) <= MESSAGE_MAX or not kept:
+            break  # the note alone always fits, so this ends with kept == [] at worst
+        kept.pop()
+        dropped += 1
+    return clean_title, kept, dropped
+
+
+def cut_note_line(dropped: int) -> str:
+    """The note as its own line, for sinks that keep `lines` structured (file, webhook)."""
+    return CUT_NOTE.format(n=dropped).strip()
