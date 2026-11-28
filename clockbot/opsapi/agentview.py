@@ -268,10 +268,25 @@ async def _resolved_member(driver: Any, svc: Any) -> tuple[str | None, str | Non
 
 
 # ---- the folder listing -------------------------------------------------------------------------------------
+_safe_name: Callable[[Any], str] | None = None
+
+
+def _load_safe_name() -> Callable[[Any], str]:
+    """The collector's own name filter (the one the agent's evidence uses), imported once and on first need:
+    its first call pulls the agent's brain module in, which takes seconds, so it never runs on the event loop
+    nor under a folder deadline."""
+    global _safe_name
+    if _safe_name is None:
+        from ..agent.collector import safe_name
+        safe_name("app.log")
+        _safe_name = safe_name
+    return _safe_name
+
+
 def _scan_folder(path: str) -> dict:
     """Largest files of one folder and the volume under it. Reads only; runs on a thread."""
-    from ..agent.collector import safe_name       # the one name filter the agent's evidence uses
     from ..drivers.hostfiles import rotated_files
+    safe_name = _load_safe_name()
 
     out: dict = {"size_bytes": None, "used_ratio": None, "files": [], "more_files": 0, "more_bytes": 0,
                  "truncated": False, "error": None}
@@ -433,6 +448,7 @@ def build_router(agent_key: Callable) -> APIRouter:
     async def get_folders(request: Request):
         profile, _, _ = state_of(request)
         users = _folder_users(profile)
+        await asyncio.to_thread(_load_safe_name)
 
         async def one(path: str) -> dict:
             try:
