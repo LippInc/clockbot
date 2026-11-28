@@ -1,0 +1,67 @@
+[
+  {
+    "deploy": {
+      "id": "dep-d0live000003",
+      "status": "live",
+      "trigger": "api",
+      "createdAt": "2026-11-28T11:50:00Z",
+      "startedAt": "2026-11-28T11:50:00Z",
+      "finishedAt": "2026-11-28T11:50:00Z",
+      "updatedAt": "2026-11-28T11:50:00Z",
+      "image": {
+        "ref": "docker.io/library/nginx@sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "sha": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+      }
+    },
+    "cursor": "c-dep-d0live000003"
+  },
+  {
+    "deploy": {
+      "id": "dep-d0prev000002",
+      "status": "deactivated",
+      "trigger": "api",
+      "createdAt": "2026-11-28T11:20:00Z",
+      "startedAt": "2026-11-28T11:20:00Z",
+      "finishedAt": "2026-11-28T11:20:00Z",
+      "updatedAt": "2026-11-28T11:20:00Z",
+      "image": {
+        "ref": "docker.io/library/nginx@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "sha": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+      }
+    },
+    "cursor": "c-dep-d0prev000002"
+  },
+  {
+    "deploy": {
+      "id": "dep-d0old0000001",
+      "status": "deactivated",
+      "trigger": "api",
+      "createdAt": "2026-11-28T10:30:00Z",
+      "startedAt": "2026-11-28T10:30:00Z",
+      "finishedAt": "2026-11-28T10:30:00Z",
+      "updatedAt": "2026-11-28T10:30:00Z",
+      "image": {
+        "ref": "docker.io/library/nginx:latest",
+        "sha": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    },
+    "cursor": "c-dep-d0old0000001"
+  },
+  {
+    "deploy": {
+      "id": "dep-d0fail000000",
+      "status": "build_failed",
+      "trigger": "api",
+      "createdAt": "2026-11-28T10:10:00Z",
+      "startedAt": "2026-11-28T10:10:00Z",
+      "finishedAt": "2026-11-28T10:10:00Z",
+      "updatedAt": "2026-11-28T10:10:00Z",
+      "commit": {
+        "id": "9fceb02d0ae598e95dc970b74767f19372d61af8",
+        "message": "x",
+        "createdAt": "2026-11-28T10:09:00Z"
+      }
+    },
+    "cursor": "c-dep-d0fail000000"
+  }
+]

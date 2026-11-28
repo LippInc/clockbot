@@ -1,0 +1,23 @@
+{
+  "id": "srv-d0cjkelq67qs70c2pugg",
+  "name": "clockbot-demo-web",
+  "ownerId": "tea-d0aaaaaaaaaaaaaaaaaa",
+  "type": "web_service",
+  "slug": "clockbot-demo-web",
+  "suspended": "not_suspended",
+  "suspenders": [],
+  "autoDeploy": "no",
+  "notifyOnFail": "default",
+  "rootDir": "",
+  "imagePath": "docker.io/library/nginx@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284",
+  "createdAt": "2026-11-28T10:00:00Z",
+  "updatedAt": "2026-11-28T11:50:00Z",
+  "dashboardUrl": "https://dashboard.render.com/web/srv-d0cjkelq67qs70c2pugg",
+  "serviceDetails": {
+    "runtime": "image",
+    "plan": "free",
+    "region": "oregon",
+    "numInstances": 1,
+    "url": "https://clockbot-demo-web.onrender.com"
+  }
+}

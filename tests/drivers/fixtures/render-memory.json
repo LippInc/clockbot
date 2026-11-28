@@ -1,0 +1,25 @@
+[
+  {
+    "labels": [
+      {
+        "field": "service",
+        "value": "srv-d0cjkelq67qs70c2pugg"
+      },
+      {
+        "field": "instance",
+        "value": "srv-d0cjkelq67qs70c2pugg-abcde"
+      }
+    ],
+    "unit": "bytes",
+    "values": [
+      {
+        "timestamp": "2026-11-28T12:03:00Z",
+        "value": 100000000
+      },
+      {
+        "timestamp": "2026-11-28T12:04:00Z",
+        "value": 256000000
+      }
+    ]
+  }
+]
