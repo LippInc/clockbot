@@ -24,6 +24,7 @@ from clockbot.readings import (
     ReadingsSource, Value, declared_disk_paths, disk_reading, log_count_value, log_text_value,
     match_lines, not_checked, ok, probe_body, probe_health, probe_reading, runtime_readings,
 )
+from clockbot.readings.logs import LogIncomplete, LogSourceMissing
 from clockbot.readings import probe as probe_mod
 
 DU = namedtuple("DU", ["total", "used", "free"])
@@ -561,56 +562,96 @@ class TestMatchLines:
 
 
 class TestFileLogTail:
-    async def test_first_call_reads_a_recently_written_file(self, tmp_path):
+    # Rewritten for fix 7 (warm-up): the first call only records the offset and the start time;
+    # a missing source raises LogSourceMissing; lost lines raise LogIncomplete. Never a silent
+    # number.
+    def test_first_call_only_starts_the_tail(self, tmp_path):
         path = tmp_path / "web.log"
         path.write_text("ERROR old\nok line\n", encoding="utf-8")
-        tail = FileLogTail({"web": str(path)})
-        assert tail.lines("web", time.time() - 60) == ["ERROR old", "ok line"]
+        clock = FakeClock(1000.0)
+        tail = FileLogTail({"web": str(path)}, clock=clock)
+        with pytest.raises(LogIncomplete):  # the tail has not watched the whole window yet
+            tail.lines("web", 940.0)
+        clock.advance(61.0)                 # start 1000 has left the 60 s window
+        assert tail.lines("web", 1001.0) == []  # nothing new was appended
 
     def test_later_calls_answer_lines_written_since(self, tmp_path):
         path = tmp_path / "web.log"
         path.write_text("ERROR old\n", encoding="utf-8")
         clock = FakeClock(1000.0)
         tail = FileLogTail({"web": str(path)}, clock=clock)
-        assert tail.lines("web", 940.0) == ["ERROR old"]
+        with pytest.raises(LogIncomplete):
+            tail.lines("web", 940.0)
         with open(path, "a", encoding="utf-8") as f:
             f.write("ERROR new\n")
         clock.advance(10.0)
-        assert tail.lines("web", 1005.0) == ["ERROR new"]  # the old line has left the window
+        assert tail.lines("web", 1005.0) == ["ERROR new"]
 
     def test_truncated_file_is_reread_from_the_start(self, tmp_path):
         path = tmp_path / "web.log"
         path.write_text("ERROR old\n", encoding="utf-8")
         clock = FakeClock(1000.0)
         tail = FileLogTail({"web": str(path)}, clock=clock)
-        assert tail.lines("web", 940.0) == ["ERROR old"]
-        clock.advance(20.0)
+        with pytest.raises(LogIncomplete):
+            tail.lines("web", 940.0)
+        clock.advance(61.0)                     # now 1061, warm-up over
+        assert tail.lines("web", 1001.0) == []  # nothing new yet
+        clock.advance(20.0)                     # now 1081
         path.write_text("fresh\n", encoding="utf-8")  # shorter than before: a real truncation
-        assert tail.lines("web", 1015.0) == ["fresh"]
+        assert tail.lines("web", 1021.0) == ["fresh"]
 
-    async def test_stale_file_is_skipped_but_future_appends_are_not(self, tmp_path):
+    def test_a_quiet_file_still_starts_the_tail_and_reads_later_appends(self, tmp_path):
+        # The mtime skip is gone (fix 7): the first call records the offset whatever the file's
+        # mtime; appends after the tail started are answered, appends before it were never seen
+        # and the warm-up says so.
         path = tmp_path / "web.log"
         path.write_text("ERROR old\n", encoding="utf-8")
         old = time.time() - 3600
-        os.utime(path, (old, old))
-        tail = FileLogTail({"web": str(path)})
-        assert tail.lines("web", time.time() - 60) == []
+        os.utime(path, (old, old))  # quiet for an hour
+        clock = FakeClock(1000.0)
+        tail = FileLogTail({"web": str(path)}, clock=clock)
+        with pytest.raises(LogIncomplete):
+            tail.lines("web", 940.0)
         with open(path, "a", encoding="utf-8") as f:
             f.write("ERROR new\n")
-        assert tail.lines("web", time.time() - 60) == ["ERROR new"]
+        clock.advance(61.0)                     # now 1061, warm-up over
+        assert tail.lines("web", 1001.0) == ["ERROR new"]
 
     def test_lines_leave_the_window(self, tmp_path):
         path = tmp_path / "web.log"
-        path.write_text("ERROR old\n", encoding="utf-8")
+        path.write_text("base\n", encoding="utf-8")
         clock = FakeClock(1000.0)
         tail = FileLogTail({"web": str(path)}, clock=clock)
-        assert tail.lines("web", 940.0) == ["ERROR old"]
-        clock.advance(100.0)
-        assert tail.lines("web", 1040.0) == []
+        with pytest.raises(LogIncomplete):      # warm-up: only records the offset
+            tail.lines("web", 940.0)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("ERROR new\n")
+        clock.advance(61.0)                     # now 1061, tail watching since 1000
+        assert tail.lines("web", 1001.0) == ["ERROR new"]  # read at 1061
+        clock.advance(100.0)                    # now 1161; the line was read at 1061 < since
+        assert tail.lines("web", 1101.0) == []
 
-    async def test_missing_path_reads_empty(self, tmp_path):
+    def test_missing_path_raises_log_source_missing(self, tmp_path):
         tail = FileLogTail({"web": str(tmp_path / "none.log")})
-        assert tail.lines("web", time.time() - 60) == []
+        with pytest.raises(LogSourceMissing):
+            tail.lines("web", time.time() - 60)
+
+    def test_lost_lines_raise_log_incomplete(self, tmp_path):
+        # Known-bad guard: lines dropped by the line cap must never leave the count honest-
+        # looking; the tail says the window is incomplete instead.
+        path = tmp_path / "web.log"
+        path.write_text("base\n", encoding="utf-8")
+        clock = FakeClock(1000.0)
+        tail = FileLogTail({"web": str(path)}, clock=clock)
+        with pytest.raises(LogIncomplete):
+            tail.lines("web", 940.0)
+        clock.advance(61.0)                      # warm-up over
+        assert tail.lines("web", 1001.0) == []
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("".join(f"ERROR {i}\n" for i in range(11000)))  # over MAX_LINES 10,000
+        clock.advance(10.0)                      # now 1071
+        with pytest.raises(LogIncomplete):
+            tail.lines("web", 1011.0)
 
     def test_from_profile_reads_file_declared_services(self, tmp_path):
         profile = profile_from(tmp_path, base_yaml(tmp_path))
@@ -788,7 +829,15 @@ def make_source(tmp_path, monkeypatch, text=None, state=None):
 
 class TestSource:
     async def test_poll_once_fills_every_kind(self, tmp_path, monkeypatch):
+        # Rewritten for fix 7: the first poll only starts the log tail, so the assert poll comes
+        # after the 60 s warm-up, with a fresh ERROR line written for the log readings.
         src, driver, state, seen_hosts = make_source(tmp_path, monkeypatch)
+        await src.poll_once()
+        src.clock.advance(61.0)
+        seen_hosts.clear()
+        driver.calls.clear()
+        with open(tmp_path / "web.log", "a", encoding="utf-8") as f:
+            f.write("ERROR x\n")
         await src.poll_once()
 
         assert src.read("web.up").value == 1 and src.read("web.up").source == "probe"
@@ -953,6 +1002,83 @@ impact:
         assert src.read("web.up").state == OK  # the rest of the poll went through
 
     async def test_log_poll_uses_the_window(self, tmp_path, monkeypatch):
+        # Rewritten for fix 7: poll one starts the tail (warm-up reads not_checked); the count
+        # only becomes a number once the tail has watched a whole window.
         src, _d, _s, _h = make_source(tmp_path, monkeypatch)
         await src.poll_once()
+        assert src.read("web.bad_lines").state == NOT_CHECKED
+        src.clock.advance(61.0)
+        with open(tmp_path / "web.log", "a", encoding="utf-8") as f:
+            f.write("ERROR new\n")
+        await src.poll_once()
         assert src.read("web.bad_lines").value == 1
+
+    async def test_service_without_file_log_reads_not_checked(self, tmp_path, monkeypatch):
+        # Known-bad guard: a service with no `logs:` path counted zero lines of nothing and read
+        # ok 0 TRUSTED — silence must not read as "no errors".
+        src, _d, _s, _h = make_source(
+            tmp_path, monkeypatch, text=base_yaml(tmp_path, '\nreadings:\n  db.bad_lines:\n    log_count: "ERROR"\n'))
+        await src.poll_once()
+        src.clock.advance(61.0)
+        await src.poll_once()
+        v = src.read("db.bad_lines")
+        assert v.state == NOT_CHECKED and v.value is None
+
+    async def test_missing_log_file_reads_not_checked(self, tmp_path, monkeypatch):
+        # Known-bad guard: a deleted log file read ok 0 — the source is gone, not empty.
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        (tmp_path / "web.log").unlink()
+        await src.poll_once()
+        src.clock.advance(61.0)
+        await src.poll_once()
+        v = src.read("web.bad_lines")
+        assert v.state == NOT_CHECKED and v.value is None
+
+    async def test_burst_over_the_read_cap_reads_not_checked(self, tmp_path, monkeypatch):
+        # Known-bad guard: 2000 ERROR lines then 2000 INFO land in one burst; today the first
+        # read skipped the oldest 64 KB, saw only INFO, and read ok 0 TRUSTED during the storm.
+        # The fixed 1 MiB cap carries the whole burst once the warm-up is over.
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        await src.poll_once()                 # starts the tail
+        src.clock.advance(61.0)               # warm-up over
+        await src.poll_once()
+        burst = "".join(f"ERROR {i} " + "x" * 22 + "\n" for i in range(2000))
+        burst += "".join(f"INFO {i} " + "y" * 22 + "\n" for i in range(2000))
+        with open(tmp_path / "web.log", "a", encoding="utf-8") as f:
+            f.write(burst)                    # ~134 KB, ERROR lines first
+        src.clock.advance(10.0)
+        await src.poll_once()
+        v = src.read("web.bad_lines")
+        assert v.state == OK and v.value == 2000
+
+    async def test_more_lines_than_the_cap_reads_not_checked(self, tmp_path, monkeypatch):
+        # Known-bad guard: 11,000 lines land between polls; the 10,000-line cap drops the oldest,
+        # so any count is a floor, not a count — today it silently read ok 2000.
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        await src.poll_once()
+        src.clock.advance(61.0)
+        await src.poll_once()
+        with open(tmp_path / "web.log", "a", encoding="utf-8") as f:
+            f.write("".join(f"ERROR {i}\n" for i in range(11000)))
+        src.clock.advance(10.0)
+        await src.poll_once()
+        v = src.read("web.bad_lines")
+        assert v.state == NOT_CHECKED and v.value is None
+
+    async def test_first_window_after_start_reads_not_checked(self, tmp_path, monkeypatch):
+        # Known-bad guard: until the tail has watched a whole 60 s window, a count is a guess.
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        await src.poll_once()                 # starts the tail
+        with open(tmp_path / "web.log", "a", encoding="utf-8") as f:
+            f.write("ERROR x\n")
+        src.clock.advance(10.0)
+        await src.poll_once()                 # inside the warm-up: the answer must not be 1
+        v = src.read("web.bad_lines")
+        assert v.state == NOT_CHECKED and v.value is None
+        src.clock.advance(61.0)               # now 1081; started 1000 has left the window
+        with open(tmp_path / "web.log", "a", encoding="utf-8") as f:
+            f.write("ERROR fresh\n")
+        src.clock.advance(10.0)
+        await src.poll_once()                 # now 1091
+        v = src.read("web.bad_lines")
+        assert v.state == OK and v.value == 1  # honest count of the new line

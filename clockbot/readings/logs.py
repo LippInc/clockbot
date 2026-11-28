@@ -81,27 +81,42 @@ def log_text_value(name: str, pattern: str, lines: list[str], now: float,
     return ok(name, [m[:TEXT_LINE_CHARS] for m in matches[-TEXT_LINES:]], "log_text", now)
 
 
+class LogSourceMissing(Exception):
+    """The service has no `file:` log path, or the file cannot be stated or opened."""
+
+
+class LogIncomplete(Exception):
+    """Lines inside the requested window were not seen: the tail started too late, a read
+    skipped bytes, or the line cap dropped the oldest. The caller must answer not_checked."""
+
+
 class FileLogTail:
     """`LogTail` for services with `logs: "file:<abs path>"` in the setup file.
 
-    Keeps a read offset per service and a buffer of recently read lines, each stamped with the
-    time it was read. First call: a plain file carries no timestamps, so the offset starts at the
-    file's current size — except when the file was written inside the window (mtime newer than
-    `since`), where the last 64 KB are read so recent lines are not missed and a few older lines
-    can ride along. Later calls answer exactly the lines appended since the previous call, stamped
-    with the time they were read: a line is dropped only once its read time falls out of the
-    keep window, never before it was returned. A shrunk file (truncation or rotation) is reread
-    from the start.
+    A plain file carries no timestamps, so honesty comes from what the tail has actually seen.
+    The first call only records the file's size and the time the tail started watching — it reads
+    nothing, and `lines` raises `LogIncomplete` while the requested window reaches back before
+    that start: counting lines the tail never saw would invent a number. From then on every call
+    reads exactly what was appended since the last one, each line stamped with its read time; a
+    line is dropped only once its read time falls out of the keep window. Any skip — a read that
+    had to start past the offset (over the 1 MiB read cap), or a trim that dropped a line inside
+    the cap of 10,000 — is remembered, and `lines` raises `LogIncomplete` while that skip time is
+    still inside the window. A shrunk file (truncation or rotation) is reread from the start. A
+    service without a `file:` path, or a file that cannot be stated or opened, raises
+    `LogSourceMissing`. The caller (`_log_value`) turns every raise into a not_checked value
+    naming the exception, so silence never reads as "no errors".
     """
 
-    READ_MAX_BYTES = 64 * 1024
+    READ_MAX_BYTES = 1024 * 1024
     KEEP_S = 900.0
-    MAX_LINES = 2000
+    MAX_LINES = 10000
 
     def __init__(self, paths: dict[str, str], clock=time.time):
         self.paths = dict(paths)
         self.clock = clock
         self._offsets: dict[str, int] = {}
+        self._started: dict[str, float] = {}   # when the tail began watching each file
+        self._lost_at: dict[str, float] = {}   # when lines were last skipped inside the window
         self._recent: dict[str, deque[tuple[float, str]]] = {}
 
     @classmethod
@@ -115,48 +130,51 @@ class FileLogTail:
 
     def lines(self, service: str, since: float) -> list[str]:
         now = self.clock()
-        recent = self._recent.setdefault(service, deque())
+        if service not in self.paths:
+            raise LogSourceMissing(f"{service} has no file log")
+        self._read_new(service, now)
+        # Trim after the read, so a burst read this call is capped this call: the drop is
+        # recorded in `_lost_at` now, not on some later call that may never come.
         self._trim(service, now)
-        self._read_new(service, since, now)
-        return [line for at, line in recent if at >= since]
+        if self._started.get(service, now) > since:
+            raise LogIncomplete("the tail has not watched the whole window yet")
+        if self._lost_at.get(service, -1.0) >= since:
+            raise LogIncomplete("lines inside the window were skipped")
+        return [line for at, line in self._recent[service] if at >= since]
 
     def _trim(self, service: str, now: float) -> None:
-        recent = self._recent[service]
+        recent = self._recent.setdefault(service, deque())
         while recent and recent[0][0] < now - self.KEEP_S:
             recent.popleft()
         while len(recent) > self.MAX_LINES:
-            recent.popleft()
+            lost = recent.popleft()
+            self._lost_at[service] = max(self._lost_at.get(service, -1.0), lost[0])
 
-    def _read_new(self, service: str, since: float, now: float) -> None:
-        path = self.paths.get(service)
-        if path is None:
-            return
+    def _read_new(self, service: str, now: float) -> None:
+        path = self.paths[service]
         try:
             size = os.path.getsize(path)
-        except OSError:
-            return
+        except OSError as exc:
+            raise LogSourceMissing(type(exc).__name__) from None
         offset = self._offsets.get(service)
         if offset is None:
+            # First sight of this file: only start watching, read nothing.
             self._offsets[service] = size
-            try:
-                mtime = os.path.getmtime(path)
-            except OSError:
-                return
-            if mtime < since:
-                return
-            read_from = max(0, size - self.READ_MAX_BYTES)
-        else:
-            if size < offset:
-                offset = 0  # truncated or rotated: start over
-            if size == offset:
-                return
-            read_from = max(offset, size - self.READ_MAX_BYTES)
+            self._started[service] = now
+            return
+        if size < offset:
+            offset = 0  # truncated or rotated: start over
+        if size == offset:
+            return
+        read_from = max(offset, size - self.READ_MAX_BYTES)
+        if read_from > offset:
+            self._lost_at[service] = now  # bytes were skipped; a window covering them is a guess
         try:
             with open(path, "rb") as f:
                 f.seek(read_from)
                 data = f.read()
-        except OSError:
-            return
+        except OSError as exc:
+            raise LogSourceMissing(type(exc).__name__) from None
         self._offsets[service] = size
         recent = self._recent.setdefault(service, deque())
         for line in data.decode("utf-8", "replace").splitlines():
