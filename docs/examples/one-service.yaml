@@ -1,0 +1,8 @@
+# The smallest useful setup file: one web service in Docker with a health URL, and one restart action
+# in watch mode (the mode every action starts in; a human raises it with `allow`).
+version: 1
+app: {name: mysite}
+services:
+  web: {platform: {kind: docker, project: mysite, service: web}, health: "http://web:8000/healthz"}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch}

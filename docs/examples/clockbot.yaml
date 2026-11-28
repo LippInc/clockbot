@@ -1,0 +1,26 @@
+# A full example setup file for a small notes app (schema v1). Every key an app can use is shown once.
+# Secrets are never written here: a key ending _env names an environment variable that holds the value.
+version: 1
+app: {name: notes, description: "A small notes app: a web service in front of a database.", hold_s: 30}
+services:
+  web:  {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz",
+         depends_on: [db], stateless: true, logs: docker}
+  db:   {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
+impact:                                   # "customers are fine"; a missing value is unknown, never fine
+  - {reading: web.up, op: "==", value: 1}
+  - {reading: web.latency_s, op: "<", value: 1.5}
+readings:                                 # extra named readings; built-ins exist for every service
+  web.errors: {promql: 'sum(rate(http_requests_total{job="web",code=~"5.."}[1m]))'}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - {id: am, kind: alertmanager, secret_env: AM_TOKEN, service_label: service}
+actions:                                  # each action's targets bind it to services
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+  maint_on:    {verb: set_switch, targets: [web], http: {method: POST, url_env: MAINT_URL, body: {on: true}},
+                undo: maint_off, reversible: true, when: [{reading: db.up, op: "==", value: 0}], mode: watch}
+  maint_off:   {verb: set_switch, targets: [web], http: {method: POST, url_env: MAINT_URL, body: {on: false}},
+                when: [{reading: db.up, op: "==", value: 1, for_s: 60}], mode: watch}
+runbooks:                                 # optional, per alert name; without one the service's own runbook is used
+  HighErrorRate: [maint_on, restart_web]
+page: {kind: ntfy, url_env: NTFY_URL}     # file | ntfy | slack | webhook
