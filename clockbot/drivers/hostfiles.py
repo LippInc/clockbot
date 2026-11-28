@@ -19,7 +19,7 @@ descriptors `compress_steps` raises DriverRefused and `rotated_files` still list
 A rotated name that comes back (the app renames `app.log.1` upward and makes `app.log.1` again) finds the `.gz` of an
 earlier compress beside it. The one rule for that is written out in `clockbot/opsapi/gzname.py` (the legacy arm,
 `opsapi/jobs.py` `_gzip_one`, follows the same rule): a `.gz` that reads back, whole, to exactly the bytes of the file
-(same byte count and CRC32) means an earlier compress was cut off after publishing and before deleting, so the original
+(byte for byte, checked in chunks: it stops at the first difference and when it would inflate past the file's length) means an earlier compress was cut off after publishing and before deleting, so the original
 is deleted and the result says `finished an earlier compress`; any other `.gz` stays untouched and the file is compressed
 to `<name>.<UTC yyyymmddTHHMMSSZ>.gz` (`-2` to `-9` if that is taken, then skipped with a reason). `rotated_files` counts
 such a file, because the job acts on it.
