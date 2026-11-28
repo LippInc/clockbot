@@ -146,7 +146,7 @@ def test_when_on_restart_and_rollback_is_trusted_only_and_a_log_count_never_stan
 def test_a_when_line_name_is_a_label_and_a_code_check_name_is_refused(tmp_path):
     ok = p5(rb("r", '[{reading: "{service}.up", op: "==", value: 0, name: slow_start}]'))
     assert load(write(tmp_path, ok)).actions["r"].when[0].name == "slow_start"
-    for reserved in ("flag_differs", "memory_high", "budget", "errors_on_new_version", "dependency_failing"):
+    for reserved in ("already_in_place", "flag_differs", "memory_high", "budget", "errors_on_new_version", "dependency_failing"):
         bad = p5(rb("r", '[{reading: "{service}.up", op: "==", value: 0, name: ' + reserved + '}]'))
         named(refused(tmp_path, bad), "actions.r.when.0.name", "r:", f"`{reserved}`", "label")
     bad = p5(rb("r", '[{reading: "{service}.up", op: "==", value: 0, name: "not id shaped"}]'))

@@ -1,0 +1,198 @@
+{
+ "sha256": "42f73907429c8929043d36736bf25c740f748b9ee43b4c0648329ba6344b3649",
+ "app": {
+  "name": "p",
+  "description": "",
+  "hold_s": 30
+ },
+ "services": {
+  "alertmanager": {
+   "kind": "docker",
+   "health": true,
+   "logs": "docker",
+   "depends_on": [],
+   "members": [],
+   "external": false,
+   "aka": []
+  },
+  "grafana": {
+   "kind": "docker",
+   "health": true,
+   "logs": "docker",
+   "depends_on": [
+    "victoriametrics"
+   ],
+   "members": [],
+   "external": false,
+   "aka": []
+  },
+  "victoriametrics": {
+   "kind": "docker",
+   "health": true,
+   "logs": "docker",
+   "depends_on": [],
+   "members": [],
+   "external": false,
+   "aka": []
+  },
+  "vmagent": {
+   "kind": "docker",
+   "health": true,
+   "logs": "docker",
+   "depends_on": [
+    "victoriametrics"
+   ],
+   "members": [],
+   "external": false,
+   "aka": []
+  },
+  "vmalert": {
+   "kind": "docker",
+   "health": true,
+   "logs": "docker",
+   "depends_on": [
+    "alertmanager",
+    "victoriametrics"
+   ],
+   "members": [],
+   "external": false,
+   "aka": []
+  }
+ },
+ "actions": {
+  "restart_alertmanager": {
+   "verb": "restart",
+   "targets": [
+    "alertmanager"
+   ],
+   "mode": "watch",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "when": [],
+   "already": null,
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
+  },
+  "restart_grafana": {
+   "verb": "restart",
+   "targets": [
+    "grafana"
+   ],
+   "mode": "watch",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "when": [],
+   "already": null,
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
+  },
+  "restart_victoriametrics": {
+   "verb": "restart",
+   "targets": [
+    "victoriametrics"
+   ],
+   "mode": "watch",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "when": [],
+   "already": null,
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
+  },
+  "restart_vmagent": {
+   "verb": "restart",
+   "targets": [
+    "vmagent"
+   ],
+   "mode": "watch",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "when": [],
+   "already": null,
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
+  },
+  "restart_vmalert": {
+   "verb": "restart",
+   "targets": [
+    "vmalert"
+   ],
+   "mode": "watch",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "when": [],
+   "already": null,
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
+  }
+ },
+ "runbooks": {},
+ "runbook_fallback": "generated",
+ "impact": [
+  {
+   "reading": "alertmanager.up",
+   "op": "==",
+   "value": 1,
+   "for_s": 0
+  },
+  {
+   "reading": "grafana.up",
+   "op": "==",
+   "value": 1,
+   "for_s": 0
+  },
+  {
+   "reading": "victoriametrics.up",
+   "op": "==",
+   "value": 1,
+   "for_s": 0
+  },
+  {
+   "reading": "vmagent.up",
+   "op": "==",
+   "value": 1,
+   "for_s": 0
+  },
+  {
+   "reading": "vmalert.up",
+   "op": "==",
+   "value": 1,
+   "for_s": 0
+  }
+ ],
+ "recovery": {},
+ "readings": {},
+ "verb_order": [
+  "rollback",
+  "set_switch",
+  "run_action",
+  "restart",
+  "scale",
+  "compress_logs"
+ ]
+}
