@@ -14,6 +14,6 @@ class Parsed(NamedTuple):
     reply: dict | None
 
 
-from . import alertmanager  # noqa: E402  (after Parsed: the module imports it from this namespace)
+from . import alertmanager, generic, uptime_kuma  # noqa: E402  (after Parsed: the module imports it from this namespace)
 
-ADAPTERS = {"alertmanager": alertmanager}
+ADAPTERS = {"alertmanager": alertmanager, "generic": generic, "uptime_kuma": uptime_kuma}
