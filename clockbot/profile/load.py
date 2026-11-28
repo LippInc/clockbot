@@ -20,13 +20,14 @@ from .schema import (
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule, path_part,
-    PARAM_TOKEN_RE, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
+    PARAM_TOKEN_RE, has_dot_dot, norm_disk_path, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
 )
 from .rules import RULES, RULE_LIST, RULE_NAMES, setting_problem
 from .verbs import (
     CEILING_ACTION_WORDS, CEILING_ASK, CEILING_SERVICE_WORD, COMMON_FIELDS, PLATFORM_KINDS, VERBS,
 )
 
+RESERVED_SERVICE_ID = "app"  # the app-wide group's name in built-in alert fingerprints
 MAX_BYTES = 64 * 1024      # a larger file is refused before it is parsed
 MAX_NODES = 5000           # YAML nodes, counted as if every alias were written out
 MAX_DEPTH = 32             # nesting of lists and mappings
@@ -287,12 +288,21 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             else:
                 msg = f"missing required field `{field}`"
         elif t == "extra_forbidden":
-            msg = f"unknown key `{path_part(field)}`"
-        elif field == "free_hours" and t != "extra_forbidden":
-            msg = ("`free_hours` must be the word `accept`, the only value; a bare yes or true is a YAML boolean, "
-                   "not text (quote a word YAML could read as one)")
+            msg = f"unknown key `{path_part(field)}`" + (
+                "; it goes on the builtin source (the one in `alerts.sources` with `kind: builtin`)" if field == "free_hours" else "")
+        elif field == "free_hours":
+            msg = ("`free_hours` must be the word `accept`, the only value"
+                   + ("; a bare yes or true is a YAML boolean, not text (write `free_hours: accept`; quote any word YAML could read as a boolean)" if isinstance(err.get("input"), bool)
+                      else " (write `free_hours: accept`, or leave it out)"))
         elif t == "too_long" and field == "disks":
             msg = "`disks` takes at most 16 entries"
+        elif "disks" in loc and len(loc) == loc.index("disks") + 1:
+            msg = "`disks` is a list of paths: write `disks: [/var/log]`, or `{path: /, from: kit}` for a disk read from the kit"
+        elif "disks" in loc and len(loc) == loc.index("disks") + 2:
+            msg = (f"`disks` entry {int(field) + 1 if field.isdigit() else field} must be a path (`/var/log`) or "
+                   "`{path: /var/log, from: kit}`")
+        elif field == "from" and "disks" in loc:
+            msg = "`from` takes only `kit` (the kit's own disk reading); leave `from` out to read a path on this host"
         elif t == "value_error":
             msg = err["msg"].removeprefix("Value error, ")
         elif t == "literal_error":
@@ -371,6 +381,12 @@ def _section_map(ctx: _Ctx, raw: Any, name: str, model: type[BaseModel], id_re: 
         if not re.fullmatch(id_re, key):
             ctx.add((name, key), f"{what} id {echo(key)} must be letters, digits, `_` or `-` (starting with a letter)"
                     if id_re == ID_RE else f"{what} id {echo(key)} is not a valid name")
+            failed.add(key)
+            continue
+        if name == "services" and key == RESERVED_SERVICE_ID:
+            ctx.add((name, key), f"service id `{RESERVED_SERVICE_ID}` is reserved: it names the app-wide group in the built-in "
+                                 "alerts (`builtin/CustomerCheckFailing/app`), so a service of that name would collide; "
+                                 "rename the service")
             failed.add(key)
             continue
         obj = _build_action(ctx, val, (name, key), partials) if partials is not None \
@@ -469,9 +485,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         svc, _, tail = name.partition(".")
         if svc in known_services and tail in SERVICE_READINGS:
             return TRUSTED, "built-in"
-        if DISK_READING_RE.fullmatch(name):
+        m = DISK_READING_RE.fullmatch(name)
+        if m and not has_dot_dot(m.group(1)) and norm_disk_path(m.group(1)) == m.group(1):
             return TRUSTED, "host"
-        return None
+        return None  # (a disk name with a `..` part, or not in its normal form, is not a reading: not_a_reading says why)
 
     def unavailable(name: str) -> list[str]:
         """Built-in readings a service cannot give: up and latency_s need a health URL; an external service has
@@ -488,6 +505,14 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         return []
 
     def not_a_reading(name: str) -> str:
+        m = DISK_READING_RE.fullmatch(name)
+        if m and has_dot_dot(m.group(1)):
+            return (f"{_shown_path(name)}, a disk reading whose path holds a `..` part; a disk path must be absolute and "
+                    "hold no `..` (it would step out of the folder you name), like every other disk path in the file")
+        if m and norm_disk_path(m.group(1)) != m.group(1):
+            return (f"{_shown_path(name)}, a disk reading whose path is not in its normal form (no trailing or repeated "
+                    f"`/`, no `.` part); write `disk.{norm_disk_path(m.group(1))}.used_ratio`, the normal form, so one disk "
+                    "is one reading")
         return (f"{echo(name)}, which is not a reading: use `<service>.<built-in>` (" + ", ".join(SERVICE_READINGS)
                 + "), `disk.<path>.used_ratio` or a name declared under `readings`")
 
@@ -606,7 +631,9 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         given = act.model_fields_set
         present = given | dropped  # a field that failed schema was written, so it is not also "missing"
         for f in sorted(given - set(COMMON_FIELDS) - set(verb.allowed)):
-            ctx.add(("actions", aid, f), f"{aid}: field `{f}` is not allowed on verb {verb.name}")
+            takers = [v.name for v in VERBS.values() if f in v.allowed or f in v.required]
+            ctx.add(("actions", aid, f), f"{aid}: field `{f}` is not allowed on verb {verb.name}"
+                    + (f" (it is for {', '.join(takers)})" if takers else " (no verb takes it)"))
         for f in verb.required:
             if f not in present:
                 ctx.add(("actions", aid), f"{aid}: verb {verb.name} needs `{f}`" + (
@@ -642,13 +669,13 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if verb.needs_when and not act.when and "when" not in dropped:
             ctx.add(("actions", aid, "when"), f"{aid}: verb {verb.name} needs at least one `when` check on a TRUSTED reading")
         kinds_seen: list[str] = []
-        reads_target = False
+        read_targets: set[str] = set()  # the targets some `when` line reads (restart and rollback)
         for i, c in enumerate(act.when):
             where = ("actions", aid, "when", i, "reading")
             acts_on_one = verb.name in SERVICE_TOKEN_VERBS
             if acts_on_one and c.reading.startswith(SERVICE_TOKEN + "."):
                 # `{service}.<rest>` means `<target>.<rest>` for every target this action acts on
-                reads_target = True
+                read_targets.update(act.targets)
                 rest = c.reading[len(SERVICE_TOKEN) + 1:]
                 shown = SERVICE_TOKEN + "." + echo(rest).strip("`")
                 for t in dict.fromkeys(act.targets):
@@ -667,7 +694,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                     kinds_seen.append(res[1])
                 continue
             if acts_on_one and c.reading.partition(".")[0] in act.targets:
-                reads_target = True
+                read_targets.add(c.reading.partition(".")[0])
             res = resolve(c.reading)
             if res is None:
                 ctx.add(where, f"{aid}: `when` reads {not_a_reading(c.reading)}")
@@ -683,12 +710,19 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if kinds_seen and all(k == "log_count" for k in kinds_seen):
             ctx.add(("actions", aid, "when"),
                     f"{aid}: a log count is never the only input of a `when`; add a probe, runtime or promql reading")
-        if (verb.name in SERVICE_TOKEN_VERBS and act.when and act.targets and not reads_target
+        if (verb.name in SERVICE_TOKEN_VERBS and act.targets and "when" in given and not act.when
                 and "when" not in dropped and "targets" not in dropped):
             ctx.add(("actions", aid, "when"),
-                    f"{aid}: a `when` on {verb.name} must read the service it acts on: write one line as "
-                    "`{service}.<reading>` (the target this run acts on), `<target>.<reading>`, or a reading you "
-                    "declared whose id starts with the target and a dot")
+                    f"{aid}: `when` is empty, and a `when` list replaces the built-in trigger, so no trigger would be left; "
+                    f"write at least one line reading {_names(act.targets)} (`{{service}}.<reading>`), or leave `when` out "
+                    "to keep the built-in trigger")
+        elif verb.name in SERVICE_TOKEN_VERBS and act.when and act.targets and "when" not in dropped and "targets" not in dropped:
+            missing = [t for t in dict.fromkeys(act.targets) if t not in read_targets]
+            if missing:
+                ctx.add(("actions", aid, "when"),
+                        f"{aid}: a `when` on {verb.name} must read the service it acts on, and no line reads "
+                        f"{_names(missing)}: write one line as `{{service}}.<reading>` (the target this run acts on), "
+                        "`<target>.<reading>` for each target, or a reading you declared whose id starts with the target and a dot")
 
         # `already` and `confirm` read declared TRUSTED readings; confirm must fit the action's own step limit
         for block in ("already", "confirm"):
@@ -867,7 +901,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
     # runbooks
     for name, lst in runbooks.items():
         for i, a in enumerate(lst):
-            if a not in known_actions:
+            if a is not None and a not in known_actions:
                 ctx.add(("runbooks", name, i), f"runbook {path_part(name)}: names {echo(a)}, which is not a declared action")
 
     # alert sources
@@ -881,6 +915,11 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
 
 
 # ---- amendment (x): the rules table -----------------------------------------------------------------
+def _names(ids) -> str:
+    """Service ids, for a reason: `web`, or `web`, `db`."""
+    return ", ".join(echo(i) for i in dict.fromkeys(ids))
+
+
 def _shown_path(p: Any) -> str:
     """A disk path is the owner's own text; show it when it is plain, else leave it out."""
     return f"`{p}`" if isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_./:\\-]{1,200}", p) else "that path"
@@ -960,9 +999,9 @@ def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: di
             for j, d in enumerate(disks):
                 path = d if isinstance(d, str) else d.get("path") if isinstance(d, dict) else None
                 if isinstance(path, str):
-                    key = path.rstrip("/") or "/"
+                    key = norm_disk_path(path)
                     if key in seen:
-                        ctx.add(base + ("disks", j), f"alerts: disks lists {_shown_path(path)} twice; a path is listed "
+                        ctx.add(base + ("disks", j), f"alerts: disks lists {_shown_path(key)} twice; a path is listed "
                                                       f"once (disks are unique by path; the first is entry {seen[key] + 1})")
                     else:
                         seen[key] = j
@@ -993,7 +1032,9 @@ def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: di
                 elif ext and name in ("CrashLooping", "MemoryHigh", "OutOfMemory"):
                     ctx.add(p, f"{sid} is an external service, so {name} settings can never apply (an external service "
                                "has no runtime readings; write `off`, or leave it out)")
-        if not rules:
+        # only an entry that expects something to run (`on` or settings) can contradict a missing or switched-off
+        # builtin source; a map of `off` entries says nothing that will not hold
+        if not any({True: "on", False: "off"}.get(v, v) != "off" if isinstance(v, bool) else v != "off" for v in rules.values()):
             continue
         here = f"services.{path_part(sid)}.rules (line {ctx.line_of(base)})"
         if first is None and not default_builtin:
@@ -1077,6 +1118,8 @@ def _load(path: str | Path) -> Profile:
                             ids.append(e)
                             ons.append("any")
                             continue
+                        ids.append(None)  # keeps its place; a bad entry has no id to cross-check
+                        ons.append("any")
                         if not isinstance(e, dict):
                             why = "must be an action id, or `{action: <id>, on: firing|resolved}`"
                         elif extra := [k for k in e if k not in ("action", "on")]:
@@ -1093,12 +1136,13 @@ def _load(path: str | Path) -> Profile:
                         if why:
                             clean = False
                             ctx.add(("runbooks", name, i), f"runbook {path_part(name)}: entry {i + 1} {why}")
+                            if isinstance(e, dict) and isinstance(e.get("action"), str):
+                                ids[-1] = e["action"]  # a bad `on` does not hide an undeclared action beside it
                         else:
-                            ids.append(e["action"])
-                            ons.append(e["on"])
-                    if clean:
-                        runbooks[name] = ids
-                        phases[name] = tuple(ons)
+                            ids[-1] = e["action"]
+                            ons[-1] = e["on"]
+                    runbooks[name] = ids  # a runbook with a bad entry fails the load; its good ids are still cross-checked
+                    phases[name] = tuple(ons)
 
     fallback = raw.get("runbook_fallback", "generated")
     if fallback not in ("generated", "none") or not isinstance(fallback, str):

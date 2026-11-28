@@ -191,7 +191,7 @@ def test_probe_sampling_defaults_and_a_full_set_load(tmp_path):
     assert (r.samples, r.gap_s, r.fail_min, r.timeout_s) == (1, 1.0, 1, 3.0)
     r = load(write(tmp_path, probe(", samples: 3, gap_s: 0.3, fail_min: 2, timeout_s: 1"))).readings["web.p"]
     assert (r.samples, r.gap_s, r.fail_min, r.timeout_s) == (3, 0.3, 2, 1)
-    for ok in (", samples: 5, fail_min: 5, gap_s: 5, timeout_s: 10", ", samples: 1, gap_s: 0.1, timeout_s: 0.2"):
+    for ok in (", samples: 5, fail_min: 5, gap_s: 1.5, timeout_s: 0.2", ", samples: 1, gap_s: 0.1, timeout_s: 0.2"):  # (z32) both fit 8 s
         load(write(tmp_path, probe(ok)))
 
 

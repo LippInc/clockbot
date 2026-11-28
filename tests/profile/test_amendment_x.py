@@ -11,10 +11,9 @@ from pathlib import Path
 import pytest
 
 from clockbot.profile import ProfileError, load
-try:
-    from clockbot.profile.rules import RULE_NAMES, RULES, SERVICE_KEYS, defaults_sha256
-except ImportError:  # the table does not exist yet: the table tests fail, the file tests still run and show their own red
-    RULE_NAMES = RULES = SERVICE_KEYS = defaults_sha256 = None
+# A plain import: `load.py` imports `rules.py`, so a missing table fails this whole module at collection. (The red-before run
+# of the known-bad files was made on 171039a, before `load.py` imported the table; that is why they ran then.)
+from clockbot.profile.rules import RULE_NAMES, RULES, SERVICE_KEYS, defaults_sha256
 
 HERE = Path(__file__).parent
 FILES = HERE / "files"

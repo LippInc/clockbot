@@ -58,11 +58,11 @@ def check_request(action: Action, params: dict) -> list[str]:
         problem = value_problem(name, spec, params[name])
         if problem:
             reasons.append(problem)
-        elif name in in_argv and spec.regex is not None and (params[name].startswith("-")
+        elif name in in_argv and spec.regex is not None and (params[name].startswith(("-", "@"))
                                                               or any(c.isspace() or c in ARGV_BAD for c in params[name])):
             # a backstop for any program: text that becomes an argv element may not look like an option, a shell line
             # or a command string (a program that takes `-c 'two words'` runs it)
-            reasons.append(f"param `{name}` is used in argv, so its value may not start with `-` or hold a space, a "
+            reasons.append(f"param `{name}` is used in argv, so its value may not start with `-` or `@` (a program reads `@file` as a file) or hold a space, a "
                            "quote, a backslash, a glob character (* ? [ ] ~ #), a brace or any of ! ; | & $ ` < > ( ) "
                            "(a free-text value belongs in an http body, or narrow the regex)")
         elif name == "replicas" and action.verb == "scale":

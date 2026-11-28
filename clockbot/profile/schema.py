@@ -70,12 +70,16 @@ PROBE_WORDS: dict[str, str] = {
     "timeout_s": "`timeout_s` must be a number of seconds from 0.2 to 10",
 }
 
+PROBE_BUDGET_S = 8.0  # (z32) a declared probe reading, all its samples and gaps in the worst case, must fit one tick's probe budget
+
 # Names the code's own checks use: a `when` line's `name:` is only a label, and may not pass for one of these.
 RESERVED_CHECK_NAMES: tuple[str, ...] = (
     "approved", "budget", "day_cap", "runbook_allows", "deploy_in_window", "deploy_still_active",
     "errors_on_new_version", "previous_version_healthy", "previous_release_available", "previous_release_warm",
     "healthy_before", "memory_high", "log_volume_full", "rotated_files_present", "dependency_failing",
     "dependency_healthy_window", "flag_differs", "leak_recurred", "forbidden_call_refused",
+    "dependencies_healthy", "docker_target", "failing_now", "name_unique", "page_action", "platform_idle",
+    "previous_live_long_enough", "previous_release_id", "room_to_scale", "target_resolves", "trigger",
 )
 IDEMPOTENCY_TOKEN = "{idempotency_key}"  # reserved: the request's own key, for an http header or body value only
 SERVICE_TOKEN = "{service}"              # in a restart or rollback `when`: the target this run acts on
@@ -417,7 +421,7 @@ class _Cond(BaseModel):
     @field_validator("value")
     @classmethod
     def _value(cls, v):
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)) or abs(v) > 1.7e308:
             raise ValueError("value must be a finite number")
         return v
 
@@ -435,8 +439,8 @@ class Check(Condition):
     @classmethod
     def _label(cls, v):
         if v in RESERVED_CHECK_NAMES:
-            raise ValueError(f"the check name {echo(v)} is one the code's own checks use; `name` is only a label "
-                             "for this line, so pick another")
+            raise ValueError(f"the check name {echo(v)} is reserved: the code's own checks use it; `name` is only a "
+                             "label for this line, so pick another")
         return v
 
 
@@ -496,6 +500,14 @@ class Reading(BaseModel):
         sampling = [f for f in PROBE_WORDS if f in self.model_fields_set]
         if kinds[0] != "probe" and sampling:
             raise ValueError(", ".join(f"`{f}`" for f in sampling) + f" belong to a probe reading only, not a {kinds[0]} reading")
+        if kinds[0] == "probe":
+            worst = self.samples * self.timeout_s + (self.samples - 1) * self.gap_s
+            if round(worst, 9) > PROBE_BUDGET_S:
+                gaps = self.samples - 1
+                raise ValueError(
+                    f"samples {self.samples} x timeout_s {self.timeout_s:g} + {gaps} {'gap' if gaps == 1 else 'gaps'} x "
+                    f"{self.gap_s:g} s = {worst:g} s; a probe reading must finish within {PROBE_BUDGET_S:g} s, the "
+                    "tick's probe budget (use fewer samples, a shorter timeout_s or a shorter gap_s)")
         return self
 
     @model_serializer(mode="wrap")
@@ -615,9 +627,14 @@ def text_runner_before(argv: list[str], i: int) -> str | None:
     return None
 
 
-_OPTION_VALUES = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U"}, "doas": {"-u", "-C"},
-                  "env": {"-u", "-C", "-S"}, "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"},
-                  "runuser": {"-u", "-g"}, "chroot": {"--userspec"}}
+_OPTION_VALUES = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U", "--user", "--group", "--host", "--prompt",
+             "--chdir", "--chroot", "--role", "--type", "--other-user", "--close-from"},
+    "doas": {"-u", "-C", "--user"}, "env": {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"},
+    "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n", "-p", "--class", "--classdata", "--pid"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"}, "runuser": {"-u", "-g", "-G", "-l", "--user", "--group", "--chdir"},
+    "chroot": {"--userspec", "--groups"}, "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+}
 
 
 def program_positions(argv: list[str]) -> set[int]:
@@ -629,14 +646,21 @@ def program_positions(argv: list[str]) -> set[int]:
         if base not in RUNNERS:
             continue
         k = j + 1
+        unknown = False  # an option this table does not know may take the next element as its value
         while k < len(argv):
             x = argv[k]
             if x.startswith("-"):
-                k += 2 if x in _OPTION_VALUES.get(base, ()) else 1
+                if x in _OPTION_VALUES.get(base, ()):
+                    k += 2
+                else:
+                    unknown = unknown or "=" not in x
+                    k += 1
             elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", x) or re.fullmatch(r"[0-9]+(\.[0-9]+)?[smhd]?", x):
                 k += 1
             else:
                 pos.add(k)
+                if unknown and k + 1 < len(argv) and not argv[k + 1].startswith("-"):
+                    pos.add(k + 1)  # that element may have been a value, so the next one may be the program
                 break
     return pos
 
@@ -990,6 +1014,17 @@ class _Secured(_Source):
     secret_env: str  # the NAME of the env var holding the secret; the name's shape is checked in load.py
 
 
+def norm_disk_path(p: str) -> str:
+    """A disk path in its one normal form: no trailing slash (the root and a drive root keep one), no repeated slash,
+    no `.` segment. `/var/log/`, `/var//log` and `/var/./log` are one disk, so they are one reading."""
+    if p.startswith("/"):  # a POSIX path: repeated slashes and `.` segments collapse too
+        return "/" + "/".join(part for part in p.split("/") if part not in ("", "."))
+    stripped = p.rstrip("/")
+    if not stripped:
+        return "/"
+    return stripped if is_abs_path(stripped) else stripped + "/"
+
+
 class Disk(BaseModel):
     """A disk the DiskFilling rules watch: a path on the host Clockbot runs on, or `from: kit` (read from the kit's
     node_exporter through the file's `prometheus` block)."""
@@ -1000,7 +1035,7 @@ class Disk(BaseModel):
     @field_validator("path")
     @classmethod
     def _path(cls, v):
-        return _abs_path_without_dot_dot(v, "a disk path")
+        return norm_disk_path(_abs_path_without_dot_dot(v, "a disk path"))
 
 
 def _disk_item(v):
@@ -1213,7 +1248,9 @@ def _represent_frozen(dumper, data):
     return dumper.represent_list(list(data))
 
 
-for _dumper in (yaml.SafeDumper, yaml.Dumper):  # a yaml dump of a runbook list writes a plain list
+for _dumper in (yaml.SafeDumper, yaml.Dumper, getattr(yaml, "CSafeDumper", None), getattr(yaml, "CDumper", None)):
+    if _dumper is None:  # PyYAML without libyaml has no C dumpers
+        continue
     _dumper.add_representer(FrozenList, _represent_frozen)
 
 
@@ -1242,7 +1279,8 @@ class Profile(BaseModel):
 
     def rule_settings(self, rule: str, service: str | None = None) -> dict | None:
         """What a built-in alert rule runs with for a service (or app-wide): the table's defaults, then the builtin
-        source's `rules`, then the service's `rules`. None when the rule is off. See `clockbot.profile.rules`."""
+        source's `rules`, then the service's `rules`. None when the rule is off. It does not say whether the rule can
+        apply to this service: the watch side (`settings.targets`) decides that. An unknown id raises KeyError."""
         from .rules import effective_settings
         return effective_settings(self, rule, service)
 
