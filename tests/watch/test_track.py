@@ -971,10 +971,11 @@ def test_a_crash_loop_inside_a_release_or_rollout_holdoff_is_not_hidden(marker):
 
 
 # === Fix round 3: a chain of release/rollout hold-offs is capped from its first arm ==========
-def _reroll_loop(marker, acting, seconds=900.0, restart_every=20.0, reroll_every=30.0):
+def _reroll_loop(marker, acting, seconds=900.0, restart_every=20.0, reroll_every=30.0,
+                 start_s=None):
     """A new release_at / rollout_at every 30 s while every pod crash-loops (a start every 20 s,
     the app down on every tick). Ticks every 5 s from T0; the first arm is at T0."""
-    f = Feed(started_at=T0 - 100.0)
+    f = Feed(started_at=T0 - 100.0, **({} if start_s is None else {"start_s": start_s}))
     _baseline_rollout(f)
     f.tick(T0 - 3.0, release_at=T0 - 610.0)
     seen = {}
@@ -987,7 +988,8 @@ def _reroll_loop(marker, acting, seconds=900.0, restart_every=20.0, reroll_every
         if (t - T0) % restart_every == 5.0:
             kw["last_change_at"] = t - 1.0
         f.tick(t, **kw)
-        seen[t - T0] = (f.t.blocks("ServiceDown", t), f.starts(t))
+        seen[t - T0] = (f.t.blocks("ServiceDown", t), f.starts(t),
+                        f.t.blocks("CustomerCheckFailing", t))
         t += 5.0
     return f, seen
 
@@ -995,9 +997,11 @@ def _reroll_loop(marker, acting, seconds=900.0, restart_every=20.0, reroll_every
 @pytest.mark.parametrize("marker,acting", [("rollout_at", 1), ("release_at", 1), ("release_at", None)])
 def test_a_reroll_loop_goes_quiet_for_600s_from_its_first_arm_not_for_ever(marker, acting):
     f, seen = _reroll_loop(marker, acting)
-    assert seen[300.0][0] is True  # held while the chain runs
-    assert seen[595.0] == (True, 0)  # nothing counted inside the cap
-    assert seen[600.0][0] is False  # ServiceDown eligible at the cap, one poll to spare
+    assert seen[100.0][0] is True  # ServiceDown held while the chain's first start_s runs
+    assert seen[130.0][0] is False  # LOW-C2: free by first arm + start_s + one poll, not 600 s
+    assert seen[300.0][2] is True and seen[595.0][2] is True  # Slow/Customer keep the 600 s
+    assert seen[595.0][1] == 0  # nothing counted inside the cap
+    assert seen[600.0][2] is False  # Slow/Customer eligible at the cap
     assert seen[600.0 + 10.0][1] >= 1  # starts count again in the tracker's own count
     assert seen[700.0][1] >= 3  # CrashLooping's 3 in 10 min is reached by the tracker
 
@@ -1031,3 +1035,68 @@ def test_a_start_two_seconds_before_the_release_is_a_crash_start():
     f = Feed(started_at=T0 - 100.0)
     _release_then_start(f, T0 - 1.0 - 2.0)
     assert f.starts() == 1
+
+
+# === Fix round 4 =============================================================================
+# MED-C1: a loop whose period equals a hold-off's own length must not start a fresh chain.
+@pytest.mark.parametrize("period,start_s", [(120.0, 120.0), (180.0, 180.0)])
+def test_a_reroll_loop_at_the_holdoff_length_is_still_one_chain(period, start_s):
+    """No acting reading, the app fully down, a new release_at every `start_s` (Argo CD's 180 s
+    with start_s 180): every re-roll lands on the tick the last hold-off ends. One chain, so
+    it is capped from its first arm, not renewed at every re-roll."""
+    f, seen = _reroll_loop("release_at", None, seconds=1800.0, reroll_every=period,
+                           start_s=start_s, restart_every=10.0 ** 6)
+    assert seen[start_s - 10.0][0] is True  # held first
+    assert all(seen[t][0] is False for t in seen if t >= start_s + 10.0)  # ServiceDown free
+    assert all(seen[t][2] is False for t in seen if t >= 610.0)  # Slow/Customer free at the cap
+
+
+def test_a_180s_loop_with_acting_does_not_leave_customer_check_silent():
+    """The chain must be kept alive by the Slow/Customer release hold-off too: ServiceDown's
+    hold-off alone ends 60 s before each 180 s re-roll."""
+    f, seen = _reroll_loop("rollout_at", 1, seconds=1800.0, reroll_every=180.0,
+                           restart_every=10.0 ** 6)
+    assert seen[595.0][2] is True  # held inside the cap
+    assert all(seen[t][2] is False for t in seen if t >= 610.0)  # free after it, for good
+
+
+# U3': a start on the tick rollout_at moves is the rollout's business, as on a release tick.
+def test_a_start_on_the_rollout_at_tick_is_not_counted_or_armed():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0 - 3.0, up=0)
+    f.tick(T0, up=0, rollout_at=T0 - 1.0, last_change_at=T0 - 0.5)  # both move on one tick
+    assert f.starts() == 0
+
+
+# U6: after a clock step back, a rollout_at lower than the one before is still a new rollout.
+def test_a_rollout_at_below_a_pre_step_value_is_a_rollout():
+    f = Feed(started_at=T0 - 100.0)
+    f.tick(T0 - 10.0, up=1, acting=0, rollout_at=T0 + 500.0)  # dated ahead of our clock
+    assert f.blocks("SlowResponses") is False
+    f.tick(T0, up=1, acting=0, rollout_at=T0 - 5.0)
+    assert f.blocks("SlowResponses") is True
+
+
+# V1: after the chain's cap a start on a re-roll tick counts as a crash start again.
+def test_a_start_on_a_reroll_tick_after_the_cap_is_counted():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    for k in range(0, 21):  # a re-roll every 30 s from T0 to T0 + 600
+        f.tick(T0 + 30.0 * k, up=0, acting=1, rollout_at=T0 - 1.0 + 30.0 * k)
+    f.tick(T0 + 625.0, up=0, acting=1)
+    f.tick(T0 + 630.0, up=0, acting=1, rollout_at=T0 + 629.0, last_change_at=T0 + 629.5)
+    assert f.starts() == 1
+
+
+# V4: acting is followed by a release hold-off that is cut by the cap but not over on its own
+# terms; a new rollout 270 s later (acting 1 all along) is still the same chain.
+def test_acting_keeps_a_capped_chain_alive():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    for k in range(0, 22):  # re-rolls to T0 + 630, past the cap at T0 + 600
+        f.tick(T0 + 30.0 * k, up=0, acting=1, rollout_at=T0 - 1.0 + 30.0 * k)
+    for t in range(640, 900, 10):
+        f.tick(T0 + float(t), up=0, acting=1)  # no more re-rolls, acting stays 1
+    f.tick(T0 + 900.0, up=0, acting=1, rollout_at=T0 + 899.0)  # one more
+    assert f.t.blocks("SlowResponses", T0 + 910.0) is False  # the chain's cap is long past
