@@ -186,9 +186,10 @@ def _url_problem(url: str) -> str | None:
     if parts.scheme != "http":
         return "rule"
     try:
-        # brackets are already stripped by urlsplit; an IPv6 zone (`fe80::1%25eth0`) is
-        # not part of the address, so the address alone is judged
-        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        # brackets are already stripped by urlsplit; Python 3.9+ reads an IPv6 zone
+        # (`fe80::1%25eth0`) as a scope id that the network test ignores, so the address
+        # alone is judged (a plant that strips the zone first stays green: it is redundant)
+        ip = ipaddress.ip_address(host)
     except ValueError:
         if "%" in host:
             return "bad"  # a zone on something that is not an address
