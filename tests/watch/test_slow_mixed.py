@@ -252,6 +252,21 @@ def test_m1_right_after_a_hold_off_b_needs_as_many_bad_ticks_as_in_normal_runnin
     assert b("FFSDSD", ctx=FakeCtx(window_start=NOW - 40)) == MET   # 4 ticks, 4 bad
 
 
+def test_r2_m1_a_short_history_never_lowers_the_need():
+    """Right after Clockbot starts (or a clock step clears the ring) only a few ticks exist; the
+    watch-start hold-off ends at the first tick. One slow tick plus one timeout in the first
+    30-40 s is no page."""
+    for pattern, ended in (("FSD", 20), ("FSDF", 30), ("FFSD", 20), ("FSD", None), ("SD", 10)):
+        ctx = FakeCtx(window_start=None if ended is None else NOW - ended)
+        assert b(pattern, ctx=ctx, history="") == NOT_MET, (pattern, ended)
+        # the same last ticks on a long history: the same answer
+        assert b(pattern, ctx=FakeCtx(window_start=ctx.window)) == NOT_MET, (pattern, ended)
+    # a short history that does hold half the full window still fires
+    assert b("SDS", history="") == MET
+    # a short history that could still reach it through unknown ticks is not proven
+    assert b("SUD", history="") == NOT_CHECKED
+
+
 def test_the_window_starts_after_the_hold_off_ended():
     """H1: boot ticks (down) before the hold-off ended are not in the window. After it, a page
     that is slow and not failing is A's, not B's."""
@@ -319,6 +334,12 @@ def test_unknown_ticks_are_never_proof_either_way():
     assert b("SDFFFU") == NOT_CHECKED   # 2 bad + 1 unknown = 3 >= 3
     # not even all the unknown ticks as bad ones reach half: NOT_MET is proven
     assert b("SFFFUF") == NOT_MET       # 1 bad + 1 unknown = 2 < 3
+
+
+def test_r2_l1_a_skipped_tick_is_not_read_as_the_tick_before_it():
+    """`value_at` answers the last sample within two polls, so a missing tick would re-read the
+    one before it: a sample counts for a tick only when stamped exactly at it."""
+    assert b("SDMFFF") == NOT_CHECKED
 
 
 def test_the_newest_tick_must_be_proven():

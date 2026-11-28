@@ -21,8 +21,9 @@ tick can never let B read MET (it reads not_checked, or NOT_MET when another con
 already proven false: a proven NOT_MET still wins). The rule does not fire on a window it
 cannot prove up to now.
 
-"Half the window's ticks" is half of the full `for_s` window (6 ticks at 60 s: 3), also when a
-hold-off cut the window shorter (H1). Right after a hold-off B needs as many bad ticks as in
+"Half the window's ticks" is half of the full `for_s` window on the 10 s tick grid (6 ticks at
+60 s: 3), also when a hold-off cut the window shorter (H1) and when Clockbot has only just
+started and holds fewer ticks than that. Right after a hold-off B needs as many bad ticks as in
 normal running; a cut window too short to hold them reads NOT_MET. Each tick is counted once:
 `up 0` is a down tick whatever latency it carries.
 
@@ -46,7 +47,7 @@ from __future__ import annotations
 
 import math
 
-from clockbot.readings.ring import HELD_NOT_CHECKED, MET, NOT_MET
+from clockbot.readings.ring import HELD_NOT_CHECKED, MET, NOT_MET, POLL_S
 from clockbot.watch import triggers
 
 NOT_CHECKED = HELD_NOT_CHECKED
@@ -55,6 +56,7 @@ NOT_CHECKED = HELD_NOT_CHECKED
 B_MIN_FRACTION = 0.5  # SlowResponses fixed.b_min_fraction
 RULE = "SlowResponses"
 
+# Tolerances, not tunables: float slack only, never a documented number.
 ROUND_PLACES = triggers.ROUND_PLACES
 WINDOW_EDGE_S = triggers.WINDOW_EDGE_S
 
@@ -123,7 +125,11 @@ def slow_b(target, view, ctx, now: float, down_for_s: float | None = None) -> st
     window_start = ctx.window_start(RULE)
     if window_start is not None and window_start > start:
         start = window_start
-    need = math.ceil(round(len(view.tick_times(now - for_s, now)) * B_MIN_FRACTION, ROUND_PLACES))
+    # The full window is counted on the 10 s tick grid, not from the ticks that ran: right
+    # after Clockbot starts, or after a clock step clears the ring, a short history reads
+    # NOT_MET (or not_checked while unknown ticks could still reach it), never a smaller need.
+    full_ticks = math.ceil(round(for_s / POLL_S, ROUND_PLACES))
+    need = math.ceil(round(full_ticks * B_MIN_FRACTION, ROUND_PLACES))
     # One class per tick, so a tick is never counted twice: a tick that reads `up 0` is down
     # whatever latency it carries; `up 1` with a latency is slow (strictly above) or fast;
     # anything else (a blind or missing sample, a non-number) is unknown.
