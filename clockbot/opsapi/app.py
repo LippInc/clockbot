@@ -14,7 +14,16 @@ unchanged; with `CLOCKBOT_PROFILE_SHADOW=<path>` it also logs the file's decisio
 
 What profile mode puts on `app.state` for the agent's read side (`agentview.py`), and only in profile mode:
 `profile` (the loaded `clockbot.profile.Profile`), `registry` (the `registry.Registry` in force), `readings` (the
-readings source object passed as `readings`), `drivers` (dict: service id -> that service's platform driver object).
+readings source object in force: a reload may replace the one passed as `readings`), `drivers` (dict: service id -> that
+service's platform driver object).
+
+Profile mode also carries the built-in alert rules (P5-7). Every alert, whatever its source, is kept through the one
+door `clockbot.alerts.intake.AlertIntake` (its `alert` log line first, then the book, then the agent is told); the
+built-in rules' `Watcher` (`clockbot.watch.watcher`) hangs on the readings poll as a tick hook, and is built only when
+the readings source carries tick hooks (else the start logs `watch_not_started`). A restart restores the log's firing
+built-in alerts; a reload goes through `Watcher.reload` (a rule switched off or a target gone is withdrawn, a source
+the file outgrows is replaced and its poll restarted); the free-hours guard sets the probe skip at start. `app.state`
+also holds `intake`, `watcher` (None without one) and `ledger` (the Clockbot jobs the service track reads).
 """
 from __future__ import annotations
 
@@ -28,7 +37,6 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 
@@ -40,9 +48,13 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 from ..alerts.adapters import ADAPTERS
 from ..alerts.book import AlertBook as FileAlertBook
+from ..alerts.intake import AlertIntake
 from ..alerts.replay import ReplayGuard
+from ..alerts.views import agent_view
 from ..profile import Profile, ProfileError, Reason, load as load_profile
 from ..runbooks import load_runbooks
+from ..watch import freehours
+from ..watch.watcher import JobLedger, Watcher
 from . import config, jobs, preconditions as pre, registry as reg, shadow as shadow_mod
 from .approvals import Approvals
 from .oplog import AlertBook, Lockdown, OpsLog
@@ -221,6 +233,7 @@ class _Op:
     declaration: str | None = None                             # hash of the action's declaration (None: legacy)
     bind: Callable[[dict], "_Op"] | None = None                # an alias op (A1): the member these params pick
     action: str | None = None                                  # the file's action id, when it is not `id` (A1)
+    touches: Callable[[dict], tuple[str, ...]] | None = None    # params -> the services a job of it acts on
 
     def bound(self, params: dict) -> "_Op":
         return self.bind(params) if self.bind is not None else self
@@ -283,12 +296,6 @@ NO_READINGS = ("a setup file is loaded, but no readings source was given: every 
                "builds the readings package's ReadingsSource)")
 
 
-def _rfc3339(t: float | None) -> str | None:
-    if t is None:
-        return None
-    return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
-
-
 def _source_secrets(profile: Profile) -> dict[str, str]:
     """Each alert source's secret, read once from the env var the file names (never logged, never echoed)."""
     out = {}
@@ -309,6 +316,64 @@ def _replay_window_s(profile: Profile) -> float:
 def _service_drivers(profile: Profile, drivers: dict) -> dict:
     """service id -> the driver object of its platform kind, for every service whose kind has one."""
     return {sid: drivers[svc.platform.kind] for sid, svc in profile.services.items() if svc.platform.kind in drivers}
+
+
+SWEEP_S = 15.0           # how often the file's alert book is swept for alerts nobody repeated (rules on or off)
+FREE_HOURS_EVERY_S = 600.0  # the free-hours guard reads the plan facts at start and every 10 minutes (map 4.6)
+FACTS_TIMEOUT_S = 5.0
+WATCH_ATTRS = ("poll_s", "add_tick_hook", "set_probe_skip", "drivers", "http", "clock", "deadline_s", "control")
+
+
+def _watchable(readings: Any) -> bool:
+    """Can the built-in rules run on this readings source? They need the readings package's tick hooks and the
+    constructor inputs `Watcher.reload` rebuilds a source from."""
+    return readings is not None and all(hasattr(readings, a) for a in WATCH_ATTRS)
+
+
+def _builtin_source(profile: Profile):
+    return next((x for x in profile.alerts.sources if x.kind == "builtin"), None)
+
+
+def _free_hours_services(profile: Profile, drivers: dict) -> list[str]:
+    """The services the free-hours guard may skip: a probe (`health`) on Render, or on any platform whose driver
+    can say its plan (`free_plan_facts`). A service on another platform is never affected."""
+    out = []
+    for sid, svc in profile.services.items():
+        driver = drivers.get(svc.platform.kind)
+        if svc.health and (svc.platform.kind == "render" or callable(getattr(driver, "free_plan_facts", None))):
+            out.append(sid)
+    return out
+
+
+def _free_hours_skip(profile: Profile, drivers: dict, facts: dict) -> dict[str, str]:
+    """`{service id: "free_hours"}` for every service the guard does not let the poll probe, from the plan facts
+    read so far. A fact that was not read leaves the service skipped until it is (`freehours.decide`)."""
+    builtin = _builtin_source(profile)
+    accept = builtin is not None and getattr(builtin, "free_hours", None) == "accept"
+    decided = freehours.decide(_free_hours_services(profile, drivers), facts, accept)
+    return {sid: "free_hours" for sid, probe in decided.items() if not probe}
+
+
+async def _free_plan_facts(profile: Profile, drivers: dict) -> dict:
+    """Each guarded service's `free_plan_facts(service)`, read from its platform driver (sync or async); a driver
+    without it, a failure or a timeout leaves that service out (unknown)."""
+    out: dict = {}
+    for sid in _free_hours_services(profile, drivers):
+        fn = getattr(drivers.get(profile.services[sid].platform.kind), "free_plan_facts", None)
+        if not callable(fn):
+            continue
+        try:
+            out[sid] = await asyncio.wait_for(settle(fn(profile.services[sid])), FACTS_TIMEOUT_S)
+        except Exception as exc:  # noqa: BLE001  (unknown means not probed; the kind of failure is all that is said)
+            logging.getLogger(__name__).warning("free-hours facts of %s: %s", sid, type(exc).__name__)
+    return out
+
+
+def _touched(action_targets: tuple[str, ...], params: dict) -> tuple[str, ...]:
+    """The services a job acts on: the action's only target, the one the request's `service` names, else every target."""
+    if len(action_targets) > 1 and params.get("service") in action_targets:
+        return (params["service"],)
+    return tuple(action_targets)
 
 
 def _load_file(path: Path) -> Profile:
@@ -349,7 +414,6 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     cur: dict[str, Any] = {"path": None, "profile": None, "registry": None, "secrets": {}}
     book = FileAlertBook()           # profile mode's alert book (clockbot.alerts): per-source expiry, Alert records
     replay = ReplayGuard(900.0)
-    alert_seen: dict[str, dict] = {}  # book key -> first, last and resolved times, for the agent's alert view
     shadow: shadow_mod.Shadow | None = None
     if _profile_path():
         path = Path(_profile_path())
@@ -376,32 +440,88 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     idem: dict[str, dict] = {}
     background: set[asyncio.Task] = set()
 
-    poll_source = readings if (cur["profile"] is not None or shadow is not None) else None
+    # What the poll runs on: the readings source in profile (or shadow) mode. A reload may replace it (the watcher
+    # builds a new one when the file changes what a source computes once, `Watcher.reload`), so it is read from here.
+    poll: dict[str, Any] = {"src": readings if (cur["profile"] is not None or shadow is not None) else None,
+                            "stop": None, "task": None, "live": False}
+    watcher: Watcher | None = None  # the built-in rules (profile mode, a source that carries tick hooks), set below
+    job_ledger = JobLedger(clock)  # the Clockbot jobs the service track reads: a job's start is not a crash
+    free: dict[str, Any] = {"facts": {}, "skip": {}}  # the free-hours guard: the plan facts read so far, its skip
+
+    def start_poll() -> None:
+        run = getattr(poll["src"], "run", None) if poll["src"] is not None else None
+        if not callable(run):
+            return
+        stop = asyncio.Event()
+
+        async def go() -> None:
+            try:
+                await settle(run(stop))
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001  (the poll's own loop logs its ticks; this is its end)
+                logging.getLogger(__name__).warning("readings poll stopped: %s", type(exc).__name__)
+        poll["stop"], poll["task"] = stop, asyncio.create_task(go())
+
+    async def stop_poll() -> None:
+        stop, task = poll["stop"], poll["task"]
+        poll["stop"] = poll["task"] = None
+        if task is None:
+            return
+        stop.set()
+        done, _ = await asyncio.wait({task}, timeout=2.0)
+        if not done:
+            task.cancel()
+            await asyncio.wait({task}, timeout=1.0)
+
+    def apply_free_hours() -> None:
+        """Set the probe skip from the plan facts read so far; one `probe_refused` line for each service that is
+        newly not probed. Unknown facts mean not probed (map 4.6)."""
+        if watcher is None:
+            return
+        skip = _free_hours_skip(cur["profile"], driver_table, free["facts"])
+        for sid in sorted(set(skip) - set(free["skip"])):
+            log.append("probe_refused", service=sid, why="free_hours")
+        free["skip"] = skip
+        watcher.set_probe_skip(skip)
+
+    async def free_hours_loop() -> None:
+        while True:
+            try:
+                free["facts"] = await _free_plan_facts(cur["profile"], driver_table)
+                apply_free_hours()
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning("free-hours guard: %s", type(exc).__name__)
+            await asyncio.sleep(FREE_HOURS_EVERY_S)
+
+    async def sweep_loop() -> None:
+        """Expire the file's alerts nobody repeated, with the rules on or off (the watcher also sweeps each tick)."""
+        while True:
+            await asyncio.sleep(SWEEP_S)
+            try:
+                intake.sweep(clock())
+            except Exception as exc:  # noqa: BLE001
+                logging.getLogger(__name__).warning("alert sweep: %s", type(exc).__name__)
 
     @contextlib.asynccontextmanager
     async def lifespan(_app):
         """With a setup file (or a shadow file) the readings poll runs whatever `rules` says (amendment (z23)): the
-        templates read its samples. It stops with the app."""
-        stop = asyncio.Event()
-        task = None
-        run = getattr(poll_source, "run", None) if poll_source is not None else None
-        if callable(run):
-            async def poll() -> None:
-                try:
-                    await settle(run(stop))
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:  # noqa: BLE001  (the poll's own loop logs its ticks; this is its end)
-                    logging.getLogger(__name__).warning("readings poll stopped: %s", type(exc).__name__)
-            task = asyncio.create_task(poll())
+        templates read its samples. In profile mode the alert book is also swept every SWEEP_S, and the free-hours
+        guard reads the plan facts at start and every FREE_HOURS_EVERY_S. All of it stops with the app."""
+        poll["live"] = True
+        start_poll()
+        extra = [asyncio.create_task(sweep_loop())] if cur["profile"] is not None else []
+        if watcher is not None:
+            extra.append(asyncio.create_task(free_hours_loop()))
         try:
             yield
         finally:
-            stop.set()
-            if task is not None:
-                done, _ = await asyncio.wait({task}, timeout=2.0)
-                if not done:
-                    task.cancel()
+            poll["live"] = False
+            for t in extra:
+                t.cancel()
+            await stop_poll()
+            if extra:
+                await asyncio.wait(extra, timeout=1.0)
 
     app = FastAPI(title="Clockbot ops API", docs_url=None, redoc_url=None, lifespan=lifespan)
 
@@ -419,7 +539,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         """The agent's read side (agentview.py) reads these, in profile mode only (see the module docstring)."""
         app.state.profile = cur["profile"]
         app.state.registry = cur["registry"]
-        app.state.readings = readings
+        app.state.readings = poll["src"] if cur["profile"] is not None else readings
         app.state.drivers = _service_drivers(cur["profile"], driver_table)
 
     if cur["profile"] is not None:
@@ -463,7 +583,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
 
     def still_firing(a: dict) -> bool:
         if cur["profile"] is not None:  # the file's book: the same source and fingerprint, firing now
-            return any(x.key == a.get("key") for x in book.firing(clock()))
+            return book.status(a.get("key", ""), clock()) == "firing"
         return alerts.by_fp.get(a["fingerprint"], {}).get("status") == "firing"
 
     def page_untaken(changed: list[dict]) -> None:
@@ -482,6 +602,29 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             untaken_paged[fp] = clock()
             log.append("agent_unreachable_paged", fingerprint=fp, alertname=a["alertname"],
                        incident_id=incident_id)
+
+    # The one door into the file's alert book (plan rule 7): every alert of every source, the built-in rules
+    # included, is kept by `intake.accept`, which writes its `alert` log line first and then tells the agent.
+    intake = AlertIntake(book, log, lambda views: fire_and_forget(hand_alerts_to_agent(views)))
+    app.state.intake = intake
+
+    # The built-in rules (map v2 section 4.1): with a setup file and a readings source that carries tick hooks, the
+    # watcher joins the rules to the poll. A restart puts the log's firing built-in alerts back (no forward: M3
+    # forwards each once, on fresh samples); the free-hours skip is set before the first tick. With `rules: off`
+    # `attach` registers nothing (the poll still runs, so every template reads live readings: H7).
+    if cur["profile"] is not None:
+        if _watchable(poll["src"]):
+            watcher = Watcher(cur["profile"], poll["src"], intake, job_ledger, clock)
+            try:
+                watcher.restore(log.entries(), clock())
+            except Exception as exc:  # noqa: BLE001  (a lost restore is re-fired by the rules on fresh samples)
+                log.append("watch_restore_failed", error=type(exc).__name__)
+            apply_free_hours()
+            watcher.attach()
+        else:
+            log.append("watch_not_started", why="the readings source has no tick hooks (poll_s, add_tick_hook, "
+                       "set_probe_skip), so the built-in rules cannot run on it")
+    app.state.watcher, app.state.ledger = watcher, job_ledger
 
     # ---- auth -----------------------------------------------------------------------------
     def agent_key(x_agent_key: str = Header(default="")) -> None:
@@ -622,22 +765,13 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     async def oplog(since: float | None = None):
         return {"epoch": log.epoch, "entries": log.entries(since)}
 
-    def alert_view(a) -> dict:
-        """A profile-mode alert in the record shape the agent reads today, plus `source`, `id`, `severity`, `service`
-        and the book `key`. `fingerprint` stays the sender's own."""
-        seen = alert_seen.get(a.key, {})
-        return {"fingerprint": a.fingerprint, "alertname": a.name, "labels": dict(a.labels), "status": a.status,
-                "starts_at": _rfc3339(a.starts_at), "ends_at": _rfc3339(a.ends_at),
-                "annotations": dict(a.annotations), "first_seen": seen.get("first"), "last_seen": seen.get("last"),
-                "resolved_seen": seen.get("resolved"), "source": a.source, "id": a.id, "severity": a.severity,
-                "service": a.service, "key": a.key}
-
     @app.get("/v1/alerts", dependencies=[Depends(agent_key)])
     async def list_alerts():
         if cur["profile"] is not None:
             now = clock()
-            return {"firing": [alert_view(a) for a in book.firing(now)],
-                    "recently_resolved": [alert_view(a) for a in book.recently_resolved(config.ALERT_RECENT_S, now)]}
+            return {"firing": [agent_view(a, book.entry(a.key)) for a in book.firing(now)],
+                    "recently_resolved": [agent_view(a, book.entry(a.key))
+                                          for a in book.recently_resolved(config.ALERT_RECENT_S, now)]}
         return {"firing": alerts.firing(), "recently_resolved": alerts.recently_resolved(config.ALERT_RECENT_S)}
 
     # ---- preconditions --------------------------------------------------------------------
@@ -713,7 +847,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             return await reg.steps_for(registry, entry, prepared)
 
         return _Op(op, entry.verb, entry.mode, parse, evaluate, steps, declaration,
-                   action=entry.id if entry.id != op else None)
+                   action=entry.id if entry.id != op else None,
+                   touches=lambda params: _touched(entry.targets, own(params)))
 
     async def shadow_compare(op: str, params: dict, checks: list, would_run: bool) -> None:
         if shadow is not None:
@@ -836,6 +971,12 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                        idempotency_key=req.idempotency_key, approval_id=req.approval_id, reason=req.reason,
                        plan=plan, checks=[c.as_dict() for c in checks], **more)
             task = runner.start(job_id, op, params, job_steps)
+            if watcher is not None and handle.touches is not None:
+                # Every Clockbot job is in the ledger from its start to whatever ends it (done, failed, killed,
+                # cancelled): the service track reads it, so a start inside the job is not a crash.
+                for sid in handle.touches(params):
+                    rec = job_ledger.begin(sid, clock())
+                    task.add_done_callback(lambda _t, rec=rec: job_ledger.end(rec, clock()))
             idem[req.idempotency_key] = {"job_id": job_id, "op": op, "params": params,
                                          "checks": [c.as_dict() for c in checks]}
         await asyncio.wait([task], timeout=req.wait_s)  # never cancels the job; only a kill does
@@ -1008,6 +1149,24 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             cur.update(profile=profile, registry=registry, secrets=_source_secrets(profile))
             alerts.expire_after_s = reg.alert_expiry_s(profile)
             book.set_resolve_after(_resolve_after(profile))  # the book (and its alerts) stays; each source's expiry follows the file
+            watch_error = None
+            if watcher is not None:
+                # The watcher applies the new file to the rules (a rule switched off or a target gone is withdrawn at
+                # once, no resolve) and to the readings source: a source that reads the file once at construction is
+                # rebuilt. A new source replaces the old one for the poll and for every template, and the old run()
+                # stops before anything else can tick it: the two share their rings until it has.
+                try:
+                    new_src = watcher.reload(profile, clock())
+                    if new_src is not poll["src"]:
+                        await stop_poll()
+                        poll["src"] = reader.source = new_src
+                        if poll["live"]:
+                            start_poll()
+                    free["facts"] = {sid: f for sid, f in free["facts"].items() if sid in profile.services}
+                    apply_free_hours()
+                except Exception as exc:  # noqa: BLE001  (the file is in force; the rules may be half-applied)
+                    watch_error = type(exc).__name__
+                    log.append("watch_reload_failed", error=watch_error)
             seam()
             log.append("config_loaded", sha256=profile.sha256, previous_sha256=previous,
                        mode_table=profile.mode_table(), why="reload", name=cur["path"].name)
@@ -1015,7 +1174,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             # (or whose action is gone) is voided now, pending ones too, so a later yes cannot revive it.
             for aid, was in approvals.void_stale(registry.declarations()):
                 log.append("approval_voided", approval_id=aid, was=was, by="reload", why="declaration_changed")
-        return {"sha256": profile.sha256, "previous_sha256": previous, "mode_table": profile.mode_table()}
+        return {"sha256": profile.sha256, "previous_sha256": previous, "mode_table": profile.mode_table(),
+                **({"watch_failed": watch_error} if watch_error else {})}
 
     # ---- alerts from the file's sources (profile mode) --------------------------------------
     async def take_alerts(src, request: Request) -> JSONResponse | dict:
@@ -1036,18 +1196,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             return JSONResponse({"refused": parsed.refusal}, status)
         if parsed.replay_key and replay.seen(f"{src.id}:{parsed.replay_key}", now):
             return {"received": len(parsed.alerts), "changed": 0, "replayed": True}
-        changed = book.ingest(parsed.alerts, now)
-        for a in parsed.alerts:
-            seen = alert_seen.setdefault(a.key, {"first": now})
-            seen["last"] = now
-            seen["resolved"] = now if a.status == "resolved" else None
-        views = []
-        for a in changed:
-            log.append("alert", alertname=a.name, status=a.status, fingerprint=a.fingerprint,
-                       starts_at=_rfc3339(a.starts_at), service=a.service, source=a.source, key=a.key, id=a.id)
-            views.append(alert_view(a))
-        if views:
-            fire_and_forget(hand_alerts_to_agent(views))
+        changed = intake.accept(parsed.alerts, now)
         return {"received": len(parsed.alerts), "changed": len(changed), **(parsed.reply or {})}
 
     @app.post("/v1/alerts/in/{source_id}")
@@ -1113,7 +1262,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         log.new_epoch(r.epoch)
         alerts.clear()
         book.clear()
-        alert_seen.clear()
+        if watcher is not None:
+            watcher.reset()  # the tracker's episodes and the forecast history go with the epoch
         approvals.clear()
         lockdown.unlock("harness")
         idem.clear()
