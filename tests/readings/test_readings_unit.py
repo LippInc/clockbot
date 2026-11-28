@@ -251,7 +251,9 @@ class TestProbe:
                                              "db.up", "db.latency_s")
         finally:
             server.close()
-            await server.wait_closed()
+            # A hang fails here instead of stalling the run (3.12's wait_closed() waits for every
+            # connection to close).
+            await asyncio.wait_for(server.wait_closed(), 5.0)
         assert up.value == 1 and latency.state == OK and latency.value >= 0
 
     async def test_tcp_refused_is_up_0_and_latency_not_checked(self):
