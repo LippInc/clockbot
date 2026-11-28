@@ -93,12 +93,14 @@ def file_table(doc: dict) -> tuple[dict[str, dict[str, list[str]]], list[str]]:
                 problems.append(f"{where}: plain id {e!r} allows firing and resolved; the legacy table lists it under one "
                                 "(write {action, on})")
                 continue
-            if not isinstance(e, dict) or "action" not in e or e.get("on") not in ("firing", "resolved"):
+            # YAML 1.1 reads an unquoted `on:` key as the boolean True; the loader keeps it as the word `on`
+            phase = e.get("on", e.get(True)) if isinstance(e, dict) else None
+            if not isinstance(e, dict) or "action" not in e or phase not in ("firing", "resolved"):
                 problems.append(f"{where}: {e!r} is not {{action, on: firing|resolved}}")
                 continue
             k = key_of(str(e["action"]), where)
             if k is not None:
-                side[e["on"]].append(k)
+                side[phase].append(k)
         out[str(alert)] = side
     return out, problems
 
@@ -177,6 +179,17 @@ def mutated(fn):
     doc = copy.deepcopy(GOOD_DOC)
     fn(doc)
     return doc
+
+
+def test_the_checker_reads_an_unquoted_on_key_as_yaml_does():
+    doc = yaml.safe_load("""
+actions: {switch_back: {verb: rollback}}
+runbooks:
+  ShopErrorRateHigh: [{action: switch_back, on: firing}]
+""")
+    assert True in doc["runbooks"]["ShopErrorRateHigh"][0], "the premise: safe_load turns the key `on` into True"
+    got, problems = file_table(doc)
+    assert problems == [] and got["ShopErrorRateHigh"]["firing"] == ["switch_back"]
 
 
 def test_the_checker_accepts_the_right_table():

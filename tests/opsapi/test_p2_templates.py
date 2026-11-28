@@ -28,7 +28,6 @@ from pathlib import Path
 import httpx
 import pytest
 
-from clockbot.drivers.base import DriverStep
 from clockbot.opsapi import app as opsapp
 from clockbot.opsapi import config
 
@@ -159,6 +158,7 @@ class FakeDriver:
         return dict(self.states.get(target_of(service), {}))
 
     def steps(self, verb, target, params):
+        from clockbot.drivers.base import DriverStep  # imported here so a branch without drivers still collects
         self.step_calls.append((verb, target, dict(params)))
 
         async def go(token):
