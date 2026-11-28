@@ -37,4 +37,4 @@ class Alert:
 def make_id(source: str, fingerprint: str, starts_at: float) -> str:
     """Per-episode id: re-sends of one firing keep it; a refire (new starts_at) is a new episode.
     One function so every adapter derives it the same way."""
-    return f"{source}:{fingerprint}@{int(starts_at)}"
+    return f"{source}:{fingerprint}@{starts_at:.3f}"  # milliseconds: a refire in the same second is new
