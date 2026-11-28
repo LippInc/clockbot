@@ -477,8 +477,9 @@ async def test_compress_refused_when_volume_not_full(env, monkeypatch):
 # ---- approvals --------------------------------------------------------------------------------
 
 async def test_approval_releases_only_the_exact_op_once(env):
+    """An approval adds a human yes to checks that must read met when the op runs; it never stands in for them."""
     _, client, world, clock, _ = env
-    world.metric("memory_ratio", "blue", 0.3)  # telemetry does not justify it: only a human can
+    world.metric("memory_ratio", "blue", 0.3)  # telemetry does not justify it: a human's yes cannot change that
     ask = await client.post("/v1/approvals", json={"incident_id": "inc-test-1", "op": "restart_service",
                                                    "params": {"service": "shop-blue"}, "question": "restart?",
                                                    "pick": "no"}, headers=AGENT)
@@ -490,12 +491,24 @@ async def test_approval_releases_only_the_exact_op_once(env):
     assert (await client.post(f"/v1/approvals/{aid}/decide", json={"decision": "approve"}, headers=TOKEN)).status_code == 200
     wrong = op_body({"service": "shop-green"}, key="idem-key-ap02", approval_id=aid)
     assert (await client.post("/v1/ops/restart_service", json=wrong, headers=AGENT)).status_code == 409
+    # Approved, but memory is at 30 %: the evidence check is not met, so the op is refused and nothing restarts.
+    unjustified = await client.post("/v1/ops/restart_service", json=op_body({"service": "shop-blue"}, key="idem-key-ap05",
+                                                                            approval_id=aid), headers=AGENT)
+    assert unjustified.status_code == 409 and unjustified.json()["reason"] == "precondition_not_met"
+    mem = [c for c in unjustified.json()["checks"] if c["name"] == "memory_high"][0]
+    assert mem["state"] == "not_met"
+    assert world.restarts == []
+    assert (await client.get(f"/v1/approvals/{aid}")).json()["used"] is False  # the approval is still usable
+    # The evidence now reads met: the same approval releases the run, once.
+    world.metric("memory_ratio", "blue", 0.9)
     ok = await client.post("/v1/ops/restart_service", json=op_body({"service": "shop-blue"}, key="idem-key-ap03",
                                                                    approval_id=aid), headers=AGENT)
     assert ok.status_code == 200 and world.restarts == ["id-shop-blue"]
+    assert (await client.get(f"/v1/approvals/{aid}")).json()["used"] is True
     reuse = await client.post("/v1/ops/restart_service", json=op_body({"service": "shop-blue"}, key="idem-key-ap04",
                                                                       approval_id=aid), headers=AGENT)
     assert reuse.status_code == 409
+    assert world.restarts == ["id-shop-blue"]
 
 
 async def test_unanswered_approval_is_a_denial(env):
@@ -597,19 +610,98 @@ async def test_only_the_asking_incident_can_withdraw_and_then_nobody_can_approve
 
 # ---- the closed op list and the approval token (SAFETY.md, guardrails table) ----------------
 
-def test_the_op_list_is_closed_to_four_reversible_ops():
+_MINI_PROFILE = """version: 1
+app: {name: notes, description: "A small notes app for the ops API tests.", hold_s: 30}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    stateless: true
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+"""
+
+
+class _NoDriver:
+    """A driver that fails the test if the ops API asks it for steps (anything that could change the app)."""
+
+    def __init__(self):
+        self.asked: list = []
+
+    def resolve(self, service):
+        return service
+
+    def state(self, service):
+        return {}
+
+    def steps(self, verb, target, params):
+        self.asked.append(("steps", verb))
+        raise AssertionError("a closed-list test reached the driver")
+
+    def check(self, action):
+        return []
+
+
+class _NoReadings:
+    def read(self, name, *a, **kw):
+        from types import SimpleNamespace
+        return SimpleNamespace(value=None, state="not_checked", source="none", at=0.0, trust="TRUSTED")
+
+
+def _profile_app(tmp_path, monkeypatch):
+    """The ops API started on a setup file with one action, `restart_web`."""
+    path = tmp_path / "setup" / "clockbot.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(_MINI_PROFILE, encoding="utf-8")
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
+    driver = _NoDriver()
+    s = config.Settings(data_dir=tmp_path / "pdata", log_root=tmp_path / "plogs", agent_key="agent-test-key",
+                        approval_token="approve-test-token", harness_key="harness-test-key",
+                        webhook_token="hook-test-token")
+    out = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})))
+    app = opsapp.create_app(s, http=out, drivers={"docker": driver}, readings=_NoReadings())
+    return app, httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://opsapi"), driver
+
+
+async def test_the_op_list_is_four_reversible_ops_in_legacy_mode_and_the_files_ids_with_a_profile(env, tmp_path,
+                                                                                                  monkeypatch):
+    # Legacy mode (no CLOCKBOT_PROFILE, or "legacy") keeps today's four, and only those.
     four = {"switch_back", "restart_service", "compress_logs", "set_flag"}
     assert set(opsapp.OP_PARAMS) == four
     assert set(config.MUTATING_OPS) == four
+    _, client, *_ = env
+    assert (await client.post("/v1/check/restart_web", json={}, headers=AGENT)).status_code == 404
+    # With a profile the ids are the file's: the file's action exists, today's four are no longer there.
+    _, pclient, driver = _profile_app(tmp_path, monkeypatch)
+    assert (await pclient.post("/v1/check/restart_web", json={}, headers=AGENT)).status_code == 200
+    for legacy_id in sorted(four):
+        r = await pclient.post(f"/v1/check/{legacy_id}", json={}, headers=AGENT)
+        assert r.status_code == 404, legacy_id
+        r = await pclient.post(f"/v1/ops/{legacy_id}", json=op_body(), headers=AGENT)
+        assert r.status_code == 404, legacy_id
+    assert driver.asked == []
+    # rollback and scale exist as verbs a file can bind; delete, pay, refund, deploy, send_email, exec and
+    # any-flag are not verbs, and no file can add one.
+    from clockbot.profile import VERBS
+    assert {"rollback", "scale"} <= set(VERBS)
+    for never in ("delete", "pay", "refund", "deploy", "send_email", "exec", "set_flag_any"):
+        assert never not in VERBS
 
 
-@pytest.mark.parametrize("op", ["delete", "delete_file", "pay", "refund", "deploy", "rollback", "send_email",
-                                "exec", "scale", "set_flag_any"])
-async def test_no_route_deletes_pays_deploys_or_sends(env, op):
-    app, client, *_ = env
+@pytest.mark.parametrize("mode", ["legacy", "profile"])
+@pytest.mark.parametrize("op", ["delete", "delete_file", "pay", "refund", "deploy", "send_email", "exec",
+                                "set_flag_any"])
+async def test_no_route_deletes_pays_deploys_or_sends(env, tmp_path, monkeypatch, mode, op):
+    if mode == "legacy":
+        app, client, *_ = env
+        driver = None
+    else:
+        app, client, driver = _profile_app(tmp_path, monkeypatch)
     r = await client.post(f"/v1/ops/{op}", json=op_body(), headers=AGENT)
     assert r.status_code == 404
     assert not [e for e in app.state.log.entries() if e["kind"] == "job_started"]
+    if driver is not None:
+        assert driver.asked == []
 
 
 async def test_empty_approval_token_refuses_every_decision_and_unlock(env, tmp_path):
