@@ -938,7 +938,7 @@ class Action(BaseModel):
         if isinstance(v, str):
             if len(v) > 1024:
                 raise ValueError("folder is at most 1024 characters")
-            return _abs_path_without_dot_dot(v, "folder")
+            return norm_disk_path(_abs_path_without_dot_dot(v, "folder"))  # the disk normal form (X1)
         if isinstance(v, dict):
             for key, path in v.items():
                 if not (isinstance(key, str) and re.fullmatch(ID_RE, key)):
@@ -946,7 +946,7 @@ class Action(BaseModel):
                 if not isinstance(path, str) or len(path) > 1024:
                     raise ValueError(f"folder for {echo(key)} must be an absolute path (text, at most 1024 characters)")
                 _abs_path_without_dot_dot(path, f"folder for {echo(key)}")
-            return dict(v)
+            return {key: norm_disk_path(path) for key, path in v.items()}
         raise ValueError("folder is one absolute path, or a map of target service id to absolute path")
 
     def folder_for(self, target: str) -> str | None:
