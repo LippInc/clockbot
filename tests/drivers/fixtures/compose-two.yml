@@ -1,11 +1,12 @@
 # Three services for the live check of the Docker driver (tools/drivers/docker_live.sh). Pinned tags, no published
-# ports, no volumes. The project name comes from `docker compose -p`, so the containers are <project>-web-1 and
+# volumes; `web` publishes nginx on 127.0.0.1 only (its declared health address). The project name comes from `docker compose -p`, so the containers are <project>-web-1 and
 # <project>-cache-1 (Compose's default names). `web` has a memory limit (a memory_ratio reading); `cache` has none.
 # `crash` exits after 3 s and the restart policy brings it back, so a fresh driver meets a container already in a crash loop.
 services:
   web:
     image: nginx:1.27-alpine
     mem_limit: 128m
+    ports: ["127.0.0.1:${LIVE_WEB_PORT:-23771}:80"]
     restart: "no"
   cache:
     image: redis:7.4-alpine

@@ -1244,3 +1244,155 @@ async def test_a_fresh_driver_on_a_looping_container_leaves_the_count_out(env):
     c = env.docker.add("notes-web-1", started_ago=3)
     c["restart_count"] = 8
     assert "starts_10m" not in await env.driver.state(env.web)
+
+
+# ======================================================================================================================
+# Round 4: wait_healthy after wait_running, when the service declares `health`
+# ======================================================================================================================
+class LocalServer:
+    """A real HTTP server on 127.0.0.1 that answers the given statuses in order, then the last one forever."""
+
+    def __init__(self, statuses):
+        self.statuses, self.hits = list(statuses), 0
+        self.server = None
+
+    async def _serve(self, reader, writer):
+        await reader.readuntil(b"\r\n\r\n")
+        status = self.statuses[min(self.hits, len(self.statuses) - 1)]
+        self.hits += 1
+        writer.write(f"HTTP/1.1 {status} X\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".encode())
+        await writer.drain()
+        writer.close()
+
+    async def __aenter__(self):
+        self.server = await asyncio.start_server(self._serve, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+        await self.server.wait_closed()
+
+
+def with_real_health(env):
+    """Docker calls go to the fake; a request to 127.0.0.1 goes to the real local server."""
+    real = httpx.AsyncClient()
+    orig = env.docker.handler
+
+    async def route(request):
+        if request.url.host == "127.0.0.1":
+            r = await real.get(str(request.url))
+            return httpx.Response(r.status_code, content=r.content)
+        return orig(request)
+
+    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(route))
+
+
+def test_restart_without_health_is_two_steps_and_with_health_three(env):
+    assert [s.name for s in env.driver.steps("restart", "notes-web-1", {})] == ["restart", "wait_running"]
+    steps = env.driver.steps("restart", "notes-web-1", {}, health="http://127.0.0.1:9/healthz")
+    assert [s.name for s in steps] == ["restart", "wait_running", "wait_healthy"]
+    assert [s.longest_wait_s for s in steps] == [40.0, 10.0, 5.0], "the health request's own 5 s limit is the longest single request"
+
+
+async def test_wait_healthy_waits_through_a_503_until_the_service_answers_200(env):
+    env.docker.add("notes-web-1")
+    with_real_health(env)
+    async with LocalServer([503, 503, 200]) as srv:
+        steps = env.driver.steps("restart", "notes-web-1", {}, health=f"http://127.0.0.1:{srv.port}/healthz")
+        out = await run_steps(steps)
+        assert srv.hits == 3
+    assert out[2]["limit_s"] == docker_mod.HEALTHY_WAIT_S and out[2]["healthy_after_s"] == 2.0
+    assert env.clock.sleeps == [1.0, 1.0], "it slept between probes with the clock's sleep"
+    assert "127.0.0.1" not in json.dumps(out[2]), "the health address may carry a token: never in a result"
+
+
+async def test_wait_healthy_fails_at_its_limit_and_names_it(env):
+    env.docker.add("notes-web-1")
+    with_real_health(env)
+    async with LocalServer([503]) as srv:
+        steps = env.driver.steps("restart", "notes-web-1", {}, health=f"http://127.0.0.1:{srv.port}/healthz?token=SECRETVALUE")
+        await steps[0].fn(CancelToken())
+        await steps[1].fn(CancelToken())
+        with pytest.raises(StepFailed, match=r"does not answer healthy 60 s after the restart.*503") as e:
+            await steps[2].fn(CancelToken())
+    assert "SECRETVALUE" not in str(e.value) and "127.0.0.1" not in str(e.value)
+    assert srv.hits == 61
+
+
+async def test_wait_healthy_honours_the_cancel_token_at_least_once_a_second(env):
+    env.docker.add("notes-web-1")
+    with_real_health(env)
+    async with LocalServer([503]) as srv:
+        steps = env.driver.steps("restart", "notes-web-1", {}, health=f"http://127.0.0.1:{srv.port}/")
+        await steps[0].fn(CancelToken())
+        await steps[1].fn(CancelToken())
+        token = CancelToken()
+        env.clock.on_sleep = lambda n: token.cancel() if n == 2 else None
+        with pytest.raises(Cancelled):
+            await steps[2].fn(token)
+    assert env.clock.sleeps == [1.0, 1.0]
+    assert srv.hits == 2
+
+
+async def test_wait_healthy_probes_a_tcp_address(env):
+    env.docker.add("notes-web-1")
+    server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+    try:
+        port = server.sockets[0].getsockname()[1]
+        out = await run_steps(env.driver.steps("restart", "notes-web-1", {}, health=f"tcp://127.0.0.1:{port}"))
+    finally:
+        server.close()
+    assert out[2]["healthy_after_s"] == 0.0 and out[2]["how"] == "a tcp connection was accepted"
+
+
+async def test_wait_healthy_cuts_a_probe_that_hangs_at_the_request_limit(env, monkeypatch):
+    monkeypatch.setattr(docker_mod, "HEALTH_REQUEST_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(docker_mod, "HEALTHY_WAIT_S", 1)
+    env.docker.add("notes-web-1")
+    orig = env.docker.handler
+
+    async def hang(request):
+        if request.url.host == "127.0.0.1":
+            await asyncio.sleep(3)
+        return orig(request)
+
+    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(hang))
+    steps = env.driver.steps("restart", "notes-web-1", {}, health="http://127.0.0.1:9/healthz")
+    await steps[0].fn(CancelToken())
+    await steps[1].fn(CancelToken())
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    with pytest.raises(StepFailed, match="TotalTimeout|timed out|did not answer"):
+        await steps[2].fn(CancelToken())
+    assert loop.time() - t0 < 2.0
+
+
+@pytest.mark.parametrize("health", ["ftp://127.0.0.1/x", "127.0.0.1:80", "file:///etc/passwd", "tcp://127.0.0.1"])
+def test_a_health_address_that_is_not_http_https_or_tcp_with_a_port_is_refused_by_name(env, health):
+    with pytest.raises(DriverRefused, match="health"):
+        env.driver.steps("restart", "notes-web-1", {}, health=health)
+
+
+async def test_wait_healthy_never_probes_after_a_kill_and_stops_after_a_probe_that_a_kill_interrupted(env):
+    env.docker.add("notes-web-1")
+    with_real_health(env)
+    async with LocalServer([503]) as srv:
+        steps = env.driver.steps("restart", "notes-web-1", {}, health=f"http://127.0.0.1:{srv.port}/")
+        dead = CancelToken()
+        dead.cancel()
+        with pytest.raises(Cancelled):
+            await steps[2].fn(dead)
+        assert srv.hits == 0, "a kill before the step sends nothing"
+        token = CancelToken()
+        orig = env.driver.http
+
+        class Killer(httpx.AsyncClient):
+            async def get(self, *a, **k):
+                token.cancel()                   # the kill lands while the probe is on the wire
+                return await orig.get(*a, **k)
+
+        env.driver.http = Killer(transport=orig._transport)
+        with pytest.raises(Cancelled):
+            await steps[2].fn(token)
+    assert env.clock.sleeps == [], "no sleep and no second probe after the kill"

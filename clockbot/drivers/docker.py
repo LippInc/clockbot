@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from urllib.parse import urlsplit
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -27,6 +28,8 @@ RESTART_STOP_S = 10               # `POST .../restart?t=10`: Docker waits this l
 RESTART_HTTP_TIMEOUT_S = 40.0     # the one request on the wire while Docker stops and starts the container: step 1's longest wait
 RESTART_WAIT_S = 60               # how long step 2 waits for the container to run again
 RESTART_POLL_S = 1.0              # step 2 checks kill at least this often
+HEALTHY_WAIT_S = 60               # step 3 (only with a declared `health`): how long the service has to answer healthy
+HEALTH_REQUEST_TIMEOUT_S = 5.0    # one health probe: step 3's longest single request
 STARTS_WINDOW_S = 600             # `starts_10m`
 READ_TIMEOUT_S = 10.0             # one GET: step 2's longest wait (each poll is one GET)
 STATS_TIMEOUT_S = 4.0             # one-shot stats: inside the readings package's 5 s state() deadline
@@ -249,16 +252,48 @@ class DockerDriver:
         return round(max(usage - inactive, 0) / limit, 4)
 
     # ---- steps ------------------------------------------------------------------------------------------------
-    def steps(self, verb: str, target: str, params: dict | None = None) -> list[Step]:
+    def steps(self, verb: str, target: str, params: dict | None = None, health: str | None = None) -> list[Step]:
+        """`health` is the service's declared health address (Service.health), passed by the caller: a request param can
+        never name it. With it, restart has a third step that waits until the service answers healthy."""
         if verb == "compress_logs":
             raise DriverRefused(
                 "compress_logs is not done on a docker service: its log files live in Docker's own storage, which Clockbot "
                 "never touches. Declare a folder on a bind mount and use the systemd/host path for it, or declare a run_action")
         if verb != "restart":
             raise DriverRefused(f"the docker driver does not do the verb {verb!r}; it does restart only")
-        return self._restart_steps(target)
+        if health is not None:
+            self._health_target(health)
+        return self._restart_steps(target, health)
 
-    def _restart_steps(self, name: str) -> list[Step]:
+    @staticmethod
+    def _health_target(url: str):
+        try:
+            parts = urlsplit(url)
+            port = parts.port
+        except ValueError:
+            parts, port = None, None
+        if parts is None or not parts.hostname or parts.scheme not in ("http", "https", "tcp") or (parts.scheme == "tcp" and port is None):
+            raise DriverRefused("the declared health address must be http://, https:// or tcp://host:port; the restart waits "
+                                "for the container only, so fix `health` on the service")
+        return parts
+
+    async def _healthy(self, url: str) -> tuple[bool, str]:
+        """One health probe, limited as a whole to HEALTH_REQUEST_TIMEOUT_S. The answer never names the address (it may
+        carry a token in its query)."""
+        parts = self._health_target(url)
+        try:
+            if parts.scheme == "tcp":
+                _, writer = await asyncio.wait_for(asyncio.open_connection(parts.hostname, parts.port), HEALTH_REQUEST_TIMEOUT_S)
+                writer.close()
+                return True, "a tcp connection was accepted"
+            r = await asyncio.wait_for(self.http.get(url, timeout=HEALTH_REQUEST_TIMEOUT_S), HEALTH_REQUEST_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            return False, "health probe failed (TotalTimeout)"
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
+            return False, f"health probe failed ({type(exc).__name__})"
+        return 200 <= r.status_code < 300, f"health answered {r.status_code}"
+
+    def _restart_steps(self, name: str, health: str | None = None) -> list[Step]:
         box: dict = {}
         get_call = f"GET /containers/{name}/json"
         post_call = f"POST /containers/{name}/restart"
@@ -297,8 +332,25 @@ class DockerDriver:
                                      f"({get_call} x{gets})")
                 await sleep(RESTART_POLL_S)
 
-        return [DriverStep("restart", restart, longest_wait_s=RESTART_HTTP_TIMEOUT_S),
-                DriverStep("wait_running", wait_running, longest_wait_s=READ_TIMEOUT_S)]
+        async def wait_healthy(token: CancelToken) -> dict:
+            sleep = getattr(token, "sleep", None) or self.clock.sleep
+            t0 = self.clock.now()
+            while True:
+                token.check()
+                ok, how = await self._healthy(health)
+                token.check()
+                now = self.clock.now()
+                if ok:
+                    return {"container": name, "healthy_after_s": round(now - t0, 1), "limit_s": HEALTHY_WAIT_S, "how": how}
+                if now - t0 >= HEALTHY_WAIT_S:
+                    raise StepFailed(f"{name} does not answer healthy {HEALTHY_WAIT_S} s after the restart ({how})")
+                await sleep(RESTART_POLL_S)
+
+        out = [DriverStep("restart", restart, longest_wait_s=RESTART_HTTP_TIMEOUT_S),
+               DriverStep("wait_running", wait_running, longest_wait_s=READ_TIMEOUT_S)]
+        if health is not None:
+            out.append(DriverStep("wait_healthy", wait_healthy, longest_wait_s=HEALTH_REQUEST_TIMEOUT_S))
+        return out
 
     async def _inspect_state(self, name: str) -> dict:
         call = f"GET /containers/{name}/json"
