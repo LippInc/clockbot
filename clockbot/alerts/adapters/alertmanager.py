@@ -82,7 +82,10 @@ def parse(raw: bytes, headers: Mapping[str, str], source: dict, secret: str, now
     services = set(source.get("services") or [])
     label_name = source.get("service_label") or "service"
     alerts: list[Alert] = []
-    for entry in body.get("alerts") or []:
+    entries = body.get("alerts")
+    if not isinstance(entries, list):  # absent or not a list: a misaimed sender, said out loud
+        return _refuse("missing_field:alerts")
+    for entry in entries:
         if not isinstance(entry, dict):
             return _refuse("missing_field:alerts")
         status = entry.get("status")
@@ -97,10 +100,13 @@ def parse(raw: bytes, headers: Mapping[str, str], source: dict, secret: str, now
         labels = {str(k): str(v) for k, v in labels.items()}
         if not labels.get("alertname", ""):
             return _refuse("missing_field:alertname")
-        starts_at, ends_at = _ts(entry.get("startsAt")), _ts(entry.get("endsAt"))
+        raw_end = entry.get("endsAt")
+        if isinstance(raw_end, str) and raw_end.startswith("0001-01-01"):
+            raw_end = None  # Go's zero time: Alertmanager's way of saying "no end"
+        starts_at, ends_at = _ts(entry.get("startsAt")), _ts(raw_end)
         if starts_at is None:
             return _refuse("missing_field:startsAt")
-        if "endsAt" in entry and ends_at is None:
+        if raw_end is not None and ends_at is None:
             return _refuse("missing_field:endsAt")
         service = labels.get(label_name)
         annotations = entry.get("annotations")
