@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
@@ -149,6 +150,23 @@ def is_abs_path(p: str) -> bool:
     return PurePosixPath(p).is_absolute() or (PureWindowsPath(p).is_absolute() and bool(PureWindowsPath(p).drive))
 
 
+def has_dot_dot(p: str) -> bool:
+    """A `..` part in a path (either slash style): it would step out of the folder the owner named."""
+    return ".." in re.split(r"[\\/]", p)
+
+
+def _posix_host() -> bool:
+    return os.name != "nt"
+
+
+def _abs_path_without_dot_dot(p: str, what: str) -> str:
+    if not is_abs_path(p):
+        raise ValueError(f"{what} must be an absolute path")
+    if has_dot_dot(p):
+        raise ValueError(f"{what} must not hold a `..` part (it would step out of the folder you name)")
+    return p
+
+
 def _check_url(v: str, schemes: tuple[str, ...]) -> str:
     if re.search(r"\s", v):
         raise ValueError("a URL holds no spaces")
@@ -236,6 +254,12 @@ class Heroku(_Platform):
     app: Name
 
 
+class External(_Platform):
+    """A service Clockbot only watches (a managed database, an outside API): no verb runs on it."""
+    kind: Literal["external"]
+    provider: str | None = Field(None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+
+
 class Demo(BaseModel):
     """The sandbox's own kind: free keys, and only legal in a file under sandbox/ (checked in load.py)."""
     model_config = ConfigDict(extra="allow", strict=True, frozen=True)
@@ -243,7 +267,7 @@ class Demo(BaseModel):
 
 
 Platform = Annotated[
-    Union[Docker, Systemd, Process, K8s, Vercel, Render, Railway, Netlify, Cloudflare, Fly, Heroku, Demo],
+    Union[Docker, Systemd, Process, K8s, Vercel, Render, Railway, Netlify, Cloudflare, Fly, Heroku, External, Demo],
     Discriminator("kind"),
 ]
 
@@ -274,7 +298,9 @@ class Service(BaseModel):
     @field_validator("logs")
     @classmethod
     def _logs(cls, v):
-        if v is None or v in LOG_SOURCES or (v.startswith("file:") and is_abs_path(v[5:])):
+        if v is not None and v.startswith("file:") and is_abs_path(v[5:]):
+            return _abs_path_without_dot_dot(v[5:], "a `file:` log path") and v
+        if v is None or v in LOG_SOURCES:
             return v
         raise ValueError("logs must be one of " + ", ".join(LOG_SOURCES) + ", or file:<absolute path>")
 
@@ -549,9 +575,7 @@ class Action(BaseModel):
     @field_validator("folder")
     @classmethod
     def _folder(cls, v):
-        if v is not None and not is_abs_path(v):
-            raise ValueError("folder must be an absolute path")
-        return v
+        return v if v is None else _abs_path_without_dot_dot(v, "folder")
 
     @field_validator("argv", mode="before")
     @classmethod
@@ -568,8 +592,11 @@ class Action(BaseModel):
             return v
         if not v:
             raise ValueError("argv is a list: the command, then one element per argument")
-        if not v[0] or not is_abs_path(v[0]):
-            raise ValueError("argv[0] must be an absolute path to the command (not a name looked up on PATH)")
+        if not v[0] or not is_abs_path(v[0]) or (_posix_host() and not v[0].startswith("/")):
+            raise ValueError("argv[0] must be an absolute path to the command (not a name looked up on PATH)"
+                             + (": on this host it must start with `/`" if _posix_host() else ""))
+        if has_dot_dot(v[0]):
+            raise ValueError("argv[0] must not hold a `..` part (it would step out of the folder you name)")
         for i, e in enumerate(v):
             bad = next((m for m in _SHELL_META if m in e), None)
             if bad is not None:

@@ -20,7 +20,7 @@ version: 1
 app: {name: notes}
 services:
   web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", stateless: true}
-  db: {platform: {kind: docker, project: notes, service: db}, stateful: true}
+  db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
 actions:
   restart_web: {verb: restart, targets: [web], mode: watch}
 """
@@ -1760,3 +1760,114 @@ def test_a_service_depending_on_itself_is_reported_once_as_itself(tmp_path):
 @pytest.mark.parametrize("deps", [{"a": ["b", "c"], "b": ["d"], "c": ["d"], "d": []}, {"a": ["b"], "b": [], "c": ["b"]}])
 def test_a_diamond_or_a_chain_is_not_a_cycle(tmp_path, deps):
     assert load(write(tmp_path, svc_file(deps)))
+
+
+# ---- (s) `..` parts and the POSIX argv[0] -------------------------------------------------------------------------
+@pytest.mark.parametrize("edit,path", [
+    (lambda: plus("  c: {verb: compress_logs, targets: [web], folder: /var/log/../../etc, ratio: 0.9}"), "actions.c.folder"),
+    (lambda: plus("  c: {verb: compress_logs, targets: [web], folder: 'C:\\\\logs\\\\..\\\\x', ratio: 0.9}"), "actions.c.folder"),
+    (lambda: GOOD.replace("stateless: true}", "stateless: true, logs: 'file:/var/log/../x.log'}"), "services.web.logs"),
+    (lambda: plus(run_line(["/opt/app/../bin/tool", "x"])), "actions.x.argv"),
+])
+def test_dot_dot_parts_are_refused(tmp_path, edit, path):
+    r = [r for r in refused(tmp_path, edit()) if r.path == path]
+    assert r and ".." in r[0].message and r[0].line in (4, 8), r
+
+
+@pytest.mark.parametrize("path", ["/var/log/a..b", "/var/log/..hidden", "/var/log/x.."])
+def test_a_dot_dot_inside_a_name_is_fine(tmp_path, path):
+    assert load(write(tmp_path, plus(f"  c: {{verb: compress_logs, targets: [web], folder: {path}, ratio: 0.9}}")))
+
+
+def test_on_a_posix_host_argv0_must_start_with_a_slash(tmp_path, monkeypatch):
+    import clockbot.profile.schema as schema
+    text = plus(run_line(["C:/Windows/System32/tool.exe", "x"]))
+    monkeypatch.setattr(schema, "_posix_host", lambda: False)
+    assert load(write(tmp_path, text)).actions["x"].argv[0].startswith("C:")
+    monkeypatch.setattr(schema, "_posix_host", lambda: True)
+    r = named(refused(tmp_path, text), "actions.x.argv", "argv[0]", "start with `/`", line=8)
+    assert load(write(tmp_path, plus(run_line(["/usr/bin/true"]))))
+
+
+# ---- (t) impact reads TRUSTED readings only -------------------------------------------------------------------------
+@pytest.mark.parametrize("decl,kind", [("{log_text: ok, service: web}", "log_text"), ("{http_body: 'http://web/x'}", "http_body")])
+def test_impact_may_not_read_an_untrusted_reading(tmp_path, decl, kind):
+    text = LOG_BASE.replace("docker, project: n, service: web}", "docker, project: n, service: web}, health: 'http://web/h'") + \
+        f"readings:\n  web.banner: {decl}\nimpact:\n  - {{reading: web.banner, op: '==', value: 1}}\n"
+    r = named(refused(tmp_path, text), "impact.0.reading", "impact", "web.banner", "UNTRUSTED", kind, "TRUSTED readings only", line=8)
+
+
+def test_impact_may_read_trusted_declared_readings(tmp_path):
+    text = GOOD + "readings:\n  web.errors: {promql: 'up'}\n  web.n: {log_count: ERROR}\nprometheus: {url_env: PROM_URL}\n" \
+        "impact:\n  - {reading: web.errors, op: '<', value: 1}\n  - {reading: web.n, op: '<', value: 5}\n"
+    assert len(load(write(tmp_path, text)).impact) == 2
+
+
+# ---- (u) up and latency_s need a health URL ---------------------------------------------------------------------------
+NO_HEALTH = "version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}}\n"
+
+
+@pytest.mark.parametrize("reading", ["web.up", "web.latency_s"])
+def test_when_and_impact_on_a_service_without_health_fail(tmp_path, reading):
+    text = NO_HEALTH + f"impact:\n  - {{reading: {reading}, op: '>', value: 0}}\n" \
+        f"actions:\n  x: {{verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{{reading: {reading}, op: '>', value: 0}}]}}\n"
+    reasons = refused(tmp_path, text)
+    for path in ("impact.0.reading", "actions.x.when.0.reading"):
+        r = named(reasons, path, "web has no health", f"{reading} can never be checked")
+
+
+def test_a_service_with_health_or_other_readings_are_fine(tmp_path):
+    ok = NO_HEALTH + "impact:\n  - {reading: web.running, op: '==', value: 1}\n  - {reading: web.oom, op: '==', value: 0}\n"
+    assert load(write(tmp_path, ok))
+    healthy = NO_HEALTH.replace("service: web}}", "service: web}, health: 'tcp://web:80'}") + \
+        "impact:\n  - {reading: web.up, op: '==', value: 1}\n  - {reading: web.latency_s, op: '<', value: 2}\n"
+    assert load(write(tmp_path, healthy))
+
+
+def test_a_failed_service_does_not_also_say_it_has_no_health(tmp_path):
+    text = NO_HEALTH.replace("service: web}}", "service: web}, health: 'ftp://nope'}") + "impact:\n  - {reading: web.up, op: '==', value: 1}\n"
+    assert not any("no health" in r.message for r in refused(tmp_path, text))
+
+
+# ---- (v) the external platform kind --------------------------------------------------------------------------------------
+EXT = ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}, health: 'http://web/h', stateless: true}\n"
+       "  db: {platform: {kind: external, provider: neon}, health: 'tcp://db.example.com:5432'}\n")
+
+
+def test_an_external_service_loads_and_exposes_its_provider(tmp_path):
+    p = load(write(tmp_path, EXT + "impact:\n  - {reading: db.up, op: '==', value: 1}\n  - {reading: db.latency_s, op: '<', value: 1}\n"))
+    assert p.services["db"].platform.kind == "external" and p.services["db"].platform.provider == "neon"
+    assert load(write(tmp_path, EXT.replace("kind: external, provider: neon", "kind: external"))).services["db"].platform.provider is None
+
+
+@pytest.mark.parametrize("action", [
+    "{verb: restart, targets: [db]}", "{verb: rollback, targets: [db]}",
+    "{verb: set_switch, targets: [db], argv: [/usr/bin/true], when: [{reading: web.up, op: '==', value: 0}]}",
+    "{verb: run_action, targets: [web, db], argv: [/usr/bin/true], when: [{reading: web.up, op: '==', value: 0}]}",
+    "{verb: compress_logs, targets: [db], folder: /var/log/x, ratio: 0.9}",
+])
+def test_no_verb_takes_an_external_service(tmp_path, action):
+    reasons = refused(tmp_path, EXT + f"actions:\n  x: {action}\n")
+    r = [r for r in reasons if r.path.startswith("actions.x.targets")]
+    assert r and "external" in r[0].message and "x:" in r[0].message and r[0].line == 7, [str(x) for x in reasons]
+
+
+@pytest.mark.parametrize("reading", ["running", "starts_10m", "oom", "memory_ratio", "last_change_at"])
+def test_a_driver_reading_of_an_external_service_fails(tmp_path, reading):
+    text = EXT + f"impact:\n  - {{reading: db.{reading}, op: '==', value: 0}}\n" \
+        f"actions:\n  x: {{verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{{reading: db.{reading}, op: '==', value: 0}}]}}\n"
+    reasons = refused(tmp_path, text)
+    for path in ("impact.0.reading", "actions.x.when.0.reading"):
+        named(reasons, path, "db is an external service", f"db.{reading}", "up, latency_s")
+
+
+@pytest.mark.parametrize("platform", ["{kind: external, provider: 'a b'}", "{kind: external, provider: neon, region: eu}",
+                                      "{kind: external, provider: 5}"])
+def test_a_bad_external_platform_fails(tmp_path, platform):
+    reasons = refused(tmp_path, EXT.replace("{kind: external, provider: neon}", platform))
+    assert any(r.path.startswith("services.db.platform") for r in reasons), [str(r) for r in reasons]
+
+
+def test_external_is_listed_among_the_known_kinds(tmp_path):
+    r = named(refused(tmp_path, GOOD.replace("kind: docker, project: notes, service: web", "kind: mainframe")), "services.web.platform", "`mainframe`")
+    assert "external" in r.message

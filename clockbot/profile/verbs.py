@@ -11,7 +11,7 @@ from dataclasses import dataclass
 # Platform kinds the setup file may name (the sandbox's own kind is only legal in a sandbox/ file).
 PLATFORM_KINDS = (
     "docker", "systemd", "process", "k8s", "vercel", "render", "railway",
-    "netlify", "cloudflare", "fly", "heroku", "demo",
+    "netlify", "cloudflare", "fly", "heroku", "external", "demo",
 )
 MODES = ("watch", "ask", "auto")
 

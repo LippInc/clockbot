@@ -448,6 +448,20 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             return TRUSTED, "host"
         return None
 
+    def unavailable(name: str) -> list[str]:
+        """Built-in readings a service cannot give: up and latency_s need a health URL; an external service has
+        no driver, so no runtime reading."""
+        svc_id, _, tail = name.partition(".")
+        svc = services.get(svc_id)
+        if svc is None or name in readings or tail not in SERVICE_READINGS:
+            return []
+        if svc.platform.kind == "external" and tail not in ("up", "latency_s"):
+            return [f"{svc_id} is an external service, so {name} (a runtime reading) is not available; "
+                    "use up, latency_s (from its health URL) or a declared reading"]
+        if tail in ("up", "latency_s") and svc.health is None:
+            return [f"{svc_id} has no health, so {name} can never be checked (give the service a `health` URL)"]
+        return []
+
     def not_a_reading(name: str) -> str:
         return (f"{echo(name)}, which is not a reading: use `<service>.<built-in>` (" + ", ".join(SERVICE_READINGS)
                 + "), `disk.<path>.used_ratio` or a name declared under `readings`")
@@ -518,8 +532,16 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
 
     # impact
     for i, c in enumerate(impact):
-        if resolve(c.reading) is None:
+        res = resolve(c.reading)
+        if res is None:
             ctx.add(("impact", i, "reading"), f"impact: `reading` names {not_a_reading(c.reading)}")
+            continue
+        if res[0] == UNTRUSTED:
+            ctx.add(("impact", i, "reading"),
+                    f"impact: `reading` names {echo(c.reading)}, an UNTRUSTED reading (kind {res[1]}); "
+                    "impact may read TRUSTED readings only")
+        for why in unavailable(c.reading):
+            ctx.add(("impact", i, "reading"), f"impact: {why}")
 
     # actions: the valid ones, then the ones that lost fields to a schema failure (what is left is still checked)
     todo = [(aid, a, frozenset()) for aid, a in actions.items()] + [(aid, a, d) for aid, (a, d) in partials.items()]
@@ -551,6 +573,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             if t in act.targets[:i]:
                 ctx.add(("actions", aid, "targets", i), f"{aid}: target {echo(t)} is listed twice")
                 continue
+            if t in services and services[t].platform.kind == "external":
+                ctx.add(("actions", aid, "targets", i),
+                        f"{aid}: service {t} is platform kind external (Clockbot only watches it); no verb runs on it")
+                continue
             if t not in known_services:
                 ctx.add(("actions", aid, "targets", i), f"{aid}: target {echo(t)} is not a declared service")
                 continue
@@ -569,6 +595,8 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             if res is None:
                 ctx.add(("actions", aid, "when", i, "reading"), f"{aid}: `when` reads {not_a_reading(c.reading)}")
                 continue
+            for why in unavailable(c.reading):
+                ctx.add(("actions", aid, "when", i, "reading"), f"{aid}: {why}")
             trust, kind = res
             if trust == UNTRUSTED:
                 ctx.add(("actions", aid, "when", i, "reading"),
