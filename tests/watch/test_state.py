@@ -735,3 +735,184 @@ def test_reset_forgets_every_episode_and_run_but_keeps_the_targets():
     assert tr.firing() == []
     assert tr.context(tg, 110.0).not_met_since("MemoryHigh", "web") is None
     assert tr.step(tg, MET, NOT_MET, 120.0).change.status == "firing"  # a new episode, no reload needed
+
+
+# ---- round 2 ---------------------------------------------------------------------------------
+
+# MED-1: after a silent end the tracker keeps the expired record and resolves it later.
+
+def test_a_silently_ended_episode_resolves_once_with_its_old_id_when_the_clear_test_is_met_later():
+    """Known-bad: the silent end forgets the record, so a later clear can never resolve it."""
+    tg = down()
+    tr = tracker(tg)
+    first = fired(tr, tg, 100.0)
+    out = tr.step(tg, NC, NC, 1100.0)  # 1000 s of nothing: the book expired it, the episode ends
+    assert (out.change, out.reassert) == (None, None) and tr.firing() == []
+    out = tr.step(tg, NOT_MET, MET, 1110.0)
+    r = out.change
+    assert r.status == "resolved" and r.id == first.id and r.starts_at == first.starts_at
+    assert r.ends_at == 1110.0 and r.key == first.key
+    for t in (1120.0, 1130.0):  # once only
+        out = tr.step(tg, NOT_MET, MET, t)
+        assert (out.change, out.reassert, out.reforward) == (None, None, None)
+
+
+def test_a_restored_alert_that_cannot_gather_fresh_samples_in_time_still_resolves_later():
+    """A restored MemoryHigh or DiskFillingSoon alert whose clear needs more than 900 s of fresh
+    samples: it ends silently at restore + 900 s and the late clear resolves it with the old id."""
+    tg = memory()
+    tr, a = restored(tg)
+    for k in range(1, 100):  # 990 s of unproven verdicts
+        assert tr.step(tg, NC, NC, 5000.0 + 10 * k).change is None
+    assert tr.firing() == []
+    out = tr.step(tg, NOT_MET, MET, 6000.0)
+    assert out.change.status == "resolved" and out.change.id == a.id and out.reforward is None
+
+
+def test_a_memory_run_broken_by_a_skipped_tick_still_resolves_after_the_silent_end():
+    """The flat clear (600 s unbroken NOT_MET) broken late by a skipped tick would end silently
+    at 900 s; the late clear still resolves the old record."""
+    tg = memory()
+    tr = tracker(tg)
+    a = fired(tr, tg, 90.0)
+    got = None
+    for k in range(0, 400):
+        now = 100.0 + 10 * k
+        if now == 500.0:
+            continue  # a skipped tick, 410 s into the episode
+        since = tr.context(tg, now).not_met_since("MemoryHigh", "web")
+        clear = MET if (since is not None and now - since >= 600.0) else NOT_MET
+        out = tr.step(tg, NOT_MET, clear, now)
+        if out.change is not None:
+            got = (now, out.change)
+            break
+    assert got is not None and got[1].status == "resolved" and got[1].id == a.id
+    assert got[0] == 510.0 + 600.0
+
+
+def test_a_new_fire_after_a_silent_end_is_a_new_episode_and_the_old_record_is_dropped():
+    tg = down()
+    tr = tracker(tg)
+    first = fired(tr, tg, 100.0)
+    tr.step(tg, NC, NC, 1100.0)
+    again = fired(tr, tg, 1200.0)
+    assert again.id != first.id
+    assert tr.step(tg, NOT_MET, MET, 1300.0).change.id == again.id  # resolves the new one only
+    assert tr.step(tg, NOT_MET, MET, 1310.0).change is None  # nothing left of the old one
+
+
+def test_a_blocked_fire_after_a_silent_end_does_not_resolve_the_old_record():
+    tg = down()
+    track = FakeTrack()
+    tr = tracker(tg, track=track)
+    fired(tr, tg, 100.0)
+    tr.step(tg, NC, NC, 1100.0)
+    track.blocked = {"ServiceDown"}
+    out = tr.step(tg, MET, MET, 1110.0)  # fire wins over clear, even held off
+    assert (out.change, out.reassert, out.reforward) == (None, None, None)
+
+
+def test_a_target_that_leaves_the_file_after_a_silent_end_leaves_no_resolve_behind():
+    tg, other = down(), crash()
+    tr = tracker(tg, other)
+    fired(tr, tg, 100.0)
+    tr.step(tg, NC, NC, 1100.0)
+    assert tr.reload([other]).withdrawn == []  # the book already expired it: nothing to withdraw
+    tr.reload([tg, other])
+    assert tr.step(tg, NOT_MET, MET, 1200.0).change is None
+
+
+# LOW-1: a new episode never reuses an old episode's id.
+
+def test_a_refire_after_a_reload_that_lengthens_for_s_gets_a_new_id():
+    """Known-bad: starts_at = tick - hold lands on the old starts_at (80) again."""
+    old, other = down(for_s=20), crash()
+    tr = tracker(old, other)
+    first = fired(tr, old, 100.0)  # starts_at 80
+    assert tr.step(old, NOT_MET, MET, 120.0).change.status == "resolved"
+    new = down(for_s=70)
+    tr.reload([new, other])
+    again = tr.step(new, MET, NOT_MET, 150.0).change  # 150 - 70 = 80 again
+    assert again.id != first.id and again.starts_at > first.starts_at
+    assert again.starts_at >= 120.0  # never before the last episode ended
+
+
+def test_a_refire_after_a_clock_step_back_gets_a_new_id():
+    tg = down()
+    tr = tracker(tg)
+    first = fired(tr, tg, 1000.0)
+    assert tr.step(tg, NOT_MET, MET, 1100.0).change.status == "resolved"
+    again = tr.step(tg, MET, NOT_MET, 120.0).change  # the clock went back 980 s
+    assert again.id != first.id
+
+
+def test_a_fire_after_a_silent_end_and_a_clock_step_back_never_reuses_the_old_id():
+    tg = down(for_s=20)
+    tr = tracker(tg, resolve_after_s=60.0)
+    first = fired(tr, tg, 100.0)
+    tr.step(tg, NC, NC, 200.0)  # the silent end
+    again = tr.step(tg, MET, NOT_MET, 100.0).change  # the clock stepped back to the old tick
+    assert again.id != first.id and again.starts_at > first.starts_at
+
+
+def test_a_restored_alert_that_resolves_then_refires_gets_a_new_id():
+    tg = down()
+    tr, a = restored(tg)
+    assert tr.step(tg, NOT_MET, MET, 5010.0).change.id == a.id
+    again = tr.step(tg, MET, NOT_MET, 5020.0).change
+    assert again.id != a.id and again.starts_at > a.starts_at
+
+
+# LOW-2: not_met_since never returns a time later than now.
+
+def test_not_met_since_is_never_later_than_now_after_a_clock_step_back():
+    """Known-bad: the ctx at 500 answers 1000."""
+    tg = memory()
+    tr = tracker(tg)
+    run_not_met(tr, tg, 1000.0, 5)  # 1000..1040
+    assert tr.context(tg, 500.0).not_met_since("MemoryHigh", "web") is None
+    assert tr.context(tg, 1040.0).not_met_since("MemoryHigh", "web") is None  # the same tick
+    since = tr.context(tg, 1050.0).not_met_since("MemoryHigh", "web")
+    assert since is not None and since <= 1050.0
+
+
+# LOW-3: step twice at the same now.
+
+def test_a_second_step_at_the_same_now_breaks_the_run():
+    """Known-bad: equal time keeps the run (`0 <=`)."""
+    tg = memory()
+    tr = tracker(tg)
+    run_not_met(tr, tg, 100.0, 3)  # 100, 110, 120
+    tr.step(tg, NOT_MET, NOT_MET, 120.0)
+    assert tr.context(tg, 130.0).not_met_since("MemoryHigh", "web") == 120.0
+
+
+def test_a_second_step_at_the_same_now_is_no_second_change():
+    tg = down()
+    tr = tracker(tg)
+    first = fired(tr, tg, 100.0)
+    out = tr.step(tg, MET, NOT_MET, 100.0)
+    assert out.change is None and out.reassert == first
+    assert tr.step(tg, NOT_MET, MET, 110.0).change.status == "resolved"
+    assert tr.step(tg, NOT_MET, MET, 110.0).change is None
+
+
+# LOW-6: a missing for_s reads the table default.
+
+def test_a_missing_for_s_reads_the_table_default_not_zero():
+    """Known-bad: a missing for_s falls back to 0."""
+    path = ROOT / "evals" / "p5-defaults.json"
+    raw = path.read_bytes() if path.exists() else subprocess.run(
+        ["git", "show", "8fc206a:evals/p5-defaults.json"], cwd=ROOT, check=True,
+        capture_output=True).stdout
+    rules = json.loads(raw)["rules"]
+    for rule, entry in rules.items():
+        want = entry["settings"].get("for_s", {}).get("default")
+        if want is None:
+            want = entry["fixed"].get("fire_hold_s", 0)
+        tg = FakeTarget(rule, "app", None, {})
+        tr = Tracker("builtin", {})
+        tr.reload([tg])
+        assert tr.step(tg, MET, NOT_MET, 10000.0).change.starts_at == 10000.0 - want, rule
+    assert state.FOR_S_DEFAULTS == {r: e["settings"]["for_s"]["default"] for r, e in rules.items()
+                                    if "for_s" in e["settings"]}
