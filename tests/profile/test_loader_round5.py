@@ -485,14 +485,11 @@ DRAFT = Path(__file__).parent / "fixtures" / "sandbox" / "clockbot.yaml"  # the 
 L1_LINE = '      - {reading: shop.clockbot_restarts_1h, op: ">=", value: 1}   # GAP-L1: preconditions.py:222-226 (leak_recurred)\n'
 
 
-def test_the_draft_sandbox_file_is_refused_for_exactly_one_thing_the_l1_built_in_reading():
-    """FINDING: with every GAP line un-commented the only refusal left is `<svc>.clockbot_restarts_1h` (the L1
-    built-in reading), which is not in the loader's built-in list. Part 2's L1 lane adds it; this test then fails
-    on purpose and the next test is the one to keep."""
-    with pytest.raises(ProfileError) as e:
-        load(DRAFT)
-    assert [(r.path, r.line) for r in e.value.reasons] == [("actions.flag_recommendations_off.when.2.reading", 186)]
-    assert "shop.clockbot_restarts_1h" in e.value.reasons[0].message and "not a reading" in e.value.reasons[0].message
+def test_the_draft_sandbox_file_loads_with_every_gap_line_un_commented(tmp_path):
+    """Every `# GAP-` line is in, the L1 reading line included: the file loads as it stands."""
+    p = load(DRAFT)
+    assert [c.reading for c in p.actions["flag_recommendations_off"].when] == [
+        "shop.flag_recommendations_off", "shop.memory_high", "shop.clockbot_restarts_1h"]
 
 
 @pytest.fixture
@@ -535,3 +532,43 @@ def test_the_draft_sandbox_file_outside_a_sandbox_folder_is_refused_for_demo_and
     paths = {r.path for r in e.value.reasons}
     assert "services.shop.platform.kind" in paths and "actions.flag_log_level_info.alias" in paths
     assert not any(p.startswith("services.shop-blue") for p in paths)  # the colours are docker, not demo
+
+
+# ---- L1: the built-in reading <svc>.clockbot_restarts_1h ---------------------------------------------------------------------------------
+L1 = "clockbot_restarts_1h"
+
+
+def test_l1_reading_is_a_trusted_built_in_in_the_list():
+    from clockbot.profile import BUILTIN_READINGS, SERVICE_READINGS
+    assert L1 in SERVICE_READINGS and L1 in BUILTIN_READINGS
+    assert {"up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at"} <= set(SERVICE_READINGS)
+
+
+def test_l1_reading_loads_in_when_already_confirm_and_impact(tmp_path):
+    name = f"web.{L1}"
+    blocks = (f', already: {{reading: {name}, op: "==", value: 0}}, confirm: {{reading: {name}, op: "<", value: 3, within_s: 5}}')
+    text = plus(f"  m: {{verb: set_switch, targets: [web], argv: [/usr/bin/true], when: [{{reading: {name}, op: \">=\", value: 1}}]{blocks}}}",
+                "impact:", f"  - {{reading: {name}, op: \"<\", value: 5}}")
+    p = load(write(tmp_path, text))
+    assert p.actions["m"].when[0].reading == name and p.impact[0].reading == name
+    r = load(write(tmp_path, p5(rb("r", f'[{{reading: "{{service}}.{L1}", op: ">=", value: 1}}]', "restart")))).actions["r"]
+    assert r.when[0].reading == "{service}." + L1  # and `{service}.` expands to a known reading for every target
+
+
+def test_a_near_miss_of_the_l1_reading_is_refused_and_the_refusal_lists_the_real_one(tmp_path):
+    for bad in ("web.clockbot_restarts_2h", "web.clockbot_restart_1h", "web.clockbot_restarts_1h_x"):
+        text = plus(f"  m: {{verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{{reading: {bad}, op: \">=\", value: 1}}]}}")
+        r = named(refused(tmp_path, text), "actions.m.when.0.reading", "not a reading", bad.split(".")[1], L1)
+        assert "<service>.<built-in>" in r.message
+
+
+def test_l1_reading_is_not_available_on_an_external_service(tmp_path):
+    text = EXT_L1 = svcs(dk("web"), "pay: {platform: {kind: external}, health: 'https://p.example.com/h'}") + (
+        "actions:\n  m: {verb: run_action, targets: [web], argv: [/usr/bin/true], "
+        f"when: [{{reading: pay.{L1}, op: \">=\", value: 1}}]}}\n")
+    named(refused(tmp_path, text), "actions.m.when.0.reading", "pay", "external")
+
+
+def test_l1_name_is_taken_for_declared_readings(tmp_path):
+    text = svcs(dk("web")) + f"readings:\n  web.{L1}: {{log_count: x}}\n"
+    named(refused(tmp_path, text), f"readings.web.{L1}", "built-in")

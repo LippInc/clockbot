@@ -36,6 +36,7 @@ READING_ID_RE = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
 # (contract section 8).
 SERVICE_READINGS: tuple[str, ...] = (
     "up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at",
+    "clockbot_restarts_1h",  # restarts Clockbot's own jobs made in the last hour: the ops API's own record, TRUSTED
 )
 BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
 DISK_READING_RE = re.compile(r"disk\.(/\S*)\.used_ratio")  # use fullmatch; the path is absolute
