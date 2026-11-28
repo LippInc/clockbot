@@ -61,8 +61,10 @@ the track reads neither of the latter).
 
 A chain of release or rollout hold-offs - each armed while another is still up, as a GitOps or CI
 loop re-rolling every 30 s does, `acting` stretching them - keeps a rule quiet for at most
-`release_holdoff_max_s` (600 s) from the chain's FIRST arm. A re-arm inside the chain never moves
-that end; the chain ends only when no release-armed hold-off is up on its own terms. After the
+`release_holdoff_max_s` (600 s) from the chain's FIRST arm (ServiceDown's release-armed hold-offs
+are cut at the chain's first arm + `start_s`: a down service is never quiet longer, map M2). A re-arm inside the chain never moves
+that end; the chain ends only when no release-armed hold-off is up on its own terms (one that
+ends on the tick of the next re-arm still links the chain). After the
 cap the starts count again in the tracker's own count (CrashLooping can fire on it even when
 the driver's count stays low). A start dated up to `JOB_HEAD_S` (1 s) before the latest
 `release_at`/`rollout_at` still counts as the release's own: the start is stamped by a node clock,
@@ -157,7 +159,8 @@ class ServiceTrack:
         self._prev_release: float | None = None  # the last proven `release_at` value
         self._prev_rollout: float | None = None  # the last proven `rollout_at` value (k8s only)
         self._last_unexplained: float | None = None  # the last unexplained-start arm (H5)
-        self._chain_cap: float | None = None  # first arm of the current release chain + the cap
+        self._chain_start: float | None = None  # the first arm of the current release chain
+        self._chain_cap: float | None = None  # ... plus the cap: the end of Slow/Customer's chain
 
     # -- the tick -----------------------------------------------------------------
     def observe(self, now: float, view, jobs) -> None:
@@ -205,8 +208,12 @@ class ServiceTrack:
         # 30 s) keeps a rule quiet for at most `release_holdoff_max_s` from its FIRST arm: a
         # re-arm inside the chain never moves that end, and the chain lasts as long as some
         # release-armed hold-off is up on its own terms. After the cap, starts count again.
-        chain_alive = any(h.from_release and h.natural_end is None for h in self._holds)
+        # A hold-off that ends on this very tick still links the chain: a loop whose period is
+        # the hold-off's own length re-arms on exactly that tick.
+        chain_alive = any(h.from_release and (h.natural_end is None or h.natural_end >= now)
+                          for h in self._holds)
         if rollout_event and (not chain_alive or self._chain_cap is None):
+            self._chain_start = now
             self._chain_cap = now + self.release_holdoff_max_s
         rollout_live = rollout_event and now < self._chain_cap  # this tick's event is still held
         # A value moving back is no start (k8s: the newest pod went away) - unless the value
@@ -240,7 +247,11 @@ class ServiceTrack:
             self._arm(_SD, now, same_tick_probe_ends=True)
             self._arm(_SLOW_WATCH, now, same_tick_probe_ends=True)
         if rollout_event:
-            self._arm(_SD, now, from_release=True, cap=self._chain_cap)
+            # ServiceDown on a down app is never quiet longer than start_s from the chain's first
+            # arm (map M2: "a Recreate deploy silent for 600 s" is the known-bad); the 600 s
+            # cap stays for Slow/Customer.
+            sd_cap = min(self._chain_cap, self._chain_start + self.start_s)
+            self._arm(_SD, now, from_release=True, cap=sd_cap)
             self._arm(_SLOW_RELEASE, now, from_release=True, cap=self._chain_cap)
         if start_event and start_young and not rollout_live and not release_start:
             if job_covered or self._last_unexplained is None \
@@ -270,7 +281,6 @@ class ServiceTrack:
                 if (hold.kind in (_SD, _SLOW_WATCH) and hold.end is None
                         and (hold.armed_at < now or hold.same_tick_probe_ends)):
                     hold.end = now
-                    hold.natural_end = now
         if asleep is not None and asleep == 0.0:
             for hold in self._holds:
                 if hold.kind == _ASLEEP and hold.end is None:
@@ -304,6 +314,7 @@ class ServiceTrack:
         self._holds = []
         self._starts = []
         self._last_unexplained = None
+        self._chain_start = None
         self._chain_cap = None
         self._watch_started = False
         self._started_at = now
@@ -326,7 +337,9 @@ class ServiceTrack:
 
     def window_start(self, rule: str) -> float:
         """The later of the end of the latest hold-off of the rule's family and Clockbot's
-        start. While a hold-off is active its armed time stands in for its end."""
+        start. While a hold-off is active its scheduled end stands in for its end (`start_s`
+        after it armed, or the release candidate, cut at its chain's cap); only asleep, which has
+        none, stands in with its armed time."""
         if rule == "ServiceDown":
             kinds = _SD_FAMILY + (_ASLEEP,)
         elif rule in ("SlowResponses", "CustomerCheckFailing"):
