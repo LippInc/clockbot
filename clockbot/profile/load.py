@@ -16,6 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from .params import value_problem
 from .schema import (
+    COMPILE_BUDGET_S, _budget,
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule, path_part,
@@ -732,7 +733,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
 
 
 # ---- the entry point -------------------------------------------------------------------------------
-def load(path: str | Path) -> Profile:
+def _load(path: str | Path) -> Profile:
     """Read, validate and cross-check one setup file. Raises ProfileError carrying every reason found."""
     p = Path(path)
     data = _read(p)
@@ -808,3 +809,13 @@ def load(path: str | Path) -> Profile:
         version=1, app=app, services=services, impact=impact, readings=readings, alerts=alerts,
         actions=actions, runbooks=runbooks, page=page, prometheus=prometheus, sha256=hashlib.sha256(data).hexdigest(),
     )
+
+
+def load(path: str | Path) -> Profile:
+    """Read, validate and cross-check one setup file. Raises ProfileError carrying every reason found. The patterns
+    in the file get one second of compile time together (see `engine_problem`)."""
+    token = _budget.set([COMPILE_BUDGET_S])
+    try:
+        return _load(path)
+    finally:
+        _budget.reset(token)

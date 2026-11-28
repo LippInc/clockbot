@@ -2097,3 +2097,110 @@ def test_a_slack_webhook_url_fails_the_load_wherever_it_sits(tmp_path):
     reasons = refused(tmp_path, plus(f'  x: {{verb: run_action, targets: [web], http: {{method: POST, url: "{url}"}}, when: {WHEN_DB_DOWN}}}'))
     named(reasons, "actions.x.http.url", "looks like a secret")
     no_echo(reasons, "aBcDeFgHiJkLmNoPqRsTuVwX")
+
+
+# ---- L2, L3: refusal wording, limits, the compile-time budget; X1 log_matcher ------------------------------------------
+def rx_reason(tmp_path, pattern: str, max_len: int = 20):
+    text = plus(run_line(["/opt/app/tool", "{v}"], params=f"{{v: {{regex: '{pattern}', max_len: {max_len}}}}}"))
+    return [r for r in refused(tmp_path, text) if r.path == "actions.x.params.v.regex" and "secret" not in r.message][0]
+
+
+@pytest.mark.parametrize("pattern,belongs", [("^(?=a)a$", True), ("^(a)\\1$", True), ("^(?>a)$", True),
+                                              ("^(a$", False), ("^a)b$", False), ("^a++$", False)])
+def test_the_not_available_tail_comes_only_with_lookaround_backreferences_and_atomic_groups(tmp_path, pattern, belongs):
+    m = rx_reason(tmp_path, pattern).message
+    assert ("not available" in m) is belongs, m
+    assert ("enum" in m) is belongs, m  # the way out is named where the feature itself is the problem
+
+
+def test_the_lookaround_refusal_says_what_to_write_instead(tmp_path):
+    m = rx_reason(tmp_path, "^(?!admin)[a-z]+$").message
+    assert "lookaround" in m and "^[a-z0-9-]{1,63}$" in m and "`enum`" in m
+
+
+def test_a_too_large_pattern_says_so_in_plain_words(tmp_path):
+    m = rx_reason(tmp_path, "^[a-z]{1,1000}{1,1000}$").message
+    assert "too large" in m and "repeats" in m and "SchemaError" not in m and "10485760" not in m
+
+
+def test_a_pattern_over_512_characters_fails_before_it_is_compiled(tmp_path, monkeypatch):
+    import clockbot.profile.schema as schema
+    calls = []
+    real = schema._engine
+    monkeypatch.setattr(schema, "_engine", lambda p: calls.append(p) or real(p))
+    m = rx_reason(tmp_path, "^" + "[a-z]" * 104 + "$").message
+    assert "512" in m and calls == []
+    text = LOG_BASE + "readings:\n  web.e: {log_count: '" + "a" * 520 + "'}\n"
+    reasons = refused(tmp_path, text)
+    assert any(r.path == "readings.web.e.log_count" for r in reasons)
+
+
+def test_a_worst_case_file_of_heavy_patterns_is_refused_fast(tmp_path):
+    lines = "".join(f"      p{i}: {{regex: '^\\w{{1,{200 + i}}}$', max_len: 5}}\n" for i in range(600))
+    text = (GOOD + "actions:\n  x:\n    verb: run_action\n    targets: [web]\n    argv: [/opt/app/tool" +
+            "".join(f", '{{p{i}}}'" for i in range(600)) + "]\n    when: [{reading: db.up, op: '==', value: 0}]\n    params:\n" + lines)
+    text = text.replace("actions:\n  restart_web: {verb: restart, targets: [web], mode: watch}\n", "")
+    assert 20000 < len(text.encode()) <= 65536, len(text.encode())
+    t = _time.perf_counter()
+    reasons = refused(tmp_path, text)
+    took = _time.perf_counter() - t
+    assert took < 2.0, took
+    assert any("take too long to compile together" in r.message for r in reasons)
+
+
+def test_a_worst_case_file_of_log_patterns_is_refused_fast(tmp_path):
+    lines = "".join(f"  web.r{i}: {{log_count: '\\w{{1,{200 + i}}}'}}\n" for i in range(700))
+    text = LOG_BASE + "readings:\n" + lines
+    assert 20000 < len(text.encode()) <= 65536, len(text.encode())
+    t = _time.perf_counter()
+    reasons = refused(tmp_path, text)
+    assert _time.perf_counter() - t < 2.0
+    assert any("take too long to compile together" in r.message for r in reasons)
+
+
+def test_an_ordinary_file_with_several_patterns_is_not_near_the_budget(tmp_path):
+    lines = "".join(f"  web.r{i}: {{log_count: 'ERROR {i}|WARN [a-z]{{1,40}}'}}\n" for i in range(40))
+    assert len(load(write(tmp_path, LOG_BASE + "readings:\n" + lines)).readings) == 40
+
+
+def test_log_matcher_searches_with_the_linear_time_engine():
+    from clockbot.profile import log_matcher
+    m = log_matcher(r"^(\w+\s?)+$")
+    t = _time.perf_counter()
+    assert m("a" * 28 + "!") is False
+    assert _time.perf_counter() - t < 0.05
+    t = _time.perf_counter()
+    assert m("a few words") is True and m("a" * 200 + "!") is False
+    assert _time.perf_counter() - t < 0.05
+    s = log_matcher("ERROR|status=5[0-9]{2}")
+    assert s("2026-01-01 ERROR x") and s("GET /a status=503 12ms") and not s("all fine")  # search, not a whole-line match
+    assert log_matcher("b$")("xb") and not log_matcher("^b$")("xb") and log_matcher("^a|b$")("xb")
+    assert log_matcher("ERROR") is log_matcher("ERROR")  # cached per pattern
+    assert log_matcher("a")(None) is False and log_matcher("a")(b"a") is False  # a line is text
+
+
+def test_log_matcher_refuses_what_the_loader_refuses():
+    from clockbot.profile import log_matcher
+    for bad in ("(?=a)b", "(a)\\1", "a++", "(unclosed"):
+        with pytest.raises(ValueError):
+            log_matcher(bad)
+
+
+# ---- page secret_env (z9) -----------------------------------------------------------------------------------------------------
+def test_a_webhook_page_takes_secret_env(tmp_path):
+    p = load(write(tmp_path, plus("page: {kind: webhook, url_env: HOOK_URL, secret_env: HOOK_SECRET}")))
+    assert p.page.secret_env == "HOOK_SECRET"
+    assert load(write(tmp_path, plus("page: {kind: webhook, url_env: HOOK_URL}"))).page.secret_env is None
+
+
+@pytest.mark.parametrize("page,kind", [("{kind: ntfy, url_env: NTFY_URL, secret_env: X_SECRET}", "ntfy"),
+                                       ("{kind: slack, url_env: SLACK_URL, secret_env: X_SECRET}", "slack"),
+                                       ("{kind: file, path: /var/log/p.log, secret_env: X_SECRET}", "file")])
+def test_secret_env_on_another_page_kind_fails_naming_the_kind(tmp_path, page, kind):
+    r = named(refused(tmp_path, plus("page: " + page)), "page", "secret_env", "webhook", kind, line=8)
+
+
+@pytest.mark.parametrize("value", ["hook_secret", "'a b'", "https://x.example.com/s"])
+def test_a_page_secret_env_must_be_an_env_name(tmp_path, value):
+    named(refused(tmp_path, plus(f"page: {{kind: webhook, url_env: HOOK_URL, secret_env: {value}}}")),
+          "page.secret_env", "NAME of an environment variable")

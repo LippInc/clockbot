@@ -7,11 +7,14 @@ Rules that need the whole file (an action naming a service, a ceiling word on a 
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import math
 import os
 import re
+import time
 from dataclasses import dataclass
+from collections.abc import Callable
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Annotated, Any, Literal, TypeVar, Union
 from urllib.parse import urlsplit
@@ -20,6 +23,7 @@ from pydantic import (
     BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator,
 )
 from pydantic_core import SchemaError, SchemaValidator, core_schema
+from pydantic_core import ValidationError as PydanticValidationError
 
 from .verbs import VERB_ORDER
 
@@ -527,27 +531,74 @@ def _possessive(pattern: str) -> bool:
     return False
 
 
+MAX_PATTERN = 512            # characters in an owner's pattern
+COMPILE_BUDGET_S = 1.0       # seconds one load may spend compiling patterns, all together
+_budget: contextvars.ContextVar[list[float] | None] = contextvars.ContextVar("compile_budget", default=None)
+_WAY_OUT = ("write the allowed characters as a class, like `^[a-z0-9-]{1,63}$`; to rule out values, list the allowed "
+            "ones in an `enum`")
+
+
 def engine_problem(pattern: str, whole: bool) -> str | None:
     """Why the linear-time engine cannot run an owner's pattern the way Python would, or None. `whole` also builds
-    the whole-value matcher a request param uses (`rust_rx`)."""
+    the whole-value matcher a request param uses (`rust_rx`). Over 512 characters is refused before any compile,
+    and inside `load()` the compiles together may take 1 s: a file cannot make the loader slow."""
+    if len(pattern) > MAX_PATTERN:
+        return f"is {len(pattern)} characters long; a pattern is at most {MAX_PATTERN}"
     if _possessive(pattern):
         return ("holds a possessive quantifier (`++`, `*+`, `?+`, `}+`); the linear-time engine and Python read it "
                 "differently, so write it without")
+    budget = _budget.get()
+    if budget is not None and budget[0] <= 0:
+        return (f"cannot be checked: the patterns in this file take too long to compile together (over "
+                f"{COMPILE_BUDGET_S:g} s); use fewer, or shorter repeats (`{{n,m}}`)")
+    started = time.perf_counter()
     try:
         _engine(pattern)  # on its own first: an unbalanced `)` must not hide inside the whole-value wrapper
         if whole:
             rust_rx(pattern)
     except SchemaError as e:
-        why = str(e).strip().splitlines()[-1].removeprefix("error: ")[:160]
+        text = str(e)
+        why = text.strip().splitlines()[-1].removeprefix("error: ")[:160]
+        if "size limit" in text:
+            return ("is too large for the linear-time engine to compile; shorten its repeats (`{n,m}`) or use a "
+                    "narrower class")
+        feature = None
         if "look-around" in why:
-            why = "lookaround is not supported"
+            feature = "lookaround is not supported"
         elif "backreference" in why:
-            why = "backreferences are not supported"
-        elif "(?>" in str(e) or "unrecognized flag" in why:
-            why = "atomic groups are not supported"
-        return (f"does not compile with the linear-time engine ({why}); lookaround, backreferences and atomic "
-                "groups are not available")
+            feature = "backreferences are not supported"
+        elif "(?>" in text or "unrecognized flag" in why:
+            feature = "atomic groups are not supported"
+        if feature:
+            return (f"does not compile with the linear-time engine ({feature}); lookaround, backreferences and atomic "
+                    f"groups are not available: {_WAY_OUT}")
+        return f"does not compile with the linear-time engine ({why})"
+    finally:
+        if budget is not None:
+            budget[0] -= time.perf_counter() - started
     return None
+
+
+@functools.lru_cache(maxsize=1024)
+def log_matcher(pattern: str) -> Callable[[str], bool]:
+    """A function that says whether a log line holds the pattern (a search, not a whole-line match), run by the same
+    linear-time engine and under the same rules as every owner pattern: no input line can make it stall, and a
+    pattern the loader refuses raises ValueError here. Cached per pattern. A line that is not text is no match."""
+    problem = engine_problem(pattern, whole=False)
+    if problem:
+        raise ValueError("the log pattern " + problem)
+    validator = _engine(pattern)
+
+    def matches(line: str) -> bool:
+        if not isinstance(line, str):
+            return False
+        try:
+            validator.validate_python(line)
+        except PydanticValidationError:
+            return False
+        return True
+
+    return matches
 
 
 def _anchored(pattern: str) -> bool:
@@ -837,9 +888,12 @@ class Page(BaseModel):
     kind: Literal["file", "ntfy", "slack", "webhook"]
     url_env: str | None = None
     path: str | None = Field(None, max_length=1024)
+    secret_env: str | None = None  # the NAME of the env var holding a webhook's signing secret (webhook pages only)
 
     @model_validator(mode="after")
     def _kind_fields(self):
+        if self.secret_env is not None and self.kind != "webhook":
+            raise ValueError(f"`secret_env` belongs to a webhook page only, not a {self.kind} page")
         if self.kind == "file":
             if self.path is None or not is_abs_path(self.path):
                 raise ValueError("a file page needs `path`, an absolute path")
