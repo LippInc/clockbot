@@ -1,0 +1,127 @@
+"""The readings source (contract section 5): `read(name)`, `poll_once(now)`, `run(stop_event)`.
+
+`read` answers from the rings and does no I/O — alert evaluation and the ops API can call it any
+number of times without touching the app; the newest sample wins, at most 30 s old, else
+not_checked ("stale" / "no samples"). `poll_once` refreshes every reading once — probes, runtime
+state, Prometheus queries, declared disks, logs — and appends to the rings; a source that raises
+is appended as not_checked with the exception's name, so one broken source never stops a poll.
+`run` polls every 10 s until the stop event is set.
+"""
+from __future__ import annotations
+
+import asyncio
+import inspect
+import time
+
+from clockbot.profile.schema import DISK_READING_RE, SERVICE_READINGS
+
+from .host import declared_disk_paths, disk_reading
+from .logs import LOG_WINDOW_S, FileLogTail, log_count_value, log_text_value
+from .promql import PromqlQueries
+from .probe import probe_body, probe_health, probe_reading
+from .ring import POLL_S, Rings
+from .runtime import runtime_readings
+from .value import Value, not_checked
+
+READ_MAX_AGE_S = 30.0
+
+
+class ReadingsSource:
+    def __init__(self, profile, drivers, http, clock=time.time, log_tail=None, poll_s=POLL_S):
+        self.profile = profile
+        self.drivers = drivers or {}
+        self.http = http
+        self.clock = clock
+        self.poll_s = poll_s
+        self.rings = Rings()
+        self.promql = PromqlQueries(profile, http)
+        self.disk_paths = declared_disk_paths(profile)
+        self.log_tail = log_tail if log_tail is not None else FileLogTail.from_profile(profile, clock=clock)
+
+    def read(self, name: str) -> Value:
+        """The latest ring value for `name`, at most 30 s old. No I/O: everything answers from
+        memory."""
+        now = self.clock()
+        m = DISK_READING_RE.fullmatch(name)
+        if m:
+            if m.group(1) in self.disk_paths:
+                return self.rings.latest(name, now, READ_MAX_AGE_S)
+            return not_checked(name, "host", "not declared", now)
+        if name in self.profile.readings or self._builtin_service(name) is not None:
+            return self.rings.latest(name, now, READ_MAX_AGE_S)
+        return not_checked(name, "readings", "unknown reading", now)
+
+    def _builtin_service(self, name: str):
+        """(service, builtin) when `name` is `<service>.<builtin>` for a built-in reading, else None."""
+        svc, sep, builtin = name.partition(".")
+        if sep and builtin and svc in self.profile.services and builtin in SERVICE_READINGS:
+            return svc, builtin
+        return None
+
+    def held(self, name: str, op: str, value, for_s: float, now: float | None = None) -> str:
+        """Did the reading satisfy `op value` over the whole last `for_s` seconds? One of
+        MET | NOT_MET | not_checked."""
+        return self.rings.held(name, op, value, for_s,
+                               self.clock() if now is None else now, poll_s=self.poll_s)
+
+    async def poll_once(self, now: float | None = None) -> None:
+        """Refresh every reading once and append to the rings."""
+        now = self.clock() if now is None else now
+        for sid, svc in self.profile.services.items():
+            for value in await self._poll_service(sid, svc, now):
+                self.rings.append(value)
+        for rid, reading in self.profile.readings.items():
+            try:
+                value = await self._declared_value(rid, reading, now)
+            except Exception as exc:  # one broken source never stops the poll
+                value = not_checked(rid, reading.kind, type(exc).__name__, now)
+            self.rings.append(value)
+        for path in self.disk_paths:
+            self.rings.append(disk_reading(path, now))
+
+    async def run(self, stop_event) -> None:
+        """Poll every `poll_s` seconds until `stop_event` is set. The event's wait doubles as the
+        sleep, so a stop is noticed immediately instead of after the current nap."""
+        while not stop_event.is_set():
+            await self.poll_once()
+            try:
+                await asyncio.wait_for(stop_event.wait(), self.poll_s)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+    async def _poll_service(self, sid: str, svc, now: float) -> list[Value]:
+        up_name, latency_name = f"{sid}.up", f"{sid}.latency_s"
+        if svc.health:
+            try:
+                up, latency = await probe_health(svc.health, self.http, now, up_name, latency_name)
+            except Exception as exc:
+                up = not_checked(up_name, "probe", type(exc).__name__, now)
+                latency = not_checked(latency_name, "probe", type(exc).__name__, now)
+        else:
+            up = not_checked(up_name, "probe", "no health url", now)
+            latency = not_checked(latency_name, "probe", "no health url", now)
+        return [up, latency,
+                *(await runtime_readings(sid, self.drivers.get(svc.platform.kind), now))]
+
+    async def _declared_value(self, rid: str, reading, now: float) -> Value:
+        if reading.kind == "promql":
+            return await self.promql.read(rid, reading.promql, now)
+        if reading.kind == "probe":
+            return await probe_reading(reading.probe, self.http, now, rid)
+        if reading.kind == "http_body":
+            return await probe_body(reading.http_body, self.http, now, rid)
+        return await self._log_value(rid, reading, now)
+
+    async def _log_value(self, rid: str, reading, now: float) -> Value:
+        if self.log_tail is None or reading.service is None:
+            return not_checked(rid, reading.kind, "no log source", now)
+        try:
+            lines = self.log_tail.lines(reading.service, now - LOG_WINDOW_S)
+            if inspect.isawaitable(lines):
+                lines = await lines
+        except Exception as exc:
+            return not_checked(rid, reading.kind, type(exc).__name__, now)
+        lines = list(lines)
+        if reading.kind == "log_count":
+            return log_count_value(rid, reading.log_count, lines, now)
+        return log_text_value(rid, reading.log_text, lines, now)
