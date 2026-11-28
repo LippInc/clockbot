@@ -209,7 +209,7 @@ async def test_held_needs_samples_that_cover_the_whole_span():
     clock.t += 30
     await r.get("x")
     assert r.held("x", lambda v: v == 1, 60) == (False, "only 30 s of samples, 60 s needed")
-    clock.t += 31
+    clock.t += 30   # samples at 0, 30, 60: no gap over MAX_SAMPLE_GAP_S, and one at the start of the span
     await r.get("x")
     assert r.held("x", lambda v: v == 1, 60)[0] is True
     src.values["x"] = 0

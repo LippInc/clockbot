@@ -197,3 +197,96 @@ async def test_a_request_queued_behind_a_reload_is_checked_against_the_new_param
 async def test_a_request_queued_behind_a_reload_that_changed_nothing_still_runs(rig):
     ra = await _queue_behind_a_reload(rig, make_profile(), lambda: run(rig, "restart_web"))
     assert ra.status_code == 200 and ra.json()["status"] == "done", ra.text
+
+
+# ---- item 3 (M2): a for_s line needs samples that cover the window with no gap over MAX_SAMPLE_GAP_S -----------
+import re
+
+from clockbot.opsapi import readings as rd_mod
+from clockbot.opsapi.readings import Reader
+from tests.opsapi.test_registry_unit import Clock as UClock, Readings as UReadings
+
+
+def _when_rows(resp):
+    return [(c["name"], c["state"], c["detail"]) for c in resp.json()["checks"] if c["name"].startswith("when")]
+
+
+async def test_p4_for_s_is_not_met_from_two_samples_61_s_apart(rig):
+    assert rd_mod.MAX_SAMPLE_GAP_S == 30
+    healthy(rig)
+    rig.readings.set("db.up", 1)
+    await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT)
+    rig.clock.t += 30
+    rig.readings.set("db.up", 0)   # db is down for 30 s; nobody asked the ops API in between
+    rig.clock.t += 30
+    rig.readings.set("db.up", 1)
+    rig.clock.t += 1
+    rows = _when_rows(await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT))
+    assert all(s != "met" for _, s, _ in rows), rows
+    assert rows[0][1] == "not_checked" and re.search(r"no sample for \d+ s at \d\d:\d\d:\d\d UTC", rows[0][2]), rows
+
+
+async def test_for_s_is_met_when_the_samples_are_30_s_apart_and_not_when_31(rig):
+    healthy(rig)
+    rig.readings.set("db.up", 1)
+    for step, want in ((30, "met"), (31, "not_checked")):
+        rig.clock.t += 1000
+        for _ in range(3):
+            await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT)
+            rig.clock.t += step
+        rows = _when_rows(await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT))
+        assert rows[0][1] == want, (step, rows)
+
+
+async def test_the_last_sample_to_now_counts_as_a_gap():
+    clock = UClock()
+    src = UReadings(clock)
+    src.values["x"] = 1
+    r = Reader(src, clock)
+    for _ in range(3):
+        await r.get("x")
+        clock.t += 30
+    assert r.judge_held("x", lambda v: v == 1, 60)[0] == "met"   # samples at 0, 30, 60; now is 90, 30 after the last
+    clock.t += 5
+    state, why = r.judge_held("x", lambda v: v == 1, 60)
+    assert state == "not_checked" and why.startswith("no sample for 35 s at "), (state, why)
+    assert r.held("x", lambda v: v == 1, 60)[0] is False
+
+
+async def test_a_value_that_broke_inside_the_span_is_not_met_even_with_samples_all_along():
+    clock = UClock()
+    src = UReadings(clock)
+    r = Reader(src, clock)
+    for v in (1, 1, 0, 1, 1):
+        src.values["x"] = v
+        await r.get("x")
+        clock.t += 20
+    clock.t -= 20
+    assert r.judge_held("x", lambda v: v == 1, 60)[0] == "not_met"
+
+
+async def test_p9_ring_wrap_the_message_names_the_dropped_samples_and_the_true_reach(rig):
+    healthy(rig)
+    rig.readings.set("db.up", 1)
+    for _ in range(450):           # 450 checks in 45 s: the 400-sample ring is full and has dropped the oldest
+        await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT)
+        rig.clock.t += 0.1
+    rig.clock.t += 20
+    rows = _when_rows(await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT))
+    assert rows[0][1] == "not_checked", rows
+    detail = rows[0][2]
+    assert "400" in detail and "dropped" in detail, detail
+    reach = int(re.search(r"reach back only (\d+) s", detail).group(1))
+    assert reach <= 59, f"the message claims {reach} s of reach for a 60 s span it did not cover: {detail}"
+
+
+async def test_after_a_flood_a_few_sparse_checks_prove_the_span(rig):
+    healthy(rig)
+    rig.readings.set("db.up", 1)
+    for _ in range(450):
+        await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT)
+        rig.clock.t += 0.1
+    for _ in range(4):
+        rig.clock.t += 20
+        c = await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT)
+    assert _when_rows(c)[0][1] == "met", _when_rows(c)

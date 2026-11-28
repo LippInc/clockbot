@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import enum
 import inspect
+import math
+import time
 from collections import deque
 from dataclasses import dataclass
 from typing import Callable
 
 OK, NOT_CHECKED = "ok", "not_checked"
 HISTORY_PER_READING = 400
+MAX_SAMPLE_GAP_S = 30  # a `for_s` line is proven only when no two samples (or a sample and now) are further apart
 
 
 class Trust(str, enum.Enum):
@@ -98,17 +101,35 @@ class Reader:
         return r
 
     def held(self, name: str, holds: Callable[[float], bool], for_s: float) -> tuple[bool, str]:
-        """Whether every sample of `name` over the last `for_s` seconds satisfied `holds`, with a sample at or
-        before the start of that span so the span is covered. Only the ops API's own samples count."""
+        """`judge_held` as (proven, why)."""
+        state, why = self.judge_held(name, holds, for_s)
+        return state == "met", why
+
+    def judge_held(self, name: str, holds: Callable[[float], bool], for_s: float) -> tuple[str, str]:
+        """Whether every sample of `name` over the last `for_s` seconds satisfied `holds`: ("met" | "not_met" |
+        "not_checked", why). Only the ops API's own samples count, and a span is proven only when they cover it:
+        a sample at or before the start of the span, and no gap larger than MAX_SAMPLE_GAP_S between the start,
+        the samples and now. A value that broke inside the span reads not_met; a span the samples do not cover
+        reads not_checked and names the gap."""
         now = self.clock()
         samples = list(self.history.get(name, ()))
         if not samples:
-            return False, "no samples"
-        before = [s for s in samples if s[0] <= now - for_s]
+            return "not_checked", "no samples"
+        start = now - for_s
+        before = [s for s in samples if s[0] <= start]
         if not before:
-            return False, f"only {now - samples[0][0]:.0f} s of samples, {for_s:g} s needed"
-        start = before[-1]
-        span = [start] + [s for s in samples if s[0] > start[0]]
+            reach = int(max(now - samples[0][0], 0))
+            if len(samples) >= HISTORY_PER_READING:
+                return "not_checked", (f"the newest {HISTORY_PER_READING} samples reach back only {reach} s "
+                                       f"(older ones were dropped), {for_s:g} s needed")
+            return "not_checked", f"only {reach} s of samples, {for_s:g} s needed"
+        first = before[-1]
+        span = [first] + [s for s in samples if s[0] > first[0]]
         if any(v is None or not holds(v) for _, v in span):
-            return False, f"it did not hold for the whole {for_s:g} s"
-        return True, f"held for {for_s:g} s"
+            return "not_met", f"it did not hold for the whole {for_s:g} s"
+        marks = [max(t, start) for t, _ in span] + [now]
+        for a, b in zip(marks, marks[1:]):
+            if b - a > MAX_SAMPLE_GAP_S:
+                at = time.strftime("%H:%M:%S", time.gmtime(a))
+                return "not_checked", f"no sample for {math.ceil(b - a)} s at {at} UTC"
+        return "met", f"held for {for_s:g} s"

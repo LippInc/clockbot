@@ -284,10 +284,10 @@ async def _when(env: Env, entry) -> list[Check]:
         if ok and c.for_s:
             # The reading passes now; has it passed for the whole span? Only the samples this process took can
             # say. Too few samples is "could not look", not "ruled out": not_checked, which blocks like not_met.
-            held, why = env.reader.held(c.reading, lambda v, c=c: OPS[c.op](v, c.value), c.for_s)
+            verdict, why = env.reader.judge_held(c.reading, lambda v, c=c: OPS[c.op](v, c.value), c.for_s)
             detail += f"; {why}"
-            if not held:
-                state = NOT_MET if why.startswith("it did not hold") else NOT_CHECKED
+            if verdict != "met":
+                state = NOT_MET if verdict == "not_met" else NOT_CHECKED
         checks.append(Check(name, state, detail, r.value, c.value, "readings"))
     return checks
 
