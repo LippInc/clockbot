@@ -1,0 +1,14 @@
+# Declared actions with when checks and an undo (the shape of the contract example).
+version: 1
+app: {name: notes, description: "Notes app with a maintenance switch.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", depends_on: [db], stateless: true, logs: docker}
+  db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  maint_on: {verb: set_switch, targets: [web], http: {method: POST, url_env: MAINT_URL, body: {on: true}}, undo: maint_off, reversible: true, when: [{reading: db.up, op: "==", value: 0}], mode: watch}
+  maint_off: {verb: set_switch, targets: [web], http: {method: POST, url_env: MAINT_URL, body: {on: false}}, when: [{reading: db.up, op: "==", value: 1, for_s: 60}], mode: watch}
+  drop_cache: {verb: run_action, targets: [web], argv: [/usr/local/bin/cachectl, drop], undo: maint_off, reversible: true, when: [{reading: web.latency_s, op: ">", value: 3}, {reading: web.up, op: "==", value: 1, for_s: 30}], mode: watch}
+page: {kind: ntfy, url_env: NTFY_URL}

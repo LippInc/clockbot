@@ -1,0 +1,20 @@
+# Every ceiling word written; every mode at the highest the file allows.
+version: 1
+app: {name: ceilings, description: "Each lifting word is present, so each mode sits at its highest.", hold_s: 30}
+services:
+  web: {platform: {kind: k8s, namespace: ceil, deployment: web}, health: "http://web:8000/healthz", depends_on: [db], stateless: true, rollback_safe: true}
+  api: {platform: {kind: docker, project: ceil, service: api}, health: "http://api:9000/ready", depends_on: [db], stateless: true}
+  db: {platform: {kind: docker, project: ceil, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: auto, budget: 2/h}
+  rollback_web: {verb: rollback, targets: [web], mode: auto, budget: 1/h}
+  scale_web: {verb: scale, targets: [web], max_replicas: 6, mode: ask}
+  restart_api: {verb: restart, targets: [api], mode: auto, budget: 2/h}
+  maint_on: {verb: set_switch, targets: [api], http: {method: POST, url_env: MAINT_URL, body: {on: true}}, undo: maint_off, reversible: true, when: [{reading: db.up, op: "==", value: 0}], mode: auto}
+  maint_off: {verb: set_switch, targets: [api], http: {method: POST, url_env: MAINT_URL, body: {on: false}}, when: [{reading: db.up, op: "==", value: 1, for_s: 60}], mode: ask}
+  flush_api: {verb: run_action, targets: [api], argv: [/usr/local/bin/cachectl, flush], undo: flush_undo, reversible: true, when: [{reading: api.latency_s, op: ">", value: 3}], mode: auto}
+  flush_undo: {verb: run_action, targets: [api], argv: [/usr/local/bin/cachectl, restore], when: [{reading: api.up, op: "==", value: 1}], mode: ask}
+page: {kind: ntfy, url_env: NTFY_URL}
