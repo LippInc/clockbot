@@ -793,3 +793,122 @@ def test_step_back_threshold_follows_poll_s_20():
 def test_poll_s_defaults_to_the_readings_poll():
     from clockbot.readings.ring import POLL_S
     assert ServiceTrack("web", True).poll_s == POLL_S
+
+
+# === Fix round 2: rollout_at (a rollout of any kind, `kubectl rollout restart` included) ======
+def _baseline_rollout(f, t=T0 - 5.0):
+    steady(f, T0 - 10.0)
+    f.tick(t, rollout_at=T0 - 700.0)  # the first reading: a baseline, never a change
+
+
+def test_a_scripted_rollout_restart_has_no_crash_starts_and_no_arm():
+    """3 replicas, a new pod about every 40 s, the app flaps down just before each start,
+    acting 1 throughout then 0. release_at never moves. start_s 30 so that only the acting
+    stretch (not the start_s of the first hold-off) can cover the later pods."""
+    f = Feed(started_at=T0 - 100.0, start_s=30.0)
+    _baseline_rollout(f)
+    f.tick(T0, up=0, acting=1, rollout_at=T0 - 1.0)  # the new ReplicaSet: acting begins
+    starts = {T0 + 5.0, T0 + 45.0, T0 + 85.0}
+    chg = None
+    t = T0 + 5.0
+    while t <= T0 + 100.0:
+        if t in starts:
+            chg = t - 1.0
+        flap = (t + 5.0) in starts  # the app flaps down the tick before each start
+        f.tick(t, up=0 if flap else 1, acting=1, **({} if chg is None else {"last_change_at": chg}))
+        t += 5.0
+    assert f.starts(T0 + 100.0) == 0  # none counted toward CrashLooping
+    f.tick(T0 + 110.0, up=1, acting=0)  # the rollout is over
+    f.tick(T0 + 165.0, up=0)  # a real crash twice start_s after acting reads 0
+    crash(f, T0 + 170.0, T0 + 169.0)
+    assert f.t.blocks("ServiceDown", T0 + 171.0) is True  # it arms: no arm limit was used
+    assert f.starts(T0 + 171.0) == 1
+
+
+def test_a_start_one_tick_after_rollout_at_moves_is_the_rollouts():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0 - 3.0, up=0)
+    f.tick(T0, up=0, rollout_at=T0 - 1.0)  # the new ReplicaSet (release_at does not move)
+    f.tick(T0 + 10.0, up=0, last_change_at=T0 + 5.0)  # tick n+1: the replacement starts
+    assert f.starts() == 0
+    f.tick(T0 + 140.0, up=0)
+    crash(f, T0 + 150.0, T0 + 149.0)
+    assert f.t.blocks("ServiceDown", T0 + 151.0) is True  # the arm limit is free
+    assert f.starts() == 1
+
+
+def test_a_start_before_rollout_at_still_counts():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0 - 3.0, up=0)
+    f.tick(T0, up=0, rollout_at=T0 - 1.0)
+    f.tick(T0 + 10.0, up=0, last_change_at=T0 - 2.0)  # dated before the rollout
+    assert f.starts() == 1
+
+
+def test_the_first_rollout_at_reading_is_a_baseline():
+    f = Feed(started_at=T0 - 100.0)
+    f.tick(T0 - 10.0, up=1, acting=0, rollout_at=T0 - 30.0, last_change_at=T0 - 900.0)
+    assert f.blocks("ServiceDown") is False  # watch-start ended on the good probe: no rollout hold
+    assert f.blocks("SlowResponses") is False
+    f.tick(T0, up=1, acting=0, rollout_at=T0 - 30.0)  # the same value again: nothing
+    assert f.blocks("SlowResponses") is False
+    f.tick(T0 + 10.0, up=1, acting=0, rollout_at=T0 + 5.0)  # a new one: now it is a rollout
+    assert f.blocks("SlowResponses") is True
+    assert f.blocks("ServiceDown") is True
+
+
+def test_rollout_at_holds_slow_while_acting_and_start_s_after():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0, up=1, acting=1, rollout_at=T0 - 1.0)
+    f.tick(T0 + 300.0, up=1, acting=1)
+    assert f.t.blocks("SlowResponses", T0 + 310.0) is True  # acting 1: held past start_s
+    f.tick(T0 + 320.0, acting=0)
+    assert f.t.blocks("SlowResponses", T0 + 430.0) is True
+    assert f.t.blocks("SlowResponses", T0 + 445.0) is False  # start_s after acting reads 0
+
+
+def test_rollout_at_and_release_at_on_one_tick_arm_once():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0, up=0, release_at=T0 - 1.0, rollout_at=T0 - 1.0)
+    assert sum(1 for h in f.t._holds if h.kind == "slow_release") == 1
+
+
+def test_a_platform_without_rollout_at_changes_nothing():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    crash(f, T0, T0 - 1.0)  # no rollout_at anywhere: the crash counts as before
+    assert f.starts() == 1
+    assert f.t.blocks("ServiceDown", T0 + 1.0) is True
+
+
+def test_rollout_at_does_not_touch_the_rollback_template_reads():
+    """The rollback template is release_at and previous_release_*: the track never reads the
+    previous_release_* names, and moving rollout_at does not change its reads of release_at."""
+    class Spy(FakeView):
+        def __init__(self):
+            super().__init__()
+            self.reads = []
+
+        def read(self, name):
+            self.reads.append(name)
+            return super().read(name)
+
+    f = Feed(started_at=T0 - 100.0)
+    f.view = Spy()
+    f.tick(T0 - 10.0, up=1, release_at=T0 - 600.0, rollout_at=T0 - 700.0)
+    f.view.reads.clear()
+    f.tick(T0, up=1, release_at=T0 - 600.0, rollout_at=T0 - 1.0)
+    f.view = Spy()
+    f.tick(T0 + 10.0, up=1, release_at=T0 - 600.0, rollout_at=T0 - 1.0)
+    assert not [n for n in f.view.reads if "previous_release" in n]
+    assert "web.release_at" in f.view.reads
+    # a moving rollout_at is no release: the release-only start rule sees no release change
+    g = Feed(started_at=T0 - 100.0)
+    g.tick(T0 - 10.0, up=1, release_at=T0 - 600.0, rollout_at=T0 - 700.0)
+    g.tick(T0, up=1, release_at=T0 - 600.0, rollout_at=T0 - 1.0)
+    assert g.t._prev_release == T0 - 600.0
