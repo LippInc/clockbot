@@ -13,6 +13,8 @@ from clockbot.kit.generate import (
     kit_files,
     prometheus_config,
 )
+from clockbot.kit.verify import Finding, VerifyReport
+from clockbot.kit.verify import compose as verify_compose
 
 __all__ = [
     "EBPF_RED_LINE",
@@ -22,4 +24,7 @@ __all__ = [
     "compose_text",
     "kit_files",
     "prometheus_config",
+    "Finding",
+    "VerifyReport",
+    "verify_compose",
 ]

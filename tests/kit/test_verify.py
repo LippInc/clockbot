@@ -140,9 +140,8 @@ def test_context_propagation_disabled_is_allowed():
 def test_context_propagation_in_env_list_form_is_refused():
     text = generate.compose_text()
     text = text.replace(
-        '      OTEL_EBPF_OPEN_PORT: "<declared ports>"',
-        '      OTEL_EBPF_OPEN_PORT: "<declared ports>"\n'
-        "      - OTEL_EBPF_BPF_CONTEXT_PROPAGATION=enabled",
+        '    environment:\n      OTEL_EBPF_OPEN_PORT: "<declared ports>"\n      OTEL_EBPF_PROMETHEUS_PORT: "9400"\n',
+        "    environment:\n      - OTEL_EBPF_BPF_CONTEXT_PROPAGATION=enabled\n      - OTEL_EBPF_PROMETHEUS_PORT=9400\n",
     )
     assert {f.rule for f in compose(text).findings} == {"context_propagation"}
 
@@ -151,9 +150,8 @@ def test_context_propagation_bare_key_without_a_value_is_refused():
     # Unpinned = refused: the file must prove the setting.
     text = generate.compose_text()
     text = text.replace(
-        '      OTEL_EBPF_OPEN_PORT: "<declared ports>"',
-        '      OTEL_EBPF_OPEN_PORT: "<declared ports>"\n'
-        "      - OTEL_EBPF_BPF_CONTEXT_PROPAGATION",
+        '    environment:\n      OTEL_EBPF_OPEN_PORT: "<declared ports>"\n      OTEL_EBPF_PROMETHEUS_PORT: "9400"\n',
+        "    environment:\n      - OTEL_EBPF_BPF_CONTEXT_PROPAGATION\n      - OTEL_EBPF_PROMETHEUS_PORT=9400\n",
     )
     assert {f.rule for f in compose(text).findings} == {"context_propagation"}
 
@@ -168,7 +166,7 @@ def test_flags_in_a_string_command_are_caught():
 
 
 def test_obi_red_line_must_appear_word_for_word():
-    text = generate.compose_text(ebpf=True)
+    text = generate.compose_text()
     assert generate.EBPF_RED_LINE in text
     broken = text.replace(
         "The eBPF tier can read and write any process's memory on the host",
