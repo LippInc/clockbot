@@ -12,6 +12,10 @@ The file side never runs anything: it builds no steps, starts no job, consumes n
 the job log. Its answer is never read back by the legacy path. A file side that fails is one line with `error` (the
 exception's type) and the legacy decision stands. This is the parity gate's per-decision proof; part 2c deletes it
 with the legacy table.
+
+The file side runs inline, before legacy answers (in `/v1/ops` inside the op lock), so legacy waits for the file
+side's read-through and driver state: up to about 8 s per decision when a service's health probe hangs (review
+LOW-3, kept by lead call). Shadow mode is for test arms only, and timing numbers for legacy come from a shadow-off run.
 """
 from __future__ import annotations
 

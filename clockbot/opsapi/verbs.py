@@ -419,7 +419,9 @@ def _healthy_before(env: Env, entry, svc: str, release_at, live) -> RCheck | Non
     release_at)`? Only the readings source's own tick samples inside that span count (`count`). No span (a key the
     driver left out), no history call, or no numeric sample inside the span: no check, since there is nothing to
     compare. A failing sample inside the span: NOT_MET (it was failing before the release, so going back cannot help).
-    One failing sample is enough, even for a line with `for_s` (stricter than the trigger: errs toward not acting)."""
+    One failing sample is enough, even for a line with `for_s` (stricter than the trigger: errs toward not acting).
+    That is on purpose (lead call, review LOW-4): one noisy tick in the previous release's span refuses a rollback
+    the line itself would not call failing, and that is kept, because the refusal blocks a risky act."""
     if release_at is None or live is None or live <= 0 or not env.reader.has_view("count"):
         return None
     lo, hi = release_at - live, math.nextafter(release_at, -math.inf)
