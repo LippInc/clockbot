@@ -393,7 +393,7 @@ def test_error_text_lists_each_reason_as_path_line_message(tmp_path):
     with pytest.raises(ProfileError) as e:
         load(write(tmp_path, plus("surprise: 1")))
     assert str(e.value) == "surprise line 8: unknown top-level key `surprise`; the keys are version, app, services, " \
-                           "impact, readings, alerts, actions, runbooks, runbook_fallback, page, prometheus"
+                           "impact, readings, alerts, actions, runbooks, runbook_fallback, recovery, page, prometheus"
 
 
 def test_a_reading_with_a_failed_service_does_not_pile_on(tmp_path):
