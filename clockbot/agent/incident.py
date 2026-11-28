@@ -176,6 +176,8 @@ class Incident:
     model_stopped: str | None = None # LIVE: why the model stopped serving this incident (MODEL_STOPPED)
     closed_at: float | None = None   # when it closed (the repeat-page backstop counts from here)
     paged_kind: str | None = None    # the kind of the last page it sent
+    paged_at: float | None = None    # when that page was accepted (a WAITING incident has no closed_at yet)
+    asked: bool = False              # it filed (or tried to file) an approval request: an op was tried
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -567,33 +569,45 @@ class Manager:
             out.add(svc)
         return out or None
 
+    @staticmethod
+    def _paged_mark(o: Incident) -> float | None:
+        """When an earlier incident gave the human its fault: its close for a hand-over, the time its decision page
+        was accepted for one still waiting on that decision."""
+        return o.closed_at if o.phase == CLOSED else o.paged_at
+
     def _sibling_of(self, a: dict, o: Incident) -> bool:
-        """Is alert `a` a sibling of the fault earlier incident `o` handed over: the same service, and the same
-        alert name as one of o's, or a start no later than SIBLING_START_S after o closed."""
+        """Is alert `a` a sibling of the fault earlier incident `o` paged for: the same service, and the same
+        alert name as one of o's, or a start no later than SIBLING_START_S after o closed (or, waiting on a
+        decision, after its decision page went out)."""
         svc = self._service_of(a, self.runbooks)
         if not svc or svc not in (self._services(o, self.runbooks) or set()):
             return False
         if a.get("alertname") in {x.get("alertname") for x in o.alerts}:
             return True
-        start = _ts(a.get("starts_at"))
-        return start is not None and o.closed_at is not None and start <= o.closed_at + SIBLING_START_S
+        start, mark = _ts(a.get("starts_at")), self._paged_mark(o)
+        return start is not None and mark is not None and start <= mark + SIBLING_START_S
 
     def _already_paged(self, inc: Incident) -> list[Incident]:
         """The repeat-page backstop: the earlier incidents that already gave a human this incident's fault, newest
         first. Each closed HANDOVER with its own "your turn" page sent (accepted by the ops API) less than
-        repeat_page_s ago, and not every one of its alerts has resolved since. Empty (so it pages) unless every alert
+        repeat_page_s ago, or one still WAITING whose decision page was accepted less than repeat_page_s ago (the
+        human is already looking at it), and not every one of its alerts has resolved since. Empty (so it pages) unless every alert
         of this incident is a sibling of one of them (_sibling_of), and only for an incident that ran or tried no op
         and sent no page before. An incident opened by an outside file (_from_intake) never counts, so nothing read
         from outside can hold back a real alert's page, whatever intake records about its own pages."""
-        if self.limits.repeat_page_s <= 0 or inc.done_keys or inc.pages or not inc.alerts:
+        if self.limits.repeat_page_s <= 0 or inc.done_keys or inc.asked or inc.pages or not inc.alerts:
             return []
         now = self.clock()
+
+        def paged(o: Incident) -> bool:
+            if o.phase == CLOSED:
+                return o.outcome == rep.HANDOVER and o.paged_kind == "your_turn"
+            return o.phase == WAITING_PHASE and o.outcome == rep.WAITING and o.paged_kind == "decision"
         earlier = [o for o in self.incidents.values()
-                   if o is not inc and not _from_intake(o) and o.phase == CLOSED and o.outcome == rep.HANDOVER
-                   and o.paged_kind == "your_turn"
-                   and o.closed_at is not None and now - o.closed_at < self.limits.repeat_page_s
+                   if o is not inc and not _from_intake(o) and paged(o)
+                   and self._paged_mark(o) is not None and now - self._paged_mark(o) < self.limits.repeat_page_s
                    and any(a.get("status") != "resolved" for a in o.alerts)]
-        earlier.sort(key=lambda o: o.closed_at or 0.0, reverse=True)
+        earlier.sort(key=lambda o: self._paged_mark(o) or 0.0, reverse=True)
         cover: list[Incident] = []
         for a in inc.alerts:
             o = next((o for o in earlier if self._sibling_of(a, o)), None)
@@ -887,6 +901,7 @@ class Manager:
         question = (how or {}).get("question") or f"May Clockbot {words}?"
         pick = (how or {}).get("pick") or f"Yes: {c.when}"
         readings = list((how or {}).get("readings") or [])
+        inc.asked = True  # asking is trying the op: its hand-over is never held back, refused request or not
         r = await self.ops.request_approval(inc.id, c.op, c.params, question, pick, readings)
         aid = r.body.get("id") if r.status_code == 200 else None
         extra = {"readings": readings} if how else {}
@@ -1101,7 +1116,7 @@ class Manager:
                 svcs = sorted(self._services(inc, self.runbooks) or [])
                 inc.audit.append("page_held_back", kind="your_turn", already_paged=have[0].id,
                                  also=[o.id for o in have[1:]], services=svcs,
-                                 paged_ago_s=round(self.clock() - (have[0].closed_at or 0.0), 1),
+                                 paged_ago_s=round(self.clock() - (self._paged_mark(have[0]) or 0.0), 1),
                                  window_s=self.limits.repeat_page_s,
                                  need=NEED_ALREADY.format(id=have[0].id, services=", ".join(svcs)))
                 report = rep.build(inc.id, read_events(inc.audit.path))
@@ -1112,6 +1127,7 @@ class Manager:
                                     _idem(inc.id, "page", str(inc.pages)))
             if r.status_code == 200 and r.body.get("status") == "sent":
                 inc.paged_kind = report.page_kind  # only a page the ops API took counts for the backstop
+                inc.paged_at = self.clock()
             inc.audit.append("page", kind=report.page_kind, status=r.body.get("status"), http=r.status_code,
                              lines=len(report.page_lines()))
         await self._anchor(inc)  # every outcome, HOLDING included: it is also how the grader sees a close

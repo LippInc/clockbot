@@ -363,6 +363,74 @@ async def test_the_same_alertname_starting_later_is_held_back(tmp_path):
     assert of_type(evs(tmp_path, b), "page_held_back")[0]["already_paged"] == a
 
 
+# ---- round 3: an asked incident is a tried op; a decision page waiting on a human counts too ------------------
+async def test_a_refused_approval_request_is_a_tried_op_and_its_hand_over_pages(tmp_path):
+    from clockbot.agent.opsclient import OpResult
+    clock, ops, m = setup(tmp_path, mode="ALWAYS_ASK")
+    a = await handed_over(m, "ShopLatencyHigh", "a")  # no fix met: hands over without asking
+    clock.t += 60
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger")]
+
+    async def refused(*args, **kw):
+        return OpResult(503, {"status": "error", "detail": "approvals store unavailable"})
+    ops.request_approval = refused
+    b = await handed_over(m, "ShopErrorRateHigh", "b")  # a sibling of a's fault; it asked, so it tried an op
+    e = evs(tmp_path, b)
+    assert [d["http"] for d in of_type(e, "approval_requested")] == [503]
+    assert outcomes(e) == [rep.HANDOVER] and of_type(e, "page_held_back") == []
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn"), (b, "your_turn")]
+
+
+async def waiting_on_a_decision(m, ops, clock):
+    """Incident 1 (ALWAYS_ASK) asks for switch_back, pages the decision and waits; nobody answers yet."""
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger")]
+    hold = asyncio.Event()
+
+    async def pending(aid):
+        await hold.wait()
+        return {"status": "pending"}
+    ops.approval = pending
+    [first] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    for _ in range(20000):
+        if m.incidents[first].phase == incmod.WAITING_PHASE and ops.pages:
+            break
+        await asyncio.sleep(0)
+    assert m.incidents[first].phase == incmod.WAITING_PHASE
+    assert [p["kind"] for p in ops.pages] == ["decision"]
+    return first, clock.t
+
+
+async def test_a_sibling_while_the_first_incident_waits_on_a_decision_page_is_held_back(tmp_path):
+    clock, ops, m = setup(tmp_path, mode="ALWAYS_ASK")
+    first, asked = await waiting_on_a_decision(m, ops, clock)
+    clock.t = asked + 8
+    [second] = m.on_alerts([starting(alert("ShopLatencyHigh", "b"), asked + 5)])
+    assert second != first
+    await asyncio.wait_for(m.incidents[second].task, 10)
+    try:
+        assert outcomes(evs(tmp_path, second)) == [rep.HANDOVER]
+        assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(first, "decision")]
+        [held] = of_type(evs(tmp_path, second), "page_held_back")
+        assert held["already_paged"] == first
+        r = report_of(tmp_path, second)
+        assert r["page_kind"] is None and r["already_paged"]["report"] == f"../{first}/report.md"
+    finally:
+        m.incidents[first].task.cancel()
+
+
+async def test_a_different_shop_fault_while_the_first_incident_waits_still_pages(tmp_path):
+    clock, ops, m = setup(tmp_path, mode="ALWAYS_ASK")
+    first, asked = await waiting_on_a_decision(m, ops, clock)
+    clock.t = asked + 125
+    [second] = m.on_alerts([starting(alert("ShopLogVolumeFull", "b"), asked + 120)])
+    await asyncio.wait_for(m.incidents[second].task, 10)
+    try:
+        assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(first, "decision"), (second, "your_turn")]
+        assert of_type(evs(tmp_path, second), "page_held_back") == []
+    finally:
+        m.incidents[first].task.cancel()
+
+
 def test_the_windows_are_configurable_from_the_environment():
     lim = incmod.Limits.from_env({"CLOCKBOT_HANDOVER_SETTLE_S": "20", "CLOCKBOT_REPEAT_PAGE_S": "300"})
     assert lim.handover_settle_s == 20.0 and lim.repeat_page_s == 300.0
