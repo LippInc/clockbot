@@ -135,3 +135,14 @@ async def test_a_custom_classifier_sees_the_document_it_classifies(tmp_path):
     assert s.classifier.segments is None
     [iid] = await drop(s, "note.txt", b"a quiet note about ferns")
     assert s.classifier.segments and s.classifier.segments > 0
+
+
+# ---- F9: item_taint capped an unordered set, so it kept arbitrary items, not the first ones ----
+
+def test_item_taint_caps_in_the_order_the_item_gives():
+    """The docstring promises the cap keeps the values in the order the item gives them."""
+    from clockbot.intake.outbound import MAX_TOKENS, item_taint
+    it = item_taint([" ".join(f"tok{i:05d}" for i in range(6000))])
+    assert len(it.tokens) == MAX_TOKENS
+    assert all(f"tok{i:05d}" in it.tokens for i in range(MAX_TOKENS))
+    assert "tok05000" not in it.tokens
