@@ -73,7 +73,7 @@ def rs_obj(name, rev, created, image, owner="dep-uid", uid=None, extra=None, ns=
                                   "spec": {"containers": [{"name": "c", "image": image}]}}}}
 
 
-def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None, started=None, init=None, sidecar=None):
+def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None, started=None, init=None, sidecar=None, waiting=False, last_started=None):
     cs = {"name": "c", "restartCount": restarts}
     if restarts is None:                                          # a partial answer: no restartCount at all
         del cs["restartCount"]
@@ -81,6 +81,10 @@ def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None, started=None, 
         cs["state"] = {"running": {"startedAt": iso(started)}}
     if term:
         cs["lastState"] = {"terminated": {"reason": term[0], "finishedAt": iso(term[1])}}
+        if last_started is not None:
+            cs["lastState"]["terminated"]["startedAt"] = iso(last_started)
+    if waiting:                                                    # CrashLoopBackOff: no running container, only the last run
+        cs["state"] = {"waiting": {"reason": "CrashLoopBackOff"}}
     status = {"startTime": iso(start), "containerStatuses": [cs]}
     inits = []
     for nm, n in (("init", init), ("sidecar", sidecar)):         # init containers and native sidecars
@@ -100,8 +104,9 @@ class Cluster:
         self.dep = dep_obj()
         self.rs = [rs_obj("api-aaa111", 1, T0 - 7200, "nginx:1.24"), rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25"),
                    rs_obj("other-ccc333", 9, T0 - 10, "x:1", owner="someone-else")]
-        self.pods = [pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000), pod_obj("api-bbb222-2", "uid-api-bbb222", T0 - 3000),
-                     pod_obj("other-1", "uid-other-ccc333", T0 - 5)]
+        self.pods = [pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, started=T0 - 3000),
+                     pod_obj("api-bbb222-2", "uid-api-bbb222", T0 - 3000, started=T0 - 3000),
+                     pod_obj("other-1", "uid-other-ccc333", T0 - 5, started=T0 - 5)]
         self.metrics: list | None = None
         self.calls: list[tuple[str, str, dict, object, str]] = []
         self.inject: dict[tuple[str, str], list[httpx.Response]] = {}
@@ -365,7 +370,7 @@ async def test_state_reports_every_key(drv, cluster):
     assert st["release_id"] == "api-bbb222" and st["previous_release_id"] == "api-aaa111"
     assert st["release_at"] == T0 - 3600 and st["previous_release_live_s"] == 3600
     assert st["previous_release_pinned"] == 1 and st["previous_release_available"] == 1
-    assert st["last_change_at"] == T0 - 60 * 50 or st["last_change_at"] == T0 - 3000   # newest pod start
+    assert st["last_change_at"] == T0 - 3000                  # the newest container start of this deployment's own pods
     # only this deployment's ReplicaSets and pods count: the foreign ones (a new pod, a new ReplicaSet) did not
     assert st["last_change_at"] < T0 - 100
 
@@ -393,7 +398,7 @@ async def test_memory_ratio_is_left_out_when_a_limit_is_missing(drv, cluster):
 async def test_lists_that_fail_leave_their_keys_out_but_a_failed_deployment_get_raises(drv, cluster):
     cluster.inject[("GET", f"/apis/apps/v1/namespaces/{NS}/replicasets")] = [cluster._err(403)]
     st = await drv.state(svc())
-    assert set(st) == {"running", "ready_ratio", "acting", "asleep", "last_change_at"}
+    assert set(st) == {"running", "ready_ratio", "acting", "asleep"}          # no pods listed: no container start to read
     cluster.inject[("GET", f"/apis/apps/v1/namespaces/{NS}/deployments/{DEP}")] = [cluster._err(403)]
     with pytest.raises(DriverError, match="403"):
         await drv.state(svc())
@@ -1326,3 +1331,50 @@ async def test_a_young_pod_first_seen_late_that_cannot_win_does_not_blank_the_re
     cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 5000, restarts=7, term=("Error", clock.t - 5))
     cluster.pods[1] = pod_obj("api-bbb222-9", "uid-api-bbb222", start, restarts=2, term=("Error", start + 200))
     assert (await drv.state(svc()))["starts_10m"] == 7
+
+
+# ==== fix round 5 ====================================================================================================
+# last_change_at = when the newest container of the deployment's pods started (never a condition flip, a ReplicaSet or a pod creation)
+
+async def test_a_condition_flip_with_no_container_start_does_not_move_last_change_at(drv, cluster, clock):
+    before = (await drv.state(svc()))["last_change_at"]
+    assert before == T0 - 3000
+    cluster.dep["status"]["conditions"] = [{"type": "Available", "status": "False", "lastTransitionTime": iso(T0 - 5)}]   # a probe failure
+    assert (await drv.state(svc()))["last_change_at"] == before
+
+
+async def test_a_new_replicaset_and_a_replacement_pod_whose_container_has_not_started_do_not_move_it(drv, cluster):
+    cluster.rs.append(rs_obj("api-ddd444", 3, T0 - 20, "nginx:1.25", restarted=iso(T0 - 20)))
+    cluster.pods.append(pod_obj("api-ddd444-1", "uid-api-ddd444", T0 - 15))          # created, still waiting: no container start
+    assert (await drv.state(svc()))["last_change_at"] == T0 - 3000
+
+
+async def test_a_replacement_pod_whose_container_starts_moves_it_to_that_start(drv, cluster):
+    cluster.rs.append(rs_obj("api-ddd444", 3, T0 - 20, "nginx:1.25", restarted=iso(T0 - 20)))
+    cluster.pods.append(pod_obj("api-ddd444-1", "uid-api-ddd444", T0 - 15, started=T0 - 9))
+    assert (await drv.state(svc()))["last_change_at"] == T0 - 9
+
+
+async def test_a_container_restart_moves_it_to_the_new_start(drv, cluster, clock):
+    assert (await drv.state(svc()))["last_change_at"] == T0 - 3000
+    clock.t += 60
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=1, term=("Error", clock.t - 3), started=clock.t - 2)
+    assert (await drv.state(svc()))["last_change_at"] == clock.t - 2
+
+
+async def test_a_crash_looping_container_waiting_in_backoff_reports_its_last_start_not_its_exit(drv, cluster, clock):
+    clock.t += 60
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=2, term=("Error", T0 + 40), waiting=True, last_started=T0 + 30)
+    cluster.pods[1] = pod_obj("api-bbb222-2", "uid-api-bbb222", T0 - 3000, started=T0 - 3000)
+    assert (await drv.state(svc()))["last_change_at"] == T0 + 30             # the start, not the exit at T0 + 40
+
+
+async def test_last_change_at_is_left_out_when_no_container_has_started(drv, cluster):
+    cluster.pods = [pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 15)]
+    assert "last_change_at" not in await drv.state(svc())
+
+
+async def test_an_init_containers_exit_time_is_not_a_start(drv, cluster):
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, started=T0 - 3000, init=1)     # init: lastState finished at start + 1
+    st = await drv.state(svc())
+    assert st["last_change_at"] == T0 - 3000

@@ -415,13 +415,9 @@ class K8sDriver:
                         if any(_d(o).get("kind") == "ReplicaSet" and _d(o).get("uid") in uids
                                for o in _l(_d(_d(p).get("metadata")).get("ownerReferences")))]
 
-        times: list[float] = []
-        for c in _l(st.get("conditions")):
-            t = parse_time(_d(c).get("lastTransitionTime"))
-            if t is not None:
-                times.append(t)
+        times: list[float] = []      # container start times of this deployment's own pods (last_change_at)
         if owned is not None:
-            self._release_readings(out, owned, times)
+            self._release_readings(out, owned)
         if pods is not None:
             self._pod_readings(out, target, pods, now, times)
             await self._memory_ratio(out, ns, pods, dep)
@@ -429,11 +425,7 @@ class K8sDriver:
             out["last_change_at"] = max(times)
         return out
 
-    def _release_readings(self, out: dict, owned: list[dict], times: list[float]) -> None:
-        for rs in owned:
-            t = parse_time(_d(_d(rs).get("metadata")).get("creationTimestamp"))
-            if t is not None:
-                times.append(t)
+    def _release_readings(self, out: dict, owned: list[dict]) -> None:
         groups = self._release_groups(owned)
         if not groups:
             return
@@ -499,7 +491,6 @@ class K8sDriver:
             uid = meta.get("uid") or meta.get("name")
             t0 = parse_time(status.get("startTime")) or parse_time(meta.get("creationTimestamp"))
             if t0 is not None:
-                times.append(t0)
                 if 0 <= now - t0 <= WINDOW_S:
                     young.add(uid)
             pod_keys.setdefault(uid, [])
@@ -524,6 +515,11 @@ class K8sDriver:
                               parse_time(term.get("startedAt")), parse_time(term.get("finishedAt"))]
                     stamps = [x for x in stamps if x is not None]
                     last_start = max(stamps) if stamps else None
+                    # last_change_at: when a container of this deployment last STARTED (the current run's start, or the last
+                    # run's start while it waits in back-off); never an exit time, a condition flip or a pod or ReplicaSet creation
+                    times += [x for x in (parse_time(_d(st_.get("running")).get("startedAt")),
+                                          parse_time(_d(st_.get("terminated")).get("startedAt")),
+                                          parse_time(term.get("startedAt"))) if x is not None]
                     fin = parse_time(term.get("finishedAt"))
                     if term.get("reason") == "OOMKilled" and fin is not None and 0 <= now - fin <= WINDOW_S:
                         oom = 1
