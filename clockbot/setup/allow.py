@@ -179,6 +179,8 @@ def describe(profile, aid: str, old_mode: str, new_mode: str, shown_path: str) -
            f"  mode          {old_mode} -> {new_mode}",
            f"  {new_mode:<5} means  {MODE_WORDS[new_mode]}"]
     if why and new_mode != "watch":
+        if why.startswith("stops at ask until "):          # the mode is ask now: what is missing is what auto needs
+            why = "it cannot go to auto until " + why[len("stops at ask until "):]
         out.append(f"  note          {why}")
     return out
 

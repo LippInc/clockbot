@@ -334,3 +334,11 @@ def test_setup_py_lists_allow_in_its_usage_and_answers_help(tmp_path):
                        text=True, cwd=tmp_path, timeout=60)
     assert r.returncode == 0 and "usage: python tools/setup.py allow" in r.stdout
     assert list(tmp_path.iterdir()) == []
+
+
+def test_the_note_for_ask_says_what_auto_would_need_not_that_it_stops(tmp_path):
+    code, out, asked, p = run(tmp_path, "restart_both", "watch")        # restart_both targets web and the stateful db
+    code, out, asked, p = run(tmp_path, "restart_both", "ask", data=p.read_bytes())
+    shown = "\n".join(asked[0][1])
+    assert "note          it cannot go to auto until db says stateless: true" in shown, shown
+    assert "stops at ask" not in shown
