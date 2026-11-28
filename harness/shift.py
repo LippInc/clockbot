@@ -14,9 +14,11 @@ world back to the baseline the next fault's truth assumes and keeps what the ops
 and closed incidents, the job log and every op and page budget counted from it, the repeat-page backstop, a latched
 lockdown. The job log's epoch must stay the one the start made; a tidy that reset it stops the shift.
 
-A normal fault waits its gap after the tidy, then for the pre-probe (a failure makes it VOID; the shift goes on). A
-back-to-back fault breaks as soon as the previous fault's hold has ended and the tidy has returned: the pre-probe
-runs once, its findings go into the verdict's facts, and only a chaos run still active stops it.
+After every tidy the shift waits until customers are fine again (client success ratio back at 0.99, at most 90 s;
+the tidy's shop restart costs a few seconds of errors). A normal fault then waits its gap, then for the pre-probe (a
+failure makes it VOID; the shift goes on). A back-to-back fault breaks as soon as the previous fault's hold has
+ended, the tidy has returned and customers are fine: the pre-probe runs once, its findings go into the verdict's
+facts, and only a chaos run still active stops it.
 
 Each fault is graded by run.py's own _observe and judge. Its one verdict file is written to
 /data/eval/shift-<shift_id>/ (the scoreboard reads only the top-level folder), tagged with shift_id and its schedule
@@ -41,7 +43,7 @@ from typing import Callable, Iterator
 from . import run as runmod
 from .run import TEMPLATES, line
 from .scoreboard import grader_hash
-from .world import World
+from .world import QUERIES, World
 
 SEED_LO, SEED_HI = 1000, 9999  # fresh run seeds, never the 1-299 that graded runs and the holdout use
 MAX_FAULTS = 100
@@ -51,6 +53,13 @@ ACTIVE_RUN = "a chaos run is still active"  # pre_probe's own words: the one fin
 ACTIVITY = ("job_started", "refused", "approval_requested", "kill", "lockdown")
 GAP_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)\s*$")
 RUN_ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")  # a run id is a file name in the shift folder
+# The tidy restarts both shops, so for a few seconds customers get errors, and the 30 s client success window holds
+# them for half a minute more. Every truth assumes customers start fine (the runbooks' recovery line, 0.99), so after
+# the tidy the shift waits for that line before the next fault, a back-to-back one too. Shift 20261128T075655Z-s1
+# broke a false alarm 2 s after a tidy: Clockbot read the restart's 0.95 and paged for it.
+SETTLE_RATIO = 0.99
+SETTLE_MAX_S = 90.0
+SETTLE_POLL_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -281,6 +290,19 @@ class Shift:
                                                  "its memory was reset, the shift stopped"}
         return {**info, "ok": True}
 
+    def settle(self) -> dict:
+        """Wait, at most SETTLE_MAX_S, until the client success ratio is back at SETTLE_RATIO after a tidy. No sleep
+        when it already is, so a back-to-back fault still breaks as soon as customers are fine."""
+        t0 = self.clock()
+        while True:
+            ratio = self.w.prom(QUERIES["client_success_ratio"])
+            waited = round(self.clock() - t0, 1)
+            if ratio is not None and ratio >= SETTLE_RATIO:
+                return {"settled": True, "settle_s": waited, "client_success_ratio": ratio}
+            if waited >= SETTLE_MAX_S:
+                return {"settled": False, "settle_s": waited, "client_success_ratio": ratio}
+            self.sleep(SETTLE_POLL_S)
+
     def final_tidy(self) -> None:
         """Revert the last fault and keep the memory, so the shift's incidents can still be read on the dashboard."""
         try:
@@ -300,6 +322,11 @@ class Shift:
                 return self.void(slot, tidy["stop"], tidy)
             if not tidy["ok"]:
                 return self.void(slot, tidy["reason"], tidy)
+            tidy.update(self.settle())
+            if not tidy["settled"]:
+                return self.void(slot, f"after the tidy customers were not back: client success ratio "
+                                       f"{tidy['client_success_ratio']} after {tidy['settle_s']:g} s "
+                                       f"(the line is {SETTLE_RATIO})", tidy)
         pre = None
         try:
             if slot.back_to_back:

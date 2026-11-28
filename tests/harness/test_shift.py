@@ -65,6 +65,7 @@ class FakeStack:
         self.ignore_keep_ops = False              # a chaos service from before keep_ops: always the full reset
         self.epoch_bump_on_reset: int | None = None  # someone else resets the ops API during this reset
         self.leave_run_active_on_reset: int | None = None
+        self.dip_after_reset: dict[int, tuple[float, float]] = {}  # reset number -> (client ratio, seconds it lasts)
 
     # ---- the job log and the clock ---------------------------------------------------------------------------
     def at(self, ts: float, fn) -> None:
@@ -146,6 +147,9 @@ class FakeStack:
         self.router, self.flags, self.proxy_enabled, self.ratio = "blue", dict(runmod.BASELINE_FLAGS), True, 1.0
         self.alerts = list(self.stuck_alerts.get(n, []))
         self.started = f"restarted-{n}"
+        if n in self.dip_after_reset:  # the shop restart's errors, still inside the 30 s client window
+            self.ratio, lasts = self.dip_after_reset[n]
+            self.at(self.t.now + lasts, lambda ts: setattr(self, "ratio", 1.0))
         kept = keep_ops and not self.ignore_keep_ops
         steps = [{"step": s, "ok": True} for s in ("cancel_run", "faults_default", "platform_reset",
                                                     "toxiproxy_reset", "clear_logs", "restart_shops")]
@@ -364,6 +368,37 @@ def test_a_still_active_chaos_run_stops_a_back_to_back_fault(env):
     result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
     assert sh.verdicts[1]["outcome"] == "VOID" and shiftmod.ACTIVE_RUN in sh.verdicts[1]["outcome_reason"]
     assert len(env["stack"].breaks) == 1 and result == "INCOMPLETE"
+
+
+def test_a_back_to_back_fault_waits_until_the_tidys_restart_errors_have_left_the_client_window(env):
+    # Shift 20261128T075655Z-s1: a false alarm broke 2 s after the tidy restarted both shops; Clockbot read the
+    # restart's 0.95 client success ratio and paged. The break must wait until customers are fine again.
+    stack = env["stack"]
+    stack.dip_after_reset = {2: (0.95, 25.0)}
+    result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
+    assert len(stack.breaks) == 2 and result == "PASS", sh.text
+    waited = sum(env["clock"].slept[stack.reset_marks[1]:stack.breaks[1][3]])
+    assert 25.0 <= waited <= 25.0 + shiftmod.SETTLE_POLL_S
+    tidy = sh.verdicts[1]["shift"]["tidy"]
+    assert tidy["settled"] is True and tidy["client_success_ratio"] >= shiftmod.SETTLE_RATIO
+    assert 25.0 <= tidy["settle_s"] <= 25.0 + shiftmod.SETTLE_POLL_S
+
+
+def test_customers_that_do_not_come_back_after_the_tidy_void_the_fault_without_a_break(env):
+    stack = env["stack"]
+    stack.dip_after_reset = {2: (0.95, 10_000.0)}
+    result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True), slot(3)])
+    assert [b[1] for b in stack.breaks] == [1001, 1003]  # fault 2 never broke; fault 3's tidy has no dip, so it runs
+    v = sh.verdicts[1]
+    assert v["outcome"] == "VOID" and "customers were not back" in v["outcome_reason"] and "0.95" in v["outcome_reason"]
+    assert v["shift"]["tidy"]["settled"] is False and v["shift"]["tidy"]["settle_s"] >= shiftmod.SETTLE_MAX_S
+    assert result == "INCOMPLETE" and sh.verdicts[2]["outcome"] == "NO_ACTION"
+
+
+def test_the_settle_never_sleeps_when_customers_are_already_fine(env):
+    result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
+    assert env["stack"].breaks[1][3] == env["stack"].reset_marks[1]
+    assert sh.verdicts[1]["shift"]["tidy"]["settle_s"] == 0
 
 
 def test_pre_probe_still_names_an_active_chaos_run_in_the_words_the_shift_looks_for(env):
