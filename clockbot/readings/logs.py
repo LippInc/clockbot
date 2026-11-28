@@ -5,19 +5,21 @@ the last 5 matching lines, each cut at 300 characters (UNTRUSTED: it is app text
 against a number). Lines come from an injected `LogTail`; the shipped implementation tails
 `logs: "file:<abs path>"` services.
 
-A regex budget of 50 ms per batch guards against a pathological pattern: over budget reads
-not_checked ("regex too slow"). The `regex` module with real match timeouts is not installed, so
-the budget is enforced as a 2,000-character cap per line plus a clock check between lines — that
-bounds most bombs, but one pathological line can still exceed the budget inside a single search.
-A pattern that does not compile reads not_checked ("bad regex") rather than crashing the poll.
+Matching runs on pydantic-core's Rust regex engine (linear time, search semantics, no
+backtracking), so a pathological pattern cannot stall a line: the engine itself is the guard.
+The 50 ms between-line budget stays as a second guard; over budget reads not_checked
+("regex too slow"). A pattern the engine refuses (SchemaError) reads not_checked
+("bad regex") rather than crashing the poll.
 """
 from __future__ import annotations
 
+import functools
 import os
-import re
 import time
 from collections import deque
 from typing import Protocol
+
+from pydantic_core import SchemaError, SchemaValidator, ValidationError, core_schema
 
 from .value import Value, not_checked, ok
 
@@ -26,6 +28,12 @@ REGEX_BUDGET_S = 0.05
 LINE_CAP_CHARS = 2000
 TEXT_LINES = 5
 TEXT_LINE_CHARS = 300
+
+
+@functools.lru_cache(maxsize=256)
+def _compiled(pattern: str) -> SchemaValidator:
+    """The pattern as a pydantic-core string validator: the Rust regex engine, compiled once."""
+    return SchemaValidator(core_schema.str_schema(pattern=pattern, regex_engine="rust-regex"))
 
 
 class LogTail(Protocol):
@@ -41,8 +49,8 @@ def match_lines(pattern: str, lines: list[str],
     """(matching lines, why). `why` is None when the whole batch was searched; "bad regex" or
     "regex too slow" otherwise, and the caller must answer not_checked."""
     try:
-        rx = re.compile(pattern)
-    except (re.error, RecursionError, OverflowError, ValueError):
+        rx = _compiled(pattern)
+    except (SchemaError, ValueError):
         return [], "bad regex"
     started = time.monotonic()
     found: list[str] = []
@@ -50,11 +58,10 @@ def match_lines(pattern: str, lines: list[str],
         if time.monotonic() - started > budget_s:
             return found, "regex too slow"
         try:
-            hit = rx.search(line[:LINE_CAP_CHARS])
-        except RecursionError:
-            return found, "regex too slow"
-        if hit:
-            found.append(line)
+            rx.validate_python(line[:LINE_CAP_CHARS])
+        except ValidationError:
+            continue
+        found.append(line)
     return found, None
 
 
