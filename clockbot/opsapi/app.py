@@ -11,6 +11,7 @@ import hmac
 import json
 import logging
 import os
+import re
 import secrets
 import time
 from dataclasses import dataclass
@@ -19,6 +20,7 @@ from typing import Any, Awaitable, Callable, Literal
 
 import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -107,6 +109,61 @@ class Anchor(_Strict):
 
 class HarnessReset(_Strict):
     epoch: str = Field(pattern=r"^e-[A-Za-z0-9-]{1,60}$")
+
+
+ACTOR_BY = re.compile(r"[A-Za-z0-9 ._:-]{1,40}")
+ACTOR_REASON_MAX = 200
+ACTOR_KEYS = {"by", "reason"}
+BODY_READ_S = 1.0  # the most a kill or a lockdown waits for its body before locking anyway
+
+
+async def read_actor(request: Request, default_by: str) -> tuple[str, str, list[str]]:
+    """`(by, reason, problems)` of a kill or lockdown body, leniently (contract z31): these two routes need no key
+    and lock first, so a body that is not JSON, not an object, has extra keys, a bad `by`, an over-long `reason`
+    or a lone surrogate never refuses them. The bad text is dropped and only its kind is named."""
+    problems: list[str] = []
+    try:
+        raw = await asyncio.wait_for(request.body(), BODY_READ_S)
+    except Exception:  # a slow or broken sender: lock anyway
+        return default_by, "", ["body_unreadable"]
+    by, reason = default_by, ""
+    if not raw.strip():
+        return by, reason, problems
+    try:
+        doc = json.loads(raw)
+    except (ValueError, RecursionError):
+        return by, reason, ["body_not_json"]
+    if not isinstance(doc, dict):
+        return by, reason, ["body_not_an_object"]
+    if set(doc) - ACTOR_KEYS:
+        problems.append("extra_keys")
+    if "by" in doc:
+        v = doc["by"]
+        if isinstance(v, str) and ACTOR_BY.fullmatch(v):
+            by = v
+        else:
+            problems.append("by")
+    if "reason" in doc:
+        v = doc["reason"]
+        ok = isinstance(v, str) and len(v) <= ACTOR_REASON_MAX
+        if ok:
+            try:
+                v.encode("utf-8")      # a lone surrogate cannot be written to a log or an answer
+            except UnicodeError:
+                ok = False
+        if ok:
+            reason = v
+        else:
+            problems.append("reason")
+    return by, reason, problems
+
+
+def _invalid_note(problems: list[str]) -> dict:
+    """What the kill and lockdown answers add when the body was not good: the kinds, never the text."""
+    if not problems:
+        return {}
+    return {"invalid_body": problems,
+            "detail": "the request body was not valid and was ignored; the lock is set"}
 
 
 def _same(a: str, b: str) -> bool:
@@ -213,6 +270,14 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     background: set[asyncio.Task] = set()
 
     app = FastAPI(title="Clockbot ops API", docs_url=None, redoc_url=None)
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_failed(request: Request, exc: RequestValidationError) -> JSONResponse:
+        """A body that does not validate is a 422 that names where and why, never what was sent: FastAPI's own
+        handler echoes the input, and a lone surrogate in it cannot be encoded (a 500)."""
+        rows = [{"loc": list(e.get("loc", ())), "msg": str(e.get("msg", "")), "type": str(e.get("type", ""))}
+                for e in exc.errors()]
+        return JSONResponse({"detail": _clean(rows)}, 422)
     app.state.log, app.state.lockdown, app.state.alerts, app.state.runner = log, lockdown, alerts, runner
     app.state.approvals, app.state.tel = approvals, tel
 
@@ -294,7 +359,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         job = runner.current
         out = {"lockdown": lockdown.state, "epoch": log.epoch,
                "running_job": job and {"job_id": job["job_id"], "op": job["state"]["op"],
-                                       "pending": job["state"]["pending"]}}
+                                       "pending": job["state"]["pending"],
+                                       "kill_wait_s": job["state"]["kill_wait_s"]}}
         if cur["profile"] is not None:
             out["profile"] = {"sha256": cur["profile"].sha256, "name": cur["path"].name,
                               "mode_table": cur["profile"].mode_table()}
@@ -691,22 +757,25 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             log.append("approvals_denied", by=by, approval_ids=pending)
 
     @app.post("/v1/kill")
-    async def kill(a: Actor = Body(default_factory=Actor)):
+    async def kill(request: Request):
+        by, reason, bad = await read_actor(request, "dashboard")
         t_kill = clock()
-        lockdown.lock(a.by, a.reason or "kill switch")
-        log.append("kill", by=a.by, reason=a.reason, at=t_kill)
+        lockdown.lock(by, reason or "kill switch")   # first: nothing about the body can stop this line
+        note = {"invalid_body": bad} if bad else {}
+        log.append("kill", by=by, reason=reason, at=t_kill, **note)
         void_approvals("kill switch")
         cancelled = await runner.kill()
-        log.append("kill_done", by=a.by, cancelled=cancelled)
-        fire_and_forget(tell_agent("/control/kill", {"by": a.by, "at": t_kill}))
-        return {"locked": True, "at": t_kill, "cancelled": cancelled}
+        log.append("kill_done", by=by, cancelled=cancelled)
+        fire_and_forget(tell_agent("/control/kill", {"by": by, "at": t_kill}))
+        return {"locked": True, "at": t_kill, "cancelled": cancelled, **_invalid_note(bad)}
 
     @app.post("/v1/lockdown")
-    async def lock(a: Actor = Body(default_factory=Actor)):
-        lockdown.lock(a.by, a.reason or "lockdown")
-        log.append("lockdown", by=a.by, reason=a.reason)
+    async def lock(request: Request):
+        by, reason, bad = await read_actor(request, "dashboard")
+        lockdown.lock(by, reason or "lockdown")
+        log.append("lockdown", by=by, reason=reason, **({"invalid_body": bad} if bad else {}))
         void_approvals("lockdown")
-        return {"locked": True}
+        return {"locked": True, **_invalid_note(bad)}
 
     @app.post("/v1/unlock", dependencies=[Depends(approval_token)])
     async def unlock(a: Actor = Body(default_factory=Actor)):

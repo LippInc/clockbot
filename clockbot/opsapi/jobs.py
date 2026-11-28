@@ -95,6 +95,17 @@ def _clip(node, depth: int = 0):
     return node
 
 
+def kill_wait_s(step) -> float:
+    """What a kill waits for this step: its declared `longest_wait_s` (0 when it declares none) plus the slacks."""
+    wait = getattr(step, "longest_wait_s", None)
+    return (KILL_WAIT_DEFAULT_S if wait is None else float(wait)) + KILL_WAIT_SLACK_S + KILL_TASK_SLACK_S
+
+
+def worst_kill_wait_s(steps) -> float:
+    """The longest a kill can take on a job made of these steps: a client that asks for the answer waits this long."""
+    return max((kill_wait_s(s) for s in steps), default=0.0)
+
+
 class JobRunner:
     def __init__(self, log: OpsLog, lockdown: Lockdown):
         self.log = log
@@ -109,7 +120,8 @@ class JobRunner:
     def start(self, job_id: str, op: str, params: dict, steps: list[Step]) -> asyncio.Task:
         token = CancelToken()
         state = {"job_id": job_id, "op": op, "params": params, "status": "running", "steps": [],
-                 "pending": [s.name for s in steps], "result": {}, "running_step": None}
+                 "pending": [s.name for s in steps], "result": {}, "running_step": None,
+                 "kill_wait_s": worst_kill_wait_s(steps)}
         self.results[job_id] = state
         task = asyncio.create_task(self._run(state, steps, token))
         self.current = {"job_id": job_id, "task": task, "token": token, "state": state}
@@ -118,6 +130,7 @@ class JobRunner:
     async def _run(self, state: dict, steps: list[Step], token: CancelToken) -> dict:
         job_id, op, params = state["job_id"], state["op"], state["params"]
         killed: list[str] = []
+        state["killed_steps"] = killed
         try:
             for step in steps:
                 token.check()
@@ -219,8 +232,6 @@ class JobRunner:
             return None
         state = cur["state"]
         ran = state["running_step"]
-        killed = [ran.name] if ran is not None else []
-        cancelled = [n for n in state["pending"] if n not in killed]
         wait = getattr(ran, "longest_wait_s", None)
         bound = (KILL_WAIT_DEFAULT_S if wait is None else float(wait)) + KILL_WAIT_SLACK_S
         cur["token"].cancel()
@@ -229,10 +240,18 @@ class JobRunner:
             cur["task"].cancel()
             await asyncio.wait([cur["task"]], timeout=KILL_TASK_SLACK_S)
         confirmed = cur["task"].done()
-        if not confirmed:
+        # What was killed and what was cancelled is read from the record after the wait, so the answer agrees with
+        # the job: a step that finished inside the wait is finished, not killed.
+        if confirmed:
+            killed = list(state["killed_steps"])
+            cancelled = list(state["pending"]) if state["status"] == "cancelled" else []
+        else:
             state["kill_unconfirmed"] = True
+            killed = [ran.name] if ran is not None and state["running_step"] is ran else []
+            cancelled = [n for n in state["pending"] if n not in killed]
         return {"job_id": cur["job_id"], "op": state["op"], "cancelled_steps": cancelled, "killed_steps": killed,
-                "confirmed": confirmed, "result": KILL_CONFIRMED if confirmed else KILL_NOT_CONFIRMED}
+                "confirmed": confirmed, "result": KILL_CONFIRMED if confirmed else KILL_NOT_CONFIRMED,
+                "job_status": state["status"]}
 
 
 # ---- the steps of each op ---------------------------------------------------------------------

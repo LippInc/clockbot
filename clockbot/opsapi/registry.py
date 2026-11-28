@@ -15,9 +15,8 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-from ..alerts.book import DEFAULT_RESOLVE_AFTER_S
 from ..profile import Profile, ProfileError, Reason, check_request
-from ..profile.schema import Action
+from ..profile.schema import Action, Alertmanager
 from . import config
 from .oplog import AlertBook
 from .preconditions import MET, NOT_MET, Check
@@ -151,7 +150,9 @@ def alert_expiry_s(profile: Profile) -> float:
     for src in profile.alerts.sources:
         if src.kind == "alertmanager":
             return float(src.resolve_after_s)
-    return DEFAULT_RESOLVE_AFTER_S
+    # The webhook route is the alertmanager adapter whatever the file declares, so its alerts take the alertmanager
+    # kind's default (the loader's number for that kind), not the generic one.
+    return float(Alertmanager.model_fields["resolve_after_s"].default)
 
 
 def alert_service(profile: Profile, alert: dict) -> str | None:

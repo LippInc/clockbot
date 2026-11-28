@@ -23,12 +23,23 @@ from fastapi import Body, FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
+from ..killwait import kill_timeout
+
 STATIC = Path(__file__).parent / "static"
 INCIDENT_ID = re.compile(r"^inc-[a-z0-9-]{1,60}$")
 APPROVAL_ID = re.compile(r"^ap-[0-9a-f]{8}$")
 # Every write route needs this header. A plain cross-site form or image cannot send a custom header, and the
 # page never allows cross-origin calls, so another site open in the same browser cannot press anything.
 WRITE_HEADER = "x-clockbot"
+
+
+async def kill_wait(client: httpx.AsyncClient, ops: str) -> float:
+    """How long the kill answer can take, from the ops API's own `/v1/state` (see clockbot/killwait.py)."""
+    try:
+        state = (await client.get(f"{ops}/v1/state", timeout=httpx.Timeout(5.0))).json()
+    except (httpx.HTTPError, ValueError):
+        state = None
+    return kill_timeout(state)
 
 
 def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None, agent_url: str | None = None,
@@ -124,8 +135,9 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
     async def kill(request: Request):
         need_write_header(request)
         try:
+            wait = await kill_wait(client, ops)
             r = await client.post(f"{ops}/v1/kill", json={"by": "dashboard", "reason": "kill button"},
-                                  timeout=httpx.Timeout(30.0))
+                                  timeout=httpx.Timeout(wait))
         except httpx.HTTPError as exc:
             raise HTTPException(503, f"ops API: {type(exc).__name__}")
         return await relay(r)

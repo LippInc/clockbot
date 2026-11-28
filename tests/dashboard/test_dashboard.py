@@ -126,7 +126,7 @@ async def test_every_write_needs_the_page_header(client, up, route, headers):
 async def test_kill_needs_no_token_and_sends_no_key(client, up):
     r = await client.post("/api/kill", headers=W)
     assert r.status_code == 200 and r.json() == {"killed": True}
-    (call,) = up.calls
+    (call,) = [c for c in up.calls if c.url.path == "/v1/kill"]   # (it asked /v1/state first for how long to wait)
     assert call.url.path == "/v1/kill" and json.loads(call.content)["by"] == "dashboard"
     assert "x-agent-key" not in call.headers and "x-approval-token" not in call.headers
 
