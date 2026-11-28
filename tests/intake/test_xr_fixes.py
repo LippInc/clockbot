@@ -92,3 +92,14 @@ async def test_a_failed_intake_page_is_tried_again_when_the_cap_allows(tmp_path)
     assert tries["n"] == 2 and len(ops.pages) == 1  # the cap allows again, and the retry tells somebody
     inc = m.incidents[report(s, iid)["incident_id"]]
     assert inc.phase != incmod.CLOSED
+
+
+# ---- F6: an out-of-range DTSTART crashed the calendar conflict check --------------------------
+
+def test_an_out_of_range_dtstart_is_unreadable_not_a_crash():
+    from clockbot.intake import datachecks as dc
+    said = "We meet at 14:30 UTC."
+    assert dc.calendar_conflicts([{"dtstart": "20270115T2530Z", "tzid": ""}], said, ["UTC"]) == []
+    assert dc.calendar_conflicts([{"dtstart": "00000101T1200Z", "tzid": ""}], said, ["UTC"]) == []
+    assert dc.calendar_conflicts([{"dtstart": "20270115T1430Z", "tzid": ""}], said, ["UTC"]) == []
+    assert dc.calendar_conflicts([{"dtstart": "20270115T0930Z", "tzid": ""}], said, ["UTC"]) != []

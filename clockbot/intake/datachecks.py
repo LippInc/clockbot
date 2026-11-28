@@ -687,10 +687,15 @@ def calendar_conflicts(events: list[dict], body: str, zone_names: Iterable[str])
         if not tz:
             continue
         y, mo, d, hh, mi = (int(x) for x in m.groups())
+        if hh > 23 or mi > 59:  # an impossible time: unreadable here, no conflict from it (the parse warning stands)
+            continue
         try:
             day = datetime(y, mo, d)
         except ValueError:
-            day = datetime(y, mo, min(d, 28)) if 1 <= mo <= 12 else datetime(y, 1, 1)  # an impossible date: its month
+            try:
+                day = datetime(y, mo, min(d, 28)) if 1 <= mo <= 12 else datetime(y, 1, 1)  # an impossible date: its month
+            except ValueError:
+                continue
         ev_off = _offset(tz, day.replace(hour=12))
         if ev_off is None:
             continue
