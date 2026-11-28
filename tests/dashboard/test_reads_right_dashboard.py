@@ -18,7 +18,8 @@ C-T4  two defects a review found on the live dashboard: the status never reads "
 4. The agent's `/v1/incidents` rows carry `outcome`, `mode` and, per alert, `service` (rows of closed incidents too);
    `/api/incidents` rows gain `title` ("ServiceDown on victoriametrics"). A dashboard that reads each incident's
    own detail instead gets the same facts from `/v1/incidents/{id}` in this fake.
-5. A hand-over stays open until something newer closes it; these tests only ask for "not quiet" while nothing has.
+5. The lead's rule: a hand-over is open until its alert resolves (the row's alert `status` reads "resolved") or a newer
+   incident on the same service replaces it. Time passing alone never makes it quiet. The agent lists rows newest first.
 """
 from __future__ import annotations
 
@@ -57,9 +58,10 @@ def iid(hours_ago: float, tail: str = "ab12") -> str:
     return time.strftime("inc-%Y%m%d-%H%M%S-", time.gmtime(time.time() - hours_ago * 3600)) + tail
 
 
-def row(incident_id, outcome="RESOLVED", mode="RULES", phase="closed", alert="ServiceDown", service=P_SERVICE):
+def row(incident_id, outcome="RESOLVED", mode="RULES", phase="closed", alert="ServiceDown", service=P_SERVICE,
+        alert_status="firing"):
     return {"id": incident_id, "phase": phase, "step": "", "outcome": outcome, "mode": mode,
-            "alerts": [{"alertname": alert, "status": "firing", "service": service}]}
+            "alerts": [{"alertname": alert, "status": alert_status, "service": service}]}
 
 
 class Upstream:
@@ -232,3 +234,33 @@ async def test_c_t4_product_modes_both_stay_in_the_list():
     ids = [iid(3, "cc33"), iid(2, "dd44")]
     up = Upstream(rows=[row(ids[0], mode="RULES"), row(ids[1], mode="LIVE")])
     assert [r["id"] for r in (await dash(up).get("/api/incidents")).json()["incidents"]] == ids
+
+
+# ---- C-T4c: when a hand-over stops being open (lead rule, 22:37 UTC) --------------------------------------------------
+async def test_c_t4_a_hand_over_closes_when_its_alert_resolves():
+    h = await headline(Upstream(rows=[row(iid(3, "ff01"), "HANDOVER", alert_status="resolved")]))
+    assert h["quiet"] is True and h["text"].lower() == "all quiet" and h["reasons"] == []
+
+
+async def test_c_t4_a_hand_over_stays_open_after_a_long_quiet_gap_while_its_alert_still_fires():
+    old = iid(30, "ff02")   # thirty hours, and nothing newer: time alone does not quiet it
+    assert_not_quiet(await headline(Upstream(rows=[row(old, "HANDOVER", alert_status="firing")])), old)
+
+
+async def test_c_t4_a_newer_incident_on_the_same_service_replaces_the_hand_over():
+    rows = [row(iid(1, "aa11"), "RESOLVED"), row(iid(5, "ff03"), "HANDOVER")]   # newest first, same service
+    h = await headline(Upstream(rows=rows))
+    assert h["quiet"] is True and h["reasons"] == []
+
+
+async def test_c_t4_a_newer_incident_on_another_service_does_not_replace_it():
+    old = iid(5, "ff04")
+    rows = [row(iid(1, "aa22"), "RESOLVED", service="grafana"), row(old, "HANDOVER")]
+    assert_not_quiet(await headline(Upstream(rows=rows)), old)
+
+
+async def test_c_t4_a_newer_hand_over_on_the_same_service_is_the_one_named():
+    old, new = iid(6, "ff05"), iid(2, "ff06")
+    h = await headline(Upstream(rows=[row(new, "HANDOVER"), row(old, "HANDOVER")]))
+    assert_not_quiet(h, new)
+    assert not any(old in r for r in h["reasons"]), h["reasons"]
