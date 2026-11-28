@@ -20,6 +20,7 @@ import argparse
 import ipaddress
 import json
 import math
+import os
 import posixpath
 import re
 import socket
@@ -645,6 +646,30 @@ def _networks_of(services: dict) -> list:
     return sorted(names)
 
 
+def _service_networks(svc: "Svc") -> list:
+    """The user-defined networks one service's containers are on, by the same rule as `_networks_of`."""
+    names = set()
+    for ins in svc.inspect:
+        nets = _get(ins, "NetworkSettings", "Networks")
+        for n in (nets if isinstance(nets, dict) else {}):
+            if isinstance(n, str) and n not in ("bridge", "host", "none") and _is_id(n) and not secret_rule(n):
+                names.add(n)
+    return sorted(names)
+
+
+def pick_network(found: Found) -> Optional[str]:
+    """The one network to name in APP_NETWORK: the one that carries the most services that have a health URL (the ops
+    API reads those), then the most services, then the first in alphabetical order. None when no name is readable."""
+    probed = {s.name for s in found.services.values() if s.health_url}
+    best = None
+    for net in found.networks:
+        on = [s for s in found.services.values() if net in _service_networks(s)]
+        key = (-len([s for s in on if s.name in probed]), -len(on), net)
+        if best is None or key < best[0]:
+            best = (key, net)
+    return best[1] if best else None
+
+
 def _network_words(found: Found):
     """-> (names text, plural)."""
     if not found.networks:
@@ -771,7 +796,7 @@ def _container_port(s: Svc) -> Optional[int]:
     return s.exposed[0] if s.exposed else None
 
 
-def render(found: Found) -> str:
+def render(found: Found, install: str = "docker") -> str:
     L: list = []
     add = L.append
     restart_ids = {s.name for s in found.restartable}
@@ -787,8 +812,13 @@ def render(found: Found) -> str:
     add("services:")
     if any(s.health_url for s in found.services.values()):
         names, many = _network_words(found)
-        add(f"  # The health URLs below are Compose service names: they resolve only on the app's Compose "
-            f"network{'s' if many else ''} {names}; the ops API must join {'one of them' if many else 'it'}.")
+        if install == "host":
+            add(f"  # The health URLs below are Compose service names: they resolve only on the app's Compose "
+                f"network{'s' if many else ''} {names}. Clockbot on the host cannot resolve them: change each one to "
+                "an address the host can reach.")
+        else:
+            add(f"  # The health URLs below are Compose service names: they resolve only on the app's Compose "
+                f"network{'s' if many else ''} {names}; the ops API must join {'one of them' if many else 'it'}.")
     for s in found.services.values():
         add(f"  {q(s.fid)}:")
         facts = []
@@ -898,10 +928,12 @@ def render(found: Found) -> str:
 
 
 # ---- the summary the owner reads ---------------------------------------------------------------------
-def snippets(found: Found) -> list:
+def snippets(found: Found, install: str = "docker") -> list:
     out: list = []
     for s, sid, env in found.alert_tools:
-        url = f"http://<ops API host>:<port>/v1/alerts/in/{sid}"
+        # the Docker install's ops API is `opsapi` on the app's network (deploy/docker/compose.yml), port 7000
+        url = (f"http://opsapi:7000/v1/alerts/in/{sid}" if install == "docker"
+               else f"http://<ops API host>:<port>/v1/alerts/in/{sid}")
         if s.kind == "alertmanager":
             out += [
                 f"Alertmanager (service {s.name}): merge these three steps into your existing config, then reload "
@@ -953,7 +985,7 @@ def snippets(found: Found) -> list:
     return out
 
 
-def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
+def summary(found: Found, out_path: str, wrote: str, note: str = "", install: str = "docker") -> list:
     L: list = [f"Found Compose app {found.project}: {len(found.services)} service(s)."]
     for s in found.services.values():
         bits = [f"image {s.image}"] if s.image else []
@@ -1022,23 +1054,83 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
              "(the comment above it shows the two options)")
     L.append("")
-    if any(s.health_url for s in found.services.values()):
-        names, many = _network_words(found)
-        if found.networks:
-            first = found.networks[0]
-            L.append(f"The ops API must join the network{'s' if many else ''} {names} so the health URLs resolve "
-                     f"(for example `docker network connect {first} <ops API container>`, or list it under `networks:` "
-                     "in Clockbot's compose file).")
-        else:
-            L.append("The ops API must join the app's Compose network so the health URLs resolve (init could not read "
-                     "its name; `docker network ls` lists the networks).")
-        L.append("")
-    L += snippets(found)
+    L += network_lines(found, install)
+    L += snippets(found, install)
     L.append(wrote)
     if note:
         L.append(note)
-    L.append(f"Next: python tools/setup.py check {out_path}   (run it in Clockbot's Python environment: it loads the "
-             "file with the real loader, then lists each service's built-in alert rules and each action's mode)")
+    L += next_steps(found, out_path, install)
+    return L
+
+
+DOCKER_DIR = "deploy/docker"
+DOCKER_FILE = DOCKER_DIR + "/clockbot.yaml"        # what deploy/docker/compose.yml reads (CLOCKBOT_FILE changes it)
+DOCKER_ENV = DOCKER_DIR + "/.env"
+DOCKER_COMPOSE = DOCKER_DIR + "/compose.yml"
+HOST_README = 'the "Install on a host (systemd)" section of README.md'
+CHECK_NOTE = ("(run it in Clockbot's Python environment: it loads the file with the real loader, then lists each "
+              "service's built-in alert rules and each action's mode)")
+
+
+def network_lines(found: Found, install: str) -> list:
+    """Which network each service is on, and which one to name. Wording only: nothing here is read or run."""
+    if not any(s.health_url for s in found.services.values()):
+        return []
+    if install == "host":
+        return ["The health URLs are written as Compose service names (for example http://web:8000/...). Clockbot on the "
+                "host cannot resolve them: change each one to an address the host can reach.", ""]
+    if not found.networks:
+        return ["The ops API must join the app's Compose network so the health URLs resolve (init could not read its "
+                "name; `docker network ls` lists the networks).", ""]
+    if len(found.networks) == 1:
+        return [f"The app's services sit on the network `{found.networks[0]}`; the ops API joins it so the health URLs "
+                f"resolve (step 4 below names it in {DOCKER_ENV}).", ""]
+    pick = pick_network(found)
+    out = ["The app's services sit on more than one network. The ops API joins ONE, and reads a health URL only when "
+           "it shares a network with that service:"]
+    for s in found.services.values():
+        nets = _service_networks(s)
+        out.append(f"  {s.name}: " + (", ".join(f"`{n}`" for n in nets) if nets else "(init could not read its network)")
+                   + ("" if s.health_url else "   (no health URL written)"))
+    probed = [s for s in found.services.values() if s.health_url]
+    on_pick = [s for s in probed if pick in _service_networks(s)]
+    if len(on_pick) == len(probed):
+        out.append(f"Name `{pick}` (step 4 below): it carries every service that has a health URL.")
+    else:
+        off = [s.name for s in probed if s not in on_pick]
+        out.append(f"Name `{pick}` (step 4 below): it carries the most services that have a health URL "
+                   f"({len(on_pick)} of {len(probed)}). {', '.join(off)} {'is' if len(off) == 1 else 'are'} not on it, "
+                   "so the ops API cannot reach "
+                   f"{'its' if len(off) == 1 else 'their'} health URL{'' if len(off) == 1 else 's'} until you put the "
+                   "ops API on that service's network too (`docker network connect <network> <ops API container>`).")
+    out.append("")
+    return out
+
+
+def next_steps(found: Found, out_path: str, install: str) -> list:
+    if install == "host":
+        return [f"Next (host install): follow {HOST_README}. Check the file first:",
+                f"  python tools/setup.py check {out_path}   {CHECK_NOTE}"]
+    here = os.path.normcase(os.path.abspath(out_path)) == os.path.normcase(os.path.abspath(DOCKER_FILE))
+    net = pick_network(found)
+    L = ["Next steps (Docker install: the commands of deploy/docker/README.md, in order; run them all from the Clockbot "
+         "folder, the repository's root):"]
+    n = 1
+    if not here:
+        L.append(f"  {n}. Answer the lines above in {out_path}, then put it where compose.yml reads it:")
+        L.append(f"       cp {out_path} {DOCKER_FILE}      (or set CLOCKBOT_FILE in {DOCKER_ENV} to the file's path)")
+    else:
+        L.append(f"  {n}. Answer the lines above in {DOCKER_FILE}.")
+    n += 1
+    L.append(f"  {n}. python tools/setup.py check {DOCKER_FILE}   {CHECK_NOTE}")
+    L.append(f"       chmod 644 {DOCKER_FILE}      (the containers run as an unprivileged user)")
+    n += 1
+    L.append(f"  {n}. python tools/setup.py {DOCKER_ENV}      (random keys; existing values are kept)")
+    n += 1
+    L.append(f"  {n}. echo APP_NETWORK={net if net else '<the app network: docker network ls>'} >> {DOCKER_ENV}")
+    n += 1
+    L.append(f"  {n}. docker compose -f {DOCKER_COMPOSE} up -d --build")
+    L.append(f"       docker compose -f {DOCKER_COMPOSE} ps      (opsapi, agent and dashboard healthy; proxyconf exited 0)")
     return L
 
 
@@ -1048,7 +1140,10 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
     ap = argparse.ArgumentParser(prog="setup.py init", description="Draft clockbot.yaml from a running Docker "
                                  "Compose app. Reads only; changes nothing.")
     ap.add_argument("--app", help="the Compose project name (needed when several are running)")
-    ap.add_argument("--out", default="clockbot.yaml", help="where to write the draft (default ./clockbot.yaml)")
+    ap.add_argument("--out", default=None, help="where to write the draft (default deploy/docker/clockbot.yaml when "
+                    "this folder holds the Docker install, else ./clockbot.yaml)")
+    ap.add_argument("--install", choices=("docker", "host"), default="docker",
+                    help="which Clockbot install the printed next steps are for (default docker)")
     ap.add_argument("--force", action="store_true", help="overwrite --out if it exists")
     try:
         args = ap.parse_args(argv)
@@ -1056,11 +1151,12 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         return int(e.code) if isinstance(e.code, int) else 2
     try:
         found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
-        text = render(found)
+        text = render(found, args.install)
     except Refusal as e:
         say(f"init: {e}")
         return 2
-    out = Path(args.out)
+    out = Path(args.out or (DOCKER_FILE if args.install == "docker" and Path(DOCKER_COMPOSE).is_file()
+                            else "clockbot.yaml"))
     target, note = out, ""
     if out.is_symlink():
         say(f"init: {out} is a symbolic link; init will not write through it. Name a plain file with --out.")
@@ -1089,7 +1185,7 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         return 2
     wrote = f"Wrote {target}" + (" (identical to the draft already there)." if replaced and target != out else
                                  " (replacing the earlier file of that name)." if replaced else ".")
-    for line in summary(found, str(target), wrote, note):
+    for line in summary(found, str(target), wrote, note, args.install):
         say(line)
     return 0
 

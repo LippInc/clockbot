@@ -293,7 +293,8 @@ def test_the_docker_install_gets_the_compose_line_of_its_readme(tmp_path):
     p = put(folder)
     said = Said()
     assert A.main(["restart_web", "ask", "--yes", "--file", str(p)], say=said) == 0
-    assert "docker compose up -d --force-recreate proxyconf sockproxy opsapi" in said.text
+    compose = (folder / "compose.yml").as_posix()
+    assert f"docker compose -f {compose} up -d --force-recreate proxyconf sockproxy opsapi" in said.text
     assert "/v1/reload" not in said.text
 
 

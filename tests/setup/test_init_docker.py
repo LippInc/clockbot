@@ -713,7 +713,7 @@ def test_the_summary_lists_every_line_the_owner_must_decide_and_the_next_command
     assert "looks like a database or cache: watched only, no action" in out
     assert "app.description" in out and "services.<name>.stateless, for web:" in out
     assert "page: a file page is written" in out
-    assert out.rstrip().splitlines()[-1].startswith("Next: python tools/setup.py check")
+    assert "python tools/setup.py check deploy/docker/clockbot.yaml" in out      # round 7: the Docker install's steps
     assert str(tmp_path / "clockbot.yaml") in out
 
 

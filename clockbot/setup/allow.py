@@ -39,7 +39,7 @@ USAGE = ("usage: python tools/setup.py allow <action id> <ask|auto|watch> [--fil
          "  changes that one action's `mode:` in the setup file (default ./clockbot.yaml, else "
          "deploy/docker/clockbot.yaml) after showing you the change and asking; --yes skips the question")
 
-COMPOSE_STEP = "docker compose up -d --force-recreate proxyconf sockproxy opsapi"
+COMPOSE_STEP = "up -d --force-recreate proxyconf sockproxy opsapi"
 
 
 class CannotEdit(Exception):
@@ -192,9 +192,10 @@ def reload_step(path: Path) -> list:
     except OSError:
         docker_install = False
     if docker_install:
-        shown = path.parent.as_posix() or "."
-        return [f"To make the running ops API take it, run:   cd {shown} && {COMPOSE_STEP}",
-                "(that re-renders the proxy rule from the file and reloads it, as step 5 of deploy/docker/README.md says)"]
+        shown = (path.parent / "compose.yml").as_posix()
+        return [f"To make the running ops API take it, run:   docker compose -f {shown} {COMPOSE_STEP}",
+                "(from the Clockbot folder; that re-renders the proxy rule from the file and reloads it, as step 5 of "
+                "deploy/docker/README.md says)"]
     return ["To make the running ops API take it, either POST /v1/reload with your approval token, for example",
             '    curl -X POST -H "X-Approval-Token: <your CLOCKBOT_APPROVAL_TOKEN>" http://<ops API host>:7000/v1/reload',
             "  (it answers busy while a job is running: run it again), or restart the ops API."]
