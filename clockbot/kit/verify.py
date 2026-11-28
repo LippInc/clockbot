@@ -47,7 +47,7 @@ from typing import Sequence
 
 import yaml
 
-from clockbot.kit.generate import EBPF_RED_LINE, MAX_OPEN_PORTS, compose_text, normalize_open_ports
+from clockbot.kit.generate import EBPF_RED_LINE, MAX_OPEN_PORTS, compose_text, kit_disk_paths, normalize_open_ports
 from clockbot.profile.schema import has_dot_dot, norm_disk_path
 
 #: Every rule a finding can name.
@@ -247,6 +247,10 @@ def _choices(services: dict) -> tuple[bool, tuple[int, ...], tuple[str, ...]] | 
                 source = shape[0]
                 if not _normal_kit_disk(source):
                     return _bad_kit_disk(entry, source)
+                try:
+                    kit_disk_paths((source,))   # the generator's own limits: no colon, no control character
+                except ValueError as exc:
+                    return Finding("node-exporter", "bad_kit_disk", str(exc))
                 if source in disks:
                     return Finding(
                         "node-exporter", "bad_kit_disk", f"kit disk {source} is mounted twice; each kit disk once"
@@ -311,8 +315,8 @@ def _difference(path: str, expected: object, found: object) -> Finding:
 
 def _not_a_compose(doc: object) -> Finding:
     if not isinstance(doc, dict):
-        what = "empty" if doc is None else f"its top level is {type(doc).__name__}, not a mapping"
-        return Finding(None, "not_a_compose", f"the file is not a compose file: it is {what}")
+        what = "it is empty" if doc is None else f"its top level is {type(doc).__name__}, not a mapping"
+        return Finding(None, "not_a_compose", f"the file is not a compose file: {what}")
     services = doc.get("services")
     if "services" not in doc:
         return Finding(None, "not_a_compose", "the file is not a compose file: it has no services")
