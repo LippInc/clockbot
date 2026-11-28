@@ -356,6 +356,8 @@ async def test_an_answer_without_a_fix_never_turns_the_sent_back_fix_into_a_hand
     assert not script.overrun
     assert ops.ran() == [DEGRADED, "set_flag:degraded_mode=off"] and ops.approvals == {}
     assert basis(evs) == [(DEGRADED, SENT), (DEGRADED, KEPT), (DEGRADED, CARRIED)]
+    kept = [d for d in of_type(evs, "basis_check") if d["result"] == KEPT]
+    assert kept[0]["words"] == "set degraded_mode to on"  # the dashboard's kept row reads words, not the op key
     assert outcomes(evs)[-1] == rep.RESOLVED
     assert any(LINE in x for x in report_of(tmp_path, iid)["page_lines"])
     told = json.dumps(script.of("brain")[-1]["body"]["messages"][-1])  # what the model heard after the fix ran

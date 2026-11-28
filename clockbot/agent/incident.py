@@ -752,7 +752,8 @@ class Manager:
             # that kind (or none at all) leaves the fix that was sent back to go on as it was.
             why = unanswered or (f"the model answered {prop.kind} without a fix" if prop.kind != br.ACT
                                  else f"the model answered with another fix ({prop.key})")
-            inc.audit.append("basis_check", op=held.key, result=rep.BASIS_KEPT, why=why)
+            inc.audit.append("basis_check", op=held.key, words=rep.op_words(held.op, held.params) if held.op else held.key,
+                             result=rep.BASIS_KEPT, why=why)
             prop, kept = held, "Your answer did not propose that fix again, so it went on as you first proposed it. "
         signals: list[str] = []
         if prop.flagged:

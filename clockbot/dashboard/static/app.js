@@ -1143,7 +1143,7 @@
           out.title = `Sent back to the model, not run yet: ${what}. It must first record the finding this fix rests on.`;
           out.sub = clip(x.missing, 240); out.tone = "warn";
         } else if (x.result === "kept") {
-          out.title = `Goes on as first proposed: ${x.op || what}.`; out.sub = clip(x.why, 240);
+          out.title = `Goes on as first proposed: ${what}.`; out.sub = clip(x.why, 240);
         } else {
           out.title = `Goes on without a recorded finding for it: ${what}.`;
           out.sub = [clip(x.missing, 200), clip(x.why, 120)].filter(Boolean).join(" · "); out.tone = "warn";
@@ -1151,11 +1151,32 @@
         break;
       }
       // ---- LIVE mode (the model) ----
+      case "model_unavailable": {
+        // incident.py: the model cannot serve this step (model.py ModelUnavailable kinds); the rules table takes over.
+        const why = {
+          auth: "the API refused the key", quota: "the account's billing or spend limit stops it",
+          refusal: "it declined to answer", down: "the API is down (after a retry and the other model)",
+          bad_request: "the API rejected the request", bad_response: "the API sent an answer Clockbot could not read",
+        }[x.kind] || `${x.kind || "unknown"} problem`;
+        // took_over: "RULES", or the diagnosis step's own words (the hand-over goes out without the model's diagnosis)
+        const stopped = ["auth", "quota", "refusal"].includes(x.kind);  // incident.py MODEL_STOPPED: not asked again
+        const next = x.took_over === "RULES"
+          ? `The rules table decides ${stopped ? "for the rest of this incident" : "this step"}.`
+          : x.took_over ? `Taken over by ${x.took_over}.` : "";
+        out.verb = "NO MODEL";
+        out.title = `The model could not be used: ${why}. ${next}`.trim();
+        out.sub = clip(x.detail, 240); out.tone = "warn";
+        break;
+      }
       case "model_call": {
         const p = { brain: "Model thinking", checker: "Checker model", escalation: "Escalated model" }[x.purpose] || `Model (${x.purpose || "?"})`;
         out.verb = "MODEL";
         const got = x.model_returned || x.model_requested || "a model";
-        out.title = `${p}: ${got} answered${x.stop_reason ? ` (${x.stop_reason})` : ""}.`;
+        const failed = x.error || /^error/.test(String(x.stop_reason || ""));
+        out.title = failed
+          ? `${p}: ${got} did not answer (${String(x.stop_reason || "error").replace(/^error:?/, "error ").trim()}).`
+          : `${p}: ${got} answered${x.stop_reason ? ` (${x.stop_reason})` : ""}.`;
+        if (failed) out.tone = "warn";
         out.sub = [x.model_requested && x.model_returned && x.model_requested !== x.model_returned ? `asked for ${x.model_requested}` : null,
           typeof x.input_tokens === "number" ? `${x.input_tokens} in / ${x.output_tokens} out tokens` : null,
           usd(x.cost_usd) ? `${usd(x.cost_usd)} this call` : null, usd(x.incident_cost_usd) ? `${usd(x.incident_cost_usd)} this incident` : null,
