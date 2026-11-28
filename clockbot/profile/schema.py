@@ -1246,7 +1246,9 @@ def _represent_frozen(dumper, data):
     return dumper.represent_list(list(data))
 
 
-for _dumper in (yaml.SafeDumper, yaml.Dumper):  # a yaml dump of a runbook list writes a plain list
+for _dumper in (yaml.SafeDumper, yaml.Dumper, getattr(yaml, "CSafeDumper", None), getattr(yaml, "CDumper", None)):
+    if _dumper is None:  # PyYAML without libyaml has no C dumpers
+        continue
     _dumper.add_representer(FrozenList, _represent_frozen)
 
 

@@ -2,6 +2,9 @@
 
 `load(path)` reads one `clockbot.yaml`, refuses anything outside the contract with named reasons, and
 returns a `Profile`. It reads nothing but the file: no network, no environment values, no Docker.
+
+Importing it registers one yaml representer (for the read-only runbook lists, on every PyYAML dumper) so that a
+yaml dump of a loaded profile's runbooks writes plain lists; nothing else of yaml is touched.
 """
 from .load import load
 from .params import check_request
