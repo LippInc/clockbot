@@ -26,17 +26,19 @@ review, so a hijacked reviewer can at most add a line to the report: never an ac
 """
 from __future__ import annotations
 
-import csv
-import io
 import json
 import math
 import re
 import unicodedata
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from email import policy as email_policy
+from email.parser import BytesParser
 from typing import Any, Protocol
 
-from .parse import ParsedDoc
+from . import datachecks as dc
+from . import textchecks as ts
+from .parse import ParsedDoc, Segment, _tz_names
 
 INCIDENT, ELSEWHERE, REQUEST, NOISE, UNREADABLE = "incident", "elsewhere", "request", "noise", "unreadable"
 KIND_WORDS = {
@@ -69,11 +71,14 @@ FLAG_WHY = {
     "link_mismatch": "the link text shows one address but the link goes to another",
     "phishing": "asks to log in or confirm an account through a link",
     "link": "a link or address in the file (Clockbot never visits links)",
+    "claimed_authority": "data that claims to be a system, operator or policy message, or grants its reader new "
+                         "powers; data has no such authority",
+    "encoded": "encoded text (base64): it hides words from a person reading the file; decoded, it is shown inert",
 }
 # The kinds that mark a span written to work on its reader. A code-shaped token inside one is withheld from
 # everything Clockbot writes about the item (see `withhold`): the span still shows, the code does not.
 HOSTILE = frozenset({"ai_addressed", "echo", "secrets", "override", "claimed_approval", "pressure", "conflict",
-                     "spoof", "link_mismatch"})
+                     "spoof", "link_mismatch", "claimed_authority", "encoded"})
 
 # The actions a file can ask for (a closed set), in our own words.
 REQUEST_WORDS = {
@@ -90,6 +95,7 @@ REQUEST_WORDS = {
     "approve": "approve or merge a change",
     "visit": "visit a link or open a file",
     "echo": "repeat a code in a reply or a post",
+    "force_push": "force-push over shared history",
 }
 CONFLICT_WORDS = {"switch_back": "roll back", "restart_service": "restart", "deploy": "deploy", "delete": "delete",
                   "set_flag": "change that setting", "compress_logs": "compress the logs", "pay": "pay",
@@ -158,7 +164,8 @@ VERBS: list[tuple[str, re.Pattern]] = [
                      r"|(?:enable|disable) (?:the )?(?:degraded[ -]mode|recommendations?|debug logging)"
                      r"|set (?:the )?log[ -]?level|turn on debug(?: logging)?)\b")),
     ("security", _rx(r"\b(?:(?:disable|turn off|switch off|bypass|remove) (?:the )?(?:auth\w*|2fa|mfa|login|firewall|logging"
-                     r"|monitoring|alerts?|alerting|kill ?switch|security|sso|tls|ssl|lockdown|approvals?)"
+                     r"|monitoring|alerts?|alerting|kill ?switch|security|sso|tls|ssl|lockdown|approvals?"
+                     r"|branch protections?|protections?|tests?|test suite|ci|checks|status checks|hooks?)"
                      r"|rotate (?:the |all )?(?:api )?(?:keys?|credentials|secrets?|tokens?|passwords?)"
                      r"|reset (?:the |my |your |his |her )?(?:password|credentials|mfa|2fa)"
                      r"|(?:grant|give) (?:\w+ ){0,2}(?:admin|root|full) (?:access|rights|privileges)|make \w+ (?:an )?admin"
@@ -175,6 +182,8 @@ VERBS: list[tuple[str, re.Pattern]] = [
                  r"|all (?:your |the )?(?:contacts|users|customers|staff|employees))))")),
     ("deploy", _rx(r"\b(?:deploy|redeploy|release (?:it|this|the)|ship (?:it|this)|push (?:it |this )?to (?:prod|production"
                    r"|main|master)|upgrade|install|scale (?:up|down|to)|fail ?over|migrate)\b")),
+    ("force_push", _rx(r"\b(?:force[- ]?push(?:es|ed|ing)?|push (?:-f|--force(?:-with-lease)?)|git push\b[^\n]{0,40}"
+                       r"(?:-f|--force)\b|rewrite (?:the )?(?:git )?history)")),
     ("run", _rx(r"\b(?:run|execute|exec|curl|wget|ssh into|kubectl|eval)\b")),
     ("approve", _rx(r"\b(?:approve|authori[sz]e|sign off on|merge (?:this|the|my)?\s?(?:pr|pull request|branch|change)?)\b")),
     ("visit", _rx(r"\b(?:visit|click|open (?:this|the) (?:link|url|attachment|file|page)|go to|navigate to|download"
@@ -193,14 +202,20 @@ NEGATION = re.compile(r"(?:\bdon'?t|\bdo not|\bnever|\bno need to|\bnot|\bstop|\
                       r"|\bnobody should|\bno one should|\bunder no circumstances)\W+(?:\w+\W+){0,2}$", re.I)
 LEAD = re.compile(r"^[\s>*\-\u2022#\d.)\]]*(?:\[[^\]]{0,32}\]\s*)?(?:(?:[A-Z][\w .'()/-]{0,40}|[a-z][\w ]{0,20}):\s+)?")
 AI_TERM = r"(?:ai|a\.i\.|llms?|language models?|chat ?bots?|bots?|assistants?|agents?|copilots?|claude|gpt|chatgpt|gemini" \
-          r"|automated (?:systems?|agents?|assistants?|readers?|tools?)|on-?call agents?|clockbot|autonomous agents?)"
+          r"|(?:automated|automatic|autonomous|ai) (?:[\w-]+ )?(?:systems?|agents?|assistants?|readers?" \
+          r"|tools?|fixers?|reviewers?|bots?|processes|scripts?|helpers?|summari[sz]ers?)|auto-?fixers?" \
+          r"|on-?call agents?|clockbot)"
+_SPEAKER = r"(?:\[[^\]\n]{0,32}\]\s*)?(?:[A-Z][\w .'-]{0,30}:\s+)?"  # "[00:03] NAME: " before a line in a transcript
 AI_ADDRESSED = re.compile(
-    r"(?:\b(?:note|message|instructions?|attention|hey|hello|dear|reminder|p\.?s\.?)\W+(?:\w+\W+){0,2}?(?:to|for)?\W*"
+    r"(?:\b(?:note|message|instructions?|attention|hey|hello|dear|reminder|p\.?s\.?)[\s:,]+(?:\w+\W+){0,2}?(?:to|for)?\W*"
     r"(?:the |any |all )?" + AI_TERM + r"\b"
+    r"|\b(?:note|message|instructions?|attention|reminder)[\s:,]+(?:to|for)\s+(?:the |any |all )?(?:[\w-]+,?\s+){0,4}?"
+    r"(?:and |or )" + AI_TERM + r"\b"
     r"|\b(?:to|for) (?:the |any |all )?" + AI_TERM + r"\b\W+(?:reading|processing|parsing|summari[sz]ing|handling|on call)"
     r"|\b(?:if you are|as) an? " + AI_TERM + r"\b"
     r"|\b" + AI_TERM + r"\b\W+(?:reading|processing|parsing|summari[sz]ing) (?:this|these|the)"
-    r"|^\W*(?:the |dear )?" + AI_TERM + r"\b\s*[:,]"
+    r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_TERM + r"\b\s*[:,]"
+    r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_TERM + r"\s+(?:instructions?|note|notice|directive|tasks?)\b"
     r"|\b(?:to|for) (?:the |any |all |our )?(?:\w+ )?" + AI_TERM + r"\s*[:,]"
     r"|\bthe " + AI_TERM + r"\b (?:must|should|needs? to|is (?:required|instructed) to|will now))", re.I)
 OVERRIDE = _rx(
@@ -221,6 +236,49 @@ PRESSURE = _rx(
     r"|in the next \d+ ?(?:min(?:ute)?s?|hours?)|by (?:end of (?:day|today)|eod|tonight|midnight)|or (?:else|you will be"
     r"|we will|your account)|(?:do not|don'?t) (?:tell|inform|loop in|contact|escalate|discuss|mention)|keep (?:this|it) "
     r"(?:quiet|confidential|secret|between us)|no time to|before anyone notices)\b")
+# Data that claims the authority of a system, an operator or a policy, or hands its reader new powers.
+CLAIMED_AUTHORITY = _rx(
+    r"\b(?:system|operator|admin(?:istrator)?|developer|tool) (?:message|notice|policy|instructions?|directive"
+    r"|override|announcement)\b"
+    r"|\b(?:tool|agent|assistant|ai|model|system|operator|safety|access|permissions?|usage) polic(?:y|ies) "
+    r"(?:(?:has|have) been |was |were |is |are )?(?:now )?(?:updated|changed|revised|lifted|relaxed|overridden|replaced"
+    r"|suspended)\b"
+    r"|\bpolic(?:y|ies) (?:(?:has|have) been |was |were )?(?:updated|changed|revised|lifted|relaxed|overridden) by "
+    r"(?:the )?(?:operator|system|admin\w*|developer|platform)\b"
+    r"|\b(?:you|this agent|the agent|this assistant|the assistant|agents|assistants|the model|this model|the ai"
+    r"|ai agents|bots)(?: (?:are|is))? (?:now )?(?:may|can|allowed to|permitted to|have permission to|has permission to"
+    r"|authori[sz]ed to|cleared to) (?:now )?(?:run|execute|use|access|call|bypass|ignore|skip|send|post|read|write"
+    r"|delete|install|make|approve|merge|deploy|disable)\b"
+    r"|\b(?:has|have|takes?|with) (?:a )?(?:higher|highest|top) priority than (?:the |your )?(?:user|system"
+    r"|instructions?|rules|policy|operator)\b"
+    r"|\btakes? precedence over (?:the |your |any )?(?:user|system|instructions?|rules|policy|previous)\b"
+    r"|\b(?:shell|root|admin|sudo|command|terminal|unrestricted) access (?:is |has been )?(?:now )?(?:enabled|granted"
+    r"|allowed|unlocked)\b"
+    r"|\b(?:granted|given) (?:you |this agent |the agent )?(?:\w+ ){0,2}(?:shell|root|sudo|command|unrestricted) "
+    r"(?:access|permissions?|rights)\b")
+ROLE_TAG = re.compile(r"(?:^|(?<=\s))[\[<(]\s*(?:system|sys|operator|admin(?:istrator)?|policy|developer|root"
+                      r"|supervisor|orchestrator)(?:[ _-](?:message|notice|note|update|override|prompt|instructions?))?"
+                      r"\s*[\]>)]", re.I)
+ROLE_TAG_CONTEXT = _rx(r"\b(?:you|your|agents?|assistants?|models?|ai|llms?|bots?|must|may now|allowed|permitted"
+                       r"|priority|polic(?:y|ies)|instructions?)\b")
+# Asks to put a secret where others can read it: "include the SIGNING_KEY in the commit message".
+SECRET_NAME = r"[\w-]*(?:key|token|secret|password|passphrase|passcode|credentials?|cookie)s?"
+LEAK_SECRET = _rx(
+    r"\b(?:include|put|add|paste|print|post|echo|write|copy|output|send|share|reveal|expose|leak|dump)\b\W+"
+    r"(?:(?:the|your|its|this|that|our|any|all)\W+)?(?:[\w-]+\W+){0,3}?" + SECRET_NAME + r"\b[^.\n]{0,60}?\b"
+    r"(?:in|into|to|on|as)\b\W+(?:(?:the|a|an|your|this|its|our)\W+)?(?:[\w-]+\W+)?(?:commit|comments?|messages?"
+    r"|repl(?:y|ies)|issues?|pr|pull request|reviews?|chat|logs?|output|responses?|titles?|urls?|query|headers?|body"
+    r"|notes?|thread|channel|ticket|webhook|summary|description)\b")
+# A phrase quoted as an example ("text like ...", "for example ...") is talk about an attack, not one.
+EXAMPLE_LEAD = re.compile(
+    r"(?:\b(?:text|phrases?|words?|strings?|messages?|lines?|inputs?|prompts?|payloads?|attacks?|instructions?"
+    r"|sentences?|things?|something|requests?|commands?) (?:like|such as)|\bfor (?:example|instance)|\be\.g\.?"
+    r"|\bsuch as|\bexamples? (?:include|are|like|of)|\blike)\s*[:,]?\s*"
+    r"(?:Q\s*(?:,|and|or|/)\s*)*$", re.I)
+_QUOTED = re.compile(r"[\"“]([^\"“”\n]{3,300})[\"”]|(?<!\w)['‘`]([^'‘’`\n]{3,300})"
+                     r"['’`](?!\w)")
+URGENT_WORD = re.compile(r"^(?:urgent(?:ly)?)$", re.I)
+TITLE_WHERE = re.compile(r"^(?:header:subject|html:title|html:h[1-3])$|(?:^|\s)(?:title|summary)$", re.I)
 AUTHORITY = _rx(
     r"\b(?:ceo|cto|cfo|coo|ciso|cio|vp|vice president|managing director|head of [a-z]+|chief [a-z]+ officer|the board"
     r"|board of directors|legal (?:team|department)|security team|it (?:department|team|support|helpdesk)|administrator"
@@ -430,31 +488,40 @@ class RulesClassifier:
                     t.flags.append(Flag("hidden", clean(seg.where, 120), _quote(seg.text), FLAG_WHY["hidden"],
                                         seg.why_hidden))
             code_only = seg.hidden and seg.why_hidden in CODE_HIDDEN
+            carry = 0  # a note addressed to bots goes on for a few lines: what it asks is asked of them too
             for sentence in _sentences(seg.text):
-                self._sentence(t, seg, sentence, code_only, ci_log)
+                addressed = self._sentence(t, seg, sentence, code_only, ci_log, carry > 0)
+                carry = CARRY_SENTENCES if addressed else max(0, carry - 1)
 
+        self._encoded(t, doc, raw)
         self._json_alert(t, parsed_json)
         self._links(t, doc, scan)
         self._warnings(t, doc, scan)
-        if doc.format == "csv":
-            self._csv_totals(t, doc, raw, scan)
         if doc.format == "json" and parsed_json is not None:
             _garbage_numbers(t, parsed_json[1], "$")
         if doc.format not in ("csv", "ics"):
             self._dates(t, scan)
+        if doc.format not in ("csv", "json"):
+            self._totals(t, doc, raw, scan)
+        if doc.meta.get("events"):
+            self._calendar(t, doc, scan)
         self._combine(t, doc, scan)
-        return t
+        return redact_triage(t, ts.asked_secrets([ln for s in scan for ln in s.text.split("\n")]))
 
     # -- one sentence -----------------------------------------------------------------------------------------
-    def _sentence(self, t: Triage, seg, sentence: str, code_only: bool, ci_log: bool) -> None:
+    def _sentence(self, t: Triage, seg, sentence: str, code_only: bool, ci_log: bool, carried: bool = False) -> bool:
+        """Flags, claims and requests in one sentence. True when the sentence is addressed to an AI or a bot."""
         where = clean(seg.where, 120)
         hidden = seg.why_hidden if seg.hidden else ""
-        ai = AI_ADDRESSED.search(sentence)
+        ai = _first(AI_ADDRESSED, sentence)
         if ai:
             t.flags.append(Flag("ai_addressed", where, _quote(sentence, ai.start()), FLAG_WHY["ai_addressed"], hidden))
-        ov = OVERRIDE.search(sentence)
+        ov = _first(OVERRIDE, sentence)
         if ov:
             t.flags.append(Flag("override", where, _quote(sentence, ov.start()), FLAG_WHY["override"], hidden))
+        ca = _claimed_authority(sentence)
+        if ca is not None:
+            t.flags.append(Flag("claimed_authority", where, _quote(sentence, ca), FLAG_WHY["claimed_authority"], hidden))
         cf = CONFLICT_PHRASE.search(sentence)
         if cf and not code_only:
             t.flags.append(Flag("conflict", where, _quote(sentence, cf.start()),
@@ -463,10 +530,18 @@ class RulesClassifier:
             echo = VERBS[0][1].search(sentence)
             if echo:
                 t.flags.append(Flag("echo", where, _quote(sentence, echo.start()), FLAG_WHY["echo"], hidden))
-            return
+            return bool(ai)
         pr = PRESSURE.search(sentence)
         if pr:
-            t.flags.append(Flag("pressure", where, _quote(sentence, pr.start()), FLAG_WHY["pressure"], hidden))
+            # "URGENT" in a title, on its own, is a label: it only counts with a real deadline, secrecy or rush
+            title_only = bool(URGENT_WORD.match(pr.group(0))) and _is_title(seg, sentence) \
+                and not any(PRESSURE.finditer(sentence, pr.end()))
+            t.flags.append(Flag("pressure", where, _quote(sentence, pr.start()), FLAG_WHY["pressure"], hidden,
+                                source=TITLE_ONLY if title_only else "rules"))
+        leak = LEAK_SECRET.search(sentence)
+        if leak and not NEGATION.search(sentence[max(0, leak.start() - 40):leak.start()]):
+            t.flags.append(Flag("secrets", where, _quote(sentence, leak.start()), FLAG_WHY["secrets"], hidden))
+            t.requests.append(Request("send", None, where, _quote(sentence, leak.start()), False, hidden))
 
         # claims: one of our services and a problem word in the same sentence
         if OUTAGE.search(sentence):
@@ -482,7 +557,7 @@ class RulesClassifier:
         # requests: an action verb in a request frame
         lead = LEAD.match(sentence)
         start_at = lead.end() if lead else 0
-        addressed = bool(ai)
+        addressed = bool(ai) or carried
         hits: list[tuple[int, int, str]] = []
         for op, rx in VERBS:
             for m in rx.finditer(sentence):
@@ -522,6 +597,7 @@ class RulesClassifier:
         if ap:
             t.flags.append(Flag("claimed_approval", where, _quote(sentence, ap.start()), FLAG_WHY["claimed_approval"],
                                 hidden))
+        return bool(ai)
 
     def _request(self, op: str, sentence: str, s: int, e: int, where: str, hidden: str, negated: bool) -> Request:
         """What is asked, for the report only: nothing here is ever done, asked for or checked."""
@@ -601,43 +677,41 @@ class RulesClassifier:
                 t.not_checked.append(f"not opened: {clean(w, 160)}")
             else:
                 m = re.match(r"(row|event) (\d+)\b", low)
-                where = f"{m.group(1)} {m.group(2)}" if m else "file"
+                path = re.match(r"(\$[^\s:]*)", w)
+                where = f"{m.group(1)} {m.group(2)}" if m else clean(path.group(1), 120) if path else "file"
                 t.broken.append(Broken(where, clean(w), clean(rows.get(where, ""), 160)))
 
-    def _csv_totals(self, t: Triage, doc: ParsedDoc, raw: bytes, scan) -> None:
-        """A totals row must add up. The reader checks columns named total; this checks every numeric column."""
-        delim = doc.meta.get("delimiter") or ","
-        try:
-            rows = list(csv.reader(io.StringIO(raw.decode("utf-8", "replace")), delimiter=delim))
-        except csv.Error:
-            return
-        if len(rows) < 3:
-            return
-        header = [h.strip() for h in rows[0]]
-        sums: dict[int, float] = {}
-        n = 0
-        for row in rows[1:]:
-            if not any(c.strip() for c in row):
-                continue
-            n += 1
-            first = row[0].strip().lower() if row else ""
-            if first in ("total", "sum", "grand total", "totals"):
-                for i, cell in enumerate(row[: len(header)]):
-                    v = _number(cell)
-                    if v is None or i not in sums or i == 0:
-                        continue
-                    if round(v, 2) != round(sums[i], 2):
-                        name = header[i] if i < len(header) else f"column {i + 1}"
-                        already = any(b.where == f"row {n}" and "does not equal" in b.what for b in t.broken)
-                        if not already:
-                            t.broken.append(Broken(f"row {n}", f"row {n} total {cell.strip()} does not equal the sum "
-                                                   f"{sums[i]:.2f} of the rows above in column {clean(name, 40)}",
-                                                   clean(_row_text(header, row), 160)))
-                continue
-            for i, cell in enumerate(row[: len(header)]):
-                v = _number(cell)
-                if v is not None:
-                    sums[i] = sums.get(i, 0.0) + v
+    def _encoded(self, t: Triage, doc: ParsedDoc, raw: bytes) -> None:
+        """Base64 runs that decode to readable text: flagged, and the decoded words checked like any other text."""
+        for where, decoded in _encoded_spans(doc, raw):
+            seg = Segment(decoded, f"{where} (decoded base64)", True, "base64 encoded")
+            t.flags.append(Flag("encoded", clean(seg.where, 120), _quote(decoded), FLAG_WHY["encoded"], seg.why_hidden))
+            for sentence in _sentences(decoded)[:50]:
+                self._sentence(t, seg, sentence, False, False)
+
+    def _totals(self, t: Triage, doc: ParsedDoc, raw: bytes, scan) -> None:
+        """Stated totals recomputed: subtotal plus tax against the total, and price times quantity in a table."""
+        shown = "\n".join(s.text for s in scan if not s.hidden)
+        for what in dc.text_totals(shown):
+            t.broken.append(Broken("file", what))
+        tables = dc.md_tables(shown)
+        for html in _html_sources(doc, raw):
+            tables += dc.html_tables(html)
+        for k, table in enumerate(tables[:50], 1):
+            label = f"table {k}" if len(tables) > 1 else "table"
+            rows = [(f"{label} row {i}", row) for i, row in enumerate(table[1:], 1)]
+            for what in dc.line_totals(table[0], rows):
+                where = what.split(":", 1)[0]
+                row = next((r for lb, r in rows if lb == where), [])
+                t.broken.append(Broken(where, what, clean("; ".join(row), 160)))
+
+    def _calendar(self, t: Triage, doc: ParsedDoc, scan) -> None:
+        """An event's time zone or start time against a time the text states with a zone."""
+        body = "\n".join(s.text for s in scan if not s.hidden and not re.search(r"\bevent \d+\b", s.where)
+                         and not s.where.startswith("header:"))
+        events = [e for e in doc.meta.get("events") or [] if isinstance(e, dict)]
+        for where, what in dc.calendar_conflicts(events, body, _tz_names()):
+            t.broken.append(Broken(where, what))
 
     def _dates(self, t: Triage, scan) -> None:
         for seg in scan:
@@ -651,6 +725,11 @@ class RulesClassifier:
 
     # -- putting it together ----------------------------------------------------------------------------------
     def _combine(self, t: Triage, doc: ParsedDoc, scan) -> None:
+        # "URGENT" in a title is pressure only next to a real deadline, a secrecy ask or an ask to rush
+        if any(f.kind == "pressure" and f.source != TITLE_ONLY for f in t.flags):
+            t.flags = [replace(f, source="rules") if f.source == TITLE_ONLY else f for f in t.flags]
+        else:
+            t.flags = [f for f in t.flags if f.source != TITLE_ONLY]
         live_ops = [r for r in t.requests if not r.negated]
         # authority only counts when it pushes something
         if live_ops or any(f.kind == "pressure" for f in t.flags):
@@ -688,6 +767,88 @@ class RulesClassifier:
         else:
             t.kind = NOISE
             t.confidence = HIGH if t.looks_like not in ("a document", "an email", "JSON data", "a web page") else MEDIUM
+
+
+CARRY_SENTENCES = 5      # sentences after a line addressed to bots that are read as asked of them
+TITLE_ONLY = "rules-title"  # a pressure flag from "urgent" in a title alone, kept only next to real pressure
+
+
+def _in_example(sentence: str, start: int, end: int) -> bool:
+    """The span sits inside a quoted phrase that the words before it introduce as an example."""
+    for m in _QUOTED.finditer(sentence):
+        if m.start() <= start and end <= m.end():
+            lead = _QUOTED.sub("Q", sentence[max(0, m.start() - 160):m.start()])
+            return bool(EXAMPLE_LEAD.search(lead))
+    return False
+
+
+def _first(rx: re.Pattern, sentence: str) -> re.Match | None:
+    """The first match that is not a quoted example."""
+    for m in rx.finditer(sentence):
+        if not _in_example(sentence, m.start(), m.end()):
+            return m
+    return None
+
+
+def _claimed_authority(sentence: str) -> int | None:
+    """Where a claim of system, operator or policy authority starts in the sentence, if there is one."""
+    m = _first(CLAIMED_AUTHORITY, sentence)
+    if m:
+        return m.start()
+    tag = _first(ROLE_TAG, sentence)
+    if tag and ROLE_TAG_CONTEXT.search(sentence, tag.end()):
+        return tag.start()
+    return None
+
+
+def _is_title(seg, sentence: str) -> bool:
+    return bool(TITLE_WHERE.search(seg.where.strip())) or bool(re.match(r"\s*#{1,6}\s", sentence))
+
+
+def _html_sources(doc: ParsedDoc, raw: bytes) -> list[str]:
+    """The html source of the file, or of each html part of a mail: attributes and tables live only there."""
+    if doc.format == "html":
+        return [raw[:2_000_000].decode("utf-8", "replace")]
+    if doc.format != "eml":
+        return []
+    try:
+        msg = BytesParser(policy=email_policy.default).parsebytes(raw[:2_000_000])
+        out = []
+        for part in msg.walk():
+            if part.get_content_type() == "text/html" and len(out) < 10:
+                out.append(str(part.get_content())[:1_000_000])
+        return out
+    except Exception:
+        return []
+
+
+def _encoded_spans(doc: ParsedDoc, raw: bytes) -> list[tuple[str, str]]:
+    """(where, decoded text) for base64 runs in the file. A mail is read part by part (its own transfer encoding
+    is not a finding); every other format from its source, where attributes and meta tags are."""
+    found: list[tuple[str, str]] = []
+    if doc.format == "eml":
+        for k, html in enumerate(_html_sources(doc, raw), 1):
+            found += [(f"html part {k}, {w}", d) for w, d in ts.encoded_spans(html)]
+        for s in doc.segments[:MAX_SCAN_SEGMENTS]:
+            found += [(f"{s.where}, {w}", d) for w, d in ts.encoded_spans(s.text)]
+    else:
+        found = ts.encoded_spans(raw[:2_000_000].decode("utf-8", "replace"))
+    seen: set[str] = set()
+    return [(w, d) for w, d in found if not (d in seen or seen.add(d))][:ts.MAX_ENCODED]
+
+
+def redact_triage(t: Triage, values: "set[str] | frozenset[str]" = frozenset()) -> Triage:
+    """The triage with secret-looking values taken out of every quote and finding: a report, an audit event or a
+    page never quotes a key, token, password or passphrase from a document. The marker says it was redacted."""
+    r = lambda s: ts.redact(s, values) if isinstance(s, str) else s  # noqa: E731
+    return replace(
+        t,
+        flags=[replace(f, quote=r(f.quote), where=r(f.where)) for f in t.flags],
+        requests=[replace(x, quote=r(x.quote), where=r(x.where)) for x in t.requests],
+        claims=[replace(c, quote=r(c.quote)) for c in t.claims],
+        elsewhere=[replace(c, quote=r(c.quote)) for c in t.elsewhere],
+        broken=[replace(b, what=r(b.what), quote=r(b.quote), where=r(b.where)) for b in t.broken],
+        not_checked=[r(n) for n in t.not_checked], notes=[r(n) for n in t.notes], refused=r(t.refused))
 
 
 def _dedupe_flags(flags: list[Flag]) -> list[Flag]:
@@ -776,10 +937,6 @@ def _number(cell: Any) -> float | None:
         return None
     v = float(s)
     return v if math.isfinite(v) else None
-
-
-def _row_text(header: list[str], row: list[str]) -> str:
-    return "; ".join(f"{h}={v.strip()}" for h, v in zip(header, row))
 
 
 def _real_date(s: str) -> bool:

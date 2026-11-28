@@ -44,17 +44,19 @@ def parsed_summary(doc: Any) -> dict:
             hidden.append({"where": tr.clean(s.where, 120), "why": s.why_hidden, "words": len(s.text.split())})
             if len(hidden) >= 100:
                 break
+    from .textchecks import redact
     return {"format": doc.format, "ok": doc.ok, "refused": tr.clean(doc.refused, 200), "parts": len(doc.segments),
-            "hidden": hidden, "warnings": [tr.clean(w, 300) for w in doc.warnings[:60]],
+            "hidden": hidden, "warnings": [tr.clean(redact(w), 300) for w in doc.warnings[:60]],
             "attachments": [ob.safe_name(str(a.get("name", "")), 120) for a in doc.meta.get("attachments", [])[:30]
                             if isinstance(a, dict)],
             "links": len(doc.meta.get("links") or [])}
 
 
 def finish_triage(t: Any) -> Any:
-    """Codes in hostile spans withheld, lists capped: linear, and run in the reader."""
+    """Secret-looking values redacted, codes in hostile spans withheld, lists capped: linear, and run in the
+    reader. Redaction runs here too, so a reviewer's flag or another classifier's quote is covered as well."""
     from . import triage as tr
-    return tr.cap(tr.withhold(t))
+    return tr.cap(tr.withhold(tr.redact_triage(t)))
 
 
 def item_texts(doc: Any, name: str, rel: str) -> list[str]:
