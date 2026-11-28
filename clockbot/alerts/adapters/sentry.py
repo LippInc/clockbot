@@ -87,14 +87,11 @@ def _metric_alert(body, source: dict, now: float):
     if _missing(rule_id):
         return [], "missing_field:id"
     fingerprint = f"metric:{_text(rule_id)}"
-    service = None  # the first project that is a declared service id, else page only
+    service = None  # the FIRST project, when it is a declared service id; else page only
     projects = _lookup(body, "data.metric_alert.alert_rule.projects")
-    if isinstance(projects, list):
-        for project in projects:
-            candidate = _text(project)
-            if candidate in services:
-                service = candidate
-                break
+    if isinstance(projects, list) and projects:
+        first = _text(projects[0])  # never search the list for one that fits
+        service = first if first in services else None
     summary = _lookup(body, "data.description_title")
     alert = Alert(
         id=make_id(source["id"], fingerprint, now), source=source["id"],
@@ -117,14 +114,18 @@ def parse(raw: bytes, headers: Mapping[str, str], source: dict, secret: str, now
     resource = _header(headers, RESOURCE_HEADER)
     if not resource:
         return _refuse(f"missing_field:{RESOURCE_HEADER}")
-    if resource not in ALERT_RESOURCES:
-        # signed but not an alert payload: accepted with no alert, answered by name
-        return Parsed([], None, expected, {"ignored": resource})
     try:
         body = json.loads(raw)
     except RecursionError:
         return _refuse("too_large")
     except ValueError:
+        body = None
+    if body is not None and _depth(body) > MAX_DEPTH:
+        return _refuse("too_large")  # every adapter, every resource: deeper than 32 is too large
+    if resource not in ALERT_RESOURCES:
+        # signed but not an alert payload: accepted with no alert, answered by name
+        return Parsed([], None, expected, {"ignored": resource})
+    if body is None:
         return _refuse("not_json")
     if not isinstance(body, dict):
         return _refuse("not_json")

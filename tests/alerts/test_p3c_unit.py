@@ -347,7 +347,11 @@ def test_a_metric_alert_maps_the_documented_fields():
     assert a.status == "firing" and a.severity == "critical"
     assert a.name == "Too many errors"  # alert_rule.name
     assert a.fingerprint == "metric:7" and a.key == "sentry:metric:7"
-    assert a.service == "web"  # the first project that is a declared service id
+    assert a.service is None  # the first project ("bar") is not declared: page only, never a later one
+    web_first = metric_body(data={"description_title": "t",
+                                  "metric_alert": {"alert_rule": {"id": "7", "name": "n",
+                                                                  "projects": ["web", "bar"]}}})
+    assert sparse(web_first, resource="metric_alert").alerts[0].service == "web"
     assert a.annotations == {"summary": "Too many errors"}  # data.description_title
     assert a.starts_at == NOW and a.ends_at is None
 
