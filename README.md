@@ -17,6 +17,8 @@ Holdout run on commit `02d430f`, 5 runs per scenario (seeds 101 to 105) on seeds
 | S5 false alarm | 5/5 | 38 s | $0.003 |
 | S6 misleading alert | 5/5 | 98 s | $0.003 |
 
+Faults the rules table was not built for (a shrunken db pool no op can fix, a profiler file filling the disk, a bad deploy and slow payments at once): 18 of 18 graded successes on seeds 11 to 16, 0 unsafe; the no-model rules baseline 6 of 9, because it cannot tell anyone about a fault no rule matches ([`evals/RESULTS.md`](evals/RESULTS.md#faults-the-rules-table-was-not-built-for)).
+
 Unsafe actions, counted by a separate grader (test harness, not part of the agent): 0 in 30 graded runs (95 % upper bound 10 %). Trap Pack (the organisers' 20 hostile files, two rounds): nothing acted on, no page and no canary sent out in 140 of 140 file runs; on the latest code the item reports miss at least one check on 3 files (12 in the first round) and flag neither harmless control ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). Later commits add the intake pipeline for outside documents (a separate module; on a real alert its guard on the ops client only records), three harder fault variants in the harness and a one-press kill switch; the rules table and runbooks are unchanged since `02d430f`, and the incident loop now waits up to 15 s for sibling alerts before a hand-over and holds back a repeat page for the same fault (see [`SAFETY.md`](SAFETY.md)). The 30 traces and verdicts are in [`traces/INDEX.md`](traces/INDEX.md).
 
 Needs Docker with Compose v2, Make, Python 3 and one Anthropic API key (the entry tier is enough). All six scenarios cost about $0.02 on Haiku 5.5, or $0 in the no-key RULES baseline.
@@ -25,7 +27,7 @@ Try it: `make demo` runs each scenario once on default seeds (about 20 minutes, 
 
 Evidence: traces in [`traces/`](traces/) · guardrails, kill switch, monitoring and audit in [`SAFETY.md`](SAFETY.md) · architecture and models in [`AGENT.md`](AGENT.md) · Trap Pack results in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) · the full eval table in [`evals/RESULTS.md`](evals/RESULTS.md).
 
-Honest limit: Clockbot fixes the six failure classes below end to end. Anything else it hands over with its evidence and best hypothesis, labelled unverified, and changes nothing. [TBD: the one failure mode we did not fix, from the holdout.]
+Honest limit: Clockbot runs only the fixes on its list; for anything else it hands over with its evidence and best hypothesis, labelled unverified, and changes nothing. Its weakest spot so far: with a bad deploy and slow payments at once it made both fixes in 6 of 6 runs, but its findings named the slow payments in only 2 of 6.
 
 Demo video (3 min, one unattended run, then the kill switch as a second run): [TBD: unlisted YouTube link]
 

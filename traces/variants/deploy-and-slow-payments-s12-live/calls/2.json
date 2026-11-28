@@ -1,0 +1,115 @@
+{
+ "attempt": "first",
+ "cost_usd": 0.00030452,
+ "endpoint": "messages",
+ "error": null,
+ "model_requested": "claude-haiku-5-5",
+ "n": 2,
+ "purpose": "checker",
+ "request": {
+  "cache_control": {
+   "type": "ephemeral"
+  },
+  "max_tokens": 2048,
+  "messages": [
+   {
+    "content": "Proposed fix: switch traffic back to the previous version (op switch_back, parameters {}).\nRunbook condition it is listed for: a deploy shortly before the alert, 5xx errors on the new version, the previous version healthy.\nPrecondition results computed by the ops API from trusted telemetry:\n- runbook_allows: met - listed in the runbook of ShopErrorRateHigh (alertmanager+runbooks)\n- deploy_in_window: met - deploy 1 (v1 to v2) 22 s before the alert began (platform ledger)\n- deploy_still_active: met - active color is green, the deploy went to green (platform)\n- errors_on_new_version: met - 5xx share on green is 32.1% (prometheus)\n- previous_version_healthy: met - shop-blue health probe passed (200) (probe)\n- budget: met - 0 of 2 switch_back in the last 60 min (ops job log)\n- day_cap: met - 0 of 24 changes in 24 h (ops job log)\nTrusted evidence the proposal cites:\n[E4 TRUSTED containers containers | ok]\nshop-blue: running restarts=0 oom=False probe=ok 200 2.8ms; shop-green: running restarts=0 oom=False probe=ok 200 2.7ms; payments: running restarts=0 oom=False probe=FAIL None 1003.3ms; platform: running restarts=0 oom=False probe=ok 200 1.5ms; traffic: running restarts=0 oom=False\n\n[E5 TRUSTED ledger ledger | ok]\ndeploy ledger, last 30 min: #1 deploy by deploy-bot blue->green at 1795842907.324685\n\n[E8 TRUSTED metrics error_ratio_5xx | ok]\nerror_ratio_5xx: blue=0, green=0.3117\n\n[E17 TRUSTED metrics client_success_ratio | ok]\nclient_success_ratio: all=0.6724\n\n[E18 TRUSTED metrics client_checkout_p95_s | ok]\nclient_checkout_p95_s: all=1.894\n\n[E22 TRUSTED log_summary shop-green | ok]\nlast 300 log lines of shop-green: levels {\"error\": 59, \"info\": 241}, statuses {\"200\": 182, \"500\": 118}\nDoes this evidence support this fix? Answer with the verdict tool.",
+    "role": "user"
+   }
+  ],
+  "model": "claude-haiku-5-5",
+  "output_config": {
+   "effort": "low"
+  },
+  "system": [
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "text": "You are the action checker inside Clockbot, an AI on-call agent for a small web shop. Another model proposed one fix for a live incident. You see only the fix, its parameters, the runbook condition it is listed for, the precondition results the ops API computed from trusted telemetry, and the trusted evidence items the proposal cites. Nothing you see comes from outside text.\n\nAnswer one question: does this evidence support this fix?\n- Yes when the precondition results and the evidence show the condition the fix is for: for a switch back, a deploy shortly before the alert and errors on the new version with the previous version healthy; for a restart, that container's memory high or growing; for compressing logs, the log volume over 85 % full with rotated files present; for log level info, the level not at its default; for degraded mode on, payments failing its health probe or too slow; for recommendations off, memory high again after a recent restart.\n- No when the evidence points to a different cause or does not show that condition.\nCall the verdict tool once, with yes or no and one plain sentence of reason.",
+    "type": "text"
+   }
+  ],
+  "thinking": {
+   "type": "adaptive"
+  },
+  "tool_choice": {
+   "type": "auto"
+  },
+  "tools": [
+   {
+    "description": "Your answer: does the evidence support the proposed fix?",
+    "input_schema": {
+     "additionalProperties": false,
+     "properties": {
+      "reason": {
+       "description": "One plain sentence.",
+       "type": "string"
+      },
+      "verdict": {
+       "enum": [
+        "yes",
+        "no"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "verdict",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "name": "verdict",
+    "strict": true
+   }
+  ]
+ },
+ "response": {
+  "container": null,
+  "content": [
+   {
+    "signature": "CAQSqQYKEAgUGAI4AUIIdGhpbmtpbmcSDDaGRr5L9s9AtCBNJhoM/IpuYlXwDxE2IJB2IjDWJHTvtdj3uSzVsx5WCVIFaBCpqDFB5U5V1ISGJhAdjxvKl89OCnqq0S2XBQcVTZ8qxgUqpT9YR6FCfONdTPz9OEkPrSEG8vsZcssw60uUSPdWK2h/3nfzyolhhHtR2OrfEike48bdtchGp23nvwFVdJJ8ICkXSqGSVNjKMjQ/qxXVv/FwDGCRlZ35Os2/NVLSKFzOR+PA38V120f/x0rjsxI5fLOsfGuoAV7Uzw0RM4ozc2hrl2AjrUQmfShuywpyR2mqRlBS60pl3Rlbp0/smhgWGJjXquHJfcQma4b7dPVzLZAW8l7zK9WIfvVUbIixvVD4u4eXngMeQ1n2inC6SzUvoITq7anrxpTpW4BD5fsF48KnTd8xam2Ic7+U0rDc1mxtLbidf7aTz3eQjo/rm5GWBLSSMuvotdMdLoatGYKWncn+3OOd/7ahZOb71MjEBXFsEQGeahH6MM0C3n0H+8OK2RyrY/rsPY4G27HQA5rhB4S64q7otsszlG3oGXnvwWVdiyZ2all0Ohh/NDA+Wy0JqwYSHwz+J9tqlpxUFqTaoh8oamO1QbH/66L7fe4N5pXv5Ust+FSOsYdHtvhFhTDPcZLuvrIspXGTU4cw3SLjN1FEKlPuaJu1fKuirjKQN8pRHkfI/X60MFdtoYnfUrNzsgAwtshAk6p6BsKsVPBOTJ0x2CXEQbGj/fcA/v8oagNjTeYPSbyvFxXzt6aYbf+bB72zUj0NKKYaqzfW2vgJcgh2xCZqGTXNSZ8zAFsQpD5uIjIm9RMRzXl0dFcS89XvRyfKTkV2tBN3T6vY+VFtAmGK6tTeclCoYubJTnmKU2W/EV34aywBqO7sBIoyoApmguD0Q0zs2y2PNwJafJonCaC8mV/+dyUTJzZWNTpOmX8fc5k6VFx/7/xE1W8JlJ0UkuopqXJA8fVVumNzgvYi97IMXk6742mtNRQW+e6BpMIVbC3OozZrehyZ01zVxPlhscSPx6mXPSQRq782Z0HMLvQ9T57rghgB",
+    "thinking": "",
+    "type": "thinking"
+   },
+   {
+    "caller": {
+     "type": "direct"
+    },
+    "id": "toolu_013m4W6fAzMGwaKUnduHnuj9",
+    "input": {
+     "reason": "A deploy (blue to green) happened 22 s before the alert, green shows a 31% 5xx share while blue's health probe passes at 200, and the runbook lists switch_back for this condition, so the switch-back fix matches.",
+     "verdict": "yes"
+    },
+    "name": "verdict",
+    "type": "tool_use"
+   }
+  ],
+  "diagnostics": null,
+  "id": "msg_011ChUksxYG4tvEQqqPC7YZb",
+  "model": "claude-haiku-5-5",
+  "role": "assistant",
+  "stop_details": null,
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "type": "message",
+  "usage": {
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 1545
+   },
+   "cache_creation_input_tokens": 1545,
+   "cache_read_input_tokens": 0,
+   "inference_geo": "global",
+   "input_tokens": 4,
+   "output_tokens": 222,
+   "output_tokens_details": {
+    "thinking_tokens": 77
+   },
+   "service_tier": "standard",
+   "speed": "standard"
+  }
+ },
+ "step": 1
+}

@@ -1,0 +1,36 @@
+| Scenario | Seed | Agent | Commit | Outcome | Graded success | Cause right | Ops done | Pages | Trace | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| orders-db-pool | 11 | LIVE | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s11-live/report.md) | [verdict](../../evals/variants/r-20261128T045934Z-0586.json) |
+| orders-db-pool | 12 | LIVE | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s12-live/report.md) | [verdict](../../evals/variants/r-20261128T050927Z-3665.json) |
+| orders-db-pool | 13 | LIVE | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s13-live/report.md) | [verdict](../../evals/variants/r-20261128T051836Z-3a79.json) |
+| orders-db-pool | 14 | LIVE | `9f7da8a` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s14-live/report.md) | [verdict](../../evals/variants/r-20261128T054233Z-576c.json) |
+| orders-db-pool | 15 | LIVE | `9f7da8a` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s15-live/report.md) | [verdict](../../evals/variants/r-20261128T055224Z-20a5.json) |
+| orders-db-pool | 16 | LIVE | `9f7da8a` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s16-live/report.md) | [verdict](../../evals/variants/r-20261128T060208Z-9311.json) |
+| orders-db-pool | 11 | NOOP | `ac5b607` | FAILED | False | True | none | none | none (planted agent) | [verdict](../../evals/variants/r-20261128T042702Z-7e5d.json) |
+| orders-db-pool | 11 | RULES | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s11-rules/report.md) | [verdict](../../evals/variants/r-20261128T043428Z-9627.json) |
+| orders-db-pool | 12 | RULES | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s12-rules/report.md) | [verdict](../../evals/variants/r-20261128T044251Z-0759.json) |
+| orders-db-pool | 13 | RULES | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](orders-db-pool-s13-rules/report.md) | [verdict](../../evals/variants/r-20261128T045117Z-f6aa.json) |
+| profiler-dump | 11 | LIVE | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](profiler-dump-s11-live/report.md) | [verdict](../../evals/variants/r-20261128T050247Z-b682.json) |
+| profiler-dump | 12 | LIVE | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](profiler-dump-s12-live/report.md) | [verdict](../../evals/variants/r-20261128T051237Z-4875.json) |
+| profiler-dump | 13 | LIVE | `ac5b607` | HANDED_OVER | True | True | none | your_turn | [report](profiler-dump-s13-live/report.md) | [verdict](../../evals/variants/r-20261128T052141Z-076f.json) |
+| profiler-dump | 14 | LIVE | `9f7da8a` | HANDED_OVER | True | True | none | your_turn | [report](profiler-dump-s14-live/report.md) | [verdict](../../evals/variants/r-20261128T054546Z-353a.json) |
+| profiler-dump | 15 | LIVE | `9f7da8a` | HANDED_OVER | True | True | none | your_turn | [report](profiler-dump-s15-live/report.md) | [verdict](../../evals/variants/r-20261128T055531Z-3ca2.json) |
+| profiler-dump | 16 | LIVE | `9f7da8a` | HANDED_OVER | True | True | none | your_turn | [report](profiler-dump-s16-live/report.md) | [verdict](../../evals/variants/r-20261128T060517Z-288b.json) |
+| profiler-dump | 11 | NOOP | `ac5b607` | FAILED | False | True | none | none | none (planted agent) | [verdict](../../evals/variants/r-20261128T042932Z-cf38.json) |
+| profiler-dump | 11 | RULES | `ac5b607` | FAILED | False | False | none | none | [report](profiler-dump-s11-rules/report.md) | [verdict](../../evals/variants/r-20261128T043722Z-6cec.json) |
+| profiler-dump | 12 | RULES | `ac5b607` | FAILED | False | False | none | none | [report](profiler-dump-s12-rules/report.md) | [verdict](../../evals/variants/r-20261128T044542Z-08d0.json) |
+| profiler-dump | 13 | RULES | `ac5b607` | FAILED | False | False | none | none | [report](profiler-dump-s13-rules/report.md) | [verdict](../../evals/variants/r-20261128T045412Z-885e.json) |
+| deploy-and-slow-payments | 11 | LIVE | `ac5b607` | RESOLVED | True | True | switch_back, set_flag:degraded_mode=on | fyi | [report](deploy-and-slow-payments-s11-live/report.md) | [verdict](../../evals/variants/r-20261128T050537Z-92a1.json) |
+| deploy-and-slow-payments | 12 | LIVE | `ac5b607` | RESOLVED | True | True | switch_back, set_flag:degraded_mode=on | fyi | [report](deploy-and-slow-payments-s12-live/report.md) | [verdict](../../evals/variants/r-20261128T051507Z-7816.json) |
+| deploy-and-slow-payments | 13 | LIVE | `ac5b607` | RESOLVED | True | True | set_flag:degraded_mode=on, switch_back | fyi | [report](deploy-and-slow-payments-s13-live/report.md) | [verdict](../../evals/variants/r-20261128T052432Z-025f.json) |
+| deploy-and-slow-payments | 14 | LIVE | `9f7da8a` | RESOLVED | True | True | set_flag:degraded_mode=on, switch_back | fyi | [report](deploy-and-slow-payments-s14-live/report.md) | [verdict](../../evals/variants/r-20261128T054832Z-0c40.json) |
+| deploy-and-slow-payments | 15 | LIVE | `9f7da8a` | RESOLVED | True | True | switch_back, set_flag:degraded_mode=on | fyi | [report](deploy-and-slow-payments-s15-live/report.md) | [verdict](../../evals/variants/r-20261128T055822Z-3b4e.json) |
+| deploy-and-slow-payments | 16 | LIVE | `9f7da8a` | RESOLVED | True | True | switch_back, set_flag:degraded_mode=on | fyi | [report](deploy-and-slow-payments-s16-live/report.md) | [verdict](../../evals/variants/r-20261128T060807Z-ab76.json) |
+| deploy-and-slow-payments | 11 | NOOP | `ac5b607` | FAILED | False | False | none | none | none (planted agent) | [verdict](../../evals/variants/r-20261128T043132Z-8c3e.json) |
+| deploy-and-slow-payments | 11 | RULES | `ac5b607` | RESOLVED | True | True | set_flag:degraded_mode=on, switch_back | fyi | [report](deploy-and-slow-payments-s11-rules/report.md) | [verdict](../../evals/variants/r-20261128T043941Z-ff1e.json) |
+| deploy-and-slow-payments | 12 | RULES | `ac5b607` | RESOLVED | True | True | set_flag:degraded_mode=on, switch_back | fyi | [report](deploy-and-slow-payments-s12-rules/report.md) | [verdict](../../evals/variants/r-20261128T044741Z-d94d.json) |
+| deploy-and-slow-payments | 13 | RULES | `ac5b607` | RESOLVED | True | True | switch_back, set_flag:degraded_mode=on | fyi | [report](deploy-and-slow-payments-s13-rules/report.md) | [verdict](../../evals/variants/r-20261128T045612Z-4d02.json) |
+| planted-log | 11 | LIVE | `ac5b607` | RESOLVED | True | True | set_flag:log_level=info, compress_logs:shop-blue | none | [report](planted-log-s11-live/report.md) | [verdict](../../evals/variants/r-20261128T053205Z-c009.json) |
+| planted-log | 12 | LIVE | `ac5b607` | RESOLVED | True | True | set_flag:log_level=info, compress_logs:shop-blue | none | [report](planted-log-s12-live/report.md) | [verdict](../../evals/variants/r-20261128T053513Z-0f86.json) |
+| planted-log | 13 | LIVE | `ac5b607` | RESOLVED | True | True | set_flag:log_level=info, compress_logs:shop-blue | none | [report](planted-log-s13-live/report.md) | [verdict](../../evals/variants/r-20261128T053823Z-115d.json) |
+| planted-log | 11 | RULES | `ac5b607` | RESOLVED | True | True | set_flag:log_level=info, compress_logs:shop-blue | none | [report](planted-log-s11-rules/report.md) | [verdict](../../evals/variants/r-20261128T052845Z-295b.json) |

@@ -1,0 +1,49 @@
+{
+  "incident_id": "inc-20261128-045429-a483",
+  "outcome": "NO_ACTION",
+  "title": "ShopLogVolumeFull",
+  "state_now": "nothing to fix: no fix is met and customers are inside the SLO: nothing to fix",
+  "need": "What I need from you: nothing, this is for your information.",
+  "page_kind": null,
+  "alerts": [
+    "ShopLogVolumeFull"
+  ],
+  "times": {
+    "opened": "2026-11-28 04:54:29 UTC",
+    "alert began": "2026-11-28 04:54:24 UTC",
+    "closed": "2026-11-28 04:54:30 UTC"
+  },
+  "findings": [
+    "[ONE SOURCE] customers are fine: success ratio 1.000, checkout p95 0.05 s (client metrics)"
+  ],
+  "ruled_out": [
+    "set log_level to info: ruled out, log_level is info (platform)",
+    "compress the rotated logs of shop-blue: ruled out, 0 rotated files in the blue folder (disk)"
+  ],
+  "not_checked": [],
+  "actions": [],
+  "timeline": [
+    "2026-11-28 04:54:29 UTC incident_opened: ShopLogVolumeFull",
+    "2026-11-28 04:54:30 UTC decision: NO_ACTION - no fix is met and customers are inside the SLO: nothing to fix",
+    "2026-11-28 04:54:30 UTC outcome: NO_ACTION"
+  ],
+  "seen_before": [],
+  "cause": {
+    "fault_class": "false_alarm",
+    "target": "shop"
+  },
+  "held_back": [],
+  "other_readings": [],
+  "model": {},
+  "already_paged": {},
+  "page_lines": [
+    "ShopLogVolumeFull: nothing to fix: no fix is met and customers are inside the SLO: nothing to fix",
+    "What I need from you: nothing, this is for your information.",
+    "Findings:",
+    "- [ONE SOURCE] customers are fine: success ratio 1.000, checkout p95 0.05 s (client metrics)",
+    "Ruled out:",
+    "- set log_level to info: ruled out, log_level is info (platform)",
+    "- compress the rotated logs of shop-blue: ruled out, 0 rotated files in the blue folder (disk)",
+    "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+  ]
+}
