@@ -148,6 +148,9 @@ class ServiceTrack:
         self.has_health = bool(has_health)
         self.start_s = float(start_s)
         self.release_holdoff_max_s = float(release_holdoff_max_s)
+        if self.release_holdoff_max_s < self.start_s:
+            raise ValueError(f"release_holdoff_max_s ({self.release_holdoff_max_s:g}) is shorter than start_s "
+                             f"({self.start_s:g}): the hold-off cap may not be shorter than the start window")
         self.poll_s = float(poll_s)  # the poll period; P5-6 passes ReadingsSource's
         self._started_at = None if started_at is None else float(started_at)  # None: first observe
         self._last_now: float | None = None

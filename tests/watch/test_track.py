@@ -1101,3 +1101,14 @@ def test_acting_keeps_a_capped_chain_alive():
         f.tick(T0 + float(t), up=0, acting=1)  # no more re-rolls, acting stays 1
     f.tick(T0 + 1210.0, up=0, acting=1, rollout_at=T0 + 1209.0)  # one more
     assert f.t.blocks("SlowResponses", T0 + 1220.0) is False
+
+
+def test_the_track_refuses_a_release_holdoff_cap_shorter_than_its_start_window():
+    """LOW-D1: a cap under `start_s` would end a hold-off before its own start window does."""
+    with pytest.raises(ValueError) as e:
+        ServiceTrack("web", True, start_s=120.0, release_holdoff_max_s=60.0)
+    text = str(e.value)
+    assert "60" in text and "120" in text  # both values named
+    assert "release_holdoff_max_s" in text and "start_s" in text
+    ServiceTrack("web", True, start_s=120.0, release_holdoff_max_s=120.0)  # equal is allowed
+    ServiceTrack("web", True, start_s=120.0, release_holdoff_max_s=600.0)
