@@ -1196,3 +1196,26 @@ async def test_a_missing_restart_count_means_cannot_tell_even_for_a_start_at_cre
     assert "starts_10m" not in await env.driver.state(env.web)
     c["restart_count"] = 0                                                             # the same container with its count: one start
     assert (await DockerDriver("http://dockguard:2375", env.driver.http, env.clock).state(env.web))["starts_10m"] == 1
+
+
+# ---- stats read inside the readings package's 5 s state() deadline -----------------------------------------------------------
+def test_the_stats_read_has_a_limit_inside_the_5_s_state_deadline():
+    assert docker_mod.STATS_TIMEOUT_S == 4.0
+
+
+async def test_a_slow_stats_read_is_cut_at_its_limit_and_only_memory_ratio_drops_out(env, monkeypatch):
+    monkeypatch.setattr(docker_mod, "STATS_TIMEOUT_S", 0.3)
+    env.docker.add("notes-web-1", memory=512 * MB)
+    orig = env.docker.handler
+
+    async def slow_stats(request):
+        if request.url.path.endswith("/stats"):
+            await asyncio.sleep(3)
+        return orig(request)
+
+    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(slow_stats))
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    s = await env.driver.state(env.web)
+    assert loop.time() - t0 < 1.5, "the stats read was held past its limit"
+    assert "memory_ratio" not in s and s["running"] == 1 and s["oom"] == 0 and "starts_10m" in s

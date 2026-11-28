@@ -29,7 +29,7 @@ RESTART_WAIT_S = 60               # how long step 2 waits for the container to r
 RESTART_POLL_S = 1.0              # step 2 checks kill at least this often
 STARTS_WINDOW_S = 600             # `starts_10m`
 READ_TIMEOUT_S = 10.0             # one GET: step 2's longest wait (each poll is one GET)
-STATS_TIMEOUT_S = 20.0
+STATS_TIMEOUT_S = 4.0             # one-shot stats: inside the readings package's 5 s state() deadline
 ACTING_STATUSES = ("restarting", "removing", "created")
 FIRST_START_GAP_S = 5             # a container whose first start came this soon after it was created has started once
 
