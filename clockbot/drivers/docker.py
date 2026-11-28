@@ -192,7 +192,9 @@ class DockerDriver:
             raise DriverError(f"{len(running)} running containers match project {project} service {svc} (need exactly 1)")
         if running:
             return running[0][0]
-        if len(found) != 1:
+        if not found:
+            raise DriverError(f"0 running containers match project {project} service {svc} (need exactly 1)")
+        if len(found) > 1:
             raise DriverError(f"{len(found)} containers (none of them running) match project {project} service {svc} "
                               f"(need exactly 1 to restart)")
         name, state = found[0][0], found[0][3]

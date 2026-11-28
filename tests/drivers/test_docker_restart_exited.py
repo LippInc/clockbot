@@ -93,7 +93,7 @@ async def test_two_exited_containers_are_refused_not_guessed_between(env):
 
 
 async def test_no_container_at_all_is_refused_for_restart(env):
-    with pytest.raises(DriverError, match=r"0 containers \(none of them running\)"):
+    with pytest.raises(DriverError, match=r"0 running containers match project notes service web"):
         await env.driver.resolve(env.web, verb="restart")
 
 
@@ -121,19 +121,19 @@ async def test_a_state_nobody_knows_is_refused(env):
 # ---- never another project's or service's container ----------------------------------------------------------------------
 async def test_an_exited_container_of_another_project_is_not_accepted(env):
     crashed(env, "other-web-1", project="other")
-    with pytest.raises(DriverError, match=r"0 containers"):
+    with pytest.raises(DriverError, match=r"0 running containers match project notes service web"):
         await env.driver.resolve(env.web, verb="restart")
 
 
 async def test_an_exited_container_of_another_service_is_not_accepted(env):
     crashed(env, "notes-db-1", service="db")
-    with pytest.raises(DriverError, match=r"0 containers"):
+    with pytest.raises(DriverError, match=r"0 running containers match project notes service web"):
         await env.driver.resolve(env.web, verb="restart")
 
 
 async def test_a_one_off_exited_container_is_not_the_service(env):
     crashed(env, "notes-web-run-1", oneoff=True)
-    with pytest.raises(DriverError, match=r"0 containers"):
+    with pytest.raises(DriverError, match=r"0 running containers match project notes service web"):
         await env.driver.resolve(env.web, verb="restart")
 
 
