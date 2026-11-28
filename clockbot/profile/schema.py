@@ -1261,7 +1261,8 @@ class Profile(BaseModel):
 
     def rule_settings(self, rule: str, service: str | None = None) -> dict | None:
         """What a built-in alert rule runs with for a service (or app-wide): the table's defaults, then the builtin
-        source's `rules`, then the service's `rules`. None when the rule is off. See `clockbot.profile.rules`."""
+        source's `rules`, then the service's `rules`. None when the rule is off. It does not say whether the rule can
+        apply to this service: the watch side (`settings.targets`) decides that. An unknown id raises KeyError."""
         from .rules import effective_settings
         return effective_settings(self, rule, service)
 

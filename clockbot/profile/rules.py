@@ -147,9 +147,14 @@ def setting_problem(rule: str, key: str, value) -> str | None:
 
 def effective_settings(profile, rule: str, service: str | None = None) -> dict | None:
     """What a rule runs with: the code default, then the builtin source's `rules`, then the service's `rules`.
-    None when the rule is off (or the file has no builtin source). A rule with no settings answers `{}`."""
+    None when the rule is off (or the file has no builtin source). A rule with no settings answers `{}`. An unknown
+    rule or service id raises KeyError. This does not say whether the rule can apply to the service (a service with
+    no `health` has no SlowResponses, an external one has no runtime rules): the watch side (`settings.targets`)
+    decides that."""
     if rule not in RULES:
-        raise KeyError(rule)
+        raise KeyError(f"no such rule: {rule}")
+    if service is not None and service not in profile.services:
+        raise KeyError(f"no such service: {service}")
     builtin = next((s for s in profile.alerts.sources if s.kind == "builtin"), None)
     if builtin is None or builtin.rules == "off":
         return None

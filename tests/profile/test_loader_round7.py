@@ -144,3 +144,21 @@ def test_a_slash_variant_of_a_disk_path_is_a_duplicate(tmp_path):
 def test_a_windows_disk_root_keeps_its_slash(tmp_path):
     d = load(write(tmp_path, builtin_file(', disks: ["C:/", "D:/logs/"]'))).alerts.sources[0].disks
     assert [x.path for x in d] == ["C:/", "D:/logs"]
+
+
+# ==== P5-1 review LOW-5: rule_settings names an unknown service ======================================================================
+def test_rule_settings_raises_a_key_error_naming_an_unknown_service(tmp_path):
+    from tests.profile.test_loader_unit import GOOD
+    p = load(write(tmp_path, GOOD))
+    assert p.rule_settings("ServiceDown", "web") == {"for_s": 20}
+    with pytest.raises(KeyError) as e:
+        p.rule_settings("ServiceDown", "nosuch")
+    assert "nosuch" in str(e.value)
+    with pytest.raises(KeyError):
+        p.rule_settings("NoSuchRule")
+    assert p.rule_settings("ServiceDown") == {"for_s": 20}  # app-wide: no service named
+
+
+def test_the_rule_settings_docstring_leaves_the_target_filter_to_the_watch_side():
+    from clockbot.profile import Profile
+    assert "does not say whether" in Profile.rule_settings.__doc__ and "settings.targets" in Profile.rule_settings.__doc__
