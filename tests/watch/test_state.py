@@ -86,7 +86,7 @@ class FakeTrack:
 
 def tracker(*targets, track=None, **kw) -> Tracker:
     tr = Tracker("builtin", {"web": track or FakeTrack()}, **kw)
-    tr.reload(list(targets), 0.0)
+    tr.reload(list(targets))
     return tr
 
 
@@ -127,7 +127,7 @@ def test_idle_to_firing_sends_one_firing_record_with_the_contract_shape():
 def test_a_record_with_no_service_has_no_service_label():
     tg = disk()
     tr = Tracker("builtin", {})
-    tr.reload([tg], 0.0)
+    tr.reload([tg])
     a = tr.step(tg, MET, NOT_MET, 100.0).change
     assert a.service is None and "service" not in a.labels
     assert a.labels["target"] == "disk:/var/log/notes" and a.labels["severity"] == "warning"
@@ -212,7 +212,7 @@ def test_both_tests_met_stays_firing_and_re_asserts():
 def test_the_fire_hold_comes_from_for_s_a_fixed_number_or_the_callers_override():
     mem = memory(for_s=300)
     tr = Tracker("builtin", {"web": FakeTrack()})
-    tr.reload([down(for_s=45), crash(), blind(), mem], 0.0)
+    tr.reload([down(for_s=45), crash(), blind(), mem])
     assert tr.step(down(for_s=45), MET, NOT_MET, 1000.0).change.starts_at == 955.0
     assert tr.step(crash(), MET, NOT_MET, 1000.0).change.starts_at == 1000.0  # no for_s: instant
     assert tr.step(blind(), MET, NOT_MET, 1000.0).change.starts_at == 980.0  # fixed 20 s hold
@@ -270,7 +270,7 @@ def test_a_hold_off_stops_a_fire_but_never_a_re_assert_or_a_clear():
 def test_the_callers_extra_block_holds_a_service_less_target_off():
     tg = blind()
     tr = Tracker("builtin", {})
-    tr.reload([tg], 0.0)
+    tr.reload([tg])
     assert tr.step(tg, MET, NOT_MET, 100.0, blocked=True).change is None
     assert tr.step(tg, MET, NOT_MET, 110.0).change.status == "firing"
 
@@ -278,7 +278,7 @@ def test_the_callers_extra_block_holds_a_service_less_target_off():
 def test_a_service_target_with_no_service_track_is_refused_by_name():
     tg = FakeTarget("ServiceDown", "api", "api", {"for_s": 20})
     tr = Tracker("builtin", {})
-    tr.reload([tg], 0.0)
+    tr.reload([tg])
     with pytest.raises(ValueError, match="'api'.*track"):
         tr.step(tg, MET, NOT_MET, 100.0)
 
@@ -286,7 +286,7 @@ def test_a_service_target_with_no_service_track_is_refused_by_name():
 def test_a_target_with_no_service_asks_no_track():
     tg = disk()
     tr = Tracker("builtin", {})
-    tr.reload([tg], 0.0)
+    tr.reload([tg])
     assert tr.step(tg, MET, NOT_MET, 100.0).change.status == "firing"
 
 
@@ -339,7 +339,7 @@ def test_resolve_after_is_the_callers_number():
 def test_restore_puts_back_the_firing_builtin_keys_from_the_log():
     tg, dk = down(), disk()
     src = Tracker("builtin", {"web": FakeTrack()})
-    src.reload([tg, dk], 0.0)
+    src.reload([tg, dk])
     a = fired(src, tg, 100.0)
     b = fired(src, dk, 100.0)
     tr = tracker(tg, dk)
@@ -353,7 +353,7 @@ def test_restore_puts_back_the_firing_builtin_keys_from_the_log():
 def test_the_latest_line_for_a_key_decides():
     tg, dk, cr = down(), disk(), crash()
     src = Tracker("builtin", {"web": FakeTrack()})
-    src.reload([tg, dk, cr], 0.0)
+    src.reload([tg, dk, cr])
     a, b, c = fired(src, tg), fired(src, dk), fired(src, cr)
     resolved = src.step(tg, NOT_MET, MET, 200.0).change
     entries = [alert_line(a), alert_line(b), alert_line(c), alert_line(resolved),
@@ -362,7 +362,7 @@ def test_the_latest_line_for_a_key_decides():
 
     def fresh():
         t = Tracker("builtin", {"web": FakeTrack()})
-        t.reload([tg, dk, cr], 0.0)
+        t.reload([tg, dk, cr])
         return t
 
     got = fresh().restore(entries, 5000.0)
@@ -393,7 +393,7 @@ def test_other_sources_and_other_kinds_of_line_are_not_restored():
 def test_a_restored_alert_whose_target_is_gone_is_withdrawn_never_restored():
     tg, dk = down(), disk()
     src = Tracker("builtin", {"web": FakeTrack()})
-    src.reload([tg, dk], 0.0)
+    src.reload([tg, dk])
     a, b = fired(src, tg), fired(src, dk)
     tr = tracker(tg)  # the file no longer has the disk
     got = tr.restore([alert_line(a), alert_line(b)], 5000.0)
@@ -504,7 +504,7 @@ def test_reload_withdraws_a_firing_target_whose_rule_is_off_and_sends_no_resolve
     tg, other = down(), crash()
     tr = tracker(tg, other)
     a = fired(tr, tg)
-    got = tr.reload([other], 200.0, declared={tg.fingerprint})
+    got = tr.reload([other], declared={tg.fingerprint})
     assert got.withdrawn == [(a.key, "rule_off")]
     assert not hasattr(got, "resolved") and not hasattr(got, "alerts")
     assert tr.firing() == []
@@ -514,13 +514,13 @@ def test_reload_says_target_gone_when_the_target_is_not_in_the_file_any_more():
     tg, other = down(), crash()
     tr = tracker(tg, other)
     a = fired(tr, tg)
-    assert tr.reload([other], 200.0).withdrawn == [(a.key, "target_gone")]
+    assert tr.reload([other]).withdrawn == [(a.key, "target_gone")]
 
 
 def test_reload_drops_an_idle_target_without_a_withdrawal():
     tg, other = down(), crash()
     tr = tracker(tg, other)
-    assert tr.reload([other], 200.0).withdrawn == []
+    assert tr.reload([other]).withdrawn == []
     with pytest.raises(ValueError, match="reload"):
         tr.step(tg, MET, NOT_MET, 210.0)
 
@@ -530,8 +530,8 @@ def test_a_withdrawn_target_that_returns_starts_a_new_episode_it_never_re_assert
     tg, other = down(), crash()
     tr = tracker(tg, other)
     old = fired(tr, tg, 100.0)
-    tr.reload([other], 200.0)
-    tr.reload([tg, other], 300.0)
+    tr.reload([other])
+    tr.reload([tg, other])
     assert tr.firing() == []
     out = tr.step(tg, MET, NOT_MET, 310.0)
     assert out.reassert is None
@@ -542,7 +542,7 @@ def test_a_withdrawn_target_is_never_in_a_later_tick():
     tg, other = down(), crash()
     tr = tracker(tg, other)
     fired(tr, tg, 100.0)
-    tr.reload([other], 200.0)
+    tr.reload([other])
     out = tr.step(other, NC, NC, 210.0)
     assert (out.change, out.reassert, out.reforward) == (None, None, None)
     assert tr.firing() == []
@@ -555,7 +555,7 @@ def test_a_target_whose_numbers_changed_keeps_its_state_and_is_judged_by_the_new
     tr = tracker(old, other)
     first = fired(tr, old, 100.0)
     new = down(for_s=90)
-    got = tr.reload([new, other], 200.0)
+    got = tr.reload([new, other])
     assert got.withdrawn == []
     out = tr.step(new, MET, NOT_MET, 210.0)
     assert out.reassert == first  # still the same episode
@@ -568,14 +568,14 @@ def test_a_reload_that_changes_nothing_keeps_everything():
     tg = down()
     tr = tracker(tg)
     first = fired(tr, tg, 100.0)
-    assert tr.reload([tg], 200.0).withdrawn == []
+    assert tr.reload([tg]).withdrawn == []
     assert tr.step(tg, MET, NOT_MET, 210.0).reassert == first
 
 
 def test_a_new_target_in_a_reload_starts_idle():
     tg, other = down(), crash()
     tr = tracker(tg)
-    tr.reload([tg, other], 200.0)
+    tr.reload([tg, other])
     assert tr.step(other, MET, NOT_MET, 210.0).change.status == "firing"
 
 
@@ -631,10 +631,10 @@ def test_a_clockbot_restart_starts_the_run_empty_and_a_reload_of_other_numbers_b
     tr = tracker(tg)
     run_not_met(tr, tg, 100.0, 4)
     assert tracker(tg).context(tg, 140.0).not_met_since("MemoryHigh", "web") is None  # new process
-    same = tr.reload([tg], 140.0)
+    same = tr.reload([tg])
     assert same.withdrawn == [] and tr.context(tg, 140.0).not_met_since("MemoryHigh", "web") == 100.0
     new = memory(above=0.93)
-    tr.reload([new], 140.0)
+    tr.reload([new])
     assert tr.context(new, 140.0).not_met_since("MemoryHigh", "web") is None
     tr.step(new, NOT_MET, NOT_MET, 140.0)
     assert tr.context(new, 150.0).not_met_since("MemoryHigh", "web") == 140.0
@@ -643,7 +643,7 @@ def test_a_clockbot_restart_starts_the_run_empty_and_a_reload_of_other_numbers_b
 def test_the_run_is_kept_per_target():
     a, b = memory(), FakeTarget("MemoryHigh", "worker", "worker", {"above": 0.9, "for_s": 120})
     tr = Tracker("builtin", {"web": FakeTrack(), "worker": FakeTrack()})
-    tr.reload([a, b], 0.0)
+    tr.reload([a, b])
     tr.step(a, NOT_MET, NOT_MET, 100.0)
     tr.step(b, MET, NOT_MET, 100.0)
     tr.step(a, NOT_MET, NOT_MET, 110.0)
@@ -699,7 +699,7 @@ def test_ctx_hands_window_start_and_starts_10m_to_the_services_track():
 def test_ctx_for_a_target_with_no_service_has_no_track_to_ask():
     tg = disk()
     tr = Tracker("builtin", {})
-    tr.reload([tg], 0.0)
+    tr.reload([tg])
     ctx = tr.context(tg, 100.0)
     with pytest.raises(ValueError, match="no service"):
         ctx.window_start("ServiceDown")
