@@ -425,6 +425,22 @@ def test_an_error_while_observing_is_a_harness_error_in_the_shift_folder(env, mo
     assert json.loads((env["out"] / "shift-test" / f"{v['run_id']}.json").read_text())["shift_index"] == 1
 
 
+def test_a_harness_error_inside_one_fault_does_not_end_the_shift(env, monkeypatch):
+    real_save, calls = shiftmod.save, []
+
+    def flaky(folder, v):
+        calls.append(v["run_id"])
+        if len(calls) == 1:
+            raise OSError("disk full")
+        return real_save(folder, v)
+    monkeypatch.setattr(shiftmod, "save", flaky)
+    result, sh, said = run_shift(env, [slot(1), slot(2)])
+    assert [v["outcome"] for v in sh.verdicts] == ["HARNESS_ERROR", "NO_ACTION"]
+    assert "disk full" in sh.verdicts[0]["outcome_reason"] and sh.verdicts[0]["shift_index"] == 1
+    assert result == "INCOMPLETE" and (env["out"] / "shift-test" / "SHIFT.md").exists()
+    assert top_level_verdicts(env["out"]) == []
+
+
 def test_activity_no_verdict_saw_blocks_a_pass(env):
     env["stack"].agent = {1: "late_restart"}  # a restart after fault 1's hold, in the gap before fault 2
     result, sh, said = run_shift(env, [slot(1), slot(2, gap=60)])

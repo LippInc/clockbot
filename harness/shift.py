@@ -211,7 +211,10 @@ class Shift:
             if self.stopped:
                 self.blockers.append(self.stopped)
             for slot in self.slots:
-                v = self.void(slot, f"not run: {self.stopped}") if self.stopped else self.fault(slot)
+                try:
+                    v = self.void(slot, f"not run: {self.stopped}") if self.stopped else self.fault(slot)
+                except Exception as exc:  # reported as a harness error, never a crash that loses the shift
+                    v = self.crashed(slot, exc)
                 self.verdicts.append(v)
                 self.say(f"[{slot.index}/{len(self.slots)}] {line(v)}")
             if self.epoch:
@@ -332,16 +335,32 @@ class Shift:
     def void(self, slot: Slot, reason: str, tidy: dict | None = None, pre: dict | None = None) -> dict:
         return self.keep(runmod.void(slot.template, slot.seed, reason), slot, tidy, pre)
 
-    def keep(self, v: dict, slot: Slot, tidy: dict | None, pre: dict | None) -> dict:
-        """Tag the verdict with the shift and write its one copy. Only shift fields are added: the judge's are kept."""
+    def tag(self, v: dict, slot: Slot, tidy: dict | None) -> dict:
         v["shift_id"], v["shift_index"] = self.shift_id, slot.index
         v["shift"] = {"id": self.shift_id, "index": slot.index, "of": len(self.slots), "gap_s": slot.gap_s,
                       "back_to_back": slot.back_to_back, "tidy": tidy}
+        return v
+
+    def keep(self, v: dict, slot: Slot, tidy: dict | None, pre: dict | None) -> dict:
+        """Tag the verdict with the shift and write its one copy. Only shift fields are added: the judge's are kept."""
+        self.tag(v, slot, tidy)
         if pre is not None:
             v.setdefault("facts", {})["pre_break"] = pre
-            for note in self.hand_checks(v, pre):
-                self.notes.append(f"[{slot.index}] {note}")
+            try:
+                notes = self.hand_checks(v, pre)
+            except Exception as exc:
+                notes = [f"the hand checks could not run: {type(exc).__name__}: {exc}"[:300]]
+            self.notes += [f"[{slot.index}] {note}" for note in notes]
         save(self.folder, v)
+        return v
+
+    def crashed(self, slot: Slot, exc: Exception) -> dict:
+        reason = f"harness error in the shift: {type(exc).__name__}: {exc}"[:300]
+        v = self.tag({"run_id": f"error-{slot.template}-s{slot.seed}-{time.time_ns()}", "template": slot.template,
+                      "seed": slot.seed, "outcome": "HARNESS_ERROR", "outcome_reason": reason, "success": None,
+                      "graded": False, "alarms": [reason], "grader_hash": grader_hash()}, slot, None)
+        with contextlib.suppress(Exception):
+            save(self.folder, v)
         return v
 
     # ---- facts for a person ----------------------------------------------------------------------------------
