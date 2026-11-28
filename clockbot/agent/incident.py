@@ -693,6 +693,17 @@ class Manager:
                 answer = (f"{got[2]}\n\nFresh state:\n\n{br.render_bundle(fresh)}\n\nPropose the next fix if "
                           f"another condition still holds, or NO_ACTION if nothing more is needed.")
         except ModelUnavailable as exc:
+            if not fixes and run.reasked_handover:
+                # The model handed over, was shown a fresh customer reading once, and could not answer: its hand-over
+                # stands. The rules table alone would close this as nothing to fix and page nobody.
+                inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step,
+                                 took_over="the model's first hand-over, which goes out as it was")
+                if exc.kind in MODEL_STOPPED:
+                    inc.model_stopped = exc.kind
+                inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {run.reasked_handover}"[:400],
+                                 candidate=None, outcomes=[], impact=None, source="live")
+                return ("finish", rep.HANDOVER, f"the model handed over: {run.reasked_handover} (asked again on a "
+                                                f"fresh customer reading, it could not be reached)"[:400], SETTLE_FIRST)
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
             if exc.kind in MODEL_STOPPED:
                 inc.model_stopped = exc.kind
@@ -756,6 +767,7 @@ class Manager:
                              result=rep.BASIS_KEPT, why=why)
             prop, kept = held, "Your answer did not propose that fix again, so it went on as you first proposed it. "
         signals: list[str] = []
+        mirror = False  # set when the only reason to ask again is the hand-over's stale customer reading
         if prop.flagged:
             signals.append(f"instruction-like untrusted text on the decision path ({', '.join(prop.flagged)})")
         model_reading = f"the model ({run.model}) reads it as: {prop.reason}"
@@ -858,18 +870,27 @@ class Manager:
             impact = impact or await rules.read_impact(self.ops)
             if impact.state != "none":
                 signals.append(f"the evidence contradicts nothing to fix: customer impact is {impact.state}")
-        elif prop.kind == br.HANDOVER and table.kind == rules.NO_ACTION:
-            # The mirror case: a hand-over pages a person, while the rules table, on a reading taken now, finds no
-            # fix's condition and customers inside the SLO. The model's own readings can be older than that one (a
-            # short burst of errors that has already left the window), so it is shown the fresh one once. A second
-            # hand-over goes out as before: this asks again, it never blocks a hand-over.
-            impact = impact or await rules.read_impact(self.ops)
-            if impact.state == "none":
-                signals.append(f"a hand-over pages a person, but the rules table finds no fix's condition and "
-                               f"customers are inside the SLO on a reading taken now (client success "
-                               f"{impact.success_ratio:.3f}, checkout p95 {impact.checkout_p95_s:.2f} s); readings "
-                               f"you cite may be older")
+        elif (prop.kind == br.HANDOVER and table.kind == rules.NO_ACTION and table.outcomes
+              and all(o.state == rules.NOT_MET for o in table.outcomes)):
+            # The mirror case: a hand-over that rests on a customer reading outside the SLO, while on a reading taken
+            # now customers are inside it and the rules table rules every fix out on evidence. The cited reading can
+            # be older than the fresh one (a short burst of errors that has left the window), so the model is shown
+            # the fresh one once. Only then: a hand-over for anything else (a capture file no fix removes, a fix a
+            # limit held back, a check that could not run) goes out untouched, and a second hand-over goes out too.
+            # This asks again; it never blocks a hand-over (and when the re-ask cannot be made, the hand-over stands).
+            bad = run.cited_bad_customer_reading(prop)
+            if bad:
+                impact = impact or await rules.read_impact(self.ops)
+                if impact.state == "none":
+                    mirror = True
+                    signals.append(f"a hand-over pages a person, and the customer reading it rests on ({bad}) is "
+                                   f"outside the SLO, but on a reading taken now customers are inside it (client "
+                                   f"success {impact.success_ratio:.3f}, checkout p95 {impact.checkout_p95_s:.2f} s) "
+                                   f"and the rules table rules every fix out; the reading you cite may be older. If "
+                                   f"you hand over for something other than customers being hurt, hand over again "
+                                   f"and say why")
         if signals and run.escalate(signals):
+            run.reasked_handover = prop.reason if mirror else None
             return ("again", f"Not accepted yet. Code found: {'; '.join(signals)}. Look at the evidence again and "
                              f"propose again.")
         if table_c:
@@ -1082,7 +1103,7 @@ class Manager:
             inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step="diagnosis")
         except ModelUnavailable as exc:
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step="diagnosis",
-                             took_over="nobody: the hand-over goes out without the model's diagnosis")
+                             took_over="the hand-over goes out without the model's diagnosis")
         except br.BrainStop as exc:
             inc.audit.append("error", where="diagnosis", error=str(exc)[:300])
 

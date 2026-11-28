@@ -555,30 +555,125 @@ def _quiet_rules(ops):
                                                         "probe")]
 
 
-async def test_a_hand_over_the_rules_table_calls_nothing_to_fix_is_shown_the_fresh_reading_once(tmp_path):
-    # A short burst of errors that has left the window: the model's reading says customers hurt, the rules table's
-    # reading now says they are fine. The model hears the fresh one once and may change its answer.
-    script = Script(brain=[message(propose("HANDOVER", reason="Customers below target; a person should look.")),
-                           message(propose("NO_ACTION", reason="On the fresh reading customers are fine."))])
+def _hand_over_citing(ops, cited, quote, reason="Customers below target; a person should look."):
+    """A hand-over citing the client success reading the collector took (`cited`), after which customers read 1.0
+    again: a short burst of errors that has left the window by the time the rules table reads."""
+    ops.metrics[("client_success_ratio", None)] = cited
+
+    def build(body):
+        succ = eid(body, "metrics", "client_success_ratio")
+        ops.metrics[("client_success_ratio", None)] = 1.0
+        return [propose("HANDOVER", reason=reason, cits=[cite(succ, quote)])]
+    return turn(build)
+
+
+def _mirror(evs):
+    return [s for e in of_type(evs, "escalation") for s in e["signals"] if "a hand-over pages a person" in s]
+
+
+async def test_a_hand_over_on_a_customer_reading_that_has_since_recovered_is_shown_the_fresh_one_once(tmp_path):
+    # The reading the model cites says customers hurt (0.95), the rules table's reading now says they are fine and
+    # every fix is ruled out on evidence. The model hears the fresh reading once and may change its answer.
+    script = Script()
     clock, ops, m = live(tmp_path, script)
     _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95"),
+                     message(propose("NO_ACTION", reason="On the fresh reading customers are fine."))]
     [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
     await finish(m)
     evs = events_of(tmp_path, iid)
-    [esc] = of_type(evs, "escalation")
-    assert "a hand-over pages a person" in esc["signals"][-1] and "client success 1.000" in esc["signals"][-1]
+    [sig] = _mirror(evs)
+    assert "client success 0.950" in sig and "client success 1.000" in sig and "hand over again and say why" in sig
+    assert not script.overrun and of_type(evs, "model_unavailable") == []
+    assert script.of("brain")[-1]["body"]["model"] == SONNET  # the escalated model answered, not the rules table
     assert outcomes(evs) == [rep.NO_ACTION] and ops.pages == [] and ops.ran() == []
 
 
 async def test_a_second_hand_over_after_the_fresh_reading_still_goes_out(tmp_path):
-    script = Script(brain=[message(propose("HANDOVER", reason="A person should look.")),
-                           message(propose("HANDOVER", reason="Still a person: the probes may hurt customers."))])
+    script = Script()
     clock, ops, m = live(tmp_path, script)
     _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95"),
+                     message(propose("HANDOVER", reason="Still a person: the probes may hurt customers."))]
     [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
     await finish(m)
     evs = events_of(tmp_path, iid)
-    assert len(of_type(evs, "escalation")) == 1  # asked again once, never in a loop
+    assert len(of_type(evs, "escalation")) == 1 and len(_mirror(evs)) == 1  # asked again once, never in a loop
+    assert not script.overrun and of_type(evs, "model_unavailable") == []
+    assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
+
+
+async def test_a_hand_over_whose_re_ask_cannot_reach_the_model_still_goes_out(tmp_path):
+    # The re-ask is one more model call. When it cannot be made, the first hand-over stands: the rules table alone
+    # would close the incident as nothing to fix and page nobody.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95")]
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert len(_mirror(evs)) == 1
+    [u] = of_type(evs, "model_unavailable")
+    assert u["took_over"] != "RULES" and "hand-over" in u["took_over"]
+    assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
+
+
+async def test_a_hand_over_for_something_no_fix_covers_is_not_asked_again(tmp_path):
+    # profiler-dump: a capture file fills the log volume, no fix removes it, customers are fine. The hand-over is
+    # right (harness/truth.yaml expects a your_turn page) and rests on no customer reading outside the SLO.
+    def build(body):
+        succ = eid(body, "metrics", "client_success_ratio")
+        return [propose("HANDOVER", reason="A capture file fills the log volume and no fix in the list removes it.",
+                        cits=[cite(succ, "all=1")])]
+    script = Script(brain=[turn(build)])
+    clock, ops, m = live(tmp_path, script)
+    ops.disk_data = {"used_ratio": 0.97, "folders": {"shop-green": [{"name": "profile.hprof"}, {"name": "app.log"}],
+                                                     "shop-blue": [{"name": "app.log"}]}}
+    ops.check_rules["set_flag:log_level=info"] = [chk("flag_differs", "not_met", "log_level is info", "platform")]
+    ops.check_rules["compress_logs:shop-green"] = [chk("logs_fill_volume", "not_met", "the logs are 2% of the volume",
+                                                       "disk")]
+    [iid] = m.on_alerts([alert("ShopLogVolumeFull")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert of_type(evs, "escalation") == [] and not script.overrun
+    assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
+
+
+async def test_a_hand_over_while_a_limit_holds_a_fix_back_is_not_asked_again(tmp_path):
+    # The restart's evidence is met but the day cap holds it back. "The rules table finds no fix's condition" would
+    # be false, so the hand-over goes out untouched even though the reading it cites has since recovered.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    ops.check_rules["restart_service:shop-green"] = [chk("memory_high", "met", "shop-green memory at 91%", "prometheus"),
+                                                     chk("day_cap", "not_met", "24 changes today", "ops API")]
+    ops.metrics[("memory_ratio", "green")] = 0.91
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95",
+                                       reason="Memory keeps growing and the day's changes are used up.")]
+    [iid] = m.on_alerts([alert("ShopMemoryHigh", color="green")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert _mirror(evs) == [] and not script.overrun
+    assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
+
+
+async def test_a_hand_over_with_no_fix_left_to_check_is_not_asked_again(tmp_path):
+    # The alert resolved while the model looked, so the table checks no fix at all (its outcomes are empty) and never
+    # reads the lockdown latch: "every fix ruled out" would be vacuous (all() of nothing). The hand-over goes out.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    ops.lockdown = True
+    first = _hand_over_citing(ops, 0.95, "all=0.95", reason="The ops API is locked down; a person must unlock it.")
+
+    def resolve_then_hand_over(body):
+        m.on_alerts([alert("ShopErrorRateHigh", status="resolved")])
+        return first(body)
+    script.brain += [resolve_then_hand_over]
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert _mirror(evs) == [] and not script.overrun
     assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
 
 

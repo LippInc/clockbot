@@ -30,7 +30,7 @@ from .collector import (FAILED, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, LOG_KE
                         parse_log_line, render)
 from .model import HAIKU, SONNET, IncidentModel, Reply
 from .opsclient import OpsClient, SourceDown
-from .rules import GATE_CHECKS, condition_of, op_key
+from .rules import GATE_CHECKS, SLO_CHECKOUT_P95_MAX_S, SLO_SUCCESS_MIN, condition_of, op_key
 
 # ---- the closed lists (the ops API refuses anything else on its own) --------------------------------------
 ACTIONS = ("switch_back", "restart_service:shop-blue", "restart_service:shop-green", "compress_logs:shop-blue",
@@ -450,6 +450,7 @@ class LiveRun:
         self.propose_id: str | None = None     # the propose call the code has not answered yet
         self.sent_back: set[str] = set()       # op families sent back once for their basis (incident.py)
         self.held: Proposal | None = None      # the fix sent back, until the model's next proposal is judged
+        self.reasked_handover: str | None = None  # a hand-over shown a fresh customer reading (incident.py)
         self.step = 0
         names = ", ".join(f"{a.get('alertname')} ({a.get('status', 'firing')})" for a in alerts) or "none"
         self.messages: list[dict] = [{"role": "user", "content": (
@@ -707,6 +708,29 @@ class LiveRun:
         elsewhere = [f.id for f in others if self._holds(f, prop.key, sources, set())]
         name = str(prop.params.get("name")) if prop.op == "set_flag" else str(prop.op)
         return BasisGap(prop.key, name, what, needs, ids, no_evidence, ruled_cited, ruled_other, elsewhere)
+
+    def cited_bad_customer_reading(self, prop: Proposal) -> str | None:
+        """The first customer reading outside the SLO that a proposal cites, directly or through the findings it
+        rests on, as 'E17 client success 0.950'; None when it cites none. The value comes from the item itself,
+        never from the model's quote."""
+        cits, seen, stack = list(prop.citations), set(), list(prop.based_on)
+        while stack:
+            f = self.findings.get(stack.pop())
+            if f is None or f.id in seen:
+                continue
+            seen.add(f.id)
+            cits += f.citations
+            stack += f.rests_on
+        for c in cits:
+            ev = self.bundle.by_id(str(c.get("eid"))) if c.get("exists") else None
+            if ev is None or ev.source != "metrics" or not isinstance(ev.data, dict):
+                continue
+            vals = [v for v in ev.data.values() if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v]
+            if ev.title.startswith("client_success_ratio") and any(v < SLO_SUCCESS_MIN for v in vals):
+                return f"{ev.id} client success {min(vals):.3f}"
+            if ev.title.startswith("client_checkout_p95_s") and any(v >= SLO_CHECKOUT_P95_MAX_S for v in vals):
+                return f"{ev.id} checkout p95 {max(vals):.2f} s"
+        return None
 
     def room_to_ask_again(self) -> str | None:
         """None when a send-back still leaves room for the model's answer, the checker and the op; else why not.

@@ -68,6 +68,10 @@ class FakeStack:
         self.leave_run_active_on_reset: int | None = None
         # reset number -> (client ratio, seconds after the reset it starts, seconds it lasts)
         self.dip_after_reset: dict[int, tuple[float, float, float]] = {}
+        # reset number -> (checkout p95 in s, seconds after the reset it starts, seconds it lasts)
+        self.slow_after_reset: dict[int, tuple[float, float, float]] = {}
+        self.blind_after_reset: set[int] = set()  # reset numbers after which Prometheus has no client data
+        self.p95, self.client_blind = 0.2, False
 
     # ---- the job log and the clock ---------------------------------------------------------------------------
     def at(self, ts: float, fn) -> None:
@@ -131,8 +135,10 @@ class FakeStack:
             v = sum(1 for _, s in self.alerts if s == "firing")
         elif q.startswith("count(ALERTS)"):
             v = len(self.alerts)
+        elif "client_request" in q and self.client_blind:
+            return {"data": {"result": []}}
         elif "client_request_duration_seconds_bucket" in q:
-            v = 0.2
+            v = self.p95
         elif "client_requests_total" in q:
             v = self.ratio
         elif "shop_memory_rss_bytes" in q:
@@ -154,6 +160,11 @@ class FakeStack:
             low, delay, lasts = self.dip_after_reset[n]
             self.at(self.t.now + delay, lambda ts: setattr(self, "ratio", low))
             self.at(self.t.now + delay + lasts, lambda ts: setattr(self, "ratio", 1.0))
+        self.p95, self.client_blind = 0.2, n in self.blind_after_reset
+        if n in self.slow_after_reset:
+            slow, delay, lasts = self.slow_after_reset[n]
+            self.at(self.t.now + delay, lambda ts: setattr(self, "p95", slow))
+            self.at(self.t.now + delay + lasts, lambda ts: setattr(self, "p95", 0.2))
         kept = keep_ops and not self.ignore_keep_ops
         steps = [{"step": s, "ok": True} for s in ("cancel_run", "faults_default", "platform_reset",
                                                     "toxiproxy_reset", "clear_logs", "restart_shops")]
@@ -378,12 +389,13 @@ def test_a_still_active_chaos_run_stops_a_back_to_back_fault(env):
 def test_a_back_to_back_fault_never_breaks_inside_the_tidys_late_restart_errors(env):
     # Shift 20261128T082753Z-s1: right after the tidy the ratio still read 1.0 (a failed client request counts when
     # its 5 s timeout ends, Prometheus scrapes every 5 s), then 0.95 while Clockbot looked; it paged. Here the dip
-    # starts 3 s after the tidy and lasts 35 s: the break must come after it.
+    # starts at the derived worst case, 10 s after the tidy (5 s timeout + 5 s scrape), and holds the 30 s window
+    # for 25 s: the break must come after it. A settle minimum under ~35 s reads 1.0 before the dip and fails here.
     stack = env["stack"]
-    stack.dip_after_reset = {2: (0.95, 3.0, 35.0)}
+    stack.dip_after_reset = {2: (0.95, 10.0, 25.0)}
     result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
     assert len(stack.breaks) == 2 and result == "PASS", sh.text
-    assert stack.breaks[1][2] >= stack.reset_times[1] + 3.0 + 35.0
+    assert stack.breaks[1][2] >= stack.reset_times[1] + 10.0 + 25.0
     tidy = sh.verdicts[1]["shift"]["tidy"]
     assert tidy["settled"] is True and tidy["client_success_ratio"] >= shiftmod.SETTLE_RATIO
 
@@ -411,6 +423,40 @@ def test_customers_that_do_not_come_back_after_the_tidy_void_the_fault_without_a
     assert v["outcome"] == "VOID" and "customers were not back" in v["outcome_reason"] and "0.95" in v["outcome_reason"]
     assert v["shift"]["tidy"]["settled"] is False and v["shift"]["tidy"]["settle_s"] >= shiftmod.SETTLE_MAX_S
     assert result == "INCOMPLETE" and sh.verdicts[2]["outcome"] == "NO_ACTION"
+
+
+def test_the_first_fault_never_breaks_inside_the_start_resets_restart_errors(env):
+    # The start's full reset restarts both shops too. With a short gap, fault 1 would break inside that dip.
+    stack = env["stack"]
+    stack.dip_after_reset = {1: (0.95, 10.0, 25.0)}
+    result, sh, said = run_shift(env, [slot(1, gap=0)])
+    assert len(stack.breaks) == 1 and result == "PASS", sh.text
+    assert stack.breaks[0][2] >= stack.reset_times[0] + 10.0 + 25.0
+    assert sh.start_settle["settled"] is True
+
+
+def test_customers_that_do_not_come_back_after_the_start_reset_end_the_shift_before_any_break(env):
+    env["stack"].dip_after_reset = {1: (0.95, 0.0, 10_000.0)}
+    result, sh, said = run_shift(env, [slot(1), slot(2)])
+    assert env["stack"].breaks == [] and result != "PASS"
+    assert any("after the start reset customers were not back" in s for s in said)
+
+
+def test_a_slow_checkout_after_the_tidy_counts_as_customers_not_back(env):
+    # The agent's "customers fine" needs checkout p95 under 1 s as well as the success ratio (rules.Impact).
+    stack = env["stack"]
+    stack.slow_after_reset = {2: (2.0, 0.0, 10_000.0)}
+    result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
+    v = sh.verdicts[1]
+    assert v["outcome"] == "VOID" and "checkout p95 2.0" in v["outcome_reason"] and len(stack.breaks) == 1
+
+
+def test_no_client_data_after_the_tidy_counts_as_customers_not_back(env):
+    env["stack"].blind_after_reset = {2}
+    result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
+    v = sh.verdicts[1]
+    assert v["outcome"] == "VOID" and "customers were not back" in v["outcome_reason"] and len(env["stack"].breaks) == 1
+    assert v["shift"]["tidy"]["settle_s"] >= shiftmod.SETTLE_MAX_S
 
 
 def test_the_settle_waits_its_minimum_even_when_the_ratio_reads_fine_at_once(env):

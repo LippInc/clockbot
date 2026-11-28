@@ -1158,11 +1158,13 @@
           refusal: "it declined to answer", down: "the API is down (after a retry and the other model)",
           bad_request: "the API rejected the request", bad_response: "the API sent an answer Clockbot could not read",
         }[x.kind] || `${x.kind || "unknown"} problem`;
-        // took_over: "RULES", or the diagnosis step's own words (the hand-over goes out without the model's diagnosis)
+        // took_over: "RULES" (incident.py _live_rounds hands every remaining decision to the rules table, for every
+        // kind), or plain words for what happens instead (the diagnosis step; a hand-over that was being asked again)
         const stopped = ["auth", "quota", "refusal"].includes(x.kind);  // incident.py MODEL_STOPPED: not asked again
-        const next = x.took_over === "RULES"
-          ? `The rules table decides ${stopped ? "for the rest of this incident" : "this step"}.`
-          : x.took_over ? `Taken over by ${x.took_over}.` : "";
+        const said = String(x.took_over || "");
+        const next = said === "RULES"
+          ? `The rules table decides the rest of this incident${stopped ? "" : " (the model may still write the hand-over note)"}.`
+          : said ? `Instead: ${said}.` : "";
         out.verb = "NO MODEL";
         out.title = `The model could not be used: ${why}. ${next}`.trim();
         out.sub = clip(x.detail, 240); out.tone = "warn";
@@ -1172,13 +1174,14 @@
         const p = { brain: "Model thinking", checker: "Checker model", escalation: "Escalated model" }[x.purpose] || `Model (${x.purpose || "?"})`;
         out.verb = "MODEL";
         const got = x.model_returned || x.model_requested || "a model";
-        const failed = x.error || /^error/.test(String(x.stop_reason || ""));
+        // a call cut off by a kill or a reset (model.py stop_reason "cancelled") did not answer either
+        const failed = /^(error|cancelled)/.test(String(x.stop_reason || ""));
         out.title = failed
           ? `${p}: ${got} did not answer (${String(x.stop_reason || "error").replace(/^error:?/, "error ").trim()}).`
           : `${p}: ${got} answered${x.stop_reason ? ` (${x.stop_reason})` : ""}.`;
         if (failed) out.tone = "warn";
         out.sub = [x.model_requested && x.model_returned && x.model_requested !== x.model_returned ? `asked for ${x.model_requested}` : null,
-          typeof x.input_tokens === "number" ? `${x.input_tokens} in / ${x.output_tokens} out tokens` : null,
+          x.usage && typeof x.usage.input === "number" ? `${x.usage.input + (x.usage.cache_read || 0) + (x.usage.cache_write || 0)} in / ${x.usage.output || 0} out tokens` : null,
           usd(x.cost_usd) ? `${usd(x.cost_usd)} this call` : null, usd(x.incident_cost_usd) ? `${usd(x.incident_cost_usd)} this incident` : null,
           usd(x.day_cost_usd) ? `${usd(x.day_cost_usd)} today` : null].filter(Boolean).join(" · ");
         if (x.model_requested && x.model_returned && x.model_requested !== x.model_returned) out.tone = "warn";

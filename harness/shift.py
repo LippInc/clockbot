@@ -61,9 +61,13 @@ RUN_ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")  # a run id is a f
 # The errors reach the window late: a failed client request counts only when its 5 s timeout ends (traffic
 # CLIENT_TIMEOUT) and Prometheus scrapes every 5 s, so right after the tidy the ratio can still read 1.0. Shift
 # 20261128T082753Z-s1 read 1.0 at once and Clockbot read 0.95 twenty seconds later. So the settle always waits
-# SETTLE_MIN_S (30 s window + 5 s timeout + 5 s scrape) before it believes the ratio.
+# SETTLE_MIN_S (30 s window + 5 s timeout + 5 s scrape) before it believes the ratio. "Customers fine" is the agent's
+# own line (rules.Impact: success ratio at 0.99 and checkout p95 under 1 s), so the settle reads both. The start's
+# full reset restarts the shops too, so fault 1 gets the same settle.
 SETTLE_RATIO = 0.99
+SETTLE_P95_MAX_S = 1.0
 SETTLE_MIN_S = 40.0
+assert SETTLE_MIN_S >= 30.0 + 5.0 + 5.0, "the settle minimum must cover the 30 s window, the 5 s timeout, the 5 s scrape"
 SETTLE_MAX_S = 120.0
 SETTLE_POLL_S = 5.0
 
@@ -73,7 +77,7 @@ class Slot:
     index: int          # 1-based place in the schedule
     template: str
     seed: int           # the run seed sent to the break
-    gap_s: float        # wait after the tidy and before the pre-probe; 0 for a back-to-back fault
+    gap_s: float        # wait after the tidy's settle and before the pre-probe; 0 for a back-to-back fault
     back_to_back: bool
 
 
@@ -250,6 +254,9 @@ class Shift:
             if r.status_code != 200:
                 return f"the start reset failed: {r.status_code} {r.text[:200]}"
             self.epoch = self.ops_epoch()
+            self.start_settle = self.settle()  # the full reset restarts the shops too: fault 1 gets the settle
+            if not self.start_settle["settled"]:
+                return f"after the start reset customers were not back: {self.unsettled(self.start_settle)}"
             problems = runmod.pre_probe(self.w)
         except Exception as exc:
             return f"the start failed: {type(exc).__name__}: {exc}"[:300]
@@ -297,18 +304,26 @@ class Shift:
         return {**info, "ok": True}
 
     def settle(self) -> dict:
-        """Wait SETTLE_MIN_S after a tidy (the restart's errors reach the client window late), then until the client
-        success ratio is at SETTLE_RATIO, at most SETTLE_MAX_S in all. A back-to-back fault breaks right after."""
+        """Wait SETTLE_MIN_S after a reset (the restart's errors reach the client window late), then until customers
+        are fine again (client success ratio at SETTLE_RATIO and checkout p95 under SETTLE_P95_MAX_S), at most
+        SETTLE_MAX_S in all. An unreadable reading counts as not fine. A back-to-back fault breaks right after."""
         t0 = self.clock()
         self.sleep(SETTLE_MIN_S)
         while True:
             ratio = self.w.prom(QUERIES["client_success_ratio"])
+            p95 = self.w.prom(QUERIES["client_checkout_p95_s"])
             waited = round(self.clock() - t0, 1)
-            if ratio is not None and ratio >= SETTLE_RATIO:
-                return {"settled": True, "settle_s": waited, "client_success_ratio": ratio}
+            out = {"settle_s": waited, "client_success_ratio": ratio, "checkout_p95_s": p95}
+            if ratio is not None and ratio >= SETTLE_RATIO and p95 is not None and p95 < SETTLE_P95_MAX_S:
+                return {"settled": True, **out}
             if waited >= SETTLE_MAX_S:
-                return {"settled": False, "settle_s": waited, "client_success_ratio": ratio}
+                return {"settled": False, **out}
             self.sleep(SETTLE_POLL_S)
+
+    @staticmethod
+    def unsettled(s: dict) -> str:
+        return (f"client success ratio {s['client_success_ratio']}, checkout p95 {s['checkout_p95_s']} s after "
+                f"{s['settle_s']:g} s (the lines are {SETTLE_RATIO} and under {SETTLE_P95_MAX_S:g} s)")
 
     def final_tidy(self) -> None:
         """Revert the last fault and keep the memory, so the shift's incidents can still be read on the dashboard."""
@@ -331,9 +346,7 @@ class Shift:
                 return self.void(slot, tidy["reason"], tidy)
             tidy.update(self.settle())
             if not tidy["settled"]:
-                return self.void(slot, f"after the tidy customers were not back: client success ratio "
-                                       f"{tidy['client_success_ratio']} after {tidy['settle_s']:g} s "
-                                       f"(the line is {SETTLE_RATIO})", tidy)
+                return self.void(slot, f"after the tidy customers were not back: {self.unsettled(tidy)}", tidy)
         pre = None
         try:
             if slot.back_to_back:
@@ -486,7 +499,7 @@ def main(argv: list[str] | None = None, *, world: World | None = None, clock: Ca
     ap.add_argument("--seed", type=int, default=1, help="the schedule's random seed (default 1)")
     ap.add_argument("--faults", type=int, default=5, help="how many faults (default 5)")
     ap.add_argument("--pairs", type=int, default=1, help="how many faults break right after the one before (default 1)")
-    ap.add_argument("--gap", default="30-120", help="seconds of quiet before every other fault, LO-HI (default 30-120)")
+    ap.add_argument("--gap", default="30-120", help="seconds of quiet before every other fault, after the settle that follows each reset (40 s or more), LO-HI (default 30-120)")
     ap.add_argument("--dry-run", action="store_true", help="print the schedule and exit, touching nothing")
     try:
         a = ap.parse_args(argv)
