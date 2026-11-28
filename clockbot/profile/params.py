@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from pydantic_core import ValidationError
 
-from .schema import Action, Param, echo, rust_rx
+from .schema import PARAM_TOKEN_RE, Action, Param, echo, rust_rx
 
 
 def value_problem(name: str, spec: Param, value: object, show_value: bool = False) -> str | None:
@@ -37,6 +37,7 @@ def check_request(action: Action, params: dict) -> list[str]:
     if not isinstance(params, dict):
         return ["params must be a mapping of param name to text"]
     allowed = action.all_params()
+    in_argv = {m.group(1) for e in (action.argv or ()) if (m := PARAM_TOKEN_RE.fullmatch(e))}
     reasons: list[str] = []
     for name in params:
         if name in allowed:
@@ -55,6 +56,11 @@ def check_request(action: Action, params: dict) -> list[str]:
         problem = value_problem(name, spec, params[name])
         if problem:
             reasons.append(problem)
+        elif name in in_argv and spec.regex is not None and (params[name].startswith("-")
+                                                              or any(c in params[name] for c in ";|&$`<>()\n\r")):
+            # a backstop for any program: text that becomes an argv element may not look like an option or a shell line
+            reasons.append(f"param `{name}` is used in argv, so its value may not start with `-` or hold any of "
+                           "; | & $ ` < > ( ) or a newline")
         elif name == "replicas" and action.verb == "scale":
             lo = 1 if action.min_replicas is None else action.min_replicas
             hi = action.max_replicas

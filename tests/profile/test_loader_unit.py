@@ -1312,7 +1312,9 @@ SHELL_GOOD = [["/bin/bash", "/opt/app/scripts/rotate.sh"], ["/bin/bash", "-e", "
 
 
 @pytest.mark.parametrize("argv", SHELL_BAD, ids=lambda a: " ".join(a))
-def test_a_shell_with_a_command_flag_is_refused(tmp_path, argv):
+def test_a_shell_with_a_command_flag_is_refused(tmp_path, argv, monkeypatch):
+    import clockbot.profile.schema as schema
+    monkeypatch.setattr(schema, "_posix_host", lambda: False)  # this tests the shell rule, not the host's path rule
     reasons = refused(tmp_path, plus(run_line(argv)))
     r = [r for r in reasons if r.path.startswith("actions.x.argv")]
     assert r and "shell" in r[0].message and r[0].line == 8, [str(x) for x in reasons]
@@ -1954,3 +1956,97 @@ def test_a_log_pattern_the_engine_refuses_fails_the_load(tmp_path, kind, pattern
 @pytest.mark.parametrize("pattern", ["ERROR", "ERROR|WARN", "\\bfoo\\b", "(?i)timeout", "status=5[0-9]{2}", "a\\++", "[+]+", "^\\d{4}-\\d{2}"])
 def test_an_ordinary_log_pattern_loads_unanchored(tmp_path, pattern):
     assert load(write(tmp_path, LOG_FILE % ("log_count", pattern))).readings["web.e"].log_count == pattern
+
+
+# =====================================================================================================
+# Fix round 4 (the round 3 Opus review; amendments (z))
+# =====================================================================================================
+import clockbot.profile.schema as _schema
+
+
+# ---- M1: the shell rule is tested with the host rule out of the way; a POSIX twin keeps the host rule honest ------
+@pytest.mark.parametrize("argv", [["/bin/sh", "-c", "x"], ["/bin/bash", "-ec", "x"], ["/usr/bin/env", "bash", "-lc", "x"]],
+                         ids=lambda a: " ".join(a))
+def test_the_shell_rule_holds_on_a_posix_host_too(tmp_path, monkeypatch, argv):
+    monkeypatch.setattr(_schema, "_posix_host", lambda: True)
+    r = [r for r in refused(tmp_path, plus(run_line(argv))) if r.path.startswith("actions.x.argv")]
+    assert r and "shell" in r[0].message and r[0].line == 8
+
+
+def test_a_windows_cmd_path_is_refused_as_a_shell_on_a_windows_host(tmp_path, monkeypatch):
+    monkeypatch.setattr(_schema, "_posix_host", lambda: False)
+    r = [r for r in refused(tmp_path, plus(run_line(["C:/Windows/System32/cmd.exe", "/C", "x"]))) if r.path.startswith("actions.x.argv")]
+    assert r and "shell" in r[0].message
+
+
+# ---- M3: more one-hop runners; python3.12m; the argv backstop ------------------------------------------------------------
+@pytest.mark.parametrize("prog", ["watch", "tmux", "screen", "parallel", "find", "wsl.exe", "script", "expect", "unbuffer",
+                                  "rbash", "rsh", "awk", "gawk", "mawk", "nawk", "sed", "pypy", "pypy3", "python3.12m",
+                                  "python3m", "Perl5.38.exe"])
+def test_a_regex_param_after_the_wider_runner_list_is_refused(tmp_path, prog):
+    reasons = refused(tmp_path, plus(run_line([f"/usr/bin/{prog}", "-n", "{cmd}"], params=CMD)))
+    r = [r for r in reasons if r.path.startswith("actions.x.argv")]
+    assert r and "`{cmd}`" in r[0].message and "regex" in r[0].message, [str(x) for x in reasons]
+
+
+@pytest.fixture()
+def tool_action(tmp_path):
+    text = plus(run_line(["/opt/app/tool", "{cmd}"], params="{cmd: {regex: '^(?s:.{1,50})$', max_len: 50}}"),
+                flag_action(name="inbody", body='{a: "{flag}", b: "{value}"}'))
+    return load(write(tmp_path, text)).actions
+
+
+@pytest.mark.parametrize("value", ["-rf", "--upload-pack=x", "a; b", "a | b", "a & b", "$HOME", "a`b`", "a < b", "a > b",
+                                   "(a)", "a)", "a\nb"])
+def test_a_regex_value_used_in_argv_may_not_start_with_a_dash_or_hold_shell_characters(tool_action, value):
+    from clockbot.profile import check_request
+    r = check_request(tool_action["x"], {"cmd": value})
+    assert len(r) == 1 and "`cmd`" in r[0] and "argv" in r[0], r
+    assert value not in r[0]
+
+
+@pytest.mark.parametrize("value", ["status", "web-1", "a b c", "x=1", "a.b/c", "a-b", "100%"])
+def test_an_ordinary_regex_value_in_argv_passes_the_backstop(tool_action, value):
+    from clockbot.profile import check_request
+    assert check_request(tool_action["x"], {"cmd": value}) == []
+
+
+def test_the_backstop_does_not_apply_to_a_body_value_or_an_enum(tmp_path):
+    from clockbot.profile import check_request
+    text = plus(run_line(["/opt/app/tool", "{cmd}"], params="{cmd: {enum: ['-x', 'a;b']}}"))
+    a = load(write(tmp_path, text)).actions["x"]
+    assert check_request(a, {"cmd": "-x"}) == [] and check_request(a, {"cmd": "a;b"}) == []
+    body = load(write(tmp_path, plus(flag_action(body='{a: "{flag}", b: "{value}"}', params='{flag: {enum: [a, b]}, value: {regex: "^.{1,9}$", max_len: 9}}')))).actions["set_flag"]
+    assert check_request(body, {"flag": "a", "value": "-1; $x"}) == []
+
+
+# ---- L1: cmd and batch files never; PowerShell only with -File ----------------------------------------------------------
+@pytest.mark.parametrize("argv", [
+    ["/usr/bin/env", "cmd", "/q", "x"], ["C:/Windows/System32/cmd.exe", "/Q/C", "dir"], ["C:/Windows/System32/cmd.exe", "/cecho"],
+    ["/opt/x/run.bat"], ["/opt/x/RUN.CMD", "a"], ["/usr/bin/true", "/opt/x/run.bat"], ["/bin/cmd"],
+], ids=lambda a: " ".join(a))
+def test_cmd_and_batch_files_fail_the_load(tmp_path, monkeypatch, argv):
+    monkeypatch.setattr(_schema, "_posix_host", lambda: False)
+    r = [r for r in refused(tmp_path, plus(run_line(argv))) if r.path.startswith("actions.x.argv")]
+    assert r and ("cmd" in r[0].message or "batch" in r[0].message) and r[0].line == 8
+
+
+@pytest.mark.parametrize("argv", [
+    ["/usr/bin/pwsh", "/Command", "Get-Date"], ["/usr/bin/pwsh", "/enc", "ZQ"], ["/usr/bin/pwsh", "\u2013Command", "x"],
+    ["/usr/bin/pwsh", "--command", "x"], ["/usr/bin/pwsh", "-CommandWithArgs", "x"], ["/usr/bin/powershell.exe", "Get-Date"],
+    ["/usr/bin/pwsh", "-NoProfile"], ["/usr/bin/pwsh", "-File", "relative.ps1"], ["/usr/bin/pwsh", "-File", "/opt/../x.ps1"],
+    ["/usr/bin/pwsh", "-File"], ["/usr/bin/pwsh", "-ExecutionPolicy", "-File", "/opt/x.ps1"],
+    ["/usr/bin/pwsh", "-NoProfile", "-Command", "x", "-File", "/opt/x.ps1"], ["/usr/bin/pwsh", "-WindowStyle", "Hidden", "-File", "/opt/x.ps1"],
+], ids=lambda a: " ".join(a))
+def test_powershell_without_the_file_form_fails_the_load(tmp_path, argv):
+    r = [r for r in refused(tmp_path, plus(run_line(argv))) if r.path.startswith("actions.x.argv")]
+    assert r and "shell" in r[0].message and "-File" in r[0].message
+
+
+@pytest.mark.parametrize("argv", [
+    ["/usr/bin/pwsh", "-File", "/opt/app/x.ps1"], ["/usr/bin/pwsh", "-NoProfile", "-NonInteractive", "-File", "/opt/app/x.ps1", "a", "b"],
+    ["/usr/bin/powershell.exe", "-NoLogo", "-ExecutionPolicy", "Bypass", "-file", "/opt/app/x.ps1"],
+    ["/usr/bin/pwsh", "-NoProfile", "-File", "/opt/app/x.ps1", "-Verbose"],
+], ids=lambda a: " ".join(a))
+def test_powershell_with_the_file_form_loads(tmp_path, argv):
+    assert load(write(tmp_path, plus(run_line(argv)))).actions["x"].argv == tuple(argv)

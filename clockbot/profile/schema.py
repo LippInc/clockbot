@@ -413,39 +413,60 @@ class Http(BaseModel):
 # A `{name}` that could be a param: the one whole-token rule (the action runner uses it too). Other braces are text.
 PARAM_TOKEN_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")
 
-SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox", "cmd",
-                    "powershell", "pwsh"})
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox", "rbash",
+                    "rsh", "cmd", "powershell", "pwsh"})
 INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "deno", "bun", "rscript",
-                          "osascript"})
+                          "osascript", "awk", "gawk", "mawk", "nawk", "sed", "pypy"})
 RUNNERS = frozenset({"ssh", "su", "sudo", "doas", "runuser", "env", "xargs", "nohup", "setsid", "timeout", "nice",
-                     "ionice", "chroot", "stdbuf", "flock", "systemd-run", "docker", "podman", "kubectl", "nsenter"})
+                     "ionice", "chroot", "stdbuf", "flock", "systemd-run", "docker", "podman", "kubectl", "nsenter",
+                     "watch", "tmux", "screen", "parallel", "find", "wsl", "script", "expect", "unbuffer"})
 RUNS_TEXT = SHELLS | INTERPRETERS | RUNNERS  # a regex param after one of these would be run as a command
-
-
-def _prefixes(word: str) -> set[str]:
-    return {"-" + word[:i] for i in range(1, len(word) + 1)}
-
-
-_PWSH_FLAGS = _prefixes("command") | _prefixes("encodedcommand")
+_POWERSHELLS = ("powershell", "pwsh")
+_PS_PLAIN_OPTIONS = ("-noprofile", "-noninteractive", "-nologo")
 
 
 def argv_base(element: str) -> str:
-    """The program name of an argv element: lowercase, folder, `.exe` and a version suffix (`python3.12`) dropped."""
+    """The program name of an argv element: lowercase, folder, `.exe` and a version suffix (`python3.12`,
+    `python3.12m`) dropped."""
     base = re.split(r"[\\/]", element)[-1].lower().removesuffix(".exe")
-    return re.sub(r"[0-9]+(\.[0-9]+)*$", "", base)
+    return re.sub(r"[0-9]+(\.[0-9]+)*m?$", "", base)
 
 
-def shell_command_flag(argv: list[str]) -> tuple[str, str] | None:
-    """(shell, flag) when a shell in argv is given a command flag: a short-option cluster holding `c` (`-c`,
-    `-ec`, `-lc`), `/c`, `/k`, or a prefix of PowerShell's -Command / -EncodedCommand."""
+def _powershell_problem(rest: list[str]) -> str | None:
+    """PowerShell takes only `[-NoProfile|-NonInteractive|-NoLogo|-ExecutionPolicy <word>]... -File <absolute path>
+    [args]`; anything else (`-Command`, `-enc`, `/Command`, an en dash, a bare argument) can be a shell string."""
+    j = 0
+    while j < len(rest):
+        low = rest[j].lower()
+        if low in _PS_PLAIN_OPTIONS:
+            j += 1
+        elif low == "-executionpolicy" and j + 1 < len(rest) and re.fullmatch(r"[A-Za-z]+", rest[j + 1]):
+            j += 2
+        elif low == "-file" and j + 1 < len(rest) and is_abs_path(rest[j + 1]) and not has_dot_dot(rest[j + 1]):
+            return None
+        else:
+            break
+    return ("PowerShell is run only as `[-NoProfile|-NonInteractive|-NoLogo|-ExecutionPolicy <word>]... "
+            "-File <absolute path> [args]`")
+
+
+def shell_problem(argv: list[str]) -> str | None:
+    """Why argv would hand a string to a shell, or None. `cmd` and batch files never; PowerShell only with -File;
+    any other shell never with a command flag (a short-option cluster holding `c`: `-c`, `-ec`, `-lc`)."""
     for i, e in enumerate(argv):
         base = argv_base(e)
-        if base not in SHELLS:
-            continue
-        for x in argv[i + 1:]:
-            if (re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", x) or x.lower() in ("/c", "/k")
-                    or (base in ("powershell", "pwsh") and x.lower() in _PWSH_FLAGS)):
-                return base, x
+        if base == "cmd":
+            return "argv names `cmd`, a shell; there is no safe use of it in a setup file"
+        if e.lower().endswith((".bat", ".cmd")):
+            return "argv names a batch file (.bat or .cmd), which is a shell script"
+        if base in _POWERSHELLS:
+            problem = _powershell_problem(argv[i + 1:])
+            if problem:
+                return f"argv runs the shell `{base}` in a way that can take a shell string: {problem}"
+        elif base in SHELLS:
+            for x in argv[i + 1:]:
+                if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", x):
+                    return f"argv runs a shell with a command flag (`{base} {x}`); a shell string is refused"
     return None
 
 
@@ -639,9 +660,9 @@ class Action(BaseModel):
                 raise ValueError(
                     f"argv[{i}] holds the shell character `{bad.strip() or 'newline'}`; argv is run without a "
                     "shell, so a shell string is refused (one list element per argument)")
-        hit = shell_command_flag(v)
-        if hit is not None:
-            raise ValueError(f"argv runs a shell with a command flag (`{hit[0]} {hit[1]}`); a shell string is refused")
+        problem = shell_problem(v)
+        if problem is not None:
+            raise ValueError(problem)
         return v
 
     @model_validator(mode="after")
