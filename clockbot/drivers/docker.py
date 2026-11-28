@@ -40,7 +40,7 @@ LOG_TIMEOUT_S = 10.0              # one logs read, whole: the status line, every
 # `resolve(service, verb="restart")` takes a container in one of these states; any other state is refused by name, with why
 RESTARTABLE_STATES = ("running", "exited")
 REFUSED_STATES = {
-    "paused": "it is paused: unpause it first (Clockbot never unpauses a container)",
+    "paused": "unpause it first (Clockbot never unpauses a container)",
     "created": "it was created and never started, so there is nothing that crashed to restart",
     "dead": "Docker marks it dead (it cannot be restarted, only removed)",
     "removing": "Docker is removing it",

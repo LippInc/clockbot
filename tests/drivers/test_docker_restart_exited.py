@@ -108,7 +108,7 @@ async def test_a_container_in_any_other_state_is_refused_naming_the_state(env, s
 
 async def test_a_paused_container_is_refused_unpause_it_first(env):
     crashed(env, status="paused", Paused=True)
-    with pytest.raises(DriverError, match=r"is paused, so it is not restarted: it is paused: unpause it first"):
+    with pytest.raises(DriverError, match=r"is paused, so it is not restarted: unpause it first"):
         await env.driver.resolve(env.web, verb="restart")
 
 
