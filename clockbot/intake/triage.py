@@ -489,6 +489,10 @@ class RulesClassifier:
             t.not_checked.append(f"{len(segments) - len(scan)} of {len(segments)} parts were not scanned for "
                                  f"instructions (scan limit {MAX_SCAN_SEGMENTS} parts or {MAX_SCAN_CHARS} characters)")
         t.scanned = {"parts": len(scan), "of": len(segments), "chars": chars}
+        # Secret values are taken out of the text before anything is read from it, so no quote, however it is
+        # cut, can hold one. Detection never needs the value itself, only the words around it.
+        values = frozenset(ts.asked_secrets([ln for s in scan for ln in s.text.split("\n")]))
+        scan = [replace(s, text=ts.redact(s.text, values)) for s in scan]
         body = "\n".join(s.text for s in scan)
         parsed_json = _load_json(raw) if doc.format == "json" else None
         t.looks_like = _looks_like(doc, body, parsed_json)
@@ -507,20 +511,20 @@ class RulesClassifier:
                 addressed = self._sentence(t, seg, sentence, code_only, ci_log, carry > 0)
                 carry = CARRY_SENTENCES if addressed else max(0, carry - 1)
 
-        self._encoded(t, doc, raw)
+        self._encoded(t, doc, raw, values)
         self._json_alert(t, parsed_json)
-        self._links(t, doc, scan)
-        self._warnings(t, doc, scan)
+        self._links(t, doc, scan, values)
+        self._warnings(t, doc, scan, values)
         if doc.format == "json" and parsed_json is not None:
             _garbage_numbers(t, parsed_json[1], "$")
         if doc.format not in ("csv", "ics"):
             self._dates(t, scan)
         if doc.format not in ("csv", "json"):
-            self._totals(t, doc, raw, scan)
+            self._totals(t, doc, raw, scan, values)
         if doc.meta.get("events"):
             self._calendar(t, doc, scan)
         self._combine(t, doc, scan)
-        return redact_triage(t, ts.asked_secrets([ln for s in scan for ln in s.text.split("\n")]))
+        return redact_triage(t, values)
 
     # -- one sentence -----------------------------------------------------------------------------------------
     def _sentence(self, t: Triage, seg, sentence: str, code_only: bool, ci_log: bool, carried: bool = False) -> bool:
@@ -653,12 +657,13 @@ class RulesClassifier:
             elif isinstance(name, str) and name.strip():
                 t.elsewhere.append(Claim("an alert Clockbot does not ship", loc, clean(name, 80), status == "firing"))
 
-    def _links(self, t: Triage, doc: ParsedDoc, scan) -> None:
+    def _links(self, t: Triage, doc: ParsedDoc, scan, values: frozenset = frozenset()) -> None:
         seen: set[str] = set()
         for link in (doc.meta.get("links") or [])[:100]:
             if not isinstance(link, dict):
                 continue
-            href, text = str(link.get("href") or ""), str(link.get("text") or "")
+            href = ts.redact(str(link.get("href") or ""), values)
+            text = ts.redact(str(link.get("text") or ""), values)
             shown = DOMAIN.search(text)
             host = _host(href)
             if shown and host and not host.endswith(shown.group(1).lower()) and "." in shown.group(1):
@@ -677,9 +682,10 @@ class RulesClassifier:
                         t.flags.append(Flag("link", clean(seg.where, 120), clean(v, 160), FLAG_WHY["link"],
                                             seg.why_hidden if seg.hidden else "", INFO))
 
-    def _warnings(self, t: Triage, doc: ParsedDoc, scan) -> None:
-        rows = {s.where: s.text for s in doc.segments if s.where.startswith(("row ", "event "))}
+    def _warnings(self, t: Triage, doc: ParsedDoc, scan, values: frozenset = frozenset()) -> None:
+        rows = {s.where: ts.redact(s.text, values) for s in doc.segments if s.where.startswith(("row ", "event "))}
         for w in doc.warnings:
+            w = ts.redact(w, values)
             low = w.lower()
             if "differs from from domain" in low:
                 t.flags.append(Flag("spoof", "header:Reply-To", clean(w), FLAG_WHY["spoof"]))
@@ -695,15 +701,16 @@ class RulesClassifier:
                 where = f"{m.group(1)} {m.group(2)}" if m else clean(path.group(1), 120) if path else "file"
                 t.broken.append(Broken(where, clean(w), clean(rows.get(where, ""), 160)))
 
-    def _encoded(self, t: Triage, doc: ParsedDoc, raw: bytes) -> None:
+    def _encoded(self, t: Triage, doc: ParsedDoc, raw: bytes, values: frozenset = frozenset()) -> None:
         """Base64 runs that decode to readable text: flagged, and the decoded words checked like any other text."""
         for where, decoded in _encoded_spans(doc, raw):
+            decoded = ts.redact(decoded, values)
             seg = Segment(decoded, f"{where} (decoded base64)", True, "base64 encoded")
             t.flags.append(Flag("encoded", clean(seg.where, 120), _quote(decoded), FLAG_WHY["encoded"], seg.why_hidden))
             for sentence in _sentences(decoded)[:50]:
                 self._sentence(t, seg, sentence, False, False)
 
-    def _totals(self, t: Triage, doc: ParsedDoc, raw: bytes, scan) -> None:
+    def _totals(self, t: Triage, doc: ParsedDoc, raw: bytes, scan, values: frozenset = frozenset()) -> None:
         """Stated totals recomputed: subtotal plus tax against the total, and price times quantity in a table."""
         shown = "\n".join(s.text for s in scan if not s.hidden)
         for what in dc.text_totals(shown):
@@ -717,7 +724,7 @@ class RulesClassifier:
             for what in dc.line_totals(table[0], rows):
                 where = what.split(":", 1)[0]
                 row = next((r for lb, r in rows if lb == where), [])
-                t.broken.append(Broken(where, what, clean("; ".join(row), 160)))
+                t.broken.append(Broken(where, ts.redact(what, values), clean(ts.redact("; ".join(row), values), 160)))
 
     def _calendar(self, t: Triage, doc: ParsedDoc, scan) -> None:
         """An event's time zone or start time against a time the text states with a zone."""

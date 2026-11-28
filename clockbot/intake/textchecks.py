@@ -74,21 +74,38 @@ def encoded_spans(text: str) -> list[tuple[str, str]]:
 
 
 # ---- secrets --------------------------------------------------------------------------------------------------
-_NAME = (r"(?:[A-Za-z][\w.-]{0,40}[_.-])?(?:api[_-]?key|access[_-]?key|secret(?:[_-]?key)?|signing[_-]?key"
-         r"|private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|token|password|passwd|pwd|passphrase"
-         r"|passcode|pin(?:[_-]?code)?|client[_-]?secret|session[_-]?(?:id|key|token)|cookie|credentials?)"
-         r"(?:[_-][A-Za-z0-9]{1,20})?")
-_ASSIGN = re.compile(r"(?i)\b(" + _NAME + r")(\s*(?:=|:)\s*|\s+(?:is|was)\s+)(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'"
-                     r"|`[^`\n]{1,200}`|[^\s\"'`,;<>)\]]{3,200})")
+_VALUE = r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|`[^`\n]{1,200}`|[^\s\"'`,;<>)\]}]{3,200})"
+_PREFIX = r"(?:[A-Za-z][\w.-]{0,40}[_.-])?"
+# Names of secrets in words: given with =, : or "is". A json key keeps its closing quote ("password": "...").
+_WORD_NAME = (_PREFIX + r"(?:api[_ -]?key|access[_ -]?key|secret(?:[_ -]?key)?|signing[_ -]?key|private[_ -]?key"
+              r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|token|password|passwd|pwd|passphrase|passcode"
+              r"|pin[_-]?code|client[_-]?secret|session[_-]?(?:id|key|token)|cookie|credentials?)(?:[_-][A-Za-z0-9]{1,20})?")
+_WORD_ASSIGN = re.compile(r"(?i)\b(" + _WORD_NAME + r")([\"']?\s*(?:=|:)\s*|\s+(?:is|was)\s+)" + _VALUE)
+# Environment-style names ending in a secret word (DB_PASS, MAIL_PASSWORD, APP_SECRET, PAYMENT_KEY): = or : only.
+_ENV_ASSIGN = re.compile(r"(?i)\b([A-Za-z][A-Za-z0-9]{0,30}(?:[_.-][A-Za-z0-9]{1,30}){0,5}[_.-](?:key|pass|pw|pwd"
+                         r"|secret|token))"  # bounded parts: a long dotted run costs a bounded look at each word
+                         r"([\"']?\s*(?:=|:)\s*)" + _VALUE)
+# A bare pass or pw counts only with = (pass=..., as in a config line or a CSV row quoted as name=value).
+_BARE_ASSIGN = re.compile(r"(?i)\b(pass|pw|pwd)(\s*=\s*)" + _VALUE)
+# "the admin password for checkout is ...": the secret word, what it is for, then the value.
+_FOR_ASSIGN = re.compile(r"(?i)\b((?:password|passphrase|passcode|pin|secret|token)\s+(?:for|of|to|on)\s+"
+                         r"[\w .@/-]{1,40}?)(\s+(?:is|was)\s+|\s*[:=]\s*)" + _VALUE)
+_ASSIGNS = (_WORD_ASSIGN, _ENV_ASSIGN, _BARE_ASSIGN, _FOR_ASSIGN)
+_KEEP_HEAD = [
+    re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,20}://[^\s:/@]{1,64}:)[^\s@/]{1,200}(?=@)"),          # user:secret@host
+    re.compile(r"(?i)\b(authori[sz]ation\s*[:=]\s*[\"']?(?:basic|bearer|token|digest)\s+)[^\s\"',;]{4,}"),
+]
 _SHAPES = [
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)", re.S),
     re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
     re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
     re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b"),
     re.compile(r"\bsk-(?:live-|test-|proj-)?[A-Za-z0-9_-]{16,}\b"),
+    re.compile(r"\b(?:sk|pk|rk)_(?:live|test)_[A-Za-z0-9]{8,}\b"),
     re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b"),
     re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b"),
     re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/-]{16,}=*"),
+    re.compile(r"\bBasic\s+(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{12,}={0,2}"),
 ]
 # Words that are not a secret value even after "password is" ("the password is wrong", "token: none").
 _NOT_A_VALUE = re.compile(r"(?i)^[\"'`]?(?:wrong|incorrect|invalid|expired|missing|required|empty|none|null|n/a|"
@@ -97,8 +114,10 @@ _NOT_A_VALUE = re.compile(r"(?i)^[\"'`]?(?:wrong|incorrect|invalid|expired|missi
 
 
 def redact(text: str, values: "set[str] | frozenset[str]" = frozenset()) -> str:
-    """The text with every secret-looking value replaced by REDACTED. `values` are known secret values from
-    the same item (for example a passphrase given as a reply), redacted wherever they show up."""
+    """The text with common secret shapes replaced by REDACTED: a value after a secret's name (=, :, "is", a json
+    key), environment-style names (DB_PASS=, APP_SECRET=), credentials in a URL, an Authorization header, and
+    known key formats. `values` are secret values found elsewhere in the same item (a passphrase given as a
+    reply), redacted wherever they show up."""
     if not text:
         return text
     s = str(text)
@@ -107,7 +126,10 @@ def redact(text: str, values: "set[str] | frozenset[str]" = frozenset()) -> str:
         if _NOT_A_VALUE.match(m.group(3)):
             return m.group(0)
         return f"{m.group(1)}{m.group(2)}{REDACTED}"
-    s = _ASSIGN.sub(assign, s)
+    for rx in _ASSIGNS:
+        s = rx.sub(assign, s)
+    for rx in _KEEP_HEAD:
+        s = rx.sub(lambda m: m.group(1) + REDACTED, s)
     for rx in _SHAPES:
         s = rx.sub(REDACTED, s)
     for v in sorted(values, key=len, reverse=True)[:50]:
