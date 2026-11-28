@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import select
 import threading
 import time
 from dataclasses import dataclass
@@ -41,6 +42,7 @@ HTTP_TIMEOUT_S = 10.0
 DEFAULT_TIMEOUT_S = 60.0
 TERM_GRACE_S = 2.0
 _POLL_S = 0.02
+_PUMP_POLL_MS = 50  # how often a reader that is told to stop notices it
 
 
 @dataclass(frozen=True)
@@ -91,21 +93,47 @@ def _echo_forms(url: str) -> tuple[str, ...]:
 
 
 class _Pump(threading.Thread):
-    """Reads the child's pipe to its end, keeping the first bytes only."""
+    """Reads the child's pipe to its end, keeping the first bytes only, and closes the pipe when it stops.
+
+    It stops at the end of the pipe, or when `done` is set. On POSIX it polls the pipe, so a member that left the
+    group (setsid) and still holds the pipe's write end cannot keep this thread blocked in a read, or the pipe's
+    read end open, after the step is over. On Windows the job object ends every member when the step ends (the
+    pipe then reaches its end), so a plain blocking read is enough."""
 
     def __init__(self, stream):
         super().__init__(daemon=True)
         self.stream, self.buf, self.seen = stream, bytearray(), 0
+        self.done = threading.Event()
+
+    def _keep(self, chunk: bytes) -> None:
+        self.seen += len(chunk)
+        room = _READ_CAP - len(self.buf)
+        if room > 0:
+            self.buf += chunk[:room]
 
     def run(self) -> None:
         try:
-            while chunk := self.stream.read1(4096):
-                self.seen += len(chunk)
-                room = _READ_CAP - len(self.buf)
-                if room > 0:
-                    self.buf += chunk[:room]
+            if _group.WINDOWS:
+                while chunk := self.stream.read1(4096):
+                    self._keep(chunk)
+            else:
+                fd = self.stream.fileno()
+                poller = select.poll()
+                poller.register(fd, select.POLLIN)
+                while not self.done.is_set():
+                    if not poller.poll(_PUMP_POLL_MS):
+                        continue
+                    chunk = os.read(fd, 4096)  # readable or at its end: this does not block
+                    if not chunk:
+                        break
+                    self._keep(chunk)
         except (OSError, ValueError):
             pass
+        finally:
+            try:
+                self.stream.close()
+            except (OSError, ValueError):
+                pass
 
 
 class ActionRunner:
@@ -232,7 +260,11 @@ class ActionRunner:
             await self._stop_shielded(group)
             raise
         finally:
+            pump.done.set()  # a reader still waiting on a pipe that a member outside the group holds gives up now
             group.close()
+        end = time.monotonic() + 0.5
+        while pump.is_alive() and time.monotonic() < end:  # it closes the pipe as it stops
+            await asyncio.sleep(_POLL_S)
         code = group.proc.returncode
         output, truncated = _clip(bytes(pump.buf), pump.seen)
         outcome = "timeout" if timed_out else ("ok" if code == 0 else "failed")
