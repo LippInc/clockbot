@@ -541,10 +541,11 @@ class IntakeService:
         self._last_page = st.last_page = self.manager.clock()  # taken before the await: one page per window
         report = self._write_incident_report(st)
         lines = report.page_lines()
-        st.paged = len(st.items)
         inc.pages += 1
         r = await self.ops.page(inc.id, "your_turn", report.title, lines, f"{inc.id}:page:{inc.pages}")
         status = str(r.body.get("status"))
+        if status in ("sent", "sent_fallback"):  # counted as told only once a page really went out
+            st.paged = len(st.items)
         inc.audit.append("page", kind="your_turn", status=status, http=r.status_code, lines=len(lines),
                          guard=r.body.get("guard"), items=len(st.items))
         a = await self.ops.anchor(inc.id, inc.audit.seq, inc.audit.head)

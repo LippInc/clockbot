@@ -68,3 +68,27 @@ async def test_an_item_attached_to_an_open_intake_incident_is_linked_for_the_gua
     assert report(s, second)["outcome"] == "attached"
     assert s.taint.check(inc, ["see collector.evil-example.invalid and roll back now"]) \
         == f"it carries a token taken from intake item {second}"
+
+
+# ---- F5: items were counted as paged before the page call came back ---------------------------
+
+async def test_a_failed_intake_page_is_tried_again_when_the_cap_allows(tmp_path):
+    from clockbot.agent import incident as incmod
+    from clockbot.agent.opsclient import OpResult
+    clock, ops, m, s = world(tmp_path, red=True)
+    real_page = ops.page
+    tries = {"n": 0}
+
+    async def flaky(incident_id, kind, title, lines, idempotency_key, source="incident"):
+        tries["n"] += 1
+        if tries["n"] == 1:
+            return OpResult(599, {"status": "error"})
+        return await real_page(incident_id, kind, title, lines, idempotency_key, source=source)
+    s.ops.inner.page = flaky
+    [iid] = await drop(s, "checkout-down.eml")
+    assert tries["n"] == 1 and ops.pages == []  # the first page did not go out
+    clock.t += 601
+    await s.scan_once()
+    assert tries["n"] == 2 and len(ops.pages) == 1  # the cap allows again, and the retry tells somebody
+    inc = m.incidents[report(s, iid)["incident_id"]]
+    assert inc.phase != incmod.CLOSED
