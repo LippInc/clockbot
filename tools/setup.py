@@ -23,6 +23,29 @@ GENERATED = [
     "ALERT_WEBHOOK_TOKEN",     # Alertmanager's bearer token to the ops API
 ]
 
+# The Docker install (deploy/docker/compose.yml) uses three of those and two folders. The platform keys, the harness
+# key and the sandbox's other folders belong to the sandbox only.
+INSTALL_GENERATED = ["AGENT_KEY", "CLOCKBOT_APPROVAL_TOKEN", "ALERT_WEBHOOK_TOKEN"]
+INSTALL_DIRS = {"runs": 0o777,    # the agent (uid 10001) writes its traces here
+                "intake": 0o755}  # the agent only reads it (mounted :ro); the owner drops files in
+INSTALL_ENV = Path("deploy") / "docker" / ".env"
+MODE_MARKER = ("# CLOCKBOT_MODE follows ANTHROPIC_API_KEY: tools/setup.py keeps it in step every time it runs. "
+               "Delete this line to set CLOCKBOT_MODE yourself.")
+
+
+def default_path(install: bool) -> Path:
+    root = Path(__file__).resolve().parent.parent
+    return root / INSTALL_ENV if install else root / ".env"
+
+
+def is_install_folder(folder: Path) -> bool:
+    """The folder holds the Docker install's compose.yml (the one with the `proxyconf` service)."""
+    try:
+        with open(folder / "compose.yml", "rb") as f:
+            return b"proxyconf" in f.read(200_000)
+    except OSError:
+        return False
+
 
 def read_env(path: Path) -> dict[str, str]:
     values: dict[str, str] = {}
@@ -36,6 +59,8 @@ def read_env(path: Path) -> dict[str, str]:
 
 USAGE = """usage: python tools/setup.py                      write the stack's keys into ./.env (kept if already there)
        python tools/setup.py <path>.env            the same, into that .env file
+       python tools/setup.py <path>.env --install  only the Docker install's keys and folders (no path: deploy/docker/.env);
+                                                   also chosen when <path>.env sits beside the install's compose.yml
        python tools/setup.py init [--app <project>] [--out <path>] [--force]
                                                    read the Docker Compose app running here, draft clockbot.yaml
        python tools/setup.py check [file]          prove a setup file loads, list its alert rules and action modes
@@ -65,13 +90,62 @@ def main(argv: list[str]) -> int:
             return allow.main(argv[2:])
         from clockbot.setup import check
         return check.main(argv[2:])
+    install = "--install" in argv[1:]
+    argv = [a for a in argv if a != "--install"]
     if len(argv) > 2 or (len(argv) == 2 and not _is_env_path(argv[1])):
         bad = argv[2] if len(argv) > 2 and _is_env_path(argv[1]) else argv[1]  # the extra one, not the good .env path
         shown = bad if len(bad) <= 60 and bad.isprintable() else "(that argument)"
         print(f"setup.py: unknown argument {shown!r}: it is not a command (init, check, allow) and not the path of an .env "
               "file; nothing was written\n" + USAGE, file=sys.stderr)
         return 2
-    path = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent / ".env"
+    path = Path(argv[1]) if len(argv) > 1 else default_path(install)
+    if install and len(argv) == 1:
+        path.parent.mkdir(parents=True, exist_ok=True)       # the default path names the install's own folder
+    return write_env(path, install or is_install_folder(path.resolve().parent))
+
+
+def write_install_env(path: Path) -> int:
+    """The Docker install's .env: its three generated keys, an empty ANTHROPIC_API_KEY, a CLOCKBOT_MODE that follows the
+    key, and the two folders its compose file mounts. An owner's own CLOCKBOT_MODE line is never rewritten."""
+    values = read_env(path)
+    lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    added = []
+    for key in INSTALL_GENERATED:
+        if key not in values:
+            lines.append(f"{key}={secrets.token_urlsafe(24)}")
+            added.append(key)
+    if "ANTHROPIC_API_KEY" not in values:
+        lines.append("ANTHROPIC_API_KEY=")
+        added.append("ANTHROPIC_API_KEY (empty: RULES mode)")
+        values["ANTHROPIC_API_KEY"] = ""
+    mode = "LIVE" if values["ANTHROPIC_API_KEY"].strip("\"' ") else "RULES"
+    at = next((i for i, ln in enumerate(lines) if not ln.lstrip().startswith("#")
+               and ln.partition("=")[0].strip() == "CLOCKBOT_MODE" and "=" in ln), None)
+    if at is None:
+        lines += [MODE_MARKER, f"CLOCKBOT_MODE={mode}"]
+        added.append(f"CLOCKBOT_MODE={mode} (follows ANTHROPIC_API_KEY)")
+    elif at > 0 and lines[at - 1] == MODE_MARKER:        # a line this tool wrote: it keeps it in step with the key
+        was = lines[at].partition("=")[2].strip()
+        if was != mode:
+            lines[at] = f"CLOCKBOT_MODE={mode}"
+            added.append(f"CLOCKBOT_MODE {was} -> {mode} (follows ANTHROPIC_API_KEY)")
+    if added or not path.exists():
+        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
+    for name, bits in INSTALL_DIRS.items():
+        d = path.parent / name
+        d.mkdir(parents=True, exist_ok=True)
+        d.chmod(bits)
+    print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
+    print(f"Next: echo APP_NETWORK=<your app's network> >> {path}      (docker network ls lists the networks)")
+    print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
+          "CLOCKBOT_MODE then follows it.")
+    return 0
+
+
+def write_env(path: Path, install: bool) -> int:
+    if install:
+        return write_install_env(path)
     values = read_env(path)
     added = []
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []

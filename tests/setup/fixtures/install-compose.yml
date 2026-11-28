@@ -1,0 +1,188 @@
+# Clockbot beside a Docker Compose app you already run. Read deploy/docker/README.md for the commands.
+#
+#   docker compose -f deploy/docker/compose.yml up -d --build      # from the repository's root; APP_NETWORK in .env
+#
+# What joins what:
+#   app      YOUR app's Compose network (external: it must already exist). Only the ops API joins it, so it can read
+#            your health URLs and receive your alerts. Nothing else of Clockbot is on it. A request from it gets
+#            /health and the alert routes only (CLOCKBOT_OPS_TRUSTED_ALIAS below).
+#   opsnet   internal. The ops API, the agent, the dashboard, oncall and the egress proxy talk here.
+#   dockops  internal. The ops API and the Docker socket proxy, nobody else.
+#   front    the dashboard's published port (127.0.0.1 only).
+#   egressnet the egress proxy's way out; the agent has no route but through it, and it allows api.anthropic.com:443.
+#
+# The Docker socket is mounted into the socket proxy only (read-only, which does not stop a POST: the rule is the
+# boundary). The proxy's rule is rendered from YOUR setup file
+# by `proxyconf` each time the stack starts (clockbot.drivers.dockguard): only the declared containers, only the
+# declared verbs. If the file does not render, nothing else starts.
+#
+# Files (all relative to this folder; set CLOCKBOT_FILE to use another path). The single-file mounts say
+# create_host_path: false, so a missing file stops the start instead of leaving a root-owned directory in its place.
+#   clockbot.yaml  your setup file (python tools/setup.py init --out deploy/docker/clockbot.yaml). Read-only into
+#                  opsapi and proxyconf; the agent reads it through GET /v1/profile, never from disk.
+#   .env           keys (python tools/setup.py deploy/docker/.env). Compose reads it for the ${...} below.
+#   ops.env        optional: extra variables for the ops API only, the ones your setup file names (a page's url_env,
+#                  an alert source's secret_env, VERCEL_TOKEN, ...). Never reaches the agent.
+name: clockbot-install
+
+# One image for every Python service. Only opsapi builds it (no profile, so a plain `up` always does); the rest never
+# pull it (tests/test_compose_build.py explains why). The tag is not the sandbox's, so both can live on one machine.
+x-py: &py
+  image: clockbot-install:local
+  pull_policy: never
+  restart: unless-stopped
+  read_only: true
+  tmpfs: [/tmp]
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: [ALL]
+
+x-health-http: &health
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 5s
+
+services:
+  # ---- the socket proxy's rule, rendered from your setup file; a render failure stops the stack ----
+  # Runs as root only to write into a fresh named volume (owned by root); it has no capability, no network and a
+  # read-only root, and reads your file read-only.
+  proxyconf:
+    <<: *py
+    restart: "no"
+    user: "0:0"
+    network_mode: none
+    command:
+      - sh
+      - -c
+      - rm -f /rules/rendered.cfg && python -m clockbot.drivers.dockguard /etc/clockbot/clockbot.yaml > /rules/rendered.cfg.new && mv /rules/rendered.cfg.new /rules/rendered.cfg
+    volumes:
+      - rules:/rules
+      - {type: bind, source: "${CLOCKBOT_FILE:-./clockbot.yaml}", target: /etc/clockbot/clockbot.yaml, read_only: true,
+         bind: {create_host_path: false}}
+
+  sockproxy:
+    image: tecnativa/docker-socket-proxy:v0.4.1
+    restart: unless-stopped
+    entrypoint: ["haproxy", "-f", "/rules/rendered.cfg"]
+    # The haproxy rule is the only boundary on the socket (a read-only mount does not stop a POST through it), so
+    # the proxy itself runs with nothing more: read-only root, no capability, no privilege gain.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    volumes:
+      - {type: bind, source: "${DOCKER_SOCKET:-/var/run/docker.sock}", target: /var/run/docker.sock, read_only: true,
+         bind: {create_host_path: false}}
+      - rules:/rules:ro
+    networks: [dockops]
+    depends_on:
+      proxyconf: {condition: service_completed_successfully}
+
+  # ---- Clockbot ----
+  opsapi:
+    <<: *py
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+      target: product      # Clockbot alone: the sandbox's world and the grader (sandbox/, harness/) are not in it
+    command: ["python", "-m", "clockbot.opsapi"]
+    init: true  # a reaper for grandchildren a killed job leaves behind
+    env_file:
+      - path: ${CLOCKBOT_OPS_ENV:-./ops.env}
+        required: false
+    environment:
+      CLOCKBOT_PROFILE: /etc/clockbot/clockbot.yaml
+      AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py deploy/docker/.env}"
+      APPROVAL_TOKEN: "${CLOCKBOT_APPROVAL_TOKEN:-}"
+      ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:-}"
+      RUNBOOK_DIR: /app/runbooks
+      DOCKER_URL: http://sockproxy:2375
+      # From your app's network only /health and alert intake answer; everything else only on opsnet, where this
+      # alias exists (clockbot/opsapi/origin.py). The ops API stops at start if the alias does not resolve.
+      CLOCKBOT_OPS_TRUSTED_ALIAS: opsapi-ops
+    volumes:
+      - opsdata:/data
+      - {type: bind, source: "${CLOCKBOT_FILE:-./clockbot.yaml}", target: /etc/clockbot/clockbot.yaml, read_only: true,
+         bind: {create_host_path: false}}
+    networks:
+      opsnet: {aliases: [opsapi-ops]}
+      app: {}
+      dockops: {}
+    depends_on:
+      sockproxy: {condition: service_started}
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7000/health', timeout=2)"]
+
+  # ---- the agent: only on the internal ops network; its one way out is the egress proxy ----
+  agent:
+    <<: *py
+    command: ["python", "-m", "clockbot.agent"]
+    environment:
+      AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py deploy/docker/.env}"
+      OPS_URL: http://opsapi:7000
+      RUNS_DIR: /data/runs
+      RUNBOOK_DIR: /app/runbooks
+      CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"  # tools/setup.py sets LIVE when ANTHROPIC_API_KEY is present
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      CLOCKBOT_INCIDENT_USD: "${CLOCKBOT_INCIDENT_USD:-}"  # model spend caps in dollars; unset = $0.25 per incident, $2 per UTC day
+      CLOCKBOT_DAY_USD: "${CLOCKBOT_DAY_USD:-}"
+      HTTPS_PROXY: http://egress:3128
+      NO_PROXY: opsapi,localhost
+      INTAKE_DIR: /data/intake
+    # Files dropped into ./intake are read once each, read-only: the agent can never change or delete them.
+    volumes: ["./runs:/data/runs", "./intake:/data/intake:ro"]
+    networks: [opsnet]
+    depends_on: [opsapi, egress]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7100/health', timeout=2)"]
+
+  # ---- the dashboard: holds no key and no token; reads the ops API and the agent, relays kill and decisions ----
+  dashboard:
+    <<: *py
+    command: ["python", "-m", "clockbot.dashboard"]
+    environment:
+      OPS_URL: http://opsapi:7000
+      AGENT_URL: http://agent:7100
+    networks: [front, opsnet]
+    ports: ["127.0.0.1:${CLOCKBOT_DASHBOARD_PORT:-8080}:8080"]
+    depends_on: [opsapi, agent]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health', timeout=2)"]
+
+  # ---- oncall, the human's command line: `docker compose -f deploy/docker/compose.yml run --rm oncall <command>`. No key, no token; runs read-only ----
+  oncall:
+    <<: *py
+    profiles: ["tools"]
+    restart: "no"
+    entrypoint: ["python", "-m", "clockbot.oncall"]
+    command: ["--help"]
+    environment:
+      OPS_URL: http://opsapi:7000
+      AGENT_URL: http://agent:7100
+      RUNS_DIR: /data/runs
+    volumes: ["./runs:/data/runs:ro"]
+    networks: [opsnet]
+
+  egress:
+    <<: *py
+    command: ["python", "-m", "clockbot.egress"]
+    environment: {EGRESS_ALLOW: "api.anthropic.com:443"}
+    networks: [opsnet, egressnet]
+
+networks:
+  # YOUR app's network, which already exists. `docker network ls` lists it; Compose names it <project>_default.
+  app:
+    external: true
+    name: "${APP_NETWORK:?set APP_NETWORK to your app's Compose network, e.g. myapp_default}"
+  front: {}
+  egressnet: {}
+  # internal, and the host holds no address on them (inhibit_ipv4): otherwise Docker gives the bridge's gateway
+  # address to the host, and the agent could reach any host process that listens on all interfaces
+  opsnet: {internal: true, driver_opts: {com.docker.network.bridge.inhibit_ipv4: "true"}}
+  dockops: {internal: true, driver_opts: {com.docker.network.bridge.inhibit_ipv4: "true"}}
+
+volumes:
+  rules: {}
+  opsdata: {}
