@@ -587,9 +587,9 @@ def test_clock_step_back_forgets_the_old_era_arm_limit():
     crash(f, T0, T0 - 1.0)  # counted, takes the arm limit at T0
     f.tick(T0 + 30.0, up=1)  # the hold-off ends
     back = T0 + 40.0 - 3600.0
-    f.tick(back, up=1)  # step back; the app is healthy, the fresh watch-start ends
+    f.tick(back, up=1, last_change_at=back - 900.0)  # step back; healthy, the watch-start ends
     f.tick(back + 5.0, up=0)
-    crash(f, back + 40.0, back + 39.0)  # in the new era: the old limit must not refuse it
+    crash(f, back + 40.0, back + 39.0)  # a start older than the pre-step value, in the new era
     assert f.t.blocks("ServiceDown", back + 41.0) is True
     assert f.starts(back + 41.0) == 1
 
