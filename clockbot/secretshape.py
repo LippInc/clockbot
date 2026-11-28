@@ -116,3 +116,35 @@ def echo(value: object) -> str:
     if isinstance(value, str) and ECHO_RE.fullmatch(value) and secret_rule(value) is None:
         return f"`{value}`"
     return "this value"
+
+
+# ---- masking a log line ------------------------------------------------------------------------------------------
+MASK = "[secret masked]"
+# A word of a log line: a run with no space, quote, comma, semicolon, bracket, brace or pipe in it. `=`, `:`, `/`, `?` and
+# `&` stay inside, because the rules above read `key=value` and URL pieces.
+_WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
+_PEM_END = re.compile(r"-----END")
+
+
+def mask_secrets(line: str) -> str:
+    """`line` with every word that `secret_rule` calls secret-shaped replaced by `[secret masked]`. The rest of the line is
+    untouched, so a log still reads."""
+    return _WORD.sub(lambda m: MASK if secret_rule(m.group()) is not None else m.group(), line)
+
+
+def mask_lines(lines: list[str]) -> list[str]:
+    """`mask_secrets` on each line, and every line between a `-----BEGIN` line and its `-----END` line (a private key's
+    body, which no single line need look secret) is masked whole. A key whose BEGIN is before the first line given is
+    only masked as far as its lines look secret-shaped one by one."""
+    out: list[str] = []
+    in_key = False
+    for line in lines:
+        if in_key:
+            out.append(MASK)
+            in_key = _PEM_END.search(line) is None
+            continue
+        masked = mask_secrets(line)
+        out.append(masked)
+        if "-----BEGIN" in line and _PEM_END.search(line) is None:
+            in_key = True
+    return out
