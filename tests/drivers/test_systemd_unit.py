@@ -9,8 +9,10 @@ import sys
 import pytest
 
 from clockbot.drivers import systemd as sd
-from clockbot.drivers.base import RC_TIMEOUT, DriverError, default_run
-from clockbot.drivers.systemd import SystemdDriver, UnitTarget
+from clockbot.drivers.base import DriverError, DriverRefused, DriverStep
+from clockbot.drivers.proc import RC_TIMEOUT, default_run
+from clockbot.drivers.systemd import SystemdDriver
+from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.profile.schema import Action
 
@@ -25,7 +27,7 @@ SYSTEMCTL, SUDO = "/usr/bin/systemctl", "/usr/bin/sudo"
 
 
 def driver(run, clock=None):
-    return SystemdDriver(run, clock or FakeClock(T0))
+    return SystemdDriver(run=run, clock=clock or FakeClock(T0))
 
 
 def state_reply(**over):
@@ -40,43 +42,43 @@ def state_run(**over):
 
 
 # ---- resolve ----------------------------------------------------------------------------------
-def test_resolve_loaded_unit():
+async def test_resolve_loaded_unit():
     run = FakeRun((has("show", UNIT, "--property=LoadState"), (0, "LoadState=loaded\n", "")))
-    assert driver(run).resolve(SVC) == UnitTarget(UNIT)
+    assert await driver(run).resolve(SVC) == UNIT
     assert run.calls[0][0] == [SYSTEMCTL, "show", UNIT, "--property=LoadState"]
 
 
 @pytest.mark.parametrize("said", ["not-found", "masked", "error", ""])
-def test_resolve_names_what_systemd_said(said):
+async def test_resolve_names_what_systemd_said(said):
     run = FakeRun((has("show"), (0, f"LoadState={said}\n", "")))
     with pytest.raises(DriverError, match=f"LoadState is '{said}'"):
-        driver(run).resolve(SVC)
+        await driver(run).resolve(SVC)
 
 
-def test_resolve_systemctl_failure_is_loud():
+async def test_resolve_systemctl_failure_is_loud():
     run = FakeRun((has("show"), (1, "", "Failed to connect to bus")))
     with pytest.raises(DriverError, match="rc 1.*Failed to connect to bus"):
-        driver(run).resolve(SVC)
+        await driver(run).resolve(SVC)
 
 
 @pytest.mark.parametrize("bad", ["ssh", "web.timer", "a b.service", "x;id.service", "$(id).service", "../x.service",
                                  "-x.service", "x.service\n", "x.service ", ".service", "", "é.service"])
-def test_resolve_refuses_a_bad_unit_name_and_names_the_rule(bad):
+async def test_resolve_refuses_a_bad_unit_name_and_names_the_rule(bad):
     run = FakeRun()
     with pytest.raises(DriverError, match=r"\^\[A-Za-z0-9@\._-\]\+\\\.service\$"):
-        driver(run).resolve(Svc(kind="systemd", unit=bad))
+        await driver(run).resolve(Svc(kind="systemd", unit=bad))
     assert run.calls == []  # nothing is run for a refused name
 
 
-def test_resolve_refuses_another_platform_kind():
+async def test_resolve_refuses_another_platform_kind():
     with pytest.raises(DriverError, match="systemd"):
-        driver(FakeRun()).resolve(Svc(kind="docker"))
+        await driver(FakeRun()).resolve(Svc(kind="docker"))
 
 
 # ---- state ------------------------------------------------------------------------------------
-def test_state_every_key():
+async def test_state_every_key():
     run = state_run()
-    got = driver(run).state(SVC)
+    got = await driver(run).state(SVC)
     assert got == {"running": 1, "acting": 0, "oom": 0, "memory_ratio": 0.5,
                    "last_change_at": T0 - 3600, "starts_10m": 0}
     argv, _ = run.calls[0]
@@ -86,103 +88,103 @@ def test_state_every_key():
 
 @pytest.mark.parametrize("active,sub,running", [("active", "running", 1), ("active", "exited", 0),
                                                 ("failed", "failed", 0), ("inactive", "dead", 0)])
-def test_state_running_needs_active_and_running(active, sub, running):
-    assert driver(state_run(ActiveState=active, SubState=sub)).state(SVC)["running"] == running
+async def test_state_running_needs_active_and_running(active, sub, running):
+    assert (await driver(state_run(ActiveState=active, SubState=sub)).state(SVC))["running"] == running
 
 
 @pytest.mark.parametrize("active,acting", [("activating", 1), ("deactivating", 1), ("reloading", 1),
                                            ("active", 0), ("failed", 0)])
-def test_state_acting(active, acting):
-    assert driver(state_run(ActiveState=active, SubState="start")).state(SVC)["acting"] == acting
+async def test_state_acting(active, acting):
+    assert (await driver(state_run(ActiveState=active, SubState="start")).state(SVC))["acting"] == acting
 
 
-def test_state_oom():
-    assert driver(state_run(Result="oom-kill")).state(SVC)["oom"] == 1
-    assert driver(state_run(Result="exit-code")).state(SVC)["oom"] == 0
+async def test_state_oom():
+    assert (await driver(state_run(Result="oom-kill")).state(SVC))["oom"] == 1
+    assert (await driver(state_run(Result="exit-code")).state(SVC))["oom"] == 0
 
 
 @pytest.mark.parametrize("limit", ["infinity", "18446744073709551615", "", "0"])
-def test_state_memory_ratio_left_out_without_a_limit(limit):
-    assert "memory_ratio" not in driver(state_run(MemoryMax=limit)).state(SVC)
+async def test_state_memory_ratio_left_out_without_a_limit(limit):
+    assert "memory_ratio" not in await driver(state_run(MemoryMax=limit)).state(SVC)
 
 
 @pytest.mark.parametrize("cur", ["[not set]", "18446744073709551615", ""])
-def test_state_memory_ratio_left_out_without_a_reading(cur):
-    assert "memory_ratio" not in driver(state_run(MemoryCurrent=cur)).state(SVC)
+async def test_state_memory_ratio_left_out_without_a_reading(cur):
+    assert "memory_ratio" not in await driver(state_run(MemoryCurrent=cur)).state(SVC)
 
 
-def test_state_leaves_out_what_it_cannot_read():
+async def test_state_leaves_out_what_it_cannot_read():
     run = FakeRun((has_prefix(STATE_PROP), (0, show(ActiveState="active", SubState="running"), "")))
-    assert driver(run).state(SVC) == {"running": 1, "acting": 0}
+    assert await driver(run).state(SVC) == {"running": 1, "acting": 0}
 
 
-def test_state_never_parses_a_local_time_string():
-    got = driver(state_run(ActiveEnterTimestamp="Tue 2023-11-14 22:13:20 UTC")).state(SVC)
+async def test_state_never_parses_a_local_time_string():
+    got = await driver(state_run(ActiveEnterTimestamp="Tue 2023-11-14 22:13:20 UTC")).state(SVC)
     assert "last_change_at" not in got
 
 
-def test_state_never_active_unit_has_no_last_change():
-    got = driver(state_run(ActiveState="inactive", SubState="dead", ActiveEnterTimestamp="")).state(SVC)
+async def test_state_never_active_unit_has_no_last_change():
+    got = await driver(state_run(ActiveState="inactive", SubState="dead", ActiveEnterTimestamp="")).state(SVC)
     assert got["running"] == 0 and "last_change_at" not in got
 
 
-def test_state_on_old_systemd_says_so():
+async def test_state_on_old_systemd_says_so():
     run = FakeRun((has("show"), (1, "", "systemctl: unrecognized option '--timestamp=unix'")))
     with pytest.raises(DriverError, match="systemd 248 or newer"):
-        driver(run).state(SVC)
+        await driver(run).state(SVC)
 
 
-def test_state_systemctl_failure_is_loud():
+async def test_state_systemctl_failure_is_loud():
     run = FakeRun((has("show"), (RC_TIMEOUT, "", "timed out after 10 s")))
     with pytest.raises(DriverError, match="rc 124"):
-        driver(run).state(SVC)
+        await driver(run).state(SVC)
 
 
-def test_starts_first_reading_counts_the_start_inside_the_window():
-    assert driver(state_run(ActiveEnterTimestamp=f"@{int(T0) - 100}")).state(SVC)["starts_10m"] == 1
-    assert driver(state_run(ActiveEnterTimestamp=f"@{int(T0) - 601}")).state(SVC)["starts_10m"] == 0
+async def test_starts_first_reading_counts_the_start_inside_the_window():
+    assert (await driver(state_run(ActiveEnterTimestamp=f"@{int(T0) - 100}")).state(SVC))["starts_10m"] == 1
+    assert (await driver(state_run(ActiveEnterTimestamp=f"@{int(T0) - 601}")).state(SVC))["starts_10m"] == 0
 
 
-def test_starts_counts_nrestarts_growth_and_forgets_after_ten_minutes():
+async def test_starts_counts_nrestarts_growth_and_forgets_after_ten_minutes():
     clock, run = FakeClock(T0), FakeRun()
-    d = SystemdDriver(run, clock)
+    d = SystemdDriver(run=run, clock=clock)
 
     last_enter = [0]
 
-    def reading(n, enter_at):
+    async def reading(n, enter_at):
         last_enter[0] = enter_at
         run.rules = [(has_prefix(STATE_PROP), state_reply(NRestarts=str(n), ActiveEnterTimestamp=f"@{enter_at}"))]
-        return d.state(SVC)["starts_10m"]
+        return (await d.state(SVC))["starts_10m"]
 
-    assert reading(5, int(T0) - 3600) == 0              # an old crash loop is not "in the window"
+    assert await reading(5, int(T0) - 3600) == 0              # an old crash loop is not "in the window"
     clock.t += 30
-    assert reading(7, int(clock.t) - 2) == 2            # two automatic restarts since the last reading
+    assert await reading(7, int(clock.t) - 2) == 2            # two automatic restarts since the last reading
     clock.t += 30
-    assert reading(8, int(clock.t) - 1) == 3            # a third: crash-looping by the contract's own number
+    assert await reading(8, int(clock.t) - 1) == 3            # a third: crash-looping by the contract's own number
     clock.t += 30
-    assert reading(8, last_enter[0]) == 3               # nothing new (the start time is the one already seen)
+    assert await reading(8, last_enter[0]) == 3               # nothing new (the start time is the one already seen)
     clock.t += 700
-    assert reading(8, int(clock.t) - 731) == 0          # all older than 10 minutes
+    assert await reading(8, int(clock.t) - 731) == 0          # all older than 10 minutes
 
 
-def test_starts_counts_a_manual_restart_that_nrestarts_does_not_show():
+async def test_starts_counts_a_manual_restart_that_nrestarts_does_not_show():
     clock, run = FakeClock(T0), FakeRun()
-    d = SystemdDriver(run, clock)
+    d = SystemdDriver(run=run, clock=clock)
     run.rules = [(has_prefix(STATE_PROP), state_reply(ActiveEnterTimestamp=f"@{int(T0) - 3600}"))]
-    assert d.state(SVC)["starts_10m"] == 0
+    assert (await d.state(SVC))["starts_10m"] == 0
     clock.t += 20
     run.rules = [(has_prefix(STATE_PROP), state_reply(ActiveEnterTimestamp=f"@{int(clock.t) - 5}"))]
-    assert d.state(SVC)["starts_10m"] == 1
+    assert (await d.state(SVC))["starts_10m"] == 1
 
 
-def test_starts_are_kept_per_unit():
+async def test_starts_are_kept_per_unit():
     run = FakeRun((has_prefix(STATE_PROP), state_reply(ActiveEnterTimestamp=f"@{int(T0) - 5}")))
-    d = SystemdDriver(run, FakeClock(T0))
-    assert d.state(SVC)["starts_10m"] == 1
-    assert d.state(Svc(kind="systemd", unit="other.service"))["starts_10m"] == 1
+    d = SystemdDriver(run=run, clock=FakeClock(T0))
+    assert (await d.state(SVC))["starts_10m"] == 1
+    assert (await d.state(Svc(kind="systemd", unit="other.service")))["starts_10m"] == 1
 
 
-def test_default_run_is_no_shell_and_scrubbed(tmp_path):
+async def test_default_run_is_no_shell_and_scrubbed(tmp_path):
     rc, out, err = default_run([sys.executable, "-c", "import os,sys;print(sorted(os.environ));print(sys.argv[1])",
                                 "$(echo hi); id"], 20)
     assert rc == 0 and "$(echo hi); id" in out
@@ -232,7 +234,7 @@ async def run_steps(steps, token=None):
 async def test_restart_two_steps_and_the_exact_sudo_command():
     clock = FakeClock(T0)
     fake = FakeSystemd(clock)
-    steps = driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {})
+    steps = driver(fake.run, clock).steps("restart", UNIT, {})
     assert [s.name for s in steps] == ["restart", "wait_running"]
     out = await run_steps(steps)
     assert fake.run.ran("restart") == [[SUDO, "-n", SYSTEMCTL, "restart", UNIT]]
@@ -244,7 +246,7 @@ async def test_restart_two_steps_and_the_exact_sudo_command():
 async def test_restart_same_second_start_is_seen_through_the_monotonic_stamp():
     clock = FakeClock(T0)
     fake = FakeSystemd(clock, slow=0, same_second=True)
-    out = await run_steps(driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {}))
+    out = await run_steps(driver(fake.run, clock).steps("restart", UNIT, {}))
     assert out[1]["running_after_s"] == 0.0
 
 
@@ -255,7 +257,7 @@ async def test_restart_running_with_the_old_start_time_is_not_restarted_yet():
     fake.run.add(has_prefix(STAMP_PROP), (0, show(ActiveState="active", SubState="running",
                                                   ActiveEnterTimestamp=f"@{fake.stamp}",
                                                   ActiveEnterTimestampMonotonic=5_000_000), ""))
-    s1, s2 = driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {})
+    s1, s2 = driver(fake.run, clock).steps("restart", UNIT, {})
     await s1.fn(CancelToken())
     with pytest.raises(StepFailed, match="not running with a new start time"):
         await s2.fn(CancelToken())
@@ -264,7 +266,7 @@ async def test_restart_running_with_the_old_start_time_is_not_restarted_yet():
 async def test_restart_unit_that_never_comes_back_fails_after_60_s():
     clock = FakeClock(T0)
     fake = FakeSystemd(clock, comes_back=False)
-    s1, s2 = driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {})
+    s1, s2 = driver(fake.run, clock).steps("restart", UNIT, {})
     await s1.fn(CancelToken())
     with pytest.raises(StepFailed, match=r"cb-sample-web.service is not running with a new start time 60 s .*failed"):
         await s2.fn(CancelToken())
@@ -274,7 +276,7 @@ async def test_restart_unit_that_never_comes_back_fails_after_60_s():
 async def test_restart_refused_by_sudo_fails_step_one_and_names_the_command():
     clock = FakeClock(T0)
     fake = FakeSystemd(clock, restart_reply=(1, "", "sudo: a password is required"))
-    s1, s2 = driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {})
+    s1, s2 = driver(fake.run, clock).steps("restart", UNIT, {})
     with pytest.raises(StepFailed, match=r"sudo systemctl restart cb-sample-web.service.*password is required"):
         await s1.fn(CancelToken())
 
@@ -282,14 +284,14 @@ async def test_restart_refused_by_sudo_fails_step_one_and_names_the_command():
 async def test_restart_that_outlives_its_timeout_fails_step_one():
     clock = FakeClock(T0)
     fake = FakeSystemd(clock, restart_reply=(RC_TIMEOUT, "", "timed out after 100 s"))
-    s1, _ = driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {})
+    s1, _ = driver(fake.run, clock).steps("restart", UNIT, {})
     with pytest.raises(StepFailed, match="did not return within 100 s"):
         await s1.fn(CancelToken())
 
 
 async def test_restart_is_not_attempted_when_the_start_time_cannot_be_read_first():
     run = FakeRun((has_prefix(STAMP_PROP), (1, "", "Failed to connect to bus")))
-    s1, _ = driver(run).steps("restart", UnitTarget(UNIT), {})
+    s1, _ = driver(run).steps("restart", UNIT, {})
     with pytest.raises(StepFailed, match="not restarting"):
         await s1.fn(CancelToken())
     assert run.ran("restart") == []
@@ -298,7 +300,7 @@ async def test_restart_is_not_attempted_when_the_start_time_cannot_be_read_first
 async def test_kill_between_step_one_and_two_runs_nothing_more():
     clock = FakeClock(T0)
     fake = FakeSystemd(clock)
-    s1, s2 = driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {})
+    s1, s2 = driver(fake.run, clock).steps("restart", UNIT, {})
     token = CancelToken()
     await s1.fn(token)
     n = len(fake.run.calls)
@@ -313,20 +315,20 @@ async def test_kill_during_the_wait_is_seen_at_the_next_second():
     fake = FakeSystemd(clock, comes_back=False)
     token = CancelToken()
     clock.on_sleep = lambda n: token.cancel() if n == 4 else None
-    s1, s2 = driver(fake.run, clock).steps("restart", UnitTarget(UNIT), {})
+    s1, s2 = driver(fake.run, clock).steps("restart", UNIT, {})
     await s1.fn(token)
     with pytest.raises(Cancelled):
         await s2.fn(token)
     assert clock.sleeps == 4
 
 
-def test_steps_refuse_other_verbs_and_a_missing_folder():
+async def test_steps_refuse_other_verbs_and_a_missing_folder():
     d = driver(FakeRun())
     for verb in ("rollback", "scale", "run_action", "set_switch"):
         with pytest.raises(DriverError, match=f"`{verb}` is not one of them"):
-            d.steps(verb, UnitTarget(UNIT), {})
+            d.steps(verb, UNIT, {})
     with pytest.raises(DriverError, match="declared folder"):
-        d.steps("compress_logs", UnitTarget(UNIT), {})
+        d.steps("compress_logs", UNIT, {})
 
 
 # ---- compress_logs ----------------------------------------------------------------------------
@@ -338,7 +340,7 @@ def make_logs(folder, names=("app.log", "app.log.1", "app.log.2", "app.log.10", 
 
 
 def compress(folder):
-    return driver(FakeRun()).steps("compress_logs", UnitTarget(UNIT), {}, folder=str(folder))
+    return driver(FakeRun()).steps("compress_logs", UNIT, {}, folder=str(folder))
 
 
 def listing(folder):
@@ -477,12 +479,12 @@ async def test_compress_on_a_filesystem_without_hard_links(tmp_path, monkeypatch
     assert "bytes_after" in out[0] and listing(folder) == ["app.log", "app.log.1.gz"]
 
 
-def test_compress_a_folder_that_is_not_a_directory(tmp_path):
+async def test_compress_a_folder_that_is_not_a_directory(tmp_path):
     with pytest.raises(DriverError, match="not a directory"):
         compress(tmp_path / "missing")
 
 
-def test_compress_no_rotated_files_is_no_steps(tmp_path):
+async def test_compress_no_rotated_files_is_no_steps(tmp_path):
     assert compress(make_logs(tmp_path / "logs", ("app.log", "app.log.gz", "app.log.1.gz.tmp"))) == []
 
 
@@ -508,10 +510,10 @@ def by_name(checks):
     return {c.name: c for c in checks}
 
 
-def test_check_restart_all_good():
+async def test_check_restart_all_good():
     run = FakeRun(sudo_l({("restart", UNIT)}), LOADED)
-    checks = driver(run).check(action(), SERVICES)
-    assert all(c.ok for c in checks), checks
+    checks = await driver(run).check(action(), SERVICES)
+    assert all(c.state == MET for c in checks), checks
     assert [c.name for c in checks] == ["web: unit resolves", "web: the ops user may restart the unit",
                                         "web: sudo refuses restart of ssh.service",
                                         f"web: sudo refuses stop of {UNIT}"]
@@ -522,53 +524,88 @@ def test_check_restart_all_good():
     assert all(c[0][:3] != [SUDO, "-n", SYSTEMCTL] for c in run.calls)  # a check never runs the verb itself
 
 
-def test_check_a_forbidden_call_that_sudo_allows_is_a_failed_check_naming_it():
+async def test_check_a_forbidden_call_that_sudo_allows_is_a_failed_check_naming_it():
     run = FakeRun(sudo_l({("restart", UNIT), ("restart", "ssh.service")}), LOADED)
-    got = by_name(driver(run).check(action(), SERVICES))
+    got = by_name(await driver(run).check(action(), SERVICES))
     bad = got["web: sudo refuses restart of ssh.service"]
-    assert not bad.ok and "FORBIDDEN CALL ALLOWED" in bad.detail and "restart ssh.service" in bad.detail
-    assert got["web: the ops user may restart the unit"].ok
+    assert bad.state != MET and "FORBIDDEN CALL ALLOWED" in bad.detail and "restart ssh.service" in bad.detail
+    assert got["web: the ops user may restart the unit"].state == MET
 
 
-def test_check_a_stop_that_sudo_allows_is_a_failed_check_naming_it():
+async def test_check_a_stop_that_sudo_allows_is_a_failed_check_naming_it():
     run = FakeRun(sudo_l({("restart", UNIT), ("stop", UNIT)}), LOADED)
-    bad = by_name(driver(run).check(action(), SERVICES))[f"web: sudo refuses stop of {UNIT}"]
-    assert not bad.ok and f"stop {UNIT}" in bad.detail
+    bad = by_name(await driver(run).check(action(), SERVICES))[f"web: sudo refuses stop of {UNIT}"]
+    assert bad.state != MET and f"stop {UNIT}" in bad.detail
 
 
-def test_check_a_user_who_may_not_restart_fails_that_check():
+async def test_check_a_user_who_may_not_restart_fails_that_check():
     run = FakeRun(sudo_l(set()), LOADED)
-    got = by_name(driver(run).check(action(), SERVICES))
-    assert not got["web: the ops user may restart the unit"].ok
-    assert got["web: sudo refuses restart of ssh.service"].ok
+    got = by_name(await driver(run).check(action(), SERVICES))
+    assert got["web: the ops user may restart the unit"].state == NOT_MET
+    assert got["web: sudo refuses restart of ssh.service"].state == MET
 
 
-def test_check_a_unit_that_does_not_resolve():
+async def test_check_a_unit_that_does_not_resolve():
     run = FakeRun(sudo_l({("restart", UNIT)}), (has("show"), (0, "LoadState=not-found\n", "")))
-    c = by_name(driver(run).check(action(), SERVICES))["web: unit resolves"]
-    assert not c.ok and "not-found" in c.detail
+    c = by_name(await driver(run).check(action(), SERVICES))["web: unit resolves"]
+    assert c.state != MET and "not-found" in c.detail
 
 
-def test_check_the_forbidden_unit_is_never_a_declared_one():
+async def test_check_the_forbidden_unit_is_never_a_declared_one():
     services = {"web": Svc(kind="systemd", unit="ssh.service")}
     run = FakeRun(sudo_l({("restart", "ssh.service")}), LOADED)
-    names = [c.name for c in driver(run).check(action(), services)]
+    names = [c.name for c in await driver(run).check(action(), services)]
     assert "web: sudo refuses restart of sshd.service" in names
 
 
-def test_check_ignores_other_platforms_and_other_verbs():
+async def test_check_ignores_other_platforms_and_other_verbs():
     d = driver(FakeRun())
-    assert d.check(action(targets=("db",)), SERVICES) == []
+    assert await d.check(action(targets=("db",)), SERVICES) == []
     # a verb this driver does not run: only the unit-resolves proof, no sudo probe
     only = FakeRun(LOADED)
-    got = driver(only).check(action("run_action", argv=["/bin/true"]), SERVICES)
+    got = await driver(only).check(action("run_action", argv=["/bin/true"]), SERVICES)
     assert [c.name for c in got] == ["web: unit resolves"] and not only.ran("-l")
 
 
-def test_check_compress_logs_folder(tmp_path):
+async def test_check_compress_logs_folder(tmp_path):
     run = FakeRun(LOADED)
-    ok = driver(run).check(action("compress_logs", folder=str(tmp_path), ratio=0.8), SERVICES)
-    assert all(c.ok for c in ok), ok
+    ok = await driver(run).check(action("compress_logs", folder=str(tmp_path), ratio=0.8), SERVICES)
+    assert all(c.state == MET for c in ok), ok
     assert not any(c.name.endswith("may restart the unit") for c in ok)
-    gone = driver(run).check(action("compress_logs", folder=str(tmp_path / "nope"), ratio=0.8), SERVICES)
-    assert not by_name(gone)["web: declared folder exists"].ok
+    gone = await driver(run).check(action("compress_logs", folder=str(tmp_path / "nope"), ratio=0.8), SERVICES)
+    assert by_name(gone)["web: declared folder exists"].state == NOT_MET
+
+
+# ---- the shared driver shape (contract section 6, settled 14:00 and 15:00) --------------------------
+def test_the_names_are_the_shared_ones():
+    import clockbot.drivers.base as base
+    import clockbot.drivers.process as process
+    import clockbot.drivers.sudoers as sudoers
+    from clockbot.opsapi.jobs import Step
+    from clockbot.opsapi.preconditions import Check as PreCheck
+    assert sd.DriverError is base.DriverError and sd.DriverRefused is base.DriverRefused
+    assert sd.DriverStep is base.DriverStep and sd.SystemClock is base.SystemClock and sd.Check is base.Check
+    assert process.DriverError is base.DriverError and process.DriverRefused is base.DriverRefused
+    assert process.Check is base.Check and sudoers.DriverError is base.DriverError
+    assert base.Check is PreCheck and issubclass(base.DriverStep, Step)
+    assert issubclass(base.DriverRefused, base.DriverError)
+
+
+async def test_resolve_and_state_are_async_and_resolve_gives_the_unit_name():
+    import inspect
+    assert inspect.iscoroutinefunction(SystemdDriver.resolve) and inspect.iscoroutinefunction(SystemdDriver.state)
+    assert inspect.iscoroutinefunction(SystemdDriver.check) and not inspect.iscoroutinefunction(SystemdDriver.steps)
+    run = FakeRun((has("show", UNIT, "--property=LoadState"), (0, "LoadState=loaded\n", "")))
+    got = await driver(run).resolve(SVC)
+    assert got == UNIT and type(got) is str
+
+
+def test_every_step_names_a_longest_wait():
+    d = driver(FakeRun())
+    for st in d.steps("restart", UNIT, {}):
+        assert isinstance(st, DriverStep) and st.longest_wait_s > 0, st.name
+
+
+def test_a_verb_the_driver_does_not_run_is_a_driver_refused_that_names_the_way_out():
+    with pytest.raises(DriverRefused, match="run_action"):
+        driver(FakeRun()).steps("rollback", UNIT, {})

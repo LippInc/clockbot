@@ -13,13 +13,11 @@ class FakeClock:
     def now(self) -> float:
         return self.t
 
-    async def sleep(self, seconds: float, token) -> None:
-        token.check()
+    async def sleep(self, seconds: float) -> None:
         self.t += seconds
         self.sleeps += 1
         if self.on_sleep:
             self.on_sleep(self.sleeps)
-        token.check()
 
 
 class FakeRun:

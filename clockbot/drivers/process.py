@@ -4,14 +4,19 @@ For `process{port}` (contract section 6). Clockbot can see it and nothing more: 
 through the actions the owner declares for it (`run_action`), so every verb is refused here.
 
 `connect(host, port, timeout_s) -> bool` is injected: True when something accepted a TCP connection.
+
+What `running` means here: something accepts a TCP connection on 127.0.0.1:<port>. The driver reads no process id,
+so a different program holding that port reads `running 1` as well. Nothing can be done wrongly because of it (no verb
+runs), but the reading is only as good as the owner's claim that this port belongs to this service.
 """
 from __future__ import annotations
 
+import asyncio
 import socket
-from dataclasses import dataclass
 from typing import Callable, Mapping
 
-from .base import Check, Clock, DriverError, SystemClock
+from .base import Check, DriverError, DriverRefused, SystemClock
+from clockbot.opsapi.preconditions import MET, NOT_MET
 
 HOST = "127.0.0.1"
 CONNECT_TIMEOUT_S = 2.0
@@ -28,11 +33,6 @@ def tcp_connect(host: str, port: int, timeout_s: float) -> bool:
         return False
 
 
-@dataclass(frozen=True)
-class PortTarget:
-    port: int
-
-
 def port_of(service) -> int:
     platform = getattr(service, "platform", service)
     if getattr(platform, "kind", None) != "process":
@@ -45,34 +45,35 @@ def port_of(service) -> int:
 
 
 class ProcessDriver:
-    def __init__(self, connect: Connect | None = None, clock: Clock | None = None):
+    def __init__(self, *, connect: Connect | None = None, clock=None):
         self._connect = connect or tcp_connect
         self._clock = clock or SystemClock()  # kept for the shared driver shape; this driver reads no time
 
-    def _answers(self, port: int) -> bool:
-        return bool(self._connect(HOST, port, CONNECT_TIMEOUT_S))
+    async def _answers(self, port: int) -> bool:
+        return bool(await asyncio.to_thread(self._connect, HOST, port, CONNECT_TIMEOUT_S))
 
-    def resolve(self, service) -> PortTarget:
+    async def resolve(self, service) -> str:
         port = port_of(service)
-        if not self._answers(port):
+        if not await self._answers(port):
             raise DriverError(f"nothing accepts TCP on {HOST}:{port} within {CONNECT_TIMEOUT_S:g} s")
-        return PortTarget(port)
+        return f"{HOST}:{port}"
 
-    def state(self, service) -> dict[str, int]:
-        return {"running": 1 if self._answers(port_of(service)) else 0}
+    async def state(self, service) -> dict[str, int]:
+        return {"running": 1 if await self._answers(port_of(service)) else 0}
 
-    def steps(self, verb: str, target: PortTarget, params: Mapping[str, str] | None = None, folder=None):
-        raise DriverError(f"`{verb}` refused: {REFUSED}")
+    def steps(self, verb: str, target: str, params: Mapping[str, str] | None = None, folder=None):
+        raise DriverRefused(f"`{verb}` refused: {REFUSED}")
 
-    def check(self, action, services: Mapping[str, object]) -> list[Check]:
+    async def check(self, action, services: Mapping[str, object]) -> list[Check]:
         checks = []
         for sid in action.targets:
             svc = services.get(sid)
             if svc is None or getattr(getattr(svc, "platform", None), "kind", None) != "process":
                 continue
             port = port_of(svc)
-            up = self._answers(port)
-            checks.append(Check(f"{sid}: port {port} answers", up,
+            up = await self._answers(port)
+            checks.append(Check(f"{sid}: port {port} answers", MET if up else NOT_MET,
                                 f"something accepts TCP on {HOST}:{port}" if up
-                                else f"nothing accepts TCP on {HOST}:{port} within {CONNECT_TIMEOUT_S:g} s"))
+                                else f"nothing accepts TCP on {HOST}:{port} within {CONNECT_TIMEOUT_S:g} s",
+                                source="process"))
         return checks

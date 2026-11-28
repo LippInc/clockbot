@@ -8,7 +8,7 @@ Host boundary: the only privileged command this driver ever runs is
 declared unit. Everything else (`show`, `sudo -n -l ...` probes) is read-only and needs no privilege.
 
 `run(argv, timeout_s) -> (rc, stdout, stderr)` is injected and executes an argv with no shell. `clock` has
-`now()` (unix seconds) and `async sleep(seconds, token)` (raises Cancelled when the job is killed).
+`now()` (unix seconds) and `async sleep(seconds)`; a wait loop checks the cancel token after every sleep.
 """
 from __future__ import annotations
 
@@ -19,12 +19,13 @@ import os
 import re
 import stat
 import threading
-from dataclasses import dataclass
 from typing import Mapping
 
-from clockbot.opsapi.jobs import CancelToken, Step, StepFailed
+from clockbot.opsapi.jobs import CancelToken, StepFailed
+from clockbot.opsapi.preconditions import MET, NOT_MET
 
-from .base import RC_TIMEOUT, Check, Clock, DriverError, Run, SystemClock, default_run
+from .base import Check, DriverError, DriverRefused, DriverStep, SystemClock
+from .proc import RC_TIMEOUT, Run, default_run
 
 SYSTEMCTL = "/usr/bin/systemctl"
 SUDO = "/usr/bin/sudo"
@@ -49,11 +50,6 @@ CHUNK = 256 * 1024
 _O_FLAGS = getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
 FORBIDDEN_UNITS = ("ssh.service", "sshd.service", "clockbot-forbidden-probe.service")
-
-
-@dataclass(frozen=True)
-class UnitTarget:
-    unit: str
 
 
 def unit_of(service) -> str:
@@ -102,8 +98,7 @@ class _Ring:
 
 
 class SystemdDriver:
-    def __init__(self, run: Run | None = None, clock: Clock | None = None,
-                 systemctl: str = SYSTEMCTL, sudo: str = SUDO):
+    def __init__(self, *, run: Run | None = None, clock=None, systemctl: str = SYSTEMCTL, sudo: str = SUDO):
         self._run = run or default_run
         self._clock = clock or SystemClock()
         self._systemctl = systemctl
@@ -112,15 +107,16 @@ class SystemdDriver:
         self._lock = threading.Lock()
 
     # ---- resolve ------------------------------------------------------------------------------
-    def resolve(self, service) -> UnitTarget:
+    async def resolve(self, service) -> str:
         unit = unit_of(service)
-        rc, out, err = self._run([self._systemctl, "show", unit, "--property=LoadState"], SHOW_TIMEOUT_S)
+        rc, out, err = await asyncio.to_thread(self._run, [self._systemctl, "show", unit, "--property=LoadState"],
+                                               SHOW_TIMEOUT_S)
         if rc != 0:
             raise DriverError(f"`systemctl show {unit}` failed (rc {rc}): {_short(err or out)}")
         load = _props(out).get("LoadState")
         if load != "loaded":
             raise DriverError(f"unit {unit}: systemd says LoadState is {load!r}, it must be 'loaded'")
-        return UnitTarget(unit)
+        return unit
 
     # ---- state: TRUSTED runtime readings ------------------------------------------------------
     def _show(self, unit: str, props: str) -> dict[str, str]:
@@ -133,11 +129,11 @@ class SystemdDriver:
             raise DriverError(f"`systemctl show {unit}` failed (rc {rc}): {_short(err or out)}")
         return _props(out)
 
-    def state(self, service) -> dict[str, float | int]:
+    async def state(self, service) -> dict[str, float | int]:
         """The readings this driver can read now. A property it cannot read is left out (the readings layer
         reads a missing key as not_checked). A `systemctl show` that fails altogether raises DriverError."""
         unit = unit_of(service)
-        p = self._show(unit, STATE_PROPS)
+        p = await asyncio.to_thread(self._show, unit, STATE_PROPS)
         out: dict[str, float | int] = {}
         active, sub = p.get("ActiveState") or None, p.get("SubState") or None
         if active is not None and sub is not None:
@@ -184,24 +180,25 @@ class SystemdDriver:
             return len(ring.events)
 
     # ---- steps --------------------------------------------------------------------------------
-    def steps(self, verb: str, target: UnitTarget, params: Mapping[str, str] | None = None,
-              folder: str | None = None) -> list[Step]:
+    def steps(self, verb: str, target: str, params: Mapping[str, str] | None = None,
+              folder: str | None = None) -> list[DriverStep]:
         """`folder` is the action's declared folder (Action.folder), passed by the caller for compress_logs only;
         a request param can never name it."""
         if verb == "restart":
-            return self._restart_steps(target.unit)
+            return self._restart_steps(target)
         if verb == "compress_logs":
             if not folder:
                 raise DriverError("compress_logs needs the action's declared folder (Action.folder); none was given")
             return self._compress_steps(folder)
-        raise DriverError(f"the systemd driver runs `restart` and `compress_logs`; `{verb}` is not one of them")
+        raise DriverRefused(f"the systemd driver runs `restart` and `compress_logs`; `{verb}` is not one of them "
+                            f"(declare a run_action for anything else)")
 
     def _stamp(self, unit: str) -> tuple[str | None, str | None, float | None, int | None]:
         p = self._show(unit, STAMP_PROPS)
         mono = _uint(p.get("ActiveEnterTimestampMonotonic")) or None  # 0 = never active
         return p.get("ActiveState"), p.get("SubState"), _unix(p.get("ActiveEnterTimestamp")), mono
 
-    def _restart_steps(self, unit: str) -> list[Step]:
+    def _restart_steps(self, unit: str) -> list[DriverStep]:
         box: dict = {}
 
         async def restart(token: CancelToken) -> dict:
@@ -238,27 +235,29 @@ class SystemdDriver:
                 if waited >= WAIT_RUNNING_S:
                     raise StepFailed(f"{unit} is not running with a new start time {WAIT_RUNNING_S:g} s "
                                      f"after the restart ({seen})")
-                await self._clock.sleep(1.0, token)
+                await self._clock.sleep(1.0)
+                token.check()
 
-        return [Step("restart", restart), Step("wait_running", wait_running)]
+        return [DriverStep("restart", restart, longest_wait_s=SHOW_TIMEOUT_S + RESTART_TIMEOUT_S),
+                DriverStep("wait_running", wait_running, longest_wait_s=SHOW_TIMEOUT_S)]
 
-    def _compress_steps(self, folder: str) -> list[Step]:
+    def _compress_steps(self, folder: str) -> list[DriverStep]:
         root = os.path.realpath(folder)
         if not os.path.isdir(root):
             raise DriverError(f"compress_logs: the declared folder {folder!r} is not a directory")
         names = sorted(e.name for e in os.scandir(root)
                        if ROTATED_RE.fullmatch(e.name) and (e.is_symlink() or e.is_file(follow_symlinks=False)))
 
-        def one(name: str) -> Step:
+        def one(name: str) -> DriverStep:
             async def fn(token: CancelToken) -> dict:
                 token.check()
                 return await asyncio.to_thread(_compress_one, root, name)
-            return Step(f"compress:{name}", fn)
+            return DriverStep(f"compress:{name}", fn, longest_wait_s=5.0)
 
         return [one(n) for n in names]
 
     # ---- check: read-only probes --------------------------------------------------------------
-    def check(self, action, services: Mapping[str, object]) -> list[Check]:
+    async def check(self, action, services: Mapping[str, object]) -> list[Check]:
         """Proves, for every systemd target of the action, with read-only probes: the unit resolves, the ops user
         may do the verb, and one forbidden call is refused. `services` is the profile's `services` (an action
         names service ids; the platform names live there). A verb this driver does not run gets only the
@@ -277,53 +276,54 @@ class SystemdDriver:
             try:
                 unit = unit_of(svc)
             except DriverError as exc:
-                checks.append(Check(f"{sid}: unit name", False, str(exc)))
+                checks.append(Check(f"{sid}: unit name", NOT_MET, str(exc), source="systemd"))
                 continue
-            checks.append(self._check_resolves(sid, svc))
+            checks.append(await self._check_resolves(sid, svc))
             if action.verb == "restart":
-                checks.extend(self._check_restart(sid, unit, declared))
+                checks.extend(await self._check_restart(sid, unit, declared))
             elif action.verb == "compress_logs":
-                checks.extend(_check_folder(sid, action.folder))
+                checks.extend(await asyncio.to_thread(_check_folder, sid, action.folder))
         return checks
 
-    def _check_resolves(self, sid: str, svc) -> Check:
+    async def _check_resolves(self, sid: str, svc) -> Check:
         try:
-            t = self.resolve(svc)
+            unit = await self.resolve(svc)
         except DriverError as exc:
-            return Check(f"{sid}: unit resolves", False, str(exc))
-        return Check(f"{sid}: unit resolves", True, f"{t.unit} is loaded")
+            return Check(f"{sid}: unit resolves", NOT_MET, str(exc), source="systemd")
+        return Check(f"{sid}: unit resolves", MET, f"{unit} is loaded", source="systemd")
 
-    def _sudo_l(self, *args: str) -> tuple[int, str]:
-        rc, out, err = self._run([self._sudo, "-n", "-l", self._systemctl, *args], SHOW_TIMEOUT_S)
+    async def _sudo_l(self, *args: str) -> tuple[int, str]:
+        rc, out, err = await asyncio.to_thread(self._run, [self._sudo, "-n", "-l", self._systemctl, *args],
+                                               SHOW_TIMEOUT_S)
         return rc, _short(err or out, 120)
 
-    def _check_restart(self, sid: str, unit: str, declared: set[str]) -> list[Check]:
+    async def _check_restart(self, sid: str, unit: str, declared: set[str]) -> list[Check]:
         cmd = f"sudo -n -l {self._systemctl} restart {unit}"
-        rc, seen = self._sudo_l("restart", unit)
-        checks = [Check(f"{sid}: the ops user may restart the unit", rc == 0,
-                        f"`{cmd}` exited {rc}" + ("" if rc == 0 else f": {seen}"))]
+        rc, seen = await self._sudo_l("restart", unit)
+        checks = [Check(f"{sid}: the ops user may restart the unit", MET if rc == 0 else NOT_MET,
+                        f"`{cmd}` exited {rc}" + ("" if rc == 0 else f": {seen}"), source="systemd")]
         other = next((u for u in FORBIDDEN_UNITS if u not in declared), FORBIDDEN_UNITS[-1])
         for label, args in ((f"restart of {other}", ("restart", other)), (f"stop of {unit}", ("stop", unit))):
-            rc, seen = self._sudo_l(*args)
-            checks.append(Check(f"{sid}: sudo refuses {label}", rc != 0,
+            rc, seen = await self._sudo_l(*args)
+            checks.append(Check(f"{sid}: sudo refuses {label}", MET if rc != 0 else NOT_MET,
                                 "refused" if rc != 0 else f"FORBIDDEN CALL ALLOWED: sudo -n -l {self._systemctl} "
-                                                          f"{' '.join(args)} exited 0"))
+                                                          f"{' '.join(args)} exited 0", source="systemd"))
         return checks
 
 
 def _check_folder(sid: str, folder: str | None) -> list[Check]:
     if not folder:
-        return [Check(f"{sid}: declared folder", False, "the action declares no folder")]
+        return [Check(f"{sid}: declared folder", NOT_MET, "the action declares no folder", source="systemd")]
     root = os.path.realpath(folder)
     if not os.path.isdir(root):
-        return [Check(f"{sid}: declared folder exists", False, f"{folder} is not a directory")]
-    checks = [Check(f"{sid}: declared folder exists", True, root)]
+        return [Check(f"{sid}: declared folder exists", NOT_MET, f"{folder} is not a directory", source="systemd")]
+    checks = [Check(f"{sid}: declared folder exists", MET, root, source="systemd")]
     writable = os.access(root, os.W_OK | os.X_OK)
-    checks.append(Check(f"{sid}: the ops user can write the folder", writable,
-                        "writable" if writable else f"{root} is not writable by this user"))
+    checks.append(Check(f"{sid}: the ops user can write the folder", MET if writable else NOT_MET,
+                        "writable" if writable else f"{root} is not writable by this user", source="systemd"))
     outside = _inside(root, os.path.join(root + "-outside", "x.log.1"))
-    checks.append(Check(f"{sid}: a file outside the folder is refused", not outside,
-                        "refused" if not outside else "a path outside the folder was accepted"))
+    checks.append(Check(f"{sid}: a file outside the folder is refused", MET if not outside else NOT_MET,
+                        "refused" if not outside else "a path outside the folder was accepted", source="systemd"))
     return checks
 
 
