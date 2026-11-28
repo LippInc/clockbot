@@ -57,7 +57,7 @@ OLD_SYSTEMD = ("`systemctl show --timestamp=unix` needs systemd 248 or newer; th
 OLD_SYSTEMD_TEXTS = ("timestamp", "unrecognized option", "unknown option", "invalid value: unix")
 
 STATE_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,NRestarts,Result,MemoryCurrent,MemoryMax,"
-               "ActiveEnterTimestamp,InactiveExitTimestamp")
+               "ActiveEnterTimestamp,InactiveExitTimestamp,OOMKills")
 EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic"
 START_LIMIT_RESULTS = ("start-limit-hit",)
 JOURNAL_LINES = 50            # most oom-kill entries one journal question brings back
@@ -143,6 +143,7 @@ class _History:
         self.oom_until = 0.0                   # the latch: oom stays 1 until then
         self.oom_unknown_until = 0.0           # NRestarts rose, no Result seen, journal unreadable: oom not known until then
         self.last_read_at: float | None = None  # the clock time of the last reading of this unit
+        self.oom_kills: int | None = None      # OOMKills at the last reading that had it (OOMPolicy=continue: no restart)
 
 
 class SystemdDriver:
@@ -218,7 +219,7 @@ class SystemdDriver:
         result, nrestarts = p.get("Result") or None, _uint(p.get("NRestarts"))
         since = self._journal_question(unit, result, nrestarts, last)
         found = await asyncio.to_thread(self._journal_oom, unit, since) if since is not None else False
-        oom = self._oom(unit, result, last, asked=since is not None, found=found)
+        oom = self._oom(unit, result, last, asked=since is not None, found=found, kills=_uint(p.get("OOMKills")))
         if oom is not None:
             out["oom"] = oom
         starts = self._starts(unit, nrestarts, last, p.get("Result") in START_LIMIT_RESULTS,
@@ -312,9 +313,16 @@ class SystemdDriver:
         return times
 
     def _oom(self, unit: str, result: str | None, last: float | None, asked: bool = False,
-             found: list[float] | None | bool = False) -> int | None:
+             found: list[float] | None | bool = False, kills: int | None = None) -> int | None:
         """`oom` 1 while Result is oom-kill, and for 600 s from the start that followed an oom-kill this driver saw, or
-        from the time of a kill entry the journal shows (`found`, when `asked`).
+        from the time of a kill entry the journal shows (`found`, when `asked`), or from the reading in which the unit's
+        `OOMKills` counter was higher than at the last reading.
+
+        MEASURED on systemd 259 with OOMPolicy=continue: a child killed for memory leaves the unit `active`, Result
+        `success`, NRestarts 0 and no UNIT_RESULT journal entry, and only `OOMKills` (1) shows it. So a rise of that count
+        latches like the journal path does (the kill is not dated better than "since the last reading"); the first reading
+        of a unit with OOMKills above 0 and a start inside the window latches too (a kill since that start). The counter
+        falling (the unit was started again) latches nothing; a property systemd does not give changes nothing.
 
         MEASURED on systemd 259: Result stays `oom-kill` while the unit waits in `activating (auto-restart)` and goes back
         to `success` as soon as the restarted unit is `active`, so a reading alone would show 0 seconds after the kill.
@@ -335,6 +343,12 @@ class SystemdDriver:
                 else:
                     for t in found or []:
                         h.oom_until = max(h.oom_until, t + WINDOW_S)
+            if kills is not None:
+                rose = kills > h.oom_kills if h.oom_kills is not None else (
+                    kills > 0 and last is not None and now - last <= WINDOW_S)
+                if rose:
+                    h.oom_until = max(h.oom_until, now + WINDOW_S)
+                h.oom_kills = kills
             if result == "oom-kill":
                 h.oom_seen_at = now
                 return self._oom_reason(unit, None, 1)

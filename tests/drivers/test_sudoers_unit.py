@@ -310,8 +310,8 @@ def test_the_check_is_a_function_the_grant_command_can_call(tmp_path):
     f.write_text("#!/bin/sh" + chr(10))
     os.chmod(f, 0o755)
     with pytest.raises(DriverError, match="folder"):
-        sudoers.check_systemctl_file(str(f))          # tmp_path sits under a sticky, world-writable /tmp
-    assert "grant" in sudoers.check_systemctl_file.__doc__
+        sudoers.grant_systemctl(str(f))          # tmp_path sits under a sticky, world-writable /tmp
+    assert "grant" in sudoers.grant_systemctl.__doc__
 
 
 @linux_root

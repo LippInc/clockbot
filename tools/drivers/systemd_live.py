@@ -175,6 +175,21 @@ if role == "ops":
            "default RestartSec, no journal access: systemd's Result is already success and oom is left out, why journal_unreadable "
            "(not a confident 0)", f"Result {prop(fastu, 'Result')}, NRestarts {prop(fastu, 'NRestarts')}, driver said {got}, "
                                   f"why {quiet.why_left_out(fastu)}")
+    # OOMPolicy=continue: a child killed for memory, no restart, Result stays success: OOMKills is the only sign
+    contu = f"{PREFIX}-oomc.service"
+    cont = SystemdDriver(run=default_run)
+    report(run(cont.state(svc(contu))).get("oom") == 0 and prop(contu, "OOMKills") == "0",
+           "OOMPolicy=continue unit before any kill: oom 0, OOMKills 0")
+    open(os.path.join(work, "go", "oomc.go"), "w").close()
+    wait_for(lambda: prop(contu, "OOMKills") not in ("0", ""), 20)
+    got = run(cont.state(svc(contu)))
+    report(prop(contu, "OOMKills") == "1" and prop(contu, "Result") == "success" and prop(contu, "NRestarts") == "0"
+           and prop(contu, "ActiveState") == "active" and got.get("oom") == 1,
+           "OOMPolicy=continue: a child killed for memory leaves the unit active, Result success, NRestarts 0, and oom reads 1 "
+           "from OOMKills", f"OOMKills {prop(contu, 'OOMKills')}, Result {prop(contu, 'Result')}, "
+                            f"NRestarts {prop(contu, 'NRestarts')}, driver said {got}")
+    report(run(SystemdDriver(run=default_run).state(svc(contu))).get("oom") == 1,
+           "a fresh driver that never saw the kill reads oom 1 too (a start inside the window and OOMKills above 0)")
     one = state_of(oneshot)
     report(one.get("running") == 1, "a oneshot unit with RemainAfterExit reads running 1 from ActiveState", f"driver said {one}")
 
@@ -185,6 +200,12 @@ if role == "ops":
     report(got["folder_writable:web"].state == MET and got["outside_symlink_refused:web"].state == MET,
            "check: this user can write its own log folder and a symlink out of it is refused",
            str({k: (v.state, v.detail) for k, v in got.items()}))
+    noread = os.path.join(work, "logs-noread")
+    act3 = Action.model_validate({"verb": "compress_logs", "targets": ["web"], "folder": noread, "ratio": 0.8})
+    got3 = {c.name: c for c in run(driver.check(act3, profile.services))}
+    report(got3["folder_leftovers:web"].state == NOT_CHECKED,
+           "check: a folder this user can enter but not list reads folder_leftovers not_checked, not met",
+           str({k: (v.state, v.detail) for k, v in got3.items()}))
     act2 = Action.model_validate({"verb": "compress_logs", "targets": ["web"], "folder": closed, "ratio": 0.8})
     got = {c.name: c for c in run(driver.check(act2, profile.services))}
     report(got.get("folder_writable:web") is not None and got["folder_writable:web"].state == NOT_MET,

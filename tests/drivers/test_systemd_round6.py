@@ -1,0 +1,197 @@
+"""Round 6: OOMKills under OOMPolicy=continue, the journal question after a counter reset, an unlistable folder, and one
+function for the systemctl path a grant line may name.
+
+Every test here failed on the round-5 code (the return note pastes the failing lines)."""
+from __future__ import annotations
+
+import os
+
+import pytest
+
+from clockbot.drivers import hostfiles as hf
+from clockbot.drivers import sudoers
+from clockbot.drivers.base import DriverError
+from clockbot.opsapi.preconditions import NOT_CHECKED, NOT_MET
+
+from .test_systemd_review_fixes import unix
+from .test_systemd_round5 import NL, QUIET, entry, journal_driver
+from .test_systemd_unit import SVC, T0
+
+
+# ---- N5-L1: a child killed for memory while the unit goes on (OOMPolicy=continue) -----------------------------------
+# MEASURED on systemd 259: ActiveState=active, Result=success, NRestarts=0, OOMKills=1, and the journal says "The kernel
+# OOM killer killed some processes in this unit". No restart, no UNIT_RESULT entry: only OOMKills shows it.
+async def test_known_bad_a_child_killed_for_memory_under_oompolicy_continue_reads_oom_1():
+    d, clock = journal_driver((0, "", ""), OOMKills="0", **QUIET)
+    assert (await d.state(SVC))["oom"] == 0
+    clock.t += 5
+    kill_seen = clock.t
+    d.reply(OOMKills="1")                                    # active, success, no restart: the counter is the only sign
+    assert (await d.state(SVC))["oom"] == 1
+    assert d.journal_calls == []                             # no restart, so no journal question; the counter is enough
+    clock.t = kill_seen + 599
+    assert (await d.state(SVC))["oom"] == 1
+    clock.t = kill_seen + 601
+    assert (await d.state(SVC))["oom"] == 0                  # 600 s from the reading that saw it rise
+
+
+async def test_a_second_kill_inside_the_window_starts_a_new_window():
+    d, clock = journal_driver((0, "", ""), OOMKills="0", **QUIET)
+    await d.state(SVC)
+    clock.t += 5
+    d.reply(OOMKills="1")
+    await d.state(SVC)
+    clock.t += 400
+    d.reply(OOMKills="2")
+    assert (await d.state(SVC))["oom"] == 1
+    second = clock.t
+    clock.t = second + 599
+    assert (await d.state(SVC))["oom"] == 1
+    clock.t = second + 601
+    assert (await d.state(SVC))["oom"] == 0
+
+
+async def test_oomkills_that_stays_the_same_or_falls_after_a_restart_latches_nothing_new():
+    d, clock = journal_driver((0, "", ""), OOMKills="1", **QUIET)
+    await d.state(SVC)                                       # first sight, old start: the kill is not recent
+    clock.t += 5
+    assert (await d.state(SVC))["oom"] == 0                  # still 1: nothing new
+    d.reply(OOMKills="0")                                    # the unit was restarted by hand: the counter went back
+    clock.t += 5
+    assert (await d.state(SVC))["oom"] == 0
+
+
+async def test_first_sight_with_oomkills_and_a_start_inside_the_window_reads_oom_1_a_kill_since_that_start():
+    d, clock = journal_driver((0, "", ""), OOMKills="1", Result="success", NRestarts="0",
+                              ActiveEnterTimestamp=unix(T0 - 30), InactiveExitTimestamp=unix(T0 - 30))
+    assert (await d.state(SVC))["oom"] == 1
+
+
+async def test_a_missing_oomkills_property_changes_nothing():
+    d, clock = journal_driver((0, "", ""), OOMKills="", **QUIET)
+    assert (await d.state(SVC))["oom"] == 0
+    clock.t += 5
+    d.reply(OOMKills="[not set]")
+    assert (await d.state(SVC))["oom"] == 0
+
+
+def test_oomkills_is_one_of_the_properties_asked_for():
+    from clockbot.drivers import systemd as sd
+    assert "OOMKills" in sd.STATE_PROPS.split(",")
+
+
+# ---- N5-L2: the journal is asked after a counter reset and a new loop -------------------------------------------------
+async def test_known_bad_the_journal_is_asked_after_a_reset_and_a_new_loop_that_is_lower_than_before():
+    kill_at = T0 + 3
+    d, clock = journal_driver(lambda argv: (0, entry(kill_at) + NL, ""), Result="success", NRestarts="5",
+                              ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    assert (await d.state(SVC))["oom"] == 0                  # remembered: 5
+    assert d.journal_calls == []
+    clock.t += 5
+    # a deploy stopped and started the unit (NRestarts back to 0), the new release was OOM-killed and restarted twice
+    d.reply(NRestarts="2", ActiveEnterTimestamp=unix(T0 + 4), InactiveExitTimestamp=unix(T0 + 4))
+    assert (await d.state(SVC))["oom"] == 1                  # 2 is lower than 5 but above 0: a reset, then a loop
+    assert len(d.journal_calls) == 1
+
+
+async def test_a_counter_that_fell_to_zero_is_a_reset_with_no_loop_and_asks_nothing():
+    d, clock = journal_driver((0, "", ""), Result="success", NRestarts="5", ActiveEnterTimestamp=unix(T0 - 3600),
+                              InactiveExitTimestamp=unix(T0 - 3600))
+    await d.state(SVC)
+    clock.t += 5
+    d.reply(NRestarts="0")
+    assert (await d.state(SVC))["oom"] == 0
+    assert d.journal_calls == []
+
+
+# ---- N5-L3: a folder that cannot be listed is not "no leftover" ------------------------------------------------------------
+def test_known_bad_a_folder_that_cannot_be_listed_does_not_read_as_no_leftover(tmp_path, monkeypatch):
+    folder = tmp_path / "logs"
+    folder.mkdir()
+    real = os.listdir
+
+    def deny(path=".", *a, **k):
+        if str(path) == os.path.realpath(folder):
+            raise PermissionError(13, "Permission denied")
+        return real(path, *a, **k)
+
+    monkeypatch.setattr(hf.os, "listdir", deny)
+    got = {c.name: c for c in hf.check_folder("web", str(folder), "systemd")}
+    c = got["folder_leftovers:web"]
+    assert c.state == NOT_CHECKED and "Permission denied" in c.detail and "leftover" in c.detail
+
+
+def test_a_folder_that_can_be_listed_still_reads_met_when_clean_and_not_met_with_a_leftover(tmp_path):
+    folder = tmp_path / "logs"
+    folder.mkdir()
+    assert {c.name: c.state for c in hf.check_folder("web", str(folder), "systemd")}["folder_leftovers:web"] == "met"
+    (folder / "a.log.1.gz.tmp").write_bytes(b"x")
+    assert {c.name: c.state for c in hf.check_folder("web", str(folder), "systemd")}["folder_leftovers:web"] == NOT_MET
+
+
+# ---- (2a): one function for the path a grant line may name ----------------------------------------------------------------
+def test_grant_systemctl_is_the_one_public_way_and_the_two_steps_are_private():
+    assert callable(sudoers.grant_systemctl)
+    assert not hasattr(sudoers, "check_systemctl_file") and not hasattr(sudoers, "resolved_systemctl")
+    assert "grant" in sudoers.grant_systemctl.__doc__ and "every" in sudoers.grant_systemctl.__doc__
+
+
+@pytest.mark.parametrize("bad", ["/usr/bin/system*", "/bin/bash", "systemctl", "/nowhere-p6b/bin/systemctl", "", None])
+def test_grant_systemctl_refuses_what_the_two_steps_refused(bad):
+    with pytest.raises(DriverError):
+        sudoers.grant_systemctl(bad)
+
+
+def test_the_cli_goes_through_grant_systemctl_and_writes_what_it_returns(monkeypatch, capsys):
+    from pathlib import Path
+    seen = []
+
+    def fake(path):
+        seen.append(path)
+        return "/opt/x/systemctl"
+
+    monkeypatch.setattr(sudoers, "grant_systemctl", fake)
+    fixture = Path(__file__).parent / "fixtures" / "systemd-two.yaml"
+    assert sudoers.main([str(fixture), "--user", "cbops", "--systemctl", "/somewhere/systemctl"]) == 0
+    assert seen == ["/somewhere/systemctl"]
+    assert "NOPASSWD: /opt/x/systemctl restart cb-sample-web.service" in capsys.readouterr().out
+    seen.clear()
+    assert sudoers.main([str(fixture), "--user", "cbops"]) == 0
+    assert seen == []                                        # the default path is the known constant: nothing to resolve
+
+
+linux_root = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root: ownership checks")
+
+
+@linux_root
+def test_grant_systemctl_on_the_real_one_returns_its_real_path_and_a_cbops_owned_folder_is_refused():
+    import shutil
+    import tempfile
+    real = os.path.realpath("/usr/bin/systemctl")
+    assert sudoers.grant_systemctl("/usr/bin/systemctl") == real
+    assert sudoers.grant_systemctl("/bin/systemctl") == real
+    base = tempfile.mkdtemp(prefix="p6b-r6-", dir=os.path.expanduser("~"))
+    try:
+        os.chmod(base, 0o755)
+        home = os.path.join(base, "opshome")
+        os.mkdir(home, 0o755)
+        os.symlink("/usr/bin", os.path.join(home, "bin"))
+        assert sudoers.grant_systemctl(os.path.join(home, "bin", "systemctl")) == real
+        os.chown(home, 994, 0)
+        with pytest.raises(DriverError, match="opshome"):
+            sudoers.grant_systemctl(os.path.join(home, "bin", "systemctl"))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
+def test_nothing_but_grant_systemctl_calls_the_two_steps():
+    """Structural: the two private steps are called in exactly one place, inside grant_systemctl, in sudoers.py."""
+    import re
+    from pathlib import Path
+    root = Path(__file__).parents[2]
+    hits = []
+    for f in list((root / "clockbot").rglob("*.py")) + list((root / "tools").rglob("*.py")):
+        for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+            if re.search(r"\b_?(check_systemctl_file|resolved_systemctl)\b", line) and not line.lstrip().startswith(("#", '"""', "def ")):
+                hits.append((f.name, line.strip()))
+    assert sorted(hits) == [("sudoers.py", "_check_systemctl_file(path)"), ("sudoers.py", "return _resolved_systemctl(path)")], hits

@@ -150,13 +150,17 @@ def check_folder(sid: str, folder: str | None, source: str = "host") -> list[Che
     if not os.path.isdir(root):
         return [check("folder_exists", NOT_MET, f"{folder} is not a directory")]
     checks = [check("folder_exists", MET, root)]
+    left: list[str] | None
     try:
         left = sorted(n for n in os.listdir(root) if n.endswith(".gz.tmp") and ROTATED_RE.fullmatch(n[:-len(".gz.tmp")]))
-    except OSError:
-        left = []
-    checks.append(check("folder_leftovers", NOT_MET if left else MET,
-                        (f"leftover temp copies block those files until removed by hand: {', '.join(left[:5])}"
-                         f"{' ...' if len(left) > 5 else ''}") if left else "no leftover .gz.tmp"))
+    except OSError as exc:
+        left = None                               # a folder that cannot be listed says nothing about leftovers
+        checks.append(check("folder_leftovers", NOT_CHECKED,
+                            f"could not list {root} to look for leftover .gz.tmp copies: {exc.strerror or exc}"))
+    if left is not None:
+        checks.append(check("folder_leftovers", NOT_MET if left else MET,
+                            (f"leftover temp copies block those files until removed by hand: {', '.join(left[:5])}"
+                             f"{' ...' if len(left) > 5 else ''}") if left else "no leftover .gz.tmp"))
     if not fd_ops():
         return checks + [check("folder_writable", NOT_CHECKED, "this host has no directory file descriptors, so "
                                                                  "compress_logs cannot run here")]

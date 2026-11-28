@@ -31,6 +31,10 @@ and holds `oom` at 1 for 600 s from the entry's own time.
 - The setup check (`journal_readable:<service>`) tells which it is: `met`, or `not_checked` naming the group.
 - Without access, a rise in `NRestarts` leaves `oom` out (`not_checked`, why `journal_unreadable`) for 600 s instead of reading
   0, because the driver cannot know. `Result=oom-kill` seen by a reading still reads 1 with or without the journal.
+- A child killed for memory under `OOMPolicy=continue` leaves the unit running (`Result=success`, no restart, no journal
+  entry of that kind). Only the unit's `OOMKills` counter shows it, so a rise in it between two readings holds `oom` at 1 for
+  600 s from the reading that saw it (no journal access needed). A fresh driver that sees `OOMKills` above 0 on a unit that
+  started inside the window reads 1 too.
 
 ## What a restart reports
 

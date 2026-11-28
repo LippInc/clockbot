@@ -63,7 +63,7 @@ done
 
 WORK=$(mktemp -d /tmp/clockbot-live.XXXXXX) || exit 2
 chmod 755 "$WORK"
-UNITS="crash burst oneshot oom oomf oomj glob1 glob2"
+UNITS="crash burst oneshot oom oomf oomj oomc glob1 glob2"
 JUSER="$PREFIX-j"   # a throwaway user in the systemd-journal group, for the journal run only
 cleanup() {
     rm -f "$LIVE" "$STAGE" "/run/$PREFIX-oom.count" "/run/$PREFIX-oomf.count" "/run/$PREFIX-oomj.count"
@@ -168,6 +168,29 @@ MemorySwapMax=0
 Restart=on-failure
 EOF
 done
+# OOMPolicy=continue: a CHILD is killed for memory and the unit goes on (no restart, Result stays success): only the
+# unit's OOMKills counter shows it (MEASURED, systemd 259)
+cat > "$WORK/oomc_unit.py" <<'PYUNIT'
+import os
+import subprocess
+import sys
+import time
+
+go = sys.argv[1]
+while not os.path.exists(go):
+    time.sleep(0.1)
+subprocess.Popen([sys.executable, "-c", "import time; x = [bytearray(1 << 20) for _ in range(400)]; time.sleep(100)"])
+time.sleep(100000)
+PYUNIT
+mkunit oomc <<EOF
+[Unit]
+Description=live probe: a child is killed for memory, the unit goes on (OOMPolicy=continue)
+[Service]
+ExecStart=/usr/bin/python3 $WORK/oomc_unit.py $WORK/go/oomc.go
+MemoryMax=30M
+MemorySwapMax=0
+OOMPolicy=continue
+EOF
 for n in glob1 glob2; do
     mkunit "$n" <<EOF
 [Unit]
@@ -178,11 +201,12 @@ EOF
 done
 systemctl daemon-reload
 systemctl mask "$PREFIX-masked.service" >/dev/null 2>&1
-systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" "$PREFIX-oom.service" "$PREFIX-oomf.service" "$PREFIX-oomj.service" \
+systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" "$PREFIX-oom.service" "$PREFIX-oomf.service" "$PREFIX-oomj.service" "$PREFIX-oomc.service" \
     "$PREFIX-glob1.service" "$PREFIX-glob2.service" >/dev/null 2>&1 || true
 
 # ---- folders for the check and the compress runs --------------------------------------------------------------------------
 install -d -m 0755 -o cbops -g cbops "$WORK/logs-own" "$WORK/logs-kill"
+install -d -m 0300 -o cbops -g cbops "$WORK/logs-noread"   # writable and enterable, but it cannot be listed
 install -d -m 1777 "$WORK/go"
 if getent group systemd-journal >/dev/null 2>&1; then
     useradd --system --no-create-home --shell /usr/sbin/nologin -G systemd-journal "$JUSER" >/dev/null 2>&1 || JUSER=""

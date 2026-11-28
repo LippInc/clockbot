@@ -37,9 +37,8 @@ def check_grant_line(line: str) -> None:
                           f"wildcards, aliases, lists and ALL are never written (visudo -cf checks syntax only)")
 
 
-def check_systemctl_file(path: str) -> None:
-    """For a systemctl path a human gave (the generator's `--systemctl`; the coming `grant` command must call this same
-    check before it writes anything): sudo will run that file as root, so nobody else may be able to replace it. The file
+def _check_systemctl_file(path: str) -> None:
+    """Step one of `grant_systemctl`: sudo will run that file as root, so nobody else may be able to replace it. The file
     (the name given, and what a symlink leads to) and every folder from `/` down to it must be owned by root and not
     writable by group or others: a root-owned copy inside a folder another user owns could be swapped by that user."""
     check_command_path(path, "systemctl path", "systemctl")
@@ -69,13 +68,23 @@ def check_systemctl_file(path: str) -> None:
                               f"could run their own file as root)")
 
 
-def resolved_systemctl(path: str) -> str:
-    """The path to write into the grant line: the real path of what the given one leads to, so a link on the way can
-    not be repointed after the check. It must still be a program named exactly `systemctl`. The driver is built with the
-    same path. Run `check_systemctl_file` on the given path first."""
+def _resolved_systemctl(path: str) -> str:
+    """Step two of `grant_systemctl`: the real path of what the given one leads to, so a link on the way can not be
+    repointed after the check. It must still be a program named exactly `systemctl`."""
     real = os.path.realpath(path)
     check_command_path(real, "systemctl path (resolved)", "systemctl")
     return real
+
+
+def grant_systemctl(path: str) -> str:
+    """The ONE way to turn a systemctl path a human gave into the path a grant line may name: the CLI's `--systemctl`
+    and the coming `grant` command both call it, and nothing else may call the two steps behind it (a test pins that).
+    It refuses a path that is not an absolute plain path to a program named `systemctl`, that does not exist, or whose
+    file, links or folders (every one from `/` down) are not owned by root and not writable by group or others, and
+    returns the real path, which is what goes into the grant line and what the driver is built with. Call it before
+    anything is written, on every path a grant may name."""
+    _check_systemctl_file(path)
+    return _resolved_systemctl(path)
 
 
 def restart_units(profile) -> list[str]:
@@ -132,9 +141,7 @@ def main(argv: list[str] | None = None) -> int:
             print(reason, file=sys.stderr)
         return 1
     try:
-        if args.systemctl is not None:
-            check_systemctl_file(args.systemctl)
-        systemctl = resolved_systemctl(args.systemctl) if args.systemctl is not None else SYSTEMCTL
+        systemctl = grant_systemctl(args.systemctl) if args.systemctl is not None else SYSTEMCTL
         sys.stdout.write(render_sudoers(profile, args.user, source=args.file, systemctl=systemctl))
     except DriverError as exc:
         print(exc, file=sys.stderr)

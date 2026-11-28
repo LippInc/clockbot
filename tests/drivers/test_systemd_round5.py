@@ -295,14 +295,14 @@ def test_known_bad_a_path_through_a_symlink_in_a_folder_the_ops_user_owns_is_ref
         os.mkdir(home, 0o755)
         os.symlink("/usr/bin", os.path.join(home, "bin"))        # a real systemctl behind a link the ops user could repoint
         path = os.path.join(home, "bin", "systemctl")
-        sudoers.check_systemctl_file(path)                       # root owns the folder and the link: fine
+        sudoers.grant_systemctl(path)                       # root owns the folder and the link: fine
         os.chown(home, 994, 0)
         with pytest.raises(DriverError, match="opshome"):
-            sudoers.check_systemctl_file(path)
+            sudoers.grant_systemctl(path)
         os.chown(home, 0, 0)
         os.chown(os.path.join(home, "bin"), 994, 0, follow_symlinks=False)
         with pytest.raises(DriverError, match="opshome"):
-            sudoers.check_systemctl_file(path)                   # a link the ops user owns can be repointed
+            sudoers.grant_systemctl(path)                   # a link the ops user owns can be repointed
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
@@ -319,7 +319,7 @@ def test_the_grant_line_carries_the_real_path_not_the_path_that_was_given():
         os.symlink("/usr/bin", os.path.join(base, "bin"))
         given = os.path.join(base, "bin", "systemctl")
         real = os.path.realpath("/usr/bin/systemctl")
-        assert sudoers.resolved_systemctl(given) == real
+        assert sudoers.grant_systemctl(given) == real
         out = subprocess.run([sys.executable, "-m", "clockbot.drivers.sudoers",
                               str(Path(__file__).parent / "fixtures" / "systemd-two.yaml"), "--user", "cbops",
                               "--systemctl", given], capture_output=True, text=True, cwd=Path(__file__).parents[2])
@@ -339,6 +339,6 @@ def test_a_link_named_systemctl_that_leads_to_another_program_is_refused():
         os.chmod(base, 0o755)
         os.symlink("/bin/sh", os.path.join(base, "systemctl"))
         with pytest.raises(DriverError, match="systemctl"):
-            sudoers.resolved_systemctl(os.path.join(base, "systemctl"))
+            sudoers.grant_systemctl(os.path.join(base, "systemctl"))
     finally:
         shutil.rmtree(base, ignore_errors=True)
