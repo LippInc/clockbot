@@ -303,12 +303,19 @@ def test_known_bad_a_queued_overrun_makes_up_the_missed_ticks(tmp_path):
 
 # ---- the 45 s kill drill --------------------------------------------------------------------
 
-def kill_drill(cls, tmp_path, phases=20, jitter=0.0, seed=7):
+def kill_drill(cls, tmp_path, phases=20, jitter=0.0, seed=7, step=None, readthrough_s=None,
+               refuse=False, state_s=0.0, starve_s=0.0, starve_ticks=()):
     """The map's 1.8 arithmetic in fake time: the app answers until `K`, then hangs. `K` is swept
     over a whole tick period. Returns (worst MET tick offset from K, worst tick-return offset),
     where MET is `held(up == 0, 20)` at a tick's own time. With `jitter`, every read of the wall
     clock is off by up to that many seconds either way (a real clock read at a tick's start is
-    never exact), so a source that stamps ticks with `clock()` stamps them off the grid."""
+    never exact), so a source that stamps ticks with `clock()` stamps them off the grid.
+    `step=(at_s, d)` moves the wall clock forward `d` seconds at loop time `at_s` (a clock step).
+    `readthrough_s` makes a `refresh(["web.up"], clock())` land that many seconds into every tick
+    (the W1 read-through, stamped on the wall clock). `refuse` makes the dead app refuse at once
+    instead of hanging; `state_s` is how long the driver's `state()` takes. `starve_s` blocks the
+    loop that long just before each tick whose number is in `starve_ticks` (a starved loop: the
+    tick starts late, the clock is fine)."""
     import random
     rnd = random.Random(seed)
     profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
@@ -317,25 +324,44 @@ def kill_drill(cls, tmp_path, phases=20, jitter=0.0, seed=7):
         kill = 5.0 + i * (POLL_S / phases)
 
         async def main(loop, kill=kill):
+            offset = {"s": 0.0}
+
             async def handler(request):
                 if loop.time() >= kill:
+                    if refuse:
+                        refused_error(request)
                     await asyncio.sleep(3600)  # hung: the 8 s health deadline gives `up 0`
                 return httpx.Response(200)
 
-            src = cls(profile, {"docker": Driver()}, http_of(handler),
-                      clock=lambda: BASE_T + loop.time() + rnd.uniform(-jitter, jitter),
-                      log_tail=NoTail())
+            def clock():
+                return BASE_T + loop.time() + offset["s"] + rnd.uniform(-jitter, jitter)
+
+            src = cls(profile, {"docker": Driver(delay=state_s)}, http_of(handler),
+                      clock=clock, log_tail=NoTail())
             found = {}
             orig = src.tick
+            ticks_seen = {"n": 0}
+
+            async def through():
+                await asyncio.sleep(readthrough_s)
+                await src.refresh(["web.up"], clock())
 
             async def tick(now):
+                if readthrough_s is not None:
+                    asyncio.ensure_future(through())
+                ticks_seen["n"] += 1
                 await orig(now)
                 if "met" in found and "ret" not in found:
                     found["ret"] = loop.time() - kill
 
             async def hook(now):
                 if "met" not in found and src.held("web.up", "==", 0, 20, now=now) == MET:
-                    found["met"] = (now - BASE_T) - kill
+                    found["met"] = (now - BASE_T - offset["s"]) - kill  # the stamp, in loop time
+
+            if step is not None:
+                loop.call_at(step[0], lambda: offset.__setitem__("s", step[1]))
+            for k in starve_ticks:  # block the loop just before tick k is due
+                loop.call_at(POLL_S * k - 0.01, lambda: setattr(loop, "_virtual", loop._virtual + starve_s))
 
             src.tick = tick
             src.add_tick_hook(hook)
@@ -1614,3 +1640,45 @@ def test_a_hook_over_one_second_is_logged_and_a_quick_one_is_not(tmp_path, caplo
         vrun(lambda loop: main(loop, 1.5))
     slow = [r.getMessage() for r in caplog.records if "hooks took" in r.getMessage()]
     assert len(slow) == 1 and "1.5 s" in slow[0] and "1.0 s" in slow[0]
+
+
+# ---- round 3 (R2-MED-1): a small forward step + a read-through, and a starved loop ---------------
+
+@pytest.mark.parametrize("d", [1.5, 8.0, 9.0])
+def test_a_forward_clock_step_and_a_read_through_mid_poll_still_page_by_k_plus_30(tmp_path, d):
+    # After a forward step of the wall clock the grid trails it for good unless it is re-anchored,
+    # and `refresh()` stamps with the wall clock: a read-through 2 s into a 5 s poll then arrives
+    # d + 2 s ahead of that tick's own samples. Past the rings' late-arrival tolerance the ring
+    # takes it for a step back and wipes the series, so `held(up == 0, 20)` never reads MET.
+    met, ret = kill_drill(ReadingsSource, tmp_path, phases=20, step=(3.0, d), readthrough_s=2.0,
+                          refuse=True, state_s=5.0)
+    assert met <= 30.0, f"held(up == 0, 20) first MET {met:.2f} s after the kill (step {d})"
+    assert ret <= 39.0, f"that tick returned {ret:.2f} s after the kill (step {d})"
+
+
+def test_a_loop_that_starts_some_ticks_1_5_s_late_still_pages_by_k_plus_30(tmp_path):
+    # Starvation is not a clock step: the loop's own clock moves with the wall clock, so the grid
+    # is kept and the stamps stay exact. (A re-anchor on any 1 s of lateness would shift the stamps
+    # of the late ticks by 1.5 s and re-open the window slip HIGH-1 closed.)
+    met, ret = kill_drill(ReadingsSource, tmp_path, phases=20, starve_s=1.5,
+                          starve_ticks=(1, 2, 4, 5, 7), refuse=True, state_s=5.0)
+    assert met <= 30.0, f"held(up == 0, 20) first MET {met:.2f} s after the kill"
+    assert ret <= 45.0, f"that tick returned {ret:.2f} s after the kill"
+
+
+def test_a_starved_tick_keeps_its_grid_stamp(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+        stamps = []
+
+        async def hook(now):
+            stamps.append(now - BASE_T)
+
+        src.add_tick_hook(hook)
+        loop.call_at(19.99, lambda: setattr(loop, "_virtual", loop._virtual + 1.5))
+        await run_ticks(src, loop, 45.0)
+        return stamps
+
+    assert vrun(main) == [0.0, 10.0, 20.0, 30.0, 40.0]  # the tick due at 20 started at 21.5

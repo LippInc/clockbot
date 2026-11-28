@@ -67,6 +67,13 @@ CANCEL_GRACE_S = 0.1
 # 10 s period leaves. Hooks are never cancelled (a rule stopped half way is worse than a late
 # one); one that takes longer than that is logged.
 HOOK_WARN_S = 1.0
+# `run()` stamps ticks on a grid and re-anchors it to the wall clock when the wall clock has moved
+# this far against the loop's own clock since the anchor: a step (NTP, a resume), not jitter (which
+# is milliseconds) and not a late tick (the loop's clock moves with it). It must stay small: the
+# grid then trails the wall clock by at most this much, and `refresh()` stamps with the wall clock,
+# so a read-through during a poll arrives at most `deadline_s + REANCHOR_S` ahead of the tick's own
+# samples (the rings' late-arrival tolerance).
+REANCHOR_S = 1.0
 BLIND_READING = "clockbot.blind"  # map 1.6: 1 on a blind tick, else 0
 BLIND_WHY = "watcher_blind"       # map 1.6: why the rewritten samples read not_checked
 TIMEOUT_WHY = "timeout"           # why a source past the deadline reads not_checked
@@ -135,8 +142,8 @@ class ReadingsSource:
         keep_s = _ring_keep_s(profile, poll_s)
         # A tick's samples are stored when its poll ends, stamped with its start: a read-through
         # sample taken meanwhile is newer by up to the deadline and must not wipe the series.
-        self.rings = Rings(keep_s=keep_s, reorder_s=deadline_s)
-        self.ticks = TickLog(keep_s=keep_s, reorder_s=deadline_s)
+        self.rings = Rings(keep_s=keep_s, reorder_s=deadline_s + REANCHOR_S)
+        self.ticks = TickLog(keep_s=keep_s, reorder_s=deadline_s + REANCHOR_S)
         self.promql = PromqlQueries(profile, http)
         self.disk_paths = declared_disk_paths(profile)
         self.kit_paths = kit_disk_paths(profile)
@@ -457,9 +464,10 @@ class ReadingsSource:
         queues them. Each tick, and each skipped time, is stamped at its grid time: the first
         tick's `clock()` plus a whole number of periods. Stamps read off `clock()` at every start
         jitter by milliseconds, and a `held` window of two periods then misses its covering sample
-        about one time in three, which delays every alert by a tick. When the wall clock steps by
-        more than a tick's late-arrival tolerance (the rings' own step rule) the grid is
-        re-anchored to `clock()`. The event's wait doubles as the sleep, so a stop is noticed at
+        about one time in three, which delays every alert by a tick. A tick that starts late (the
+        loop was starved) keeps its grid stamp. When the wall clock has moved more than
+        `REANCHOR_S` against the loop's own clock since the anchor, the grid is re-anchored to
+        `clock()`. The event's wait doubles as the sleep, so a stop is noticed at
         once. A tick that raises anyway is logged with the exception's name, stays in
         `tick_times`, and the loop carries on."""
         loop = asyncio.get_running_loop()
@@ -471,7 +479,8 @@ class ReadingsSource:
                 anchor_loop, anchor_wall, n = loop.time(), self.clock(), 0
             now = anchor_wall + n * period
             wall = self.clock()
-            if abs(wall - now) > self.rings.reorder_s:  # the wall clock stepped: a new grid
+            skew = (wall - anchor_wall) - (loop.time() - anchor_loop)
+            if abs(skew) > REANCHOR_S:  # the wall clock stepped against the loop's: a new grid
                 anchor_loop, anchor_wall, n, now = loop.time(), wall, 0, wall
             try:
                 await self.tick(now)
