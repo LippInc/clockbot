@@ -126,6 +126,7 @@ services:
   opsapi:
     <<: *py
     command: ["python", "-m", "clockbot.opsapi"]
+    init: true  # a reaper for grandchildren a killed job leaves behind
     environment:
       PLATFORM_KEY: "${CLOCKBOT_PLATFORM_KEY:?run python tools/setup.py}"
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"

@@ -189,8 +189,8 @@ def test_replay_strips_terminal_escapes_from_audit_text(ops, runs):
 def test_kill_needs_no_token(ops, runs):
     code, out, asked = run(ops, ["kill", "--reason", "drill"])
     assert code == 0 and "KILLED" in out and asked == []
-    (call,) = ops.calls
-    assert call.url.path == "/v1/kill" and json.loads(call.content) == {"by": "oncall", "reason": "drill"}
+    (call,) = [c for c in ops.calls if c.url.path == "/v1/kill"]   # (it asked /v1/state first for how long to wait)
+    assert json.loads(call.content) == {"by": "oncall", "reason": "drill"}
     assert "x-approval-token" not in call.headers and "x-agent-key" not in call.headers
 
 

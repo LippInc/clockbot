@@ -32,6 +32,7 @@ from typing import Any, Callable, TextIO
 import httpx
 
 from clockbot.agent.audit import read_events, verify
+from clockbot.killwait import kill_timeout
 
 INCIDENT_ID = re.compile(r"^inc-[a-z0-9-]{1,60}$")
 APPROVAL_ID = re.compile(r"^ap-[0-9a-f]{8}$")
@@ -204,8 +205,12 @@ class Oncall:
         return EXIT_OK
 
     def kill(self, args) -> int:
+        try:  # the answer waits for the running step to stop: ask how long that can take (killwait.py)
+            state = self.http.get(f"{self.ops}/v1/state", timeout=5.0).json()
+        except (httpx.HTTPError, ValueError):
+            state = None
         r = self.call("POST", f"{self.ops}/v1/kill", json={"by": "oncall", "reason": args.reason or "oncall kill"},
-                      timeout=30.0)
+                      timeout=kill_timeout(state))
         if r.status_code != 200:
             raise Fail(EXIT_BAD, f"kill answered {r.status_code}: {clean(r.text, 200)}")
         body = r.json()

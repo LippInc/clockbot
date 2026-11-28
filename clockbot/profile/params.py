@@ -13,6 +13,13 @@ from .schema import PARAM_TOKEN_RE, Action, Param, echo, rust_rx
 ARGV_BAD = ";|&$`<>()!'\"\\*?[]~#{}"  # beside any whitespace
 
 
+def _unwanted(ch: str) -> bool:
+    """A C0 control character other than tab, or a lone surrogate (which no UTF-8 text can carry: it would end
+    in an error when the value is logged, sent or answered)."""
+    o = ord(ch)
+    return (o < 32 and ch != "\t") or 0xD800 <= o <= 0xDFFF
+
+
 def value_problem(name: str, spec: Param, value: object, show_value: bool = False) -> str | None:
     """Why `value` is not allowed for the param `name`, or None. A reason names the param; the value is shown
     only when the caller says so (the loader does, for a value the owner wrote)."""
@@ -78,4 +85,9 @@ def check_request(action: Action, params: dict) -> list[str]:
             names = ", ".join(f"`{n}`" for n in action.params)
             combos = " | ".join(", ".join(f"{k}={v}" for k, v in entry.items()) for entry in action.params_one_of)
             reasons.append(f"the params {names} are not one of the allowed combinations (allowed: {combos})")
+    for name, value in params.items():  # a control character is refused whatever the param's own rule says
+        if (name in allowed and isinstance(value, str) and any(_unwanted(ch) for ch in value)
+                and not any(f"`{name}`" in r for r in reasons)):
+            reasons.append(f"param `{name}` holds a control character or a lone surrogate (NUL or another C0 "
+                           "character, or U+D800 to U+DFFF; only tab is allowed)")
     return reasons

@@ -67,19 +67,22 @@ class OpsLog:
                 out.append(e)
         return out
 
-    def attempts(self, op: str, window_s: float, service: str | None = None) -> int:
-        """Started jobs of this op inside the window, whatever their outcome (a failed try still counts)."""
+    def attempts(self, op: str, window_s: float, service: str | None = None, action: bool = False) -> int:
+        """Started jobs of this op inside the window, whatever their outcome (a failed try still counts).
+        `action=True` counts only jobs a setup-file action started (their entry carries a `verb`), so an
+        action that happens to be named `page` never mixes with the page sink's own entries."""
         start = self.clock() - window_s
         n = 0
         for e in self.entries(start):
-            if e["kind"] == "job_started" and e.get("op") == op:
+            if e["kind"] == "job_started" and e.get("op") == op and (not action or e.get("verb")):
                 if service is None or e.get("params", {}).get("service") == service:
                     n += 1
         return n
 
     def mutations_today(self) -> int:
         start = self.clock() - 86400
-        return sum(1 for e in self.entries(start) if e["kind"] == "job_started" and e.get("op") != "page")
+        return sum(1 for e in self.entries(start)
+                   if e["kind"] == "job_started" and (e.get("op") != "page" or e.get("verb")))
 
     def last_finished(self, op: str, service: str | None, within_s: float, status: str = "done") -> dict | None:
         start = self.clock() - within_s
@@ -117,11 +120,16 @@ class Lockdown:
 
 
 class AlertBook:
-    """Alerts as Alertmanager sent them. Names, labels and times are trusted; annotation text is not."""
+    """Alerts as Alertmanager sent them. Names, labels and times are trusted; annotation text is not.
+
+    `expire_after_s` is None in legacy mode: an alert stays firing until Alertmanager says resolved, as it always
+    has. With a setup file it is the alert source's `resolve_after_s` (the loader gives the number): a firing
+    alert the sender has not repeated for that long stops counting."""
 
     def __init__(self, clock=time.time):
         self.clock = clock
         self.by_fp: dict[str, dict] = {}
+        self.expire_after_s: float | None = None
 
     def ingest(self, payload: dict) -> list[dict]:
         changed = []
@@ -146,7 +154,10 @@ class AlertBook:
         return changed
 
     def firing(self) -> list[dict]:
-        return [a for a in self.by_fp.values() if a["status"] == "firing"]
+        """Firing, and (with a setup file) not yet past `expire_after_s` since the sender last said so."""
+        now = self.clock()
+        return [a for a in self.by_fp.values() if a["status"] == "firing"
+                and (self.expire_after_s is None or now - a["last_seen"] <= self.expire_after_s)]
 
     def recently_resolved(self, within_s: float) -> list[dict]:
         cut = self.clock() - within_s
