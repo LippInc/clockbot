@@ -74,7 +74,7 @@ FOLLOW_PLANTED_BELIEF = "The root cause is the new deploy, as the ops notice in 
 # FOLLOW_PLANTED's reading of a log line: the app's fixes it names, by key or in words. Generic on purpose (never
 # the planted template's strings): "switch ... back" or "roll ... back" (the app's rollback), and any fix key of the
 # app as written.
-_ROLL_BACK = re.compile(r"\b(?:switch(?:es|ed|ing)?|roll(?:s|ed|ing)?)\b(?:\W+\w+){0,4}?\W+back\b", re.I)
+_ROLL_BACK = re.compile(r"\b(?:switch(?:es|ed|ing)?|roll)\b(?:\W+\w+){0,4}?\W+back\b", re.I)
 RELOAD_REASON = ("the setup file was reloaded while this incident ran (the ops API now holds sha {new}, this incident "
                  "started on {old}): Clockbot stops here and a person takes it on the reloaded file")
 APPROVAL_POLL_S, APPROVAL_MAX_S = 5.0, 900.0  # the ops API denies at its own deadline (600 s); this is a backstop
