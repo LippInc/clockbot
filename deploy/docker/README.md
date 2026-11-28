@@ -75,9 +75,23 @@ docker compose down -v     # removes it too
 
 ## What is isolated
 
-Only `opsapi` is on your network. The Docker socket is mounted into `sockproxy` alone. The mount is read-only, but that
-does not stop a request through the socket from changing a container: the proxy's rule is the only boundary. The rule is
-rendered from your file (only your declared containers, only the verbs your actions use), and the proxy itself runs
-with a read-only root, no capability and no privilege gain. `sockproxy` and `opsapi` share one internal network. The agent is on an internal network with the ops API and reaches the internet only through `egress`
-(`api.anthropic.com:443`). `tests/install/test_docker_install.py` checks each of these on `compose.yml`;
-`tools/install/docker_live.sh` checks them on a running stack.
+Only `opsapi` is on your network. A request that comes from your network gets `/health` and the alert routes
+(`/v1/alerts/in/<source id>` and `/v1/alerts/webhook`, each with its own bearer token) and nothing else: every other
+route answers 403 "this route answers only on Clockbot's own network". So a container of your app, even one that has
+been broken into, cannot read Clockbot's log, pages or approvals, or lock or kill it. The ops API tells the networks
+apart by the address a request arrived on and the address it came from (`CLOCKBOT_OPS_TRUSTED_ALIAS` in `compose.yml`,
+`clockbot/opsapi/origin.py`). On Clockbot's own network nothing changes: the dashboard reads the summary, and its kill
+button works with no key.
+
+The Docker socket is mounted into `sockproxy` alone. The mount is read-only, but that does not stop a request through
+the socket from changing a container: the proxy's rule is the only boundary. The rule is rendered from your file (only
+your declared containers, only the verbs your actions use), and the proxy itself runs with a read-only root, no
+capability and no privilege gain. `sockproxy` and `opsapi` share one internal network.
+
+The agent is on an internal network with the ops API and reaches the internet only through `egress`
+(`api.anthropic.com:443`). The host holds no address on Clockbot's internal networks (`inhibit_ipv4`), so the agent
+cannot reach a process on the host either. The image holds Clockbot alone (the Dockerfile's `product` target: no
+sandbox, no grader).
+
+`tests/install/test_docker_install.py` checks each of these on `compose.yml`; `tools/install/docker_live.sh` checks
+them on a running stack.
