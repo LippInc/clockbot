@@ -350,13 +350,14 @@ def quiet_files(s, count: int, body: bytes = QUIET_BODY) -> None:
 
 
 # How long one scan may leave the loop unserved. The fault this guard exists for, intake reading back on
-# the event loop (round 1 review), left the loop unserved 0.56 to 0.72 s on nearly every one of these 40
-# files; a clean scan's largest gap is under 0.05 s. The bound counts the gaps of STALL_S or more and
-# allows two: one or two late wakeups are a loaded machine's scheduler, three are a loop being blocked
-# over and over. Of the review's two forms this is the count, not the second-largest gap: a second-largest
-# bound lets a third long stall through, and fails as soon as two hiccup. What it gives up is a single
-# stall, however long; where one file is read, the long-stall guard catches that, and the thread guard
-# below catches any read on the loop at all, however short.
+# the event loop, left the loop unserved for about 0.6 to 0.9 s on every one of these 40 files, twice
+# measured: 0.56 to 0.72 s in the round 1 review, 0.69 to 0.86 s in round 2, each against a clean largest
+# gap of 0.05 to 0.07 s. The bound counts the gaps of STALL_S or more and allows two: one or two late
+# wakeups are a loaded machine's scheduler, three are a loop being blocked over and over. Of the review's
+# two forms this is the count, not the second-largest gap: a second-largest bound lets a third long stall
+# through, and fails as soon as two hiccup. What it gives up is a single stall, however long; where one
+# file is read, the long-stall guard catches that, and the thread guard below catches any read on the
+# loop at all, however short.
 STALL_S = 0.3
 STALLS_ALLOWED = 2
 
