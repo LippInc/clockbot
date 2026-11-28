@@ -8,9 +8,9 @@ declared"), so a profile can only ever read the disks it declared. A missing pat
 not_checked too.
 
 A `disks` entry `{path, from: kit}` is not read on this host (that would measure Clockbot's own
-container): its used ratio is one instant query against the kit's node_exporter, and its forecast
-another. This file builds the queries and reads the used ratio; the forecast reading's place in the
-ring belongs to the source.
+container): its used ratio is one instant query against the kit's node_exporter, read here. The
+disk-filling forecast is not asked of the kit: it comes from Clockbot's own history of this
+reading, for every source.
 """
 from __future__ import annotations
 
@@ -89,8 +89,9 @@ def disk_reading(path: str, now: float) -> Value:
         return not_checked(name, "host", type(exc).__name__, now)
     if usage.total <= 0:
         return not_checked(name, "host", "no size", now)
-    # `free` is what a process may still write (f_bavail): the root-reserved blocks are not in it,
-    # while `used` (f_blocks - f_bfree) leaves them out of both sides.
+    # `free` is what a process may still write (f_bavail), so the blocks reserved for root are not
+    # in it: they count as used. `used` (f_blocks - f_bfree) leaves them out while `total`
+    # (f_blocks) keeps them, so used / total would count them as neither used nor free.
     return ok(name, 1 - usage.free / usage.total, "host", now)
 
 
@@ -120,14 +121,6 @@ def kit_disk_used_query(path: str) -> str:
     """The instant query for a kit disk's used ratio."""
     mount = f'mountpoint="{_label(path)}"'
     return (f"1 - max(node_filesystem_avail_bytes{{{mount}}})"
-            f" / max(node_filesystem_size_bytes{{{mount}}})")
-
-
-def kit_disk_forecast_query(path: str, hours: float) -> str:
-    """The instant query for a kit disk's forecast: the available bytes `hours` from now by
-    `predict_linear` over the last 6 h, as a ratio of the size (below 0 means full by then)."""
-    mount = f'mountpoint="{_label(path)}"'
-    return (f"max(predict_linear(node_filesystem_avail_bytes{{{mount}}}[6h], {hours:g}*3600))"
             f" / max(node_filesystem_size_bytes{{{mount}}})")
 
 
