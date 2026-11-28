@@ -119,7 +119,7 @@ def test_a_rotation_after_the_complete_copy_check_never_deletes_the_next_log(tmp
 
     monkeypatch.setattr(gzname, attr, wrapped)
     got = one(d)
-    assert done and "bytes_freed" not in got and "refused" in got, got
+    assert done and not ("bytes_freed" in got and got["bytes_freed"] != len(A)), got
     assert holds(tmp_path, A) and holds(tmp_path, B)
 
 

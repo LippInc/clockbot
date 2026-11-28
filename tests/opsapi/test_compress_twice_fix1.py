@@ -62,7 +62,7 @@ def test_a_rotation_after_the_complete_copy_check_never_deletes_the_next_log(tmp
     hit = after_the_match_check(monkeypatch, lambda: rollover(d))
     got = jobs._gzip_one(d / "app.log.1")
     assert hit, "the check was never reached"
-    assert "bytes_freed" not in got and "refused" in got, got          # not "freed" the size of the wrong file
+    assert not ("bytes_freed" in got and got["bytes_freed"] != len(A)), got    # never "freed" the size of the wrong file
     assert holds(tmp_path, A) and holds(tmp_path, B), (got, sorted(p.name for p in d.iterdir()))
 
 

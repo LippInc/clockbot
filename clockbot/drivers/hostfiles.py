@@ -86,7 +86,8 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
     `verdict` (a regular file with one name). A hard-linked file, a symlink, a file with a leftover `.gz.tmp` and a file
     whose `.gz` exists with all nine second-copy names taken are left out, so `rotated_files_present` is not true for a
     folder where the job would do nothing. A file whose `.gz` exists is counted: the job compresses it again to a new
-    name, or finishes the earlier compress (`gzname`). With
+    name, or finishes the earlier compress (`gzname`). An empty or tiny rotated file counts too, though compressing it frees
+    little or nothing: "rotated files present" says the job has something to act on, not that it will free much. With
     `include_links` a symlink is listed too. A folder that is not a directory raises DriverError."""
     try:
         with os.scandir(os.path.realpath(folder)) as it:
@@ -153,6 +154,18 @@ def fd_ops() -> bool:
     return _FD_OPS
 
 
+_STAMPED_TMP_RE = re.compile(r"^(?P<base>.+)\.[0-9]{8}T[0-9]{6}Z(?:-[2-9])?\.gz\.tmp$")
+
+
+def _leftover_of_rotated(n: str) -> bool:
+    """A leftover temp of a rotated log: `<rotated>.gz.tmp`, or the temp of a second copy, `<rotated>.<UTC stamp>[-2..-9].gz.tmp`
+    (a compress that was killed while writing leaves one; on a small volume it also holds space)."""
+    if n.endswith(".gz.tmp") and ROTATED_RE.fullmatch(n[:-len(".gz.tmp")]):
+        return True
+    m = _STAMPED_TMP_RE.fullmatch(n)
+    return bool(m and ROTATED_RE.fullmatch(m.group("base")))
+
+
 def check_folder(sid: str, folder: str | None, source: str = "host") -> list[Check]:
     """Proofs for a folder compress_logs will work in, as the user this process runs as (the detail says which uid)."""
     def check(name, state, detail):
@@ -166,14 +179,14 @@ def check_folder(sid: str, folder: str | None, source: str = "host") -> list[Che
     checks = [check("folder_exists", MET, root)]
     left: list[str] | None
     try:
-        left = sorted(n for n in os.listdir(root) if n.endswith(".gz.tmp") and ROTATED_RE.fullmatch(n[:-len(".gz.tmp")]))
+        left = sorted(n for n in os.listdir(root) if _leftover_of_rotated(n))
     except OSError as exc:
         left = None                               # a folder that cannot be listed says nothing about leftovers
         checks.append(check("folder_leftovers", NOT_CHECKED,
                             f"could not list {root} to look for leftover .gz.tmp copies: {exc.strerror or exc}"))
     if left is not None:
         checks.append(check("folder_leftovers", NOT_MET if left else MET,
-                            (f"leftover temp copies block those files until removed by hand: {', '.join(left[:5])}"
+                            (f"leftover temp copies (the plain ones block their files, all of them hold space) until removed by hand: {', '.join(left[:5])}"
                              f"{' ...' if len(left) > 5 else ''}") if left else "no leftover .gz.tmp"))
     if not fd_ops():
         return checks + [check("folder_writable", NOT_CHECKED, "this host has no directory file descriptors, so "
@@ -386,9 +399,9 @@ def _with_temp(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.stat_re
 
 def _is_complete_copy(dfd: int, gz: str, src: int, fst: os.stat_result, stop) -> bool:
     """True only when `gz` is a regular file (opened `O_NOFOLLOW`, never a link) that decompresses, whole, to exactly the
-    bytes of the log: the same byte count and CRC32 (`gzname.gz_digest`, `gzname.plain_digest`), and the log did not
-    change while it was read. Anything else (not gzip, cut short, trailing bytes, other bytes, a link) is False. The `.gz`
-    is only read, never written."""
+    bytes of the log, byte for byte (`gzname.gz_matches`: it stops at the first byte that differs, and as soon as the
+    stream would inflate past the log's length), and the log did not change while it was read. Anything else (not gzip,
+    cut short, trailing bytes, other bytes, a link) is False. The `.gz` is only read, never written."""
     try:
         gfd = os.open(gz, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK, dir_fd=dfd)
     except OSError:
@@ -404,15 +417,11 @@ def _is_complete_copy(dfd: int, gz: str, src: int, fst: os.stat_result, stop) ->
             return one
 
         try:
-            theirs = gzname.gz_digest(reader(gfd))
+            same = gzname.gz_matches(reader(gfd), reader(src), fst.st_size)
         except OSError:
             return False
-        if theirs is None:
-            return False
-        mine = gzname.plain_digest(reader(src))
         after = os.fstat(src)
-        return (mine == theirs and mine[0] == fst.st_size and after.st_size == fst.st_size
-                and after.st_mtime_ns == fst.st_mtime_ns)
+        return same and after.st_size == fst.st_size and after.st_mtime_ns == fst.st_mtime_ns
     finally:
         os.close(gfd)
 

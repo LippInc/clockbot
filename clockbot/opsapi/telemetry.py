@@ -253,17 +253,19 @@ def demux_docker_logs(raw: bytes) -> list[str]:
 
 
 def rotated_files(folder: Path) -> list[Path]:
-    """Rotated logs in one allowlisted folder: `app.log.<n>` only, regular files, no symlinks. A file whose `.gz` is
-    there counts (the compress job acts on it, see gzname) unless all nine names for a second copy are taken."""
+    """Rotated logs in one allowlisted folder: `app.log.<n>` only, and only what the compress job would act on: the driver's
+    `hostfiles.verdict` decides (a regular file with one name, no leftover `.gz.tmp`). A file whose `.gz` is there counts
+    (the job acts on it, see gzname) unless all nine names for a second copy are taken. An empty or tiny file counts too."""
     if not folder.is_dir() or folder.is_symlink():
         return []
+    from clockbot.drivers import hostfiles    # the one rule (a cycle if imported at load: hostfiles imports opsapi)
     found = []
     entries = list(folder.iterdir())
     names = {p.name for p in entries}
     for p in entries:
         m = ROTATED.match(p.name)
         if m and p.is_file() and not p.is_symlink() and p.resolve().parent == folder.resolve():
-            if p.name + ".gz" in names and gzname.free_later_name(p.name, names.__contains__) is None:
-                continue
-            found.append((int(m.group(1)), p))
+            no_free = p.name + ".gz" in names and gzname.free_later_name(p.name, names.__contains__) is None
+            if hostfiles.verdict(p.lstat(), p.name + ".gz.tmp" in names, no_free) is None:
+                found.append((int(m.group(1)), p))
     return [p for _, p in sorted(found, reverse=True)]
