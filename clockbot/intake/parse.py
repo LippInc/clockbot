@@ -2060,7 +2060,8 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
     return "".join(pieces), spans, styles
 
 
-def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
+def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out,
+          markdown: bool = False) -> None:
     """Feed the view to the collector. Each construct kept from the parser is
     added as a hidden segment in its place, or, for the shown raw text of a
     textarea and the like, given to the collector as text in its place."""
@@ -2074,7 +2075,9 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
                 out.warn("the title is never closed, so the rest of the file after <title> is the "
                          "page title, which a browser does not show on the page; kept as hidden text",
                          keep=True)
-            out.add(span_text, where, hidden=True, why=why)
+            # in markdown the parser's masks for a literal < and & must not
+            # show in the hidden text either
+            out.add(_md_unmask(span_text) if markdown else span_text, where, hidden=True, why=why)
         last = start
     collector.feed(view[last:])
 
@@ -2108,7 +2111,7 @@ def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollect
         out.warn("the stylesheets could not be read; hidden-text flags may be incomplete", keep=True)
         collector = _HtmlCollector([], markdown=markdown)
     try:
-        _feed(collector, view, spans, out)
+        _feed(collector, view, spans, out, markdown)
         collector.close()
     except Exception:
         out.warn("html markup did not fully parse; extracted what was readable", keep=True)

@@ -198,3 +198,12 @@ def test_a_new_row_closes_the_cell_it_is_born_in():
                                  b'<tr><td style="color:#fff">secret</table>')
     segs = {s.text: s for s in doc.segments if s.text in ("dark", "secret")}
     assert segs.get("secret") is not None and segs["secret"].hidden
+
+
+# ---- F14: the raw text of a script in markdown came back with the parser's masks --------------
+
+def test_a_scripts_raw_text_in_markdown_is_unmasked():
+    from clockbot.intake.parse import parse_bytes
+    doc = parse_bytes("m.md", b"Hello <script>if (a < b) x()</script> world\n")
+    segs = [s for s in doc.segments if s.hidden and "x()" in s.text]
+    assert segs and segs[0].text == "if (a < b) x()"
