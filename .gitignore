@@ -10,3 +10,7 @@ runs/
 eval-results/
 /intake/
 tests/trap-pack/RUN-*.md
+
+# an owner's generated profile is never committed by accident
+/clockbot.yaml
+/clockbot.yaml.new
