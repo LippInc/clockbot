@@ -3,11 +3,12 @@
 `latest` answers `read()`: the newest sample inside a max age, otherwise not_checked ("stale" /
 "no samples"), never an old number.
 
-`held` answers a `when` check with `for_s`: the window counts as held only when every sample
-inside it is ok and satisfies the comparison and the samples cover the window (a sample at or
-before its start, no gap over two poll periods). Missing coverage and a not_checked sample inside
-the window answer "not_checked": they can neither allow an action nor fire a trigger, because
-there is no evidence either way.
+`held` answers a `when` check with `for_s`: the window counts as held only when the samples
+cover it end to end — a sample at or before its start, no gap over two poll periods anywhere up
+to `now` (polls that stopped answering are not proof). A proven violation inside the window
+reads NOT_MET immediately, whatever else the window holds; missing coverage or a not_checked
+(or non-numeric) sample with no violation answers "not_checked": neither can allow an action
+nor fire a trigger, because there is no evidence either way.
 """
 from __future__ import annotations
 
@@ -98,18 +99,19 @@ class Rings:
         MET | NOT_MET | not_checked. `value` is the threshold from the `when` line."""
         ring = self._rings.get(name)
         start = now - for_s
-        samples = ring.since(start - poll_s) if ring else []
-        if not samples:
-            return HELD_NOT_CHECKED
-        if samples[0][0] > start:
+        samples = list(ring._samples) if ring else []
+        before = [s for s in samples if s[0] <= start]
+        if not before:
             return HELD_NOT_CHECKED  # the window's start is not covered by a sample
-        for (a_at, _), (b_at, _) in zip(samples, samples[1:]):
+        span = [before[-1]] + [s for s in samples if s[0] > start]
+        times = [at for at, _ in span] + [now]
+        for a_at, b_at in zip(times, times[1:]):
             if b_at - a_at > 2 * poll_s:
-                return HELD_NOT_CHECKED  # a hole in the samples: the window is not proven
-        inside = [(at, v) for at, v in samples if at >= start] or samples[:1]  # for_s 0: the boundary sample
-        for _at, sample in inside:
+                return HELD_NOT_CHECKED  # a hole, or the polls stopped before now: unproven
+        unknown = False
+        for _at, sample in span:
             if sample.state == NOT_CHECKED or not _number(sample.value):
-                return HELD_NOT_CHECKED
-            if not _OPS[op](sample.value, value):
-                return NOT_MET
-        return MET
+                unknown = True
+            elif not _OPS[op](sample.value, value):
+                return NOT_MET  # a proven violation, wherever it sits in the window
+        return HELD_NOT_CHECKED if unknown else MET

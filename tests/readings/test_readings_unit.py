@@ -713,6 +713,28 @@ class TestRing:
         assert rings.held("n", ">", 0.2, 0.0, 1000.0) == MET
         assert rings.held("n", ">", 0.6, 0.0, 1000.0) == NOT_MET
 
+    def test_held_not_checked_when_samples_stop_before_now(self):
+        # Known-bad guard: the window must reach `now` — polls that stopped answering are not
+        # proof. Today this reads MET off a window that ended 100 s ago.
+        rings = Rings()
+        self._covered(rings, [0.5, 0.5], [980.0, 990.0])
+        assert rings.held("n", ">", 0.2, 105.0, 1090.0) == NOT_CHECKED
+
+    def test_held_not_checked_when_no_sample_lies_inside_the_window(self):
+        # The only sample predates the window start; the `or samples[:1]` fallback read it as if
+        # it proved the window. It proves nothing.
+        rings = Rings()
+        self._covered(rings, [0.5], [980.0])
+        assert rings.held("n", ">", 0.2, 105.0, 1090.0) == NOT_CHECKED
+
+    def test_held_violation_wins_over_a_not_checked_sample_in_any_order(self):
+        # A proven violation reads NOT_MET no matter where the not_checked sample sits in the
+        # window; today the order decides the answer.
+        for order in ([0.1, "timeout"], ["timeout", 0.1]):
+            rings = Rings()
+            self._covered(rings, order, [970.0, 980.0])
+            assert rings.held("n", ">", 0.2, 30.0, 1000.0) == NOT_MET, order
+
     def test_ring_keeps_15_minutes_and_held_respects_it(self):
         rings = Rings()
         t = 50.0
