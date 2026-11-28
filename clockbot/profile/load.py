@@ -885,7 +885,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
     # runbooks
     for name, lst in runbooks.items():
         for i, a in enumerate(lst):
-            if a not in known_actions:
+            if a is not None and a not in known_actions:
                 ctx.add(("runbooks", name, i), f"runbook {path_part(name)}: names {echo(a)}, which is not a declared action")
 
     # alert sources
@@ -1102,6 +1102,8 @@ def _load(path: str | Path) -> Profile:
                             ids.append(e)
                             ons.append("any")
                             continue
+                        ids.append(None)  # keeps its place; a bad entry has no id to cross-check
+                        ons.append("any")
                         if not isinstance(e, dict):
                             why = "must be an action id, or `{action: <id>, on: firing|resolved}`"
                         elif extra := [k for k in e if k not in ("action", "on")]:
@@ -1118,12 +1120,13 @@ def _load(path: str | Path) -> Profile:
                         if why:
                             clean = False
                             ctx.add(("runbooks", name, i), f"runbook {path_part(name)}: entry {i + 1} {why}")
+                            if isinstance(e, dict) and isinstance(e.get("action"), str):
+                                ids[-1] = e["action"]  # a bad `on` does not hide an undeclared action beside it
                         else:
-                            ids.append(e["action"])
-                            ons.append(e["on"])
-                    if clean:
-                        runbooks[name] = ids
-                        phases[name] = tuple(ons)
+                            ids[-1] = e["action"]
+                            ons[-1] = e["on"]
+                    runbooks[name] = ids  # a runbook with a bad entry fails the load; its good ids are still cross-checked
+                    phases[name] = tuple(ons)
 
     fallback = raw.get("runbook_fallback", "generated")
     if fallback not in ("generated", "none") or not isinstance(fallback, str):
