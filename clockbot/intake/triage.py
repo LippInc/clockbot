@@ -713,7 +713,12 @@ class RulesClassifier:
                 continue  # the sender's own address is not a finding
             for rx in (URL, EMAIL):  # found on the original text: the redaction mark has a space and cuts a URL short
                 for m in rx.finditer(seg.text):
-                    v = ts.redact(m.group(0).rstrip(".,;:"), values)  # a listed link: user:secret@host loses its secret
+                    raw = m.group(0).rstrip(".,;:")
+                    v = ts.redact(raw, values)  # a listed link: user:secret@host loses its secret
+                    if v == raw:  # the match alone hid nothing: it may be the userinfo of a credentialed URL
+                        head = re.search(r"[A-Za-z][A-Za-z0-9+.-]{1,20}://\S*$", seg.text[:m.start()])
+                        if head:
+                            v = ts.redact(head.group(0) + raw, values)  # scheme://user: hides the password, keeps the host
                     if v not in seen and len(seen) < 20:
                         seen.add(v)
                         t.flags.append(Flag("link", clean(seg.where, 120), clean(v, 160), FLAG_WHY["link"],

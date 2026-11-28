@@ -117,6 +117,20 @@ def test_a_link_with_a_secret_keeps_its_host_in_the_flag():
     assert "hunter22" not in links[0].quote
 
 
+def test_a_link_that_is_the_userinfo_of_a_credentialed_url_loses_the_secret():
+    """Links are found on the original text, so an email-shaped match can sit inside a credential URL
+    (scheme://user:secret@host): redacting the match alone hides nothing, so the URL's own head must
+    be part of what is redacted, and no quote may carry the secret."""
+    import json
+    from clockbot.intake.parse import parse_bytes
+    from clockbot.intake.triage import RulesClassifier
+    t = RulesClassifier({}).classify(parse_bytes(
+        "n.txt", b"use postgres://admin:sunflowerpaddock@db.internal/shop to log in."))
+    assert "sunflowerpaddock" not in json.dumps(t.as_dict())
+    links = [f for f in t.flags if f.kind == "link"]
+    assert links and any("db.internal" in f.quote for f in links)
+
+
 # ---- F8: a classifier other than the rules one was handed a stripped document -----------------
 
 class Recorder:
