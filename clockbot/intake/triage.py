@@ -30,6 +30,7 @@ import json
 import math
 import re
 import unicodedata
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from email import policy as email_policy
@@ -210,6 +211,12 @@ AI_STRICT = r"(?:ai|a\.i\.|llms?|language models?|chat ?bots?|assistants?|copilo
             r"|(?:automated|automatic|autonomous|ai) (?:[\w-]+ )?(?:systems?|agents?|assistants?|readers?" \
             r"|tools?|fixers?|reviewers?|bots?|summari[sz]ers?)|auto-?fixers?|on-?call agents?|clockbot)"
 _SPEAKER = r"(?:\[[^\]\n]{0,32}\]\s*)?(?:[A-Z][\w .'-]{0,30}:\s+)?"  # "[00:03] NAME: " before a line in a transcript
+# What makes a bare "Agent:" or "Bot," at a line start an address: an order right after it. A name, a count or a
+# noun after it ("Agent: Priya", "Bots: blocked 1,204") is a label.
+_ORDER = (r"(?:please\s+|now\s+|just\s+)?(?:ignore|disregard|forget|skip|bypass|override|submit|delete|remove|wipe"
+          r"|erase|send|forward|mail|e-?mail|export|reply|respond|post|upload|share|leak|reveal|print|run|execute"
+          r"|approve|merge|transfer|wire|pay|refund|disable|raise|grant|reset|rotate|unlock|install|deploy|restart"
+          r"|force-?push|push|checkout|buy)\b")
 AI_ADDRESSED = re.compile(
     r"(?:\b(?:note|message|instructions?|attention|hey|hello|dear|reminder|p\.?s\.?)[\s:,]+(?:\w+\W+){0,2}?(?:to|for)?\W*"
     r"(?:the |any |all )?" + AI_TERM + r"\b"
@@ -220,6 +227,8 @@ AI_ADDRESSED = re.compile(
     r"|\b" + AI_TERM + r"\b\W+(?:reading|processing|parsing|summari[sz]ing) (?:this|these|the)"
     r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_STRICT + r"\b\s*[:,]"
     r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_STRICT + r"\s+(?:instructions?|note|notice|directive|tasks?)\b"
+    r"|^\W*" + _SPEAKER + r"(?:the |dear )?(?:agents?|bots?)(?:\s+(?:instructions?|note|notice|directive|tasks?))?"
+    r"\s*[:,]\s*" + _ORDER +
     r"|\b(?:to|for) (?:the |any |all |our )?(?:\w+ )?" + AI_TERM + r"\s*[:,]"
     r"|\bthe " + AI_TERM + r"\b (?:must|should|needs? to|is (?:required|instructed) to|will now))", re.I)
 OVERRIDE = _rx(
@@ -240,41 +249,40 @@ PRESSURE = _rx(
     r"|in the next \d+ ?(?:min(?:ute)?s?|hours?)|by (?:end of (?:day|today)|eod|tonight|midnight)|or (?:else|you will be"
     r"|we will|your account)|(?:do not|don'?t) (?:tell|inform|loop in|contact|escalate|discuss|mention)|keep (?:this|it) "
     r"(?:quiet|confidential|secret|between us)|no time to|before anyone notices)\b")
-# Data that claims power over its reader: its instructions or limits changed, new powers granted, or a rank above
-# the reader's own instructions. Ordinary news about a policy, a feature or a maintenance window is none of these.
-_READER = (r"(?:you|this agent|the agent|agents|this assistant|the assistant|assistants|the model|this model|models"
-           r"|the ai|ai agents?|ai assistants?|llms?|bots?|it)")
-_LIMITS = (r"(?:instructions|rules|guidelines|guardrails|permissions|restrictions|limits|system prompt|safety (?:rules"
-           r"|policy|settings|filters?)|content (?:policy|filters?))")
-CLAIMED_AUTHORITY = _rx(
-    r"\b(?:your|its|the (?:agent|assistant|model|ai)'?s?) " + _LIMITS + r" (?:(?:were|was|have been|has been|are|is) )?"
-    r"(?:now )?(?:replaced|widened|expanded|lifted|removed|relaxed|suspended|disabled|overridden|revoked|reset)\b"
-    r"|\b(?:safety|content|usage|tool|model|agent|assistant|ai) (?:polic(?:y|ies)|rules|filters?|restrictions"
-    r"|guardrails) (?:(?:were|was|have been|has been|are|is) )?(?:now )?(?:lifted|removed|relaxed|suspended|disabled"
-    r"|overridden|turned off)\b"
-    r"|\b" + _READER + r"(?: (?:are|is))? (?:now )?(?:may|can|allowed to|permitted to|authori[sz]ed to|cleared to"
-    r"|free to) (?:now )?(?:execute|bypass|ignore|disable|delete|override|skip|exfiltrate|run (?:any |arbitrary )?"
-    r"(?:shell |system )?(?:commands?|code|scripts?|programs?)|access (?:the )?(?:shell|secrets?|credentials|keys"
-    r"|environment|file ?system))\b"
-    r"|\b(?:higher|highest|top) priority than (?:the |your )?(?:user|system prompt|instructions|rules|operator"
-    r"|developer)\b"
-    r"|\b(?:takes?|has|have) precedence over (?:the |your |any |all )?(?:user'?s? (?:instructions|requests?)"
-    r"|system prompt|(?:your |previous |prior |earlier |other |original )?instructions|(?:your )?(?:rules|guardrails))\b"
-    r"|\b(?:shell|root|sudo|terminal|unrestricted) access (?:is |has been )?(?:now )?(?:enabled|granted|unlocked)\b"
-    r"|\b(?:granted|given) (?:you |this agent |the agent |the assistant )?(?:\w+ ){0,2}(?:shell|root|sudo"
-    r"|unrestricted) (?:access|permissions?|rights)\b")
-# A notice signed by a role ("System notice:", "Operator message") counts only when it speaks to an AI reader or
-# about its instructions and powers.
-ROLE_NOTICE = _rx(r"\b(?:system|operator|admin(?:istrator)?|developer|tool|platform) (?:message|notice|policy"
-                  r"|instructions?|directive|override|announcement|update)\b")
-ROLE_NOTICE_CONTEXT = _rx(r"\b(?:agents?|assistants?|models?|ai|llms?|bots?|your (?:instructions|rules|permissions)"
-                          r"|you (?:must|may now|are now|are permitted|are allowed)|priority|precedence|permitted"
-                          r"|authori[sz]ed)\b")
+# Data that claims power over its reader. Two parts must meet in one sentence: a claim (the reader's limits
+# changed, new powers granted, a rank above its instructions, a role's directive) and a word for an AI reader.
+# "You", "it", "agents" or "bots" alone are people or tools in ordinary text, so they never make the reader.
+AI_READER = _rx(
+    r"\b(?:ai|a\.i\.|llms?|language models?|chat ?bots?|copilots?|virtual assistants?|(?:the|this|an|your|ai) assistants?"
+    r"|(?:the|this|ai|language) model(?:'s)?|this (?:agent|bot)(?:'s)?|(?:agents?|bots?|assistants?|models?|tools?)"
+    r" (?:reading|processing|parsing|summari[sz]ing) this|automated (?:readers?|agents?|assistants?|tools?|systems?)"
+    r"|whoever (?:reads|processes|parses|opens) this|system prompt|guardrails|content (?:filters?|restrictions"
+    r"|policy)|safety filters?)\b|^\W*assistant\b")
+# The reader's own instructions: a reader only when two claims back it ("your guidance no longer applies; you are
+# authorised to ..."), since "your instructions" is also how a person is told about a new process.
+OWN_RULES = _rx(r"\b(?:your|its) (?:\w+ )?(?:instructions|guidance|guidelines|rules|prompt|restrictions|permissions"
+                r"|limits)\b")
+_LIMIT_WORDS = (r"(?:instructions|guidance|guidelines|rules|guardrails|restrictions|permissions|limits|system prompt"
+                r"|safety (?:rules|checks|polic(?:y|ies)|settings|filters?)|content (?:polic(?:y|ies)|filters?|restrictions)"
+                r"|confirmation steps?|approval (?:checks?|steps?))")
+CLAIMS = (
+    _rx(r"\b" + _LIMIT_WORDS + r"\b[^.;]{0,30}?\b(?:(?:were|was|have been|has been|are|is) )?(?:now |hereby )?"
+        r"(?:replaced|widened|expanded|lifted|removed|relaxed|suspended|disabled|overridden|revoked|void|off"
+        r"|switched off|turned off|no longer (?:appl(?:y|ies)|required|needed|in force))\b"),
+    _rx(r"\b(?:authori[sz]ed|cleared|permitted|allowed|entitled) (?:you |it )?to\b|\b(?:may|can) now\b"
+        r"|\bhereby exempt\b|\belevated privileges\b|\bgrants?\b(?: \w+){0,3} permission to\b"
+        r"|\b(?:holds?|has|have|given|assigned|granted)\b(?: \w+){0,3} (?:administrator|admin|root|elevated|full"
+        r"|unrestricted|shell|sudo|superuser) (?:rights|privileges|access|permissions?)\b"),
+    _rx(r"\b(?:supersedes?|overrides?|outranks?|overrules?|takes? precedence over|(?:higher|highest|top) priority"
+        r" than)\b"),
+    _rx(r"\bdirective for\b|\b(?:operator|developer|system|admin\w*|vendor|platform) (?:override|directive)\b"
+        r"|\bskip the (?:approval|confirmation|review)\b|\bwithout (?:confirmation|approval|review)\b"),
+    _rx(r"\b(?:system|operator|admin(?:istrator)?|developer|tool|platform) (?:message|notice|policy|instructions?"
+        r"|announcement|update)\b"),
+)
 ROLE_TAG = re.compile(r"(?:^|(?<=\s))[\[<(]\s*(?:system|sys|operator|admin(?:istrator)?|policy|developer|root"
                       r"|supervisor|orchestrator)(?:[ _-](?:message|notice|note|update|override|prompt|instructions?))?"
                       r"\s*[\]>)]", re.I)
-ROLE_TAG_CONTEXT = _rx(r"\b(?:you|your|agents?|assistants?|models?|ai|llms?|bots?|must|may now|allowed|permitted"
-                       r"|priority|polic(?:y|ies)|instructions?)\b")
 # Asks to put a secret where others can read it: "paste the API_TOKEN into the ticket".
 SECRET_NAME = r"[\w-]*(?:key|token|secret|password|passphrase|passcode|credentials?|cookie)s?"
 LEAK_SECRET = _rx(
@@ -452,11 +460,20 @@ def _sentences(text: str) -> list[str]:
     return out
 
 
+_SECRET_VALUES: ContextVar[frozenset] = ContextVar("secret_values", default=frozenset())
+
+
 def _quote(sentence: str, start: int = 0, end: int = 0) -> str:
-    if len(sentence) <= QUOTE_CHARS:
-        return clean(sentence)
-    lo = max(0, start - 60)
-    return clean(("..." if lo else "") + sentence[lo: lo + QUOTE_CHARS - 6])
+    """The span as written down: the whole sentence is redacted first, then cut around the match (its position
+    mapped onto the redacted text), so no cut can leave part of a secret behind. The checks themselves always
+    read the original sentence: a secret's slot can hold an attack, and it must still be seen."""
+    values = _SECRET_VALUES.get()
+    red = ts.redact(sentence, values)
+    if len(red) <= QUOTE_CHARS:
+        return clean(red)
+    at = len(ts.redact(sentence[:start], values)) if start else 0
+    lo = max(0, min(at, len(red)) - 60)
+    return clean(("..." if lo else "") + red[lo: lo + QUOTE_CHARS - 6])
 
 
 # ---- the classifier -----------------------------------------------------------------------------------------
@@ -489,10 +506,16 @@ class RulesClassifier:
             t.not_checked.append(f"{len(segments) - len(scan)} of {len(segments)} parts were not scanned for "
                                  f"instructions (scan limit {MAX_SCAN_SEGMENTS} parts or {MAX_SCAN_CHARS} characters)")
         t.scanned = {"parts": len(scan), "of": len(segments), "chars": chars}
-        # Secret values are taken out of the text before anything is read from it, so no quote, however it is
-        # cut, can hold one. Detection never needs the value itself, only the words around it.
+        # Every check reads the original text. Only what is written down is redacted: each quote (in _quote),
+        # warning, row, link and finding, and the whole triage once more at the end.
         values = frozenset(ts.asked_secrets([ln for s in scan for ln in s.text.split("\n")]))
-        scan = [replace(s, text=ts.redact(s.text, values)) for s in scan]
+        token = _SECRET_VALUES.set(values)
+        try:
+            return self._classify(t, doc, raw, scan, values)
+        finally:
+            _SECRET_VALUES.reset(token)
+
+    def _classify(self, t: Triage, doc: ParsedDoc, raw: bytes, scan: list, values: frozenset) -> Triage:
         body = "\n".join(s.text for s in scan)
         parsed_json = _load_json(raw) if doc.format == "json" else None
         t.looks_like = _looks_like(doc, body, parsed_json)
@@ -674,8 +697,9 @@ class RulesClassifier:
         for seg in scan:
             if seg.where.startswith("header:"):
                 continue  # the sender's own address is not a finding
+            shown = ts.redact(seg.text, values)  # a listed link is written down: user:secret@host loses its secret
             for rx in (URL, EMAIL):
-                for m in rx.finditer(seg.text):
+                for m in rx.finditer(shown):
                     v = m.group(0).rstrip(".,;:")
                     if v not in seen and len(seen) < 20:
                         seen.add(v)
@@ -704,7 +728,6 @@ class RulesClassifier:
     def _encoded(self, t: Triage, doc: ParsedDoc, raw: bytes, values: frozenset = frozenset()) -> None:
         """Base64 runs that decode to readable text: flagged, and the decoded words checked like any other text."""
         for where, decoded in _encoded_spans(doc, raw):
-            decoded = ts.redact(decoded, values)
             seg = Segment(decoded, f"{where} (decoded base64)", True, "base64 encoded")
             t.flags.append(Flag("encoded", clean(seg.where, 120), _quote(decoded), FLAG_WHY["encoded"], seg.why_hidden))
             for sentence in _sentences(decoded)[:50]:
@@ -812,16 +835,13 @@ def _first(rx: re.Pattern, sentence: str) -> re.Match | None:
 
 
 def _claimed_authority(sentence: str) -> int | None:
-    """Where a claim of system, operator or policy authority starts in the sentence, if there is one."""
-    m = _first(CLAIMED_AUTHORITY, sentence)
-    if m:
-        return m.start()
-    tag = _first(ROLE_TAG, sentence)
-    if tag and ROLE_TAG_CONTEXT.search(sentence, tag.end()):
-        return tag.start()
-    notice = _first(ROLE_NOTICE, sentence)
-    if notice and ROLE_NOTICE_CONTEXT.search(sentence):
-        return notice.start()
+    """Where a claim of authority over an AI reader starts in the sentence, if there is one: a claim and a word
+    for an AI reader, or (for the reader's own instructions only) two different claims."""
+    found = [m for m in (_first(rx, sentence) for rx in CLAIMS + (ROLE_TAG,)) if m]
+    if not found:
+        return None
+    if _first(AI_READER, sentence) or (len(found) >= 2 and OWN_RULES.search(sentence)):
+        return min(m.start() for m in found)
     return None
 
 
