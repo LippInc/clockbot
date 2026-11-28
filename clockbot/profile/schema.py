@@ -115,6 +115,27 @@ def is_abs_path(p: str) -> bool:
     return PurePosixPath(p).is_absolute() or (PureWindowsPath(p).is_absolute() and bool(PureWindowsPath(p).drive))
 
 
+# STAND-IN (kit lane p5-8, 2026-11-28): the two functions below are byte-identical to lane/p0-loader at 50df7f8,
+# which defines them beside this same `is_abs_path` (`norm_disk_path` there sits above `class Disk`). The kit reads a
+# kit-disk path through them. When that lane is merged, take its copies and delete this block.
+
+
+def has_dot_dot(p: str) -> bool:
+    """A `..` part in a path (either slash style): it would step out of the folder the owner named."""
+    return ".." in re.split(r"[\\/]", p)
+
+
+def norm_disk_path(p: str) -> str:
+    """A disk path in its one normal form: no trailing slash (the root and a drive root keep one), no repeated slash,
+    no `.` segment. `/var/log/`, `/var//log` and `/var/./log` are one disk, so they are one reading."""
+    if p.startswith("/"):  # a POSIX path: repeated slashes and `.` segments collapse too
+        return "/" + "/".join(part for part in p.split("/") if part not in ("", "."))
+    stripped = p.rstrip("/")
+    if not stripped:
+        return "/"
+    return stripped if is_abs_path(stripped) else stripped + "/"
+
+
 def _check_url(v: str, schemes: tuple[str, ...]) -> str:
     if re.search(r"\s", v):
         raise ValueError("a URL holds no spaces")
