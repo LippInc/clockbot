@@ -354,7 +354,8 @@ class ActionRunner:
 
     async def _read_once(self, reading: str, token: CancelToken, room_s: float) -> float | None:
         """One read through the reader, watched like an HTTP call: a kill drops it within CONFIRM_STOP_S, a reader
-        that never answers is cut at `room_s`. Anything but a finite number (None, an error, a bool) is None."""
+        that never answers is cut at `room_s`. None, an error or a non-finite number reads as None ("cannot read now");
+        a value that is not a number at all (a bool, a string) breaks the reader's contract and fails the step."""
         name = _name_of(self.reader)
 
         async def go():
