@@ -63,7 +63,9 @@ extra=""
 for f in /etc/sudoers /etc/sudoers.d/*; do
     [ -f "$f" ] || continue
     [ "$f" = "$SUDOERS" ] && continue
-    if grep -Eq '^[[:space:]]*(cbagent|cbops|cbsample|%cb[a-z]*)[[:space:]]' "$f"; then
+    # The name anywhere in a non-comment line: a user list ("cbsample,cbagent ALL=...") or a
+    # User_Alias ("User_Alias X = cbagent") grants as much as a line that starts with it.
+    if grep -Ev '^[[:space:]]*#' "$f" | grep -Eq '(^|[[:space:],=!])(cbagent|cbops|cbsample|%cb[a-z]*)([[:space:],]|$)'; then
         extra="$extra $f"
     fi
 done

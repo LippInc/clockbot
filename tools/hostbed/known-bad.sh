@@ -58,15 +58,26 @@ printf '%s\n' 'cbops ALL=(root) NOPASSWD: ALL' > "$BAD"
 chmod 0440 "$BAD"
 try "cbops given NOPASSWD: ALL (every refusal must now fail)"
 
+printf '%s\n' 'root,cbsample ALL=(root) NOPASSWD: /usr/bin/id' > "$BAD"
+chmod 0440 "$BAD"
+visudo -cf "$BAD" >/dev/null || echo "!!! the known-bad sudoers file is itself invalid"
+try "cbsample granted inside a comma-separated user list"
+
+printf '%s\n' 'User_Alias CBX = cbagent' 'CBX ALL=(root) NOPASSWD: /usr/bin/id' > "$BAD"
+chmod 0440 "$BAD"
+visudo -cf "$BAD" >/dev/null || echo "!!! the known-bad sudoers file is itself invalid"
+try "cbagent granted through a User_Alias"
+
 # The visudo gate in provision.sh: a line that fails visudo must never be installed.
 echo "=== known-bad: provision.sh with a sudoers line that fails visudo"
 bad_total=$((bad_total + 1))
 before=$(sha256sum /etc/sudoers.d/clockbot | cut -d' ' -f1)
 sed 's|^SUDOERS_LINE=.*|SUDOERS_LINE="cbops ALL=(root NOPASSWD: broken"|' "$HERE/provision.sh" > "$scratch/provision-bad.sh"
 bash "$scratch/provision-bad.sh" >"$scratch/prov.out" 2>&1; rc=$?
-cat "$scratch/prov.out" | grep -E 'failed visudo'
+grep -E 'failed visudo' "$scratch/prov.out"; said_visudo=$?
 after=$(sha256sum /etc/sudoers.d/clockbot | cut -d' ' -f1)
-if [ "$rc" -ne 0 ] && [ "$before" = "$after" ] && [ ! -e /etc/sudoers.d/.clockbot.new ]; then
+# Caught only when it was visudo that refused: an earlier failure (apt, systemctl) must not count.
+if [ "$rc" -ne 0 ] && [ "$said_visudo" -eq 0 ] && [ "$before" = "$after" ] && [ ! -e /etc/sudoers.d/.clockbot.new ]; then
     echo "refused with exit $rc, /etc/sudoers.d/clockbot unchanged, no temp file left"
     bad_caught=$((bad_caught + 1))
 else

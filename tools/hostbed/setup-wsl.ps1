@@ -41,7 +41,8 @@ if (Distro-Exists) {
     if ($sums -is [byte[]]) { $sums = [System.Text.Encoding]::UTF8.GetString($sums) }
     $want = $null
     foreach ($line in ($sums -split "`n")) {
-        if ($line -match "^([0-9a-f]{64}) \*?$([regex]::Escape($Release))\s*$") { $want = $Matches[1] }
+        # Ubuntu writes "hash *name" (binary mode); sha256sum's text mode writes "hash  name".
+        if ($line -match "^([0-9a-f]{64})\s+\*?$([regex]::Escape($Release))\s*$") { $want = $Matches[1] }
     }
     if (-not $want) { throw "SHA256SUMS at $BaseUrl lists no line for $Release" }
 
@@ -66,7 +67,7 @@ if (Distro-Exists) {
     if ($LASTEXITCODE -ne 0) { throw "wsl --import failed with exit code $LASTEXITCODE" }
 }
 
-# 4. systemd on. Keep any other wsl.conf lines; only add what is missing.
+# 4. systemd on. Other wsl.conf settings are kept (comments in it are not); only add what is missing.
 $conf = (Wsl-Root bash -c "cat /etc/wsl.conf 2>/dev/null; true") -join "`n"
 if ($conf -match "(?ms)^\[boot\][^\[]*^\s*systemd\s*=\s*true\s*$") {
     Write-Host "wsl.conf already has systemd=true"
