@@ -161,8 +161,9 @@ if role == "ops":
            "after the automatic restart (systemd's own Result is success again) it still reads oom 1",
            f"Result {prop(oomu, 'Result')}, NRestarts {prop(oomu, 'NRestarts')}, driver said {after}")
     os.unlink(os.path.join(work, "logs-own", "oom.go"))
-    report(run(SystemdDriver(run=default_run).state(svc(oomu))).get("oom") == 0,
-           "a fresh driver that never saw the kill reads oom 0 (the stated gap: it cannot know)")
+    freshq = SystemdDriver(run=default_run)
+    report("oom" not in run(freshq.state(svc(oomu))) and freshq.why_left_out(oomu) == {"oom": "journal_unreadable"},
+           "a fresh driver that never saw the kill, with no journal access, leaves oom out (journal_unreadable), not 0")
     # the default-RestartSec kill, read by a user who cannot read the journal: not a confident 0
     fastu = f"{PREFIX}-oomf.service"
     quiet = SystemdDriver(run=default_run)
