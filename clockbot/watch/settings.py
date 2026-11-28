@@ -21,7 +21,7 @@ from types import MappingProxyType
 from typing import Any, Mapping
 
 from clockbot.profile.rules import RULE_NAMES, RULES, effective_settings
-from clockbot.profile.schema import DISK_READING_RE, Condition, Disk
+from clockbot.profile.schema import DISK_READING_RE, Condition, Disk, norm_disk_path
 
 APP = "app"                       # the app-wide target
 _RUNTIME_RULES = ("CrashLooping", "MemoryHigh", "OutOfMemory")  # an external service has no runtime readings
@@ -107,10 +107,14 @@ def _service_targets(profile, rule: str, declared: bool) -> list[Target]:
 
 # ---- CustomerCheckFailing: the impact lines, grouped by service (R3) ---------------------------------------------------------------
 def _line_service(profile, reading: str) -> str | None:
-    """The service a reading belongs to: the `<svc>.` prefix of a built-in reading or of a declared reading's id. A disk
-    reading and a name with no service prefix belong to none."""
+    """The service a reading belongs to: a declared reading's own `service:` key when it has one, else the `<svc>.` prefix of
+    the reading's name (a built-in reading, or a declared reading's id). The loader treats the two as one fact. A disk
+    reading and a name with neither belong to none."""
     if DISK_READING_RE.fullmatch(reading):
         return None
+    declared = profile.readings.get(reading)
+    if declared is not None and declared.service is not None:
+        return declared.service
     head, dot, _ = reading.partition(".")
     return head if dot and head in profile.services else None
 
@@ -132,18 +136,13 @@ def _customer_targets(profile, declared: bool) -> list[Target]:
 
 
 # ---- DiskFilling and DiskFillingSoon: the union of disks (R6, R7, loader rule 3.2.9) -----------------------------------------------
-def _stripped(path: str) -> str:
-    """The path with trailing `/` removed, except the root."""
-    return path.rstrip("/") or "/"
-
-
 def _disk_union(profile) -> tuple[dict[str, Disk], dict[str, list[str]]]:
     """(path -> Disk in order of first appearance, path -> the services of compress_logs actions on that folder)."""
     disks: dict[str, Disk] = {}
     folder_services: dict[str, list[str]] = {}
 
     def add(path: str, disk: Disk | None = None) -> None:
-        key = _stripped(path)
+        key = norm_disk_path(path)
         if key in disks:
             return
         if disk is None:
@@ -159,7 +158,7 @@ def _disk_union(profile) -> tuple[dict[str, Disk], dict[str, list[str]]]:
         if action.verb != "compress_logs":
             continue
         for sid in action.targets:
-            key = _stripped(action.folder_for(sid))
+            key = norm_disk_path(action.folder_for(sid))
             add(key)
             if sid not in folder_services.setdefault(key, []):
                 folder_services[key].append(sid)
@@ -206,17 +205,18 @@ def _all(profile, declared: bool) -> list[Target]:
             out += _customer_targets(profile, declared)
         elif rule in ("DiskFilling", "DiskFillingSoon"):
             out += _disk_targets(profile, rule, union, declared)
-        else:  # WatcherBlind
+        elif rule == "WatcherBlind":
             settings = _answer(profile, rule, None, declared)
             if settings is not None:
                 out.append(_make(profile, rule, APP, None, settings))
+        else:
+            raise ValueError(f"the rule `{rule}` is in the table but `clockbot.watch.settings` has no way to find its "
+                             "targets; add its target rule here")
     seen: set[tuple[str, str]] = set()
     for t in out:
         if (t.rule, t.target) in seen:
-            why = (": a service named `app` cannot share a file with an app-wide group of impact lines (lines that name "
-                   "no service in an app with several services); rename the service" if t.rule == "CustomerCheckFailing" else "")
             raise ValueError(f"two {t.rule} targets are both named `{t.target}`, so they would share the fingerprint "
-                             f"{t.fingerprint}{why}")
+                             f"{t.fingerprint}")
         seen.add((t.rule, t.target))
     return out
 
