@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import statistics
+from itertools import islice
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
 from typing import Any, Callable, Iterable
@@ -391,8 +392,8 @@ def text_totals(text: str) -> list[str]:
     if t is None:
         return []
     between = text[sub.end():tot.start()]
-    adds = [(m.group(1), number(m.group(2).replace(" ", ""))) for m in _ADDS.finditer(between)][:20]
-    less = [(m.group(1), number(m.group(2).replace(" ", ""))) for m in _LESS.finditer(between)][:20]
+    adds = [(m.group(1), number(m.group(2).replace(" ", ""))) for m in islice(_ADDS.finditer(between), 20)]
+    less = [(m.group(1), number(m.group(2).replace(" ", ""))) for m in islice(_LESS.finditer(between), 20)]
     expect = s + sum(v for _, v in adds if v is not None) - sum(abs(v) for _, v in less if v is not None)
     if abs(expect - t) <= TOLERANCE + 1e-9:
         return []
