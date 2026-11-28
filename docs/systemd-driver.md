@@ -39,6 +39,8 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   kill between two readings still read 1. A first reading of a unit with `OOMKills` above 0 and a start older than 600 s
   cannot say when the kill was: `oom` is left out (`not_checked`, why `oomkills_before_first_reading`) for 600 s, or until a
   restart is seen, instead of reading a guessed 0.
+- "A newer start" is read from `InactiveExitTimestampMonotonic` (microseconds), so a restart inside the same wall-clock second is
+  seen too; the whole-second start stays the fallback and is what the 600 s window rules use.
 
 ## What a restart reports
 

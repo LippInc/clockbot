@@ -57,7 +57,7 @@ OLD_SYSTEMD = ("`systemctl show --timestamp=unix` needs systemd 248 or newer; th
 OLD_SYSTEMD_TEXTS = ("timestamp", "unrecognized option", "unknown option", "invalid value: unix")
 
 STATE_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,NRestarts,Result,MemoryCurrent,MemoryMax,"
-               "ActiveEnterTimestamp,InactiveExitTimestamp,OOMKills")
+               "ActiveEnterTimestamp,InactiveExitTimestamp,InactiveExitTimestampMonotonic,OOMKills")
 EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic"
 START_LIMIT_RESULTS = ("start-limit-hit",)
 JOURNAL_LINES = 50            # most oom-kill entries one journal question brings back
@@ -144,7 +144,8 @@ class _History:
         self.oom_unknown_until = 0.0           # NRestarts rose, no Result seen, journal unreadable: oom not known until then
         self.last_read_at: float | None = None  # the clock time of the last reading of this unit
         self.oom_kills: int | None = None      # OOMKills at the last reading that had it (OOMPolicy=continue: no restart)
-        self.oom_kills_start: float | None = None  # the unit's start time at that same reading
+        self.oom_kills_start: float | None = None  # the unit's start time (whole seconds) at that same reading
+        self.oom_kills_mono: int | None = None     # and its monotonic start stamp (microseconds), which tells starts apart
         self.oomkills_unknown_until = 0.0      # first sight: kills behind an old start, so whether one is recent is not known
 
 
@@ -221,7 +222,8 @@ class SystemdDriver:
         result, nrestarts = p.get("Result") or None, _uint(p.get("NRestarts"))
         since = self._journal_question(unit, result, nrestarts, last)
         found = await asyncio.to_thread(self._journal_oom, unit, since) if since is not None else False
-        oom = self._oom(unit, result, last, asked=since is not None, found=found, kills=_uint(p.get("OOMKills")))
+        oom = self._oom(unit, result, last, asked=since is not None, found=found, kills=_uint(p.get("OOMKills")),
+                        start_mono=_uint(p.get("InactiveExitTimestampMonotonic")) or None)  # 0 = never started
         if oom is not None:
             out["oom"] = oom
         starts = self._starts(unit, nrestarts, last, p.get("Result") in START_LIMIT_RESULTS,
@@ -315,7 +317,8 @@ class SystemdDriver:
         return times
 
     def _oom(self, unit: str, result: str | None, last: float | None, asked: bool = False,
-             found: list[float] | None | bool = False, kills: int | None = None) -> int | None:
+             found: list[float] | None | bool = False, kills: int | None = None,
+             start_mono: int | None = None) -> int | None:
         """`oom` 1 while Result is oom-kill, and for 600 s from the start that followed an oom-kill this driver saw, or
         from the time of a kill entry the journal shows (`found`, when `asked`), or from the reading in which the unit's
         `OOMKills` counter was higher than at the last reading.
@@ -326,7 +329,9 @@ class SystemdDriver:
         of a unit with OOMKills above 0 and a start inside the window latches too (a kill since that start). The counter
         falling (the unit was started again) latches nothing; a property systemd does not give changes nothing. The count
         is remembered with the start time of the same reading: a newer start means the counter began again, so the count is
-        compared with 0 (a restart and a new kill between two readings still read 1). A first reading of a unit with
+        compared with 0 (a restart and a new kill between two readings still read 1). "Newer" is read from the monotonic
+        start stamp (microseconds), so a restart inside the same wall-clock second is seen too; the whole-second start
+        is the fallback when that stamp is missing, and the only one used for the window rules. A first reading of a unit with
         OOMKills above 0 and a start older than the window cannot say when the kill was, so `oom` is left out (why
         `oomkills_before_first_reading`) for 600 s, by when any kill from before that reading is out of the window; a restart
         seen earlier ends it.
@@ -361,12 +366,13 @@ class SystemdDriver:
                     # a newer start (or a count that fell) means the counter began again: whatever it shows now was killed
                     # since then, so compare with 0, not with the count remembered from before the restart
                     restarted = kills < h.oom_kills or (
+                        start_mono is not None and h.oom_kills_mono is not None and start_mono > h.oom_kills_mono) or (
                         last is not None and h.oom_kills_start is not None and last > h.oom_kills_start)
                     if kills > (0 if restarted else h.oom_kills):
                         h.oom_until = max(h.oom_until, now + WINDOW_S)
                     if restarted:
                         h.oomkills_unknown_until = 0.0
-                h.oom_kills, h.oom_kills_start = kills, last
+                h.oom_kills, h.oom_kills_start, h.oom_kills_mono = kills, last, start_mono
             if result == "oom-kill":
                 h.oom_seen_at = now
                 return self._oom_reason(unit, None, 1)

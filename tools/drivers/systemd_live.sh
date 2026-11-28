@@ -63,7 +63,7 @@ done
 
 WORK=$(mktemp -d /tmp/clockbot-live.XXXXXX) || exit 2
 chmod 755 "$WORK"
-UNITS="crash burst oneshot oom oomf oomj oomc glob1 glob2"
+UNITS="crash burst oneshot oom oomf oomj oomc oomq1 oomq2 oomq3 glob1 glob2"
 JUSER="$PREFIX-j"   # a throwaway user in the systemd-journal group, for the journal run only
 cleanup() {
     rm -f "$LIVE" "$STAGE" "/run/$PREFIX-oom.count" "/run/$PREFIX-oomf.count" "/run/$PREFIX-oomj.count"
@@ -208,6 +208,48 @@ MemorySwapMax=0
 OOMPolicy=continue
 Restart=always
 EOF
+# N7-L1: two starts inside one wall-clock second. Life 1 waits for a go file and exits; life 2 starts 100 ms later, has a child
+# killed for memory, lives 0.4 s and exits; life 3 starts 100 ms after that (the same second, OOMKills 1 again) and stays.
+# One unit per attempt (the timing may miss a second boundary), each with its own go file.
+cat > "$WORK/oomq_unit.py" <<'PYUNIT'
+import os
+import subprocess
+import sys
+import time
+
+go = sys.argv[1]
+with open(go + ".lives", "a") as f:
+    f.write("x")
+n = len(open(go + ".lives").read())
+
+
+def hog():
+    subprocess.Popen([sys.executable, "-c", "import time; x = [bytearray(1 << 20) for _ in range(400)]; time.sleep(100)"])
+
+
+if n == 1:
+    while not os.path.exists(go):
+        time.sleep(0.01)
+    sys.exit(0)
+hog()
+if n == 2:
+    time.sleep(0.4)
+    sys.exit(0)
+time.sleep(100000)
+PYUNIT
+for n in oomq1 oomq2 oomq3; do
+    mkunit "$n" <<EOF
+[Unit]
+Description=live probe: two starts inside one second, a child killed for memory in each (OOMPolicy=continue)
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python3 $WORK/oomq_unit.py $WORK/go/$n.go
+MemoryMax=30M
+MemorySwapMax=0
+OOMPolicy=continue
+Restart=always
+EOF
+done
 for n in glob1 glob2; do
     mkunit "$n" <<EOF
 [Unit]
@@ -218,7 +260,7 @@ EOF
 done
 systemctl daemon-reload
 systemctl mask "$PREFIX-masked.service" >/dev/null 2>&1
-systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" "$PREFIX-oom.service" "$PREFIX-oomf.service" "$PREFIX-oomj.service" "$PREFIX-oomc.service" \
+systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" "$PREFIX-oom.service" "$PREFIX-oomf.service" "$PREFIX-oomj.service" "$PREFIX-oomc.service" "$PREFIX-oomq1.service" "$PREFIX-oomq2.service" "$PREFIX-oomq3.service" \
     "$PREFIX-glob1.service" "$PREFIX-glob2.service" >/dev/null 2>&1 || true
 
 # ---- folders for the check and the compress runs --------------------------------------------------------------------------

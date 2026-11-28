@@ -221,6 +221,56 @@ if role == "ops":
     report(prop(contu, "OOMKills") == "1" and got.get("oom") == 1,
            "a restart and a new child kill between two readings (OOMKills 1 again): oom reads 1",
            f"OOMKills {prop(contu, 'OOMKills')}, NRestarts {prop(contu, 'NRestarts')}, driver said {got}")
+    # N7-L1: a restart inside the same wall-clock second as the last start, the same OOMKills count again: the whole-second
+    # stamp cannot tell the starts apart, the monotonic one (microseconds) can. Needs two starts in one second: the script
+    # waits for a second boundary, triggers the first exit, and tries up to three units.
+    def shown(out):
+        return dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+
+    outcome = None
+    for n in (1, 2, 3):
+        qu = f"{PREFIX}-oomq{n}.service"
+        goq = os.path.join(work, "go", f"oomq{n}.go")
+        seen = {}
+
+        def spy(argv, timeout_s, _seen=seen):
+            r = default_run(argv, timeout_s)
+            if "show" in argv and "OOMKills=" in r[1]:
+                _seen.update(shown(r[1]))
+            return r
+        qs = Skew()
+        qd = SystemdDriver(run=spy, clock=qs)
+        wait_for(lambda: prop(qu, "ActiveState") == "active", 10)
+        run(qd.state(svc(qu)))                                  # life 1: OOMKills 0
+        while time.time() % 1 > 0.1:                            # just after a second boundary
+            time.sleep(0.005)
+        t_go = time.time()
+        open(goq, "w").close()
+        a = None
+        while time.time() - t_go < 10 and a is None:
+            got = run(qd.state(svc(qu)))
+            if seen.get("OOMKills") == "1" and seen.get("NRestarts") == "1":     # life 2, its child killed
+                a = (dict(seen), got.get("oom"))
+        if a is None:
+            continue
+        qs.skew = 700.0                                          # its latch is over
+        time.sleep(max(0.0, t_go + 1.0 - time.time()))           # life 3 is up, its child killed, before the next reading
+        got = run(qd.state(svc(qu)))
+        b = (dict(seen), got.get("oom"))
+        if (b[0].get("NRestarts") == "2" and b[0].get("OOMKills") == "1"
+                and a[0].get("InactiveExitTimestamp") == b[0].get("InactiveExitTimestamp")):
+            outcome = (a, b)
+            break
+    if outcome is None:
+        report(False, "N7-L1: two starts inside one wall-clock second with OOMKills 1 in both could not be arranged in 3 attempts "
+                      "(timing), so the same-second case was NOT tested")
+    else:
+        a, b = outcome
+        report(a[1] == 1 and b[1] == 1 and a[0]["InactiveExitTimestampMonotonic"] != b[0]["InactiveExitTimestampMonotonic"],
+               "two starts in the same wall-clock second, OOMKills 1 in both and the first latch over: the second reads oom 1 "
+               "(told apart by the monotonic start stamp)",
+               f"start stamp {a[0].get('InactiveExitTimestamp')} both times, monotonic {a[0]['InactiveExitTimestampMonotonic']} -> "
+               f"{b[0]['InactiveExitTimestampMonotonic']}, oom {a[1]} then {b[1]}")
     one = state_of(oneshot)
     report(one.get("running") == 1, "a oneshot unit with RemainAfterExit reads running 1 from ActiveState", f"driver said {one}")
 

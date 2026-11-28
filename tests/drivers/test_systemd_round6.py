@@ -268,3 +268,30 @@ async def test_known_bad_a_missing_oomkills_does_not_forget_the_count():
     clock.t += 5
     assert (await d.state(SVC))["oom"] == 0
     assert d.why_left_out(UNIT) == {}
+
+
+# ---- N7-L1: a restart inside the same second as the last start --------------------------------------------------------------
+async def test_known_bad_a_restart_in_the_same_second_with_the_same_count_reads_oom_1():
+    started = unix(T0 - 30)                                   # whole seconds: both starts carry the same stamp
+    same = dict(Result="success", NRestarts="0", ActiveEnterTimestamp=started, InactiveExitTimestamp=started)
+    d, clock = journal_driver((0, "", ""), OOMKills="1", InactiveExitTimestampMonotonic="5000000100", **same)
+    assert (await d.state(SVC))["oom"] == 1                  # a kill since that start
+    clock.t += 700
+    assert (await d.state(SVC))["oom"] == 0                  # the latch is over
+    clock.t += 5
+    # restarted by hand 0.4 s later (the same wall-clock second), a child killed again: the count shows 1 once more
+    d.reply(OOMKills="1", InactiveExitTimestampMonotonic="5000400100")
+    assert (await d.state(SVC))["oom"] == 1
+
+
+async def test_the_same_monotonic_start_and_the_same_count_latches_nothing_and_no_monotonic_falls_back_to_the_seconds():
+    started = unix(T0 - 30)
+    same = dict(Result="success", NRestarts="0", ActiveEnterTimestamp=started, InactiveExitTimestamp=started)
+    d, clock = journal_driver((0, "", ""), OOMKills="1", InactiveExitTimestampMonotonic="5000000100", **same)
+    await d.state(SVC)
+    clock.t += 700
+    assert (await d.state(SVC))["oom"] == 0                  # nothing changed: no new latch
+    # a reading with no monotonic stamp (an older systemd): the whole-second start still tells a newer start
+    d.reply(OOMKills="1", InactiveExitTimestampMonotonic="", ActiveEnterTimestamp=unix(clock.t - 1),
+            InactiveExitTimestamp=unix(clock.t - 1))
+    assert (await d.state(SVC))["oom"] == 1
