@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -506,9 +507,14 @@ def test_the_rule_proxyconf_renders_is_the_declared_one_not_the_sandboxs(tmp_pat
 
 
 def _run_config(**env):
+    """`docker compose config` on the file with only `env`: an empty --env-file, so a deploy/docker/.env that an owner
+    wrote by following the README (APP_NETWORK, the keys) is not read."""
     base = {k: v for k, v in os.environ.items() if k not in ("APP_NETWORK", "AGENT_KEY") and not k.startswith("COMPOSE_")}
-    return subprocess.run(["docker", "compose", "-f", str(COMPOSE), "config"], capture_output=True, text=True,
-                          env={**base, **env}, cwd=REPO, timeout=60)
+    with tempfile.TemporaryDirectory() as d:
+        empty = Path(d) / "empty.env"
+        empty.write_text("", encoding="utf-8")
+        return subprocess.run(["docker", "compose", "--env-file", str(empty), "-f", str(COMPOSE), "config"],
+                              capture_output=True, text=True, env={**base, **env}, cwd=REPO, timeout=60)
 
 
 @pytest.mark.skipif(shutil.which("docker") is None, reason="no docker on PATH")
