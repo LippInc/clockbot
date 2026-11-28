@@ -276,8 +276,12 @@ async def test_a_new_file_is_created_0600_where_the_os_supports_it(tmp_path):
     sender = make_sender(sink_cfg("file", path=str(path)), {})
     result = await sender.send(record())
     assert result.status == "sent"
-    if os.name == "posix":
-        assert (path.stat().st_mode & 0o777) == 0o600
+    if os.name != "posix":
+        # Windows has no POSIX mode bits: stat() reports 0o666 or 0o444 whatever the open
+        # call asked for, so there is nothing true to assert about 0600 here. It is
+        # asserted on POSIX (the server, CI), where this test is red if the mode is wrong.
+        pytest.skip("file mode 0600 is only observable on POSIX; checked on the server")
+    assert (path.stat().st_mode & 0o777) == 0o600
 
 
 # ---- ntfy: the JSON publish form -----------------------------------------------------------
@@ -548,7 +552,7 @@ async def test_connect_refused_retries_once_then_fails():
 
 
 async def test_no_url_or_topic_ever_leaks_into_the_result_or_the_logs(caplog):
-    with caplog.at_level(logging.DEBUG):
+    with caplog.at_level(logging.INFO):
         result, calls = await send_and_capture(
             sink_cfg("ntfy", url_env="NTFY_URL"),
             {"NTFY_URL": "https://ntfy.sh/SECRETTOPIC?auth=TOK"}, status=404)
@@ -557,11 +561,11 @@ async def test_no_url_or_topic_ever_leaks_into_the_result_or_the_logs(caplog):
     assert all("SECRETTOPIC" not in s and "TOK" not in s for s in surfaces)
     # This package logs nothing at all (a future log line lands here and gets reviewed).
     assert not any(r.name.split(".")[0] == "clockbot" for r in caplog.records)
-    # httpx itself logs the request line (URL, query included) on its own `httpx` logger
-    # when the host app enables it; everything outside that must stay clean too.
-    outside_httpx = [r.getMessage() for r in caplog.records
-                     if not r.name.startswith(("httpx", "httpcore"))]
-    assert all("SECRETTOPIC" not in m and "TOK" not in m for m in outside_httpx)
+    # httpx records are NOT filtered out: with httpx/httpcore at WARNING (z27, set by
+    # make_sender) and root at INFO, no record may carry the URL. The root-INFO version
+    # of this check is test_pages_hardening.py::test_no_url_reaches_a_log_at_root_info...
+    assert all("SECRETTOPIC" not in r.getMessage() and "TOK" not in r.getMessage()
+               for r in caplog.records)
 
 
 def test_the_built_client_never_trusts_the_environment_or_follows_redirects():
