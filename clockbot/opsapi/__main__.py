@@ -1,6 +1,15 @@
+import sys
+
 import uvicorn
 
+from ..profile import ProfileError
 from .app import create_app
 
 if __name__ == "__main__":
-    uvicorn.run(create_app(), host="0.0.0.0", port=7000, access_log=False)
+    try:
+        app = create_app()
+    except ProfileError as exc:
+        for reason in exc.reasons:
+            print(reason, file=sys.stderr)
+        sys.exit(2)
+    uvicorn.run(app, host="0.0.0.0", port=7000, access_log=False)

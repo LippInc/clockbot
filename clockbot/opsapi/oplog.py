@@ -67,19 +67,22 @@ class OpsLog:
                 out.append(e)
         return out
 
-    def attempts(self, op: str, window_s: float, service: str | None = None) -> int:
-        """Started jobs of this op inside the window, whatever their outcome (a failed try still counts)."""
+    def attempts(self, op: str, window_s: float, service: str | None = None, action: bool = False) -> int:
+        """Started jobs of this op inside the window, whatever their outcome (a failed try still counts).
+        `action=True` counts only jobs a setup-file action started (their entry carries a `verb`), so an
+        action that happens to be named `page` never mixes with the page sink's own entries."""
         start = self.clock() - window_s
         n = 0
         for e in self.entries(start):
-            if e["kind"] == "job_started" and e.get("op") == op:
+            if e["kind"] == "job_started" and e.get("op") == op and (not action or e.get("verb")):
                 if service is None or e.get("params", {}).get("service") == service:
                     n += 1
         return n
 
     def mutations_today(self) -> int:
         start = self.clock() - 86400
-        return sum(1 for e in self.entries(start) if e["kind"] == "job_started" and e.get("op") != "page")
+        return sum(1 for e in self.entries(start)
+                   if e["kind"] == "job_started" and (e.get("op") != "page" or e.get("verb")))
 
     def last_finished(self, op: str, service: str | None, within_s: float, status: str = "done") -> dict | None:
         start = self.clock() - within_s

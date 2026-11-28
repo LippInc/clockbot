@@ -80,7 +80,9 @@ class Approvals:
             self._save()
         return ids
 
-    def consume(self, aid: str, op: str, params: dict) -> tuple[bool, str]:
+    def usable(self, aid: str, op: str, params: dict) -> tuple[bool, str]:
+        """Whether `consume` would succeed right now. Changes nothing: a run that the evidence refuses must
+        leave the approval unused."""
         a = self.get(aid)
         if not a:
             return False, "no such approval"
@@ -90,7 +92,13 @@ class Approvals:
             return False, "approval already used"
         if a["op"] != op or a["params"] != params:
             return False, "approval was for a different op or parameters"
-        a["used"] = True
+        return True, "ok"
+
+    def consume(self, aid: str, op: str, params: dict) -> tuple[bool, str]:
+        ok, why = self.usable(aid, op, params)
+        if not ok:
+            return False, why
+        self.items[aid]["used"] = True
         self._save()
         return True, "ok"
 
