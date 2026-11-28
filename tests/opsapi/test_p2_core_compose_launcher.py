@@ -14,7 +14,8 @@ from clockbot.profile import ProfileError
 from tests.opsapi.test_p2_core_kit import AGENT, REPO, Clock, Drv, Src47, named
 
 # Each service other than opsapi, and the top-level keys, as they stood on the base (main 26410df): sha256 of the
-# sorted JSON, first 16 hex characters. opsapi itself is pinned without the three keys p2-core owns.
+# sorted JSON, first 16 hex characters. opsapi itself is pinned without the keys p2-core owns
+# (command, CLOCKBOT_PROFILE and CLOCKBOT_PROFILE_SHADOW in environment, the setup-file mount).
 BASE = {'shop-blue': '30954d0ddf74c939', 'shop-green': '65473e85cd24ca3b', 'platform': '41b3da3e3757b26e',
         'payments': 'c1e29f46a3c798d6', 'toxiproxy': '9c7f0d89e784e3e5', 'traffic': 'edbaccee989a6d9a',
         'prometheus': 'b6364ba0fc02b97d', 'alertmanager': '52c25e7ad1c0da29', 'chaos': '135d32cde2fb13d8',
@@ -42,12 +43,17 @@ def test_compose_runs_the_launcher_with_clockbot_profile_defaulting_to_legacy(co
     assert MOUNT in o["volumes"]
 
 
+def test_compose_passes_clockbot_profile_shadow_through_empty_by_default(compose):
+    env = compose["services"]["opsapi"]["environment"]
+    assert env["CLOCKBOT_PROFILE_SHADOW"] == "${CLOCKBOT_PROFILE_SHADOW:-}", "unset on the host = shadow mode off"
+
+
 def test_compose_changed_nothing_else(compose):
     assert {k: _h(v) for k, v in compose["services"].items() if k != "opsapi"} == BASE
     assert _h({k: v for k, v in compose.items() if k != "services"}) == BASE_TOP
     o = dict(compose["services"]["opsapi"])
     o.pop("command")
-    o["environment"] = {k: v for k, v in o["environment"].items() if k != "CLOCKBOT_PROFILE"}
+    o["environment"] = {k: v for k, v in o["environment"].items() if k not in ("CLOCKBOT_PROFILE", "CLOCKBOT_PROFILE_SHADOW")}
     o["volumes"] = [v for v in o["volumes"] if v != MOUNT]
     assert _h(o) == BASE_OPSAPI_REST
 
@@ -58,7 +64,9 @@ def test_launcher_in_legacy_mode_builds_todays_app_with_no_drivers_or_readings()
     seen = []
     launcher.build({"CLOCKBOT_PROFILE": "legacy"}, create=lambda **kw: seen.append(kw) or "app")
     launcher.build({}, create=lambda **kw: seen.append(kw) or "app")
-    assert seen == [{}, {}]
+    # what compose passes when the host leaves CLOCKBOT_PROFILE_SHADOW unset: an empty value, shadow mode off
+    launcher.build({"CLOCKBOT_PROFILE": "legacy", "CLOCKBOT_PROFILE_SHADOW": ""}, create=lambda **kw: seen.append(kw) or "app")
+    assert seen == [{}, {}, {}]
 
 
 @pytest.mark.parametrize("var", ["CLOCKBOT_PROFILE", "CLOCKBOT_PROFILE_SHADOW"])
