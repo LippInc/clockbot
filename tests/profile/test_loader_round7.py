@@ -133,7 +133,7 @@ def test_the_free_hours_boolean_hint_comes_only_with_a_boolean(tmp_path, value, 
 # ==== P5-1 review LOW-4: a disk path is stored without its trailing slash ============================================================
 def test_a_disk_path_is_stored_normalized_so_one_disk_is_one_reading(tmp_path):
     p = load(write(tmp_path, builtin_file(', disks: ["/var/log/", "/data//", "/", "//x///", {path: /opt/, from: kit}]')))
-    assert [d.path for d in p.alerts.sources[0].disks] == ["/var/log", "/data", "/", "//x", "/opt"]
+    assert [d.path for d in p.alerts.sources[0].disks] == ["/var/log", "/data", "/", "/x", "/opt"]  # (round 9) a repeated slash collapses too
 
 
 def test_a_slash_variant_of_a_disk_path_is_a_duplicate(tmp_path):

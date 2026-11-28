@@ -486,9 +486,9 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if svc in known_services and tail in SERVICE_READINGS:
             return TRUSTED, "built-in"
         m = DISK_READING_RE.fullmatch(name)
-        if m and not has_dot_dot(m.group(1)):
+        if m and not has_dot_dot(m.group(1)) and norm_disk_path(m.group(1)) == m.group(1):
             return TRUSTED, "host"
-        return None  # (a disk name with a `..` part is not a reading: not_a_reading says why)
+        return None  # (a disk name with a `..` part, or not in its normal form, is not a reading: not_a_reading says why)
 
     def unavailable(name: str) -> list[str]:
         """Built-in readings a service cannot give: up and latency_s need a health URL; an external service has
@@ -509,6 +509,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if m and has_dot_dot(m.group(1)):
             return (f"{_shown_path(name)}, a disk reading whose path holds a `..` part; a disk path must be absolute and "
                     "hold no `..` (it would step out of the folder you name), like every other disk path in the file")
+        if m and norm_disk_path(m.group(1)) != m.group(1):
+            return (f"{_shown_path(name)}, a disk reading whose path is not in its normal form (no trailing or repeated "
+                    f"`/`, no `.` part); write `disk.{norm_disk_path(m.group(1))}.used_ratio`, the normal form, so one disk "
+                    "is one reading")
         return (f"{echo(name)}, which is not a reading: use `<service>.<built-in>` (" + ", ".join(SERVICE_READINGS)
                 + "), `disk.<path>.used_ratio` or a name declared under `readings`")
 

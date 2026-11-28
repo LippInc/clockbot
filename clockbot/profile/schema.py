@@ -1015,8 +1015,10 @@ class _Secured(_Source):
 
 
 def norm_disk_path(p: str) -> str:
-    """A disk path without its trailing slashes (the root and a drive root keep one): `/var/log/` and `/var/log` are
-    one disk, so they are one reading."""
+    """A disk path in its one normal form: no trailing slash (the root and a drive root keep one), no repeated slash,
+    no `.` segment. `/var/log/`, `/var//log` and `/var/./log` are one disk, so they are one reading."""
+    if p.startswith("/"):  # a POSIX path: repeated slashes and `.` segments collapse too
+        return "/" + "/".join(part for part in p.split("/") if part not in ("", "."))
     stripped = p.rstrip("/")
     if not stripped:
         return "/"
