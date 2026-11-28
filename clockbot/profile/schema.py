@@ -1,4 +1,6 @@
-"""The setup file's models (schema v1). Strict: an unknown key anywhere fails, and no value is coerced.
+"""The setup file's models (schema v1). Strict: an unknown key anywhere fails, and no value is coerced, with two
+exceptions: the `demo` platform (sandbox files only) takes free keys, and a builtin source's `rules` reads a YAML
+bare on/off (a boolean) as the words on/off.
 
 Rules that need the whole file (an action naming a service, a ceiling word on a service) live in
 `load.py`; rules that need one value only (a budget, an argv, a URL) live here.
@@ -11,10 +13,12 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal, TypeVar, Union
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator,
+)
 from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from .verbs import VERB_ORDER
@@ -187,6 +191,17 @@ def _check_url(v: str, schemes: tuple[str, ...]) -> str:
 
 
 _CFG = ConfigDict(extra="forbid", strict=True, frozen=True)
+_T = TypeVar("_T")
+
+
+def _as_tuple(v):
+    """A YAML list becomes a tuple, so a loaded profile's lists cannot be changed in place."""
+    if isinstance(v, (list, tuple)):
+        return tuple(v)
+    raise ValueError("Input should be a valid list")
+
+
+Seq = Annotated[tuple[_T, ...], BeforeValidator(_as_tuple)]  # a list in the file, a tuple in the profile
 Id = Annotated[str, StringConstraints(pattern=ID_RE)]
 Name = Annotated[str, StringConstraints(pattern=NAME_RE)]
 
@@ -284,7 +299,7 @@ class Service(BaseModel):
     model_config = _CFG
     platform: Platform
     health: str | None = None
-    depends_on: list[Id] = Field(default_factory=list, max_length=64)
+    depends_on: Seq[Id] = Field(default=(), max_length=64)
     stateless: bool = False
     stateful: bool = False
     rollback_safe: bool = False
@@ -475,7 +490,7 @@ def _anchored(pattern: str) -> bool:
 class Param(BaseModel):
     """One request param of an action: text only, from an enum or a regex (contract section 8)."""
     model_config = _CFG
-    enum: list[str] | None = None
+    enum: Seq[str] | None = None
     regex: str | None = Field(None, min_length=1)
     max_len: int | None = Field(None, **_ge_le("max_len"))
 
@@ -527,14 +542,14 @@ class Action(BaseModel):
     ceilings are checked in load.py against the verb table."""
     model_config = _CFG
     verb: str = Field(min_length=1, max_length=64)
-    targets: list[Id] = Field(default_factory=list, max_length=64)
+    targets: Seq[Id] = Field(default=(), max_length=64)
     mode: Literal["watch", "ask", "auto"] = "watch"
     budget: str | None = None
-    when: list[Condition] = Field(default_factory=list, max_length=32)
+    when: Seq[Condition] = Field(default=(), max_length=32)
     undo: Id | None = None
     reversible: bool = False
     irreversible: bool = False
-    argv: list[str] | None = Field(None, max_length=64)
+    argv: Seq[str] | None = Field(None, max_length=64)
     http: Http | None = None
     folder: str | None = Field(None, max_length=1024)
     ratio: float | None = Field(None, gt=0, le=1)
@@ -542,7 +557,7 @@ class Action(BaseModel):
     max_replicas: int | None = Field(None, **_ge_le("max_replicas"))
     timeout_s: int = Field(60, **_ge_le("timeout_s"))  # the action runner's limit for a set_switch or run_action
     params: dict[Id, Param] = Field(default_factory=dict)
-    params_one_of: list[dict[str, str]] = Field(default_factory=list)  # [] = any combination of the declared params
+    params_one_of: Seq[dict[str, str]] = Field(default=())  # () = any combination of the declared params
 
     @field_validator("budget", mode="before")
     @classmethod
@@ -717,9 +732,9 @@ class Generic(_Secured):
     auth: Literal["bearer", "hmac"]
     max_skew_s: int = Field(300, **_ge_le("max_skew_s"))
     fields: Fields
-    firing_values: list[str]
-    resolved_values: list[str]
-    ignored_values: list[str] = Field(default_factory=list)
+    firing_values: Seq[str]
+    resolved_values: Seq[str]
+    ignored_values: Seq[str] = Field(default=())
 
     @field_validator("firing_values", "resolved_values")
     @classmethod
@@ -754,7 +769,7 @@ def _default_sources() -> list[Builtin]:
 
 class Alerts(BaseModel):
     model_config = _CFG
-    sources: list[AlertSource] = Field(default_factory=_default_sources, min_length=1, max_length=16)
+    sources: Seq[AlertSource] = Field(default_factory=lambda: tuple(_default_sources()), min_length=1, max_length=16)
 
 
 class Page(BaseModel):
@@ -797,16 +812,17 @@ class Prometheus(BaseModel):
 
 
 class Profile(BaseModel):
-    """A loaded, cross-checked setup file."""
+    """A loaded, cross-checked setup file. The profile is read-only: its list fields are tuples, and callers never
+    change its dicts (`services`, `actions`, `readings`, `runbooks`) or anything inside them."""
     model_config = _CFG
     version: Literal[1]
     app: App
     services: dict[str, Service]
-    impact: list[Condition] = Field(default_factory=list)
+    impact: Seq[Condition] = Field(default=())
     readings: dict[str, Reading] = Field(default_factory=dict)
     alerts: Alerts = Field(default_factory=Alerts)
     actions: dict[str, Action] = Field(default_factory=dict)
-    runbooks: dict[str, list[str]] = Field(default_factory=dict)
+    runbooks: dict[str, list[str]] = Field(default_factory=dict)  # lists: test_contract compares them to lists
     page: Page | None = None
     prometheus: Prometheus | None = None
     sha256: str

@@ -830,10 +830,10 @@ def test_declared_params_load_and_are_exposed(tmp_path):
     p = load(write(tmp_path, plus(flag_action())))
     a = p.actions["set_flag"]
     assert set(a.params) == {"flag", "value"}
-    assert a.params["flag"].enum == ["a", "b"] and a.params["flag"].regex is None
+    assert a.params["flag"].enum == ("a", "b") and a.params["flag"].regex is None
     assert a.params["value"].regex == "^[0-9]{1,3}$" and a.params["value"].max_len == 3
     assert list(a.all_params()) == ["flag", "value"]          # one target: no implicit `service`
-    assert a.params_one_of == []
+    assert a.params_one_of == ()
     assert p.actions["restart_web"].params == {} and p.actions["restart_web"].all_params() == {}
 
 
@@ -841,9 +841,9 @@ def test_a_two_target_action_gets_an_implicit_service_param_in_target_order(tmp_
     text = plus("  both: {verb: restart, targets: [db, web], mode: watch}")
     a = load(write(tmp_path, text)).actions["both"]
     assert a.params == {}                                      # `params` holds what the file declares
-    assert list(a.all_params()) == ["service"] and a.all_params()["service"].enum == ["db", "web"]
+    assert list(a.all_params()) == ["service"] and a.all_params()["service"].enum == ("db", "web")
     b = load(write(tmp_path, plus(flag_action(targets="[web, db]")))).actions["set_flag"]
-    assert list(b.all_params()) == ["flag", "value", "service"] and b.all_params()["service"].enum == ["web", "db"]
+    assert list(b.all_params()) == ["flag", "value", "service"] and b.all_params()["service"].enum == ("web", "db")
 
 
 @pytest.mark.parametrize("targets", ["[web]", "[web, db]"])
@@ -886,7 +886,7 @@ def test_a_param_name_must_be_an_id(tmp_path):
 def test_a_param_may_be_used_only_as_a_whole_token(tmp_path):
     ok = plus('  x: {verb: run_action, targets: [web], argv: ["/usr/bin/tool", "--flag", "{flag}", "{value}"], '
               f'when: {WHEN_DB_DOWN}, params: {FLAG_PARAMS}}}')
-    assert load(write(tmp_path, ok)).actions["x"].argv == ["/usr/bin/tool", "--flag", "{flag}", "{value}"]
+    assert load(write(tmp_path, ok)).actions["x"].argv == ("/usr/bin/tool", "--flag", "{flag}", "{value}")
     nested = flag_action(body='{a: {b: ["{flag}", {c: "{value}"}]}, n: 3, ok: true}')
     assert load(write(tmp_path, plus(nested))).actions["set_flag"].http.body["n"] == 3
     # `{`, `}` and `{{.Names}}` that are not a name stay literal text
@@ -916,7 +916,7 @@ def test_a_param_inside_a_longer_string_or_undeclared_fails_the_load(tmp_path, w
 def test_service_token_works_in_a_two_target_action(tmp_path):
     text = plus('  x: {verb: run_action, targets: [web, db], argv: ["/usr/bin/tool", "{service}"], mode: watch, '
                 f'when: {WHEN_DB_DOWN}}}')
-    assert load(write(tmp_path, text)).actions["x"].all_params()["service"].enum == ["web", "db"]
+    assert load(write(tmp_path, text)).actions["x"].all_params()["service"].enum == ("web", "db")
 
 
 ONE_OF = '[{flag: a, value: "1"}, {flag: b, value: "22"}]'
@@ -924,7 +924,7 @@ ONE_OF = '[{flag: a, value: "1"}, {flag: b, value: "22"}]'
 
 def test_params_one_of_loads_and_is_exposed(tmp_path):
     p = load(write(tmp_path, plus(flag_action(extra=f", params_one_of: {ONE_OF}"))))
-    assert p.actions["set_flag"].params_one_of == [{"flag": "a", "value": "1"}, {"flag": "b", "value": "22"}]
+    assert p.actions["set_flag"].params_one_of == ({"flag": "a", "value": "1"}, {"flag": "b", "value": "22"})
 
 
 @pytest.mark.parametrize("entries,fragments", [
@@ -1094,7 +1094,7 @@ def test_each_kind_loads_with_its_defaults(tmp_path):
     c = one(tmp_path, "{id: c, kind: checkly, secret_env: CK_SECRET}")
     assert (c.max_skew_s, c.resolve_after_s) == (900, 900)
     n = one(tmp_path, GEN)
-    assert (n.auth, n.max_skew_s, n.ignored_values, n.firing_values, n.resolved_values) == ("hmac", 300, [], ["firing"], ["ok"])
+    assert (n.auth, n.max_skew_s, n.ignored_values, n.firing_values, n.resolved_values) == ("hmac", 300, (), ("firing",), ("ok",))
     assert n.fields.name == "alert.name" and n.fields.items is None and n.fields.starts_at is None
 
 
@@ -1104,7 +1104,7 @@ def test_a_generic_source_with_every_field_and_ignored_values_loads(tmp_path):
             "severity: sev, summary: sum_x}, firing_values: ['0', 'true', down], resolved_values: ['1'], ignored_values: [pending, maint]}")
     n = one(tmp_path, full)
     assert n.fields.items == "data.events" and n.fields.status == "s.0.code" and n.fields.summary == "sum_x"
-    assert n.ignored_values == ["pending", "maint"] and n.firing_values == ["0", "true", "down"] and n.max_skew_s == 1
+    assert n.ignored_values == ("pending", "maint") and n.firing_values == ("0", "true", "down") and n.max_skew_s == 1
 
 
 def test_the_sample_file_has_a_generic_source_with_fields_and_an_alertmanager_one():
@@ -1320,7 +1320,7 @@ def test_a_shell_with_a_command_flag_is_refused(tmp_path, argv):
 
 @pytest.mark.parametrize("argv", SHELL_GOOD, ids=lambda a: " ".join(a))
 def test_ordinary_command_lines_still_load(tmp_path, argv):
-    assert load(write(tmp_path, plus(run_line(argv)))).actions["x"].argv == argv
+    assert load(write(tmp_path, plus(run_line(argv)))).actions["x"].argv == tuple(argv)
 
 
 CMD = '{cmd: {regex: "^[a-z ]{1,50}$", max_len: 50}}'
@@ -1871,3 +1871,23 @@ def test_a_bad_external_platform_fails(tmp_path, platform):
 def test_external_is_listed_among_the_known_kinds(tmp_path):
     r = named(refused(tmp_path, GOOD.replace("kind: docker, project: notes, service: web", "kind: mainframe")), "services.web.platform", "`mainframe`")
     assert "external" in r.message
+
+
+# ---- (q) the profile's list fields are tuples ----------------------------------------------------------------------------
+def test_the_profile_lists_are_tuples_that_cannot_be_changed_in_place(tmp_path):
+    p = load(write(tmp_path, plus(flag_action(extra=f", params_one_of: {ONE_OF}"), "  both: {verb: restart, targets: [db, web]}")
+                   + "impact:\n  - {reading: web.up, op: '==', value: 1}\n"))
+    a, b = p.actions["set_flag"], p.actions["both"]
+    for value in (a.targets, a.when, a.params["flag"].enum, a.params_one_of, p.services["web"].depends_on, p.impact,
+                  p.alerts.sources, p.actions["restart_web"].targets):
+        assert isinstance(value, tuple), value
+    assert isinstance(load(write(tmp_path, plus(run_line(["/usr/bin/true"])))).actions["x"].argv, tuple)
+    with pytest.raises(AttributeError):
+        b.targets.append("api")
+    assert b.all_params()["service"].enum == ("db", "web")
+    with pytest.raises(Exception):
+        b.targets = ("api",)  # the models stay frozen
+
+
+def test_a_non_list_where_a_list_belongs_still_says_list(tmp_path):
+    named(refused(tmp_path, plus("  x: {verb: restart, targets: web}")), "actions.x.targets", "valid list")
