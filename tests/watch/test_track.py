@@ -735,3 +735,61 @@ def test_a_start_older_than_start_s_arms_nothing():
     f.tick(T0 + 3600.0, up=0, last_change_at=T0 + 600.0)  # a 50-min-old start seen only now
     assert f.t.blocks("ServiceDown", T0 + 3601.0) is False
     assert f.t.blocks("SlowResponses", T0 + 3601.0) is False
+
+
+# === Fix round 1, second part ================================================================
+# R5-SEAM: a Recreate deploy's replacement start lands a tick after release_at.
+def _release_then_start(f, start_tick_change):
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)  # the app is down when the deploy begins
+    f.tick(T0, up=0, release_at=T0 - 1.0)  # the new ReplicaSet appears: tick n
+    f.tick(T0 + 10.0, up=0, last_change_at=start_tick_change)  # tick n+1: the replacement starts
+
+
+def test_a_start_after_the_release_inside_its_holdoff_is_the_releases_start():
+    f = Feed(started_at=T0 - 100.0)
+    _release_then_start(f, T0 + 5.0)
+    assert f.starts() == 0  # not a crash start
+    # and it took no arm limit: a real crash after the hold-off ends still arms
+    f.tick(T0 + 140.0, up=0)
+    crash(f, T0 + 150.0, T0 + 149.0)
+    assert f.t.blocks("ServiceDown", T0 + 151.0) is True
+    assert f.starts() == 1
+
+
+def test_a_start_dated_before_the_release_still_counts():
+    f = Feed(started_at=T0 - 100.0)
+    _release_then_start(f, T0 - 3.0)  # older than release_at (T0 - 1)
+    assert f.starts() == 1
+
+
+def test_a_start_after_the_release_holdoff_ended_is_a_crash_start():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    f.tick(T0, up=0, release_at=T0 - 1.0)
+    f.tick(T0 + 130.0, up=0)  # past start_s: the release hold-off is over
+    f.tick(T0 + 140.0, up=0, last_change_at=T0 + 139.0)
+    assert f.starts() == 1
+
+
+# (1) the step-back threshold is the track's poll_s.
+def test_step_back_threshold_follows_poll_s_5():
+    f = Feed(started_at=T0 - 100.0, poll_s=5.0)
+    steady(f, T0 - 20.0)
+    crash(f, T0, T0 - 1.0)  # SD armed at T0, until T0 + 120
+    f.tick(T0 - 10.0, up=0)  # 10 s back, more than one 5 s poll: a restart, watch-start at T0 - 10
+    assert f.t.blocks("ServiceDown", T0 + 115.0) is False  # the new hold-off ended at T0 + 110
+
+
+def test_step_back_threshold_follows_poll_s_20():
+    f = Feed(started_at=T0 - 100.0, poll_s=20.0)
+    steady(f, T0 - 20.0)
+    crash(f, T0, T0 - 1.0)
+    f.tick(T0 - 10.0, up=0)  # 10 s back, less than one 20 s poll: jitter, no restart
+    assert f.t.blocks("ServiceDown", T0 + 115.0) is True  # the original hold-off, to T0 + 120
+
+
+def test_poll_s_defaults_to_the_readings_poll():
+    from clockbot.readings.ring import POLL_S
+    assert ServiceTrack("web", True).poll_s == POLL_S
