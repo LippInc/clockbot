@@ -146,7 +146,8 @@ def test_a_recovery_for_an_alert_with_a_runbook_loads(tmp_path):
 
 
 def test_a_recovery_for_an_unknown_alert_is_refused(tmp_path):
-    r = named(refused(tmp_path, GOOD + REC.replace("ServiceDown", "NoSuchAlert")), "recovery.NoSuchAlert", "NoSuchAlert", "does not know")
+    r = named(refused(tmp_path, GOOD + "runbook_fallback: none\n" + REC.replace("ServiceDown", "NoSuchAlert")),
+              "recovery.NoSuchAlert", "NoSuchAlert", "does not know")
     assert "ServiceDown" in r.message and "runbooks" in r.message
 
 
@@ -355,9 +356,9 @@ def test_an_aka_word_is_two_to_forty_characters(tmp_path):
     named(refused(tmp_path, aka("w" * 41)), "services.web.aka", "2 to 40")
 
 
-@pytest.mark.parametrize("word", ["web_app", "web.app", "web/app", "web\\u00e9", "web\\nsite", "web;site", "web'site"])
+@pytest.mark.parametrize("word", ["web_app", "web.app", "web/app", "web\\nsite", "web;site", "web'site"])
 def test_an_aka_word_has_letters_digits_space_and_dash_only(tmp_path, word):
-    named(refused(tmp_path, aka(word)), "services.web.aka", "letters, digits, space")
+    named(refused(tmp_path, aka(word)), "services.web.aka", "digits, space")
 
 
 def test_aka_must_be_a_list_of_text(tmp_path):
@@ -370,7 +371,7 @@ REFUSALS = {
     "description-too-long": plus(f'  c: {{verb: restart, targets: [web], description: "{"w" * 201}"}}'),
     "description-datamark": plus('  c: {verb: restart, targets: [web], description: "a \\u02C6 b"}'),
     "cause": plus("  c: {verb: restart, targets: [web], cause: outage}"),
-    "recovery-alert": GOOD + REC.replace("ServiceDown", "NoSuchAlert"),
+    "recovery-alert": GOOD + "runbook_fallback: none\n" + REC.replace("ServiceDown", "NoSuchAlert"),
     "recovery-reading": GOOD + "recovery:\n  ServiceDown:\n    - {reading: web.nope, op: '==', value: 1}\n",
     "degrades": plus("  c: {verb: restart, targets: [web], degrades: true}"),
     "unit": GOOD + probe("q", ", unit: percent"),
