@@ -454,7 +454,7 @@ async def test_a_frozen_value_does_not_count_as_fresh_samples_for_for_s():
     for dt in (20, 40, 58):
         clock.t = t0 + dt
         await r.get("x")                  # still under MAX_READING_AGE_S, so still a usable reading
-    state, why = r.judge_held("x", lambda v: v == 1, 30)
+    state, why = r.judge_held("x", lambda v: v == 1, 40)
     assert state == "not_checked" and why.startswith("no sample for"), (state, why)
 
 

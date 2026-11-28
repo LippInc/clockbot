@@ -37,8 +37,8 @@ DEFAULT_BUDGETS = {                   # when the action declares no budget: (cou
 }
 WINDOW_S = {"h": 3600, "day": 86400}
 # A release id as a driver reports it: a revision, a version, a commit or a digest (`sha256:...`). No space, no
-# control character, at most 200 characters.
-RELEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/+=-]{0,199}")
+# control character, at most 253 characters (a Kubernetes name).
+RELEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/+=-]{0,252}")
 
 OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt,
        ">=": operator.ge}

@@ -103,8 +103,16 @@ class Reader:
                             now)
             else:
                 r = Reading(name, True, val, "", at)
-        self.history.setdefault(name, deque(maxlen=HISTORY_PER_READING)).append(
-            (now, r.value if r.usable else None))
+        # A sample carries the time the value itself carries (`Value.at`, or the driver's own stamp), so a source
+        # that stopped refreshing does not fill the history with fresh-looking samples; a value with no usable
+        # time, a dead one, or one stamped in the future is stamped with the read time.
+        ring = self.history.setdefault(name, deque(maxlen=HISTORY_PER_READING))
+        t = min(r.at, now) if r.usable else now
+        if ring:
+            t = max(t, ring[-1][0])            # the ring is kept in time order
+            if t == ring[-1][0] and ring[-1][1] == (r.value if r.usable else None):
+                return r                       # the same stamped value read again is one sample, not two
+        ring.append((t, r.value if r.usable else None))
         return r
 
     def held(self, name: str, holds: Callable[[float], bool], for_s: float) -> tuple[bool, str]:

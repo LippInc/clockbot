@@ -140,10 +140,24 @@ class _Op:
     declaration: str | None = None                             # hash of the action's declaration (None: legacy)
 
 
+def _clean(node: Any) -> Any:
+    """A refusal's text with every lone surrogate replaced by U+FFFD: a request can carry one, UTF-8 cannot, and
+    an answer that echoes it would end in a 500."""
+    if isinstance(node, str):
+        return node.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(node, dict):
+        return {_clean(k): _clean(v) for k, v in node.items()}
+    if isinstance(node, (list, tuple)):
+        return [_clean(v) for v in node]
+    return node
+
+
 def _refusal_detail(exc: Exception) -> Any:
+    if isinstance(exc, UnicodeError):  # pydantic cannot hold a lone surrogate and says so with this
+        return ["a request value holds a lone surrogate (U+D800 to U+DFFF), which is not valid text"]
     if isinstance(exc, reg.ParamsRefused):
-        return exc.reasons
-    return exc.errors(include_url=False, include_context=False)  # type: ignore[attr-defined]
+        return _clean(exc.reasons)
+    return _clean(exc.errors(include_url=False, include_context=False))  # type: ignore[attr-defined]
 
 
 def _profile_path() -> str:
@@ -449,7 +463,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             raise HTTPException(404, "unknown op")
         try:
             params = handle.parse(CheckRequest.model_validate(body).params)
-        except (ValidationError, reg.ParamsRefused) as exc:
+        except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
             raise HTTPException(422, _refusal_detail(exc))
         checks, plan, _ = await handle.evaluate(params)
         # would_run: the evidence is met, nothing is locked down and the mode lets the action run at all. A watch
@@ -481,7 +495,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         try:
             req = OpRequest.model_validate(body)
             params = handle.parse(req.params)
-        except (ValidationError, reg.ParamsRefused) as exc:
+        except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
             return refuse(op, "bad_params", json.dumps(_refusal_detail(exc))[:500], 422)
         if req.idempotency_key in idem:
             prior = idem[req.idempotency_key]
@@ -506,7 +520,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return refuse(op[:40], "unknown_op", "not on the op list", 404)
             try:
                 params = handle.parse(req.params)
-            except (ValidationError, reg.ParamsRefused) as exc:
+            except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
                 return refuse(op, "bad_params", json.dumps(_refusal_detail(exc))[:500], 422)
             checks, plan, extra = await handle.evaluate(params)
             # The mode gate: before any job, and before any approval is looked at.
@@ -626,7 +640,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             raise HTTPException(404, "unknown op")
         try:
             params = handle.parse(req.params)
-        except (ValidationError, reg.ParamsRefused) as exc:
+        except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
             raise HTTPException(422, _refusal_detail(exc))
         a = approvals.create(req.incident_id, req.op, params, req.question, req.pick, req.readings,
                              handle.declaration)
