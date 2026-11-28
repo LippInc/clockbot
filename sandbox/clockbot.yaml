@@ -1,0 +1,242 @@
+# sandbox/clockbot.yaml: the demo shop as setup file number 1 (part 2, lane p2-demo, 2026-11-28).
+# Start: the design map's draft (build/returns/p2-map.md section 3), with the critic answers applied
+# (build/returns/p2-plan-critic.md; specs/p2-plan.md "Critic answers"; contract amendments (z10)-(z15)).
+#
+# Reading guide
+#   "config.py:46"        = clockbot/opsapi/config.py line 46 (today's code, the legacy ops API).
+#   "# sandbox-only" marker = a value only this demo needs, with the line of today's code it comes from. A real app
+#                           writes its own; part 7 deletes the sandbox kind and these lines go with the legacy code.
+#   Gaps: the first draft kept keys the loader did not know as "# GAP-<id>" comments. The loader (lane/p0-loader
+#         50df7f8) knows all of them now, so every one is a live line. If a future loader drops one, the test
+#         tests/sandbox/test_profile_file.py names it.
+version: 1
+
+app:
+  name: shop
+  description: "The demo shop: two colours behind a blue/green router, a payments provider we do not run, flags on the router."
+  hold_s: 20                                   # runbooks/*.yaml recovery.hold_s: 20 (not read by any op in part 2)
+
+prometheus: {url: "http://prometheus:9090"}    # config.py:66
+
+services:
+  shop:                                        # what every shop alert names (sandbox/config/alerts.yml:10,19,27,35)
+    # The router only runs on the demo driver (kind: demo). The two colours below run on the product docker driver.
+    platform:
+      kind: demo                               # sandbox-only: the router is sandbox/platform/app.py:223-337 (no real app has it)
+      role: router
+      admin_url: "http://platform:8081"        # config.py:67
+      key_env: PLATFORM_KEY                    # config.py:87 (X-Platform-Key, jobs.py:119-120)
+      colors: {blue: shop-blue, green: shop-green}   # colour -> service id; the driver probes the previous colour's `health`
+      probes: 3                                # config.py:53 SWITCH_PROBES
+      probe_gap_s: 2.0                         # config.py:54 SWITCH_PROBE_GAP_S
+      probe_timeout_s: 1.0                     # config.py:52 PROBE_TIMEOUT_S
+      flip_timeout_s: 5                        # jobs.py:139 timeout=5.0
+    depends_on: [payments]                     # degraded mode is the shop's answer to payments failing
+    # sandbox-only: both colours run one image (docker-compose.yml:6 `build: .` via x-py, :22 and :33 the two services, only SHOP_VERSION differs, :25 and :36),
+    # the shop keeps no stored orders or queue (sandbox/shop/app.py:478-491 counts them in memory, nothing is
+    # written to disk), and v2 differs from v1 only by the injected error rate (sandbox/shop/app.py:479). So a step
+    # back cannot meet an older or newer schema or queue format. A real app has to know that about its own releases.
+    # Also runbooks/ShopErrorRateHigh.yaml:7 "switch traffic back to the previous version (still warm)".
+    rollback_safe: true
+    members: [shop-blue, shop-green]           # the alert names `shop`; the colours are what restarts and compresses act on
+  shop-blue:
+    platform: {kind: docker, project: clockbot, service: shop-blue}   # docker-compose.yml:3 (name: clockbot), :22 service
+    health: "http://shop-blue:8000/health/live"    # config.py:14
+    stateless: true                            # sandbox-only: runbooks/ShopMemoryHigh.yaml:5 "the shop keeps no state"
+  shop-green:
+    platform: {kind: docker, project: clockbot, service: shop-green}
+    health: "http://shop-green:8000/health/live"   # config.py:15
+    stateless: true                            # sandbox-only: runbooks/ShopMemoryHigh.yaml:5 "the shop keeps no state"
+  payments:
+    platform: {kind: external}                 # a provider we do not run (runbooks/PaymentsUnreachable.yaml:5)
+    health: "http://toxiproxy:8666/health"     # config.py:16
+
+readings:
+  # 5xx share on the colour that takes traffic now: telemetry.py:42, with the active colour read from the
+  # router's own gauge instead of GET /active (prometheus.yml scrapes platform:8081).
+  shop.error_ratio_5xx:
+    promql: '(sum(rate(shop_http_requests_total{status=~"5.."}[1m]) * on(color) group_left() (platform_active_color == 1)) or vector(0)) / sum(rate(shop_http_requests_total[1m]) * on(color) group_left() (platform_active_color == 1))'
+  # Today's memory rule as one 0/1 reading per colour: preconditions.py:134-149 (over 0.80, or over 0.60 and
+  # growing over 50 KB/s), queries telemetry.py:49,51, thresholds config.py:46-48. No ratio = no data.
+  shop-blue.memory_high:
+    promql: '((((max(shop_memory_rss_bytes{color="blue"}) / max(shop_memory_limit_bytes{color="blue"} > 0)) > bool 0.80) + on() (((max(shop_memory_rss_bytes{color="blue"}) / max(shop_memory_limit_bytes{color="blue"} > 0)) > bool 0.60) * on() ((max(deriv(shop_memory_rss_bytes{color="blue"}[2m])) > bool 50000) or on() vector(0)))) > bool 0)'
+  shop-green.memory_high:
+    promql: '((((max(shop_memory_rss_bytes{color="green"}) / max(shop_memory_limit_bytes{color="green"} > 0)) > bool 0.80) + on() (((max(shop_memory_rss_bytes{color="green"}) / max(shop_memory_limit_bytes{color="green"} > 0)) > bool 0.60) * on() ((max(deriv(shop_memory_rss_bytes{color="green"}[2m])) > bool 50000) or on() vector(0)))) > bool 0)'
+  # The same rule on the colour that takes traffic now (preconditions.py:214-221 checks the active shop).
+  shop.memory_high:
+    promql: '((((max(shop_memory_rss_bytes * on(color) group_left() (platform_active_color == 1)) / max((shop_memory_limit_bytes > 0) * on(color) group_left() (platform_active_color == 1))) > bool 0.80) + on() (((max(shop_memory_rss_bytes * on(color) group_left() (platform_active_color == 1)) / max((shop_memory_limit_bytes > 0) * on(color) group_left() (platform_active_color == 1))) > bool 0.60) * on() ((max(deriv(shop_memory_rss_bytes[2m]) * on(color) group_left() (platform_active_color == 1)) > bool 50000) or on() vector(0)))) > bool 0)'
+  # Flag state as the shop sees it (sandbox/shop/app.py:278,529-531 gauge shop_flag{name,value}); 0 when another
+  # value is set, no data when no shop reports flags. Today reads GET /flags (telemetry.py:144-145).
+  shop.flag_log_level_info:
+    promql: 'max(shop_flag{name="log_level",value="info"}) or on() (0 * count(shop_flag))'
+  shop.flag_degraded_mode_on:
+    promql: 'max(shop_flag{name="degraded_mode",value="on"}) or on() (0 * count(shop_flag))'
+  shop.flag_recommendations_off:
+    promql: 'max(shop_flag{name="recommendations",value="off"}) or on() (0 * count(shop_flag))'
+  payments.up_min_1m:
+    promql: 'min(min_over_time(up{job="payments"}[1m]))'          # telemetry.py:54
+  # Today's dependency_failing (preconditions.py:177-186): 3 probes of the payments health URL, 0.3 s apart, a
+  # probe that takes over 1 s counts as failing (config.py:52, preconditions.py:185), failing when 2 or more fail.
+  # The reading is 1 when the dependency is healthy, 0 when it fails.
+  payments.probe_1s:
+    probe: "http://toxiproxy:8666/health"
+    samples: 3        # preconditions.py:177 (three probes)
+    gap_s: 0.3        # preconditions.py:178 (0.3 s apart)
+    fail_min: 2       # preconditions.py:184 (2 or more failing = down)
+    timeout_s: 1      # sandbox-only: config.py:52 PROBE_TIMEOUT_S is 1 s; slow payments answer in 1.3-1.8 s
+  client.success_ratio:
+    promql: 'sum(rate(client_requests_total{outcome="success"}[30s])) / sum(rate(client_requests_total{outcome!="dropped"}[30s]))'   # telemetry.py:55
+  client.checkout_p95_s:
+    promql: 'histogram_quantile(0.95, sum by (le) (rate(client_request_duration_seconds_bucket{route="checkout"}[30s])))'      # telemetry.py:56
+
+impact:                                        # clockbot/agent/rules.py:26-27 (SLO); not read by any op in part 2
+  - {reading: client.success_ratio, op: ">=", value: 0.99}
+  - {reading: client.checkout_p95_s, op: "<", value: 1.0}
+
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: "off"}         # sandbox-only: graded alerts stay Alertmanager's (sandbox/config/alerts.yml:5-43; contract S1)
+    - {id: am, kind: alertmanager, secret_env: ALERT_WEBHOOK_TOKEN, service_label: service}   # config.py:96
+
+actions:
+  # ---- op key switch_back -------------------------------------------------------------------------------
+  switch_back:
+    verb: rollback
+    targets: [shop]
+    mode: auto                                 # sandbox-only: today an op runs once its evidence checks are met, no approval needed (app.py:389-402)
+    budget: 2/h                                # config.py:35
+    when: [{reading: shop.error_ratio_5xx, op: ">", value: 0.02}]   # config.py:45, preconditions.py:117
+    # No `min_previous_live_s` number (critic F3, amendment (z12)): the demo router reports `previous_release_warm: 1`
+    # (the previous colour is running and its health passes now), and that fact waives the floor. Today's switch_back
+    # has no live-time check (jobs.py:123-150, preconditions.py:95-128).
+  # ---- op key restart_service (the implicit `service` param is today's ServiceParams, app.py:36-37) ------
+  restart_service:
+    verb: restart
+    targets: [shop-blue, shop-green]
+    mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
+    budget: 2/h                                # config.py:36, counted per service (preconditions.py:74)
+    budget_scope: target             # sandbox-only: today's restart budget is per service, the others per op (preconditions.py:72-84)
+    when: [{reading: "{service}.memory_high", op: "==", value: 1}]
+  # ---- op key compress_logs -----------------------------------------------------------------------------
+  compress_logs:
+    verb: compress_logs
+    targets: [shop-blue, shop-green]
+    mode: auto                                 # sandbox-only: as switch_back (app.py:389-402); compress never deletes (jobs.py:177-221)
+    budget: 3/h                                # config.py:37
+    folder: {shop-blue: /var/log/shop/blue, shop-green: /var/log/shop/green}   # preconditions.py:159 (log_root / colour): rotated files are counted per colour
+    ratio: 0.85                                # config.py:49
+  # ---- op key set_flag: one action per allowed change (config.py:24-29, FLAG_CHANGES) ----------------------
+  flag_log_level_info:
+    verb: set_switch
+    targets: [shop]
+    mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
+    budget: 8/h                                # config.py:38 (shared by the four: alias, amendment A1)
+    alias: {op: set_flag, params: {name: log_level, value: info}}   # sandbox-only: the agent sends set_flag {name, value} (brain.py:71-74, rules.py:102-104)
+    http:
+      method: PUT
+      url: "http://platform:8081/flags/log_level"            # jobs.py:227
+      headers_env: {X-Platform-Key: PLATFORM_KEY}   # jobs.py:119-120 (the key is needed: sandbox/platform/app.py:314)
+      body: {value: info, idempotency_key: "{idempotency_key}"}   # the platform needs it (sandbox/platform/app.py:318-319)
+    timeout_s: 5                      # jobs.py:228
+    when:
+      - {reading: shop.flag_log_level_info, op: "==", value: 0}      # flag_differs, preconditions.py:196-198
+    already: {reading: shop.flag_log_level_info, op: "==", value: 1}   # the code check `flag_differs`; the `when` line above stays because the loader needs one `when` on a switch (load.py:668-670)
+    reversible: true                           # sandbox-only: the flag goes back with flag_log_level_debug (the platform takes any listed value back: sandbox/platform/app.py:21-25)
+    undo: flag_log_level_debug
+  flag_degraded_on:
+    verb: set_switch
+    targets: [shop]
+    mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
+    budget: 8/h
+    alias: {op: set_flag, params: {name: degraded_mode, value: "on"}}   # sandbox-only: as the first alias (brain.py:71-74)
+    http:
+      method: PUT
+      url: "http://platform:8081/flags/degraded_mode"
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "on", idempotency_key: "{idempotency_key}"}
+    timeout_s: 5
+    when:
+      - {reading: shop.flag_degraded_mode_on, op: "==", value: 0}    # flag_differs
+      - {reading: payments.probe_1s, op: "==", value: 0}             # dependency_failing, preconditions.py:177-186
+    already: {reading: shop.flag_degraded_mode_on, op: "==", value: 1}
+    reversible: true                           # sandbox-only: the flag goes back with flag_degraded_off (the platform takes any listed value back: sandbox/platform/app.py:21-25)
+    undo: flag_degraded_off
+  flag_degraded_off:
+    verb: set_switch
+    targets: [shop]
+    mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
+    budget: 8/h
+    alias: {op: set_flag, params: {name: degraded_mode, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
+    http:
+      method: PUT
+      url: "http://platform:8081/flags/degraded_mode"
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "off", idempotency_key: "{idempotency_key}"}
+    timeout_s: 5
+    when:
+      - {reading: shop.flag_degraded_mode_on, op: "==", value: 1}    # flag_differs
+      - {reading: payments.up_min_1m, op: ">=", value: 1}            # dependency_healthy_window, preconditions.py:201-212
+      - {reading: payments.probe_1s, op: "==", value: 1}             # ... and the probe passes now
+    already: {reading: shop.flag_degraded_mode_on, op: "==", value: 0}
+    reversible: true                           # sandbox-only: the flag goes back with flag_degraded_on (the platform takes any listed value back: sandbox/platform/app.py:21-25)
+    undo: flag_degraded_on
+  flag_recommendations_off:
+    verb: set_switch
+    targets: [shop]
+    mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
+    budget: 8/h
+    alias: {op: set_flag, params: {name: recommendations, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
+    http:
+      method: PUT
+      url: "http://platform:8081/flags/recommendations"
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "off", idempotency_key: "{idempotency_key}"}
+    timeout_s: 5
+    when:
+      - {reading: shop.flag_recommendations_off, op: "==", value: 0}  # flag_differs
+      - {reading: shop.memory_high, op: "==", value: 1}              # memory_high on the active shop, preconditions.py:221
+      - {reading: shop.clockbot_restarts_1h, op: ">=", value: 1}   # preconditions.py:222-226
+    already: {reading: shop.flag_recommendations_off, op: "==", value: 1}
+    reversible: true                           # sandbox-only: the flag goes back with flag_recommendations_on (the platform takes any listed value back: sandbox/platform/app.py:21-25)
+    undo: flag_recommendations_on
+  # ---- the two reverse switches: declared so `reversible` + `undo` on the forward actions point at something
+  # real. Never in a runbook, never reachable through set_flag (no alias), mode watch: they only report.
+  # sandbox-only: today's FLAG_CHANGES allows only the four forward pairs (config.py:24-29); nothing runs these.
+  flag_log_level_debug:
+    verb: set_switch
+    targets: [shop]
+    mode: watch                                # sandbox-only: config.py:24-29 has no debug pair
+    http:
+      method: PUT
+      url: "http://platform:8081/flags/log_level"
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: debug, idempotency_key: "{idempotency_key}"}
+    when:
+      - {reading: shop.flag_log_level_info, op: "==", value: 1}
+    reversible: true                           # sandbox-only: critic F11; the way back is flag_log_level_info (the platform takes any listed value back: sandbox/platform/app.py:21-25)
+    undo: flag_log_level_info
+  flag_recommendations_on:
+    verb: set_switch
+    targets: [shop]
+    mode: watch                                # sandbox-only: config.py:24-29 has no recommendations=on pair
+    http:
+      method: PUT
+      url: "http://platform:8081/flags/recommendations"
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "on", idempotency_key: "{idempotency_key}"}
+    when:
+      - {reading: shop.flag_recommendations_off, op: "==", value: 1}
+    reversible: true                           # sandbox-only: critic F11; the way back is flag_recommendations_off (the platform takes any listed value back: sandbox/platform/app.py:21-25)
+    undo: flag_recommendations_off
+
+# The shop's runbooks (runbooks/*.yaml), in today's try order: the file's own order, except where
+# clockbot/agent/rules.py:32-35 PRIORITY reorders (log level before compress; the feature off before a restart).
+# Every entry names its phase (amendment R1): `ops:` entries are {action, on: firing}, `on_resolve:` entries are
+# {action, on: resolved}. A plain id would be released by a firing OR a recently resolved alert.
+runbooks:
+  ShopErrorRateHigh:   [{action: switch_back, on: firing}, {action: flag_degraded_on, on: firing}]               # runbooks/ShopErrorRateHigh.yaml:11-16
+  ShopLatencyHigh:     [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]       # runbooks/ShopLatencyHigh.yaml:10-17
+  ShopLogVolumeFull:   [{action: flag_log_level_info, on: firing}, {action: compress_logs, on: firing}]          # runbooks/ShopLogVolumeFull.yaml:9-14, rules.py:33
+  ShopMemoryHigh:      [{action: flag_recommendations_off, on: firing}, {action: restart_service, on: firing}]   # runbooks/ShopMemoryHigh.yaml:9-14, rules.py:34
+  PaymentsUnreachable: [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]      # runbooks/PaymentsUnreachable.yaml:10-17
+runbook_fallback: none   # sandbox-only: an alert with no runbook of its own releases nothing (today: runbook_gate, preconditions.py:58-61)
