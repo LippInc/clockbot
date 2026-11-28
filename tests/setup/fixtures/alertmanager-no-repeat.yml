@@ -1,0 +1,6 @@
+# Same shape as alertmanager.yml but with no repeat_interval anywhere (Alertmanager then uses its 4h default).
+route:
+  receiver: team
+  group_by: [alertname]
+receivers:
+  - name: team

@@ -1,0 +1,390 @@
+[
+  {
+    "Id": "f9bdd56301b6b94e8cc8ecb2d547939722aca6e535b7ab221a5576602543e14b",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:b2e0305a3ba9e54da8c5bbfc76ea95ab58ea679f772130c98d9bed59e5f9ee26",
+    "Name": "/ops-api-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "f9bdd56301b6",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "ghcr.io/acme/orders-api:2.1.0",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "ops-app",
+        "com.docker.compose.service": "api",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False",
+        "com.docker.compose.depends_on": "db:service_started:false"
+      },
+      "Cmd": null,
+      "ExposedPorts": {
+        "9000/tcp": {}
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "9000/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "9000"
+          }
+        ]
+      },
+      "Networks": {
+        "ops-app_default": {
+          "Aliases": [
+            "api"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "Id": "e286341fb258b83a7d7be1661b951c3ef06d4958c5079db600bc353ad0c884f8",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:8845edfe10854d82c02a36b4a6280e7c02319d9417e1f543432b7cc0fd98fc3f",
+    "Name": "/ops-db-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "always",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "e286341fb258",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "mariadb:11",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "ops-app",
+        "com.docker.compose.service": "db",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False"
+      },
+      "Cmd": null,
+      "ExposedPorts": {
+        "3306/tcp": {}
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "3306/tcp": null
+      },
+      "Networks": {
+        "ops-app_default": {
+          "Aliases": [
+            "db"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "Id": "77bf2212caed501bf4d7d2427dc5218a8434454023817cc98bbcb9b8715749ef",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:4d0a24ee35b87fd50dc170f3e1fbbf4df4192bf86c456ca5390e59906d7013db",
+    "Name": "/ops-prometheus-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "77bf2212caed",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "prom/prometheus:v2.55.0",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "ops-app",
+        "com.docker.compose.service": "prometheus",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False"
+      },
+      "Cmd": [
+        "--config.file=/etc/prometheus/prometheus.yml"
+      ],
+      "ExposedPorts": {
+        "9090/tcp": {}
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "9090/tcp": [
+          {
+            "HostIp": "127.0.0.1",
+            "HostPort": "9090"
+          }
+        ]
+      },
+      "Networks": {
+        "ops-app_default": {
+          "Aliases": [
+            "prometheus"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "Id": "f742a3b3b1f14f402c886894f680d0c44810b3747dd501a49b353a9a66425c1e",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:72133178e1d55217757873d814b3e4389a6be20bd43b631b8c95a7d1ddd65d7c",
+    "Name": "/ops-alertmanager-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [
+      {
+        "Type": "bind",
+        "Source": "/srv/ops/alertmanager.yml",
+        "Destination": "/etc/alertmanager/alertmanager.yml",
+        "Mode": "ro",
+        "RW": false,
+        "Propagation": "rprivate"
+      }
+    ],
+    "Config": {
+      "Hostname": "f742a3b3b1f1",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "quay.io/prometheus/alertmanager:v0.27.0",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "ops-app",
+        "com.docker.compose.service": "alertmanager",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False"
+      },
+      "Cmd": [
+        "--config.file=/etc/alertmanager/alertmanager.yml",
+        "--storage.path=/alertmanager"
+      ],
+      "ExposedPorts": {
+        "9093/tcp": {}
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "9093/tcp": [
+          {
+            "HostIp": "127.0.0.1",
+            "HostPort": "9093"
+          }
+        ]
+      },
+      "Networks": {
+        "ops-app_default": {
+          "Aliases": [
+            "alertmanager"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "Id": "f6fbc6a635fe7552dfcef6d207ed59d92f963f0c1ccf9f78fe6e4a76346ff8d6",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:5c3974e4c83d95a435a2973546ba38a97be475fc6b6b080aecdd2b69a799afde",
+    "Name": "/ops-grafana-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "f6fbc6a635fe",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "grafana/grafana:11.3.0",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "ops-app",
+        "com.docker.compose.service": "grafana",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False"
+      },
+      "Cmd": null,
+      "ExposedPorts": {
+        "3000/tcp": {}
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "3000/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "3001"
+          }
+        ]
+      },
+      "Networks": {
+        "ops-app_default": {
+          "Aliases": [
+            "grafana"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "Id": "f5405c3c8b912f5da741e3a26e2ac970977aeb15deffed3c20c2253d5fb614d7",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:4d18c33d73b72ef05f9f54041c49d62f085b373107d3d80f6ed04dcf7a4fdf45",
+    "Name": "/ops-kuma-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "unless-stopped",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "f5405c3c8b91",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "louislam/uptime-kuma:1",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "ops-app",
+        "com.docker.compose.service": "status-page",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False"
+      },
+      "Cmd": null,
+      "ExposedPorts": {
+        "3001/tcp": {}
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "3001/tcp": [
+          {
+            "HostIp": "0.0.0.0",
+            "HostPort": "3002"
+          }
+        ]
+      },
+      "Networks": {
+        "ops-app_default": {
+          "Aliases": [
+            "status-page"
+          ]
+        }
+      }
+    }
+  }
+]
