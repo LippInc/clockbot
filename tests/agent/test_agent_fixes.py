@@ -6,8 +6,23 @@ F3: the "asked again" flag is cleared once the model answers the re-ask.
 F4: a rule-out citing an evidence id that does not exist is dropped.
 """
 from clockbot.agent import brain as br
+from clockbot.agent import incident as incmod
+from clockbot.agent import report as rep
+from clockbot.opsapi import config as opsconfig
 
+from .fakeops import FakeClock, FakeOps, chk
 from .test_brain import bundle, h
+from .test_live import BOOKS, alert, finish, report_of
+
+
+def rules_setup(tmp_path, **limits):
+    """The real Manager in RULES mode (no model), on the fake ops API, customers inside the SLO."""
+    clock = FakeClock()
+    ops = FakeOps(clock)
+    ops.metrics[("client_success_ratio", None)] = 1.0
+    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    lim = incmod.Limits(**{"settle_s": 1, **limits})
+    return clock, ops, incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=lim)
 
 
 # ---- F4: a rule-out citing a made-up id is dropped ------------------------------------------------------------
@@ -23,3 +38,115 @@ def test_a_rule_out_citing_only_a_made_up_id_is_dropped():
 
 def test_a_rule_out_with_a_trusted_quote_that_holds_is_still_ruled_out():
     assert br.assess(h(cits=[("E1", "blue=0.001")], ruled_out=True), bundle(), {}).label == br.RULED_OUT
+
+
+# ---- F1: after a restart, what a restart does and does not do -------------------------------------------------
+GROWTH = "memory_growth_bytes_per_s"
+RESOLVED_WORDS = ("resolved", "no further fix", "fixed for good", "problem is gone")
+
+
+def ev(seq, type_, **data):
+    return {"seq": seq, "ts": 1_800_000_000.0 + seq, "type": type_, "data": data}
+
+
+def growth_item(text, title=GROWTH):
+    return {"source": "metrics", "title": title, "status": "ok", "trust": "TRUSTED", "text": text}
+
+
+def restart_events(growth_text, op="restart_service", params=None, after=(), also_done=()):
+    """A memory incident: the collector's bundle (with the growth reading), a fix that ran, more evidence read after
+    it (`after`), recovery verified."""
+    params = {"service": "shop-blue"} if params is None else params
+    items = [{"source": s, "title": s, "status": "ok", "trust": "TRUSTED"} for s in rep.STANDARD_SOURCES]
+    if growth_text is not None:
+        items.append(growth_item(growth_text))
+    evs = [ev(0, "incident_opened", alerts=[{"alertname": "ShopMemoryHigh"}], onset_ts=1_799_999_990.0),
+           ev(1, "evidence", items=items, called=[i["source"] for i in items]),
+           ev(2, "op_result", op=op, params=params, status="done")]
+    for extra_op, extra_params in also_done:
+        evs.append(ev(len(evs), "op_result", op=extra_op, params=extra_params, status="done"))
+    for text in after:
+        evs.append(ev(len(evs), "evidence", items=[growth_item(text, f"{GROWTH} (blue)")], called=["metrics"]))
+    evs.append(ev(len(evs), "verify_result", status="RECOVERED", reason="every recovery check passed for 20 s",
+                  last={"reads": []}))
+    evs.append(ev(len(evs), "outcome", outcome="RESOLVED", reason="every recovery check passed for 20 s"))
+    return evs
+
+
+def test_a_verified_restart_while_memory_grew_says_a_restart_does_not_fix_a_leak():
+    r = rep.build("inc-x", restart_events("memory_growth_bytes_per_s: blue=1.407e+06, green=3824; when read, "
+                                          "customer traffic went to blue (the active color)"))
+    note = r.restart_note
+    assert note.startswith("A restart frees memory; it does not fix a leak.")
+    assert "growing at about 1.4 MB/s before it" in note and note.endswith("The leak needs an owner.")
+    assert "recommendations feature off" in note and "within the hour" in note
+    assert not any(w in note.lower() for w in RESOLVED_WORDS)
+    # in the top block a reader sees first: right after what Clockbot needs, before the cause and the findings
+    md = r.markdown()
+    assert md.index(r.need) < md.index(note) < md.index("Cause:") < md.index("## Findings")
+    assert r.page_lines()[2] == note and r.page_lines()[1] == r.need
+    assert r.as_dict()["restart_note"] == note
+    assert r.as_dict()["cause"] == {"fault_class": "memory_leak", "target": "shop"}  # the structured cause unchanged
+
+
+def test_the_growth_reading_is_the_one_taken_before_the_restart_never_after():
+    r = rep.build("inc-x", restart_events("memory_growth_bytes_per_s: blue=1.407e+06, green=3824",
+                                          after=["memory_growth_bytes_per_s: blue=-3.743e+05"]))
+    assert "about 1.4 MB/s" in r.restart_note
+    # known-bad: only an after-restart reading of growth is not a reading of growth before it
+    r = rep.build("inc-x", restart_events(None, after=["memory_growth_bytes_per_s: blue=1.407e+06"]))
+    assert r.restart_note == rep.RESTART_NOTE_FLAT
+
+
+def test_a_verified_restart_with_memory_high_but_flat_never_says_leak():
+    r = rep.build("inc-x", restart_events("memory_growth_bytes_per_s: blue=3824, green=1.6e+06"))
+    assert r.restart_note == "A restart frees memory; if memory climbs again, the cause is still there."
+    assert "leak" not in r.restart_note.lower()
+    # the other color's growth is not this container's
+    assert "leak" not in r.restart_note.lower() and "MB/s" not in r.restart_note
+
+
+def test_growth_unknown_or_the_feature_already_off_gets_the_plain_line():
+    assert rep.build("inc-x", restart_events("memory_growth_bytes_per_s: blue=no data, green=no data")
+                     ).restart_note == rep.RESTART_NOTE_FLAT
+    r = rep.build("inc-x", restart_events("memory_growth_bytes_per_s: blue=1.407e+06",
+                                          also_done=[("set_flag", {"name": "recommendations", "value": "off"})]))
+    assert r.restart_note == rep.RESTART_NOTE_FLAT
+
+
+def test_a_fix_that_is_not_a_restart_gets_no_restart_line():
+    r = rep.build("inc-x", restart_events("memory_growth_bytes_per_s: blue=1.407e+06", op="switch_back", params={}))
+    assert r.restart_note == "" and "A restart frees memory" not in r.markdown()
+    assert not any("A restart frees memory" in ln for ln in r.page_lines())
+
+
+def test_a_restart_that_did_not_verify_gets_no_restart_line():
+    evs = [e for e in restart_events("memory_growth_bytes_per_s: blue=1.407e+06") if e["type"] != "verify_result"]
+    evs.insert(-1, ev(90, "verify_result", status="NOT_RECOVERED", reason="memory still high", last={"reads": []}))
+    assert rep.build("inc-x", evs).restart_note == ""
+
+
+def test_the_restart_line_uses_the_ops_api_s_own_numbers():
+    assert rep.MEMORY_GROWING_BYTES_PER_S == opsconfig.MEMORY_GROWING_BYTES_PER_S
+    assert rep.RESTARTS_PER_HOUR == opsconfig.BUDGETS["restart_service"][0]
+    assert opsconfig.BUDGETS["restart_service"][1] == 3600
+
+
+async def test_s3_in_rules_mode_writes_the_line_from_the_collector_s_reading(tmp_path):
+    clock, ops, m = rules_setup(tmp_path)
+    ops.metrics[("memory_ratio", "green")] = 0.91
+    ops.metrics[(GROWTH, "green")] = 1_407_000.0
+    ops.metrics[(GROWTH, "blue")] = 3_824.0
+    ops.check_rules["restart_service:shop-green"] = [chk("memory_high", "met", "shop-green memory at 91% of its limit")]
+
+    def restarted(p):
+        ops.metrics[("memory_ratio", "green")] = 0.2
+        ops.metrics[(GROWTH, "green")] = -374_300.0
+        ops.check_rules["restart_service:shop-green"] = [chk("memory_high", "not_met", "memory at 20%")]
+    ops.on_run["restart_service:shop-green"] = restarted
+    [iid] = m.on_alerts([alert("ShopMemoryHigh", color="green")])
+    await finish(m)
+    r = report_of(tmp_path, iid)
+    assert ops.ran() == ["restart_service:shop-green"] and r["outcome"] == rep.RESOLVED
+    assert "growing at about 1.4 MB/s before it" in r["restart_note"] and ops.pages == []
+    assert r["restart_note"] in (tmp_path / iid / "report.md").read_text(encoding="utf-8")

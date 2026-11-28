@@ -59,6 +59,19 @@ MODEL_PROBLEM = {
 }
 PAGE_ON_MODEL_PROBLEM = ("auth", "quota", "refusal")
 
+# After a verified restart: what a restart does and does not do, in the report's top block. "Growing" is the ops
+# API's own line for a restart's precondition, and the repeat is what the rules table does on one (rules.PRIORITY,
+# NEEDS_EARLIER_RESTART; the ops API's leak_recurred check). Both numbers mirror clockbot/opsapi/config.py.
+MEMORY_GROWING_BYTES_PER_S = 50_000
+RESTARTS_PER_HOUR = 2
+RESTART_NOTE_FLAT = "A restart frees memory; if memory climbs again, the cause is still there."
+RESTART_NOTE_LEAK = (
+    "A restart frees memory; it does not fix a leak. Memory was growing at about {rate} before it, so it is likely "
+    "to climb again. If memory is high again within the hour, Clockbot switches the recommendations feature off and "
+    "may restart once more (at most {n} restarts per container per hour), then sends a page for your information; "
+    "it hands over to you only if memory does not recover. The leak needs an owner.")
+GROWTH_QUERY = "memory_growth_bytes_per_s"
+
 
 def strip_clock_times(text: str) -> str:
     return " ".join(CLOCK_TIME.sub("", text or "").split())
@@ -123,6 +136,7 @@ class Report:
     model_lines: list[str] = field(default_factory=list)
     model_findings: int = 0          # how many of the findings, at the end of the list, the model wrote
     already_paged: dict = field(default_factory=dict)         # a hand-over not paged again: the incident the human has
+    restart_note: str = ""           # after a verified restart: what it does and does not do (top block)
 
     def page_lines(self) -> list[str]:
         """The page, always inside the page client's PAGE_LINES: at most PAGE_MODEL_FINDINGS model findings, and
@@ -134,7 +148,7 @@ class Report:
                     ["Held back by a limit:", self.held_back, len(self.held_back)],
                     ["Other reading:", self.other_readings, len(self.other_readings)],
                     ["Not checked:", self.not_checked, len(self.not_checked)]]
-        fixed = 3 + (1 + len(self.model_lines) if self.model_lines else 0)  # title, need, signature, Model
+        fixed = 3 + bool(self.restart_note) + (1 + len(self.model_lines) if self.model_lines else 0)
 
         def size(sec: list) -> int:
             return 1 + sec[2] + (sec[2] < len(sec[1])) if sec[1] else 0
@@ -145,7 +159,7 @@ class Report:
             sec = next(x for x in sections if x[0] == head)
             if sec[1]:
                 sec[2] = max(1, min(sec[2], size(sec) - 2 - over))  # heading and the "more" line stay
-        lines = [f"{self.title}: {self.state_now}", self.need]
+        lines = [f"{self.title}: {self.state_now}", self.need] + ([self.restart_note] if self.restart_note else [])
         for head, items, shown in sections:
             if items:
                 lines += [head] + [f"- {x}" for x in items[:shown]]
@@ -159,6 +173,8 @@ class Report:
     def markdown(self) -> str:
         out = [f"# Incident {self.incident_id}: {self.outcome}", "", f"**{self.title}: {self.state_now}**", "",
                self.need, ""]
+        if self.restart_note:
+            out += [self.restart_note, ""]
         if self.already_paged:
             a = self.already_paged
             out += [f"Not paged again: you already have incident [{a['incident_id']}]({a['report']}) for "
@@ -182,11 +198,55 @@ class Report:
                 "not_checked": self.not_checked, "actions": self.actions, "timeline": self.timeline,
                 "seen_before": self.seen_before, "cause": self.cause, "held_back": self.held_back,
                 "other_readings": self.other_readings, "model": self.model, "already_paged": self.already_paged,
-                "page_lines": self.page_lines()}
+                "restart_note": self.restart_note, "page_lines": self.page_lines()}
 
 
 def _failing(checks: list[dict]) -> list[dict]:
     return [c for c in checks if c.get("state") != "met" and c.get("name") not in ("budget", "day_cap")]
+
+
+def _color_reading(text: str, color: str) -> float | None:
+    """One color's value in a metric item's text ("q: blue=1.407e+06, green=3824; notes"), or None."""
+    head = str(text or "").split(";", 1)[0]
+    m = re.search(rf"\b{re.escape(color)}=(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?![\w.])", head)
+    return float(m.group(1)) if m else None
+
+
+def _growth_before_restart(events: list[dict], service: str) -> float | None:
+    """The last trusted memory growth reading of the restarted container taken before its restart (the collector's
+    bundle, or a read tool's item), or None when there is none."""
+    color = service.removeprefix("shop-")
+    value = None
+    for ev in events:
+        d = ev["data"]
+        if (ev["type"] == "op_result" and d.get("op") == "restart_service" and d.get("status") == "done"
+                and (d.get("params") or {}).get("service") == service):
+            return value
+        if ev["type"] != "evidence":
+            continue
+        for i in d.get("items", []):
+            if (i.get("source") == "metrics" and str(i.get("title", "")).split(" ")[0] == GROWTH_QUERY
+                    and i.get("status") == "ok" and i.get("trust") == "TRUSTED"):
+                v = _color_reading(i.get("text", ""), color)
+                value = v if v is not None else value
+    return value
+
+
+def _rate(bytes_per_s: float) -> str:
+    return f"{bytes_per_s / 1e6:.1f} MB/s" if bytes_per_s >= 100_000 else f"{bytes_per_s / 1e3:.0f} KB/s"
+
+
+def restart_note(events: list[dict], done: list[dict], verified: bool) -> str:
+    """The code's line after a verified restart: a leak's words only when memory was growing before it."""
+    restarts = [a for a in done if a["op"] == "restart_service" and a["params"].get("service")]
+    if not restarts or not verified:
+        return ""
+    feature_off = any(a["op"] == "set_flag" and (a["params"].get("name"), a["params"].get("value"))
+                      == ("recommendations", "off") for a in done)
+    growth = _growth_before_restart(events, restarts[0]["params"]["service"])
+    if feature_off or growth is None or growth <= MEMORY_GROWING_BYTES_PER_S:
+        return RESTART_NOTE_FLAT  # the leak's feature is already off, or no growth was read: no claim about a leak
+    return RESTART_NOTE_LEAK.format(rate=_rate(growth), n=RESTARTS_PER_HOUR)
 
 
 def build(incident_id: str, events: list[dict]) -> Report:
@@ -413,9 +473,10 @@ def build(incident_id: str, events: list[dict]) -> Report:
     impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
     cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
                       impacts[-1]["state"] if impacts else None)
+    note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"))
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
-                  model_findings, already_paged)
+                  model_findings, already_paged, note)
 
 
 def _summary(ev: dict) -> str:
