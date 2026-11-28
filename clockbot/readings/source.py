@@ -135,6 +135,7 @@ class ReadingsSource:
         self.disk_paths = declared_disk_paths(profile)
         self.kit_paths = kit_disk_paths(profile)
         self.log_tail = log_tail if log_tail is not None else FileLogTail.from_profile(profile, clock=clock)
+        self._log_locks: dict[str, asyncio.Lock] = {}
         self._hooks: list[Callable] = []
         self._probe_skip: dict[str, str] = {}
         self._blind = False
@@ -477,7 +478,10 @@ class ReadingsSource:
         try:
             alines = getattr(self.log_tail, "alines", None)
             if alines is not None:  # the file read on the readings pool, under its own deadline
-                lines = await alines(reading.service, now - LOG_WINDOW_S)
+                # One read of a service's log at a time: the pool admits one call per source, so
+                # two readings on the same log would find each other busy.
+                async with self._log_locks.setdefault(reading.service, asyncio.Lock()):
+                    lines = await alines(reading.service, now - LOG_WINDOW_S)
             else:
                 lines = self.log_tail.lines(reading.service, now - LOG_WINDOW_S)
                 if inspect.isawaitable(lines):

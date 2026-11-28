@@ -1396,3 +1396,31 @@ async def test_a_hung_log_file_read_never_stalls_the_loop_and_then_reads_busy(tm
     assert first.state == NOT_CHECKED and first.why == "timeout", (first.state, first.why)
     assert second.state == NOT_CHECKED and second.why == "busy", (second.state, second.why)
     assert max(gaps) < 0.25, f"the loop stalled {max(gaps):.2f} s on the log read"
+
+
+async def test_two_readings_on_one_log_both_read_and_never_find_each_other_busy(tmp_path):
+    # The pool admits one read per log (a second is `LogBusy`); two declared readings on the same
+    # service's log must be read one after the other, not side by side.
+    from clockbot.readings.logs import LogBusy
+
+    class OneAtATime:
+        def __init__(self):
+            self.inside = 0
+
+        async def alines(self, service, since):
+            if self.inside:
+                raise LogBusy(service)
+            self.inside += 1
+            try:
+                await asyncio.sleep(0.02)
+                return ["ERROR a"]
+            finally:
+                self.inside -= 1
+
+    extra = LOG_TEXT + '  web.bad_text:' + chr(10) + '    log_text: "ERROR"' + chr(10)
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}, extra))
+    src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler), clock=lambda: BASE_T,
+                         log_tail=OneAtATime())
+    await src.tick(BASE_T)
+    assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").state == OK
+    assert src.read("web.bad_text").value == ["ERROR a"]
