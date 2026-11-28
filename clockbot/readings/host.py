@@ -15,7 +15,8 @@ from .value import Value, not_checked, ok
 
 def declared_disk_paths(profile) -> list[str]:
     """Paths named by `disk.<path>.used_ratio` readings anywhere in `impact` or an action's
-    `when`, first-seen order, no duplicates."""
+    `when`, plus the `folder` of every `compress_logs` action (the verb checks that folder's
+    disk), first-seen order, no duplicates."""
     conds = list(profile.impact)
     for action in profile.actions.values():
         conds.extend(action.when)
@@ -24,6 +25,9 @@ def declared_disk_paths(profile) -> list[str]:
         m = DISK_READING_RE.fullmatch(cond.reading)
         if m and m.group(1) not in out:
             out.append(m.group(1))
+    for action in profile.actions.values():
+        if action.verb == "compress_logs" and action.folder and action.folder not in out:
+            out.append(action.folder)
     return out
 
 

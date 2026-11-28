@@ -936,6 +936,18 @@ class TestSource:
         v = src.read("disk.other_path.used_ratio")
         assert v.state == NOT_CHECKED and v.why == "not declared"
 
+    async def test_compress_logs_folder_is_a_declared_disk_path(self, tmp_path, monkeypatch):
+        # fix 10 / probe D1: compress_logs checks disk.<folder>.used_ratio. A folder named by a
+        # compress_logs action must be a declared disk path, or the verb can never pass its check.
+        src, _d, _s, _h = make_source(
+            tmp_path, monkeypatch,
+            text=base_yaml(tmp_path, '\nactions:\n'
+                                    '  tidy: {verb: compress_logs, targets: [web],'
+                                    ' folder: /var/log/web, ratio: 0.8}\n'))
+        await src.poll_once()
+        v = src.read("disk./var/log/web.used_ratio")
+        assert v.state == OK and v.value == pytest.approx(0.42)
+
     async def test_read_goes_stale_after_30s(self, tmp_path, monkeypatch):
         src, _d, _s, _h = make_source(tmp_path, monkeypatch)
         await src.poll_once()
