@@ -134,7 +134,7 @@ class FakeDocker:
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "GET" and parts[2] == "json":
             c = self._settle(parts[1])
             body = {"Id": c["id"], "Image": c["image"], "Created": c["created"], "State": c["state"], "HostConfig": {"Memory": c["memory"]},
-                    "Config": {"Env": [f"DB_PASSWORD={CANARY}"], "Labels": {**c["labels"], "note": CANARY}}}
+                    "Config": {"Env": [f"DB_PASSWORD={CANARY}"], "Labels": {**c.get("inspect_labels", c["labels"]), "note": CANARY}}}
             if c["restart_count"] is not None:
                 body["RestartCount"] = c["restart_count"]
             return httpx.Response(200, json=body)

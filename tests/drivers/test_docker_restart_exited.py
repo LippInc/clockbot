@@ -196,12 +196,14 @@ async def test_the_restart_step_still_restarts_a_container_in_its_restart_back_o
 
 # ---- LOW-3: the proxy's name rule lets a plain `docker run --name <project>-<service>-<n>` through; the labels must agree ----
 def _relabel(env, name, project=None, service=None, drop=False):
-    labels = env.docker.containers[name]["labels"]
+    """What `inspect` says the labels are, while the list (the filter by label) still says the declared ones."""
+    labels = dict(env.docker.containers[name]["labels"])
     if drop:
         labels.clear()
     else:
         labels["com.docker.compose.project"] = project or labels["com.docker.compose.project"]
         labels["com.docker.compose.service"] = service or labels["com.docker.compose.service"]
+    env.docker.containers[name]["inspect_labels"] = labels
 
 
 @pytest.mark.parametrize("how", [dict(project="idrapp"), dict(service="worker"), dict(drop=True)])

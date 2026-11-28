@@ -139,6 +139,9 @@ async def test_the_whole_path_with_the_real_drivers_on_fakes(profile):
     def docker(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/containers/json":
             return httpx.Response(200, json=[{"Id": "ab", "Names": ["/notes-web-1"], "State": "running"}])
+        if request.url.path == "/containers/notes-web-1/json":
+            return httpx.Response(200, json={"State": {}, "Config": {"Labels": {"com.docker.compose.project": "notes",
+                                                                                  "com.docker.compose.service": "web"}}})
         assert request.url.path == "/containers/notes-web-1/logs" and request.url.params["since"] == str(int(now - 60))
         def fr(t, b): return bytes([t, 0, 0, 0]) + len(b).to_bytes(4, "big") + b
         body = (fr(1, (stamp(now - 50, "ok") + "\n").encode()) + fr(2, (stamp(now - 40, "ERROR upstream down") + "\n").encode())
