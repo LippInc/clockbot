@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx
 
+READINGS_PER_CALL = 50  # the ops API reads at most this many names per call
+
 
 class SourceDown(Exception):
     """A read failed. Callers record the source as failed: never as fine."""
@@ -43,7 +45,7 @@ class OpsClient:
         self.sleep = sleep
         self.read_timeout = read_timeout
 
-    async def get(self, path: str, source: str, params: dict | None = None) -> Any:
+    async def get(self, path: str, source: str, params: Any = None) -> Any:
         last = ""
         for attempt in range(3):
             try:
@@ -73,13 +75,54 @@ class OpsClient:
             data = {"status": "error", "detail": r.text[:300]}
         return OpResult(r.status_code, data if isinstance(data, dict) else {"value": data})
 
-    # ---- reads --------------------------------------------------------------------------------
+    # ---- reads: the app view and its readings (profile mode) ----------------------------------
+    async def profile(self) -> dict:
+        """The app view (`GET /v1/profile`): ids, verbs, runbooks, readings; never a URL or an env name."""
+        return await self.get("/v1/profile", "profile")
+
+    async def readings(self, names, range_s: int = 0) -> dict:
+        """{name: value dict} for reading names of the view (`GET /v1/readings`, at most READINGS_PER_CALL a call).
+        A name the ops API does not know makes the call fail (404 unknown_reading): ask only for `view.readable()`."""
+        names = list(dict.fromkeys(names))
+        out: dict = {}
+        for i in range(0, len(names), READINGS_PER_CALL):
+            chunk = names[i:i + READINGS_PER_CALL]
+            params: list = [("name", n) for n in chunk] + ([("range_s", range_s)] if range_s else [])
+            got = await self.get("/v1/readings", "readings", params)
+            if not isinstance(got, dict):
+                raise SourceDown("readings", "the answer is not an object")
+            out.update(got)
+        return out
+
+    async def folders(self) -> dict:
+        """The ops API's TRUSTED folder listing (`GET /v1/folders`): one entry per compress folder or declared disk."""
+        return await self.get("/v1/folders", "disk")
+
+    async def disk(self) -> dict:
+        """The folder listing in the shape the collector reads: {size_bytes, used_ratio, folders: {service: [{name,
+        bytes, rotated}]}, safe_names: True}. The names were already passed through the collector's `safe_name` by
+        the ops API (`safe_names`), so they are never filtered twice. The volume numbers are the fullest folder's."""
+        raw = await self.folders()
+        entries = [e for e in (raw.get("folders") or []) if isinstance(e, dict)] if isinstance(raw, dict) else []
+        if not entries:
+            raise SourceDown("disk", "the ops API lists no folder")
+        folders: dict[str, list] = {}
+        for e in entries:
+            files = [f for f in (e.get("files") or []) if isinstance(f, dict)]
+            for owner in (e.get("services") or [e.get("reading") or "folder"]):
+                folders.setdefault(str(owner), []).extend(files)
+        read = [e for e in entries if isinstance(e.get("used_ratio"), (int, float))]
+        top = max(read, key=lambda e: e["used_ratio"]) if read else entries[0]
+        return {"size_bytes": top.get("size_bytes"), "used_ratio": top.get("used_ratio"), "folders": folders,
+                "safe_names": True}
+
+    # ---- reads: the legacy routes (lane B's brain still calls them until it moves to the view) -------------
     async def metric(self, name: str, color: str | None = None, range_s: int = 0) -> dict:
         params = {k: v for k, v in (("color", color), ("range_s", range_s or None)) if v}
         return await self.get(f"/v1/metrics/{name}", f"metrics:{name}", params)
 
     async def services(self) -> dict:
-        return await self.get("/v1/services", "containers")
+        return await self.get("/v1/services", "services")
 
     async def logs(self, service: str, tail: int = 200) -> dict:
         return await self.get(f"/v1/logs/{service}", f"logs:{service}", {"tail": tail})
@@ -89,9 +132,6 @@ class OpsClient:
 
     async def flags(self) -> dict:
         return await self.get("/v1/flags", "flags")
-
-    async def disk(self) -> dict:
-        return await self.get("/v1/disk", "disk")
 
     async def probe(self, service: str) -> dict:
         return await self.get(f"/v1/probe/{service}", f"probe:{service}")
