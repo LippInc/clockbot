@@ -226,14 +226,30 @@ def test_half_the_ticks_rounded_up_on_both_sides_of_each_size():
     # 6 ticks: 3 bad is half (MET), 2 bad is not
     assert b("SDFFFF") == NOT_MET and b("SDSFFF") == MET
     assert b("FFFSDS") == MET and b("FFFFSD") == NOT_MET
-    # 5 ticks (a hold-off cut the window): half is 2.5, rounded up to 3
+    # an odd full window: for_s 50 is 5 ticks, half is 2.5 rounded up to 3
+    assert b("FFFFSD", for_s=50) == NOT_MET and b("FFFSDS", for_s=50) == MET
+    # a hold-off cut the window to 5 ticks: half is still 3 (of the full 6), not 2.5 rounded up
     cut = FakeCtx(window_start=NOW - 50)
     assert b("FFFFSD", ctx=cut) == NOT_MET   # window (NOW-50, NOW] = 5 ticks, 2 bad
     assert b("FFFSDS", ctx=FakeCtx(window_start=NOW - 50)) == MET  # 3 bad
-    # 4 ticks: half is 2
+    # cut to 4 ticks: half is still 3. (Round 1 pinned 2 here and read FFFFSD as MET; M1.)
     cut4 = FakeCtx(window_start=NOW - 40)
-    assert b("FFFFSD", ctx=cut4) == MET
+    assert b("FFFFSD", ctx=cut4) == NOT_MET
     assert b("FFFFFS", ctx=cut4) == NOT_MET  # one bad tick, and it is not down too
+    assert b("FFFSDS", ctx=cut4) == MET      # 3 bad of the 4
+
+
+def test_m1_right_after_a_hold_off_b_needs_as_many_bad_ticks_as_in_normal_running():
+    """One slow tick and one timeout 20-40 s after a hold-off ended is deploy noise, not a page."""
+    for pattern, ended in (("FFFFSD", 20), ("FFFSDF", 30), ("FFFFSD", 30), ("FFFFFD", 20)):
+        normal = b(pattern)
+        after = b(pattern, ctx=FakeCtx(window_start=NOW - ended))
+        assert normal == NOT_MET, pattern
+        assert after == NOT_MET, (pattern, ended)
+    # a window of 2 ticks (hold-off ended 20 s ago) cannot hold 3 bad ticks: never MET
+    assert b("SD", ctx=FakeCtx(window_start=NOW - 20), history="FFFF") == NOT_MET
+    # and with enough bad ticks after the hold-off it still fires
+    assert b("FFSDSD", ctx=FakeCtx(window_start=NOW - 40)) == MET   # 4 ticks, 4 bad
 
 
 def test_the_window_starts_after_the_hold_off_ended():
@@ -346,6 +362,31 @@ def test_the_120_s_count_is_ServiceDowns_own_whatever_its_hold_off_window_says()
     assert b(six_old, ctx=only_sd_cut, for_s=120) == NOT_MET
     five_old = "SSDSDSDSDSDS"   # 5 down ticks
     assert b(five_old, ctx=only_sd_cut, for_s=120) == MET
+    # and apart from the B window: at the default for_s 60 (6 ticks) the 120 s count still counts
+    assert b(six_old, ctx=only_sd_cut) == NOT_MET
+    assert b(five_old, ctx=only_sd_cut) == MET
+
+
+def test_l2_a_down_tick_that_carries_a_latency_counts_once():
+    """No probe makes `up 0` with a latency today; if one did, the tick is down, not also slow."""
+    view = FakeView()
+    word, t = LONG + "FFFXFX", NOW - POLL * (len(LONG) + 5)
+    for ch in word:
+        if ch == "X":
+            view.tick(t, {"web.up": 0, "web.latency_s": 3.0})
+        else:
+            up, lat = _SAMPLE[ch]
+            view.tick(t, {"web.up": up, "web.latency_s": lat})
+        t += POLL
+    assert slow_b(target(), view, FakeCtx(), NOW) == NOT_MET   # 2 bad ticks of 6
+    # three such ticks are three down ticks: half the window, but no slow tick at all
+    view2 = FakeView()
+    t = NOW - POLL * (len(LONG) + 5)
+    for ch in LONG + "FFFXXX":
+        up, lat = (0, 3.0) if ch == "X" else _SAMPLE[ch]
+        view2.tick(t, {"web.up": up, "web.latency_s": lat})
+        t += POLL
+    assert slow_b(target(), view2, FakeCtx(), NOW) == NOT_MET
 
 
 def test_down_ticks_with_unknown_ticks_are_not_proven_below_six():

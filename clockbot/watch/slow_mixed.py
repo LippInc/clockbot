@@ -16,8 +16,15 @@ The slow tick and the down tick are both required (D2). Without them, half the w
 would fire on a page that A owns at 60 s, and half the window down would fire on a fast page
 that is only flapping.
 
-Also required: the newest tick's `up` reading is a proven number (not_checked or missing =
-not_checked). A rule does not fire on a window it cannot prove up to now.
+Also required: the newest tick's `up` reading is a proven number. A blind or missing newest
+tick can never let B read MET (it reads not_checked, or NOT_MET when another condition is
+already proven false: a proven NOT_MET still wins). The rule does not fire on a window it
+cannot prove up to now.
+
+"Half the window's ticks" is half of the full `for_s` window (6 ticks at 60 s: 3), also when a
+hold-off cut the window shorter (H1). Right after a hold-off B needs as many bad ticks as in
+normal running; a cut window too short to hold them reads NOT_MET. Each tick is counted once:
+`up 0` is a down tick whatever latency it carries.
 
 Edge cases that follow from the numbers:
 
@@ -68,6 +75,17 @@ def _below(hits: int, unknown: int, limit: int) -> str:
     return MET if hits + unknown < limit else NOT_CHECKED
 
 
+def _tick_number(view, name: str, t: float) -> float | None:
+    """The tick sample stamped exactly `t` as a number, or None (missing, not_checked, NaN)."""
+    v = view.value_at(name, t)
+    if v is None or v.state != "ok" or abs(v.at - t) >= WINDOW_EDGE_S:
+        return None
+    x = v.value
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+        return None
+    return x
+
+
 def _number(value, key: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{key} must be a number, got {value!r}")
@@ -98,17 +116,30 @@ def slow_b(target, view, ctx, now: float, down_for_s: float | None = None) -> st
     newest_known = (newest is not None and newest.state == "ok"
                     and abs(newest.at - now) < WINDOW_EDGE_S)
 
+    # `need` is half of the full `for_s` window, never of one a hold-off cut short (as
+    # `triggers.down_b` keeps its 6): right after a hold-off B needs as many bad ticks as in
+    # normal running, and a window too short to hold them reads NOT_MET.
     start = now - for_s
     window_start = ctx.window_start(RULE)
     if window_start is not None and window_start > start:
         start = window_start
-    slow, ticks = view.count(latency, ">", above_s, start, now)
-    fast, _ = view.count(latency, "<=", above_s, start, now)
-    down, _ = view.count(up, "==", 0, start, now)
-    # A probe gives `up` and `latency_s` together: up 1 with a number, or up 0 with none.
-    unknown = max(0, ticks - slow - fast - down)
+    need = math.ceil(round(len(view.tick_times(now - for_s, now)) * B_MIN_FRACTION, ROUND_PLACES))
+    # One class per tick, so a tick is never counted twice: a tick that reads `up 0` is down
+    # whatever latency it carries; `up 1` with a latency is slow (strictly above) or fast;
+    # anything else (a blind or missing sample, a non-number) is unknown.
+    slow = down = unknown = 0
+    window = view.tick_times(start, now)
+    for t in window:
+        is_up = _tick_number(view, up, t)
+        if is_up == 0:
+            down += 1
+            continue
+        seen = _tick_number(view, latency, t) if is_up == 1 else None
+        if seen is None:
+            unknown += 1
+        elif seen > above_s:
+            slow += 1
 
-    need = math.ceil(round(ticks * B_MIN_FRACTION, ROUND_PLACES))
     enough = _at_least(slow + down, unknown, need)
     has_slow = MET if slow else (NOT_CHECKED if unknown else NOT_MET)
     has_down = MET if down else (NOT_CHECKED if unknown else NOT_MET)
