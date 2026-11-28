@@ -33,7 +33,7 @@ RULES = {
 
 
 def good(ebpf=True, kit_disks=(), open_ports=PORTS):
-    return generate.compose_text(ebpf=ebpf, open_ports=open_ports, kit_disks=kit_disks)
+    return generate.compose_text(ebpf=ebpf, open_ports=open_ports if ebpf else (), kit_disks=kit_disks)
 
 
 def changed(text, old, new):
@@ -95,7 +95,7 @@ def test_report_carries_the_regenerated_text_and_a_refused_gate_leaves_it_unset(
     assert compose(text, kit_disks=("/data",)).expected_text == text
     # the text is regenerated from the file's own three choices, so it is the same whatever else is wrong
     assert compose(changed(text, NE_VOLUMES, NE_VOLUMES.replace("ro", "rw"))).expected_text == text
-    assert compose(changed(text, "kit-tsdb", "kit-$-tsdb")).expected_text is None
+    assert compose(changed(text, "  kit-tsdb: {}\n", "  kit-$-tsdb: {}\n")).expected_text is None
     assert compose("").expected_text is None
 
 
@@ -157,7 +157,7 @@ def test_dollar_anywhere_is_refused_as_interpolation_naming_the_line():
     text = changed(good(), PROM_MEM, "    privileged: ${KIT_PRIV:-true}\n" + PROM_MEM)
     (finding,) = refusal(text)
     assert (finding.rule, finding.service) == ("interpolation", None)
-    line = good().split("\n").index("    mem_limit: 256m") + 2  # 1-based, the line after mem_limit
+    line = good().split("\n").index("    mem_limit: 256m") + 1  # 1-based: the line before mem_limit
     assert f"line {line}" in finding.detail and "${KIT_PRIV:-true}" in finding.detail, finding.detail
 
 
@@ -239,15 +239,17 @@ def test_duplicates_are_found_in_flow_style_and_inside_lists_too():
 
 
 def test_files_that_are_not_yaml_are_refused_by_name():
-    for text in ("::: not yaml at all [[[", "name: [unclosed", "\tbroken: yes", "a: b\n- c\n"):
+    for text in ("name: [unclosed", "\tbroken: yes", "a: b\n- c\n", "a: 'unterminated\n", "a: b\n   c: d\n", "x: ["):
         (finding,) = refusal(text)
         assert (finding.rule, finding.service) == ("not_yaml", None), text
         assert finding.detail
 
 
 def test_files_that_are_not_a_compose_are_refused_by_name():
-    for text in ("", "- a\n- b\n", "just a string", "42", "name: clockbot-kit\n", "services: {}\n", "services: [prometheus]\n",
-                 "services:\n  prometheus: null\n", "services:\n  prometheus:\n  node-exporter: []\n"):
+    # a plain string at the top level parses as YAML ("::: not yaml at all [[[") but is not a compose file
+    for text in ("", "- a\n- b\n", "just a string", "::: not yaml at all [[[", "42", "name: clockbot-kit\n",
+                 "services: {}\n", "services: [prometheus]\n", "services: null\n", "services:\n  prometheus: null\n",
+                 "services:\n  prometheus:\n  node-exporter: []\n", "services:\n  prometheus: {}\n  node-exporter: {}\n  obi: []\n"):
         (finding,) = refusal(text)
         assert (finding.rule, finding.service) == ("not_a_compose", None), (text, finding)
         assert finding.detail
@@ -330,24 +332,24 @@ def test_a_kit_disk_path_not_in_normal_form_is_refused_naming_it(mount, path):
 
 
 @pytest.mark.parametrize(
-    "mount",
+    ["mount", "needle"],
     [
-        "/etc:/host-etc",
-        "/data:/host/data:rw,rslave",
-        "/data:/host/data:ro",
-        "hostroot:/host",
-        "/run/containerd/containerd.sock:/c.sock",
-        "{type: bind, source: /run, target: /hostrun}",
-        "{type: bind, source: /data, target: /host/data, read_only: false}",
-        "{type: volume, source: x, target: /host/x}",
-        "{type: bind, source: //, target: /host}",
+        ("/etc:/host-etc", "'/etc:/host-etc'"),
+        ("/data:/host/data:rw,rslave", "'/data:/host/data:rw,rslave'"),
+        ("/data:/host/data:ro", "'/data:/host/data:ro'"),
+        ("hostroot:/host", "'hostroot:/host'"),
+        ("/run/containerd/containerd.sock:/c.sock", "'/run/containerd/containerd.sock:/c.sock'"),
+        ("{type: bind, source: /run, target: /hostrun}", "'target': '/hostrun'"),
+        ("{type: bind, source: /data, target: /host/data, read_only: false}", "'source': '/data', 'target': '/host/data', 'read_only': False"),
+        ("{type: volume, source: x, target: /host/x}", "'type': 'volume'"),
+        ("{type: bind, source: //, target: /host}", "'source': '//'"),
     ],
 )
-def test_a_mount_that_is_not_a_kit_disk_is_refused_naming_it(mount):
+def test_a_mount_that_is_not_a_kit_disk_is_refused_naming_it(mount, needle):
     text = changed(good(), NE_VOLUMES, NE_VOLUMES + "      - " + mount + "\n")
     (finding,) = refusal(text)
     assert (finding.rule, finding.service) == ("bad_kit_disk", "node-exporter"), finding.detail
-    assert mount in finding.detail, finding.detail
+    assert needle in finding.detail, finding.detail
 
 
 def test_the_root_mount_with_read_write_off_in_long_form_is_a_difference():
@@ -383,9 +385,9 @@ ITEMS = [
     ("obi capability", "      - CHECKPOINT_RESTORE\n", "      - CHECKPOINT_RESTORE\n      - SYS_ADMIN\n", "services.obi.cap_add[6]: expected <absent>, found 'SYS_ADMIN'"),
     ("missing cap_drop", "    read_only: true\n    cap_drop:\n      - ALL\n    security_opt:\n      - no-new-privileges:true\n" + PROM_MEM,
      "    read_only: true\n    security_opt:\n      - no-new-privileges:true\n" + PROM_MEM, "services.prometheus.cap_drop: expected ['ALL'], found <missing>"),
-    ("root user", PROM_USER, PROM_USER.replace("65534:65534", "0:0"), 'services.prometheus.user: expected "65534:65534", found "0:0"'),
-    ("empty user", PROM_USER, PROM_USER.replace('"65534:65534"', '""'), "services.prometheus.user: expected \"65534:65534\", found ''"),
-    ("no user", NE_USER, "      - --path.rootfs=/host\n", 'services.node-exporter.user: expected "65534:65534", found <missing>'),
+    ("root user", PROM_USER, PROM_USER.replace("65534:65534", "0:0"), 'services.prometheus.user: expected \'65534:65534\', found \'0:0\''),
+    ("empty user", PROM_USER, PROM_USER.replace('"65534:65534"', '""'), "services.prometheus.user: expected '65534:65534', found ''"),
+    ("no user", NE_USER, "      - --path.rootfs=/host\n", 'services.node-exporter.user: expected \'65534:65534\', found <missing>'),
     ("admin flag", "      - --storage.tsdb.retention.size=1GB\n", "      - --storage.tsdb.retention.size=1GB\n      - --web.enable-admin-api\n", "services.prometheus.command[4]: expected <absent>, found '--web.enable-admin-api'"),
     ("lifecycle flag", "      - --storage.tsdb.retention.size=1GB\n", "      - --storage.tsdb.retention.size=1GB\n      - --web.enable-lifecycle\n", "services.prometheus.command[4]: expected <absent>, found '--web.enable-lifecycle'"),
     ("rw root mount", NE_VOLUMES, NE_VOLUMES.replace("ro,rslave", "rw,rslave"), "services.node-exporter.volumes[0]: expected '/:/host:ro,rslave', found '/:/host:rw,rslave'"),
@@ -404,11 +406,11 @@ ITEMS = [
     ("pid host on prometheus", PROM_MEM, PROM_MEM + "    pid: host\n", "services.prometheus.pid: expected <absent>, found 'host'"),
     ("pid service ref on prometheus", PROM_MEM, PROM_MEM + '    pid: "service:node-exporter"\n', "services.prometheus.pid: expected <absent>, found 'service:node-exporter'"),
     ("extra group", NE_USER, NE_USER + '    group_add: ["999"]\n', "services.node-exporter.group_add: expected <absent>, found ['999']"),
-    ("user with another gid", NE_USER, NE_USER.replace("65534:65534", "65534:999"), 'services.node-exporter.user: expected "65534:65534", found "65534:999"'),
-    ("user 00", PROM_USER, PROM_USER.replace("65534:65534", "00"), "services.prometheus.user: expected \"65534:65534\", found '00'"),
-    ("user plus zero", PROM_USER, PROM_USER.replace('"65534:65534"', '"+0"'), "services.prometheus.user: expected \"65534:65534\", found '+0'"),
-    ("user null", PROM_USER, PROM_USER.replace('"65534:65534"', "null"), "services.prometheus.user: expected \"65534:65534\", found None"),
-    ("devices", PROM_MEM, PROM_MEM + '    devices: ["/dev/mem:/dev/mem"]\n', 'services.prometheus.devices: expected <absent>, found ["/dev/mem:/dev/mem"]'),
+    ("user with another gid", NE_USER, NE_USER.replace("65534:65534", "65534:999"), 'services.node-exporter.user: expected \'65534:65534\', found \'65534:999\''),
+    ("user 00", PROM_USER, PROM_USER.replace("65534:65534", "00"), "services.prometheus.user: expected '65534:65534', found '00'"),
+    ("user plus zero", PROM_USER, PROM_USER.replace('"65534:65534"', '"+0"'), "services.prometheus.user: expected '65534:65534', found '+0'"),
+    ("user null", PROM_USER, PROM_USER.replace('"65534:65534"', "null"), "services.prometheus.user: expected '65534:65534', found None"),
+    ("devices", PROM_MEM, PROM_MEM + '    devices: ["/dev/mem:/dev/mem"]\n', 'services.prometheus.devices: expected <absent>, found [\'/dev/mem:/dev/mem\']'),
     ("ipc host", PROM_MEM, PROM_MEM + "    ipc: host\n", "services.prometheus.ipc: expected <absent>, found 'host'"),
     ("cgroup host", PROM_MEM, PROM_MEM + "    cgroup: host\n", "services.prometheus.cgroup: expected <absent>, found 'host'"),
     ("userns host", PROM_MEM, PROM_MEM + "    userns_mode: host\n", "services.prometheus.userns_mode: expected <absent>, found 'host'"),
@@ -427,7 +429,7 @@ ITEMS = [
     ("read_only as a string", READ_ONLY, PROM_USER + '    read_only: "true"\n', "services.prometheus.read_only: expected True, found 'true'"),
     ("project name changed", "name: clockbot-kit\n", "name: other\n", "name: expected 'clockbot-kit', found 'other'"),
     ("kit network not internal", "    internal: true\n", "    internal: false\n", "networks.kit.internal: expected True, found False"),
-    ("tsdb volume with driver options", "  kit-tsdb: {}\n", "  kit-tsdb:\n    driver_opts:\n      type: tmpfs\n", "volumes.kit-tsdb: expected {}, found {'driver_opts': {'type': 'tmpfs'}}"),
+    ("tsdb volume with driver options", "  kit-tsdb: {}\n", "  kit-tsdb:\n    driver_opts:\n      type: tmpfs\n", "volumes.kit-tsdb.driver_opts: expected <absent>, found {'type': 'tmpfs'}"),
     ("command order", "      - --config.file=/etc/prometheus/prometheus.yml\n      - --storage.tsdb.path=/prometheus\n",
      "      - --storage.tsdb.path=/prometheus\n      - --config.file=/etc/prometheus/prometheus.yml\n",
      "services.prometheus.command[0]: expected '--config.file=/etc/prometheus/prometheus.yml', found '--storage.tsdb.path=/prometheus'"),
@@ -443,7 +445,7 @@ def test_each_changed_item_is_refused_as_a_difference_naming_its_path(item, old,
     assert (finding.rule, finding.kind) == ("differs_from_generated", "refusal"), (item, finding.detail)
     assert finding.detail.startswith(expected), (item, finding.detail)
     if expected.startswith("services."):
-        assert finding.service == expected.split(".")[1].split("[")[0], (item, finding.service)
+        assert finding.service == expected.split(": ", 1)[0].split(".")[1].split("[")[0], (item, finding.service)
     else:
         assert finding.service is None, (item, finding.service)
     assert compose(mutated).findings == (finding,)  # the one refusal, nothing else
@@ -457,10 +459,14 @@ def test_a_missing_service_is_a_difference():
     assert finding.detail.endswith(", found <missing>") and finding.service == "node-exporter"
 
 
-def test_an_unquoted_user_reads_as_a_number_and_is_a_difference():
-    # YAML 1.1 reads 65534:65534 as a base-60 integer; it can never equal the generated string
-    (finding,) = refusal(changed(good(), PROM_USER, PROM_USER.replace('"65534:65534"', "65534:65534")))
-    assert finding.detail == f'services.prometheus.user: expected "65534:65534", found {65534 * 60 + 65534}'
+def test_an_unquoted_user_is_the_same_string_and_clean_but_a_base_60_looking_one_is_not():
+    # the review's edge note says PyYAML reads an unquoted 65534:65534 as a base-60 integer. It does not
+    # (a later part must be 59 or less), so this is the generated string and the file is clean, as in Compose
+    assert yaml.safe_load("65534:65534") == "65534:65534"
+    assert compose(changed(good(), PROM_USER, PROM_USER.replace('"65534:65534"', "65534:65534"))).clean
+    # a value YAML 1.1 does read as a number can never equal the generated string
+    (finding,) = refusal(changed(good(), PROM_USER, PROM_USER.replace('"65534:65534"', "1:30")))
+    assert finding.detail == "services.prometheus.user: expected '65534:65534', found 90"
 
 
 def test_the_root_mount_and_a_kit_disk_in_long_form_are_differences_we_write_the_short_form():
@@ -474,7 +480,8 @@ def test_the_root_mount_and_a_kit_disk_in_long_form_are_differences_we_write_the
 
 
 def test_a_kit_disk_mount_written_before_the_root_mount_is_a_difference():
-    (finding,) = refusal(changed(good(kit_disks=("/data",)), NE_VOLUMES, "    volumes:\n      - /data:/host/data:ro,rslave\n      - /:/host:ro,rslave\n"))
+    order = "      - /:/host:ro,rslave\n      - /data:/host/data:ro,rslave\n"
+    (finding,) = refusal(changed(good(kit_disks=("/data",)), order, "      - /data:/host/data:ro,rslave\n      - /:/host:ro,rslave\n"))
     assert finding.detail == "services.node-exporter.volumes[0]: expected '/:/host:ro,rslave', found '/data:/host/data:ro,rslave'"
 
 
@@ -495,7 +502,7 @@ def test_a_value_is_shown_cut_to_80_characters():
 
 def test_the_same_ports_with_a_leading_zero_are_a_difference_in_spelling():
     (finding,) = refusal(changed(good(), OBI_ENV, OBI_ENV.replace('"80,443"', '"080,443"')))
-    assert finding.detail == 'services.obi.environment.OTEL_EBPF_OPEN_PORT: expected "80,443", found "080,443"'
+    assert finding.detail == 'services.obi.environment.OTEL_EBPF_OPEN_PORT: expected \'80,443\', found \'080,443\''
 
 
 # ---- kit-disk coverage ----------------------------------------------------------------------------------

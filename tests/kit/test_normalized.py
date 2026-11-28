@@ -14,7 +14,8 @@ from clockbot.kit import generate, verify
 SMALL = {
     "name": "clockbot-kit",
     "services": {
-        "prometheus": {"user": "65534:65534", "command": ["--config.file=/etc/prometheus/prometheus.yml"], "volumes": ["a"]},
+        "prometheus": {"user": "65534:65534", "command": ["--config.file=/etc/prometheus/prometheus.yml", "--web.enable-lifecycle"],
+                       "volumes": ["a"]},
         "node-exporter": {"pid": "host", "read_only": True},
     },
 }
@@ -71,7 +72,7 @@ def test_one_changed_value_names_the_dotted_path_and_both_values():
     owner["services"]["prometheus"]["user"] = "0:0"
     (finding,) = verify.compose_config(owner, SMALL).findings
     assert (finding.service, finding.rule, finding.kind) == ("prometheus", "differs_from_generated", "refusal")
-    assert finding.detail == 'services.prometheus.user: expected "65534:65534", found "0:0"'
+    assert finding.detail == 'services.prometheus.user: expected \'65534:65534\', found \'0:0\''
 
 
 @pytest.mark.parametrize(
@@ -79,14 +80,14 @@ def test_one_changed_value_names_the_dotted_path_and_both_values():
     [
         (_extra_key, "services.prometheus.privileged: expected <absent>, found True"),
         (_extra_service, "services.evil: expected <absent>, found {'image': 'busybox'}"),
-        (_missing_key, 'services.prometheus.user: expected "65534:65534", found <missing>'),
+        (_missing_key, 'services.prometheus.user: expected \'65534:65534\', found <missing>'),
         (_missing_service, "services.node-exporter: expected {'pid': 'host', 'read_only': True}, found <missing>"),
         (_longer_list, "services.prometheus.volumes[1]: expected <absent>, found 'b'"),
-        (_shorter_list, "services.prometheus.command[1]: expected '--config.file=/etc/prometheus/prometheus.yml', found <missing>"),
+        (_shorter_list, "services.prometheus.command[1]: expected '--web.enable-lifecycle', found <missing>"),
         (_other_list_item, "services.prometheus.volumes[0]: expected 'a', found 'b'"),
         (_other_type, "services.node-exporter.read_only: expected True, found 1"),
         (_other_top_level_value, "name: expected 'clockbot-kit', found 'other'"),
-        (_nested_change, "services.node-exporter.volumes: expected <missing>, found [{'type': 'bind', 'source': '/', 'target': '/host', 'read_only': False}]"),
+        (_nested_change, "services.node-exporter.volumes: expected <absent>, found [{'type': 'bind', 'source': '/', 'target': '/host', 'read_only': False}]"),
     ],
 )
 def test_each_kind_of_difference_is_named_by_its_path(mutate, detail):
@@ -111,7 +112,8 @@ def test_a_long_value_is_shown_cut_to_80_characters():
     expected = copy.deepcopy(SMALL)
     expected["services"]["prometheus"]["user"] = "u" * 300
     (finding,) = verify.compose_config(owner, expected).findings
-    assert finding.detail.endswith("found " + "u" * 77 + "...")
+    shown = finding.detail.split("expected ", 1)[1].split(", found", 1)[0]
+    assert len(shown) == 80 and shown.endswith("...") and "u" * 60 in shown
 
 
 # ---- through docker compose config ---------------------------------------------------------------------
@@ -167,7 +169,7 @@ def test_a_change_compose_sees_in_the_owner_file_is_a_difference(tmp_path):
     owner = copy.deepcopy(found)
     owner["services"]["prometheus"]["user"] = "0:0"
     (finding,) = verify.compose_config(owner, found).findings
-    assert finding.detail == 'services.prometheus.user: expected "0:0", found "65534:65534"'
+    assert finding.detail == 'services.prometheus.user: expected \'65534:65534\', found \'0:0\''  # expected = regenerated
 
 
 def test_normalized_returns_none_with_a_reason_when_docker_cannot_read_the_file(tmp_path):

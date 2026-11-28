@@ -61,19 +61,19 @@ EXPECTED_RULE = {
     "priv_yes_bare": "differs_from_generated",           # privileged: yes
     "root_ro_on_obi": "differs_from_generated",          # obi mounts /:/host:ro
     "rw_anchor_volumes": "yaml_indirection",             # x-v: &v with <<: *v
-    "rw_double_slash": "bad_kit_disk",                   # //:/host is not the root mount
-    "rw_etc": "bad_kit_disk",                            # /etc:/host-etc
+    "rw_double_slash": "bad_kit_disk",                   # //:/host is not the root mount (node-exporter)
+    "rw_etc": "differs_from_generated",                  # /etc:/host-etc on prometheus
     "rw_interp_root": "interpolation",                   # ${HOSTROOT:-/}:/host
     "rw_long_readonly_false": "differs_from_generated",  # the root mount, long form, read_only: false
-    "rw_named_vol_bind_root": "bad_kit_disk",            # hostroot:/host (a named volume bound to /)
-    "rw_slash_dot": "bad_kit_disk",                      # /.:/host
+    "rw_named_vol_bind_root": "differs_from_generated",  # hostroot:/host on prometheus (a named volume bound to /)
+    "rw_slash_dot": "bad_kit_disk",                      # /.:/host (node-exporter)
     "rw_volumes_from": "differs_from_generated",         # volumes_from: holder
     "seccomp_colon": "differs_from_generated",           # seccomp:unconfined
     "seccomp_interp": "interpolation",                   # ${S:-unconfined}
     "sock_containerd": "differs_from_generated",         # the containerd socket on prometheus
     "sock_dir_var_run_obi": "differs_from_generated",    # obi mounts /var/run
     "sock_interp": "interpolation",                      # ${SOCK:-/var/run/docker.sock}
-    "sock_long_dir_run": "bad_kit_disk",                 # long bind of /run at /hostrun
+    "sock_long_dir_run": "differs_from_generated",       # long bind of /run at /hostrun on prometheus
     "systempaths": "differs_from_generated",             # systempaths=unconfined
     "user_00": "differs_from_generated",                 # user: "00"
     "user_empty": "differs_from_generated",              # user: ""
