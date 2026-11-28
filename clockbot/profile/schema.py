@@ -20,8 +20,8 @@ from typing import Annotated, Any, Literal, TypeVar, Union
 from urllib.parse import urlsplit
 
 from pydantic import (
-    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator,
-)
+    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator, field_serializer, model_serializer)
+import yaml
 from pydantic_core import SchemaError, SchemaValidator, core_schema
 from pydantic_core import ValidationError as PydanticValidationError
 
@@ -109,6 +109,20 @@ _HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
 SLACK_HOOK = "hooks.slack.com/services/"
 
 
+_CAMEL_WORD = re.compile(r"(?:[A-Z]?[a-z]+|[0-9]+)(?:[A-Z][a-z]+|[0-9]+)*")
+
+
+def _camel_name(part: str) -> bool:
+    """A name written in words: CamelCase or lower-case words and digits, joined by `-`, `_` or `.`. A base64 run
+    is not: it breaks the pattern (two capitals in a row, a digit between letters)."""
+    return bool(part) and all(w and _CAMEL_WORD.fullmatch(w) for w in re.split(r"[-_.]", part))
+
+
+def _names_only(run: str) -> bool:
+    """A run of `/`- or `=`-joined names (a cloud resource path, a key=value of words): no `+`, every part a name."""
+    return "+" not in run and all(_camel_name(p) for p in re.split(r"[/=]", run.strip("=")))
+
+
 def _name_word(w: str) -> bool:
     """A single-case word (or digits) of under 20 characters that is not a hex blob."""
     return 0 < len(w) < 20 and (w.islower() or w.isupper() or w.isdigit()) and not _HEX_BLOB.fullmatch(w)
@@ -128,7 +142,8 @@ def _long_token(value: str) -> bool:
     """A run of 32 or more base64/hex characters anywhere in the value, except a name: 2 or more `_`/`-` joined
     words that are each a short single-case word."""
     for m in _MAX_RUN.finditer(value):
-        if re.search(r"[A-Z]", m.group()) and re.search(r"[a-z]", m.group()) and re.search(r"[0-9]", m.group()):
+        if (re.search(r"[A-Z]", m.group()) and re.search(r"[a-z]", m.group()) and re.search(r"[0-9]", m.group())
+                and not _names_only(m.group())):
             return True
     for piece in _pieces(value):
         for m in _RUN.finditer(piece):
@@ -139,6 +154,8 @@ def _long_token(value: str) -> bool:
             if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
                 return True
             if not (re.search(r"[0-9]", body) and re.search(r"[A-Za-z]", body)):
+                continue
+            if "=" in body and _names_only(body):
                 continue
             words = re.split(r"[_-]", body)
             if len(words) > 1 and all(_name_word(w) for w in words):
@@ -457,6 +474,14 @@ class Reading(BaseModel):
             raise ValueError(", ".join(f"`{f}`" for f in sampling) + f" belong to a probe reading only, not a {kinds[0]} reading")
         return self
 
+    @model_serializer(mode="wrap")
+    def _dump(self, handler):
+        out = handler(self)
+        if self.kind != "probe":  # the sampling fields are a probe's alone: a dump leaves them out, so it reads back
+            for f in PROBE_WORDS:
+                out.pop(f, None)
+        return out
+
     @property
     def kind(self) -> str:
         return next(k for k in READING_TRUST if getattr(self, k) is not None)
@@ -520,12 +545,22 @@ class Http(BaseModel):
 PARAM_TOKEN_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")
 
 SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox", "rbash",
-                    "rsh", "cmd", "powershell", "pwsh"})
+                    "rsh", "cmd", "powershell", "pwsh", "yash"})
 INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "deno", "bun", "rscript",
-                          "osascript", "awk", "gawk", "mawk", "nawk", "sed", "pypy"})
+                          "osascript", "awk", "gawk", "mawk", "nawk", "sed", "pypy", "gdb", "vi", "vim", "nvim", "ex",
+                          "tclsh", "java"})
 RUNNERS = frozenset({"ssh", "su", "sudo", "doas", "runuser", "env", "xargs", "nohup", "setsid", "timeout", "nice",
                      "ionice", "chroot", "stdbuf", "flock", "systemd-run", "docker", "podman", "kubectl", "nsenter",
-                     "watch", "tmux", "screen", "parallel", "find", "wsl", "script", "expect", "unbuffer"})
+                     "watch", "tmux", "screen", "parallel", "find", "wsl", "script", "expect", "unbuffer",
+                     "capsh", "dbus-run-session", "time", "strace", "ltrace", "setpriv", "unshare", "taskset", "chrt",
+                     "numactl", "firejail", "bwrap", "git"})
+# Programs that run text only through certain options: a regex param that is the value of one of these is refused.
+COMMAND_OPTIONS: dict[str, tuple[str, ...]] = {
+    "tar": ("--to-command", "--use-compress-program", "-I", "--checkpoint-action", "--info-script", "--new-volume-script"),
+    "rsync": ("-e", "--rsh"),
+}
+# A short-option cluster that ends in one of these takes the next element as a command (`rsync -ae CMD`, `tar -xI CMD`).
+_COMMAND_SHORT = {"tar": "I", "rsync": "e"}
 RUNS_TEXT = SHELLS | INTERPRETERS | RUNNERS  # a regex param after one of these would be run as a command
 _POWERSHELLS = ("powershell", "pwsh")
 _PS_PLAIN_OPTIONS = ("-noprofile", "-noninteractive", "-nologo")
@@ -536,6 +571,50 @@ def argv_base(element: str) -> str:
     `python3.12m`) dropped."""
     base = re.split(r"[\\/]", element)[-1].lower().removesuffix(".exe")
     return re.sub(r"[0-9]+(\.[0-9]+)*m?$", "", base)
+
+
+def text_runner_before(argv: list[str], i: int) -> str | None:
+    """What before argv[i] would run that element as text: a shell, interpreter or runner among the earlier
+    elements, or the command option of tar or rsync just before it. None when nothing does."""
+    for x in argv[:i]:
+        if argv_base(x) in RUNS_TEXT:
+            return f"`{argv_base(x)}`"
+    if i > 0:
+        prev = argv[i - 1]
+        for j, x in enumerate(argv[:i - 1]):
+            options = COMMAND_OPTIONS.get(argv_base(x))
+            if options is None:
+                continue
+            short = _COMMAND_SHORT[argv_base(x)]
+            if prev in options or (re.fullmatch(r"-[A-Za-z]+", prev) and prev.endswith(short)):
+                return f"`{argv_base(x)} {prev}`"
+    return None
+
+
+_OPTION_VALUES = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U"}, "doas": {"-u", "-C"},
+                  "env": {"-u", "-C", "-S"}, "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"},
+                  "runuser": {"-u", "-g"}, "chroot": {"--userspec"}}
+
+
+def program_positions(argv: list[str]) -> set[int]:
+    """Where a program name stands in argv: element 0, and the first program after each runner (options, their
+    values, `VAR=value` words and a bare number such as `timeout 5` skipped)."""
+    pos = {0}
+    for j, e in enumerate(argv):
+        base = argv_base(e)
+        if base not in RUNNERS:
+            continue
+        k = j + 1
+        while k < len(argv):
+            x = argv[k]
+            if x.startswith("-"):
+                k += 2 if x in _OPTION_VALUES.get(base, ()) else 1
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", x) or re.fullmatch(r"[0-9]+(\.[0-9]+)?[smhd]?", x):
+                k += 1
+            else:
+                pos.add(k)
+                break
+    return pos
 
 
 def _powershell_problem(rest: list[str]) -> str | None:
@@ -559,8 +638,11 @@ def _powershell_problem(rest: list[str]) -> str | None:
 def shell_problem(argv: list[str]) -> str | None:
     """Why argv would hand a string to a shell, or None. `cmd` and batch files never; PowerShell only with -File;
     any other shell never with a command flag (a short-option cluster holding `c`: `-c`, `-ec`, `-lc`)."""
+    here = program_positions(argv)
     for i, e in enumerate(argv):
         base = argv_base(e)
+        if i not in here and (base in ("cmd", *_POWERSHELLS) or e.lower().endswith((".bat", ".cmd"))):
+            continue  # an argument that merely names cmd, pwsh or a batch file (`apt-get install pwsh`) is text
         if base == "cmd":
             return "argv names `cmd`, a shell; there is no safe use of it in a setup file"
         if e.lower().endswith((".bat", ".cmd")):
@@ -776,13 +858,19 @@ class Action(BaseModel):
             raise ValueError('budget must be a string like "<n>/h" or "<n>/day", n from 1 to 100')
         return v
 
-    @field_validator("params_one_of")
+    @field_validator("params_one_of", mode="before")
     @classmethod
     def _one_of(cls, v):
-        if not v:
+        if v is None:  # a dumped profile writes "no combinations given" as null
+            return ()
+        if isinstance(v, (list, tuple)) and not v:
             raise ValueError("`params_one_of` lists the allowed combinations; an empty list allows none "
                              "(leave the key out to allow any combination)")
         return v
+
+    @field_serializer("params_one_of")
+    def _dump_one_of(self, v):
+        return list(v) if v else None  # so that model_validate(model_dump()) reads it as not given
 
     def all_params(self) -> dict[str, Param]:
         """The declared params, plus the implicit `service` (an enum of the targets, in order) when the action
@@ -1048,11 +1136,35 @@ class FrozenList(list):
     """A list that refuses every change: a loaded profile's runbook lists (plain lists, because the contract tests
     compare them to lists) cannot be edited in place."""
 
+    def __init__(self, items=()):
+        if getattr(self, "_built", False):
+            raise TypeError("a loaded profile is read-only")
+        super().__init__(items)
+        self._built = True
+
     def _refuse(self, *args, **kwargs):
         raise TypeError("a loaded profile is read-only")
 
     __setitem__ = __delitem__ = __iadd__ = __imul__ = _refuse
     append = extend = insert = pop = remove = clear = sort = reverse = _refuse
+
+    # Nothing can change it, so a copy may be the list itself; a pickle rebuilds it through __init__.
+    def __copy__(self):
+        return self
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __reduce__(self):
+        return (FrozenList, (list(self),))
+
+
+def _represent_frozen(dumper, data):
+    return dumper.represent_list(list(data))
+
+
+for _dumper in (yaml.SafeDumper, yaml.Dumper):  # a yaml dump of a runbook list writes a plain list
+    _dumper.add_representer(FrozenList, _represent_frozen)
 
 
 class Profile(BaseModel):

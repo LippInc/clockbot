@@ -10,6 +10,8 @@ from pydantic_core import ValidationError
 
 from .schema import PARAM_TOKEN_RE, Action, Param, echo, rust_rx
 
+ARGV_BAD = ";|&$`<>()!'\"\\*?[]~#{}"  # beside any whitespace
+
 
 def value_problem(name: str, spec: Param, value: object, show_value: bool = False) -> str | None:
     """Why `value` is not allowed for the param `name`, or None. A reason names the param; the value is shown
@@ -57,10 +59,12 @@ def check_request(action: Action, params: dict) -> list[str]:
         if problem:
             reasons.append(problem)
         elif name in in_argv and spec.regex is not None and (params[name].startswith("-")
-                                                              or any(c in params[name] for c in ";|&$`<>()\n\r")):
-            # a backstop for any program: text that becomes an argv element may not look like an option or a shell line
-            reasons.append(f"param `{name}` is used in argv, so its value may not start with `-` or hold any of "
-                           "; | & $ ` < > ( ) or a newline")
+                                                              or any(c.isspace() or c in ARGV_BAD for c in params[name])):
+            # a backstop for any program: text that becomes an argv element may not look like an option, a shell line
+            # or a command string (a program that takes `-c 'two words'` runs it)
+            reasons.append(f"param `{name}` is used in argv, so its value may not start with `-` or hold a space, a "
+                           "quote, a backslash, a glob character (* ? [ ] ~ #), a brace or any of ! ; | & $ ` < > ( ) "
+                           "(a free-text value belongs in an http body, or narrow the regex)")
         elif name == "replicas" and action.verb == "scale":
             lo = 1 if action.min_replicas is None else action.min_replicas
             hi = action.max_replicas

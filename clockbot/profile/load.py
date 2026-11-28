@@ -20,7 +20,7 @@ from .schema import (
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule, path_part,
-    PARAM_TOKEN_RE, RUNS_TEXT, argv_base, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
+    PARAM_TOKEN_RE, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
 )
 from .verbs import (
     CEILING_ACTION_WORDS, CEILING_ASK, CEILING_SERVICE_WORD, COMMON_FIELDS, PLATFORM_KINDS, VERBS,
@@ -799,10 +799,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                 m = PARAM_TOKEN_RE.fullmatch(e)
                 spec = act.params.get(m.group(1)) if m else None
                 if spec is not None and spec.regex is not None:
-                    runner = next((b for b in (argv_base(x) for x in act.argv[:i]) if b in RUNS_TEXT), None)
+                    runner = text_runner_before(list(act.argv), i)
                     if runner:
                         ctx.add(("actions", aid, "argv", i),
-                                f"{aid}: argv[{i}] puts the regex param `{{{m.group(1)}}}` after `{runner}`, which runs "
+                                f"{aid}: argv[{i}] puts the regex param `{{{m.group(1)}}}` after {runner}, which runs "
                                 "text as a command; use an enum param there (the owner writes every enum value)")
             if act.http is not None:
                 if act.http.body is not None:
