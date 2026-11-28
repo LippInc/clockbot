@@ -1,6 +1,6 @@
 # Highest allowed values: hold_s 600, for_s 3600, budget 100/day, a 300-char description, every comparison op.
 version: 1
-app: {name: edge, description: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", hold_s: 600}
+app: {name: edge, description: "lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum ", hold_s: 600}
 services:
   web: {platform: {kind: docker, project: edge, service: web}, health: "http://web:8000/healthz", stateless: true}
 impact:

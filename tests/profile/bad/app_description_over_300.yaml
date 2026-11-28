@@ -1,6 +1,6 @@
 # expect: app.description | 300
 version: 1
-app: {name: notes, description: "ddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd", hold_s: 30}  # <-- bad
+app: {name: notes, description: "lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum d", hold_s: 30}  # <-- bad
 services:
   web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", depends_on: [db], stateless: true}
   db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}

@@ -94,8 +94,7 @@ def materialise(f: Path, tmp: Path) -> Path:
     if PLACEHOLDER not in text:
         return f
     out = tmp / f.name
-    out.write_text(text.replace(PLACEHOLDER, SECRET_VALUES[f.stem]), encoding="utf-8", newline="
-")
+    out.write_text(text.replace(PLACEHOLDER, SECRET_VALUES[f.stem]), encoding="utf-8", newline="\n")
     return out
 
 
