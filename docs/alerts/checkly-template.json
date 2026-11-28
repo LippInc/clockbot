@@ -1,0 +1,8 @@
+{
+  "check_id": "{{CHECK_ID}}",
+  "check_name": "{{CHECK_NAME}}",
+  "alert_type": "{{ALERT_TYPE}}",
+  "started_at": "{{STARTED_AT}}",
+  "title": "{{ALERT_TITLE}}",
+  "group": "{{GROUP_NAME}}"
+}
