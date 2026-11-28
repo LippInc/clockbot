@@ -21,10 +21,13 @@ Values come from the real `clockbot.readings.value` factories, so trust is the p
 """
 import json
 import subprocess
+import time
+from pathlib import Path
 
 import pytest
 
 from clockbot.readings.value import Value, not_checked, ok
+from clockbot.watch import track as track_module
 from clockbot.watch.track import (
     ARM_LIMIT_S,
     COUNT_WINDOW_S,
@@ -524,15 +527,18 @@ def test_blocks_are_false_once_nothing_holds():
 
 
 # --- The numbers (p5-defaults.json; the map's fixed ones pinned as literals) ----------------
+ROOT = Path(__file__).resolve().parents[2]
+
+
 def _defaults():
-    try:
-        with open("evals/p5-defaults.json", "r", encoding="utf-8") as fh:
-            return json.load(fh)
-    except FileNotFoundError:
-        blob = subprocess.run(
-            ["git", "show", "8fc206a:evals/p5-defaults.json"],
-            capture_output=True, text=True, check=True).stdout
-        return json.loads(blob)
+    """`evals/p5-defaults.json` of this tree; a copy that lacks it asks git, run in the tree."""
+    path = ROOT / "evals" / "p5-defaults.json"
+    if path.exists():
+        return json.loads(path.read_text(encoding="utf-8"))
+    blob = subprocess.run(
+        ["git", "show", "8fc206a:evals/p5-defaults.json"],
+        capture_output=True, text=True, check=True, cwd=ROOT).stdout
+    return json.loads(blob)
 
 
 def test_track_numbers_are_the_tables():
@@ -544,3 +550,179 @@ def test_track_numbers_are_the_tables():
     assert ARM_LIMIT_S == 600.0  # H5: once per 600 s (contract z15; map 1.7, fixed in code)
     assert COUNT_WINDOW_S == 600.0  # the tracker window == the starts_10m window (z15)
     assert JOB_TAIL_S == 10.0  # map 1.5: job end + 10 s
+    assert track_module.JOB_OPEN_CAP_S == 600.0  # a job with no recorded end covers 600 s (lead's pick)
+    assert track_module.JOB_HEAD_S == 1.0  # the drivers report whole seconds
+
+
+# === Fix round 1 =============================================================================
+# MED-1: a clock step back of more than one poll restarts the track.
+def test_clock_step_back_of_an_hour_pages_as_a_fresh_start_would():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)  # SD armed at T0, the app stays down
+    back = T0 + 30.0 - 3600.0
+    f.tick(back, up=0)  # the wall clock steps back 1 h
+    assert f.blocks("ServiceDown") is True  # a fresh start: watch-start arms again
+    f.tick(back + 60.0, up=0)
+    f.tick(back + 130.0, up=0)
+    assert f.blocks("ServiceDown") is False  # free within start_s, not 3690 s later
+    assert f.t.window_start("ServiceDown") <= back + 130.0  # the B window never starts ahead
+
+
+def test_clock_step_back_after_the_holdoff_ended_keeps_window_start_in_the_past():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)
+    f.tick(T0 + 30.0, up=1)  # a good probe ends the hold-off, its end frozen at T0 + 30
+    back = T0 + 40.0 - 3600.0
+    f.tick(back, up=1)
+    assert f.t.window_start("ServiceDown") <= back
+    assert f.t.window_start("SlowResponses") <= back
+
+
+def test_clock_step_back_forgets_the_old_era_arm_limit():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    crash(f, T0, T0 - 1.0)  # counted, takes the arm limit at T0
+    f.tick(T0 + 30.0, up=1)  # the hold-off ends
+    back = T0 + 40.0 - 3600.0
+    f.tick(back, up=1)  # step back; the app is healthy, the fresh watch-start ends
+    f.tick(back + 5.0, up=0)
+    crash(f, back + 40.0, back + 39.0)  # in the new era: the old limit must not refuse it
+    assert f.t.blocks("ServiceDown", back + 41.0) is True
+    assert f.starts(back + 41.0) == 1
+
+
+def test_clock_step_back_of_less_than_a_poll_changes_nothing():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)  # SD armed at T0, until T0 + 120
+    f.tick(T0 - 5.0, up=0)  # 5 s before the last tick
+    assert f.t.blocks("ServiceDown", T0 + 119.0) is True
+    assert f.t.blocks("ServiceDown", T0 + 121.0) is False  # the original hold-off, not a new one
+
+
+# MED-2: a job with no recorded end covers 600 s after its start, no longer.
+def test_a_job_with_no_end_stops_covering_after_600s():
+    f = Feed(started_at=T0 - 100.0)
+    f.set_jobs(FakeJobs([FakeJob(started_at=T0 - 5.0)]))  # never records an end
+    f.tick(T0 - 10.0, up=0, last_change_at=T0 - 900.0)
+    chg, first_unblocked = T0 - 900.0, None
+    for i in range(1, 200):
+        t = T0 + 10.0 * i
+        if i % 6 == 0:
+            chg = t - 1.0  # a crash loop: a restart every 60 s, never healthy
+        f.tick(t, up=0, last_change_at=chg)
+        if first_unblocked is None and not f.t.blocks("ServiceDown", t):
+            first_unblocked = t
+    assert first_unblocked is not None and first_unblocked <= T0 + 800.0
+    assert f.starts(T0 + 1990.0) >= 9  # the restarts after the cap are counted
+
+
+def test_open_job_cover_ends_at_start_plus_600_plus_the_tail():
+    def counted(change_after_job_start):
+        f = Feed(started_at=T0 - 100.0)
+        f.set_jobs(FakeJobs([FakeJob(started_at=T0)]))
+        f.tick(T0 - 10.0, up=0, last_change_at=T0 - 900.0)
+        crash(f, T0 + 700.0, T0 + change_after_job_start)
+        return f.starts(T0 + 701.0)
+
+    assert counted(609.0) == 0  # inside job start + 600 + 10 s
+    assert counted(611.0) == 1  # past it
+
+
+# MED-3: whole-second platform times.
+def test_a_clockbot_restart_seen_as_a_whole_second_is_not_a_crash_start():
+    f = Feed(started_at=T0 - 100.0)
+    f.set_jobs(FakeJobs([FakeJob(started_at=T0 + 0.7, ended_at=T0 + 3.0)]))
+    f.tick(T0 - 10.0, up=0, last_change_at=T0 - 900.0)
+    f.tick(T0 + 10.0, up=0, last_change_at=float(int(T0 + 0.9)))  # Docker reads x.0 for x.9
+    assert f.starts(T0 + 11.0) == 0
+
+
+def test_a_crash_one_and_a_half_seconds_before_the_job_is_still_a_crash():
+    f = Feed(started_at=T0 - 100.0)
+    f.set_jobs(FakeJobs([FakeJob(started_at=T0 + 0.7, ended_at=T0 + 3.0)]))
+    f.tick(T0 - 10.0, up=0, last_change_at=T0 - 900.0)
+    f.tick(T0 + 10.0, up=0, last_change_at=T0 + 0.7 - 1.5)
+    assert f.starts(T0 + 11.0) == 1
+
+
+# LOW-1: the three map numbers that had no test.
+def test_a_good_probe_does_not_end_the_slow_start_holdoff():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    crash(f, T0, T0 - 1.0)
+    f.tick(T0 + 50.0, up=1)
+    assert f.blocks("ServiceDown") is False  # the good probe ends the ServiceDown hold-off
+    assert f.blocks("SlowResponses") is True  # the Slow/Customer start hold-off runs to start_s
+    assert f.blocks("CustomerCheckFailing") is True
+    assert f.t.blocks("SlowResponses", T0 + 119.0) is True
+    assert f.t.blocks("SlowResponses", T0 + 121.0) is False
+
+
+def test_an_unexplained_start_arms_again_exactly_600s_after_the_last_arm():
+    def armed_by_a_crash_after(gap):
+        f = Feed(started_at=T0 - 100.0)
+        steady(f, T0 - 10.0)
+        crash(f, T0, T0 - 1.0)  # unexplained: arms at T0, takes the limit
+        f.tick(T0 + 30.0, up=1)
+        f.tick(T0 + gap - 5.0, up=0)
+        crash(f, T0 + gap, T0 + gap - 1.0)
+        return f.t.blocks("ServiceDown", T0 + gap + 1.0)
+
+    assert armed_by_a_crash_after(599.0) is False
+    assert armed_by_a_crash_after(600.0) is True
+
+
+def test_a_job_covers_a_start_ten_seconds_after_it_ended_not_eleven():
+    def counted(after_end):
+        f = Feed(started_at=T0 - 100.0)
+        f.set_jobs(FakeJobs([FakeJob(started_at=T0, ended_at=T0 + 30.0)]))
+        f.tick(T0 - 10.0, up=0, last_change_at=T0 - 900.0)
+        crash(f, T0 + 60.0, T0 + 30.0 + after_end)
+        return f.starts(T0 + 61.0)
+
+    assert counted(5.0) == 0
+    assert counted(10.0) == 0
+    assert counted(11.0) == 1
+
+
+# LOW-2: a last_change_at that moves backwards is not a start.
+def test_a_last_change_at_moving_backwards_arms_nothing():
+    f = Feed(started_at=T0 - 100.0)
+    f.set_jobs(FakeJobs([FakeJob(started_at=T0 - 200.0)]))  # a job covers: no arm limit in the way
+    f.tick(T0, up=1, last_change_at=T0 - 1.0)  # first sight, young: a start hold-off to T0 + 120
+    f.tick(T0 + 10.0, up=1, last_change_at=T0 - 30.0)  # moved back: a pod went away, not a start
+    assert f.t.blocks("SlowResponses", T0 + 125.0) is False
+
+
+# LOW-4: no hidden wall-clock read.
+def test_started_at_defaults_to_the_first_tick_not_the_wall_clock(monkeypatch):
+    def no_wall_clock():
+        raise AssertionError("time.time() was read")
+    monkeypatch.setattr(time, "time", no_wall_clock)
+    t = ServiceTrack("web", True)
+    t.observe(T0, FakeView(), None)
+    assert t.window_start("MemoryHigh") == T0
+
+
+# LOW-5: a start seen on a tick that reads up 1 ends the ServiceDown hold-off on a later tick.
+def test_a_start_seen_with_up_1_holds_until_the_next_good_tick():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, up=1, last_change_at=T0 - 0.5)  # the probe answered from the old process
+    assert f.blocks("ServiceDown") is True
+    f.tick(T0 + 10.0, up=1)
+    assert f.blocks("ServiceDown") is False
+
+
+# LOW-6: a stale start arms no hold-off.
+def test_a_start_older_than_start_s_arms_nothing():
+    f = Feed(started_at=T0 - 100.0)
+    f.tick(T0 - 10.0, up=1, last_change_at=T0 - 4000.0)
+    f.tick(T0 + 3600.0, up=0, last_change_at=T0 + 600.0)  # a 50-min-old start seen only now
+    assert f.t.blocks("ServiceDown", T0 + 3601.0) is False
+    assert f.t.blocks("SlowResponses", T0 + 3601.0) is False
