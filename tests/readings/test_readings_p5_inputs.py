@@ -9,8 +9,8 @@ What this file pins:
   the reading object with `getattr` and the contract's defaults (the loader may not carry the
   keys yet, so every test here passes a fake reading object);
 - the runtime reading keeps `acting`, `asleep` and `release_at`;
-- `disk.<path>.used_ratio` = 1 - available/total (the blocks reserved for root do not count as
-  used), the builtin source's `disks`, and the kit-disk queries.
+- `disk.<path>.used_ratio` = 1 - available/total (the blocks reserved for root count as used,
+  not as free), the builtin source's `disks`, and the kit-disk used query.
 
 Every check names the known-bad it must fail on in its docstring ("Known-bad:"). The module
 attributes the lane adds are read as `probe_mod.X` inside the tests, so a missing one fails that
@@ -176,6 +176,45 @@ class TestCause:
         middle.__cause__ = inner
         up, _ = await self.probe(connect_error(middle))
         assert up.cause == "dns"
+
+    async def test_a_name_with_two_addresses_that_refuses_on_both_is_refused(self):
+        """anyio tries both addresses and raises `OSError("All connection attempts failed")` from
+        an ExceptionGroup of the refusals; the group is not a `__cause__`.
+        Known-bad: the walk follows only `__cause__` and `__context__` (reads `connect`)."""
+        group = ExceptionGroup("attempts", [ConnectionRefusedError(111, "refused"),
+                                            ConnectionRefusedError(111, "refused")])
+        outer = OSError("All connection attempts failed")
+        outer.__cause__ = group
+        up, latency = await self.probe(connect_error(outer))
+        assert up.cause == "refused" and latency.cause == "refused"
+
+    async def test_a_group_with_a_name_failure_among_the_attempts_is_dns(self):
+        group = ExceptionGroup("attempts", [ConnectionRefusedError(111, "refused"),
+                                            socket.gaierror(-2, "x")])
+        outer = OSError("All connection attempts failed")
+        outer.__cause__ = group
+        up, _ = await self.probe(connect_error(outer))
+        assert up.cause == "dns"
+
+    async def test_a_group_of_other_connect_failures_is_connect(self):
+        group = ExceptionGroup("attempts", [OSError(101, "unreachable"), OSError(113, "no route")])
+        outer = OSError("All connection attempts failed")
+        outer.__cause__ = group
+        up, _ = await self.probe(connect_error(outer))
+        assert up.cause == "connect"
+
+    async def test_a_real_closed_port_on_localhost_is_refused_over_http(self):
+        """`localhost` is 127.0.0.1 and ::1 on most machines: the real two-address path through
+        anyio (VERIFIED on Python 3.12.16 Linux: an ExceptionGroup of two refusals).
+        A tcp health URL on such a name goes through asyncio itself, which on 3.12 raises one
+        plain `OSError("Multiple exceptions: ...")` with no chain: it reads `connect` there."""
+        port = closed_port()
+        http = httpx.AsyncClient()
+        try:
+            up, _ = await probe_health(f"http://localhost:{port}/h", http, 1000.0, "w.up", "w.latency_s")
+        finally:
+            await http.aclose()
+        assert up.value == 0 and up.cause == "refused", up
 
     async def test_any_other_connect_error_is_connect(self):
         up, _ = await self.probe(connect_error(None))
@@ -543,12 +582,12 @@ class TestBuiltinDisks:
             '1 - max(node_filesystem_avail_bytes{mountpoint="/"})'
             ' / max(node_filesystem_size_bytes{mountpoint="/"})')
 
-    def test_the_kit_forecast_query_is_the_maps_text(self):
-        assert host_mod.kit_disk_forecast_query("/var/lib", 4) == (
-            'max(predict_linear(node_filesystem_avail_bytes{mountpoint="/var/lib"}[6h], 4*3600))'
-            ' / max(node_filesystem_size_bytes{mountpoint="/var/lib"})')
-        assert "2*3600" in host_mod.kit_disk_forecast_query("/", 2)
-        assert "0.5*3600" in host_mod.kit_disk_forecast_query("/", 0.5)
+    def test_there_is_no_second_forecast_path_for_a_kit_disk(self):
+        """DiskFillingSoon forecasts from Clockbot's own history of `used_ratio` for every source;
+        a kit predict_linear query would give the same disk two behaviours.
+        Known-bad: `kit_disk_forecast_query` is built again."""
+        assert not hasattr(host_mod, "kit_disk_forecast_query")
+        assert not any("predict_linear" in str(v) for v in vars(host_mod).values())
 
     def test_a_path_cannot_break_out_of_the_label_string(self):
         """Known-bad: a quote in the path ends the label string and adds a matcher."""

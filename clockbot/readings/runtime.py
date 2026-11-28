@@ -5,23 +5,62 @@ three the hold-offs read, `acting`, `asleep` and `release_at` (none of those can
 file). A bool becomes 0 or 1; any other non-number reads not_checked ("wrong type"). The
 driver is handed the profile's `Service` object (what drivers are written against); the reading
 names still use the service id. The driver may answer sync or async: an `async def state` is
-awaited under one `STATE_TIMEOUT_S` deadline, a sync one runs in `asyncio.to_thread` under the
-same deadline — a slow driver never blocks the poll loop, and a hung one reads not_checked
-("timeout") instead of stalling it. A key the driver does not report reads not_checked ("driver
+awaited under one `STATE_TIMEOUT_S` deadline, a sync one runs on the package's own thread pool
+(`run_sync`) under the same deadline — a slow driver never blocks the poll loop, and a hung one
+reads not_checked ("timeout") instead of stalling it. A sync driver whose last call has not
+returned is not called again: its readings are not_checked ("busy"). A key the driver does not report reads not_checked ("driver
 does not report it") — a missing fact is never a zero — and a driver that raises reads all of them
 not_checked: a broken driver must not look like an outage.
 """
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import inspect
 import math
+import threading
 
 from .value import Value, not_checked, ok
 
 RUNTIME_KEYS = ("running", "starts_10m", "oom", "memory_ratio", "last_change_at",
                 "acting", "asleep", "release_at")
 STATE_TIMEOUT_S = 5.0
+
+# The readings package's own threads for blocking calls (a sync driver's `state()`, a disk stat, a
+# log file read). They never go through the loop's default executor: that one also resolves host
+# names for the health probes, so hung driver threads parked there made every healthy service
+# read `up 0`. At most one call per source is in flight (`run_sync`), so the pool is never
+# filled by one dead source polled again and again.
+POOL_WORKERS = 8
+_pool = concurrent.futures.ThreadPoolExecutor(max_workers=POOL_WORKERS, thread_name_prefix="readings")
+_in_flight: dict = {}
+_in_flight_lock = threading.Lock()
+
+
+class SourceBusy(Exception):
+    """The source's previous call is still running; no new one was started."""
+
+
+def _forget(key, future) -> None:
+    with _in_flight_lock:
+        if _in_flight.get(key) is future:
+            del _in_flight[key]
+
+
+async def run_sync(key, fn, *args, timeout_s: float):
+    """`fn(*args)` on the readings pool, under one deadline. `key` names the source (a driver and
+    service, a disk path, a log file): while its last call has not returned, a new call raises
+    `SourceBusy` and starts nothing. Past the deadline the caller gets `TimeoutError`; a call that
+    was still queued is cancelled, one already running finishes on its own and keeps the source
+    busy until then."""
+    with _in_flight_lock:
+        previous = _in_flight.get(key)
+        if previous is not None and not previous.done():
+            raise SourceBusy(str(key[0]))
+        future = _pool.submit(fn, *args)
+        _in_flight[key] = future
+    future.add_done_callback(lambda f: _forget(key, f))
+    return await asyncio.wait_for(asyncio.wrap_future(future), timeout_s)
 
 
 async def runtime_readings(service: str, driver, now: float, svc=None) -> list[Value]:
@@ -32,9 +71,14 @@ async def runtime_readings(service: str, driver, now: float, svc=None) -> list[V
         if inspect.iscoroutinefunction(driver.state):
             state = await asyncio.wait_for(driver.state(arg), STATE_TIMEOUT_S)
         else:
-            state = await asyncio.wait_for(asyncio.to_thread(driver.state, arg), STATE_TIMEOUT_S)
-            if inspect.isawaitable(state):
-                state = await asyncio.wait_for(state, STATE_TIMEOUT_S)
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + STATE_TIMEOUT_S
+            state = await run_sync(("state", id(driver), service), driver.state, arg,
+                                   timeout_s=STATE_TIMEOUT_S)
+            if inspect.isawaitable(state):  # one deadline for the whole call, not one per half
+                state = await asyncio.wait_for(state, max(deadline - loop.time(), 0.0))
+    except SourceBusy:
+        return [not_checked(f"{service}.{k}", "runtime", "busy", now) for k in RUNTIME_KEYS]
     except (asyncio.TimeoutError, TimeoutError):
         return [not_checked(f"{service}.{k}", "runtime", "timeout", now) for k in RUNTIME_KEYS]
     except Exception as exc:  # the driver is the app's side: any raise reads "not checked"

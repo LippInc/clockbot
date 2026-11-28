@@ -77,18 +77,25 @@ def _health_kind(url: str) -> tuple[str, str | None, int | None]:
 def _connect_cause(exc: BaseException, tcp: bool) -> str | None:
     """`dns`, `refused` or `connect` when `exc` is a failure to connect, else None. A name that
     does not resolve is a `socket.gaierror` somewhere down the cause chain (httpx wraps httpcore
-    wraps the OS error); a refusal is a `ConnectionRefusedError`. Over http only an httpx
-    `ConnectError` is a connect failure (a read error means the connection was made); over tcp any
-    OSError raised while connecting is. A TLS error means the host answered: no cause."""
+    wraps the OS error, and a group of attempts holds one per address); a refusal is a
+    `ConnectionRefusedError`. Over http only an httpx `ConnectError` is a connect failure (a read
+    error means the connection was made); over tcp any OSError raised while connecting is. A TLS error means the host answered: no cause."""
     if not (isinstance(exc, OSError) if tcp else isinstance(exc, httpx.ConnectError)):
         return None
     chain: list[BaseException] = []
     seen: set[int] = set()
-    cur: BaseException | None = exc
-    while cur is not None and id(cur) not in seen:
+    todo: list[BaseException] = [exc]
+    while todo:
+        cur = todo.pop()
+        if id(cur) in seen:
+            continue
         seen.add(id(cur))
         chain.append(cur)
-        cur = cur.__cause__ or cur.__context__
+        # A name with two addresses (localhost) is tried on both: anyio raises one OSError from
+        # an ExceptionGroup of the per-address failures, so the group's members are walked too.
+        todo.extend(e for e in (cur.__cause__ or cur.__context__,) if e is not None)
+        if isinstance(cur, BaseExceptionGroup):
+            todo.extend(cur.exceptions)
     if any(isinstance(e, ssl.SSLError) for e in chain):
         return None
     if any(isinstance(e, socket.gaierror) for e in chain):

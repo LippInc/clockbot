@@ -14,6 +14,7 @@ import socket
 import time
 from collections import namedtuple
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -25,6 +26,7 @@ from clockbot.readings import (
     match_lines, not_checked, ok, probe_body, probe_health, probe_reading, runtime_readings,
 )
 from clockbot.readings.logs import LogIncomplete, LogSourceMissing
+from clockbot.readings import logs as logs_mod
 from clockbot.readings import probe as probe_mod
 
 DU = namedtuple("DU", ["total", "used", "free"])
@@ -242,7 +244,7 @@ class TestProbe:
         assert up.why == "bad url" and up.value is None
 
     async def test_tcp_open_is_up_1(self):
-        server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)  # p4 round 2 N2: 3.12 wait_closed() waits for every connection
         port = server.sockets[0].getsockname()[1]
         try:
             up, latency = await probe_health(f"tcp://127.0.0.1:{port}", None, 1000.0,
@@ -589,11 +591,15 @@ class TestMatchLines:
         found, why = match_lines("(unclosed", ["ERROR a"])
         assert found == [] and why == "bad regex"
 
-    def test_over_budget_batch_is_stopped(self):
+    def test_over_budget_batch_is_stopped(self, monkeypatch):
         # The mechanism itself: the clock is checked between lines, so a slow regex on a batch
-        # (the spec's "over 50 ms on a 1,000-line batch") stops with a named reason.
-        found, why = match_lines("ERROR", ["ERROR"] * 500, budget_s=0.0)
-        assert why == "regex too slow"
+        # (the spec's "over 50 ms on a 1,000-line batch") stops with a named reason. p4 round 2 N2:
+        # the clock is a counter that steps 10 ms per look, so the test does not depend on the
+        # grain of the OS clock (15.6 ms on Windows with Python 3.12 let 500 matches pass unseen).
+        ticks = iter(i * 0.01 for i in range(10_000))
+        monkeypatch.setattr(logs_mod, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+        found, why = match_lines("ERROR", ["ERROR"] * 500, budget_s=0.05)
+        assert why == "regex too slow" and 0 < len(found) < 500
 
     def test_log_count_value_is_trusted(self):
         v = log_count_value("web.bad_lines", "ERROR", ["ERROR a", "ok", "ERROR b"], 1000.0)
@@ -1171,7 +1177,7 @@ services:
         v = src.read("web.bad_lines")
         assert v.state == NOT_CHECKED and v.value is None
 
-    async def test_burst_over_the_read_cap_reads_not_checked(self, tmp_path, monkeypatch):
+    async def test_burst_under_the_read_cap_counts_every_line(self, tmp_path, monkeypatch):
         # Known-bad guard: 2000 ERROR lines then 2000 INFO land in one burst; today the first
         # read skipped the oldest 64 KB, saw only INFO, and read ok 0 TRUSTED during the storm.
         # The fixed 1 MiB cap carries the whole burst once the warm-up is over.

@@ -11,6 +11,7 @@ otherwise hang forever.
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 
@@ -19,6 +20,7 @@ import httpx
 from .value import Value, not_checked, ok
 
 QUERY_TIMEOUT_S = 3.0
+BODY_MAX_BYTES = 1024 * 1024  # a larger answer is not one sample: it reads not_checked ("too large")
 
 
 class PromqlQueries:
@@ -38,20 +40,33 @@ class PromqlQueries:
     async def read(self, name: str, query: str, now: float) -> Value:
         if not self.url:
             return not_checked(name, "promql", "no prometheus url", now)
+        async def fetch() -> tuple[int, bytes | None]:
+            """(status, body), the body None when it passed the cap. Streamed, so a huge answer
+            is cut off instead of buffered whole."""
+            async with self.http.stream("GET", self.url.rstrip("/") + "/api/v1/query",
+                                        params={"query": query}, timeout=QUERY_TIMEOUT_S) as r:
+                if r.status_code != 200:
+                    return r.status_code, b""
+                buf = bytearray()
+                async for chunk in r.aiter_bytes():
+                    buf += chunk
+                    if len(buf) > BODY_MAX_BYTES:
+                        return r.status_code, None
+                return r.status_code, bytes(buf)
+
         try:
-            r = await asyncio.wait_for(
-                self.http.get(self.url.rstrip("/") + "/api/v1/query",
-                              params={"query": query}, timeout=QUERY_TIMEOUT_S),
-                QUERY_TIMEOUT_S)
+            status, raw = await asyncio.wait_for(fetch(), QUERY_TIMEOUT_S)
         except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
             return not_checked(name, "promql", "timeout", now)
         except httpx.HTTPError as exc:
             return not_checked(name, "promql", type(exc).__name__, now)
-        if r.status_code != 200:
-            return not_checked(name, "promql", f"http {r.status_code}", now)
+        if status != 200:
+            return not_checked(name, "promql", f"http {status}", now)
+        if raw is None:
+            return not_checked(name, "promql", "too large", now)
         try:
-            body = r.json()
-        except ValueError:
+            body = json.loads(raw)
+        except ValueError:  # includes a body that is not UTF-8
             return not_checked(name, "promql", "bad body", now)
         result = _result(body)
         if isinstance(result, str):
