@@ -280,11 +280,14 @@ class Watchdog(threading.Thread):
 
 
 STARVED_HOLE_S = 0.25  # the watchdog's own wakeups missing this long: it was not running either
+STARVED_SHARE = 0.8  # and the hole must cover this much of the gap: a stall of ours that a hiccup fell inside is not starvation
 
 
 def was_starved(samples: list[tuple[float, float]], begin: float, end: float) -> bool:
-    """Was the whole process left unrun between begin and end: a hole of STARVED_HOLE_S or more in the
-    watchdog's own wakeups, and under half the span in CPU burned. Anything unclear is not starved."""
+    """Was the whole process left unrun between begin and end: a hole in the watchdog's own wakeups of
+    STARVED_HOLE_S or more and of STARVED_SHARE of the gap or more, and under half the span in CPU burned.
+    Anything unclear is not starved. A whole-process stall leaves a hole as long as the gap (0.420 s in a
+    0.428 s gap, measured); a stall of this process's own in which the watchdog merely missed a moment does not."""
     before = [x for x in samples if x[0] <= begin]
     after = [x for x in samples if x[0] >= end]
     if not before or not after:
@@ -292,7 +295,7 @@ def was_starved(samples: list[tuple[float, float]], begin: float, end: float) ->
     points = [before[-1]] + [x for x in samples if begin < x[0] < end] + [after[0]]
     hole = max(b[0] - a[0] for a, b in zip(points, points[1:]))
     span, cpu = points[-1][0] - points[0][0], points[-1][1] - points[0][1]
-    return hole >= STARVED_HOLE_S and cpu < span / 2
+    return hole >= max(STARVED_HOLE_S, STARVED_SHARE * (end - begin)) and cpu < span / 2
 
 
 class Scene:
@@ -453,6 +456,32 @@ async def test_known_bad_a_starved_process_is_excused_once_and_never_twice(tmp_p
     with pytest.raises(AssertionError, match="stood still") as caught:
         assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
     print(f"the slow file guard failed on a stall that came twice: {caught.value}")
+
+
+def sleep_with_a_short_hole(seconds: float, hole: float):
+    def hold() -> None:  # a real stall of this process's own, in which the watchdog also misses a short while
+        time.sleep((seconds - hole) / 2)
+        Watchdog.active.paused = True
+        time.sleep(hole)
+        Watchdog.active.paused = False
+        time.sleep((seconds - hole) / 2)
+    return hold
+
+
+async def test_known_bad_a_real_stall_with_a_short_watchdog_hole_is_not_excused(tmp_path):
+    # Round 4's review: a real 1.5 s sleep on the loop, in which the watchdog missed only 0.3 s, once passed
+    # as starvation on the first run and then passed on a clean second. The hole must cover most of the gap.
+    first_only = []
+
+    def once(svc) -> None:
+        if not first_only:
+            first_only.append(1)
+            plant_block(sleep_with_a_short_hole(1.5, 0.3))(svc)
+    sc = await slow_file_run(tmp_path, once)
+    assert first_only
+    with pytest.raises(AssertionError, match="stood still") as caught:
+        assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
+    print(f"the slow file guard failed on a real stall with a short hole: {caught.value}")
 
 
 def test_known_bad_the_starved_process_test_tells_a_blocked_loop_from_a_starved_one():
