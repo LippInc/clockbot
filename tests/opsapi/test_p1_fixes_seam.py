@@ -110,14 +110,17 @@ async def test_a_driver_that_raises_in_a_sync_method_reads_not_met_never_a_500(r
 
 
 # ---- item 11: compress_logs is gated by the folder's disk reading only ----------------------------------------
-async def test_compress_logs_does_not_need_a_rotated_files_key_from_the_driver(tmp_path):
+async def test_compress_logs_does_not_need_a_rotated_files_key_from_the_driver(tmp_path, monkeypatch):  # z11: monkeypatch
     w = ru.world(tmp_path)
+    from clockbot.drivers import hostfiles  # z11: rotated_files_present reads the host folder, not the driver
+    monkeypatch.setattr(hostfiles, "rotated_files", lambda folder: ["notes.log.1"])  # z11: one rotated file there
     ru.healthy(w)
     w.set(**{"disk__/var/log/notes__used_ratio": 0.9})
     w.docker.state_map["db"] = {}                       # no driver reports `rotated_files`
     checks, p = await w.prepare("squeeze")
-    assert "rotated_files_present" not in checks, list(checks)
-    assert {n: c.state for n, c in checks.items()} == {"target_resolves": MET, "folder_disk_over_ratio": MET}
+    assert checks["rotated_files_present"].source == "host", list(checks)  # z11: a host check, never a driver key
+    assert {n: c.state for n, c in checks.items()} == {"target_resolves": MET, "folder_disk_over_ratio": MET,
+            "rotated_files_present": MET}  # z11
     assert p.plan["action"]["folder"] == "/var/log/notes" and p.plan["action"]["ratio"] == 0.8
 
 

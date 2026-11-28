@@ -485,8 +485,10 @@ async def test_params_fill_only_a_whole_token_and_only_from_the_checked_value(tm
 
 # ---- compress_logs ------------------------------------------------------------------------------------------
 
-async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path):
+async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path, monkeypatch):  # z11: monkeypatch
     w = world(tmp_path)
+    from clockbot.drivers import hostfiles  # z11: rotated_files_present reads the host folder
+    monkeypatch.setattr(hostfiles, "rotated_files", lambda folder: ["notes.log.1"])  # z11: one rotated file there
     w.set(**{"disk./var/log/notes.used_ratio": 0.9})
     checks, p = await w.prepare("squeeze")
     assert set(states(checks).values()) == {MET}
