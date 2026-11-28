@@ -1649,7 +1649,7 @@ def test_a_confirm_given_as_a_mapping_works_like_an_object(tmp_path):
 LEAVER_TERM_PROOF = ("import os, subprocess, sys, time\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
                      "end = time.time() + 10\n"
                      "while time.time() < end and not (os.path.exists(sys.argv[2]) and open(sys.argv[2]).read()):\n"
-                     "    time.sleep(0.02)\nprint('flipped')\n")
+                     "    time.sleep(0.02)\nopen(sys.argv[2] + '.left', 'w').write('x')\nprint('flipped')\n")
 
 
 def leaver_target(tmp_path: Path) -> tuple[ActionTarget, Path]:
@@ -1657,6 +1657,13 @@ def leaver_target(tmp_path: Path) -> tuple[ActionTarget, Path]:
     child = script(tmp_path, "heartbeat.py", HEARTBEAT)
     t = make(tmp_path, {"argv": argv_for(tmp_path, LEAVER_TERM_PROOF, child, str(beat), name="leaver2.py")})
     return t, beat
+
+
+async def leader_has_exited(beat: Path) -> None:
+    """The member is running and ignoring TERM, and the leader has written its `.left` mark just before exiting; a short
+    wait covers the exit itself (slow on a loaded Windows host), so the runner is in its wind-down, not still waiting."""
+    await wait_for(lambda: lines(beat) >= 3 and Path(str(beat) + ".left").exists())
+    await asyncio.sleep(0.5)
 
 
 # MED-E1
@@ -1667,7 +1674,7 @@ async def test_a_job_runner_kill_in_the_wind_down_after_exit_zero_carries_the_co
     jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
     from clockbot.opsapi.jobs import Step
     task = jr.start("j1", "act", {}, [Step(step.name, rec.fn)])
-    await wait_for(lambda: lines(beat) >= 3)  # the leader has exited 0; the runner is in its TERM grace for the member
+    await leader_has_exited(beat)
     await jr.kill()
     assert task.done() and jr.results["j1"]["status"] == "cancelled"
     assert isinstance(rec.exc, Cancelled), type(rec.exc).__name__  # not a bare CancelledError that drops the answer
@@ -1682,7 +1689,7 @@ async def test_a_token_kill_by_itself_in_the_wind_down_also_carries_the_result(t
     (step,) = ActionRunner().steps("run_action", t, {})
     token = CancelToken()
     task = asyncio.create_task(step.fn(token))
-    await wait_for(lambda: lines(beat) >= 3)
+    await leader_has_exited(beat)
     token.cancel()
     try:
         res = await task  # the wind-down does not look at the token: it may finish and report the command as ok
@@ -1737,7 +1744,7 @@ async def test_an_outer_cancel_in_the_wind_down_after_exit_zero_is_not_called_a_
     (step,) = ActionRunner().steps("run_action", t, {})
     rec = Recorder(step)
     task = asyncio.create_task(rec.fn(CancelToken()))
-    await wait_for(lambda: lines(beat) >= 3)
+    await leader_has_exited(beat)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
