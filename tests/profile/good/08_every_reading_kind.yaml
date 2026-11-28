@@ -19,3 +19,4 @@ actions:
   probe_reset: {verb: run_action, targets: [web], argv: [/usr/local/bin/reset], when: [{reading: web.ready, op: "==", value: 0}, {reading: web.memory_ratio, op: ">", value: 0.9}, {reading: web.oom, op: "!=", value: 0}], mode: watch}
   builtin_reset: {verb: run_action, targets: [web], argv: [/usr/local/bin/reset2], when: [{reading: web.running, op: "==", value: 0}, {reading: web.starts_10m, op: "<=", value: 2}, {reading: web.last_change_at, op: ">", value: 0}], mode: watch}
 page: {kind: ntfy, url_env: NTFY_URL}
+prometheus: {url_env: PROM_URL}
