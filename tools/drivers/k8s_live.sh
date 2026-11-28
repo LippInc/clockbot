@@ -10,7 +10,7 @@
 #
 # Creates only: the kind cluster (default clockbot-test-kind), inside it the namespaces clockbot-test and
 # clockbot-test-b with deployments clockbot-test-nginx, -redis, -other, -pool (scale only) and -cache (second
-# namespace), the generated ServiceAccount (one, in clockbot-test), Roles and RoleBindings; a temporary directory (kubeconfig, token, profile); kind and kubectl in CLOCKBOT_TEST_BIN when they
+# namespace), the generated ServiceAccount (one, in the home namespace clockbot-test-home, which the generated YAML creates), Roles and RoleBindings; a temporary directory (kubeconfig, token, profile); kind and kubectl in CLOCKBOT_TEST_BIN when they
 # were missing (kept). It never reads or changes any other cluster, kubeconfig or container.
 # Prints PASS or FAIL per line and the measured longest wait per step; exit 0 only when no line failed.
 set -u
@@ -24,6 +24,7 @@ KUBECTL_SHA_ARM64=da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d30
 CLUSTER="${CLOCKBOT_TEST_CLUSTER:-clockbot-test-kind}"   # the one cluster this run creates and deletes
 NS=clockbot-test
 NSB=clockbot-test-b
+NSH=clockbot-test-home          # the ServiceAccount lives here; no service is declared in it
 IMG_V1=nginx:1.28.0-alpine
 IMG_V2=nginx:1.29.0-alpine
 IMG_REDIS=redis:7.4.2-alpine
@@ -72,7 +73,7 @@ actions:
 YAML
 
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-if ! "$PY" -m clockbot.drivers.k8s_rbac "$(winpath "$WORK/clockbot.yaml")" --home-namespace "$NS" > "$WORK/rbac.yaml"; then die "could not render the RBAC (is $PY set up with the repo requirements?)"; fi
+if ! "$PY" -m clockbot.drivers.k8s_rbac "$(winpath "$WORK/clockbot.yaml")" --home-namespace "$NSH" > "$WORK/rbac.yaml"; then die "could not render the RBAC (is $PY set up with the repo requirements?)"; fi
 say "-- rendered RBAC: $(grep -c '^kind:' "$WORK/rbac.yaml") objects"
 
 if [ "$DRY" = 1 ]; then
@@ -179,7 +180,7 @@ YAML
 for d in nginx redis other pool; do kubectl -n "$NS" rollout status "deployment/clockbot-test-$d" --timeout=240s >/dev/null || die "deployment clockbot-test-$d did not come up"; done
 kubectl -n "$NSB" rollout status deployment/clockbot-test-cache --timeout=240s >/dev/null || die "deployment clockbot-test-cache did not come up"
 kubectl apply -f "$(winpath "$WORK/rbac.yaml")" >/dev/null || die "applying the RBAC"
-kubectl -n "$NS" create token clockbot --duration=1h > "$WORK/token" || die "token"
+kubectl -n "$NSH" create token clockbot --duration=1h > "$WORK/token" || die "token"
 chmod 600 "$WORK/token"
 kubectl config view --raw --minify -o jsonpath='{.clusters[0].cluster.certificate-authority-data}' | base64 -d > "$WORK/ca.crt"
 CLOCKBOT_K8S_API="$(kubectl config view --minify -o jsonpath='{.clusters[0].cluster.server}')"
@@ -253,14 +254,23 @@ async def main():
     http = httpx.AsyncClient(verify=ctx, timeout=10, event_hooks={"request": [count]})
     drv = K8sDriver(http=http)
     nginx, redis = prof.services["nginx"], prof.services["redis"]
-    tn = await drv.resolve(nginx)
-    tr = await drv.resolve(redis)
+    async def resolve(label, svc):
+        try:
+            return await drv.resolve(svc)
+        except (DriverError, DriverRefused) as exc:
+            report("resolve %s" % label, False, str(exc))
+            return None
+    tn = await resolve("nginx", nginx)
+    tr = await resolve("redis", redis)
     report("resolve: both declared deployments exist", (tn, tr) == (NS + "/clockbot-test-nginx", NS + "/clockbot-test-redis"), str((tn, tr)))
+    if not (tn and tr):
+        return finish(http)
 
     st = await drv.state(nginx)
-    want = {"running", "starts_10m", "oom", "last_change_at", "acting", "release_id", "release_at", "previous_release_available"}
-    report("state: readings present on a healthy deployment", want <= set(st) and st["running"] == 1 and st["acting"] == 0 and st["oom"] == 0,
-           "state=%s" % st)
+    want = {"running", "starts_10m", "oom", "last_change_at", "acting", "asleep", "release_id", "release_at"}
+    report("state: readings present on a healthy deployment with one release (no previous_release_* keys: there is none)",
+           want <= set(st) and st["running"] == 1 and st["acting"] == 0 and st["oom"] == 0 and st["asleep"] == 0 and st["starts_10m"] == 0
+           and not any(k.startswith("previous_release") for k in st), "state=%s" % st)
     print("INFO memory_ratio " + ("present" if "memory_ratio" in st else "left out (no metrics-server in kind)"))
 
     for aid, act in prof.actions.items():
@@ -302,16 +312,17 @@ async def main():
     report("restart works on the second deployment (redis)", len(pods("clockbot-test-redis")) == 1)
 
     # one token, a second namespace
-    tc = await drv.resolve(prof.services["cache"])
-    before_c = {p["metadata"]["name"] for p in pods("clockbot-test-cache", NSB)}
-    await timed("restart_cache", drv.steps("restart", tc))
-    after_c = {p["metadata"]["name"] for p in pods("clockbot-test-cache", NSB)}
-    report("one token reaches a second namespace: restart of %s works" % tc, bool(after_c) and before_c.isdisjoint(after_c), "%s %s" % (before_c, after_c))
+    tc = await resolve("cache (second namespace, one token)", prof.services["cache"])
+    if tc:
+        before_c = {p["metadata"]["name"] for p in pods("clockbot-test-cache", NSB)}
+        await timed("restart_cache", drv.steps("restart", tc))
+        after_c = {p["metadata"]["name"] for p in pods("clockbot-test-cache", NSB)}
+        report("one token reaches a second namespace: restart of %s works" % tc, bool(after_c) and before_c.isdisjoint(after_c), "%s %s" % (before_c, after_c))
 
     # a restart is not a release: after the rollback and the restart the previous release is the other image
     st = await drv.state(nginx)
     prev_img = kc("-n", NS, "get", "rs", st.get("previous_release_id", "none"), "-o", "jsonpath={.spec.template.spec.containers[0].image}", ) if "previous_release_id" in st else ""
-    report("a restart is not a release: the previous release is the older image (%s), not the pre-restart ReplicaSet" % prev_img, prev_img == V2, str(st))
+    report("a restart is not a release: the previous release's image is %s (v2), not the pre-restart ReplicaSet of the current image" % prev_img, prev_img == V2, str(st))
 
     # ---- scale
     await timed("scale", drv.steps("scale", tn, {"replicas": "2", "min_replicas": 1, "max_replicas": 3}))
@@ -325,13 +336,14 @@ async def main():
         report("scale outside bounds is refused before any call", requests["n"] == n0, "%d calls" % (requests["n"] - n0))
 
     # a deployment only a scale action targets: scale works, its pod template cannot be patched
-    tp = await drv.resolve(prof.services["pool"])
-    await timed("scale_pool", drv.steps("scale", tp, {"replicas": "2", "max_replicas": 3}))
-    report("scale of the scale-only deployment works", deployment("clockbot-test-pool")["status"].get("readyReplicas") == 2)
-    hh = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/strategic-merge-patch+json"}
-    rp = await http.request("PATCH", os.environ["CLOCKBOT_K8S_API"] + "/apis/apps/v1/namespaces/" + NS + "/deployments/clockbot-test-pool?dryRun=All",
-                            headers=hh, content=b'{"spec":{"template":{"spec":{"containers":[{"name":"nginx","image":"evil:1"}]}}}}')
-    report("an image patch on the scale-only deployment is refused by the platform (403)", rp.status_code == 403, str(rp.status_code))
+    tp = await resolve("pool", prof.services["pool"])
+    if tp:
+        await timed("scale_pool", drv.steps("scale", tp, {"replicas": "2", "max_replicas": 3}))
+        report("scale of the scale-only deployment works", deployment("clockbot-test-pool")["status"].get("readyReplicas") == 2)
+        hh = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/strategic-merge-patch+json"}
+        rp = await http.request("PATCH", os.environ["CLOCKBOT_K8S_API"] + "/apis/apps/v1/namespaces/" + NS + "/deployments/clockbot-test-pool?dryRun=All",
+                                headers=hh, content=b'{"spec":{"template":{"spec":{"containers":[{"name":"nginx","image":"evil:1"}]}}}}')
+        report("an image patch on the scale-only deployment is refused by the platform (403)", rp.status_code == 403, str(rp.status_code))
 
     # ---- a kill during the rollout wait
     steps = drv.steps("restart", tn)
@@ -385,16 +397,27 @@ async def main():
     except DriverError as exc:
         report("the credential cannot even read the undeclared deployment", "403" in str(exc), str(exc))
 
-    print("LONGEST per step (seconds, measured) and the declared longest_wait_s:")
-    for k in sorted(longest):
-        print("LONGEST %s %.2f%s" % (k, longest[k], "  declared %.2f" % declared[k] if k in declared else ""))
-    await http.aclose()
+    return finish(http)
+
+
+def finish(http):
+    if "kill_latency" in longest:
+        print("LONGEST kill_latency %.2f  (token cancel to the step stopping; declared longest_wait_s %.2f)"
+              % (longest["kill_latency"], max(declared.values(), default=0.0)))
     print("RESULT %s (%d failed)" % ("PASS" if not fails else "FAIL", fails))
     return 1 if fails else 0
 
-sys.exit(asyncio.run(main()))
+
+async def guarded():
+    try:
+        return await main()
+    except Exception as exc:
+        report("the run itself: an unexpected error", False, "%s: %s" % (type(exc).__name__, str(exc)[:300]))
+        return finish(None)
+
+sys.exit(asyncio.run(guarded()))
 PYEOF
 "$PY" "$(winpath "$WORK/live_k8s.py")"
 RC=$?
-say "-- created by this run: cluster $CLUSTER (deleted next), namespaces $NS and $NSB, deployments clockbot-test-nginx/-redis/-other/-pool and clockbot-test-cache, ServiceAccount clockbot (in $NS) + a Role and RoleBinding clockbot-driver in each namespace, temp dir $WORK"
+say "-- created by this run: cluster $CLUSTER (deleted next), namespaces $NS and $NSB, deployments clockbot-test-nginx/-redis/-other/-pool and clockbot-test-cache, ServiceAccount clockbot (in $NSH, a namespace of its own that the RBAC YAML creates) + a Role and RoleBinding clockbot-driver in each namespace, temp dir $WORK"
 exit $RC
