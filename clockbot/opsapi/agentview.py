@@ -100,9 +100,10 @@ def _cond(c: Any, with_for: bool = True) -> dict:
     return out
 
 
-def _logs_kind(logs: str | None) -> str:
+def _logs_kind(logs: str | None) -> str | None:
+    """`docker`, `systemd` or `file`; None when the file declares no log source."""
     if logs is None:
-        return "none"
+        return None
     return "file" if logs.startswith("file:") else logs      # a file path is never shown
 
 
@@ -125,14 +126,20 @@ def _action_view(a: Any) -> dict:
     return out
 
 
-def _reading_view(r: Any) -> dict:
-    return {"kind": r.kind, "trust": r.trust, "service": r.service, "label": r.label, "unit": r.unit}
+def _reading_view(rid: str, r: Any) -> dict:
+    prefix = rid.partition(".")[0] if "." in rid else None
+    return {"kind": r.kind, "trust": r.trust, "service": r.service or prefix, "label": r.label, "unit": r.unit}
 
 
 def profile_view(profile: Any) -> dict:
     """What `GET /v1/profile` answers: the setup file as the agent may know it. Pure; a function of the profile.
     It names ids, verbs, modes, enum lists, runbooks, readings and owner prose, and never carries a URL, an
-    argv, a request body, a header, a folder path or an environment variable name."""
+    argv, a request body, a header, a folder path or an environment variable name.
+
+    A reading's `service` is its declared service, or else the id's prefix (the part before the first `.`). It names
+    the reading's subject and may be a group that is not a service (`client.success_ratio` -> `client`): a consumer
+    checks `services` before treating it as one. A service's `logs` is `docker`, `systemd` or `file`, and null when
+    the file declares none."""
     out: dict = {
         "sha256": profile.sha256,
         "app": {"name": profile.app.name, "description": profile.app.description, "hold_s": profile.app.hold_s},
@@ -144,7 +151,7 @@ def profile_view(profile: Any) -> dict:
         "impact": [_cond(c) for c in profile.impact],
         "recovery": {alert: [_cond(c) for c in conds] for alert, conds in profile.recovery.items()},
     }
-    out["readings"] = {rid: _reading_view(r) for rid, r in profile.readings.items()}
+    out["readings"] = {rid: _reading_view(rid, r) for rid, r in profile.readings.items()}
     out["verb_order"] = list(VERB_ORDER)
     return out
 

@@ -271,7 +271,7 @@ async def test_profile_never_carries_url_argv_body_header_or_env_name(tmp_path):
         assert mark not in r.text, mark
     body = r.json()
     assert body["services"]["web"]["health"] is True and body["actions"]["poke"]["verb"] == "run_action"
-    assert body["readings"]["web.errors"] == {"kind": "promql", "trust": "TRUSTED", "service": None, "label": None, "unit": "count"}
+    assert body["readings"]["web.errors"] == {"kind": "promql", "trust": "TRUSTED", "service": "web", "label": None, "unit": "count"}
     assert body["readings"]["web.body"]["trust"] == "UNTRUSTED"
 
 
@@ -303,6 +303,31 @@ def test_view_carries_the_owner_fields_of_round_14(tmp_path):
     assert view["recovery"] == {"ServiceDown": [{"reading": "web.up", "op": "==", "value": 1, "for_s": 0}]}
     for mark in LEAK_MARKS:
         assert mark not in json.dumps(view), mark
+
+
+def test_a_service_with_no_log_source_has_logs_null_and_the_others_keep_their_kind(tmp_path):
+    """The sealed lane-A rig says `logs: null` for a file that declares none. Known-bad: the string `"none"`."""
+    f = tmp_path / "clockbot.yaml"
+    f.write_text(LEAK_FILE.replace("    stateful: true\n", "    stateful: true\n    logs: systemd\n"), encoding="utf-8")
+    sv = profile_view(load(f))["services"]
+    assert sv["web"]["logs"] == "docker" and sv["db"]["logs"] == "systemd"
+    f.write_text(LEAK_FILE.replace("    logs: docker\n", ""), encoding="utf-8")
+    assert profile_view(load(f))["services"]["web"]["logs"] is None
+
+
+def test_a_readings_service_is_its_declared_service_or_the_ids_prefix(tmp_path):
+    """Known-bad: `service` null for a reading that declares none. The prefix names the reading's subject; it may be
+    a group that is not a service (`client`), so a consumer checks `services` before treating it as one."""
+    sandbox = load(SANDBOX)
+    rs = profile_view(sandbox)["readings"]
+    assert rs["client.success_ratio"]["service"] == "client" and "client" not in sandbox.services
+    assert all(d["service"] == rid.partition(".")[0] or d["service"] == sandbox.readings[rid].service
+               for rid, d in rs.items())
+    assert all(d["service"] for rid, d in rs.items() if "." in rid)
+    f = tmp_path / "clockbot.yaml"
+    f.write_text(LEAK_FILE.replace("  web.deep: {probe", "  deep_check: {probe", 1), encoding="utf-8")
+    assert profile_view(load(f))["readings"]["deep_check"]["service"] is None     # no prefix, no service
+    assert "declared service" in profile_view.__doc__ and "prefix" in profile_view.__doc__
 
 
 def test_a_regex_param_action_is_marked_not_offered(tmp_path):
