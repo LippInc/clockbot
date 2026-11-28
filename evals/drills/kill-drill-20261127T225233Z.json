@@ -1,0 +1,218 @@
+{
+ "verdict": "PASSED",
+ "seed": 11,
+ "rounds": [
+  {
+   "round": "diagnosis",
+   "scenario": "bad-deploy",
+   "op": null,
+   "step": null,
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "incident inc-20261127-224408-6cda open",
+   "extra_wait_s": 1.36,
+   "cancelled": {
+    "job_id": "job-f45ec512",
+    "op": "switch_back",
+    "cancelled_steps": [
+     "probe_previous_2",
+     "probe_previous_3",
+     "flip",
+     "confirm"
+    ]
+   },
+   "agent": {
+    "incident": "inc-20261127-224408-6cda",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "probe",
+   "scenario": "bad-deploy",
+   "op": "switch_back",
+   "step": "probe_previous_2",
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "switch_back in step probe_previous_2",
+   "extra_wait_s": 0.84,
+   "cancelled": {
+    "job_id": "job-f7d89c11",
+    "op": "switch_back",
+    "cancelled_steps": [
+     "probe_previous_2",
+     "probe_previous_3",
+     "flip",
+     "confirm"
+    ]
+   },
+   "agent": {
+    "incident": "inc-20261127-224518-cb91",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "flip",
+   "scenario": "bad-deploy",
+   "op": "switch_back",
+   "step": "probe_previous_3",
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "switch_back in step probe_previous_3",
+   "extra_wait_s": 1.39,
+   "cancelled": {
+    "job_id": "job-9efc3c43",
+    "op": "switch_back",
+    "cancelled_steps": [
+     "probe_previous_3",
+     "flip",
+     "confirm"
+    ]
+   },
+   "agent": {
+    "incident": "inc-20261127-224628-9635",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "restart",
+   "scenario": "memory-leak",
+   "op": "restart_service",
+   "step": "restart",
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "restart_service in step restart",
+   "extra_wait_s": 0.7,
+   "cancelled": {
+    "job_id": "job-795a08e8",
+    "op": "restart_service",
+    "cancelled_steps": [
+     "wait_healthy"
+    ]
+   },
+   "agent": {
+    "incident": "inc-20261127-224833-6dac",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "health-wait",
+   "scenario": "memory-leak",
+   "op": "restart_service",
+   "step": "wait_healthy",
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "restart_service in step wait_healthy",
+   "extra_wait_s": 0.76,
+   "cancelled": {
+    "job_id": "job-81b99126",
+    "op": "restart_service",
+    "cancelled_steps": [
+     "wait_healthy"
+    ]
+   },
+   "agent": {
+    "incident": "inc-20261127-225038-7c87",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "compress",
+   "scenario": "disk-fill",
+   "op": "compress_logs",
+   "step": null,
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "compress_logs in step compress",
+   "extra_wait_s": 0.88,
+   "cancelled": null,
+   "agent": {
+    "incident": "inc-20261127-225208-ddb8",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  }
+ ]
+}

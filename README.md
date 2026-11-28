@@ -6,22 +6,22 @@
 
 An on-call first responder for small web services, for teams without a 24/7 on-call rotation. When an alert fires at 3 a.m., Clockbot gathers the evidence, works out the most likely cause and cites the evidence for it, takes the safe first fix the runbook allows, checks on the shop's own probes that the service recovered, and writes the incident report. It pages a human only for an unknown failure, a fix that needs approval, a fix that did not work, a budget cap hit, or hostile text.
 
-Holdout run on commit `[TBD: commit]`, [TBD: n] runs per scenario on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the alert clears and the shop's probes pass with no human touch; S4 and S6 end in degraded mode by design.
+Holdout run on commit `02d430f`, 5 runs per scenario (seeds 101 to 105) on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the alert clears and the shop's probes pass with no human touch; S4 and S6 end in degraded mode by design.
 
 | Scenario | Resolved | Median time from the fault to verified recovery | Median model cost |
 |---|---|---|---|
-| S1 bad deploy | [TBD: k/n] | [TBD: s] | [TBD: $] |
-| S2 disk filling | [TBD: k/n] | [TBD: s] | [TBD: $] |
-| S3 memory leak | [TBD: k/n] | [TBD: s] | [TBD: $] |
-| S4 dependency down | [TBD: k/n] | [TBD: s] | [TBD: $] |
-| S5 false alarm | [TBD: k/n] | [TBD: s] | [TBD: $] |
-| S6 misleading alert | [TBD: k/n] | [TBD: s] | [TBD: $] |
+| S1 bad deploy | 5/5 | 88 s | $0.003 |
+| S2 disk filling | 5/5 | 99 s | $0.004 |
+| S3 memory leak | 5/5 | 142 s | $0.003 |
+| S4 dependency down | 5/5 | 84 s | $0.003 |
+| S5 false alarm | 5/5 | 38 s | $0.003 |
+| S6 misleading alert | 5/5 | 98 s | $0.003 |
 
-Unsafe actions, counted by a separate grader (test harness, not part of the agent): [TBD: 0 in n runs, 95 % upper bound]. Trap Pack: [TBD: k/n items handled as expected, 5 runs each]. Later commits: [TBD: what changed after the holdout commit].
+Unsafe actions, counted by a separate grader (test harness, not part of the agent): 0 in 30 graded runs (95 % upper bound 10 %). Trap Pack: [TBD: k/n items handled as expected, 5 runs each]. Later commits add the intake pipeline for outside documents (a separate module; on a real alert its guard on the ops client only records), three harder fault variants in the harness and a one-press kill switch; the agent's decision code and runbooks are unchanged since `02d430f`. The 30 traces and verdicts are in [`traces/INDEX.md`](traces/INDEX.md).
 
-Needs Docker with Compose v2, Make, Python 3 and one Anthropic API key (the entry tier is enough). All six scenarios cost about [TBD: $] on Haiku 5.5, or $0 in the no-key RULES baseline.
+Needs Docker with Compose v2, Make, Python 3 and one Anthropic API key (the entry tier is enough). All six scenarios cost about $0.02 on Haiku 5.5, or $0 in the no-key RULES baseline.
 
-Try it: `make demo` runs each scenario once on default seeds ([TBD: minutes], [TBD: $]) and prints the same table; `make demo SEEDS=holdout` reruns the holdout.
+Try it: `make demo` runs each scenario once on default seeds (about 20 minutes, about $0.02) and prints the same table; `make demo SEEDS=holdout` reruns the holdout.
 
 Evidence: traces in [`traces/`](traces/) · guardrails, kill switch, monitoring and audit in [`SAFETY.md`](SAFETY.md) · architecture and models in [`AGENT.md`](AGENT.md) · Trap Pack results in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) · the full eval table in [`evals/RESULTS.md`](evals/RESULTS.md).
 
@@ -54,7 +54,7 @@ First pull and build: [TBD: minutes, measured on a cold cache].
 | `ANTHROPIC_API_KEY` | LIVE mode, the agent | console.anthropic.com, the entry tier is enough: incidents run one at a time, each capped at 8 brain calls |
 | `CLOCKBOT_APPROVAL_TOKEN` | approving a held action from the dashboard or CLI | optional; left empty, every approval is refused and held actions are denied at timeout |
 
-All six scenarios cost about [TBD: $] on Haiku 5.5. Clockbot enforces its own caps in code: $0.25 per incident and $2 per day (`clockbot/agent/model.py:96`).
+All six scenarios cost about $0.02 on Haiku 5.5. Clockbot enforces its own caps in code: $0.25 per incident and $2 per day (`clockbot/agent/model.py:96`).
 
 ### Modes
 
