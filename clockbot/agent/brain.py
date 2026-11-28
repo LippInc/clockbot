@@ -317,12 +317,12 @@ def assess(h: dict, bundle: Bundle, known: dict[str, "Finding"]) -> Finding:
     untrusted = list(dict.fromkeys(c["eid"] for c in cits if c["found"] and c["trust"] == UNTRUSTED))
     f = Finding(str(h.get("id", "")), str(h.get("text", "")), float(h.get("confidence") or 0.0), proposed, UNVERIFIED,
                 cits, ruled_out, rests, mismatches=mismatches, untrusted=untrusted)
+    if missing or any(b is None or b.label == DROPPED for b in bases):
+        f.label = DROPPED  # checked first, so a rule-out that cites a made-up id is dropped too
+        return f
     if ruled_out:
         # A rule-out needs an id and the quoted text from a trusted source that answered; else "not checked".
         f.label = RULED_OUT if any(c["trust"] == TRUSTED for c in good) else NOT_CHECKED
-        return f
-    if missing or any(b is None or b.label == DROPPED for b in bases):
-        f.label = DROPPED
         return f
     if not cits and not rests:
         f.label, f.uncited = DROPPED, True  # a factual finding that cites nothing is not reported
