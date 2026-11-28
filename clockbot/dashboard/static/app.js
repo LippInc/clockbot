@@ -61,7 +61,6 @@
     stream: { es: null, state: "connecting", wait: 1000, timer: null, reason: "" },
     token: "",                  // the approval token: memory only
     scenarios: null, chaosErr: null, chaosRun: null, lastBreak: null, breaking: false,
-    killArmedAt: 0, killTimer: null,
   };
 
   // ---- small helpers --------------------------------------------------------------------------------------
@@ -552,24 +551,12 @@
   }
 
   // ---- kill and lockdown ----------------------------------------------------------------------------------
-  function armKill(on) {
-    const btn = $("kill");
-    clearTimeout(S.killTimer);
-    S.killArmedAt = on ? Date.now() : 0;
-    btn.classList.toggle("armed", on);
-    $("kill-word").textContent = on ? "Confirm kill" : "Kill";
-    $("kill-sub").textContent = on ? "click again to stop everything" : "stop every action";
-    $("kill-cancel").hidden = !on;
-    if (on) S.killTimer = setTimeout(() => { armKill(false); $("kill-hint").textContent = ""; }, 6000);
-  }
+  // One press stops everything (the brief: "One action stops everything, immediately"). A press by mistake
+  // only locks the ops API; `oncall unlock` or the unlock button, with the approval token, undoes it.
+  let killBusy = false;
   async function onKill() {
-    if (!S.killArmedAt) {
-      armKill(true);
-      $("kill-hint").textContent = "Confirm within 6 s. No token needed.";
-      return;
-    }
-    if (Date.now() - S.killArmedAt < 350) return;          // a double-click is not a confirmation
-    armKill(false);
+    if (killBusy) return;                                   // a second press while the first is in flight
+    killBusy = true;
     const btn = $("kill");
     btn.disabled = true;
     $("kill-word").textContent = "Killing";
@@ -588,6 +575,7 @@
     }
     btn.disabled = false;
     $("kill-word").textContent = "Kill";
+    killBusy = false;
     pollNow();
   }
   let pollNowTimer = null;
@@ -1606,8 +1594,6 @@
     buildDial();
     renderChips(); renderIncident(true); renderDial(); renderApprovals(); renderPages(); renderBreak();
     $("kill").addEventListener("click", onKill);
-    $("kill-cancel").addEventListener("click", () => { armKill(false); $("kill-hint").textContent = "Kill cancelled."; $("kill").focus(); });
-    document.addEventListener("keydown", (e) => { if (e.key === "Escape" && S.killArmedAt) { armKill(false); $("kill-hint").textContent = "Kill cancelled."; } });
     $("unlock").addEventListener("click", onUnlock);
     $("unlock-token").addEventListener("input", (e) => syncToken(e.target.value));
     $("unlock-token").addEventListener("keydown", (e) => { if (e.key === "Enter") onUnlock(); });
