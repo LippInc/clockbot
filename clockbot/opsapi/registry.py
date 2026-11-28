@@ -358,6 +358,17 @@ def build(profile: Profile, drivers: dict[str, Any], reader: Reader, clock, log,
                                   f"{aid}: no driver for platform kind `{missing[0]}`"
                                   + (f" (and `{'`, `'.join(missing[1:])}`)" if len(missing) > 1 else "")
                                   + f"; this ops API has drivers for: {', '.join(sorted(drivers)) or 'none'}"))
+        if a.alias is not None:
+            # An alias op runs its member with the alias's fixed params only (A1): a member that needs a `service`
+            # (two or more targets) or declares params of its own could never be told them. Refused here, loudly.
+            if len(a.targets) > 1:
+                reasons.append(Reason(f"actions.{aid}.alias", None,
+                                      f"{aid}: an alias runs one action on one service, and {aid} has more than one "
+                                      f"target ({', '.join(a.targets)}); give each target its own action and alias"))
+            if a.params:
+                reasons.append(Reason(f"actions.{aid}.alias", None,
+                                      f"{aid}: an alias passes only its own fixed params, and {aid} declares params "
+                                      f"({', '.join(sorted(a.params))}); fix them in the action, or drop the alias"))
         entries[aid] = Entry(aid, a.verb, a.mode, a, tuple(a.targets))
     if reasons:
         raise ProfileError(reasons)
