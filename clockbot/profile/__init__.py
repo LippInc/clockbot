@@ -4,7 +4,9 @@
 returns a `Profile`. It reads nothing but the file: no network, no environment values, no Docker.
 """
 from .load import load
-from .schema import BUILTIN_READINGS, Profile, ProfileError, Reason
+from .params import check_request
+from .schema import BUILTIN_READINGS, SERVICE_READINGS, Profile, ProfileError, Reason
 from .verbs import VERB_ORDER, VERBS
 
-__all__ = ["load", "Profile", "ProfileError", "Reason", "VERBS", "VERB_ORDER", "BUILTIN_READINGS"]
+__all__ = ["load", "Profile", "ProfileError", "Reason", "VERBS", "VERB_ORDER", "BUILTIN_READINGS",
+           "SERVICE_READINGS", "check_request"]

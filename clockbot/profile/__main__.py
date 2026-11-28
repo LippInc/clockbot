@@ -29,7 +29,8 @@ def summary(p: Profile, name: str) -> str:
             out.append(f"  {alert}: " + ", ".join(lst))
     else:
         out.append("runbooks: none (each service's own runbook is generated from its actions)")
-    out.append("alert sources: " + ", ".join(f"{s.id} ({s.kind}, rules {s.rules})" for s in p.alerts.sources))
+    out.append("alert sources: " + ", ".join(
+        f"{s.id} ({s.kind}" + (f", rules {s.rules}" if s.kind == "builtin" else "") + ")" for s in p.alerts.sources))
     out.append("page: " + (p.page.kind if p.page else "not declared"))
     return "\n".join(out)
 

@@ -21,10 +21,12 @@ ENV_RE = r"^[A-Z][A-Z0-9_]{1,63}$"                # an environment variable name
 NAME_RE = r"^[A-Za-z0-9][A-Za-z0-9_.@:-]{0,127}$"  # a platform's own name for a thing (unit, project, app ...)
 READING_ID_RE = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
 
-# Built-in readings that exist for every declared service (`<service>.<name>`), and the host disk reading.
-BUILTIN_READINGS: tuple[str, ...] = (
+# Readings that exist for every declared service (`<service>.<name>`); with the host disk reading, the built-ins
+# (contract section 8).
+SERVICE_READINGS: tuple[str, ...] = (
     "up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at",
 )
+BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
 DISK_READING_RE = re.compile(r"^disk\.(\S+)\.used_ratio$")
 
 TRUSTED = "TRUSTED"
@@ -35,9 +37,59 @@ READING_TRUST: dict[str, str] = {
     "log_text": UNTRUSTED, "http_body": UNTRUSTED,
 }
 
-# Kinds whose sender must prove itself with a secret held in an environment variable.
-ALERT_KINDS_WITH_SECRET = ("alertmanager", "grafana", "sentry", "checkly", "generic")
+ALERT_KINDS = ("builtin", "alertmanager", "grafana", "generic", "uptime_kuma", "sentry", "checkly", "sns")
 LOG_SOURCES = ("docker", "systemd", "none")
+
+# Every ranged number in the file, in one place: the field's constraint and the words of its refusal both read it.
+RANGES: dict[str, tuple[int, int]] = {
+    "hold_s": (0, 600), "for_s": (0, 3600), "port": (1, 65535), "ratio": (0, 1),
+    "min_replicas": (0, 10000), "max_replicas": (1, 10000), "max_len": (1, 200),
+    "resolve_after_s": (60, 86400), "max_skew_s": (1, 3600),
+}
+
+
+def _ge_le(name: str) -> dict[str, int]:
+    lo, hi = RANGES[name]
+    return {"ge": lo, "le": hi}
+
+
+def range_message(name: str) -> str:
+    lo, hi = RANGES[name]
+    if name == "ratio":
+        return "`ratio` must be a number from 0 to 1 (0 itself is not allowed)"
+    return f"`{name}` must be a whole number from {lo} to {hi}"
+
+
+# ---- secrets, and echoing a user's value -----------------------------------------------------------
+_SECRET_VALUES = [
+    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
+    (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
+    (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
+    (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
+    (re.compile(r"-----BEGIN"), "-----BEGIN"),
+]
+_LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+ECHO_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def secret_rule(value: str) -> str | None:
+    """Why a value looks like a secret (contract section 8), or None."""
+    for rx, label in _SECRET_VALUES:
+        if rx.search(value):
+            return f"it starts like a `{label}` credential"
+    if (_LONG_TOKEN.fullmatch(value) and not value.startswith("/") and re.search(r"[0-9]", value)
+            and re.search(r"[A-Za-z]", value)):
+        return "it is 32 or more characters of base64 or hex"
+    return None
+
+
+def echo(value: object) -> str:
+    """A user's value as a reason may show it: in backticks when it is id-shaped and not secret-shaped, else
+    the words `this value`."""
+    if isinstance(value, str) and ECHO_RE.fullmatch(value) and secret_rule(value) is None:
+        return f"`{value}`"
+    return "this value"
 
 
 @dataclass(frozen=True)
@@ -105,7 +157,7 @@ class Systemd(_Platform):
 
 class Process(_Platform):
     kind: Literal["process"]
-    port: int = Field(ge=1, le=65535)
+    port: int = Field(**_ge_le("port"))
 
 
 class K8s(_Platform):
@@ -167,7 +219,7 @@ class App(BaseModel):
     model_config = _CFG
     name: str = Field(min_length=1, max_length=64)
     description: str = Field("", max_length=300)  # owner-written, shown to the model
-    hold_s: int = Field(30, ge=0, le=600)
+    hold_s: int = Field(30, **_ge_le("hold_s"))
 
 
 class Service(BaseModel):
@@ -199,7 +251,7 @@ class Condition(BaseModel):
     reading: str = Field(min_length=1, max_length=200)
     op: Literal["==", "!=", "<", "<=", ">", ">="]
     value: Any
-    for_s: int = Field(0, ge=0, le=3600)
+    for_s: int = Field(0, **_ge_le("for_s"))
 
     @field_validator("value")
     @classmethod
@@ -217,7 +269,7 @@ class Reading(BaseModel):
     log_count: str | None = Field(None, min_length=1, max_length=500)
     log_text: str | None = Field(None, min_length=1, max_length=500)
     http_body: str | None = None
-    service: str | None = None  # whose logs, for log_count and log_text
+    service: str | None = None  # whose logs, for log_count and log_text; load.py fills it in from the id prefix
 
     @field_validator("probe", "http_body")
     @classmethod
@@ -229,8 +281,6 @@ class Reading(BaseModel):
         kinds = [k for k in READING_TRUST if getattr(self, k) is not None]
         if len(kinds) != 1:
             raise ValueError("a reading sets exactly one of " + ", ".join(READING_TRUST))
-        if kinds[0] in ("log_count", "log_text") and self.service is None:
-            raise ValueError(f"a {kinds[0]} reading needs `service` (whose logs)")
         if kinds[0] not in ("log_count", "log_text") and self.service is not None:
             raise ValueError("`service` belongs to log_count and log_text readings only")
         return self
@@ -270,6 +320,54 @@ _SHELL_META = (";", "$(", "${", "`", "&&", "||", "|", "\n", "\r")
 BUDGET_RE = re.compile(r"^([0-9]{1,3})/(h|day)$")
 
 
+def _anchored(pattern: str) -> bool:
+    """`^...$` with the final `$` not escaped (`\\$` is a literal dollar; `\\\\$` is a backslash, then the anchor)."""
+    if not (pattern.startswith("^") and pattern.endswith("$")):
+        return False
+    slashes, i = 0, len(pattern) - 2
+    while i >= 0 and pattern[i] == "\\":
+        slashes, i = slashes + 1, i - 1
+    return slashes % 2 == 0
+
+
+class Param(BaseModel):
+    """One request param of an action: text only, from an enum or a regex (contract section 8)."""
+    model_config = _CFG
+    enum: list[str] | None = None
+    regex: str | None = Field(None, min_length=1)
+    max_len: int | None = Field(None, **_ge_le("max_len"))
+
+    @field_validator("enum")
+    @classmethod
+    def _enum(cls, v):
+        if v is not None and not v:
+            raise ValueError("`enum` needs at least one value")
+        return v
+
+    @field_validator("regex")
+    @classmethod
+    def _regex(cls, v):
+        if v is None:
+            return v
+        if not _anchored(v):
+            raise ValueError("`regex` must be anchored: it starts with ^ and ends with $ (an escaped \\$ does not count)")
+        try:
+            re.compile(v)
+        except (re.error, RecursionError, OverflowError) as e:
+            raise ValueError("`regex` does not compile: " + str(getattr(e, "msg", None) or type(e).__name__)) from None
+        return v
+
+    @model_validator(mode="after")
+    def _shape(self):
+        if (self.enum is None) == (self.regex is None):
+            raise ValueError("a param sets exactly one of `enum` and `regex`")
+        if self.regex is not None and self.max_len is None:
+            raise ValueError("a `regex` param needs `max_len` (the longest value it accepts, from 1 to 200)")
+        if self.regex is None and self.max_len is not None:
+            raise ValueError("`max_len` belongs to a `regex` param only")
+        return self
+
+
 class Action(BaseModel):
     """One action: a closed verb, bound to services by `targets`, with a mode. Per-verb field rules and
     ceilings are checked in load.py against the verb table."""
@@ -286,16 +384,36 @@ class Action(BaseModel):
     http: Http | None = None
     folder: str | None = Field(None, max_length=1024)
     ratio: float | None = Field(None, gt=0, le=1)
-    min_replicas: int | None = Field(None, ge=0, le=10000)
-    max_replicas: int | None = Field(None, ge=1, le=10000)
+    min_replicas: int | None = Field(None, **_ge_le("min_replicas"))
+    max_replicas: int | None = Field(None, **_ge_le("max_replicas"))
+    params: dict[Id, Param] = Field(default_factory=dict)
+    params_one_of: list[dict[str, str]] = Field(default_factory=list)  # [] = any combination of the declared params
 
-    @field_validator("budget")
+    @field_validator("budget", mode="before")
     @classmethod
     def _budget(cls, v):
-        m = BUDGET_RE.match(v) if v is not None else None
-        if v is not None and not (m and 1 <= int(m.group(1)) <= 100):
-            raise ValueError("budget must be `<n>/h` or `<n>/day` with n from 1 to 100")
+        if v is None:
+            return v
+        m = BUDGET_RE.match(v) if isinstance(v, str) else None
+        if not (m and 1 <= int(m.group(1)) <= 100):
+            raise ValueError('budget must be a string like "<n>/h" or "<n>/day", n from 1 to 100')
         return v
+
+    @field_validator("params_one_of")
+    @classmethod
+    def _one_of(cls, v):
+        if not v:
+            raise ValueError("`params_one_of` lists the allowed combinations; an empty list allows none "
+                             "(leave the key out to allow any combination)")
+        return v
+
+    def all_params(self) -> dict[str, Param]:
+        """The declared params, plus the implicit `service` (an enum of the targets, in order) when the action
+        has more than one target."""
+        out: dict[str, Param] = dict(self.params)
+        if len(self.targets) > 1:
+            out["service"] = Param(enum=list(self.targets))
+        return out
 
     @field_validator("folder")
     @classmethod
@@ -341,15 +459,30 @@ class Action(BaseModel):
         return self
 
 
-class AlertSource(BaseModel):
+_DOTTED_RE = re.compile(r"[A-Za-z0-9_-]{1,64}(\.[A-Za-z0-9_-]{1,64})*")
+_HEADER_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]{0,63}")
+
+
+def _header_name(v: str | None) -> str | None:
+    if v is not None and not _HEADER_RE.fullmatch(v):
+        raise ValueError("a header name is letters, digits and `-` (like X-Grafana-Alerting-Signature)")
+    return v
+
+
+class _Source(BaseModel):
+    """Every alert source: an id, and how long a sender that never resolves may stay firing."""
     model_config = _CFG
     id: Id
-    kind: Literal["builtin", "alertmanager", "grafana", "sentry", "checkly", "sns", "generic"]
-    rules: Literal["on", "off"] = "on"  # built-in alert rules for this source
-    secret_env: str | None = None
-    service_label: str | None = Field(None, min_length=1, max_length=64)  # label (or field) naming the service
-    field_map: dict[str, str] | None = None  # generic JSON: our field -> their path
-    resolve_after_s: int = Field(900, ge=1, le=86400)
+    resolve_after_s: int = Field(900, **_ge_le("resolve_after_s"))
+
+
+class _Secured(_Source):
+    secret_env: str  # the NAME of the env var holding the secret; the name's shape is checked in load.py
+
+
+class Builtin(_Source):
+    kind: Literal["builtin"]
+    rules: Literal["on", "off"] = "on"  # the built-in alert rules
 
     @field_validator("rules", mode="before")
     @classmethod
@@ -357,19 +490,110 @@ class AlertSource(BaseModel):
         # YAML 1.1 reads a bare on/off as a boolean.
         return ("on" if v else "off") if isinstance(v, bool) else v
 
+
+class Alertmanager(_Secured):
+    kind: Literal["alertmanager"]
+    service_label: str = Field("service", min_length=1, max_length=64)
+
+
+class Grafana(_Secured):
+    kind: Literal["grafana"]
+    auth: Literal["signature", "bearer"]
+    service_label: str = Field("service", min_length=1, max_length=64)
+    signature_header: str = "X-Grafana-Alerting-Signature"
+    timestamp_header: str | None = None
+    max_skew_s: int = Field(300, **_ge_le("max_skew_s"))
+
+    @field_validator("signature_header", "timestamp_header")
+    @classmethod
+    def _header(cls, v):
+        return _header_name(v)
+
+
+class Sentry(_Secured):
+    kind: Literal["sentry"]
+
+
+class UptimeKuma(_Secured):
+    """A generic source whose field map is built in; it authenticates with a bearer secret."""
+    kind: Literal["uptime_kuma"]
+
+
+class Checkly(_Secured):
+    kind: Literal["checkly"]
+    max_skew_s: int = Field(900, **_ge_le("max_skew_s"))
+
+
+class Sns(BaseModel):
+    """Deferred: it needs an outbound certificate fetch that the ops API's egress does not yet allow."""
+    model_config = ConfigDict(extra="allow", strict=True, frozen=True)
+    kind: Literal["sns"]
+
     @model_validator(mode="after")
-    def _kind_fields(self):
-        if self.kind in ALERT_KINDS_WITH_SECRET and self.secret_env is None:
-            raise ValueError(f"a {self.kind} source needs `secret_env` (the name of the env var holding its secret)")
-        if self.kind == "builtin" and (self.secret_env or self.service_label or self.field_map):
-            raise ValueError("the builtin source takes only `rules`")
-        if self.field_map is not None and self.kind != "generic":
-            raise ValueError("`field_map` belongs to a generic source only")
+    def _deferred(self):
+        raise ValueError("the sns source kind is deferred (it needs an outbound certificate fetch that is not built "
+                         "yet); use alertmanager, grafana, sentry, checkly or generic")
+
+
+class Fields(BaseModel):
+    """Where a generic sender keeps each part of an alert: a dotted path into its JSON (`a.b.0.c`)."""
+    model_config = _CFG
+    items: str | None = None
+    name: str
+    status: str
+    service: str
+    fingerprint: str
+    starts_at: str | None = None
+    severity: str | None = None
+    summary: str | None = None
+
+    @field_validator("*")
+    @classmethod
+    def _dotted(cls, v):
+        if v is not None and not _DOTTED_RE.fullmatch(v):
+            raise ValueError("a field is a dotted path of words, like `data.events.0.name` "
+                             "(letters, digits, `_` and `-`; each part up to 64 characters)")
+        return v
+
+
+class Generic(_Secured):
+    kind: Literal["generic"]
+    auth: Literal["bearer", "hmac"]
+    max_skew_s: int = Field(300, **_ge_le("max_skew_s"))
+    fields: Fields
+    firing_values: list[str]
+    resolved_values: list[str]
+    ignored_values: list[str] = Field(default_factory=list)
+
+    @field_validator("firing_values", "resolved_values")
+    @classmethod
+    def _not_empty(cls, v, info):
+        if not v:
+            raise ValueError(f"`{info.field_name}` needs at least one value")
+        return v
+
+    @model_validator(mode="after")
+    def _no_overlap(self):
+        lists = (("firing_values", self.firing_values), ("resolved_values", self.resolved_values),
+                 ("ignored_values", self.ignored_values))
+        out = []
+        for i, (an, av) in enumerate(lists):
+            for bn, bv in lists[i + 1:]:
+                for v in dict.fromkeys(x for x in av if x in bv):
+                    out.append(f"{echo(v)} is in both {an} and {bn}; a status means one thing")
+        if out:
+            raise ValueError("; ".join(out))
         return self
 
 
-def _default_sources() -> list[AlertSource]:
-    return [AlertSource(id="builtin", kind="builtin")]
+AlertSource = Annotated[
+    Union[Builtin, Alertmanager, Grafana, Generic, UptimeKuma, Sentry, Checkly, Sns],
+    Discriminator("kind"),
+]
+
+
+def _default_sources() -> list[Builtin]:
+    return [Builtin(id="builtin", kind="builtin")]
 
 
 class Alerts(BaseModel):
@@ -398,6 +622,24 @@ class Page(BaseModel):
         return self
 
 
+class Prometheus(BaseModel):
+    """Where every `promql` reading is asked: a URL, or the name of the env var that holds it."""
+    model_config = _CFG
+    url: str | None = None
+    url_env: str | None = None
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, v):
+        return v if v is None else _check_url(v, ("http", "https"))
+
+    @model_validator(mode="after")
+    def _one_url(self):
+        if (self.url is None) == (self.url_env is None):
+            raise ValueError("`prometheus` sets exactly one of `url` and `url_env`")
+        return self
+
+
 class Profile(BaseModel):
     """A loaded, cross-checked setup file."""
     model_config = _CFG
@@ -410,6 +652,7 @@ class Profile(BaseModel):
     actions: dict[str, Action] = Field(default_factory=dict)
     runbooks: dict[str, list[str]] = Field(default_factory=dict)
     page: Page | None = None
+    prometheus: Prometheus | None = None
     sha256: str
 
     def mode_table(self) -> dict[str, str]:

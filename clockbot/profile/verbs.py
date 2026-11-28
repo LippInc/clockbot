@@ -15,7 +15,9 @@ PLATFORM_KINDS = (
 )
 MODES = ("watch", "ask", "auto")
 
-COMMON_FIELDS = ("verb", "targets", "mode", "budget")
+# `params` and `params_one_of` are common: a request to any verb may carry declared, checked params (a driver's
+# `steps(verb, target, params)` receives them); only argv and HTTP bodies can also use them as `{name}` tokens.
+COMMON_FIELDS = ("verb", "targets", "mode", "budget", "params", "params_one_of")
 
 # How a verb's ceiling is lifted.
 CEILING_AUTO = "auto"                  # auto needs no word

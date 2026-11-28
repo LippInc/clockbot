@@ -11,10 +11,21 @@ impact:                                   # "customers are fine"; a missing valu
   - {reading: web.latency_s, op: "<", value: 1.5}
 readings:                                 # extra named readings; built-ins exist for every service
   web.errors: {promql: 'sum(rate(http_requests_total{job="web",code=~"5.."}[1m]))'}
+prometheus: {url: "http://prometheus:9090"}   # where every promql reading is asked (or url_env: NAME)
 alerts:
   sources:
     - {id: builtin, kind: builtin, rules: on}
     - {id: am, kind: alertmanager, secret_env: AM_TOKEN, service_label: service}
+    # Any other sender that posts JSON: say where each part sits (a dotted path) and which status words mean what.
+    - id: statuspage
+      kind: generic
+      secret_env: STATUSPAGE_SECRET
+      auth: hmac                          # bearer | hmac (signed with the secret, with a timestamp)
+      max_skew_s: 300
+      fields: {items: events, name: check.name, status: check.state, service: check.service, fingerprint: check.id}
+      firing_values: ["down", "degraded"]
+      resolved_values: ["up"]
+      ignored_values: ["maintenance"]
 actions:                                  # each action's targets bind it to services
   restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
   maint_on:    {verb: set_switch, targets: [web], http: {method: POST, url_env: MAINT_URL, body: {on: true}},
