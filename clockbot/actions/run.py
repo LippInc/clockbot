@@ -32,6 +32,7 @@ Code never parses it, never decides on it and never logs it without that tag.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import math
 import operator
 import os
@@ -46,7 +47,7 @@ from urllib.parse import unquote, urlsplit
 import httpx
 
 from clockbot.drivers.base import Check, DriverError, DriverStep
-from clockbot.opsapi.jobs import CancelToken, StepFailed
+from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_MET
 from clockbot.profile.schema import Action
 
@@ -93,6 +94,18 @@ class _Confirm:
     within_s: float
 
 
+_CONFIRM_FIELDS = ("reading", "op", "value", "within_s")
+_MISSING = object()
+
+
+class _ReaderBroken(Exception):
+    """The confirm reader broke its contract, or cancelled itself; `.why` is the machine word."""
+
+    def __init__(self, why: str, detail: str):
+        super().__init__(detail)
+        self.why, self.detail = why, detail
+
+
 class _LimitElapsed(Exception):
     """The action's own time limit ran out (and nothing else did)."""
 
@@ -122,6 +135,15 @@ def _clip(raw: bytes, seen: int, redact: tuple[str, ...] = ()) -> tuple[str, boo
     return text[:OUTPUT_CHARS], seen > len(raw) or len(text) > OUTPUT_CHARS
 
 
+def secret_too_short(value: str) -> bool:
+    """True when a secret could not be redacted from output: under MIN_REDACT_CHARS, or a `Scheme token` value whose
+    token alone is (a server may echo only the token). Contract (z26)."""
+    value = value.strip()
+    if len(value) < MIN_REDACT_CHARS:
+        return True
+    return " " in value and len(value.split(None, 1)[1]) < MIN_REDACT_CHARS
+
+
 def _header_forms(value: str) -> tuple[str, ...]:
     """A header value as a server would print it: whole, and without its scheme word (`Bearer <token>`)."""
     forms = {value}
@@ -141,7 +163,11 @@ def _echo_forms(url: str) -> tuple[str, ...]:
         forms.add(str(httpx.URL(url)))
     except httpx.InvalidURL:
         pass  # the call itself will fail on it, as a failed step
-    forms |= {unquote(f) for f in forms}
+    # contract (z26): each path segment and each query value on its own (an echo server prints `args` by itself)
+    forms |= {seg for seg in parts.path.split("/")}
+    for pair in parts.query.split("&"):
+        forms.add(pair.partition("=")[2])
+    forms |= {unquote(f) for f in forms} | {unquote(f.replace("+", " ")) for f in forms}
     return tuple(sorted((f for f in forms if len(f) >= MIN_REDACT_CHARS), key=len, reverse=True))
 
 
@@ -247,6 +273,10 @@ class ActionRunner:
             ok = bool(os.environ.get(var))
             out.append(one(f"header_env_set:{var}", ok, f"environment variable {var} (a header value) is "
                            + ("set" if ok else "not set (or empty)")))
+            if ok and secret_too_short(os.environ[var]):  # the length only, never the value
+                out.append(one(f"secret_too_short:{var}", False,
+                               f"environment variable {var} (a header value) is under {MIN_REDACT_CHARS} characters "
+                               "(or its token part is); a value that short cannot be kept out of the output"))
         return out
 
     def steps(self, verb: str, target: ActionTarget, params: dict) -> list[DriverStep]:
@@ -284,28 +314,46 @@ class ActionRunner:
 
     # ---- confirm (amendment (z14)) ----------------------------------------------------------------
     def _confirm_of(self, target: ActionTarget, params: dict) -> _Confirm | None:
-        c = getattr(target.action, "confirm", None)
-        if c is None:
+        raw = getattr(target.action, "confirm", None)
+        if raw is None:
             return None
         aid = target.action_id
+        fields = {}
+        for name in _CONFIRM_FIELDS:  # a typed read: a missing or misnamed field is a refusal, never an AttributeError
+            got = raw.get(name, _MISSING) if isinstance(raw, Mapping) else getattr(raw, name, _MISSING)
+            if got is _MISSING:
+                raise ActionRefused([f"action {aid} has a confirm without `{name}` "
+                                     f"(it takes {', '.join(_CONFIRM_FIELDS)})"])
+            fields[name] = got
         if self.reader is None:
             raise ActionRefused([f"action {aid} has a confirm, but this runner was given no reader to check it with"])
-        if c.op not in _OPS:
+        if not isinstance(fields["reading"], str) or not fields["reading"]:
+            raise ActionRefused([f"action {aid} has a confirm whose `reading` is not a name"])
+        if fields["op"] not in _OPS:
             raise ActionRefused([f"action {aid} has a confirm with an operator the runner does not know "
                                  f"(it takes {', '.join(_OPS)})"])
-        if isinstance(c.within_s, bool) or not isinstance(c.within_s, (int, float)) or not 0 < c.within_s:
+        within, value = fields["within_s"], fields["value"]
+        if isinstance(within, bool) or not isinstance(within, (int, float)) or not 0 < within:
             raise ActionRefused([f"action {aid} has a confirm whose within_s is not a number above 0"])
-        if isinstance(c.value, bool) or not isinstance(c.value, (int, float)) or not math.isfinite(c.value):
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
             raise ActionRefused([f"action {aid} has a confirm whose value is not a finite number"])
         service = params.get("service") or (target.action.targets[0] if target.action.targets else "")
-        return _Confirm(c.reading.replace("{service}", service), c.op, c.value, c.within_s)
+        return _Confirm(fields["reading"].replace("{service}", service), fields["op"], value, within)
 
     async def _read_once(self, reading: str, token: CancelToken, room_s: float) -> float | None:
         """One read through the reader, watched like an HTTP call: a kill drops it within CONFIRM_STOP_S, a reader
         that never answers is cut at `room_s`. Anything but a finite number (None, an error, a bool) is None."""
+        name = getattr(self.reader, "__name__", None) or type(self.reader).__name__
+
         async def go():
             async with asyncio.timeout(max(room_s, 0.001)):
-                return await self.reader(reading)
+                got = self.reader(reading)
+                if not inspect.isawaitable(got):  # a sync reader would block the loop and cannot be dropped on a kill
+                    if inspect.iscoroutine(got):
+                        got.close()
+                    raise _ReaderBroken("reader_contract", f"the reader {name} is not async: calling it did not give "
+                                                           "something to await (it must be `async def reader(name)`)")
+                return await got
 
         task = asyncio.ensure_future(go())
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # a call left behind never logs "unretrieved"
@@ -313,23 +361,31 @@ class ActionRunner:
             while not task.done():
                 await asyncio.wait({task}, timeout=_HTTP_LOOK_S)
                 token.check()
+            if task.cancelled():  # we did not cancel it (that happens in `finally`) and no kill is asked here
+                token.check()
+                raise _ReaderBroken("step_cancelled_itself", f"the reader {name} was cancelled while no kill was asked")
             try:
                 value = task.result()
+            except _ReaderBroken:
+                raise
             except Exception:  # noqa: BLE001  (a failing reader is "cannot read now"; its text is never kept)
                 return None
-            ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
-            return value if ok else None
+            if value is None:
+                return None
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise _ReaderBroken("reader_contract", f"the reader {name} returned {type(value).__name__}, where "
+                                                       "it must return a number or None")
+            return value if math.isfinite(value) else None
         finally:
             if not task.done():
                 task.cancel()
                 await asyncio.wait({task}, timeout=_HTTP_CANCEL_WAIT_S)  # a reader that ignores this is left behind
 
-    async def _confirm(self, c: _Confirm, token: CancelToken, step_end: float) -> dict:
+    async def _confirm(self, c: _Confirm, token: CancelToken, step_end: float, info: dict) -> dict:
         """Poll until the reading holds, `within_s` passes, or the step's own limit (`step_end`, a monotonic time)
-        passes, whichever comes first. A kill raises Cancelled out of here."""
+        passes, whichever comes first. A kill raises Cancelled out of here. `info` is filled as it goes, so a kill
+        leaves the progress made."""
         end = min(time.monotonic() + c.within_s, step_end)
-        info = {"reading": c.reading, "op": c.op, "value": c.value, "within_s": c.within_s, "met": False, "polls": 0,
-                "last": None}
         while True:
             token.check()
             value = await self._read_once(c.reading, token, end - time.monotonic())
@@ -344,6 +400,29 @@ class ActionRunner:
                 info["limit"] = step_end <= now  # the step's limit ended it, not the confirm's own window
                 return info
             await token.sleep(min(self.confirm_poll_s, end - now))
+
+    async def _finish_confirm(self, aid: str, result: dict, c: _Confirm, token: CancelToken, step_end: float,
+                              started: float, what: str, timeout_s: float) -> dict:
+        """The poll after a call that answered (2xx) or a command that exited 0. Returns the result when the reading
+        held. A failure raises ActionFailed; a kill raises Cancelled that carries the result (the call did answer)."""
+        info = {"reading": c.reading, "op": c.op, "value": c.value, "within_s": c.within_s, "met": False, "polls": 0,
+                "last": None}
+        result["confirm"] = info
+        try:
+            await self._confirm(c, token, step_end, info)
+        except (Cancelled, asyncio.CancelledError):
+            # JobRunner.kill() cancels the token and the task together, so a CancelledError is the usual form
+            result.update(outcome="cancelled_after_call", duration_s=round(self.clock() - started, 3))
+            raise Cancelled(f"{aid}: killed while waiting for {c.reading} to read {c.op} {c.value:g}; {what}, and "
+                            "the step's result is attached", result) from None
+        except _ReaderBroken as exc:
+            result.update(outcome="failed", why=exc.why, reader=getattr(self.reader, "__name__", None)
+                          or type(self.reader).__name__, duration_s=round(self.clock() - started, 3))
+            raise ActionFailed(f"{aid}: {exc.why}: {exc.detail}", result) from None
+        result["duration_s"] = round(self.clock() - started, 3)
+        if info["met"]:
+            return result
+        raise self._unconfirmed(aid, result, info, what, timeout_s)
 
     def _unconfirmed(self, aid: str, result: dict, info: dict, what: str, timeout_s: float) -> ActionFailed:
         limit = info.pop("limit", False)
@@ -416,12 +495,8 @@ class ActionRunner:
                       output=output, truncated=truncated, trust="UNTRUSTED")
         if outcome == "ok":
             if confirm is not None:  # the group is gone; the poll is the rest of this step, inside its limit
-                info = await self._confirm(confirm, token, deadline)
-                if not info["met"]:
-                    result["duration_s"] = round(self.clock() - started, 3)
-                    raise self._unconfirmed(aid, result, info, "the command exited 0", timeout_s)
-                result["confirm"] = info
-                result["duration_s"] = round(self.clock() - started, 3)
+                return await self._finish_confirm(aid, result, confirm, token, deadline, started,
+                                                  "the command exited 0", timeout_s)
             return result
         why = f"timed out after {timeout_s:g} s" if timed_out else f"exit code {code}"
         raise ActionFailed(f"{aid}: {why}", result)
@@ -446,6 +521,9 @@ class ActionRunner:
             value = os.environ.get(var, "")
             if not value:
                 raise failed(f"{aid}: environment variable {var} (a header value) is not set (or empty)")
+            if secret_too_short(value):
+                raise failed(f"{aid}: secret_too_short:{var}: environment variable {var} (a header value) is under "
+                             f"{MIN_REDACT_CHARS} characters, so it could not be kept out of the output; nothing was sent")
             if any(c in value for c in ("\r", "\n", "\x00")):
                 raise failed(f"{aid}: environment variable {var} (a header value) holds a line break or NUL")
             headers[name] = value
@@ -498,11 +576,7 @@ class ActionRunner:
                       output=output, truncated=truncated, trust="UNTRUSTED")
         if ok:
             if confirm is not None:
-                info = await self._confirm(confirm, token, step_end)
-                if not info["met"]:
-                    result["duration_s"] = round(self.clock() - started, 3)
-                    raise self._unconfirmed(aid, result, info, f"the call answered {status}", timeout_s)
-                result["confirm"] = info
-                result["duration_s"] = round(self.clock() - started, 3)
+                return await self._finish_confirm(aid, result, confirm, token, step_end, started,
+                                                  f"the call answered {status}", timeout_s)
             return result
         raise ActionFailed(f"{aid}: the {method} call to {host} answered {status}", result)

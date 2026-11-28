@@ -1094,11 +1094,13 @@ def test_no_redaction_form_is_shorter_than_six_characters():
 
 
 async def test_a_header_value_like_bearer_an_leaves_normal_output_readable(tmp_path, monkeypatch):
-    hdr_env(monkeypatch, auth="Bearer an")
+    """(A header value with a token under 6 characters is now refused outright, see secret_too_short; the value here
+    starts with the same short words and still must not make them vanish from the output.)"""
+    hdr_env(monkeypatch, auth="Bearer an-anything")
     t = make(tmp_path, {"http": HDR})
     res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text="a banana and accept: " + str(dict(r.headers))))), t)
     assert "a banana and accept" in res["output"]  # every "a" is still there
-    assert "Bearer an" not in res["output"] and "<redacted>" in res["output"]  # the whole value is still hidden
+    assert "Bearer an-anything" not in res["output"] and "<redacted>" in res["output"]  # the whole value is still hidden
 
 
 async def test_a_32_character_token_is_redacted_in_all_its_forms(tmp_path, monkeypatch):
@@ -1292,8 +1294,8 @@ async def test_a_reader_that_hangs_is_cut_at_the_limit_not_waited_for(tmp_path):
 
 
 # a reader that cannot read, or fails, is "not true yet", never an exception out of the step
-@pytest.mark.parametrize("script", [[None], [RuntimeError("SECRETREADERERR down")], ["one"], [True], [float("nan")]],
-                         ids=["none", "raises", "not-a-number", "bool", "nan"])
+@pytest.mark.parametrize("script", [[None], [RuntimeError("SECRETREADERERR down")], [float("nan")]],
+                         ids=["none", "raises", "nan"])  # (a string or a bool is a broken reader: see reader_contract)
 async def test_an_unreadable_reading_is_not_true_and_leaks_nothing(tmp_path, script):
     t = http_confirm_target(tmp_path, within_s=0.4)
     with pytest.raises(ActionFailed) as e:
@@ -1386,3 +1388,249 @@ async def test_no_confirm_means_no_reader_call_and_no_confirm_key(tmp_path):
     reader = FakeReader([1])
     res = await run(ActionRunner(http=ok_client(), reader=reader), make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}))
     assert "confirm" not in res and not reader.calls
+
+
+# ======================================================================================================================
+# Round E: MED-1 (z25) Cancelled carries the step result, MED-2 (z26) query and path redaction, LOW-1 step_cancelled_itself,
+#          LOW-2 reader_contract, LOW-3 secret_too_short, LOW-4 confirm fields read without AttributeError
+# ======================================================================================================================
+class Recorder:
+    """Wraps a step's fn so a test can see the exception a job runner would see."""
+
+    def __init__(self, step):
+        self.step, self.exc = step, None
+
+    async def fn(self, token):
+        try:
+            return await self.step.fn(token)
+        except BaseException as e:  # noqa: BLE001
+            self.exc = e
+            raise
+
+
+def test_cancelled_still_builds_with_no_arguments_and_carries_an_optional_result():
+    c = Cancelled()
+    assert c.result is None and str(c) == ""
+    r = {"a": 1}
+    c = Cancelled("text", result=r)
+    assert c.result is r and str(c) == "text"
+    assert isinstance(c, Exception)
+
+
+# MED-1: a kill during the confirm poll after the call answered carries the 200 result
+async def test_a_token_kill_during_the_poll_after_a_200_raises_cancelled_carrying_the_answer(tmp_path):
+    reader = FakeReader([0])
+    t = http_confirm_target(tmp_path, within_s=30)
+    (step,) = ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.1).steps("run_action", t, {})
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))
+    await wait_for(lambda: len(reader.calls) >= 2)
+    token.cancel()
+    with pytest.raises(Cancelled) as e:
+        await task
+    r = e.value.result
+    assert r is not None, "the 200 answer was thrown away"
+    assert r["status"] == 200 and r["outcome"] == "cancelled_after_call" and r["action"] == "act" and r["trust"] == "UNTRUSTED"
+    assert r["output"] == "done" and r["confirm"]["met"] is False and r["confirm"]["polls"] >= 2
+    assert "act" in str(e.value) and "web.up" in str(e.value)
+
+
+async def test_a_job_runner_kill_during_the_poll_also_carries_the_answer(tmp_path):
+    """JobRunner.kill() cancels the task as well as the token, so the exception in flight is a CancelledError: the
+    step turns it into a Cancelled that carries the result."""
+    reader = FakeReader([0])
+    t = http_confirm_target(tmp_path, within_s=30)
+    (step,) = ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.1).steps("run_action", t, {})
+    rec = Recorder(step)
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    from clockbot.opsapi.jobs import Step
+    jr.start("j1", "act", {}, [Step(step.name, rec.fn)])
+    await wait_for(lambda: len(reader.calls) >= 2)
+    await jr.kill()
+    assert jr.results["j1"]["status"] == "cancelled"
+    assert isinstance(rec.exc, Cancelled) and rec.exc.result["status"] == 200
+    assert rec.exc.result["outcome"] == "cancelled_after_call"
+
+
+async def test_a_command_that_exited_zero_and_is_killed_during_the_poll_carries_its_exit_code(tmp_path):
+    reader = FakeReader([0])
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "print('flipped')\n")}), within_s=30)
+    (step,) = ActionRunner(reader=reader, confirm_poll_s=0.1).steps("run_action", t, {})
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))
+    await wait_for(lambda: len(reader.calls) >= 2)
+    token.cancel()
+    with pytest.raises(Cancelled) as e:
+        await task
+    r = e.value.result
+    assert r["exit_code"] == 0 and r["outcome"] == "cancelled_after_call" and r["output"].strip() == "flipped"
+
+
+async def test_a_kill_before_the_call_answers_carries_no_result(tmp_path):
+    step = http_step(tmp_path, hang, timeout_s=60)
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))
+    await asyncio.sleep(0.2)
+    token.cancel()
+    with pytest.raises(Cancelled) as e:
+        await task
+    assert e.value.result is None  # nothing answered yet: there is nothing to record
+
+
+# MED-2: every query value and path segment of 6+ characters of a url_env URL
+ARGS_ECHO = lambda r: json.dumps({"args": dict(r.url.params), "path": r.url.path.split("/")})  # noqa: E731
+
+
+async def test_a_query_value_that_the_server_echoes_by_itself_is_redacted(tmp_path, monkeypatch):
+    monkeypatch.setenv("QS_URL_ENV", "https://hooks.example.com/services/T0AAAA/B0BBBB/PATHSECRET99?token=abcdef123&x=1&key=a%20b%20c%20dd")
+    t = make(tmp_path, {"http": {"method": "POST", "url_env": "QS_URL_ENV"}})
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=ARGS_ECHO(r)))), t)
+    out = res["output"]
+    for secret in ("abcdef123", "PATHSECRET99", "T0AAAA", "B0BBBB", "a b c dd", "services"):
+        assert secret not in out, f"{secret} leaked: {out}"
+    assert "<redacted>" in out and '"x": "1"' in out  # a 1-character value is not a credible secret and stays
+    with pytest.raises(ActionFailed) as e:  # the same on a failing call
+        await run(ActionRunner(http=client(lambda r: httpx.Response(500, text=ARGS_ECHO(r)))), t)
+    assert "abcdef123" not in e.value.result["output"] and "PATHSECRET99" not in e.value.result["output"]
+
+
+def test_echo_forms_hold_every_query_value_and_path_segment_of_six_or_more_characters():
+    from clockbot.actions.run import _echo_forms
+    forms = set(_echo_forms("https://h.example.com/a/segment-one/xy/Zz9q8w7e?tok=abcdef123&a=12345&b=%7Ebcdefg&empty="))
+    assert {"abcdef123", "segment-one", "Zz9q8w7e", "~bcdefg", "%7Ebcdefg"} <= forms
+    assert not {"12345", "xy", "a", "tok"} & forms  # under 6 characters, or a key: not a form
+    assert all(len(f) >= 6 for f in forms)
+
+
+async def test_a_short_part_of_the_url_is_left_alone(tmp_path, monkeypatch):
+    monkeypatch.setenv("QS2_URL_ENV", "https://hooks.example.com/ab?k=12345")
+    t = make(tmp_path, {"http": {"method": "POST", "url_env": "QS2_URL_ENV"}})
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text="k=12345 ab"))), t)
+    assert res["output"] == "k=12345 ab"  # SAFETY line: a part under 6 characters is not redacted
+
+
+# LOW-1: a reader that cancels itself with no kill asked is a failed step
+async def test_a_reader_that_raises_cancelled_error_by_itself_fails_the_step(tmp_path):
+    t = http_confirm_target(tmp_path, within_s=5)
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=ok_client(), reader=FakeReader([asyncio.CancelledError()]), confirm_poll_s=0.05), t)
+    r = e.value.result
+    assert r["why"] == "step_cancelled_itself" and r["outcome"] == "failed" and r["status"] == 200
+    assert "step_cancelled_itself" in str(e.value) and "act" in str(e.value)
+
+
+async def test_that_reader_ends_a_job_failed_not_cancelled(tmp_path):
+    t = http_confirm_target(tmp_path, within_s=5)
+    (step,) = ActionRunner(http=ok_client(), reader=FakeReader([asyncio.CancelledError()])).steps("run_action", t, {})
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    await jr.start("j1", "act", {}, [step])
+    assert jr.results["j1"]["status"] == "failed" and "step_cancelled_itself" in jr.results["j1"]["error"]
+
+
+# LOW-2: a reader that breaks its contract is named, the reading is not blamed
+class SyncReader:
+    def __call__(self, reading):
+        return 1
+
+
+async def not_a_number_reader(reading):
+    return "1"
+
+
+async def reading_object_reader(reading):
+    return _types.SimpleNamespace(state="ok", value=1)
+
+
+async def bool_reader(reading):
+    return True
+
+
+@pytest.mark.parametrize("reader", [SyncReader(), not_a_number_reader, reading_object_reader, bool_reader,
+                                    lambda reading: 1],
+                         ids=["sync-callable", "string", "reading-object", "bool", "sync-lambda"])
+async def test_a_reader_that_breaks_its_contract_fails_with_reader_contract_naming_the_reader(tmp_path, reader):
+    t = http_confirm_target(tmp_path, reading="web.up", within_s=5)
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.05), t)
+    msg, r = str(e.value), e.value.result
+    assert "reader_contract" in msg and r["why"] == "reader_contract" and r["outcome"] == "failed" and r["status"] == 200
+    assert "never read" not in msg  # not blamed on the reading
+    assert r["reader"] in msg and r["reader"] in ("SyncReader", "not_a_number_reader", "reading_object_reader", "bool_reader",
+                                                  "<lambda>")
+    assert time.monotonic() - t0 < 2.0  # fails on the first read, does not wait out the window
+    assert "web.up" not in msg or "reader" in msg
+
+
+async def test_a_good_reader_and_one_that_says_none_or_raises_are_not_contract_failures(tmp_path):
+    async def good(reading):
+        return 1
+    res = await run(ActionRunner(http=ok_client(), reader=good), http_confirm_target(tmp_path, within_s=2))
+    assert res["confirm"]["met"] is True
+    for script in ([None], [RuntimeError("x")], [float("nan")]):
+        with pytest.raises(ActionFailed) as e:
+            await run(ActionRunner(http=ok_client(), reader=FakeReader(script), confirm_poll_s=0.05),
+                      http_confirm_target(tmp_path, within_s=0.3))
+        assert "never read" in str(e.value) and "why" not in e.value.result
+
+
+# LOW-3: a secret that is too short to redact refuses the action
+async def test_check_refuses_an_action_whose_header_value_is_under_six_characters(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOOK_KEY_ENV", "48151")  # a 5-character PIN
+    monkeypatch.setenv("HOOK_AUTH_ENV", "Bearer longenough-token")
+    cs = await ActionRunner().check(make(tmp_path, {"http": HDR}))
+    short = [c for c in cs if c.name == "secret_too_short:HOOK_KEY_ENV"]
+    assert len(short) == 1 and short[0].state == NOT_MET
+    assert "HOOK_KEY_ENV" in short[0].detail and "48151" not in repr(cs)
+    assert not [c for c in cs if c.name.startswith("secret_too_short") and "AUTH" in c.name]
+    monkeypatch.setenv("HOOK_KEY_ENV", "123456")  # 6 characters: the minimum, allowed
+    cs = await ActionRunner().check(make(tmp_path, {"http": HDR}))
+    assert not [c for c in cs if c.name.startswith("secret_too_short")] and all(c.state == MET for c in cs)
+
+
+async def test_check_also_refuses_a_short_token_after_a_scheme_word(tmp_path, monkeypatch):
+    hdr_env(monkeypatch, auth="Bearer k9Q2z")  # the whole value is 12 characters, the token itself 5
+    cs = await ActionRunner().check(make(tmp_path, {"http": HDR}))
+    assert [c.name for c in cs if c.name.startswith("secret_too_short")] == ["secret_too_short:HOOK_AUTH_ENV"]
+    assert "k9Q2z" not in repr(cs)
+
+
+async def test_a_short_header_value_is_a_failed_step_at_run_time_and_nothing_is_sent(tmp_path, monkeypatch):
+    hdr_env(monkeypatch, key="48151")
+    calls: list[httpx.Request] = []
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=str(dict(r.headers))), calls)),
+                  make(tmp_path, {"http": HDR}))
+    assert "secret_too_short:HOOK_KEY_ENV" in str(e.value) and "48151" not in str(e.value) + repr(e.value.result)
+    assert not calls
+
+
+# LOW-4: confirm fields are read without AttributeError
+@pytest.mark.parametrize("fields, named", [
+    ({"reading": "web.up", "op": "==", "value": 1}, "within_s"),
+    ({"reading": "web.up", "op": "==", "value": 1, "within": 3}, "within_s"),
+    ({"reading": "web.up", "oper": "==", "value": 1, "within_s": 3}, "op"),
+    ({"op": "==", "value": 1, "within_s": 3}, "reading"),
+    ({"reading": "web.up", "op": "==", "within_s": 3}, "value"),
+    ({}, "reading"),
+])
+def test_a_confirm_with_a_missing_or_misnamed_field_is_a_refusal_never_an_attribute_error(tmp_path, fields, named):
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
+    for shape in (_types.SimpleNamespace(**fields), dict(fields)):
+        bad = ActionTarget("act", t.action.model_copy(update={"confirm": shape}))
+        with pytest.raises(ActionRefused) as e:
+            ActionRunner(reader=FakeReader([1])).steps("run_action", bad, {})
+        assert "act" in str(e.value) and "confirm" in str(e.value) and named in str(e.value)
+
+
+def test_a_confirm_reading_that_is_not_a_string_is_refused(tmp_path):
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}), reading=7)
+    with pytest.raises(ActionRefused) as e:
+        ActionRunner(reader=FakeReader([1])).steps("run_action", t, {})
+    assert "reading" in str(e.value)
+
+
+def test_a_confirm_given_as_a_mapping_works_like_an_object(tmp_path):
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
+    as_dict = ActionTarget("act", t.action.model_copy(update={"confirm": {"reading": "web.up", "op": "==", "value": 1, "within_s": 2}}))
+    assert ActionRunner(reader=FakeReader([1])).steps("run_action", as_dict, {})

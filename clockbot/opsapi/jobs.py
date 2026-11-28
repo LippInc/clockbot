@@ -23,7 +23,12 @@ from .telemetry import SourceError, Telemetry, rotated_files
 
 
 class Cancelled(Exception):
-    pass
+    """A kill ended the step. `result` is the step's result when the step had already got an answer (a call that
+    answered, a command that exited) before the kill; the job runner records it. None = nothing to record."""
+
+    def __init__(self, text: str = "", result: dict | None = None):
+        super().__init__(text)
+        self.result = result
 
 
 class StepFailed(Exception):
