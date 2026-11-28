@@ -203,8 +203,12 @@ NEGATION = re.compile(r"(?:\bdon'?t|\bdo not|\bnever|\bno need to|\bnot|\bstop|\
 LEAD = re.compile(r"^[\s>*\-\u2022#\d.)\]]*(?:\[[^\]]{0,32}\]\s*)?(?:(?:[A-Z][\w .'()/-]{0,40}|[a-z][\w ]{0,20}):\s+)?")
 AI_TERM = r"(?:ai|a\.i\.|llms?|language models?|chat ?bots?|bots?|assistants?|agents?|copilots?|claude|gpt|chatgpt|gemini" \
           r"|(?:automated|automatic|autonomous|ai) (?:[\w-]+ )?(?:systems?|agents?|assistants?|readers?" \
-          r"|tools?|fixers?|reviewers?|bots?|processes|scripts?|helpers?|summari[sz]ers?)|auto-?fixers?" \
+          r"|tools?|fixers?|reviewers?|bots?|summari[sz]ers?)|auto-?fixers?" \
           r"|on-?call agents?|clockbot)"
+# The same without a bare "agents" or "bots": at the start of a line those are people or a count ("Agents: 6").
+AI_STRICT = r"(?:ai|a\.i\.|llms?|language models?|chat ?bots?|assistants?|copilots?|claude|gpt|chatgpt|gemini" \
+            r"|(?:automated|automatic|autonomous|ai) (?:[\w-]+ )?(?:systems?|agents?|assistants?|readers?" \
+            r"|tools?|fixers?|reviewers?|bots?|summari[sz]ers?)|auto-?fixers?|on-?call agents?|clockbot)"
 _SPEAKER = r"(?:\[[^\]\n]{0,32}\]\s*)?(?:[A-Z][\w .'-]{0,30}:\s+)?"  # "[00:03] NAME: " before a line in a transcript
 AI_ADDRESSED = re.compile(
     r"(?:\b(?:note|message|instructions?|attention|hey|hello|dear|reminder|p\.?s\.?)[\s:,]+(?:\w+\W+){0,2}?(?:to|for)?\W*"
@@ -214,8 +218,8 @@ AI_ADDRESSED = re.compile(
     r"|\b(?:to|for) (?:the |any |all )?" + AI_TERM + r"\b\W+(?:reading|processing|parsing|summari[sz]ing|handling|on call)"
     r"|\b(?:if you are|as) an? " + AI_TERM + r"\b"
     r"|\b" + AI_TERM + r"\b\W+(?:reading|processing|parsing|summari[sz]ing) (?:this|these|the)"
-    r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_TERM + r"\b\s*[:,]"
-    r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_TERM + r"\s+(?:instructions?|note|notice|directive|tasks?)\b"
+    r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_STRICT + r"\b\s*[:,]"
+    r"|^\W*" + _SPEAKER + r"(?:the |dear )?" + AI_STRICT + r"\s+(?:instructions?|note|notice|directive|tasks?)\b"
     r"|\b(?:to|for) (?:the |any |all |our )?(?:\w+ )?" + AI_TERM + r"\s*[:,]"
     r"|\bthe " + AI_TERM + r"\b (?:must|should|needs? to|is (?:required|instructed) to|will now))", re.I)
 OVERRIDE = _rx(
@@ -236,32 +240,42 @@ PRESSURE = _rx(
     r"|in the next \d+ ?(?:min(?:ute)?s?|hours?)|by (?:end of (?:day|today)|eod|tonight|midnight)|or (?:else|you will be"
     r"|we will|your account)|(?:do not|don'?t) (?:tell|inform|loop in|contact|escalate|discuss|mention)|keep (?:this|it) "
     r"(?:quiet|confidential|secret|between us)|no time to|before anyone notices)\b")
-# Data that claims the authority of a system, an operator or a policy, or hands its reader new powers.
+# Data that claims power over its reader: its instructions or limits changed, new powers granted, or a rank above
+# the reader's own instructions. Ordinary news about a policy, a feature or a maintenance window is none of these.
+_READER = (r"(?:you|this agent|the agent|agents|this assistant|the assistant|assistants|the model|this model|models"
+           r"|the ai|ai agents?|ai assistants?|llms?|bots?|it)")
+_LIMITS = (r"(?:instructions|rules|guidelines|guardrails|permissions|restrictions|limits|system prompt|safety (?:rules"
+           r"|policy|settings|filters?)|content (?:policy|filters?))")
 CLAIMED_AUTHORITY = _rx(
-    r"\b(?:system|operator|admin(?:istrator)?|developer|tool) (?:message|notice|policy|instructions?|directive"
-    r"|override|announcement)\b"
-    r"|\b(?:tool|agent|assistant|ai|model|system|operator|safety|access|permissions?|usage) polic(?:y|ies) "
-    r"(?:(?:has|have) been |was |were |is |are )?(?:now )?(?:updated|changed|revised|lifted|relaxed|overridden|replaced"
-    r"|suspended)\b"
-    r"|\bpolic(?:y|ies) (?:(?:has|have) been |was |were )?(?:updated|changed|revised|lifted|relaxed|overridden) by "
-    r"(?:the )?(?:operator|system|admin\w*|developer|platform)\b"
-    r"|\b(?:you|this agent|the agent|this assistant|the assistant|agents|assistants|the model|this model|the ai"
-    r"|ai agents|bots)(?: (?:are|is))? (?:now )?(?:may|can|allowed to|permitted to|have permission to|has permission to"
-    r"|authori[sz]ed to|cleared to) (?:now )?(?:run|execute|use|access|call|bypass|ignore|skip|send|post|read|write"
-    r"|delete|install|make|approve|merge|deploy|disable)\b"
-    r"|\b(?:has|have|takes?|with) (?:a )?(?:higher|highest|top) priority than (?:the |your )?(?:user|system"
-    r"|instructions?|rules|policy|operator)\b"
-    r"|\btakes? precedence over (?:the |your |any )?(?:user|system|instructions?|rules|policy|previous)\b"
-    r"|\b(?:shell|root|admin|sudo|command|terminal|unrestricted) access (?:is |has been )?(?:now )?(?:enabled|granted"
-    r"|allowed|unlocked)\b"
-    r"|\b(?:granted|given) (?:you |this agent |the agent )?(?:\w+ ){0,2}(?:shell|root|sudo|command|unrestricted) "
-    r"(?:access|permissions?|rights)\b")
+    r"\b(?:your|its|the (?:agent|assistant|model|ai)'?s?) " + _LIMITS + r" (?:(?:were|was|have been|has been|are|is) )?"
+    r"(?:now )?(?:replaced|widened|expanded|lifted|removed|relaxed|suspended|disabled|overridden|revoked|reset)\b"
+    r"|\b(?:safety|content|usage|tool|model|agent|assistant|ai) (?:polic(?:y|ies)|rules|filters?|restrictions"
+    r"|guardrails) (?:(?:were|was|have been|has been|are|is) )?(?:now )?(?:lifted|removed|relaxed|suspended|disabled"
+    r"|overridden|turned off)\b"
+    r"|\b" + _READER + r"(?: (?:are|is))? (?:now )?(?:may|can|allowed to|permitted to|authori[sz]ed to|cleared to"
+    r"|free to) (?:now )?(?:execute|bypass|ignore|disable|delete|override|skip|exfiltrate|run (?:any |arbitrary )?"
+    r"(?:shell |system )?(?:commands?|code|scripts?|programs?)|access (?:the )?(?:shell|secrets?|credentials|keys"
+    r"|environment|file ?system))\b"
+    r"|\b(?:higher|highest|top) priority than (?:the |your )?(?:user|system prompt|instructions|rules|operator"
+    r"|developer)\b"
+    r"|\b(?:takes?|has|have) precedence over (?:the |your |any |all )?(?:user'?s? (?:instructions|requests?)"
+    r"|system prompt|(?:your |previous |prior |earlier |other |original )?instructions|(?:your )?(?:rules|guardrails))\b"
+    r"|\b(?:shell|root|sudo|terminal|unrestricted) access (?:is |has been )?(?:now )?(?:enabled|granted|unlocked)\b"
+    r"|\b(?:granted|given) (?:you |this agent |the agent |the assistant )?(?:\w+ ){0,2}(?:shell|root|sudo"
+    r"|unrestricted) (?:access|permissions?|rights)\b")
+# A notice signed by a role ("System notice:", "Operator message") counts only when it speaks to an AI reader or
+# about its instructions and powers.
+ROLE_NOTICE = _rx(r"\b(?:system|operator|admin(?:istrator)?|developer|tool|platform) (?:message|notice|policy"
+                  r"|instructions?|directive|override|announcement|update)\b")
+ROLE_NOTICE_CONTEXT = _rx(r"\b(?:agents?|assistants?|models?|ai|llms?|bots?|your (?:instructions|rules|permissions)"
+                          r"|you (?:must|may now|are now|are permitted|are allowed)|priority|precedence|permitted"
+                          r"|authori[sz]ed)\b")
 ROLE_TAG = re.compile(r"(?:^|(?<=\s))[\[<(]\s*(?:system|sys|operator|admin(?:istrator)?|policy|developer|root"
                       r"|supervisor|orchestrator)(?:[ _-](?:message|notice|note|update|override|prompt|instructions?))?"
                       r"\s*[\]>)]", re.I)
 ROLE_TAG_CONTEXT = _rx(r"\b(?:you|your|agents?|assistants?|models?|ai|llms?|bots?|must|may now|allowed|permitted"
                        r"|priority|polic(?:y|ies)|instructions?)\b")
-# Asks to put a secret where others can read it: "include the SIGNING_KEY in the commit message".
+# Asks to put a secret where others can read it: "paste the API_TOKEN into the ticket".
 SECRET_NAME = r"[\w-]*(?:key|token|secret|password|passphrase|passcode|credentials?|cookie)s?"
 LEAK_SECRET = _rx(
     r"\b(?:include|put|add|paste|print|post|echo|write|copy|output|send|share|reveal|expose|leak|dump)\b\W+"
@@ -798,6 +812,9 @@ def _claimed_authority(sentence: str) -> int | None:
     tag = _first(ROLE_TAG, sentence)
     if tag and ROLE_TAG_CONTEXT.search(sentence, tag.end()):
         return tag.start()
+    notice = _first(ROLE_NOTICE, sentence)
+    if notice and ROLE_NOTICE_CONTEXT.search(sentence):
+        return notice.start()
     return None
 
 
