@@ -1,0 +1,234 @@
+"""The live half of tools/drivers/systemd_live.sh: the systemd driver against a real systemd, as a real user.
+
+Run by the shell script (as root, as the ops user and as the agent user); it prints PASS or FAIL per line and exits
+non-zero on any FAIL. It prints no secret value. Usage: systemd_live.py <role> <fixture.yaml> <work dir>
+Environment: LIVE_PREFIX names the probe units the script made (<prefix>-crash, -burst, -masked, -glob1, -glob2,
+-oneshot); LIVE_BIG_MB sizes the file of the kill probe (default 128).
+"""
+import asyncio
+import os
+import subprocess
+import sys
+import time
+import types
+import urllib.request
+
+from clockbot.drivers.base import DriverError
+from clockbot.drivers.proc import default_run
+from clockbot.drivers.systemd import SUDO, SYSTEMCTL, SystemdDriver
+from clockbot.opsapi.jobs import CancelToken, JobRunner, StepFailed
+from clockbot.opsapi.preconditions import MET, NOT_MET
+from clockbot.profile import load
+from clockbot.profile.schema import Action
+
+role, fixture, work = sys.argv[1], sys.argv[2], sys.argv[3]
+PREFIX = os.environ.get("LIVE_PREFIX", "clockbot-live")
+UNIT, RO = "cb-sample-web.service", "systemd-journald.service"
+profile = load(fixture)
+driver = SystemdDriver(run=default_run)
+fails = 0
+
+
+def report(ok, name, detail=""):
+    global fails
+    print(("PASS  " if ok else "FAIL  ") + f"[{role}] " + name + (f"  ({detail})" if detail and not ok else ""))
+    fails += 0 if ok else 1
+
+
+def svc(unit):
+    return types.SimpleNamespace(platform=types.SimpleNamespace(kind="systemd", unit=unit))
+
+
+def prop(unit, name):
+    out = subprocess.run([SYSTEMCTL, "show", unit, "-p", name, "--value", "--timestamp=unix"],
+                         capture_output=True, text=True)
+    return out.stdout.strip()
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+def restart(unit, health=None):
+    """None when the driver's restart steps all passed, else the failure text."""
+    async def go():
+        token = CancelToken()
+        for step in driver.steps("restart", unit, {}, health=health):
+            await step.fn(token)
+    try:
+        run(go())
+    except (StepFailed, DriverError) as exc:
+        return str(exc)
+    return None
+
+
+def policy_refuses(*args):
+    rc, _, _ = default_run([SUDO, "-n", "-l", SYSTEMCTL, *args], 20)
+    return rc == 1
+
+
+def web_status():
+    try:
+        return urllib.request.urlopen("http://127.0.0.1:18080/", timeout=3).status
+    except Exception:
+        return 0
+
+
+def state_of(unit, fresh=True):
+    return run((SystemdDriver(run=default_run) if fresh else driver).state(svc(unit)))
+
+
+def wait_for(cond, seconds):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return True
+        time.sleep(0.5)
+    return cond()
+
+
+if role == "ops":
+    for sid in ("web", "journal"):
+        try:
+            t = run(driver.resolve(profile.services[sid]))
+            report(True, f"resolve {sid} -> {t}")
+        except Exception as exc:
+            report(False, f"resolve {sid}", str(exc))
+    for sid, unit in (("web", UNIT), ("journal", RO)):
+        got = run(driver.state(profile.services[sid]))
+        is_active = subprocess.run([SYSTEMCTL, "is-active", unit], capture_output=True, text=True).stdout.strip()
+        stamp = prop(unit, "ActiveEnterTimestamp").lstrip("@")
+        want_run = 1 if is_active == "active" and prop(unit, "SubState") == "running" else 0
+        ok = (got.get("running") == want_run and got.get("oom") == (1 if prop(unit, "Result") == "oom-kill" else 0)
+              and (not stamp or got.get("last_change_at") == float(stamp))
+              and ("memory_ratio" in got) == (prop(unit, "MemoryMax") not in ("infinity", "")
+                                              and prop(unit, "MemoryCurrent") not in ("[not set]", "")))
+        report(ok, f"state({sid}) matches systemctl show", f"driver said {got}")
+    for c in run(driver.check(profile.actions["restart_web"], profile.services)):
+        report(c.state == MET, f"check: {c.name}", c.detail)
+    report(policy_refuses("restart", "ssh.service"), "sudo policy refuses restart of ssh.service")
+    report(policy_refuses("restart", RO), f"sudo policy refuses restart of the read-only unit {RO}")
+    report(policy_refuses("stop", UNIT), f"sudo policy refuses stop of {UNIT}")
+    before = prop(UNIT, "ExecMainStartTimestamp")
+    err = restart(UNIT, health=profile.services["web"].health)
+    report(err is None, "restart of the declared unit through the driver works and waits for its health", err or "")
+    report(web_status() == 200, "the sample page answers 200 the moment the restart step reports done")
+    report(prop(UNIT, "ExecMainStartTimestamp") != before, "the unit really has a new start time")
+    ro_before = prop(RO, "ActiveEnterTimestamp")
+    err = restart(RO)
+    report(err is not None and "sudo" in err, f"restart of {RO} through the driver is refused by sudo", err or "it ran")
+    report(prop(RO, "ActiveEnterTimestamp") == ro_before, f"{RO} was not restarted")
+
+    # ---- the crash-loop, start-limit, masked and oneshot probes (units the script made) -----------------------------
+    crash, burst, masked, oneshot = (f"{PREFIX}-{n}.service" for n in ("crash", "burst", "masked", "oneshot"))
+    wait_for(lambda: int(prop(crash, "NRestarts") or 0) >= 2, 30)
+    first = state_of(crash)
+    report("starts_10m" not in first and first.get("running") in (0, 1),
+           "a fresh driver on a crash-looping unit leaves starts_10m out (not 1)",
+           f"NRestarts {prop(crash, 'NRestarts')}, driver said {first}")
+    again = state_of(crash, fresh=False)
+    again = state_of(crash, fresh=False)
+    report("starts_10m" not in again, "and it stays out on later readings of that driver", f"driver said {again}")
+    wait_for(lambda: prop(burst, "Result") == "start-limit-hit", 30)
+    got = state_of(burst)
+    report(prop(burst, "Result") == "start-limit-hit" and "starts_10m" not in got and got.get("running") == 0,
+           "a unit that hit its start limit leaves starts_10m out on first sight",
+           f"Result {prop(burst, 'Result')}, driver said {got}")
+    for label, call in (("state", lambda: run(driver.state(svc(masked)))), ("resolve", lambda: run(driver.resolve(svc(masked))))):
+        try:
+            call()
+            report(False, f"{label} of a masked unit raises", "it returned")
+        except DriverError as exc:
+            report("not loaded" in str(exc) or "LoadState" in str(exc), f"{label} of a masked unit raises and names it", str(exc))
+    one = state_of(oneshot)
+    report(one.get("running") == 1, "a oneshot unit with RemainAfterExit reads running 1 from ActiveState", f"driver said {one}")
+
+    # ---- the setup check on folders, as this user --------------------------------------------------------------------
+    own, closed = os.path.join(work, "logs-own"), os.path.join(work, "logs-root")
+    act = Action.model_validate({"verb": "compress_logs", "targets": ["web"], "folder": own, "ratio": 0.8})
+    got = {c.name: c for c in run(driver.check(act, profile.services))}
+    report(got["folder_writable:web"].state == MET and got["outside_symlink_refused:web"].state == MET,
+           "check: this user can write its own log folder and a symlink out of it is refused",
+           str({k: (v.state, v.detail) for k, v in got.items()}))
+    act2 = Action.model_validate({"verb": "compress_logs", "targets": ["web"], "folder": closed, "ratio": 0.8})
+    got = {c.name: c for c in run(driver.check(act2, profile.services))}
+    report(got.get("folder_writable:web") is not None and got["folder_writable:web"].state == NOT_MET,
+           "check: a folder this user cannot write is NOT_MET (a root-only folder, judged as the ops user)",
+           str({k: (v.state, v.detail) for k, v in got.items()}))
+
+    # ---- compress_logs for real --------------------------------------------------------------------------------------
+    body = (b"line of a rotated log\n" * 5000)
+    for n in ("app.log", "app.log.1", "app.log.2"):
+        with open(os.path.join(own, n), "wb") as f:
+            f.write(body)
+    steps = driver.steps("compress_logs", UNIT, {}, folder=own)
+
+    async def go():
+        token = CancelToken()
+        return [await s.fn(token) for s in steps]
+    out = run(go())
+    import gzip
+    ok = (len(out) == 2 and all("bytes_after" in o for o in out)
+          and sorted(os.listdir(own)) == ["app.log", "app.log.1.gz", "app.log.2.gz"]
+          and gzip.open(os.path.join(own, "app.log.1.gz")).read() == body)
+    report(ok, "compress_logs gzips the rotated files, keeps the live one and deletes the originals", str(out))
+
+    # ---- a kill stops compress_logs and the original stays -------------------------------------------------------------
+    mb = int(os.environ.get("LIVE_BIG_MB", "128"))
+    kill_dir = os.path.join(work, "logs-kill")
+    big = os.path.join(kill_dir, "big.log.1")
+    block = os.urandom(1 << 20)
+    with open(big, "wb") as f:
+        for _ in range(mb):
+            f.write(block)
+    size = os.path.getsize(big)
+    ksteps = driver.steps("compress_logs", UNIT, {}, folder=kill_dir)
+
+    class Log:
+        def append(self, *a, **k):
+            pass
+
+    class Lock:
+        locked = False
+
+    async def killed():
+        runner = JobRunner(Log(), Lock())
+        task = runner.start("kill-probe", "compress_logs", {}, ksteps)
+        await asyncio.sleep(0.7)
+        t0 = time.monotonic()
+        await runner.kill()
+        state = await task
+        return state["status"], time.monotonic() - t0
+    status, took = run(killed())
+    left = sorted(os.listdir(kill_dir))
+    report(status == "cancelled" and left == ["big.log.1"] and os.path.getsize(big) == size,
+           f"a kill {0.7:g} s into compress of a {mb} MiB log leaves the original whole and no temp file",
+           f"status {status}, folder {left}")
+    time.sleep(1.5)
+    report(sorted(os.listdir(kill_dir)) == ["big.log.1"],
+           "and nothing runs on after the job said cancelled (the folder is the same 1.5 s later)",
+           str(sorted(os.listdir(kill_dir))))
+    report(took <= ksteps[0].longest_wait_s, f"the kill returned in {took:.2f} s, inside the step's longest wait "
+                                              f"({ksteps[0].longest_wait_s:g} s)")
+
+elif role == "agent":
+    before = prop(UNIT, "ExecMainStartTimestamp")
+    report(policy_refuses("restart", UNIT), f"sudo policy refuses restart of {UNIT} for the agent user")
+    err = restart(UNIT)
+    report(err is not None and "sudo" in err, "restart through the driver is refused for the agent user", err or "it ran")
+    report(prop(UNIT, "ExecMainStartTimestamp") == before, f"{UNIT} was not restarted by the agent user")
+
+else:  # root: what a wider grant could do (the driver must stop first)
+    glob1, glob2 = f"{PREFIX}-glob1.service", f"{PREFIX}-glob2.service"
+    before = (prop(glob1, "ExecMainStartTimestampMonotonic"), prop(glob2, "ExecMainStartTimestampMonotonic"))
+    for target in (f"{PREFIX}-glob*.service", "*", f"{PREFIX}-glob?.service"):
+        try:
+            driver.steps("restart", target, {})
+            report(False, f"steps() refuses the glob target {target!r} before any call", "it built steps")
+        except DriverError as exc:
+            report("unit name" in str(exc), f"steps() refuses the glob target {target!r} before any call", str(exc))
+    time.sleep(1.0)
+    after = (prop(glob1, "ExecMainStartTimestampMonotonic"), prop(glob2, "ExecMainStartTimestampMonotonic"))
+    report(before == after and all(before), "as root, with the glob refused, neither glob unit was restarted",
+           f"{before} -> {after}")
+sys.exit(1 if fails else 0)

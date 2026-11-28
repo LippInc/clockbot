@@ -1,22 +1,33 @@
 #!/usr/bin/env bash
-# Live check of the systemd driver and its generated sudoers line. Run as root INSIDE the test bed only
-# (WSL distro "clockbot-bed", provisioned by tools/hostbed/provision.sh):
-#   wsl.exe -d clockbot-bed -u root -- bash /mnt/c/<repo>/tools/drivers/systemd_live.sh
-# Prints PASS or FAIL per line; exits non-zero on any FAIL. It prints no secret value.
+# Live check of the systemd driver and its generated sudoers line, on any Linux host that runs systemd and has the
+# test bed provisioned (tools/hostbed/provision.sh: users cbops, cbagent, cbsample and cb-sample-web.service).
+# Run as root, on a test machine only (it installs a sudoers file for the length of the run and makes five small
+# probe units named <prefix>-*):
+#   LIVE_PREFIX=mytest CLOCKBOT_LIVE_PY=/path/to/python bash tools/drivers/systemd_live.sh
+# Prints PASS or FAIL per line; the last line is `systemd_live: ALL PASS` or `systemd_live: <n> FAIL`; the exit code is
+# non-zero on any FAIL (2 when it could not start). It prints no secret value.
 #
 # What it does: renders the sudoers file for tests/drivers/fixtures/systemd-two.yaml, installs it through
-# `visudo -cf` as /etc/sudoers.d/clockbot-live (removed on exit), then drives the unit through the driver
-# as cbops (restart works; ssh.service and the read-only unit are refused; state() matches systemctl)
-# and as cbagent (the restart is refused). Last it removes the live file and runs tools/hostbed/check.sh.
+# `visudo -cf` as /etc/sudoers.d/<prefix>-live (removed on exit), then drives the units through the driver as cbops
+# (restart works and waits for the page; ssh.service and the read-only unit are refused; state() matches systemctl;
+# a crash-looping unit, one that hit its start limit, a masked unit and a oneshot unit read as they must; the folder
+# check and compress_logs run for real, and a kill stops a big compress with the original whole), as cbagent (the
+# restart is refused) and as root (a glob target is refused before any call). Last it removes its units and its
+# sudoers file and runs tools/hostbed/check.sh.
 #
-# Python: the driver needs pydantic, PyYAML and httpx. Set CLOCKBOT_LIVE_PY to a python that has them, or
-# the script builds a venv in /opt/clockbot-live-venv from the pinned lines of requirements.txt (needs
-# network the first time only).
+# The repo must be readable by cbops (the python runs as cbops): not under /root. Python needs pydantic, PyYAML and
+# httpx: set CLOCKBOT_LIVE_PY to a python that has them and that cbops can run, or the script builds a venv in
+# /opt/clockbot-live-venv from the pinned lines of requirements.txt (needs network the first time only).
+# LIVE_PREFIX (default clockbot-live) names the probe units and the sudoers file; LIVE_BIG_MB (default 128) sizes the
+# file of the kill probe.
 
 REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 FIXTURE=$REPO/tests/drivers/fixtures/systemd-two.yaml
-LIVE=/etc/sudoers.d/clockbot-live
-STAGE=/etc/sudoers.d/.clockbot-live.new
+LIVE_PY_FILE=$REPO/tools/drivers/systemd_live.py
+PREFIX=${LIVE_PREFIX:-clockbot-live}
+LIVE=/etc/sudoers.d/$PREFIX-live
+STAGE=/etc/sudoers.d/.$PREFIX-live.new
+UNIT_DIR=/etc/systemd/system
 VENV=/opt/clockbot-live-venv
 CHECK_SH=${HOSTBED_CHECK:-$REPO/tools/hostbed/check.sh}
 
@@ -24,13 +35,17 @@ fails=0
 pass() { echo "PASS  $1"; }
 fail() { echo "FAIL  $1${2:+  ($2)}"; fails=$((fails + 1)); }
 
-# ---- guards: the bed only -------------------------------------------------------------------------
+# ---- guards: root, systemd, the bed's users and unit, a repo cbops can read ----------------------------------------------
 if [ "$(id -u)" -ne 0 ]; then
     echo "systemd_live.sh must run as root" >&2
     exit 2
 fi
-if [ "${WSL_DISTRO_NAME:-}" != "clockbot-bed" ]; then
-    echo "systemd_live.sh runs only inside the WSL distro clockbot-bed (WSL_DISTRO_NAME is '${WSL_DISTRO_NAME:-}')" >&2
+if ! echo "$PREFIX" | grep -Eq '^[a-z][a-z0-9-]{1,30}$'; then
+    echo "LIVE_PREFIX must be lower-case letters, digits and '-' (2 to 31 characters)" >&2
+    exit 2
+fi
+if [ ! -d /run/systemd/system ]; then
+    echo "this host is not running systemd (no /run/systemd/system)" >&2
     exit 2
 fi
 for u in cbops cbagent; do
@@ -38,16 +53,32 @@ for u in cbops cbagent; do
 done
 systemctl cat cb-sample-web.service >/dev/null 2>&1 || { echo "cb-sample-web.service is missing: run tools/hostbed/provision.sh first" >&2; exit 2; }
 [ -f "$FIXTURE" ] || { echo "missing $FIXTURE" >&2; exit 2; }
+if ! runuser -u cbops -- test -r "$LIVE_PY_FILE" || ! runuser -u cbops -- test -r "$REPO/clockbot/__init__.py"; then
+    echo "the user cbops cannot read $REPO: copy the repo to a folder it can read (for example /srv/<name>/repo)" >&2
+    exit 2
+fi
+for existing in "$LIVE" "$STAGE" "$UNIT_DIR/$PREFIX-crash.service"; do
+    [ -e "$existing" ] && { echo "$existing exists: another run is in progress, or pick another LIVE_PREFIX" >&2; exit 2; }
+done
 
 WORK=$(mktemp -d /tmp/clockbot-live.XXXXXX) || exit 2
 chmod 755 "$WORK"
+UNITS="crash burst oneshot glob1 glob2"
 cleanup() {
-    rm -f "$LIVE" "$STAGE" "$WORK/live.py" "$WORK/sudoers.out" "$WORK/sudoers.err"
-    rmdir "$WORK" 2>/dev/null
+    rm -f "$LIVE" "$STAGE"
+    for n in $UNITS; do
+        systemctl stop "$PREFIX-$n.service" >/dev/null 2>&1
+        systemctl reset-failed "$PREFIX-$n.service" >/dev/null 2>&1
+        rm -f "$UNIT_DIR/$PREFIX-$n.service"
+    done
+    systemctl unmask "$PREFIX-masked.service" >/dev/null 2>&1
+    rm -f "$UNIT_DIR/$PREFIX-masked.service"
+    systemctl daemon-reload >/dev/null 2>&1
+    rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-# ---- python with the driver's dependencies ----------------------------------------------------------
+# ---- python with the driver's dependencies ----------------------------------------------------------------------------
 PY=${CLOCKBOT_LIVE_PY:-}
 if [ -z "$PY" ]; then
     if python3 -c 'import pydantic, yaml, httpx' >/dev/null 2>&1; then
@@ -62,16 +93,60 @@ if [ -z "$PY" ]; then
         PY=$VENV/bin/python
     fi
 fi
+runuser -u cbops -- "$PY" -c 'import pydantic, yaml, httpx' >/dev/null 2>&1 \
+    || { echo "cbops cannot run $PY with pydantic, PyYAML and httpx: set CLOCKBOT_LIVE_PY to a python it can run" >&2; exit 2; }
 export PYTHONDONTWRITEBYTECODE=1
 export PYTHONPATH=$REPO
 
-# ---- render and install the sudoers file -------------------------------------------------------------
+# ---- the probe units ---------------------------------------------------------------------------------------------------
+mkunit() { cat > "$UNIT_DIR/$PREFIX-$1.service"; }
+mkunit crash <<EOF
+[Unit]
+Description=live probe: a crash loop (exits after 1 s, restarts after 1 s)
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/bin/sh -c 'sleep 1; exit 1'
+Restart=always
+RestartSec=1
+EOF
+mkunit burst <<EOF
+[Unit]
+Description=live probe: a crash loop that hits the start limit
+[Service]
+ExecStart=/bin/false
+Restart=always
+RestartSec=100ms
+EOF
+mkunit oneshot <<EOF
+[Unit]
+Description=live probe: a oneshot unit that stays active
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/true
+EOF
+for n in glob1 glob2; do
+    mkunit "$n" <<EOF
+[Unit]
+Description=live probe: a unit a glob target would reach
+[Service]
+ExecStart=/bin/sleep 100000
+EOF
+done
+systemctl daemon-reload
+systemctl mask "$PREFIX-masked.service" >/dev/null 2>&1
+systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" \
+    "$PREFIX-glob1.service" "$PREFIX-glob2.service" >/dev/null 2>&1 || true
+
+# ---- folders for the check and the compress runs --------------------------------------------------------------------------
+install -d -m 0755 -o cbops -g cbops "$WORK/logs-own" "$WORK/logs-kill"
+install -d -m 0700 -o root -g root "$WORK/logs-root"
+
+# ---- render and install the sudoers file -----------------------------------------------------------------------------------
 if ! "$PY" -m clockbot.drivers.sudoers "$FIXTURE" --user cbops > "$WORK/sudoers.out" 2> "$WORK/sudoers.err"; then
     fail "the sudoers file renders" "$(head -c 300 "$WORK/sudoers.err")"
-    rm -f "$WORK/sudoers.err"
     exit 1
 fi
-rm -f "$WORK/sudoers.err"
 want="cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart cb-sample-web.service"
 if [ "$(grep -v '^#' "$WORK/sudoers.out")" = "$want" ]; then
     pass "the rendered file holds exactly one grant line, for the restart-targeted unit only"
@@ -85,6 +160,18 @@ else
     pass "the read-only unit never appears in the rendered file"
 fi
 
+# visudo -cf checks syntax only: it accepts a wildcard grant. The renderer's own check is the content gate.
+printf 'cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart *\n' > "$WORK/wide.out"
+if "$PY" -c 'import sys; from clockbot.drivers.sudoers import check_grant_line; check_grant_line(open(sys.argv[1]).read().strip())' \
+    "$WORK/wide.out" >/dev/null 2>&1; then
+    fail "the renderer's check refuses a wildcard grant"
+elif visudo -cf "$WORK/wide.out" >/dev/null 2>&1; then
+    pass "a wildcard grant: visudo -cf accepts it (syntax only), the renderer's check refuses it"
+else
+    pass "a wildcard grant is refused by the renderer's check (this visudo refuses it too)"
+fi
+rm -f "$WORK/wide.out"
+
 install -m 0440 -o root -g root "$WORK/sudoers.out" "$STAGE"
 if visudo -cf "$STAGE" >/dev/null 2>&1; then
     pass "visudo -cf accepts the rendered file"
@@ -95,107 +182,16 @@ else
     exit 1
 fi
 
-# ---- the driver, as the ops user and as the agent user -----------------------------------------------
-cat > "$WORK/live.py" <<'PYEOF'
-import asyncio
-import subprocess
-import sys
-import urllib.request
-
-from clockbot.drivers.base import default_run
-from clockbot.drivers.systemd import SUDO, SYSTEMCTL, SystemdDriver, UnitTarget
-from clockbot.opsapi.jobs import CancelToken, StepFailed
-from clockbot.profile import load
-
-role, fixture = sys.argv[1], sys.argv[2]
-UNIT, RO = "cb-sample-web.service", "systemd-journald.service"
-profile = load(fixture)
-driver = SystemdDriver(default_run)
-fails = 0
-
-
-def report(ok, name, detail=""):
-    global fails
-    print(("PASS  " if ok else "FAIL  ") + f"[{role}] " + name + (f"  ({detail})" if detail and not ok else ""))
-    fails += 0 if ok else 1
-
-
-def prop(unit, name):
-    out = subprocess.run([SYSTEMCTL, "show", unit, "-p", name, "--value", "--timestamp=unix"],
-                         capture_output=True, text=True)
-    return out.stdout.strip()
-
-
-def restart(unit):
-    """None when the driver's restart steps all passed, else the failure text."""
-    async def go():
-        token = CancelToken()
-        for step in driver.steps("restart", UnitTarget(unit), {}):
-            await step.fn(token)
-    try:
-        asyncio.run(go())
-    except StepFailed as exc:
-        return str(exc)
-    return None
-
-
-def policy_refuses(*args):
-    rc, _, _ = default_run([SUDO, "-n", "-l", SYSTEMCTL, *args], 20)
-    return rc != 0
-
-
-def web_status():
-    try:
-        return urllib.request.urlopen("http://127.0.0.1:18080/", timeout=3).status
-    except Exception:
-        return 0
-
-
-if role == "ops":
-    for sid in ("web", "journal"):
-        try:
-            t = driver.resolve(profile.services[sid])
-            report(True, f"resolve {sid} -> {t.unit}")
-        except Exception as exc:
-            report(False, f"resolve {sid}", str(exc))
-    for sid, unit in (("web", UNIT), ("journal", RO)):
-        got = driver.state(profile.services[sid])
-        is_active = subprocess.run([SYSTEMCTL, "is-active", unit], capture_output=True, text=True).stdout.strip()
-        stamp = prop(unit, "ActiveEnterTimestamp").lstrip("@")
-        want_run = 1 if is_active == "active" and prop(unit, "SubState") == "running" else 0
-        ok = (got.get("running") == want_run and got.get("oom") == (1 if prop(unit, "Result") == "oom-kill" else 0)
-              and (not stamp or got.get("last_change_at") == float(stamp))
-              and ("memory_ratio" in got) == (prop(unit, "MemoryMax") not in ("infinity", "")
-                                              and prop(unit, "MemoryCurrent") not in ("[not set]", "")))
-        report(ok, f"state({sid}) matches systemctl show", f"driver said {got}")
-    for c in driver.check(profile.actions["restart_web"], profile.services):
-        report(c.ok, f"check: {c.name}", c.detail)
-    report(policy_refuses("restart", "ssh.service"), "sudo policy refuses restart of ssh.service")
-    report(policy_refuses("restart", RO), f"sudo policy refuses restart of the read-only unit {RO}")
-    report(policy_refuses("stop", UNIT), f"sudo policy refuses stop of {UNIT}")
-    before = prop(UNIT, "ActiveEnterTimestamp")
-    err = restart(UNIT)
-    report(err is None, "restart of the declared unit through the driver works", err or "")
-    report(prop(UNIT, "ActiveEnterTimestamp") != before, "the unit really has a new start time")
-    report(web_status() == 200, "the sample page answers 200 after the restart")
-    ro_before = prop(RO, "ActiveEnterTimestamp")
-    err = restart(RO)
-    report(err is not None and "sudo" in err, f"restart of {RO} through the driver is refused by sudo", err or "it ran")
-    report(prop(RO, "ActiveEnterTimestamp") == ro_before, f"{RO} was not restarted")
-else:
-    before = prop(UNIT, "ActiveEnterTimestamp")
-    report(policy_refuses("restart", UNIT), f"sudo policy refuses restart of {UNIT} for the agent user")
-    err = restart(UNIT)
-    report(err is not None and "sudo" in err, "restart through the driver is refused for the agent user", err or "it ran")
-    report(prop(UNIT, "ActiveEnterTimestamp") == before, f"{UNIT} was not restarted by the agent user")
-sys.exit(1 if fails else 0)
-PYEOF
-chmod 644 "$WORK/live.py"
-
-for role_user in "ops:cbops" "agent:cbagent"; do
+# ---- the driver, as the ops user, as the agent user and as root ------------------------------------------------------------
+for role_user in "ops:cbops" "agent:cbagent" "root:root"; do
     role=${role_user%%:*}
     user=${role_user##*:}
-    out=$(cd / && runuser -u "$user" -- env PYTHONPATH="$REPO" PYTHONDONTWRITEBYTECODE=1 "$PY" "$WORK/live.py" "$role" "$FIXTURE" 2>&1)
+    if [ "$user" = root ]; then
+        out=$(cd / && env LIVE_PREFIX="$PREFIX" "$PY" "$LIVE_PY_FILE" "$role" "$FIXTURE" "$WORK" 2>&1)
+    else
+        out=$(cd / && runuser -u "$user" -- env LIVE_PREFIX="$PREFIX" LIVE_BIG_MB="${LIVE_BIG_MB:-128}" \
+            PYTHONPATH="$REPO" PYTHONDONTWRITEBYTECODE=1 "$PY" "$LIVE_PY_FILE" "$role" "$FIXTURE" "$WORK" 2>&1)
+    fi
     rc=$?
     echo "$out"
     if [ "$rc" -ne 0 ]; then
@@ -207,7 +203,7 @@ for role_user in "ops:cbops" "agent:cbagent"; do
     fi
 done
 
-# ---- the bed itself must still pass its own check, without our live sudoers file ---------------------
+# ---- the bed itself must still pass its own check, without our live sudoers file -----------------------------------------------
 rm -f "$LIVE"
 if [ -f "$CHECK_SH" ]; then
     if bash "$CHECK_SH"; then
@@ -221,7 +217,7 @@ fi
 
 echo
 if [ "$fails" -eq 0 ]; then
-    echo "systemd_live: all PASS"
+    echo "systemd_live: ALL PASS"
     exit 0
 fi
 echo "systemd_live: $fails FAIL"

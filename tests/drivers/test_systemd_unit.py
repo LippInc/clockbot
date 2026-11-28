@@ -328,3 +328,9 @@ def test_every_step_names_a_longest_wait():
 def test_a_verb_the_driver_does_not_run_is_a_driver_refused_that_names_the_way_out():
     with pytest.raises(DriverRefused, match="run_action"):
         driver(FakeRun()).steps("rollback", UNIT, {})
+
+
+@pytest.mark.skipif(sd._fd_ops(), reason="this host has directory file descriptors")
+def test_a_host_without_directory_descriptors_refuses_compress_logs_by_name(tmp_path):
+    with pytest.raises(DriverRefused, match="directory file descriptors"):
+        driver(FakeRun()).steps("compress_logs", UNIT, {}, folder=str(tmp_path))

@@ -14,6 +14,7 @@ import zlib
 import pytest
 
 from clockbot.drivers import systemd as sd
+from clockbot.drivers.base import DriverError
 from clockbot.drivers.systemd import SystemdDriver
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 
@@ -344,3 +345,95 @@ async def test_an_empty_log_and_a_log_of_exactly_one_chunk(tmp_path):
     assert [o["bytes_before"] for o in out] == [0, sd.CHUNK]
     assert gzip.decompress((folder / "a.log.1.gz").read_bytes()) == b""
     assert gzip.decompress((folder / "b.log.2.gz").read_bytes()) == b"z" * sd.CHUNK
+
+
+# ---- the rest of compress_logs (kept from the first round, on the fd code) ---------------------------------------------
+async def test_compress_rotated_files_only(tmp_path):
+    folder = make(tmp_path, "app.log", "app.log.1", "app.log.2", "app.log.10", "syslog.3", size=400)
+    (folder / "old.log.1.gz").write_bytes(b"already")
+    (folder / "notes.txt").write_text("x")
+    (folder / "x.log.12").write_text("twelve " * 50)
+    (folder / "keep.0").write_text("zero is not a rotation")
+    (folder / "subdir.1").mkdir()
+    steps = steps_of(folder)
+    assert [s.name for s in steps] == ["compress:app.log.1", "compress:app.log.10", "compress:app.log.2",
+                                       "compress:syslog.3", "compress:x.log.12"]
+    out = [await s.fn(CancelToken()) for s in steps]
+    assert all(o["bytes_after"] < o["bytes_before"] for o in out)
+    assert listing(folder) == ["app.log", "app.log.1.gz", "app.log.10.gz", "app.log.2.gz", "keep.0", "notes.txt",
+                               "old.log.1.gz", "subdir.1", "syslog.3.gz", "x.log.12.gz"]
+    assert (folder / "app.log").exists() and (folder / "old.log.1.gz").read_bytes() == b"already"
+    assert all(s.longest_wait_s == sd.COMPRESS_WAIT_S for s in steps)
+
+
+async def test_compress_never_overwrites_a_gz_that_is_already_there(tmp_path):
+    folder = make(tmp_path, "app.log", "app.log.1")
+    (folder / "app.log.1.gz").write_bytes(b"someone else's copy")
+    out = await run_one(folder)
+    assert out["skipped"] == "a .gz copy already exists"
+    assert (folder / "app.log.1.gz").read_bytes() == b"someone else's copy" and (folder / "app.log.1").exists()
+
+
+async def test_compress_refuses_a_real_symlink_out_of_the_folder(tmp_path):
+    folder = tmp_path / "logs"
+    folder.mkdir()
+    secret = tmp_path / "secret.txt"
+    secret.write_text("do not touch")
+    os.symlink(secret, folder / "app.log.1")
+    (folder / "app.log.2").write_text("fine")
+    out = [await s.fn(CancelToken()) for s in steps_of(folder)]
+    assert out[0] == {"file": "app.log.1", "refused": "is a symlink"} and "bytes_after" in out[1]
+    assert secret.read_text() == "do not touch" and not (tmp_path / "secret.txt.gz").exists()
+    assert not (folder / "app.log.1.gz").exists()
+
+
+async def test_compress_kill_between_files(tmp_path):
+    folder = make(tmp_path, "app.log", "app.log.1", "app.log.2", "app.log.3")
+    steps = steps_of(folder)
+    token = CancelToken()
+    await steps[0].fn(token)
+    token.cancel()
+    for s in steps[1:]:
+        with pytest.raises(Cancelled):
+            await s.fn(token)
+    assert listing(folder) == ["app.log", "app.log.1.gz", "app.log.2", "app.log.3"]
+
+
+async def test_compress_a_file_that_grows_while_it_is_compressed_is_left_alone(tmp_path, monkeypatch):
+    folder = make(tmp_path, "app.log", "app.log.1")
+    real_fsync, hit = os.fsync, []
+
+    def grow(fd):                                # the writer comes back before the copy is checked
+        if not hit and stat.S_ISREG(os.fstat(fd).st_mode):
+            hit.append(1)
+            with open(folder / "app.log.1", "ab") as f:
+                f.write(b"more")
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", grow)
+    with pytest.raises(StepFailed, match="changed while being compressed"):
+        await run_one(folder)
+    assert listing(folder) == ["app.log", "app.log.1"]       # no .gz, no .tmp, original kept
+
+
+async def test_compress_a_leftover_tmp_is_not_deleted_by_us(tmp_path):
+    folder = make(tmp_path, "app.log", "app.log.1")
+    (folder / "app.log.1.gz.tmp").write_bytes(b"someone's")
+    with pytest.raises(StepFailed, match="leftover"):
+        await run_one(folder)
+    assert (folder / "app.log.1.gz.tmp").read_bytes() == b"someone's" and (folder / "app.log.1").exists()
+
+
+def test_compress_a_folder_that_is_not_a_directory(tmp_path):
+    with pytest.raises(DriverError, match="not a directory"):
+        steps_of(tmp_path / "missing")
+
+
+def test_compress_no_rotated_files_is_no_steps(tmp_path):
+    assert steps_of(make(tmp_path, "app.log", "app.log.gz", "app.log.1.gz.tmp")) == []
+
+
+def test_compress_without_a_folder_is_refused():
+    with pytest.raises(DriverError, match="declared folder"):
+        SystemdDriver(run=FakeRun()).steps("compress_logs", UNIT, {})
+
