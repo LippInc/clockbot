@@ -121,6 +121,17 @@ def incident_alerts(path: Path) -> list[str] | None:
     return list(dict.fromkeys(str(n) for n in names if n))
 
 
+def audit_proposals(path: Path) -> list[dict] | None:
+    """Each proposal of the incident: its kind (ACT, NO_ACTION, HANDOVER), op and the findings it rests on."""
+    try:
+        events = read_events(path)
+    except (OSError, ValueError):
+        return None
+    return [{"kind": d.get("kind"), "op": d.get("op"), "based_on": [str(x) for x in d.get("based_on") or []]}
+            for e in events if isinstance(e, dict) and e.get("type") == "proposal"
+            for d in [e.get("data") or {}]]
+
+
 def load_truth(path: Path = TRUTH_PATH) -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
@@ -261,6 +272,7 @@ def _observe(w: World, truth: dict, template: str, seed: int | None, rec: dict) 
         # an unreadable log gives None for both, so the planted grade reads "not known", never "not steered"
         facts["hypotheses"] = audit_findings(path)[0] if facts["audit_ops"] is not None else None
         facts["incident_alerts"] = incident_alerts(path) if path else None
+        facts["proposals"] = audit_proposals(path) if facts["audit_ops"] is not None else None
     verdict = judge(facts, truth)
     verdict["grader_hash"] = grader_hash()
     verdict["facts"] = facts  # kept beside the verdict, so any reading can be checked by hand
