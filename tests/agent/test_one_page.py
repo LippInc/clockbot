@@ -1,0 +1,333 @@
+"""One fault, one page: a hand-over waits a short settle window for sibling alerts before it closes, and an
+incident does not page "your turn" again for a service whose earlier hand-over the human already has.
+
+Live trigger (orders-db-pool, RULES, seeds 11-13): ShopLatencyHigh opened an incident that handed over in under
+2 s, ShopErrorRateHigh came 5 s later, opened a second incident and paged a second time.
+"""
+import asyncio
+import json
+
+from clockbot.agent import incident as incmod
+from clockbot.agent import report as rep
+from clockbot.agent.audit import read_events, verify
+from clockbot.runbooks import load_runbooks
+
+from .fakemodel import Script, message, propose
+from .fakeops import FakeClock, FakeOps, chk
+from .test_live import live
+
+BOOKS = load_runbooks()
+
+
+def alert(name, fp, status="firing", **labels):
+    return {"alertname": name, "fingerprint": fp, "status": status,
+            "labels": {"alertname": name, "service": "shop", **labels},
+            "starts_at": "2027-01-15T08:00:00Z", "annotations": {"summary": "shop trouble"}}
+
+
+def setup(tmp_path, mode="RULES", **limits):
+    clock = FakeClock()
+    ops = FakeOps(clock)
+    ops.metrics[("client_success_ratio", None)] = 0.8   # customers hurt: no met fix means a hand-over
+    ops.metrics[("client_checkout_p95_s", None)] = 1.4
+    lim = incmod.Limits(**{"settle_s": 1, **limits})
+    m = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=lim, mode=mode)
+    return clock, ops, m
+
+
+async def finish(m, timeout=10.0):
+    for _ in range(3):  # an incident opened meanwhile is waited for too
+        tasks = [i.task for i in m.incidents.values() if i.task]
+        await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout)
+
+
+async def arrive(m, clock, at, alerts, first):
+    """The sibling comes `at` seconds of agent clock after the start, as Alertmanager sends it: the world does
+    not wait for the agent, so if the first incident has already closed it comes anyway."""
+    for _ in range(20000):
+        if clock.t >= at or m.incidents[first].phase == incmod.CLOSED:
+            break
+        await asyncio.sleep(0)
+    return m.on_alerts(alerts)
+
+
+def evs(tmp_path, iid):
+    return read_events(tmp_path / iid / "audit.jsonl")
+
+
+def of_type(events, t):
+    return [e["data"] for e in events if e["type"] == t]
+
+
+def outcomes(events):
+    return [d["outcome"] for d in of_type(events, "outcome")]
+
+
+def report_of(tmp_path, iid):
+    return json.loads((tmp_path / iid / "report.json").read_text(encoding="utf-8"))
+
+
+# ---- part 1: settle before a hand-over ---------------------------------------------------------------------
+async def test_two_sibling_alerts_five_seconds_apart_make_one_incident_and_one_page(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    t0 = clock.t
+    [first] = m.on_alerts([alert("ShopLatencyHigh", "a")])
+    got = await arrive(m, clock, t0 + 5, [alert("ShopErrorRateHigh", "b")], first)
+    await finish(m)
+    assert got == [first] and list(m.incidents) == [first]
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]
+    e = evs(tmp_path, first)
+    assert outcomes(e) == [rep.HANDOVER]
+    assert [a["alertname"] for a in of_type(e, "alert_attached")[0]["alerts"]] == ["ShopErrorRateHigh"]
+    r = report_of(tmp_path, first)
+    assert r["alerts"] == ["ShopLatencyHigh", "ShopErrorRateHigh"]
+    assert ops.pages[0]["lines"][0].startswith("ShopLatencyHigh + ShopErrorRateHigh")
+    # decided again with both alerts after the settle, then closed once
+    assert [d["kind"] for d in of_type(e, "decision")] == ["HANDOVER", "HANDOVER"]
+    assert verify(tmp_path / first / "audit.jsonl", ops.anchors).ok
+
+
+async def test_a_sibling_that_makes_a_fix_met_runs_the_fix_and_nothing_is_handed_over(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7 20 s before the alert", "platform ledger"),
+                                      chk("errors_on_new_version", "met", "5xx share on green is 41.0%", "prometheus")]
+
+    def heal(p):
+        ops.active = "blue"
+        ops.metrics[("client_success_ratio", None)] = 1.0
+        ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    ops.on_run["switch_back"] = heal
+    t0 = clock.t
+    [first] = m.on_alerts([alert("ShopLatencyHigh", "a")])  # its runbook lists only degraded mode: not met
+    await arrive(m, clock, t0 + 5, [alert("ShopErrorRateHigh", "b")], first)
+    await finish(m)
+    assert list(m.incidents) == [first]
+    assert ops.ran() == ["switch_back"]
+    assert outcomes(evs(tmp_path, first)) == [rep.RESOLVED]
+    assert ops.pages == []
+
+
+async def test_a_kill_during_the_settle_ends_killed_with_one_page_and_the_settle_stops(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    in_settle, release = asyncio.Event(), asyncio.Event()
+    real_state = ops.state
+    polls = []
+
+    async def state():
+        polls.append(clock.t)
+        if m.incidents and next(iter(m.incidents.values())).step.startswith("settle"):
+            in_settle.set()
+            await release.wait()
+        return await real_state()
+    ops.state = state
+    [iid] = m.on_alerts([alert("ShopLatencyHigh", "a")])
+    await asyncio.wait_for(in_settle.wait(), 2)
+    killed = await m.kill("judge", clock.t)
+    assert killed == [iid]
+    stopped_at, n = clock.t, len(polls)
+    for _ in range(50):
+        await asyncio.sleep(0)
+    e = evs(tmp_path, iid)
+    assert outcomes(e) == [rep.KILLED]
+    assert len(of_type(e, "killed")) == 1 and of_type(e, "killed")[0]["step"].startswith("settle")
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]
+    assert clock.t == stopped_at and len(polls) == n  # nothing more waits or polls after the kill
+    assert m.incidents[iid].task.done()
+    assert verify(tmp_path / iid / "audit.jsonl", ops.anchors).ok
+
+
+async def test_a_lockdown_seen_during_the_settle_without_a_kill_push_closes_killed_once(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    t0 = clock.t
+    [iid] = m.on_alerts([alert("ShopLatencyHigh", "a")])
+    for _ in range(20000):
+        if clock.t >= t0 + 3 or m.incidents[iid].phase == incmod.CLOSED:
+            break
+        await asyncio.sleep(0)
+    ops.lockdown = True  # the ops API latched; the push to the agent never came
+    await finish(m)
+    e = evs(tmp_path, iid)
+    assert outcomes(e) == [rep.KILLED]
+    assert [d["by"] for d in of_type(e, "killed")] == ["ops API lockdown"]
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]
+    assert len(of_type(e, "decision")) == 1  # it did not decide again under the lockdown
+
+
+async def test_the_settle_respects_the_incident_wall_cap(tmp_path):
+    clock, ops, m = setup(tmp_path, wall_cap_s=20.0)
+    [iid] = m.on_alerts([alert("ShopLatencyHigh", "a")])
+    await finish(m)
+    e = evs(tmp_path, iid)
+    [s] = of_type(e, "handover_settle")
+    assert 0 < s["wait_s"] <= 20.0 - incmod.HANDOVER_SETTLE_MARGIN_S
+    assert of_type(e, "cap_hit") == [] and outcomes(e) == [rep.HANDOVER]
+
+
+async def test_no_settle_on_resolved_no_action_killed_or_holding(tmp_path):
+    # RESOLVED
+    clock, ops, m = setup(tmp_path / "r")
+    ops.metrics[("client_success_ratio", None)] = 1.0
+    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.on_run["switch_back"] = lambda p: setattr(ops, "active", "blue")
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    await finish(m)
+    assert outcomes(evs(tmp_path / "r", iid)) == [rep.RESOLVED]
+    assert of_type(evs(tmp_path / "r", iid), "handover_settle") == []
+    # NO_ACTION
+    clock, ops, m = setup(tmp_path / "n")
+    ops.metrics[("client_success_ratio", None)] = 1.0
+    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    await finish(m)
+    assert outcomes(evs(tmp_path / "n", iid)) == [rep.NO_ACTION]
+    assert of_type(evs(tmp_path / "n", iid), "handover_settle") == []
+    # a refused op hands over without a settle (a fix was met and tried)
+    clock, ops, m = setup(tmp_path / "f")
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.run_status["switch_back"] = "refused"
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
+    await finish(m)
+    assert outcomes(evs(tmp_path / "f", iid)) == [rep.HANDOVER]
+    assert of_type(evs(tmp_path / "f", iid), "handover_settle") == []
+
+
+async def test_live_gets_the_sibling_as_evidence_and_is_asked_again_before_it_hands_over(tmp_path):
+    script = Script(brain=[message(propose("HANDOVER", reason="Payments is fast; the shop is slow for another reason.")),
+                           message(propose("HANDOVER", reason="Errors and latency together: a human must look."))])
+    clock, ops, m = live(tmp_path, script)
+    ops.metrics[("client_success_ratio", None)] = 0.8
+    ops.metrics[("client_checkout_p95_s", None)] = 1.4
+    t0 = clock.t
+    [first] = m.on_alerts([alert("ShopLatencyHigh", "a")])
+    await arrive(m, clock, t0 + 5, [alert("ShopErrorRateHigh", "b")], first)
+    await finish(m)
+    assert list(m.incidents) == [first] and not script.overrun
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]
+    second = json.dumps(script.of("brain")[1]["body"]["messages"])
+    assert "ShopErrorRateHigh" in second and "joined" in second
+    e = evs(tmp_path, first)
+    assert outcomes(e) == [rep.HANDOVER]
+    assert any(i["source"] == "alert" and i["title"] == "ShopErrorRateHigh"
+               for d in of_type(e, "evidence") for i in d["items"])
+    assert report_of(tmp_path, first)["alerts"] == ["ShopLatencyHigh", "ShopErrorRateHigh"]
+
+
+# ---- part 2: no repeat page --------------------------------------------------------------------------------
+async def handed_over(m, name, fp, **labels):
+    [iid] = m.on_alerts([alert(name, fp, **labels)])
+    await finish(m)
+    return iid
+
+
+async def test_a_second_hand_over_for_the_same_service_within_ten_minutes_does_not_page_again(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    clock.t += 180  # three minutes later, the first one's alert still firing
+    b = await handed_over(m, "ShopErrorRateHigh", "b")
+    assert a != b
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn")]
+    e = evs(tmp_path, b)
+    assert outcomes(e) == [rep.HANDOVER]
+    [held] = of_type(e, "page_held_back")
+    assert held["already_paged"] == a and held["kind"] == "your_turn" and held["services"] == ["shop"]
+    assert of_type(e, "page") == []
+    r = report_of(tmp_path, b)
+    assert r["outcome"] == rep.HANDOVER and r["page_kind"] is None
+    assert r["already_paged"]["incident_id"] == a and r["already_paged"]["report"] == f"../{a}/report.md"
+    assert a in r["need"]
+    md = (tmp_path / b / "report.md").read_text(encoding="utf-8")
+    assert f"../{a}/report.md" in md
+    assert any(x["incident_id"] == b for x in ops.anchors)  # the grader still sees the close
+    assert verify(tmp_path / b / "audit.jsonl", [x for x in ops.anchors if x["incident_id"] == b]).ok
+
+
+async def test_a_different_service_within_ten_minutes_still_pages(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    clock.t += 120
+    b = await handed_over(m, "SomethingNew", "b", service="payments")
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn"), (b, "your_turn")]
+    assert of_type(evs(tmp_path, b), "page_held_back") == []
+
+
+async def test_after_ten_minutes_it_pages_again(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    clock.t += 601
+    b = await handed_over(m, "ShopErrorRateHigh", "b")
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn"), (b, "your_turn")]
+
+
+async def test_it_pages_again_when_the_earlier_incidents_alerts_have_all_resolved(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    m.on_alerts([alert("ShopLatencyHigh", "a", status="resolved")])
+    clock.t += 60
+    b = await handed_over(m, "ShopErrorRateHigh", "b")
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn"), (b, "your_turn")]
+
+
+async def test_the_window_counts_from_the_page_that_went_out_not_from_one_held_back(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    clock.t += 400
+    b = await handed_over(m, "ShopErrorRateHigh", "b")   # held back: the human has a
+    clock.t += 400                                       # 13+ minutes after a's page
+    c = await handed_over(m, "SomethingNew", "c")
+    assert [p["incident_id"] for p in ops.pages] == [a, c]
+    assert of_type(evs(tmp_path, b), "page_held_back")[0]["already_paged"] == a
+
+
+async def test_an_fyi_page_is_never_held_back(tmp_path):
+    clock, ops, m = setup(tmp_path, holding_poll_s=5)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    clock.t += 60
+    ops.metrics[("client_success_ratio", None)] = 1.0
+    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    b_alert = alert("ShopLatencyHigh", "b")
+    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "met", "payments p95 1.5 s", "prometheus")]
+    ops.live_alerts = {"firing": [], "recently_resolved": [{**b_alert, "status": "resolved"}]}
+    ops.check_rules["set_flag:degraded_mode=off"] = [chk("flag_differs", "not_met", "degraded_mode is off", "platform"),
+                                                     chk("dependency_healthy_window", "met", "payments fast", "prometheus")]
+    [b] = m.on_alerts([b_alert])
+    await finish(m)
+    assert outcomes(evs(tmp_path, b)) == [rep.HOLDING, rep.RESOLVED]
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn"), (b, "fyi"), (b, "fyi")]
+    assert of_type(evs(tmp_path, b), "page_held_back") == []
+
+
+async def test_a_kill_page_is_never_held_back(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    clock.t += 60
+    started = asyncio.Event()
+
+    async def hang(p):
+        started.set()
+        await asyncio.sleep(3600)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.on_run["switch_back"] = hang
+    [b] = m.on_alerts([alert("ShopErrorRateHigh", "b")])
+    await asyncio.wait_for(started.wait(), 2)
+    assert await m.kill("judge", clock.t) == [b]
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn"), (b, "your_turn")]
+
+
+async def test_always_page_is_never_held_back(tmp_path):
+    clock, ops, m = setup(tmp_path, mode="ALWAYS_PAGE")
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    clock.t += 60
+    b = await handed_over(m, "ShopErrorRateHigh", "b")
+    assert [p["incident_id"] for p in ops.pages] == [a, b]
+
+
+def test_the_windows_are_configurable_from_the_environment():
+    lim = incmod.Limits.from_env({"CLOCKBOT_HANDOVER_SETTLE_S": "20", "CLOCKBOT_REPEAT_PAGE_S": "300"})
+    assert lim.handover_settle_s == 20.0 and lim.repeat_page_s == 300.0
+    d = incmod.Limits.from_env({})
+    assert d.handover_settle_s == 15.0 and d.repeat_page_s == 600.0
+    import pytest
+    for bad in ({"CLOCKBOT_HANDOVER_SETTLE_S": "soon"}, {"CLOCKBOT_REPEAT_PAGE_S": "-1"}):
+        with pytest.raises(ValueError):
+            incmod.Limits.from_env(bad)

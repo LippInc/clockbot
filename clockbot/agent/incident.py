@@ -25,7 +25,7 @@ from . import brain as br
 from . import report as rep
 from . import rules, verifier
 from .audit import AuditLog, read_events
-from .collector import DATAMARK, FAILED, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, collect, render
+from .collector import DATAMARK, FAILED, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, add_alert, collect, render
 from .model import CapHit, ModelGateway, ModelUnavailable
 from .opsclient import OpsClient, SourceDown
 
@@ -72,6 +72,15 @@ _SWITCH_BACK = re.compile(r"\bswitch_back\b|\b(?:switch(?:es|ed|ing)?|roll)\b(?:
 _DEGRADED = re.compile(r"\bdegraded[\s_-]?mode\b(?:\W*(?:=|to|:)?\s*(on|off)\b)?", re.I)
 _ACTION_KEYS = re.compile("|".join(re.escape(k) for k in br.ACTIONS if k != "switch_back"), re.I)
 APPROVAL_POLL_S, APPROVAL_MAX_S = 5.0, 900.0  # the ops API denies at its own deadline (600 s); this is a backstop
+# One fault, one page. Alertmanager sends each alert group on its own (group_wait 3 s, group_interval 10 s), so a
+# fault's sibling alerts often come seconds after the first one. Before a hand-over with no met fix, the incident
+# stays open for them (Limits.handover_settle_s); the window is cut so a decision and the close still fit inside
+# the wall cap, and the ops API's lockdown latch is read on every poll.
+SETTLE_STEP = "settle before hand-over"
+SETTLE_FIRST = "settle first"     # tags a no-fix hand-over verdict that may wait for sibling alerts
+HANDOVER_SETTLE_MARGIN_S = 10.0   # wall time kept back for the decision after the window (and a kill's grace)
+HANDOVER_SETTLE_POLL_S = 1.0
+NEED_ALREADY = "What I need from you: nothing new, you already have incident {id} for {services}; this one was not paged again."
 
 
 STREAM_QUEUE = 2000  # events buffered per live-stream reader before it is dropped
@@ -92,6 +101,26 @@ class Limits:
     hold_s: float | None = None     # None = the runbook's hold
     holding_poll_s: float = 5.0
     holding_max_s: float = 1800.0
+    handover_settle_s: float = 15.0 # before a no-fix hand-over, wait this long for sibling alerts (0 = never)
+    repeat_page_s: float = 600.0    # no second "your turn" for a service whose hand-over is this recent (0 = off)
+
+    @classmethod
+    def from_env(cls, env) -> "Limits":
+        """The defaults, with CLOCKBOT_HANDOVER_SETTLE_S and CLOCKBOT_REPEAT_PAGE_S when set. A value that is not
+        a number of seconds, 0 or more, stops the start: never guessed."""
+        out = cls()
+        for var, name in (("CLOCKBOT_HANDOVER_SETTLE_S", "handover_settle_s"), ("CLOCKBOT_REPEAT_PAGE_S", "repeat_page_s")):
+            raw = (env.get(var) or "").strip()
+            if not raw:
+                continue
+            try:
+                v = float(raw)
+            except ValueError:
+                raise ValueError(f"{var}={raw!r} is not a number of seconds") from None
+            if not v >= 0 or v == float("inf"):
+                raise ValueError(f"{var}={raw!r}: give 0 or more seconds")
+            setattr(out, name, v)
+        return out
 
 
 def _ts(iso: Any) -> float | None:
@@ -141,6 +170,8 @@ class Incident:
     opened_at: float = 0.0
     live: Any = None                 # LIVE: the incident's conversation with the model (brain.LiveRun)
     model_stopped: str | None = None # LIVE: why the model stopped serving this incident (MODEL_STOPPED)
+    closed_at: float | None = None   # when it closed (the repeat-page backstop counts from here)
+    paged_kind: str | None = None    # the kind of the last page it sent
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -201,7 +232,12 @@ class Manager:
                 continue
             if a.get("status") == "resolved":
                 for inc in self.incidents.values():
-                    if inc.phase != CLOSED and a["fingerprint"] in inc.fingerprints():
+                    if inc.phase == CLOSED:  # its log is not written again; the repeat-page backstop reads this
+                        for mine in inc.alerts:
+                            if mine.get("fingerprint") == a["fingerprint"]:
+                                mine["status"] = "resolved"
+                        continue
+                    if a["fingerprint"] in inc.fingerprints():
                         for mine in inc.alerts:
                             if mine.get("fingerprint") == a["fingerprint"]:
                                 mine["status"] = "resolved"
@@ -373,6 +409,7 @@ class Manager:
         model is unavailable, from wherever LIVE got to)."""
         while True:
             inc.step = "decide"
+            seen = len(inc.alerts)
             d = await rules.decide(self.ops, inc.alerts, self.runbooks, active, disk, inc.done_keys, acted=bool(fixes))
             inc.audit.append("decision", **d.as_dict())
             if d.kind == rules.NO_ACTION and not fixes:
@@ -380,6 +417,13 @@ class Manager:
             if d.kind == rules.HANDOVER:
                 if fixes:
                     break  # a fix ran: the verifier still decides; the hand-over reason stays in the audit
+                if not any(o.lockdown for o in d.outcomes):
+                    s = await self._settle_before_handover(inc, seen)
+                    if s is not None and s[0] == "joined":
+                        active, disk = await self._read_state(active)
+                        continue  # decide again with every alert of the incident
+                    if s is not None:
+                        return s
                 return ("finish", rep.HANDOVER, d.reason)
             if d.kind != rules.ACT or d.candidate is None:
                 break
@@ -402,18 +446,121 @@ class Manager:
                 break
             inc.step = "settle"
             await self.sleep(self.limits.settle_s)
-            try:
-                flags = await self.ops.flags()
-                active = (flags.get("active") or {}).get("color") or active
-            except SourceDown:
-                pass
-            try:
-                disk = await self.ops.disk()
-            except SourceDown:
-                disk = None
+            active, disk = await self._read_state(active)
         if not fixes:
             return ("finish", rep.HANDOVER, "the rules table stopped without a fix or a verdict")
         return ("verify", list(dict.fromkeys(f.alert for f in fixes)))
+
+    async def _read_state(self, active: str | None) -> tuple[str | None, dict | None]:
+        """The active color and the disk, read again (after a fix, or after alerts joined)."""
+        try:
+            flags = await self.ops.flags()
+            active = (flags.get("active") or {}).get("color") or active
+        except SourceDown:
+            pass
+        try:
+            disk = await self.ops.disk()
+        except SourceDown:
+            disk = None
+        return active, disk
+
+    # ---- one fault, one page ------------------------------------------------------------------------------
+    async def _settle_before_handover(self, inc: Incident, seen: int) -> tuple | None:
+        """Before a hand-over with no met fix: stay ACTIVE a short window so the fault's sibling alerts join this
+        incident instead of opening another one with its own page. `seen` = how many of the incident's alerts the
+        decision looked at; one that joined after that counts at once. Returns ("joined", [the new alerts]) as soon
+        as one joins, ("finish", KILLED, reason) when the ops API is locked down and no kill reached this task
+        within the grace, or None when the window passed with no new alert. A kill cancels this task in its sleep.
+        The window is cut to the wall cap minus HANDOVER_SETTLE_MARGIN_S."""
+        left = inc.opened_at + self.limits.wall_cap_s - self.clock() - HANDOVER_SETTLE_MARGIN_S
+        wait = min(self.limits.handover_settle_s, left)
+        if wait <= 0:
+            return None
+        before = seen
+        inc.step = SETTLE_STEP
+        started = self.clock()
+        end = started + wait
+        inc.audit.append("handover_settle", wait_s=round(wait, 1), alerts=before)
+        locked = False
+        while len(inc.alerts) == before and self.clock() < end:
+            await self.sleep(min(HANDOVER_SETTLE_POLL_S, end - self.clock()))
+            try:
+                locked = bool(((await self.ops.state()).get("lockdown") or {}).get("locked"))
+            except Exception:
+                locked = False  # the ops API did not answer: its next answer is read on the next poll
+            if locked:
+                break
+        joined = inc.alerts[before:]
+        why = ("the ops API is locked down" if locked else "an alert joined" if joined
+               else "the window passed with no new alert")
+        inc.audit.append("handover_settle_end", waited_s=round(self.clock() - started, 1), why=why,
+                         joined=[_alert_view(a) for a in joined])
+        if locked:
+            lock = await self._kill_grace()  # the kill push normally lands here and cancels this task
+            if lock.get("locked"):
+                inc.audit.append("killed", by="ops API lockdown", at=lock.get("at"), step=inc.step)
+                return ("finish", rep.KILLED, f"the ops API is locked down: kill was pressed during step {inc.step}")
+            return None
+        return ("joined", list(joined)) if joined else None
+
+    async def _kill_grace(self) -> dict:
+        """Wait for a kill to reach this task (kill() cancels it in the sleep), then read the lockdown latch."""
+        for _ in range(KILL_GRACE_POLLS):
+            await self.sleep(0.5)  # kill() cancels this task here
+        try:  # the kill never arrived: read the latch ourselves
+            return (await self.ops.state()).get("lockdown") or {}
+        except Exception:
+            return {}
+
+    def _joined_note(self, inc: Incident, run: "br.LiveRun", joined: list[dict]) -> str:
+        """LIVE: the alerts that joined while the incident settled, as new evidence items, and the code's
+        answer to the model's hand-over: look again with every alert."""
+        new: list[Evidence] = []
+        for a in joined:
+            new += add_alert(run.bundle, a)
+        inc.audit.append("evidence", fresh_after_fix=False, from_tool="alerts that joined",
+                         active_color=run.bundle.active_color, called=["alert"], items=[e.as_audit() for e in new])
+        names = ", ".join(f"{a.get('alertname')} ({a.get('status', 'firing')})" for a in joined)
+        return (f"Not closed yet: while this incident waited before its hand-over, more alerts joined it: {names}. "
+                f"New evidence:\n\n{br.render_bundle(new)}\n\nLook at the evidence again with every alert of this "
+                f"incident and propose again: a fix, NO_ACTION or HANDOVER.")
+
+    @staticmethod
+    def _services(inc: Incident, runbooks: dict) -> set[str] | None:
+        """The services an incident's alerts are about (the alert's service label, else its runbook's service).
+        None when one of them names no service: then it cannot be matched and always pages."""
+        out = set()
+        for a in inc.alerts:
+            svc = (a.get("labels") or {}).get("service") or getattr(runbooks.get(a.get("alertname", "")), "service", None)
+            if not svc:
+                return None
+            out.add(str(svc))
+        return out or None
+
+    def _already_paged(self, inc: Incident) -> list[Incident]:
+        """The repeat-page backstop: the earlier incidents that already gave a human this incident's services,
+        newest first. Each closed HANDOVER with its own "your turn" page sent less than repeat_page_s ago, and not
+        every one of its alerts has resolved since. Empty (so it pages) unless they cover every service of this
+        incident, and only for an incident that ran or tried no op and sent no page before."""
+        if self.limits.repeat_page_s <= 0 or inc.done_keys or inc.pages:
+            return []
+        mine = self._services(inc, self.runbooks)
+        if not mine:
+            return []
+        now = self.clock()
+        earlier = [o for o in self.incidents.values()
+                   if o is not inc and o.phase == CLOSED and o.outcome == rep.HANDOVER and o.paged_kind == "your_turn"
+                   and o.closed_at is not None and now - o.closed_at < self.limits.repeat_page_s
+                   and any(a.get("status") != "resolved" for a in o.alerts)]
+        earlier.sort(key=lambda o: o.closed_at or 0.0, reverse=True)
+        cover: list[Incident] = []
+        for svc in sorted(mine):
+            o = next((o for o in earlier if svc in (self._services(o, self.runbooks) or set())), None)
+            if o is None:
+                return []
+            if o not in cover:
+                cover.append(o)
+        return cover
 
     # ---- LIVE: the model proposes, code decides -----------------------------------------------------------
     async def _live_rounds(self, inc: Incident, bundle: Bundle, active: str | None, disk: dict | None) -> tuple:
@@ -421,6 +568,7 @@ class Manager:
         RULES (the ops API's own preconditions), then the action checker. A model that cannot serve the
         incident hands it to the rules table; a cap hit hands it to a human."""
         session = self.model.session(inc.folder, inc.audit, inc.opened_at + self.limits.wall_cap_s)
+        seen = len(inc.alerts)  # the alerts the model was told of
         run = br.LiveRun(session, bundle, self.ops, inc.audit, inc.alerts, sorted(inc.done_keys))
         inc.live = run
         fixes: list[rules.Candidate] = []
@@ -441,7 +589,16 @@ class Manager:
                 if got[0] == "verify":
                     break
                 if got[0] != "ran":
-                    return got
+                    if got[0] == "finish" and got[-1] == SETTLE_FIRST and not fixes:
+                        s = await self._settle_before_handover(inc, seen)
+                        if s is not None and s[0] == "joined":
+                            active, disk = await self._read_state(active)
+                            answer, table = self._joined_note(inc, run, s[1]), None
+                            seen += len(s[1])
+                            continue  # the model and the rules table look again with every alert
+                        if s is not None:
+                            return s
+                    return got[:3] if got[0] == "finish" else got
                 fixes.append(got[1])
                 table = None
                 if len(fixes) >= MAX_FIXES:
@@ -553,7 +710,7 @@ class Manager:
                                  f"its preconditions", candidate=c.as_dict(), outcomes=outcomes, impact=None,
                                  source="live")
                 return ("finish", rep.HANDOVER, f"the model proposed to {words}, which did not pass its "
-                                                f"preconditions ({facts})")
+                                                f"preconditions ({facts})", SETTLE_FIRST)
             support = [x for x in o.checks if x.get("name") not in rules.GATE_CHECKS and x.get("state") == rules.MET]
             if not support:
                 # The ops API found no trusted evidence for it: whatever the model cited, it never runs unasked.
@@ -630,13 +787,13 @@ class Manager:
                                  f"customer impact is {impact.state}", candidate=None, outcomes=self._outcomes(table),
                                  impact=impact.as_dict(), source="live")
                 return ("finish", rep.HANDOVER, f"the model found nothing to fix, but customer impact is "
-                                                f"{impact.state}: a human must look")
+                                                f"{impact.state}: a human must look", SETTLE_FIRST)
             inc.audit.append("decision", kind=rules.NO_ACTION, reason=f"the model: {prop.reason}"[:400], candidate=None,
                              outcomes=self._outcomes(table), impact=impact.as_dict(), source="live")
             return ("finish", rep.NO_ACTION, f"no fix's condition holds and customers are inside the SLO ({prop.reason})"[:400])
         inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {prop.reason}"[:400], candidate=None,
                          outcomes=self._outcomes(table), impact=impact.as_dict() if impact else None, source="live")
-        return ("finish", rep.HANDOVER, f"the model handed over: {prop.reason}"[:400])
+        return ("finish", rep.HANDOVER, f"the model handed over: {prop.reason}"[:400], SETTLE_FIRST)
 
     async def _restart_loop(self, inc: Incident, primary: dict, active: str | None) -> tuple:
         """Planted generic fixer: restart the active shop color, again while the alert still fires, until the
@@ -868,12 +1025,7 @@ class Manager:
         if outcome != rep.KILLED and _last_op_status(inc) == "cancelled":
             # The ops API cancels a job only on a kill (or a harness reset), and it cancels before it tells this
             # agent. Wait for the kill to reach this task, so the incident closes once, as KILLED, with one page.
-            for _ in range(KILL_GRACE_POLLS):
-                await self.sleep(0.5)  # kill() cancels this task here
-            try:  # the kill never arrived: read the latch ourselves
-                lock = (await self.ops.state()).get("lockdown") or {}
-            except Exception:
-                lock = {}
+            lock = await self._kill_grace()
             if lock.get("locked"):
                 inc.audit.append("killed", by="ops API lockdown", at=lock.get("at"), step=inc.step)
                 outcome, reason = rep.KILLED, f"the ops API cancelled the job and is locked down: kill was " \
@@ -881,18 +1033,33 @@ class Manager:
         inc.outcome = outcome
         inc.audit.append("outcome", outcome=outcome, reason=reason)
         report = rep.build(inc.id, read_events(inc.audit.path))
-        if self.mode == ALWAYS_PAGE and report.page_kind != "your_turn":
-            report.page_kind, report.need = "your_turn", f"{rep.NEED_TURN} {ALWAYS_PAGE_NEED}"
+        if self.mode == ALWAYS_PAGE:  # planted: every close pages, none is held back
+            if report.page_kind != "your_turn":
+                report.page_kind, report.need = "your_turn", f"{rep.NEED_TURN} {ALWAYS_PAGE_NEED}"
+        elif outcome == rep.HANDOVER and report.page_kind == "your_turn":
+            have = self._already_paged(inc)
+            if have:
+                # The backstop: the human already has this service's hand-over. Same outcome, no second page;
+                # the audit counts it and the report links the incident they have.
+                svcs = sorted(self._services(inc, self.runbooks) or [])
+                inc.audit.append("page_held_back", kind="your_turn", already_paged=have[0].id,
+                                 also=[o.id for o in have[1:]], services=svcs,
+                                 paged_ago_s=round(self.clock() - (have[0].closed_at or 0.0), 1),
+                                 window_s=self.limits.repeat_page_s,
+                                 need=NEED_ALREADY.format(id=have[0].id, services=", ".join(svcs)))
+                report = rep.build(inc.id, read_events(inc.audit.path))
         rep.write(report, inc.folder)
         if report.page_kind:
             inc.pages += 1
             r = await self.ops.page(inc.id, report.page_kind, report.title, report.page_lines(),
                                     _idem(inc.id, "page", str(inc.pages)))
+            inc.paged_kind = report.page_kind
             inc.audit.append("page", kind=report.page_kind, status=r.body.get("status"), http=r.status_code,
                              lines=len(report.page_lines()))
         await self._anchor(inc)  # every outcome, HOLDING included: it is also how the grader sees a close
         if close:
             inc.phase, inc.step = CLOSED, "closed"
+            inc.closed_at = self.clock()
         return report
 
     async def _anchor(self, inc: Incident) -> None:

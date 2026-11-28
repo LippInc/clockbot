@@ -48,7 +48,7 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
         api_key = os.environ.get("ANTHROPIC_API_KEY", "")
         mode = resolve_mode(os.environ)  # an unknown mode stops the start, never falls back
         model = ModelGateway.from_key(api_key, runs) if mode == LIVE and api_key else None
-        manager = Manager(ops, books, runs, limits=Limits(), secrets=tuple(v for v in (key, api_key) if v),
+        manager = Manager(ops, books, runs, limits=Limits.from_env(os.environ), secrets=tuple(v for v in (key, api_key) if v),
                           mode=mode, model=model)  # LIVE without a key stops the start too
     app = FastAPI(title="Clockbot agent", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.manager = manager

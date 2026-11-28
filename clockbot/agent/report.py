@@ -117,6 +117,7 @@ class Report:
     model: dict = field(default_factory=dict)                 # LIVE: calls, cost, who answered, problems
     model_lines: list[str] = field(default_factory=list)
     model_findings: int = 0          # how many of the findings, at the end of the list, the model wrote
+    already_paged: dict = field(default_factory=dict)         # a hand-over not paged again: the incident the human has
 
     def page_lines(self) -> list[str]:
         """The page, always inside the page client's PAGE_LINES: at most PAGE_MODEL_FINDINGS model findings, and
@@ -152,7 +153,12 @@ class Report:
 
     def markdown(self) -> str:
         out = [f"# Incident {self.incident_id}: {self.outcome}", "", f"**{self.title}: {self.state_now}**", "",
-               self.need, "", f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}", ""]
+               self.need, ""]
+        if self.already_paged:
+            a = self.already_paged
+            out += [f"Not paged again: you already have incident [{a['incident_id']}]({a['report']}) for "
+                    f"{', '.join(a.get('services') or []) or 'this service'}.", ""]
+        out += [f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}", ""]
         if self.times:
             out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
         for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out), ("Held back by a limit", self.held_back),
@@ -170,7 +176,8 @@ class Report:
                 "times": self.times, "findings": self.findings, "ruled_out": self.ruled_out,
                 "not_checked": self.not_checked, "actions": self.actions, "timeline": self.timeline,
                 "seen_before": self.seen_before, "cause": self.cause, "held_back": self.held_back,
-                "other_readings": self.other_readings, "model": self.model, "page_lines": self.page_lines()}
+                "other_readings": self.other_readings, "model": self.model, "already_paged": self.already_paged,
+                "page_lines": self.page_lines()}
 
 
 def _failing(checks: list[dict]) -> list[dict]:
@@ -372,19 +379,30 @@ def build(incident_id: str, events: list[dict]) -> Report:
     if closed:
         times["closed"] = clock_time(closed["ts"])
 
+    # The repeat-page backstop (incident.py): the same hand-over outcome, no second "your turn" page, and a link
+    # to the incident the human already has for this service.
+    already_paged: dict = {}
+    held = (by_type.get("page_held_back") or [None])[-1]
+    if held and outcome == HANDOVER and page_kind == "your_turn":
+        hd = held["data"]
+        other = str(hd.get("already_paged"))
+        already_paged = {"incident_id": other, "report": f"../{other}/report.md", "services": hd.get("services") or [],
+                         "also": hd.get("also") or []}
+        need, page_kind = f"{hd.get('need') or NEED_TURN} {reason}", None
     if problems and page_kind is None and model.get("unavailable") in PAGE_ON_MODEL_PROBLEM:
         page_kind = "fyi"  # the fix may be clean, but a human must hear that the model could not serve
     timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
-                                  "approval_decided", "proposal", "escalation", "checker", "model_unavailable")]
+                                  "approval_decided", "proposal", "escalation", "checker", "model_unavailable",
+                                  "handover_settle_end", "page_held_back")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
     cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
                       impacts[-1]["state"] if impacts else None)
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
-                  model_findings)
+                  model_findings, already_paged)
 
 
 def _summary(ev: dict) -> str:
@@ -417,6 +435,11 @@ def _summary(ev: dict) -> str:
         return f": {d.get('model')} says {d.get('verdict')} (round {d.get('round')})"
     if t == "model_unavailable":
         return f": {d.get('kind')} ({d.get('detail')})"
+    if t == "handover_settle_end":
+        joined = ", ".join(str(a.get("alertname")) for a in d.get("joined") or [])
+        return f": waited {d.get('waited_s')} s, {d.get('why')}" + (f" ({joined})" if joined else "")
+    if t == "page_held_back":
+        return f": no second {d.get('kind')} page, you already have {d.get('already_paged')}"
     return ""
 
 
