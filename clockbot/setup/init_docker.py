@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from clockbot.secretshape import secret_rule     # the loader's own rule, from its one home (standard library only)
+
 ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,63}")
 # The setup file's own limits are tighter than the shared identifier shape. A platform project or service name
 # starts with a letter or digit. The file's service id (the key under `services:`) starts with a letter and has no
@@ -44,7 +46,6 @@ FETCH_TIMEOUT_S = 2.0
 RUN_TIMEOUT_S = 20
 MAX_PORTS_TRIED = 6          # container ports asked per service (7 paths each)
 PROBE_BUDGET_S = 60          # the whole health-probing phase; services not reached are listed as not asked
-SECRET_LEN = 32              # the setup file reads a run of this many base64 or hex characters as a secret
 AM_DEFAULT_REPEAT_S = 14400  # Alertmanager's own repeat_interval default (4 h), inherited by routes that set none
 MAX_CONFIG_BYTES = 256 * 1024
 INSPECT_CHUNK = 50
@@ -184,19 +185,6 @@ class Found:
 
 def _is_id(v) -> bool:
     return isinstance(v, str) and ID_RE.fullmatch(v) is not None
-
-
-_PLAIN_WORD = re.compile(r"[a-z]{1,19}")
-
-
-def secret_rule(text: str):
-    """INTERIM stand-in for the loader's `secret_rule`: why the setup file would read this as a secret, or None."""
-    if len(text) < SECRET_LEN:
-        return None
-    words = re.split(r"[-_.]", text)
-    if len(words) > 1 and all(_PLAIN_WORD.fullmatch(w) for w in words):
-        return None
-    return "it holds 32 or more characters of base64 or hex"
 
 
 PROJECT_FIX = ("The Compose project name comes from `name:` in the compose file, the folder name, "

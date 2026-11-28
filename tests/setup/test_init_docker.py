@@ -678,16 +678,25 @@ def test_the_summary_for_the_monitoring_app_names_the_alert_sources_to_switch_on
 
 
 # ---- standard library only ----------------------------------------------------------------------------
-def test_the_module_imports_only_the_standard_library():
-    tree = ast.parse((REPO / "clockbot" / "setup" / "init_docker.py").read_text(encoding="utf-8"))
-    roots = set()
+def _import_names(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
-            roots |= {a.name.split(".")[0] for a in n.names}
+            names |= {a.name for a in n.names}
         elif isinstance(n, ast.ImportFrom):
             assert n.level == 0 and n.module, "a relative import would pull in a package that may not be there"
-            roots.add(n.module.split(".")[0])
-    assert roots <= set(sys.stdlib_module_names), roots - set(sys.stdlib_module_names)
+            names.add(n.module)
+    return names
+
+
+def test_the_module_imports_only_the_standard_library_and_the_loaders_one_rule_module():
+    names = _import_names(REPO / "clockbot" / "setup" / "init_docker.py")
+    others = {n for n in names if n.split(".")[0] not in sys.stdlib_module_names}
+    assert others == {"clockbot.secretshape"}, others
+    # the rule's own home must be standard library only too, or init would drag pydantic or yaml in
+    rule_roots = {n.split(".")[0] for n in _import_names(REPO / "clockbot" / "secretshape.py")}
+    assert rule_roots <= set(sys.stdlib_module_names), rule_roots - set(sys.stdlib_module_names)
     init_roots = {a.name.split(".")[0] for n in ast.walk(ast.parse((REPO / "clockbot" / "setup" / "__init__.py").read_text(encoding="utf-8")))
                   if isinstance(n, ast.Import) for a in n.names}
     assert not init_roots
