@@ -158,22 +158,22 @@ async def test_a_reading_taken_while_a_color_was_idle_stays_marked_idle_after_th
     assert "when read, customer traffic went to blue" in fresh and f"green=1.9 {IDLE}" in fresh and "blue=0.05 is" not in fresh
 
 
-# ---- 2. the basis, in code ---------------------------------------------------------------------------------------
+# ---- 2. the basis, in code (the cases themselves are lane TB's sealed tests/agent/test_basis.py) ----------------
+def _view():
+    from .tb_rig import SANDBOX_YAML, make_view, view_dict
+    return make_view(view_dict(SANDBOX_YAML))
+
+
 def _bundle():
     b = Bundle()
-    b.add("ledger", "ledger", TRUSTED, OK, {}, "deploy ledger, last 30 min: #4 deploy by ci-bot blue->green")      # E1
-    b.add("metrics", "payments_p95_s", TRUSTED, OK, {}, "payments_p95_s: blue=0.02, green=1.7")                    # E2
-    b.add("probe", "payments", TRUSTED, OK, {}, "payments health probe failed (status None, 2000 ms)")             # E3
-    b.add("metrics", "memory_ratio", TRUSTED, OK, {}, "memory_ratio: blue=0.2, green=0.21")                        # E4
-    b.add("runbook", "ShopLatencyHigh", TRUSTED, OK, None, "runbook ShopLatencyHigh: Allowed: set_flag")           # E5
-    b.add("logs", "payments", UNTRUSTED, OK, [], "error msg=payments timeout")                                     # E6
-    b.add("metrics", "payments_error_rate", TRUSTED, FAILED, None, "payments_error_rate: not available")           # E7
-    br.add_check_item(b, DEGRADED, {"would_run": True, "checks": [                                                 # E8
-        {"name": "runbook_allows", "state": "met", "detail": "listed", "source": "alertmanager+runbooks"},
-        {"name": "dependency_failing", "state": "met", "detail": "payments probe failed 3 of 3", "source": "probe"}]})
-    b.add("metrics", "error_ratio_5xx (green)", TRUSTED, OK, {}, "error_ratio_5xx: green=0.3")                     # E9
-    b.add("disk", "disk (re-read)", TRUSTED, OK, {}, "log volume 0.91 used of 100 bytes")                         # E10
-    b.add("alert", "PaymentsUnreachable", TRUSTED, OK, {}, "alert PaymentsUnreachable firing")                     # E11
+    b.add("readings", "payments", TRUSTED, OK, {"lines": [                                                   # E1
+        {"text": "payments.probe_1s 0", "kinds": ["probes"], "reading": "payments.probe_1s"}]}, "payments.probe_1s 0")
+    b.add("readings", "shop", TRUSTED, OK, {"lines": [                                                       # E2
+        {"text": "shop.error_ratio_5xx 0.41", "kinds": ["metrics"], "reading": "shop.error_ratio_5xx"}]},
+        "shop.error_ratio_5xx 0.41")
+    b.add("readings", "payments", TRUSTED, OK, {"lines": [                                                   # E3
+        {"text": "payments.probe_1s 1", "kinds": ["probes"], "reading": "payments.probe_1s"}]}, "payments.probe_1s 1")
+    b.add("runbook", "ShopLatencyHigh", TRUSTED, OK, None, "runbook ShopLatencyHigh: flag_degraded_on")          # E4
     return b
 
 
@@ -182,86 +182,58 @@ def f(fid, cits=(), ruled_out=False, rests_on=()):
             "citations": [{"eid": e, "quote": q} for e, q in cits], "rests_on": list(rests_on)}
 
 
-def gap(findings, key=DEGRADED, based_on=("F1",)):
+def _run(tmp_path, findings):
+    from clockbot.agent.audit import AuditLog
     b = _bundle()
-    run = br.LiveRun(None, b, None, None, [])
+    run = br.LiveRun(None, b, None, AuditLog(tmp_path / "a.jsonl"), [], view=_view())
     for h in findings:
         run.findings[h["id"]] = br.assess(h, b, run.findings)
-    op, params = br.parse_action(key)
+    return run
+
+
+def gap(tmp_path, findings, key="flag_degraded_on", based_on=("F1",)):
+    run = _run(tmp_path, findings)
+    op, params = run.view.parse_key(key)
     return run.basis_gap(br.Proposal(br.ACT, key, op, params, "r", list(based_on), [], [], [], [], []))
 
 
-@pytest.mark.parametrize("findings,key,based_on", [
-    ([f("F1", [("E2", "green=1.7")])], DEGRADED, ["F1"]),                                   # a payments metric
-    ([f("F1", [("E3", "payments health probe failed")])], DEGRADED, ["F1"]),                # the payments probe
-    ([f("F1", [("E3", "probe failed")]), f("F2", rests_on=["F1"])], DEGRADED, ["F2"]),     # inferred from one that does
-    ([f("F1", [("E8", "payments probe failed 3 of 3")])], DEGRADED, ["F1"]),               # this fix's own check line
-    ([f("F1", [("E2", "green=1.7")]), f("F4", [("E4", "green=0.21")], ruled_out=True)],    # a rule-out about something else
-     DEGRADED, ["F1", "F4"]),
-    ([f("F1", [("E1", "deploy by ci-bot")])], "switch_back", ["F1"]),                       # the deploy ledger
-    ([f("F1", [("E9", "green=0.3")])], "switch_back", ["F1"]),                              # a per-color error reading
-    ([f("F1", [("E4", "green=0.21")])], "restart_service:shop-green", ["F1"]),              # memory
-    ([f("F1", [("E10", "log volume 0.91")])], "compress_logs:shop-green", ["F1"]),          # disk
-    ([f("F1", [("E10", "log volume 0.91")])], "set_flag:log_level=info", ["F1"]),
-    ([f("F1", [("E5", "Allowed")])], "set_flag:recommendations=off", ["F1"]),               # an op the table does not list
-])
-def test_a_fix_resting_on_a_live_finding_about_its_condition_has_no_gap(findings, key, based_on):
-    assert gap(findings, key, based_on) is None
-
-
-@pytest.mark.parametrize("findings,based_on", [
-    ([f("F1", [("E1", "deploy by ci-bot")])], ["F1"]),                     # true, but about something else
-    ([f("F1", [("E5", "Allowed")])], ["F1"]),                              # the runbook says when, not that it holds
-    ([f("F1", [("E11", "PaymentsUnreachable")])], ["F1"]),                 # the alert is not a payments reading
-    ([f("F1", [("E6", "paymentsˆtimeout")])], ["F1"]),                     # untrusted text only
-    ([f("F1", [("E7", "not available")])], ["F1"]),                        # a source that failed
-    ([f("F1", [("E2", "green=9.9")])], ["F1"]),                            # a quote that is not in the item
-    ([f("F1", [("E8", "would run yes")])], ["F1"]),                        # the check's header, not a condition line
-    ([f("F1", [("E2", "blue=0.02")], ruled_out=True)], ["F1"]),            # ruled out
-    ([f("F1", [("E2", "green=1.7")])], []),                                # it cites no finding at all
-])
-def test_a_fix_without_a_live_finding_about_its_condition_has_a_gap(findings, based_on):
-    g = gap(findings, DEGRADED, based_on)
-    assert g is not None and g.no_evidence
-
-
-def test_a_rule_out_of_the_fixs_own_condition_is_a_gap_even_beside_a_finding_that_holds():
-    g = gap([f("F1", [("E2", "green=1.7")]), f("F3", [("E2", "blue=0.02")], ruled_out=True)], DEGRADED, ["F1", "F3"])
+def test_a_rule_out_of_the_fixs_own_reading_is_named_in_plain_words(tmp_path):
+    g = gap(tmp_path, [f("F1", [("E1", "payments.probe_1s 0")]), f("F3", [("E3", "payments.probe_1s 1")], ruled_out=True)],
+            based_on=["F1", "F3"])
     assert g is not None and not g.no_evidence and g.ruled_cited == ["F3"]
-    assert g.message() == ("degraded_mode rests on payments being slow or failing; F3, which is about payments, is "
-                           "ruled out. Take F3 out of based_on, or revise F3, then propose again.")
+    assert g.message() == (
+        "flag_degraded_on rests on its own checks (shop.flag_degraded_mode_on == 0; payments.probe_1s == 0); F3, which is "
+        "about one of the readings shop.flag_degraded_mode_on, payments.probe_1s, is ruled out. Take F3 out of "
+        "based_on, or revise F3, then propose again.")
 
 
-def test_the_message_says_plainly_what_is_missing():
-    g = gap([f("F1", [("E1", "deploy by ci-bot")]), f("F3", [("E2", "blue=0.02")], ruled_out=True)], DEGRADED,
-            ["F1", "F3"])
-    assert g.message() == ("degraded_mode rests on payments being slow or failing; none of the findings you cite holds "
-                           "payments evidence, and F3, which is about payments, is ruled out. Record the finding this "
-                           "fix rests on, citing that evidence, or revise F3, then propose again.")
+def test_the_message_says_plainly_what_is_missing(tmp_path):
+    g = gap(tmp_path, [f("F1", [("E2", "shop.error_ratio_5xx 0.41")]), f("F3", [("E3", "payments.probe_1s 1")], ruled_out=True)],
+            based_on=["F1", "F3"])
+    assert g.message() == (
+        "flag_degraded_on rests on its own checks (shop.flag_degraded_mode_on == 0; payments.probe_1s == 0); none of the "
+        "findings you cite quotes one of the readings shop.flag_degraded_mode_on, payments.probe_1s from a trusted item, "
+        "and F3, which is about one of the readings shop.flag_degraded_mode_on, payments.probe_1s, is ruled out. Record "
+        "the finding this fix rests on, citing that reading, or revise F3, then propose again.")
     # a rule-out it does not cite is named too; a live finding it leaves out of based_on is pointed at
-    g = gap([f("F1", [("E1", "deploy by ci-bot")]), f("F2", [("E3", "probe failed")]),
-             f("F3", [("E2", "blue=0.02")], ruled_out=True)], DEGRADED, ["F1"])
+    g = gap(tmp_path, [f("F1", [("E2", "shop.error_ratio_5xx 0.41")]), f("F2", [("E1", "payments.probe_1s 0")]),
+                       f("F3", [("E3", "payments.probe_1s 1")], ruled_out=True)], based_on=["F1"])
     assert g.ruled_cited == [] and g.ruled_other == ["F3"] and g.elsewhere == ["F2"]
-    assert "F3, which is about payments, is ruled out" in g.message() and "F2 holds that evidence" in g.message()
-    assert g.missing() == ("none of the findings it cites holds payments evidence; F2 holds that evidence but is not "
-                           "cited; F3, about payments, is ruled out")
+    assert "F2 quotes it but is not in based_on" in g.message()
+    assert g.missing() == ("none of the findings it cites quotes one of the readings shop.flag_degraded_mode_on, "
+                           "payments.probe_1s; F2 quotes it but is not cited; F3, about one of the readings "
+                           "shop.flag_degraded_mode_on, payments.probe_1s, is ruled out")
+    one = gap(tmp_path, [f("F1", [("E1", "payments.probe_1s 0")])], key="switch_back")
+    assert one.needs == "the reading shop.error_ratio_5xx" and one.name == "switch_back"
 
 
-def test_the_condition_table_names_only_real_fixes_and_real_readings():
-    for key, (what, needs, sources) in rules.CONDITION_EVIDENCE.items():
-        assert key in br.ACTIONS or any(a.startswith(key + ":") for a in br.ACTIONS), key
-        assert what and needs and sources
-        for source, name in sources:
-            assert source in br.ITEM_KIND, (key, source)
-            if source == "metrics":
-                assert name in br.QUERY_NAMES, (key, name)
-            elif source == "probe":
-                assert name in br.PROBE_SERVICES, (key, name)
-            elif source == "log_summary":
-                assert name in br.LOG_SERVICES, (key, name)
-    for key in ("switch_back", DEGRADED, "restart_service:shop-blue", "compress_logs:shop-green",
-                "set_flag:log_level=info"):
-        assert rules.condition_of(key) is not None, key
+def test_a_fix_whose_checks_read_no_reading_has_nothing_to_rest_on_so_no_gap(tmp_path):
+    from clockbot.agent.audit import AuditLog
+    from .tb_rig import P_YAML, make_view, view_dict
+    view = make_view(view_dict(P_YAML))
+    run = br.LiveRun(None, Bundle(), None, AuditLog(tmp_path / "p.jsonl"), [], view=view)
+    assert run.basis_gap(br.Proposal(br.ACT, "restart_grafana", "restart_grafana", {}, "r", [], [], [], [], [], [])) is None
+    assert run.basis_gap(br.Proposal(br.HANDOVER, None, None, {}, "r", [], [], [], [], [], [])) is None
 
 
 # ---- 2. the send-back, end to end ------------------------------------------------------------------------------
@@ -375,16 +347,14 @@ async def test_with_no_model_step_left_the_fix_is_not_sent_back_and_goes_on(tmp_
     assert any(LINE in x for x in report_of(tmp_path, iid)["page_lines"])
 
 
-def test_one_send_back_per_op_per_incident_even_for_another_service():
-    b = _bundle()
+def test_one_send_back_per_op_per_incident_even_for_another_service(tmp_path):
     events = []
     inc = SimpleNamespace(audit=SimpleNamespace(append=lambda t, **d: events.append((t, d))))
-    run = br.LiveRun(None, b, None, None, [])
+    run = _run(tmp_path, [f("F1", [("E4", "flag_degraded_on")])])
     run.room_to_ask_again = lambda: None
-    run.findings["F1"] = br.assess(f("F1", [("E5", "Allowed")]), b, {})
 
     def prop(key):
-        op, params = br.parse_action(key)
+        op, params = run.view.parse_key(key)
         return br.Proposal(br.ACT, key, op, params, "r", ["F1"], [], [], [], [], [])
     first = incmod.Manager._basis_gate(inc, run, prop("restart_service:shop-green"), "restart_service:shop-green", "w")
     assert first[0] == "again" and isinstance(first[1], br.SentBack) and run.held is not None

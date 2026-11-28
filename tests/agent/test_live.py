@@ -724,14 +724,6 @@ async def test_a_colorless_query_never_sends_a_color(tmp_path):
     assert "payments_up: all=1" in _metric_texts(tmp_path, iid)
 
 
-def test_the_metric_tool_says_which_queries_take_no_color():
-    from clockbot.agent.brain import BRAIN_TOOLS, COLORLESS
-    desc = next(t["description"] for t in BRAIN_TOOLS if t["name"] == "query_metric")
-    no_color = desc.split(" take no color")[0]
-    assert all(q in no_color for q in COLORLESS)
-    assert "payments_p95_s" not in no_color and "payments_error_rate" not in no_color
-
-
 # ---- caps -------------------------------------------------------------------------------------------------
 def reader(body):
     return [use("query_metric", query="memory_ratio", color="green")]
