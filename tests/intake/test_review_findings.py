@@ -5,6 +5,7 @@ import json
 import os
 import threading
 import time
+from unittest import mock
 
 import pytest
 
@@ -266,24 +267,47 @@ def plant_one_block(svc, monkeypatch, seconds: float):
 async def slow_file_scene(s, m, ops):
     """A file too slow to read, and a real alert that fires while it is being read. Returns when the
     alert's fix has run and the scan has ended: how long after the alert the fix finished, the loop's
-    gaps meanwhile, the item, and the real incident."""
+    gaps from the start of the scan up to the reader's last answer, the item, and the real incident.
+    The gaps stop at that answer. What follows is the item's report being written on the loop, which the
+    codes guard below watches and which a loaded machine stretches with no fault in the read (2.63 s
+    measured in one such run); a read on the loop, or a fix held up by the file, both fall inside the
+    window, and the bound on the gaps is the same as before."""
     ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
                                       chk("errors_on_new_version", "met", "5xx 41%"),
                                       chk("previous_version_healthy", "met", "blue ok", "probe")]
     ops.on_run["switch_back"] = lambda p: ops.metrics.update({("client_success_ratio", None): 0.999})
     (s.intake_dir / "deep.html").write_bytes(DEEP_HTML)
-    gaps, stop = [], asyncio.Event()
-    tick = asyncio.create_task(_ticker(gaps, stop))
+    answered: list[float] = []
+    real_call = rdmod.Reader.call
+
+    def timed_call(self, job, timeout_s):
+        try:
+            return real_call(self, job, timeout_s)
+        finally:
+            answered.append(time.perf_counter())
+    gaps, begins, stop = [], [], asyncio.Event()
+
+    async def ticker():  # as _ticker, noting also when each wait began
+        last = time.perf_counter()
+        while not stop.is_set():
+            await asyncio.sleep(0.01)
+            now = time.perf_counter()
+            begins.append(last)
+            gaps.append(now - last)
+            last = now
+    tick = asyncio.create_task(ticker())
     t0 = time.perf_counter()
-    scan = asyncio.create_task(s.scan_once())
-    await asyncio.sleep(0.05)
-    [real] = m.on_alerts([REAL_ALERT])
-    await settle(m)
-    fixed_after = time.perf_counter() - t0
-    [iid] = await scan
+    with mock.patch.object(rdmod.Reader, "call", timed_call):
+        scan = asyncio.create_task(s.scan_once())
+        await asyncio.sleep(0.05)
+        [real] = m.on_alerts([REAL_ALERT])
+        await settle(m)
+        fixed_after = time.perf_counter() - t0
+        [iid] = await scan
     stop.set()
     await tick
-    return fixed_after, gaps, iid, real
+    until = answered[-1] if answered else float("inf")
+    return fixed_after, [g for g, b in zip(gaps, begins) if b < until], iid, real
 
 
 async def test_f2_a_slow_file_closes_on_the_timeout_while_a_real_alert_runs_its_fix(tmp_path):
@@ -320,7 +344,7 @@ async def test_known_bad_a_real_fix_held_up_while_the_file_is_read_fails_the_slo
     fixed_after, gaps, _iid, _real = await slow_file_scene(s, m, ops)
     assert ops.ran() == ["switch_back"] and fixed_after >= FIX_LIMIT_S, fixed_after  # the fix ran, 3 s late
     # On a quiet machine the guard fails on its last line, the one this plant is for. Under load a late
-    # wakeup can trip its stall line first; either way the guard fails on this plant.
+    # wakeup inside the read window can trip its stall line first; either way the guard fails on it.
     with pytest.raises(AssertionError, match="stood still|past a fifth") as caught:
         assert_the_real_fix_was_not_held_up(fixed_after, gaps)
     print(f"the slow file guard failed on the plant: {caught.value}")
