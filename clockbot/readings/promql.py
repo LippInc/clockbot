@@ -4,10 +4,13 @@ once at start).
 
 Exactly one sample with a finite number is an answer. Zero samples, more than one, a NaN or an
 Inf, a non-200 response, a body that is not Prometheus JSON, or no Prometheus URL at all: all
-`not_checked`, with the short reason. An ambiguous answer is no answer.
+`not_checked`, with the short reason. An ambiguous answer is no answer. One query has a total
+deadline (`QUERY_TIMEOUT_S`): httpx's own timeout is per read, so a trickled response body would
+otherwise hang forever.
 """
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 
@@ -36,9 +39,11 @@ class PromqlQueries:
         if not self.url:
             return not_checked(name, "promql", "no prometheus url", now)
         try:
-            r = await self.http.get(self.url.rstrip("/") + "/api/v1/query",
-                                    params={"query": query}, timeout=QUERY_TIMEOUT_S)
-        except httpx.TimeoutException:
+            r = await asyncio.wait_for(
+                self.http.get(self.url.rstrip("/") + "/api/v1/query",
+                              params={"query": query}, timeout=QUERY_TIMEOUT_S),
+                QUERY_TIMEOUT_S)
+        except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
             return not_checked(name, "promql", "timeout", now)
         except httpx.HTTPError as exc:
             return not_checked(name, "promql", type(exc).__name__, now)

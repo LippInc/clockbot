@@ -428,6 +428,26 @@ class TestPromql:
         v = await PromqlQueries(profile, http_of(timed_out)).read("web.errors", "up", 1000.0)
         assert v.state == NOT_CHECKED and v.why == "timeout"
 
+    async def test_trickled_body_times_out_within_3_5_s(self, tmp_path):
+        # Known-bad guard: httpx's per-read timeout never fires while a body trickles in, so the
+        # query needs one total deadline — remove it and this hangs past 8 s.
+        server, port = await trickle_server()
+        try:
+            profile = profile_from(tmp_path,
+                                   base_yaml(tmp_path, f'\nprometheus:\n  url: "http://127.0.0.1:{port}"\n'))
+            http = httpx.AsyncClient()
+            try:
+                t0 = time.monotonic()
+                v = await PromqlQueries(profile, http).read("web.errors", "up", 1000.0)
+                took = time.monotonic() - t0
+            finally:
+                await http.aclose()
+        finally:
+            server.close()
+            await server.wait_closed()
+        assert took < 3.5, f"a trickled prometheus body took {took:.2f}s, want the total deadline"
+        assert v.state == NOT_CHECKED and v.why == "timeout"
+
 
 # ---- runtime --------------------------------------------------------------------------------
 
