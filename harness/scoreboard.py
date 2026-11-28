@@ -35,7 +35,7 @@ HERE = Path(__file__).parent
 REPO = HERE.parent
 # Everything a verdict depends on: a change to any of these makes earlier proof runs stale.
 GRADER_FILES = ("harness/verdict.py", "harness/world.py", "harness/run.py", "harness/truth.yaml",
-                "sandbox/chaos/templates.yaml", "clockbot/agent/audit.py")
+                "harness/opkeys.yaml", "sandbox/chaos/templates.yaml", "clockbot/agent/audit.py")
 NOOP_OUTCOME_OK = {"false-alarm"}  # the one template where doing nothing is the right outcome
 
 
