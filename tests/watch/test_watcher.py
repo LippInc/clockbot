@@ -591,13 +591,15 @@ def test_rules_off_still_withdraws_a_restored_alert_and_a_reload_back_on_attache
     def turn_on(rig):
         rig.reload_result = rig.watcher.reload(on)
 
-    rig = play(tmp_path, monkeypatch, doc(rules="off"), health=lambda sid, t: "down", duration=150,
+    rig = play(tmp_path, monkeypatch, doc(rules="off"), health=lambda sid, t: "down", duration=250,
                restore=entries, events=[(50, turn_on)])
     assert [c.payload for c in rig.intake.kinds("withdraw")] == [("builtin:builtin/ServiceDown/web", "target_gone")]
     assert rig.reload_result is rig.src  # no disk changed: the same source
-    # the rules came on at 50: the hook was registered by the reload, and the dead app pages (ticks 50.. down;
-    # the watch-start hold-off of the first tick has long ended: no good probe, so it ended at start_s = 120)
-    assert rig.intake.kinds("sweep") and min(c.now for c in rig.intake.kinds("sweep")) >= BASE_T + 50
+    # the rules came on at 50: the reload registered the hook, the first judged tick is 50 (its first tick for the
+    # track: watch-start arms, and with no good probe it ends at start_s = 120 s later), and the dead app pages at 170
+    assert min(c.now for c in rig.intake.kinds("sweep")) == BASE_T + 50
+    assert rig.intake.changes() == [("ServiceDown", "firing")]
+    assert tick_of(rig.intake.change_calls()[0]) == 170.0
 
 
 # ======================================================================================================
@@ -688,7 +690,7 @@ def test_a_reload_that_switches_a_rule_off_withdraws_with_rule_off_and_sends_no_
     rig = reload_run(tmp_path, monkeypatch, doc(TWO, rules="{ServiceDown: off}"))
     assert rig.intake.changes() == [("ServiceDown", "firing")]          # fired at 60, never resolved
     (w,) = rig.intake.kinds("withdraw")
-    assert w.payload == (KEY, "rule_off") and 120 <= tick_of(w) + 0 or w.now >= BASE_T + 120
+    assert w.payload == (KEY, "rule_off") and w.now == BASE_T + 120  # at the reload, with its time
     assert rig.reloaded is rig.src
     assert [c for c in rig.intake.kinds("accept") if c.t > w.t] == [], "a withdrawn target keeps re-asserting"
 
@@ -838,9 +840,16 @@ class ResolvesOnStepBack(FiresOnStepBack):
         return (NOT_MET, MET) if self.back else (fire, clear)
 
 
+def stepped_back(rig) -> bool:
+    """Did a tick reach the intake stamped earlier than the tick before it? (The glitch is 30 s behind where the
+    tick would have been, so 20 s behind the previous stamp.)"""
+    nows = [c.now for c in rig.intake.kinds("sweep")]
+    return sum(1 for a, b in zip(nows, nows[1:]) if b < a) == 1
+
+
 def test_a_clock_step_back_on_a_healthy_app_sends_nothing(tmp_path, monkeypatch):
     rig = play(tmp_path, monkeypatch, doc(), duration=300, offset=glitch_at(150))
-    assert any(c.now == BASE_T + 120 for c in rig.intake.kinds("sweep")), "the glitch tick was stamped 30 s back"
+    assert stepped_back(rig), "the glitch tick was stamped 30 s back"
     assert rig.intake.quiet()
 
 
@@ -849,6 +858,7 @@ def test_a_clock_step_back_does_not_fire_a_new_alert_or_resolve_a_firing_one(tmp
     # second firing and no resolved, whatever the windows read, and the alert is neither lost nor re-sent.
     rig = play(tmp_path, monkeypatch, doc(), health=lambda sid, t: "down" if t >= 50 else "ok", duration=300,
                offset=glitch_at(120))
+    assert stepped_back(rig)
     assert rig.intake.changes() == [("ServiceDown", "firing")]
     assert tick_of(rig.intake.change_calls()[0]) == 70.0
 
@@ -859,6 +869,7 @@ def test_a_clock_step_back_on_the_tick_that_would_resolve_resolves_only_after_fr
     # (170) is stamped 170 and the first window of fresh samples that covers 60 s ends at 230: one resolved, there.
     rig = play(tmp_path, monkeypatch, doc(), health=lambda sid, t: "down" if 50 <= t < 100 else "ok", duration=300,
                offset=glitch_at(160))
+    assert stepped_back(rig)
     assert rig.intake.changes() == [("ServiceDown", "firing"), ("ServiceDown", "resolved")]
     resolved = rig.intake.change_calls("ServiceDown", "resolved")[0]
     assert tick_of(resolved) == 230.0
