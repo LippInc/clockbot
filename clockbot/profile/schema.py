@@ -602,10 +602,21 @@ _POWERSHELLS = ("powershell", "pwsh")
 _PS_PLAIN_OPTIONS = ("-noprofile", "-noninteractive", "-nologo")
 
 
+def program_text(element: str) -> str:
+    """An argv element as Windows would name the file: an alternate data stream (`x.cmd::$DATA`, `x.cmd:stream`)
+    cut off the last path part, and trailing dots and spaces dropped (Windows ignores them, so `x.cmd.` is `x.cmd`).
+    A drive letter in front of the last part (`C:x.cmd`) is not a stream."""
+    parts = re.split(r"([\\/])", element)
+    name = re.sub(r"^[A-Za-z]:", "", parts[-1]) if len(parts) == 1 else parts[-1]
+    drive = parts[-1][: len(parts[-1]) - len(name)]
+    parts[-1] = drive + name.split(":", 1)[0].rstrip(". ")
+    return "".join(parts)
+
+
 def argv_base(element: str) -> str:
     """The program name of an argv element: lowercase, folder, `.exe` and a version suffix (`python3.12`,
-    `python3.12m`) dropped."""
-    base = re.split(r"[\\/]", element)[-1].lower().removesuffix(".exe")
+    `python3.12m`) dropped, after the Windows spelling is undone (`program_text`)."""
+    base = re.split(r"[\\/]", program_text(element))[-1].lower().removesuffix(".exe")
     return re.sub(r"[0-9]+(\.[0-9]+)*m?$", "", base)
 
 
@@ -689,11 +700,12 @@ def shell_problem(argv: list[str]) -> str | None:
     here = program_positions(argv)
     for i, e in enumerate(argv):
         base = argv_base(e)
-        if i not in here and (base in ("cmd", *_POWERSHELLS) or e.lower().endswith((".bat", ".cmd"))):
+        batch = program_text(e).lower().endswith((".bat", ".cmd"))
+        if i not in here and (base in ("cmd", *_POWERSHELLS) or batch):
             continue  # an argument that merely names cmd, pwsh or a batch file (`apt-get install pwsh`) is text
         if base == "cmd":
             return "argv names `cmd`, a shell; there is no safe use of it in a setup file"
-        if e.lower().endswith((".bat", ".cmd")):
+        if batch:
             return "argv names a batch file (.bat or .cmd), which is a shell script"
         if base in _POWERSHELLS:
             problem = _powershell_problem(argv[i + 1:])
