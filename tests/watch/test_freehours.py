@@ -48,6 +48,8 @@ def test_unknown_facts_are_not_probed():
         {"web": facts(True, 2.0)},       # the count is not an int
         {"web": facts(True, "2")},       # the count is not a number
         {"web": facts(True, True)},      # the count is not a number (bool hides as int)
+        {"web": facts(True, 0)},         # the count leaves out the service itself: not a true count
+        {"web": facts(True, -1)},        # a negative count cannot be a count
     ]
     for fact_map in unreadable:
         assert decide(["web"], fact_map, accept=False) == {"web": False}, fact_map

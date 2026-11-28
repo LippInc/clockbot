@@ -16,8 +16,8 @@ unknown plan is re-checked every 10 min and no state is kept here.
   `free_plan_facts` answers it, or `None` / a missing id when the facts could not be read this
   round. `free_in_workspace` counts every free-plan service in that workspace, declared or not —
   the platform key reaches all of them — so this function never counts the file's own services.
-  An entry whose `free` is not a bool, or whose `free_in_workspace` is not an int when `free` is
-  true, reads as unknown.
+  An entry whose `free` is not a bool, or whose `free_in_workspace` is not an int of at least 1
+  when `free` is true (the service counts itself), reads as unknown.
 - `accept`: the file said `free_hours: accept`; every declared service is probed.
 
 The answer maps each declared id to True (probe allowed) or False (skip: the caller records
@@ -49,6 +49,8 @@ def _probes(fact: object) -> bool:
     if not free:
         return True  # paid plan: never affected
     count = fact.get("free_in_workspace")
-    if isinstance(count, bool) or not isinstance(count, int):
-        return False  # the count cannot be read: skip until it can
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        # The count cannot be read, or it cannot be true: a free service counts itself, so a free
+        # entry with a count under 1 contradicts its own plan. Skip until the facts read again.
+        return False
     return count < FREE_SERVICES_LIMIT
