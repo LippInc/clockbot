@@ -73,7 +73,7 @@ QUIET_NO_IMPACT = "no reading it could take is outside its limit"
 # only when the restarted service's own memory reading rose across the samples the bundle holds before the restart.
 RESTART_NOTE_FLAT = "A restart frees memory; if memory climbs again, the cause is still there."
 RESTART_NOTE_LEAK = (
-    "A restart frees memory; it does not fix a leak. {service} memory went from {first} to {last} before it, so it is "
+    "A restart frees memory; it does not fix a leak. {service}.memory_ratio went from {first} to {last} before it, so it is "
     "likely to climb again. The action's own budget is {budget}, so Clockbot may restart it again within that and no "
     "more.{next} The leak needs an owner.")
 MEMORY_RISE = 0.05          # a rise of this much (a ratio, 0 to 1) between the first and the last sample is "rising"
