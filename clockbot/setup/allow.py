@@ -1,0 +1,306 @@
+"""`python tools/setup.py allow <action id> <ask|auto|watch>`: change one action's `mode:` in the setup file.
+
+The ops API tells an owner to run exactly this when it refuses an action in watch mode. The command
+
+* edits only that action's `mode:` (every other byte of the file stays: comments, key order, quoting, line endings);
+* runs the loader's full check on the edited text before it writes, and writes nothing if the loader refuses;
+* shows the owner what changes, and writes only after a yes (`--yes` is the yes);
+* then prints the one step that makes the running ops API take the new file.
+
+Like `check`, it needs Clockbot's own Python environment (the loader needs pydantic and PyYAML).
+"""
+from __future__ import annotations
+
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Callable, NamedTuple, Optional
+
+MODES = ("watch", "ask", "auto")
+
+# What each verb does, in words an owner reads. The verb list is closed (clockbot/profile/verbs.py).
+VERB_WORDS = {
+    "restart": "restart the service (stop it, start it again)",
+    "rollback": "roll the service back to its previous release",
+    "scale": "change how many copies of the service run",
+    "set_switch": "flip a switch your setup file defines (a call or a command you wrote)",
+    "compress_logs": "compress old log files in a folder to free disk space",
+    "run_action": "run a call or a command your setup file defines",
+    "page": "send a page to a person",
+}
+MODE_WORDS = {
+    "watch": "Clockbot looks and pages; it never runs this action.",
+    "ask": "Clockbot may propose this action, and it runs only after you approve it.",
+    "auto": "Clockbot runs this action on its own when the file's checks for it pass.",
+}
+
+USAGE = ("usage: python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes]\n"
+         "  changes that one action's `mode:` in the setup file (default ./clockbot.yaml, else "
+         "deploy/docker/clockbot.yaml) after showing you the change and asking; --yes skips the question")
+
+COMPOSE_STEP = "docker compose up -d --force-recreate proxyconf sockproxy opsapi"
+
+
+class CannotEdit(Exception):
+    """The file is valid, but this action's `mode` is written in a way that cannot be changed without guessing."""
+
+
+class Edit(NamedTuple):
+    text: str          # the whole edited text
+    old: str           # the text that was replaced ("" when a `mode:` line was added)
+    new: str           # the text that went in
+
+
+# ---- finding the one spot ----------------------------------------------------------------------------
+def _pair(mapping, key: str):
+    import yaml
+    for k, v in mapping.value:
+        if isinstance(k, yaml.ScalarNode) and k.value == key:
+            return k, v
+    return None
+
+
+def _shared(root) -> set:
+    """The ids of nodes the YAML graph reaches more than once (an alias points at them): an edit to one is an edit to all."""
+    import yaml
+    seen, shared, stack = set(), set(), [root]
+    while stack:
+        n = stack.pop()
+        if id(n) in seen:
+            shared.add(id(n))
+            continue
+        seen.add(id(n))
+        if isinstance(n, yaml.MappingNode):
+            for k, v in n.value:
+                stack += [k, v]
+        elif isinstance(n, yaml.SequenceNode):
+            stack += list(n.value)
+    return shared
+
+
+def edit_mode(text: str, action_id: str, new_mode: str) -> Edit:
+    """The text with `action_id`'s mode set to `new_mode`, and nothing else touched. Raises CannotEdit when the
+    action's mode is written in a way this cannot change safely (an anchor, a tag, a block scalar)."""
+    import yaml
+    root = yaml.compose(text, Loader=yaml.SafeLoader)
+    actions = _pair(root, "actions")
+    action = _pair(actions[1], action_id) if actions and isinstance(actions[1], yaml.MappingNode) else None
+    if action is None or not isinstance(action[1], yaml.MappingNode):
+        raise CannotEdit(f"`{action_id}` is not written as a mapping under `actions:` that this can edit")
+    key_node, body = action
+    line = key_node.start_mark.line + 1
+    shared = _shared(root)
+    if id(body) in shared:
+        raise CannotEdit(f"line {line}: `{action_id}` is used through a YAML alias (*name), so an edit here would "
+                         "change another place too; change its `mode:` by hand")
+    found = _pair(body, "mode")
+    if found is not None:
+        _, value = found
+        if not isinstance(value, yaml.ScalarNode) or id(value) in shared:
+            raise CannotEdit(f"line {value.start_mark.line + 1}: the `mode:` of `{action_id}` is shared through a YAML "
+                             "alias (*name); change it by hand")
+        a, b = value.start_mark.index, value.end_mark.index
+        old = text[a:b]
+        m = re.fullmatch(r"(?P<q>[\"']?)(?P<w>watch|ask|auto)(?P=q)", old)
+        if m is None:
+            raise CannotEdit(f"line {value.start_mark.line + 1}: the `mode:` of `{action_id}` is written in a way "
+                             "this cannot change safely; change it by hand")
+        new = m.group("q") + new_mode + m.group("q")
+        return Edit(text[:a] + new + text[b:], old, new)
+    # no `mode:` line: the action is in the default, watch; add one
+    nl = "\r\n" if "\r\n" in text else "\n"
+    if body.flow_style:
+        end = body.end_mark.index - 1                    # the closing }
+        if text[end] != "}":
+            raise CannotEdit(f"line {line}: `{action_id}` is written in a way this cannot add a `mode:` to")
+        last = end
+        while last > body.start_mark.index and text[last - 1].isspace():
+            last -= 1
+        add = f" mode: {new_mode}" if text[last - 1] == "," else f", mode: {new_mode}"
+        return Edit(text[:last] + add + text[last:], "", add)
+    pairs = body.value
+    indent = " " * pairs[0][0].start_mark.column
+    at = pairs[-1][1].end_mark.index                     # just after the last value
+    if pairs[-1][1].end_mark.column != 0:                # inside a line: go to the line's end, comment and all
+        nxt = text.find("\n", at)
+        at = len(text) if nxt == -1 else nxt + 1
+        if nxt == -1:
+            text = text + nl
+            at = len(text)
+    add = f"{indent}mode: {new_mode}{nl}"
+    return Edit(text[:at] + add + text[at:], "", add)
+
+
+# ---- the loader's check on a text --------------------------------------------------------------------
+def load_text(data: bytes, name: str):
+    """(profile, None) or (None, reasons): the loader reads a path, so the bytes go to a temp file of the same name."""
+    from clockbot.profile import ProfileError, load
+    with tempfile.TemporaryDirectory(prefix="clockbot-allow-") as d:
+        p = Path(d) / name
+        p.write_bytes(data)
+        try:
+            return load(p), None
+        except ProfileError as e:
+            return None, list(e.reasons)
+
+
+def _same_but(old, new, aid: str, mode: str) -> Optional[str]:
+    """Why the new profile is not the old one with only `aid`'s mode changed, or None."""
+    a, b = old.model_dump(mode="json"), new.model_dump(mode="json")
+    a.pop("sha256", None), b.pop("sha256", None)
+    a["actions"][aid]["mode"] = mode
+    if a != b:
+        return "the edited file differs from the old one in more than the one mode"
+    return None
+
+
+# ---- what to tell the owner --------------------------------------------------------------------------
+def _short(text: str) -> str:
+    return text if len(text) <= 64 and text.isprintable() else "(that text)"
+
+
+def describe(profile, aid: str, old_mode: str, new_mode: str, shown_path: str) -> list:
+    from clockbot.setup.check import action_why
+    a = profile.actions[aid]
+    touches = []
+    for t in a.targets:
+        s = profile.services.get(t)
+        where = ""
+        if s is not None:
+            project = getattr(s.platform, "project", None)
+            where = f" ({s.platform.kind}" + (f", project {project}" if project else "") + ")"
+        touches.append(t + where)
+    why = action_why(profile, a)
+    out = [f"In {shown_path}:",
+           f"  action        {aid}",
+           f"  what it does  {VERB_WORDS.get(a.verb, a.verb)}",
+           f"  can touch     {', '.join(touches) if touches else 'no service of yours (it calls or runs what the file defines)'}",
+           f"  mode          {old_mode} -> {new_mode}",
+           f"  {new_mode:<5} means  {MODE_WORDS[new_mode]}"]
+    if why and new_mode != "watch":
+        out.append(f"  note          {why}")
+    return out
+
+
+def reload_step(path: Path) -> list:
+    """The one step that makes the running ops API read the file again."""
+    folder = path.resolve().parent
+    compose = folder / "compose.yml"
+    try:
+        docker_install = compose.is_file() and "proxyconf" in compose.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        docker_install = False
+    if docker_install:
+        shown = path.parent.as_posix() or "."
+        return [f"To make the running ops API take it, run:   cd {shown} && {COMPOSE_STEP}",
+                "(that re-renders the proxy rule from the file and reloads it, as step 5 of deploy/docker/README.md says)"]
+    return ["To make the running ops API take it, either POST /v1/reload with your approval token, for example",
+            '    curl -X POST -H "X-Approval-Token: <your CLOCKBOT_APPROVAL_TOKEN>" http://<ops API host>:7000/v1/reload',
+            "  (it answers busy while a job is running: run it again), or restart the ops API."]
+
+
+# ---- the command -------------------------------------------------------------------------------------
+def _parse(argv: list):
+    pos, file, yes = [], None, False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--yes", "-y"):
+            yes = True
+        elif a == "--file":
+            if i + 1 >= len(argv):
+                return None, "--file needs a path"
+            i += 1
+            file = argv[i]
+        elif a.startswith("--file="):
+            file = a[len("--file="):]
+        elif a.startswith("-") and a != "-":
+            return None, f"unknown option {_short(a)!r}"
+        else:
+            pos.append(a)
+        i += 1
+    if len(pos) != 2:
+        return None, "an action id and a mode (ask, auto or watch) are needed" if len(pos) < 2 else \
+            f"too many arguments (the extra one: {_short(pos[2])!r})"
+    return (pos[0], pos[1], file, yes), None
+
+
+def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], str] = input) -> int:
+    if argv and argv[0] in ("-h", "--help"):
+        say(USAGE)
+        return 0
+    parsed, err = _parse(argv)
+    if parsed is None:
+        say(f"allow: {err}\n{USAGE}")
+        return 2
+    aid, mode, file, yes = parsed
+    if mode not in MODES:
+        say(f"allow: `{_short(mode)}` is not a mode; the modes are watch, ask and auto. Nothing was changed.\n{USAGE}")
+        return 2
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(errors="replace")
+    from clockbot.setup.check import default_file
+    path = Path(file) if file else Path(default_file())
+    shown = str(path)
+    try:
+        data = path.read_bytes()
+    except OSError as e:
+        say(f"allow: cannot read {shown}: {e.strerror or type(e).__name__}. Nothing was changed. "
+            "(--file <path> names the setup file.)")
+        return 2
+    profile, reasons = load_text(data, path.name)
+    if profile is None:
+        say(f"allow: {shown} does not load as it is, so nothing was changed. The loader says:")
+        for r in reasons:
+            say(f"  {r}")
+        return 1
+    if aid not in profile.actions:
+        names = ", ".join(f"{k} ({v.verb}, {v.mode})" for k, v in profile.actions.items()) or "none"
+        say(f"allow: `{_short(aid)}` is not an action in {shown}. The declared actions: {names}. Nothing was changed.")
+        return 2
+    old_mode = profile.actions[aid].mode
+    if old_mode == mode:
+        say(f"allow: {aid} is already {mode} in {shown}; nothing to change.")
+        return 0
+    try:
+        bom = data.startswith(b"\xef\xbb\xbf")
+        text = data[3:].decode("utf-8") if bom else data.decode("utf-8")
+        edit = edit_mode(text, aid, mode)
+    except CannotEdit as e:
+        say(f"allow: {e}. Nothing was changed.")
+        return 2
+    new_data = (b"\xef\xbb\xbf" if bom else b"") + edit.text.encode("utf-8")
+    new_profile, reasons = load_text(new_data, path.name)
+    if new_profile is None:
+        say(f"allow: the loader refuses {aid} at {mode}, so nothing was written. Its reasons:")
+        for r in reasons:
+            say(f"  {r}")
+        return 1
+    problem = (None if new_profile.actions[aid].mode == mode else f"the edited file reads {aid} as "
+               f"{new_profile.actions[aid].mode}") or _same_but(profile, new_profile, aid, mode)
+    if problem:
+        say(f"allow: {problem}, so nothing was written (this is a bug in allow; edit `mode:` by hand).")
+        return 1
+    for line in describe(new_profile, aid, old_mode, mode, shown):
+        say(line)
+    if not yes:
+        try:
+            answer = ask(f"Write this change to {shown}? [y/N] ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            answer = ""
+        if answer not in ("y", "yes"):
+            say("Nothing was written." + ("" if answer else " (No answer was given; --yes answers for you.)"))
+            return 1
+    try:
+        if path.read_bytes() != data:
+            say(f"allow: {shown} changed while it waited for your answer, so nothing was written. Run the command again.")
+            return 1
+        path.write_bytes(new_data)       # in place, so a Docker bind mount of this one file keeps seeing it
+    except OSError as e:
+        say(f"allow: could not write {shown}: {e.strerror or type(e).__name__}. Nothing was changed.")
+        return 2
+    say(f"Wrote {shown}: {aid} is now {mode}.")
+    for line in reload_step(path):
+        say(line)
+    return 0

@@ -11,7 +11,17 @@ import sys
 from typing import Callable
 
 DEFAULT_FILE = "clockbot.yaml"
+DOCKER_FILE = "deploy/docker/clockbot.yaml"          # where the Docker install's compose.yml reads it
 NEEDS_HEALTH = ("ServiceDown", "SlowResponses")      # the probe rules: a service with no `health` has neither
+
+
+def default_file() -> str:
+    """The file `check` and `allow` take when none is named: ./clockbot.yaml, else the Docker install's own copy when only
+    that one exists (the ops API's `allow` command line names no file)."""
+    from pathlib import Path
+    if not Path(DEFAULT_FILE).is_file() and Path(DOCKER_FILE).is_file():
+        return DOCKER_FILE
+    return DEFAULT_FILE
 
 
 def usage() -> str:
@@ -51,29 +61,34 @@ def rule_lines(p) -> list:
     return out
 
 
-def action_lines(p) -> list:
+def action_why(p, a) -> str:
+    """What stands between this action and `auto`, in words ('' when the verb is unknown)."""
     from clockbot.profile.verbs import CEILING_ACTION_WORDS, CEILING_ASK, CEILING_AUTO, CEILING_SERVICE_WORD, VERBS
+    verb = VERBS.get(a.verb)
+    if verb is None:
+        return ""
+    if verb.ceiling == CEILING_SERVICE_WORD:
+        word = verb.service_word
+        missing = [t for t in a.targets if t in p.services and not getattr(p.services[t], word, False)]
+        if missing:
+            return f"{'would stop' if a.mode == 'watch' else 'stops'} at ask until {', '.join(missing)} says {word}: true"
+        return f"{', '.join(a.targets)} says {word}: true, so it can go up to auto"
+    if verb.ceiling == CEILING_ASK:
+        return "this verb never goes past ask"
+    if verb.ceiling == CEILING_ACTION_WORDS:
+        return ("it can go up to auto" if getattr(a, "reversible", False) and a.undo else
+                "it needs reversible: true and an undo action to go past ask")
+    if verb.ceiling == CEILING_AUTO:
+        return "it can go up to auto"
+    return ""
+
+
+def action_lines(p) -> list:
     if not p.actions:
         return ["actions: none (Clockbot looks and pages only)"]
     out = ["action modes, and what each is waiting for:"]
     for aid, a in p.actions.items():
-        verb = VERBS.get(a.verb)
-        why = ""
-        if verb is not None:
-            if verb.ceiling == CEILING_SERVICE_WORD:
-                word = verb.service_word
-                missing = [t for t in a.targets if t in p.services and not getattr(p.services[t], word, False)]
-                if missing:
-                    why = f"{'would stop' if a.mode == 'watch' else 'stops'} at ask until {', '.join(missing)} says {word}: true"
-                else:
-                    why = f"{', '.join(a.targets)} says {word}: true, so it can go up to auto"
-            elif verb.ceiling == CEILING_ASK:
-                why = "this verb never goes past ask"
-            elif verb.ceiling == CEILING_ACTION_WORDS:
-                why = ("it can go up to auto" if getattr(a, "reversible", False) and a.undo else
-                       "it needs reversible: true and an undo action to go past ask")
-            elif verb.ceiling == CEILING_AUTO:
-                why = "it can go up to auto"
+        why = action_why(p, a)
         meaning = {"watch": "watch", "ask": "ask (held for your approval)", "auto": "auto (runs on its own)"}[a.mode]
         out.append(f"  {aid}: {meaning}" + (f"; {why}" if why else ""))
     return out
@@ -83,7 +98,7 @@ def main(argv: list, say: Callable[[str], None] = print) -> int:
     if len(argv) > 1 or (argv and argv[0] in ("-h", "--help")):
         say(usage())
         return 0 if argv and argv[0] in ("-h", "--help") else 2
-    path = argv[0] if argv else DEFAULT_FILE
+    path = argv[0] if argv else default_file()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     from clockbot.profile import ProfileError, load
