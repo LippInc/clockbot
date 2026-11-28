@@ -212,8 +212,8 @@ async def test_the_file_sink_writes_plain_newlines_on_every_os(tmp_path):
 
 
 def test_hidden_and_line_breaking_characters_are_dropped():
-    assert clean_text("a‮b​c﻿d e f", 100) == "abcdef"
-    assert clean_text("ab cd", 100, single_line=True) == "abcd"
+    assert clean_text("a\u202eb\u200bc\ufeffd\u2028e\u2029f", 100) == "abcdef"
+    assert clean_text("ab\u2028cd", 100, single_line=True) == "abcd"
     joined = "\U0001f468‍\U0001f469 ok"
     assert clean_text(joined, 100) == joined  # a joiner inside an emoji stays
 

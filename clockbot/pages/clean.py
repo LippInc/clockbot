@@ -23,12 +23,16 @@ CUT_NOTE = " (cut: {n} more lines, full page in the dashboard)"
 # Every C0/C1 control except \n — tab (\x09) and \r included: pages ride inside headers
 # and one-line JSON payloads, where only \n is ever wanted (and never in a title).
 #
-# Also dropped: characters that hide or fake text in an untrusted page: U+200B zero-width
-# space, U+2028/U+2029 (line breaks a "single-line" title would carry), the bidi overrides
-# U+202A-202E and isolates U+2066-2069 (they reorder what a human reads), and U+FEFF. The
-# joiners U+200C/U+200D and the direction marks U+200E/U+200F stay: emoji sequences and
-# right-to-left scripts need them.
-_CONTROLS = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f​  ‪-‮⁦-⁩﻿]")
+# Also dropped: characters that hide or fake text in an untrusted page. U+200B zero-width
+# space, U+00AD soft hyphen, U+3164 Hangul filler and U+2060-2064 (word joiner and the
+# invisible operators) show nothing; U+2028/U+2029 are line breaks a "single-line" title
+# would carry; the bidi overrides U+202A-202E and isolates U+2066-2069 reorder what a
+# human reads; U+FEFF is a byte-order mark; U+E0000-E007F are tag characters (invisible
+# "ASCII smuggling" text). The joiners U+200C/U+200D and the direction marks U+200E/U+200F
+# stay: emoji sequences and right-to-left scripts need them. (The pattern is written with
+# escapes on purpose: a raw invisible character in a source file breaks readers, and
+# U+2028 splits the line in some tools.)
+_CONTROLS = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u00ad\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\U000e0000-\U000e007f]")
 
 # Lone surrogates (unpaired UTF-16 code units, e.g. from a bad decode upstream) cannot
 # encode to UTF-8; they become the canonical replacement character, not '?'.

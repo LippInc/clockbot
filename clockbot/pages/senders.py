@@ -27,8 +27,9 @@ through the egress proxy, as `http=`; a sender uses the client it is given and n
 adds proxy settings of its own (the client it builds when given none has `trust_env`
 off, so it ignores proxy variables). Logging (z27): httpx logs each request line (URL,
 query included) at INFO on its own `httpx` logger, so every sender built here sets the
-`httpx` and `httpcore` loggers to WARNING; this package has no entry point of its own, so
-`make_sender` is the one place that does it.
+`httpx` and `httpcore` loggers to WARNING (the call sits in the sender's constructor; this
+package has no entry point of its own) and puts a redaction filter on them, so a host that
+turns them back on still logs no URL, query or secret.
 """
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ import os
 import re
 import time
 from typing import Callable, Mapping
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 import httpx
 
@@ -58,17 +59,25 @@ PRIORITY = {"your_turn": 5, "decision": 4, "fyi": 3}  # ntfy's 1..5 scale, your_
 
 _sleep = asyncio.sleep  # patched by tests to keep retry-delay assertions instant
 
-_RFC1918 = [
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-]
+# z30: where plain http may go, as an explicit list (not `ipaddress.is_private`, which also
+# covers documentation and benchmarking ranges that nobody runs a sink on, and whose
+# meaning has shifted between Python releases): loopback, RFC 1918, carrier-grade NAT
+# (Tailscale), IPv4 and IPv6 link-local, IPv6 unique-local.
+_PRIVATE_NETS = tuple(ipaddress.ip_network(net) for net in (
+    "127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16",
+    "100.64.0.0/10", "169.254.0.0/16",
+    "::1/128", "fc00::/7", "fe80::/10",
+))
+# Reserved private-use name suffixes (z30). `.cluster.local` sits inside `.local`. `.lan`
+# is not reserved, so it can resolve to a public address and stays https-only.
+_PRIVATE_SUFFIXES = (".internal", ".home.arpa", ".local")
 
 ENV_WHY = "env {name} not set"
 BAD_URL_WHY = "bad url in env {name}"
 ERROR_WHY = "error {cls}"
-URL_WHY = "http only to loopback, private or single-label hosts"
-BODY_READ_MAX = 65536  # a reply is read up to this many bytes, then dropped
+URL_WHY = "http only to loopback, private-network, single-label or reserved-internal hosts"
+BODY_READ_MAX = 65536  # a 2xx reply body is drained up to this many bytes, then dropped
+BODY_GRACE_S = 1.0     # ...for at most this long (and never past the 25 s total)
 NTFY_MESSAGE_MAX_BYTES = 4096  # ntfy: "Each message can be up to 4,096 bytes long."
 
 # An env var name the loader would accept; anything else (a URL pasted into `url_env`) is
@@ -83,12 +92,74 @@ def _shown(name: str | None) -> str:
     return name if name and _ENV_NAME.match(name) else "<name>"
 
 
+_URL_IN_TEXT = re.compile(r"(https?://)(?:[^\s/?#\"'@<>]*@)?([^\s/?#\"'<>]*)([^\s\"'<>]*)", re.I)
+_REDACTED = "<redacted>"
+
+
+class _Redactor(logging.Filter):
+    """Defence in depth for z27: if a host switches the httpx or httpcore loggers back on,
+    no record may carry a sink URL or a secret. A record's text loses (1) every value this
+    package has been given to send with (the URL and the webhook secret, remembered when
+    read) and (2) the userinfo, path and query of any URL still in it; the scheme and host
+    stay, since they say where a page went and not how to post to it."""
+
+    MIN_LEN = 6
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._known: set[str] = set()
+
+    def remember(self, *values: str) -> None:
+        self._known.update(v for v in values if v and len(v) >= self.MIN_LEN)
+
+    def remember_url(self, url: str) -> None:
+        """The parts of a sink URL that carry the credential: every path segment, query
+        value and the userinfo password of 6+ characters (the z26 rule). The whole URL is
+        not remembered: a bad value like `https://` would otherwise blank every URL in a log."""
+        try:
+            parts = urlsplit(url)
+            found = [seg for seg in parts.path.split("/")]
+            found += [v for _, v in parse_qsl(parts.query, keep_blank_values=True)]
+            found += [parts.password or "", parts.username or ""]
+        except ValueError:
+            return
+        self.remember(*found)
+
+    def scrub(self, text: str) -> str:
+        for value in sorted(self._known, key=len, reverse=True):
+            text = text.replace(value, _REDACTED)
+        return _URL_IN_TEXT.sub(
+            lambda m: m.group(1) + m.group(2) + ("/" + _REDACTED if m.group(3) else ""), text)
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        try:
+            text = record.getMessage()
+        except Exception:  # a record that cannot even format: say nothing of its arguments
+            record.msg, record.args = _REDACTED, None
+            return True
+        clean = self.scrub(text)
+        if clean != text:
+            record.msg, record.args = clean, None
+        return True
+
+
+_REDACTOR = _Redactor()
+_HTTP_LOGGERS = ("httpx", "httpcore", "httpcore.connection", "httpcore.http11",
+                 "httpcore.http2", "httpcore.proxy", "httpcore.socks")
+
+
 def quiet_http_loggers() -> None:
     """z27: httpx logs each request line (URL, query included) at INFO and httpcore logs
     below that; both loggers sit at WARNING so no sink URL reaches a log, whatever the
-    host sets the root logger to."""
-    for name in ("httpx", "httpcore"):
-        logging.getLogger(name).setLevel(logging.WARNING)
+    host sets the root logger to. The redaction filter goes on each of them (a logger's
+    filter sees only records made on that very logger, so httpcore's children get their
+    own) for a host that turns them back on. Idempotent."""
+    for name in _HTTP_LOGGERS:
+        logger = logging.getLogger(name)
+        if name in ("httpx", "httpcore"):
+            logger.setLevel(logging.WARNING)
+        if _REDACTOR not in logger.filters:
+            logger.addFilter(_REDACTOR)
 
 
 def _url_problem(url: str) -> str | None:
@@ -115,18 +186,61 @@ def _url_problem(url: str) -> str | None:
     if parts.scheme != "http":
         return "rule"
     try:
-        ip = ipaddress.ip_address(host)  # brackets already stripped by urlsplit
+        # brackets are already stripped by urlsplit; an IPv6 zone (`fe80::1%25eth0`) is
+        # not part of the address, so the address alone is judged
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
     except ValueError:
-        # `ntfy` (a container name) yes, `ntfy.example.com` no, `134744072` no
-        return None if "." not in host and not _NUMERIC_LABEL.match(host) else "rule"
-    if ip.version == 6:
-        return None if ip.is_loopback else "rule"  # ::1; every other IPv6 target needs https
-    return None if ip.is_loopback or any(ip in net for net in _RFC1918) else "rule"
+        if "%" in host:
+            return "bad"  # a zone on something that is not an address
+        return None if _private_name(host) else "rule"
+    if ip.version == 6 and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped  # ::ffff:10.0.0.1 is the IPv4 address 10.0.0.1
+    return None if any(ip in net for net in _PRIVATE_NETS) else "rule"
 
 
-async def _no_chunks():
-    return
-    yield b""  # an empty async generator
+def _private_name(host: str) -> bool:
+    """A single-label host name (a container name) or a name under a reserved private
+    suffix, with at least one label before the suffix. The root dot is stripped first
+    (`NTFY.Internal.` is `ntfy.internal`); `host` is lower-case already."""
+    name = host.rstrip(".")
+    labels = name.split(".")
+    if not name or not all(labels):
+        return False  # an empty label (`a..local`, `.internal`) is not a name
+    if len(labels) == 1:
+        return not _NUMERIC_LABEL.match(name)  # `ntfy` yes, `134744072` no (an IPv4 in disguise)
+    return any(name.endswith(suffix) for suffix in _PRIVATE_SUFFIXES)  # `.internal` has a dot:
+    # `home.arpa` alone and `a.myinternal` do not match, and `x.internal.example.com` neither
+
+
+async def _drain(response: httpx.Response, left_s: float) -> None:
+    """Best-effort read of a 2xx reply body so the connection can be reused: raw (no
+    decoding, so a broken Content-Encoding cannot raise), up to BODY_READ_MAX bytes, for at
+    most BODY_GRACE_S and never past the send's total budget. Whatever happens here, the
+    page was delivered when the status line said 2xx: errors are dropped, never retried."""
+    grace = min(BODY_GRACE_S, left_s)
+    try:
+        if grace > 0 and not response.is_stream_consumed:  # (a canned reply arrives read)
+            async with asyncio.timeout(grace):
+                chunks = response.aiter_raw()
+                try:
+                    seen = 0
+                    async for chunk in chunks:
+                        seen += len(chunk)
+                        if seen >= BODY_READ_MAX:
+                            break
+                finally:
+                    await chunks.aclose()
+    except Exception:  # TimeoutError (the grace), ReadError, anything: the page is sent
+        pass
+    finally:
+        await _close(response)
+
+
+async def _close(response: httpx.Response) -> None:
+    try:
+        await response.aclose()
+    except Exception:
+        pass
 
 
 def _cut_bytes(text: str, limit: int, marker: str = " (cut)") -> str:
@@ -255,21 +369,8 @@ class _Sink:
                 async with asyncio.timeout(min(ATTEMPT_DEADLINE_S, budget)):
                     # follow_redirects=False per request: an injected client built with
                     # redirects on must still not chase a page onto another host.
+                    # The deadline covers everything up to the status line and headers.
                     response = await client.send(request, stream=True, follow_redirects=False)
-                    try:
-                        # Read the body raw (no decoding, so a broken Content-Encoding on a
-                        # 2xx cannot turn an accepted page into a retry) and only up to a
-                        # cap, but still inside the deadline: a body dripping one byte per
-                        # 2 s must run into the whole-request deadline.
-                        seen = 0
-                        # (a canned reply, e.g. a test transport's, arrives already read)
-                        async for chunk in (response.aiter_raw()
-                                            if not response.is_stream_consumed else _no_chunks()):
-                            seen += len(chunk)
-                            if seen > BODY_READ_MAX:
-                                break
-                    finally:
-                        await response.aclose()
             except httpx.ConnectError:  # ConnectTimeout subclasses this: a refused or
                 why = "connect failed"  # unhurried handshake is a connect failure
                 continue
@@ -291,7 +392,12 @@ class _Sink:
                                     why=ERROR_WHY.format(cls=type(exc).__name__))
             status = response.status_code
             if accept(status):
+                # z30/N1: the status line says delivered. The body is drained best-effort
+                # and can change nothing: a sink that answers 200 and trickles its body
+                # gets the page once, never twice.
+                await _drain(response, TOTAL_DEADLINE_S - (self._clock() - started))
                 return self._result("sent", started, attempt, http_status=status)
+            await _close(response)  # a refusal's body is never read
             if 300 <= status < 400:
                 return self._result("failed", started, attempt,
                                     why="redirect not followed", http_status=status)
@@ -359,6 +465,7 @@ class _HttpSink(_Sink):
         url, why = self._env_value(self._url_env, strip=True)
         if why:
             return "", self._result("failed", self._clock(), 0, why=why)
+        _REDACTOR.remember_url(url)
         # Refused before a request exists: nothing about the URL is echoed, so the refusal
         # itself cannot leak a token that rode in on the path or query string.
         problem = _url_problem(url)
@@ -421,10 +528,12 @@ class _NtfySink(_HttpSink):
             return self._result("failed", self._clock(), 0, why="not a topic url")
         title, lines, dropped = clean_page(record.title, record.lines)
         note = f" {cut_note_line(dropped)}" if dropped else ""
-        message = "\n".join(lines) + note
+        # The byte cut takes the body, never the note: the line-count note ("full page in
+        # the dashboard") is the one thing a cut page must still say, so it rides after.
+        body = _cut_bytes("\n".join(lines), NTFY_MESSAGE_MAX_BYTES - len(note.encode("utf-8")))
+        message = body + note
         if not message and title:
             message = title
-        message = _cut_bytes(message, NTFY_MESSAGE_MAX_BYTES)
         payload: dict = {"topic": topic, "priority": PRIORITY.get(record.kind, PRIORITY["fyi"])}
         if title:
             payload["title"] = title
@@ -467,7 +576,7 @@ class _WebhookSink(_HttpSink):
 
     def _extra_check(self, url: str) -> str | None:
         if self._secret_env:
-            return self._env_value(self._secret_env)[1]
+            return self._env_value(self._secret_env, strip=True)[1]
         return None
 
     async def _send(self, record: PageRecord) -> SendResult:
@@ -476,9 +585,11 @@ class _WebhookSink(_HttpSink):
             return refused
         secret = None
         if self._secret_env:
-            secret, why = self._env_value(self._secret_env)
+            secret, why = self._env_value(self._secret_env, strip=True)  # trimmed like the URL
             if why:
                 return self._result("failed", self._clock(), 0, why=why)
+            _REDACTOR.remember(secret)  # (a short one is not remembered: the loader's z26
+            # floor refuses those, and a 4-letter word would mangle every log line)
         title, lines, dropped = clean_page(record.title, record.lines)
         if dropped:
             lines = lines + [cut_note_line(dropped)]
