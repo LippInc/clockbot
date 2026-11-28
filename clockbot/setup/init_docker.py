@@ -178,6 +178,7 @@ class Found:
     prometheus: Optional[Svc] = None
     extra_prometheus: list = field(default_factory=list)
     am_used_default: bool = False
+    networks: list = field(default_factory=list)      # the app's Compose network names (safe to print)
     am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
@@ -626,6 +627,26 @@ def read_alertmanager_interval(svc: Svc, read_file: ReadFile):
     return v, "", used_default
 
 
+def _networks_of(services: dict) -> list:
+    """The user-defined networks the app's containers are on (`p_default`), sorted; only names that are id-shaped and
+    that the setup file would not read as a secret, since init prints them."""
+    names = set()
+    for svc in services.values():
+        for ins in svc.inspect:
+            nets = _get(ins, "NetworkSettings", "Networks")
+            for n in (nets if isinstance(nets, dict) else {}):
+                if isinstance(n, str) and n not in ("bridge", "host", "none") and _is_id(n) and not secret_rule(n):
+                    names.add(n)
+    return sorted(names)
+
+
+def _network_words(found: Found):
+    """-> (names text, plural)."""
+    if not found.networks:
+        return "(init could not read its name)", False
+    return ", ".join(f"`{n}`" for n in found.networks), len(found.networks) > 1
+
+
 # ---- discovery ---------------------------------------------------------------------------------------
 def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = None,
              clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None) -> Found:
@@ -668,6 +689,7 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
         raise Refusal("the Compose app has no service whose name is id-shaped; nothing to write"
                       + "".join("\n  " + s for s in skipped))
     found = Found(project=project, services=services, skipped=skipped, notes=notes)
+    found.networks = _networks_of(services)
     deadline = clock() + PROBE_BUDGET_S
     not_asked: list = []
     for s in services.values():
@@ -754,6 +776,10 @@ def render(found: Found) -> str:
     add("  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.")
     add('  description: ""')
     add("services:")
+    if any(s.health_url for s in found.services.values()):
+        names, many = _network_words(found)
+        add(f"  # The health URLs below are Compose service names: they resolve only on the app's Compose "
+            f"network{'s' if many else ''} {names}; the ops API must join {'one of them' if many else 'it'}.")
     for s in found.services.values():
         add(f"  {q(s.fid)}:")
         facts = []
@@ -803,7 +829,8 @@ def render(found: Found) -> str:
                 "Change this if it is wrong.")
             add("    stateful: true")
         elif s.name in restart_ids:
-            add("    # stateless: true   # <- only you can say this; until then restart stops at ask")
+            add("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
+                "stopping at ask; say it only if a restart loses nothing")
         add('    logs: "docker"')
     withhealth = [s for s in found.services.values() if s.health_url]
     if withhealth:
@@ -986,12 +1013,23 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
              "(the comment above it shows the two options)")
     L.append("")
+    if any(s.health_url for s in found.services.values()):
+        names, many = _network_words(found)
+        if found.networks:
+            first = found.networks[0]
+            L.append(f"The ops API must join the network{'s' if many else ''} {names} so the health URLs resolve "
+                     f"(for example `docker network connect {first} <ops API container>`, or list it under `networks:` "
+                     "in Clockbot's compose file).")
+        else:
+            L.append("The ops API must join the app's Compose network so the health URLs resolve (init could not read "
+                     "its name; `docker network ls` lists the networks).")
+        L.append("")
     L += snippets(found)
     L.append(wrote)
     if note:
         L.append(note)
-    L.append("Next: python tools/setup.py check   (the check command arrives in a later build; until then, from "
-             f"Clockbot's Python environment, `python -m clockbot.profile {out_path}` proves the file loads)")
+    L.append(f"Next: python tools/setup.py check {out_path}   (run it in Clockbot's Python environment: it loads the "
+             "file with the real loader, then lists each service's built-in alert rules and each action's mode)")
     return L
 
 

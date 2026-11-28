@@ -34,12 +34,37 @@ def read_env(path: Path) -> dict[str, str]:
     return values
 
 
+USAGE = """usage: python tools/setup.py                      write the stack's keys into ./.env (kept if already there)
+       python tools/setup.py <path>.env            the same, into that .env file
+       python tools/setup.py init [--app <project>] [--out <path>] [--force]
+                                                   read the Docker Compose app running here, draft clockbot.yaml
+       python tools/setup.py check [file]          prove a setup file loads, list its alert rules and action modes
+       python tools/setup.py -h | --help           this text"""
+
+
+def _is_env_path(arg: str) -> bool:
+    """The only first argument taken as a file to write: a path whose last part is `.env` or ends in `.env`."""
+    name = Path(arg).name
+    return not arg.startswith("-") and (name == ".env" or name.endswith(".env") or name.startswith(".env."))
+
+
 def main(argv: list[str]) -> int:
-    if len(argv) > 1 and argv[1] == "init":
-        # `init` reads the running containers and drafts clockbot.yaml; it never touches .env.
+    if len(argv) > 1 and argv[1] in ("-h", "--help"):
+        print(USAGE)
+        return 0
+    if len(argv) > 1 and argv[1] in ("init", "check"):
+        # both read; neither touches .env. The repo root goes on the path so `clockbot` imports from a checkout.
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-        from clockbot.setup import init_docker
-        return init_docker.main(argv[2:])
+        if argv[1] == "init":
+            from clockbot.setup import init_docker
+            return init_docker.main(argv[2:])
+        from clockbot.setup import check
+        return check.main(argv[2:])
+    if len(argv) > 2 or (len(argv) == 2 and not _is_env_path(argv[1])):
+        shown = argv[1] if len(argv[1]) <= 60 and argv[1].isprintable() else "(that argument)"
+        print(f"setup.py: unknown argument {shown!r}: it is not a command (init, check) and not the path of an .env "
+              "file; nothing was written\n" + USAGE, file=sys.stderr)
+        return 2
     path = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent / ".env"
     values = read_env(path)
     added = []
