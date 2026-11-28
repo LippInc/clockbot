@@ -555,3 +555,9 @@ def test_every_finding_names_a_rule_from_the_list():
     for text in texts:
         for finding in compose(text, kit_disks=("/data", "x")).findings:
             assert finding.rule in RULES
+
+
+def test_the_interpolation_detail_reads_cleanly_with_no_doubled_braces():
+    (finding,) = refusal(changed(good(), PROM_MEM, "    privileged: ${KIT_PRIV:-true}\n" + PROM_MEM))
+    assert "{{" not in finding.detail and "}}" not in finding.detail, finding.detail
+    assert "Compose fills ${...} from the shell" in finding.detail, finding.detail
