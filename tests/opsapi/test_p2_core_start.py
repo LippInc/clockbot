@@ -137,7 +137,7 @@ async def test_the_per_source_route_takes_that_sources_secret_only(make):
     assert (await rig.client.post("/v1/alerts/in/ghost", json={})).status_code == 404
     firing = (await rig.client.get("/v1/alerts", headers=AGENT)).json()["firing"]
     assert [(a["alertname"], a["service"], a["source"], a["fingerprint"]) for a in firing] == [
-        ("Down", "web", "am", "fp-Down-web")]
+        ("Down", "web", "am", "am:fp-Down-web")]  # P5-7: the agent reads the book key as its fingerprint
     rows = [e for e in await rig.entries() if e["kind"] == "alert"]
     assert [(e["alertname"], e["service"], e["key"]) for e in rows] == [("Down", "web", "am:fp-Down-web")]
 
