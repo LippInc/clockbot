@@ -420,6 +420,24 @@ async def test_readings_answer_value_dicts_and_unknown_names_are_404(sandbox):
         assert (await c.get("/v1/readings", headers=KEY)).status_code == 400
 
 
+async def test_a_built_in_name_the_view_does_not_offer_is_404(sandbox, app_p):
+    """`up` and `latency_s` only for a service with a health URL; the runtime readings only for a service that is not
+    external. Known-bad: every `<service>.<built-in>` answers 200."""
+    assert sandbox.services["shop"].health is None and sandbox.services["payments"].platform.kind == "external"
+    assert sandbox.services["payments"].health is not None
+    async with client_for(make_app(sandbox, sandbox_readings())) as c:
+        async def code(n):
+            return (await c.get("/v1/readings", params=[("name", n)], headers=KEY)).status_code
+        for ok_name in ("shop-blue.up", "shop-blue.latency_s", "shop-blue.running", "shop-blue.memory_ratio",
+                        "shop.running", "shop.oom", "payments.up", "payments.latency_s"):
+            assert await code(ok_name) == 200, ok_name
+        for bad in ("shop.up", "shop.latency_s", "payments.running", "payments.oom", "payments.memory_ratio",
+                    "payments.rollout_at", "ghost.up"):
+            assert await code(bad) == 404, bad
+    async with client_for(make_app(app_p, p_readings())) as c:
+        assert (await c.get("/v1/readings?name=vmagent.up&name=vmagent.running", headers=KEY)).status_code == 200
+
+
 async def test_readings_not_checked_untrusted_nonfinite_and_dead_sources(sandbox):
     vals = {"client.success_ratio": v("client.success_ratio", float("inf")),
             "shop-blue.up": RuntimeError("source blew up"),

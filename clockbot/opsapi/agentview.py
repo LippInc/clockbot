@@ -53,6 +53,7 @@ SERIES_MIN_S, SERIES_MAX_S = 60, 900
 TEXT_CHARS = 2000
 STATE_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 LOG_KINDS = ("docker", "systemd")
+HEALTH_READINGS = ("up", "latency_s")      # the built-ins a health URL gives; the rest of SERVICE_READINGS are runtime
 
 _clock: Callable[[], float] = time.time   # tests replace it
 
@@ -233,7 +234,11 @@ def known_reading(profile: Any, name: str) -> tuple[bool, Any, str]:
         return True, r, r.trust
     svc, sep, tail = name.partition(".")
     if sep and svc in profile.services and tail in SERVICE_READINGS:
-        return True, None, "TRUSTED"
+        s = profile.services[svc]
+        # the same two rules as the view's own: probe readings need a health URL, runtime readings a platform
+        if (s.health is not None) if tail in HEALTH_READINGS else (s.platform.kind != "external"):
+            return True, None, "TRUSTED"
+        return False, None, "TRUSTED"
     m = DISK_READING_RE.fullmatch(name)
     if m and m.group(1) in declared_disk_paths(profile):
         return True, None, "TRUSTED"
