@@ -1,7 +1,8 @@
 # Clockbot beside a Docker Compose app
 
-From an app that is already running under Docker Compose to Clockbot watching it. Run everything from the Clockbot
-folder; `compose.yml` here is the only file you start. Python 3.12 with `pip install -r requirements.txt` is needed for
+From an app that is already running under Docker Compose to Clockbot watching it. Run every command below from the
+Clockbot folder (the repository's root), in order; `deploy/docker/compose.yml` is the only file you start, and Compose
+reads `deploy/docker/.env` next to it. Python 3.12 with `pip install -r requirements.txt` is needed for
 `init` and `check` (they read your app and your file); the containers bring their own. Docker Compose 2.24 or newer.
 
 ## 1. Draft the setup file
@@ -48,29 +49,29 @@ receive alerts at `http://opsapi:7000/v1/alerts/in/<source id>`); the agent neve
 ## 4. Up
 
 ```bash
-cd deploy/docker
-docker compose up -d --build
-docker compose ps                  # opsapi, agent and dashboard healthy; proxyconf exited 0 (it renders the proxy rule)
+docker compose -f deploy/docker/compose.yml up -d --build
+docker compose -f deploy/docker/compose.yml ps     # opsapi, agent, dashboard healthy; proxyconf exited 0 (it renders the proxy rule)
 ```
 
 The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes the port; it never binds beyond
-localhost). `docker compose run --rm oncall --help` is the command line. Runs and traces land in `deploy/docker/runs`.
+localhost). `docker compose -f deploy/docker/compose.yml run --rm oncall --help` is the command line. Runs and traces
+land in `deploy/docker/runs`.
 
-If `proxyconf` fails, the file did not render a proxy rule and nothing else starts: `docker compose logs proxyconf`
-prints the reasons.
+If `proxyconf` fails, the file did not render a proxy rule and nothing else starts:
+`docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
 
 ## 5. After you change the file
 
 ```bash
 python tools/setup.py check deploy/docker/clockbot.yaml
-docker compose up -d --force-recreate proxyconf sockproxy opsapi      # re-renders the proxy rule, reloads the file
+docker compose -f deploy/docker/compose.yml up -d --force-recreate proxyconf sockproxy opsapi   # re-renders the rule, reloads the file
 ```
 
 ## 6. Stop
 
 ```bash
-docker compose down        # keeps the audit log (volume opsdata)
-docker compose down -v     # removes it too
+docker compose -f deploy/docker/compose.yml down        # keeps the audit log (volume opsdata)
+docker compose -f deploy/docker/compose.yml down -v     # removes it too
 ```
 
 ## What is isolated
