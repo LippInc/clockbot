@@ -511,13 +511,19 @@ def test_a_lines_own_for_s_is_kept_on_the_line(tmp_path):
     assert [(l.reading, l.op, l.value, l.for_s) for l in t.lines] == [("web.up", ">=", 1, 45)]
 
 
-def test_a_service_named_app_that_meets_the_app_wide_group_is_refused_loudly(tmp_path):
-    """Service `app` and the app-wide group would share the fingerprint builtin/CustomerCheckFailing/app."""
-    p = read(tmp_path, doc([svc("app"), svc("web"), svc("worker")], impact=[up("app"), disk_line("/var/log/x")]))
-    with pytest.raises(ValueError, match="CustomerCheckFailing.*app"):
+def test_a_service_named_app_is_refused_by_the_loader_so_no_fingerprint_can_collide(tmp_path):
+    """Service `app` would share builtin/CustomerCheckFailing/app with the app-wide group; the loader (round 8) refuses it."""
+    with pytest.raises(ProfileError, match="reserved"):
+        read(tmp_path, doc([svc("app"), svc("web"), svc("worker")], impact=[up("app"), disk_line("/var/log/x")]))
+
+
+def test_two_targets_with_one_name_are_still_refused_by_targets_as_an_invariant(tmp_path, monkeypatch):
+    """The loader keeps the names apart; `targets` still refuses a (rule, target) it would list twice, naming both."""
+    p = read(tmp_path, doc([svc("web")], impact=[up("web")]))
+    real = settings_module._customer_targets
+    monkeypatch.setattr(settings_module, "_customer_targets", lambda profile, declared: real(profile, declared) * 2)
+    with pytest.raises(ValueError, match="two CustomerCheckFailing targets are both named `web`"):
         targets(p)
-    fine = read(tmp_path, doc([svc("app"), svc("web")], impact=[up("app"), up("web")]), "fine.yaml")  # no app-wide group
-    assert ccf(fine)[0][0] == "app"
 
 
 # ======================================================================================================================================
@@ -553,9 +559,9 @@ def test_known_bad_two_disk_targets_for_one_path_is_caught(tmp_path):
 
 def test_one_disk_when_the_three_sources_spell_the_path_with_and_without_a_trailing_slash(tmp_path):
     p = read(tmp_path, doc([svc("web")],
-                           impact=[disk_line("/var/log/x/")],
+                           impact=[disk_line("/var/log/x")],
                            alerts=disks_alert('"/var/log/x/"'),
-                           actions=[compress("cl", "/var/log/x"), fix_when("fx", "/var/log/x//")]))
+                           actions=[compress("cl", '"/var/log/x/"'), fix_when("fx", "/var/log/x")]))
     assert disks_of(p) == [("disk:/var/log/x", "web", ("/var/log/x", None))]
     check_no_duplicate_disk(targets(p))
     for n, (in_disks, in_folder) in enumerate([("/var/log/x/", "/var/log/x"), ("/var/log/x", "/var/log/x/")]):
@@ -563,6 +569,10 @@ def test_one_disk_when_the_three_sources_spell_the_path_with_and_without_a_trail
                                actions=[compress("cl", f'"{in_folder}"')]), f"q{n}.yaml")
         assert [t[0] for t in disks_of(q)] == ["disk:/var/log/x"], (in_disks, in_folder)
         check_no_duplicate_disk(targets(q))
+    # the loader refuses a reading name that is not in normal form, so only `disks` and folders carry a trailing slash
+    for bad in ("/var/log/x/", "/var/log/x//"):
+        with pytest.raises(ProfileError, match="normal form"):
+            read(tmp_path, doc([svc("web")], impact=[disk_line(bad)]), "bad.yaml")
 
 
 def test_the_root_path_keeps_its_slash_and_a_double_slash_is_the_root(tmp_path):
@@ -613,7 +623,7 @@ def test_disk_service_health_follows_that_service(tmp_path):
 
 def test_disks_come_in_order_of_first_appearance_disks_then_folders_then_when_then_impact(tmp_path):
     p = read(tmp_path, doc([svc("web")],
-                           impact=[disk_line("/i1"), disk_line("/d2/"), disk_line("/w1")],
+                           impact=[disk_line("/i1"), disk_line("/d2"), disk_line("/w1")],
                            alerts=disks_alert('"/d1"', '"/d2"'),
                            actions=[compress("cl", "/f1"), compress("cl2", "/d1/"), fix_when("fx", "/w1"),
                                     fix_when("fy", "/w0")]))
@@ -863,8 +873,56 @@ def test_switched_off_disk_rules_and_a_file_with_no_builtin_source(tmp_path):
 
 
 @pytest.mark.parametrize("path", list(GOLDEN), ids=lambda p: p.name)
-def test_switched_off_never_overlaps_targets_and_follows_the_same_order(path):
+def test_switched_off_never_overlaps_targets_and_lists_each_fingerprint_once(path):
     p = load(path)
     on = [t.fingerprint for t in targets(p)]
     off = switched_off(p)
     assert not set(on) & set(off) and len(off) == len(set(off))
+
+
+# ======================================================================================================================================
+# Round 2: a declared reading's own `service:` (M2), unknown rules (L1), the loader's disk path form (L2)
+# ======================================================================================================================================
+
+
+def test_a_declared_readings_service_key_puts_its_line_on_that_services_target(tmp_path):
+    """`errors` has no `<svc>.` prefix but says `service: web`: it belongs to web (runbook and hold-offs), not to an
+    app-wide page-only alert. `web.oops` has a prefix `web` but says `service: worker`: the key says whose logs it reads."""
+    errors = "  errors: {log_count: ERROR, service: web}\n"
+    oops = "  web.oops: {log_count: OOPS, service: worker}\n"
+    ready = '  ready: {probe: "http://web:8000/ready"}\n'
+    impact = [up("worker"), '{reading: errors, op: "<", value: 1}', '{reading: web.oops, op: "<", value: 1}',
+              '{reading: ready, op: "==", value: 1}']
+    p = read(tmp_path, doc([svc("web"), svc("worker")], impact=impact, extra="readings:\n" + errors + oops + ready))
+    assert p.readings["errors"].service == "web" and p.readings["web.oops"].service == "worker"
+    assert ccf(p) == [("web", "web", True, [("errors", 1)]),
+                      ("worker", "worker", True, [("worker.up", 1), ("web.oops", 1)]),
+                      ("app", None, False, [("ready", 1)])]
+    # in a one-service app every line is that service's anyway
+    one = read(tmp_path, doc([svc("web")], impact=impact[1:2], extra="readings:\n" + errors), "one.yaml")
+    assert ccf(one) == [("web", "web", True, [("errors", 1)])]
+
+
+def test_an_unknown_rule_is_refused_by_name_not_given_an_app_target(monkeypatch):
+    """A rule that is not a service, customer, disk or WatcherBlind rule must not fall into the WatcherBlind branch."""
+    future = {"severity": "warning", "where": ["app"], "settings": {}, "fixed": {}}
+    monkeypatch.setattr(settings_module, "RULES", {**RULES, "FutureRule": future})
+    monkeypatch.setattr(settings_module, "RULE_NAMES", tuple(RULE_NAMES) + ("FutureRule",))
+    with pytest.raises(ValueError, match="FutureRule"):
+        targets(load(FILES / "x_good_rules_on.yaml"))
+
+
+@pytest.mark.parametrize("spelling, expected", [
+    ("/var/log/x/", "/var/log/x"), ("/var//log/x", "/var/log/x"), ("/var/./log/x", "/var/log/x"), ("//", "/"),
+    ("C:/", "C:/"), ("C:/data/", "C:/data")])
+def test_disk_targets_use_the_loaders_own_path_form(tmp_path, spelling, expected):
+    from clockbot.profile.schema import norm_disk_path
+    assert norm_disk_path(spelling) == expected      # the loader's answer, written out by hand here
+    p = read(tmp_path, doc([svc("web")], actions=[compress("cl", f'"{spelling}"')]))
+    assert disks_of(p) == [(f"disk:{expected}", "web", (expected, None))]
+
+
+def test_a_folder_spelled_with_a_double_slash_and_a_disks_entry_are_one_disk(tmp_path):
+    p = read(tmp_path, doc([svc("web")], alerts=disks_alert('"/var/log/x"'), actions=[compress("cl", '"/var//log/x"')]))
+    assert disks_of(p) == [("disk:/var/log/x", "web", ("/var/log/x", None))]
+    check_no_duplicate_disk(targets(p))
