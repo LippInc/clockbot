@@ -11,10 +11,10 @@ from clockbot.agent import report as rep
 from clockbot.agent.audit import read_events
 from clockbot.opsapi import config as opsconfig
 
-from .fakemodel import Script, api_error, message, propose
+from .fakemodel import Script, api_error, message, propose, use
 from .fakeops import FakeClock, FakeOps, chk
 from .test_brain import bundle, h
-from .test_live import BOOKS, alert, finish, live, report_of
+from .test_live import BOOKS, _hand_over_citing, _quiet_rules, alert, finish, live, report_of
 
 
 def rules_setup(tmp_path, **limits):
@@ -229,3 +229,80 @@ async def test_a_key_problem_still_pages_every_incident_as_before(tmp_path):
     second = await one_incident(m, ops, "b")
     assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(first, "fyi"), (second, "fyi")]
     assert "key refused" in ops.pages[1]["lines"][1]
+
+
+# ---- F3: the "asked again" flag is cleared once the model answers the re-ask ----------------------------------
+def took_over(m, iid):
+    return [u["took_over"] for u in kinds_of(m, iid, "model_unavailable")]
+
+
+def mirror_signals(m, iid):
+    return [s for e in kinds_of(m, iid, "escalation") for s in e["signals"] if "a hand-over pages a person" in s]
+
+
+async def test_a_re_ask_that_gets_no_answer_still_sends_the_first_hand_over(tmp_path):
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95")]  # then every call gets a 500
+    iid = await one_incident(m, ops, "a")
+    assert len(mirror_signals(m, iid)) == 1
+    [t] = took_over(m, iid)
+    assert t != "RULES" and "first hand-over" in t
+    assert report_of(tmp_path, iid)["outcome"] == rep.HANDOVER and [p["kind"] for p in ops.pages] == ["your_turn"]
+
+
+async def test_a_re_ask_answered_only_with_reads_then_a_failure_still_sends_the_first_hand_over(tmp_path):
+    # The model replied, but never answered the re-ask with a proposal: the re-ask itself got no answer (P7).
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95"),
+                     message(use("query_metric", query="client_success_ratio", color="all"))]
+    iid = await one_incident(m, ops, "a")
+    [t] = took_over(m, iid)
+    assert t != "RULES" and report_of(tmp_path, iid)["outcome"] == rep.HANDOVER
+
+
+async def test_a_re_ask_answered_with_a_fix_sent_back_then_a_failure_goes_to_the_rules_table(tmp_path):
+    # P9: the re-ask is answered with a fix (degraded mode, met by then); it is sent back for its basis and the next
+    # model call fails. The model was reached, so the rules table takes over and runs the fix its checks meet.
+    script = Script()
+    clock, ops, m = live(tmp_path, script, holding_max_s=10)
+    _quiet_rules(ops)
+    calls = iter(range(100))
+    met = [chk("dependency_failing", "met", "payments probe failed 3 of 3", "probe")]
+    not_met = [chk("dependency_failing", "not_met", "payments probe failed 0 of 3", "probe")]
+    ops.check_rules["set_flag:degraded_mode=on"] = lambda: not_met if next(calls) == 0 else met
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95"),
+                     message(propose("ACT", "set_flag:degraded_mode=on", "Payments now fails its probe."))]
+    iid = await one_incident(m, ops, "a")
+    assert len(mirror_signals(m, iid)) == 1
+    assert [b["result"] for b in kinds_of(m, iid, "basis_check")] == [rep.BASIS_SENT_BACK]
+    assert took_over(m, iid) == ["RULES"]
+    assert not any("the model handed over" in str(d.get("reason")) for d in kinds_of(m, iid, "decision"))
+    assert ops.ran() == ["set_flag:degraded_mode=on"]
+
+
+async def test_a_sibling_that_joins_after_a_second_hand_over_then_a_failure_goes_to_the_rules_table(tmp_path):
+    # P8: the re-ask is answered with a second hand-over; while it settles, ShopMemoryHigh joins with a restart met,
+    # and the model call on the joined alerts fails. The rules table takes over and runs the restart.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    ops.check_rules["restart_service:shop-green"] = [chk("memory_high", "met", "shop-green memory at 91% of its limit")]
+    ops.metrics[("memory_ratio", "green")] = 0.91
+    ops.on_run["restart_service:shop-green"] = lambda p: ops.metrics.update({("memory_ratio", "green"): 0.2})
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95"),
+                     message(propose("HANDOVER", reason="Still a person: something else may be wrong."))]
+    state = ops.state
+
+    async def joins_on_first_poll():
+        if not any(a["alertname"] == "ShopMemoryHigh" for i in m.incidents.values() for a in i.alerts):
+            m.on_alerts([alert("ShopMemoryHigh", fp="b", color="green")])
+        return await state()
+    ops.state = joins_on_first_poll
+    iid = await one_incident(m, ops, "a")
+    assert [a["alertname"] for a in m.incidents[iid].alerts] == ["ShopErrorRateHigh", "ShopMemoryHigh"]
+    assert took_over(m, iid) == ["RULES"]
+    assert ops.ran() == ["restart_service:shop-green"]

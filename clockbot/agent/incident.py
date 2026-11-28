@@ -648,6 +648,7 @@ class Manager:
                 unanswered = None
                 try:
                     prop = await run.propose(answer)
+                    run.reasked_handover = None  # the model answered: a later failure is not the re-ask's
                 except (CapHit, br.BrainStop) as exc:
                     if run.held is None:
                         raise
