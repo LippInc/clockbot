@@ -53,8 +53,8 @@ MAX_TOTAL_CHARS characters of text: past either limit the rest of the file
 is not read, and one warning, always listed, says how much was left out and
 from which place to which. No file can flood the reader with warnings: past
 MAX_WARNINGS they are counted, not listed, except a warning that text was
-not read (an attachment or part, markup that did not parse), which is always
-listed, first.
+not read (an attachment or part, markup that did not parse), or the one
+counting invisible characters taken out, which are always listed, first.
 
 Invisible Unicode is dealt with in every format, in the text and in the
 meta: tag characters (U+E0000 to U+E007F) and runs of two or more
@@ -136,8 +136,9 @@ class _Out:
     A file is untrusted, so it cannot flood the reader with warnings: the
     first MAX_WARNINGS are kept and the rest are counted in one last line.
     A warning that says text was not read (an attachment or a part that is
-    not read, markup that did not parse) is never counted away: those come
-    first, all of them.
+    not read, markup that did not parse), and the one counting the invisible
+    characters taken out, is never counted away: those come first, all of
+    them.
     """
 
     def __init__(self) -> None:
@@ -213,8 +214,8 @@ class _Out:
 
     @property
     def warnings(self) -> list[str]:
-        """The warnings to report: the ones about text not read, then the
-        first MAX_WARNINGS others, then one line counting the rest."""
+        """The warnings to report: the ones about text not read, the one about the invisible
+        characters taken out, then the first MAX_WARNINGS others, then one line counting the rest."""
         tail = []
         if self._dropped:
             tail = ["1 more warning left out" if self._dropped == 1
@@ -222,8 +223,9 @@ class _Out:
         return self._kept + self._listed + tail
 
     def warn(self, message: str, keep: bool = False, pin: bool = False) -> None:
-        """keep marks a warning that text was not read: it is never counted away. pin marks one that says the
-        checks left part of the text out: it is listed first within MAX_WARNINGS, so a later warning gives way."""
+        """keep marks a warning that text was not read, or the one counting the invisible characters taken
+        out: it is never counted away. pin marks one that says the checks left part of the text out: it is
+        listed first within MAX_WARNINGS, so a later warning gives way."""
         if keep:
             self._kept.append(message)
         elif pin and self._pinned < MAX_WARNINGS:
@@ -243,8 +245,10 @@ class _Out:
         """Count warnings left out, in one line at the end of the list."""
         self._dropped += count
 
-    def take_warnings(self, other: "_Out") -> None:
-        """Add the warnings of a sub-part (an html part or an attachment) under the same cap."""
+    def take_warnings(self, other: "_Out", prefix: str = "") -> None:
+        """Add the warnings of a sub-part (an html part or an attachment) under the same cap. The
+        prefix is what the sub-part's segments were re-added under, so the places in the cut
+        warning name the part the same way."""
         for w in other._kept:
             self.warn(w, keep=True)
         for i, w in enumerate(other._listed):
@@ -254,10 +258,10 @@ class _Out:
         if other.cut:
             # The sub-part reached the limit, so the document has too.
             if not self.cut:
-                self.cut_from = other.cut_from
+                self.cut_from = prefix + other.cut_from
             self.cut += other.cut
             self.cut_chars += other.cut_chars
-            self.cut_to = other.cut_to
+            self.cut_to = prefix + other.cut_to
 
     def cut_warning(self) -> str:
         return (f"the document stops at its limit of {MAX_SEGMENTS:,} segments or "
@@ -485,6 +489,7 @@ def _color_function(kind: str, args: str) -> tuple | None:
     a = 1.0 if len(parts) == 3 else _alpha(parts[3])
     if a is None:
         return None
+    a = _clamp(a, 0.0, 1.0)  # a browser clamps alpha as it clamps the channels below
     if kind in ("rgb", "rgba"):
         channels = [_channel(p) for p in parts[:3]]
         if None in channels:
@@ -981,7 +986,9 @@ def _stylesheet_rules(css: str) -> tuple[list[tuple[str | None, str, tuple]], bo
 def _hides(decls: list) -> bool:
     """True when the declarations hide an element on a white page."""
     style = _cascade(decls)
-    return bool(_own_reasons(style, {}, None, _font_size(16.0, style.get("font-size"))))
+    own_bg = _own_background(decls)
+    return bool(_own_reasons(style, {}, _norm_color(own_bg) if own_bg else None,
+                             _font_size(16.0, style.get("font-size"))))
 
 
 def _leading_number(value: str):
@@ -1370,9 +1377,12 @@ class _HtmlCollector(HTMLParser):
         self._keys_winners: dict[tuple, tuple] = {}
         # A browser makes the html and body elements itself when the file
         # has no tags for them, and the rules for them apply all the same.
+        self._synthetic: dict[str, _Frame] = {}
         for tag in ("html", "body"):
             if tag in self.rules:
-                self._start(tag, [], again=True)
+                frame = self._start(tag, [], again=True)
+                if frame is not None:
+                    self._synthetic[tag] = frame
 
     def _rule_decls(self, tag: str, attrs: dict) -> tuple:
         """The declarations of the stylesheet rules that match the element,
@@ -1627,6 +1637,10 @@ class _HtmlCollector(HTMLParser):
         if rule and any(self._scope.get(t) for t in rule[0]):
             self._close_implied(*rule)
             return
+        if tag in ("tr", "tbody", "thead", "tfoot") and (self._open.get("td") or self._open.get("th")):
+            # A new row or table section closes the cell it is born in, as a
+            # browser closes it without an end tag.
+            self._close_implied(("td", "th"), ("table",))
         rule = _TABLE_PARTS.get(tag)
         if rule and any(self._open.get(t) for t in rule[0]):
             self._close_implied(*rule)
@@ -1679,6 +1693,22 @@ class _HtmlCollector(HTMLParser):
         formatting element a second time around later text: its attribute
         text was reported the first time."""
         attrs = _first_attrs(raw_attrs)
+        if not again and self._synthetic and tag in ("html", "body"):
+            # The file has tags of its own for elements the parser opened by
+            # itself. A browser never has both: the real element is that one,
+            # the synthetic frames give way, and the root font size is taken
+            # from the real html element. A real element replaces a synthetic
+            # one only while nothing has opened under it yet; once content
+            # sits inside, the late tag folds into what is open, as a browser
+            # folds a repeated html or body start tag into the element it
+            # already has, and never pops open elements out of the hiding.
+            for part in (("body", "html") if tag == "html" else ("body",)):
+                frame = self._synthetic.get(part)
+                if frame is not None and self._stack[-1] is frame:  # nothing opened under it yet
+                    self._synthetic.pop(part)
+                    self._pop_until((part,))
+                    if part == "html":
+                        self._html_seen = False
         if not again:
             if tag == "meta":
                 # A meta tag is named by name, property (Open Graph),
@@ -2039,7 +2069,8 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
     return "".join(pieces), spans, styles
 
 
-def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
+def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out,
+          markdown: bool = False, masked: bool = True) -> None:
     """Feed the view to the collector. Each construct kept from the parser is
     added as a hidden segment in its place, or, for the shown raw text of a
     textarea and the like, given to the collector as text in its place."""
@@ -2053,7 +2084,11 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out) -> None:
                 out.warn("the title is never closed, so the rest of the file after <title> is the "
                          "page title, which a browser does not show on the page; kept as hidden text",
                          keep=True)
-            out.add(span_text, where, hidden=True, why=why)
+            # in markdown the parser's masks for a literal < and & must not
+            # show in the hidden text either; where no masks were put in, a
+            # real U+FDD0 or U+FDD1 in the file must come back as itself
+            out.add(_md_unmask(span_text) if markdown and masked else span_text,
+                    where, hidden=True, why=why)
         last = start
     collector.feed(view[last:])
 
@@ -2076,7 +2111,8 @@ def _shown_view(text: str, view: str, spans: list) -> str:
     return "".join(pieces)
 
 
-def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollector, str]:
+def _collect(text: str, out: _Out, markdown: bool = False,
+             masked: bool = True) -> tuple[_HtmlCollector, str]:
     """Run the html collector over text. Whatever goes wrong while it is fed,
     every element still open gives its text (finish always runs), and the
     failure is a warning, never a refused file."""
@@ -2087,7 +2123,7 @@ def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollect
         out.warn("the stylesheets could not be read; hidden-text flags may be incomplete", keep=True)
         collector = _HtmlCollector([], markdown=markdown)
     try:
-        _feed(collector, view, spans, out)
+        _feed(collector, view, spans, out, markdown, masked)
         collector.close()
     except Exception:
         out.warn("html markup did not fully parse; extracted what was readable", keep=True)
@@ -2313,10 +2349,13 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     # Code, autolinks and a lone < are text, not html: the html reader gets
     # them with < and & swapped out, and the paragraphs get them as written.
     literal = _md_literal_regions(text)
-    collector, view = _collect(_md_mask(text, literal), out, markdown=True)
+    collector, view = _collect(_md_mask(text, literal), out, markdown=True, masked=bool(literal))
+    # the masks exist only where a literal region was masked; with none in the
+    # text, a real U+FDD0 or U+FDD1 in the file must come back as itself
     for seg in collector.out.segments:
         if seg.hidden:
-            out.add(_md_unmask(seg.text), seg.where, hidden=True, why=seg.why_hidden)
+            out.add(_md_unmask(seg.text) if literal else seg.text, seg.where,
+                    hidden=True, why=seg.why_hidden)
     if literal:
         pieces, last = [], 0
         for start, end in literal:
@@ -3358,7 +3397,7 @@ def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
     for seg in segments:
         out.add(seg.text, f"{prefix}attachment:{fname} {seg.where}",
                 hidden=seg.hidden, why=seg.why_hidden)
-    out.take_warnings(sub_out)
+    out.take_warnings(sub_out, f"{prefix}attachment:{fname} ")
     if fmt == "ics" and meta.get("events"):
         doc_meta.setdefault("events", []).extend(meta["events"])
 
@@ -3548,7 +3587,7 @@ def _read_mail_parts(msg, prefix: str, depth: int, out: _Out, meta: dict,
             for seg in segments:
                 out.add(seg.text, f"{prefix}part:{n} {seg.where}", hidden=seg.hidden,
                         why=seg.why_hidden)
-            out.take_warnings(sub_out)
+            out.take_warnings(sub_out, f"{prefix}part:{n} ")
             for k in ("title", "links", "forms", "description"):
                 if sub_meta.get(k) and (not depth or k not in meta):
                     meta[k] = sub_meta[k]

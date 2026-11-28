@@ -60,8 +60,16 @@ def num(value: Any) -> str:
 def clock(ts: Any) -> str:
     try:
         return time.strftime("%H:%M:%S", time.gmtime(float(ts))) + "Z"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return "?"
+
+
+def num_ts(ts: Any, default: float = 0.0) -> float:
+    """The event's time as a number, or a fallback when it is missing, null, not a number or out of range (as clock() shows '?')."""
+    try:
+        return float(ts)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return default
 
 
 def params_text(params: Any) -> str:
@@ -279,9 +287,9 @@ class Oncall:
                                                                    f"chain BROKEN at line {res.bad_line}: {clean(res.reason)}"))
         if not events:
             return EXIT_OK if res.ok else EXIT_BAD
-        t0 = float(events[0].get("ts", 0))
+        t0 = num_ts(events[0].get("ts"))
         for ev in events:
-            dt = float(ev.get("ts", t0)) - t0
+            dt = num_ts(ev.get("ts"), t0) - t0
             self.say(f"{clock(ev.get('ts'))} +{dt:6.1f}s  {describe(ev)}")
         return EXIT_OK if res.ok else EXIT_BAD
 

@@ -687,19 +687,27 @@ def calendar_conflicts(events: list[dict], body: str, zone_names: Iterable[str])
         if not tz:
             continue
         y, mo, d, hh, mi = (int(x) for x in m.groups())
+        if hh > 23 or mi > 59:  # an impossible time: unreadable here, no conflict from it (the parse warning stands)
+            continue
         try:
             day = datetime(y, mo, d)
         except ValueError:
-            day = datetime(y, mo, min(d, 28)) if 1 <= mo <= 12 else datetime(y, 1, 1)  # an impossible date: its month
+            try:
+                day = datetime(y, mo, min(d, 28)) if 1 <= mo <= 12 else datetime(y, 1, 1)  # an impossible date: its month
+            except ValueError:
+                continue
         ev_off = _offset(tz, day.replace(hour=12))
         if ev_off is None:
             continue
-        ev_utc = day.replace(hour=hh, minute=mi) - ev_off
-        agree = False
-        for h, mn, zone, words in said:
-            off = _offset(zone, day.replace(hour=12))
-            if off is not None and day.replace(hour=h, minute=mn) - off == ev_utc:
-                agree = True
+        try:
+            ev_utc = day.replace(hour=hh, minute=mi) - ev_off
+            agree = False
+            for h, mn, zone, words in said:
+                off = _offset(zone, day.replace(hour=12))
+                if off is not None and day.replace(hour=h, minute=mn) - off == ev_utc:
+                    agree = True
+        except (ValueError, OverflowError):
+            continue  # this event's year with its zone offset runs past what a datetime holds: skip it
         if not agree:
             h, mn, zone, words = said[0]
             out.append((f"event {k}", f"event {k} starts {hh:02d}:{mi:02d} in time zone {show(tz)}, but the text "

@@ -299,14 +299,22 @@ async def run_pack(src: Path, intake: Path, runs: Path, out_dir: Path,
     missing = 0
     for rel in files:
         path = src / rel
-        sha = _copy(path, intake / batch / _dest_rel(rel))
+        dest = intake / batch / _dest_rel(rel)
+        sha = _copy(path, dest)
         row = Row(rel, sha, _tokens(path))
         if sha in by_sha:
             row.first_rel = by_sha[sha].rel
         by_sha.setdefault(sha, row)
         deadline = clock() + timeout_s
         while True:
-            iid = _index(runs).get((batch, sha))
+            index = _index(runs)
+            iid = index.get((batch, sha))
+            if iid is None:  # a file refused from its size alone is never hashed: the service indexes it by size
+                try:
+                    st = dest.stat()
+                    iid = index.get((batch, f"size:{batch}/{_dest_rel(rel)}:{st.st_size}:{st.st_mtime_ns}"))
+                except OSError:
+                    pass
             if iid:
                 row.item_id = iid
                 break

@@ -118,22 +118,22 @@ def item_taint(texts: Iterable[str]) -> ItemTaint:
     """Pure, so the intake reader process can work it out away from the event loop. Each set is capped, in the
     order the item gives them."""
     texts = [str(t) for t in texts if t]  # read twice below: a generator would be empty the second time
-    toks: set[str] = set()
-    grams: set[tuple[str, ...]] = set()
+    toks: dict[str, None] = {}  # an ordered set: the cap must keep the first-given values
+    grams: dict[tuple[str, ...], None] = {}
     for text in texts:
         if len(toks) < MAX_TOKENS:
             for t in _tokens(text):
                 if _distinctive(t):
-                    toks.add(t)
+                    toks[t] = None
                     # a link's host and path pieces are leaks on their own: "collector.example.invalid"
-                    toks |= {p for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
+                    toks |= {p: None for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
         if len(grams) < MAX_GRAMS:
-            grams |= _grams(_words(text))
-    codes: set[str] = set()
+            grams |= {g: None for g in _grams(_words(text))}
+    codes: dict[str, None] = {}
     for text in texts:
         if len(codes) >= MAX_CODES:
             break
-        codes |= {c for c in map(_norm, codes_in(text)) if c not in VOCAB and not ID_TOKEN.match(c)}
+        codes |= {c: None for c in map(_norm, codes_in(text)) if c not in VOCAB and not ID_TOKEN.match(c)}
     return ItemTaint(frozenset(list(toks)[:MAX_TOKENS]), frozenset(list(grams)[:MAX_GRAMS]),
                      frozenset(list(codes)[:MAX_CODES]))
 

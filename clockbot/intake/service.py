@@ -346,7 +346,8 @@ class IntakeService:
         else:
             rules_classifier = type(self.classifier) is tr.RulesClassifier
             got = await self.reader.read(name, rel, data or b"", self.classifier.alert_services if rules_classifier
-                                         else None, self.read_timeout_s, keep_doc=self.reviewer is not None)
+                                         else None, self.read_timeout_s,
+                                         keep_doc=self.reviewer is not None or not rules_classifier)
             if got.refused:  # too slow, or the reader stopped on it: nothing of the file is used
                 doc = ParsedDoc(path_name=name, format=Path(name).suffix.lower(), ok=False, refused=got.refused,
                                 sha256=sha)
@@ -415,6 +416,7 @@ class IntakeService:
             st.verdict, st.checks, st.asked = verdict, checks, st.asked + asked
             st.inc.audit.append("intake_attached", item_id=item_id, sha256=doc.sha256[:16], format=_fmt(doc),
                                 service=service, verdict=verdict)
+            self.taint.link(item_id, st.inc.id)  # its distinctive tokens are guarded on this incident's pages too
             self._write_incident_report(st)
             return {"outcome": ATTACHED, "incident_id": st.inc.id, "page": False, "counted": True}
         return await self._open(item_id, doc, checks, verdict, service, asked)
@@ -540,10 +542,11 @@ class IntakeService:
         self._last_page = st.last_page = self.manager.clock()  # taken before the await: one page per window
         report = self._write_incident_report(st)
         lines = report.page_lines()
-        st.paged = len(st.items)
         inc.pages += 1
         r = await self.ops.page(inc.id, "your_turn", report.title, lines, f"{inc.id}:page:{inc.pages}")
         status = str(r.body.get("status"))
+        if status in ("sent", "sent_fallback"):  # counted as told only once a page really went out
+            st.paged = len(st.items)
         inc.audit.append("page", kind="your_turn", status=status, http=r.status_code, lines=len(lines),
                          guard=r.body.get("guard"), items=len(st.items))
         a = await self.ops.anchor(inc.id, inc.audit.seq, inc.audit.head)
