@@ -267,8 +267,7 @@ rest = re.sub(r'^    # stateless: true.*$', '    stateless: true', rest, count=1
 text = head + sep + rest
 # the app's alert tool posts to the ops API: one Alertmanager source, its secret read from ALERT_WEBHOOK_TOKEN
 text = text.replace('    - {id: "builtin", kind: "builtin", rules: "on"}',
-                    '    - {id: "builtin", kind: "builtin", rules: "on"}
-'
+                    '    - {id: "builtin", kind: "builtin", rules: "on"}' + chr(10) +
                     '    - {id: "am", kind: "alertmanager", secret_env: "ALERT_WEBHOOK_TOKEN", service_label: "service"}')
 assert '"am"' in text
 auto = re.sub(r'("restart_web": \{verb: "restart", targets: \["web"\], mode: )"watch"', r'\1"auto"', text)
