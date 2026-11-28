@@ -287,12 +287,21 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             else:
                 msg = f"missing required field `{field}`"
         elif t == "extra_forbidden":
-            msg = f"unknown key `{path_part(field)}`"
-        elif field == "free_hours" and t != "extra_forbidden":
-            msg = ("`free_hours` must be the word `accept`, the only value; a bare yes or true is a YAML boolean, "
-                   "not text (quote a word YAML could read as one)")
+            msg = f"unknown key `{path_part(field)}`" + (
+                "; it goes on the builtin source (the one in `alerts.sources` with `kind: builtin`)" if field == "free_hours" else "")
+        elif field == "free_hours":
+            msg = ("`free_hours` must be the word `accept`, the only value"
+                   + ("; a bare yes or true is a YAML boolean, not text (write `free_hours: accept`; quote any word YAML could read as a boolean)" if isinstance(err.get("input"), bool)
+                      else " (write `free_hours: accept`, or leave it out)"))
         elif t == "too_long" and field == "disks":
             msg = "`disks` takes at most 16 entries"
+        elif "disks" in loc and len(loc) == loc.index("disks") + 1:
+            msg = "`disks` is a list of paths: write `disks: [/var/log]`, or `{path: /, from: kit}` for a disk read from the kit"
+        elif "disks" in loc and len(loc) == loc.index("disks") + 2:
+            msg = (f"`disks` entry {int(field) + 1 if field.isdigit() else field} must be a path (`/var/log`) or "
+                   "`{path: /var/log, from: kit}`")
+        elif field == "from" and "disks" in loc:
+            msg = "`from` takes only `kit` (the kit's own disk reading); leave `from` out to read a path on this host"
         elif t == "value_error":
             msg = err["msg"].removeprefix("Value error, ")
         elif t == "literal_error":

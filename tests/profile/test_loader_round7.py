@@ -98,3 +98,33 @@ def test_a_service_rules_map_of_off_entries_loads_without_rules_or_without_a_bui
                                            ("{id: am, kind: alertmanager, secret_env: AM_SECRET}", "no builtin source")])
 def test_an_on_or_settings_entry_is_still_a_contradiction(tmp_path, rules, sources, words):
     named(refused(tmp_path, with_services_rules(rules, sources)), "services.web.rules", "services.web.rules", words)
+
+
+# ==== P5-1 review LOW-3: four refusals that told the owner nothing about what to write ====================================================
+def builtin_file(extra: str, source: str = "{id: builtin, kind: builtin%s}") -> str:
+    return ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}}\n"
+            "alerts:\n  sources: [" + source % extra + "]\nprometheus: {url: 'http://p:9090'}\n")
+
+
+@pytest.mark.parametrize("disks,path,fragments", [
+    ("/var/log", "alerts.sources.0.disks", ("`disks` is a list", "disks: [/var/log]")),
+    ("[null]", "alerts.sources.0.disks.0", ("`disks` entry 1", "a path", "{path: /var/log, from: kit}")),
+    ("[5]", "alerts.sources.0.disks.0", ("`disks` entry 1", "a path")),
+    ("[{path: /, from: host}]", "alerts.sources.0.disks.0.from", ("`from`", "only `kit`", "leave `from` out")),
+    ("[{path: /, from: 5}]", "alerts.sources.0.disks.0.from", ("`from`", "only `kit`")),
+])
+def test_a_bad_disks_value_says_what_to_write(tmp_path, disks, path, fragments):
+    r = named(refused(tmp_path, builtin_file(f", disks: {disks}")), path, *fragments)
+    for leak in ("Input should be", "Disk", "instance of", "dictionary"):
+        assert leak not in r.message, r.message
+
+
+def test_free_hours_on_another_source_says_where_it_goes(tmp_path):
+    text = builtin_file("", "{id: am, kind: alertmanager, secret_env: AM_SECRET%s, free_hours: accept}")
+    named(refused(tmp_path, text), "alerts.sources.0.free_hours", "unknown key `free_hours`", "builtin source")
+
+
+@pytest.mark.parametrize("value,fits", [("yes", True), ("true", True), ("always", False), ("'no'", False)])
+def test_the_free_hours_boolean_hint_comes_only_with_a_boolean(tmp_path, value, fits):
+    m = named(refused(tmp_path, builtin_file(f", free_hours: {value}")), "alerts.sources.0.free_hours", "`accept`").message
+    assert ("YAML boolean" in m) is (value in ("yes", "true")), m
