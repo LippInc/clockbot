@@ -118,16 +118,18 @@ _SAMPLE = {
 }
 
 
-def ticks(pattern: str, svc: str = "web", fast=0.3, slow=3.0, history: str = LONG) -> FakeView:
-    """`history` then `pattern`, one letter per 10 s tick, the last letter at NOW."""
+def ticks(pattern: str, svc: str = "web", fast=0.3, slow=3.0, history: str = LONG,
+          step: float = POLL) -> FakeView:
+    """`history` then `pattern`, one letter per tick `step` seconds apart (10 by default), the
+    last letter at NOW."""
     view = FakeView()
     word = history + pattern
-    t = NOW - POLL * (len(word) - 1)
+    t = NOW - step * (len(word) - 1)
     for ch in word:
         up, lat = _SAMPLE[ch]
         lat = {0.3: fast, 3.0: slow}.get(lat, lat) if ch in "FS" else lat
         view.tick(t, {f"{svc}.up": up, f"{svc}.latency_s": lat})
-        t += POLL
+        t += step
     return view
 
 
@@ -237,6 +239,39 @@ def test_half_the_ticks_rounded_up_on_both_sides_of_each_size():
     assert b("FFFFSD", ctx=cut4) == NOT_MET
     assert b("FFFFFS", ctx=cut4) == NOT_MET  # one bad tick, and it is not down too
     assert b("FFFSDS", ctx=cut4) == MET      # 3 bad of the 4
+
+
+def test_r3_l2_the_full_window_rounds_up_on_the_tick_grid():
+    """for_s 45 is legal: 4.5 ticks round up to 5, half is 2.5 rounded up to 3. (A floor would
+    make it 4 ticks and a need of 2: FFFFSD, two bad ticks, would fire.)"""
+    assert b("FFFFSD", for_s=45) == NOT_MET
+    assert b("FFFSDS", for_s=45) == MET
+    # on a fresh ring only the grid count sets the need (the window holds 3 or 4 ticks): 5 ticks,
+    # need 3, so two bad ticks do not fire. (With a floor, 4 ticks and a need of 2 would.)
+    assert b("FSD", for_s=45, history="") == NOT_MET
+    assert b("FFSD", for_s=45, history="") == NOT_MET
+    assert b("SDS", for_s=45, history="") == MET
+    # the neighbours: 40 s is 4 ticks (need 2), 50 s is 5 ticks (need 3)
+    assert b("FFFFSD", for_s=40) == MET and b("FFFFSD", for_s=50) == NOT_MET
+
+
+def test_r3_l1_a_crowded_window_never_needs_less_than_half_of_its_ticks():
+    """After a clock step back of 9-10 s the window holds 7 ticks for a while (the old ticks
+    stay), and a source with a poll under 10 s holds more. Half of what is really there."""
+    # 7 ticks in the last 60 s (stamped 9.5 s apart), 3 bad: need is 4
+    crowded = ticks("FFFFSDS", history="", step=9.5)
+    assert len(crowded.tick_times(NOW - 60, NOW)) == 7
+    assert slow_b(target(), crowded, FakeCtx(), NOW) == NOT_MET
+    four_bad = ticks("FFFSDSD", history="", step=9.5)   # 4 bad of 7, newest down
+    assert slow_b(target(), four_bad, FakeCtx(), NOW, down_for_s=40) == MET
+    # a 5 s poll: 12 ticks in 60 s, 3 bad of 12 is a quarter; need is 6
+    fast_poll = ticks("FFFFFFFFFSDS", history="", step=5.0)
+    assert len(fast_poll.tick_times(NOW - 60, NOW)) == 12
+    assert slow_b(target(), fast_poll, FakeCtx(), NOW) == NOT_MET
+    six_bad = ticks("FFFFFFSDSDSD", history="", step=5.0)
+    assert slow_b(target(), six_bad, FakeCtx(), NOW, down_for_s=20) == MET
+    # the normal grid is unchanged: 6 ticks, need 3
+    assert b("FFFSDS") == MET
 
 
 def test_m1_right_after_a_hold_off_b_needs_as_many_bad_ticks_as_in_normal_running():

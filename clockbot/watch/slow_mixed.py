@@ -23,7 +23,8 @@ cannot prove up to now.
 
 "Half the window's ticks" is half of the full `for_s` window on the 10 s tick grid (6 ticks at
 60 s: 3), also when a hold-off cut the window shorter (H1) and when Clockbot has only just
-started and holds fewer ticks than that. Right after a hold-off B needs as many bad ticks as in
+started and holds fewer ticks than that. A window that holds more ticks than the grid count
+(a clock step back of 9-10 s, a faster poll) needs half of the ticks it really holds. Right after a hold-off B needs as many bad ticks as in
 normal running; a cut window too short to hold them reads NOT_MET. Each tick is counted once:
 `up 0` is a down tick whatever latency it carries.
 
@@ -128,13 +129,15 @@ def slow_b(target, view, ctx, now: float, down_for_s: float | None = None) -> st
     # The full window is counted on the 10 s tick grid, not from the ticks that ran: right
     # after Clockbot starts, or after a clock step clears the ring, a short history reads
     # NOT_MET (or not_checked while unknown ticks could still reach it), never a smaller need.
+    # A window that holds more ticks than the grid count (a clock step back of 9-10 s keeps
+    # the old ticks, a source polling faster than 10 s) never needs less than half of them.
+    window = view.tick_times(start, now)
     full_ticks = math.ceil(round(for_s / POLL_S, ROUND_PLACES))
-    need = math.ceil(round(full_ticks * B_MIN_FRACTION, ROUND_PLACES))
+    need = math.ceil(round(max(full_ticks, len(window)) * B_MIN_FRACTION, ROUND_PLACES))
     # One class per tick, so a tick is never counted twice: a tick that reads `up 0` is down
     # whatever latency it carries; `up 1` with a latency is slow (strictly above) or fast;
     # anything else (a blind or missing sample, a non-number) is unknown.
     slow = down = unknown = 0
-    window = view.tick_times(start, now)
     for t in window:
         is_up = _tick_number(view, up, t)
         if is_up == 0:
