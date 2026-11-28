@@ -16,6 +16,7 @@ import httpx
 import pytest
 
 from clockbot.actions import ActionFailed, ActionRefused, ActionRunner, ActionTarget, render
+from clockbot.actions.run import STOP_WORST_CASE_S
 from clockbot.opsapi.jobs import CancelToken, Cancelled, JobRunner
 from clockbot.opsapi.preconditions import MET, NOT_MET
 from clockbot.opsapi.oplog import Lockdown, OpsLog
@@ -355,7 +356,7 @@ async def test_timeout_ends_the_group_and_fails_the_step(tmp_path):
     with pytest.raises(ActionFailed) as e:
         await run(ActionRunner(), t)
     took = time.monotonic() - t0
-    assert took < 1.0 + 3.0, f"{took:.2f} s"
+    assert took < 1.0 + STOP_WORST_CASE_S + 0.5, f"{took:.2f} s"  # the limit, the stop's own worst case, a start-up allowance
     assert "timed out after 1 s" in str(e.value) and e.value.result["outcome"] == "timeout"
     await assert_flat(beat)
 
@@ -498,9 +499,20 @@ async def test_windows_batch_file_never_lets_a_request_value_reach_cmd_exe(tmp_p
 
 
 # M1: NUL and lone surrogates in a request value
-BAD_VALUES = [("NUL in the middle", "a\x00b"), ("NUL alone", "\x00"), ("first surrogate", "a\ud800b"),
+BAD_VALUES = [("NUL after letters", "SECRETVALUE9\x00"), ("surrogate after letters", "SECRETVALUE9\ud800"),
+              ("NUL in the middle", "a\x00b"), ("NUL alone", "\x00"), ("first surrogate", "a\ud800b"),
               ("a low surrogate", "\udc80"), ("last surrogate", "x\udfff")]
 GOOD_ODD_VALUES = ["a\x01b", "\x1f", "\x7f", "\ud7ff", "\ue000", "caf\u00e9", "\U0001f600"]  # control chars: the owner's regex governs
+def assert_value_not_echoed(message: str, value: str) -> None:
+    """The whole value is not in the message, nor is any run of 4 or more letters and digits taken from it, nor is any
+    odd (non letter, non digit) character of it."""
+    import re as _re
+    assert value not in message, "the whole value is in the message"
+    for run in _re.findall("[A-Za-z0-9]{4,}", value):
+        assert run not in message, f"part of the value ({len(run)} characters) is in the message"
+    assert not any(ch in message for ch in value if not ch.isalnum()), "an odd character of the value is in the message"
+
+
 REGEX_ACTION = {"argv": ["/bin/tool", "{v}"], "params": {"v": {"regex": "^.{1,20}$", "max_len": 20}}}
 
 
@@ -514,7 +526,7 @@ def test_render_and_steps_refuse_a_nul_or_lone_surrogate_naming_the_param_only(t
         assert "`v`" in msg or " v " in msg  # names the param (the loader's own reason or ours)
         if "\x00" in value:  # the loader lets a NUL through: ours is the refusal
             assert "NUL" in msg and "surrogate" in msg
-        assert not any(ch in msg for ch in value if not ch.isalnum())  # no odd character of the value is echoed
+        assert_value_not_echoed(msg, value)
 
 
 @pytest.mark.parametrize("value", GOOD_ODD_VALUES)
@@ -781,7 +793,7 @@ def test_render_itself_refuses_nul_and_surrogates_when_check_request_is_skipped(
         with pytest.raises(ActionRefused) as e:
             render(t.action, {"v": value})
         assert "param v" in str(e.value) and "NUL" in str(e.value)
-        assert not any(ch in str(e.value) for ch in value if not ch.isalnum())
+        assert_value_not_echoed(str(e.value), value)
     assert render(t.action, {"v": "fine"}) == ["/bin/tool", "fine"]
 
 
@@ -929,7 +941,7 @@ async def test_each_action_has_its_own_timeout(tmp_path):
     t0 = time.monotonic()
     with pytest.raises(ActionFailed) as e:
         await run(runner, short)
-    assert time.monotonic() - t0 < 1.0 + 3.0
+    assert time.monotonic() - t0 < 1.0 + STOP_WORST_CASE_S + 0.5  # the limit, the stop's own worst case, a start-up allowance
     assert "timed out after 1 s" in str(e.value) and e.value.result["outcome"] == "timeout"
     assert e.value.result["timeout_s"] == 1
     roomy = make(tmp_path, {"argv": argv_for(tmp_path, SLEEP_2S, name="s2.py"), "timeout_s": 30}, aid="roomy")
@@ -955,7 +967,8 @@ async def test_an_http_call_is_limited_by_the_actions_timeout_and_names_it(tmp_p
 
 # longest_wait_s (contract section 6, settled 15:00 UTC)
 def test_steps_are_driver_steps_naming_their_longest_wait(tmp_path):
-    from clockbot.actions.run import HTTP_STOP_S, STOP_WORST_CASE_S, TERM_GRACE_S
+    from clockbot.actions.run import (HTTP_STOP_S, STOP_WORST_CASE_S, TERM_GRACE_S, _HTTP_CANCEL_WAIT_S, _HTTP_LOOK_S,
+                                      _HTTP_SLACK_S)
     from clockbot.drivers.base import DriverStep
     (a,) = ActionRunner().steps("run_action", make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}), {})
     (h,) = ActionRunner().steps("run_action", make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}), {})
@@ -963,7 +976,9 @@ def test_steps_are_driver_steps_naming_their_longest_wait(tmp_path):
     # a kill sends TERM, waits at most the 2 s grace, sends KILL, waits at most 1 s for the leader, plus two 20 ms polls
     assert a.longest_wait_s == STOP_WORST_CASE_S == pytest.approx(TERM_GRACE_S + 1.0 + 0.04)
     assert a.longest_wait_s >= 2.01  # measured on Linux: a TERM-ignoring member makes the kill take 2.01 s
-    assert h.longest_wait_s == HTTP_STOP_S <= 0.5  # the call is dropped at the next 50 ms look at the token
+    assert h.longest_wait_s == HTTP_STOP_S
+    assert HTTP_STOP_S == _HTTP_LOOK_S + _HTTP_CANCEL_WAIT_S + _HTTP_SLACK_S  # derived from its parts, not typed in
+    assert HTTP_STOP_S >= _HTTP_CANCEL_WAIT_S + _HTTP_LOOK_S  # a call that ignores its cancel is waited for
 
 
 async def test_the_http_step_stops_on_the_token_alone_within_its_longest_wait(tmp_path):
@@ -980,3 +995,140 @@ async def test_the_http_step_stops_on_the_token_alone_within_its_longest_wait(tm
     with pytest.raises(Cancelled):
         await task
     assert time.monotonic() - t0 < step.longest_wait_s + 0.2
+
+
+# ======================================================================================================================
+# Round C: the HTTP step's true worst case, what may be called a timeout, redaction floor, a cancelled token before a spawn
+# ======================================================================================================================
+async def stubborn(request):
+    """A call that ignores its cancellation: the handler swallows every CancelledError and keeps going for 4 s."""
+    end = time.monotonic() + 4.0
+    while time.monotonic() < end:
+        try:
+            await asyncio.sleep(0.05)
+        except asyncio.CancelledError:
+            pass
+    return httpx.Response(200)
+
+
+async def hang(request):
+    await asyncio.sleep(30)
+    return httpx.Response(200)
+
+
+def http_step(tmp_path, handler, **extra):
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}, **extra})
+    (step,) = ActionRunner(http=httpx.AsyncClient(transport=httpx.MockTransport(handler))).steps("run_action", t, {})
+    return step
+
+
+# 1. the HTTP step's declared bound is its true worst case
+async def test_a_kill_on_a_call_that_ignores_cancellation_stays_under_the_declared_bound(tmp_path):
+    step = http_step(tmp_path, stubborn)
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))  # nobody cancels the task: the token is the only signal
+    await asyncio.sleep(0.3)
+    t0 = time.monotonic()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        await task
+    took = time.monotonic() - t0
+    assert took < step.longest_wait_s, f"{took:.3f} s against the declared {step.longest_wait_s} s"
+    assert took > 0.9  # it did wait out the cancel wind-down: this is the path the bound has to cover
+
+
+async def test_a_kill_by_the_job_runner_on_a_call_that_ignores_cancellation_also_stays_under_the_bound(tmp_path):
+    step = http_step(tmp_path, stubborn)
+    runner = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    task = runner.start("j1", "act", {}, [step])
+    await asyncio.sleep(0.3)
+    t0 = time.monotonic()
+    await runner.kill()
+    assert task.done() and runner.results["j1"]["status"] == "cancelled"
+    assert time.monotonic() - t0 < step.longest_wait_s
+
+
+# 2. only an elapsed action limit is a timeout
+async def test_a_token_kill_mid_request_is_cancelled_never_a_timeout(tmp_path):
+    step = http_step(tmp_path, hang, timeout_s=60)
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))
+    await asyncio.sleep(0.2)
+    token.cancel()
+    with pytest.raises(Cancelled):  # not ActionFailed, so never outcome "timeout"
+        await task
+
+
+async def test_a_task_cancel_mid_request_is_cancelled_never_a_timeout(tmp_path):
+    step = http_step(tmp_path, hang, timeout_s=60)
+    task = asyncio.create_task(step.fn(CancelToken()))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
+
+
+async def test_a_timeout_error_from_elsewhere_is_a_failure_not_the_actions_timeout(tmp_path):
+    """A TimeoutError or httpx timeout that the transport raises long before the action's limit is a failed call; the
+    message must not claim the limit elapsed."""
+    for exc in (TimeoutError("os says so"), httpx.ReadTimeout("slow"), httpx.ConnectTimeout("slow")):
+        def boom(request, exc=exc):
+            raise exc
+        client_ = httpx.AsyncClient(transport=httpx.MockTransport(boom))
+        t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}, "timeout_s": 50})
+        with pytest.raises(ActionFailed) as e:
+            await run(ActionRunner(http=client_), t)
+        assert e.value.result["outcome"] == "failed", type(exc).__name__
+        assert "timed out after" not in str(e.value) and type(exc).__name__ in str(e.value)
+
+
+# 4. a short value is not a credible secret: no redaction form under 6 characters
+def test_no_redaction_form_is_shorter_than_six_characters():
+    from clockbot.actions.run import MIN_REDACT_CHARS, _echo_forms, _header_forms
+    assert MIN_REDACT_CHARS == 6
+    assert _header_forms("Bearer a") == ("Bearer a",) and _header_forms("Bearer an") == ("Bearer an",)  # no short word after the scheme
+    assert _header_forms("abc") == () and _header_forms("abcdef") == ("abcdef",)
+    forms = _echo_forms("https://h.example.com/ab?q=1")
+    assert "https://h.example.com/ab?q=1" in forms and all(len(f) >= 6 for f in forms)
+
+
+async def test_a_header_value_like_bearer_an_leaves_normal_output_readable(tmp_path, monkeypatch):
+    hdr_env(monkeypatch, auth="Bearer an")
+    t = make(tmp_path, {"http": HDR})
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text="a banana and accept: " + str(dict(r.headers))))), t)
+    assert "a banana and accept" in res["output"]  # every "a" is still there
+    assert "Bearer an" not in res["output"] and "<redacted>" in res["output"]  # the whole value is still hidden
+
+
+async def test_a_32_character_token_is_redacted_in_all_its_forms(tmp_path, monkeypatch):
+    token = "T0kEn" + "x7" * 13 + "Q"  # 32 characters
+    assert len(token) == 32
+    hdr_env(monkeypatch, auth="Bearer " + token)
+    t = make(tmp_path, {"http": HDR})
+    echoes = [lambda r: str(dict(r.headers)), lambda r: r.headers["authorization"], lambda r: "tok=" + r.headers["authorization"][7:]]
+    for echo in echoes:
+        res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=echo(r)))), t)
+        assert token not in res["output"] and "<redacted>" in res["output"]
+
+
+# 6. a token cancelled just before the spawn: the job record is still whole
+async def test_a_token_cancelled_before_the_spawn_leaves_a_well_formed_cancelled_job(tmp_path):
+    marker = tmp_path / "ran.txt"
+    t = make(tmp_path, {"argv": argv_for(tmp_path, f"open({str(marker)!r}, 'w').write('x')\n")})
+    (real,) = ActionRunner().steps("run_action", t, {})
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+
+    async def cancel_then_run(token):
+        token.cancel()  # the kill lands between the job's own check and the step's spawn
+        return await real.fn(token)
+    from clockbot.opsapi.jobs import Step
+    await jr.start("j1", "act", {"p": "q"}, [Step(real.name, cancel_then_run), Step("never", real.fn)])
+    rec = jr.results["j1"]
+    assert set(rec) >= {"job_id", "op", "params", "status", "steps", "pending", "result"}
+    assert rec["status"] == "cancelled" and rec["steps"] == [] and rec["pending"] == [real.name, "never"]
+    assert rec["job_id"] == "j1" and rec["op"] == "act" and rec["params"] == {"p": "q"} and "error" not in rec
+    assert not marker.exists() and not pumps()
+    assert jr.current is None  # the job is finished, not left "running"
+    log = "".join(p.read_text(errors="replace") for p in (tmp_path / "data").rglob("*") if p.is_file())
+    assert '"status": "cancelled"' in log and "job_finished" in log

@@ -14,9 +14,10 @@ treat the runner as the driver of these two verbs. A step runs one declared comm
 
 Each action's own `timeout_s` (the loader's 1 to 600, default 60) is the limit for that action, argv or http; the step
 result names it. Each step names its `longest_wait_s`: the worst case from a kill to the step stopping its own work
-on the token alone (no task cancel). For a command that is the TERM grace, the KILL reap and two polls; for an HTTP
-call it is the next look at the token, because the call runs as a task the step drops at once. A request already sent
-is not recalled by a kill: the server finishes it.
+on the token alone (no task cancel). For a command that is the TERM grace, the KILL reap and two polls. For an HTTP
+call it is one look at the token, then the wait for the dropped call to wind down (a call that ignores its cancel is
+waited for 1 s, then left behind to finish by itself), plus a little scheduling slack: `HTTP_STOP_S`. A request
+already sent is not recalled by a kill: the server finishes it.
 
 What the command or the server printed is kept (at most 4,000 characters) as `output` next to `trust: "UNTRUSTED"`.
 Code never parses it, never decides on it and never logs it without that tag.
@@ -53,9 +54,13 @@ _POLL_S = 0.02
 _HTTP_LOOK_S = 0.05  # how often a running HTTP call looks at the cancel token
 # Contract section 6: the worst case from a kill to the step stopping its own work, on the token alone. A command: TERM,
 # at most the 2 s grace, KILL, at most 1 s to reap the leader, plus the two 20 ms polls (measured 2.01 s with a member
-# that ignores TERM). An HTTP call: the next 50 ms look at the token, then the task is dropped and its socket closed.
+# that ignores TERM). An HTTP call: one 50 ms look to notice the kill, the call task is cancelled and waited for at
+# most 1 s (a call that swallows its cancel is the worst case), plus 0.1 s of event-loop and socket-close slack.
 STOP_WORST_CASE_S = TERM_GRACE_S + 1.0 + 2 * _POLL_S
-HTTP_STOP_S = 0.1
+_HTTP_CANCEL_WAIT_S = 1.0
+_HTTP_SLACK_S = 0.1
+HTTP_STOP_S = _HTTP_LOOK_S + _HTTP_CANCEL_WAIT_S + _HTTP_SLACK_S
+MIN_REDACT_CHARS = 6  # a value shorter than this is not a credible secret, and redacting it would hide plain output
 _PUMP_POLL_MS = 50  # how often a reader that is told to stop notices it
 
 
@@ -64,6 +69,10 @@ class ActionTarget:
     """What the registry hands the runner as the `target`: the action's id and its declaration."""
     action_id: str
     action: Action
+
+
+class _LimitElapsed(Exception):
+    """The action's own time limit ran out (and nothing else did)."""
 
 
 class ActionFailed(DriverError, StepFailed):
@@ -96,7 +105,7 @@ def _header_forms(value: str) -> tuple[str, ...]:
     forms = {value}
     if " " in value.strip():
         forms.add(value.strip().split(None, 1)[1])
-    return tuple(f for f in forms if len(f) > 1)
+    return tuple(f for f in forms if len(f) >= MIN_REDACT_CHARS)
 
 
 def _echo_forms(url: str) -> tuple[str, ...]:
@@ -111,7 +120,7 @@ def _echo_forms(url: str) -> tuple[str, ...]:
     except httpx.InvalidURL:
         pass  # the call itself will fail on it, as a failed step
     forms |= {unquote(f) for f in forms}
-    return tuple(sorted((f for f in forms if len(f) > 1), key=len, reverse=True))
+    return tuple(sorted((f for f in forms if len(f) >= MIN_REDACT_CHARS), key=len, reverse=True))
 
 
 class _Pump(threading.Thread):
@@ -336,36 +345,43 @@ class ActionRunner:
         async def call() -> tuple[int, bytes, int]:
             kw = {} if body is None else {"json": body}
             client = self.http if self.http is not None else self.default_client()
+            limit = asyncio.timeout(timeout_s)  # the one clock: httpx's own per-phase timeouts are off
             try:
-                async with asyncio.timeout(timeout_s):
-                    async with client.stream(method, url, headers=headers, timeout=timeout_s, follow_redirects=False,
-                                             **kw) as r:
-                        raw, seen = bytearray(), 0
-                        async for chunk in r.aiter_bytes():
-                            seen += len(chunk)
-                            if len(raw) < _READ_CAP:
-                                raw += chunk[:_READ_CAP - len(raw)]
-                        return r.status_code, bytes(raw), seen
+                try:
+                    async with limit:
+                        async with client.stream(method, url, headers=headers, timeout=None, follow_redirects=False,
+                                                 **kw) as r:
+                            raw, seen = bytearray(), 0
+                            async for chunk in r.aiter_bytes():
+                                seen += len(chunk)
+                                if len(raw) < _READ_CAP:
+                                    raw += chunk[:_READ_CAP - len(raw)]
+                            return r.status_code, bytes(raw), seen
+                except TimeoutError:
+                    if limit.expired():  # only our own limit makes a "timeout"; any other TimeoutError is a failure
+                        raise _LimitElapsed from None
+                    raise
             finally:
                 if client is not self.http:
                     await client.aclose()
 
-        # The call runs as a task that this step watches, so a kill that only sets the token stops the step at the
-        # next look (HTTP_STOP_S) instead of after the whole request.
+        # The call runs as a task that this step watches, so a kill that only sets the token stops the step within
+        # HTTP_STOP_S instead of after the whole request.
         task = asyncio.ensure_future(call())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # a call left behind never reports "unretrieved"
         try:
             while not task.done():
                 await asyncio.wait({task}, timeout=_HTTP_LOOK_S)
                 token.check()
             status, raw, seen = task.result()
-        except (TimeoutError, httpx.TimeoutException):
+        except _LimitElapsed:
             raise failed(f"{aid}: the {method} call to {host} timed out after {timeout_s:g} s", "timeout") from None
         except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, UnicodeError) as exc:
             raise failed(f"{aid}: the {method} call to {host} failed ({type(exc).__name__})") from None
         finally:
             if not task.done():
                 task.cancel()
-                await asyncio.wait({task}, timeout=1.0)
+                await asyncio.wait({task}, timeout=_HTTP_CANCEL_WAIT_S)  # a call that ignores this is left behind
         output, truncated = _clip(raw, seen, redact)
         ok = 200 <= status < 300
         result.update(outcome="ok" if ok else "failed", status=status, duration_s=round(self.clock() - started, 3),
