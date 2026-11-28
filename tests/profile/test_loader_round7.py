@@ -296,10 +296,10 @@ def test_a_free_regex_value_in_argv_may_not_start_with_an_at_sign(value):
 # ==== the sealed p2 schema tests (lane/p2-tests 1b04a59): the reserved list is exported, and the reason says "reserved" ===================================
 def test_the_reserved_check_names_are_exported_from_the_package():
     import clockbot.profile as pkg
-    assert {"flag_differs", "runbook_allows", "rotated_files_present", "previous_release_id"} <= set(pkg.RESERVED_CHECK_NAMES)
+    assert {"already_in_place", "flag_differs", "runbook_allows", "rotated_files_present", "previous_release_id"} <= set(pkg.RESERVED_CHECK_NAMES)
     assert pkg.RESERVED_CHECK_NAMES is __import__("clockbot.profile.schema", fromlist=["x"]).RESERVED_CHECK_NAMES
 
 
 def test_a_reserved_name_reason_says_reserved_and_code(tmp_path):
-    r = named(refused(tmp_path, p5(rb("r", '[{reading: "{service}.up", op: "==", value: 0, name: flag_differs}]'))),
-              "actions.r.when.0.name", "`flag_differs`", "reserved", "code", "label")
+    r = named(refused(tmp_path, p5(rb("r", '[{reading: "{service}.up", op: "==", value: 0, name: already_in_place}]'))),
+              "actions.r.when.0.name", "`already_in_place`", "reserved", "code", "label")
