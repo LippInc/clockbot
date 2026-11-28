@@ -1296,5 +1296,5 @@ def test_check_request_refuses_a_control_character_except_tab_naming_the_param(a
         r = cr(acts, "free", {"flag": "a", "n": bad})
         assert any("`n`" in x and "control character" in x for x in r), (bad, r)
         assert not any(bad in x for x in r), "a reason never repeats the request's value"
-    assert cr(acts, "free", {"flag": "b", "n": "a\tb"}) == [] or all("control character" not in x
-                                                                    for x in cr(acts, "free", {"flag": "b", "n": "a\tb"}))
+    tab = cr(acts, "free", {"flag": "b", "n": "a	b"})  # this param's regex refuses a tab; the control rule does not
+    assert all("control character" not in x for x in tab)
