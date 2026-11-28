@@ -45,7 +45,7 @@ Open http://localhost:8080. You see the demo shop's health, Clockbot's live view
 
 `oncall` is Clockbot's command line, run as `docker compose run --rm oncall <command>`: `status`, `incidents`, `kill`, `unlock`, `approve <id>`, `deny <id>`, `replay <incident>`, `verify <incident>`. It holds no key and no token; `unlock`, `approve` and `deny` ask for the approval token at a hidden prompt.
 
-First pull and build: [TBD: minutes, measured on a cold cache].
+First pull and build: Clockbot's own image builds in about 20 s with no build cache (measured on a fresh clone, Windows 11, Docker Desktop, 2026-11-28). The first `docker compose up` also downloads about 225 MB of images (the Python base, Prometheus, Alertmanager, Toxiproxy and the Docker socket proxy), so allow a few minutes on a slow connection.
 
 ### Keys and what a run costs
 
