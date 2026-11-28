@@ -184,7 +184,7 @@ class Tracker:
                 if self._held_off(target, now, blocked):
                     return Step()
                 hold = _hold_s(target) if hold_s is None else float(hold_s)
-                starts_at = _new_starts_at(now - hold, st)
+                starts_at = _new_starts_at(now - hold, now, st)
                 st.alert = _firing_alert(self.source_id, target, starts_at, hold,
                                          make_id(self.source_id, target.fingerprint, starts_at))
                 st.expired = None  # a new episode supersedes the silently ended one
@@ -340,13 +340,17 @@ def _hold_s(target) -> float:
     return float(target.settings.get("for_s", FOR_S_DEFAULTS.get(target.rule, 0)))
 
 
-def _new_starts_at(starts_at: float, st: _State) -> float:
+def _new_starts_at(starts_at: float, now: float, st: _State) -> float:
     """A new episode starts after the last one ended and never at the last one's start, so the
-    id (`make_id` of the start, in milliseconds) is never an old episode's."""
+    id (`make_id` of the start, in milliseconds) is never an old episode's. It never starts
+    after `now`, whatever the clock did: the floor is capped at `now`, and an id nudge that
+    would pass `now` goes the other way."""
     if st.last_end is not None:
-        starts_at = max(starts_at, st.last_end)
-    if st.last_start is not None and starts_at <= st.last_start:
+        starts_at = max(starts_at, min(st.last_end, now))
+    if st.last_start is not None and round(starts_at, 3) == round(st.last_start, 3):
         starts_at = st.last_start + ID_NUDGE_S
+        if starts_at > now:
+            starts_at = st.last_start - ID_NUDGE_S
     return starts_at
 
 
