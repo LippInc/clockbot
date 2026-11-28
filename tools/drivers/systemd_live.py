@@ -242,6 +242,7 @@ if role == "ops":
         qd = SystemdDriver(run=spy, clock=qs)
         wait_for(lambda: prop(qu, "ActiveState") == "active", 10)
         run(qd.state(svc(qu)))                                  # life 1: OOMKills 0
+        base = int(seen.get("NRestarts") or 0)
         while time.time() % 1 > 0.1:                            # just after a second boundary
             time.sleep(0.005)
         t_go = time.time()
@@ -249,7 +250,7 @@ if role == "ops":
         a = None
         while time.time() - t_go < 10 and a is None:
             got = run(qd.state(svc(qu)))
-            if seen.get("OOMKills") == "1" and seen.get("NRestarts") == "1":     # life 2, its child killed
+            if seen.get("OOMKills") == "1" and seen.get("NRestarts") == str(base + 1):     # life 2, its child killed
                 a = (dict(seen), got.get("oom"))
         if a is None:
             tries.append(f"unit {n}: life 2 never read with OOMKills 1, last {dict(seen)}")
@@ -259,7 +260,7 @@ if role == "ops":
         got = run(qd.state(svc(qu)))
         b = (dict(seen), got.get("oom"))
         tries.append(f"unit {n}: first {a}, second {b}")
-        if (b[0].get("NRestarts") == "2" and b[0].get("OOMKills") == "1"
+        if (b[0].get("NRestarts") == str(base + 2) and b[0].get("OOMKills") == "1"
                 and a[0].get("InactiveExitTimestamp") == b[0].get("InactiveExitTimestamp")):
             outcome = (a, b)
             break

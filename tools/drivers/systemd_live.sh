@@ -218,6 +218,8 @@ import sys
 import time
 
 go = sys.argv[1]
+while not os.path.isdir(os.path.dirname(go)):    # the script makes the go folder after it starts the units
+    time.sleep(0.05)
 with open(go + ".lives", "a") as f:
     f.write("x")
 n = len(open(go + ".lives").read())
