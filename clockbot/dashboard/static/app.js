@@ -1135,6 +1135,21 @@
       case "page_held_back":
         out.verb = "NOT PAGED"; out.title = `No second page: on-call already has incident ${x.already_paged || "?"} for ${(x.services || []).join(", ") || "this service"}.`;
         out.sub = x.window_s ? `repeat-page window ${x.window_s} s` : ""; out.tone = "warn"; break;
+      case "basis_check": {
+        // LIVE: a fix the ops API would run, checked for a live finding about its own condition (incident.py _basis_gate).
+        const what = x.words || x.op || "the fix";
+        out.verb = "CHECKED"; out.compact = true;
+        if (x.result === "sent back") {
+          out.title = `Sent back to the model, not run yet: ${what}. It must first record the finding this fix rests on.`;
+          out.sub = clip(x.missing, 240); out.tone = "warn";
+        } else if (x.result === "kept") {
+          out.title = `Goes on as first proposed: ${x.op || what}.`; out.sub = clip(x.why, 240);
+        } else {
+          out.title = `Goes on without a recorded finding for it: ${what}.`;
+          out.sub = [clip(x.missing, 200), clip(x.why, 120)].filter(Boolean).join(" · "); out.tone = "warn";
+        }
+        break;
+      }
       // ---- LIVE mode (the model) ----
       case "model_call": {
         const p = { brain: "Model thinking", checker: "Checker model", escalation: "Escalated model" }[x.purpose] || `Model (${x.purpose || "?"})`;
