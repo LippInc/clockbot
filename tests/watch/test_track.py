@@ -912,3 +912,11 @@ def test_rollout_at_does_not_touch_the_rollback_template_reads():
     g.tick(T0 - 10.0, up=1, release_at=T0 - 600.0, rollout_at=T0 - 700.0)
     g.tick(T0, up=1, release_at=T0 - 600.0, rollout_at=T0 - 1.0)
     assert g.t._prev_release == T0 - 600.0
+
+
+def test_rollout_at_moving_backwards_is_no_rollout():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)  # rollout_at T0 - 700
+    f.tick(T0, up=1, acting=0, rollout_at=T0 - 800.0)  # the newest ReplicaSet was deleted
+    assert f.blocks("SlowResponses") is False
+    assert f.blocks("ServiceDown") is False
