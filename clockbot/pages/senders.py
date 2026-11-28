@@ -165,9 +165,6 @@ class _Sink:
                 # asyncio.timeout, not wait_for: cancelling client.send mid-flight (its
                 # transport runs on anyio cancel scopes) can surface a raw CancelledError
                 # through wait_for, while this CM turns the deadline into TimeoutError.
-                # asyncio.timeout, not wait_for: cancelling client.send mid-flight (its
-                # transport runs on anyio cancel scopes) can surface a raw CancelledError
-                # through wait_for, while this CM turns the deadline into TimeoutError.
                 async with asyncio.timeout(min(ATTEMPT_DEADLINE_S, budget)):
                     response = await client.send(request)
             except httpx.ConnectError:  # ConnectTimeout subclasses this: a refused or
@@ -262,10 +259,11 @@ class _NtfySink(_HttpSink):
 
     ntfy publishing docs (docs.ntfy.sh/publish/, "Publish as JSON", checked live
     2026-11-28): "To publish as JSON, you must PUT/POST to the ntfy root URL, not to the
-    topic URL. Be sure to check that you're POST-ing to https://ntfy.sh/ (correct), and
-    not to https://ntfy.sh/mytopic (incorrect)." The topic URL's query moves onto the
-    root URL: the docs' auth section publishes "using the auth query parameter"
-    (`?auth=...`), so a token configured with the topic URL keeps riding the request.
+    topic URL." The JSON fields used are `topic` ("Target topic name"), `message`,
+    `title` and `priority` ("1=min, 3=default and 5=max"). The topic URL's query moves
+    onto the root URL: the docs publish "using the `auth` query parameter", so a token
+    configured with the topic URL keeps riding the request. A server mounted under a
+    path prefix (https://host/prefix/topic) keeps that prefix: its root is /prefix/.
     """
 
     kind = "ntfy"
@@ -275,10 +273,10 @@ class _NtfySink(_HttpSink):
         if refused:
             return refused
         parts = urlsplit(url)
-        topic = parts.path.rstrip("/").rsplit("/", 1)[-1]
+        prefix, _, topic = parts.path.rstrip("/").rpartition("/")
         if not topic:
             return self._result("failed", self._clock(), 0, why="not a topic url")
-        root = urlunsplit((parts.scheme, parts.netloc, "/", parts.query, ""))
+        root = urlunsplit((parts.scheme, parts.netloc, prefix + "/", parts.query, ""))
         title, lines, dropped = clean_page(record.title, record.lines)
         note = f" {cut_note_line(dropped)}" if dropped else ""
         message = "\n".join(lines) + note

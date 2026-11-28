@@ -2,7 +2,7 @@
 
 The negative cases come first and the instruments are fed known-bads: every rule here has
 a plant shown red in the lane's return note (escaping off, cleaning off, the URL in a
-why, redirects followed, the wait_for dropped, the Retry-After cap off, the URL rule
+why, redirects followed, the overall deadline dropped, the Retry-After cap off, the URL rule
 dropped, the signature over the body without the timestamp). No test leaves loopback:
 the HTTP sinks run against httpx.MockTransport or a local receiver, and the only real
 sockets are 127.0.0.1.
@@ -299,6 +299,15 @@ async def test_ntfy_publishes_json_to_the_root_url_and_keeps_the_auth_query():
     assert payload["message"] == "web errors at 12%\nrunbook: restart_web"
 
 
+async def test_ntfy_under_a_path_prefix_keeps_the_prefix_on_the_root_url():
+    # a server mounted at https://host/prefix/: its root URL is /prefix/, the topic the last segment
+    result, calls = await send_and_capture(
+        sink_cfg("ntfy", url_env="NTFY_URL"), {"NTFY_URL": "https://host.example.com/pre/fix/mytopic"})
+    assert result.status == "sent"
+    assert calls[0].url.path == "/pre/fix/"
+    assert json.loads(calls[0].read())["topic"] == "mytopic"
+
+
 async def test_ntfy_priority_follows_the_page_kind():
     client, calls = capture()
     sender = make_sender(sink_cfg("ntfy", url_env="NTFY_URL"),
@@ -489,12 +498,12 @@ async def test_the_attempt_deadline_stops_a_slow_drip_receiver():
     """A body that drips one byte every 2 s behind a complete head defeats every httpx
     phase timeout — each read succeeds fast while the request as a whole crawls for ~40 s
     (a head-only drip cannot do this: measured 2026-11-28, httpx's read timeout bounds
-    completing the response head even when it is dribbled). The overall wait_for is what
+    completing the response head even when it is dribbled). The overall deadline (asyncio.timeout around the request) is what
     ends each attempt: the first attempt dies at its 10 s deadline and the whole send
     lands under the 25 s total. Whether the retry lands on a fresh connection (sent) or
     the pool hands back the dripping one (failed, timeout) is transport detail; either
     way no attempt outlives its deadline. The 30 s guard only keeps a red run (the
-    wait_for dropped) from hanging the suite."""
+    overall deadline dropped) from hanging the suite."""
     drip = DripServer(interval_s=2.0, full_after=1, drip_body=True)  # conn 1: full head, body crawls
     try:
         sender = make_sender(sink_cfg("slack", url_env="SLACK_URL"),
