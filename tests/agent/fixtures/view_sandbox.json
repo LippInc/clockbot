@@ -484,6 +484,62 @@
    "service": "shop",
    "label": "",
    "unit": "ratio"
+  },
+  "shop.error_ratio_4xx": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "ratio"
+  },
+  "shop.error_ratio_all": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "ratio"
+  },
+  "shop.request_rate": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
+  },
+  "shop.checkout_p95_s": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "seconds"
+  },
+  "payments.p95_s": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "payments",
+   "label": "",
+   "unit": "seconds"
+  },
+  "payments.error_rate": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "payments",
+   "label": "",
+   "unit": "count"
+  },
+  "shop.memory_rss_bytes": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
+  },
+  "shop.memory_growth_bytes_per_s": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
   }
  },
  "verb_order": [
