@@ -60,15 +60,15 @@ def num(value: Any) -> str:
 def clock(ts: Any) -> str:
     try:
         return time.strftime("%H:%M:%S", time.gmtime(float(ts))) + "Z"
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return "?"
 
 
 def num_ts(ts: Any, default: float = 0.0) -> float:
-    """The event's time as a number, or a fallback when it is missing, null or not a number (as clock() shows '?')."""
+    """The event's time as a number, or a fallback when it is missing, null, not a number or out of range (as clock() shows '?')."""
     try:
         return float(ts)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError, OSError):
         return default
 
 
