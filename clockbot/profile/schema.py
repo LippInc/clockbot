@@ -39,7 +39,7 @@ SERVICE_READINGS: tuple[str, ...] = (
     "clockbot_restarts_1h",  # restarts Clockbot's own jobs made in the last hour: the ops API's own record, TRUSTED
 )
 BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
-DISK_READING_RE = re.compile(r"disk\.((?:[A-Za-z]:)?/\S*)\.used_ratio")  # use fullmatch; the path is absolute (`/..` or `C:/..`)
+DISK_READING_RE = re.compile(r"disk\.((?:[A-Za-z]:[/\\]|/)\S*)\.used_ratio")  # use fullmatch; the path is absolute (`/..` or `C:/..`)
 
 TRUSTED = "TRUSTED"
 UNTRUSTED = "UNTRUSTED"
@@ -1031,9 +1031,9 @@ def norm_disk_path(p: str) -> str:
     no `.` segment. `/var/log/`, `/var//log` and `/var/./log` are one disk, so they are one reading."""
     if p.startswith("/"):  # a POSIX path: repeated slashes and `.` segments collapse too
         return "/" + "/".join(part for part in p.split("/") if part not in ("", "."))
-    drive = re.match(r"[A-Za-z]:/", p)
-    if drive:  # a drive-letter path with `/`: the same collapse, the drive root `C:/` kept (backslash spellings are left)
-        return drive.group()[:2] + "/" + "/".join(part for part in p[2:].split("/") if part not in ("", "."))
+    drive = re.match(r"[A-Za-z]:[/\\]", p)
+    if drive:  # a drive-letter path is written with `/` (`C:\x` is `C:/x`), collapsed the same way; the root `C:/` is kept
+        return drive.group()[:2] + "/" + "/".join(part for part in re.split(r"[/\\]", p[2:]) if part not in ("", "."))
     stripped = p.rstrip("/")
     if not stripped:
         return "/"

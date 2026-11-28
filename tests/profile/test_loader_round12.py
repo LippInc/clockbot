@@ -19,8 +19,17 @@ def test_norm_disk_path_collapses_a_drive_letter_path(spelling, normal):
     assert norm_disk_path(spelling) == normal
 
 
-@pytest.mark.parametrize("path", ["C:\\a\\b", "C:\\a\\\\b", "C:\\a\\.\\b", "D:\\"])
-def test_a_backslash_spelling_is_left_as_the_loader_always_left_it(path):
+BACKSLASH = [("C:\\a\\b", "C:/a/b"), ("C:\\a\\\\b", "C:/a/b"), ("C:\\a\\.\\b", "C:/a/b"), ("D:\\", "D:/"), ("C:\\", "C:/"),
+             ("C:/a\\b/", "C:/a/b"), ("C:\\a\\b\\", "C:/a/b")]
+
+
+@pytest.mark.parametrize("spelling,normal", BACKSLASH)
+def test_a_backslash_drive_path_has_the_slash_spelling_as_its_normal_form(spelling, normal):
+    assert norm_disk_path(spelling) == normal
+
+
+@pytest.mark.parametrize("path", ["/a\\b", "/a/b\\"])
+def test_a_posix_path_keeps_a_backslash_as_a_name_character(path):
     assert norm_disk_path(path) == path
 
 
@@ -68,3 +77,29 @@ def test_a_drive_reading_with_dot_dot_is_still_refused(tmp_path, name):
 
 def test_a_drive_folder_is_stored_in_its_normal_form(tmp_path):
     assert load(write(tmp_path, cl("'C:/logs//app/'"))).actions["c"].folder == "C:/logs/app"
+
+
+@pytest.mark.parametrize("spelling,normal", BACKSLASH)
+def test_a_disks_entry_with_backslashes_is_stored_with_slashes(tmp_path, spelling, normal):
+    text = GOOD + f"alerts:\n  sources: [{{id: builtin, kind: builtin, disks: ['{spelling}']}}]\n"
+    assert load(write(tmp_path, text)).alerts.sources[0].disks[0].path == normal
+
+
+BACKSLASH_READINGS = [("disk.C:\\x.used_ratio", "disk.C:/x.used_ratio"), ("disk.C:\\a\\b.used_ratio", "disk.C:/a/b.used_ratio"),
+                      ("disk.C:/x//.used_ratio", "disk.C:/x.used_ratio"), ("disk.C:\\x\\.used_ratio", "disk.C:/x.used_ratio")]
+
+
+@pytest.mark.parametrize("where", ["impact", "when"])
+@pytest.mark.parametrize("name,normal", BACKSLASH_READINGS)
+def test_a_backslash_drive_reading_name_is_refused_naming_the_slash_spelling(tmp_path, where, name, normal):
+    text, path = at(where, name)
+    named(refused(tmp_path, text), path, f"`{normal}`", "normal form")
+
+
+@pytest.mark.parametrize("entry", ["C:/x", "C:\\x", "C:/x//", "d:/a/./b", "/var/log", "//var//log/"])
+def test_a_reading_name_accepts_exactly_what_a_disks_entry_accepts(tmp_path, entry):
+    normal = norm_disk_path(entry)
+    text = GOOD + (f"impact:\n  - {{reading: 'disk.{normal}.used_ratio', op: '<', value: 0.9}}\n"
+                   f"alerts:\n  sources: [{{id: builtin, kind: builtin, disks: ['{entry}']}}]\n")
+    p = load(write(tmp_path, text))
+    assert p.impact[0].reading == "disk." + p.alerts.sources[0].disks[0].path + ".used_ratio"
