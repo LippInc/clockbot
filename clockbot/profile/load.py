@@ -18,7 +18,8 @@ from .params import value_problem
 from .schema import (
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
-    range_message, secret_rule,
+    range_message, secret_rule, path_part,
+    PARAM_TOKEN_RE, RUNS_TEXT, argv_base,
 )
 from .verbs import (
     CEILING_ACTION_WORDS, CEILING_ASK, CEILING_SERVICE_WORD, COMMON_FIELDS, PLATFORM_KINDS, VERBS,
@@ -47,7 +48,7 @@ class _Ctx:
         return None
 
     def add(self, path: tuple, message: str, line: int | None = None) -> None:
-        self.reasons.append(Reason(".".join(str(p) for p in path), line or self.line_of(path), message))
+        self.reasons.append(Reason(".".join(path_part(p) for p in path), line or self.line_of(path), message))
 
 
 # ---- reading the file ------------------------------------------------------------------------------
@@ -56,7 +57,7 @@ def _read(path: Path) -> bytes:
         with open(path, "rb") as f:
             data = f.read(MAX_BYTES + 1)
     except OSError as e:
-        raise ProfileError([Reason("", None, f"cannot read the setup file: {e.strerror or type(e).__name__}")]) from None
+        raise ProfileError([Reason("", None, f"cannot read the setup file {path.name}: {e.strerror or type(e).__name__}")]) from None
     if len(data) > MAX_BYTES:
         raise ProfileError([Reason("", None, f"the setup file is larger than {MAX_BYTES // 1024} KB; "
                                               "that is the limit for a setup file")])
@@ -135,7 +136,7 @@ def _parse(data: bytes) -> tuple[Any, dict[tuple, int], list[Reason]]:
         return node.start_mark.line + 1
 
     def bad(path: tuple, node_line: int, message: str) -> None:
-        reasons.append(Reason(".".join(str(p) for p in path), node_line, message))
+        reasons.append(Reason(".".join(path_part(p) for p in path), node_line, message))
 
     def conv(node: yaml.Node, path: tuple) -> Any:
         if isinstance(node, yaml.ScalarNode):
@@ -175,11 +176,11 @@ def _parse(data: bytes) -> tuple[Any, dict[tuple, int], list[Reason]]:
             key = k_node.value  # the text as written, so a key `on` or `no` stays a word
             if key in first_line:
                 if path == ("actions",):
-                    msg = f"duplicate action id `{key}` (first one is on line {first_line[key]}); an action id is used once"
+                    msg = f"duplicate action id `{path_part(key)}` (first one is on line {first_line[key]}); an action id is used once"
                 elif path == ("services",):
-                    msg = f"duplicate service id `{key}` (first one is on line {first_line[key]}); a service id is used once"
+                    msg = f"duplicate service id `{path_part(key)}` (first one is on line {first_line[key]}); a service id is used once"
                 else:
-                    msg = f"duplicate key `{key}` (first one is on line {first_line[key]})"
+                    msg = f"duplicate key `{path_part(key)}` (first one is on line {first_line[key]})"
                 bad(path + (key,), line_of(k_node), msg)
                 continue
             first_line[key] = line_of(k_node)
@@ -197,9 +198,9 @@ _SECRET_KEYS = {"token", "secret", "password", "api_key", "authorization"}
 
 def _owner(path: tuple) -> str:
     if len(path) >= 2 and path[0] in ("actions", "services", "readings"):
-        return f"{path[1]}: "
+        return f"{path_part(path[1])}: "
     if len(path) >= 2 and path[0] == "runbooks":
-        return f"runbook {path[1]}: "
+        return f"runbook {path_part(path[1])}: "
     return ""
 
 
@@ -212,14 +213,25 @@ def _scan_secrets(data: Any, ctx: _Ctx) -> None:
             for k, v in node.items():
                 p = path + (k,)
                 norm = k.lower().replace("-", "_")
+                key_rule = secret_rule(k)
+                if key_rule:
+                    ctx.add(p, f"{_owner(p)}a key looks like a secret ({key_rule}); a secret goes in an "
+                               "environment variable, named by a key ending _env")
+                    continue
+                if k == "headers_env" and isinstance(v, dict):
+                    for hk, hv in v.items():
+                        if not (isinstance(hv, str) and re.fullmatch(ENV_RE, hv)):
+                            ctx.add(p + (hk,), f"{_owner(p)}the value of header `{path_part(hk)}` must hold the NAME of an "
+                                               "environment variable (capital letters, digits and _), never a value")
+                    continue
                 if k.endswith("_env"):
                     if not (isinstance(v, str) and re.fullmatch(ENV_RE, v)):
-                        ctx.add(p, f"{_owner(p)}`{k}` must hold the NAME of an environment variable "
+                        ctx.add(p, f"{_owner(p)}`{path_part(k)}` must hold the NAME of an environment variable "
                                    "(capital letters, digits and _), never a value")
                     continue
                 if norm in _SECRET_KEYS and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) != "":
-                    ctx.add(p, f"{_owner(p)}`{k}` holds a literal; a secret goes in an environment variable, "
-                               f"named by a key ending _env (e.g. `{k}_env`)")
+                    ctx.add(p, f"{_owner(p)}`{path_part(k)}` holds a literal; a secret goes in an environment variable, "
+                               f"named by a key ending _env (e.g. `{path_part(k)}_env`)")
                     continue
                 stack.append((v, p))
         elif isinstance(node, list):
@@ -265,15 +277,19 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             else:
                 msg = f"missing required field `{field}`"
         elif t == "extra_forbidden":
-            msg = f"unknown key `{field}`"
+            msg = f"unknown key `{path_part(field)}`"
         elif t == "value_error":
             msg = err["msg"].removeprefix("Value error, ")
         elif t == "literal_error":
             msg = f"`{field}` {echo(err.get('input'))} is not known. {err['msg']}"
+        elif t == "bool_type" and field == "accept_wide_key":
+            msg = ("`accept_wide_key` must be true or false, written bare: a quoted \"true\" or the number 1 is "
+                   "not a yes (no quotes)")
         elif field in RANGES:
             msg = range_message(field)
-        elif t == "string_type" and any(x in _STATUS_LISTS for x in loc):
-            msg = "Input should be text: put quotes around numbers and true/false (like '0' or 'true')"
+        elif t == "string_type" and any(x in _STATUS_LISTS + ("enum", "params_one_of") for x in loc):
+            msg = ("Input should be a valid string: put quotes around numbers and true/false (YAML reads NO, off "
+                   "and 0 as not text), like '0' or 'NO'")
         else:
             msg = err["msg"]
         p = base + tuple(int(x) if x.isdigit() else x for x in loc)
@@ -383,7 +399,8 @@ def _token_reasons(aid: str, label: str, text: str, declared: dict) -> list[str]
         return []
     names = [n if secret_rule(n) is None else "name" for n in found]
     if len(found) > 1 or text != "{" + found[0] + "}":
-        return [f"{aid}: {label} uses `{{{names[0]}}}` inside a longer string; a param may be used only as a "
+        shown = ", ".join(f"`{{{n}}}`" for n in dict.fromkeys(names))
+        return [f"{aid}: {label} uses {shown} inside a longer string; a param may be used only as a "
                 "whole `{name}` token (a list element or a value of its own)"]
     if found[0] in declared:
         return []
@@ -400,6 +417,16 @@ def _body_strings(node: Any, path: tuple):
     elif isinstance(node, list):
         for i, v in enumerate(node):
             yield from _body_strings(v, path + (i,))
+
+
+def _body_keys(node: Any, path: tuple):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield path + (k,)
+            yield from _body_keys(v, path + (k,))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _body_keys(v, path + (i,))
 
 
 def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[str], readings: dict[str, Reading],
@@ -420,9 +447,23 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         svc, _, tail = name.partition(".")
         if svc in known_services and tail in SERVICE_READINGS:
             return TRUSTED, "built-in"
-        if DISK_READING_RE.match(name):
+        if DISK_READING_RE.fullmatch(name):
             return TRUSTED, "host"
         return None
+
+    def unavailable(name: str) -> list[str]:
+        """Built-in readings a service cannot give: up and latency_s need a health URL; an external service has
+        no driver, so no runtime reading."""
+        svc_id, _, tail = name.partition(".")
+        svc = services.get(svc_id)
+        if svc is None or name in readings or tail not in SERVICE_READINGS:
+            return []
+        if svc.platform.kind == "external" and tail not in ("up", "latency_s"):
+            return [f"{svc_id} is an external service, so {name} (a runtime reading) is not available; "
+                    "use up, latency_s (from its health URL) or a declared reading"]
+        if tail in ("up", "latency_s") and svc.health is None:
+            return [f"{svc_id} has no health, so {name} can never be checked (give the service a `health` URL)"]
+        return []
 
     def not_a_reading(name: str) -> str:
         return (f"{echo(name)}, which is not a reading: use `<service>.<built-in>` (" + ", ".join(SERVICE_READINGS)
@@ -443,6 +484,29 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             ctx.add(("services", sid, "platform", "kind"),
                     f"{sid}: platform kind demo is only allowed in a file under sandbox/ "
                     "(it must never be pointed at a real app)")
+
+    # depends_on cycles (a service on itself is reported above)
+    order = list(services)
+    graph = {sid: [d for d in svc.depends_on if d in services and d != sid] for sid, svc in services.items()}
+    state: dict[str, int] = {}
+
+    def walk(node: str, trail: list[str]) -> None:
+        state[node] = 1
+        for d in graph[node]:
+            if state.get(d) == 1:
+                cyc = trail[trail.index(d):] + [d]
+                first = min(cyc[:-1], key=order.index)
+                at = services[first].depends_on.index(cyc[cyc.index(first) + 1])
+                ctx.add(("services", first, "depends_on", at),
+                        f"{first}: depends_on forms a cycle ({' -> '.join(cyc)}); services in a cycle can never be "
+                        "healthy first")
+            elif d not in state:
+                walk(d, trail + [d])
+        state[node] = 2
+
+    for sid in graph:
+        if sid not in state:
+            walk(sid, [sid])
 
     # declared readings
     for rid, r in list(readings.items()):
@@ -471,8 +535,16 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
 
     # impact
     for i, c in enumerate(impact):
-        if resolve(c.reading) is None:
+        res = resolve(c.reading)
+        if res is None:
             ctx.add(("impact", i, "reading"), f"impact: `reading` names {not_a_reading(c.reading)}")
+            continue
+        if res[0] == UNTRUSTED:
+            ctx.add(("impact", i, "reading"),
+                    f"impact: `reading` names {echo(c.reading)}, an UNTRUSTED reading (kind {res[1]}); "
+                    "impact may read TRUSTED readings only")
+        for why in unavailable(c.reading):
+            ctx.add(("impact", i, "reading"), f"impact: {why}")
 
     # actions: the valid ones, then the ones that lost fields to a schema failure (what is left is still checked)
     todo = [(aid, a, frozenset()) for aid, a in actions.items()] + [(aid, a, d) for aid, (a, d) in partials.items()]
@@ -499,8 +571,15 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if verb.needs_targets and not act.targets and "targets" not in dropped:
             ctx.add(("actions", aid, "targets"), f"{aid}: verb {verb.name} needs at least one service in `targets`")
 
-        # targets: declared, and on a platform this verb can run on
+        # targets: declared, once each, and on a platform this verb can run on
         for i, t in enumerate(act.targets):
+            if t in act.targets[:i]:
+                ctx.add(("actions", aid, "targets", i), f"{aid}: target {echo(t)} is listed twice")
+                continue
+            if t in services and services[t].platform.kind == "external":
+                ctx.add(("actions", aid, "targets", i),
+                        f"{aid}: service {t} is platform kind external (Clockbot only watches it); no verb runs on it")
+                continue
             if t not in known_services:
                 ctx.add(("actions", aid, "targets", i), f"{aid}: target {echo(t)} is not a declared service")
                 continue
@@ -519,6 +598,8 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             if res is None:
                 ctx.add(("actions", aid, "when", i, "reading"), f"{aid}: `when` reads {not_a_reading(c.reading)}")
                 continue
+            for why in unavailable(c.reading):
+                ctx.add(("actions", aid, "when", i, "reading"), f"{aid}: {why}")
             trust, kind = res
             if trust == UNTRUSTED:
                 ctx.add(("actions", aid, "when", i, "reading"),
@@ -529,9 +610,24 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             ctx.add(("actions", aid, "when"),
                     f"{aid}: a log count is never the only input of a `when`; add a probe, runtime or promql reading")
 
-        # undo
+        # undo: another set_switch or run_action that covers every target of this action
         if act.undo is not None and act.undo not in known_actions:
             ctx.add(("actions", aid, "undo"), f"{aid}: undo names {echo(act.undo)}, which is not a declared action")
+        elif act.undo == aid:
+            ctx.add(("actions", aid, "undo"), f"{aid}: undo names the action itself; an undo is another action that reverses it")
+        elif act.undo is not None:
+            other, other_dropped = actions.get(act.undo), frozenset()
+            if other is None and act.undo in partials:
+                other, other_dropped = partials[act.undo]
+            if other is not None:
+                if other.verb not in ("set_switch", "run_action"):
+                    ctx.add(("actions", aid, "undo"),
+                            f"{aid}: undo {echo(act.undo)} must be a set_switch or run_action, not {other.verb}")
+                elif "targets" not in other_dropped and "targets" not in dropped:
+                    gap = [t for t in act.targets if t not in other.targets]
+                    if gap:
+                        ctx.add(("actions", aid, "undo"),
+                                f"{aid}: undo {echo(act.undo)} must cover every target of {aid}; missing: " + ", ".join(gap))
         if act.reversible and act.irreversible:
             ctx.add(("actions", aid, "irreversible"), f"{aid}: `reversible: true` and `irreversible: true` contradict each other")
 
@@ -561,18 +657,44 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                         f"{aid}: `service` is an implicit param (an action with several targets gets it by itself, "
                         "an enum of its targets); do not declare it")
             declared = act.all_params()
+            used: set[str] = set()
             for i, e in enumerate(act.argv or []):
+                tok = _TOKEN.fullmatch(e)
+                if tok:
+                    used.add(tok.group(1))
                 for msg in _token_reasons(aid, f"argv[{i}]", e, declared):
                     ctx.add(("actions", aid, "argv", i), msg)
+                m = _TOKEN.fullmatch(e)
+                spec = act.params.get(m.group(1)) if m else None
+                if spec is not None and spec.regex is not None:
+                    runner = next((b for b in (argv_base(x) for x in act.argv[:i]) if b in RUNS_TEXT), None)
+                    if runner:
+                        ctx.add(("actions", aid, "argv", i),
+                                f"{aid}: argv[{i}] puts the regex param `{{{m.group(1)}}}` after `{runner}`, which runs "
+                                "text as a command; use an enum param there (the owner writes every enum value)")
             if act.http is not None:
                 for path, text in _body_strings(act.http.body, ("actions", aid, "http", "body")):
+                    tok = _TOKEN.fullmatch(text)
+                    if tok:
+                        used.add(tok.group(1))
                     for msg in _token_reasons(aid, "an http body value", text, declared):
                         ctx.add(path, msg)
+                for key_path in _body_keys(act.http.body, ("actions", aid, "http", "body")):
+                    key = key_path[-1]
+                    if _TOKEN.search(key):
+                        ctx.add(key_path, f"{aid}: an http body key holds a `{{name}}` token; a param may be used in "
+                                          "body values and argv, never in a key")
                 url = act.http.url or ""
                 if _TOKEN.search(url):
                     ctx.add(("actions", aid, "http", "url"),
                             f"{aid}: the http url holds a `{{name}}` token; a param may be used in argv and in "
                             "body values only")
+            if "argv" not in dropped and "http" not in dropped:
+                for name in act.params:
+                    if name not in used:
+                        ctx.add(("actions", aid, "params", name),
+                                f"{aid}: param {echo(name)} is declared but no argv element or body value uses it as a "
+                                "whole `{name}` token")
             if "params_one_of" not in dropped:
                 for i, entry in enumerate(act.params_one_of):
                     path = ("actions", aid, "params_one_of", i)
@@ -597,7 +719,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
     for name, lst in runbooks.items():
         for i, a in enumerate(lst):
             if a not in known_actions:
-                ctx.add(("runbooks", name, i), f"runbook {name}: names {echo(a)}, which is not a declared action")
+                ctx.add(("runbooks", name, i), f"runbook {path_part(name)}: names {echo(a)}, which is not a declared action")
 
     # alert sources
     if alerts is not None:
@@ -621,12 +743,12 @@ def load(path: str | Path) -> Profile:
     _scan_secrets(raw, ctx)
     for k in raw:
         if k not in TOP_KEYS:
-            ctx.add((k,), f"unknown top-level key `{k}`; the keys are " + ", ".join(TOP_KEYS))
+            ctx.add((k,), f"unknown top-level key `{path_part(k)}`; the keys are " + ", ".join(TOP_KEYS))
 
     # version
     if "version" not in raw:
         ctx.add((), "missing required key `version` (this loader reads `version: 1`)")
-    elif raw["version"] != 1 or isinstance(raw["version"], bool):
+    elif type(raw["version"]) is not int or raw["version"] != 1:
         ctx.add(("version",), "version must be 1 (the only schema this loader reads)")
 
     app = _build(ctx, App, raw["app"], ("app",)) if "app" in raw else None
@@ -665,7 +787,7 @@ def load(path: str | Path) -> Profile:
                 if not (1 <= len(name) <= 128):
                     ctx.add(("runbooks", name), "an alert name is 1 to 128 characters")
                 elif not isinstance(lst, list) or not lst or not all(isinstance(a, str) for a in lst):
-                    ctx.add(("runbooks", name), f"runbook {name}: must be a non-empty list of action ids")
+                    ctx.add(("runbooks", name), f"runbook {path_part(name)}: must be a non-empty list of action ids")
                 else:
                     runbooks[name] = list(lst)
 

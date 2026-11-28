@@ -20,7 +20,7 @@ version: 1
 app: {name: notes}
 services:
   web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", stateless: true}
-  db: {platform: {kind: docker, project: notes, service: db}, stateful: true}
+  db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
 actions:
   restart_web: {verb: restart, targets: [web], mode: watch}
 """
@@ -517,7 +517,8 @@ def test_a_non_utf8_file_is_refused(tmp_path):
 def test_runbook_for_uses_the_alerts_own_runbook_in_listed_order():
     p = load(EXAMPLES / "clockbot.yaml")
     assert p.runbook_for("HighErrorRate", "web") == ["maint_on", "restart_web"]
-    assert p.runbook_for("HighErrorRate", None) == ["maint_on", "restart_web"]
+    assert p.runbook_for("HighErrorRate", None) == []          # no service = page only (amendment (i))
+    assert p.runbook_for("HighErrorRate", "nope") == []         # an undeclared service too
 
 
 def test_runbook_for_generates_the_service_runbook_in_verb_order():
@@ -829,10 +830,10 @@ def test_declared_params_load_and_are_exposed(tmp_path):
     p = load(write(tmp_path, plus(flag_action())))
     a = p.actions["set_flag"]
     assert set(a.params) == {"flag", "value"}
-    assert a.params["flag"].enum == ["a", "b"] and a.params["flag"].regex is None
+    assert a.params["flag"].enum == ("a", "b") and a.params["flag"].regex is None
     assert a.params["value"].regex == "^[0-9]{1,3}$" and a.params["value"].max_len == 3
     assert list(a.all_params()) == ["flag", "value"]          # one target: no implicit `service`
-    assert a.params_one_of == []
+    assert a.params_one_of == ()
     assert p.actions["restart_web"].params == {} and p.actions["restart_web"].all_params() == {}
 
 
@@ -840,9 +841,9 @@ def test_a_two_target_action_gets_an_implicit_service_param_in_target_order(tmp_
     text = plus("  both: {verb: restart, targets: [db, web], mode: watch}")
     a = load(write(tmp_path, text)).actions["both"]
     assert a.params == {}                                      # `params` holds what the file declares
-    assert list(a.all_params()) == ["service"] and a.all_params()["service"].enum == ["db", "web"]
+    assert list(a.all_params()) == ["service"] and a.all_params()["service"].enum == ("db", "web")
     b = load(write(tmp_path, plus(flag_action(targets="[web, db]")))).actions["set_flag"]
-    assert list(b.all_params()) == ["flag", "value", "service"] and b.all_params()["service"].enum == ["web", "db"]
+    assert list(b.all_params()) == ["flag", "value", "service"] and b.all_params()["service"].enum == ("web", "db")
 
 
 @pytest.mark.parametrize("targets", ["[web]", "[web, db]"])
@@ -885,7 +886,7 @@ def test_a_param_name_must_be_an_id(tmp_path):
 def test_a_param_may_be_used_only_as_a_whole_token(tmp_path):
     ok = plus('  x: {verb: run_action, targets: [web], argv: ["/usr/bin/tool", "--flag", "{flag}", "{value}"], '
               f'when: {WHEN_DB_DOWN}, params: {FLAG_PARAMS}}}')
-    assert load(write(tmp_path, ok)).actions["x"].argv == ["/usr/bin/tool", "--flag", "{flag}", "{value}"]
+    assert load(write(tmp_path, ok)).actions["x"].argv == ("/usr/bin/tool", "--flag", "{flag}", "{value}")
     nested = flag_action(body='{a: {b: ["{flag}", {c: "{value}"}]}, n: 3, ok: true}')
     assert load(write(tmp_path, plus(nested))).actions["set_flag"].http.body["n"] == 3
     # `{`, `}` and `{{.Names}}` that are not a name stay literal text
@@ -915,7 +916,7 @@ def test_a_param_inside_a_longer_string_or_undeclared_fails_the_load(tmp_path, w
 def test_service_token_works_in_a_two_target_action(tmp_path):
     text = plus('  x: {verb: run_action, targets: [web, db], argv: ["/usr/bin/tool", "{service}"], mode: watch, '
                 f'when: {WHEN_DB_DOWN}}}')
-    assert load(write(tmp_path, text)).actions["x"].all_params()["service"].enum == ["web", "db"]
+    assert load(write(tmp_path, text)).actions["x"].all_params()["service"].enum == ("web", "db")
 
 
 ONE_OF = '[{flag: a, value: "1"}, {flag: b, value: "22"}]'
@@ -923,7 +924,7 @@ ONE_OF = '[{flag: a, value: "1"}, {flag: b, value: "22"}]'
 
 def test_params_one_of_loads_and_is_exposed(tmp_path):
     p = load(write(tmp_path, plus(flag_action(extra=f", params_one_of: {ONE_OF}"))))
-    assert p.actions["set_flag"].params_one_of == [{"flag": "a", "value": "1"}, {"flag": "b", "value": "22"}]
+    assert p.actions["set_flag"].params_one_of == ({"flag": "a", "value": "1"}, {"flag": "b", "value": "22"})
 
 
 @pytest.mark.parametrize("entries,fragments", [
@@ -958,11 +959,6 @@ def test_a_failed_params_field_does_not_pile_on_token_reasons(tmp_path):
     named(reasons, "actions.x.params.flag.enum", "enum")
 
 
-def test_params_are_allowed_on_every_verb_but_unknown_keys_still_fail(tmp_path):
-    text = plus('  x: {verb: restart, targets: [web], params: {why: {enum: [a]}}}')
-    assert load(write(tmp_path, text)).actions["x"].params["why"].enum == ["a"]
-
-
 # ---- 5. check_request: the one home of request-param rules ---------------------------------------------
 @pytest.fixture()
 def acts(tmp_path):
@@ -970,7 +966,7 @@ def acts(tmp_path):
         flag_action(extra=f", params_one_of: {ONE_OF}"),
         "  both: {verb: restart, targets: [db, web]}",
         "  plain: {verb: restart, targets: [web]}",
-        flag_action(name="free", body="{}", params='{flag: {enum: [a, b]}, n: {regex: "^[a-z]{1,5}$", max_len: 5}}'),
+        flag_action(name="free", body='{f: "{flag}", n: "{n}"}', params='{flag: {enum: [a, b]}, n: {regex: "^[a-z]{1,5}$", max_len: 5}}'),
     )
     return load(write(tmp_path, text)).actions
 
@@ -1098,7 +1094,7 @@ def test_each_kind_loads_with_its_defaults(tmp_path):
     c = one(tmp_path, "{id: c, kind: checkly, secret_env: CK_SECRET}")
     assert (c.max_skew_s, c.resolve_after_s) == (900, 900)
     n = one(tmp_path, GEN)
-    assert (n.auth, n.max_skew_s, n.ignored_values, n.firing_values, n.resolved_values) == ("hmac", 300, [], ["firing"], ["ok"])
+    assert (n.auth, n.max_skew_s, n.ignored_values, n.firing_values, n.resolved_values) == ("hmac", 300, (), ("firing",), ("ok",))
     assert n.fields.name == "alert.name" and n.fields.items is None and n.fields.starts_at is None
 
 
@@ -1108,7 +1104,7 @@ def test_a_generic_source_with_every_field_and_ignored_values_loads(tmp_path):
             "severity: sev, summary: sum_x}, firing_values: ['0', 'true', down], resolved_values: ['1'], ignored_values: [pending, maint]}")
     n = one(tmp_path, full)
     assert n.fields.items == "data.events" and n.fields.status == "s.0.code" and n.fields.summary == "sum_x"
-    assert n.ignored_values == ["pending", "maint"] and n.firing_values == ["0", "true", "down"] and n.max_skew_s == 1
+    assert n.ignored_values == ("pending", "maint") and n.firing_values == ("0", "true", "down") and n.max_skew_s == 1
 
 
 def test_the_sample_file_has_a_generic_source_with_fields_and_an_alertmanager_one():
@@ -1289,3 +1285,672 @@ def test_a_bad_prometheus_block_does_not_also_say_it_is_missing(tmp_path):
 
 def test_prometheus_is_a_top_level_key_and_the_sample_declares_it():
     assert load(EXAMPLES / "clockbot.yaml").prometheus is not None
+
+
+# =====================================================================================================
+# Round 3 (amendments (f) to (w) of the contract, the lead's calls on the Opus review)
+# =====================================================================================================
+import json as _json
+
+
+def run_line(argv: list, params: str = "", extra: str = "", targets: str = "[web]", name: str = "x") -> str:
+    p = f", params: {params}" if params else ""
+    return (f"  {name}: {{verb: run_action, targets: {targets}, argv: {_json.dumps(argv)}, "
+            f"when: {WHEN_DB_DOWN}{p}{extra}}}")
+
+
+# ---- (f) shells: command-flag clusters; regex params after shells, interpreters and runners ---------------
+SHELL_BAD = [["/bin/bash", f, "x"] for f in ("-c", "-ec", "-ce", "-xc", "-euc", "-cx", "-lec", "-lc", "-ic")] + [
+    ["/bin/sh", "-e", "-c", "x"], ["/usr/bin/env", "bash", "-c", "x"], ["/usr/bin/pwsh", "-enc", "x"],
+    ["C:/Windows/System32/cmd.exe", "/C", "x"], ["/usr/bin/pwsh", "-Command", "x"],
+    ["/usr/bin/busybox", "sh", "-c", "x"], ["/bin/zsh", "-ic", "x"], ["/usr/bin/mksh", "-c", "x"],
+    ["/usr/bin/powershell", "-e", "x"], ["/usr/bin/powershell.exe", "-COM", "x"], ["/bin/cmd", "/k", "x"],
+]
+SHELL_GOOD = [["/bin/bash", "/opt/app/scripts/rotate.sh"], ["/bin/bash", "-e", "/opt/app/x.sh"],
+              ["/usr/bin/systemctl", "restart", "x"], ["/usr/bin/docker", "compose", "-p", "notes", "restart", "web"],
+              ["/usr/bin/curl", "-c", "jar", "http://x"], ["/bin/sh", "/opt/x.sh", "-x"]]
+
+
+@pytest.mark.parametrize("argv", SHELL_BAD, ids=lambda a: " ".join(a))
+def test_a_shell_with_a_command_flag_is_refused(tmp_path, argv):
+    reasons = refused(tmp_path, plus(run_line(argv)))
+    r = [r for r in reasons if r.path.startswith("actions.x.argv")]
+    assert r and "shell" in r[0].message and r[0].line == 8, [str(x) for x in reasons]
+
+
+@pytest.mark.parametrize("argv", SHELL_GOOD, ids=lambda a: " ".join(a))
+def test_ordinary_command_lines_still_load(tmp_path, argv):
+    assert load(write(tmp_path, plus(run_line(argv)))).actions["x"].argv == tuple(argv)
+
+
+CMD = '{cmd: {regex: "^[a-z ]{1,50}$", max_len: 50}}'
+
+
+@pytest.mark.parametrize("argv", [
+    ["/bin/bash", "-e", "{cmd}"], ["/usr/bin/python3", "-c", "{cmd}"], ["/usr/bin/python3.12", "{cmd}"],
+    ["/usr/bin/ssh", "host", "{cmd}"], ["/usr/bin/sudo", "{cmd}"], ["/usr/bin/env", "{cmd}"],
+    ["/usr/bin/node", "{cmd}"], ["/usr/bin/xargs", "-n1", "{cmd}"], ["/usr/bin/timeout", "5", "{cmd}"],
+    ["/usr/bin/docker", "exec", "web", "{cmd}"], ["/usr/bin/kubectl", "exec", "p", "--", "{cmd}"],
+    ["/usr/bin/Perl.exe", "{cmd}"], ["/opt/x/ruby3.2", "{cmd}"], ["/usr/bin/nsenter", "-t", "1", "{cmd}"],
+], ids=lambda a: " ".join(a))
+def test_a_regex_param_after_a_shell_interpreter_or_runner_is_refused(tmp_path, argv):
+    reasons = refused(tmp_path, plus(run_line(argv, params=CMD)))
+    r = [r for r in reasons if r.path.startswith("actions.x.argv")]
+    assert r and "x:" in r[0].message and "`{cmd}`" in r[0].message and "regex" in r[0].message, [str(x) for x in reasons]
+
+
+def test_an_enum_param_after_a_runner_and_a_regex_param_after_a_plain_tool_are_allowed(tmp_path):
+    enum = "{cmd: {enum: [status, restart]}}"
+    assert load(write(tmp_path, plus(run_line(["/usr/bin/sudo", "/usr/bin/systemctl", "{cmd}", "x"], params=enum))))
+    assert load(write(tmp_path, plus(run_line(["/usr/bin/curl", "-s", "{cmd}"], params=CMD))))
+    assert load(write(tmp_path, plus(run_line(["/opt/app/tool", "{cmd}"], params=CMD))))
+    # the token comes BEFORE the runner: nothing earlier runs it
+    assert load(write(tmp_path, plus(run_line(["/opt/app/tool", "{cmd}", "/usr/bin/ssh"], params=CMD))))
+
+
+def test_a_longer_string_reason_names_every_offending_token(tmp_path):
+    reasons = refused(tmp_path, plus(run_line(["/usr/bin/t", "{flag}-{ghost}"], params=FLAG_PARAMS)))
+    r = named(reasons, "actions.x.argv.1", "x:", "longer string")
+    assert "`{ghost}`" in r.message and "`{flag}`" in r.message
+
+
+# ---- (g) owner regexes are matched by a linear-time engine -----------------------------------------------
+import time as _time
+
+
+def rx_action(tmp_path, regex: str, max_len: int = 200):
+    text = plus(run_line(["/opt/app/tool", "{v}"], params=f"{{v: {{regex: '{regex}', max_len: {max_len}}}}}"))
+    return load(write(tmp_path, text)).actions["x"]
+
+
+@pytest.mark.parametrize("regex", ["^(a+)+$", "^(a|a)+$", "^a*a*a*a*a*a*a*a*$", "^(.*a){12}$",
+                                   "^(\\w+\\s?)+$", "^([a-zA-Z0-9]+\\.?)+$", "^([a-z0-9_.-]+)+@example\\.com$"])
+def test_a_backtracking_regex_cannot_stall_check_request(tmp_path, regex):
+    from clockbot.profile import check_request
+    a = rx_action(tmp_path, regex)
+    for value in ("a" * 199 + "!", "a" * 200, "a b " * 50):
+        t = _time.perf_counter()
+        check_request(a, {"v": value})
+        assert _time.perf_counter() - t < 0.05, (regex, value[:8])
+
+
+def test_the_pattern_is_matched_as_a_whole_not_as_loose_alternatives(tmp_path):
+    from clockbot.profile import check_request
+    a = rx_action(tmp_path, "^a|b$")
+    assert check_request(a, {"v": "a"}) == [] and check_request(a, {"v": "b"}) == []
+    for bad in ("xb", "ax", "ab", "", "a\n"):
+        assert check_request(a, {"v": bad}), bad
+
+
+@pytest.mark.parametrize("regex,why", [
+    ("^(?=a)a$", "lookaround"), ("^(?<=a)b$", "lookaround"), ("^(a)\\1$", "backreference"),
+    ("^(?>a+)$", "atomic"), ("^a++$", "possessive"), ("^a*+$", "possessive"), ("^a?+$", "possessive"),
+    ("^a{2}+$", "possessive"), ("^(?:ab)++$", "possessive"), ("^a)(b$", "compile"), ("^a{1,1000}{1,1000}$", "compile"),
+])
+def test_a_regex_the_engine_cannot_run_the_same_way_fails_the_load(tmp_path, regex, why):
+    reasons = refused(tmp_path, plus(run_line(["/opt/app/tool", "{v}"], params=f"{{v: {{regex: '{regex}', max_len: 20}}}}")))
+    r = [r for r in reasons if r.path == "actions.x.params.v.regex"]
+    assert r and why in r[0].message and r[0].line == 8, [str(x) for x in reasons]
+
+
+@pytest.mark.parametrize("regex", ["^a\\++$", "^[+]+$", "^[a-z]{1,5}\\+?$", "^(on|off)$", "^[0-9]+(\\.[0-9]+)?$",
+                                   "^(?i:abc)$", "^a+?$", "^\\d{1,3}$"])
+def test_ordinary_regexes_still_load(tmp_path, regex):
+    assert rx_action(tmp_path, regex).params["v"].regex
+
+
+def test_a_compiled_regex_is_cached():
+    from clockbot.profile.schema import rust_rx
+    rust_rx("^cache-me$")
+    before = rust_rx.cache_info().hits
+    rust_rx("^cache-me$")
+    assert rust_rx.cache_info().hits == before + 1
+
+
+# ---- (h) secrets in keys, runs inside URLs, ordinary long names -------------------------------------------
+H40 = "9f86d081884c7d659a2f" + "eaa0c55ad015a3bf4f1b"
+B64 = "Zm9vYmFyYmF6cXV4" + "MTIzNDU2Nzg5MGFiY2RlZmdo"
+LONG_SECRETS = [
+    "9f86d081884c7d659a2f" + "eaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "Zm9vYmFyYmF6cXV4" + "Zm9vYmFyYmF6cXV4Zm9vYmFy",
+    f"https://api.example.com/flags?api_key={H40}",
+    f"https://hooks.slack.com/services/T0ABCDEFG/B0ABCDEFG/{B64}",
+    f"https://web.example.com/healthz?token={B64}",
+    "dGhpc19pc19hX3NlY3JldF92YWx1ZV8xMjM0NTY3ODkw",           # base64 of words, no separators
+    "q8Zr-2kLmP0xYwT7vB_nH3sJdF6gA1cE9uR4",                    # base64url with separators
+    "550e8400-e29b-41d4-a716-446655440000",                    # a UUID
+    "abcdefabcdefabcdefabcdefabcdefabcdef",                    # 36 hex letters, no digit
+    "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6AAAA" + "==",                  # padded base64 at the end of the value
+]
+LONG_NAMES = [
+    "turn_maintenance_mode_off_for_web2", "payments-api-worker-v2-production-eu", "/var/lib/docker/containers",
+    "http://web:8000/healthz", "histogram_quantile(0.95, sum by (le) (rate(x_bucket[5m])))",
+    "srv-cq1abc2def3ghi4jkl50", "https://storefront.vercel.app/api/health", "worker_sk_queue_consumer_number_2",
+    "notification-service-worker-2024", "worker_sk-queue.service",
+]
+
+
+@pytest.mark.parametrize("value", LONG_SECRETS, ids=lambda v: v[:30])
+def test_a_long_token_is_a_secret_anywhere_in_a_value(value):
+    from clockbot.profile.schema import secret_rule
+    assert secret_rule(value), value
+
+
+@pytest.mark.parametrize("value", LONG_NAMES, ids=lambda v: v[:30])
+def test_an_ordinary_long_name_is_not_a_secret(value):
+    from clockbot.profile.schema import secret_rule
+    assert secret_rule(value) is None, value
+
+
+def test_the_sk_rule_does_not_fire_inside_a_name():
+    from clockbot.profile.schema import secret_rule
+    for ok in ("worker_sk-queue", "my.sk-queue.v2", "a-sk-queue-b", "task_sk-abcdef"):
+        assert secret_rule(ok) is None, ok
+    assert secret_rule("sk-live-abcdef") and secret_rule("key: sk-live-abcdef") and secret_rule("(sk-live-abcdef)")
+
+
+def test_a_secret_inside_a_url_fails_the_load_in_every_url_slot(tmp_path):
+    for edit, path in (
+        (lambda t: t.replace("http://web:8000/healthz", f"https://web.example.com/healthz?token={B64}"), "services.web.health"),
+        (lambda t: plus(f"prometheus: {{url: 'https://prom.example.com/api/{H40}'}}"), "prometheus.url"),
+        (lambda t: plus('  x: {verb: set_switch, targets: [web], http: {method: POST, url: "https://api.example.com/f?api_key='
+                        + H40 + f'"}}, when: {WHEN_DB_DOWN}}}'), "actions.x.http.url"),
+        (lambda t: plus(f"readings:\n  web.p: {{probe: 'https://hooks.slack.com/services/T0ABCDEFG/B0ABCDEFG/{B64}'}}"), "readings.web.p.probe"),
+    ):
+        reasons = refused(tmp_path, edit(GOOD))
+        named(reasons, path, "looks like a secret")
+        no_echo(reasons, H40)
+        no_echo(reasons, B64)
+
+
+def test_long_real_world_names_load(tmp_path):
+    k8s = ("version: 1\napp: {name: a}\nservices:\n"
+           "  api: {platform: {kind: k8s, namespace: prod, deployment: payments-api-worker-v2-production-eu}, health: 'http://api:80/h'}\n"
+           "  q: {platform: {kind: systemd, unit: worker_sk-queue.service}}\n"
+           "actions:\n"
+           "  turn_maintenance_mode_off_for_web2: {verb: set_switch, targets: [api], argv: [/usr/bin/true], "
+           'when: [{reading: api.up, op: "==", value: 1}]}\n'
+           "  on: {verb: set_switch, targets: [api], argv: [/usr/bin/true], undo: turn_maintenance_mode_off_for_web2, "
+           'reversible: true, when: [{reading: api.up, op: "==", value: 0}]}\n')
+    assert load(write(tmp_path, k8s))
+
+
+def test_a_secret_used_as_a_key_fails_the_load_and_is_never_echoed(tmp_path):
+    ghp = "gh" + "p_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    sk = "s" + "k-live-abcdef0123456789"
+    for text, parent in (
+        (plus(f"{ghp}: 1"), ""),
+        (GOOD.replace("stateless: true}", f"stateless: true, {sk}: 1}}"), "services.web."),
+        (plus(f'  m: {{verb: set_switch, targets: [web], http: {{method: POST, url: "http://web/x", body: {{{ghp}: true}}}}, '
+              f"when: {WHEN_DB_DOWN}}}"), "actions.m.http.body."),
+    ):
+        reasons = refused(tmp_path, text)
+        assert any("looks like a secret" in r.message and r.path.endswith("<key>") for r in reasons), [str(r) for r in reasons]
+        for r in reasons:
+            assert ghp not in str(r) and sk not in str(r), str(r)
+
+
+def test_a_key_that_is_not_id_shaped_is_written_as_key_in_a_path_and_a_message(tmp_path):
+    reasons = refused(tmp_path, plus("  x: {verb: restart, targets: [web], 'a b/c': 1}", "'odd key': 2",
+                                     "runbooks:", "  'High error rate': [ghost]"))
+    named(reasons, "actions.x.<key>", "unknown key `<key>`")
+    named(reasons, "<key>", "unknown top-level key `<key>`")
+    named(reasons, "runbooks.<key>.0", "runbook <key>:")
+    for r in reasons:
+        assert "a b/c" not in str(r) and "odd key" not in str(r) and "High error" not in str(r), str(r)
+
+
+def test_an_id_shaped_key_is_still_named(tmp_path):
+    named(refused(tmp_path, plus("surprise: 1")), "surprise", "unknown top-level key `surprise`")
+
+
+# ---- (i) no service = page only; a one-service app defaults to its only service ---------------------------
+ONE_SERVICE = """version: 1
+app: {name: a}
+services:
+  web: {platform: {kind: docker, project: n, service: web}, health: "http://web:8000/h", stateless: true}
+actions:
+  restart_web: {verb: restart, targets: [web]}
+runbooks:
+  HighErrorRate: [restart_web]
+"""
+
+
+def test_a_one_service_app_defaults_to_its_only_service(tmp_path):
+    p = load(write(tmp_path, ONE_SERVICE))
+    assert p.runbook_for("HighErrorRate", None) == ["restart_web"]
+    assert p.runbook_for("Other", None) == ["restart_web"]       # its generated runbook
+    assert p.runbook_for("HighErrorRate", "nope") == []          # an undeclared service is never defaulted
+
+
+def test_a_many_service_app_with_no_service_pages_only(tmp_path):
+    p = load(write(tmp_path, plus("runbooks:", "  HighErrorRate: [restart_web]")))
+    assert p.runbook_for("HighErrorRate", None) == []
+    assert p.runbook_for("HighErrorRate", "web") == ["restart_web"]
+
+
+# ---- (k) headers_env ---------------------------------------------------------------------------------------
+def http_line(http: str, name: str = "m", extra: str = "") -> str:
+    return f"  {name}: {{verb: set_switch, targets: [web], http: {http}, when: {WHEN_DB_DOWN}{extra}}}"
+
+
+def test_headers_env_loads_names_only(tmp_path):
+    h = http_line('{method: PATCH, url: "http://web/x", headers_env: {Authorization: VERCEL_TOKEN, X-Api-Key: MY_KEY}, body: {a: 1}}')
+    a = load(write(tmp_path, plus(h))).actions["m"]
+    assert dict(a.http.headers_env) == {"Authorization": "VERCEL_TOKEN", "X-Api-Key": "MY_KEY"}
+
+
+@pytest.mark.parametrize("headers,path,fragments", [
+    ("{Authorization: 'Bearer abc'}", "actions.m.http.headers_env.Authorization", ("NAME of an environment variable",)),
+    ("{Authorization: vercel_token}", "actions.m.http.headers_env.Authorization", ("NAME of an environment variable",)),
+    ("{'Bad Name': TOKEN_X}", "actions.m.http.headers_env", ("header name",)),
+    ("{'X:Y': TOKEN_X}", "actions.m.http.headers_env", ("header name",)),
+    ("{" + ", ".join(f"H{i}: TOKEN_{i}X" for i in range(9)) + "}", "actions.m.http.headers_env", ("at most 8",)),
+    ("[Authorization]", "actions.m.http.headers_env", ("NAME of an environment variable",)),
+    ("Authorization", "actions.m.http.headers_env", ("NAME of an environment variable",)),
+])
+def test_a_bad_headers_env_fails_the_load(tmp_path, headers, path, fragments):
+    h = http_line('{method: POST, url: "http://web/x", headers_env: ' + headers + "}")
+    named(refused(tmp_path, plus(h)), path, *fragments)
+
+
+# ---- (l) no token in a body key; the one token rule is exported ----------------------------------------------
+def test_a_param_token_in_a_body_key_fails_the_load(tmp_path):
+    h = flag_action(body='{"{flag}": true, ok: "{value}"}')
+    r = named(refused(tmp_path, plus(h)), "actions.set_flag.http.body.<key>", "set_flag:", "body key", "`{name}`", line=8)
+    assert "flag" not in r.message.replace("set_flag", "")
+    assert load(write(tmp_path, plus(flag_action())))
+
+
+def test_param_token_re_is_exported_and_is_the_whole_token_rule():
+    from clockbot.profile import PARAM_TOKEN_RE
+    assert PARAM_TOKEN_RE.fullmatch("{flag}") and PARAM_TOKEN_RE.fullmatch("{a-b_1}")
+    assert not PARAM_TOKEN_RE.fullmatch("{1}") and not PARAM_TOKEN_RE.fullmatch("{.Names}") and not PARAM_TOKEN_RE.fullmatch("{ }")
+    assert PARAM_TOKEN_RE.findall("x{a}y{b}") == ["a", "b"]
+
+
+# ---- (n) full matches --------------------------------------------------------------------------------------
+@pytest.mark.parametrize("budget", ['"2/h\\n"', '"2/day\\n"'])
+def test_a_budget_with_a_trailing_newline_is_refused(tmp_path, budget):
+    named(refused(tmp_path, plus(f"  x: {{verb: restart, targets: [web], budget: {budget}}}")), "actions.x.budget", "n from 1 to 100")
+
+
+@pytest.mark.parametrize("reading", ['"disk./v.used_ratio\\n"', "disk.relative.used_ratio", "disk..used_ratio", "disk.v/x.used_ratio"])
+def test_a_disk_reading_is_a_full_match_with_an_absolute_path(tmp_path, reading):
+    reasons = refused(tmp_path, plus("impact:", f'  - {{reading: {reading}, op: ">", value: 1}}'))
+    named(reasons, "impact.0.reading", "which is not a reading")
+
+
+@pytest.mark.parametrize("reading", ["disk./.used_ratio", "disk./var/log.used_ratio", "disk./mnt/data-1.used_ratio"])
+def test_an_absolute_disk_reading_still_loads(tmp_path, reading):
+    assert load(write(tmp_path, plus("impact:", f'  - {{reading: {reading}, op: ">", value: 1}}'))).impact[0].reading == reading
+
+
+# ---- (r) the quote hint reaches enum and params_one_of ----------------------------------------------------------
+@pytest.mark.parametrize("params,path", [
+    ("{mode: {enum: [NO, SE]}}", "actions.x.params.mode.enum.0"),
+    ("{mode: {enum: [1, 2]}}", "actions.x.params.mode.enum.0"),
+    ("{mode: {enum: [on, off]}}", "actions.x.params.mode.enum.0"),
+])
+def test_the_quote_hint_reaches_enum_values(tmp_path, params, path):
+    text = plus(f'  x: {{verb: set_switch, targets: [web], http: {{method: POST, url: "http://w/x", body: {{a: "{{mode}}"}}}}, when: {WHEN_DB_DOWN}, params: {params}}}')
+    r = named(refused(tmp_path, text), path)
+    assert "quote" in r.message and "string" in r.message
+
+
+def test_the_quote_hint_reaches_params_one_of(tmp_path):
+    text = plus(flag_action(extra=", params_one_of: [{flag: a, value: 1}]"))
+    r = named(refused(tmp_path, text), "actions.set_flag.params_one_of.0.value")
+    assert "quote" in r.message
+
+
+# ---- (w) timeout_s -------------------------------------------------------------------------------------------
+def test_timeout_s_defaults_to_60_and_takes_1_to_600(tmp_path):
+    p = load(write(tmp_path, plus(http_line('{method: POST, url: "http://web/x"}'),
+                                  http_line('{method: POST, url: "http://web/x"}', "n", ", timeout_s: 600"))))
+    assert p.actions["m"].timeout_s == 60 and p.actions["n"].timeout_s == 600
+
+
+@pytest.mark.parametrize("value", ["0", "601", "-1", "'5'", "1.5", "true"])
+def test_timeout_s_out_of_range_says_from_1_to_600(tmp_path, value):
+    text = plus(http_line('{method: POST, url: "http://web/x"}', "m", f", timeout_s: {value}"))
+    named(refused(tmp_path, text), "actions.m.timeout_s", "from 1 to 600")
+
+
+def test_timeout_s_belongs_to_set_switch_and_run_action_only(tmp_path):
+    named(refused(tmp_path, plus("  x: {verb: restart, targets: [web], timeout_s: 30}")), "actions.x.timeout_s", "not allowed on verb restart")
+
+
+# ---- the version must be the int 1 (extra review lead) --------------------------------------------------------
+@pytest.mark.parametrize("v", ["1.0", "true", "'1'", "2"])
+def test_version_must_be_exactly_the_int_1(tmp_path, v):
+    named(refused(tmp_path, GOOD.replace("version: 1", f"version: {v}")), "version", "version must be 1")
+
+
+# ---- (m) undo -------------------------------------------------------------------------------------------------
+def sw(name: str, targets: str = "[web]", extra: str = "", verb: str = "set_switch") -> str:
+    return (f"  {name}: {{verb: {verb}, targets: {targets}, argv: [/usr/bin/true], when: {WHEN_DB_DOWN}{extra}}}")
+
+
+def test_an_undo_may_not_name_the_action_itself(tmp_path):
+    named(refused(tmp_path, plus(sw("m", extra=", undo: m, reversible: true, mode: auto"))),
+          "actions.m.undo", "m:", "itself", line=8)
+
+
+@pytest.mark.parametrize("other,why", [
+    ("  p: {verb: page}", "set_switch or run_action"),
+    ("  p: {verb: restart, targets: [web]}", "set_switch or run_action"),
+    ("  p: {verb: compress_logs, targets: [web], folder: /var/log/w, ratio: 0.9}", "set_switch or run_action"),
+])
+def test_an_undo_must_be_a_set_switch_or_run_action(tmp_path, other, why):
+    reasons = refused(tmp_path, plus(other, sw("m", extra=", undo: p, reversible: true, mode: auto")))
+    named(reasons, "actions.m.undo", "m:", "`p`", why, line=9)
+
+
+def test_an_undo_must_cover_every_target_of_the_action(tmp_path):
+    reasons = refused(tmp_path, plus(sw("u", "[web]"), sw("m", "[web, db]", ", undo: u, reversible: true")))
+    r = named(reasons, "actions.m.undo", "m:", "`u`", "every target", "missing: db", line=9)
+    assert r.message.endswith("missing: db")
+
+
+def test_an_undo_that_covers_the_targets_loads(tmp_path):
+    p = load(write(tmp_path, plus(sw("u", "[db, web]", verb="run_action"), sw("m", "[web, db]", ", undo: u, reversible: true"),
+                                  sw("n", "[web]", ", undo: u, reversible: true, mode: auto"))))
+    assert p.actions["m"].undo == "u" and p.mode_table()["n"] == "auto"
+
+
+# ---- (o) params only where they are used -------------------------------------------------------------------------
+@pytest.mark.parametrize("verb,extra", [
+    ("restart", ""), ("rollback", ""), ("compress_logs", ", folder: /var/log/w, ratio: 0.9"),
+])
+def test_params_are_refused_on_verbs_that_do_not_substitute(tmp_path, verb, extra):
+    reasons = refused(tmp_path, plus(f"  x: {{verb: {verb}, targets: [web], params: {{why: {{enum: [a]}}}}{extra}}}"))
+    named(reasons, "actions.x.params", "x:", f"not allowed on verb {verb}")
+    reasons = refused(tmp_path, plus(f"  x: {{verb: {verb}, targets: [web], params_one_of: [{{why: a}}]{extra}}}"))
+    named(reasons, "actions.x.params_one_of", f"not allowed on verb {verb}")
+
+
+def test_params_are_refused_on_scale_and_page(tmp_path):
+    k8s = "version: 1\napp: {name: a}\nservices:\n  api: {platform: {kind: k8s, namespace: p, deployment: api}}\n"
+    named(refused(tmp_path, k8s + "actions:\n  g: {verb: scale, targets: [api], max_replicas: 4, params: {n: {enum: [a]}}}\n"),
+          "actions.g.params", "not allowed on verb scale")
+    named(refused(tmp_path, plus("  p: {verb: page, params: {n: {enum: [a]}}}")), "actions.p.params", "not allowed on verb page")
+
+
+def test_a_declared_param_nothing_uses_fails_the_load(tmp_path):
+    reasons = refused(tmp_path, plus(flag_action(body='{name: "{flag}"}')))
+    named(reasons, "actions.set_flag.params.value", "set_flag:", "`value`", "no argv element or body value", line=8)
+    assert not any("`flag`" in r.message for r in reasons)
+
+
+def test_a_param_used_only_inside_a_longer_string_is_still_unused(tmp_path):
+    reasons = refused(tmp_path, plus(flag_action(body='{name: "{flag}", value: "v={value}"}')))
+    named(reasons, "actions.set_flag.http.body.value", "longer string")
+    assert any(r.path == "actions.set_flag.params.value" and "no argv element" in r.message for r in reasons)
+
+
+K8S_SCALE = ("version: 1\napp: {name: a}\nservices:\n  api: {platform: {kind: k8s, namespace: p, deployment: api}}\n"
+             "  web: {platform: {kind: k8s, namespace: p, deployment: web}}\n")
+
+
+def scale_action(tmp_path, line: str):
+    return load(write(tmp_path, K8S_SCALE + "actions:\n" + line + "\n")).actions["g"]
+
+
+def test_scale_gets_an_implicit_replicas_param(tmp_path):
+    from clockbot.profile import check_request
+    a = scale_action(tmp_path, "  g: {verb: scale, targets: [api], max_replicas: 6, min_replicas: 2}")
+    assert list(a.all_params()) == ["replicas"] and a.params == {}
+    assert check_request(a, {"replicas": "2"}) == [] and check_request(a, {"replicas": "6"}) == []
+    for bad, frag in (("1", "from 2 to 6"), ("7", "from 2 to 6"), ("0", "from 2 to 6"), ("100000", "replicas"), ("x", "replicas"),
+                      ("-3", "replicas"), ("3.0", "replicas"), ("", "replicas"), (" 3", "replicas"), ("3\n", "replicas")):
+        r = check_request(a, {"replicas": bad})
+        assert len(r) == 1 and "`replicas`" in r[0] and frag in r[0], (bad, r)
+    assert check_request(a, {"replicas": 3}) and check_request(a, {}) == ["missing param `replicas`"]
+    assert any("unknown" in x for x in check_request(a, {"replicas": "3", "extra": "1"}))
+
+
+def test_scale_min_replicas_defaults_to_1(tmp_path):
+    from clockbot.profile import check_request
+    a = scale_action(tmp_path, "  g: {verb: scale, targets: [api], max_replicas: 4}")
+    assert check_request(a, {"replicas": "1"}) == [] and "from 1 to 4" in check_request(a, {"replicas": "0"})[0]
+    z = scale_action(tmp_path, "  g: {verb: scale, targets: [api], max_replicas: 4, min_replicas: 0}")
+    assert check_request(z, {"replicas": "0"}) == []
+
+
+def test_scale_over_two_targets_takes_service_and_replicas(tmp_path):
+    from clockbot.profile import check_request
+    a = scale_action(tmp_path, "  g: {verb: scale, targets: [api, web], max_replicas: 4}")
+    assert list(a.all_params()) == ["service", "replicas"]
+    assert check_request(a, {"service": "web", "replicas": "2"}) == []
+    assert check_request(a, {"replicas": "2"}) == ["missing param `service`"]
+
+
+def test_a_non_scale_action_gets_no_replicas(tmp_path):
+    p = load(write(tmp_path, plus(flag_action())))
+    assert "replicas" not in p.actions["set_flag"].all_params() and "replicas" not in p.actions["restart_web"].all_params()
+
+
+# ---- (p) duplicate targets and depends_on cycles ---------------------------------------------------------------------
+def test_a_duplicate_target_fails_the_load(tmp_path):
+    reasons = refused(tmp_path, plus("  x: {verb: restart, targets: [web, db, web]}"))
+    named(reasons, "actions.x.targets.2", "x:", "`web`", "twice", line=8)
+
+
+def svc_file(deps: dict[str, list[str]]) -> str:
+    lines = ["version: 1", "app: {name: a}", "services:"]
+    for name, d in deps.items():
+        lines.append(f"  {name}: {{platform: {{kind: docker, project: n, service: {name}}}, depends_on: [{', '.join(d)}]}}")
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("deps", [{"a": ["b"], "b": ["a"]}, {"a": ["b"], "b": ["c"], "c": ["a"]},
+                                  {"a": [], "b": ["c"], "c": ["d"], "d": ["c"]}])
+def test_a_depends_on_cycle_fails_the_load_once(tmp_path, deps):
+    reasons = refused(tmp_path, svc_file(deps))
+    cyc = [r for r in reasons if "cycle" in r.message]
+    assert len(cyc) == 1 and cyc[0].path.startswith("services.") and "depends_on" in cyc[0].path, [str(r) for r in reasons]
+    assert " -> " in cyc[0].message
+
+
+def test_a_service_depending_on_itself_is_reported_once_as_itself(tmp_path):
+    reasons = refused(tmp_path, svc_file({"a": ["a"]}))
+    assert [r.message for r in reasons] == ["a: depends_on names itself"]
+
+
+@pytest.mark.parametrize("deps", [{"a": ["b", "c"], "b": ["d"], "c": ["d"], "d": []}, {"a": ["b"], "b": [], "c": ["b"]}])
+def test_a_diamond_or_a_chain_is_not_a_cycle(tmp_path, deps):
+    assert load(write(tmp_path, svc_file(deps)))
+
+
+# ---- (s) `..` parts and the POSIX argv[0] -------------------------------------------------------------------------
+@pytest.mark.parametrize("edit,path", [
+    (lambda: plus("  c: {verb: compress_logs, targets: [web], folder: /var/log/../../etc, ratio: 0.9}"), "actions.c.folder"),
+    (lambda: plus("  c: {verb: compress_logs, targets: [web], folder: 'C:\\\\logs\\\\..\\\\x', ratio: 0.9}"), "actions.c.folder"),
+    (lambda: GOOD.replace("stateless: true}", "stateless: true, logs: 'file:/var/log/../x.log'}"), "services.web.logs"),
+    (lambda: plus(run_line(["/opt/app/../bin/tool", "x"])), "actions.x.argv"),
+])
+def test_dot_dot_parts_are_refused(tmp_path, edit, path):
+    r = [r for r in refused(tmp_path, edit()) if r.path == path]
+    assert r and ".." in r[0].message and r[0].line in (4, 8), r
+
+
+@pytest.mark.parametrize("path", ["/var/log/a..b", "/var/log/..hidden", "/var/log/x.."])
+def test_a_dot_dot_inside_a_name_is_fine(tmp_path, path):
+    assert load(write(tmp_path, plus(f"  c: {{verb: compress_logs, targets: [web], folder: {path}, ratio: 0.9}}")))
+
+
+def test_on_a_posix_host_argv0_must_start_with_a_slash(tmp_path, monkeypatch):
+    import clockbot.profile.schema as schema
+    text = plus(run_line(["C:/Windows/System32/tool.exe", "x"]))
+    monkeypatch.setattr(schema, "_posix_host", lambda: False)
+    assert load(write(tmp_path, text)).actions["x"].argv[0].startswith("C:")
+    monkeypatch.setattr(schema, "_posix_host", lambda: True)
+    r = named(refused(tmp_path, text), "actions.x.argv", "argv[0]", "start with `/`", line=8)
+    assert load(write(tmp_path, plus(run_line(["/usr/bin/true"]))))
+
+
+# ---- (t) impact reads TRUSTED readings only -------------------------------------------------------------------------
+@pytest.mark.parametrize("decl,kind", [("{log_text: ok, service: web}", "log_text"), ("{http_body: 'http://web/x'}", "http_body")])
+def test_impact_may_not_read_an_untrusted_reading(tmp_path, decl, kind):
+    text = LOG_BASE.replace("docker, project: n, service: web}", "docker, project: n, service: web}, health: 'http://web/h'") + \
+        f"readings:\n  web.banner: {decl}\nimpact:\n  - {{reading: web.banner, op: '==', value: 1}}\n"
+    r = named(refused(tmp_path, text), "impact.0.reading", "impact", "web.banner", "UNTRUSTED", kind, "TRUSTED readings only", line=8)
+
+
+def test_impact_may_read_trusted_declared_readings(tmp_path):
+    text = GOOD + "readings:\n  web.errors: {promql: 'up'}\n  web.n: {log_count: ERROR}\nprometheus: {url_env: PROM_URL}\n" \
+        "impact:\n  - {reading: web.errors, op: '<', value: 1}\n  - {reading: web.n, op: '<', value: 5}\n"
+    assert len(load(write(tmp_path, text)).impact) == 2
+
+
+# ---- (u) up and latency_s need a health URL ---------------------------------------------------------------------------
+NO_HEALTH = "version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}}\n"
+
+
+@pytest.mark.parametrize("reading", ["web.up", "web.latency_s"])
+def test_when_and_impact_on_a_service_without_health_fail(tmp_path, reading):
+    text = NO_HEALTH + f"impact:\n  - {{reading: {reading}, op: '>', value: 0}}\n" \
+        f"actions:\n  x: {{verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{{reading: {reading}, op: '>', value: 0}}]}}\n"
+    reasons = refused(tmp_path, text)
+    for path in ("impact.0.reading", "actions.x.when.0.reading"):
+        r = named(reasons, path, "web has no health", f"{reading} can never be checked")
+
+
+def test_a_service_with_health_or_other_readings_are_fine(tmp_path):
+    ok = NO_HEALTH + "impact:\n  - {reading: web.running, op: '==', value: 1}\n  - {reading: web.oom, op: '==', value: 0}\n"
+    assert load(write(tmp_path, ok))
+    healthy = NO_HEALTH.replace("service: web}}", "service: web}, health: 'tcp://web:80'}") + \
+        "impact:\n  - {reading: web.up, op: '==', value: 1}\n  - {reading: web.latency_s, op: '<', value: 2}\n"
+    assert load(write(tmp_path, healthy))
+
+
+def test_a_failed_service_does_not_also_say_it_has_no_health(tmp_path):
+    text = NO_HEALTH.replace("service: web}}", "service: web}, health: 'ftp://nope'}") + "impact:\n  - {reading: web.up, op: '==', value: 1}\n"
+    assert not any("no health" in r.message for r in refused(tmp_path, text))
+
+
+# ---- (v) the external platform kind --------------------------------------------------------------------------------------
+EXT = ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}, health: 'http://web/h', stateless: true}\n"
+       "  db: {platform: {kind: external, provider: neon}, health: 'tcp://db.example.com:5432'}\n")
+
+
+def test_an_external_service_loads_and_exposes_its_provider(tmp_path):
+    p = load(write(tmp_path, EXT + "impact:\n  - {reading: db.up, op: '==', value: 1}\n  - {reading: db.latency_s, op: '<', value: 1}\n"))
+    assert p.services["db"].platform.kind == "external" and p.services["db"].platform.provider == "neon"
+    assert load(write(tmp_path, EXT.replace("kind: external, provider: neon", "kind: external"))).services["db"].platform.provider is None
+
+
+@pytest.mark.parametrize("action", [
+    "{verb: restart, targets: [db]}", "{verb: rollback, targets: [db]}",
+    "{verb: set_switch, targets: [db], argv: [/usr/bin/true], when: [{reading: web.up, op: '==', value: 0}]}",
+    "{verb: run_action, targets: [web, db], argv: [/usr/bin/true], when: [{reading: web.up, op: '==', value: 0}]}",
+    "{verb: compress_logs, targets: [db], folder: /var/log/x, ratio: 0.9}",
+])
+def test_no_verb_takes_an_external_service(tmp_path, action):
+    reasons = refused(tmp_path, EXT + f"actions:\n  x: {action}\n")
+    r = [r for r in reasons if r.path.startswith("actions.x.targets")]
+    assert r and "external" in r[0].message and "x:" in r[0].message and r[0].line == 7, [str(x) for x in reasons]
+
+
+@pytest.mark.parametrize("reading", ["running", "starts_10m", "oom", "memory_ratio", "last_change_at"])
+def test_a_driver_reading_of_an_external_service_fails(tmp_path, reading):
+    text = EXT + f"impact:\n  - {{reading: db.{reading}, op: '==', value: 0}}\n" \
+        f"actions:\n  x: {{verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{{reading: db.{reading}, op: '==', value: 0}}]}}\n"
+    reasons = refused(tmp_path, text)
+    for path in ("impact.0.reading", "actions.x.when.0.reading"):
+        named(reasons, path, "db is an external service", f"db.{reading}", "up, latency_s")
+
+
+@pytest.mark.parametrize("platform", ["{kind: external, provider: 'a b'}", "{kind: external, provider: neon, region: eu}",
+                                      "{kind: external, provider: 5}"])
+def test_a_bad_external_platform_fails(tmp_path, platform):
+    reasons = refused(tmp_path, EXT.replace("{kind: external, provider: neon}", platform))
+    assert any(r.path.startswith("services.db.platform") for r in reasons), [str(r) for r in reasons]
+
+
+def test_external_is_listed_among_the_known_kinds(tmp_path):
+    r = named(refused(tmp_path, GOOD.replace("kind: docker, project: notes, service: web", "kind: mainframe")), "services.web.platform", "`mainframe`")
+    assert "external" in r.message
+
+
+# ---- (q) the profile's list fields are tuples ----------------------------------------------------------------------------
+def test_the_profile_lists_are_tuples_that_cannot_be_changed_in_place(tmp_path):
+    p = load(write(tmp_path, plus(flag_action(extra=f", params_one_of: {ONE_OF}"), "  both: {verb: restart, targets: [db, web]}")
+                   + "impact:\n  - {reading: web.up, op: '==', value: 1}\n"))
+    a, b = p.actions["set_flag"], p.actions["both"]
+    for value in (a.targets, a.when, a.params["flag"].enum, a.params_one_of, p.services["web"].depends_on, p.impact,
+                  p.alerts.sources, p.actions["restart_web"].targets):
+        assert isinstance(value, tuple), value
+    assert isinstance(load(write(tmp_path, plus(run_line(["/usr/bin/true"])))).actions["x"].argv, tuple)
+    with pytest.raises(AttributeError):
+        b.targets.append("api")
+    assert b.all_params()["service"].enum == ("db", "web")
+    with pytest.raises(Exception):
+        b.targets = ("api",)  # the models stay frozen
+
+
+def test_a_non_list_where_a_list_belongs_still_says_list(tmp_path):
+    named(refused(tmp_path, plus("  x: {verb: restart, targets: web}")), "actions.x.targets", "valid list")
+
+
+# ---- a missing file is named by its file name only; accept_wide_key; log patterns ---------------------------------------
+def test_a_missing_setup_file_is_named_by_file_name_only(tmp_path):
+    folder = tmp_path / "secret-customer-folder"
+    with pytest.raises(ProfileError) as e:
+        load(folder / "gone.yaml")
+    r = e.value.reasons[0]
+    assert "gone.yaml" in r.message and "cannot read the setup file" in r.message
+    assert "secret-customer-folder" not in str(e.value) and str(tmp_path) not in str(e.value)
+    assert r.line is None
+
+
+def test_an_unreadable_setup_file_is_named_by_file_name_only(tmp_path):
+    (tmp_path / "some-folder.yaml").mkdir()
+    with pytest.raises(ProfileError) as e:
+        load(tmp_path / "some-folder.yaml")
+    assert "some-folder.yaml" in e.value.reasons[0].message and str(tmp_path) not in str(e.value)
+
+
+@pytest.mark.parametrize("platform", [
+    "{kind: docker, project: n, service: web, accept_wide_key: true}", "{kind: systemd, unit: web.service, accept_wide_key: true}",
+    "{kind: k8s, namespace: p, deployment: web, accept_wide_key: true}", "{kind: render, service: srv-abc, accept_wide_key: true}",
+    "{kind: vercel, project: web, accept_wide_key: true}", "{kind: process, port: 80, accept_wide_key: true}",
+    "{kind: external, provider: neon, accept_wide_key: true}",
+])
+def test_a_platform_block_may_accept_a_wide_key(tmp_path, platform):
+    text = "version: 1\napp: {name: a}\nservices:\n  web: {platform: " + platform + "}\n"
+    assert load(write(tmp_path, text)).services["web"].platform.accept_wide_key is True
+
+
+def test_accept_wide_key_defaults_to_false_and_demo_may_carry_it(tmp_path):
+    assert load(write(tmp_path, GOOD)).services["web"].platform.accept_wide_key is False
+    (tmp_path / "sandbox").mkdir()
+    text = GOOD.replace("kind: docker, project: notes, service: web", "kind: demo, anything: 1, accept_wide_key: true")
+    p = load(write(tmp_path / "sandbox", text))
+    assert p.services["web"].platform.accept_wide_key is True
+    assert load(write(tmp_path / "sandbox", GOOD.replace("kind: docker, project: notes, service: web", "kind: demo"))
+                ).services["web"].platform.accept_wide_key is False
+
+
+@pytest.mark.parametrize("value", ["'true'", "1", "yes please", "[true]", "'false'", "null"])
+def test_a_non_bool_accept_wide_key_fails_with_the_quote_hint(tmp_path, value):
+    text = GOOD.replace("service: web}", f"service: web, accept_wide_key: {value}}}", 1)
+    r = named(refused(tmp_path, text), "services.web.platform.accept_wide_key", "web:", "true or false", "quote", line=4)
+
+
+LOG_FILE = LOG_BASE + "readings:\n  web.e: {%s: '%s'}\n"
+
+
+@pytest.mark.parametrize("kind", ["log_count", "log_text"])
+@pytest.mark.parametrize("pattern,why", [
+    ("(?=ERROR)x", "lookaround"), ("(?<=a)b", "lookaround"), ("(a)\\1", "backreference"), ("(?>a+)b", "atomic"),
+    ("a++b", "possessive"), ("a*+", "possessive"), ("(ERROR", "compile"), ("ERROR)", "compile"), ("a{1,1000}{1,1000}", "compile"),
+])
+def test_a_log_pattern_the_engine_refuses_fails_the_load(tmp_path, kind, pattern, why):
+    r = named(refused(tmp_path, LOG_FILE % (kind, pattern)), "readings.web.e." + kind, "web.e:", why, line=6)
+    assert "linear-time engine" in r.message
+
+
+@pytest.mark.parametrize("pattern", ["ERROR", "ERROR|WARN", "\\bfoo\\b", "(?i)timeout", "status=5[0-9]{2}", "a\\++", "[+]+", "^\\d{4}-\\d{2}"])
+def test_an_ordinary_log_pattern_loads_unanchored(tmp_path, pattern):
+    assert load(write(tmp_path, LOG_FILE % ("log_count", pattern))).readings["web.e"].log_count == pattern

@@ -1,18 +1,25 @@
-"""The setup file's models (schema v1). Strict: an unknown key anywhere fails, and no value is coerced.
+"""The setup file's models (schema v1). Strict: an unknown key anywhere fails, and no value is coerced, with two
+exceptions: the `demo` platform (sandbox files only) takes free keys, and a builtin source's `rules` reads a YAML
+bare on/off (a boolean) as the words on/off.
 
 Rules that need the whole file (an action naming a service, a ceiling word on a service) live in
 `load.py`; rules that need one value only (a budget, an argv, a URL) live here.
 """
 from __future__ import annotations
 
+import functools
 import math
+import os
 import re
 from dataclasses import dataclass
 from pathlib import PurePosixPath, PureWindowsPath
-from typing import Annotated, Any, Literal, Union
+from typing import Annotated, Any, Literal, TypeVar, Union
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator
+from pydantic import (
+    BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator,
+)
+from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from .verbs import VERB_ORDER
 
@@ -27,7 +34,7 @@ SERVICE_READINGS: tuple[str, ...] = (
     "up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at",
 )
 BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
-DISK_READING_RE = re.compile(r"^disk\.(\S+)\.used_ratio$")
+DISK_READING_RE = re.compile(r"disk\.(/\S*)\.used_ratio")  # use fullmatch; the path is absolute
 
 TRUSTED = "TRUSTED"
 UNTRUSTED = "UNTRUSTED"
@@ -44,7 +51,7 @@ LOG_SOURCES = ("docker", "systemd", "none")
 RANGES: dict[str, tuple[int, int]] = {
     "hold_s": (0, 600), "for_s": (0, 3600), "port": (1, 65535), "ratio": (0, 1),
     "min_replicas": (0, 10000), "max_replicas": (1, 10000), "max_len": (1, 200),
-    "resolve_after_s": (60, 86400), "max_skew_s": (1, 3600),
+    "resolve_after_s": (60, 86400), "max_skew_s": (1, 3600), "timeout_s": (1, 600),
 }
 
 
@@ -62,14 +69,47 @@ def range_message(name: str) -> str:
 
 # ---- secrets, and echoing a user's value -----------------------------------------------------------
 _SECRET_VALUES = [
-    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
+    (re.compile(r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
     (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
     (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
     (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
     (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
     (re.compile(r"-----BEGIN"), "-----BEGIN"),
 ]
-_LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+_PIECES = re.compile(r"[/?&]|=(?![=]|$)")      # a URL's path and query pieces, and `key=value`; base64 padding stays
+_RUN = re.compile(r"[A-Za-z0-9+_-]+={0,2}")
+_HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
+
+
+def _name_word(w: str) -> bool:
+    """A single-case word (or digits) of under 20 characters that is not a hex blob."""
+    return 0 < len(w) < 20 and (w.islower() or w.isupper() or w.isdigit()) and not _HEX_BLOB.fullmatch(w)
+
+
+def _long_token(value: str) -> bool:
+    """A run of 32 or more base64/hex characters anywhere in the value, except a name: 2 or more `_`/`-` joined
+    words that are each a short single-case word."""
+    for piece in _PIECES.split(value):
+        for m in _RUN.finditer(piece):
+            run = m.group()
+            body = run.rstrip("=")
+            if len(run) < 32:
+                continue
+            if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
+                return True
+            if not (re.search(r"[0-9]", body) and re.search(r"[A-Za-z]", body)):
+                continue
+            words = re.split(r"[_-]", body)
+            if len(words) > 1 and all(_name_word(w) for w in words):
+                continue
+            return True
+    return False
+
+
+def path_part(part: object) -> str:
+    """A key or index as a reason may show it: as is when id-shaped and not secret-shaped, else `<key>`."""
+    t = str(part)
+    return t if ECHO_RE.fullmatch(t) and secret_rule(t) is None else "<key>"
 ECHO_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
@@ -78,9 +118,8 @@ def secret_rule(value: str) -> str | None:
     for rx, label in _SECRET_VALUES:
         if rx.search(value):
             return f"it starts like a `{label}` credential"
-    if (_LONG_TOKEN.fullmatch(value) and not value.startswith("/") and re.search(r"[0-9]", value)
-            and re.search(r"[A-Za-z]", value)):
-        return "it is 32 or more characters of base64 or hex"
+    if _long_token(value):
+        return "it holds 32 or more characters of base64 or hex"
     return None
 
 
@@ -115,6 +154,23 @@ def is_abs_path(p: str) -> bool:
     return PurePosixPath(p).is_absolute() or (PureWindowsPath(p).is_absolute() and bool(PureWindowsPath(p).drive))
 
 
+def has_dot_dot(p: str) -> bool:
+    """A `..` part in a path (either slash style): it would step out of the folder the owner named."""
+    return ".." in re.split(r"[\\/]", p)
+
+
+def _posix_host() -> bool:
+    return os.name != "nt"
+
+
+def _abs_path_without_dot_dot(p: str, what: str) -> str:
+    if not is_abs_path(p):
+        raise ValueError(f"{what} must be an absolute path")
+    if has_dot_dot(p):
+        raise ValueError(f"{what} must not hold a `..` part (it would step out of the folder you name)")
+    return p
+
+
 def _check_url(v: str, schemes: tuple[str, ...]) -> str:
     if re.search(r"\s", v):
         raise ValueError("a URL holds no spaces")
@@ -135,6 +191,17 @@ def _check_url(v: str, schemes: tuple[str, ...]) -> str:
 
 
 _CFG = ConfigDict(extra="forbid", strict=True, frozen=True)
+_T = TypeVar("_T")
+
+
+def _as_tuple(v):
+    """A YAML list becomes a tuple, so a loaded profile's lists cannot be changed in place."""
+    if isinstance(v, (list, tuple)):
+        return tuple(v)
+    raise ValueError("Input should be a valid list")
+
+
+Seq = Annotated[tuple[_T, ...], BeforeValidator(_as_tuple)]  # a list in the file, a tuple in the profile
 Id = Annotated[str, StringConstraints(pattern=ID_RE)]
 Name = Annotated[str, StringConstraints(pattern=NAME_RE)]
 
@@ -142,6 +209,7 @@ Name = Annotated[str, StringConstraints(pattern=NAME_RE)]
 # ---- platforms -------------------------------------------------------------------------------------
 class _Platform(BaseModel):
     model_config = _CFG
+    accept_wide_key: bool = False  # the owner accepts the one `forbidden_call_refused` check that a wide key cannot meet
 
 
 class Docker(_Platform):
@@ -202,14 +270,21 @@ class Heroku(_Platform):
     app: Name
 
 
+class External(_Platform):
+    """A service Clockbot only watches (a managed database, an outside API): no verb runs on it."""
+    kind: Literal["external"]
+    provider: str | None = Field(None, pattern=r"^[A-Za-z0-9_.-]{1,64}$")
+
+
 class Demo(BaseModel):
     """The sandbox's own kind: free keys, and only legal in a file under sandbox/ (checked in load.py)."""
     model_config = ConfigDict(extra="allow", strict=True, frozen=True)
     kind: Literal["demo"]
+    accept_wide_key: bool = False
 
 
 Platform = Annotated[
-    Union[Docker, Systemd, Process, K8s, Vercel, Render, Railway, Netlify, Cloudflare, Fly, Heroku, Demo],
+    Union[Docker, Systemd, Process, K8s, Vercel, Render, Railway, Netlify, Cloudflare, Fly, Heroku, External, Demo],
     Discriminator("kind"),
 ]
 
@@ -226,7 +301,7 @@ class Service(BaseModel):
     model_config = _CFG
     platform: Platform
     health: str | None = None
-    depends_on: list[Id] = Field(default_factory=list, max_length=64)
+    depends_on: Seq[Id] = Field(default=(), max_length=64)
     stateless: bool = False
     stateful: bool = False
     rollback_safe: bool = False
@@ -240,7 +315,9 @@ class Service(BaseModel):
     @field_validator("logs")
     @classmethod
     def _logs(cls, v):
-        if v is None or v in LOG_SOURCES or (v.startswith("file:") and is_abs_path(v[5:])):
+        if v is not None and v.startswith("file:") and is_abs_path(v[5:]):
+            return _abs_path_without_dot_dot(v[5:], "a `file:` log path") and v
+        if v is None or v in LOG_SOURCES:
             return v
         raise ValueError("logs must be one of " + ", ".join(LOG_SOURCES) + ", or file:<absolute path>")
 
@@ -270,6 +347,15 @@ class Reading(BaseModel):
     log_text: str | None = Field(None, min_length=1, max_length=500)
     http_body: str | None = None
     service: str | None = None  # whose logs, for log_count and log_text; load.py fills it in from the id prefix
+
+    @field_validator("log_count", "log_text")
+    @classmethod
+    def _log_pattern(cls, v):
+        """A log pattern is searched, not matched whole, so it needs no anchors; the engine rules are the same."""
+        problem = engine_problem(v, whole=False) if v is not None else None
+        if problem:
+            raise ValueError("the log pattern " + problem)
+        return v
 
     @field_validator("probe", "http_body")
     @classmethod
@@ -301,6 +387,16 @@ class Http(BaseModel):
     url: str | None = None
     url_env: str | None = None
     body: dict[str, Any] | None = None
+    headers_env: dict[str, str] = Field(default_factory=dict)  # header name -> NAME of the env var holding its value
+
+    @field_validator("headers_env")
+    @classmethod
+    def _headers(cls, v):
+        if len(v) > 8:
+            raise ValueError("`headers_env` takes at most 8 headers")
+        for name in v:
+            _header_name(name)
+        return v
 
     @field_validator("url")
     @classmethod
@@ -314,10 +410,105 @@ class Http(BaseModel):
         return self
 
 
-_SHELLS = {"sh", "bash", "dash", "zsh", "ash", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh"}
-_SHELL_FLAGS = {"-c", "-lc", "-ic", "/c", "/k", "-command", "-encodedcommand"}
+# A `{name}` that could be a param: the one whole-token rule (the action runner uses it too). Other braces are text.
+PARAM_TOKEN_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")
+
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox", "cmd",
+                    "powershell", "pwsh"})
+INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "deno", "bun", "rscript",
+                          "osascript"})
+RUNNERS = frozenset({"ssh", "su", "sudo", "doas", "runuser", "env", "xargs", "nohup", "setsid", "timeout", "nice",
+                     "ionice", "chroot", "stdbuf", "flock", "systemd-run", "docker", "podman", "kubectl", "nsenter"})
+RUNS_TEXT = SHELLS | INTERPRETERS | RUNNERS  # a regex param after one of these would be run as a command
+
+
+def _prefixes(word: str) -> set[str]:
+    return {"-" + word[:i] for i in range(1, len(word) + 1)}
+
+
+_PWSH_FLAGS = _prefixes("command") | _prefixes("encodedcommand")
+
+
+def argv_base(element: str) -> str:
+    """The program name of an argv element: lowercase, folder, `.exe` and a version suffix (`python3.12`) dropped."""
+    base = re.split(r"[\\/]", element)[-1].lower().removesuffix(".exe")
+    return re.sub(r"[0-9]+(\.[0-9]+)*$", "", base)
+
+
+def shell_command_flag(argv: list[str]) -> tuple[str, str] | None:
+    """(shell, flag) when a shell in argv is given a command flag: a short-option cluster holding `c` (`-c`,
+    `-ec`, `-lc`), `/c`, `/k`, or a prefix of PowerShell's -Command / -EncodedCommand."""
+    for i, e in enumerate(argv):
+        base = argv_base(e)
+        if base not in SHELLS:
+            continue
+        for x in argv[i + 1:]:
+            if (re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", x) or x.lower() in ("/c", "/k")
+                    or (base in ("powershell", "pwsh") and x.lower() in _PWSH_FLAGS)):
+                return base, x
+    return None
+
+
 _SHELL_META = (";", "$(", "${", "`", "&&", "||", "|", "\n", "\r")
-BUDGET_RE = re.compile(r"^([0-9]{1,3})/(h|day)$")
+BUDGET_RE = re.compile(r"([0-9]{1,3})/(h|day)")
+
+
+def _engine(pattern: str) -> SchemaValidator:
+    return SchemaValidator(core_schema.str_schema(pattern=pattern, regex_engine="rust-regex"))
+
+
+@functools.lru_cache(maxsize=1024)
+def rust_rx(pattern: str) -> SchemaValidator:
+    r"""A whole-value matcher for an owner's regex, run by the Rust regex engine (linear time: no pattern can make
+    a request value stall the gate). `\A(?:...)\z` is the meaning of `re.fullmatch`: the pattern is one unit, so
+    `^a|b$` does not match `xb`, and `\z` lets no trailing newline through. Compiled once, then cached."""
+    return _engine(r"\A(?:" + pattern + r")\z")
+
+
+def _possessive(pattern: str) -> bool:
+    """An unescaped possessive quantifier (`++`, `*+`, `?+`, `}+`): the Rust engine reads it more loosely than
+    Python does, so the two engines would disagree."""
+    i, in_class = 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+            if pattern[i + 1:i + 2] == "^":
+                i += 1
+            if pattern[i + 1:i + 2] == "]":
+                i += 1
+        elif c in "+*?}" and pattern[i + 1:i + 2] == "+":
+            return True
+        i += 1
+    return False
+
+
+def engine_problem(pattern: str, whole: bool) -> str | None:
+    """Why the linear-time engine cannot run an owner's pattern the way Python would, or None. `whole` also builds
+    the whole-value matcher a request param uses (`rust_rx`)."""
+    if _possessive(pattern):
+        return ("holds a possessive quantifier (`++`, `*+`, `?+`, `}+`); the linear-time engine and Python read it "
+                "differently, so write it without")
+    try:
+        _engine(pattern)  # on its own first: an unbalanced `)` must not hide inside the whole-value wrapper
+        if whole:
+            rust_rx(pattern)
+    except SchemaError as e:
+        why = str(e).strip().splitlines()[-1].removeprefix("error: ")[:160]
+        if "look-around" in why:
+            why = "lookaround is not supported"
+        elif "backreference" in why:
+            why = "backreferences are not supported"
+        elif "(?>" in str(e) or "unrecognized flag" in why:
+            why = "atomic groups are not supported"
+        return (f"does not compile with the linear-time engine ({why}); lookaround, backreferences and atomic "
+                "groups are not available")
+    return None
 
 
 def _anchored(pattern: str) -> bool:
@@ -333,7 +524,7 @@ def _anchored(pattern: str) -> bool:
 class Param(BaseModel):
     """One request param of an action: text only, from an enum or a regex (contract section 8)."""
     model_config = _CFG
-    enum: list[str] | None = None
+    enum: Seq[str] | None = None
     regex: str | None = Field(None, min_length=1)
     max_len: int | None = Field(None, **_ge_le("max_len"))
 
@@ -351,10 +542,9 @@ class Param(BaseModel):
             return v
         if not _anchored(v):
             raise ValueError("`regex` must be anchored: it starts with ^ and ends with $ (an escaped \\$ does not count)")
-        try:
-            re.compile(v)
-        except (re.error, RecursionError, OverflowError) as e:
-            raise ValueError("`regex` does not compile: " + str(getattr(e, "msg", None) or type(e).__name__)) from None
+        problem = engine_problem(v, whole=True)
+        if problem:
+            raise ValueError("`regex` " + problem)
         return v
 
     @model_validator(mode="after")
@@ -373,28 +563,29 @@ class Action(BaseModel):
     ceilings are checked in load.py against the verb table."""
     model_config = _CFG
     verb: str = Field(min_length=1, max_length=64)
-    targets: list[Id] = Field(default_factory=list, max_length=64)
+    targets: Seq[Id] = Field(default=(), max_length=64)
     mode: Literal["watch", "ask", "auto"] = "watch"
     budget: str | None = None
-    when: list[Condition] = Field(default_factory=list, max_length=32)
+    when: Seq[Condition] = Field(default=(), max_length=32)
     undo: Id | None = None
     reversible: bool = False
     irreversible: bool = False
-    argv: list[str] | None = Field(None, max_length=64)
+    argv: Seq[str] | None = Field(None, max_length=64)
     http: Http | None = None
     folder: str | None = Field(None, max_length=1024)
     ratio: float | None = Field(None, gt=0, le=1)
     min_replicas: int | None = Field(None, **_ge_le("min_replicas"))
     max_replicas: int | None = Field(None, **_ge_le("max_replicas"))
+    timeout_s: int = Field(60, **_ge_le("timeout_s"))  # the action runner's limit for a set_switch or run_action
     params: dict[Id, Param] = Field(default_factory=dict)
-    params_one_of: list[dict[str, str]] = Field(default_factory=list)  # [] = any combination of the declared params
+    params_one_of: Seq[dict[str, str]] = Field(default=())  # () = any combination of the declared params
 
     @field_validator("budget", mode="before")
     @classmethod
     def _budget(cls, v):
         if v is None:
             return v
-        m = BUDGET_RE.match(v) if isinstance(v, str) else None
+        m = BUDGET_RE.fullmatch(v) if isinstance(v, str) else None
         if not (m and 1 <= int(m.group(1)) <= 100):
             raise ValueError('budget must be a string like "<n>/h" or "<n>/day", n from 1 to 100')
         return v
@@ -409,18 +600,18 @@ class Action(BaseModel):
 
     def all_params(self) -> dict[str, Param]:
         """The declared params, plus the implicit `service` (an enum of the targets, in order) when the action
-        has more than one target."""
+        has more than one target, plus `replicas` (digits) on a `scale` action."""
         out: dict[str, Param] = dict(self.params)
         if len(self.targets) > 1:
             out["service"] = Param(enum=list(self.targets))
+        if self.verb == "scale":  # the request names the count; check_request holds it to [min, max]
+            out["replicas"] = Param(regex="^[0-9]+$", max_len=5)
         return out
 
     @field_validator("folder")
     @classmethod
     def _folder(cls, v):
-        if v is not None and not is_abs_path(v):
-            raise ValueError("folder must be an absolute path")
-        return v
+        return v if v is None else _abs_path_without_dot_dot(v, "folder")
 
     @field_validator("argv", mode="before")
     @classmethod
@@ -437,19 +628,20 @@ class Action(BaseModel):
             return v
         if not v:
             raise ValueError("argv is a list: the command, then one element per argument")
-        if not v[0] or not is_abs_path(v[0]):
-            raise ValueError("argv[0] must be an absolute path to the command (not a name looked up on PATH)")
+        if not v[0] or not is_abs_path(v[0]) or (_posix_host() and not v[0].startswith("/")):
+            raise ValueError("argv[0] must be an absolute path to the command (not a name looked up on PATH)"
+                             + (": on this host it must start with `/`" if _posix_host() else ""))
+        if has_dot_dot(v[0]):
+            raise ValueError("argv[0] must not hold a `..` part (it would step out of the folder you name)")
         for i, e in enumerate(v):
             bad = next((m for m in _SHELL_META if m in e), None)
             if bad is not None:
                 raise ValueError(
                     f"argv[{i}] holds the shell character `{bad.strip() or 'newline'}`; argv is run without a "
                     "shell, so a shell string is refused (one list element per argument)")
-        for i, e in enumerate(v):
-            base = re.split(r"[\\/]", e)[-1].lower()
-            base = base[:-4] if base.endswith(".exe") else base
-            if base in _SHELLS and any(x.lower() in _SHELL_FLAGS for x in v[i + 1:]):
-                raise ValueError(f"argv runs a shell with a command flag (`{base} -c`); a shell string is refused")
+        hit = shell_command_flag(v)
+        if hit is not None:
+            raise ValueError(f"argv runs a shell with a command flag (`{hit[0]} {hit[1]}`); a shell string is refused")
         return v
 
     @model_validator(mode="after")
@@ -561,9 +753,9 @@ class Generic(_Secured):
     auth: Literal["bearer", "hmac"]
     max_skew_s: int = Field(300, **_ge_le("max_skew_s"))
     fields: Fields
-    firing_values: list[str]
-    resolved_values: list[str]
-    ignored_values: list[str] = Field(default_factory=list)
+    firing_values: Seq[str]
+    resolved_values: Seq[str]
+    ignored_values: Seq[str] = Field(default=())
 
     @field_validator("firing_values", "resolved_values")
     @classmethod
@@ -598,7 +790,7 @@ def _default_sources() -> list[Builtin]:
 
 class Alerts(BaseModel):
     model_config = _CFG
-    sources: list[AlertSource] = Field(default_factory=_default_sources, min_length=1, max_length=16)
+    sources: Seq[AlertSource] = Field(default_factory=lambda: tuple(_default_sources()), min_length=1, max_length=16)
 
 
 class Page(BaseModel):
@@ -641,16 +833,17 @@ class Prometheus(BaseModel):
 
 
 class Profile(BaseModel):
-    """A loaded, cross-checked setup file."""
+    """A loaded, cross-checked setup file. The profile is read-only: its list fields are tuples, and callers never
+    change its dicts (`services`, `actions`, `readings`, `runbooks`) or anything inside them."""
     model_config = _CFG
     version: Literal[1]
     app: App
     services: dict[str, Service]
-    impact: list[Condition] = Field(default_factory=list)
+    impact: Seq[Condition] = Field(default=())
     readings: dict[str, Reading] = Field(default_factory=dict)
     alerts: Alerts = Field(default_factory=Alerts)
     actions: dict[str, Action] = Field(default_factory=dict)
-    runbooks: dict[str, list[str]] = Field(default_factory=dict)
+    runbooks: dict[str, list[str]] = Field(default_factory=dict)  # lists: test_contract compares them to lists
     page: Page | None = None
     prometheus: Prometheus | None = None
     sha256: str
@@ -660,12 +853,16 @@ class Profile(BaseModel):
         return {name: a.mode for name, a in self.actions.items()}
 
     def runbook_for(self, alert_name: str, service: str | None) -> list[str]:
-        """The actions to try for an alert, in order: the alert's own runbook as listed, else the service's
-        generated runbook (every action targeting it, in VERB_ORDER, file order within a verb), else []."""
-        if alert_name in self.runbooks:
-            return list(self.runbooks[alert_name])
+        """The actions to try for an alert on a service, in order: the alert's own runbook as listed, else the
+        service's generated runbook (every action targeting it, in VERB_ORDER, file order within a verb), else [].
+        No service is page only (`[]`); an app with one service defaults to it. An undeclared service is page only.
+        `page` actions are not part of a generated runbook: page is what happens when none of these is met."""
+        if service is None and len(self.services) == 1:
+            service = next(iter(self.services))
         if service is None or service not in self.services:
             return []
+        if alert_name in self.runbooks:
+            return list(self.runbooks[alert_name])
         rank = {v: i for i, v in enumerate(VERB_ORDER)}
         mine = [(rank[a.verb], i, name) for i, (name, a) in enumerate(self.actions.items())
                 if service in a.targets and a.verb in rank]
