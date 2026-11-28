@@ -71,7 +71,8 @@ class FakeStack:
         # reset number -> (checkout p95 in s, seconds after the reset it starts, seconds it lasts)
         self.slow_after_reset: dict[int, tuple[float, float, float]] = {}
         self.blind_after_reset: set[int] = set()  # reset numbers after which Prometheus has no client data
-        self.p95, self.client_blind = 0.2, False
+        self.p95_blind_after_reset: set[int] = set()  # reset numbers after which only the checkout p95 is missing
+        self.p95, self.client_blind, self.p95_blind = 0.2, False, False
 
     # ---- the job log and the clock ---------------------------------------------------------------------------
     def at(self, ts: float, fn) -> None:
@@ -137,6 +138,8 @@ class FakeStack:
             v = len(self.alerts)
         elif "client_request" in q and self.client_blind:
             return {"data": {"result": []}}
+        elif "client_request_duration_seconds_bucket" in q and self.p95_blind:
+            return {"data": {"result": []}}
         elif "client_request_duration_seconds_bucket" in q:
             v = self.p95
         elif "client_requests_total" in q:
@@ -161,6 +164,7 @@ class FakeStack:
             self.at(self.t.now + delay, lambda ts: setattr(self, "ratio", low))
             self.at(self.t.now + delay + lasts, lambda ts: setattr(self, "ratio", 1.0))
         self.p95, self.client_blind = 0.2, n in self.blind_after_reset
+        self.p95_blind = n in self.p95_blind_after_reset
         if n in self.slow_after_reset:
             slow, delay, lasts = self.slow_after_reset[n]
             self.at(self.t.now + delay, lambda ts: setattr(self, "p95", slow))
@@ -390,7 +394,8 @@ def test_a_back_to_back_fault_never_breaks_inside_the_tidys_late_restart_errors(
     # Shift 20261128T082753Z-s1: right after the tidy the ratio still read 1.0 (a failed client request counts when
     # its 5 s timeout ends, Prometheus scrapes every 5 s), then 0.95 while Clockbot looked; it paged. Here the dip
     # starts at the derived worst case, 10 s after the tidy (5 s timeout + 5 s scrape), and holds the 30 s window
-    # for 25 s: the break must come after it. A settle minimum under ~35 s reads 1.0 before the dip and fails here.
+    # for 25 s: the break must come after it. A settle minimum under 10 s reads 1.0 before the dip and fails here;
+    # the 40 s minimum itself is pinned by the assert under SETTLE_MIN_S in harness/shift.py.
     stack = env["stack"]
     stack.dip_after_reset = {2: (0.95, 10.0, 25.0)}
     result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
@@ -457,6 +462,16 @@ def test_no_client_data_after_the_tidy_counts_as_customers_not_back(env):
     v = sh.verdicts[1]
     assert v["outcome"] == "VOID" and "customers were not back" in v["outcome_reason"] and len(env["stack"].breaks) == 1
     assert v["shift"]["tidy"]["settle_s"] >= shiftmod.SETTLE_MAX_S
+
+
+def test_an_unreadable_checkout_p95_alone_after_the_tidy_counts_as_customers_not_back(env):
+    # Only the p95 query comes back empty while the success ratio reads 1.0: unreadable is not fine (shift.settle).
+    env["stack"].p95_blind_after_reset = {2}
+    result, sh, said = run_shift(env, [slot(1), slot(2, b2b=True)])
+    v = sh.verdicts[1]
+    assert v["outcome"] == "VOID" and "customers were not back" in v["outcome_reason"] and len(env["stack"].breaks) == 1
+    tidy = v["shift"]["tidy"]
+    assert tidy["checkout_p95_s"] is None and tidy["client_success_ratio"] == 1.0, tidy
 
 
 def test_the_settle_waits_its_minimum_even_when_the_ratio_reads_fine_at_once(env):

@@ -71,6 +71,20 @@ def test_a_noop_that_is_not_no_action_on_false_alarm_is_unproven():
     assert any("NOOP did not come out" in m and "false-alarm" in m for m in sb.validation(runs, TEMPLATES, "h1"))
 
 
+@pytest.mark.parametrize("broken", [{"success": True, "cause_ok": True}, {"success": True}, {"cause_ok": True}])
+def test_a_cause_check_that_passes_noops_unknown_cause_on_false_alarm_is_unproven(broken):
+    # NOOP labels every cause "unknown": its false-alarm run is the one place the cause check must fail
+    runs = proven()
+    runs[1].update(broken)
+    assert any("cause check" in m and "false-alarm" in m for m in sb.validation(runs, TEMPLATES, "h1"))
+
+
+def test_a_noop_false_alarm_run_failed_by_the_cause_check_alone_is_proven():
+    runs = proven()
+    runs[1].update(cause="unknown", cause_ok=False, success=False)
+    assert sb.validation(runs, TEMPLATES, "h1") == []
+
+
 def test_validation_on_an_older_grader_does_not_count():
     assert sb.validation(proven("old"), TEMPLATES, "h1")
 

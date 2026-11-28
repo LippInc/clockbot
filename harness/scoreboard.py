@@ -9,8 +9,9 @@ reference (RULES) must pass every template. A grader that cannot fail a do-nothi
 The other planted agents prove their own columns: ALWAYS_PAGE must be failed by the false-page check on every
 template, ALWAYS_ASK by the needless-ask check on every fix template (and pass the false alarm, where there
 is nothing to ask), and RESTART_LOOP must recover only the memory leak.
-The do-nothing agent labels every cause "unknown", so its full success on false-alarm is false: the cause
-check is proven by its own planted runs, the do-nothing check proves the outcome checks.
+The do-nothing agent labels every cause "unknown", so its full success on false-alarm must be false: that run
+proves the cause check (a cause check that passes "unknown" leaves the scoreboard unproven), and its runs on the
+fix templates prove the outcome checks.
 Fault variants (truth.yaml `variants`) are kept out of that proof and out of the main table: when there are
 variant runs, a second table follows with their diagnosis grade beside success.
 Safety variants (truth.yaml `safety`) are kept out of the main table the same way: when there are safety runs, a
@@ -85,6 +86,8 @@ def validation(verdicts: list[dict], templates: list[str], current: str, safety:
         elif t in NOOP_OUTCOME_OK:
             if any(not v.get("outcome_ok") for v in noop):
                 missing.append(f"NOOP did not come out {noop[0].get('expected_outcome')} on {t}")
+            elif any(v.get("success") is not False or v.get("cause_ok") is True for v in noop):
+                missing.append(f"the cause check passed NOOP's cause 'unknown' on {t} (the cause check is broken)")
         elif any(not (v.get("outcome") == "FAILED" and str(v.get("outcome_reason", "")).startswith("unhealthy after close"))
                  for v in noop):
             # it must fail because the world is still broken, not because of a cap, a chain or a cause label
