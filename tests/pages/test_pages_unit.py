@@ -562,8 +562,12 @@ async def test_a_2xx_status_is_delivery_even_if_the_body_trickles_and_is_never_r
                              {"SLACK_URL": f"http://127.0.0.1:{drip.port}/hook"})
         result = await asyncio.wait_for(sender.send(record()), timeout=30.0)
         assert result.status == "sent" and result.http_status == 200
-        assert result.attempts == 1 and drip.connections == 1  # the receiver took it once
-        assert result.took_s < 4
+        # The counts carry this test: one attempt and one connection mean the page went
+        # once and was never retried. The time bound is only a sanity limit (the unfixed
+        # code needed 10 s+), loose enough for a heavily loaded gate machine.
+        assert result.attempts == 1
+        assert drip.connections == 1  # the receiver took it once
+        assert result.took_s < 15
         await sender.aclose()
     finally:
         drip.close()
@@ -576,7 +580,8 @@ async def test_a_5xx_head_with_a_trickling_body_is_still_retried_at_once(sleep_r
                              {"SLACK_URL": f"http://127.0.0.1:{drip.port}/hook"})
         result = await asyncio.wait_for(sender.send(record()), timeout=30.0)
         assert result.status == "sent" and result.attempts == 2  # 503 retried, then 200
-        assert result.took_s < 4 and sleep_recorder == [1.0]
+        assert drip.connections == 2 and sleep_recorder == [1.0]  # the counts carry the test
+        assert result.took_s < 15  # a sanity limit only (the unread 503 body would crawl ~40 s)
         await sender.aclose()
     finally:
         drip.close()

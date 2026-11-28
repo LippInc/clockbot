@@ -231,6 +231,36 @@ def test_the_url_rule_edges(url, ok):
     assert (page_senders._url_problem(url) is None) is ok
 
 
+@pytest.mark.parametrize("url", [
+    "http://ntfy%25eth0/t",         # a zone on a single-label name
+    "http://ntfy.internal%25eth0/t",  # a zone on a reserved-suffix name
+    "http://example%25a.com/t",     # a zone inside a dotted name
+])
+def test_a_zone_on_a_host_name_is_a_bad_url_not_a_private_name(url):
+    # a zone (`%25eth0`) belongs to an IPv6 address; on a name it is garbage, and without
+    # this refusal `ntfy%25eth0` would pass as a single-label container name
+    assert page_senders._url_problem(url) == "bad"
+
+
+async def test_a_zone_on_a_host_name_is_refused_by_env_name_with_no_request():
+    client, calls = capture()
+    sender = make_sender(sink_cfg("slack", url_env="SLACK_URL"),
+                         {"SLACK_URL": "http://ntfy%25eth0/hook"}, http=client)
+    result = await sender.send(record())
+    assert result.why == "bad url in env SLACK_URL" and calls == []
+    assert "SLACK_URL" in sender.check()
+
+
+def test_the_log_filter_covers_the_http2_loggers_too():
+    # only matters if HTTP/2 is ever turned on: h2 and hpack log their own frames and headers
+    for name in ("httpx", "httpcore", "httpcore.connection", "httpcore.http11",
+                 "httpcore.http2", "httpcore.proxy", "httpcore.socks",
+                 "h2", "h2.connection", "h2.stream", "hpack", "hpack.hpack", "hpack.table"):
+        assert name in page_senders._HTTP_LOGGERS, name
+        make_sender(sink_cfg("slack", url_env="SLACK_URL"), {})
+        assert page_senders._REDACTOR in logging.getLogger(name).filters, name
+
+
 def test_the_rule_uses_an_explicit_network_list_not_is_private():
     # 192.0.2.0/24 (documentation) and 198.18.0.0/15 (benchmarking) are `is_private` in the
     # standard library but are not private networks an owner runs a sink on
