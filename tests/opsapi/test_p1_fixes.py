@@ -329,7 +329,8 @@ async def _rollback(tmp_path, monkeypatch, **release):
     c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://o")
     rd.set("api.up", 0)
     await c.post("/v1/alerts/webhook", json={"alerts": [{"status": "firing", "fingerprint": "f1",
-                 "labels": {"alertname": "ApiDown", "service": "api"}}]},
+                 "labels": {"alertname": "ApiDown", "service": "api"},
+                 "startsAt": "2027-01-15T08:00:00Z"}]},  # point 14: the alertmanager adapter needs the start time
                  headers={"Authorization": "Bearer hook-test-token"})
     r = await c.post("/v1/ops/rollback_api", json={"params": {}, "incident_id": "inc-p7",
                      "idempotency_key": "idem-p7-0001"}, headers=AGENT)
