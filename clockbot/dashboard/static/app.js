@@ -1126,6 +1126,15 @@
         out.verb = "RESET"; out.title = x.note || "Clockbot restarted while this incident was open."; break;
       case "anchor_failed":
         out.verb = "ERROR"; out.title = `Could not anchor the audit head in the ops API (HTTP ${x.http}).`; out.tone = "warn"; break;
+      case "handover_settle":
+        out.verb = "WAITING"; out.title = `No fix is met: waiting up to ${x.wait_s} s for sibling alerts before handing over.`; out.compact = true; break;
+      case "handover_settle_end": {
+        const joined = (x.joined || []).map((y) => y.alertname).filter(Boolean);
+        out.verb = "WAITING"; out.title = `Waited ${x.waited_s} s: ${x.why || ""}${joined.length ? ` (${joined.join(", ")})` : ""}.`; out.compact = true; break;
+      }
+      case "page_held_back":
+        out.verb = "NOT PAGED"; out.title = `No second page: on-call already has incident ${x.already_paged || "?"} for ${(x.services || []).join(", ") || "this service"}.`;
+        out.sub = x.window_s ? `repeat-page window ${x.window_s} s` : ""; out.tone = "warn"; break;
       // ---- LIVE mode (the model) ----
       case "model_call": {
         const p = { brain: "Model thinking", checker: "Checker model", escalation: "Escalated model" }[x.purpose] || `Model (${x.purpose || "?"})`;

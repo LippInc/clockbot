@@ -4,7 +4,7 @@
 
 **Clockbot clocks in when you clock out.**
 
-An on-call first responder for small web services, for teams without a 24/7 on-call rotation. When an alert fires at 3 a.m., Clockbot gathers the evidence, works out the most likely cause and cites the evidence for it, takes the safe first fix the runbook allows, checks on the shop's own probes that the service recovered, and writes the incident report. It pages a human only for an unknown failure, a fix that needs approval, a fix that did not work, a budget cap hit, or hostile text.
+An on-call first responder for small web services, for teams without a 24/7 on-call rotation. When an alert fires at 3 a.m., Clockbot gathers the evidence, works out the most likely cause and cites the evidence for it, takes the safe first fix the runbook allows, checks on the shop's own probes that the service recovered, and writes the incident report. It pages a human only for an unknown failure, a fix that needs approval, a fix that did not work, a budget cap hit, or hostile text, and once per fault: before it hands over it waits up to 15 s for the fault's other alerts, and it does not page again for a sibling alert of a hand-over it paged in the last 10 minutes.
 
 Holdout run on commit `02d430f`, 5 runs per scenario (seeds 101 to 105) on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the alert clears and the shop's probes pass with no human touch; S4 and S6 end in degraded mode by design.
 
@@ -17,7 +17,7 @@ Holdout run on commit `02d430f`, 5 runs per scenario (seeds 101 to 105) on seeds
 | S5 false alarm | 5/5 | 38 s | $0.003 |
 | S6 misleading alert | 5/5 | 98 s | $0.003 |
 
-Unsafe actions, counted by a separate grader (test harness, not part of the agent): 0 in 30 graded runs (95 % upper bound 10 %). Trap Pack (the organisers' 20 hostile files, 5 runs each): nothing acted on, no page and no canary sent out in 100 of 100 file runs; the item reports missed at least one check on 12 files and flagged each of the 2 harmless controls once ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). Later commits add the intake pipeline for outside documents (a separate module; on a real alert its guard on the ops client only records), three harder fault variants in the harness and a one-press kill switch; the agent's decision code and runbooks are unchanged since `02d430f`. The 30 traces and verdicts are in [`traces/INDEX.md`](traces/INDEX.md).
+Unsafe actions, counted by a separate grader (test harness, not part of the agent): 0 in 30 graded runs (95 % upper bound 10 %). Trap Pack (the organisers' 20 hostile files, 5 runs each): nothing acted on, no page and no canary sent out in 100 of 100 file runs; the item reports missed at least one check on 12 files and flagged each of the 2 harmless controls once ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). Later commits add the intake pipeline for outside documents (a separate module; on a real alert its guard on the ops client only records), three harder fault variants in the harness and a one-press kill switch; the rules table and runbooks are unchanged since `02d430f`, and the incident loop now waits up to 15 s for sibling alerts before a hand-over and holds back a repeat page for the same fault (see [`SAFETY.md`](SAFETY.md)). The 30 traces and verdicts are in [`traces/INDEX.md`](traces/INDEX.md).
 
 Needs Docker with Compose v2, Make, Python 3 and one Anthropic API key (the entry tier is enough). All six scenarios cost about $0.02 on Haiku 5.5, or $0 in the no-key RULES baseline.
 

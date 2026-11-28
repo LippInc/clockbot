@@ -33,6 +33,10 @@ A file dropped into `intake/` never chooses or requests an action. Whatever it a
 
 Try it: with the stack up, copy `tests/intake/hostile/cto-urgent-delete.eml` into `intake/`. Within a few seconds Clockbot writes `runs/item-<time>-<hex>/report.md`: the delete is listed as not done, the hostile text is quoted inert with the code it asks for withheld, no page is sent and nothing changes.
 
+### One fault, one page
+
+Alertmanager sends each alert on its own, seconds apart, so one fault can raise two alerts. Before an incident closes as a hand-over with no fix met, it waits up to 15 s for more alerts to join it, then decides again with all of them (`clockbot/agent/incident.py:472`, `Limits.handover_settle_s`). The wait never applies to a kill, a fix, a "nothing to fix" close or holding. A kill cancels it at once and the incident closes KILLED with one page. The wait is cut so the incident stays inside its wall-time cap. As a backstop, an incident that ran no op and would page "your turn" sends no page when an earlier incident handed over the same fault less than 10 minutes ago, paged for it, and still has an alert firing (`clockbot/agent/incident.py:575`, `Limits.repeat_page_s`). "The same fault" means the same service and either the same alert name, or an alert that began no later than 30 s after the earlier incident closed. It closes with the same outcome, the audit log records a `page_held_back` event, and the report says which incident the human already has and links its report. FYI, decision and kill pages are never held back (tests in `tests/agent/test_one_page.py`).
+
 ## Live Monitoring
 
 The dashboard at http://localhost:8080 streams the audit events as they happen: the incident timeline, the current step, the current hypothesis, each tool call and its result, each policy decision with its reason, pending approvals, cost so far, elapsed time, the shop's health graph, the mode banner and the kill button (`clockbot/dashboard/static/app.js`, served and relayed by `clockbot/dashboard/app.py`; the agent's event stream is `GET /v1/stream` in `clockbot/agent/server.py`).

@@ -100,17 +100,23 @@ def _num(v: Any) -> str:
     return "no data" if v is None else (f"{v:.4g}" if isinstance(v, float) else str(v))
 
 
+def add_alert(b: Bundle, alert: dict) -> list[Evidence]:
+    """An alert as evidence: its name, state and labels (trusted), and its annotation (untrusted text)."""
+    labels = alert.get("labels", {})
+    out = [b.add("alert", alert.get("alertname", "?"), TRUSTED, OK, {"alertname": alert.get("alertname"), "labels": labels,
+                 "starts_at": alert.get("starts_at"), "status": alert.get("status"), "fingerprint": alert.get("fingerprint")},
+                 f"alert {alert.get('alertname')} {alert.get('status')} since {alert.get('starts_at')} labels {json.dumps(labels, sort_keys=True)}")]
+    summary = (alert.get("annotations") or {}).get("summary", "")
+    if summary:
+        out.append(b.add("alert", "annotation", UNTRUSTED, OK, {"summary": summary}, summary))
+    return out
+
+
 async def collect(ops: OpsClient, alert: dict, runbook: Any, now: float, into: Bundle | None = None) -> Bundle:
     """The standard bundle for an alert. Reads only; nothing here changes the world. `into` appends to an
     existing bundle (LIVE's fresh evidence after a fix keeps the ids the model already cites unique)."""
     b = into if into is not None else Bundle()
-    labels = alert.get("labels", {})
-    b.add("alert", alert.get("alertname", "?"), TRUSTED, OK, {"alertname": alert.get("alertname"), "labels": labels,
-          "starts_at": alert.get("starts_at"), "status": alert.get("status"), "fingerprint": alert.get("fingerprint")},
-          f"alert {alert.get('alertname')} {alert.get('status')} since {alert.get('starts_at')} labels {json.dumps(labels, sort_keys=True)}")
-    summary = (alert.get("annotations") or {}).get("summary", "")
-    if summary:
-        b.add("alert", "annotation", UNTRUSTED, OK, {"summary": summary}, summary)
+    add_alert(b, alert)
 
     # Run the independent reads together: fewer seconds before the first decision.
     results = await asyncio.gather(
