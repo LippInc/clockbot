@@ -391,7 +391,7 @@ def test_error_text_lists_each_reason_as_path_line_message(tmp_path):
     with pytest.raises(ProfileError) as e:
         load(write(tmp_path, plus("surprise: 1")))
     assert str(e.value) == "surprise line 8: unknown top-level key `surprise`; the keys are version, app, services, " \
-                           "impact, readings, alerts, actions, runbooks, page, prometheus"
+                           "impact, readings, alerts, actions, runbooks, runbook_fallback, page, prometheus"
 
 
 def test_a_reading_with_a_failed_service_does_not_pile_on(tmp_path):
@@ -1079,7 +1079,7 @@ def test_each_kind_loads_with_its_defaults(tmp_path):
     b = one(tmp_path, "{id: b, kind: builtin}")
     assert (b.kind, b.rules, b.resolve_after_s) == ("builtin", "on", 900) and not hasattr(b, "secret_env")
     a = one(tmp_path, "{id: a, kind: alertmanager, secret_env: AM_TOKEN}")
-    assert (a.service_label, a.resolve_after_s, a.secret_env) == ("service", 900, "AM_TOKEN")
+    assert (a.service_label, a.resolve_after_s, a.secret_env) == ("service", 15300, "AM_TOKEN")
     g = one(tmp_path, "{id: g, kind: grafana, secret_env: G_SECRET, auth: signature}")
     assert (g.auth, g.service_label, g.signature_header, g.timestamp_header, g.max_skew_s) == \
         ("signature", "service", "X-Grafana-Alerting-Signature", None, 300)

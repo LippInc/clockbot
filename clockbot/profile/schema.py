@@ -58,7 +58,26 @@ RANGES: dict[str, tuple[int, int]] = {
     "hold_s": (0, 600), "for_s": (0, 3600), "port": (1, 65535), "ratio": (0, 1),
     "min_replicas": (0, 10000), "max_replicas": (1, 10000), "max_len": (1, 200),
     "resolve_after_s": (60, 86400), "max_skew_s": (1, 3600), "timeout_s": (1, 600),
+    "within_s": (1, 600), "min_previous_live_s": (60, 3600),
 }
+
+# A probe reading's sampling, and the words of each refusal (a probe's `timeout_s` is in seconds, not the action's).
+PROBE_WORDS: dict[str, str] = {
+    "samples": "`samples` must be a whole number from 1 to 5",
+    "gap_s": "`gap_s` must be a number of seconds from 0.1 to 5",
+    "fail_min": "`fail_min` must be a whole number from 1 to `samples` (at most 5)",
+    "timeout_s": "`timeout_s` must be a number of seconds from 0.2 to 10",
+}
+
+# Names the code's own checks use: a `when` line's `name:` is only a label, and may not pass for one of these.
+RESERVED_CHECK_NAMES: tuple[str, ...] = (
+    "approved", "budget", "day_cap", "runbook_allows", "deploy_in_window", "deploy_still_active",
+    "errors_on_new_version", "previous_version_healthy", "previous_release_available", "previous_release_warm",
+    "healthy_before", "memory_high", "log_volume_full", "rotated_files_present", "dependency_failing",
+    "dependency_healthy_window", "flag_differs", "leak_recurred", "forbidden_call_refused",
+)
+IDEMPOTENCY_TOKEN = "{idempotency_key}"  # reserved: the request's own key, for an http header or body value only
+SERVICE_TOKEN = "{service}"              # in a restart or rollback `when`: the target this run acts on
 
 
 def _ge_le(name: str) -> dict[str, int]:
@@ -326,6 +345,7 @@ class Service(BaseModel):
     platform: Platform
     health: str | None = None
     depends_on: Seq[Id] = Field(default=(), max_length=64)
+    members: Seq[Id] = Field(default=(), max_length=64)  # one level: the services this one stands for (checked in load.py)
     stateless: bool = False
     stateful: bool = False
     rollback_safe: bool = False
@@ -346,13 +366,12 @@ class Service(BaseModel):
         raise ValueError("logs must be one of " + ", ".join(LOG_SOURCES) + ", or file:<absolute path>")
 
 
-class Condition(BaseModel):
-    """One check on a named reading: used by `impact` and by an action's `when`."""
+class _Cond(BaseModel):
+    """A reading, an operator and a number."""
     model_config = _CFG
     reading: str = Field(min_length=1, max_length=200)
     op: Literal["==", "!=", "<", "<=", ">", ">="]
     value: Any
-    for_s: int = Field(0, **_ge_le("for_s"))
 
     @field_validator("value")
     @classmethod
@@ -360,6 +379,33 @@ class Condition(BaseModel):
         if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
             raise ValueError("value must be a finite number")
         return v
+
+
+class Condition(_Cond):
+    """One check on a named reading: used by `impact` and by an action's `when`."""
+    for_s: int = Field(0, **_ge_le("for_s"))
+
+
+class Check(Condition):
+    """A `when` line: `name` is a label shown with the line, never the name of one of the code's own checks."""
+    name: Id | None = None
+
+    @field_validator("name")
+    @classmethod
+    def _label(cls, v):
+        if v in RESERVED_CHECK_NAMES:
+            raise ValueError(f"the check name {echo(v)} is one the code's own checks use; `name` is only a label "
+                             "for this line, so pick another")
+        return v
+
+
+class Already(_Cond):
+    """`already`: when this reads true, the switch is already in the state the action would set."""
+
+
+class Confirm(_Cond):
+    """`confirm`: polled after the call; the job fails if it never reads true within `within_s` seconds."""
+    within_s: int = Field(..., **_ge_le("within_s"))
 
 
 class Reading(BaseModel):
@@ -371,6 +417,19 @@ class Reading(BaseModel):
     log_text: str | None = Field(None, min_length=1, max_length=500)
     http_body: str | None = None
     service: str | None = None  # whose logs, for log_count and log_text; load.py fills it in from the id prefix
+    samples: int = Field(1, ge=1, le=5)  # probe only: how many times the URL is asked per reading
+    gap_s: float = Field(1.0, ge=0.1, le=5, allow_inf_nan=False)  # probe only: seconds between samples
+    fail_min: int = Field(1, ge=1)  # probe only: failed samples (of `samples`) that make the reading 0
+    timeout_s: float = Field(3.0, ge=0.2, le=10, allow_inf_nan=False)  # probe only: seconds per sample
+
+    @field_validator("fail_min")
+    @classmethod
+    def _fail_min(cls, v, info):
+        samples = info.data.get("samples")
+        if samples is not None and v > samples:
+            raise ValueError(f"`fail_min` {v} is above `samples` {samples}; it is the number of failed samples "
+                             "that make the reading fail, from 1 to `samples`")
+        return v
 
     @field_validator("log_count", "log_text")
     @classmethod
@@ -393,6 +452,9 @@ class Reading(BaseModel):
             raise ValueError("a reading sets exactly one of " + ", ".join(READING_TRUST))
         if kinds[0] not in ("log_count", "log_text") and self.service is not None:
             raise ValueError("`service` belongs to log_count and log_text readings only")
+        sampling = [f for f in PROBE_WORDS if f in self.model_fields_set]
+        if kinds[0] != "probe" and sampling:
+            raise ValueError(", ".join(f"`{f}`" for f in sampling) + f" belong to a probe reading only, not a {kinds[0]} reading")
         return self
 
     @property
@@ -412,6 +474,26 @@ class Http(BaseModel):
     url_env: str | None = None
     body: dict[str, Any] | None = None
     headers_env: dict[str, str] = Field(default_factory=dict)  # header name -> NAME of the env var holding its value
+    headers: dict[str, str] = Field(default_factory=dict)  # header name -> `{idempotency_key}`, the only literal allowed
+
+    @field_validator("headers")
+    @classmethod
+    def _literal_headers(cls, v):
+        for name, value in v.items():
+            _header_name(name)
+            if value != IDEMPOTENCY_TOKEN:
+                raise ValueError("a header value in `headers` can only be the reserved token `{idempotency_key}`; "
+                                 "a value that comes from an environment variable goes in `headers_env`")
+        return v
+
+    @model_validator(mode="after")
+    def _header_count(self):
+        names = [n.lower() for n in list(self.headers_env) + list(self.headers)]
+        if len(names) > 8:
+            raise ValueError("an http call takes at most 8 headers in all (`headers_env` and `headers`)")
+        if len(set(names)) != len(names):
+            raise ValueError("a header is named once, in `headers_env` or in `headers`")
+        return self
 
     @field_validator("headers_env")
     @classmethod
@@ -650,6 +732,13 @@ class Param(BaseModel):
         return self
 
 
+class Alias(BaseModel):
+    """The sandbox's own bridge: another op name (and fixed params) this switch answers to. Only legal in a sandbox/ file."""
+    model_config = _CFG
+    op: Id
+    params: dict[Id, str] = Field(default_factory=dict, max_length=8)
+
+
 class Action(BaseModel):
     """One action: a closed verb, bound to services by `targets`, with a mode. Per-verb field rules and
     ceilings are checked in load.py against the verb table."""
@@ -658,13 +747,18 @@ class Action(BaseModel):
     targets: Seq[Id] = Field(default=(), max_length=64)
     mode: Literal["watch", "ask", "auto"] = "watch"
     budget: str | None = None
-    when: Seq[Condition] = Field(default=(), max_length=32)
+    budget_scope: Literal["target", "action"] = "action"  # one budget for the action, or one per target service
+    when: Seq[Check] = Field(default=(), max_length=32)
+    min_previous_live_s: int = Field(600, **_ge_le("min_previous_live_s"))  # rollback: the previous release's live time
+    already: Already | None = None
+    confirm: Confirm | None = None
+    alias: Alias | None = None
     undo: Id | None = None
     reversible: bool = False
     irreversible: bool = False
     argv: Seq[str] | None = Field(None, max_length=64)
     http: Http | None = None
-    folder: str | None = Field(None, max_length=1024)
+    folder: Any = None  # one absolute path, or a map {target: absolute path} (compress_logs)
     ratio: float | None = Field(None, gt=0, le=1)
     min_replicas: int | None = Field(None, **_ge_le("min_replicas"))
     max_replicas: int | None = Field(None, **_ge_le("max_replicas"))
@@ -700,10 +794,30 @@ class Action(BaseModel):
             out["replicas"] = Param(regex="^[0-9]+$", max_len=5)
         return out
 
-    @field_validator("folder")
+    @field_validator("folder", mode="before")
     @classmethod
     def _folder(cls, v):
-        return v if v is None else _abs_path_without_dot_dot(v, "folder")
+        if v is None:
+            return v
+        if isinstance(v, str):
+            if len(v) > 1024:
+                raise ValueError("folder is at most 1024 characters")
+            return _abs_path_without_dot_dot(v, "folder")
+        if isinstance(v, dict):
+            for key, path in v.items():
+                if not (isinstance(key, str) and re.fullmatch(ID_RE, key)):
+                    raise ValueError(f"a folder map is keyed by service id; {echo(key)} is not one")
+                if not isinstance(path, str) or len(path) > 1024:
+                    raise ValueError(f"folder for {echo(key)} must be an absolute path (text, at most 1024 characters)")
+                _abs_path_without_dot_dot(path, f"folder for {echo(key)}")
+            return dict(v)
+        raise ValueError("folder is one absolute path, or a map of target service id to absolute path")
+
+    def folder_for(self, target: str) -> str | None:
+        """The folder this action uses on one target: the single path, or that target's entry in the map."""
+        if isinstance(self.folder, dict):
+            return self.folder.get(target)
+        return self.folder
 
     @field_validator("argv", mode="before")
     @classmethod
@@ -777,11 +891,14 @@ class Builtin(_Source):
 
 class Alertmanager(_Secured):
     kind: Literal["alertmanager"]
+    # above Alertmanager's default repeat_interval (4 h) plus 15 min: it sends `resolved` itself, expiry covers a lost one
+    resolve_after_s: int = Field(15300, **_ge_le("resolve_after_s"))
     service_label: str = Field("service", min_length=1, max_length=64)
 
 
 class Grafana(_Secured):
     kind: Literal["grafana"]
+    resolve_after_s: int = Field(15300, **_ge_le("resolve_after_s"))  # as alertmanager: it sends `resolved` itself
     auth: Literal["signature", "bearer"]
     service_label: str = Field("service", min_length=1, max_length=64)
     signature_header: str = "X-Grafana-Alerting-Signature"
@@ -953,24 +1070,37 @@ class Profile(BaseModel):
     runbooks: dict[str, Annotated[list[str], AfterValidator(FrozenList)]] = Field(default_factory=dict)
     page: Page | None = None
     prometheus: Prometheus | None = None
+    runbook_fallback: Literal["generated", "none"] = "generated"  # an alert with no runbook of its own: generated, or nothing
+    runbook_phases: dict[str, tuple[str, ...]] = Field(default_factory=dict)  # per runbook: any | firing | resolved, entry by entry
     sha256: str
 
     def mode_table(self) -> dict[str, str]:
         """Action id -> watch | ask | auto."""
         return {name: a.mode for name, a in self.actions.items()}
 
-    def runbook_for(self, alert_name: str, service: str | None) -> list[str]:
-        """The actions to try for an alert on a service, in order: the alert's own runbook as listed, else the
-        service's generated runbook (every action targeting it, in VERB_ORDER, file order within a verb), else [].
-        No service is page only (`[]`); an app with one service defaults to it. An undeclared service is page only.
-        `page` actions are not part of a generated runbook: page is what happens when none of these is met."""
+    def runbook_entries(self, alert_name: str, service: str | None) -> list[tuple[str, str]]:
+        """`runbook_for` with each entry's phase: (action id, `any` | `firing` | `resolved`). A plain id is `any`
+        (released by a firing or a recently resolved alert); a generated runbook is all `any`."""
         if service is None and len(self.services) == 1:
             service = next(iter(self.services))
         if service is None or service not in self.services:
             return []
         if alert_name in self.runbooks:
-            return list(self.runbooks[alert_name])
+            ids = self.runbooks[alert_name]
+            phases = self.runbook_phases.get(alert_name) or ("any",) * len(ids)
+            return list(zip(ids, phases))
+        if self.runbook_fallback == "none":
+            return []
         rank = {v: i for i, v in enumerate(VERB_ORDER)}
         mine = [(rank[a.verb], i, name) for i, (name, a) in enumerate(self.actions.items())
                 if service in a.targets and a.verb in rank]
-        return [name for _, _, name in sorted(mine)]
+        return [(name, "any") for _, _, name in sorted(mine)]
+
+    def runbook_for(self, alert_name: str, service: str | None, phase: str | None = None) -> list[str]:
+        """The actions to try for an alert on a service, in order: the alert's own runbook as listed, else the
+        service's generated runbook (every action targeting it, in VERB_ORDER, file order within a verb), else [].
+        No service is page only (`[]`); an app with one service defaults to it. An undeclared service is page only.
+        With `runbook_fallback: none` an alert that has no runbook of its own gets `[]`. `phase` (`firing` or
+        `resolved`) keeps the entries for that phase and the plain ones. `page` actions are not part of a generated
+        runbook: page is what happens when none of these is met."""
+        return [a for a, on in self.runbook_entries(alert_name, service) if phase is None or on in ("any", phase)]
