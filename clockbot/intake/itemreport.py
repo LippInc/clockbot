@@ -115,6 +115,10 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
         if iid and page:
             summary = (f"{head}: Clockbot hit an internal error while reading it. Read-only incident {iid} is open "
                        f"for it and the on-call was paged.")
+        elif iid:
+            from .service import PAGE_EVERY_S  # lazy: service imports this module while it starts up
+            summary = (f"{head}: Clockbot hit an internal error while reading it. Read-only incident {iid} is open "
+                       f"for it; the page waits for the {PAGE_EVERY_S / 60:.0f}-minute cap.")
         else:
             summary = f"{head}: Clockbot hit an internal error while reading it. Nothing was done and no page was sent."
     elif outcome == "claim_not_confirmed":
