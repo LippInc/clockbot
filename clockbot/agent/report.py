@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .rules import cause_for, op_key
+from .cause import cause_for
 
 RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTION", "HANDOVER", "KILLED"
 WAITING = "WAITING"  # a held op waits for a human's approval; still open, the page asks for the decision
@@ -33,13 +33,8 @@ NEED_NOTHING = "What I need from you: nothing, this is for your information."
 NEED_TURN = "What I need from you: your turn."
 NEED_DECISION = "What I need from you: a decision."
 
-# The standard evidence bundle, by source. A source missing here was never read; the report says so.
-STANDARD_SOURCES = ("alert", "flags", "containers", "ledger", "disk", "oplog", "metrics", "logs", "runbook")
-
-# Trusted source kinds, for the strength label: two slices of one kind count once.
-SOURCE_KIND = {"prometheus": "metrics", "platform ledger": "ledger", "platform": "platform", "probe": "probes",
-               "prometheus+probe": "metrics+probes", "disk": "disk", "ops job log": "job log",
-               "alertmanager+runbooks": "runbooks", "alertmanager": "alerts"}
+# The checks that are gates, not evidence about the fault: they never count toward a strength label.
+GATE_CHECKS = ("runbook_allows", "budget", "day_cap", "approved")
 
 # Clock times in the model's own prose are removed (times come from the audit log); durations and quoted
 # evidence are left alone. The citation check has already run on the raw text by the time this applies.
@@ -70,39 +65,45 @@ MODEL_NOT_REACHED = {
     "bad_response": "The model could not be reached (the API sent a response Clockbot could not read)",
 }
 NEED_LOOK = ("What I need from you: please look at the alert. {model}, so the rules table ran this incident; it found "
-             "no fix it can make and customers are inside the SLO, but a fault it has no rule for looks the same to it.")
+             "no fix it can make and {quiet}, but a fault it has no rule for looks the same to it.")
+QUIET_IMPACT = "every impact line holds"
+QUIET_NO_IMPACT = "no reading it could take is outside its limit"
 
-# After a verified restart: what a restart does and does not do, in the report's top block. "Growing" is the ops
-# API's own line for a restart's precondition, and the repeat is what the rules table does on one (rules.PRIORITY,
-# NEEDS_EARLIER_RESTART; the ops API's leak_recurred check). Both numbers mirror clockbot/opsapi/config.py.
-MEMORY_GROWING_BYTES_PER_S = 50_000
-RESTARTS_PER_HOUR = 2
+# After a verified restart: what a restart does and does not do, in the report's top block. The leak note is written
+# only when the restarted service's own memory reading rose across the samples the bundle holds before the restart.
 RESTART_NOTE_FLAT = "A restart frees memory; if memory climbs again, the cause is still there."
 RESTART_NOTE_LEAK = (
-    "A restart frees memory; it does not fix a leak. Memory was growing at about {rate} before it, so it is likely "
-    "to climb again. If memory is high again within the hour, Clockbot switches the recommendations feature off and "
-    "may restart once more (at most {n} restarts per container per hour), then sends a page for your information; "
-    "it hands over to you only if memory does not recover. The leak needs an owner.")
-GROWTH_QUERY = "memory_growth_bytes_per_s"
+    "A restart frees memory; it does not fix a leak. {service} memory went from {first} to {last} before it, so it is "
+    "likely to climb again. The action's own budget is {budget}, so Clockbot may restart it again within that and no "
+    "more.{next} The leak needs an owner.")
+MEMORY_RISE = 0.05          # a rise of this much (a ratio, 0 to 1) between the first and the last sample is "rising"
+ALLOW_CMD = re.compile(r"python tools/setup\.py allow [A-Za-z0-9_.:-]{1,64}(?: [a-z]{1,10})?")
+SERVICE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,64}")
+BUDGET_WORDS = {"h": "hour", "day": "day"}
 
 
 def strip_clock_times(text: str) -> str:
     return " ".join(CLOCK_TIME.sub("", text or "").split())
 
 
-OP_WORDS = {
-    "switch_back": "switch traffic back to the previous version",
-    "restart_service": "restart {service}",
-    "compress_logs": "compress the rotated logs of {service}",
-    "set_flag": "set {name} to {value}",
-}
+def _action(view, op: str) -> dict:
+    return (getattr(view, "actions", None) or {}).get(op) or {}
 
 
-def op_words(op: str, params: dict) -> str:
-    try:
-        return OP_WORDS.get(op, op).format(**params)
-    except (KeyError, IndexError):
-        return op
+def op_words(op: str, params: dict, view=None) -> str:
+    """An action in words: the view's own (from its verb), else the id and its target. Never a table of ids."""
+    params = params or {}
+    if view is not None:
+        try:
+            return view.words(op, params)
+        except Exception:
+            pass
+    return f"{op} {params['service']}" if params.get("service") else str(op)
+
+
+def _sid(value) -> str | None:
+    """An alert's service as it may be written on a page: an id-shaped word, else nothing."""
+    return value if isinstance(value, str) and SERVICE_ID.fullmatch(value) else None
 
 
 def clock_time(ts: float | None) -> str:
@@ -112,16 +113,18 @@ def clock_time(ts: float | None) -> str:
 
 
 def strength(checks: list[dict]) -> str:
-    kinds = set()
+    """From the kinds of the readings the checks read (`source_kind`): two slices of one kind count once. A check
+    with no kind says only that it read something, which is one source at most."""
+    kinds, evidence = set(), False
     for c in checks:
-        if c.get("name") in ("runbook_allows", "budget", "day_cap", "approved"):
+        if c.get("name") in GATE_CHECKS:
             continue  # gates, not evidence about the fault
-        for part in SOURCE_KIND.get(c.get("source", ""), c.get("source", "")).split("+"):
-            if part:
-                kinds.add(part)
+        evidence = True
+        if c.get("source_kind"):
+            kinds.add(str(c["source_kind"]))
     if len(kinds) >= 2:
         return CONFIRMED
-    if len(kinds) == 1:
+    if kinds or evidence:
         return ONE_SOURCE
     return UNVERIFIED
 
@@ -220,72 +223,142 @@ def _failing(checks: list[dict]) -> list[dict]:
     return [c for c in checks if c.get("state") != "met" and c.get("name") not in ("budget", "day_cap")]
 
 
-def _color_reading(text: str, color: str) -> float | None:
-    """One color's value in a metric item's text ("q: blue=1.407e+06, green=3824; notes"), or None."""
-    head = str(text or "").split(";", 1)[0]
-    m = re.search(rf"\b{re.escape(color)}=(-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?![\w.])", head)
-    return float(m.group(1)) if m else None
+def _line_value(text: str) -> tuple[str, float] | None:
+    """('<reading id>', value) from an evidence line "<reading id> <value>", or None."""
+    parts = str(text or "").split()
+    if len(parts) < 2:
+        return None
+    try:
+        return parts[0], float(parts[1])
+    except ValueError:
+        return None
 
 
-def _growth_before_restart(events: list[dict], service: str) -> float | None:
-    """The last trusted memory growth reading of the restarted container taken before its restart (the collector's
-    bundle, or a read tool's item), or None when there is none."""
-    color = service.removeprefix("shop-")
-    value = None
-    for ev in events:
-        d = ev["data"]
-        if (ev["type"] == "op_result" and d.get("op") == "restart_service" and d.get("status") == "done"
-                and (d.get("params") or {}).get("service") == service):
-            return value
+def _samples(events: list[dict], until: int | None = None) -> list[tuple[int, str, float]]:
+    """(event index, reading id, value) for every numeric line of a per-service evidence item, in order. `until`
+    keeps the events before that index."""
+    out = []
+    for n, ev in enumerate(events):
+        if until is not None and n >= until:
+            break
         if ev["type"] != "evidence":
             continue
-        for i in d.get("items", []):
-            if (i.get("source") == "metrics" and str(i.get("title", "")).split(" ")[0] == GROWTH_QUERY
-                    and i.get("status") == "ok" and i.get("trust") == "TRUSTED"):
-                v = _color_reading(i.get("text", ""), color)
-                value = v if v is not None else value
-    return value
+        for item in ev["data"].get("items", []):
+            if item.get("status") not in (None, "ok") or item.get("trust") not in (None, "TRUSTED"):
+                continue
+            for ln in (item.get("data") or {}).get("lines", []) or []:
+                got = _line_value(ln.get("text") if isinstance(ln, dict) else "")
+                if got:
+                    out.append((n, got[0], got[1]))
+    return out
 
 
-def _rate(bytes_per_s: float) -> str:
-    return f"{bytes_per_s / 1e6:.1f} MB/s" if bytes_per_s >= 100_000 else f"{bytes_per_s / 1e3:.0f} KB/s"
+def _budget_words(budget: str | None) -> str:
+    m = re.fullmatch(r"(\d{1,3})/(h|day)", budget or "")
+    return f"{m.group(1)} per {BUDGET_WORDS[m.group(2)]} ({budget})" if m else "its limit"
 
 
-def restart_note(events: list[dict], done: list[dict], verified: bool) -> str:
-    """The code's line after a verified restart: a leak's words only when memory was growing before it."""
-    restarts = [a for a in done if a["op"] == "restart_service" and a["params"].get("service")]
+def restart_note(events: list[dict], done: list[dict], verified: bool, view=None, alerts=()) -> str:
+    """The code's line after a verified restart: a leak's words only when the restarted service's memory reading
+    rose across the samples the bundle holds from before the restart."""
+    restarts = []
+    for a in done:
+        act = _action(view, a["op"])
+        if act.get("verb") != "restart":
+            continue
+        service = (a.get("params") or {}).get("service") or (act.get("targets") or [None])[0]
+        if service:
+            restarts.append((a, service, act))
     if not restarts or not verified:
         return ""
-    feature_off = any(a["op"] == "set_flag" and (a["params"].get("name"), a["params"].get("value"))
-                      == ("recommendations", "off") for a in done)
-    growth = _growth_before_restart(events, restarts[0]["params"]["service"])
-    if feature_off or growth is None or growth <= MEMORY_GROWING_BYTES_PER_S:
-        return RESTART_NOTE_FLAT  # the leak's feature is already off, or no growth was read: no claim about a leak
-    return RESTART_NOTE_LEAK.format(rate=_rate(growth), n=RESTARTS_PER_HOUR)
+    a, service, act = restarts[0]
+    cut = next((n for n, ev in enumerate(events) if ev["type"] == "op_result" and ev["data"].get("op") == a["op"]
+                and ev["data"].get("status") == "done"), None)
+    seen = [v for _, name, v in _samples(events, cut) if name == f"{service}.memory_ratio"]
+    if len(seen) < 2 or seen[-1] - seen[0] < MEMORY_RISE:
+        return RESTART_NOTE_FLAT
+    later = ""
+    for alert in alerts:
+        ids = [x for x, _ in view.runbook_entries(alert["alertname"], alert.get("service") or service)] if view else []
+        if a["op"] in ids and ids.index(a["op"]) + 1 < len(ids):
+            later = f" The next step in the runbook for {alert['alertname']} is {ids[ids.index(a['op']) + 1]}."
+            break
+    return RESTART_NOTE_LEAK.format(service=service, first=f"{seen[0]:.0%}", last=f"{seen[-1]:.0%}",
+                                    budget=_budget_words(act.get("budget")), next=later)
 
 
-def build(incident_id: str, events: list[dict]) -> Report:
+def _shown(lines: list[dict], limit: int = 6) -> str:
+    parts = [f"{x.get('reading')} {x.get('actual'):g}" if isinstance(x.get("actual"), (int, float))
+             else f"{x.get('reading')} no data" for x in lines]
+    more = f", and {len(parts) - limit} more" if len(parts) > limit else ""
+    return ", ".join(parts[:limit]) + more
+
+
+def _impact_finding(imp: dict) -> tuple[str | None, str | None]:
+    """(finding, not-checked line) for one decision's impact reading."""
+    lines = imp.get("lines") or []
+    if imp.get("state") == "none":
+        return f"[{ONE_SOURCE}] every impact line holds: {_shown(lines)}", None
+    if imp.get("state") == "impact":
+        bad = [x for x in lines if x.get("ok") is False]
+        words = "; ".join(f"{x.get('reading')} is {x.get('actual'):g}, needs {x.get('op')} {x.get('value'):g}"
+                          if isinstance(x.get("actual"), (int, float)) and isinstance(x.get("value"), (int, float))
+                          else f"{x.get('reading')} is outside its limit" for x in bad[:6]) or "a line is outside its limit"
+        return f"[{ONE_SOURCE}] an impact line is outside its limit: {words}", None
+    return None, "impact: " + ("; ".join(imp.get("errors") or []) or "its readings gave no data")
+
+
+def _recovered_words(view, alerts: list[dict], impact_ok: bool) -> str:
+    if impact_ok:
+        return "every impact line holds again"
+    names = []
+    for a in alerts:
+        svc = a.get("service")
+        live = view.liveness_reading(svc, {}) if view is not None and svc else None
+        if live and live.endswith(".up"):
+            names.append(f"{svc} answers its health check again")
+        elif live:
+            names.append(f"{svc} is running again")
+    return " and ".join(dict.fromkeys(names)) or "every recovery line held"
+
+
+def build(incident_id: str, events: list[dict], view=None) -> Report:
     by_type: dict[str, list[dict]] = {}
     for ev in events:
         by_type.setdefault(ev["type"], []).append(ev)
     first = lambda t: (by_type.get(t) or [None])[0]  # noqa: E731
     opened = first("incident_opened")
-    alerts = []
+    alerts: list[str] = []           # the alert names, once each
+    alert_rows: list[dict] = []      # (name, service) once each: the title and the cause read these
     for ev in by_type.get("incident_opened", []) + by_type.get("alert_attached", []):
         for a in ev["data"].get("alerts", []):
-            if a.get("alertname") and a["alertname"] not in alerts:
-                alerts.append(a["alertname"])
+            name = a.get("alertname")
+            if not name:
+                continue
+            if name not in alerts:
+                alerts.append(name)
+            row = {"alertname": name, "service": _sid(a.get("service"))}
+            if row not in alert_rows:
+                alert_rows.append(row)
     closed = (by_type.get("outcome") or [None])[-1]
     outcome = closed["data"]["outcome"] if closed else HANDOVER
     reason = closed["data"].get("reason", "") if closed else "the incident stopped without an outcome"
 
     # ---- actions and their results ---------------------------------------------------------------------
     actions = []
+    refused = []   # watch mode: the ops API's own refusal, with the command that would allow the fix
     for ev in by_type.get("op_result", []):
         d = ev["data"]
+        words = d.get("words") if isinstance(d.get("words"), str) and d.get("words") else None
         actions.append({"op": d.get("op"), "params": d.get("params", {}), "status": d.get("status"),
-                        "at": clock_time(ev["ts"]), "words": op_words(d.get("op", ""), d.get("params", {}))})
+                        "at": clock_time(ev["ts"]), "words": words or op_words(d.get("op", ""), d.get("params", {}), view)})
+        if d.get("status") == "refused" and d.get("reason") == "mode_watch" and isinstance(d.get("allow_cmd"), str) \
+                and ALLOW_CMD.fullmatch(d["allow_cmd"]):
+            refused.append({"op": d.get("op"), "cmd": d["allow_cmd"], "words": actions[-1]["words"]})
     done = [a for a in actions if a["status"] == "done"]
+
+    def words_of(o: dict) -> str:
+        return op_words(o["op"], o.get("params", {}), view)
 
     # ---- findings: the preconditions that justified each fix ------------------------------------------
     findings, ruled_out, not_checked, held_back = [], [], [], []
@@ -294,7 +367,7 @@ def build(incident_id: str, events: list[dict]) -> Report:
     for ev in by_type.get("decision", []):
         d = ev["data"]
         for o in d.get("outcomes", []):
-            words = op_words(o["op"], o.get("params", {}))
+            words = words_of(o)
             if o["state"] == "met":
                 facts = [c["detail"] for c in o.get("checks", []) if c.get("name") not in ("budget", "day_cap")]
                 findings.append(f"[{strength(o.get('checks', []))}] {words}: " + "; ".join(facts))
@@ -306,7 +379,8 @@ def build(incident_id: str, events: list[dict]) -> Report:
                     held_back.append(f"{words}: not run; the evidence supports it, but {why}")
             elif o["state"] == "not_met":
                 bad = _failing(o.get("checks", []))
-                line = f"{words}: ruled out, " + "; ".join(f"{c['detail']} ({c.get('source') or 'ops API'})" for c in bad)
+                line = f"{words}: ruled out, " + "; ".join(
+                    f"{c['detail']} ({c.get('source_kind') or c.get('source') or 'ops API'})" for c in bad)
                 if words not in seen_rule_out:
                     seen_rule_out.add(words)
                     ruled_out.append(line)
@@ -315,31 +389,24 @@ def build(incident_id: str, events: list[dict]) -> Report:
                 not_checked.append(f"{words}: could not check ({why})")
         imp = d.get("impact")
         if imp:
-            if imp["state"] == "none":
-                findings.append(f"[ONE SOURCE] customers are fine: success ratio {imp['success_ratio']:.3f}, "
-                                f"checkout p95 {imp['checkout_p95_s']:.2f} s (client metrics)")
-            elif imp["state"] == "impact":
-                findings.append(f"[ONE SOURCE] customers are affected: success ratio {imp['success_ratio']:.3f}, "
-                                f"checkout p95 {imp['checkout_p95_s']:.2f} s (client metrics)")
-            else:
-                not_checked.append("customer impact: " + ("; ".join(imp.get("errors") or []) or "monitoring gave no data"))
+            found, missing = _impact_finding(imp)
+            if found:
+                findings.append(found)
+            if missing:
+                not_checked.append(missing)
 
-    # ---- not checked: walk the standard bundle -----------------------------------------------------------
+    # ---- not checked: what the bundle read and could not get -----------------------------------------------
     ev_items = []
     for ev in by_type.get("evidence", []):
         ev_items += ev["data"].get("items", [])
     if not by_type.get("evidence"):
         not_checked.append("the evidence bundle was never collected")
     else:
-        sources = {i.get("source") for i in ev_items}
-        for s in STANDARD_SOURCES:
-            if s not in sources:
-                not_checked.append(f"{s}: never read")
         for i in ev_items:
             if i.get("status") == "failed":
                 not_checked.append(f"{i['source']} {i['title']}: failed ({i.get('error') or 'no answer'})")
-            elif i.get("status") == "empty" and i.get("source") == "metrics":
-                not_checked.append(f"metric {i['title']}: no data")
+            elif i.get("status") == "empty" and i.get("source") in ("readings", "metrics"):
+                not_checked.append(f"{i['source']} {i['title']}: no data")
     for ev in by_type.get("cap_hit", []):
         not_checked.append(f"stopped early: {ev['data'].get('cap')} cap hit ({ev['data'].get('detail', '')})")
     verify_ev = (by_type.get("verify_result") or [None])[-1]
@@ -350,9 +417,9 @@ def build(incident_id: str, events: list[dict]) -> Report:
     if verify_ev:
         v = verify_ev["data"]
         reads = (v.get("last") or {}).get("reads", [])
-        shown = ", ".join(f"{r['query']} {r['value'] if r['value'] is not None else 'no data'}" for r in reads)
-        # Recovered always rests on two kinds (customer metrics and the shop's own probe); no data is unverified.
-        kinds = {"probes" if r["query"] == "active_liveness" else "metrics" for r in reads if r.get("value") is not None}
+        shown = ", ".join(f"{r.get('reading') or r.get('query')} {r['value'] if r.get('value') is not None else 'no data'}"
+                          for r in reads)
+        kinds = {str(r["kind"]) for r in reads if r.get("value") is not None and r.get("kind")}
         label = CONFIRMED if v["status"] == "RECOVERED" and len(kinds) >= 2 else ONE_SOURCE if kinds else UNVERIFIED
         findings.append(f"[{label}] recovery check: {v['status'].lower().replace('_', ' ')}, {v.get('reason')} ({shown})")
 
@@ -415,40 +482,64 @@ def build(incident_id: str, events: list[dict]) -> Report:
         model_lines.append(MODEL_PROBLEM.get(kind, f"The model was unavailable ({kind}). The rules table ran this incident."))
 
     # ---- the state now and what is needed --------------------------------------------------------------
-    title = " + ".join(alerts) or "Unknown alert"
-    flags_on = [a for a in done if a["op"] == "set_flag" and (a["params"].get("name"), a["params"].get("value"))
-                in (("degraded_mode", "on"), ("recommendations", "off"))]
-    off_again = [a for a in done if a["op"] == "set_flag" and a["params"].get("name") == "degraded_mode"
-                 and a["params"].get("value") == "off"]
+    names = [f"{r['alertname']} on {r['service']}" if r["service"] else r["alertname"] for r in alert_rows]
+    title = " + ".join(dict.fromkeys(names)) or "Unknown alert"
+    impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
+    impact_ok = bool(view is not None and getattr(view, "impact_lines", None) and impacts)
+    undo_of = {x: u for x, u in (view.holding_pairs() if view is not None else [])}
+    degrading = [a for a in done if _action(view, a["op"]).get("degrades")]
+    undone = {a["op"] for a in done}
+    still_on = [a for a in degrading if _action(view, a["op"]).get("undo") not in undone]
+    off_again = [a for a in degrading if _action(view, a["op"]).get("undo") in undone]
+    held = [a for a in done if a["op"] in undo_of]
     fixes = ", ".join(a["words"] for a in done)
+
+    def with_undo(on: list[dict]) -> str:
+        back = [u for u in (_action(view, a["op"]).get("undo") or undo_of.get(a["op"]) for a in on) if u]
+        return f"; {', '.join(dict.fromkeys(back))} switches it back" if back else ""
+
+    holding = (by_type.get("holding") or [None])[-1]
+    until = strip_clock_times(str((holding or {}).get("data", {}).get("until") or "")) if holding else ""
     if outcome == RESOLVED:
-        if flags_on and not off_again:
-            state_now = f"fixed but running with a safety switch on ({fixes})"
+        if still_on:
+            ids = ", ".join(dict.fromkeys(a["op"] for a in still_on))
+            state_now = f"fixed but running with {ids} on ({fixes}){with_undo(still_on)}"
             need, page_kind = NEED_NOTHING, "fyi"
         elif off_again:
-            state_now = f"fixed; the dependency is back and degraded mode is off again ({fixes})"
+            ids = ", ".join(dict.fromkeys(a["op"] for a in off_again))
+            state_now = f"fixed; {ids} is off again ({fixes})"
             need, page_kind = NEED_NOTHING, "fyi"
         else:
-            state_now = f"fixed ({fixes}); customers back inside the SLO"
+            state_now = f"fixed ({fixes}); {_recovered_words(view, alert_rows, impact_ok)}"
             need, page_kind = NEED_NOTHING, None
     elif outcome == HOLDING:
-        state_now = f"holding in degraded mode ({fixes}); orders are queued and charged when payments is back"
+        ids = ", ".join(dict.fromkeys(a["op"] for a in held))
+        state_now = (f"holding with {ids} on ({fixes}){with_undo(held)}" if held else f"holding ({fixes})") \
+            + (f" once {until}" if until else "")
         need, page_kind = NEED_NOTHING, "fyi"
     elif outcome == NO_ACTION and problems:
         kind = str(model.get("unavailable"))
-        state_now = f"no fix found and customers inside the SLO, but the model was not available to look further: {reason}"
+        quiet = QUIET_IMPACT if impact_ok and impacts[-1].get("state") == "none" else QUIET_NO_IMPACT
+        state_now = f"no fix found and {quiet}, but the model was not available to look further: {reason}"
         model_text = MODEL_NOT_REACHED.get(kind, f"The model could not be reached ({kind})")
-        need, page_kind = NEED_LOOK.format(model=model_text), "fyi"
+        need, page_kind = NEED_LOOK.format(model=model_text, quiet=quiet), "fyi"
     elif outcome == NO_ACTION:
         state_now = f"nothing to fix: {reason}"
         need, page_kind = NEED_NOTHING, None
     elif outcome == WAITING:
+        asked = (by_type.get("approval_requested") or [None])[-1]
+        which = f" Approving runs {asked['data'].get('op')}." if asked and asked["data"].get("op") else ""
         state_now = "still down, a fix is waiting for your approval" + (f" (done so far: {fixes})" if fixes else "")
-        need, page_kind = (f"{NEED_DECISION} {reason}. Yes runs it; no or no answer by the deadline leaves it "
+        need, page_kind = (f"{NEED_DECISION} {reason}.{which} Yes runs it; no or no answer by the deadline leaves it "
                            f"undone and hands the incident to you."), "decision"
     elif outcome == KILLED:
         state_now = f"stopped by the kill switch: {reason}"
         need, page_kind = f"{NEED_TURN} Clockbot stopped at a kill; the ops API is locked until a human unlocks it.", "your_turn"
+    elif refused:
+        r = refused[-1]
+        state_now = f"still down, handed over: {reason} (it would have run: {r['words']})"
+        need, page_kind = (f"{NEED_DECISION} {r['words']} is in watch mode, so Clockbot did nothing. To let it act, run: "
+                           f"{r['cmd']}"), "decision"
     else:
         state_now = f"still down, handed over: {reason}" + (f" (tried: {fixes})" if fixes else "")
         need, page_kind = f"{NEED_TURN} {reason}", "your_turn"
@@ -473,17 +564,17 @@ def build(incident_id: str, events: list[dict]) -> Report:
     # The repeat-page backstop (incident.py): the same hand-over outcome, no second "your turn" page, and a link
     # to the incident the human already has for this service.
     already_paged: dict = {}
-    held = (by_type.get("page_held_back") or [None])[-1]
-    if held and outcome == HANDOVER and page_kind == "your_turn":
-        hd = held["data"]
+    held_page = (by_type.get("page_held_back") or [None])[-1]
+    if held_page and outcome == HANDOVER and page_kind == "your_turn":
+        hd = held_page["data"]
         other = str(hd.get("already_paged"))
         already_paged = {"incident_id": other, "report": f"../{other}/report.md", "services": hd.get("services") or [],
                          "also": hd.get("also") or []}
         need, page_kind = f"{hd.get('need') or NEED_TURN} {reason}", None
     model_down_no_fix = outcome == NO_ACTION and bool(problems)
-    if held and model_down_no_fix and held["data"].get("kind") == "fyi":
+    if held_page and model_down_no_fix and held_page["data"].get("kind") == "fyi":
         # incident.py's limit: a page saying the model could not be reached went out a few minutes ago
-        hd = held["data"]
+        hd = held_page["data"]
         other = str(hd.get("already_paged"))
         already_paged = {"incident_id": other, "report": f"../{other}/report.md", "services": hd.get("services") or [],
                          "also": []}
@@ -492,28 +583,30 @@ def build(incident_id: str, events: list[dict]) -> Report:
         # Not for a hand-over held back: the first incident's page already carried the model problem (and the
         # report still says it).
         page_kind = "fyi"  # the fix may be clean, but a human must hear that the model could not serve
-    timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev) for ev in events
+    timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev, view) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
                                   "approval_decided", "proposal", "escalation", "checker", "model_unavailable",
                                   "handover_settle_end", "page_held_back", "basis_check", "alert_passed_on")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
-    impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
-    cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
-                      impacts[-1]["state"] if impacts else None)
-    note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"))
+    before_fix = next((n for n, ev in enumerate(events) if ev["type"] == "op_result"), None)
+    levels = {name: v for _, name, v in _samples(events, before_fix)}
+    cause = cause_for(view, alert_rows, [{"op": a["op"], "params": a["params"] or {}} for a in done], outcome,
+                      impacts[-1]["state"] if impacts else None,
+                      [ev["data"] for ev in by_type.get("decision", [])], levels)
+    note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"), view, alert_rows)
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
                   model_findings, already_paged, note, model_down_no_fix)
 
 
-def _summary(ev: dict) -> str:
+def _summary(ev: dict, view=None) -> str:
     d = ev["data"]
     t = ev["type"]
     if t == "decision":
         return f": {d.get('kind')} - {d.get('reason')}"
     if t == "op_result":
-        return f": {op_words(d.get('op', ''), d.get('params', {}))} -> {d.get('status')}"
+        return f": {d.get('words') or op_words(d.get('op', ''), d.get('params', {}), view)} -> {d.get('status')}"
     if t == "verify_result":
         return f": {d.get('status')} - {d.get('reason')}"
     if t == "outcome":
@@ -530,11 +623,11 @@ def _summary(ev: dict) -> str:
     if t == "killed":
         return f": by {d.get('by')} at step {d.get('step')}"
     if t == "approval_requested":
-        return f": {op_words(d.get('op', ''), d.get('params', {}))} ({d.get('approval_id')})"
+        return f": {d.get('words') or op_words(d.get('op', ''), d.get('params', {}), view)} ({d.get('approval_id')})"
     if t == "approval_decided":
         return f": {d.get('status')} by {d.get('by')}"
     if t == "proposal":
-        what = op_words(d.get("op") or "", d.get("params") or {}) if d.get("op") else d.get("kind")
+        what = op_words(d.get("op") or "", d.get("params") or {}, view) if d.get("op") else d.get("kind")
         return f": {what} ({'agrees with' if d.get('agrees_with_rules') else 'differs from'} the rules table)"
     if t == "escalation":
         return f": to {d.get('to')} on {'; '.join(d.get('signals') or [])}"
