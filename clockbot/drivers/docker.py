@@ -215,7 +215,8 @@ class DockerDriver:
         latest start is inside the window or cannot be read. A container that has no start time and RestartCount 0 never
         started: 0 starts. "Not known" lasts until the driver has watched the service for the whole window, or until the
         latest start is older than the window; a recreated container does not end it (the old container's unseen starts are
-        still inside the window)."""
+        still inside the window). A recreated container that is itself unseen at first sight restarts the watch (its own
+        unseen starts lie in the window before now); a clean one keeps the old deadline."""
         now = self.clock.now()
         h = self._history.setdefault((project, svc), _History())
         inside = started is not None and now - started <= STARTS_WINDOW_S
@@ -227,8 +228,8 @@ class DockerDriver:
             else:
                 once = count == 0 and created is not None and 0 <= started - created <= FIRST_START_GAP_S
                 unseen = inside and not once
-            if unseen and not h.unknown:
-                h.first_seen = now
+            if unseen:
+                h.first_seen = now   # this container's unseen starts are inside the window until now + the window
             h.unknown = h.unknown or unseen
             if inside:
                 h.events.append(started)

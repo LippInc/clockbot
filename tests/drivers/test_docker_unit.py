@@ -1071,8 +1071,11 @@ async def test_a_wait_that_gives_up_names_its_gets_and_how_many(env):
     steps = env.driver.steps("restart", "notes-web-1", {})
     token = CancelToken()
     await steps[0].fn(token)
+    gets_before = len([c for c in env.docker.calls if c == ("GET", "/containers/notes-web-1/json")])
     with pytest.raises(StepFailed, match=r"60 s after the restart.*GET /containers/notes-web-1/json x61"):
         await steps[1].fn(token)
+    gets = len([c for c in env.docker.calls if c == ("GET", "/containers/notes-web-1/json")]) - gets_before
+    assert gets == 61, "the number in the message is the number of GETs on the wire: one at 0 s, one after each of 60 sleeps"
 
 
 # ---- F7 ------------------------------------------------------------------------------------------------------------
@@ -1100,7 +1103,7 @@ async def test_a_read_that_dribbles_is_cut_at_the_limit_as_a_whole(slow):
 async def test_a_step_read_that_dribbles_is_cut_at_the_limit_as_a_whole(slow):
     loop = asyncio.get_running_loop()
     t0 = loop.time()
-    with pytest.raises(StepFailed, match=r"reading notes-web-1.*GET /containers/notes-web-1/json"):
+    with pytest.raises(StepFailed, match=r"reading notes-web-1: TotalTimeout \(GET /containers/notes-web-1/json\)"):
         await slow.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
     assert loop.time() - t0 < 1.5
 
@@ -1150,3 +1153,46 @@ def test_no_declared_pattern_can_match_the_probe_name_by_any_split_of_it():
         assert not container_name_re(project, service).fullmatch(UNDECLARED_NAME), (project, service)
     # and the same check bites: the numbered twin IS matched by one of those pairs, so a probe named like it would prove nothing
     assert any(container_name_re(p, s).fullmatch(UNDECLARED_NAME + "-0") for p, s in pairs)
+
+
+# ---- round 3: leads L104, L106, L419 -----------------------------------------------------------------------------------------
+async def test_a_recreate_into_a_container_that_is_itself_unseen_restarts_the_watch(env):
+    """L106: A is unseen at T0; B (a new id) is already crash-looping when first polled at T0+300. B's unseen starts lie in
+    the window before T0+300, so "not known" must outlast A's deadline T0+600 and end only when B's latest start (T0+298) is
+    older than the window (T0+899)."""
+    a = env.docker.add("notes-web-1", started_ago=3)
+    a["restart_count"] = 8
+    assert "starts_10m" not in await env.driver.state(env.web)                          # T0
+    env.clock.t += 300
+    env.docker.containers.clear()
+    b = env.docker.add("notes-web-1", started_ago=2, created_before_start=3600)         # a new id, crash-looped since its creation
+    b["restart_count"] = 5
+    assert "starts_10m" not in await env.driver.state(env.web)                          # T0+300: first sight of B
+    env.clock.t += 300                                                                  # T0+600: A's old deadline
+    assert "starts_10m" not in await env.driver.state(env.web), "B's unseen starts are still inside the window"
+    env.clock.t += 297                                                                  # T0+897: B's latest start (T0+298) is 599 s old
+    assert "starts_10m" not in await env.driver.state(env.web)
+    env.clock.t += 2                                                                    # T0+899: it is 601 s old, so every unseen start is older than the window
+    assert isinstance((await env.driver.state(env.web))["starts_10m"], int)
+
+
+async def test_a_recreate_into_a_clean_container_keeps_the_old_deadline(env):
+    """The other half of L106: a clean new container adds no unseen starts, so A's deadline (T0+600) is the right one."""
+    a = env.docker.add("notes-web-1", started_ago=3)
+    a["restart_count"] = 8
+    await env.driver.state(env.web)
+    env.clock.t += 300
+    env.docker.containers.clear()
+    env.docker.add("notes-web-1", started_ago=1)
+    assert "starts_10m" not in await env.driver.state(env.web)
+    env.clock.t += 300
+    assert isinstance((await env.driver.state(env.web))["starts_10m"], int)
+
+
+async def test_a_missing_restart_count_means_cannot_tell_even_for_a_start_at_creation(env):
+    """L104: with RestartCount missing the driver cannot tell a first start from a reset or an unread count. Not known."""
+    c = env.docker.add("notes-web-1", started_ago=30, created_before_start=0.5)
+    c["restart_count"] = None
+    assert "starts_10m" not in await env.driver.state(env.web)
+    c["restart_count"] = 0                                                             # the same container with its count: one start
+    assert (await DockerDriver("http://dockguard:2375", env.driver.http, env.clock).state(env.web))["starts_10m"] == 1
