@@ -349,6 +349,55 @@ if reach agent "http://opsapi:7000/health"; then pass "control: the agent reache
 if reach agent "http://web:80/"; then fail "the agent cannot reach nginx (web:80)" "it connected"; else pass "the agent cannot reach nginx (web:80)"; fi
 if reach agent "http://sockproxy:2375/_ping"; then fail "the agent cannot reach the proxy" "it connected"; else pass "the agent cannot reach the proxy"; fi
 if reach agent "https://example.com/"; then fail "the agent has no direct route out" "it connected"; else pass "the agent has no direct route out (example.com)"; fi
+# By IP, no proxy: Docker gives an internal bridge's gateway address to the host, so without inhibit_ipv4 the agent
+# reaches any host process that listens on all interfaces (sshd, a database, ...). A listener this script starts on
+# 0.0.0.0 stands in for one; the host must hold no address on opsnet or dockops, and the agent must not connect.
+GW_PORT="${LIVE_GW_PORT:-28199}"
+gw_info="$("$PYTHON" - "$CB_PROJECT" <<'PY'
+import ipaddress, json, subprocess, sys
+out = []
+for net in ("opsnet", "dockops"):
+    name = f"{sys.argv[1]}_{net}"
+    cfg = json.loads(subprocess.run(["docker", "network", "inspect", name, "--format", "{{json .IPAM.Config}}"],
+                                    capture_output=True, text=True).stdout or "[]") or []
+    v4 = [c for c in cfg if ":" not in c.get("Subnet", "")]
+    sub = ipaddress.ip_network(v4[0]["Subnet"]) if v4 else None
+    gw = v4[0].get("Gateway") if v4 and v4[0].get("Gateway") else (str(next(sub.hosts())) if sub else "")
+    out.append(f"{net} {sub} {gw}")
+print("\n".join(out))
+PY
+)"
+echo "$gw_info" | sed 's/^/     /'
+OPSNET_GW="$(echo "$gw_info" | awk '$1=="opsnet"{print $3}')"
+held=""
+while read -r net sub gw; do
+  [ -n "$sub" ] || continue
+  hit="$("$PYTHON" -c 'import ipaddress,subprocess,sys; n=ipaddress.ip_network(sys.argv[1]); print(" ".join(w.split("/")[0] for w in subprocess.run(["ip","-4","-o","addr","show"],capture_output=True,text=True).stdout.split() if "/" in w and w[0].isdigit() and ipaddress.ip_address(w.split("/")[0]) in n))' "$sub")"
+  [ -n "$hit" ] && held="$held $net:$hit"
+done <<<"$gw_info"
+[ -z "$held" ] && pass "the host holds no address on opsnet or dockops (inhibit_ipv4)" || fail "the host holds no address on the internal networks" "$held"
+"$PYTHON" -c 'import socket,sys,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind(("0.0.0.0", int(sys.argv[1]))); s.listen(5); s.settimeout(40)
+try:
+    s.accept()
+except Exception:
+    pass' "$GW_PORT" &
+LISTENER=$!
+sleep 1
+out="$(dc exec -T agent python - "$OPSNET_GW" "$GW_PORT" <<'PY' 2>&1
+import socket, sys
+for port in (int(sys.argv[2]), 22):
+    s = socket.socket(); s.settimeout(4)
+    try:
+        s.connect((sys.argv[1], port)); print(f"{port}:CONNECTED", end=" ")
+    except Exception as e:
+        print(f"{port}:{type(e).__name__}", end=" ")
+    finally:
+        s.close()
+PY
+)"
+kill "$LISTENER" 2>/dev/null; wait "$LISTENER" 2>/dev/null
+case "$out" in *CONNECTED*) fail "the agent cannot reach the host through the opsnet gateway address $OPSNET_GW" "$out";;
+  *) pass "the agent cannot reach the host through the opsnet gateway address $OPSNET_GW by IP ($out)";; esac
 if reach opsapi "http://web:80/"; then pass "control: the ops API reaches nginx on the app network"; else fail "control: the ops API reaches nginx on the app network"; fi
 out="$(dc exec -T agent python -c 'import os; print(sorted(k for k in os.environ if any(w in k for w in ("TOKEN","PLATFORM","HARNESS","APPROVAL","VERCEL","DOCKER"))))' 2>&1)"
 [ "$out" = "[]" ] && pass "the agent's environment holds no approval, webhook, platform or Docker variable" || fail "the agent's environment holds no token" "$out"

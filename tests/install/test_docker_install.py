@@ -12,6 +12,8 @@ must be caught (the same approach as tests/test_compose_isolation.py, which guar
 6 published ports bind 127.0.0.1.
 7 no sandbox service or path.
 8 `docker compose config` fails naming APP_NETWORK when it is unset, and passes when it is set.
+11 (MED-2) opsnet and dockops are internal and the host holds no address on them (inhibit_ipv4), so no container on
+  them reaches a host process through the bridge's gateway address.
 10 (MED-1) the ops API sets CLOCKBOT_OPS_TRUSTED_ALIAS to an alias it has on opsnet alone, so a request from the app
   network gets /health and alert intake only (clockbot/opsapi/origin.py, tests/install/test_origin.py).
 """
@@ -73,6 +75,10 @@ def _strings(node):
             yield from _strings(v)
     elif node is not None:
         yield str(node)
+
+
+def inhibits_ipv4(net) -> bool:
+    return str(((net or {}).get("driver_opts") or {}).get("com.docker.network.bridge.inhibit_ipv4")).lower() == "true"
 
 
 def install_problems(compose) -> list[str]:
@@ -199,6 +205,12 @@ def install_problems(compose) -> list[str]:
         if (services.get(n) or {}).get("env_file"):
             out.append(f"{n} reads an env_file")
 
+    # 11 (MED-2): no gateway address of the host on the internal networks
+    for net in (OPS, DOCKOPS):
+        if not inhibits_ipv4(networks.get(net)):
+            out.append(f"{net} gives the host a gateway address (driver_opts com.docker.network.bridge.inhibit_ipv4 "
+                       f"is not \"true\")")
+
     # 10 (MED-1): the ops API knows which of its addresses is on opsnet, by an alias that exists there only
     ops = services.get("opsapi") or {}
     alias = str((ops.get("environment") or {}).get("CLOCKBOT_OPS_TRUSTED_ALIAS") or "")
@@ -302,6 +314,10 @@ def test_planted_breaks_are_caught():
         "agent writable": lambda c: s(c)["agent"].update({"read_only": False}),
         "agent host net": lambda c: s(c)["agent"].update({"network_mode": "host"}),
         "dashboard gets the agent key": lambda c: s(c)["dashboard"]["environment"].update({"AGENT_KEY": "x"}),
+        # 11
+        "opsnet gives the host a gateway": lambda c: c["networks"]["opsnet"].pop("driver_opts"),
+        "dockops gives the host a gateway": lambda c: c["networks"]["dockops"].update(
+            {"driver_opts": {"com.docker.network.bridge.inhibit_ipv4": "false"}}),
         # 10
         "no trusted alias": lambda c: s(c)["opsapi"]["environment"].pop("CLOCKBOT_OPS_TRUSTED_ALIAS"),
         "trusted alias on the app network": lambda c: s(c)["opsapi"]["networks"].update(

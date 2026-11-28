@@ -168,8 +168,10 @@ networks:
     name: "${APP_NETWORK:?set APP_NETWORK to your app's Compose network, e.g. myapp_default}"
   front: {}
   egressnet: {}
-  opsnet: {internal: true}
-  dockops: {internal: true}
+  # internal, and the host holds no address on them (inhibit_ipv4): otherwise Docker gives the bridge's gateway
+  # address to the host, and the agent could reach any host process that listens on all interfaces
+  opsnet: {internal: true, driver_opts: {com.docker.network.bridge.inhibit_ipv4: "true"}}
+  dockops: {internal: true, driver_opts: {com.docker.network.bridge.inhibit_ipv4: "true"}}
 
 volumes:
   rules: {}
