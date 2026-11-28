@@ -97,14 +97,16 @@ def retry_wait(r: httpx.Response) -> float:
 class Raw:
     """The script's own calls (create, list, delete, deploy); the driver is tested through its own client."""
 
-    def __init__(self, key: str):
+    def __init__(self, key: str, transport: httpx.AsyncBaseTransport | None = None):
         self.h = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
-        self.c = httpx.AsyncClient(timeout=30)
+        self.c = httpx.AsyncClient(timeout=30, transport=transport)
 
     async def call(self, method: str, path: str, **kw) -> httpx.Response:
         for _ in range(2):
             r = await self.c.request(method, BASE + path, headers=self.h, **kw)
-            if r.status_code == 429 or r.status_code >= 500:
+            # a POST answered 5xx is never retried (the platform may have acted: a second create would leave a
+            # second service); a 429 means it did not act, so that one is retried for every method
+            if r.status_code == 429 or (r.status_code >= 500 and method != "POST"):
                 await asyncio.sleep(retry_wait(r))
                 continue
             break
@@ -187,9 +189,9 @@ async def wait_deploy_live(raw: Raw, sid: str, deploy_id: str, limit_s: float = 
     return f"not live within {limit_s:.0f} s (last {status})"
 
 
-async def main(env_path: str) -> int:
+async def main(env_path: str, transport: httpx.AsyncBaseTransport | None = None) -> int:
     key = read_key(env_path)
-    raw = Raw(key)
+    raw = Raw(key, transport)
     created: str | None = None
     deleted = False
     report: dict = {}
@@ -210,15 +212,25 @@ async def main(env_path: str) -> int:
         body = {"type": "web_service", "name": NAME, "ownerId": owner, "autoDeployTrigger": "off",
                 "image": {"ownerId": owner, "imagePath": V1[0]},
                 "serviceDetails": {"runtime": "image", "plan": "free", "region": "oregon", "numInstances": 1}}
-        r = await raw.call("POST", "/services", json=body)
+        attempted = True           # from here on a service of this name may exist, so the cleanup looks for it
+        try:
+            r = await raw.call("POST", "/services", json=body)
+        except httpx.HTTPError as exc:
+            say(f"the create request failed ({type(exc).__name__}); it may have gone through: check the workspace "
+                f"by hand for {NAME}")
+            return 4
         if r.status_code == 402:
             say("creating the free service needs payment information (HTTP 402): stopped, nothing created")
             report["live"] = "blocked: 402 payment required"
             return 3
+        if r.status_code >= 500:
+            say(f"create answered HTTP {r.status_code}; Render may have created it anyway: check the workspace "
+                f"by hand for {NAME}")
+            return 4
         if r.status_code not in (200, 201):
             say(f"create answered HTTP {r.status_code}")
+            attempted = False       # a plain refusal (4xx) created nothing
             return 4
-        attempted = True
         try:
             made = r.json()
             new_id, d1 = made["service"]["id"], made["deployId"]

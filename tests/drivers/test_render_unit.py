@@ -1118,3 +1118,116 @@ async def test_check_detail_does_not_claim_a_count_it_did_not_read():
     action, services = profile_bits()
     by = {c.name.rsplit(".", 1)[1]: c for c in await fake.driver().check(action, services)}
     assert "read)" not in by["reads_deploys"].detail
+
+
+# ---- round 3: the live tool never retries a POST after a 5xx; availability counted from the newest deploy ---
+
+def _live_world(post_status, created_visible):
+    """A fake Render for the live tool: two existing services, a create POST answering `post_status`, and (when
+    `created_visible`) a new service named like the test service in the list afterwards."""
+    tool = live_tool()
+    existing = [{"service": {"id": "srv-d0aaaaaaaaaaaaaaaaaa", "name": "keep-a", "suspended": "not_suspended",
+                             "updatedAt": "2026-01-01T00:00:00Z"}, "cursor": "c"}]
+    mine = {"service": {"id": "srv-d0mmmmmmmmmmmmmmmmmm", "name": tool.NAME, "suspended": "not_suspended",
+                        "updatedAt": "2026-11-28T12:00:00Z"}, "cursor": "c"}
+    calls, state = [], {"posted": False}
+
+    def handler(request):
+        calls.append((request.method, request.url.path))
+        if request.method == "GET" and request.url.path == "/v1/owners":
+            return httpx.Response(200, json=[{"owner": {"id": "tea-d0aaaaaaaaaaaaaaaaaa"}}])
+        if request.method == "GET" and request.url.path == "/v1/services":
+            return httpx.Response(200, json=existing + ([mine] if state["posted"] and created_visible else []))
+        if request.method == "POST" and request.url.path == "/v1/services":
+            state["posted"] = True
+            return httpx.Response(post_status, json={"message": "boom"})
+        if request.method == "DELETE":
+            return httpx.Response(204)
+        return httpx.Response(404, json={})
+
+    return tool, calls, httpx.MockTransport(handler)
+
+
+async def _run_live(tool, transport, tmp_path, monkeypatch, capsys):
+    env = tmp_path / "platforms.env"
+    env.write_text("RENDER_API_KEY=rnd_TESTKEY0123456789abcdefghij\n", encoding="utf-8")
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(tool.asyncio, "sleep", no_sleep)
+    code = await tool.main(str(env), transport)
+    return code, capsys.readouterr().out
+
+
+async def test_live_tool_a_create_answered_5xx_is_posted_once_and_the_by_name_cleanup_runs(
+        tmp_path, monkeypatch, capsys):
+    tool, calls, transport = _live_world(502, created_visible=True)
+    code, out = await _run_live(tool, transport, tmp_path, monkeypatch, capsys)
+    assert code == 4
+    assert calls.count(("POST", "/v1/services")) == 1                    # never retried
+    assert "check the workspace by hand for clockbot-test-render" in out
+    assert ("DELETE", "/v1/services/srv-d0mmmmmmmmmmmmmmmmmm") in calls   # the one new service of that name
+    assert [c for c in calls if c[0] == "DELETE"] == [("DELETE", "/v1/services/srv-d0mmmmmmmmmmmmmmmmmm")]
+
+
+async def test_live_tool_a_create_answered_5xx_that_made_nothing_deletes_nothing(tmp_path, monkeypatch, capsys):
+    tool, calls, transport = _live_world(503, created_visible=False)
+    code, out = await _run_live(tool, transport, tmp_path, monkeypatch, capsys)
+    assert code == 4 and not [c for c in calls if c[0] == "DELETE"]
+    assert calls.count(("POST", "/v1/services")) == 1 and "by hand" in out
+
+
+async def test_live_tool_a_refused_create_4xx_looks_for_nothing(tmp_path, monkeypatch, capsys):
+    tool, calls, transport = _live_world(400, created_visible=True)
+    code, _ = await _run_live(tool, transport, tmp_path, monkeypatch, capsys)
+    assert code == 4 and not [c for c in calls if c[0] == "DELETE"]
+
+
+async def test_live_tool_raw_call_retries_429_for_a_post_and_5xx_for_a_get_only(monkeypatch):
+    tool = live_tool()
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(tool.asyncio, "sleep", no_sleep)
+    seen = []
+
+    def handler(request):
+        seen.append(request.method)
+        first = seen.count(request.method) == 1
+        want = {"POST429": 429, "GET5xx": 502}
+        return httpx.Response(want[request.headers["x-case"]] if first else 200, json={})
+
+    raw = tool.Raw("k", httpx.MockTransport(handler))
+    raw.h["x-case"] = "POST429"
+    assert (await raw.call("POST", "/x")).status_code == 200 and seen == ["POST", "POST"]
+    seen.clear()
+    raw.h["x-case"] = "GET5xx"
+    assert (await raw.call("GET", "/x")).status_code == 200 and seen == ["GET", "GET"]
+    seen.clear()
+    raw.h["x-case"] = "GET5xx"
+    assert (await raw.call("POST", "/y")).status_code == 502 and seen == ["POST"]   # POST + 5xx: no second try
+
+
+async def test_availability_with_a_failed_build_on_top_of_the_live_deploy_is_not_off_by_one():
+    """Lead L353: newest = failed build, live = index 1, previous = index 2. Free depth 2 counts from the newest
+    deploy (the stricter reading, every status): index 2 is inside, index 3 is not."""
+    fake = FakeRender()
+    drv = await resolved(fake)
+    fake.deploys.insert(0, filler(1, "2"))                      # failed build on top: live=1, previous=2
+    st = await drv.state(SVC)
+    assert st["release_id"] == LIVE and st["previous_release_id"] == PREV
+    assert st["previous_release_available"] == 1
+    fake.deploys.insert(1, filler(2, "2"))                      # a second failed build between: previous=4... out
+    st = await drv.state(SVC)
+    assert st["previous_release_id"] == PREV and st["previous_release_available"] == 0
+    fake.deploys.pop(1)
+    fake.service["serviceDetails"]["plan"] = "starter"          # paid depth 5: boundary at index 5
+    for n in (3, 4):
+        fake.deploys.insert(2, filler(n, "2"))                  # previous now at index 4
+    assert (await drv.state(SVC))["previous_release_available"] == 1
+    fake.deploys.insert(2, filler(5, "2"))                      # index 5: still inside depth 5
+    assert (await drv.state(SVC))["previous_release_available"] == 1
+    fake.deploys.insert(2, filler(6, "2"))                      # index 6: outside
+    assert (await drv.state(SVC))["previous_release_available"] == 0
