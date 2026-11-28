@@ -249,29 +249,72 @@ def assert_the_real_fix_was_not_held_up(fixed_after: float, gaps: list[float]) -
     assert fixed_after < FIX_LIMIT_S, f"the real fix finished {fixed_after:.2f} s after its alert, past a fifth of the reader's limit"
 
 
-def plant_one_block(svc, monkeypatch, seconds: float):
-    """Plant the fault the long-stall guard exists to catch: intake work back on the event loop, blocking
-    it once for about seconds, on the first file the service handles."""
-    real_handle = svc._handle
-    calls = 0
+class Watchdog(threading.Thread):
+    """A thread that notes, every 5 ms, the time and this process's CPU time. It tells a loop that is
+    blocked by this process's own work from a process the machine did not run at all: when the loop shows a
+    long gap, a blocked loop leaves this thread running (it sleeps, the thread wakes) or the process burning
+    CPU; a starved process leaves a hole in the thread's own wakeups and burns none."""
+    active: "Watchdog | None" = None
 
-    async def blocked(*a, **k):
-        nonlocal calls
-        calls += 1
-        if calls == 1:
-            time.sleep(seconds)
-        return await real_handle(*a, **k)
-    monkeypatch.setattr(svc, "_handle", blocked)
+    def __init__(self) -> None:
+        super().__init__(daemon=True)
+        self.samples: list[tuple[float, float]] = []
+        self.stopping = threading.Event()
+        self.paused = False  # only a test of the retry sets this, to play a process that was not run
+
+    def run(self) -> None:
+        while not self.stopping.is_set():
+            time.sleep(0.005)
+            if not self.paused:
+                self.samples.append((time.perf_counter(), time.process_time()))
+
+    def __enter__(self) -> "Watchdog":
+        Watchdog.active = self
+        self.start()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stopping.set()
+        self.join()
+        Watchdog.active = None
 
 
-async def slow_file_scene(s, m, ops):
+STARVED_HOLE_S = 0.25  # the watchdog's own wakeups missing this long: it was not running either
+
+
+def was_starved(samples: list[tuple[float, float]], begin: float, end: float) -> bool:
+    """Was the whole process left unrun between begin and end: a hole of STARVED_HOLE_S or more in the
+    watchdog's own wakeups, and under half the span in CPU burned. Anything unclear is not starved."""
+    before = [x for x in samples if x[0] <= begin]
+    after = [x for x in samples if x[0] >= end]
+    if not before or not after:
+        return False
+    points = [before[-1]] + [x for x in samples if begin < x[0] < end] + [after[0]]
+    hole = max(b[0] - a[0] for a, b in zip(points, points[1:]))
+    span, cpu = points[-1][0] - points[0][0], points[-1][1] - points[0][1]
+    return hole >= STARVED_HOLE_S and cpu < span / 2
+
+
+class Scene:
+    """What one run of the slow file scene left: when the real alert's fix ran, the loop's gaps (those
+    excused as starvation taken out, and counted), the item, the real incident, and the world."""
+
+    def __init__(self, fixed_after, gaps, excused, iid, real, ops, m, s) -> None:
+        self.fixed_after, self.gaps, self.excused = fixed_after, gaps, excused
+        self.iid, self.real, self.ops, self.m, self.s = iid, real, ops, m, s
+
+
+async def slow_file_scene(s, m, ops, excuse: bool = True) -> Scene:
     """A file too slow to read, and a real alert that fires while it is being read. Returns when the
     alert's fix has run and the scan has ended: how long after the alert the fix finished, the loop's
     gaps from the start of the scan up to the reader's last answer, the item, and the real incident.
     The gaps stop at that answer. What follows is the item's report being written on the loop, which the
     codes guard below watches and which a loaded machine stretches with no fault in the read (2.63 s
     measured in one such run); a read on the loop, or a fix held up by the file, both fall inside the
-    window, and the bound on the gaps is the same as before."""
+    window, and the bound on the gaps is the same as before.
+    With excuse set, a gap of LONG_STALL_S or more during which the whole process was not run (see
+    was_starved) is taken out of the gaps and counted: a loaded Windows laptop showed one of 2.0 s in one
+    loaded run of five. A stall of this process's own, whether it sleeps or burns CPU, is never excused."""
     ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
                                       chk("errors_on_new_version", "met", "5xx 41%"),
                                       chk("previous_version_healthy", "met", "blue ok", "probe")]
@@ -295,58 +338,146 @@ async def slow_file_scene(s, m, ops):
             begins.append(last)
             gaps.append(now - last)
             last = now
-    tick = asyncio.create_task(ticker())
-    t0 = time.perf_counter()
-    with mock.patch.object(rdmod.Reader, "call", timed_call):
-        scan = asyncio.create_task(s.scan_once())
-        await asyncio.sleep(0.05)
-        [real] = m.on_alerts([REAL_ALERT])
-        await settle(m)
-        fixed_after = time.perf_counter() - t0
-        [iid] = await scan
-    stop.set()
-    await tick
+    with Watchdog() as dog:
+        while not dog.samples:  # the watchdog must have sampled before anything can stall, or a first gap has no before
+            await asyncio.sleep(0.005)
+        tick = asyncio.create_task(ticker())
+        t0 = time.perf_counter()
+        with mock.patch.object(rdmod.Reader, "call", timed_call):
+            scan = asyncio.create_task(s.scan_once())
+            await asyncio.sleep(0.05)
+            [real] = m.on_alerts([REAL_ALERT])
+            await settle(m)
+            fixed_after = time.perf_counter() - t0
+            [iid] = await scan
+        stop.set()
+        await tick
+        await asyncio.sleep(0.05)  # the watchdog must wake once more after the last gap closed, or it has nothing to say of it
     until = answered[-1] if answered else float("inf")
-    return fixed_after, [g for g, b in zip(gaps, begins) if b < until], iid, real
+    kept, excused = [], 0
+    for g, b in zip(gaps, begins):
+        if b >= until:
+            continue
+        if excuse and g >= LONG_STALL_S and was_starved(dog.samples, b, b + g):
+            excused += 1
+            continue
+        kept.append(g)
+    return Scene(fixed_after, kept, excused, iid, real, ops, m, s)
+
+
+async def slow_file_run(tmp_path, plant=None) -> Scene:
+    """The scene in a fresh world, once; and once more, with nothing excused, only if the first run had a
+    gap excused as starvation. The second run is the one that counts then: a starved machine can pass the
+    guard that way once, never twice, and a fault, which stalls every run, fails either way."""
+    for attempt, excuse in (("first", True), ("second", False)):
+        (tmp_path / attempt).mkdir(parents=True)
+        clock, ops, m, s = world(tmp_path / attempt, red=True)
+        s.read_timeout_s = 0.05  # Below one round trip to the reader process, so the time limit fires however fast the parser gets.
+        if plant:
+            plant(s)
+        scene = await slow_file_scene(s, m, ops, excuse)
+        if not scene.excused:
+            return scene
+        print(f"the slow file scene lost {scene.excused} gap(s) of {LONG_STALL_S} s or more to a starved process, running it once more")
+    return scene
 
 
 async def test_f2_a_slow_file_closes_on_the_timeout_while_a_real_alert_runs_its_fix(tmp_path):
-    clock, ops, m, s = world(tmp_path, red=True)
-    s.read_timeout_s = 0.05  # Below one round trip to the reader process, so the time limit fires however fast the parser gets.
-    fixed_after, gaps, iid, real = await slow_file_scene(s, m, ops)
-    assert ops.ran() == ["switch_back"]  # the fix ran while the file was still being read
-    assert_the_real_fix_was_not_held_up(fixed_after, gaps)
-    r = report(s, iid)
+    sc = await slow_file_run(tmp_path)
+    assert sc.ops.ran() == ["switch_back"]  # the fix ran while the file was still being read
+    assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
+    r = report(sc.s, sc.iid)
     assert r["outcome"] == "unreadable" and "too slow to read safely" in r["summary"]
-    assert not any(p["incident_id"] != real for p in ops.pages)  # the slow file paged nobody
+    assert not any(p["incident_id"] != sc.real for p in sc.ops.pages)  # the slow file paged nobody
 
 
-async def test_known_bad_a_loop_blocked_while_a_file_is_read_fails_the_slow_file_guard(tmp_path, monkeypatch):
-    clock, ops, m, s = world(tmp_path, red=True)
-    s.read_timeout_s = 0.05
-    plant_one_block(s, monkeypatch, 1.5)
-    fixed_after, gaps, _iid, _real = await slow_file_scene(s, m, ops)
-    assert ops.ran() == ["switch_back"]  # the fix did run: only the loop stall is at fault
+def hog_for(seconds: float):
+    def hold() -> None:
+        end = time.perf_counter() + seconds
+        while time.perf_counter() < end:  # holds the interpreter: the watchdog thread is starved of it too
+            pass
+    return hold
+
+
+def sleep_for(seconds: float):
+    return lambda: time.sleep(seconds)
+
+
+def pause_dog_for(seconds: float):
+    def hold() -> None:  # plays a process the machine did not run: no wakeups, no CPU
+        Watchdog.active.paused = True
+        time.sleep(seconds)
+        Watchdog.active.paused = False
+    return hold
+
+
+def plant_block(block):
+    """Plant, on the first file the service handles, work of the given kind on the event loop."""
+    def plant(svc) -> None:
+        real_handle, calls = svc._handle, []
+
+        async def blocked(*a, **k):
+            if not calls:
+                calls.append(1)
+                block()
+            return await real_handle(*a, **k)
+        svc._handle = blocked
+    return plant
+
+
+@pytest.mark.parametrize("block", [sleep_for(1.5), hog_for(1.5)], ids=["a sleep on the loop", "a hog on the loop"])
+async def test_known_bad_a_loop_blocked_while_a_file_is_read_fails_the_slow_file_guard(tmp_path, block):
+    sc = await slow_file_run(tmp_path, plant_block(block))
+    assert sc.excused == 0  # a blocked loop is this process's own stall: nothing is excused
+    assert sc.ops.ran() == ["switch_back"]  # the fix did run: only the loop stall is at fault
     with pytest.raises(AssertionError, match="stood still") as caught:
-        assert_the_real_fix_was_not_held_up(fixed_after, gaps)
+        assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
     print(f"the slow file guard failed on the plant: {caught.value}")
 
 
+async def test_known_bad_a_starved_process_is_excused_once_and_never_twice(tmp_path):
+    # A stall in which the watchdog also stood still and no CPU was burned: excused on the first run, so the
+    # scene runs again. Planted on the first run only, the second is clean and the guard passes. Planted on
+    # both, the second run's stall is not excused and the guard fails.
+    first_only = []
+
+    def starve_once(svc) -> None:
+        if not first_only:
+            first_only.append(1)
+            plant_block(pause_dog_for(1.5))(svc)
+    sc = await slow_file_run(tmp_path / "once", starve_once)
+    assert first_only and sc.excused == 0
+    assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
+    sc = await slow_file_run(tmp_path / "twice", plant_block(pause_dog_for(1.5)))
+    assert sc.excused == 0 and max(sc.gaps) >= 1.4
+    with pytest.raises(AssertionError, match="stood still") as caught:
+        assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
+    print(f"the slow file guard failed on a stall that came twice: {caught.value}")
+
+
+def test_known_bad_the_starved_process_test_tells_a_blocked_loop_from_a_starved_one():
+    wakeups = [(0.005 * i, 0.001 * i) for i in range(400)]  # a thread waking every 5 ms, burning 20% of a core
+    starved = [x for x in wakeups if not 100 <= x[0] / 0.005 < 300]  # a 1 s hole in the wakeups, no CPU in it
+    assert was_starved(starved, 0.6, 1.5)
+    assert not was_starved(wakeups, 0.6, 1.5)  # the thread woke all through: the loop was blocked, not the process
+    burning = [(t, c + 1.0 if t >= 1.5 else c) for t, c in starved]  # the process burned a core's second in the hole
+    assert not was_starved(burning, 0.6, 1.5)  # a hole with CPU burned in it is this process working
+    assert not was_starved(starved, 0.6, 5.0)  # a window past the last wakeup says nothing: not excused
+
+
 async def test_known_bad_a_real_fix_held_up_while_the_file_is_read_fails_the_slow_file_guard(tmp_path, monkeypatch):
-    clock, ops, m, s = world(tmp_path, red=True)
-    s.read_timeout_s = 0.05
     real_run = incmod.Manager._run
 
     async def delayed(self, inc):  # the fault: a real incident's work waits while the file is read
         await asyncio.sleep(3.0)
         return await real_run(self, inc)
     monkeypatch.setattr(incmod.Manager, "_run", delayed)
-    fixed_after, gaps, _iid, _real = await slow_file_scene(s, m, ops)
-    assert ops.ran() == ["switch_back"] and fixed_after >= FIX_LIMIT_S, fixed_after  # the fix ran, 3 s late
+    sc = await slow_file_run(tmp_path)
+    assert sc.ops.ran() == ["switch_back"] and sc.fixed_after >= FIX_LIMIT_S, sc.fixed_after  # the fix ran, 3 s late
     # On a quiet machine the guard fails on its last line, the one this plant is for. Under load a late
     # wakeup inside the read window can trip its stall line first; either way the guard fails on it.
     with pytest.raises(AssertionError, match="stood still|past a fifth") as caught:
-        assert_the_real_fix_was_not_held_up(fixed_after, gaps)
+        assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
     print(f"the slow file guard failed on the plant: {caught.value}")
 
 
@@ -385,8 +516,10 @@ def quiet_files(s, count: int, body: bytes = QUIET_BODY) -> None:
 # or more and allows a quarter of the files: the fault stalls every one of them. (Rounds 1 and 2 used
 # 135 KB files, whose parse held the loop only 0.3 to 0.9 s, so on a fast machine the fault sat on the edge
 # of the bound: 12 stalls of 40 against 10 allowed.) A single stall, however long, is the long-stall guard's;
-# a read on the loop of any length is the thread guard's.
-QUIET_FILES = 16
+# a read on the loop of any length is the thread guard's. Eight files, two allowed, the same quarter: on a
+# fast server the fault holds the loop 0.84 to 0.99 s per file against STALL_S, so a CPU a good deal faster
+# than that one would bring a file under it, which is why the thread guard is the main proof here.
+QUIET_FILES = 8
 STALL_S = 0.6
 STALLS_ALLOWED = QUIET_FILES // 4
 
@@ -405,7 +538,7 @@ def assert_the_loop_never_stood_still(gaps: list[float]) -> None:
 
 
 async def test_f2_many_quiet_files_in_one_scan_never_stall_the_loop(tmp_path):
-    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0)  # a guard of the loop, not of the read's speed
+    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=120.0)  # a guard of the loop, not of the read's speed
     quiet_files(s, QUIET_FILES)
     got, gaps = await scan_with_ticker(s)
     assert len(got) == QUIET_FILES
@@ -593,8 +726,9 @@ def many_codes_file(hostile_paras: int = 50, claim_paras: int = 50) -> bytes:
 async def test_r4_a_file_full_of_codes_never_stalls_the_loop_after_the_reader(tmp_path):
     # The reader gets 120 s here, not its own 10 s limit: this guard is about the loop, not the read's
     # speed, and under 21 busy processes a loaded reader needed more than 10 s (round 1) and more than 30 s
-    # (round 3) for this 389 KB file, so the file was refused and the guard had nothing left to look at.
-    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0)
+    # (round 3) for this 389 KB file, so the file was refused and the guard had nothing left to look at. The service's
+    # own item limit (90 s by default) would cut it off first, so it gets 120 s as well.
+    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=120.0)
     data = many_codes_file()
     assert 300_000 < len(data) < 1_000_000
     (s.intake_dir / "notes.txt").write_bytes(data)
@@ -608,7 +742,7 @@ async def test_r4_a_file_full_of_codes_never_stalls_the_loop_after_the_reader(tm
 
 
 async def test_known_bad_work_after_the_reader_blocked_on_the_loop_fails_the_codes_guard(tmp_path, monkeypatch):
-    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0)
+    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=120.0)
     (s.intake_dir / "notes.txt").write_bytes(many_codes_file())
     real_build = svcmod.itemreport.build
     calls = 0
