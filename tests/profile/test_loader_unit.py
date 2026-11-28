@@ -517,7 +517,8 @@ def test_a_non_utf8_file_is_refused(tmp_path):
 def test_runbook_for_uses_the_alerts_own_runbook_in_listed_order():
     p = load(EXAMPLES / "clockbot.yaml")
     assert p.runbook_for("HighErrorRate", "web") == ["maint_on", "restart_web"]
-    assert p.runbook_for("HighErrorRate", None) == ["maint_on", "restart_web"]
+    assert p.runbook_for("HighErrorRate", None) == []          # no service = page only (amendment (i))
+    assert p.runbook_for("HighErrorRate", "nope") == []         # an undeclared service too
 
 
 def test_runbook_for_generates_the_service_runbook_in_verb_order():
@@ -1505,3 +1506,28 @@ def test_a_key_that_is_not_id_shaped_is_written_as_key_in_a_path_and_a_message(t
 
 def test_an_id_shaped_key_is_still_named(tmp_path):
     named(refused(tmp_path, plus("surprise: 1")), "surprise", "unknown top-level key `surprise`")
+
+
+# ---- (i) no service = page only; a one-service app defaults to its only service ---------------------------
+ONE_SERVICE = """version: 1
+app: {name: a}
+services:
+  web: {platform: {kind: docker, project: n, service: web}, health: "http://web:8000/h", stateless: true}
+actions:
+  restart_web: {verb: restart, targets: [web]}
+runbooks:
+  HighErrorRate: [restart_web]
+"""
+
+
+def test_a_one_service_app_defaults_to_its_only_service(tmp_path):
+    p = load(write(tmp_path, ONE_SERVICE))
+    assert p.runbook_for("HighErrorRate", None) == ["restart_web"]
+    assert p.runbook_for("Other", None) == ["restart_web"]       # its generated runbook
+    assert p.runbook_for("HighErrorRate", "nope") == []          # an undeclared service is never defaulted
+
+
+def test_a_many_service_app_with_no_service_pages_only(tmp_path):
+    p = load(write(tmp_path, plus("runbooks:", "  HighErrorRate: [restart_web]")))
+    assert p.runbook_for("HighErrorRate", None) == []
+    assert p.runbook_for("HighErrorRate", "web") == ["restart_web"]

@@ -776,12 +776,16 @@ class Profile(BaseModel):
         return {name: a.mode for name, a in self.actions.items()}
 
     def runbook_for(self, alert_name: str, service: str | None) -> list[str]:
-        """The actions to try for an alert, in order: the alert's own runbook as listed, else the service's
-        generated runbook (every action targeting it, in VERB_ORDER, file order within a verb), else []."""
-        if alert_name in self.runbooks:
-            return list(self.runbooks[alert_name])
+        """The actions to try for an alert on a service, in order: the alert's own runbook as listed, else the
+        service's generated runbook (every action targeting it, in VERB_ORDER, file order within a verb), else [].
+        No service is page only (`[]`); an app with one service defaults to it. An undeclared service is page only.
+        `page` actions are not part of a generated runbook: page is what happens when none of these is met."""
+        if service is None and len(self.services) == 1:
+            service = next(iter(self.services))
         if service is None or service not in self.services:
             return []
+        if alert_name in self.runbooks:
+            return list(self.runbooks[alert_name])
         rank = {v: i for i, v in enumerate(VERB_ORDER)}
         mine = [(rank[a.verb], i, name) for i, (name, a) in enumerate(self.actions.items())
                 if service in a.targets and a.verb in rank]
