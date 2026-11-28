@@ -1,0 +1,702 @@
+"""Unit tests of the ops API's registry, readings reader and verb templates (contract sections 1, 5, 6, 9).
+
+Each test builds the pieces directly from a setup file written to tmp_path and a fake driver and readings source
+of its own, so a template is judged on the readings it is given and nothing else. A few tests start the whole app
+on a second kind of platform (k8s) to run the verbs the other lane's file does not reach.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+from dataclasses import dataclass
+
+import httpx
+import pytest
+
+from clockbot.opsapi import app as opsapp
+from clockbot.opsapi import config, registry as reg
+from clockbot.opsapi.jobs import Step
+from clockbot.opsapi.oplog import OpsLog
+from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
+from clockbot.opsapi.readings import NoReadings, Reader, Trust, Value
+from clockbot.profile import ProfileError, load
+
+AGENT = {"X-Agent-Key": "agent-test-key"}
+TOKEN = {"X-Approval-Token": "approve-test-token"}
+WEBHOOK = {"Authorization": "Bearer hook-test-token"}
+NOW = 1_800_000_000.0
+
+PROFILE = """version: 1
+app: {name: notes, description: "A small notes app.", hold_s: 30}
+services:
+  api:
+    platform: {kind: k8s, namespace: prod, deployment: api}
+    health: "http://api:8000/healthz"
+    depends_on: [db]
+    stateless: true
+    rollback_safe: true
+  db:
+    platform: {kind: docker, project: notes, service: db}
+    health: "tcp://db:5432"
+    stateful: true
+alerts:
+  sources:
+    - {id: am, kind: alertmanager, secret_env: AM_TOKEN, service_label: app_part}
+actions:
+  restart_api: {verb: restart, targets: [api], mode: auto, budget: 2/h}
+  rollback_api: {verb: rollback, targets: [api], mode: auto, budget: 1/h}
+  scale_api: {verb: scale, targets: [api], mode: ask, min_replicas: 1, max_replicas: 4}
+  squeeze: {verb: compress_logs, targets: [db], folder: /var/log/notes, ratio: 0.8, mode: auto}
+  flip:
+    verb: set_switch
+    targets: [api]
+    http: {method: POST, url_env: FLIP_URL, body: {mode: "{mode}", fixed: x}}
+    params: {mode: {enum: [read_only, normal]}}
+    undo: flip_back
+    reversible: true
+    when: [{reading: db.up, op: "==", value: 0, for_s: 30}]
+    mode: ask
+  flip_back:
+    verb: set_switch
+    targets: [api]
+    http: {method: POST, url_env: FLIP_URL, body: {mode: normal}}
+    when: [{reading: db.up, op: "==", value: 1}]
+    mode: watch
+  announce: {verb: page, mode: auto}
+runbooks:
+  Slow: [rollback_api, restart_api, flip]
+"""
+
+
+class Clock:
+    def __init__(self):
+        self.t = NOW
+
+    def __call__(self):
+        return self.t
+
+
+class Readings:
+    """Readings set by name; `trust` and `broken` change how one of them reads."""
+
+    def __init__(self, clock):
+        self.clock, self.values, self.untrusted, self.broken, self.dead = clock, {}, set(), set(), set()
+        self.is_async = False
+
+    def read(self, name):
+        if name in self.broken:
+            raise RuntimeError("source blew up")
+        if name in self.values and name not in self.dead:
+            v = Value(self.values[name], "ok", "test", self.clock(),
+                      Trust.UNTRUSTED if name in self.untrusted else Trust.TRUSTED)
+        else:
+            v = Value(None, "not_checked", "test", self.clock())
+        if self.is_async:
+            async def later():
+                return v
+            return later()
+        return v
+
+
+class Driver:
+    def __init__(self, kind):
+        self.kind, self.state_map, self.steps_calls, self.fail_resolve, self.fail_steps = kind, {}, [], False, False
+        self.state_raises = False
+
+    async def resolve(self, service):
+        if self.fail_resolve:
+            raise LookupError("no such deployment")
+        return f"{self.kind}:{service}"
+
+    def state(self, service):
+        if self.state_raises:
+            raise RuntimeError("platform unreachable")
+        return dict(self.state_map.get(service, {}))
+
+    async def steps(self, verb, target, params):
+        if self.fail_steps:
+            raise RuntimeError("boom")
+        self.steps_calls.append((verb, target, params))
+
+        async def go(token):
+            return {"verb": verb}
+        return [Step("go", go)]
+
+    def check(self, action):
+        return []
+
+
+@dataclass
+class World:
+    profile: object
+    registry: reg.Registry
+    readings: Readings
+    k8s: Driver
+    docker: Driver
+    clock: Clock
+    log: OpsLog
+
+    def set(self, **kw):
+        for k, v in kw.items():
+            self.readings.values[k.replace("__", ".")] = v
+
+    async def prepare(self, action, params=None):
+        entry = self.registry.get(action)
+        params = entry.parse_params(params or {})
+        p = await self.registry.prepare(entry, params)
+        return {c.name: c for c in p.checks}, p
+
+
+def world(tmp_path, text=PROFILE) -> World:
+    path = tmp_path / "clockbot.yaml"
+    path.write_text(text, encoding="utf-8")
+    profile = load(path)
+    clock = Clock()
+    readings = Readings(clock)
+    k8s, docker = Driver("k8s"), Driver("docker")
+    log = OpsLog(tmp_path / "data", clock)
+    registry = reg.build(profile, {"k8s": k8s, "docker": docker}, Reader(readings, clock), clock, log)
+    return World(profile, registry, readings, k8s, docker, clock, log)
+
+
+def healthy(w: World):
+    for svc in ("api", "db"):
+        w.set(**{f"{svc}__up": 1, f"{svc}__memory_ratio": 0.2, f"{svc}__oom": 0, f"{svc}__starts_10m": 0})
+
+
+def states(checks: dict) -> dict:
+    return {n: c.state for n, c in checks.items()}
+
+
+# ---- the reader ---------------------------------------------------------------------------------------------
+
+async def test_a_reading_is_usable_only_when_ok_trusted_and_a_number():
+    clock = Clock()
+    src = Readings(clock)
+    r = Reader(src, clock)
+    src.values.update(a=1, b=0.5, c="text", d=True)
+    src.untrusted.add("b")
+    assert (await r.get("a")).usable and (await r.get("a")).value == 1
+    assert not (await r.get("b")).usable and "not trusted" in (await r.get("b")).why
+    assert not (await r.get("c")).usable and "not a number" in (await r.get("c")).why
+    assert not (await r.get("d")).usable, "a boolean is not a reading"
+    gone = await r.get("missing")
+    assert not gone.usable and gone.why == "not checked"
+    src.broken.add("a")
+    assert not (await r.get("a")).usable, "a source that raises reads not_checked"
+    src.broken.clear()
+    src.is_async = True
+    assert (await r.get("a")).usable, "an async source works too"
+
+
+def test_trust_compares_equal_to_the_strings():
+    assert Trust.TRUSTED == "TRUSTED" and Trust.UNTRUSTED == "UNTRUSTED" and Trust.TRUSTED != "UNTRUSTED"
+
+
+async def test_the_default_readings_source_reads_everything_as_not_checked():
+    r = Reader(NoReadings(Clock()), Clock())
+    assert not (await r.get("api.up")).usable
+
+
+async def test_held_needs_samples_that_cover_the_whole_span():
+    clock = Clock()
+    src = Readings(clock)
+    src.values["x"] = 1
+    r = Reader(src, clock)
+    await r.get("x")
+    assert r.held("x", lambda v: v == 1, 60)[0] is False  # one sample, no span
+    clock.t += 30
+    await r.get("x")
+    assert r.held("x", lambda v: v == 1, 60) == (False, "only 30 s of samples, 60 s needed")
+    clock.t += 31
+    await r.get("x")
+    assert r.held("x", lambda v: v == 1, 60)[0] is True
+    src.values["x"] = 0
+    clock.t += 5
+    await r.get("x")
+    ok, why = r.held("x", lambda v: v == 1, 60)
+    assert ok is False and why.startswith("it did not hold")
+
+
+# ---- restart ------------------------------------------------------------------------------------------------
+
+async def test_restart_reads_met_when_one_trigger_fails_and_nothing_blocks(tmp_path):
+    w = world(tmp_path)
+    healthy(w)
+    for trigger in ({"api__up": 0}, {"api__memory_ratio": config.MEMORY_HIGH_RATIO}, {"api__oom": 1}):
+        w.set(**trigger)
+        checks, _ = await w.prepare("restart_api")
+        assert set(states(checks).values()) == {MET}, trigger
+        healthy(w)
+
+
+async def test_restart_known_bad_each_block_alone_reads_not_met(tmp_path):
+    w = world(tmp_path)
+    cases = {
+        "no trigger": ({}, "trigger"),
+        "memory just under": ({"api__up": 1, "api__memory_ratio": 0.7999}, "trigger"),
+        "crash loop": ({"api__up": 0, "api__starts_10m": 3}, "not_crash_looping"),
+        "dependency down": ({"api__up": 0, "db__up": 0}, "dependencies_healthy"),
+    }
+    for label, (change, blocked) in cases.items():
+        healthy(w)
+        w.set(**change)
+        checks, _ = await w.prepare("restart_api")
+        assert checks[blocked].state == NOT_MET, label
+        assert [n for n, c in checks.items() if c.state != MET] == [blocked], label
+    healthy(w)
+    w.set(api__up=0)
+    w.k8s.state_map["api"] = {"acting": True}
+    checks, _ = await w.prepare("restart_api")
+    assert [n for n, c in checks.items() if c.state != MET] == ["platform_idle"]
+
+
+async def test_restart_with_a_dead_reading_says_not_checked_and_never_met(tmp_path):
+    w = world(tmp_path)
+    healthy(w)
+    w.set(api__up=0)
+    for name in ("api__starts_10m", "db__up"):
+        w.readings.dead.add(name.replace("__", "."))
+        checks, _ = await w.prepare("restart_api")
+        blocked = "not_crash_looping" if name.startswith("api") else "dependencies_healthy"
+        assert checks[blocked].state == NOT_MET and "not checked" in checks[blocked].detail, name
+        w.readings.dead.clear()
+    # a dead trigger source alone is also not met, and says so
+    healthy(w)
+    for n in ("api.up", "api.memory_ratio", "api.oom"):
+        w.readings.dead.add(n)
+    checks, _ = await w.prepare("restart_api")
+    assert checks["trigger"].state == NOT_MET and "not checked" in checks["trigger"].detail
+
+
+async def test_restart_trusts_only_trusted_readings(tmp_path):
+    w = world(tmp_path)
+    healthy(w)
+    w.set(api__up=0)
+    w.readings.untrusted.add("api.up")
+    checks, _ = await w.prepare("restart_api")
+    assert checks["trigger"].state == NOT_MET, "an untrusted 'down' reading is not a trigger"
+
+
+async def test_a_driver_that_cannot_report_its_state_or_resolve_blocks_the_run(tmp_path):
+    w = world(tmp_path)
+    healthy(w)
+    w.set(api__up=0)
+    w.k8s.state_raises = True
+    checks, _ = await w.prepare("restart_api")
+    assert checks["platform_idle"].state == NOT_MET and "not checked" in checks["platform_idle"].detail
+    w.k8s.state_raises = False
+    w.k8s.fail_resolve = True
+    checks, _ = await w.prepare("restart_api")
+    assert checks["target_resolves"].state == NOT_MET and "no such deployment" in checks["target_resolves"].detail
+
+
+# ---- rollback -----------------------------------------------------------------------------------------------
+
+def rollback_world(w: World, **prev):
+    healthy(w)
+    w.set(api__up=0, api__last_change_at=NOW - 300)
+    w.k8s.state_map["api"] = {"last_change_kind": "deploy",
+                              "previous_release": {"live_s": 3600, "reachable": True, "version": "v41",
+                                                   "healthy": True, **prev}}
+
+
+async def test_rollback_reads_met_in_a_good_world(tmp_path):
+    w = world(tmp_path)
+    rollback_world(w)
+    checks, _ = await w.prepare("rollback_api")
+    assert set(states(checks).values()) == {MET}, states(checks)
+
+
+@pytest.mark.parametrize("what,change,blocked", [
+    ("old deploy", {"last": NOW - 5000}, "deploy_in_window"),
+    ("deploy in the future", {"last": NOW + 600}, "deploy_in_window"),
+    ("a later change", {"kind": "restart"}, "deploy_still_current"),
+    ("short-lived previous", {"prev": {"live_s": 599}}, "previous_live_long_enough"),
+    ("unreachable", {"prev": {"reachable": False}}, "previous_reachable"),
+    ("latest tag", {"prev": {"version": "app:latest"}}, "version_pinned"),
+    ("bare latest", {"prev": {"version": "latest"}}, "version_pinned"),
+    ("not healthy before", {"prev": {"healthy": False}}, "healthy_before"),
+    ("not failing now", {"up": 1}, "failing_now"),
+])
+async def test_rollback_known_bad_each_block_alone_reads_not_met(tmp_path, what, change, blocked):
+    w = world(tmp_path)
+    rollback_world(w, **change.get("prev", {}))
+    if "last" in change:
+        w.set(api__last_change_at=change["last"])
+    if "kind" in change:
+        w.k8s.state_map["api"]["last_change_kind"] = change["kind"]
+    if "up" in change:
+        w.set(api__up=change["up"])
+    checks, _ = await w.prepare("rollback_api")
+    assert [n for n, c in checks.items() if c.state != MET] == [blocked], what
+
+
+async def test_rollback_with_no_release_history_is_not_met(tmp_path):
+    w = world(tmp_path)
+    rollback_world(w)
+    w.k8s.state_map["api"] = {"last_change_kind": "deploy"}
+    checks, _ = await w.prepare("rollback_api")
+    assert checks["previous_live_long_enough"].state == NOT_MET and checks["version_pinned"].state == NOT_MET
+    w.readings.dead.add("api.last_change_at")
+    checks, _ = await w.prepare("rollback_api")
+    assert checks["deploy_in_window"].state == NOT_MET and "not checked" in checks["deploy_in_window"].detail
+
+
+# ---- scale --------------------------------------------------------------------------------------------------
+
+async def test_scale_needs_saturation_and_room_and_asks_the_driver_for_one_more_replica(tmp_path):
+    w = world(tmp_path)
+    healthy(w)
+    w.set(api__memory_ratio=0.9)
+    w.k8s.state_map["api"] = {"replicas": 2}
+    checks, p = await w.prepare("scale_api")
+    assert set(states(checks).values()) == {MET}
+    assert p.step_params == {"replicas": 3, "min_replicas": 1, "max_replicas": 4}
+    w.k8s.state_map["api"] = {"replicas": 4}
+    checks, _ = await w.prepare("scale_api")
+    assert checks["room_to_scale"].state == NOT_MET
+    w.k8s.state_map["api"] = {}
+    checks, _ = await w.prepare("scale_api")
+    assert checks["room_to_scale"].state == NOT_MET and "not checked" in checks["room_to_scale"].detail
+    w.k8s.state_map["api"] = {"replicas": 2}
+    w.set(api__memory_ratio=0.5)
+    checks, _ = await w.prepare("scale_api")
+    assert checks["saturation_high"].state == NOT_MET
+
+
+# ---- set_switch, run_action ---------------------------------------------------------------------------------
+
+async def test_a_when_line_reads_the_trusted_reading_and_for_s_needs_the_samples(tmp_path):
+    w = world(tmp_path)
+    w.set(db__up=0)
+    checks, p = await w.prepare("flip", {"mode": "read_only"})
+    when = [c for n, c in checks.items() if n.startswith("when")][0]
+    assert when.state == NOT_CHECKED, "db.up is 0 now, but not yet for 30 s"
+    w.clock.t += 31
+    checks, _ = await w.prepare("flip", {"mode": "read_only"})
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == MET
+    w.set(db__up=1)
+    w.clock.t += 1
+    checks, _ = await w.prepare("flip", {"mode": "read_only"})
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == NOT_MET
+    w.set(db__up=0)  # it broke the span inside the last 30 s: not met until a clean 30 s has passed
+    w.clock.t += 1
+    checks, _ = await w.prepare("flip", {"mode": "read_only"})
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == NOT_MET
+    w.clock.t += 31
+    checks, _ = await w.prepare("flip", {"mode": "read_only"})
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == MET
+
+
+async def test_a_when_line_on_an_untrusted_or_dead_reading_is_not_met(tmp_path):
+    w = world(tmp_path)
+    w.set(db__up=1)
+    w.readings.untrusted.add("db.up")
+    checks, _ = await w.prepare("flip_back")
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == NOT_MET
+    w.readings.untrusted.clear()
+    checks, _ = await w.prepare("flip_back")
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == MET
+    w.readings.dead.add("db.up")
+    checks, _ = await w.prepare("flip_back")
+    when = [c for n, c in checks.items() if n.startswith("when")][0]
+    assert when.state == NOT_MET and "not checked" in when.detail
+
+
+async def test_params_fill_only_a_whole_token_and_only_from_the_checked_value(tmp_path):
+    w = world(tmp_path)
+    w.set(db__up=0)
+    _, p = await w.prepare("flip", {"mode": "read_only"})
+    spec = p.step_params["_action"]
+    assert spec["http"]["body"] == {"mode": "read_only", "fixed": "x"} and spec["http"]["url_env"] == "FLIP_URL"
+    assert spec["undo"] == "flip_back"
+    entry = w.registry.get("flip")
+    from clockbot.opsapi.verbs import _fill
+    assert _fill({"a": "x{mode}", "b": ["{mode}", "{other}"], "c": 3}, {"mode": "m"}) == {
+        "a": "x{mode}", "b": ["m", "{other}"], "c": 3}
+    with pytest.raises(reg.ParamsRefused):
+        entry.parse_params({"mode": "read_only; rm -rf /"})
+
+
+# ---- compress_logs ------------------------------------------------------------------------------------------
+
+async def test_compress_logs_needs_the_disk_over_the_ratio_and_rotated_files(tmp_path):
+    w = world(tmp_path)
+    w.set(**{"disk./var/log/notes.used_ratio": 0.9})
+    w.docker.state_map["db"] = {"rotated_files": 3}
+    checks, p = await w.prepare("squeeze")
+    assert set(states(checks).values()) == {MET}
+    assert p.step_params["_action"]["folder"] == "/var/log/notes"
+    w.set(**{"disk./var/log/notes.used_ratio": 0.8})  # not over
+    checks, _ = await w.prepare("squeeze")
+    assert [n for n, c in checks.items() if c.state != MET] == ["folder_disk_over_ratio"]
+    w.set(**{"disk./var/log/notes.used_ratio": 0.95})
+    w.docker.state_map["db"] = {"rotated_files": 0}
+    checks, _ = await w.prepare("squeeze")
+    assert [n for n, c in checks.items() if c.state != MET] == ["rotated_files_present"]
+    w.readings.dead.add("disk./var/log/notes.used_ratio")
+    checks, _ = await w.prepare("squeeze")
+    assert checks["folder_disk_over_ratio"].state == NOT_MET and "not checked" in checks["folder_disk_over_ratio"].detail
+
+
+# ---- the registry and the gate ------------------------------------------------------------------------------
+
+def test_one_entry_per_action_with_the_files_verb_mode_and_targets(tmp_path):
+    w = world(tmp_path)
+    assert {a: (e.verb, e.mode, e.targets) for a, e in w.registry.entries.items()} == {
+        "restart_api": ("restart", "auto", ("api",)), "rollback_api": ("rollback", "auto", ("api",)),
+        "scale_api": ("scale", "ask", ("api",)), "squeeze": ("compress_logs", "auto", ("db",)),
+        "flip": ("set_switch", "ask", ("api",)), "flip_back": ("set_switch", "watch", ("api",)),
+        "announce": ("page", "auto", ())}
+    assert w.registry.get("nope") is None and w.registry.get("restart_service") is None
+
+
+def test_a_kind_with_no_driver_fails_the_build_naming_the_kind(tmp_path):
+    path = tmp_path / "c.yaml"
+    path.write_text(PROFILE, encoding="utf-8")
+    clock = Clock()
+    with pytest.raises(ProfileError) as ei:
+        reg.build(load(path), {"docker": Driver("docker")}, Reader(Readings(clock), clock), clock,
+                  OpsLog(tmp_path / "d", clock))
+    text = "\n".join(str(r) for r in ei.value.reasons)
+    assert "`k8s`" in text and "restart_api" in text and "docker" in text
+    assert "squeeze" not in text, "an action whose kind has a driver is not named"
+    with pytest.raises(ProfileError) as ei:
+        reg.build(load(path), reg.default_drivers(), Reader(Readings(clock), clock), clock,
+                  OpsLog(tmp_path / "d", clock))
+    assert "no driver for platform kind `k8s`" in str(ei.value) and "none" in str(ei.value)
+
+
+def test_alert_service_comes_from_the_sources_service_label_and_only_for_declared_ids(tmp_path):
+    w = world(tmp_path)
+    svc = lambda labels: w.registry.alert_service({"labels": labels})
+    assert svc({"app_part": "api"}) == "api" and svc({"app_part": "db"}) == "db"
+    assert svc({"service": "api"}) is None, "the file's label is app_part, not service"
+    assert svc({"app_part": "ghost"}) is None and svc({"app_part": "api; drop"}) is None
+    assert svc({}) is None, "two services and no label: no service, page only"
+    one = (tmp_path / "one.yaml")
+    one.write_text("version: 1\napp: {name: a}\nservices:\n  only: {platform: {kind: docker, project: p, service: s}}\n"
+                   "actions:\n  r: {verb: restart, targets: [only], mode: watch}\n", encoding="utf-8")
+    from clockbot.profile import load as ld
+    p = ld(one)
+    assert reg.alert_service(p, {"labels": {}}) == "only", "an app with one service defaults to it"
+    assert reg.alert_service(p, {"labels": {"service": "ghost"}}) is None, "a named but undeclared service stays none"
+
+
+async def test_the_gate_needs_an_alert_on_the_service_whose_runbook_lists_the_action(tmp_path):
+    from clockbot.opsapi.oplog import AlertBook
+    w = world(tmp_path)
+    book = AlertBook(w.clock)
+    entry = w.registry.get("restart_api")
+
+    def gate(book):
+        return w.registry.gate(entry, {}, book)
+    assert gate(book).state == NOT_MET
+    book.ingest({"alerts": [{"status": "firing", "fingerprint": "f1", "labels": {"alertname": "Slow",
+                                                                                  "app_part": "api"}}]})
+    assert gate(book).state == MET
+    book2 = AlertBook(w.clock)  # the same alert, naming db: its runbook lists restart_api, but not for db
+    book2.ingest({"alerts": [{"status": "firing", "fingerprint": "f2", "labels": {"alertname": "Slow",
+                                                                                   "app_part": "db"}}]})
+    assert gate(book2).state == NOT_MET
+    book3 = AlertBook(w.clock)  # a different alert on api: no runbook of its own, so the service's actions
+    book3.ingest({"alerts": [{"status": "firing", "fingerprint": "f3", "labels": {"alertname": "Other",
+                                                                                   "app_part": "api"}}]})
+    assert gate(book3).state == MET
+    assert w.registry.gate(w.registry.get("squeeze"), {}, book3).state == NOT_MET  # squeeze targets db
+    book3.ingest({"alerts": [{"status": "resolved", "fingerprint": "f3", "labels": {"alertname": "Other",
+                                                                                     "app_part": "api"}}]})
+    assert gate(book3).state == MET, "recently resolved still counts"
+    w.clock.t += config.ALERT_RECENT_S + 1
+    assert gate(book3).state == NOT_MET, "resolved long ago does not"
+
+
+def test_budget_counts_this_actions_own_attempts_in_its_window(tmp_path):
+    w = world(tmp_path)
+    entry = w.registry.get("rollback_api")  # 1/h
+    rows = w.registry.budget_checks(entry, w.log)
+    assert [c.name for c in rows] == ["budget", "day_cap"] and rows[0].state == MET
+    w.log.append("job_started", job_id="j1", op="rollback_api", verb="rollback", params={})
+    w.log.append("job_started", job_id="j2", op="restart_api", verb="restart", params={})
+    rows = w.registry.budget_checks(entry, w.log)
+    assert rows[0].state == NOT_MET and rows[0].value == 1, "only its own attempt counts"
+    assert w.registry.budget_checks(w.registry.get("restart_api"), w.log)[0].state == MET  # 1 of 2
+    w.clock.t += 3601
+    assert w.registry.budget_checks(entry, w.log)[0].state == MET, "outside the window"
+
+
+def test_an_action_named_page_does_not_mix_with_the_page_sinks_entries(tmp_path):
+    w = world(tmp_path)
+    w.log.append("job_started", job_id="page-1", op="page", params={"kind": "fyi"})  # the page sink's own entry
+    assert w.log.attempts("page", 3600, action=True) == 0
+    w.log.append("job_started", job_id="j", op="page", verb="restart", params={})
+    assert w.log.attempts("page", 3600, action=True) == 1
+    assert w.log.mutations_today() == 1, "a page is not a change, an action named page is"
+
+
+# ---- the whole app on a platform that is not docker ---------------------------------------------------------
+
+@dataclass
+class Rig:
+    client: httpx.AsyncClient
+    w: World
+    app: object
+
+
+def app_rig(tmp_path, monkeypatch, text=PROFILE) -> Rig:
+    w = world(tmp_path, text)
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(tmp_path / "clockbot.yaml"))
+    monkeypatch.setenv("AM_TOKEN", "hook-test-token")
+    s = config.Settings(data_dir=tmp_path / "run", log_root=tmp_path / "logs", agent_key="agent-test-key",
+                        approval_token="approve-test-token", harness_key="h", webhook_token="hook-test-token")
+    out = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})))
+    app = opsapp.create_app(s, http=out, clock=w.clock, drivers={"k8s": w.k8s, "docker": w.docker},
+                            readings=w.readings)
+    return Rig(httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ops"), w, app)
+
+
+async def fire(r: Rig, name="Slow", part="api", status="firing"):
+    resp = await r.client.post("/v1/alerts/webhook", headers=WEBHOOK, json={"alerts": [{
+        "status": status, "fingerprint": f"fp-{name}-{part}", "labels": {"alertname": name, "app_part": part},
+        "startsAt": "2027-01-15T08:00:00Z"}]})
+    assert resp.status_code == 200
+
+
+async def op(r: Rig, action, params=None, key="idem-key-0001", **kw):
+    return await r.client.post(f"/v1/ops/{action}", headers=AGENT, json={
+        "params": params or {}, "incident_id": "inc-t-1", "idempotency_key": key, **kw})
+
+
+async def test_rollback_runs_in_auto_on_the_driver_of_its_target_and_logs_its_verb(tmp_path, monkeypatch):
+    r = app_rig(tmp_path, monkeypatch)
+    rollback_world(r.w)
+    await fire(r)
+    resp = await op(r, "rollback_api")
+    assert resp.status_code == 200 and resp.json()["status"] == "done", resp.text
+    assert r.w.k8s.steps_calls == [("rollback", "k8s:api", {})]
+    start = [e for e in (await r.client.get("/v1/oplog")).json()["entries"] if e["kind"] == "job_started"][0]
+    assert start["op"] == "rollback_api" and start["verb"] == "rollback" and start["mode"] == "auto"
+    again = await op(r, "rollback_api", key="idem-key-0002")  # the budget is 1/h
+    assert again.status_code == 409 and again.json()["reason"] == "precondition_not_met"
+    assert len(r.w.k8s.steps_calls) == 1
+
+
+async def test_scale_in_ask_runs_only_with_an_approval_and_the_driver_gets_the_new_count(tmp_path, monkeypatch):
+    r = app_rig(tmp_path, monkeypatch)
+    healthy(r.w)
+    r.w.set(api__memory_ratio=0.93)
+    r.w.k8s.state_map["api"] = {"replicas": 2}
+    await fire(r)
+    assert (await op(r, "scale_api")).json()["reason"] == "approval_required"
+    ask = await r.client.post("/v1/approvals", headers=AGENT, json={
+        "incident_id": "inc-t-1", "op": "scale_api", "params": {}, "question": "q", "pick": "p"})
+    aid = ask.json()["id"]
+    await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
+    resp = await op(r, "scale_api", key="idem-key-0002", approval_id=aid)
+    assert resp.status_code == 200, resp.text
+    assert r.w.k8s.steps_calls == [("scale", "k8s:api", {"replicas": 3, "min_replicas": 1, "max_replicas": 4})]
+
+
+async def test_a_switch_gets_its_filled_in_command_and_a_page_action_never_runs(tmp_path, monkeypatch):
+    r = app_rig(tmp_path, monkeypatch)
+    r.w.set(db__up=0)
+    await fire(r)
+    r.w.clock.t += 31
+    await r.client.post("/v1/check/flip", headers=AGENT, json={"params": {"mode": "read_only"}})  # takes a sample
+    r.w.clock.t += 31
+    ask = await r.client.post("/v1/approvals", headers=AGENT, json={
+        "incident_id": "inc-t-1", "op": "flip", "params": {"mode": "read_only"}, "question": "q", "pick": "p"})
+    aid = ask.json()["id"]
+    await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
+    blocked = await op(r, "flip", {"mode": "read_only"}, approval_id=aid)
+    assert blocked.status_code == 200, blocked.text
+    verb, target, params = r.w.k8s.steps_calls[0]
+    assert verb == "set_switch" and params["_action"]["http"]["body"] == {"mode": "read_only", "fixed": "x"}
+    page = await op(r, "announce", key="idem-key-0003")
+    assert page.status_code == 409 and page.json()["reason"] == "precondition_not_met"
+    assert [c["name"] for c in page.json()["checks"] if c["state"] != "met"] == ["runbook_allows", "page_action"] or \
+        "page_action" in [c["name"] for c in page.json()["checks"]]
+    assert len(r.w.k8s.steps_calls) == 1
+
+
+async def test_a_driver_that_cannot_build_steps_is_a_loud_refusal_and_no_job_starts(tmp_path, monkeypatch):
+    r = app_rig(tmp_path, monkeypatch)
+    rollback_world(r.w)
+    await fire(r)
+    r.w.k8s.fail_steps = True
+    resp = await op(r, "rollback_api")
+    assert resp.status_code == 502 and resp.json()["reason"] == "driver_error"
+    assert "job_started" not in [e["kind"] for e in (await r.client.get("/v1/oplog")).json()["entries"]]
+
+
+async def test_reload_naming_a_kind_with_no_driver_is_422_and_keeps_the_table(tmp_path, monkeypatch):
+    r = app_rig(tmp_path, monkeypatch)
+    text = PROFILE.replace("squeeze: {verb: compress_logs, targets: [db]",
+                           "squeeze: {verb: compress_logs, targets: [db]").replace(
+        "kind: docker, project: notes, service: db}\n    health", "kind: systemd, unit: db}\n    health")
+    (tmp_path / "clockbot.yaml").write_text(text, encoding="utf-8")
+    resp = await r.client.post("/v1/reload", headers=TOKEN)
+    assert resp.status_code == 422 and resp.json()["reason"] == "profile_invalid"
+    assert any("`systemd`" in x["message"] for x in resp.json()["reasons"])
+    assert set((await r.client.get("/v1/state")).json()["profile"]["mode_table"]) >= {"restart_api"}
+
+
+async def test_the_alert_log_names_the_service_the_file_maps_it_to(tmp_path, monkeypatch):
+    r = app_rig(tmp_path, monkeypatch)
+    await fire(r, part="api")
+    await fire(r, name="Other", part="ghost")
+    rows = [e for e in (await r.client.get("/v1/oplog")).json()["entries"] if e["kind"] == "alert"]
+    assert [(e["alertname"], e["service"]) for e in rows] == [("Slow", "api"), ("Other", None)]
+
+
+async def test_reload_with_no_file_loaded_is_refused_in_legacy_mode(tmp_path, monkeypatch):
+    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
+    s = config.Settings(data_dir=tmp_path / "run", log_root=tmp_path / "logs", agent_key="agent-test-key",
+                        approval_token="approve-test-token", harness_key="h", webhook_token="hook-test-token")
+    app = opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))))
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ops")
+    r = await c.post("/v1/reload", headers=TOKEN)
+    assert r.status_code == 409 and r.json()["reason"] == "no_profile"
+    assert "profile" not in (await c.get("/v1/state")).json()
+
+
+def test_a_missing_setup_file_stops_the_start_naming_the_file_and_not_its_folder(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(tmp_path / "secret-folder" / "gone.yaml"))
+    s = config.Settings(data_dir=tmp_path / "run", log_root=tmp_path / "logs")
+    with pytest.raises(ProfileError) as ei:
+        opsapp.create_app(s, http=httpx.AsyncClient(), drivers={})
+    text = str(ei.value)
+    assert "gone.yaml" in text and "secret-folder" not in text
+
+
+# ---- the refusal reasons of section 9, each in its place ----------------------------------------------------
+
+async def test_every_refusal_reason_appears_in_the_order_section_9_gives(tmp_path, monkeypatch):
+    """One action, one world at a time: each reason shows only when every earlier gate is open. (`busy` and the
+    replay-before-lockdown order are in test_profile_ops.py.)"""
+    r = app_rig(tmp_path, monkeypatch)
+    healthy(r.w)
+    r.w.set(api__up=0)  # restart_api's evidence reads met once an alert fires
+    gone = await op(r, "nope")
+    assert (gone.status_code, gone.json()["reason"]) == (404, "unknown_op")
+    bad = await op(r, "restart_api", {"service": "api"})
+    assert (bad.status_code, bad.json()["reason"]) == (422, "bad_params")
+    await r.client.post("/v1/lockdown", json={})
+    lock = await op(r, "flip", {"mode": "read_only"}, key="idem-key-0010")
+    assert lock.json()["reason"] == "lockdown"
+    assert (await r.client.post("/v1/unlock", headers=TOKEN, json={})).status_code == 200
+    watch = await op(r, "flip_back", key="idem-key-0011")
+    assert watch.json()["reason"] == "mode_watch" and watch.json()["allow_cmd"].endswith("allow flip_back ask")
+    ask = await op(r, "flip", {"mode": "read_only"}, key="idem-key-0012")
+    assert ask.json()["reason"] == "approval_required"
+    badap = await op(r, "restart_api", key="idem-key-0013", approval_id="ap-00000000")
+    assert badap.json()["reason"] == "approval_invalid"
+    no_gate = await op(r, "restart_api", key="idem-key-0014")
+    assert no_gate.json()["reason"] == "precondition_not_met"
+    assert [c["name"] for c in no_gate.json()["checks"] if c["state"] != "met"] == ["runbook_allows"]
+    await fire(r)
+    ok = await op(r, "restart_api", key="idem-key-0015", wait_s=0)
+    assert ok.status_code == 200 and ok.json()["status"] in ("running", "done")
+    await asyncio.sleep(0.05)
+    assert json.loads((await op(r, "restart_api", key="idem-key-0015")).text)["job_id"] == ok.json()["job_id"]

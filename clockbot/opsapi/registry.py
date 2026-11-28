@@ -85,6 +85,9 @@ class Registry:
     def gate(self, entry: Entry, params: dict, alerts: AlertBook) -> Check:
         """`runbook_allows`: a firing alert, or one resolved inside ALERT_RECENT_S, names the service this run
         acts on, and the file's runbook for (alert, service) lists this action."""
+        if not entry.targets:
+            return Check("runbook_allows", NOT_MET, f"{entry.id} acts on no service, so no alert can release it", [],
+                         source="setup file")
         svc = entry.service_of(params)
         firing = alerts.firing()
         resolved = alerts.recently_resolved(config.ALERT_RECENT_S)

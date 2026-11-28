@@ -21,7 +21,7 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from ..profile import Profile, ProfileError, load as load_profile
+from ..profile import Profile, ProfileError, Reason, load as load_profile
 from ..runbooks import load_runbooks
 from . import config, jobs, preconditions as pre, registry as reg
 from .approvals import Approvals
@@ -151,6 +151,17 @@ def _profile_path() -> str:
     return "" if v in ("", "legacy") else v
 
 
+def _load_file(path: Path) -> Profile:
+    """Load the setup file. A file that cannot be opened is one reason that names the file, never its folder."""
+    try:
+        with open(path, "rb"):
+            pass
+    except OSError as exc:
+        raise ProfileError([Reason("", None, f"cannot read the setup file {path.name}: "
+                                              f"{exc.strerror or type(exc).__name__}")]) from None
+    return load_profile(path)
+
+
 def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient | None = None,
                clock=time.time, runbooks: dict | None = None,
                sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
@@ -172,7 +183,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     cur: dict[str, Any] = {"path": None, "profile": None, "registry": None}
     if _profile_path():
         path = Path(_profile_path())
-        profile = load_profile(path)
+        profile = _load_file(path)
         cur.update(path=path, profile=profile, registry=reg.build(profile, driver_table, reader, clock, log))
         log.append("config_loaded", sha256=profile.sha256, mode_table=profile.mode_table(), why="start",
                    name=path.name)
@@ -668,7 +679,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             if runner.busy:
                 return JSONResponse({"reason": "busy"}, 409)
             try:
-                profile = load_profile(cur["path"])
+                profile = _load_file(cur["path"])
                 registry = reg.build(profile, driver_table, reader, clock, log)
             except ProfileError as exc:
                 rows = [{"path": r.path, "line": r.line, "message": r.message} for r in exc.reasons]
