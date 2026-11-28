@@ -86,7 +86,12 @@ button works with no key.
 The Docker socket is mounted into `sockproxy` alone. The mount is read-only, but that does not stop a request through
 the socket from changing a container: the proxy's rule is the only boundary. The rule is rendered from your file (only
 your declared containers, only the verbs your actions use), and the proxy itself runs with a read-only root, no
-capability and no privilege gain. `sockproxy` and `opsapi` share one internal network.
+capability and no privilege gain. `sockproxy` and `opsapi` share one internal network. Two limits of that rule:
+
+- It goes by container name (`<project>-<service>-<number>`), not by Compose project: a container started by hand
+  under such a name passes it too. The ops API itself finds your containers by their Compose labels.
+- It narrows verbs and names, not discovery: the ops API can list every container on the host (`GET /containers/json`
+  gives names, images, command lines, labels, mounts and networks; not their environment).
 
 The agent is on an internal network with the ops API and reaches the internet only through `egress`
 (`api.anthropic.com:443`). The host holds no address on Clockbot's internal networks (`inhibit_ipv4`), so the agent
