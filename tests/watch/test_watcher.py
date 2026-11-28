@@ -28,6 +28,7 @@ import pytest
 
 from clockbot.profile import load
 from clockbot.readings import MET, NOT_MET, ReadingsSource, ok
+from clockbot.readings.value import not_checked
 from clockbot.readings import probe as probe_mod
 from clockbot.readings import source as source_mod
 from clockbot.watch import forecast as forecast_mod
@@ -253,7 +254,10 @@ def play(tmp_path, monkeypatch, text, *, health=ok_health, state=good_state, dur
 
         if disk is not None:
             async def fake_disk(path, now, timeout_s=None):
-                return ok(f"disk.{path}.used_ratio", disk(path, loop.time()), "host", now)
+                used = disk(path, loop.time())
+                if used is None:  # the reading went away
+                    return not_checked(f"disk.{path}.used_ratio", "host", "gone", now)
+                return ok(f"disk.{path}.used_ratio", used, "host", now)
             monkeypatch.setattr(source_mod, "disk_reading_async", fake_disk)
 
         http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
@@ -783,7 +787,10 @@ def test_forecast_phrase_rules():
     now = 1000.0
     assert forecast_phrase((3.2, 0.81, now), now, True) == "81% used, full in about 3.2 h"
     assert forecast_phrase((12.4, 0.5, now - 50), now, True) == "50% used, full in about 12 h"
-    assert forecast_phrase((0.01, 0.99, now), now, True) == "99% used, full in about 0.1 h"
+    assert forecast_phrase((0.06, 0.99, now), now, True) == "99% used, full in about 0.1 h"
+    # LOW-2: a disk that is full now (hours at or under 0.05) is not "full in about 0.1 h"
+    for hours in (0.05, 0.01, 0.0, -0.5):
+        assert forecast_phrase((hours, 1.0, now), now, True) == "100% used, full now", hours
     for bad in (None, (float("inf"), 0.9, now), (float("nan"), 0.9, now), (3.0, float("nan"), now),
                 (3.0, 0.9, now - 60), (3.0, 0.9, now + 5), (True, 0.9, now), ("3", 0.9, now)):
         assert forecast_phrase(bad, now, True) is None, bad
@@ -1048,23 +1055,33 @@ async def _hang(ledger):
 
 
 def test_a_job_always_gets_an_end_whatever_ended_it():
-    ledger = JobLedger(clock=lambda: 500.0)
+    # A moving clock: a job's end is the time it ended, not the time it began (LOW-4).
+    now = {"t": 500.0}
+    ledger = JobLedger(clock=lambda: now["t"])
     with ledger.running("web"):
-        pass
+        now["t"] = 510.0  # a job that ran 10 s and succeeded
+
+    async def failing():
+        with ledger.running("web"):
+            now["t"] = 530.0
+            raise RuntimeError("the step failed")  # ran 20 s, then failed
+
+    now["t"] = 520.0
     with pytest.raises(RuntimeError):
-        asyncio.run(_fail(ledger))
+        asyncio.run(failing())
 
     async def killed():
+        now["t"] = 540.0
         task = asyncio.ensure_future(_hang(ledger))
         await asyncio.sleep(0)
+        now["t"] = 590.0  # the kill comes 50 s into the job
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await task
 
     asyncio.run(killed())
     records = ledger.for_service("web", 600.0)
-    assert len(records) == 3
-    assert all(r.started_at == 500.0 and r.ended_at == 500.0 for r in records)
+    assert [(r.started_at, r.ended_at) for r in records] == [(500.0, 510.0), (520.0, 530.0), (540.0, 590.0)]
     assert ledger.for_service("worker", 600.0) == []
 
 
@@ -1155,8 +1172,8 @@ def test_a_reload_that_adds_a_disk_builds_a_new_source_that_keeps_the_hook_and_t
     assert len(after) >= 10
     # ...and the skip was carried: web's probe was never made
     assert rig.http_calls == []
-    # the new rings started empty: nothing older than the reload is in them
-    assert min(at for at, _ in rig.new.rings.ring("web.running").tick_samples()) >= BASE_T + 65
+    # the rings were carried (same ring length): the new disk's own ring starts at the reload
+    assert min(at for at, _ in rig.new.rings.ring("disk./data.used_ratio").tick_samples()) >= BASE_T + 65
 
 
 def test_known_bad_a_reload_that_keeps_the_old_source_has_no_new_disk(tmp_path, monkeypatch):
@@ -1408,3 +1425,249 @@ def test_a_reload_drops_the_skip_of_a_service_that_left_the_file(tmp_path, monke
 
     rig = play(tmp_path, monkeypatch, doc(TWO), duration=100, skip={"web": "free_hours"}, events=[(55, do)])
     assert rig.skip_after == {} and rig.src._probe_skip == {}
+
+
+# ======================================================================================================
+# Fix run 1 (the Opus review of 3dbc460). Each test below was written red first: it failed on 3dbc460.
+# ======================================================================================================
+# ---- MED-1: a reload that changes only the source's expiry keeps the tracker ---------------------------------------
+def test_a_reload_that_changes_only_resolve_after_s_keeps_the_open_alert_and_its_id(tmp_path, monkeypatch):
+    # web is down from 40 (firing at 60, id from starts_at 40). At 120 a reload changes only the builtin source's
+    # `resolve_after_s` (900 -> 1800). One outage, one page: no withdraw, no second firing, the same id; the expiry
+    # moves in place in the same tracker.
+    base = doc(TWO)
+    new = write(tmp_path, base.replace("kind: builtin, rules: on", "kind: builtin, resolve_after_s: 1800, rules: on"),
+                "new.yaml")
+    assert new.alerts.sources[0].resolve_after_s == 1800
+
+    def do(rig):
+        rig.tracker_before = rig.watcher.tracker
+        rig.watcher.reload(new, rig.clock())
+
+    rig = play(tmp_path, monkeypatch, base, health=web_down_from_40, duration=250, events=[(120, do)])
+    assert rig.intake.kinds("withdraw") == []
+    assert rig.intake.changes() == [("ServiceDown", "firing")]
+    assert rig.watcher.tracker is rig.tracker_before
+    assert rig.watcher.tracker._resolve_after_s == 1800.0
+    assert len({c.payload.id for c in rig.intake.kinds("accept")}) == 1
+
+
+# ---- MED-3: the app-wide group is held while a Clockbot job's hold-off is active -----------------------------------
+def job_restart_state(sid, t):
+    return good_state(sid, t, last_change_at=BASE_T + 205 if sid == "web" and t >= 205 else BASE_T - 3600.0)
+
+
+def web_boots_200_to_290(sid, t):
+    return "down" if sid == "web" and 200 <= t < 290 else "ok"
+
+
+def one_job(rig):
+    r = rig.jobs.begin("web", BASE_T + 199)  # Clockbot restarts web: 199-206, the container starts at 205
+    rig.jobs.end(r, BASE_T + 206)
+
+
+def failing_200_to_290(path, t):
+    return 0.95 if 200 <= t < 290 else 0.5
+
+
+def test_the_app_group_does_not_page_during_a_clockbot_restart_job_with_a_90_s_boot(tmp_path, monkeypatch):
+    # R4. The job (199-206) restarts web; the container starts at 205; the tick at 210 sees it and arms web's hold-off
+    # until 330. The disk impact line fails 200-290: for_s 60 would page at 260. Our own fix is not paged: nothing.
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=job_restart_state,
+               disk=failing_200_to_290, duration=420, jobs=lambda clock: JobLedger(clock), events=[(150, one_job)])
+    assert rig.intake.quiet(), rig.intake.changes()
+
+
+def test_known_bad_an_app_group_with_no_job_hold_pages_during_the_restart_job(tmp_path, monkeypatch):
+    class NoJobHold(Watcher):
+        def _job_hold(self, now):
+            return False
+
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=job_restart_state,
+               disk=failing_200_to_290, duration=420, jobs=lambda clock: JobLedger(clock), events=[(150, one_job)],
+               watcher_cls=NoJobHold)
+    (c,) = rig.intake.change_calls("CustomerCheckFailing", "firing")
+    assert tick_of(c) == 260.0  # the page the review found
+
+
+def test_a_check_still_failing_when_the_job_hold_ends_pages_as_normal(tmp_path, monkeypatch):
+    # The same job and boot, but the disk line keeps failing past the hold-off (330): it pages at the first tick that
+    # the hold-off no longer covers, 330, with its for_s long since served.
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=job_restart_state,
+               disk=violated_from_200, duration=420, jobs=lambda clock: JobLedger(clock), events=[(150, one_job)])
+    assert rig.intake.changes() == [("CustomerCheckFailing", "firing")]
+    assert tick_of(rig.intake.change_calls()[0]) == 330.0
+
+
+def restarts_every_100_s(rig):
+    for k in range(9):  # a job restarts web at 205, 305, ... 1005 (a restart loop): the hold-off never lapses
+        r = rig.jobs.begin("web", BASE_T + 199 + 100 * k)
+        rig.jobs.end(r, BASE_T + 206 + 100 * k)
+
+
+def loop_restart_state(sid, t):
+    if sid != "web" or t < 205:
+        return good_state(sid, t, last_change_at=BASE_T - 3600.0)
+    return good_state(sid, t, last_change_at=BASE_T + 205 + 100 * int((t - 205) // 100))
+
+
+def test_the_job_hold_is_capped_at_release_holdoff_max_s(tmp_path, monkeypatch):
+    # A job restarts web every 100 s from 205: each start arms a 120 s hold-off, so web is held without a gap. The
+    # app group is held from the tick that sees the first start (210) for at most 600 s: a line that fails the
+    # whole time pages at 810.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=loop_restart_state, disk=violated_from_200, duration=900,
+               jobs=lambda clock: JobLedger(clock), events=[(150, restarts_every_100_s)])
+    assert rig.intake.changes() == [("CustomerCheckFailing", "firing")]
+    assert tick_of(rig.intake.change_calls()[0]) == 810.0
+
+
+def test_known_bad_a_job_hold_with_no_cap_never_pages_the_restart_loop(tmp_path, monkeypatch):
+    class NoCap(Watcher):
+        def _job_hold(self, now):
+            return any(self._job_holds(sid, now) for sid in self.profile.services)
+
+    rig = play(tmp_path, monkeypatch, app_doc(), state=loop_restart_state, disk=violated_from_200, duration=900,
+               jobs=lambda clock: JobLedger(clock), events=[(150, restarts_every_100_s)], watcher_cls=NoCap)
+    assert rig.intake.changes() == []
+
+
+def test_a_restart_with_no_clockbot_job_still_does_not_hold_the_app_group(tmp_path, monkeypatch):
+    # The same restart seen by a ledger that never heard of a job (an outside restart): the old answer stands.
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=job_restart_state,
+               disk=failing_200_to_290, duration=420, jobs=lambda clock: JobLedger(clock))
+    assert rig.intake.changes() == [("CustomerCheckFailing", "firing"), ("CustomerCheckFailing", "resolved")]
+    assert tick_of(rig.intake.change_calls()[0]) == 260.0
+
+
+def test_a_job_hold_that_raises_is_logged_by_name_and_the_app_group_pages_as_normal(tmp_path, monkeypatch, caplog):
+    class Raises(Watcher):
+        def _job_hold(self, now):
+            raise RuntimeError("secret text of the error")
+
+    rig = play(tmp_path, monkeypatch, app_doc(), disk=violated_from_200, duration=300, watcher_cls=Raises,
+               jobs=lambda clock: JobLedger(clock))
+    assert rig.intake.changes() == [("CustomerCheckFailing", "firing")]
+    assert "the job hold-off raised RuntimeError" in caplog.text and "secret text" not in caplog.text
+
+
+def test_the_job_hold_cap_counts_from_the_start_of_each_chain_and_a_step_back_restarts_it():
+    w = Watcher.__new__(Watcher)  # only the chain is under test: the per-service answer is stubbed
+    w._job_hold_since = None
+    w.profile = SimpleNamespace(services={"web": None})
+    w.jobs = object()
+    state = {"on": True}
+    w._job_holds = lambda sid, now: state["on"]
+    assert w._job_hold(100.0) and w._job_hold(699.0) and not w._job_hold(700.0) and not w._job_hold(900.0)
+    state["on"] = False
+    assert not w._job_hold(1000.0) and w._job_hold_since is None
+    state["on"] = True
+    assert w._job_hold(2000.0) and w._job_hold(2599.0) and not w._job_hold(2600.0)
+    assert w._job_hold(100.0)  # the clock stepped back: a new chain from here, not 2000 s of hold-off in the future
+    assert w._job_hold_since == 100.0
+    w.jobs = None
+    assert not w._job_hold(101.0)
+
+
+# ---- LOW-1: a step back restarts the watcher's own start clock ------------------------------------------------------
+def test_a_step_back_at_the_start_does_not_stretch_the_watcher_blind_hold_off(tmp_path, monkeypatch):
+    # R8. Blind from the first tick, the wall clock steps back an hour at 15: the 120 s hold-off counts from the step
+    # tick (20), so WatcherBlind pages at 140 (loop time), not an hour later.
+    rig = play(tmp_path, monkeypatch, doc(), health=lambda sid, t: "dns", duration=400,
+               offset=lambda t: -3600.0 if t >= 15 else 0.0)
+    (firing,) = rig.intake.change_calls("WatcherBlind", "firing")
+    assert firing.t == 140.0
+
+
+def test_known_bad_a_first_tick_that_survives_the_step_holds_blind_for_the_step(tmp_path, monkeypatch):
+    class KeepsFirstTick(Watcher):
+        def _note(self, view, now):
+            keep = self._first_tick
+            super()._note(view, now)
+            if keep is not None:
+                self._first_tick = keep
+
+    rig = play(tmp_path, monkeypatch, doc(), health=lambda sid, t: "dns", duration=400,
+               offset=lambda t: -3600.0 if t >= 15 else 0.0, watcher_cls=KeepsFirstTick)
+    assert rig.intake.change_calls("WatcherBlind", "firing") == []
+
+
+# ---- LOW-3: the two plants that survived -----------------------------------------------------------------------------
+def climbing_then_gone(path, t):
+    """The 6 %-an-hour disk until 4775 s, then the reading is not_checked."""
+    return climbing(path, t) if t < 4775 else None
+
+
+def test_a_disk_reading_that_goes_away_leaves_the_forecast_out_of_the_open_alerts_sentence(tmp_path, monkeypatch):
+    # F7. DiskFillingSoon fires at 4200. The disk reading goes not_checked from 4775 (the newest forecast sample is the
+    # 4740 one); the fire test stays MET on the history for up to 5 minutes, so the alert is re-asserted every tick with
+    # a forecast sample under a minute old but a reading that is gone: the sentence must not name that forecast.
+    rig = play(tmp_path, monkeypatch, doc(**DISK_DOC), disk=climbing_then_gone, duration=4900)
+    after = [c for c in rig.intake.kinds("accept") if 4775 <= tick_of(c) < 4800]
+    live = [c for c in rig.intake.kinds("accept") if tick_of(c) < 4770]
+    assert len(after) >= 2 and len(live) > 10
+    assert all(PHRASE.search(c.payload.annotations["summary"]) for c in live)
+    for c in after:
+        assert c.payload.annotations["summary"] == "DiskFillingSoon on disk:/data: fire test held 600 s", tick_of(c)
+
+
+class OldSampleSource(ReadingsSource):
+    """A readings source whose `clockbot.blind` has no sample stamped at the tick: it answers the previous tick's."""
+
+    def value_at(self, name, t):
+        if name == "clockbot.blind":
+            return ok(name, 0, "readings", t - self.poll_s)
+        return super().value_at(name, t)
+
+
+def test_a_sample_that_is_not_this_ticks_is_not_a_clear_tick(tmp_path, monkeypatch):
+    # F9. A view that answers `clockbot.blind` 0 stamped one tick earlier is not "a tick read not blind": the app is
+    # blind from the first tick, so WatcherBlind's 120 s hold-off stands and the page comes at 120.
+    rig = play(tmp_path, monkeypatch, doc(), health=lambda sid, t: "dns", duration=200, source_cls=OldSampleSource)
+    (firing,) = rig.intake.change_calls("WatcherBlind", "firing")
+    assert tick_of(firing) == 120.0
+
+
+# ---- LOW-6: the no-builtin expiry is the book's default --------------------------------------------------------------
+def test_a_profile_with_no_builtin_source_takes_the_books_default_expiry(tmp_path, monkeypatch):
+    monkeypatch.setattr(watcher_mod, "DEFAULT_RESOLVE_AFTER_S", 123.0)
+    full = write(tmp_path, doc())
+    bare = full.model_copy(update={"alerts": full.alerts.model_copy(update={"sources": ()})})
+    src = ReadingsSource(full, {}, httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))),
+                         log_tail=NoTail())
+    assert Watcher(bare, src, SimpleNamespace(), None, lambda: 0.0).tracker._resolve_after_s == 123.0
+
+
+def test_the_watcher_takes_its_default_expiry_from_the_alert_book():
+    from clockbot.alerts import book
+    assert watcher_mod.DEFAULT_RESOLVE_AFTER_S is book.DEFAULT_RESOLVE_AFTER_S
+
+
+# ---- LOW-7: a rebuilt source keeps the rings when the ring length is the same --------------------------------------
+def test_a_rebuilt_source_keeps_the_rings_of_the_readings_both_files_have(tmp_path, monkeypatch):
+    rig = reload_disks_run(tmp_path, monkeypatch, doc(disks=("/data",)))
+    assert rig.new is not rig.old and rig.new.rings.keep_s == rig.old.rings.keep_s
+    # web's samples from before the reload (the first tick is 0) are still there and the series is unbroken
+    web = [at for at, _ in rig.new.rings.ring("web.running").tick_samples()]
+    assert min(web) <= BASE_T + 5 and len(web) >= 6
+    assert rig.new.rings is rig.old.rings and rig.new.ticks is rig.old.ticks
+    # the new disk starts empty: its first sample is the reload's own tick or later
+    disk = [at for at, _ in rig.new.rings.ring("disk./data.used_ratio").tick_samples()]
+    assert disk and min(disk) >= BASE_T + 65
+    # a window over the carried reading is provable at once (not not_checked for its whole length)
+    assert rig.new.held("web.running", ">=", 0, 50, now=BASE_T + 100) == MET
+
+
+def test_known_bad_a_rebuilt_source_that_carries_nothing_reads_not_checked(tmp_path, monkeypatch):
+    monkeypatch.setattr(watcher_mod, "_carry_history", lambda old, new: None)
+    rig = reload_disks_run(tmp_path, monkeypatch, doc(disks=("/data",)))
+    web = [at for at, _ in rig.new.rings.ring("web.running").tick_samples()]
+    assert min(web) >= BASE_T + 65
+
+
+def test_a_rebuilt_source_with_a_different_ring_length_starts_empty(tmp_path, monkeypatch):
+    # A new impact line with a for_s of 1800 s lengthens the rings: the old ones cannot be carried into it.
+    new_text = doc(disks=("/data",), impact='{reading: "disk./data.used_ratio", op: "<", value: 0.9, for_s: 1800}')
+    rig = reload_disks_run(tmp_path, monkeypatch, new_text)
+    assert rig.new.rings.keep_s != rig.old.rings.keep_s
+    web = [at for at, _ in rig.new.rings.ring("web.running").tick_samples()]
+    assert min(web) >= BASE_T + 65

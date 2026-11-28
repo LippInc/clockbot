@@ -26,9 +26,14 @@ every verdict a rule module's, every hold-off the track's. What this module adds
   source does not expose the control probe's own answer, so "the control probe has answered once"
   is read as "one tick read `clockbot.blind` 0" (a blind tick needs the control to fail).
 * **The app-wide CustomerCheckFailing group** (target `app`, no service) has no per-service
-  hold-off. Only Clockbot's own start window applies: from the first tick until every probed
-  service has read good once, at most the longest `start_s` of the file. Its `for_s` absorbs
-  deploy blips.
+  hold-off of its own (a service's boot or a deploy by someone else does not hold it). Two things
+  hold it. (1) Clockbot's own start window: from the first tick until every probed service has read
+  good once, at most the longest `start_s` of the file. (2) Clockbot's own jobs: while the hold-off
+  a Clockbot job armed on any service is active (the job record is in the `JobLedger` and the
+  service's Slow/Customer hold-off is up) the group is held the same way, at most
+  `release_holdoff_max_s` (600 s) from the first tick of an unbroken stretch of such hold-offs. The
+  incident is already open and the job will verify or hand over: a second page during our own fix
+  is noise. A line that still fails when the hold ends fires as normal.
 * **The DiskFillingSoon sentence** adds "88% used, full in about 2.0 h" (the numbers are the forecast's) only when the forecast's
   newest sample belongs to this tick's reading (the forecast samples once a minute, so that is
   the sample of the current minute while the disk reading is live) and N is finite; otherwise the
@@ -45,10 +50,16 @@ A reload (4.5): `reload(profile, now)` applies the new file. A firing alert whos
 withdrawn `rule_off`, one whose target left the file `target_gone`; no resolve is ever sent. The
 readings source computes its disk paths, kit disks, log tails, Prometheus address and ring length
 once at construction, so a reload that changes any of them builds a NEW `ReadingsSource` (same
-drivers, http client, clock, poll period, deadline and control; the probe skips are carried; its
-rings START EMPTY, so every rule reads not_checked until its windows fill again). `reload` returns
-the source the poll must run from now on: the same object when nothing changed. Stopping the old
-`run()`, starting the new one and re-registering any hook other than `on_tick` is the caller's.
+drivers, http client, clock, poll period, deadline and control; the probe skips are carried). Its
+rings and tick log are the old ones when the ring length (`keep_s`) is the same (a reading both
+files have keeps its history; a new disk's starts empty); when the length changed they start empty
+and every rule reads not_checked until its windows fill again. `reload` returns the source the poll
+must run from now on: the same object when nothing changed. Stopping the old `run()`, starting the
+new one and re-registering any hook other than `on_tick` is the caller's. A reload that changes
+only the builtin source's `resolve_after_s` keeps the tracker and every open alert and moves the
+expiry in place; only a new source id (the keys' prefix) starts a new tracker.
+
+Threads: `Watcher` and `JobLedger` belong to the event-loop thread. Nothing here is locked.
 
 `intake` calls (map 4.2), all sync: `sweep(now)`, `accept(alerts, now)` (a list), `restore(alerts,
 now)`, `reforward(alert, now)`, `withdraw(key, why, now)` (a key the book never held is a no-op).
@@ -63,12 +74,13 @@ import time
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 
+from clockbot.alerts.book import DEFAULT_RESOLVE_AFTER_S
 from clockbot.profile.rules import RULES
 from clockbot.readings import ReadingsSource
 from clockbot.readings.host import disk_reading_name
 from clockbot.readings.ring import HELD_NOT_CHECKED, MET, NOT_MET
 from clockbot.readings.value import OK
-from clockbot.watch import slow_mixed, triggers
+from clockbot.watch import slow_mixed, track as track_mod, triggers
 from clockbot.watch.forecast import Forecast
 from clockbot.watch.settings import Target, switched_off, targets
 from clockbot.watch.state import Tracker
@@ -83,6 +95,7 @@ SAMPLE_EVERY_S = float(RULES["DiskFillingSoon"]["fixed"]["sample_every_s"])
 SERVICE_DOWN_FOR_S = RULES["ServiceDown"]["settings"]["for_s"]["default"]
 
 BLIND_READING = "clockbot.blind"
+FULL_NOW_H = 0.05  # a forecast of this many hours or fewer reads "full now" (one decimal would say 0.1 h)
 EDGE_S = 1e-6  # float slack when comparing tick stamps; never a documented number
 JOB_KEEP_S = 3600.0  # a finished job record is kept this long (the track looks back 610 s)
 
@@ -118,7 +131,11 @@ class JobLedger:
     """The jobs the service track reads (`for_service(service, now)`): one record per Clockbot job on
     a service, `started_at` when it began and `ended_at` once it ends. The track caps a record with no
     `ended_at` at 600 s after its start, so a record must never be left open: `running(...)` closes
-    its record in a `finally`, so a job that fails, is killed, or is cancelled still gets its end."""
+    its record in a `finally`, so a job that fails, is killed, or is cancelled still gets its end.
+
+    Loop thread only: `for_service` rebinds the list that `begin` appends to, and nothing is locked.
+    Call `begin`, `end`, `running` and `for_service` from the event loop's thread (the ops API runs
+    its jobs as asyncio tasks there)."""
 
     def __init__(self, clock=time.time):
         self.clock = clock
@@ -167,6 +184,8 @@ def forecast_phrase(latest, now: float, reading_live: bool) -> str | None:
     if (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours)
             or isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used)):
         return None
+    if hours <= FULL_NOW_H:
+        return f"{used:.0%} used, full now"  # not "full in about 0.1 h": it is full
     n = f"{hours:.0f}" if hours >= 10 else f"{max(hours, 0.1):.1f}"
     return f"{used:.0%} used, full in about {n} h"
 
@@ -182,11 +201,14 @@ class Watcher:
         self._skip: dict[str, str] = {}
         self._attached: ReadingsSource | None = None
         self._first_tick: float | None = None
+        self._last_note: float | None = None  # the newest tick time seen (a step back restarts the start clock)
+        self._job_hold_since: float | None = None  # the first tick of the current stretch of job hold-offs
+        self._app_job_hold = False   # this tick: a Clockbot job's hold-off holds the app-wide group
         self._saw_clear = False      # a tick read `clockbot.blind` 0 since Clockbot's start
         self._good: set[str] = set()  # services that read good once since Clockbot's start
         self._tracks: dict[str, ServiceTrack] = {}
         self._targets: list[Target] = []
-        self._source_params: tuple[str, float] | None = None
+        self._source_id: str | None = None
         self.tracker: Tracker | None = None
         self._apply(profile, now=None)
 
@@ -198,17 +220,21 @@ class Watcher:
         builtin = _builtin(profile)
         self._builtin = builtin
         self._rules_on = builtin is not None and builtin.rules != "off"
-        params = (builtin.id if builtin is not None else "builtin",
-                  float(builtin.resolve_after_s) if builtin is not None else 900.0)
+        source_id = builtin.id if builtin is not None else "builtin"
+        resolve_after_s = float(builtin.resolve_after_s) if builtin is not None else DEFAULT_RESOLVE_AFTER_S
         withdrawn: list[tuple[str, str]] = []
-        if self.tracker is not None and params != self._source_params:
-            # The source id (the keys' prefix) or its expiry changed: the old tracker's open
-            # alerts are withdrawn and a new tracker takes over.
+        if self.tracker is not None and source_id != self._source_id:
+            # The source id (the keys' prefix) changed: the old tracker's open alerts are withdrawn
+            # and a new tracker takes over. (An expiry that changed alone is not an identity change.)
             withdrawn += self.tracker.reload([], declared=()).withdrawn
-        if self.tracker is None or params != self._source_params:
-            self.tracker = Tracker(params[0], self._tracks, poll_s=self.readings.poll_s,
-                                   resolve_after_s=params[1])
-        self._source_params = params
+        if self.tracker is None or source_id != self._source_id:
+            self.tracker = Tracker(source_id, self._tracks, poll_s=self.readings.poll_s,
+                                   resolve_after_s=resolve_after_s)
+        else:
+            # Same source, same keys, same open alerts: the new expiry applies from the next tick.
+            # (The Tracker has no setter, and state.py is another packet's file.)
+            self.tracker._resolve_after_s = resolve_after_s
+        self._source_id = source_id
         self._sync_tracks(profile)
         self.profile = profile
         new_targets = targets(profile)
@@ -292,6 +318,11 @@ class Watcher:
                 track.observe(now, view, self.jobs)
             except Exception as exc:
                 log.warning("watcher: the track of %s raised %s", sid, type(exc).__name__)
+        try:  # after the tracks: this tick's start is already armed
+            self._app_job_hold = self._job_hold(now)
+        except Exception as exc:
+            self._app_job_hold = False
+            log.warning("watcher: the job hold-off raised %s", type(exc).__name__)
         for t in self._targets:
             if t.rule == "DiskFillingSoon":
                 try:
@@ -302,8 +333,15 @@ class Watcher:
             self._tick_target(t, view, now)
 
     def _note(self, view, now: float) -> None:
-        if self._first_tick is None:
+        if self._last_note is not None and now < self._last_note - self.readings.poll_s:
+            # The wall clock stepped back by more than a poll (the service track restarts the same
+            # way): the start clock counts from this tick, never from a tick of the old era.
             self._first_tick = now
+            self._last_note = now
+        else:
+            self._last_note = now if self._last_note is None else max(self._last_note, now)
+            if self._first_tick is None:
+                self._first_tick = now
         blind = _number_at(view, BLIND_READING, now)
         if blind == 0:
             self._saw_clear = True
@@ -346,8 +384,30 @@ class Watcher:
             return (not self._saw_clear and self._first_tick is not None
                     and now - self._first_tick < BLIND_STARTUP_HOLDOFF_MAX_S)
         if t.rule == "CustomerCheckFailing" and t.service is None:
-            return not self._start_window_over(now)
+            return self._app_job_hold or not self._start_window_over(now)
         return False
+
+    def _job_holds(self, sid: str, now: float) -> bool:
+        """Is a hold-off that a Clockbot job armed on this service active? A job of the service is in
+        the ledger (begun, and running or ended no longer ago than the hold-off and the job tail
+        reach) and the service's Slow/Customer hold-off is up: what a job start arms (map 1.4, D3)."""
+        track = self._tracks.get(sid)
+        if track is None or not track.blocks("CustomerCheckFailing", now):
+            return False
+        reach = track.start_s + track_mod.JOB_TAIL_S + self.readings.poll_s
+        return any(rec.started_at <= now + EDGE_S and (rec.ended_at is None or now - rec.ended_at <= reach)
+                   for rec in self.jobs.for_service(sid, now))
+
+    def _job_hold(self, now: float) -> bool:
+        """Is the app-wide group held by Clockbot's own job at this tick? Any service's job hold-off
+        holds it, for at most `release_holdoff_max_s` from the first tick of an unbroken stretch of
+        them (the cap of a release chain); when the stretch ends the next one starts a new count."""
+        if self.jobs is None or not any(self._job_holds(sid, now) for sid in self.profile.services):
+            self._job_hold_since = None
+            return False
+        if self._job_hold_since is None or now < self._job_hold_since:
+            self._job_hold_since = now  # a stretch begins (or the clock stepped back: begin again)
+        return now - self._job_hold_since < RELEASE_HOLDOFF_MAX_S
 
     def _start_window_over(self, now: float) -> bool:
         """Clockbot's own start window for the app-wide group: over when every service that can
@@ -404,6 +464,7 @@ class Watcher:
             if self._rules_on and not was_on:
                 self.attach()  # the rules were off and are on now: the hook was never registered
             return old
+        _carry_history(old, candidate)
         candidate.set_probe_skip(self._skip)
         self.readings = candidate
         if self._attached is old:
@@ -415,6 +476,14 @@ class Watcher:
         """The harness reset: the tracker's episodes and the forecast history go."""
         self.tracker.reset()
         self.forecast.reset()
+
+
+def _carry_history(old, new) -> None:
+    """Hand the old source's rings and tick log to its replacement when both keep the same length:
+    a reading both files have keeps its history (a new disk's ring starts empty, a removed one's is
+    never read). A different `keep_s` leaves the new source's rings empty."""
+    if old.rings.keep_s == new.rings.keep_s and old.ticks.keep_s == new.ticks.keep_s:
+        new.rings, new.ticks = old.rings, old.ticks
 
 
 def _is_file_tail(source) -> bool:
