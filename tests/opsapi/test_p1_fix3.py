@@ -212,3 +212,59 @@ async def test_no_url_reaches_the_log_with_root_logging_at_info(tmp_path, monkey
     assert "agent-host" not in text and "http://" not in text, text[:500]
     assert logging.getLogger("httpx").getEffectiveLevel() == logging.WARNING
     assert logging.getLogger("httpcore").getEffectiveLevel() == logging.WARNING
+
+
+# ---- actions round F: a step that cancels itself keeps its result and outcome ------------------------------------------
+async def test_a_step_that_cancels_itself_keeps_its_result_and_outcome_and_is_never_recorded_killed(rig):
+    web_failing(rig)
+    await alert(rig)
+
+    async def cancels_itself(token):
+        e = asyncio.CancelledError("inner")
+        e.result = {"http_status": 200, "output": "o" * 9000, "outcome": "interrupted_after_call"}
+        e.outcome = "interrupted_after_call"
+        raise e
+    rig.driver.steps = _two(cancels_itself)
+    r = await run(rig, "restart_web", wait_s=2)
+    j = await _ended(rig, r.json()["job_id"])
+    assert j["status"] == "failed" and j["why"] == "step_cancelled_itself" and j["error"] == "step_cancelled_itself"
+    rec = [s for s in j["steps"] if s["step"] == "second"][0]
+    assert rec["ok"] is False and rec["why"] == "step_cancelled_itself" and "killed" not in rec
+    assert rec["http_status"] == 200 and rec["outcome"] == "interrupted_after_call" and len(rec["output"]) == 4000
+    assert j["outcome"] == "interrupted_after_call"
+    fin = [e for e in await entries(rig) if e["kind"] == "job_finished"][-1]
+    assert fin["status"] == "failed" and fin["killed_steps"] == [] and fin["cancelled_steps"] == []
+    assert not [e for e in await entries(rig) if e["kind"] == "step_killed"], "a step nobody killed is not 'killed'"
+    assert rig.app.state.runner.busy is False
+
+
+async def test_a_bare_cancelled_error_with_the_token_set_is_a_kill_as_before(rig):
+    started = asyncio.Event()
+
+    async def cancelled_by_the_kill(token):
+        started.set()
+        while not token.cancelled:
+            await asyncio.sleep(0.02)
+        raise asyncio.CancelledError()        # the step's own task-cancel path after the token was set
+    jid = await _start(rig, _two(cancelled_by_the_kill, wait=1.0), started)
+    await rig.client.post("/v1/kill", json={"by": "t"})
+    j = await _ended(rig, jid)
+    rec = [s for s in j["steps"] if s["step"] == "second"][0]
+    assert j["status"] == "cancelled" and rec["killed"] is True and "why" not in j
+
+
+async def test_a_cancelled_with_a_result_is_cancelled_after_effect_even_without_a_text(rig):
+    started = asyncio.Event()
+
+    async def silent(token):
+        started.set()
+        while True:
+            await asyncio.sleep(0.02)
+            try:
+                token.check()
+            except Cancelled:
+                raise Cancelled(result={"http_status": 204}) from None
+    jid = await _start(rig, _two(silent, wait=1.0), started)
+    await rig.client.post("/v1/kill", json={"by": "t"})
+    rec = [s for s in (await _job(rig, jid))["steps"] if s["step"] == "second"][0]
+    assert rec["status"] == "cancelled_after_effect" and rec["http_status"] == 204 and rec["killed"] is True

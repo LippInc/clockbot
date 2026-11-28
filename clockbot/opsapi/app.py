@@ -643,7 +643,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     def _job_view(state: dict) -> dict:
         return {"status": state["status"], "steps": state["steps"], "pending": state["pending"],
                 "error": state.get("error"), **({"killed_late": True} if state.get("killed_late") else {}),
-                **({"why": state["why"]} if state.get("why") else {})}
+                **({"why": state["why"]} if state.get("why") else {}),
+                **({"outcome": state["outcome"]} if state.get("outcome") else {})}
 
     @app.get("/v1/jobs/{job_id}", dependencies=[Depends(agent_key)])
     async def job(job_id: str):

@@ -144,13 +144,13 @@ class JobRunner:
                 state["pending"].remove(step.name)
                 self.log.append("step_done", job_id=job_id, op=op, step=step.name, detail=out, **late)
             state["status"] = "done"
-        except asyncio.CancelledError:
+        except asyncio.CancelledError as exc:
             if token.cancelled:  # a kill asked for it
                 self._killed(state, None, killed)
             else:                # nobody asked: the step (or something under it) cancelled itself
                 state["status"] = "failed"
                 state["error"] = state["why"] = STEP_CANCELLED_ITSELF
-                self._failed_step(state, None, why=STEP_CANCELLED_ITSELF)
+                self._failed_step(state, exc, why=STEP_CANCELLED_ITSELF)
         except Cancelled as exc:
             self._killed(state, exc, killed)
         except (StepFailed, SourceError, httpx.HTTPError, OSError) as exc:
@@ -207,6 +207,11 @@ class JobRunner:
             return
         result = getattr(exc, "result", None)
         out = _clip(result) if isinstance(result, dict) else {}
+        outcome = getattr(exc, "outcome", None)
+        if isinstance(outcome, str) and outcome:   # a step may name how it ended (the actions runner does)
+            out["outcome"] = _clip(outcome)
+        if "outcome" in out and isinstance(out["outcome"], str):
+            state["outcome"] = out["outcome"]
         late = self._late(state)
         more = {"why": why} if why else {}
         state["steps"].append({**out, "step": ran.name, "ok": False, **more, **late})
