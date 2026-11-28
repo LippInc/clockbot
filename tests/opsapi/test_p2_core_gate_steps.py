@@ -186,3 +186,15 @@ async def test_compress_steps_come_from_hostfiles_for_this_targets_folder(make, 
     p = await registry.prepare(registry.get("trim"), {"service": "web"})
     registry.steps(registry.get("trim"), p)
     assert calls == [a.as_posix()] and not rig.drivers["docker"].step_calls
+
+
+async def test_g1_a_generated_runbook_releases_only_the_alerts_own_service_even_for_a_dependant_target(make):
+    acts = act("both", "grp, dep")
+    rig = make(profile_text(acts, services=G_SERVICES))
+    rig.up("grp", "grp_a", "dep")
+    for s in ("grp", "dep"):
+        rig.src.set(f"{s}.up", 0)
+    await rig.alert("Other", "grp")           # no own runbook: the generated one lists `both` (it targets grp)
+    assert named(await rig.check("both", {"service": "grp"}), "runbook_allows")["state"] == "met"
+    assert named(await rig.check("both", {"service": "dep"}), "runbook_allows")["state"] == "not_met", \
+        "a generated runbook keeps the strict rule: the run must act on the alert's own service"
