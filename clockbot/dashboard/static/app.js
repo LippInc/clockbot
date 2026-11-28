@@ -1482,7 +1482,10 @@
       return h("article", { class: `page k-${String(p.kind).replace(/[^a-z_]/g, "")}` },
         h("p", { class: "pg-head" }, h("span", { class: `badge ${p.kind === "fyi" ? "b-blue" : p.kind === "decision" ? "b-warn" : "b-bad"}`, text: PAGE_KINDS[p.kind] || str(p.kind) }),
           h("span", { class: "pg-time", text: typeof p.ts === "number" ? `${utc(p.ts, true)} · ${ago(nowS() - p.ts)}` : "" })),
-        h("p", { class: "pg-title" }, h("button", { type: "button", class: "linkish", onclick: () => openIncident(p.incident_id), text: p.title || p.incident_id })),
+        // a page the ops API sent for an alert the agent never took has no incident to open
+        h("p", { class: "pg-title" }, /^inc-[a-z0-9-]{1,60}$/.test(str(p.incident_id))
+          ? h("button", { type: "button", class: "linkish", onclick: () => openIncident(p.incident_id), text: p.title || p.incident_id })
+          : h("span", { text: p.title || str(p.incident_id) })),
         first.map((l) => h("p", { class: "pg-line", text: l })),
         rest.length ? h("details", { class: "raw" }, h("summary", { text: `The whole page (${lines.length} lines)` }), rest.map((l) => h("p", { class: "pg-line", text: l })),
           h("p", { class: "pg-sig", text: [p.signed, p.sink].filter(Boolean).join(" · ") })) : null);
