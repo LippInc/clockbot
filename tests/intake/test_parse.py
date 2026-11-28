@@ -1206,14 +1206,6 @@ def test_r2_09_background_order_and_shorthand():
 
 
 # --- 13: linear time on large files ------------------------------------------
-
-
-def seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
-    start = time.perf_counter()
-    doc = parse_bytes(name, data)
-    return time.perf_counter() - start, doc
-
-
 # Speed is checked as growth on CPU time, time.process_time(), so the checks hold on a busy machine as
 # on a quiet one: other processes stretch wall time but not this process's CPU, and the parser is plain
 # code running here in the test process. A hostile shape is parsed at a size k and at GROWTH times k,
@@ -1227,9 +1219,9 @@ MAX_GROWTH = 8.0
 # few parses, and a reading that small sits on the clock's 16 ms step (round 1 read 0.012 s there).
 # One whole clock reading covers the batch, so the step is at most a sixteenth of it.
 CPU_TARGET = 0.25
-REPEATS_MAX = 5000
-# A parse too quick to reach CPU_TARGET within the repeat cap reads as noise and cannot hang: it
+# A parse too quick to reach CPU_TARGET within this many parses reads as noise and cannot hang: it
 # counts as linear.
+REPEATS_MAX = 5000
 # A hang guard only, on the wall clock; no parse here comes near it on any machine.
 HANG_SECONDS = 30.0
 
@@ -1239,14 +1231,17 @@ def cpu_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc, bool]:
     reached CPU_TARGET inside the repeat cap."""
     wall0 = time.perf_counter()
     start = time.process_time()
-    doc = parse_bytes(name, data)
-    cpu, parses = time.process_time() - start, 1
-    while cpu < CPU_TARGET and parses < REPEATS_MAX:
-        for _ in range(parses):
+    cpu, parses = 0.0, 0
+    while True:
+        for _ in range(parses or 1):
             doc = parse_bytes(name, data)
-        parses *= 2
+        parses = parses * 2 or 1
         cpu = time.process_time() - start
-    assert time.perf_counter() - wall0 < HANG_SECONDS, f"{name} took {time.perf_counter() - wall0:.1f}s"
+        # Checked after every round, on the wall clock: a parse that waits instead of working never grows
+        # the CPU reading, so only this can end the repeats.
+        assert time.perf_counter() - wall0 < HANG_SECONDS, f"{name} took {time.perf_counter() - wall0:.1f}s"
+        if cpu >= CPU_TARGET or parses >= REPEATS_MAX:
+            break
     return cpu / parses, doc, cpu >= CPU_TARGET
 
 
@@ -1277,18 +1272,19 @@ def assert_linear(name: str, make, k: int) -> ParsedDoc:
     return doc
 
 
-def test_r2_10_the_timer_counts_the_parse(monkeypatch):
-    # The wall clock the hang guard reads must count a parse that takes 0.3 s at 0.3 s or more. (The
-    # growth checks below read CPU time instead, where a sleeping parser would hide from them.)
-    import sys
-
+def test_r2_10_the_hang_guard_of_the_growth_check_counts_wall_time(monkeypatch):
+    # A parser that waits instead of working costs no CPU, so the growth check would keep repeating it
+    # for ever: only the wall clock guard can stop it. (The growth ratios themselves read CPU time, which
+    # is exactly where such a parser would otherwise hide.)
     def slow(name, data):
         time.sleep(0.3)
         return ParsedDoc(path_name=name, format="txt", ok=True)
 
-    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", slow)
-    secs, doc = seconds("slow.txt", b"x")
-    assert doc.ok and secs >= 0.3, secs
+    me = sys.modules[__name__]
+    monkeypatch.setattr(me, "parse_bytes", slow)
+    monkeypatch.setattr(me, "HANG_SECONDS", 0.5)
+    with pytest.raises(AssertionError, match="slow.txt took"):
+        cpu_seconds("slow.txt", b"x")
 
 
 def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monkeypatch):
@@ -1306,12 +1302,13 @@ def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monk
         return b"x" * k
 
     # Cubic: 64 times the CPU at four times the size, about 0.25 s at the large size and 4 ms at the
-    # small one. The ratio then stays far above the bound on a loaded machine too, where the round 1
-    # review saw one CPU reading of the same fake come out a third of another: a quadratic fake, 16
-    # times, read 6.7 and 7.0 there and passed as linear.
+    # small one. The ratio then stays far above the bound on a loaded machine too: the round 1 review
+    # measured the same kind of CPU-burning fake at 0.047 s in one loaded run and 0.156 s in another,
+    # and a quadratic fake, 16 times, read 6.7 and 7.0 there and passed as linear.
     monkeypatch.setattr(sys.modules[__name__], "parse_bytes", burning(lambda n: (n // 100) ** 3 * 40))
-    with pytest.raises(AssertionError, match="times as long"):
+    with pytest.raises(AssertionError, match="times as long") as caught:
         assert_linear("cubic.txt", make, 1000)
+    print(f"the growth check failed on the plant: {caught.value}")
     # A fixed cost, and a cost that grows with the size, both pass the real check, and both are really
     # timed: a control too quick to time would pass through the cap for shapes that cannot hang, and
     # the ratio would never be looked at.
