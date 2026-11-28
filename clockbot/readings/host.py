@@ -14,12 +14,16 @@ ring belongs to the source.
 """
 from __future__ import annotations
 
+import asyncio
 import shutil
 from collections.abc import Mapping
 
 from clockbot.profile.schema import DISK_READING_RE
 
+from .runtime import SourceBusy, run_sync
 from .value import Value, not_checked, ok
+
+DISK_TIMEOUT_S = 2.0
 
 
 def _builtin_disks(profile) -> list[tuple[str, bool]]:
@@ -88,6 +92,23 @@ def disk_reading(path: str, now: float) -> Value:
     # `free` is what a process may still write (f_bavail): the root-reserved blocks are not in it,
     # while `used` (f_blocks - f_bfree) leaves them out of both sides.
     return ok(name, 1 - usage.free / usage.total, "host", now)
+
+
+async def disk_reading_async(path: str, now: float, timeout_s: float | None = None) -> Value:
+    """`disk_reading` on the readings pool under a deadline (`DISK_TIMEOUT_S`): a stat on a dead
+    mount hangs a thread, never the event loop and never the loop's shared executor. While the
+    last stat of this path is still hanging, a new one is not started: the reading is not_checked
+    ("busy"); past the deadline it is not_checked ("timeout")."""
+    name = disk_reading_name(path)
+    try:
+        return await run_sync(("disk", path), disk_reading, path, now,
+                              timeout_s=DISK_TIMEOUT_S if timeout_s is None else timeout_s)
+    except SourceBusy:
+        return not_checked(name, "host", "busy", now)
+    except (asyncio.TimeoutError, TimeoutError):
+        return not_checked(name, "host", "timeout", now)
+    except Exception as exc:  # a broken stat is one reading, not a dead poll
+        return not_checked(name, "host", type(exc).__name__, now)
 
 
 def _label(path: str) -> str:
