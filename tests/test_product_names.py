@@ -150,6 +150,15 @@ def test_holdout_names_never_appear_in_product_code():
 def main(argv: list[str]) -> int:
     if "--write-allowlist" in argv:
         counts, _, n_files = scan(NAMES)
+        if ALLOWLIST.exists():  # shrink-only: a rewrite may never raise a count or add a pair
+            old = json.loads(ALLOWLIST.read_text(encoding="utf-8"))
+            pinned = {(f, n): c for f, ns in old.items() for n, c in ns.items()}
+            grew = [f'{rel}: "{name}" today {c}, allowlist {pinned.get((rel, name), 0)}'
+                    for (rel, name), c in sorted(counts.items()) if c > pinned.get((rel, name), 0)]
+            if grew:
+                print("refused: the allowlist can only shrink, and these would grow (take the names out of "
+                      "product code instead):\n    " + "\n    ".join(grew))
+                return 1
         nested = {}
         for (rel, name), count in counts.items():
             nested.setdefault(rel, {})[name] = count
