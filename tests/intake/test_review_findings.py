@@ -378,3 +378,62 @@ async def test_r4_a_triage_made_outside_the_reader_is_withheld_and_capped_in_it(
     assert not done.refused and len(done.triage.flags) == 200
     assert "ZQX-0001-KLM" not in json.dumps(done.triage.as_dict())
     assert any("100 more flags" in n for n in done.triage.not_checked)
+
+
+# ---- round 4, review finding 3: every intake page goes through the cap, also when an item stops early ------------
+async def test_r4_items_that_time_out_after_opening_their_incident_still_page_under_the_cap(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True, item_timeout_s=0.5)
+    ops.metrics[("payments_up", None)] = 0.0
+    ops.probes["payments"] = False
+    ops.probes["platform"] = False
+    orig = ops.services
+
+    async def slow_services(*a, **k):  # the ops API is slow in the evidence step: every item runs out of time
+        await asyncio.sleep(2)
+        return await orig(*a, **k)
+    ops.services = slow_services
+    sent = page_times(clock, ops)
+    for i, text in enumerate([b"The shop is down right now.", b"Card payments are failing right now.",
+                              b"The platform router is down right now."]):
+        [iid] = await drop(s, f"c{i}.txt", text)
+        assert report(s, iid)["outcome"] == "error"
+        clock.t += 30
+    assert len(sent) == 1  # within 90 s of fake time: one intake page, not one per item
+    for _ in range(8):  # the held-back incidents page later, each at least 10 minutes apart
+        clock.t += 301
+        await s.scan_once()
+    assert len(sent) == 3 and all(b - a >= 600 for a, b in zip(sent, sent[1:])), sent
+
+
+# ---- round 4, review finding 7: a reader that cannot start never stops the agent -------------------------------------
+async def test_r4_a_reader_that_cannot_start_disables_intake_and_the_agent_still_starts(tmp_path, monkeypatch, capsys):
+    from clockbot.agent import server
+    from clockbot.intake import reader as rd
+    from clockbot.runbooks import load_runbooks
+    from ..agent.fakeops import FakeClock, FakeOps
+
+    def broken():
+        raise RuntimeError("the intake reader process did not start")
+    monkeypatch.setattr(rd.READER, "start", broken)
+    clock = FakeClock()
+    m = incmod.Manager(FakeOps(clock), load_runbooks(), tmp_path / "runs", clock=clock, sleep=clock.sleep)
+    monkeypatch.setenv("INTAKE_DIR", str(tmp_path / "intake"))
+    app = server.create_app(manager=m, agent_key="k")  # raised on the old code: no alert handling at all
+    assert not app.state.intake.watching and "reader process did not start" in app.state.intake.disabled
+    assert "intake: disabled" in capsys.readouterr().out
+
+
+# ---- round 4, review finding 6: the folder walk runs off the event loop --------------------------------------------
+async def test_r4_the_folder_walk_never_stalls_the_loop(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    s.settle_scans = 2  # the first scan only lists: the time is the walk's
+    for i in range(6000):
+        (s.intake_dir / f"f-{i:05}.txt").write_bytes(b"q")
+    gaps, stop = [], asyncio.Event()
+    tick = asyncio.create_task(_ticker(gaps, stop))
+    t0 = time.perf_counter()
+    assert await s.scan_once() == []
+    took = time.perf_counter() - t0
+    stop.set()
+    await tick
+    assert took > 0.2 and gaps and max(gaps) < 0.2, (took, max(gaps) if gaps else None)

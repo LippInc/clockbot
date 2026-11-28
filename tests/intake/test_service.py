@@ -353,8 +353,12 @@ async def test_an_item_that_runs_out_of_time_never_leaves_an_open_incident_behin
     r = report(s, iid)
     assert r["outcome"] == "error" and r["incident_id"]
     inc = m.incidents[r["incident_id"]]
-    assert inc.phase == incmod.CLOSED  # handed over, never a zombie that later claims attach to
-    assert [p["kind"] for p in ops.pages] == ["your_turn"]
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]  # handed over with one page, never a silent zombie
+    evs = read_events(s.runs_dir / inc.id / "audit.jsonl")
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"] == [rep.HANDOVER]
+    clock.t += 601
+    await s.scan_once()
+    assert inc.phase == incmod.CLOSED  # and it closes after its quiet window, like every intake incident
 
 
 async def test_the_watcher_writes_a_fresh_heartbeat_on_every_poll_atomically(tmp_path, monkeypatch):

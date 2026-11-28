@@ -110,8 +110,14 @@ class IntakeService:
         self._opening: dict[str, incmod.Incident] = {}  # item id -> the incident it is opening, until the item closes
         self.wall = time.time  # the heartbeat is read by another process: wall time, not the manager's clock
         self._load_index()
+        self.disabled = ""  # why intake is off although a folder was given, if it is
         if self.watching:
-            self.reader.start()  # imports happen now, never on a file's time
+            try:
+                self.reader.start()  # imports happen now, never on a file's time
+            except Exception as exc:  # intake off, never the agent: alerts are still served
+                self.disabled = f"intake is off: its reader process did not start ({type(exc).__name__})"
+                print(f"intake: disabled: {self.disabled}", flush=True)
+                self.intake_dir = None
 
     @property
     def watching(self) -> bool:
@@ -178,7 +184,7 @@ class IntakeService:
         """Read every new, settled file once. Returns the item ids written in this scan."""
         done: list[str] = []
         await self.tick()
-        for path, rel, st in self._walk():
+        for path, rel, st in await asyncio.to_thread(self._walk):  # listing a big folder never stalls the loop
             sig = (st.st_size, st.st_mtime_ns, st.st_mode)
             if self.settle_scans > 1 and self._pending.get(rel) != sig:
                 self._pending[rel] = sig  # seen for the first time, or still changing: look again next scan
@@ -286,18 +292,32 @@ class IntakeService:
         return item_id
 
     async def _hand_over_half_open(self, item_id: str) -> dict:
-        """An item stopped early. An incident it had opened and not closed must not stay open with nobody on it:
-        it is handed over with one page, the way any incident that stops early is."""
+        """An item stopped early. An incident it had opened must not stay open with nobody told: it is handed over
+        with a page in our own words, through the same one-page-per-10-minutes cap as every intake page (held
+        back and sent with the count when the cap is spent), and closes after its quiet window like the others."""
         inc = self._opening.get(item_id)
         if inc is None or inc.phase == incmod.CLOSED or (inc.task is not None and not inc.task.done()):
             return {"outcome": ERROR, "incident_id": inc.id if inc else None, "page": False}
+        paged = False
         try:
             inc.audit.append("error", where=inc.step, error="the intake item that opened this incident stopped early")
-            await self.manager._finish(inc, rep.HANDOVER, "Clockbot stopped early while it opened this incident from "
-                                                          "an outside report; a person takes it from here")
+            if inc.outcome is None:
+                inc.outcome = rep.HANDOVER
+                inc.audit.append("outcome", outcome=rep.HANDOVER, reason="Clockbot stopped early while it opened this "
+                                                                         "incident from an outside report; a person "
+                                                                         "takes it from here")
+            st = next((x for x in self._open_by_service.values() if x.inc is inc), None)
+            if st is None:
+                inc.phase, inc.step = incmod.CLOSED, "closed"
+            elif self._may_page():
+                paged = (await self._page(st)) in ("sent", "sent_fallback")
+            else:
+                inc.audit.append("page_deferred", why=f"one intake page per {PAGE_EVERY_S / 60:.0f} minutes; it goes "
+                                                      f"out with the count when the limit allows")
+                self._write_incident_report(st)
         except Exception:
             inc.phase = incmod.CLOSED
-        return {"outcome": ERROR, "incident_id": inc.id, "page": inc.pages > 0}
+        return {"outcome": ERROR, "incident_id": inc.id, "page": paged}
 
     async def _handle(self, item_id: str, audit: AuditLog, name: str, rel: str, data: bytes | None, sha: str,
                       refused: str) -> None:
