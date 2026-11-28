@@ -666,6 +666,15 @@ async def test_scale_in_ask_runs_only_with_an_approval_and_the_driver_gets_the_r
 
 async def test_a_switch_gets_its_filled_in_command_and_a_page_action_never_runs(tmp_path, monkeypatch):
     r = app_rig(tmp_path, monkeypatch)
+    from clockbot.actions.run import ActionRunner  # W2: a declared action runs on the action runner
+    sent = []  # W2
+
+    def answer(req):  # W2
+        sent.append(req)
+        return httpx.Response(200, json={})
+    monkeypatch.setenv("FLIP_URL", "http://api:8000/flip")  # W2: this world never set the action's URL variable
+    monkeypatch.setattr(ActionRunner, "default_client",  # W2: its calls go to this fake
+                        staticmethod(lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer))))
     r.w.set(db__up=0)
     await fire(r)
     r.w.clock.t += 31
@@ -675,15 +684,16 @@ async def test_a_switch_gets_its_filled_in_command_and_a_page_action_never_runs(
         "incident_id": "inc-t-1", "op": "flip", "params": {"mode": "read_only"}, "question": "q", "pick": "p"})
     aid = ask.json()["id"]
     await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
-    blocked = await op(r, "flip", {"mode": "read_only"}, approval_id=aid)
+    blocked = await op(r, "flip", {"mode": "read_only"}, approval_id=aid, wait_s=2)  # W2: wait for the call
     assert blocked.status_code == 200, blocked.text
-    verb, target, params = r.w.k8s.steps_calls[0]
-    assert verb == "set_switch" and params["_action"]["http"]["body"] == {"mode": "read_only", "fixed": "x"}
+    assert r.w.k8s.steps_calls == [] and len(sent) == 1, blocked.text  # W2: the action runner sent it, no driver
+    assert sent[0].method == "POST" and str(sent[0].url) == "http://api:8000/flip"  # W2
+    assert json.loads(sent[0].content) == {"mode": "read_only", "fixed": "x"}  # W2: the filled-in command
     page = await op(r, "announce", key="idem-key-0003")
     assert page.status_code == 409 and page.json()["reason"] == "precondition_not_met"
     assert [c["name"] for c in page.json()["checks"] if c["state"] != "met"] == ["runbook_allows", "page_action"] or \
         "page_action" in [c["name"] for c in page.json()["checks"]]
-    assert len(r.w.k8s.steps_calls) == 1
+    assert r.w.k8s.steps_calls == [] and len(sent) == 1  # W2: the page action sent nothing either
 
 
 async def test_a_driver_that_cannot_build_steps_is_a_loud_refusal_and_no_job_starts(tmp_path, monkeypatch):
