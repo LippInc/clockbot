@@ -1793,3 +1793,50 @@ async def test_a_late_coroutine_is_closed_when_the_waiting_call_is_cancelled(rec
             break
         await asyncio.sleep(0.02)
     assert inspect.getcoroutinestate(box["coro"]) == inspect.CORO_CLOSED
+
+
+# ---- round 5: `rollout_at` (the k8s driver's newest ReplicaSet of any kind) ---------------------
+
+async def test_rollout_at_is_read_from_the_driver_like_release_at(tmp_path):
+    from clockbot.readings import runtime_readings
+    values = await runtime_readings("web", Driver(state={**STATE, "rollout_at": 1234.5}), BASE_T)
+    by = {v.name: v for v in values}
+    v = by["web.rollout_at"]
+    assert v.state == OK and v.value == 1234.5 and v.source == "runtime" and v.trust == "TRUSTED"
+    assert RUNTIME_KEYS[-1] == "rollout_at" and "web.release_at" in by
+
+
+async def test_a_driver_without_rollout_at_reads_not_checked_driver_does_not_report_it():
+    # Docker and systemd have no rollouts: the same answer `release_at` gives, never a zero.
+    from clockbot.readings import runtime_readings
+    by = {v.name: v for v in await runtime_readings("web", Driver(), BASE_T)}
+    v = by["web.rollout_at"]
+    assert v.state == NOT_CHECKED and v.why == "driver does not report it" and v.value is None
+    assert by["web.release_at"].state == OK  # only the missing key is not checked
+
+
+async def test_a_text_or_non_finite_rollout_at_is_not_checked():
+    from clockbot.readings import runtime_readings
+    for raw, why in (("yesterday", "wrong type"), (float("nan"), "non-finite")):
+        by = {v.name: v for v in await runtime_readings(
+            "web", Driver(state={**STATE, "rollout_at": raw}), BASE_T)}
+        assert by["web.rollout_at"].state == NOT_CHECKED and by["web.rollout_at"].why == why
+
+
+async def test_a_real_source_answers_web_rollout_at_from_the_tick_and_the_read_through(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"], "api": THREE["api"]}))
+
+    class PerService(Driver):
+        async def state(self, service):
+            base = await super().state(service)
+            return {**base, "rollout_at": 777.0} if service.platform.service == "web" else base
+
+    src = ReadingsSource(profile, {"docker": PerService()}, http_of(ok_handler),
+                         clock=lambda: BASE_T, log_tail=NoTail())
+    await src.tick(BASE_T)
+    web, api = src.read("web.rollout_at"), src.read("api.rollout_at")
+    assert web.state == OK and web.value == 777.0 and web.trust == "TRUSTED"
+    assert api.state == NOT_CHECKED and api.why == "driver does not report it"  # not "unknown reading"
+    got = await src.refresh(["web.rollout_at"], BASE_T + 3.0)
+    assert got["web.rollout_at"].value == 777.0 and got["web.rollout_at"].at == BASE_T + 3.0
+    assert [v.value for _at, v in src.rings.ring("web.rollout_at").tick_samples()] == [777.0]

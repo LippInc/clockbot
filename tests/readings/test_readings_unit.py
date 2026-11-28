@@ -48,7 +48,7 @@ class FakeClock:
 DEFAULT_STATE = {
     "running": True, "starts_10m": 0, "oom": False,
     "memory_ratio": 0.4, "last_change_at": 900.0,
-    "acting": False, "asleep": False, "release_at": 800.0,  # P5-5b: the three hold-off keys
+    "acting": False, "asleep": False, "release_at": 800.0, "rollout_at": 790.0,  # the hold-off keys
 }
 
 
@@ -459,7 +459,7 @@ class TestPromql:
 # ---- runtime --------------------------------------------------------------------------------
 
 class TestRuntime:
-    async def test_full_state_reads_eight_values(self):
+    async def test_full_state_reads_nine_values(self):
         driver = FakeDriver()
         values = await runtime_readings("web", driver, 1000.0)
         assert [v.name for v in values] == [f"web.{k}" for k in RUNTIME_KEYS]
@@ -467,7 +467,8 @@ class TestRuntime:
         by_name = {v.name: v.value for v in values}
         assert by_name == {"web.running": 1, "web.starts_10m": 0, "web.oom": 0,
                            "web.memory_ratio": 0.4, "web.last_change_at": 900.0,
-                           "web.acting": 0, "web.asleep": 0, "web.release_at": 800.0}
+                           "web.acting": 0, "web.asleep": 0, "web.release_at": 800.0,
+                           "web.rollout_at": 790.0}
 
     async def test_missing_key_is_not_checked_never_zero(self):
         state = {**DEFAULT_STATE, "oom": None}
