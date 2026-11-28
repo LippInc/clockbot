@@ -1,0 +1,17 @@
+# Highest allowed values: hold_s 600, for_s 3600, budget 100/day, a 300-char description, every comparison op.
+version: 1
+app: {name: edge, description: "lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum dolor lorem ipsum ", hold_s: 600}
+services:
+  web: {platform: {kind: docker, project: edge, service: web}, health: "http://web:8000/healthz", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+  - {reading: web.latency_s, op: "<", value: 1.5}
+  - {reading: web.latency_s, op: "<=", value: 2}
+  - {reading: web.memory_ratio, op: ">", value: 0.1}
+  - {reading: web.memory_ratio, op: ">=", value: 0.2}
+  - {reading: web.oom, op: "!=", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: ask, budget: 100/day}
+  slow_fix: {verb: run_action, targets: [web], argv: [/usr/local/bin/fix], when: [{reading: web.up, op: "==", value: 0, for_s: 3600}], mode: ask}
+page: {kind: ntfy, url_env: NTFY_URL}

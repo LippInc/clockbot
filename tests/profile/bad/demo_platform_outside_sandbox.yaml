@@ -1,0 +1,12 @@
+# expect: services.web.platform | sandbox
+version: 1
+app: {name: notes, description: "A small notes app.", hold_s: 30}
+services:
+  web: {platform: {kind: demo, shop: anything, flavour: 1}, health: "http://web:8000/healthz", depends_on: [db], stateless: true}  # <-- bad
+  db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}

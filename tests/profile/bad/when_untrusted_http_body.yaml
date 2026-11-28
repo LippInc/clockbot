@@ -1,0 +1,15 @@
+# expect: actions.fix_it.when | untrusted
+version: 1
+app: {name: notes, description: "A small notes app.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", depends_on: [db], stateless: true}
+  db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+readings:
+  web.status_page: {http_body: "http://web:8000/status"}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+  fix_it: {verb: run_action, targets: [web], argv: [/usr/local/bin/clean.sh], when: [{reading: web.up, op: "==", value: 0}, {reading: web.status_page, op: "==", value: 1}], mode: watch}  # <-- bad
+page: {kind: ntfy, url_env: NTFY_URL}

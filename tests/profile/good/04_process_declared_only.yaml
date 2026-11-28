@@ -1,0 +1,11 @@
+# A plain process: the only fix is a declared action (restart and rollback do not apply to it).
+version: 1
+app: {name: legacy, description: "A single process listening on a port.", hold_s: 30}
+services:
+  daemon: {platform: {kind: process, port: 8080}, health: "http://127.0.0.1:8080/healthz"}
+impact:
+  - {reading: daemon.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  soft_restart: {verb: run_action, targets: [daemon], argv: [/usr/local/bin/app-ctl, restart, --soft], when: [{reading: daemon.up, op: "==", value: 0, for_s: 30}], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}
