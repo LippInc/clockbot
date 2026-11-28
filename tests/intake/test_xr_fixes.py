@@ -207,3 +207,14 @@ def test_a_scripts_raw_text_in_markdown_is_unmasked():
     doc = parse_bytes("m.md", b"Hello <script>if (a < b) x()</script> world\n")
     segs = [s for s in doc.segments if s.hidden and "x()" in s.text]
     assert segs and segs[0].text == "if (a < b) x()"
+
+
+# ---- F15: a genuine U+FDD0 in the source came back as < ---------------------------------------
+
+def test_a_genuine_mask_character_in_hidden_markdown_text_survives():
+    """U+FDD0 and U+FDD1 are the parser's masks for a literal < and & in markdown, but they can
+    also be real characters in the file; in hidden text a real one must come back as itself."""
+    from clockbot.intake.parse import parse_bytes
+    doc = parse_bytes("n.md", '<span style="display:none">a\ufdd0b</span>\n'.encode())
+    segs = [s for s in doc.segments if s.hidden and s.text.startswith("a") and s.text.endswith("b")]
+    assert segs and segs[0].text == "a\ufdd0b"

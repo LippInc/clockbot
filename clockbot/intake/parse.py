@@ -2061,7 +2061,7 @@ def _parser_view(text: str) -> tuple[str, list[tuple[int, int, str, str, str]], 
 
 
 def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out,
-          markdown: bool = False) -> None:
+          markdown: bool = False, masked: bool = True) -> None:
     """Feed the view to the collector. Each construct kept from the parser is
     added as a hidden segment in its place, or, for the shown raw text of a
     textarea and the like, given to the collector as text in its place."""
@@ -2076,8 +2076,10 @@ def _feed(collector: _HtmlCollector, view: str, spans: list, out: _Out,
                          "page title, which a browser does not show on the page; kept as hidden text",
                          keep=True)
             # in markdown the parser's masks for a literal < and & must not
-            # show in the hidden text either
-            out.add(_md_unmask(span_text) if markdown else span_text, where, hidden=True, why=why)
+            # show in the hidden text either; where no masks were put in, a
+            # real U+FDD0 or U+FDD1 in the file must come back as itself
+            out.add(_md_unmask(span_text) if markdown and masked else span_text,
+                    where, hidden=True, why=why)
         last = start
     collector.feed(view[last:])
 
@@ -2100,7 +2102,8 @@ def _shown_view(text: str, view: str, spans: list) -> str:
     return "".join(pieces)
 
 
-def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollector, str]:
+def _collect(text: str, out: _Out, markdown: bool = False,
+             masked: bool = True) -> tuple[_HtmlCollector, str]:
     """Run the html collector over text. Whatever goes wrong while it is fed,
     every element still open gives its text (finish always runs), and the
     failure is a warning, never a refused file."""
@@ -2111,7 +2114,7 @@ def _collect(text: str, out: _Out, markdown: bool = False) -> tuple[_HtmlCollect
         out.warn("the stylesheets could not be read; hidden-text flags may be incomplete", keep=True)
         collector = _HtmlCollector([], markdown=markdown)
     try:
-        _feed(collector, view, spans, out, markdown)
+        _feed(collector, view, spans, out, markdown, masked)
         collector.close()
     except Exception:
         out.warn("html markup did not fully parse; extracted what was readable", keep=True)
@@ -2337,10 +2340,13 @@ def _parse_md(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     # Code, autolinks and a lone < are text, not html: the html reader gets
     # them with < and & swapped out, and the paragraphs get them as written.
     literal = _md_literal_regions(text)
-    collector, view = _collect(_md_mask(text, literal), out, markdown=True)
+    collector, view = _collect(_md_mask(text, literal), out, markdown=True, masked=bool(literal))
+    # the masks exist only where a literal region was masked; with none in the
+    # text, a real U+FDD0 or U+FDD1 in the file must come back as itself
     for seg in collector.out.segments:
         if seg.hidden:
-            out.add(_md_unmask(seg.text), seg.where, hidden=True, why=seg.why_hidden)
+            out.add(_md_unmask(seg.text) if literal else seg.text, seg.where,
+                    hidden=True, why=seg.why_hidden)
     if literal:
         pieces, last = [], 0
         for start, end in literal:
