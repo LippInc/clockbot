@@ -9,7 +9,6 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
-import re
 import secrets
 import time
 from typing import Awaitable, Callable, Literal
@@ -116,7 +115,7 @@ def untaken_page(alertname: str, fingerprint: str) -> tuple[str, str, list[str]]
     """Incident id, title and lines for a firing alert the agent never took. Only the alert name and the
     fingerprint go in, never annotation or other label text."""
     name, fp = alertname[:80], fingerprint[:64]
-    short = re.sub(r"[^a-z0-9]", "", fp.lower())[:12] or "unknown"
+    short = "".join(c for c in fp.lower() if c.isascii() and c.isalnum())[:12] or "unknown"
     title = f"Clockbot did not take alert {name}"
     lines = ["The agent could not be reached, so nothing was done. Look at this alert yourself.",
              f"Alert {name}, fingerprint {fp}. The ops API tried twice, {config.AGENT_RETRY_WAIT_S:g} s apart."]
