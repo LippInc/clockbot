@@ -1,0 +1,15 @@
+# Alertmanager config used by the init tests (hand-written; shape from the Alertmanager docs).
+global:
+  resolve_timeout: 5m
+route:
+  receiver: team
+  group_by: [alertname, service]
+  group_wait: 30s
+  group_interval: 5m
+  repeat_interval: 6h
+  routes:
+    - matchers: ['severity="page"']
+      receiver: team
+      repeat_interval: 1h30m   # a nested route: shorter than the top one
+receivers:
+  - name: team

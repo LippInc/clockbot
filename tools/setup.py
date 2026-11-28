@@ -1,4 +1,7 @@
-"""Write the stack's keys into .env (run once before `docker compose up`).
+"""Write the stack's keys into .env (run once before `docker compose up`), or draft clockbot.yaml.
+
+`python tools/setup.py` writes .env as before. `python tools/setup.py init [--app <project>] [--out <path>] [--force]`
+reads the Docker Compose app that is running here and writes a first clockbot.yaml (it only reads).
 
 Existing values are kept, so running it again never rotates a key you already use.
 ANTHROPIC_API_KEY is optional: without it Clockbot runs in RULES mode at no cost.
@@ -32,6 +35,11 @@ def read_env(path: Path) -> dict[str, str]:
 
 
 def main(argv: list[str]) -> int:
+    if len(argv) > 1 and argv[1] == "init":
+        # `init` reads the running containers and drafts clockbot.yaml; it never touches .env.
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from clockbot.setup import init_docker
+        return init_docker.main(argv[2:])
     path = Path(argv[1]) if len(argv) > 1 else Path(__file__).resolve().parent.parent / ".env"
     values = read_env(path)
     added = []

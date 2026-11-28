@@ -1,0 +1,115 @@
+[
+  {
+    "Id": "8e572d9304046943dc2f4ef6d2fe6d3feee187be315b9743813770b4a6127346",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:ba53abdd9ce4c4e3cde8992ddbed43275a736b64feba612f18ada489a3b2eaea",
+    "Name": "/jobs-api-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "on-failure",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "8e572d930404",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "jobs/api:0.9",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "jobs",
+        "com.docker.compose.service": "api",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False"
+      },
+      "Cmd": null,
+      "ExposedPorts": {
+        "8000/tcp": {}
+      }
+    },
+    "NetworkSettings": {
+      "Ports": {
+        "8000/tcp": null
+      },
+      "Networks": {
+        "jobs_default": {
+          "Aliases": [
+            "api"
+          ]
+        }
+      }
+    }
+  },
+  {
+    "Id": "50754f2372e56aa054ab874a24ccfdba29050d20596c2f8fdea318698083849b",
+    "Created": "2026-11-20T09:14:03.118Z",
+    "Path": "/entrypoint.sh",
+    "Args": [],
+    "State": {
+      "Status": "running",
+      "Running": true,
+      "Paused": false,
+      "Restarting": false,
+      "OOMKilled": false,
+      "Pid": 4021,
+      "ExitCode": 0,
+      "StartedAt": "2026-11-20T09:14:04.002Z"
+    },
+    "Image": "sha256:6066687e211bd60c0f84b1556f1b8b7d230f8d9ff2903e92b0e3abfbd35457f5",
+    "Name": "/jobs-worker-1",
+    "HostConfig": {
+      "NetworkMode": "default",
+      "RestartPolicy": {
+        "Name": "on-failure",
+        "MaximumRetryCount": 0
+      }
+    },
+    "Mounts": [],
+    "Config": {
+      "Hostname": "50754f2372e5",
+      "User": "",
+      "Env": [
+        "PATH=/usr/local/bin:/usr/bin"
+      ],
+      "Image": "jobs/worker:0.9",
+      "Labels": {
+        "com.docker.compose.version": "2.29.7",
+        "com.docker.compose.config-hash": "9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a9f2a",
+        "com.docker.compose.project": "jobs",
+        "com.docker.compose.service": "worker",
+        "com.docker.compose.container-number": "1",
+        "com.docker.compose.oneoff": "False",
+        "com.docker.compose.depends_on": "api:service_started:true"
+      },
+      "Cmd": null,
+      "ExposedPorts": {}
+    },
+    "NetworkSettings": {
+      "Ports": {},
+      "Networks": {
+        "jobs_default": {
+          "Aliases": [
+            "worker"
+          ]
+        }
+      }
+    }
+  }
+]

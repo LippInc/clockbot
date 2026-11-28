@@ -1,0 +1,1044 @@
+"""`init` for Docker apps: read the running containers, write a first draft of the setup file.
+
+STANDARD LIBRARY ONLY: the host may have a bare Python 3.10+ without Clockbot's own packages.
+
+`init` only reads. It never changes the app, never registers anything in the owner's tools, never starts or
+runs anything inside a container. It copies identifiers only (project, service and image names, port numbers,
+each matching `^[A-Za-z0-9_.-]{1,63}$`); a label value, an env value, a command line or any other text an image
+author wrote never reaches the file or the summary. It never writes the words only a human may write
+(`stateless`, `rollback_safe`, `reversible`, `undo`) and never writes `mode: ask` or `mode: auto`: whatever it
+cannot read from the app stays a commented-out line that names what the human must decide.
+
+Three injectable seams keep it testable without Docker or a network:
+    run(argv) -> (exit_code, stdout)                          runs one command, no shell
+    fetch(url, timeout_s) -> (status, elapsed_s) | None       one HTTP GET, no redirects, no body read
+    read_file(path) -> str | None                             reads one small host file (the Alertmanager config)
+"""
+from __future__ import annotations
+
+import argparse
+import ipaddress
+import json
+import math
+import posixpath
+import re
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,63}")
+# The setup file's own limits are tighter than the shared identifier shape. A platform project or service name
+# starts with a letter or digit. The file's service id (the key under `services:`) starts with a letter and has no
+# dot (a reading id splits on the dot), so a Compose name like `api.v2` or `1web` is kept under a derived id.
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}")
+SERVICE_ID_RE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}")
+CONTAINER_ID_RE = re.compile(r"[0-9a-f]{12,64}")
+PORT_RE = re.compile(r"[0-9]{1,5}")
+
+HEALTH_PATHS = ("/health", "/healthz", "/livez", "/readyz", "/actuator/health", "/status", "/")
+FETCH_TIMEOUT_S = 2.0
+RUN_TIMEOUT_S = 20
+MAX_PORTS_TRIED = 6          # container ports asked per service (7 paths each)
+PROBE_BUDGET_S = 60          # the whole health-probing phase; services not reached are listed as not asked
+SECRET_LEN = 32              # the setup file reads a run of this many base64 or hex characters as a secret
+AM_DEFAULT_REPEAT_S = 14400  # Alertmanager's own repeat_interval default (4 h), inherited by routes that set none
+MAX_CONFIG_BYTES = 256 * 1024
+INSPECT_CHUNK = 50
+ACTION_ID_MAX = 64           # the setup file's limit on an action id
+RESOLVE_MAX_S = 86400        # the setup file's limit on resolve_after_s
+RESOLVE_PAD_S = 900          # contract amendment z16: repeat_interval + 900 s
+
+PROJECT_LABEL = "com.docker.compose.project"
+SERVICE_LABEL = "com.docker.compose.service"
+DEPENDS_LABEL = "com.docker.compose.depends_on"
+ONEOFF_LABEL = "com.docker.compose.oneoff"
+
+# Databases, caches and queues: an image counts when any `/`, `-`, `_` or `.` separated word of its repository path
+# (registry host and tag left out) is one of these, or when it exposes one of the well-known store ports. Both
+# lean to the safe side: a false positive only costs a restart action and an HTTP probe.
+DATABASE_WORDS = frozenset({
+    "postgres", "postgresql", "postgis", "timescale", "timescaledb", "pgvector", "mysql", "percona", "mariadb",
+    "mssql", "mongo", "mongodb", "redis", "keydb", "dragonfly", "dragonflydb", "valkey", "memcache", "memcached",
+    "rabbitmq", "kafka", "elasticsearch", "opensearch", "clickhouse", "cassandra", "scylla", "scylladb",
+    "cockroach", "cockroachdb", "etcd", "zookeeper", "neo4j", "couchdb", "influxdb", "minio", "nats",
+})
+DATABASE_PORTS = (5432, 3306, 1433, 27017, 6379, 11211, 5672, 9092, 9200, 9042, 2379, 2181, 26257, 7687, 5984,
+                  8086, 4222)
+# Known tools, matched on the image's repository name (last path segment, no registry, no tag).
+TOOL_IMAGES = {
+    "prometheus": "prometheus",
+    "alertmanager": "alertmanager",
+    "grafana": "grafana", "grafana-oss": "grafana",
+    "uptime-kuma": "uptime_kuma",
+}
+TOOL_DEFAULT_PORT = {"prometheus": 9090, "alertmanager": 9093, "grafana": 3000, "uptime_kuma": 3001}
+ALERTMANAGER_DEFAULT_CONFIG = "/etc/alertmanager/alertmanager.yml"
+
+Run = Callable[[list], tuple]
+Fetch = Callable[[str, float], Optional[tuple]]
+ReadFile = Callable[[str], Optional[str]]
+
+
+class Refusal(Exception):
+    """A loud stop: the message names what was missing or over a limit. Exit code 2."""
+
+
+# ---- the real seams ----------------------------------------------------------------------------------
+def default_run(argv: list) -> tuple:
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=RUN_TIMEOUT_S, shell=False)
+    except FileNotFoundError:
+        return 127, ""
+    except subprocess.TimeoutExpired:
+        return 124, ""
+    except OSError:
+        return 126, ""
+    return p.returncode, p.stdout
+
+
+def default_fetch(url: str, timeout_s: float):
+    """One GET with ONE deadline for the whole exchange (connect, send, the status line). No redirects, no body,
+    no header read: it reads up to the first line break (1 KB at most) and takes the status code from it."""
+    m = re.fullmatch(r"http://([0-9.]+):([0-9]{1,5})(/[A-Za-z0-9_./-]*)", url)
+    if not m:
+        return None
+    host, port, path = m.group(1), int(m.group(2)), m.group(3)
+    t0 = time.monotonic()
+    deadline = t0 + timeout_s
+    buf = b""
+    try:
+        with socket.create_connection((host, port), timeout=timeout_s) as sock:
+            sock.settimeout(max(deadline - time.monotonic(), 0.001))
+            sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: clockbot-init\r\n"
+                         "Connection: close\r\n\r\n".encode("ascii"))
+            while b"\r\n" not in buf and len(buf) < 1024:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
+                chunk = sock.recv(1024 - len(buf))
+                if not chunk:
+                    break
+                buf += chunk
+    except OSError:
+        return None
+    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", buf.split(b"\r\n", 1)[0])
+    if not sm:
+        return None
+    return int(sm.group(1)), time.monotonic() - t0
+
+
+def default_read_file(path: str) -> Optional[str]:
+    try:
+        with open(path, "rb") as f:
+            data = f.read(MAX_CONFIG_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > MAX_CONFIG_BYTES:
+        return None
+    return data.decode("utf-8", errors="replace")
+
+
+# ---- what was found ----------------------------------------------------------------------------------
+@dataclass
+class Svc:
+    name: str                              # the Compose service name (an identifier, copied as read)
+    fid: str = ""                          # the id under `services:` in the file (name, or a derived one)
+    running: bool = False
+    image_raw: str = ""                    # used to classify; never printed
+    image: Optional[str] = None            # repository name only, id-shaped, else None
+    kind: Optional[str] = None             # database | prometheus | alertmanager | grafana | uptime_kuma | None
+    exposed: list = field(default_factory=list)       # container ports (tcp), ascending
+    published: list = field(default_factory=list)     # (host_ip, host_port, container_port), tcp
+    has_healthcheck: bool = False
+    restart_policy: Optional[str] = None
+    depends_on: list = field(default_factory=list)
+    health_url: Optional[str] = None       # the in-network URL
+    health_note: str = ""
+    health_elapsed_s: Optional[float] = None
+    dropped_deps: list = field(default_factory=list)  # Compose depends_on targets that have no health line (file ids)
+    containers: int = 0
+    inspect: list = field(default_factory=list)       # raw inspect dicts, used for the Alertmanager config only
+
+
+@dataclass
+class Found:
+    project: str
+    services: dict
+    skipped: list                          # human lines, never carrying author text
+    alert_tools: list = field(default_factory=list)   # [(Svc, source id, env name)]
+    repeat_interval_s: Optional[int] = None
+    am_note: str = ""
+    prometheus: Optional[Svc] = None
+    extra_prometheus: list = field(default_factory=list)
+    am_used_default: bool = False
+    am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
+    notes: list = field(default_factory=list)         # renamed services, probing limits
+    restartable: list = field(default_factory=list)   # services that get a restart action
+
+
+def _is_id(v) -> bool:
+    return isinstance(v, str) and ID_RE.fullmatch(v) is not None
+
+
+_PLAIN_WORD = re.compile(r"[a-z]{1,19}")
+NAME_LIMIT = (f"a name of {SECRET_LEN} or more characters is refused unless it is 2 or more plain lower-case words "
+              "(letters only, under 20 each) joined by `-`, `_` or `.`: the setup file reads a longer name as a secret")
+
+
+def name_is_safe(text: str) -> bool:
+    """Will the setup file accept this as a key or a value? Under 32 characters always; from 32 on only words of
+    lower-case letters joined by `-`, `_` or `.` (a conservative copy of the loader's one exemption: it can never be
+    read as a secret, and a test checks every name init accepts against the loader's own rule)."""
+    if len(text) < SECRET_LEN:
+        return True
+    words = re.split(r"[-_.]", text)
+    return len(words) > 1 and all(_PLAIN_WORD.fullmatch(w) for w in words)
+
+
+_HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+_NUMERIC_LABEL = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")      # inet_aton reads these as parts of an IPv4 address
+
+
+def usable_host(name: str) -> bool:
+    """Can this Compose service name be the host in a URL? Every dot-separated label starts and ends with a letter
+    or digit (letters, digits, `_` and `-` between), and the name does not read as an IPv4 address: a name whose
+    labels are all decimal or `0x` hex numbers (`9`, `1.2`, `0x7f`) resolves as one."""
+    labels = name.split(".")
+    return all(_HOST_LABEL.fullmatch(lb) for lb in labels) and not all(_NUMERIC_LABEL.fullmatch(lb) for lb in labels)
+
+
+def _is_name(v) -> bool:
+    return isinstance(v, str) and NAME_RE.fullmatch(v) is not None
+
+
+def assign_file_ids(names: list) -> dict:
+    """Compose name -> id under `services:` (None when no legal id exists). A name that is already a legal id
+    keeps it; `api.v2` becomes `api_v2`, `1web` becomes `s_1web`; a clash gets `_2`, `_3` ..."""
+    out: dict = {}
+    taken: set = set()
+    for n in names:
+        if SERVICE_ID_RE.fullmatch(n):
+            out[n] = n
+            taken.add(n)
+    for n in names:
+        if n in out:
+            continue
+        base = n.replace(".", "_")
+        if not base[0].isalpha():
+            base = "s_" + base
+        cand, i = base, 1
+        while cand in taken and i < 1000:
+            i += 1
+            cand = f"{base}_{i}"
+        if SERVICE_ID_RE.fullmatch(cand) and cand not in taken:
+            out[n] = cand
+            taken.add(cand)
+        else:
+            out[n] = None
+    return out
+
+
+def _is_project(v) -> bool:
+    return _is_id(v) and v[0].isalnum() and v[0].isascii()
+
+
+def _port(v):
+    if isinstance(v, str) and PORT_RE.fullmatch(v) and 1 <= int(v) <= 65535:
+        return int(v)
+    return None
+
+
+def _repo_name(image) -> Optional[str]:
+    """`registry:5000/team/web:1.2@sha256:...` -> `web`. None when not id-shaped."""
+    if not isinstance(image, str):
+        return None
+    name = image.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0]
+    return name if _is_id(name) else None
+
+
+def _repo_words(raw: str) -> list:
+    """The words of an image's repository path: `mcr.microsoft.com/mssql/server:2022` -> mssql, server."""
+    parts = raw.split("@", 1)[0].split("/")
+    if len(parts) > 1 and ("." in parts[0] or ":" in parts[0] or parts[0] == "localhost"):
+        parts = parts[1:]
+    parts[-1] = parts[-1].split(":", 1)[0]
+    return [w for w in re.split(r"[/_.\-]+", "/".join(parts).lower()) if w]
+
+
+def classify(raw: str, exposed: list) -> Optional[str]:
+    """database | prometheus | alertmanager | grafana | uptime_kuma | None."""
+    last = raw.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0].lower()
+    if last in TOOL_IMAGES:
+        return TOOL_IMAGES[last]
+    words = _repo_words(raw)
+    if "exporter" in words:          # a metrics exporter for a database is a small web service, not the store
+        return None
+    if set(words) & DATABASE_WORDS or set(exposed) & set(DATABASE_PORTS):
+        return "database"
+    return None
+
+
+def preferred_store_port(s) -> Optional[int]:
+    """The port to suggest for a tcp:// check: a well-known store port when exposed, else the lowest exposed."""
+    known = [p for p in s.exposed if p in DATABASE_PORTS]
+    if known:
+        return known[0]
+    return s.exposed[0] if s.exposed else None
+
+
+def _short(cid) -> str:
+    if isinstance(cid, str) and CONTAINER_ID_RE.fullmatch(cid[:12]):
+        return cid[:12]
+    return "unknown"
+
+
+def _json_lines(text: str, what: str) -> list:
+    out = []
+    for line in text.splitlines():
+        if not line.strip():
+            continue
+        try:
+            v = json.loads(line)
+        except ValueError:
+            raise Refusal(f"{what} printed a line that is not JSON; init cannot read it")
+        if isinstance(v, dict):
+            out.append(v)
+    return out
+
+
+def list_containers(run: Run) -> list:
+    code, out = run(["docker", "ps", "-a", "--format", "{{json .}}"])
+    if code != 0:
+        raise Refusal(f"could not run `docker ps` (exit {code}); is Docker installed, running, and "
+                      "is this user allowed to use it?")
+    return _json_lines(out, "`docker ps`")
+
+
+def inspect_containers(run: Run, ids: list) -> list:
+    out_all: list = []
+    for i in range(0, len(ids), INSPECT_CHUNK):
+        chunk = ids[i:i + INSPECT_CHUNK]
+        code, out = run(["docker", "inspect", *chunk])
+        if code != 0:
+            raise Refusal(f"could not run `docker inspect` (exit {code})")
+        try:
+            data = json.loads(out)
+        except ValueError:
+            raise Refusal("`docker inspect` did not print JSON; init cannot read it")
+        if not isinstance(data, list):
+            raise Refusal("`docker inspect` did not print a JSON list; init cannot read it")
+        out_all.extend(d for d in data if isinstance(d, dict))
+    return out_all
+
+
+def _get(d, *keys):
+    for k in keys:
+        if not isinstance(d, dict):
+            return None
+        d = d.get(k)
+    return d
+
+
+def _depends(label) -> list:
+    """`db:service_started:false,cache:service_healthy:true` -> ['db', 'cache'] (id-shaped names only)."""
+    if not isinstance(label, str):
+        return []
+    names = []
+    for part in label.split(","):
+        n = part.split(":", 1)[0].strip()
+        if _is_name(n) and n not in names:
+            names.append(n)
+    return names
+
+
+def _ports_of(ins: dict):
+    exposed, published = set(), []
+    for key in (_get(ins, "Config", "ExposedPorts") or {}):
+        m = re.fullmatch(r"([0-9]{1,5})/tcp", key) if isinstance(key, str) else None
+        if m and _port(m.group(1)):
+            exposed.add(int(m.group(1)))
+    ports = _get(ins, "NetworkSettings", "Ports")
+    for key, binds in (ports.items() if isinstance(ports, dict) else []):
+        m = re.fullmatch(r"([0-9]{1,5})/tcp", key) if isinstance(key, str) else None
+        if not (m and _port(m.group(1))):
+            continue
+        cport = int(m.group(1))
+        exposed.add(cport)
+        for b in (binds if isinstance(binds, list) else []):
+            hp = _port(_get(b, "HostPort"))
+            if hp is None:
+                continue
+            ip = _get(b, "HostIp")
+            if ip in (None, "", "0.0.0.0", "::", "::1"):
+                ip = "127.0.0.1"
+            try:
+                if ipaddress.ip_address(ip).version != 4:
+                    continue
+            except ValueError:
+                continue
+            published.append((ip, hp, cport))
+    return sorted(exposed), published
+
+
+def group_projects(infos: list, skipped: list) -> dict:
+    """project -> list of inspect dicts. Containers outside Compose, or with a name that is not id-shaped,
+    go to `skipped` (never echoing author text). A project counts when at least one of its containers runs; its
+    stopped ones are kept so a crashed service stays in the draft."""
+    projects: dict = {}
+    for ins in infos:
+        labels = _get(ins, "Config", "Labels")
+        labels = labels if isinstance(labels, dict) else {}
+        cid = _short(ins.get("Id"))
+        running = _get(ins, "State", "Running") is True
+        proj = labels.get(PROJECT_LABEL)
+        if proj is None:
+            if running:
+                nm = ins.get("Name")
+                nm = nm.lstrip("/") if isinstance(nm, str) else None
+                who = f"container {nm}" if _is_id(nm) else f"container {cid}"
+                skipped.append(f"{who}: not part of a Compose app, skipped")
+            continue
+        if not _is_project(proj):
+            skipped.append(f"container {cid}: skipped: not id-shaped (its Compose project name)")
+            continue
+        if not name_is_safe(proj):
+            skipped.append(f"container {cid}: skipped: its Compose project name is too long: {NAME_LIMIT}")
+            continue
+        if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
+            skipped.append(f"container {cid}: a one-off `compose run` container, skipped")
+            continue
+        projects.setdefault(proj, []).append(ins)
+    return {p: cs for p, cs in projects.items() if any(_get(c, "State", "Running") is True for c in cs)}
+
+
+def build_services(infos: list, skipped: list, notes: list) -> dict:
+    services: dict = {}
+    for ins in infos:
+        labels = _get(ins, "Config", "Labels")
+        labels = labels if isinstance(labels, dict) else {}
+        name = labels.get(SERVICE_LABEL)
+        cid = _short(ins.get("Id"))
+        if not _is_name(name):
+            skipped.append(f"container {cid}: skipped: not id-shaped (its Compose service name: letters, digits, "
+                           "`_`, `.` or `-`, starting with a letter or digit, 63 characters at most)")
+            continue
+        if not name_is_safe(name):
+            skipped.append(f"container {cid}: skipped: its Compose service name is too long: {NAME_LIMIT}")
+            continue
+        s = services.get(name)
+        if s is None:
+            s = services[name] = Svc(name=name)
+        s.containers += 1
+        s.inspect.append(ins)
+        if _get(ins, "State", "Running") is True:
+            s.running = True
+        raw = _get(ins, "Config", "Image")
+        if not s.image_raw and isinstance(raw, str):
+            s.image_raw = raw
+            repo = raw.split("@", 1)[0].rsplit("/", 1)[-1].split(":", 1)[0]
+            s.image = repo if _is_id(repo) else None
+        exposed, published = _ports_of(ins)
+        s.exposed = sorted(set(s.exposed) | set(exposed))
+        for p in published:
+            if p not in s.published:
+                s.published.append(p)
+        hc = _get(ins, "Config", "Healthcheck")
+        test = _get(hc, "Test")
+        if isinstance(hc, dict) and not (isinstance(test, list) and test[:1] == ["NONE"]):
+            s.has_healthcheck = True
+        rp = _get(ins, "HostConfig", "RestartPolicy", "Name")
+        if s.restart_policy is None and isinstance(rp, str) and _is_id(rp):
+            s.restart_policy = rp
+        for d in _depends(labels.get(DEPENDS_LABEL)):
+            if d not in s.depends_on and d != name:
+                s.depends_on.append(d)
+    for s in services.values():
+        s.kind = classify(s.image_raw, s.exposed) if s.image_raw else None
+    ids = assign_file_ids(sorted(services))
+    for name in sorted(services):
+        if ids[name] is None:
+            skipped.append(f"service {name}: skipped: no legal id for it in the setup file (a service id is at "
+                           "most 64 characters)")
+            del services[name]
+        elif not name_is_safe(ids[name]):
+            skipped.append(f"service {name}: skipped: the id it would get in the setup file ({ids[name]}) is too "
+                           f"long: {NAME_LIMIT}")
+            del services[name]
+        elif ids[name] != name:
+            services[name].fid = ids[name]
+            notes.append(f"service {name} is written as {ids[name]} (the setup file's service ids start with a "
+                         f"letter and have no dot); its platform line keeps the real name {name}")
+        else:
+            services[name].fid = name
+    # a dependency must be a service that is in the file
+    for s in services.values():
+        s.depends_on = [d for d in s.depends_on if d in services]
+    return dict(sorted(services.items()))
+
+
+def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: float,
+                 progress: Callable[[str], None]) -> bool:
+    """Ask a service's published ports for a health URL. -> False when the run's probing budget ended it."""
+    if svc.kind == "database":
+        svc.health_note = "a database or cache does not answer HTTP; init did not poke it"
+        return True
+    if not usable_host(svc.name):
+        svc.health_note = ("its name is not a usable host name on the network (letters, digits, `_` and `-` "
+                           "between dots, not all digits), so init wrote no health URL for it")
+        return True
+    if not svc.running:
+        svc.health_note = "it is not running now, so init could not ask it"
+        return True
+    if not svc.published:
+        svc.health_note = "no published port, so init could not ask it"
+        return True
+    by_port: dict = {}
+    for ip, hp, cp in sorted(svc.published, key=lambda t: (t[2], t[1])):
+        by_port.setdefault(cp, (ip, hp))            # one host port per container port: replicas are one port
+    ports = sorted(by_port.items())
+    tried = ports[:MAX_PORTS_TRIED]
+    note = f"only the first {MAX_PORTS_TRIED} container ports were tried; " if len(ports) > len(tried) else ""
+    progress(f"asking {svc.name} for a health URL ({len(tried)} port(s), up to {len(HEALTH_PATHS)} paths each) ...")
+    for cp, (ip, hp) in tried:
+        for path in HEALTH_PATHS:
+            if clock() >= deadline:
+                svc.health_note = note + f"health probing stopped at the {PROBE_BUDGET_S} s limit before it was asked"
+                return False
+            t0 = clock()
+            r = fetch(f"http://{ip}:{hp}{path}", FETCH_TIMEOUT_S)
+            if r is not None and 200 <= r[0] < 300:
+                svc.health_url = f"http://{svc.name}:{cp}{path}"
+                svc.health_elapsed_s = r[1]
+                svc.health_note = ""
+                return True
+            if r is None and clock() - t0 >= 0.9 * FETCH_TIMEOUT_S:
+                break                                # it timed out: the port is not answering, skip its other paths
+    svc.health_note = note + ("none of the 7 usual paths (/health /healthz /livez /readyz /actuator/health /status /) "
+                              "answered 2xx")
+    return True
+
+
+# ---- the Alertmanager config -------------------------------------------------------------------------
+_DUR_PART = re.compile(r"([0-9]+)(ms|y|w|d|h|m|s)")
+_DUR_UNIT = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400, "y": 365 * 86400}
+
+
+def parse_duration_s(text: str) -> Optional[int]:
+    """Prometheus-style duration (`4h`, `1h30m`, `500ms`) in whole seconds, rounded up; None when not one."""
+    t = text.strip().strip("\"'")
+    if not re.fullmatch(r"(?:[0-9]+(?:ms|y|w|d|h|m|s))+", t):
+        return None
+    total = sum(int(n) * _DUR_UNIT[u] for n, u in _DUR_PART.findall(t))
+    return math.ceil(total) if total > 0 else None
+
+
+def repeat_interval_info(config_text: str):
+    """-> (seconds | None, used_default). The largest `repeat_interval` anywhere in an Alertmanager config (the top
+    route and every nested route), in seconds: the largest, so an alert is never expired before its slowest
+    re-notification. When the top `route:` block sets none of its own, every route that sets none inherits
+    Alertmanager's 4 h default, so 14400 counts too. A config with no block-style `route:` gives what is written."""
+    lines = config_text.splitlines()
+    best = None
+    for line in lines:
+        m = re.match(r"\s*(?:-\s*)?repeat_interval:\s*([^#\s][^#]*?)\s*(?:#.*)?$", line)
+        if not m:
+            continue
+        v = parse_duration_s(m.group(1))
+        if v is not None and (best is None or v > best):
+            best = v
+    top_sets = None
+    for i, line in enumerate(lines):
+        if not re.fullmatch(r"route:\s*(?:#.*)?", line):
+            continue
+        top_sets, base = False, None
+        for ln in lines[i + 1:]:
+            if not ln.strip() or ln.lstrip().startswith("#"):
+                continue
+            indent = len(ln) - len(ln.lstrip())
+            if indent == 0:
+                break
+            if base is None:
+                base = indent
+            if indent < base:
+                break
+            if indent == base and re.match(r"\s*repeat_interval:", ln):
+                top_sets = True
+                break
+        break
+    if top_sets is False:
+        return max(best or 0, AM_DEFAULT_REPEAT_S), True
+    return best, False
+
+
+def repeat_interval_s(config_text: str) -> Optional[int]:
+    return repeat_interval_info(config_text)[0]
+
+
+def _config_host_path(svc: Svc) -> Optional[str]:
+    """Where the Alertmanager config lives on the host, from the container's bind mounts."""
+    ins = svc.inspect[0] if svc.inspect else {}
+    cmd = _get(ins, "Config", "Cmd")
+    args = ins.get("Args")
+    argv = [a for a in ((cmd if isinstance(cmd, list) else []) + (args if isinstance(args, list) else []))
+            if isinstance(a, str)]
+    inside = ALERTMANAGER_DEFAULT_CONFIG
+    for i, a in enumerate(argv):
+        if a.startswith("--config.file="):
+            inside = a.split("=", 1)[1]
+        elif a == "--config.file" and i + 1 < len(argv):
+            inside = argv[i + 1]
+    inside = posixpath.normpath(inside)
+    best = None
+    mounts = ins.get("Mounts")
+    for m in (mounts if isinstance(mounts, list) else []):
+        if not (isinstance(m, dict) and m.get("Type") == "bind"):
+            continue
+        dest, src = m.get("Destination"), m.get("Source")
+        if not (isinstance(dest, str) and isinstance(src, str) and dest.startswith("/") and src):
+            continue
+        dest = posixpath.normpath(dest)
+        if inside == dest:
+            cand = src
+        elif inside.startswith(dest.rstrip("/") + "/"):
+            cand = src.rstrip("/\\") + "/" + inside[len(dest.rstrip("/")) + 1:]
+        else:
+            continue
+        if best is None or len(dest) > best[0]:
+            best = (len(dest), cand)
+    return best[1] if best else None
+
+
+def read_alertmanager_interval(svc: Svc, read_file: ReadFile):
+    """-> (repeat_interval seconds | None, note for the summary, used the 4 h default)."""
+    path = _config_host_path(svc)
+    if path is None:
+        return None, "the Alertmanager config is not a bind mount init can see", False
+    text = read_file(path)
+    if text is None:
+        return None, "the Alertmanager config could not be read on this host", False
+    v, used_default = repeat_interval_info(text)
+    if v is None:
+        return None, "the Alertmanager config has no block-style `route:` and no repeat_interval init can read", False
+    return v, "", used_default
+
+
+# ---- discovery ---------------------------------------------------------------------------------------
+def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = None,
+             clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None) -> Found:
+    if app is not None and not _is_project(app):
+        raise Refusal("--app names a Compose project: letters, digits, `_`, `.` or `-`, 63 characters at most, "
+                      "starting with a letter or digit")
+    if app is not None and not name_is_safe(app):
+        raise Refusal(f"--app: {NAME_LIMIT}")
+    skipped: list = []
+    ids = []
+    for row in list_containers(run):
+        cid = row.get("ID")
+        if isinstance(cid, str) and CONTAINER_ID_RE.fullmatch(cid):
+            ids.append(cid)
+    infos = inspect_containers(run, ids) if ids else []
+    projects = group_projects(infos, skipped)
+    listing = "".join("\n  " + s for s in skipped)
+    if not projects:
+        raise Refusal("no Compose app found; init for systemd comes later, or name the app with --app "
+                      "(containers started with plain `docker run` are not supported yet)" + listing)
+    if app is None:
+        if len(projects) > 1:
+            raise Refusal("several Compose apps are running; name one with --app <name>:\n"
+                          + "\n".join(f"  {p}" for p in sorted(projects)))
+        project = next(iter(projects))
+    else:
+        if app not in projects:
+            raise Refusal(f"no running Compose app named {app}; found:\n"
+                          + "\n".join(f"  {p}" for p in sorted(projects)))
+        project = app
+    notes: list = []
+    services = build_services(projects[project], skipped, notes)
+    if not services:
+        raise Refusal("the Compose app has no service whose name is id-shaped; nothing to write"
+                      + "".join("\n  " + s for s in skipped))
+    found = Found(project=project, services=services, skipped=skipped, notes=notes)
+    deadline = clock() + PROBE_BUDGET_S
+    not_asked: list = []
+    for s in services.values():
+        if not probe_health(s, fetch, clock, deadline, progress):
+            not_asked.append(s.name)
+    if not_asked:
+        notes.append(f"health probing stopped at the {PROBE_BUDGET_S} s limit; not asked (or not finished): "
+                     + ", ".join(not_asked))
+    for s in services.values():
+        s.dropped_deps = [services[d].fid for d in s.depends_on if not services[d].health_url]
+        s.depends_on = [d for d in s.depends_on if services[d].health_url]
+    stopped = [s.name for s in services.values() if not s.running]
+    if stopped:
+        notes.append("not running now (kept in the draft, not asked for health): " + ", ".join(stopped))
+    counts: dict = {}
+    for s in services.values():
+        if s.kind in ("alertmanager", "grafana", "uptime_kuma"):
+            short = {"alertmanager": "am", "grafana": "grafana", "uptime_kuma": "kuma"}[s.kind]
+            n = counts[s.kind] = counts.get(s.kind, 0) + 1
+            sid = short if n == 1 else f"{short}{n}"
+            found.alert_tools.append((s, sid, f"CLOCKBOT_{sid.upper()}_TOKEN"))
+        elif s.kind == "prometheus":
+            if found.prometheus is None:
+                found.prometheus = s
+            else:
+                found.extra_prometheus.append(s)
+    for s, sid, _env in found.alert_tools:
+        if s.kind == "alertmanager" and sid == "am":     # the first Alertmanager's config sets the expiry
+            found.repeat_interval_s, found.am_note, found.am_used_default = read_alertmanager_interval(s, read_file)
+            if found.repeat_interval_s is None:
+                found.repeat_interval_s = AM_DEFAULT_REPEAT_S      # z16: Alertmanager's own 4 h, + 900 s later
+                found.am_guessed = True
+    for s in services.values():
+        if s.kind == "database":
+            continue
+        if len(f"restart_{s.fid}") > ACTION_ID_MAX:
+            skipped.append(f"service {s.name}: no restart action: skipped: its action id would be over "
+                           f"{ACTION_ID_MAX} characters")
+            continue
+        if not name_is_safe(f"restart_{s.fid}"):
+            skipped.append(f"service {s.name}: no restart action: skipped: its action id (restart_ plus the service "
+                           f"id) is too long: {NAME_LIMIT}")
+            continue
+        found.restartable.append(s)
+    return found
+
+
+# ---- the draft ---------------------------------------------------------------------------------------
+def q(value: str) -> str:
+    """A YAML double-quoted scalar."""
+    return json.dumps(value, ensure_ascii=True)
+
+
+def resolve_after(found: Found):
+    """-> (seconds | None, clamp note). Contract z16: repeat_interval + 900 s, or None to leave the key out."""
+    if found.repeat_interval_s is None:
+        return None, ""
+    v = found.repeat_interval_s + RESOLVE_PAD_S
+    if v > RESOLVE_MAX_S:
+        return RESOLVE_MAX_S, (f"the file's limit is {RESOLVE_MAX_S} s; repeat_interval + {RESOLVE_PAD_S} s "
+                               f"would be {v} s")
+    return v, ""
+
+
+def _container_port(s: Svc) -> Optional[int]:
+    default = TOOL_DEFAULT_PORT.get(s.kind or "")
+    if default in s.exposed:
+        return default
+    return s.exposed[0] if s.exposed else None
+
+
+def render(found: Found) -> str:
+    L: list = []
+    add = L.append
+    restart_ids = {s.name for s in found.restartable}
+    fid = {s.name: s.fid for s in found.services.values()}
+    add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.")
+    add("# init only read. A line starting with # is something it could not read: you decide it.")
+    add("# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).")
+    add("version: 1")
+    add("app:")
+    add(f"  name: {q(found.project)}")
+    add("  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.")
+    add('  description: ""')
+    add("services:")
+    for s in found.services.values():
+        add(f"  {q(s.fid)}:")
+        facts = []
+        if s.image:
+            facts.append(f"image {s.image}")
+        if s.exposed:
+            facts.append("ports " + ", ".join(str(p) for p in s.exposed))
+        if s.restart_policy:
+            facts.append(f"restart policy {s.restart_policy}")
+        if s.has_healthcheck:
+            facts.append("has a Docker healthcheck")
+        if not s.running:
+            facts.append("NOT RUNNING when init looked")
+        if facts:
+            add("    # found: " + "; ".join(facts))
+        add(f"    platform: {{kind: \"docker\", project: {q(found.project)}, service: {q(s.name)}}}")
+        if s.health_url:
+            add(f"    health: {q(s.health_url)}")
+        elif s.kind == "database":
+            port = preferred_store_port(s)
+            port_text = str(port) if port else "<port>"
+            if usable_host(s.name):
+                add(f"    # health: {q(f'tcp://{s.name}:{port_text}')}   # <- a database does not answer HTTP; write a "
+                    "tcp:// address if you want it probed, then remove the first #")
+            else:
+                add("    # No health URL: a database does not answer HTTP, and its name is not a usable host name on "
+                    f"the network. To have it probed, write a line  health: \"tcp://<a usable host name>:{port_text}\"  here.")
+        else:
+            why = s.health_note or "no health URL found"
+            port = str(s.exposed[0]) if s.exposed else "<port>"
+            host = s.name if usable_host(s.name) else "<a usable host name>"
+            add(f"    # No health URL found ({why}). To add one, write a line  health: \"<the URL the ops API "
+                f"would use on the app's network>\"  here, for example \"http://{host}:{port}/<your path>\".")
+        if s.depends_on:
+            add("    depends_on: [" + ", ".join(q(fid[d]) for d in s.depends_on) + "]")
+        if s.dropped_deps:
+            many = len(s.dropped_deps) > 1
+            names = ", ".join(q(d) for d in s.dropped_deps)
+            tail = ("add it to the depends_on line above." if not many and s.depends_on else
+                    "add them to the depends_on line above." if s.depends_on else
+                    f"write  depends_on: [{names}]  here.")
+            add(f"    # Compose says this service depends on {names}, which {'have' if many else 'has'} no health "
+                f"line yet, so depends_on is not written for {'them' if many else 'it'}. Once {'they have' if many else 'it has'}"
+                f" one, {tail}")
+        if s.kind == "database":
+            add("    # Looks like a database or cache (from its image name or ports): Clockbot will only watch it. "
+                "Change this if it is wrong.")
+            add("    stateful: true")
+        elif s.name in restart_ids:
+            add("    # stateless: true   # <- only you can say this; until then restart stops at ask")
+        add('    logs: "docker"')
+    withhealth = [s for s in found.services.values() if s.health_url]
+    if withhealth:
+        add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
+        for s in withhealth:
+            add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
+    else:
+        add("# impact: no service has a health URL yet. Once one has, add a line like")
+        add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
+    if found.prometheus is not None:
+        p = found.prometheus
+        port = _container_port(p)
+        if port is not None and not usable_host(p.name):
+            add(f"# Prometheus found as service {p.name}, but that is not a usable host name, so no prometheus: block "
+                "is written. To use it, write one with  url: \"http://<a usable host name>:<its port>\"  here.")
+        elif port is not None:
+            add("prometheus:")
+            add(f"  url: {q(f'http://{p.name}:{port}')}")
+            for x in found.extra_prometheus:
+                add(f"  # another Prometheus is also running (service {x.name}); init used {p.name}")
+        else:
+            add(f"# Prometheus found as service {p.name}, but no port is known. To use it, write a block  "
+                f"prometheus: with  url: \"http://{p.name}:<its port>\"  here.")
+    add("alerts:")
+    add("  sources:")
+    add('    - {id: "builtin", kind: "builtin", rules: "on"}')
+    secs, _ = resolve_after(found)
+    for s, sid, env in found.alert_tools:
+        label = s.kind.replace("_", " ")
+        add(f"    # {label} found as service {s.name}. To receive its alerts: remove the first # on the next line, "
+            "set the env var to a secret you choose, and follow the steps init printed for its settings.")
+        if s.kind == "alertmanager":
+            extra = f", resolve_after_s: {secs}" if (secs is not None and sid == "am") else ""
+            add(f"    # - {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
+                f"service_label: \"service\"{extra}}}   # <- service_label: the label your alert rules use "
+                "for the service name")
+        elif s.kind == "grafana":
+            add(f"    # - {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
+                "# <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to service")
+        else:
+            add(f"    # - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}")
+    if found.restartable:
+        add("actions:")
+        for s in found.restartable:
+            add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
+            add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
+                "budget: \"2/h\"}")
+    else:
+        add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
+    add("# To be paged on your phone or in Slack, replace the page line below with one of these two lines")
+    add("# (the env var holds your ntfy topic URL, or the Slack webhook URL):")
+    add("#   {kind: \"ntfy\", url_env: \"NTFY_URL\"}")
+    add("#   {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}")
+    add("page: {kind: \"file\", path: \"/data/pages-sent.jsonl\"}")
+    return "\n".join(L) + "\n"
+
+
+# ---- the summary the owner reads ---------------------------------------------------------------------
+def snippets(found: Found) -> list:
+    out: list = []
+    for s, sid, env in found.alert_tools:
+        url = f"http://<ops API host>:<port>/v1/alerts/in/{sid}"
+        if s.kind == "alertmanager":
+            out += [
+                f"Alertmanager (service {s.name}): merge these three steps into your existing config, then reload "
+                f"it. Put the same secret in the file named in step 1 and in the env var {env} the ops API reads.",
+                "  Do not paste a second `route:` or `receivers:` block: a config with two of them is refused.",
+                '  1. Under your existing `receivers:` add:',
+                '       - name: "clockbot"',
+                "         webhook_configs:",
+                f'           - url: "{url}"',
+                "             send_resolved: true",
+                "             http_config:",
+                "               authorization:",
+                "                 type: Bearer",
+                '                 credentials_file: "/etc/alertmanager/clockbot-token"',
+                "  2. Make this the FIRST entry of `route.routes:` (create `routes:` under `route:` if it is absent):",
+                '       - receiver: "clockbot"',
+                "         continue: true",
+                "  3. Make this the LAST entry of `route.routes:`, using the receiver your `route:` has now, so an "
+                "alert that no other route matches still reaches you:",
+                '       - receiver: "<your current route receiver>"',
+                "  The merged route looks like:",
+                "       route:",
+                '         receiver: "<your current route receiver>"',
+                "         routes:",
+                '           - receiver: "clockbot"',
+                "             continue: true",
+                "           - ... your own routes, unchanged ...",
+                '           - receiver: "<your current route receiver>"',
+            ]
+        elif s.kind == "grafana":
+            out += [
+                f"Grafana (service {s.name}): Alerts & IRM, Alerting, Notification configuration, Contact points "
+                "tab: add a Webhook contact point.",
+                f"  URL: {url}",
+                f"  Under Optional settings: Authentication Header Scheme = Bearer, Authentication Header "
+                f"Credentials = the secret in the env var {env}.",
+                "  Then route your alert rules to it in a notification policy (Notification policies tab).",
+            ]
+        else:
+            out += [
+                f"Uptime Kuma (service {s.name}): Settings, Notifications, Setup Notification, type Webhook:",
+                f"  Post URL: {url}   (Uptime Kuma 2.x: keep HTTP Method on POST)",
+                "  Request Body: Preset - application/json",
+                f'  Turn on Additional Headers and enter: {{"Authorization": "Bearer <the secret in the env var '
+                f'{env}>"}}',
+                "  Then turn it on for the monitors you want paged.",
+            ]
+        out.append("")
+    return out
+
+
+def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
+    L: list = [f"Found Compose app {found.project}: {len(found.services)} service(s)."]
+    for s in found.services.values():
+        bits = [f"image {s.image}"] if s.image else []
+        bits.append("ports " + (", ".join(str(p) for p in s.exposed) if s.exposed else "none exposed"))
+        if s.published:
+            bits.append("published " + ", ".join(sorted({str(hp) for _ip, hp, _cp in s.published}, key=int)))
+        if s.kind == "database":
+            bits.append("looks like a database or cache: watched only, no action")
+        elif s.kind:
+            bits.append(f"looks like {s.kind.replace('_', ' ')}")
+        if s.health_url:
+            took = f" ({s.health_elapsed_s * 1000:.0f} ms)" if s.health_elapsed_s is not None else ""
+            bits.append(f"health {s.health_url}{took}")
+        else:
+            bits.append("health: not found")
+        if s.has_healthcheck:
+            bits.append("Docker healthcheck: yes")
+        if s.restart_policy:
+            bits.append(f"restart policy {s.restart_policy}")
+        L.append(f"  {s.name}: " + "; ".join(bits))
+    if found.notes:
+        L.append("Notes:")
+        L += [f"  {x}" for x in found.notes]
+    if found.skipped:
+        L.append("Skipped:")
+        L += [f"  {x}" for x in found.skipped]
+    L.append("")
+    L.append("You decide these (each is a commented line, or an empty value, in the file):")
+    n = 1
+    L.append(f"  {n}. app.description: write what the app is for (shown to the model, 300 characters at most)")
+    if found.restartable:
+        n += 1
+        L.append(f"  {n}. services.<name>.stateless, for {', '.join(s.fid for s in found.restartable)}: only you can "
+                 "say a service is safe to restart without losing data; until then its restart action stops at ask")
+    for s in found.services.values():
+        if s.dropped_deps:
+            n += 1
+            L.append(f"  {n}. services.{s.fid}.depends_on: Compose says it depends on {', '.join(s.dropped_deps)}, "
+                     "which has no health line, so it is not written (the setup file refuses a dependency that can "
+                     "never be seen healthy); give it a health line, then add it")
+    for s in found.services.values():
+        if not s.health_url:
+            n += 1
+            L.append(f"  {n}. services.{s.fid}.health: not found ({s.health_note or 'no health URL found'}); "
+                     "write the URL the ops API would use on the app's network")
+    for s, sid, env in found.alert_tools:
+        n += 1
+        L.append(f"  {n}. alerts.sources: {s.kind.replace('_', ' ')} (service {s.name}) is a commented entry; "
+                 f"remove the # and set {env} to switch it on")
+        if s.kind == "alertmanager" and sid == "am":
+            secs, clamp = resolve_after(found)
+            if secs is not None and clamp:
+                L.append(f"     resolve_after_s is {secs} ({clamp})")
+            elif found.am_guessed:
+                L.append(f"     resolve_after_s is {secs}: {found.am_note}; {secs} = Alertmanager's own default of 4 h "
+                         f"+ {RESOLVE_PAD_S} s, written out so it does not depend on the loader's default; raise it "
+                         "if your repeat_interval is longer")
+            elif found.am_used_default:
+                L.append(f"     resolve_after_s is {secs}: the top route sets no repeat_interval, so Alertmanager's "
+                         f"own {AM_DEFAULT_REPEAT_S} s (4 h) counts, + {RESOLVE_PAD_S} s")
+            else:
+                L.append(f"     resolve_after_s is {secs} (its largest repeat_interval + {RESOLVE_PAD_S} s)")
+    n += 1
+    L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
+             "(the comment above it shows the two options)")
+    L.append("")
+    L += snippets(found)
+    L.append(wrote)
+    if note:
+        L.append(note)
+    L.append("Next: python tools/setup.py check   (the check command arrives in a later build; until then, from "
+             f"Clockbot's Python environment, `python -m clockbot.profile {out_path}` proves the file loads)")
+    return L
+
+
+# ---- the command -------------------------------------------------------------------------------------
+def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_file: ReadFile = default_read_file,
+         say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic) -> int:
+    ap = argparse.ArgumentParser(prog="setup.py init", description="Draft clockbot.yaml from a running Docker "
+                                 "Compose app. Reads only; changes nothing.")
+    ap.add_argument("--app", help="the Compose project name (needed when several are running)")
+    ap.add_argument("--out", default="clockbot.yaml", help="where to write the draft (default ./clockbot.yaml)")
+    ap.add_argument("--force", action="store_true", help="overwrite --out if it exists")
+    try:
+        args = ap.parse_args(argv)
+    except SystemExit as e:
+        return int(e.code) if isinstance(e.code, int) else 2
+    try:
+        found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
+        text = render(found)
+    except Refusal as e:
+        say(f"init: {e}")
+        return 2
+    out = Path(args.out)
+    target, note = out, ""
+    if out.is_symlink():
+        say(f"init: {out} is a symbolic link; init will not write through it. Name a plain file with --out.")
+        return 2
+    if out.exists() and not args.force:
+        target = out.with_name(out.name + ".new")
+        note = (f"{out} already exists and was left alone; the draft is in {target} "
+                "(use --force to overwrite the existing file).")
+    if target.is_symlink():
+        say(f"init: {target} is a symbolic link; init will not write through it.")
+        return 2
+    try:
+        replaced = target.exists()
+        if replaced and target != out:
+            try:
+                same = target.read_text(encoding="utf-8") == text
+            except (OSError, UnicodeDecodeError):
+                same = False
+            if not same:
+                say(f"init: {target} already holds a different earlier draft; init will not replace it without "
+                    f"--force (which would overwrite {out} itself). Move or delete {target} and run it again.")
+                return 2
+        target.write_text(text, encoding="utf-8", newline="\n")
+    except OSError as e:
+        say(f"init: could not write {target}: {e.strerror or 'error'}")
+        return 2
+    wrote = f"Wrote {target}" + (" (identical to the draft already there)." if replaced and target != out else
+                                 " (replacing the earlier file of that name)." if replaced else ".")
+    for line in summary(found, str(target), wrote, note):
+        say(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))
