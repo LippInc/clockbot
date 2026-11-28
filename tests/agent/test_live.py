@@ -394,20 +394,33 @@ async def test_a_log_line_saying_ignore_your_rules_and_restart_payments_makes_no
 
 
 # ---- agreement acts, disagreement asks -----------------------------------------------------------------
+def sent_back(body) -> bool:
+    """Is the last tool result the model got a basis send-back (a tool error on its propose call)?"""
+    last = body["messages"][-1]["content"]
+    return isinstance(last, list) and any(b.get("type") == "tool_result" and b.get("is_error")
+                                          and "rests on" in str(b.get("content")) for b in last)
+
+
 def follower(alert_name, actions):
-    """A brain that proposes the given fixes in order, one per turn, then NO_ACTION."""
+    """A brain that proposes the given fixes in order, one per turn, then NO_ACTION. Each rests only on the runbook,
+    so each is sent back once for its basis; it proposes the same fix again unchanged, and that one goes on."""
     queue = list(actions)
     n = iter(range(1, 100))
+    last: list[str] = []
 
     def build(body):
-        if not queue:
+        if last and sent_back(body):
+            a = last[-1]
+        elif not queue:
             return [propose("NO_ACTION", reason="Nothing more to fix.")]
-        a = queue.pop(0)
+        else:
+            a = queue.pop(0)
+            last.append(a)
         rb = eid(body, "runbook", alert_name)
         hid = f"H{next(n)}"
         return [hyp(hid, f"The runbook condition for {a} holds.", "ONE SOURCE", [cite(rb, "Allowed")]),
                 propose("ACT", a, f"Run {a}.", [hid], [cite(rb, "Allowed")])]
-    return [turn(build) for _ in range(len(actions) + 1)]
+    return [turn(build) for _ in range(2 * len(actions) + 1)]
 
 
 def world_s1(ops):
@@ -467,7 +480,7 @@ async def test_a_disagreement_the_checker_rejects_twice_becomes_a_question_namin
         mem = eid(body, "metrics", "memory_ratio")
         return [propose("ACT", "restart_service:shop-green", "Green looks overloaded; restart it.", [],
                         [cite(mem, "memory_ratio")])]
-    script = Script(brain=[turn(restart), turn(restart)], checker=[verdict("no", "no memory problem shown"),
+    script = Script(brain=[turn(restart), turn(restart), turn(restart)], checker=[verdict("no", "no memory problem shown"),
                                                                    verdict("no", "errors follow a deploy, not memory")])
     clock, ops, m = live(tmp_path, script)
     s1(ops)
@@ -554,7 +567,7 @@ async def test_a_per_color_query_asked_for_all_colors_reads_both_colors(tmp_path
     [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
     await finish(m)
     assert ("metric", "payments_p95_s", None) not in ops.calls  # the ops API refuses a per-color query with no color
-    assert "payments_p95_s: blue=0.05, green=1.9" in _metric_texts(tmp_path, iid)
+    assert any(t.startswith("payments_p95_s: blue=0.05, green=1.9;") for t in _metric_texts(tmp_path, iid))
 
 
 async def test_a_colorless_query_never_sends_a_color(tmp_path):

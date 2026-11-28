@@ -24,6 +24,11 @@ PAGE_MODEL_FINDINGS = 10  # model findings on the page; the report keeps them al
 # When a page would still pass PAGE_LINES, sections are cut in this order; "Model" and the signature never are.
 PAGE_CUT_ORDER = ("Findings:", "Ruled out:", "Other reading:", "Held back by a limit:", "Not checked:")
 
+# LIVE: a fix the model proposed without a live finding about its own condition (incident.py, _basis_gate). It is
+# sent back once; kept when the answer had no fix; carried on, with this line in the report, the second time.
+BASIS_SENT_BACK, BASIS_KEPT, BASIS_CARRIED_ON = "sent back", "kept", "carried on"
+BASIS_LINE = "the model did not record the finding this fix rests on"
+
 NEED_NOTHING = "What I need from you: nothing, this is for your information."
 NEED_TURN = "What I need from you: your turn."
 NEED_DECISION = "What I need from you: a decision."
@@ -322,6 +327,12 @@ def build(incident_id: str, events: list[dict]) -> Report:
                            + (" (escalated once)" if model["escalated"] else ""))
         for d in mismatched[:3]:
             model_lines.append(f"asked {d.get('model_requested')}, answered by {d.get('model_returned')}")
+    for ev in by_type.get("basis_check", []):
+        d = ev["data"]
+        if d.get("result") == BASIS_CARRIED_ON:
+            line = f"{d.get('words') or d.get('op')}: {BASIS_LINE} ({d.get('missing')})"
+            if line not in model_lines:
+                model_lines.append(line)
     problems = by_type.get("model_unavailable", [])
     if problems:
         kind = str(problems[-1]["data"].get("kind"))
@@ -397,7 +408,7 @@ def build(incident_id: str, events: list[dict]) -> Report:
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
                                   "approval_decided", "proposal", "escalation", "checker", "model_unavailable",
-                                  "handover_settle_end", "page_held_back")]
+                                  "handover_settle_end", "page_held_back", "basis_check")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
     cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
@@ -440,6 +451,8 @@ def _summary(ev: dict) -> str:
     if t == "handover_settle_end":
         joined = ", ".join(str(a.get("alertname")) for a in d.get("joined") or [])
         return f": waited {d.get('waited_s')} s, {d.get('why')}" + (f" ({joined})" if joined else "")
+    if t == "basis_check":
+        return f": {d.get('op')} {d.get('result')} - {d.get('missing') or d.get('why')}"
     if t == "page_held_back":
         return f": no second {d.get('kind')} page, you already have {d.get('already_paged')}"
     return ""

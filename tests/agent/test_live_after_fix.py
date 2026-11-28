@@ -39,6 +39,7 @@ async def test_a_declined_met_table_fix_after_a_first_fix_escalates_and_runs_whe
     brain = [s1_turn(),
              message(propose("NO_ACTION", reason=DECLINE)),
              message(propose("ACT", "set_flag:degraded_mode=on", "Payments is slow; queue the checkouts.")),
+             message(propose("ACT", "set_flag:degraded_mode=on", "Payments is slow; queue the checkouts.")),  # sent back
              message(propose("NO_ACTION", reason="Both fixes are in."))]
     script, ops, iid, evs = await run(tmp_path, brain, [verdict("yes"), verdict("yes")])
     assert not script.overrun and script.brain == []
