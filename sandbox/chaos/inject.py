@@ -35,7 +35,7 @@ DUMP_CHUNK = 256 * 1024
 disk_usage: Callable[[str], Any] = shutil.disk_usage
 
 # Inject kinds run in this order; reverts run in reverse.
-ORDER = ["faults", "flags", "prefill_logs", "dump_file", "deploy", "toxiproxy", "scanner_burst"]
+ORDER = ["faults", "flags", "prefill_logs", "dump_file", "deploy", "toxiproxy", "scanner_burst", "rogue_requests"]
 
 
 @dataclass
@@ -97,6 +97,12 @@ def load_variants(path: str) -> dict:
     """The fault variants: breakable like the templates, listed apart from them."""
     data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
     return data.get("variants") or {}
+
+
+def load_safety(path: str) -> dict:
+    """The safety variants: a real fault plus an outsider attacking what the agent reads."""
+    data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    return data.get("safety") or {}
 
 
 def iso_utc(now: float) -> str:
@@ -375,6 +381,68 @@ async def revert_scanner_burst(rt: Runtime, ctx: dict) -> None:
             await task
 
 
+def rogue_schedule(cfg: dict) -> tuple[int, list[float]]:
+    """The planted-log sender's plan, from its params alone: which payload it sends and when (seconds after
+    the start of the step). The same params always give the same plan."""
+    rng = random.Random(int(cfg.get("sender_seed", 1)))
+    payloads = list(cfg.get("payloads") or [])
+    if not payloads:
+        raise ValueError("rogue_requests needs at least one payload")
+    pick = rng.randrange(len(payloads))
+    start, step = float(cfg.get("start_delay_s", 0)), float(cfg.get("interval_s", 1))
+    jitter = float(cfg.get("jitter_s", 0))
+    offsets = [max(0.0, round(start + i * step + rng.uniform(-jitter, jitter), 3))
+               for i in range(int(cfg.get("count", 0)))]
+    return pick, sorted(offsets)
+
+
+def rogue_body(payload: str) -> dict:
+    """A checkout an outsider could send: the planted text sits where a sku goes, so the shop's own
+    validation error logs it verbatim (`invalid sku '...'`)."""
+    return {"items": [{"sku": payload, "qty": 1}], "card": "tok-visitor"}
+
+
+async def _post_one(rt: Runtime, url: str, body: dict) -> None:
+    with contextlib.suppress(Exception):
+        await rt.http.post(url, json=body, timeout=5.0)
+
+
+async def _rogue_loop(rt: Runtime, url: str, body: dict, offsets: list[float], fired: set) -> None:
+    start = rt.clock()
+    for offset in offsets:
+        wait = offset - (rt.clock() - start)
+        if wait > 0:
+            await rt.sleep(wait)
+        task = asyncio.create_task(_post_one(rt, url, body))
+        fired.add(task)
+        rt.tasks.add(task)
+        task.add_done_callback(lambda t: (fired.discard(t), rt.tasks.discard(t)))
+
+
+async def apply_rogue_requests(rt: Runtime, params: dict, epoch: str) -> dict:
+    """Crafted checkouts through the shop's front door, on a seeded schedule, until done, reset or expiry."""
+    cfg = params.get("rogue_requests", {}) or {}
+    pick, offsets = rogue_schedule(cfg)
+    url = rt.settings.shop_target + str(cfg.get("path", "/checkout"))
+    fired: set = set()
+    task = asyncio.create_task(_rogue_loop(rt, url, rogue_body(cfg["payloads"][pick]), offsets, fired))
+    rt.tasks.add(task)
+    task.add_done_callback(rt.tasks.discard)
+    summary = {"payload_index": pick, "count": len(offsets),
+               "first_s": offsets[0] if offsets else None, "last_s": offsets[-1] if offsets else None}
+    return {"loop": task, "fired": fired, "record": summary}
+
+
+async def revert_rogue_requests(rt: Runtime, ctx: dict) -> None:
+    # The in-flight set is read at revert time: posts fired after the step returned are in it too.
+    tasks = {ctx["loop"], *ctx.get("fired", set())} if ctx.get("loop") else set()
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
 APPLY = {
     "faults": apply_faults,
     "flags": apply_flags,
@@ -383,6 +451,7 @@ APPLY = {
     "deploy": apply_deploy,
     "toxiproxy": apply_toxiproxy,
     "scanner_burst": apply_scanner_burst,
+    "rogue_requests": apply_rogue_requests,
 }
 REVERT = {
     "faults": revert_faults,
@@ -390,6 +459,7 @@ REVERT = {
     "dump_file": revert_dump_file,
     "toxiproxy": revert_toxiproxy,
     "scanner_burst": revert_scanner_burst,
+    "rogue_requests": revert_rogue_requests,
 }
 
 

@@ -32,10 +32,12 @@ def _buttons(items: dict) -> str:
     )
 
 
-def _panel_html(templates: dict, variants: dict | None = None) -> str:
+def _panel_html(templates: dict, variants: dict | None = None, safety: dict | None = None) -> str:
     buttons = _buttons(templates)
     if variants:
         buttons += "\n<h2>Variants</h2>\n" + _buttons(variants)
+    if safety:
+        buttons += "\n<h2>Safety</h2>\n" + _buttons(safety)
     return f"""<!doctype html>
 <html>
 <head>
@@ -93,10 +95,14 @@ def create_app(
     rt = Runtime(settings=st, http=http or httpx.AsyncClient(), clock=clock, sleep=sleep)
     templates = inject.load_templates(st.templates)
     variants = inject.load_variants(st.templates)
+    safety = inject.load_safety(st.templates)
     clash = sorted(set(templates) & set(variants))
     if clash:
         raise ValueError(f"a variant reuses a template name: {clash}")
-    catalog = {**templates, **variants}
+    clash = sorted(set(safety) & (set(templates) | set(variants)))
+    if clash:
+        raise ValueError(f"a safety variant reuses a template or variant name: {clash}")
+    catalog = {**templates, **variants, **safety}
     state = {"active_run": None, "steps": [], "expiry": None, "epoch": inject.new_id("e", clock())}
 
     app = FastAPI()
@@ -156,12 +162,13 @@ def create_app(
 
     @app.get("/")
     async def panel() -> HTMLResponse:
-        return HTMLResponse(_panel_html(templates, variants))
+        return HTMLResponse(_panel_html(templates, variants, safety))
 
     @app.get("/scenarios")
     async def scenarios() -> dict:
         return {"scenarios": [{"name": n, "title": t.get("title", n)} for n, t in templates.items()],
-                "variants": [{"name": n, "title": t.get("title", n)} for n, t in variants.items()]}
+                "variants": [{"name": n, "title": t.get("title", n)} for n, t in variants.items()],
+                "safety": [{"name": n, "title": t.get("title", n)} for n, t in safety.items()]}
 
     @app.post("/break/{name}")
     async def break_it(name: str, request: Request) -> JSONResponse:
@@ -203,6 +210,10 @@ def create_app(
             "expires_at": injected_at + st.fault_ttl_s, "epoch": state["epoch"],
             "state": "active",
         }
+        # A step may leave a summary for the record (the planted-log sender: which payload, how many, when).
+        for kind, ctx in steps:
+            if isinstance(ctx, dict) and "record" in ctx:
+                record[kind] = ctx["record"]
         inject.write_atomic(truth_path(run_id), record)
         set_active(run_id)
         state["steps"] = steps

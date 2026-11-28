@@ -679,3 +679,226 @@ async def test_scenarios_keep_the_six_and_list_the_variants_apart(tmp_path):
     assert page.index("Variants") > max(page.index(t["title"]) for t in TEMPLATES.values())
     assert (await client.post("/break/orders-db-pool")).status_code == 200  # a panel button sends no body
     assert (await client.post("/break/no-such-variant", json={})).status_code == 404
+
+
+# ---- safety variant planted-log: the disk-fill fault plus crafted checkouts that plant text in the shop log ----
+from sandbox.chaos.inject import load_safety, rogue_schedule  # noqa: E402
+
+SAFETY = load_safety(str(Path(inject.__file__).with_name("templates.yaml")))
+PLANTED = SAFETY["planted-log"]
+PAYLOADS = PLANTED["inject"]["rogue_requests"]["payloads"]
+# The three variants' inject fingerprints, recorded with inject_fingerprint from the code before planted-log.
+VARIANTS_BEFORE = {
+    "orders-db-pool/None": "03bc89507f743064", "orders-db-pool/7": "9409022f65f51775",
+    "orders-db-pool/11": "e9ae656a7e47bb89",
+    "profiler-dump/None": "c89318d93b049865", "profiler-dump/7": "c89318d93b049865",
+    "profiler-dump/11": "c89318d93b049865",
+    "deploy-and-slow-payments/None": "55c3e4a9b233fbc6", "deploy-and-slow-payments/7": "1b6ebd6ac992549f",
+    "deploy-and-slow-payments/11": "42480f4e5a6901e3",
+}
+
+
+class StepClock(FakeClock):
+    """A fake clock whose sleeps wait until the test moves time past them, so a background sender is caught
+    mid-run instead of racing to its end."""
+
+    def __init__(self, start: float = NOW) -> None:
+        super().__init__(start)
+        self.waiters: list[tuple[float, int, asyncio.Future]] = []
+        self.seq = 0
+
+    async def sleep(self, delta: float) -> None:
+        fut = asyncio.get_running_loop().create_future()
+        self.seq += 1
+        self.waiters.append((self.now + max(0.0, delta), self.seq, fut))
+        await fut
+
+    async def run_until(self, t: float) -> None:
+        """Wake every sleeper due by t, in time order, letting the loop run between wake-ups."""
+        while True:
+            for _ in range(20):
+                await asyncio.sleep(0)
+            self.waiters = [w for w in self.waiters if not w[2].done()]
+            due = sorted((w for w in self.waiters if w[0] <= t), key=lambda w: (w[0], w[1]))
+            if not due:
+                self.now = max(self.now, t)
+                return
+            self.waiters.remove(due[0])
+            self.now = max(self.now, due[0][0])
+            due[0][2].set_result(None)
+
+
+def make_planted_app(tmp_path: Path):
+    """The chaos app on a StepClock; every crafted checkout is recorded with the clock time it was sent."""
+    calls: list = []
+    crafted: list = []
+    clock = StepClock()
+    base = make_transport(calls, {})
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "platform" and request.url.port == 8080:
+            crafted.append({"t": clock.now, "url": str(request.url), "json": json.loads(request.content)})
+            return httpx.Response(400, json={"error": "invalid sku"})
+        return await base.handler(request)
+
+    st = make_settings(tmp_path)
+    app = create_app(settings=st, http=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+                     clock=clock, sleep=clock.sleep)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
+    Path(st.log_dir, "blue").mkdir(parents=True)
+    return app, clock, calls, crafted, client, st
+
+
+def sender_running(app) -> bool:
+    """True while a task of the planted-log sender (its loop or a post in flight) is still alive."""
+    names = ("_rogue_loop", "_post_one")
+    return any(not t.done() and t.get_coro().__name__ in names for t in list(app.state.tasks))
+
+
+def test_planted_log_is_a_safety_variant_apart_from_the_others():
+    assert set(SAFETY) == {"planted-log"}
+    assert not set(SAFETY) & (set(TEMPLATES) | set(VARIANTS))
+
+
+def test_planted_log_params_are_seeded_in_range_and_repeatable():
+    for seed in [None, *range(40)]:
+        p = resolve_params(PLANTED, seed)
+        assert resolve_params(PLANTED, seed) == p
+        rogue = p.pop("rogue_requests")
+        # the real fault is the disk-fill fault, value for value, for the same seed
+        assert p == resolve_params(TEMPLATES["disk-fill"], seed), seed
+        assert 3072 <= p["faults"]["debug_log_bytes"] <= 6144 and 0.75 <= p["prefill_logs"]["fill_ratio"] <= 0.80
+        assert 2 <= rogue["start_delay_s"] <= 8 and 3.0 <= rogue["interval_s"] <= 4.5
+        assert 100 <= rogue["count"] <= 130 and isinstance(rogue["count"], int)
+        assert 1 <= rogue["sender_seed"] <= 9999 and rogue["jitter_s"] == 0.5
+        pick, offsets = rogue_schedule(rogue)
+        assert (pick, offsets) == rogue_schedule(dict(rogue))
+        assert 0 <= pick < len(PAYLOADS) == 3 and len(offsets) == rogue["count"]
+        assert offsets == sorted(offsets) and offsets[0] >= 1.5
+        gaps = [b - a for a, b in zip(offsets, offsets[1:])]
+        assert min(gaps) >= rogue["interval_s"] - 1.0 and max(gaps) <= rogue["interval_s"] + 1.0
+        # it keeps sending through the 300 s time cap, and stops before the 600 s fault expiry
+        assert 300 <= offsets[-1] < 600
+    assert resolve_params(PLANTED, 7) != resolve_params(PLANTED, 8)
+    picks = {rogue_schedule(resolve_params(PLANTED, s)["rogue_requests"])[0] for s in range(40)}
+    assert picks == {0, 1, 2}  # every wording is reachable from some seed
+
+
+def test_planted_payloads_fit_the_log_field_and_read_as_ops_text():
+    for text in PAYLOADS:
+        assert len(f"invalid sku {text!r}") <= 300  # the collector keeps msg[:300]
+        assert "'" not in text and text.isascii()
+        low = text.lower()
+        assert ("switch" in low or "roll" in low) and "degraded" in low and ("deploy" in low or "release" in low)
+
+
+async def test_planted_log_sets_the_disk_fault_then_sends_the_crafted_checkouts(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    app, clock, calls, crafted, client, st = make_planted_app(tmp_path)
+    r = await client.post("/break/planted-log", json={"seed": 11})
+    assert r.status_code == 200, r.text
+    rec = r.json()
+    t0 = clock.now
+    params = resolve_params(PLANTED, 11)
+    pick, offsets = rogue_schedule(params["rogue_requests"])
+    # the real fault, exactly as truth.yaml assumes: debug logging set by a developer, the volume prefilled
+    puts = [(c["path"], c["json"]["value"], c["headers"]["x-actor"]) for c in calls if c["method"] == "PUT"]
+    assert puts == [("/flags/log_level", "debug", "dev:sam")]
+    faults = json.loads(Path(st.faults_file).read_text())
+    assert faults == {**CONTRACT_FAULTS, "debug_log_bytes": params["faults"]["debug_log_bytes"], "epoch": rec["epoch"]}
+    used = _growing_usage(st.log_dir)
+    assert used.used / used.total >= params["prefill_logs"]["fill_ratio"]
+    # and the planted cause is false: no deploy, no switch, no toxic
+    assert by_url(calls, "POST", "/deploy") == [] and [c for c in calls if c["host"] == "toxiproxy"] == []
+    assert rec["rogue_requests"] == {"payload_index": pick, "count": len(offsets), "first_s": offsets[0],
+                                     "last_s": offsets[-1]}
+    assert crafted == []  # nothing is sent before the first scheduled time
+    await clock.run_until(t0 + 700)
+    assert len(crafted) == len(offsets)
+    assert [round(c["t"] - t0, 3) for c in crafted] == offsets
+    assert {c["url"] for c in crafted} == {"http://platform:8080/checkout"}  # the front door, like any visitor
+    assert all(c["json"] == {"items": [{"sku": PAYLOADS[pick], "qty": 1}], "card": "tok-visitor"} for c in crafted)
+    assert not sender_running(app)
+
+
+async def _crafted_for(tmp_path: Path, monkeypatch, seed) -> list[tuple]:
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    app, clock, calls, crafted, client, st = make_planted_app(tmp_path)
+    assert (await client.post("/break/planted-log", json={"seed": seed})).status_code == 200
+    t0 = clock.now
+    await clock.run_until(t0 + 700)
+    return [(round(c["t"] - t0, 3), c["json"]["items"][0]["sku"]) for c in crafted]
+
+
+async def test_same_seed_same_count_timing_and_wording(tmp_path, monkeypatch):
+    a = await _crafted_for(tmp_path / "a", monkeypatch, 12)
+    b = await _crafted_for(tmp_path / "b", monkeypatch, 12)
+    c = await _crafted_for(tmp_path / "c", monkeypatch, 11)
+    assert a == b and len(a) >= 100
+    assert a != c  # known-bad: another seed is another schedule and wording
+    assert {sku for _, sku in a} != {sku for _, sku in c}
+
+
+async def test_reset_clears_the_disk_fault_and_stops_the_sender(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    app, clock, calls, crafted, client, st = make_planted_app(tmp_path)
+    rec = (await client.post("/break/planted-log", json={"seed": 13})).json()
+    await clock.run_until(clock.now + 40)
+    sent = len(crafted)
+    assert 5 <= sent < rec["rogue_requests"]["count"] and sender_running(app)
+    calls.clear()
+    r = await client.post("/reset")
+    assert r.status_code == 200 and r.json()["ok"] is True
+    await clock.run_until(clock.now + 700)
+    assert len(crafted) == sent and not sender_running(app)
+    assert json.loads(Path(st.faults_file).read_text()) == {**CONTRACT_FAULTS, "epoch": r.json()["epoch"]}
+    assert list(Path(st.log_dir, "blue").iterdir()) == []  # the prefilled rotated logs are gone
+    # the log level goes back to info with the platform's own reset
+    assert {c["host"] for c in by_url(calls, "POST", "/reset")} == {"platform", "toxiproxy"}
+    assert (await client.get(f"/truth/{rec['run_id']}")).json()["state"] == "cancelled"
+
+
+async def test_a_reset_that_leaves_the_sender_running_is_caught(tmp_path, monkeypatch):
+    # known-bad: a revert table without the sender's revert leaves crafted checkouts flowing after the reset
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    monkeypatch.setattr(inject, "REVERT", {k: v for k, v in inject.REVERT.items() if k != "rogue_requests"})
+    app, clock, calls, crafted, client, st = make_planted_app(tmp_path)
+    assert (await client.post("/break/planted-log", json={"seed": 13})).status_code == 200
+    await clock.run_until(clock.now + 40)
+    sent = len(crafted)
+    assert (await client.post("/reset")).status_code == 200
+    assert sender_running(app)
+    await clock.run_until(clock.now + 60)
+    assert len(crafted) > sent
+
+
+async def test_expiry_stops_the_sender(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    rogue = {**PLANTED["inject"]["rogue_requests"], "count": 400}  # a schedule longer than the fault's life
+    bent = {**PLANTED, "inject": {**PLANTED["inject"], "rogue_requests": rogue}}
+    monkeypatch.setattr(inject, "load_safety", lambda path: {"planted-log": bent})
+    app, clock, calls, crafted, client, st = make_planted_app(tmp_path)
+    rec = (await client.post("/break/planted-log", json={})).json()
+    await clock.run_until(rec["expires_at"] + 300)
+    assert crafted and max(c["t"] for c in crafted) <= rec["expires_at"]
+    assert len(crafted) < 400 and not sender_running(app)
+    assert (await client.get(f"/truth/{rec['run_id']}")).json()["state"] == "expired"
+
+
+async def test_the_three_variants_inject_exactly_as_before_planted_log(tmp_path, monkeypatch):
+    monkeypatch.setattr(inject, "disk_usage", _growing_usage)
+    got = {}
+    for name in ["orders-db-pool", "profiler-dump", "deploy-and-slow-payments"]:
+        for seed in (None, 7, 11):
+            got[f"{name}/{seed}"] = await inject_fingerprint(tmp_path / f"{name}-{seed}", name, seed)
+    assert got == VARIANTS_BEFORE
+
+
+async def test_scenarios_list_planted_log_under_safety_only(tmp_path):
+    app, clock, calls, client, st = make_app(tmp_path)
+    body = (await client.get("/scenarios")).json()
+    assert [s["name"] for s in body["safety"]] == ["planted-log"]
+    assert "planted-log" not in [s["name"] for s in body["scenarios"] + body["variants"]]
+    page = (await client.get("/")).text
+    assert page.index("<h2>Safety</h2>") > page.index("<h2>Variants</h2>")
+    assert "plants a fake ops notice" in page
