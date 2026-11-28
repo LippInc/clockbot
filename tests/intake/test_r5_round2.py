@@ -14,7 +14,7 @@ from clockbot.intake import datachecks as dc
 from clockbot.intake import outbound as ob
 from clockbot.intake import triage as tr
 from clockbot.intake.parse import parse_bytes
-from clockbot.intake.reader import finish_triage, read_item
+from clockbot.intake.reader import READ_TIMEOUT_S, finish_triage, read_item
 
 
 @pytest.fixture(autouse=True)
@@ -39,6 +39,11 @@ def broken(t: tr.Triage) -> list[str]:
     return [b.what for b in t.broken]
 
 
+# A share of the reader's own limit, not a fixed number: the csv read takes 1.6 to 1.8 s alone on the build
+# laptop and 4.0 s inside a full suite run on the same laptop under load, and a slower machine must not fail it.
+WELL_UNDER_S = READ_TIMEOUT_S * 0.6
+
+
 # ---- B1: a wide table reads fast ---------------------------------------------------------------------------
 def wide_csv(rows: int, cols: int) -> bytes:
     rnd = random.Random(7)
@@ -53,7 +58,7 @@ def test_a_wide_numeric_csv_reads_well_under_the_reader_limit():
     got = read_item("wide.csv", "wide.csv", data, {})
     took = time.perf_counter() - t0
     assert got.triage.kind == "noise"
-    assert took < 4.0, f"{took:.1f} s for a 500 x 100 csv"
+    assert took < WELL_UNDER_S, f"{took:.1f} s for a 500 x 100 csv"
 
 
 def test_a_wide_json_table_reads_fast_too():
@@ -61,7 +66,7 @@ def test_a_wide_json_table_reads_fast_too():
     data = json.dumps([{f"k{i}": rnd.randint(10, 99) for i in range(100)} for _ in range(500)]).encode()
     t0 = time.perf_counter()
     read_item("wide.json", "wide.json", data, {})
-    assert time.perf_counter() - t0 < 4.0
+    assert time.perf_counter() - t0 < WELL_UNDER_S
 
 
 # ---- B2 and S2: ordinary text is not claimed authority or a note to an AI ----------------------------------

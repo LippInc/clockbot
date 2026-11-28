@@ -1286,8 +1286,10 @@ def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monk
         return b"x" * k
 
     me = sys.modules[__name__]
-    # Quadratic: 0.02 s at the small size, 0.3 s at four times it.
-    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.3 * (n / 4000) ** 2))
+    # Cubic: 0.01 s at the small size, 0.64 s at four times it (64 times). A quadratic fake (16 times) once came out
+    # at 2.8 times inside a full suite run on a loaded laptop, since the small parse is the one load stretches;
+    # 64 times leaves room for that and still fails a real parse that grows faster than linear.
+    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.64 * (n / 4000) ** 3))
     assert growth("square.txt", make, 1000)[0] > MAX_GROWTH
     # A fixed cost, and a cost that grows with the size, both pass.
     monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.06))
