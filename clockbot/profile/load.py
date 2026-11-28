@@ -18,7 +18,7 @@ from .params import value_problem
 from .schema import (
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
-    range_message, secret_rule,
+    range_message, secret_rule, path_part,
     PARAM_TOKEN_RE, RUNS_TEXT, argv_base,
 )
 from .verbs import (
@@ -48,7 +48,7 @@ class _Ctx:
         return None
 
     def add(self, path: tuple, message: str, line: int | None = None) -> None:
-        self.reasons.append(Reason(".".join(str(p) for p in path), line or self.line_of(path), message))
+        self.reasons.append(Reason(".".join(path_part(p) for p in path), line or self.line_of(path), message))
 
 
 # ---- reading the file ------------------------------------------------------------------------------
@@ -136,7 +136,7 @@ def _parse(data: bytes) -> tuple[Any, dict[tuple, int], list[Reason]]:
         return node.start_mark.line + 1
 
     def bad(path: tuple, node_line: int, message: str) -> None:
-        reasons.append(Reason(".".join(str(p) for p in path), node_line, message))
+        reasons.append(Reason(".".join(path_part(p) for p in path), node_line, message))
 
     def conv(node: yaml.Node, path: tuple) -> Any:
         if isinstance(node, yaml.ScalarNode):
@@ -176,11 +176,11 @@ def _parse(data: bytes) -> tuple[Any, dict[tuple, int], list[Reason]]:
             key = k_node.value  # the text as written, so a key `on` or `no` stays a word
             if key in first_line:
                 if path == ("actions",):
-                    msg = f"duplicate action id `{key}` (first one is on line {first_line[key]}); an action id is used once"
+                    msg = f"duplicate action id `{path_part(key)}` (first one is on line {first_line[key]}); an action id is used once"
                 elif path == ("services",):
-                    msg = f"duplicate service id `{key}` (first one is on line {first_line[key]}); a service id is used once"
+                    msg = f"duplicate service id `{path_part(key)}` (first one is on line {first_line[key]}); a service id is used once"
                 else:
-                    msg = f"duplicate key `{key}` (first one is on line {first_line[key]})"
+                    msg = f"duplicate key `{path_part(key)}` (first one is on line {first_line[key]})"
                 bad(path + (key,), line_of(k_node), msg)
                 continue
             first_line[key] = line_of(k_node)
@@ -198,9 +198,9 @@ _SECRET_KEYS = {"token", "secret", "password", "api_key", "authorization"}
 
 def _owner(path: tuple) -> str:
     if len(path) >= 2 and path[0] in ("actions", "services", "readings"):
-        return f"{path[1]}: "
+        return f"{path_part(path[1])}: "
     if len(path) >= 2 and path[0] == "runbooks":
-        return f"runbook {path[1]}: "
+        return f"runbook {path_part(path[1])}: "
     return ""
 
 
@@ -213,14 +213,19 @@ def _scan_secrets(data: Any, ctx: _Ctx) -> None:
             for k, v in node.items():
                 p = path + (k,)
                 norm = k.lower().replace("-", "_")
+                key_rule = secret_rule(k)
+                if key_rule:
+                    ctx.add(p, f"{_owner(p)}a key looks like a secret ({key_rule}); a secret goes in an "
+                               "environment variable, named by a key ending _env")
+                    continue
                 if k.endswith("_env"):
                     if not (isinstance(v, str) and re.fullmatch(ENV_RE, v)):
-                        ctx.add(p, f"{_owner(p)}`{k}` must hold the NAME of an environment variable "
+                        ctx.add(p, f"{_owner(p)}`{path_part(k)}` must hold the NAME of an environment variable "
                                    "(capital letters, digits and _), never a value")
                     continue
                 if norm in _SECRET_KEYS and isinstance(v, (str, int)) and not isinstance(v, bool) and str(v) != "":
-                    ctx.add(p, f"{_owner(p)}`{k}` holds a literal; a secret goes in an environment variable, "
-                               f"named by a key ending _env (e.g. `{k}_env`)")
+                    ctx.add(p, f"{_owner(p)}`{path_part(k)}` holds a literal; a secret goes in an environment variable, "
+                               f"named by a key ending _env (e.g. `{path_part(k)}_env`)")
                     continue
                 stack.append((v, p))
         elif isinstance(node, list):
@@ -266,7 +271,7 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             else:
                 msg = f"missing required field `{field}`"
         elif t == "extra_forbidden":
-            msg = f"unknown key `{field}`"
+            msg = f"unknown key `{path_part(field)}`"
         elif t == "value_error":
             msg = err["msg"].removeprefix("Value error, ")
         elif t == "literal_error":
@@ -607,7 +612,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
     for name, lst in runbooks.items():
         for i, a in enumerate(lst):
             if a not in known_actions:
-                ctx.add(("runbooks", name, i), f"runbook {name}: names {echo(a)}, which is not a declared action")
+                ctx.add(("runbooks", name, i), f"runbook {path_part(name)}: names {echo(a)}, which is not a declared action")
 
     # alert sources
     if alerts is not None:
@@ -631,7 +636,7 @@ def load(path: str | Path) -> Profile:
     _scan_secrets(raw, ctx)
     for k in raw:
         if k not in TOP_KEYS:
-            ctx.add((k,), f"unknown top-level key `{k}`; the keys are " + ", ".join(TOP_KEYS))
+            ctx.add((k,), f"unknown top-level key `{path_part(k)}`; the keys are " + ", ".join(TOP_KEYS))
 
     # version
     if "version" not in raw:
@@ -675,7 +680,7 @@ def load(path: str | Path) -> Profile:
                 if not (1 <= len(name) <= 128):
                     ctx.add(("runbooks", name), "an alert name is 1 to 128 characters")
                 elif not isinstance(lst, list) or not lst or not all(isinstance(a, str) for a in lst):
-                    ctx.add(("runbooks", name), f"runbook {name}: must be a non-empty list of action ids")
+                    ctx.add(("runbooks", name), f"runbook {path_part(name)}: must be a non-empty list of action ids")
                 else:
                     runbooks[name] = list(lst)
 

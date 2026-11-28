@@ -64,14 +64,47 @@ def range_message(name: str) -> str:
 
 # ---- secrets, and echoing a user's value -----------------------------------------------------------
 _SECRET_VALUES = [
-    (re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
+    (re.compile(r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
     (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
     (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
     (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
     (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
     (re.compile(r"-----BEGIN"), "-----BEGIN"),
 ]
-_LONG_TOKEN = re.compile(r"[A-Za-z0-9+/=_-]{32,}")
+_PIECES = re.compile(r"[/?&]|=(?![=]|$)")      # a URL's path and query pieces, and `key=value`; base64 padding stays
+_RUN = re.compile(r"[A-Za-z0-9+_-]+={0,2}")
+_HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
+
+
+def _name_word(w: str) -> bool:
+    """A single-case word (or digits) of under 20 characters that is not a hex blob."""
+    return 0 < len(w) < 20 and (w.islower() or w.isupper() or w.isdigit()) and not _HEX_BLOB.fullmatch(w)
+
+
+def _long_token(value: str) -> bool:
+    """A run of 32 or more base64/hex characters anywhere in the value, except a name: 2 or more `_`/`-` joined
+    words that are each a short single-case word."""
+    for piece in _PIECES.split(value):
+        for m in _RUN.finditer(piece):
+            run = m.group()
+            body = run.rstrip("=")
+            if len(run) < 32:
+                continue
+            if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
+                return True
+            if not (re.search(r"[0-9]", body) and re.search(r"[A-Za-z]", body)):
+                continue
+            words = re.split(r"[_-]", body)
+            if len(words) > 1 and all(_name_word(w) for w in words):
+                continue
+            return True
+    return False
+
+
+def path_part(part: object) -> str:
+    """A key or index as a reason may show it: as is when id-shaped and not secret-shaped, else `<key>`."""
+    t = str(part)
+    return t if ECHO_RE.fullmatch(t) and secret_rule(t) is None else "<key>"
 ECHO_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 
 
@@ -80,9 +113,8 @@ def secret_rule(value: str) -> str | None:
     for rx, label in _SECRET_VALUES:
         if rx.search(value):
             return f"it starts like a `{label}` credential"
-    if (_LONG_TOKEN.fullmatch(value) and not value.startswith("/") and re.search(r"[0-9]", value)
-            and re.search(r"[A-Za-z]", value)):
-        return "it is 32 or more characters of base64 or hex"
+    if _long_token(value):
+        return "it holds 32 or more characters of base64 or hex"
     return None
 
 

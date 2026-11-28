@@ -1409,3 +1409,99 @@ def test_a_compiled_regex_is_cached():
     before = rust_rx.cache_info().hits
     rust_rx("^cache-me$")
     assert rust_rx.cache_info().hits == before + 1
+
+
+# ---- (h) secrets in keys, runs inside URLs, ordinary long names -------------------------------------------
+H40 = "9f86d081884c7d659a2f" + "eaa0c55ad015a3bf4f1b"
+B64 = "Zm9vYmFyYmF6cXV4" + "MTIzNDU2Nzg5MGFiY2RlZmdo"
+LONG_SECRETS = [
+    "9f86d081884c7d659a2f" + "eaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08", "Zm9vYmFyYmF6cXV4" + "Zm9vYmFyYmF6cXV4Zm9vYmFy",
+    f"https://api.example.com/flags?api_key={H40}",
+    f"https://hooks.slack.com/services/T0ABCDEFG/B0ABCDEFG/{B64}",
+    f"https://web.example.com/healthz?token={B64}",
+    "dGhpc19pc19hX3NlY3JldF92YWx1ZV8xMjM0NTY3ODkw",           # base64 of words, no separators
+    "q8Zr-2kLmP0xYwT7vB_nH3sJdF6gA1cE9uR4",                    # base64url with separators
+    "550e8400-e29b-41d4-a716-446655440000",                    # a UUID
+    "abcdefabcdefabcdefabcdefabcdefabcdef",                    # 36 hex letters, no digit
+    "Zm9vYmFyYmF6cXV4Zm9vYmFyYmF6AAAA" + "==",                  # padded base64 at the end of the value
+]
+LONG_NAMES = [
+    "turn_maintenance_mode_off_for_web2", "payments-api-worker-v2-production-eu", "/var/lib/docker/containers",
+    "http://web:8000/healthz", "histogram_quantile(0.95, sum by (le) (rate(x_bucket[5m])))",
+    "srv-cq1abc2def3ghi4jkl50", "https://storefront.vercel.app/api/health", "worker_sk_queue_consumer_number_2",
+    "notification-service-worker-2024", "worker_sk-queue.service",
+]
+
+
+@pytest.mark.parametrize("value", LONG_SECRETS, ids=lambda v: v[:30])
+def test_a_long_token_is_a_secret_anywhere_in_a_value(value):
+    from clockbot.profile.schema import secret_rule
+    assert secret_rule(value), value
+
+
+@pytest.mark.parametrize("value", LONG_NAMES, ids=lambda v: v[:30])
+def test_an_ordinary_long_name_is_not_a_secret(value):
+    from clockbot.profile.schema import secret_rule
+    assert secret_rule(value) is None, value
+
+
+def test_the_sk_rule_does_not_fire_inside_a_name():
+    from clockbot.profile.schema import secret_rule
+    for ok in ("worker_sk-queue", "my.sk-queue.v2", "a-sk-queue-b", "task_sk-abcdef"):
+        assert secret_rule(ok) is None, ok
+    assert secret_rule("sk-live-abcdef") and secret_rule("key: sk-live-abcdef") and secret_rule("(sk-live-abcdef)")
+
+
+def test_a_secret_inside_a_url_fails_the_load_in_every_url_slot(tmp_path):
+    for edit, path in (
+        (lambda t: t.replace("http://web:8000/healthz", f"https://web.example.com/healthz?token={B64}"), "services.web.health"),
+        (lambda t: plus(f"prometheus: {{url: 'https://prom.example.com/api/{H40}'}}"), "prometheus.url"),
+        (lambda t: plus('  x: {verb: set_switch, targets: [web], http: {method: POST, url: "https://api.example.com/f?api_key='
+                        + H40 + f'"}}, when: {WHEN_DB_DOWN}}}'), "actions.x.http.url"),
+        (lambda t: plus(f"readings:\n  web.p: {{probe: 'https://hooks.slack.com/services/T0ABCDEFG/B0ABCDEFG/{B64}'}}"), "readings.web.p.probe"),
+    ):
+        reasons = refused(tmp_path, edit(GOOD))
+        named(reasons, path, "looks like a secret")
+        no_echo(reasons, H40)
+        no_echo(reasons, B64)
+
+
+def test_long_real_world_names_load(tmp_path):
+    k8s = ("version: 1\napp: {name: a}\nservices:\n"
+           "  api: {platform: {kind: k8s, namespace: prod, deployment: payments-api-worker-v2-production-eu}, health: 'http://api:80/h'}\n"
+           "  q: {platform: {kind: systemd, unit: worker_sk-queue.service}}\n"
+           "actions:\n"
+           "  turn_maintenance_mode_off_for_web2: {verb: set_switch, targets: [api], argv: [/usr/bin/true], "
+           'when: [{reading: api.up, op: "==", value: 1}]}\n'
+           "  on: {verb: set_switch, targets: [api], argv: [/usr/bin/true], undo: turn_maintenance_mode_off_for_web2, "
+           'reversible: true, when: [{reading: api.up, op: "==", value: 0}]}\n')
+    assert load(write(tmp_path, k8s))
+
+
+def test_a_secret_used_as_a_key_fails_the_load_and_is_never_echoed(tmp_path):
+    ghp = "gh" + "p_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"
+    sk = "s" + "k-live-abcdef0123456789"
+    for text, parent in (
+        (plus(f"{ghp}: 1"), ""),
+        (GOOD.replace("stateless: true}", f"stateless: true, {sk}: 1}}"), "services.web."),
+        (plus(f'  m: {{verb: set_switch, targets: [web], http: {{method: POST, url: "http://web/x", body: {{{ghp}: true}}}}, '
+              f"when: {WHEN_DB_DOWN}}}"), "actions.m.http.body."),
+    ):
+        reasons = refused(tmp_path, text)
+        assert any("looks like a secret" in r.message and r.path.endswith("<key>") for r in reasons), [str(r) for r in reasons]
+        for r in reasons:
+            assert ghp not in str(r) and sk not in str(r), str(r)
+
+
+def test_a_key_that_is_not_id_shaped_is_written_as_key_in_a_path_and_a_message(tmp_path):
+    reasons = refused(tmp_path, plus("  x: {verb: restart, targets: [web], 'a b/c': 1}", "'odd key': 2",
+                                     "runbooks:", "  'High error rate': [ghost]"))
+    named(reasons, "actions.x.<key>", "unknown key `<key>`")
+    named(reasons, "<key>", "unknown top-level key `<key>`")
+    named(reasons, "runbooks.<key>.0", "runbook <key>:")
+    for r in reasons:
+        assert "a b/c" not in str(r) and "odd key" not in str(r) and "High error" not in str(r), str(r)
+
+
+def test_an_id_shaped_key_is_still_named(tmp_path):
+    named(refused(tmp_path, plus("surprise: 1")), "surprise", "unknown top-level key `surprise`")
