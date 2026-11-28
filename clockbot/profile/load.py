@@ -22,6 +22,7 @@ from .schema import (
     range_message, secret_rule, path_part,
     PARAM_TOKEN_RE, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
 )
+from .rules import RULES, RULE_LIST, RULE_NAMES, setting_problem
 from .verbs import (
     CEILING_ACTION_WORDS, CEILING_ASK, CEILING_SERVICE_WORD, COMMON_FIELDS, PLATFORM_KINDS, VERBS,
 )
@@ -254,9 +255,13 @@ _STATUS_LISTS = ("firing_values", "resolved_values", "ignored_values")
 
 
 def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
-    for err in exc.errors(include_url=False):
+    errors = exc.errors(include_url=False)
+    source_failed = any(len(e["loc"]) > 1 and e["loc"][0] == "sources" for e in errors)
+    for err in errors:
         loc = [str(x) for x in err["loc"]]
         t = err["type"]
+        if source_failed and loc == ["sources"] and t == "too_short":
+            continue  # the one source failed on its own reasons; "no sources" would only repeat it
         c = err.get("ctx") or {}
         # drop the discriminator tag pydantic puts after `platform` and after an alert source's index
         tag = None
@@ -283,6 +288,11 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
                 msg = f"missing required field `{field}`"
         elif t == "extra_forbidden":
             msg = f"unknown key `{path_part(field)}`"
+        elif field == "free_hours" and t != "extra_forbidden":
+            msg = ("`free_hours` must be the word `accept`, the only value; a bare yes or true is a YAML boolean, "
+                   "not text (quote a word YAML could read as one)")
+        elif t == "too_long" and field == "disks":
+            msg = "`disks` takes at most 16 entries"
         elif t == "value_error":
             msg = err["msg"].removeprefix("Value error, ")
         elif t == "literal_error":
@@ -870,6 +880,136 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             seen[sid] = i
 
 
+# ---- amendment (x): the rules table -----------------------------------------------------------------
+def _shown_path(p: Any) -> str:
+    """A disk path is the owner's own text; show it when it is plain, else leave it out."""
+    return f"`{p}`" if isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_./:\\-]{1,200}", p) else "that path"
+
+
+def _rules_map(ctx: _Ctx, base: tuple, rules: dict, level: str) -> None:
+    """One `rules` map against the closed table: names, where a rule may be set, and each setting's whole limit."""
+    for name, val in rules.items():
+        p = base + (name,)
+        who = _owner(p)
+        if name not in RULES:
+            ctx.add(p, f"{who}unknown rule {echo(name)}; the rules are {RULE_LIST}")
+            continue
+        spec = RULES[name]
+        if level == "service" and "service" not in spec["where"]:
+            ctx.add(p, f"{who}{name} is app-wide; set it under the builtin source's `rules`")
+            continue
+        val = {True: "on", False: "off"}.get(val, val) if isinstance(val, bool) else val
+        if val in ("on", "off"):
+            continue
+        if not isinstance(val, dict):
+            ctx.add(p, f"{who}{name} must be `on`, `off` or a map of its settings")
+        elif not spec["settings"]:
+            ctx.add(p, f"{who}{name} takes `on` or `off` only")
+        else:
+            for key, value in val.items():
+                if key not in spec["settings"]:
+                    ctx.add(p + (key,), f"{who}unknown setting {echo(key)}; {name} takes "
+                            + ", ".join(f"`{k}`" for k in spec["settings"]))
+                    continue
+                why = setting_problem(name, key, value)
+                if why:
+                    ctx.add(p + (key,), f"{who}{why}")
+
+
+def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: dict[str, Action], partials: Partials,
+                 impact: list[Condition], has_prometheus: bool) -> None:
+    alerts = raw.get("alerts") if isinstance(raw.get("alerts"), dict) else {}
+    sources = alerts.get("sources") if isinstance(alerts.get("sources"), list) else None
+    if sources is None:  # no `alerts` key: the one built-in source, every rule on
+        builtins: list[tuple[int, dict]] = []
+        default_builtin = True
+    else:
+        builtins = [(i, s) for i, s in enumerate(sources) if isinstance(s, dict) and s.get("kind") == "builtin"]
+        default_builtin = False
+
+    for i, _ in builtins[1:]:
+        ctx.add(("alerts", "sources", i), "alerts: only one builtin source is allowed (the first is on line "
+                f"{ctx.line_of(('alerts', 'sources', builtins[0][0]))})")
+
+    has_disk = (
+        any(isinstance(s.get("disks"), list) and s["disks"] for _, s in builtins)
+        or any(a.verb == "compress_logs" for a in actions.values())
+        or any(a.verb == "compress_logs" for a, _ in partials.values())
+        or any(DISK_READING_RE.fullmatch(c.reading) for c in impact)
+        or any(DISK_READING_RE.fullmatch(c.reading) for a in list(actions.values()) + [a for a, _ in partials.values()] for c in a.when)
+    )
+    has_impact = isinstance(raw.get("impact"), list) and bool(raw["impact"])
+
+    for i, src in builtins:
+        base = ("alerts", "sources", i)
+        rules = src.get("rules")
+        if isinstance(rules, dict):
+            _rules_map(ctx, base + ("rules",), rules, "app")
+            for name in ("DiskFilling", "DiskFillingSoon"):
+                if isinstance(rules.get(name), dict) and not has_disk:
+                    ctx.add(base + ("rules", name),
+                            f"{name} settings, but there is no disk to watch: add `disks` to the builtin source, a "
+                            "compress_logs action (it names a folder), or a `disk.<path>.used_ratio` line in a `when` or `impact`")
+            if isinstance(rules.get("CustomerCheckFailing"), dict) and not has_impact:
+                ctx.add(base + ("rules", "CustomerCheckFailing"),
+                        "CustomerCheckFailing settings, but the file has no `impact` lines for it to watch; add "
+                        "`impact` lines, or leave the settings out")
+        disks = src.get("disks")
+        if isinstance(disks, list):
+            seen: dict[str, int] = {}
+            for j, d in enumerate(disks):
+                path = d if isinstance(d, str) else d.get("path") if isinstance(d, dict) else None
+                if isinstance(path, str):
+                    key = path.rstrip("/") or "/"
+                    if key in seen:
+                        ctx.add(base + ("disks", j), f"alerts: disks lists {_shown_path(path)} twice; a path is listed "
+                                                      f"once (disks are unique by path; the first is entry {seen[key] + 1})")
+                    else:
+                        seen[key] = j
+                if isinstance(d, dict) and d.get("from") == "kit" and not has_prometheus:
+                    ctx.add(base + ("disks", j), f"alerts: disks entry {j + 1} ({_shown_path(path)}) is read from the kit "
+                                                  "(`from: kit`), which needs a `prometheus` block at the top of the file")
+
+    first = builtins[0] if builtins else None
+    for sid, svc_raw in (raw.get("services") or {}).items() if isinstance(raw.get("services"), dict) else []:
+        rules = svc_raw.get("rules") if isinstance(svc_raw, dict) else None
+        if not isinstance(rules, dict):
+            continue
+        base = ("services", sid, "rules")
+        _rules_map(ctx, base, rules, "service")
+        svc = services.get(sid)
+        if svc is not None:
+            ext = svc.platform.kind == "external"
+            for name, val in rules.items():
+                if name not in RULES or not isinstance(val, dict) or "service" not in RULES[name]["where"]:
+                    continue
+                p = base + (name,)
+                if name == "SlowResponses" and svc.health is None:
+                    ctx.add(p, f"{sid} has no health, so SlowResponses settings can never apply (give the service a "
+                               "`health` URL, or leave them out)")
+                elif ext and name == "ServiceDown" and svc.health is None:
+                    ctx.add(p, f"{sid} is an external service with no health, so ServiceDown settings can never apply "
+                               "(give it a `health` URL, or leave them out)")
+                elif ext and name in ("CrashLooping", "MemoryHigh", "OutOfMemory"):
+                    ctx.add(p, f"{sid} is an external service, so {name} settings can never apply (an external service "
+                               "has no runtime readings; write `off`, or leave it out)")
+        if not rules:
+            continue
+        here = f"services.{path_part(sid)}.rules (line {ctx.line_of(base)})"
+        if first is None and not default_builtin:
+            ctx.add(base, f"{here} needs the built-in alert rules, but alerts.sources (line "
+                          f"{ctx.line_of(('alerts', 'sources'))}) has no builtin source; add `{{id: builtin, kind: builtin}}`, "
+                          "or take the service's rules out")
+        elif first is not None and rules_off(first[1].get("rules")):
+            ctx.add(base, f"{here} can never apply: the builtin source on line "
+                          f"{ctx.line_of(('alerts', 'sources', first[0]))} says `rules: off`; turn its rules on, or take "
+                          "the service's rules out")
+
+
+def rules_off(v: Any) -> bool:
+    return v is False or v == "off"
+
+
 # ---- the entry point -------------------------------------------------------------------------------
 def _load(path: str | Path) -> Profile:
     """Read, validate and cross-check one setup file. Raises ProfileError carrying every reason found."""
@@ -973,6 +1113,8 @@ def _load(path: str | Path) -> Profile:
     _cross_check(ctx, services, failed_services, readings, failed_readings, raw_readings, actions, failed_actions,
                  partials, impact, runbooks, alerts, p,
                  has_prometheus=raw.get("prometheus") is not None)
+
+    _rule_checks(ctx, raw, services, actions, partials, impact, raw.get("prometheus") is not None)
 
     reasons = _unique(ctx.reasons)
     if reasons:

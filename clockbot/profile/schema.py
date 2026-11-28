@@ -58,7 +58,7 @@ RANGES: dict[str, tuple[int, int]] = {
     "hold_s": (0, 600), "for_s": (0, 3600), "port": (1, 65535), "ratio": (0, 1),
     "min_replicas": (0, 10000), "max_replicas": (1, 10000), "max_len": (1, 200),
     "resolve_after_s": (60, 86400), "max_skew_s": (1, 3600), "timeout_s": (1, 600),
-    "within_s": (1, 600), "min_previous_live_s": (60, 3600),
+    "within_s": (1, 600), "min_previous_live_s": (60, 3600), "start_s": (0, 600),
 }
 
 # A probe reading's sampling, and the words of each refusal (a probe's `timeout_s` is in seconds, not the action's).
@@ -357,6 +357,15 @@ class App(BaseModel):
     hold_s: int = Field(30, **_ge_le("hold_s"))
 
 
+def rule_words(v):
+    """YAML 1.1 reads a bare on/off as a boolean: a rule's `on` or `off` is turned back into the word."""
+    if isinstance(v, bool):
+        return "on" if v else "off"
+    if isinstance(v, dict):
+        return {k: ("on" if x is True else "off" if x is False else x) for k, x in v.items()}
+    return v
+
+
 class Service(BaseModel):
     model_config = _CFG
     platform: Platform
@@ -367,6 +376,20 @@ class Service(BaseModel):
     stateful: bool = False
     rollback_safe: bool = False
     logs: str | None = None
+    start_s: int = Field(120, **_ge_le("start_s"))  # seconds a start may take before the service counts as down
+    rules: Any = Field(default_factory=dict)  # rule name -> off | on | {settings}; the service-level rules (load.py checks them)
+
+    @field_validator("rules", mode="before")
+    @classmethod
+    def _rule_words(cls, v):
+        return rule_words(v)
+
+    @field_validator("rules")
+    @classmethod
+    def _rules_map(cls, v):
+        if not isinstance(v, dict):
+            raise ValueError("`rules` must be a map of rule name to off, on or settings")
+        return v
 
     @field_validator("health")
     @classmethod
@@ -966,15 +989,41 @@ class _Secured(_Source):
     secret_env: str  # the NAME of the env var holding the secret; the name's shape is checked in load.py
 
 
+class Disk(BaseModel):
+    """A disk the DiskFilling rules watch: a path on the host Clockbot runs on, or `from: kit` (read from the kit's
+    node_exporter through the file's `prometheus` block)."""
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True, populate_by_name=True)
+    path: str = Field(max_length=1024)
+    from_: Literal["kit"] | None = Field(None, alias="from")
+
+    @field_validator("path")
+    @classmethod
+    def _path(cls, v):
+        return _abs_path_without_dot_dot(v, "a disk path")
+
+
+def _disk_item(v):
+    return {"path": v} if isinstance(v, str) else v
+
+
 class Builtin(_Source):
     kind: Literal["builtin"]
-    rules: Literal["on", "off"] = "on"  # the built-in alert rules
+    # on | off | {<rule or WatcherBlind>: off | on | {settings}}; the map is checked against the table in load.py
+    rules: Any = "on"
+    disks: Seq[Annotated[Disk, BeforeValidator(_disk_item)]] = Field(default=(), max_length=16)
+    free_hours: Literal["accept"] | None = None  # the owner accepts that Clockbot may use up a free plan's hours
 
     @field_validator("rules", mode="before")
     @classmethod
     def _rules(cls, v):
-        # YAML 1.1 reads a bare on/off as a boolean.
-        return ("on" if v else "off") if isinstance(v, bool) else v
+        return rule_words(v)
+
+    @field_validator("rules")
+    @classmethod
+    def _rules_form(cls, v):
+        if v in ("on", "off") or isinstance(v, dict):
+            return v
+        raise ValueError("`rules` must be `on`, `off`, or a map of rule name to off, on or settings")
 
 
 class Alertmanager(_Secured):
@@ -1189,6 +1238,12 @@ class Profile(BaseModel):
     def mode_table(self) -> dict[str, str]:
         """Action id -> watch | ask | auto."""
         return {name: a.mode for name, a in self.actions.items()}
+
+    def rule_settings(self, rule: str, service: str | None = None) -> dict | None:
+        """What a built-in alert rule runs with for a service (or app-wide): the table's defaults, then the builtin
+        source's `rules`, then the service's `rules`. None when the rule is off. See `clockbot.profile.rules`."""
+        from .rules import effective_settings
+        return effective_settings(self, rule, service)
 
     def runbook_entries(self, alert_name: str, service: str | None) -> list[tuple[str, str]]:
         """`runbook_for` with each entry's phase: (action id, `any` | `firing` | `resolved`). A plain id is `any`
