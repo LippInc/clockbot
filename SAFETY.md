@@ -91,6 +91,7 @@ Each has a test that fails when the guard is broken on purpose (`make test` runs
 - a tampered audit line fails verification (`test_rehashed_forgery_still_breaks_the_chain`, `tests/agent/test_audit.py`);
 - a kill mid-job leaves no operation finished (`test_kill_during_health_wait_means_no_flip`, `tests/opsapi/test_opsapi.py`, and `make kill-drill` on the live stack);
 - an action the trusted telemetry does not justify is refused, whatever the evidence text says (`test_switch_back_refused_on_red_herring_deploy`, `test_restart_refused_when_memory_is_flat`, `tests/opsapi/test_opsapi.py`);
+- an alert that fires while the agent is down is not dropped: if the agent refuses the connection twice, 15 s apart, the ops API pages a person once for each firing alert in that delivery, saying nothing was done (alert name and fingerprint only, at most once per alert per 10 minutes, inside the page budget), and a slow or failing agent, a resolved alert or the kill push never pages (`clockbot/opsapi/app.py:160`, `hand_alerts_to_agent`; tests `test_known_bad_agent_unreachable_one_firing_alert_pages_once` and `test_an_agent_that_is_there_but_slow_or_failing_pages_nobody`, `tests/opsapi/test_fail_open.py`);
 - the agent has no network path to the fault injector or the Docker socket (`test_agent_neighbours_are_exactly_the_allowed_four`, `tests/test_compose_isolation.py`, with 16 planted compose breaks it must catch).
 
 ## Known gaps

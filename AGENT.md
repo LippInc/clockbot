@@ -5,6 +5,7 @@ Track: **Developer Workflow** (on-call first response). One-line pitch, also in 
 ## The job
 
 Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or a hand-over with a diagnosis, plus an incident report. A file dropped into `intake/` (an email, web page, document or transcript) opens a read-only incident instead.
+If the agent cannot be reached when an alert first fires, the ops API pages a person for that alert instead and does nothing else (SAFETY.md, Tested fail-closed).
 
 ## Architecture
 
