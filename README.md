@@ -27,7 +27,7 @@ Try it: `make demo` runs each scenario once on default seeds (about 20 minutes, 
 
 Evidence: traces in [`traces/`](traces/) · guardrails, kill switch, monitoring and audit in [`SAFETY.md`](SAFETY.md) · architecture and models in [`AGENT.md`](AGENT.md) · Trap Pack results in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) · the full eval table in [`evals/RESULTS.md`](evals/RESULTS.md).
 
-Honest limit: Clockbot runs only the fixes on its list; for anything else it hands over with its evidence and best hypothesis, labelled unverified, and changes nothing. Its weakest spot so far: with a bad deploy and slow payments at once it made both fixes in 6 of 6 runs, but its findings named the slow payments in only 2 of 6.
+Honest limit: Clockbot runs only the fixes on its list; for anything else it hands over with its evidence and best hypothesis, labelled unverified, and changes nothing. Its weakest spot so far: with a bad deploy and slow payments at once it now makes both fixes every time (6 of 6 on new seeds, after a change found on this case), but its findings name both faults in only 3 of 6 ([`evals/RESULTS.md`](evals/RESULTS.md#the-idle-color-before-and-after)).
 
 Demo video (3 min, one unattended run, then the kill switch as a second run): [TBD: unlisted YouTube link]
 
