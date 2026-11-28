@@ -277,16 +277,36 @@ def test_templates_and_seeds_do_not_move_with_pairs_or_gap():
     assert [(s.template, s.seed) for s in a] == [(s.template, s.seed) for s in b]
 
 
-@pytest.mark.parametrize("argv", [["--faults", "0"], ["--faults", "-2"], ["--faults", "3", "--pairs", "3"],
-                                  ["--faults", "1", "--pairs", "1"], ["--pairs", "-1"], ["--gap", "120-30"],
-                                  ["--gap", "30"], ["--gap", "-5-30"], ["--faults", "many"], ["--faults", "101"]])
-def test_bad_arguments_exit_2_and_never_pass(argv, capsys):
+BAD_ARGS = [  # each one must be refused for its own reason, named on stderr
+    (["--faults", "0", "--pairs", "0"], "--faults"), (["--faults", "0"], "--faults"), (["--faults", "-2"], "--faults"),
+    (["--faults", "101", "--pairs", "0"], "--faults"), (["--faults", "many"], "--faults"),
+    (["--faults", "3", "--pairs", "3"], "--pairs"), (["--faults", "1", "--pairs", "1"], "--pairs"),
+    (["--pairs", "-1"], "--pairs"), (["--gap", "120-30"], "--gap"), (["--gap", "30"], "--gap"),
+    (["--gap", "-5-30"], "--gap"),
+]
+
+
+@pytest.mark.parametrize("argv,named", BAD_ARGS)
+def test_bad_arguments_exit_2_and_never_pass(argv, named, capsys):
     def h(req):
         raise AssertionError("bad arguments must not touch the stack")
     w = World(urls=Urls(), http=httpx.Client(transport=httpx.MockTransport(h)))
     assert shiftmod.main(argv, world=w) == 2
     out = capsys.readouterr()
-    assert "SHIFT PASS" not in out.out + out.err
+    assert "SHIFT PASS" not in out.out + out.err and "SHIFT" not in out.out
+    assert named in out.err
+
+
+def test_the_schedule_and_the_gap_parser_each_refuse_on_their_own():
+    with pytest.raises(ValueError, match="--faults"):
+        shiftmod.make_schedule(1, 0, 0, (30, 120))  # an empty shift is an error, not a pass
+    with pytest.raises(ValueError, match="--pairs"):
+        shiftmod.make_schedule(1, 3, 3, (30, 120))
+    with pytest.raises(ValueError, match="--gap"):
+        shiftmod.make_schedule(1, 3, 1, (120, 30))
+    with pytest.raises(ValueError, match="--gap"):
+        shiftmod.parse_gap("120-30")
+    assert shiftmod.parse_gap("30-120") == (30.0, 120.0) and shiftmod.parse_gap("5.5-5.5") == (5.5, 5.5)
 
 
 # ---- the tidy between faults ---------------------------------------------------------------------------------------
