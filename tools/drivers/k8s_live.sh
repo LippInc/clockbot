@@ -64,6 +64,7 @@ services:
   pool: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-pool}}
   cache: {platform: {kind: k8s, namespace: $NSB, deployment: clockbot-test-cache}, stateless: true}
   crash: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-crash}, stateless: true}
+  probe: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-probe}, stateless: true}
 actions:
   restart_nginx: {verb: restart, targets: [nginx], mode: watch, budget: 5/h}
   rollback_nginx: {verb: rollback, targets: [nginx], mode: watch, budget: 5/h}
@@ -72,6 +73,7 @@ actions:
   scale_pool: {verb: scale, targets: [pool], max_replicas: 3, mode: watch}
   restart_cache: {verb: restart, targets: [cache], mode: watch, budget: 5/h}
   restart_crash: {verb: restart, targets: [crash], mode: watch, budget: 5/h}
+  restart_probe: {verb: restart, targets: [probe], mode: watch, budget: 5/h}
 YAML
 
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
@@ -181,6 +183,21 @@ spec:
 ---
 apiVersion: apps/v1
 kind: Deployment
+metadata: {name: clockbot-test-probe, namespace: $NS}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: clockbot-test-probe}}
+  template:
+    metadata: {labels: {app: clockbot-test-probe}}
+    spec:
+      containers:
+      - name: probe
+        image: $IMG_V1
+        command: ["sh", "-c", "touch /tmp/ready; sleep 3600"]
+        readinessProbe: {exec: {command: ["cat", "/tmp/ready"]}, periodSeconds: 1, failureThreshold: 1}
+---
+apiVersion: apps/v1
+kind: Deployment
 metadata: {name: clockbot-test-cache, namespace: $NSB}
 spec:
   replicas: 1
@@ -191,7 +208,7 @@ spec:
       containers:
       - {name: redis, image: $IMG_REDIS}
 YAML
-for d in nginx redis other pool; do kubectl -n "$NS" rollout status "deployment/clockbot-test-$d" --timeout=240s >/dev/null || die "deployment clockbot-test-$d did not come up"; done
+for d in nginx redis other pool probe; do kubectl -n "$NS" rollout status "deployment/clockbot-test-$d" --timeout=240s >/dev/null || die "deployment clockbot-test-$d did not come up"; done
 kubectl -n "$NSB" rollout status deployment/clockbot-test-cache --timeout=240s >/dev/null || die "deployment clockbot-test-cache did not come up"
 kubectl apply -f "$(winpath "$WORK/rbac.yaml")" >/dev/null || die "applying the RBAC"
 kubectl -n "$NSH" create token clockbot --duration=1h > "$WORK/token" || die "token"
@@ -369,6 +386,25 @@ async def main():
                 break
             await asyncio.sleep(3)
         report("a container that exits every 2 s reads starts_10m >= 2 (the platform's restarts, counted from the pod's first seconds)", got is not None and got >= 2, "starts_10m=%s" % got)
+
+    # a probe failure flips the Deployment's Available condition but starts no container: last_change_at must not move
+    tq = await resolve("probe", prof.services["probe"])
+    if tq:
+        st0 = await drv.state(prof.services["probe"])
+        kc("-n", NS, "exec", "deploy/clockbot-test-probe", "--", "rm", "/tmp/ready")
+        flipped = None
+        for _ in range(40):
+            conds = {c["type"]: c for c in deployment("clockbot-test-probe")["status"].get("conditions", [])}
+            if conds.get("Available", {}).get("status") == "False":
+                flipped = conds["Available"]["lastTransitionTime"]
+                break
+            await asyncio.sleep(1)
+        st1 = await drv.state(prof.services["probe"])
+        report("a probe failure (Available False, transition %s) does not move last_change_at (%s -> %s) and running reads %s"
+               % (flipped, st0.get("last_change_at"), st1.get("last_change_at"), st1.get("running")),
+               flipped is not None and "last_change_at" in st0 and st1.get("last_change_at") == st0["last_change_at"] and st1.get("running") == 0,
+               "flipped=%s st0=%s st1=%s" % (flipped, st0, st1))
+        kc("-n", NS, "exec", "deploy/clockbot-test-probe", "--", "touch", "/tmp/ready")
 
     # ---- a kill during the rollout wait
     steps = drv.steps("restart", tn)
