@@ -253,7 +253,8 @@ async def test_held_needs_samples_that_cover_the_whole_span():
 async def test_restart_reads_met_when_one_trigger_fails_and_nothing_blocks(tmp_path):
     w = world(tmp_path)
     healthy(w)
-    for trigger in ({"api__up": 0}, {"api__memory_ratio": config.MEMORY_HIGH_RATIO}, {"api__oom": 1}):
+    w.set(api__latency_s=0.1)  # z20: the trigger reads latency too; this world never set it
+    for trigger in ({"api__up": 0}, {"api__memory_ratio": 0.97}, {"api__oom": 1}):  # z20: memory alone triggers at the 0.97 ceiling
         w.set(**trigger)
         checks, _ = await w.prepare("restart_api")
         assert set(states(checks).values()) == {MET}, trigger
@@ -262,9 +263,10 @@ async def test_restart_reads_met_when_one_trigger_fails_and_nothing_blocks(tmp_p
 
 async def test_restart_known_bad_each_block_alone_reads_not_met(tmp_path):
     w = world(tmp_path)
+    w.set(api__latency_s=0.1)  # z20: the trigger reads latency too; this world never set it
     cases = {
         "no trigger": ({}, "trigger"),
-        "memory just under": ({"api__up": 1, "api__memory_ratio": 0.7999}, "trigger"),
+        "memory just under": ({"api__up": 1, "api__memory_ratio": 0.8999}, "trigger"),  # z20: just under MemoryHigh above 0.90
         "crash loop": ({"api__up": 0, "api__starts_10m": 3}, "not_crash_looping"),
         "dependency down": ({"api__up": 0, "db__up": 0}, "dependencies_healthy"),
     }
