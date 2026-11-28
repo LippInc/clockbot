@@ -9,12 +9,28 @@ supply readings and steps; the verb templates, modes and budgets stay in the ops
 2. Generate the sudoers file from your setup file and install it only after `visudo -cf` accepts it:
    `python -m clockbot.drivers.sudoers clockbot.yaml --user cbops [--systemctl /usr/bin/systemctl] > /tmp/clockbot-sudoers`.
    One line per unit a `restart` action targets, nothing else. If your `systemctl` is not at `/usr/bin/systemctl`,
-   pass `--systemctl` to the generator and build the driver with the same path: it is one setting, used by the line
-   and by the driver. The program must be named exactly `systemctl`; the generator also refuses a path that does not
+   pass `--systemctl` to the generator and build the driver with the path it prints in the grant line: the generator writes
+   the real path (links resolved) and refuses a path through a link or a folder that someone else owns. It is one setting,
+   used by the line and by the driver. The program must be named exactly `systemctl`; the generator also refuses a path that does not
    exist, is not owned by root or is writable by group or others (sudo runs it as root).
 3. `visudo -cf` checks syntax only (it accepts `restart *` and an unknown alias). Clockbot's generator checks every
    line itself before it writes it, and the setup check asks sudo what the ops user may really run.
 4. For `compress_logs`, declare the folder on the action. The folder is never taken from a request.
+
+## Journal access (for `oom`)
+
+systemd resets a unit's `Result` the moment it is running again, and with the default `RestartSec` (100 ms) the OOM kill is
+over before any reading can see it (measured on systemd 259: `Result=success`, `OOMKills`, `ExecMainStatus` and the cgroup's
+`oom_kill` all 0 right after the restart). Only the journal keeps the unit's own `Failed with result 'oom-kill'`. So the driver
+asks `journalctl -u <unit> UNIT_RESULT=oom-kill -o json --since @<last reading>` when `NRestarts` rose since the last reading,
+and holds `oom` at 1 for 600 s from the entry's own time.
+
+- The ops user needs read access to the system journal. On most distributions that is the group `systemd-journal`:
+  `usermod -aG systemd-journal <ops user>`. It is read access to the whole journal, which Clockbot does not narrow
+  (it only ever asks the question above). Do not give it to the user the model runs as.
+- The setup check (`journal_readable:<service>`) tells which it is: `met`, or `not_checked` naming the group.
+- Without access, a rise in `NRestarts` leaves `oom` out (`not_checked`, why `journal_unreadable`) for 600 s instead of reading
+  0, because the driver cannot know. `Result=oom-kill` seen by a reading still reads 1 with or without the journal.
 
 ## What a restart reports
 
@@ -52,7 +68,8 @@ supply readings and steps; the verb templates, modes and budgets stay in the ops
   leads to the very file it read. If the log was rotated or replaced meanwhile, nothing is deleted and the step says so.
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
-- Leftover `*.gz.tmp` files are never deleted by Clockbot: the step fails and names the file.
+- Leftover `*.gz.tmp` files are never deleted by Clockbot: the step fails and names the file; the count of rotated files
+  leaves that file out and the setup check (`folder_leftovers:<service>`) names it.
 - `check()` creates and removes a `.clockbot-check-<random>` file in the folder to prove this user can write there, and
   makes a symlink named like a rotated log to prove it is refused. Run it as the user Clockbot runs as; it says which uid.
 
