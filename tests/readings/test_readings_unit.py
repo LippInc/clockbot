@@ -46,6 +46,7 @@ class FakeClock:
 DEFAULT_STATE = {
     "running": True, "starts_10m": 0, "oom": False,
     "memory_ratio": 0.4, "last_change_at": 900.0,
+    "acting": False, "asleep": False, "release_at": 800.0,  # P5-5b: the three hold-off keys
 }
 
 
@@ -186,7 +187,7 @@ class TestProbe:
         assert up.source == "probe" and up.trust == "TRUSTED"
         assert latency.state == OK and latency.why is None
         assert 0 <= latency.value < 3
-        assert seen["timeout"]["connect"] == 3.0 and seen["timeout"]["read"] == 3.0  # the 3 s budget
+        assert seen["timeout"]["connect"] == 8.0 and seen["timeout"]["read"] == 8.0  # P5-5b: the 8 s health budget
 
     @pytest.mark.parametrize("status,expected", [(500, 0), (399, 1), (400, 0), (503, 0)])
     async def test_status_bands(self, status, expected):
@@ -263,7 +264,7 @@ class TestProbe:
             await asyncio.sleep(5.0)
 
         monkeypatch.setattr(probe_mod, "_open_connection", never)
-        monkeypatch.setattr(probe_mod, "PROBE_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(probe_mod, "HEALTH_TIMEOUT_S", 0.05)  # P5-5b: health has its own deadline
         up, latency = await probe_health("tcp://10.255.255.1:9", None, 1000.0,
                                          "db.up", "db.latency_s")
         assert up.value == 0 and up.state == OK
@@ -304,9 +305,10 @@ class TestProbe:
                              1000.0, "edge.body")
         assert v.state == NOT_CHECKED and v.why == "bad url"
 
-    async def test_trickled_body_times_out_within_3_5_s(self):
+    async def test_trickled_body_times_out_within_3_5_s(self, monkeypatch):
         # Known-bad guard: httpx's per-read timeout never fires while a body trickles in, so the
         # probe needs one total deadline — remove it and this runs past 8 s reading up 1.
+        monkeypatch.setattr(probe_mod, "HEALTH_TIMEOUT_S", 3.0)  # P5-5b: health is 8 s now; keep this test's 3 s
         server, port = await trickle_server()
         http = httpx.AsyncClient()
         try:
@@ -453,14 +455,15 @@ class TestPromql:
 # ---- runtime --------------------------------------------------------------------------------
 
 class TestRuntime:
-    async def test_full_state_reads_five_values(self):
+    async def test_full_state_reads_eight_values(self):
         driver = FakeDriver()
         values = await runtime_readings("web", driver, 1000.0)
         assert [v.name for v in values] == [f"web.{k}" for k in RUNTIME_KEYS]
         assert all(v.state == OK and v.source == "runtime" for v in values)
         by_name = {v.name: v.value for v in values}
         assert by_name == {"web.running": 1, "web.starts_10m": 0, "web.oom": 0,
-                           "web.memory_ratio": 0.4, "web.last_change_at": 900.0}
+                           "web.memory_ratio": 0.4, "web.last_change_at": 900.0,
+                           "web.acting": 0, "web.asleep": 0, "web.release_at": 800.0}
 
     async def test_missing_key_is_not_checked_never_zero(self):
         state = {**DEFAULT_STATE, "oom": None}

@@ -1,12 +1,14 @@
 """Runtime readings (contract section 6) from the platform driver's `state(service)`.
 
-Five readings per service: `running`, `starts_10m`, `oom`, `memory_ratio`, `last_change_at`. The
+Eight readings per service: `running`, `starts_10m`, `oom`, `memory_ratio`, `last_change_at`, and the
+three the hold-offs read, `acting`, `asleep` and `release_at` (none of those can be named in a setup
+file). A bool becomes 0 or 1; any other non-number reads not_checked ("wrong type"). The
 driver is handed the profile's `Service` object (what drivers are written against); the reading
 names still use the service id. The driver may answer sync or async: an `async def state` is
 awaited under one `STATE_TIMEOUT_S` deadline, a sync one runs in `asyncio.to_thread` under the
 same deadline — a slow driver never blocks the poll loop, and a hung one reads not_checked
 ("timeout") instead of stalling it. A key the driver does not report reads not_checked ("driver
-does not report it") — a missing fact is never a zero — and a driver that raises reads all five
+does not report it") — a missing fact is never a zero — and a driver that raises reads all of them
 not_checked: a broken driver must not look like an outage.
 """
 from __future__ import annotations
@@ -17,7 +19,8 @@ import math
 
 from .value import Value, not_checked, ok
 
-RUNTIME_KEYS = ("running", "starts_10m", "oom", "memory_ratio", "last_change_at")
+RUNTIME_KEYS = ("running", "starts_10m", "oom", "memory_ratio", "last_change_at",
+                "acting", "asleep", "release_at")
 STATE_TIMEOUT_S = 5.0
 
 

@@ -1,22 +1,58 @@
-"""Host disk readings (contract section 5): `disk.<path>.used_ratio` from `shutil.disk_usage`.
+"""Host disk readings (contract section 5): `disk.<path>.used_ratio`, which is
+`1 - available/total` from `shutil.disk_usage` — what a process can still write, so the blocks a
+filesystem keeps back for root count as used, not as free.
 
-Only paths named in the setup file's `when`/`impact` lines exist: any other path reads
-not_checked ("not declared"), so a profile can only ever read the disks it declared. A missing
-path reads not_checked too.
+Only paths the setup file names exist: a path in a `when`/`impact` line, a `compress_logs` folder,
+or an entry of the builtin alert source's `disks`. Any other path reads not_checked ("not
+declared"), so a profile can only ever read the disks it declared. A missing path reads
+not_checked too.
+
+A `disks` entry `{path, from: kit}` is not read on this host (that would measure Clockbot's own
+container): its used ratio is one instant query against the kit's node_exporter, and its forecast
+another. This file builds the queries and reads the used ratio; the forecast reading's place in the
+ring belongs to the source.
 """
 from __future__ import annotations
 
 import shutil
+from collections.abc import Mapping
 
 from clockbot.profile.schema import DISK_READING_RE
 
 from .value import Value, not_checked, ok
 
 
+def _builtin_disks(profile) -> list[tuple[str, bool]]:
+    """(path, is_kit) for every entry of the builtin source's `disks`, in file order. An entry is
+    a plain path, or a `{path, from}` mapping or object whose `from` is `kit` for a kit disk. A
+    profile with no builtin source, or a source with no `disks`, has none."""
+    alerts = getattr(profile, "alerts", None)
+    out: list[tuple[str, bool]] = []
+    for source in getattr(alerts, "sources", None) or []:
+        if getattr(source, "kind", None) != "builtin":
+            continue
+        for entry in getattr(source, "disks", None) or []:
+            if isinstance(entry, str):
+                out.append((entry, False))
+            elif isinstance(entry, Mapping):
+                origin = entry.get("from") or entry.get("from_")
+                out.append((entry["path"], origin == "kit"))
+            else:
+                origin = getattr(entry, "from_", None) or getattr(entry, "from", None)
+                out.append((entry.path, origin == "kit"))
+    return out
+
+
+def kit_disk_paths(profile) -> list[str]:
+    """The builtin source's `{path, from: kit}` disks, in file order."""
+    return [path for path, kit in _builtin_disks(profile) if kit]
+
+
 def declared_disk_paths(profile) -> list[str]:
-    """Paths named by `disk.<path>.used_ratio` readings anywhere in `impact` or an action's
-    `when`, plus the `folder` of every `compress_logs` action (the verb checks that folder's
-    disk), first-seen order, no duplicates."""
+    """Paths read on this host: those named by `disk.<path>.used_ratio` readings anywhere in
+    `impact` or an action's `when`, the `folder` of every `compress_logs` action (the verb checks
+    that folder's disk) and the builtin source's plain `disks`; first-seen order, no duplicates.
+    A path the builtin source reads from the kit is left out: the kit is where its ratio comes from."""
     conds = list(profile.impact)
     for action in profile.actions.values():
         conds.extend(action.when)
@@ -28,7 +64,11 @@ def declared_disk_paths(profile) -> list[str]:
     for action in profile.actions.values():
         if action.verb == "compress_logs" and action.folder and action.folder not in out:
             out.append(action.folder)
-    return out
+    for path, kit in _builtin_disks(profile):
+        if not kit and path not in out:
+            out.append(path)
+    kit_paths = set(kit_disk_paths(profile))
+    return [path for path in out if path not in kit_paths]
 
 
 def disk_reading_name(path: str) -> str:
@@ -45,4 +85,32 @@ def disk_reading(path: str, now: float) -> Value:
         return not_checked(name, "host", type(exc).__name__, now)
     if usage.total <= 0:
         return not_checked(name, "host", "no size", now)
-    return ok(name, usage.used / usage.total, "host", now)
+    # `free` is what a process may still write (f_bavail): the root-reserved blocks are not in it,
+    # while `used` (f_blocks - f_bfree) leaves them out of both sides.
+    return ok(name, 1 - usage.free / usage.total, "host", now)
+
+
+def _label(path: str) -> str:
+    """A PromQL double-quoted string body: the path cannot end the string or add a matcher."""
+    return path.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n")
+
+
+def kit_disk_used_query(path: str) -> str:
+    """The instant query for a kit disk's used ratio."""
+    mount = f'mountpoint="{_label(path)}"'
+    return (f"1 - max(node_filesystem_avail_bytes{{{mount}}})"
+            f" / max(node_filesystem_size_bytes{{{mount}}})")
+
+
+def kit_disk_forecast_query(path: str, hours: float) -> str:
+    """The instant query for a kit disk's forecast: the available bytes `hours` from now by
+    `predict_linear` over the last 6 h, as a ratio of the size (below 0 means full by then)."""
+    mount = f'mountpoint="{_label(path)}"'
+    return (f"max(predict_linear(node_filesystem_avail_bytes{{{mount}}}[6h], {hours:g}*3600))"
+            f" / max(node_filesystem_size_bytes{{{mount}}})")
+
+
+async def kit_disk_reading(promql, path: str, now: float) -> Value:
+    """A kit disk's `disk.<path>.used_ratio`: one sample from the kit's Prometheus (`promql` is a
+    `PromqlQueries`), so zero or several samples, or no Prometheus, read not_checked."""
+    return await promql.read(disk_reading_name(path), kit_disk_used_query(path), now)

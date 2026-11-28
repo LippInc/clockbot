@@ -38,15 +38,21 @@ class Value:
     trust: str  # TRUSTED | UNTRUSTED
     name: str = ""
     why: str | None = None  # set when not_checked: the short reason for the log
+    # Only a probe failure sets it: why the connect failed, `dns` | `refused` | `connect`. A timeout,
+    # an HTTP status or any other error leaves it None. `why` keeps the exception's name; this is
+    # the class of failure, for the blind verdict.
+    cause: str | None = None
 
 
-def ok(name: str, value, source: str, now: float, trust: str | None = None) -> Value:
+def ok(name: str, value, source: str, now: float, trust: str | None = None,
+       cause: str | None = None) -> Value:
     """A checked answer; trust comes from the source kind unless it is given."""
     return Value(value=value, state=OK, source=source, at=now, name=name,
-                 trust=trust if trust is not None else TRUST_BY_SOURCE.get(source, UNTRUSTED))
+                 trust=trust if trust is not None else TRUST_BY_SOURCE.get(source, UNTRUSTED),
+                 cause=cause)
 
 
-def not_checked(name: str, source: str, why: str, now: float) -> Value:
+def not_checked(name: str, source: str, why: str, now: float, cause: str | None = None) -> Value:
     """The source could not be asked, or its answer means nothing: no number, ever."""
     return Value(value=None, state=NOT_CHECKED, source=source, at=now, name=name,
-                 trust=TRUST_BY_SOURCE.get(source, UNTRUSTED), why=why)
+                 trust=TRUST_BY_SOURCE.get(source, UNTRUSTED), why=why, cause=cause)
