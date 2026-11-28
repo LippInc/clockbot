@@ -44,7 +44,7 @@ def test_the_colours_are_product_docker_services_and_the_router_is_demo(profile)
     router = profile.services["shop"].platform
     assert router.kind == "demo" and router.model_extra["role"] == "router"
     assert router.model_extra["colors"] == {"blue": "shop-blue", "green": "shop-green"}
-    assert [a for a in profile.actions.values() if a.verb == "rollback" and a.targets != ["shop"]] == []
+    assert [a for a in profile.actions.values() if a.verb == "rollback" and list(a.targets) != ["shop"]] == []
 
 
 def test_every_graded_action_runs_in_the_modes_today_does(profile):
@@ -60,12 +60,10 @@ def test_no_rollback_floor_number_is_written(lines):
     assert not [l for l in lines if re.match(r"\s*min_previous_live_s\s*:", l)]
 
 
-def test_payments_probe_values_are_commented_until_the_loader_knows_them(profile, lines):
+def test_payments_probe_asks_three_times_and_fails_on_two(profile):
     probe = profile.readings["payments.probe_1s"]
     assert probe.kind == "probe"
-    want = {"samples": "3", "gap_s": "0.3", "fail_min": "2", "timeout_s": "1"}
-    for key, val in want.items():
-        assert any(re.match(rf"\s*# GAP-z13: {key}: {val}\b", l) for l in lines), key
+    assert (probe.samples, probe.gap_s, probe.fail_min, probe.timeout_s) == (3, 0.3, 2, 1.0)
 
 
 def test_the_two_watch_switches_are_reversible_and_undo_the_forward_action(profile):
@@ -76,36 +74,81 @@ def test_the_two_watch_switches_are_reversible_and_undo_the_forward_action(profi
         assert profile.actions[fwd].undo == rev
 
 
-def test_flag_checks_are_unnamed_readings_and_already_lines_are_gap_comments(profile, lines):
-    assert not [l for l in lines if re.match(r"\s*[^#\s].*\bname:\s*flag_differs", l)]
-    assert sum(1 for l in lines if re.match(r"\s*# GAP-z14: already:", l)) == 4
+def test_flag_checks_carry_no_typed_name_and_already_is_the_semantic_line(profile):
+    """Critic F5: no `name: flag_differs`; the `already:` block says "already in state". The loader still needs one
+    `when` line on a switch (load.py: needs_when), so the flag-differs reading stays there as a plain line."""
+    flags = ("flag_log_level_info", "flag_degraded_on", "flag_degraded_off", "flag_recommendations_off")
+    for a in flags:
+        act = profile.actions[a]
+        assert act.already is not None and act.already.op == "==" and act.when
+        assert all(c.name is None for c in act.when)
+    assert profile.actions["flag_degraded_on"].already.value == 1
+    assert profile.actions["flag_degraded_off"].already.value == 0
+
+
+def test_every_gap_of_the_first_draft_is_a_live_line_the_loader_understands(profile, lines):
+    assert not [l for l in lines if re.match(r"\s*#\s*GAP-", l)]            # none left commented
+    shop = profile.services["shop"]
+    assert shop.members == ("shop-blue", "shop-green")                       # G1
+    assert profile.services["payments"].platform.kind == "external"           # EXT
+    assert profile.actions["switch_back"].when[0].reading == "shop.error_ratio_5xx"        # z10 (D2)
+    assert profile.actions["restart_service"].when[0].reading == "{service}.memory_high"   # z10 (M1)
+    assert profile.actions["restart_service"].budget_scope == "target"                      # B1
+    assert profile.actions["compress_logs"].folder == {"shop-blue": "/var/log/shop/blue",
+                                                       "shop-green": "/var/log/shop/green"}  # z11
     for a in ("flag_log_level_info", "flag_degraded_on", "flag_degraded_off", "flag_recommendations_off"):
-        assert profile.actions[a].when
+        act = profile.actions[a]
+        assert act.alias.op == "set_flag" and set(act.alias.params) == {"name", "value"}   # A1
+        assert act.http.headers_env == {"X-Platform-Key": "PLATFORM_KEY"}                   # HDR
+        assert act.http.body["idempotency_key"] == "{idempotency_key}"                      # S1
+        assert act.timeout_s == 5                                                            # T
+    assert any(c.reading == "shop.clockbot_restarts_1h" for c in profile.actions["flag_recommendations_off"].when)  # L1
+    assert profile.runbook_fallback == "none"                                                # F2
+    assert profile.runbook_entries("ShopLatencyHigh", "shop") == [
+        ("flag_degraded_on", "firing"), ("flag_degraded_off", "resolved")]                   # R1
 
 
-def test_every_gap_line_is_a_comment(lines):
-    gap = [l for l in lines if "GAP-" in l]
-    assert gap
-    assert all("GAP-" not in l.split("#")[0] for l in gap)
-    ids = {m.group(1) for l in gap for m in [re.search(r"GAP-([A-Za-z0-9]+)", l)] if m}
-    assert {"G1", "z10", "z11", "z13", "z14", "B1", "A1", "S1", "L1", "R1", "F2", "HDR", "T", "EXT"} <= ids
+def test_members_means_what_the_demo_needs(profile):
+    """G1 is a real service key now. The alert names `shop`; restart and compress act on the two colours, which
+    must be exactly the members of `shop`, declared docker services, disjoint from each other."""
+    shop = profile.services["shop"]
+    assert set(shop.members) == {"shop-blue", "shop-green"}
+    for m in shop.members:
+        assert profile.services[m].platform.kind == "docker"
+        assert profile.services[m].members == ()
+    for aid in ("restart_service", "compress_logs"):
+        assert set(profile.actions[aid].targets) == set(shop.members)
+    # the router's own `colors:` block names the same two services, so the driver and the file cannot disagree
+    assert set(shop.platform.model_extra["colors"].values()) == set(shop.members)
 
 
-def test_a_gap_key_left_uncommented_is_refused_by_this_loader(tmp_path):
-    """Proves the loader is a real test of the file: uncomment one unknown key and the load fails."""
+def test_the_loader_is_still_a_real_test_of_the_file(tmp_path):
+    """A key the loader does not know is refused. (Every first-draft gap is closed, so this uses a made-up key.)"""
     sandbox = tmp_path / "sandbox"
     sandbox.mkdir()
-    text = FILE.read_text(encoding="utf-8").replace("# GAP-G1: members:", "members:")
+    marker = "    rollback_safe: true" + chr(10)
+    text = FILE.read_text(encoding="utf-8").replace(marker, marker + "    not_a_loader_key: 1" + chr(10), 1)
+    assert "not_a_loader_key" in text
     (sandbox / "clockbot.yaml").write_text(text, encoding="utf-8")
     with pytest.raises(ProfileError) as ei:
         load(sandbox / "clockbot.yaml")
-    assert "members" in str(ei.value.reasons)
+    assert "not_a_loader_key" in str(ei.value.reasons)
+
+
+def test_a_reserved_check_name_is_refused(tmp_path):
+    """Why the file has no `name:` on its `when` lines (critic F5): the code's own check names are reserved."""
+    sandbox = tmp_path / "sandbox"
+    sandbox.mkdir()
+    text = FILE.read_text(encoding="utf-8").replace('op: ">", value: 0.02}', 'op: ">", value: 0.02, name: errors_on_new_version}', 1)
+    (sandbox / "clockbot.yaml").write_text(text, encoding="utf-8")
+    with pytest.raises(ProfileError) as ei:
+        load(sandbox / "clockbot.yaml")
+    assert "reserved" in str(ei.value.reasons)
 
 
 # ---- the F10 list: every sandbox-only value carries a trace to today's code ---------------------------------
 F10 = [r"rollback_safe:", r"stateless:", r"reversible:", r"rules:", r"mode: auto", r"mode: watch",
-       r"kind: demo", r"GAP-F2: runbook_fallback", r"GAP-B1: budget_scope", r"GAP-z13: timeout_s",
-       r"GAP-A1: alias", r"platform: \{kind: demo, role: external"]
+       r"kind: demo", r"runbook_fallback:", r"budget_scope:", r"^\s*timeout_s: 1", r"alias:"]
 
 
 def _block_above(lines: list[str], i: int) -> list[str]:
@@ -121,7 +164,7 @@ def _block_above(lines: list[str], i: int) -> list[str]:
 def test_every_ceiling_word_and_sandbox_value_is_marked_sandbox_only(lines):
     missing = []
     for i, l in enumerate(lines):
-        if l.lstrip().startswith("#") and "GAP-" not in l:
+        if l.lstrip().startswith("#"):
             continue
         if any(re.search(p, l) for p in F10):
             if not any("sandbox-only:" in b for b in _block_above(lines, i)):

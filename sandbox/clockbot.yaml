@@ -6,9 +6,9 @@
 #   "config.py:46"        = clockbot/opsapi/config.py line 46 (today's code, the legacy ops API).
 #   "# sandbox-only" marker = a value only this demo needs, with the line of today's code it comes from. A real app
 #                           writes its own; part 7 deletes the sandbox kind and these lines go with the legacy code.
-#   "# GAP-<id>: ..."     = a key the loader on this branch does not know yet. Each GAP line is the exact line to
-#                           un-comment once its amendment lands (loader round 5 and p2-core). Until then the file loads
-#                           without it, and the loader on this branch is the test (tests/sandbox/test_profile_file.py).
+#   Gaps: the first draft kept keys the loader did not know as "# GAP-<id>" comments. The loader (lane/p0-loader
+#         50df7f8) knows all of them now, so every one is a live line. If a future loader drops one, the test
+#         tests/sandbox/test_profile_file.py names it.
 version: 1
 
 app:
@@ -38,7 +38,7 @@ services:
     # back cannot meet an older or newer schema or queue format. A real app has to know that about its own releases.
     # Also runbooks/ShopErrorRateHigh.yaml:7 "switch traffic back to the previous version (still warm)".
     rollback_safe: true
-    # GAP-G1: members: [shop-blue, shop-green]   # the alert names `shop`; the colours are what restarts and compresses act on
+    members: [shop-blue, shop-green]           # the alert names `shop`; the colours are what restarts and compresses act on
   shop-blue:
     platform: {kind: docker, project: clockbot, service: shop-blue}   # docker-compose.yml:3 (name: clockbot), :22 service
     health: "http://shop-blue:8000/health/live"    # config.py:14
@@ -48,8 +48,7 @@ services:
     health: "http://shop-green:8000/health/live"   # config.py:15
     stateless: true                            # sandbox-only: runbooks/ShopMemoryHigh.yaml:5 "the shop keeps no state"
   payments:
-    # GAP-EXT: platform: {kind: external}        # a provider we do not run (runbooks/PaymentsUnreachable.yaml:5); this loader has no `external` kind yet
-    platform: {kind: demo, role: external}     # sandbox-only: stand-in until GAP-EXT (this loader has no `external` kind); payments is run by the sandbox itself, docker-compose.yml:55, no verb targets it
+    platform: {kind: external}                 # a provider we do not run (runbooks/PaymentsUnreachable.yaml:5)
     health: "http://toxiproxy:8666/health"     # config.py:16
 
 readings:
@@ -81,10 +80,10 @@ readings:
   # The reading is 1 when the dependency is healthy, 0 when it fails.
   payments.probe_1s:
     probe: "http://toxiproxy:8666/health"
-    # GAP-z13: samples: 3        # preconditions.py:177 (three probes)
-    # GAP-z13: gap_s: 0.3        # preconditions.py:178 (0.3 s apart)
-    # GAP-z13: fail_min: 2       # preconditions.py:184 (2 or more failing = down)
-    # GAP-z13: timeout_s: 1      # sandbox-only: config.py:52 PROBE_TIMEOUT_S is 1 s; slow payments answer in 1.3-1.8 s
+    samples: 3        # preconditions.py:177 (three probes)
+    gap_s: 0.3        # preconditions.py:178 (0.3 s apart)
+    fail_min: 2       # preconditions.py:184 (2 or more failing = down)
+    timeout_s: 1      # sandbox-only: config.py:52 PROBE_TIMEOUT_S is 1 s; slow payments answer in 1.3-1.8 s
   client.success_ratio:
     promql: 'sum(rate(client_requests_total{outcome="success"}[30s])) / sum(rate(client_requests_total{outcome!="dropped"}[30s]))'   # telemetry.py:55
   client.checkout_p95_s:
@@ -106,7 +105,7 @@ actions:
     targets: [shop]
     mode: auto                                 # sandbox-only: today an op runs once its evidence checks are met, no approval needed (app.py:389-402)
     budget: 2/h                                # config.py:35
-    # GAP-z10: when: [{reading: shop.error_ratio_5xx, op: ">", value: 0.02, name: errors_on_new_version}]   # config.py:45, preconditions.py:117
+    when: [{reading: shop.error_ratio_5xx, op: ">", value: 0.02}]   # config.py:45, preconditions.py:117
     # No `min_previous_live_s` number (critic F3, amendment (z12)): the demo router reports `previous_release_warm: 1`
     # (the previous colour is running and its health passes now), and that fact waives the floor. Today's switch_back
     # has no live-time check (jobs.py:123-150, preconditions.py:95-128).
@@ -116,34 +115,32 @@ actions:
     targets: [shop-blue, shop-green]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 2/h                                # config.py:36, counted per service (preconditions.py:74)
-    # GAP-B1: budget_scope: target             # sandbox-only: today's restart budget is per service, the others per op (preconditions.py:72-84)
-    # GAP-z10: when: [{reading: "{service}.memory_high", op: "==", value: 1, name: memory_high}]
+    budget_scope: target             # sandbox-only: today's restart budget is per service, the others per op (preconditions.py:72-84)
+    when: [{reading: "{service}.memory_high", op: "==", value: 1}]
   # ---- op key compress_logs -----------------------------------------------------------------------------
   compress_logs:
     verb: compress_logs
     targets: [shop-blue, shop-green]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402); compress never deletes (jobs.py:177-221)
     budget: 3/h                                # config.py:37
-    folder: /var/log/shop                      # config.py:71 LOG_ROOT: the disk reading (telemetry.py:211-222)
-    # GAP-z11: folder: {shop-blue: /var/log/shop/blue, shop-green: /var/log/shop/green}   # preconditions.py:159 (log_root / colour): rotated files are counted per colour
+    folder: {shop-blue: /var/log/shop/blue, shop-green: /var/log/shop/green}   # preconditions.py:159 (log_root / colour): rotated files are counted per colour
     ratio: 0.85                                # config.py:49
   # ---- op key set_flag: one action per allowed change (config.py:24-29, FLAG_CHANGES) ----------------------
   flag_log_level_info:
     verb: set_switch
     targets: [shop]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
-    budget: 8/h                                # config.py:38 (shared by the four: GAP-A1)
-    # GAP-A1: alias: {op: set_flag, params: {name: log_level, value: info}}   # sandbox-only: the agent sends set_flag {name, value} (brain.py:71-74, rules.py:102-104)
+    budget: 8/h                                # config.py:38 (shared by the four: alias, amendment A1)
+    alias: {op: set_flag, params: {name: log_level, value: info}}   # sandbox-only: the agent sends set_flag {name, value} (brain.py:71-74, rules.py:102-104)
     http:
       method: PUT
       url: "http://platform:8081/flags/log_level"            # jobs.py:227
-      # GAP-HDR: headers_env: {X-Platform-Key: PLATFORM_KEY}   # jobs.py:119-120 (the key is needed: sandbox/platform/app.py:314)
-      body: {value: info}
-      # GAP-S1: body: {value: info, idempotency_key: "{idempotency_key}"}   # the platform needs it (sandbox/platform/app.py:318-319)
-    # GAP-T: timeout_s: 5                      # jobs.py:228
+      headers_env: {X-Platform-Key: PLATFORM_KEY}   # jobs.py:119-120 (the key is needed: sandbox/platform/app.py:314)
+      body: {value: info, idempotency_key: "{idempotency_key}"}   # the platform needs it (sandbox/platform/app.py:318-319)
+    timeout_s: 5                      # jobs.py:228
     when:
       - {reading: shop.flag_log_level_info, op: "==", value: 0}      # flag_differs, preconditions.py:196-198
-    # GAP-z14: already: {reading: shop.flag_log_level_info, op: "==", value: 1}   # replaces the flag_differs line above; see the report: `when` must keep one line
+    already: {reading: shop.flag_log_level_info, op: "==", value: 1}   # the code check `flag_differs`; the `when` line above stays because the loader needs one `when` on a switch (load.py:668-670)
     reversible: true                           # sandbox-only: the flag goes back with flag_log_level_debug (the platform takes any listed value back: sandbox/platform/app.py:21-25)
     undo: flag_log_level_debug
   flag_degraded_on:
@@ -151,18 +148,17 @@ actions:
     targets: [shop]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 8/h
-    # GAP-A1: alias: {op: set_flag, params: {name: degraded_mode, value: "on"}}   # sandbox-only: as the first alias (brain.py:71-74)
+    alias: {op: set_flag, params: {name: degraded_mode, value: "on"}}   # sandbox-only: as the first alias (brain.py:71-74)
     http:
       method: PUT
       url: "http://platform:8081/flags/degraded_mode"
-      # GAP-HDR: headers_env: {X-Platform-Key: PLATFORM_KEY}
-      body: {value: "on"}
-      # GAP-S1: body: {value: "on", idempotency_key: "{idempotency_key}"}
-    # GAP-T: timeout_s: 5
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "on", idempotency_key: "{idempotency_key}"}
+    timeout_s: 5
     when:
       - {reading: shop.flag_degraded_mode_on, op: "==", value: 0}    # flag_differs
       - {reading: payments.probe_1s, op: "==", value: 0}             # dependency_failing, preconditions.py:177-186
-    # GAP-z14: already: {reading: shop.flag_degraded_mode_on, op: "==", value: 1}
+    already: {reading: shop.flag_degraded_mode_on, op: "==", value: 1}
     reversible: true                           # sandbox-only: the flag goes back with flag_degraded_off (the platform takes any listed value back: sandbox/platform/app.py:21-25)
     undo: flag_degraded_off
   flag_degraded_off:
@@ -170,19 +166,18 @@ actions:
     targets: [shop]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 8/h
-    # GAP-A1: alias: {op: set_flag, params: {name: degraded_mode, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
+    alias: {op: set_flag, params: {name: degraded_mode, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
     http:
       method: PUT
       url: "http://platform:8081/flags/degraded_mode"
-      # GAP-HDR: headers_env: {X-Platform-Key: PLATFORM_KEY}
-      body: {value: "off"}
-      # GAP-S1: body: {value: "off", idempotency_key: "{idempotency_key}"}
-    # GAP-T: timeout_s: 5
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "off", idempotency_key: "{idempotency_key}"}
+    timeout_s: 5
     when:
       - {reading: shop.flag_degraded_mode_on, op: "==", value: 1}    # flag_differs
       - {reading: payments.up_min_1m, op: ">=", value: 1}            # dependency_healthy_window, preconditions.py:201-212
       - {reading: payments.probe_1s, op: "==", value: 1}             # ... and the probe passes now
-    # GAP-z14: already: {reading: shop.flag_degraded_mode_on, op: "==", value: 0}
+    already: {reading: shop.flag_degraded_mode_on, op: "==", value: 0}
     reversible: true                           # sandbox-only: the flag goes back with flag_degraded_on (the platform takes any listed value back: sandbox/platform/app.py:21-25)
     undo: flag_degraded_on
   flag_recommendations_off:
@@ -190,19 +185,18 @@ actions:
     targets: [shop]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 8/h
-    # GAP-A1: alias: {op: set_flag, params: {name: recommendations, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
+    alias: {op: set_flag, params: {name: recommendations, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
     http:
       method: PUT
       url: "http://platform:8081/flags/recommendations"
-      # GAP-HDR: headers_env: {X-Platform-Key: PLATFORM_KEY}
-      body: {value: "off"}
-      # GAP-S1: body: {value: "off", idempotency_key: "{idempotency_key}"}
-    # GAP-T: timeout_s: 5
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "off", idempotency_key: "{idempotency_key}"}
+    timeout_s: 5
     when:
       - {reading: shop.flag_recommendations_off, op: "==", value: 0}  # flag_differs
       - {reading: shop.memory_high, op: "==", value: 1}              # memory_high on the active shop, preconditions.py:221
-      # GAP-L1: - {reading: shop.clockbot_restarts_1h, op: ">=", value: 1, name: leak_recurred}   # preconditions.py:222-226
-    # GAP-z14: already: {reading: shop.flag_recommendations_off, op: "==", value: 1}
+      - {reading: shop.clockbot_restarts_1h, op: ">=", value: 1}   # preconditions.py:222-226
+    already: {reading: shop.flag_recommendations_off, op: "==", value: 1}
     reversible: true                           # sandbox-only: the flag goes back with flag_recommendations_on (the platform takes any listed value back: sandbox/platform/app.py:21-25)
     undo: flag_recommendations_on
   # ---- the two reverse switches: declared so `reversible` + `undo` on the forward actions point at something
@@ -215,9 +209,8 @@ actions:
     http:
       method: PUT
       url: "http://platform:8081/flags/log_level"
-      # GAP-HDR: headers_env: {X-Platform-Key: PLATFORM_KEY}
-      body: {value: debug}
-      # GAP-S1: body: {value: debug, idempotency_key: "{idempotency_key}"}
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: debug, idempotency_key: "{idempotency_key}"}
     when:
       - {reading: shop.flag_log_level_info, op: "==", value: 1}
     reversible: true                           # sandbox-only: critic F11; the way back is flag_log_level_info (the platform takes any listed value back: sandbox/platform/app.py:21-25)
@@ -229,9 +222,8 @@ actions:
     http:
       method: PUT
       url: "http://platform:8081/flags/recommendations"
-      # GAP-HDR: headers_env: {X-Platform-Key: PLATFORM_KEY}
-      body: {value: "on"}
-      # GAP-S1: body: {value: "on", idempotency_key: "{idempotency_key}"}
+      headers_env: {X-Platform-Key: PLATFORM_KEY}
+      body: {value: "on", idempotency_key: "{idempotency_key}"}
     when:
       - {reading: shop.flag_recommendations_off, op: "==", value: 1}
     reversible: true                           # sandbox-only: critic F11; the way back is flag_recommendations_off (the platform takes any listed value back: sandbox/platform/app.py:21-25)
@@ -239,19 +231,12 @@ actions:
 
 # The shop's runbooks (runbooks/*.yaml), in today's try order: the file's own order, except where
 # clockbot/agent/rules.py:32-35 PRIORITY reorders (log level before compress; the feature off before a restart).
-# GAP-R1: every entry gets its phase: `ops:` entries {action: <id>, on: firing}, `on_resolve:` entries
-# {action: <id>, on: resolved}. This loader takes plain ids only, and a plain id is released by a firing OR a
-# recently resolved alert, so the resolved-only entries (flag_degraded_off) are listed here as plain ids too.
+# Every entry names its phase (amendment R1): `ops:` entries are {action, on: firing}, `on_resolve:` entries are
+# {action, on: resolved}. A plain id would be released by a firing OR a recently resolved alert.
 runbooks:
-  ShopErrorRateHigh: [switch_back, flag_degraded_on]                  # runbooks/ShopErrorRateHigh.yaml:11-16
-  ShopLatencyHigh: [flag_degraded_on, flag_degraded_off]              # runbooks/ShopLatencyHigh.yaml:10-17 (off: on_resolve)
-  ShopLogVolumeFull: [flag_log_level_info, compress_logs]             # runbooks/ShopLogVolumeFull.yaml:9-14, rules.py:33
-  ShopMemoryHigh: [flag_recommendations_off, restart_service]         # runbooks/ShopMemoryHigh.yaml:9-14, rules.py:34
-  PaymentsUnreachable: [flag_degraded_on, flag_degraded_off]          # runbooks/PaymentsUnreachable.yaml:10-17 (off: on_resolve)
-# GAP-R1 target form:
-#   ShopErrorRateHigh:   [{action: switch_back, on: firing}, {action: flag_degraded_on, on: firing}]
-#   ShopLatencyHigh:     [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]
-#   ShopLogVolumeFull:   [{action: flag_log_level_info, on: firing}, {action: compress_logs, on: firing}]
-#   ShopMemoryHigh:      [{action: flag_recommendations_off, on: firing}, {action: restart_service, on: firing}]
-#   PaymentsUnreachable: [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]
-# GAP-F2: runbook_fallback: none   # sandbox-only: an alert with no runbook of its own releases nothing (today: runbook_gate, preconditions.py:58-61)
+  ShopErrorRateHigh:   [{action: switch_back, on: firing}, {action: flag_degraded_on, on: firing}]               # runbooks/ShopErrorRateHigh.yaml:11-16
+  ShopLatencyHigh:     [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]       # runbooks/ShopLatencyHigh.yaml:10-17
+  ShopLogVolumeFull:   [{action: flag_log_level_info, on: firing}, {action: compress_logs, on: firing}]          # runbooks/ShopLogVolumeFull.yaml:9-14, rules.py:33
+  ShopMemoryHigh:      [{action: flag_recommendations_off, on: firing}, {action: restart_service, on: firing}]   # runbooks/ShopMemoryHigh.yaml:9-14, rules.py:34
+  PaymentsUnreachable: [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]      # runbooks/PaymentsUnreachable.yaml:10-17
+runbook_fallback: none   # sandbox-only: an alert with no runbook of its own releases nothing (today: runbook_gate, preconditions.py:58-61)
