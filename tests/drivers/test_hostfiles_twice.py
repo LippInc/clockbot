@@ -139,7 +139,7 @@ async def test_the_source_grows_while_it_is_checked_against_a_complete_copy_then
 
     def grow(fd, n):                                # the writer comes back while the copy is being compared
         data = real(fd, n)
-        if not hit and data[:8] == NEW[:8] and n == hf.CHUNK:
+        if not hit and data[:8] == NEW[:8]:
             hit.append(1)
             with open(d / "app.log.1", "ab") as f:
                 f.write(b"more\n")
@@ -148,7 +148,7 @@ async def test_the_source_grows_while_it_is_checked_against_a_complete_copy_then
     monkeypatch.setattr(os, "read", grow)
     out = await run_one(d)
     monkeypatch.setattr(os, "read", real)
-    assert (d / "app.log.1.gz").read_bytes() == full
+    assert hit and (d / "app.log.1.gz").read_bytes() == full
     if (d / "app.log.1").exists():                 # kept: the copy no longer matches what is there
         assert (d / "app.log.1").read_bytes().endswith(b"more\n")
     else:                                          # or moved to a verified new copy of what was there

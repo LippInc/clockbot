@@ -15,7 +15,9 @@ import pytest
 from clockbot.agent import collector
 from clockbot.drivers import hostfiles
 from clockbot.opsapi import gzname, jobs, telemetry
-from clockbot.opsapi.jobs import CancelToken
+from clockbot.opsapi.jobs import CancelToken, StepFailed
+
+pytestmark = pytest.mark.skipif(not hostfiles.fd_ops(), reason="needs a Linux host (the legacy arm calls the driver, which uses directory file descriptors)")
 
 STAMP = "20261128T221543Z"
 NEW = b"the second round of the log\n" * 400
@@ -172,6 +174,7 @@ def _shapes():
         "leftover tmp": {"app.log.1": NEW, "app.log.1.gz.tmp": b"x"},
         "gz alone": {"app.log": b"live", "app.log.1.gz": old, "app.log.2.20261128T221543Z.gz": old},
         "no rotated": {"app.log": b"live", "notes.txt": b"x", "app.log.bak": b"x"},
+        "hard link": {"app.log.1": NEW, "app.log.2": NEW},
         "empty": {},
     }
 
@@ -179,12 +182,17 @@ def _shapes():
 @pytest.mark.parametrize("shape", list(_shapes()))
 async def test_the_count_and_the_job_list_the_same_files(tmp_path, shape):
     d = folder_of(tmp_path, _shapes()[shape])
+    if shape == "hard link":
+        os.link(d / "app.log.2", tmp_path / "elsewhere")      # two names: the driver refuses it, so the count leaves it out
     counted = sorted(p.name for p in telemetry.rotated_files(d))
     acted = []
     for p in sorted(d.iterdir()):                  # every rotated-looking file, not only the counted ones
         if not telemetry.ROTATED.match(p.name):
             continue
-        got = jobs._gzip_one(p)
+        try:
+            got = jobs._gzip_one(p)
+        except StepFailed:                         # a leftover temp: the job fails the file loudly, it acts on nothing
+            continue
         if "bytes_before" in got or "finished" in got:
             acted.append(p.name)
     acted.sort()
@@ -192,8 +200,9 @@ async def test_the_count_and_the_job_list_the_same_files(tmp_path, shape):
 
 
 # ---- known-bad: the digest fails on a bad input ------------------------------------------------------------------------
-def test_known_bad_the_digest_refuses_a_cut_stream_and_junk():
+def test_known_bad_the_match_refuses_a_cut_stream_junk_and_other_bytes():
     whole = gzip.compress(NEW)
-    assert gzname.gz_digest(io.BytesIO(whole).read) == (len(NEW), zlib.crc32(NEW))
-    for bad in (whole[:-5], whole[:20], b"", b"nope", whole + b"x"):
-        assert gzname.gz_digest(io.BytesIO(bad).read) is None
+    assert gzname.gz_matches(io.BytesIO(whole).read, io.BytesIO(NEW).read, len(NEW))
+    for bad in (whole[:-5], whole[:20], b"", b"nope", whole + b"x", gzip.compress(NEW[:-1]), gzip.compress(NEW + b"x")):
+        assert not gzname.gz_matches(io.BytesIO(bad).read, io.BytesIO(NEW).read, len(NEW))
+    assert not gzname.gz_matches(io.BytesIO(whole).read, io.BytesIO(NEW[:-1] + b"?").read, len(NEW))

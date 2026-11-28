@@ -147,9 +147,9 @@ async def test_the_same_through_the_job_and_with_a_gz_already_there(tmp_path):
     victim.write_text("SECRET=1\n")
     os.symlink(victim, d / "app.log.2.gz.tmp")
     steps = jobs.compress_steps(None, {"folder": str(d), "files": ["app.log.1", "app.log.2"]})
-    with pytest.raises(StepFailed):
-        await steps[0].fn(CancelToken())
-    assert victim.read_text() == "SECRET=1\n" and holds(tmp_path, A)
+    res = await steps[0].fn(CancelToken())          # the count leaves app.log.2 out (its leftover temp): the job never opens it
+    assert [f["file"] for f in res["files"]] == ["app.log.1"] and (d / "app.log.2").read_bytes() == A
+    assert victim.read_text() == "SECRET=1\n" and (d / "app.log.2.gz.tmp").is_symlink() and holds(tmp_path, A)
 
 
 def test_a_symlink_swapped_in_at_the_new_name_temp_after_it_is_created_is_never_written_through(tmp_path, monkeypatch):
