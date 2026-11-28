@@ -15,6 +15,7 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+from ..alerts.book import DEFAULT_RESOLVE_AFTER_S
 from ..profile import Profile, ProfileError, Reason, check_request
 from ..profile.schema import Action
 from . import config
@@ -141,6 +142,16 @@ class Registry:
                 Check("day_cap", MET if today < config.DAY_MUTATION_CAP else NOT_MET,
                       f"{today} of {config.DAY_MUTATION_CAP} changes in 24 h", today, config.DAY_MUTATION_CAP,
                       "ops job log")]
+
+
+def alert_expiry_s(profile: Profile) -> float:
+    """How long a firing alert counts without the sender repeating it: the `resolve_after_s` of the file's
+    alertmanager source (the one the webhook route stands for), whatever number the loader gives it. A file with
+    no such source uses the alert package's default."""
+    for src in profile.alerts.sources:
+        if src.kind == "alertmanager":
+            return float(src.resolve_after_s)
+    return DEFAULT_RESOLVE_AFTER_S
 
 
 def alert_service(profile: Profile, alert: dict) -> str | None:

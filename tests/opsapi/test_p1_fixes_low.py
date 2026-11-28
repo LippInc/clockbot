@@ -228,29 +228,7 @@ async def test_a_stale_value_never_proves_a_trigger(rig):
     assert states(r)["trigger"] == "not_met" and rig.driver.steps_calls == []
 
 
-# ---- a firing alert nobody resolves expires, in both modes -----------------------------------------------------------
-async def test_a_firing_alert_that_nobody_resolves_expires_in_legacy_mode(env):  # noqa: F811
-    from clockbot.alerts.book import DEFAULT_RESOLVE_AFTER_S
-    app, client, world, clock, s = env
-    world.metric("memory_ratio", "blue", 0.9)
-    await fire(client, "ShopMemoryHigh")
-    clock.t += DEFAULT_RESOLVE_AFTER_S - 1
-    assert len((await client.get("/v1/alerts", headers=L_AGENT)).json()["firing"]) == 1
-    clock.t += 2
-    assert (await client.get("/v1/alerts", headers=L_AGENT)).json()["firing"] == []
-    r = await client.post("/v1/ops/restart_service", json=op_body({"service": "shop-blue"}, key="idem-key-ex01"),
-                          headers=L_AGENT)
-    assert r.status_code == 409 and world.restarts == []
-    await fire(client, "ShopMemoryHigh")           # the sender fires again: a fresh deadline
-    assert len((await client.get("/v1/alerts", headers=L_AGENT)).json()["firing"]) == 1
-
-
-async def test_a_firing_alert_that_nobody_resolves_expires_in_profile_mode_too(rig):
-    web_failing(rig)
-    await alert(rig)
-    rig.clock.t += 901
-    r = await run(rig, "restart_web")
-    assert r.status_code == 409 and states(r)["runbook_allows"] == "not_met", r.text
+# (alert expiry is tested in test_p1_fix2.py: legacy never expires, a file by its source's resolve_after_s)
 
 
 async def test_a_driver_state_without_the_acting_key_still_reads_idle(rig):

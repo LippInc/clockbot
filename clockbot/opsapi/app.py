@@ -186,6 +186,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         path = Path(_profile_path())
         profile = _load_file(path)
         cur.update(path=path, profile=profile, registry=reg.build(profile, driver_table, reader, clock, log))
+        alerts.expire_after_s = reg.alert_expiry_s(profile)
         log.append("config_loaded", sha256=profile.sha256, mode_table=profile.mode_table(), why="start",
                    name=path.name)
     op_lock = asyncio.Lock()
@@ -712,6 +713,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return JSONResponse({"reason": "profile_invalid", "reasons": rows}, 422)
             previous = cur["profile"].sha256
             cur.update(profile=profile, registry=registry)
+            alerts.expire_after_s = reg.alert_expiry_s(profile)
             log.append("config_loaded", sha256=profile.sha256, previous_sha256=previous,
                        mode_table=profile.mode_table(), why="reload", name=cur["path"].name)
             # An approval is a yes to one declaration: any whose action, target services or undo action changed
