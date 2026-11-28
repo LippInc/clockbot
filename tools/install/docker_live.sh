@@ -277,6 +277,7 @@ assert auto != text and "stateless: true" in rest
 open(sys.argv[2], "w", encoding="utf-8", newline="\n").write(auto)
 open(sys.argv[3], "w", encoding="utf-8", newline="\n").write(text)
 PY
+cp "$WORK/clockbot.yaml" "$WORK/clockbot.auto.yaml"
 chmod 644 "$WORK/clockbot.yaml" "$WORK/clockbot.auto.yaml" "$WORK/clockbot.watch.yaml"
 if (cd "$ROOT" && "$PYTHON" tools/setup.py check "$WORK/clockbot.yaml" >"$WORK/check.out" 2>&1) && grep -q "restart_web: auto" "$WORK/check.out"; then
   pass "setup.py check accepts the edited file: web stateless, restart_web auto"
