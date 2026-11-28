@@ -78,6 +78,12 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   leads to the very file it read. If the log was rotated or replaced meanwhile, nothing is deleted and the step says so.
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
+- An app that rotates by renaming makes the same names again, so an earlier `.gz` can sit beside a new `app.log.1`. The rule
+  (`clockbot/opsapi/gzname.py`; the legacy arm in `opsapi/jobs.py` follows it too): if that `.gz` reads back, whole, to the
+  same bytes (same byte count and CRC32) as the file, an earlier compress was cut off before it deleted the original, and
+  this one deletes it (`finished an earlier compress`); otherwise the file is compressed to `<name>.<UTC yyyymmddTHHMMSSZ>.gz`
+  (`-2` to `-9` if that name is taken, then the file is skipped with a reason). An existing `.gz` is never overwritten,
+  appended to or deleted, and the count of rotated files counts such a file because the job acts on it.
 - Leftover `*.gz.tmp` files are never deleted by Clockbot: the step fails and names the file; the count of rotated files
   leaves that file out and the setup check (`folder_leftovers:<service>`) names it.
 - `check()` creates and removes a `.clockbot-check-<random>` file in the folder to prove this user can write there, and
