@@ -63,6 +63,7 @@ services:
   redis: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-redis}, stateless: true}
   pool: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-pool}}
   cache: {platform: {kind: k8s, namespace: $NSB, deployment: clockbot-test-cache}, stateless: true}
+  crash: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-crash}, stateless: true}
 actions:
   restart_nginx: {verb: restart, targets: [nginx], mode: watch, budget: 5/h}
   rollback_nginx: {verb: rollback, targets: [nginx], mode: watch, budget: 5/h}
@@ -70,6 +71,7 @@ actions:
   restart_redis: {verb: restart, targets: [redis], mode: watch, budget: 5/h}
   scale_pool: {verb: scale, targets: [pool], max_replicas: 3, mode: watch}
   restart_cache: {verb: restart, targets: [cache], mode: watch, budget: 5/h}
+  restart_crash: {verb: restart, targets: [crash], mode: watch, budget: 5/h}
 YAML
 
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
@@ -164,6 +166,18 @@ spec:
     spec:
       containers:
       - {name: nginx, image: $IMG_V1}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: clockbot-test-crash, namespace: $NS}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: clockbot-test-crash}}
+  template:
+    metadata: {labels: {app: clockbot-test-crash}}
+    spec:
+      containers:
+      - {name: crash, image: $IMG_V1, command: ["sh", "-c", "sleep 2; exit 1"]}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -344,6 +358,17 @@ async def main():
         rp = await http.request("PATCH", os.environ["CLOCKBOT_K8S_API"] + "/apis/apps/v1/namespaces/" + NS + "/deployments/clockbot-test-pool?dryRun=All",
                                 headers=hh, content=b'{"spec":{"template":{"spec":{"containers":[{"name":"nginx","image":"evil:1"}]}}}}')
         report("an image patch on the scale-only deployment is refused by the platform (403)", rp.status_code == 403, str(rp.status_code))
+
+    # a container the platform restarts after an exit: the restart-count path (z15, z28)
+    tk = await resolve("crash", prof.services["crash"])
+    if tk:
+        got, deadline = None, time.monotonic() + 90
+        while time.monotonic() < deadline:
+            got = (await drv.state(prof.services["crash"])).get("starts_10m")
+            if got is not None and got >= 2:
+                break
+            await asyncio.sleep(3)
+        report("a container that exits every 2 s reads starts_10m >= 2 (the platform's restarts, counted from the pod's first seconds)", got is not None and got >= 2, "starts_10m=%s" % got)
 
     # ---- a kill during the rollout wait
     steps = drv.steps("restart", tn)
