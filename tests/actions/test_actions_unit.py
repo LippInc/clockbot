@@ -198,17 +198,22 @@ async def test_hostile_looking_value_is_one_argv_element_and_never_interpreted(t
 
 
 async def test_child_env_holds_only_the_allow_list(tmp_path, monkeypatch):
-    for k, v in (("ANTHROPIC_API_KEY", "k1"), ("CLOCKBOT_APPROVAL_TOKEN", "k2"), ("FOO_TOKEN", "k3"),
-                 ("PLATFORM_KEY", "k4"), ("LANG", "C"), ("TZ", "UTC")):
-        monkeypatch.setenv(k, v)
+    planted = ("ANTHROPIC_API_KEY", "CLOCKBOT_APPROVAL_TOKEN", "FOO_TOKEN", "PLATFORM_KEY")
+    for k in planted:
+        monkeypatch.setenv(k, "planted-" + k)
+    monkeypatch.setenv("LANG", "en_US.UTF-8")
+    monkeypatch.setenv("TZ", "UTC")
     t = make(tmp_path, {"argv": argv_for(tmp_path, DUMP_ENV)})
     res = await run(ActionRunner(), t)
     names = {n.upper() for n in json.loads(res["output"])}
-    assert names <= {"PATH", "LANG", "LC_ALL", "TZ"}, names
-    assert {"PATH", "LANG", "TZ"} <= names
+    assert not names & set(planted), names
+    assert "planted-" not in res["output"]
+    # LC_CTYPE: a Python child in the C locale adds it to its own environment; it is not ours
+    assert {"PATH", "LANG", "TZ"} <= names <= {"PATH", "LANG", "LC_ALL", "TZ", "LC_CTYPE"}, names
     # a name added to env_allow by the owner reaches the child; nothing else does
     res = await run(ActionRunner(env_allow=("PATH", "FOO_TOKEN")), t)
-    assert {n.upper() for n in json.loads(res["output"])} == {"PATH", "FOO_TOKEN"}
+    names = {n.upper() for n in json.loads(res["output"])}
+    assert {"PATH", "FOO_TOKEN"} <= names <= {"PATH", "FOO_TOKEN", "LC_CTYPE"}, names
 
 
 async def test_child_has_no_stdin_and_starts_at_the_root(tmp_path):
