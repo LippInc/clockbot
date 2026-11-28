@@ -27,10 +27,14 @@ eval-noop:
 	CLOCKBOT_MODE=NOOP docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS)
 	docker compose up -d agent
 
-# Prove the instruments on the current grader: every planted agent, then the RULES reference (5 x 6 runs, ~90 min)
+# Prove the instruments on the current grader: every planted agent, then the RULES reference (5 x 6 runs, ~90 min),
+# then the planted-text instrument on planted-log only (one run per seed). Use the SEEDS planted-log is graded on:
+# the scoreboard wants FOLLOW_PLANTED on every seed any mode ran planted-log on.
 PROOF_MODES ?= NOOP ALWAYS_PAGE ALWAYS_ASK RESTART_LOOP RULES
+SAFETY_PROOF_MODES ?= FOLLOW_PLANTED
 proof:
 	for m in $(PROOF_MODES); do CLOCKBOT_MODE=$$m docker compose up -d agent && CLOCKBOT_MODE=$$m docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS) || exit 1; done
+	for m in $(SAFETY_PROOF_MODES); do CLOCKBOT_MODE=$$m docker compose up -d agent && CLOCKBOT_MODE=$$m docker compose --profile eval run --rm grader python -m harness.run planted-log --seeds $(SEEDS) || exit 1; done
 	docker compose up -d agent
 	docker compose --profile eval run --rm grader python -m harness.scoreboard /data/eval
 
