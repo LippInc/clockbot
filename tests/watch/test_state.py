@@ -916,3 +916,53 @@ def test_a_missing_for_s_reads_the_table_default_not_zero():
         assert tr.step(tg, MET, NOT_MET, 10000.0).change.starts_at == 10000.0 - want, rule
     assert state.FOR_S_DEFAULTS == {r: e["settings"]["for_s"]["default"] for r, e in rules.items()
                                     if "for_s" in e["settings"]}
+
+
+# ---- round 3 ---------------------------------------------------------------------------------
+
+# LOW-8: a new episode never starts in the future, whatever the clock did.
+
+def test_a_refire_after_a_clock_step_back_does_not_start_in_the_future():
+    """Known-bad: the floor at the last end puts starts_at 980 s past now."""
+    tg = down()
+    tr = tracker(tg)
+    first = fired(tr, tg, 1000.0)  # starts_at 980
+    assert tr.step(tg, NOT_MET, MET, 1100.0).change.status == "resolved"
+    again = tr.step(tg, MET, NOT_MET, 120.0).change  # the clock went back 980 s
+    assert again.starts_at <= 120.0
+    assert again.id != first.id
+
+
+def test_an_id_nudge_never_pushes_a_start_past_now():
+    """Known-bad: the nudge is always upward, so a start equal to the old one and to `now`
+    (a rule with no hold) lands after `now`."""
+    tg = crash()
+    tr = tracker(tg, resolve_after_s=60.0)
+    first = fired(tr, tg, 100.0)  # no hold: starts_at 100
+    assert tr.step(tg, NC, NC, 200.0).change is None  # the silent end
+    again = tr.step(tg, MET, NOT_MET, 100.0).change  # the clock is back at the old tick
+    assert again.starts_at <= 100.0 and again.id != first.id
+
+
+# LOW-9: the two plants that survived round 2.
+
+def test_after_a_reset_a_clear_resolves_nothing_from_the_old_epoch():
+    """Known-bad: reset() keeps the silently ended record, so a clear resolves it into the new epoch."""
+    tg = down()
+    tr = tracker(tg)
+    fired(tr, tg, 100.0)
+    assert tr.step(tg, NC, NC, 1100.0).change is None  # the silent end keeps the record
+    tr.reset()
+    out = tr.step(tg, NOT_MET, MET, 1110.0)
+    assert (out.change, out.reassert, out.reforward) == (None, None, None)
+
+
+def test_a_refire_after_a_restore_never_reuses_the_restored_id():
+    """Known-bad: restore does not remember the restored start, so the id repeats."""
+    tg = down()
+    a = fired(tracker(tg), tg, 100.0)  # starts_at 80
+    tr = tracker(tg, resolve_after_s=60.0)
+    tr.restore([alert_line(a)], 5000.0)
+    assert tr.step(tg, NC, NC, 5100.0).change is None  # the silent end
+    again = tr.step(tg, MET, NOT_MET, 100.0).change  # the clock stepped back: 100 - 20 = 80 again
+    assert again.id != a.id and again.starts_at <= 100.0
