@@ -99,14 +99,15 @@ class TickLog:
     """The scheduled tick times (map 1.2): every tick that ran, and every grid time an overrun
     skipped. `count` answers `ticks` from it, so a skipped tick stays in the denominator."""
 
-    def __init__(self, keep_s: float = RING_KEEP_S):
+    def __init__(self, keep_s: float = RING_KEEP_S, reorder_s: float = 0.0):
         self.keep_s = keep_s
+        self.reorder_s = reorder_s
         self._times: list[float] = []
 
     def add(self, at: float) -> None:
         times = self._times
-        if times and at < times[-1] - self.keep_s:
-            times.clear()  # the clock stepped far back: the old schedule is a lie
+        if times and at < times[-1] - self.reorder_s:
+            times.clear()  # the clock stepped back (the rings' own rule): the old schedule is a lie
         if at not in times:
             i = len(times)
             while i > 0 and times[i - 1] > at:

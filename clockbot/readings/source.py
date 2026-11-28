@@ -26,7 +26,9 @@ agent control and kit disks are sockets on the loop.
 
 `refresh(names, now)` is the read-through: it reads the named readings fresh, applies the blind
 rewrite when the last tick was blind, and stores the samples so `held` sees them. `count`,
-`value_at` and `tick_times` ignore them: they speak only of ticks.
+`value_at` and `tick_times` ignore them: they speak only of ticks. (A sync driver's `state()`
+admits one call at a time: a `refresh` that overlaps a tick's own read of the same driver reads
+`busy` on one side. Every shipped driver is async, so this touches third-party sync drivers only.)
 """
 from __future__ import annotations
 
@@ -61,6 +63,10 @@ CONTROL_TIMEOUT_S = 3.0
 # cancellation ends in the same loop turn, so this costs nothing; it only bounds a source that
 # swallows the cancellation (that one is left to finish on its own).
 CANCEL_GRACE_S = 0.1
+# Map 1.8: a tick's poll ends by 9 s and "the rule runs right after", inside the 1 s of room the
+# 10 s period leaves. Hooks are never cancelled (a rule stopped half way is worse than a late
+# one); one that takes longer than that is logged.
+HOOK_WARN_S = 1.0
 BLIND_READING = "clockbot.blind"  # map 1.6: 1 on a blind tick, else 0
 BLIND_WHY = "watcher_blind"       # map 1.6: why the rewritten samples read not_checked
 TIMEOUT_WHY = "timeout"           # why a source past the deadline reads not_checked
@@ -130,7 +136,7 @@ class ReadingsSource:
         # A tick's samples are stored when its poll ends, stamped with its start: a read-through
         # sample taken meanwhile is newer by up to the deadline and must not wipe the series.
         self.rings = Rings(keep_s=keep_s, reorder_s=deadline_s)
-        self.ticks = TickLog(keep_s=keep_s)
+        self.ticks = TickLog(keep_s=keep_s, reorder_s=deadline_s)
         self.promql = PromqlQueries(profile, http)
         self.disk_paths = declared_disk_paths(profile)
         self.kit_paths = kit_disk_paths(profile)
@@ -241,6 +247,8 @@ class ReadingsSource:
         for v in values:
             self.rings.append(v, tick=True)
         self.ticks.add(now)
+        loop = asyncio.get_running_loop()
+        hooks_began = loop.time()
         for hook in list(self._hooks):
             try:
                 out = hook(now)
@@ -248,6 +256,9 @@ class ReadingsSource:
                     await out
             except Exception as exc:  # a broken hook never stops the clock
                 log.warning("readings tick hook raised %s", type(exc).__name__)
+        took = loop.time() - hooks_began
+        if took > HOOK_WARN_S:
+            log.warning("readings tick hooks took %.1f s (over %.1f s)", took, HOOK_WARN_S)
 
     async def refresh(self, names: Iterable[str], now: float) -> dict[str, Value]:
         """The read-through: read each named reading fresh (its source's whole answer is stored),
@@ -443,23 +454,37 @@ class ReadingsSource:
         """Tick every `poll_s` seconds on a fixed grid until `stop_event` is set: the first tick
         at once, each next one due a whole period after the last one was due. A tick that ends
         past the next due time skips the due times it passed (they stay in `tick_times`), it never
-        queues them. The event's wait doubles as the sleep, so a stop is noticed at once. A tick
-        that raises anyway is logged with the exception's name and the loop carries on."""
+        queues them. Each tick, and each skipped time, is stamped at its grid time: the first
+        tick's `clock()` plus a whole number of periods. Stamps read off `clock()` at every start
+        jitter by milliseconds, and a `held` window of two periods then misses its covering sample
+        about one time in three, which delays every alert by a tick. When the wall clock steps by
+        more than a tick's late-arrival tolerance (the rings' own step rule) the grid is
+        re-anchored to `clock()`. The event's wait doubles as the sleep, so a stop is noticed at
+        once. A tick that raises anyway is logged with the exception's name, stays in
+        `tick_times`, and the loop carries on."""
         loop = asyncio.get_running_loop()
-        due = loop.time()
+        period = self.poll_s
+        anchor_loop, anchor_wall, n = loop.time(), self.clock(), 0
         while not stop_event.is_set():
-            started = loop.time()
-            now = self.clock()
+            if self.poll_s != period:  # the period was changed: a new grid from here
+                period = self.poll_s
+                anchor_loop, anchor_wall, n = loop.time(), self.clock(), 0
+            now = anchor_wall + n * period
+            wall = self.clock()
+            if abs(wall - now) > self.rings.reorder_s:  # the wall clock stepped: a new grid
+                anchor_loop, anchor_wall, n, now = loop.time(), wall, 0, wall
             try:
                 await self.tick(now)
             except Exception as exc:
+                self.ticks.add(now)  # a scheduled tick that ran, though it stored nothing
                 log.warning("readings tick skipped a cycle: %s", type(exc).__name__)
-            due += self.poll_s
-            while due < loop.time():  # an overrun: these grid times passed, they are not queued
-                self.ticks.add(now + (due - started))
-                due += self.poll_s
+            n += 1
+            while anchor_loop + n * period < loop.time():  # an overrun: not queued
+                self.ticks.add(anchor_wall + n * period)
+                n += 1
             try:
-                await asyncio.wait_for(stop_event.wait(), max(0.0, due - loop.time()))
+                await asyncio.wait_for(stop_event.wait(),
+                                       max(0.0, anchor_loop + n * period - loop.time()))
             except (asyncio.TimeoutError, TimeoutError):
                 pass
 

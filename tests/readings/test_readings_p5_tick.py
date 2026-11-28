@@ -303,10 +303,14 @@ def test_known_bad_a_queued_overrun_makes_up_the_missed_ticks(tmp_path):
 
 # ---- the 45 s kill drill --------------------------------------------------------------------
 
-def kill_drill(cls, tmp_path, phases=20):
+def kill_drill(cls, tmp_path, phases=20, jitter=0.0, seed=7):
     """The map's 1.8 arithmetic in fake time: the app answers until `K`, then hangs. `K` is swept
     over a whole tick period. Returns (worst MET tick offset from K, worst tick-return offset),
-    where MET is `held(up == 0, 20)` at a tick's own time."""
+    where MET is `held(up == 0, 20)` at a tick's own time. With `jitter`, every read of the wall
+    clock is off by up to that many seconds either way (a real clock read at a tick's start is
+    never exact), so a source that stamps ticks with `clock()` stamps them off the grid."""
+    import random
+    rnd = random.Random(seed)
     profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
     worst_met, worst_return = [], []
     for i in range(phases):
@@ -319,7 +323,8 @@ def kill_drill(cls, tmp_path, phases=20):
                 return httpx.Response(200)
 
             src = cls(profile, {"docker": Driver()}, http_of(handler),
-                      clock=lambda: BASE_T + loop.time(), log_tail=NoTail())
+                      clock=lambda: BASE_T + loop.time() + rnd.uniform(-jitter, jitter),
+                      log_tail=NoTail())
             found = {}
             orig = src.tick
 
@@ -348,6 +353,37 @@ def test_a_killed_app_reads_held_down_by_k_plus_30_and_the_tick_returns_by_k_plu
     met, ret = kill_drill(ReadingsSource, tmp_path)
     assert met <= 30.0, f"held(up == 0, 20) first MET {met:.1f} s after the kill"
     assert ret <= 39.0, f"that tick returned {ret:.1f} s after the kill"
+
+
+@pytest.mark.parametrize("jitter", [0.002, 0.01])
+def test_a_jittered_clock_cannot_push_the_kill_alert_past_45_s(tmp_path, jitter):
+    # A real clock read at a tick's start is off by milliseconds. Stamped from it, two ticks land
+    # a few microseconds under 20 s apart in about one kill in three, `held(up == 0, 20)` then
+    # falls back on the last good tick and the kill is seen a tick late (K+48). Grid stamps keep
+    # every window exact: every one of 40 kill phases pages by K+30 and the tick returns by K+39.
+    met, ret = kill_drill(ReadingsSource, tmp_path, phases=40, jitter=jitter)
+    assert met <= 30.0, f"held(up == 0, 20) first MET {met:.2f} s after the kill"
+    assert ret <= 39.0 and ret <= 45.0, f"that tick returned {ret:.2f} s after the kill"
+
+
+class StampsFromTheClock(ReadingsSource):
+    """Known-bad: each tick is stamped with `clock()` at its start, as the first build did."""
+
+    async def run(self, stop_event):
+        loop = asyncio.get_running_loop()
+        due = loop.time()
+        while not stop_event.is_set():
+            await self.tick(self.clock())
+            due += self.poll_s
+            try:
+                await asyncio.wait_for(stop_event.wait(), max(0.0, due - loop.time()))
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+
+def test_known_bad_stamps_read_off_a_jittered_clock_alert_late(tmp_path):
+    met, ret = kill_drill(StampsFromTheClock, tmp_path, phases=40, jitter=0.002)
+    assert ret > 39.0, (met, ret)  # at least one phase needs a fourth down tick
 
 
 def test_known_bad_poll_then_wait_alerts_later_than_45_s(tmp_path):
@@ -1424,3 +1460,157 @@ async def test_two_readings_on_one_log_both_read_and_never_find_each_other_busy(
     await src.tick(BASE_T)
     assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").state == OK
     assert src.read("web.bad_text").value == ["ERROR a"]
+
+
+# ---- round 2 (the Opus review): LOW-2, LOW-3, LOW-4, the hook warning, the grid re-anchor ------
+
+def test_a_control_cut_off_by_the_deadline_reads_unknown_not_failed(tmp_path, monkeypatch):
+    # The control is not proven failed when the tick's deadline ends it first (here 2 s, under the
+    # control's own 3 s): a false blind would hide a real outage. Every probe is refused, so a
+    # failed control would make the tick blind.
+    async def never(host, port):
+        await asyncio.sleep(3600)
+
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    monkeypatch.setattr(source_mod, "_open_connection", never)
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(refused_error),
+                             clock=lambda: BASE_T + loop.time(), log_tail=NoTail(),
+                             control=("tcp", "agent", 7100), deadline_s=2.0)
+        began = loop.time()
+        await src.tick(BASE_T)
+        return loop.time() - began, src
+
+    took, src = vrun(main)
+    assert took == pytest.approx(2.0, abs=0.01)
+    assert sample_at(src, "web.up").state == OK and sample_at(src, "web.up").value == 0
+    assert sample_at(src, BLIND_READING).value == 0
+
+
+def test_a_tick_that_raises_is_still_a_scheduled_tick(tmp_path, monkeypatch):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    calls = {"n": 0}
+    real = source_mod.judge
+
+    def flaky(probes, running, control_ok):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("boom")
+        return real(probes, running, control_ok)
+
+    monkeypatch.setattr(source_mod, "judge", flaky)
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+        await run_ticks(src, loop, 35.0)
+        return src
+
+    src = vrun(main)
+    assert src.tick_times(BASE_T - 1, BASE_T + 35) == [BASE_T + t for t in (0, 10, 20, 30)]
+    # the raising tick stored nothing: it is no hit, and it stays in the denominator
+    assert src.count("web.up", "==", 1, BASE_T - 1, BASE_T + 35) == (3, 4)
+
+
+def test_a_clock_step_back_clears_the_tick_times_with_the_samples(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+        for i in range(6):
+            await src.tick(BASE_T + 10.0 * i)
+        await src.tick(BASE_T - 5.0)  # the wall clock stepped back 55 s
+        await src.tick(BASE_T + 5.0)
+        return src
+
+    src = vrun(main)
+    assert src.tick_times(BASE_T - 100, BASE_T + 100) == [BASE_T - 5.0, BASE_T + 5.0]
+    assert src.count("web.up", "==", 1, BASE_T - 100, BASE_T + 100) == (2, 2)
+    assert len(src.rings.ring("web.up")) == 2  # the old era's samples are gone too
+
+
+def test_a_step_under_the_tolerance_keeps_both_eras_in_time_order(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+        await src.tick(BASE_T)
+        await src.tick(BASE_T + 10.0)
+        await src.tick(BASE_T + 4.0)  # 6 s back: inside the late-arrival tolerance
+        return src
+
+    src = vrun(main)
+    assert src.tick_times(BASE_T - 1, BASE_T + 20) == [BASE_T, BASE_T + 4.0, BASE_T + 10.0]
+
+
+def test_a_wall_clock_step_re_anchors_the_grid(tmp_path):
+    # `run()` stamps at grid times; a step of the wall clock by more than the late-arrival
+    # tolerance starts a new grid at the clock's time, so the stamps never drift away from `read()`.
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    offset = {"s": 0.0}
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler),
+                             clock=lambda: BASE_T + loop.time() + offset["s"], log_tail=NoTail())
+        stamps = []
+
+        async def hook(now):
+            stamps.append(now - BASE_T)
+
+        src.add_tick_hook(hook)
+        stop = asyncio.Event()
+        task = asyncio.ensure_future(src.run(stop))
+        await asyncio.sleep(25.0)   # ticks at 0, 10, 20
+        offset["s"] = 500.0         # the wall clock jumps forward 500 s
+        await asyncio.sleep(30.0)   # ticks due at 30, 40, 50
+        stop.set()
+        await task
+        return stamps
+
+    stamps = vrun(main)
+    assert stamps[:3] == [0.0, 10.0, 20.0]
+    assert stamps[3] == pytest.approx(530.0) and stamps[4] == pytest.approx(540.0)  # re-anchored
+
+
+def test_a_jitter_under_the_tolerance_does_not_move_the_grid(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    import random
+    rnd = random.Random(3)
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler),
+                             clock=lambda: BASE_T + loop.time() + rnd.uniform(-0.01, 0.01),
+                             log_tail=NoTail())
+        stamps = []
+
+        async def hook(now):
+            stamps.append(now)
+
+        src.add_tick_hook(hook)
+        await run_ticks(src, loop, 95.0)
+        return stamps
+
+    stamps = vrun(main)
+    assert len(stamps) == 10
+    assert all(b - a == 10.0 for a, b in zip(stamps, stamps[1:])), "stamps are exactly one period apart"
+
+
+def test_a_hook_over_one_second_is_logged_and_a_quick_one_is_not(tmp_path, caplog):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop, hook_s):
+        src = make_source(profile, ok_handler, loop=loop)
+
+        async def hook(now):
+            await asyncio.sleep(hook_s)
+
+        src.add_tick_hook(hook)
+        await src.tick(BASE_T)
+
+    with caplog.at_level(logging.WARNING, logger="clockbot.readings.source"):
+        vrun(lambda loop: main(loop, 0.9))
+    assert not [r for r in caplog.records if "hooks took" in r.getMessage()]
+    with caplog.at_level(logging.WARNING, logger="clockbot.readings.source"):
+        vrun(lambda loop: main(loop, 1.5))
+    slow = [r.getMessage() for r in caplog.records if "hooks took" in r.getMessage()]
+    assert len(slow) == 1 and "1.5 s" in slow[0] and "1.0 s" in slow[0]
