@@ -55,6 +55,7 @@ SWITCH_PROBE_GAP_S = 2.0
 RESTART_STOP_TIMEOUT_S = 5
 RESTART_HEALTH_WAIT_S = 30
 APPROVAL_HOLD_S = 600
+APPROVAL_USE_S = 900  # an approved approval may be used only this long after it was decided
 # A firing alert the agent did not accept: one more try after this wait, then a page to a person, at most
 # one per fingerprint in the gap (kept in memory; an ops API restart forgets it).
 AGENT_RETRY_WAIT_S = 15.0

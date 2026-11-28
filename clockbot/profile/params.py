@@ -8,7 +8,16 @@ from __future__ import annotations
 
 from pydantic_core import ValidationError
 
-from .schema import Action, Param, echo, rust_rx
+from .schema import PARAM_TOKEN_RE, Action, Param, echo, rust_rx
+
+ARGV_BAD = ";|&$`<>()!'\"\\*?[]~#{}"  # beside any whitespace
+
+
+def _unwanted(ch: str) -> bool:
+    """A C0 control character other than tab, or a lone surrogate (which no UTF-8 text can carry: it would end
+    in an error when the value is logged, sent or answered)."""
+    o = ord(ch)
+    return (o < 32 and ch != "\t") or 0xD800 <= o <= 0xDFFF
 
 
 def value_problem(name: str, spec: Param, value: object, show_value: bool = False) -> str | None:
@@ -37,6 +46,7 @@ def check_request(action: Action, params: dict) -> list[str]:
     if not isinstance(params, dict):
         return ["params must be a mapping of param name to text"]
     allowed = action.all_params()
+    in_argv = {m.group(1) for e in (action.argv or ()) if (m := PARAM_TOKEN_RE.fullmatch(e))}
     reasons: list[str] = []
     for name in params:
         if name in allowed:
@@ -55,10 +65,19 @@ def check_request(action: Action, params: dict) -> list[str]:
         problem = value_problem(name, spec, params[name])
         if problem:
             reasons.append(problem)
+        elif name in in_argv and spec.regex is not None and (params[name].startswith("-")
+                                                              or any(c.isspace() or c in ARGV_BAD for c in params[name])):
+            # a backstop for any program: text that becomes an argv element may not look like an option, a shell line
+            # or a command string (a program that takes `-c 'two words'` runs it)
+            reasons.append(f"param `{name}` is used in argv, so its value may not start with `-` or hold a space, a "
+                           "quote, a backslash, a glob character (* ? [ ] ~ #), a brace or any of ! ; | & $ ` < > ( ) "
+                           "(a free-text value belongs in an http body, or narrow the regex)")
         elif name == "replicas" and action.verb == "scale":
             lo = 1 if action.min_replicas is None else action.min_replicas
             hi = action.max_replicas
-            if not lo <= int(params[name]) <= hi:
+            if hi is None:
+                reasons.append("param `replicas` cannot be checked: this scale action has no `max_replicas`")
+            elif not lo <= int(params[name]) <= hi:
                 reasons.append(f"param `replicas` must be from {lo} to {hi}")
     if action.params_one_of and not reasons:
         rest = {k: v for k, v in params.items() if k != "service"}
@@ -66,4 +85,9 @@ def check_request(action: Action, params: dict) -> list[str]:
             names = ", ".join(f"`{n}`" for n in action.params)
             combos = " | ".join(", ".join(f"{k}={v}" for k, v in entry.items()) for entry in action.params_one_of)
             reasons.append(f"the params {names} are not one of the allowed combinations (allowed: {combos})")
+    for name, value in params.items():  # a control character is refused whatever the param's own rule says
+        if (name in allowed and isinstance(value, str) and any(_unwanted(ch) for ch in value)
+                and not any(f"`{name}`" in r for r in reasons)):
+            reasons.append(f"param `{name}` holds a control character or a lone surrogate (NUL or another C0 "
+                           "character, or U+D800 to U+DFFF; only tab is allowed)")
     return reasons

@@ -23,16 +23,22 @@ from .telemetry import SourceError, Telemetry, rotated_files
 
 
 class Cancelled(Exception):
-    """A kill ended the step. `result` is the step's result when the step had already got an answer (a call that
-    answered, a command that exited) before the kill; the job runner records it. None = nothing to record."""
+    """A step stopped because of a kill. `result` (optional, a dict) is what the step had already done when the
+    kill landed (its call answered, its confirm poll was stopped): the job record keeps it."""
 
-    def __init__(self, *args, result: dict | None = None):  # `result` by keyword only, exactly like p1's class
-        super().__init__(*args)
+    def __init__(self, text: str = "", result: dict | None = None):
+        super().__init__(text)    # the text alone: the result never lands in str(exc)
         self.result = result
 
 
 class StepFailed(Exception):
     pass
+
+
+def _is_driver_error(exc: BaseException) -> bool:
+    """A `DriverError` of the drivers' shared base (contract section 6), matched by its class name: this module
+    must not import the drivers package."""
+    return any(c.__name__ == "DriverError" for c in type(exc).__mro__)
 
 
 class CancelToken:
@@ -60,8 +66,44 @@ class CancelToken:
 
 @dataclass
 class Step:
+    """One step of a job. A driver's step may also carry `longest_wait_s`: the worst-case time from a kill to the
+    step stopping its own work (contract section 6); a kill waits that long, plus a second, for it to stop."""
     name: str
     fn: Callable[[CancelToken], Awaitable[dict]]
+
+
+OUTPUT_CHARS = 4000      # the cap on any text of a step's result that the record keeps
+KILL_WAIT_DEFAULT_S = 0.0  # a step that declares no longest_wait_s is taken to stop at once
+KILL_WAIT_SLACK_S = 1.0    # the wait after the declared time, before the task itself is cancelled
+KILL_TASK_SLACK_S = 0.5    # how long a task cancel is given to end the step before the kill reads "not confirmed"
+KILLED_NOTE = "started, not finished; it may have taken effect"
+KILL_CONFIRMED, KILL_NOT_CONFIRMED = "killed", "kill sent, not confirmed"
+CANCELLED_AFTER_EFFECT = "cancelled_after_effect"
+STEP_CANCELLED_ITSELF = "step_cancelled_itself"
+
+
+def _clip(node, depth: int = 0):
+    """A step result as the record keeps it: text cut to OUTPUT_CHARS, nesting and long lists bounded."""
+    if isinstance(node, str):
+        return node[:OUTPUT_CHARS]
+    if depth >= 4:
+        return "<too deep>"
+    if isinstance(node, dict):
+        return {str(k)[:80]: _clip(v, depth + 1) for k, v in list(node.items())[:50]}
+    if isinstance(node, (list, tuple)):
+        return [_clip(v, depth + 1) for v in list(node)[:50]]
+    return node
+
+
+def kill_wait_s(step) -> float:
+    """What a kill waits for this step: its declared `longest_wait_s` (0 when it declares none) plus the slacks."""
+    wait = getattr(step, "longest_wait_s", None)
+    return (KILL_WAIT_DEFAULT_S if wait is None else float(wait)) + KILL_WAIT_SLACK_S + KILL_TASK_SLACK_S
+
+
+def worst_kill_wait_s(steps) -> float:
+    """The longest a kill can take on a job made of these steps: a client that asks for the answer waits this long."""
+    return max((kill_wait_s(s) for s in steps), default=0.0)
 
 
 class JobRunner:
@@ -78,7 +120,8 @@ class JobRunner:
     def start(self, job_id: str, op: str, params: dict, steps: list[Step]) -> asyncio.Task:
         token = CancelToken()
         state = {"job_id": job_id, "op": op, "params": params, "status": "running", "steps": [],
-                 "pending": [s.name for s in steps], "result": {}}
+                 "pending": [s.name for s in steps], "result": {}, "running_step": None,
+                 "kill_wait_s": worst_kill_wait_s(steps)}
         self.results[job_id] = state
         task = asyncio.create_task(self._run(state, steps, token))
         self.current = {"job_id": job_id, "task": task, "token": token, "state": state}
@@ -86,37 +129,137 @@ class JobRunner:
 
     async def _run(self, state: dict, steps: list[Step], token: CancelToken) -> dict:
         job_id, op, params = state["job_id"], state["op"], state["params"]
+        killed: list[str] = []
+        state["killed_steps"] = killed
         try:
             for step in steps:
                 token.check()
                 if self.lockdown.locked:
                     raise Cancelled()
-                out = await step.fn(token)
-                state["steps"].append({"step": step.name, "ok": True, **(out or {})})
+                state["running_step"] = step
+                out = _clip(await step.fn(token) or {})
+                state["running_step"] = None
+                late = self._late(state)
+                state["steps"].append({**out, "step": step.name, "ok": True, **late})
                 state["pending"].remove(step.name)
-                self.log.append("step_done", job_id=job_id, op=op, step=step.name, detail=out or {})
+                self.log.append("step_done", job_id=job_id, op=op, step=step.name, detail=out, **late)
             state["status"] = "done"
-        except (Cancelled, asyncio.CancelledError):
-            state["status"] = "cancelled"
+        except asyncio.CancelledError as exc:
+            if token.cancelled:  # a kill asked for it
+                self._killed(state, exc, killed)
+            else:                # nobody asked: the step (or something under it) cancelled itself
+                state["status"] = "failed"
+                state["error"] = state["why"] = STEP_CANCELLED_ITSELF
+                self._failed_step(state, exc, why=STEP_CANCELLED_ITSELF)
+        except Cancelled as exc:
+            self._killed(state, exc, killed)
         except (StepFailed, SourceError, httpx.HTTPError, OSError) as exc:
             state["status"] = "failed"
             state["error"] = str(exc)
+            self._failed_step(state, exc)
+        except Exception as exc:
+            # A driver's own error carries text written for this (it names why and never holds a secret);
+            # anything else is recorded by its type only, so no stray text reaches the record.
+            state["status"] = "failed"
+            state["error"] = str(exc) if _is_driver_error(exc) else type(exc).__name__
+            self._failed_step(state, exc)
         finally:
+            if state["status"] == "running":  # a job never stays running, whatever ended it
+                state["status"] = "failed"
+                state.setdefault("error", "the job ended unexpectedly")
+            state["running_step"] = None
             self.log.append("job_finished", job_id=job_id, op=op, params=params, status=state["status"],
                             cancelled_steps=list(state["pending"]) if state["status"] == "cancelled" else [],
-                            error=state.get("error"))
+                            killed_steps=killed, error=state.get("error"),
+                            **({"why": state["why"]} if state.get("why") else {}),
+                            **({"killed_late": True} if state.get("killed_late") else {}))
             if self.current and self.current["job_id"] == job_id:
                 self.current = None
         return state
 
+    def _killed(self, state: dict, exc: BaseException | None, killed: list[str]) -> None:
+        """A step stopped by a kill. It had started, so it is never "not run". Its own words win (a driver says
+        what may still happen); with a `result` (its call had answered) the step is `cancelled_after_effect` and
+        keeps that result, cut like every other output."""
+        state["status"] = "cancelled"
+        ran = state["running_step"]
+        if ran is None:
+            return
+        # Only a Cancelled's own text is the note; a task cancel has none (its text is not a driver's words).
+        text = str(exc) if isinstance(exc, Cancelled) else ""
+        note = _clip(text) if text else KILLED_NOTE
+        result = getattr(exc, "result", None)
+        rec: dict = {"step": ran.name, "ok": False, "killed": True, "note": note}
+        extra: dict = {}
+        if isinstance(result, dict):
+            out = _clip(result)
+            rec = {**out, **rec, "status": CANCELLED_AFTER_EFFECT}
+            extra = {"status": CANCELLED_AFTER_EFFECT, "result": out}
+        killed.append(ran.name)
+        state["pending"].remove(ran.name)
+        state["steps"].append(rec)
+        self.log.append("step_killed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=note, **extra)
+
+    def _failed_step(self, state: dict, exc: BaseException | None, why: str | None = None) -> None:
+        """The step that failed keeps what it reported (its `.result`), cut like every other output; the step's own
+        word for `step` and `ok` is never taken."""
+        ran = state["running_step"]
+        if ran is None:
+            return
+        result = getattr(exc, "result", None)
+        out = _clip(result) if isinstance(result, dict) else {}
+        outcome = getattr(exc, "outcome", None)
+        if isinstance(outcome, str) and outcome:   # a step may name how it ended (the actions runner does)
+            out["outcome"] = _clip(outcome)
+        if "outcome" in out and isinstance(out["outcome"], str):
+            state["outcome"] = out["outcome"]
+        late = self._late(state)
+        more = {"why": why} if why else {}
+        if ran.name in state["pending"]:   # it is recorded now: not "pending" any more (steps that never ran stay)
+            state["pending"].remove(ran.name)
+        state["steps"].append({**out, "step": ran.name, "ok": False, **more, **late})
+        self.log.append("step_failed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=out,
+                        **more, **late)
+
+    @staticmethod
+    def _late(state: dict) -> dict:
+        """A step that ended after its kill had already answered "not confirmed" is recorded as it ended, plus
+        `killed_late` (on the step and on the job)."""
+        if state.get("kill_unconfirmed"):
+            state["killed_late"] = True
+            return {"killed_late": True}
+        return {}
+
     async def kill(self) -> dict | None:
+        """Stop the running job (contract z18): cancel its token, wait for the running step to stop on its own, at
+        most its `longest_wait_s` plus a second, and only then cancel the task. `result` says "killed" only when
+        the job has stopped; otherwise "kill sent, not confirmed", and a step that finishes later is recorded as it
+        ended with `killed_late`."""
         cur = self.current
         if not cur:
             return None
+        state = cur["state"]
+        ran = state["running_step"]
+        wait = getattr(ran, "longest_wait_s", None)
+        bound = (KILL_WAIT_DEFAULT_S if wait is None else float(wait)) + KILL_WAIT_SLACK_S
         cur["token"].cancel()
-        cur["task"].cancel()
-        await asyncio.wait([cur["task"]], timeout=3.0)
-        return {"job_id": cur["job_id"], "op": cur["state"]["op"], "cancelled_steps": cur["state"]["pending"]}
+        await asyncio.wait([cur["task"]], timeout=bound)
+        if not cur["task"].done():
+            cur["task"].cancel()
+            await asyncio.wait([cur["task"]], timeout=KILL_TASK_SLACK_S)
+        confirmed = cur["task"].done()
+        # What was killed and what was cancelled is read from the record after the wait, so the answer agrees with
+        # the job: a step that finished inside the wait is finished, not killed.
+        if confirmed:
+            killed = list(state["killed_steps"])
+            cancelled = list(state["pending"]) if state["status"] == "cancelled" else []
+        else:
+            state["kill_unconfirmed"] = True
+            killed = [ran.name] if ran is not None and state["running_step"] is ran else []
+            cancelled = [n for n in state["pending"] if n not in killed]
+        return {"job_id": cur["job_id"], "op": state["op"], "cancelled_steps": cancelled, "killed_steps": killed,
+                "confirmed": confirmed, "result": KILL_CONFIRMED if confirmed else KILL_NOT_CONFIRMED,
+                "job_status": state["status"]}
 
 
 # ---- the steps of each op ---------------------------------------------------------------------

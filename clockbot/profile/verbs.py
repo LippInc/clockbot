@@ -16,7 +16,7 @@ PLATFORM_KINDS = (
 MODES = ("watch", "ask", "auto")
 
 # `params` and `params_one_of` are allowed only on the verbs that substitute them (set_switch and run_action).
-COMMON_FIELDS = ("verb", "targets", "mode", "budget")
+COMMON_FIELDS = ("verb", "targets", "mode", "budget", "budget_scope")
 
 # How a verb's ceiling is lifted.
 CEILING_AUTO = "auto"                  # auto needs no word
@@ -42,12 +42,12 @@ VERBS: dict[str, Verb] = {
     "restart": Verb(
         "restart",
         frozenset({"docker", "systemd", "k8s", "render", "railway", "fly", "heroku", "demo"}),
-        ceiling=CEILING_SERVICE_WORD, service_word="stateless",
+        allowed=("when",), ceiling=CEILING_SERVICE_WORD, service_word="stateless",
     ),
     "rollback": Verb(
         "rollback",
         frozenset({"k8s", "vercel", "render", "railway", "netlify", "cloudflare", "heroku", "demo"}),
-        ceiling=CEILING_SERVICE_WORD, service_word="rollback_safe",
+        allowed=("when", "min_previous_live_s"), ceiling=CEILING_SERVICE_WORD, service_word="rollback_safe",
     ),
     "scale": Verb(
         "scale", frozenset({"k8s"}),
@@ -57,7 +57,8 @@ VERBS: dict[str, Verb] = {
     "set_switch": Verb(
         "set_switch", None,
         one_of=(("http", "argv"),),
-        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s", "params", "params_one_of"),
+        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s", "params", "params_one_of",
+                 "already", "confirm", "alias"),
         ceiling=CEILING_ACTION_WORDS, needs_when=True,
     ),
     "compress_logs": Verb(
@@ -68,7 +69,8 @@ VERBS: dict[str, Verb] = {
     "run_action": Verb(
         "run_action", None,
         one_of=(("http", "argv"),),
-        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s", "params", "params_one_of"),
+        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s", "params", "params_one_of",
+                 "already", "confirm"),
         ceiling=CEILING_ACTION_WORDS, needs_when=True,
     ),
     "page": Verb("page", None, ceiling=CEILING_AUTO, needs_targets=False),
