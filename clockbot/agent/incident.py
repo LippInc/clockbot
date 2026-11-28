@@ -80,6 +80,10 @@ SETTLE_STEP = "settle before hand-over"
 SETTLE_FIRST = "settle first"     # tags a no-fix hand-over verdict that may wait for sibling alerts
 HANDOVER_SETTLE_MARGIN_S = 10.0   # wall time kept back for the decision after the window (and a kill's grace)
 HANDOVER_SETTLE_POLL_S = 1.0
+# The repeat-page backstop holds back only a sibling of the same fault: an alert with a name the earlier hand-over
+# already had, or one that began no later than this long after the earlier incident closed (it missed the settle).
+SIBLING_START_S = 30.0
+LOCKED_REASON = "the ops API is locked down: a human must unlock it"
 NEED_ALREADY = "What I need from you: nothing new, you already have incident {id} for {services}; this one was not paged again."
 
 
@@ -481,27 +485,41 @@ class Manager:
         started = self.clock()
         end = started + wait
         inc.audit.append("handover_settle", wait_s=round(wait, 1), alerts=before)
-        locked = False
+        locked, lock = False, {}
         while len(inc.alerts) == before and self.clock() < end:
             await self.sleep(min(HANDOVER_SETTLE_POLL_S, end - self.clock()))
             try:
-                locked = bool(((await self.ops.state()).get("lockdown") or {}).get("locked"))
+                lock = (await self.ops.state()).get("lockdown") or {}
             except Exception:
-                locked = False  # the ops API did not answer: its next answer is read on the next poll
+                lock = {}  # the ops API did not answer: its next answer is read on the next poll
+            locked = bool(lock.get("locked"))
             if locked:
                 break
         joined = inc.alerts[before:]
-        why = ("the ops API is locked down" if locked else "an alert joined" if joined
-               else "the window passed with no new alert")
+        fresh = locked and self._locked_since_open(inc, lock)
+        why = ("the ops API was locked down during this incident" if fresh else
+               "the ops API is still locked down from before this incident" if locked else
+               "an alert joined" if joined else "the window passed with no new alert")
         inc.audit.append("handover_settle_end", waited_s=round(self.clock() - started, 1), why=why,
                          joined=[_alert_view(a) for a in joined])
-        if locked:
+        if locked and not fresh:
+            # A latch from an earlier kill or lockdown, never unlocked: no kill in this incident. The ops API refuses
+            # every op, so it hands over saying so, as the rules table does.
+            return ("finish", rep.HANDOVER, LOCKED_REASON)
+        if fresh:
             lock = await self._kill_grace()  # the kill push normally lands here and cancels this task
-            if lock.get("locked"):
+            if lock.get("locked") and self._locked_since_open(inc, lock):
                 inc.audit.append("killed", by="ops API lockdown", at=lock.get("at"), step=inc.step)
-                return ("finish", rep.KILLED, f"the ops API is locked down: kill was pressed during step {inc.step}")
+                return ("finish", rep.KILLED, f"the ops API was locked down (kill switch or lockdown) during step "
+                                              f"{inc.step}")
             return None
         return ("joined", list(joined)) if joined else None
+
+    @staticmethod
+    def _locked_since_open(inc: Incident, lock: dict) -> bool:
+        """The latch counts as a kill in this incident only if it was set at or after the incident opened."""
+        at = lock.get("at")
+        return bool(lock.get("locked")) and isinstance(at, (int, float)) and at >= inc.opened_at
 
     async def _kill_grace(self) -> dict:
         """Wait for a kill to reach this task (kill() cancels it in the sleep), then read the lockdown latch."""
@@ -526,26 +544,41 @@ class Manager:
                 f"incident and propose again: a fix, NO_ACTION or HANDOVER.")
 
     @staticmethod
+    def _service_of(a: dict, runbooks: dict) -> str | None:
+        """The service an alert is about: its service label, else its runbook's service."""
+        svc = (a.get("labels") or {}).get("service") or getattr(runbooks.get(a.get("alertname", "")), "service", None)
+        return str(svc) if svc else None
+
+    @staticmethod
     def _services(inc: Incident, runbooks: dict) -> set[str] | None:
-        """The services an incident's alerts are about (the alert's service label, else its runbook's service).
-        None when one of them names no service: then it cannot be matched and always pages."""
+        """The services an incident's alerts are about. None when one of them names no service: then it cannot be
+        matched and always pages."""
         out = set()
         for a in inc.alerts:
-            svc = (a.get("labels") or {}).get("service") or getattr(runbooks.get(a.get("alertname", "")), "service", None)
+            svc = Manager._service_of(a, runbooks)
             if not svc:
                 return None
-            out.add(str(svc))
+            out.add(svc)
         return out or None
 
+    def _sibling_of(self, a: dict, o: Incident) -> bool:
+        """Is alert `a` a sibling of the fault earlier incident `o` handed over: the same service, and the same
+        alert name as one of o's, or a start no later than SIBLING_START_S after o closed."""
+        svc = self._service_of(a, self.runbooks)
+        if not svc or svc not in (self._services(o, self.runbooks) or set()):
+            return False
+        if a.get("alertname") in {x.get("alertname") for x in o.alerts}:
+            return True
+        start = _ts(a.get("starts_at"))
+        return start is not None and o.closed_at is not None and start <= o.closed_at + SIBLING_START_S
+
     def _already_paged(self, inc: Incident) -> list[Incident]:
-        """The repeat-page backstop: the earlier incidents that already gave a human this incident's services,
-        newest first. Each closed HANDOVER with its own "your turn" page sent less than repeat_page_s ago, and not
-        every one of its alerts has resolved since. Empty (so it pages) unless they cover every service of this
-        incident, and only for an incident that ran or tried no op and sent no page before."""
-        if self.limits.repeat_page_s <= 0 or inc.done_keys or inc.pages:
-            return []
-        mine = self._services(inc, self.runbooks)
-        if not mine:
+        """The repeat-page backstop: the earlier incidents that already gave a human this incident's fault, newest
+        first. Each closed HANDOVER with its own "your turn" page sent (accepted by the ops API) less than
+        repeat_page_s ago, and not every one of its alerts has resolved since. Empty (so it pages) unless every alert
+        of this incident is a sibling of one of them (_sibling_of), and only for an incident that ran or tried no op
+        and sent no page before."""
+        if self.limits.repeat_page_s <= 0 or inc.done_keys or inc.pages or not inc.alerts:
             return []
         now = self.clock()
         earlier = [o for o in self.incidents.values()
@@ -554,8 +587,8 @@ class Manager:
                    and any(a.get("status") != "resolved" for a in o.alerts)]
         earlier.sort(key=lambda o: o.closed_at or 0.0, reverse=True)
         cover: list[Incident] = []
-        for svc in sorted(mine):
-            o = next((o for o in earlier if svc in (self._services(o, self.runbooks) or set())), None)
+        for a in inc.alerts:
+            o = next((o for o in earlier if self._sibling_of(a, o)), None)
             if o is None:
                 return []
             if o not in cover:
@@ -1030,6 +1063,18 @@ class Manager:
                 inc.audit.append("killed", by="ops API lockdown", at=lock.get("at"), step=inc.step)
                 outcome, reason = rep.KILLED, f"the ops API cancelled the job and is locked down: kill was " \
                                               f"pressed during step {inc.step}"
+        # A KILLED close this task makes itself (the latch read without a kill push): a push that lands while it
+        # pages finds the incident already closing, so it closes once, with one page.
+        own = outcome == rep.KILLED and inc.id not in self._killing
+        if own:
+            self._killing.add(inc.id)
+        try:
+            return await self._close(inc, outcome, reason, close)
+        finally:
+            if own:
+                self._killing.discard(inc.id)
+
+    async def _close(self, inc: Incident, outcome: str, reason: str, close: bool) -> rep.Report:
         inc.outcome = outcome
         inc.audit.append("outcome", outcome=outcome, reason=reason)
         report = rep.build(inc.id, read_events(inc.audit.path))
@@ -1053,7 +1098,8 @@ class Manager:
             inc.pages += 1
             r = await self.ops.page(inc.id, report.page_kind, report.title, report.page_lines(),
                                     _idem(inc.id, "page", str(inc.pages)))
-            inc.paged_kind = report.page_kind
+            if r.status_code == 200 and r.body.get("status") == "sent":
+                inc.paged_kind = report.page_kind  # only a page the ops API took counts for the backstop
             inc.audit.append("page", kind=report.page_kind, status=r.body.get("status"), http=r.status_code,
                              lines=len(report.page_lines()))
         await self._anchor(inc)  # every outcome, HOLDING included: it is also how the grader sees a close

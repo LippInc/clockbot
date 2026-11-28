@@ -47,6 +47,7 @@ class FakeOps:
         self.on_run: dict[str, Callable[[dict], Any]] = {}     # op -> effect; may be async
         self.run_status: dict[str, str] = {}                  # op -> forced status (default done)
         self.lockdown = False
+        self.lockdown_at: float | None = None             # when the latch was set (the ops API's "at")
         self.calls: list[tuple] = []
         self.pages: list[dict] = []
         self.anchors: list[dict] = []
@@ -105,7 +106,7 @@ class FakeOps:
         return self.live_alerts
 
     async def state(self):
-        return {"lockdown": {"locked": self.lockdown}}
+        return {"lockdown": {"locked": self.lockdown, "at": self.lockdown_at}}
 
     async def check(self, op, params):
         from clockbot.agent.rules import op_key

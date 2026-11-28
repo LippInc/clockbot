@@ -6,6 +6,7 @@ Live trigger (orders-db-pool, RULES, seeds 11-13): ShopLatencyHigh opened an inc
 """
 import asyncio
 import json
+from datetime import datetime, timezone
 
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
@@ -23,6 +24,11 @@ def alert(name, fp, status="firing", **labels):
     return {"alertname": name, "fingerprint": fp, "status": status,
             "labels": {"alertname": name, "service": "shop", **labels},
             "starts_at": "2027-01-15T08:00:00Z", "annotations": {"summary": "shop trouble"}}
+
+
+def starting(a, ts):
+    """The alert with its start time (Alertmanager's startsAt) at `ts`."""
+    return {**a, "starts_at": datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
 
 
 def setup(tmp_path, mode="RULES", **limits):
@@ -144,7 +150,7 @@ async def test_a_lockdown_seen_during_the_settle_without_a_kill_push_closes_kill
         if clock.t >= t0 + 3 or m.incidents[iid].phase == incmod.CLOSED:
             break
         await asyncio.sleep(0)
-    ops.lockdown = True  # the ops API latched; the push to the agent never came
+    ops.lockdown, ops.lockdown_at = True, clock.t  # the ops API latched now; the push to the agent never came
     await finish(m)
     e = evs(tmp_path, iid)
     assert outcomes(e) == [rep.KILLED]
@@ -320,6 +326,41 @@ async def test_always_page_is_never_held_back(tmp_path):
     clock.t += 60
     b = await handed_over(m, "ShopErrorRateHigh", "b")
     assert [p["incident_id"] for p in ops.pages] == [a, b]
+
+
+# ---- review round 2, S3: the backstop holds back only a sibling of the same fault -------------------------------
+async def test_a_different_shop_alert_that_starts_two_minutes_after_the_earlier_close_pages(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    closed = m.incidents[a].closed_at
+    clock.t = closed + 125
+    [b] = m.on_alerts([starting(alert("ShopLogVolumeFull", "b"), closed + 120)])  # another fault on the shop
+    await finish(m)
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn"), (b, "your_turn")]
+    assert of_type(evs(tmp_path, b), "page_held_back") == []
+
+
+async def test_a_sibling_that_started_just_after_the_close_is_still_held_back(tmp_path):
+    # the orders-db-pool shape when the settle missed it: the second alert began 5 s after the first one closed
+    clock, ops, m = setup(tmp_path, handover_settle_s=0)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    closed = m.incidents[a].closed_at
+    clock.t = closed + 8
+    [b] = m.on_alerts([starting(alert("ShopErrorRateHigh", "b"), closed + 5)])
+    await finish(m)
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(a, "your_turn")]
+    assert of_type(evs(tmp_path, b), "page_held_back")[0]["already_paged"] == a
+
+
+async def test_the_same_alertname_starting_later_is_held_back(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    a = await handed_over(m, "ShopLatencyHigh", "a")
+    closed = m.incidents[a].closed_at
+    clock.t = closed + 200
+    [b] = m.on_alerts([starting(alert("ShopLatencyHigh", "a2", color="green"), closed + 190)])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [a]
+    assert of_type(evs(tmp_path, b), "page_held_back")[0]["already_paged"] == a
 
 
 def test_the_windows_are_configurable_from_the_environment():

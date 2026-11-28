@@ -389,7 +389,9 @@ def build(incident_id: str, events: list[dict]) -> Report:
         already_paged = {"incident_id": other, "report": f"../{other}/report.md", "services": hd.get("services") or [],
                          "also": hd.get("also") or []}
         need, page_kind = f"{hd.get('need') or NEED_TURN} {reason}", None
-    if problems and page_kind is None and model.get("unavailable") in PAGE_ON_MODEL_PROBLEM:
+    if problems and page_kind is None and not already_paged and model.get("unavailable") in PAGE_ON_MODEL_PROBLEM:
+        # Not for a hand-over held back: the first incident's page already carried the model problem (and the
+        # report still says it).
         page_kind = "fyi"  # the fix may be clean, but a human must hear that the model could not serve
     timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
