@@ -452,9 +452,11 @@ def test_an_ignored_status_skips_its_element_in_a_list():
 
 
 def test_service_declared_undeclared_and_missing():
+    no_service = gen_element(fingerprint="s-3")
+    del no_service["service"]  # the helper's default carries service "web"
     body = [gen_element(fingerprint="s-1", service="web"),
             gen_element(fingerprint="s-2", service="payments"),  # not a declared id
-            gen_element(fingerprint="s-3")]  # no service value at all
+            no_service]  # no service value at all
     alerts, refusal, _, _ = parse_gen(body)
     assert refusal is None
     by_fp = {a.fingerprint: a for a in alerts}
