@@ -61,6 +61,15 @@ class Target:
         return hash(self.fingerprint)
 
 
+def _answer(profile, rule: str, service: str | None, declared: bool):
+    """The loader's answer for a rule. With `declared`, a rule answered `off` gives the table's defaults instead of None:
+    the caller wants every target the file declares, on or off (see `switched_off`)."""
+    settings = effective_settings(profile, rule, service)
+    if settings is None and declared:
+        return {k: v["default"] for k, v in RULES[rule]["settings"].items()}
+    return settings
+
+
 def _builtin(profile):
     return next((s for s in profile.alerts.sources if s.kind == "builtin"), None)
 
@@ -85,12 +94,12 @@ def _service_can_have(rule: str, svc) -> bool:
     return True
 
 
-def _service_targets(profile, rule: str) -> list[Target]:
+def _service_targets(profile, rule: str, declared: bool) -> list[Target]:
     out = []
     for sid, svc in profile.services.items():
         if not _service_can_have(rule, svc):
             continue
-        settings = effective_settings(profile, rule, sid)
+        settings = _answer(profile, rule, sid, declared)
         if settings is not None:
             out.append(_make(profile, rule, sid, sid, settings))
     return out
@@ -106,8 +115,8 @@ def _line_service(profile, reading: str) -> str | None:
     return head if dot and head in profile.services else None
 
 
-def _customer_targets(profile) -> list[Target]:
-    settings = effective_settings(profile, "CustomerCheckFailing")
+def _customer_targets(profile, declared: bool) -> list[Target]:
+    settings = _answer(profile, "CustomerCheckFailing", None, declared)
     if settings is None or not profile.impact:
         return []
     only = next(iter(profile.services)) if len(profile.services) == 1 else None
@@ -166,8 +175,8 @@ def _disk_union(profile) -> tuple[dict[str, Disk], dict[str, list[str]]]:
     return disks, folder_services
 
 
-def _disk_targets(profile, rule: str, union) -> list[Target]:
-    settings = effective_settings(profile, rule)
+def _disk_targets(profile, rule: str, union, declared: bool) -> list[Target]:
+    settings = _answer(profile, rule, None, declared)
     if settings is None:
         return []
     disks, folder_services = union()
@@ -181,8 +190,7 @@ def _disk_targets(profile, rule: str, union) -> list[Target]:
 
 
 # ---- the list ------------------------------------------------------------------------------------------------------------------------
-def targets(profile) -> list[Target]:
-    """Every (rule, target) the profile's built-in rules watch, in the fixed order. See the module docstring."""
+def _all(profile, declared: bool) -> list[Target]:
     cache: list = []
 
     def union():
@@ -193,13 +201,13 @@ def targets(profile) -> list[Target]:
     out: list[Target] = []
     for rule in RULE_NAMES:
         if "service" in RULES[rule]["where"]:
-            out += _service_targets(profile, rule)
+            out += _service_targets(profile, rule, declared)
         elif rule == "CustomerCheckFailing":
-            out += _customer_targets(profile)
+            out += _customer_targets(profile, declared)
         elif rule in ("DiskFilling", "DiskFillingSoon"):
-            out += _disk_targets(profile, rule, union)
+            out += _disk_targets(profile, rule, union, declared)
         else:  # WatcherBlind
-            settings = effective_settings(profile, rule)
+            settings = _answer(profile, rule, None, declared)
             if settings is not None:
                 out.append(_make(profile, rule, APP, None, settings))
     seen: set[tuple[str, str]] = set()
@@ -211,3 +219,18 @@ def targets(profile) -> list[Target]:
                              f"{t.fingerprint}{why}")
         seen.add((t.rule, t.target))
     return out
+
+
+def targets(profile) -> list[Target]:
+    """Every (rule, target) the profile's built-in rules watch, in the fixed order. Only targets whose rule is on."""
+    return _all(profile, False)
+
+
+def switched_off(profile) -> list[str]:
+    """The fingerprints of targets the file declares whose rule is switched off for them, in the order `targets` would give
+    them. A target the file no longer declares (a removed service, a disk nobody names) is in neither list. A file with no
+    builtin source has no builtin fingerprints, so the answer is `[]`."""
+    if _builtin(profile) is None:
+        return []
+    on = {t.fingerprint for t in targets(profile)}
+    return [t.fingerprint for t in _all(profile, True) if t.fingerprint not in on]

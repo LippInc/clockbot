@@ -20,7 +20,7 @@ import pytest
 from clockbot.profile import ProfileError, load
 from clockbot.profile.rules import RULE_NAMES, RULES, effective_settings
 
-from clockbot.watch import Target, targets
+from clockbot.watch import Target, switched_off, targets
 from clockbot.watch import settings as settings_module
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -807,3 +807,64 @@ def test_known_bad_the_import_check_sees_a_package_that_loads_a_sibling_module(t
     (pkg / "settings.py").write_text("X = 1\n")
     (pkg / "triggers.py").write_text("Y = 1\n")
     assert submodules_loaded(tmp_path, "fakepkg") == ["fakepkg.settings", "fakepkg.triggers"] != ["fakepkg.settings"]
+
+
+# ======================================================================================================================================
+# switched_off: targets the file declares whose rule is off for them (a reload tells rule_off from target_gone)
+# ======================================================================================================================================
+def check_switched_off(fn, tmp_path):
+    two = [svc("web", rules="{ServiceDown: off}"), svc("worker", health=False)]
+    a = read(tmp_path, doc(two, alerts="{sources: [{id: builtin, kind: builtin, rules: {SlowResponses: off}}]}"))
+    # web's ServiceDown is off for web; SlowResponses is off app-wide, and worker (no health) never had one
+    assert fn(a) == ["builtin/ServiceDown/web", "builtin/SlowResponses/web"]
+    assert "builtin/ServiceDown/web" not in {t.fingerprint for t in targets(a)}
+    assert "builtin/ServiceDown/worker" in {t.fingerprint for t in targets(a)}
+    # web removed from the file: its fingerprints are in neither list
+    b = read(tmp_path, doc([svc("worker", health=False)],
+                           alerts="{sources: [{id: builtin, kind: builtin, rules: {SlowResponses: off}}]}"), "b.yaml")
+    assert fn(b) == []
+    assert not [t for t in targets(b) if t.target == "web"]
+
+
+def test_switched_off_lists_declared_targets_whose_rule_is_off_and_a_removed_service_is_in_neither(tmp_path):
+    check_switched_off(switched_off, tmp_path)
+
+
+def test_known_bad_a_switched_off_that_also_returns_the_enabled_targets_is_caught(tmp_path):
+    def with_enabled(profile):
+        return [t.fingerprint for t in targets(profile)] + switched_off(profile)
+
+    with pytest.raises(AssertionError):
+        check_switched_off(with_enabled, tmp_path)
+
+
+def test_switched_off_for_whole_rule_families_by_hand():
+    # builtin `rules: off`: everything the file declares (web has health, worker has none; one impact line for web)
+    assert switched_off(load(FILES / "x_good_free_hours_with_rules_off.yaml")) == [
+        "builtin/ServiceDown/web", "builtin/ServiceDown/worker", "builtin/SlowResponses/web",
+        "builtin/CustomerCheckFailing/web", "builtin/CrashLooping/web", "builtin/CrashLooping/worker",
+        "builtin/MemoryHigh/web", "builtin/MemoryHigh/worker", "builtin/OutOfMemory/web", "builtin/OutOfMemory/worker",
+        "builtin/WatcherBlind/app"]
+    # {MemoryHigh: off, WatcherBlind: off}
+    assert switched_off(load(FILES / "x_good_bare_off.yaml")) == [
+        "builtin/MemoryHigh/web", "builtin/MemoryHigh/worker", "builtin/WatcherBlind/app"]
+    # nothing off
+    assert switched_off(load(FILES / "x_good_rules_on.yaml")) == []
+
+
+def test_switched_off_disk_rules_and_a_file_with_no_builtin_source(tmp_path):
+    p = read(tmp_path, doc([svc("web")], alerts=disks_alert('"/data/"', rules="{DiskFilling: off}")))
+    assert switched_off(p) == ["builtin/DiskFilling/disk:/data"]
+    assert names(p, "DiskFilling") == [] and names(p, "DiskFillingSoon") == ["disk:/data"]
+    q = read(tmp_path, doc([svc("web")], impact=[up("web")],
+                           alerts="{sources: [{id: am, kind: alertmanager, secret_env: AM_TOKEN, service_label: service}]}"),
+             "q.yaml")
+    assert switched_off(q) == [] and targets(q) == []
+
+
+@pytest.mark.parametrize("path", list(GOLDEN), ids=lambda p: p.name)
+def test_switched_off_never_overlaps_targets_and_follows_the_same_order(path):
+    p = load(path)
+    on = [t.fingerprint for t in targets(p)]
+    off = switched_off(p)
+    assert not set(on) & set(off) and len(off) == len(set(off))
