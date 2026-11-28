@@ -2259,6 +2259,7 @@ def test_load_py_uses_the_exported_token_rule():
     L = sys.modules["clockbot.profile.load"]
     from clockbot.profile import PARAM_TOKEN_RE
     assert not hasattr(L, "_TOKEN") and L.PARAM_TOKEN_RE is PARAM_TOKEN_RE
+    assert "PARAM_TOKEN_RE = " not in open(L.__file__, encoding="utf-8").read()  # imported, not compiled again
 
 
 def test_runbook_lists_cannot_be_changed_in_place(tmp_path):

@@ -383,7 +383,6 @@ def _unique(reasons: list[Reason]) -> list[Reason]:
 
 
 # ---- cross-checks (contract section 7 and the verb table) ------------------------------------------
-PARAM_TOKEN_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")  # a `{name}` that could be a param; other braces are text
 
 
 def _raw_kind(raw: Any) -> tuple[str, str]:
