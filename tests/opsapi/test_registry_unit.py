@@ -636,7 +636,8 @@ async def test_rollback_runs_in_auto_on_the_driver_of_its_target_and_logs_its_ve
     await fire(r)
     resp = await op(r, "rollback_api")
     assert resp.status_code == 200 and resp.json()["status"] == "done", resp.text
-    assert r.w.k8s.steps_calls == [("rollback", "k8s:api", {"previous_release_id": "rel-41"})]
+    assert r.w.k8s.steps_calls == [("rollback", "k8s:api", {"previous_release_id": "rel-41",
+                                                                "idempotency_key": "idem-key-0001"})]  # S1: the checked key reaches the steps
     start = [e for e in (await r.client.get("/v1/oplog")).json()["entries"] if e["kind"] == "job_started"][0]
     assert start["op"] == "rollback_api" and start["verb"] == "rollback" and start["mode"] == "auto"
     again = await op(r, "rollback_api", key="idem-key-0002")  # the budget is 1/h
@@ -659,7 +660,8 @@ async def test_scale_in_ask_runs_only_with_an_approval_and_the_driver_gets_the_r
     await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
     resp = await op(r, "scale_api", want, key="idem-key-0002", approval_id=aid)
     assert resp.status_code == 200, resp.text
-    assert r.w.k8s.steps_calls == [("scale", "k8s:api", {"replicas": 3, "min_replicas": 1, "max_replicas": 4})]
+    assert r.w.k8s.steps_calls == [("scale", "k8s:api", {"replicas": 3, "min_replicas": 1, "max_replicas": 4,
+                                                             "idempotency_key": "idem-key-0002"})]  # S1: the checked key reaches the steps
 
 
 async def test_a_switch_gets_its_filled_in_command_and_a_page_action_never_runs(tmp_path, monkeypatch):
