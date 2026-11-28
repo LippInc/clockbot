@@ -485,3 +485,80 @@ async def test_windows_batch_file_never_lets_a_request_value_reach_cmd_exe(tmp_p
         refused = True
     assert not marker.exists(), "cmd.exe ran the second half of the request value as a command"
     assert refused
+
+
+# M1: NUL and lone surrogates in a request value
+BAD_VALUES = [("NUL in the middle", "a\x00b"), ("NUL alone", "\x00"), ("first surrogate", "a\ud800b"),
+              ("a low surrogate", "\udc80"), ("last surrogate", "x\udfff")]
+GOOD_ODD_VALUES = ["a\x01b", "\x1f", "\x7f", "\ud7ff", "\ue000", "caf\u00e9", "\U0001f600"]  # control chars: the owner's regex governs
+REGEX_ACTION = {"argv": ["/bin/tool", "{v}"], "params": {"v": {"regex": "^.{1,20}$", "max_len": 20}}}
+
+
+@pytest.mark.parametrize("value", [v for _, v in BAD_VALUES], ids=[n for n, _ in BAD_VALUES])
+def test_render_and_steps_refuse_a_nul_or_lone_surrogate_naming_the_param_only(tmp_path, value):
+    t = make(tmp_path, REGEX_ACTION)
+    for call in (lambda: render(t.action, {"v": value}), lambda: ActionRunner().steps("run_action", t, {"v": value})):
+        with pytest.raises(ActionRefused) as e:
+            call()
+        msg = str(e.value)
+        assert "v" in e.value.reasons[0].split() and "NUL" in msg and "surrogate" in msg
+        assert not any(ch in msg for ch in value if ch not in "ab")  # no odd character of the value is echoed
+
+
+@pytest.mark.parametrize("value", GOOD_ODD_VALUES)
+def test_other_odd_characters_still_render_because_the_owners_regex_governs_them(tmp_path, value):
+    t = make(tmp_path, REGEX_ACTION)
+    assert render(t.action, {"v": value}) == ["/bin/tool", value]
+
+
+async def test_a_nul_in_a_command_is_a_failed_step_naming_the_type_only(tmp_path):
+    with pytest.raises(ActionFailed) as e:
+        await ActionRunner()._run_argv("act", [PY, "a\x00b"], CancelToken())
+    assert "ValueError" in str(e.value) and "a\x00b" not in str(e.value) and "act" in str(e.value)
+    assert e.value.result["outcome"] == "failed" and e.value.result["exit_code"] is None
+
+
+async def test_a_lone_surrogate_in_a_command_never_escapes_the_step(tmp_path):
+    """POSIX cannot encode it (a failed step); Windows passes UTF-16 through and may run it. Either way: no exception
+    other than ActionFailed, and no part of the value in the message."""
+    try:
+        res = await ActionRunner()._run_argv("act", [PY, "-c", "pass", "a\ud800b"], CancelToken())
+        assert res["outcome"] == "ok" and sys.platform == "win32"
+    except ActionFailed as e:
+        assert "UnicodeEncodeError" in str(e.value) and "a\ud800b" not in str(e.value) and "ud800" not in str(e.value)
+        assert e.value.result["exit_code"] is None
+
+
+async def test_a_lone_surrogate_in_an_http_body_is_a_failed_step_naming_the_type_only(tmp_path):
+    calls: list[httpx.Request] = []
+    with pytest.raises(ActionFailed) as e:
+        await ActionRunner(http=client(lambda r: httpx.Response(200), calls))._run_http(
+            "act", "POST", "https://api.example.com/x", {"k": "a\ud800b"}, CancelToken())
+    assert "UnicodeEncodeError" in str(e.value) and "ud800" not in str(e.value) and "a\ud800b" not in str(e.value)
+    assert not calls and e.value.result["status"] is None
+
+
+async def test_a_url_the_http_client_cannot_build_is_a_failed_step(tmp_path, monkeypatch):
+    t = make(tmp_path, {"http": {"method": "POST", "url_env": "BAD_URL_ENV"}})
+    monkeypatch.setenv("BAD_URL_ENV", "https://hooks.example.com/SECRETPATH\x01x")
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=client(lambda r: httpx.Response(200))), t)
+    assert "InvalidURL" in str(e.value) and "SECRETPATH" not in str(e.value) and "SECRETPATH" not in repr(e.value.result)
+
+
+async def test_a_job_whose_step_hits_a_bad_value_ends_failed_not_running(tmp_path):
+    from clockbot.opsapi.jobs import Step
+    runner = ActionRunner()
+
+    async def bad_argv(token):
+        return await runner._run_argv("act", [PY, "a\x00b"], token)
+
+    async def bad_http(token):
+        return await ActionRunner(http=client(lambda r: httpx.Response(200)))._run_http(
+            "act", "POST", "https://api.example.com/x", {"k": "a\ud800b"}, token)
+
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    for job, fn in (("j1", bad_argv), ("j2", bad_http)):
+        await jr.start(job, "act", {}, [Step("run_act", fn)])
+        assert jr.results[job]["status"] == "failed", jr.results[job]
+        assert "act:" in jr.results[job]["error"] and "a\x00b" not in jr.results[job]["error"]

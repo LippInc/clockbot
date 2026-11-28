@@ -16,6 +16,7 @@ from clockbot.profile import check_request
 from clockbot.profile.schema import Action
 
 _TOKEN = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")
+_UNENCODABLE = re.compile(r"[\x00\ud800-\udfff]")  # a NUL cannot be in a command; a lone surrogate has no UTF-8 form
 
 
 def is_batch_file(path: str) -> bool:
@@ -70,10 +71,15 @@ def _url_from_env(name: str) -> str:
 
 def render(action: Action, params: dict) -> list[str] | tuple[str, str, dict | None]:
     """`argv` -> the list to run; `http` -> `(method, url, body)`. Raises `ActionRefused` for any reason
-    `check_request` gives, for a `url_env` that is unset, empty or not a URL, and for an action with neither."""
+    `check_request` gives, for a param value holding NUL or a lone surrogate (every other character is left to the
+    owner's own regex), for a `url_env` that is unset, empty or not a URL, and for an action with neither."""
     reasons = check_request(action, params)
     if reasons:
         raise ActionRefused(reasons)
+    for name in sorted(params):  # check_request has already shown that every name is declared and every value a str
+        if _UNENCODABLE.search(params[name]):
+            raise ActionRefused([f"param {name} holds a NUL character or a lone surrogate (U+D800 to U+DFFF); "
+                                 "no command line or HTTP body can carry it"])
     values = {k: params[k] for k in action.all_params()}
     if action.argv is not None:
         return [_whole_token(e, values) for e in action.argv]

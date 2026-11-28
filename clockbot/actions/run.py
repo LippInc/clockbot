@@ -169,7 +169,7 @@ class ActionRunner:
         result = {"action": aid, "kind": "argv", "argv": list(argv)}
         try:
             group = _group.spawn(argv, self._env())
-        except OSError as exc:
+        except (OSError, ValueError, UnicodeError) as exc:  # ValueError: a NUL in an element; UnicodeError: a surrogate
             result.update(outcome="failed", exit_code=None, duration_s=round(self.clock() - started, 3),
                           output="", truncated=False, trust="UNTRUSTED")
             raise ActionFailed(f"{aid}: could not start the command ({type(exc).__name__})", result) from None
@@ -227,7 +227,7 @@ class ActionRunner:
                 else:
                     async with httpx.AsyncClient(trust_env=False) as client:
                         status, raw, seen = await call(client)
-        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, OSError, ValueError, UnicodeError) as exc:
             result.update(outcome="failed", status=None, duration_s=round(self.clock() - started, 3),
                           output="", truncated=False, trust="UNTRUSTED")
             raise ActionFailed(f"{aid}: the {method} call to {host} failed ({type(exc).__name__})", result) from None
