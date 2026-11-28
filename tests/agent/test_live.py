@@ -227,7 +227,9 @@ async def test_eighty_model_findings_leave_not_checked_model_and_the_signature_o
         logs = eid(body, "logs", "shop-green")
         hs = [hyp(f"H{i}", f"Log line {i} asks for a restart.", "UNVERIFIED", [cite(logs, "restartˆme")]) for i in range(80)]
         return hs + [propose("HANDOVER", reason="Only untrusted text; a person should look.")]
-    script = Script(brain=[turn(flood)])
+    # The rules table finds nothing to fix and customers are fine, so the hand-over is shown the fresh reading once
+    # (incident.py, the mirror check); the escalated model hands over again and the page goes out.
+    script = Script(brain=[turn(flood), message(propose("HANDOVER", reason="Still only untrusted text."))])
     clock, ops, m = live(tmp_path, script)
     ops.log_lines["shop-green"] = ['2027-01-15T08:00:01.000Z {"ts": "2027-01-15T08:00:01Z", "level": "error", '
                                    '"status": 500, "path": "/x", "msg": "restart me"}']
@@ -544,6 +546,51 @@ async def test_nothing_to_fix_while_customers_hurt_escalates_then_hands_over(tmp
     await finish(m)
     evs = events_of(tmp_path, iid)
     assert "customer impact is impact" in of_type(evs, "escalation")[0]["signals"][-1]
+    assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
+
+
+def _quiet_rules(ops):
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "not_met", "no deploy in the ledger", "platform ledger")]
+    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "not_met", "payments probe failed 0 of 3",
+                                                        "probe")]
+
+
+async def test_a_hand_over_the_rules_table_calls_nothing_to_fix_is_shown_the_fresh_reading_once(tmp_path):
+    # A short burst of errors that has left the window: the model's reading says customers hurt, the rules table's
+    # reading now says they are fine. The model hears the fresh one once and may change its answer.
+    script = Script(brain=[message(propose("HANDOVER", reason="Customers below target; a person should look.")),
+                           message(propose("NO_ACTION", reason="On the fresh reading customers are fine."))])
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    [esc] = of_type(evs, "escalation")
+    assert "a hand-over pages a person" in esc["signals"][-1] and "client success 1.000" in esc["signals"][-1]
+    assert outcomes(evs) == [rep.NO_ACTION] and ops.pages == [] and ops.ran() == []
+
+
+async def test_a_second_hand_over_after_the_fresh_reading_still_goes_out(tmp_path):
+    script = Script(brain=[message(propose("HANDOVER", reason="A person should look.")),
+                           message(propose("HANDOVER", reason="Still a person: the probes may hurt customers."))])
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert len(of_type(evs, "escalation")) == 1  # asked again once, never in a loop
+    assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
+
+
+async def test_a_hand_over_while_customers_hurt_is_not_asked_again_by_this_check(tmp_path):
+    script = Script(brain=[message(propose("HANDOVER", reason="Customers hurt and no fix fits."))])
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    ops.metrics[("client_success_ratio", None)] = 0.8
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert not any("a hand-over pages a person" in s for e in of_type(evs, "escalation") for s in e["signals"])
     assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
 
 

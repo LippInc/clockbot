@@ -858,6 +858,17 @@ class Manager:
             impact = impact or await rules.read_impact(self.ops)
             if impact.state != "none":
                 signals.append(f"the evidence contradicts nothing to fix: customer impact is {impact.state}")
+        elif prop.kind == br.HANDOVER and table.kind == rules.NO_ACTION:
+            # The mirror case: a hand-over pages a person, while the rules table, on a reading taken now, finds no
+            # fix's condition and customers inside the SLO. The model's own readings can be older than that one (a
+            # short burst of errors that has already left the window), so it is shown the fresh one once. A second
+            # hand-over goes out as before: this asks again, it never blocks a hand-over.
+            impact = impact or await rules.read_impact(self.ops)
+            if impact.state == "none":
+                signals.append(f"a hand-over pages a person, but the rules table finds no fix's condition and "
+                               f"customers are inside the SLO on a reading taken now (client success "
+                               f"{impact.success_ratio:.3f}, checkout p95 {impact.checkout_p95_s:.2f} s); readings "
+                               f"you cite may be older")
         if signals and run.escalate(signals):
             return ("again", f"Not accepted yet. Code found: {'; '.join(signals)}. Look at the evidence again and "
                              f"propose again.")
