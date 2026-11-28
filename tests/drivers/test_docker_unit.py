@@ -1641,3 +1641,32 @@ async def test_a_probe_gets_the_smaller_of_8_s_and_the_time_left(env, monkeypatc
     with pytest.raises(StepFailed, match="10 s after the restart"):
         await steps[2].fn(CancelToken())
     assert timeouts == [8.0, 1.5], "7.5 s used, one 1 s pause: 1.5 s left, not 8"
+
+
+# ---- round 7: Docker's back-off before a restart still shows the start from before the kill ----------------------------
+async def test_an_oom_kill_seen_in_the_restart_back_off_latches_from_the_start_after_it(env):
+    """The container ran an hour, is OOM-killed, and Docker waits to restart it: Running, Restarting and OOMKilled are all
+    true, with StartedAt still the old start. The latch must wait for the next start, not expire from the old one."""
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    assert (await env.driver.state(env.web))["oom"] == 0
+    env.clock.t += 5
+    c["state"].update(Running=True, Restarting=True, Status="restarting", OOMKilled=True)     # StartedAt unchanged
+    assert (await env.driver.state(env.web))["oom"] == 1
+    env.clock.t += 5
+    c["state"].update(Running=True, Restarting=False, Status="running", OOMKilled=False, StartedAt=iso(env.clock.t - 1))
+    assert (await env.driver.state(env.web))["oom"] == 1, "restarted: the latch runs 600 s from this start"
+    env.clock.t += 598
+    assert (await env.driver.state(env.web))["oom"] == 1
+    env.clock.t += 3
+    assert (await env.driver.state(env.web))["oom"] == 0
+
+
+async def test_the_flag_still_set_on_a_restarted_running_container_keeps_its_own_start(env):
+    """The live state after the back-off: Running, not Restarting, the flag still set, the NEW start."""
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    await env.driver.state(env.web)
+    c["state"].update(Running=True, Restarting=False, Status="running", OOMKilled=True, StartedAt=iso(env.clock.t - 2))
+    assert (await env.driver.state(env.web))["oom"] == 1
+    c["state"]["OOMKilled"] = False
+    env.clock.t += 500
+    assert (await env.driver.state(env.web))["oom"] == 1

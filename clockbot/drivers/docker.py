@@ -230,8 +230,8 @@ class DockerDriver:
         h = self._history.setdefault((project, svc), _History())
         flag = st.get("OOMKilled")
         if flag is True:
-            if st.get("Running") is True and started is not None:
-                h.oom_until = max(h.oom_until, started + STARTS_WINDOW_S)   # flag still set on a running container: its own start
+            if st.get("Running") is True and st.get("Restarting") is not True and started is not None:
+                h.oom_until = max(h.oom_until, started + STARTS_WINDOW_S)   # flag still set on a running container: its own start (not in the back-off, which still shows the start before the kill)
                 h.oom_pending = False
             else:
                 h.oom_pending, h.oom_started_raw = True, started_raw       # exited by the OOM killer: wait for the next start
