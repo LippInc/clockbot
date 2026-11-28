@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import asyncio
 
-from .test_service import world
+from clockbot.intake import service as svcmod
+
+from .test_service import drop, report, world
 from .test_trappack import fake_get, rows, run_with_agent
 
 
@@ -20,3 +22,34 @@ async def test_an_oversize_file_row_carries_its_refusal_report(tmp_path):
     result = await run_with_agent(tmp_path, s, src, fake_get(), timeout_s=2)
     [r] = rows(result.path.read_text(encoding="utf-8"))
     assert "larger than 1 MB" in r[2] and result.ok and result.missing == 0
+
+
+# ---- F3: the error summary said "no page was sent" while the hand-over had paged --------------
+
+async def test_the_error_summary_names_the_incident_and_the_page_when_one_went_out(tmp_path, monkeypatch):
+    clock, ops, m, s = world(tmp_path, red=True, item_timeout_s=0.5)
+    real = svcmod.collect
+
+    async def slow(*a, **k):
+        await asyncio.sleep(5)
+        return await real(*a, **k)
+    monkeypatch.setattr(svcmod, "collect", slow)
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "error" and r["incident_id"] and r["page_sent"]
+    assert [p["kind"] for p in ops.pages] == ["your_turn"]  # the hand-over did page
+    assert r["incident_id"] in r["summary"] and "no page was sent" not in r["summary"]
+    assert "paged" in r["summary"].lower()
+
+
+async def test_an_error_with_no_incident_keeps_the_old_summary_words(tmp_path):
+    """The decided shape: the old words stand when nothing was paged and no incident exists."""
+    clock, ops, m, s = world(tmp_path)
+
+    class Broken:
+        def classify(self, doc, raw):
+            raise RuntimeError("planted bug")
+    s.classifier = Broken()
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "error" and "Nothing was done and no page was sent" in r["summary"]

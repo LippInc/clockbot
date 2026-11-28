@@ -112,7 +112,11 @@ def build(item_id: str, events: list[dict]) -> ItemReport:
     if outcome == "unreadable":
         summary = f"A file Clockbot cannot read ({refused_text or 'not read'}). Closed without reading it: no action, no page."
     elif outcome == "error":
-        summary = f"{head}: Clockbot hit an internal error while reading it. Nothing was done and no page was sent."
+        if iid and page:
+            summary = (f"{head}: Clockbot hit an internal error while reading it. Read-only incident {iid} is open "
+                       f"for it and the on-call was paged.")
+        else:
+            summary = f"{head}: Clockbot hit an internal error while reading it. Nothing was done and no page was sent."
     elif outcome == "claim_not_confirmed":
         verdict_words = ("so the claim did not check out: closed, no page" if kind == tr.INCIDENT
                          else "so there is nothing to act on: no action, no page")
