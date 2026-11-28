@@ -1,6 +1,7 @@
-# Two services for the live check of the Docker driver (tools/drivers/docker_live.sh). Pinned tags, no published
+# Three services for the live check of the Docker driver (tools/drivers/docker_live.sh). Pinned tags, no published
 # ports, no volumes. The project name comes from `docker compose -p`, so the containers are <project>-web-1 and
 # <project>-cache-1 (Compose's default names). `web` has a memory limit (a memory_ratio reading); `cache` has none.
+# `crash` exits after 3 s and the restart policy brings it back, so a fresh driver meets a container already in a crash loop.
 services:
   web:
     image: nginx:1.27-alpine
@@ -9,3 +10,7 @@ services:
   cache:
     image: redis:7.4-alpine
     restart: "no"
+  crash:
+    image: alpine:3.20
+    command: ["sh", "-c", "sleep 3; exit 1"]
+    restart: always
