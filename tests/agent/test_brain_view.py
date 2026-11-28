@@ -30,9 +30,12 @@ def test_owner_text_that_spells_a_slot_name_stays_text_inside_the_app_block():
     view = sandbox(lambda x: x["app"].__setitem__("description", "See @FIXES_BLOCK@ and @IMPACT_CLAUSE@ here."))
     text = prompt.render_system(view)
     block = prompt.app_block(view)
-    assert text.count("@FIXES_BLOCK@") == 1 and "@FIXES_BLOCK@" in block and "@IMPACT_CLAUSE@" in block
-    assert prompt.fixes_block(view) in text and prompt.impact_clause(view) in text
-    assert text.count("THE FIXES") == 1
+    assert "@FIXES_BLOCK@" in block and "@IMPACT_CLAUSE@" in block
+    assert text.count(block) == 1, "the block is shown as written, slot names and all"
+    assert text.count("@FIXES_BLOCK@") == text.count("@IMPACT_CLAUSE@") == 1
+    fixes = text.split("THE FIXES (the closed list; nothing else exists)\n", 1)[1]
+    assert fixes.startswith(prompt.fixes_block(view) + "\n")
+    assert f"customers are fine {prompt.impact_clause(view)} and no fix's condition holds" in text
 
 
 @pytest.mark.parametrize("change,names", [
@@ -204,6 +207,18 @@ async def test_read_reading_puts_any_text_in_its_own_untrusted_item(tmp_path, an
         assert item.text.startswith(f"<<untrusted {item.id} ")
     if answer["value"] is True:
         assert item.text == "grafana.up 1" and item.data["lines"][0]["reading"] == name
+
+
+async def test_a_number_on_a_reading_the_file_marks_untrusted_is_still_its_own_untrusted_item(tmp_path):
+    name = "grafana.body_size"
+
+    def go(x):
+        x["readings"][name] = {"kind": "http_body", "trust": "UNTRUSTED", "service": "grafana", "label": None, "unit": None}
+    run, *_ = make_run(tmp_path, app_p(go), ops=RigOps(readings={
+        name: {"value": 3, "state": "ok", "source": "http_body", "trust": "TRUSTED"}}))
+    await run._run_tool(tool_use("read_reading", name=name))
+    [item] = run.bundle.items
+    assert item.trust == UNTRUSTED and item.text.startswith(f"<<untrusted {item.id} ")
 
 
 # ---- impact readings a proposal cites ----------------------------------------------------------------------------
