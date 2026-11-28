@@ -1,5 +1,5 @@
 # Common commands. Each target is one docker compose line, so they also work without make.
-.PHONY: up down reset demo eval eval-noop proof scoreboard kill-drill test trap-pack
+.PHONY: up down reset demo eval eval-noop shift proof scoreboard kill-drill test trap-pack
 
 up:
 	docker compose up -d --build
@@ -20,6 +20,11 @@ demo:
 
 eval:
 	docker compose --profile eval run --rm grader python -m harness.run all --seeds $(SEEDS)
+
+# An unattended shift of random faults, each graded by the same judge: make shift SHIFT_ARGS="--seed 7 --faults 8"
+SHIFT_ARGS ?=
+shift:
+	docker compose --profile eval run --rm grader python -m harness.shift $(SHIFT_ARGS)
 
 # The planted do-nothing agent: the grader must fail it everywhere except the false alarm
 eval-noop:
