@@ -557,10 +557,12 @@ def test_one_disk_when_the_three_sources_spell_the_path_with_and_without_a_trail
                            alerts=disks_alert('"/var/log/x/"'),
                            actions=[compress("cl", "/var/log/x"), fix_when("fx", "/var/log/x//")]))
     assert disks_of(p) == [("disk:/var/log/x", "web", ("/var/log/x", None))]
+    check_no_duplicate_disk(targets(p))
     for n, (in_disks, in_folder) in enumerate([("/var/log/x/", "/var/log/x"), ("/var/log/x", "/var/log/x/")]):
         q = read(tmp_path, doc([svc("web")], alerts=disks_alert(f'"{in_disks}"'),
                                actions=[compress("cl", f'"{in_folder}"')]), f"q{n}.yaml")
         assert [t[0] for t in disks_of(q)] == ["disk:/var/log/x"], (in_disks, in_folder)
+        check_no_duplicate_disk(targets(q))
 
 
 def test_the_root_path_keeps_its_slash_and_a_double_slash_is_the_root(tmp_path):

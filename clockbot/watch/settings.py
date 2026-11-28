@@ -202,12 +202,12 @@ def targets(profile) -> list[Target]:
             settings = effective_settings(profile, rule)
             if settings is not None:
                 out.append(_make(profile, rule, APP, None, settings))
-    seen: dict[tuple[str, str], Target] = {}
+    seen: set[tuple[str, str]] = set()
     for t in out:
         if (t.rule, t.target) in seen:
-            raise ValueError(
-                f"two {t.rule} targets are both named `{t.target}`, so they would share the fingerprint {t.fingerprint}: "
-                "a service named `app` cannot share the file with an app-wide group of impact lines (lines that name no "
-                "service in an app with several services); rename the service")
-        seen[(t.rule, t.target)] = t
+            why = (": a service named `app` cannot share a file with an app-wide group of impact lines (lines that name "
+                   "no service in an app with several services); rename the service" if t.rule == "CustomerCheckFailing" else "")
+            raise ValueError(f"two {t.rule} targets are both named `{t.target}`, so they would share the fingerprint "
+                             f"{t.fingerprint}{why}")
+        seen.add((t.rule, t.target))
     return out
