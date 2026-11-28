@@ -258,40 +258,50 @@ async def test_profile_never_carries_url_argv_body_header_or_env_name(tmp_path):
         assert mark not in r.text, mark
     body = r.json()
     assert body["services"]["web"]["health"] is True and body["actions"]["poke"]["verb"] == "run_action"
-    assert body["readings"]["web.errors"] == {"kind": "promql", "trust": "TRUSTED", "service": None}
+    assert body["readings"]["web.errors"] == {"kind": "promql", "trust": "TRUSTED", "service": None, "label": None, "unit": "count"}
     assert body["readings"]["web.body"]["trust"] == "UNTRUSTED"
 
 
-def test_view_leaves_out_fields_the_loader_does_not_carry_yet(sandbox):
-    """The loader fields of round 14 are emitted when the object has them and left out when it does not."""
-    view = profile_view(sandbox)
-    a = view["actions"]["flag_degraded_on"]
-    for key in ("description", "cause", "degrades", "offered"):
-        assert (key in a) == hasattr(sandbox.actions["flag_degraded_on"], key)
-    assert "recovery" in view or not hasattr(sandbox, "recovery")
+OWNER_FILE = (LEAK_FILE
+    .replace('app: {name: notes, description: "A small notes app.", hold_s: 30}',
+             'app: {name: notes, description: "A small notes app for the tests.", hold_s: 30}')
+    .replace("    depends_on: [db]\n", "    depends_on: [db]\n    aka: [notes web, the site]\n", 1)
+    .replace("  web.deep: {probe", '  web.deep: {label: "Deep check", unit: flag, probe', 1)
+    .replace("  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}",
+             '  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h, cause: service_down, '
+             'description: "Restarts the web container."}', 1)
+    .replace("    undo: maint_off\n",
+             '    undo: maint_off\n    degrades: true\n    description: "Puts the site in maintenance."\n', 1)
+    + 'recovery:\n  ServiceDown: [{reading: web.up, op: "==", value: 1}]\n')
 
 
-def test_view_carries_owner_fields_once_the_object_has_them():
-    """G6/G7/G9/G10/G12 and G8 when present: a stand-in object with them shows them (and none when absent)."""
-    action = SimpleNamespace(verb="restart", targets=("web",), mode="watch", params={}, params_one_of=(), undo=None,
-                             reversible=False, when=(), already=None, budget=None,
-                             description="restarts web", cause="service_down", degrades=False, offered=True)
-    reading = SimpleNamespace(kind="promql", trust="TRUSTED", service=None, label="Errors", unit="ratio")
-    svc = SimpleNamespace(platform=SimpleNamespace(kind="docker"), health="http://x.invalid/", logs=None,
-                          depends_on=(), members=(), aka=("web app",))
-    cond = SimpleNamespace(reading="web.up", op="==", value=1)
-    profile = SimpleNamespace(sha256="0" * 64, app=SimpleNamespace(name="n", description="d", hold_s=5),
-                              services={"web": svc}, actions={"restart_web": action}, runbooks={},
-                              runbook_phases={}, runbook_fallback="generated", impact=(), readings={"r": reading},
-                              recovery={"Down": (cond,)})
-    view = profile_view(profile)
-    assert view["actions"]["restart_web"]["description"] == "restarts web"
-    assert view["actions"]["restart_web"]["cause"] == "service_down"
-    assert view["actions"]["restart_web"]["offered"] is True and view["actions"]["restart_web"]["degrades"] is False
-    assert view["readings"]["r"]["label"] == "Errors" and view["readings"]["r"]["unit"] == "ratio"
-    assert view["services"]["web"]["aka"] == ["web app"]
-    assert view["recovery"] == {"Down": [{"reading": "web.up", "op": "==", "value": 1}]}
-    assert "http://" not in json.dumps(view)
+def test_view_carries_the_owner_fields_of_round_14(tmp_path):
+    """G6 description, G7 cause, G9 degrades, G10 label/unit, G12 offered, G8 recovery, G14 aka: always present."""
+    f = tmp_path / "clockbot.yaml"
+    f.write_text(OWNER_FILE, encoding="utf-8")
+    view = profile_view(load(f))
+    a = view["actions"]
+    assert a["restart_web"]["cause"] == "service_down" and a["restart_web"]["description"] == "Restarts the web container."
+    assert a["maint_on"]["degrades"] is True and a["maint_on"]["cause"] is None and a["restart_web"]["degrades"] is False
+    assert all(x["offered"] is True and "description" in x for x in a.values())
+    assert view["readings"]["web.deep"]["label"] == "Deep check" and view["readings"]["web.deep"]["unit"] == "flag"
+    assert view["readings"]["web.errors"]["label"] is None and view["readings"]["web.errors"]["unit"] == "count"
+    assert view["services"]["web"]["aka"] == ["notes web", "the site"] and view["services"]["db"]["aka"] == []
+    assert view["recovery"] == {"ServiceDown": [{"reading": "web.up", "op": "==", "value": 1, "for_s": 0}]}
+    for mark in LEAK_MARKS:
+        assert mark not in json.dumps(view), mark
+
+
+def test_a_regex_param_action_is_marked_not_offered(tmp_path):
+    f = tmp_path / "clockbot.yaml"
+    f.write_text(LEAK_FILE.replace(
+        '  poke: {verb: run_action, targets: [web], argv: ["/usr/local/bin/leakargv", "--leakflag"],',
+        '  poke: {verb: run_action, targets: [web], argv: ["/usr/local/bin/leakargv", "{msg}"], '
+        'params: {msg: {regex: "^[a-z]{1,20}$", max_len: 20}},'), encoding="utf-8")
+    view = profile_view(load(f))
+    assert view["actions"]["poke"]["offered"] is False and view["actions"]["poke"]["params"] == {}
+    assert view["actions"]["restart_web"]["offered"] is True
+    assert "regex" not in json.dumps(view) and "{msg}" not in json.dumps(view)
 
 
 async def test_profile_route_answers_the_view(sandbox, app_p):

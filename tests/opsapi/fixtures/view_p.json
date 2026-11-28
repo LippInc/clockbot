@@ -12,7 +12,8 @@
    "logs": "docker",
    "depends_on": [],
    "members": [],
-   "external": false
+   "external": false,
+   "aka": []
   },
   "grafana": {
    "kind": "docker",
@@ -22,7 +23,8 @@
     "victoriametrics"
    ],
    "members": [],
-   "external": false
+   "external": false,
+   "aka": []
   },
   "victoriametrics": {
    "kind": "docker",
@@ -30,7 +32,8 @@
    "logs": "docker",
    "depends_on": [],
    "members": [],
-   "external": false
+   "external": false,
+   "aka": []
   },
   "vmagent": {
    "kind": "docker",
@@ -40,7 +43,8 @@
     "victoriametrics"
    ],
    "members": [],
-   "external": false
+   "external": false,
+   "aka": []
   },
   "vmalert": {
    "kind": "docker",
@@ -51,7 +55,8 @@
     "victoriametrics"
    ],
    "members": [],
-   "external": false
+   "external": false,
+   "aka": []
   }
  },
  "actions": {
@@ -67,7 +72,11 @@
    "reversible": false,
    "when": [],
    "already": null,
-   "budget": "2/h"
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "restart_grafana": {
    "verb": "restart",
@@ -81,7 +90,11 @@
    "reversible": false,
    "when": [],
    "already": null,
-   "budget": "2/h"
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "restart_victoriametrics": {
    "verb": "restart",
@@ -95,7 +108,11 @@
    "reversible": false,
    "when": [],
    "already": null,
-   "budget": "2/h"
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "restart_vmagent": {
    "verb": "restart",
@@ -109,7 +126,11 @@
    "reversible": false,
    "when": [],
    "already": null,
-   "budget": "2/h"
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "restart_vmalert": {
    "verb": "restart",
@@ -123,7 +144,11 @@
    "reversible": false,
    "when": [],
    "already": null,
-   "budget": "2/h"
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   }
  },
  "runbooks": {},
@@ -160,6 +185,7 @@
    "for_s": 0
   }
  ],
+ "recovery": {},
  "readings": {},
  "verb_order": [
   "rollback",

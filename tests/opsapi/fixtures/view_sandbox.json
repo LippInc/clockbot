@@ -17,7 +17,8 @@
     "shop-blue",
     "shop-green"
    ],
-   "external": false
+   "external": false,
+   "aka": []
   },
   "shop-blue": {
    "kind": "docker",
@@ -25,7 +26,8 @@
    "logs": "none",
    "depends_on": [],
    "members": [],
-   "external": false
+   "external": false,
+   "aka": []
   },
   "shop-green": {
    "kind": "docker",
@@ -33,7 +35,8 @@
    "logs": "none",
    "depends_on": [],
    "members": [],
-   "external": false
+   "external": false,
+   "aka": []
   },
   "payments": {
    "kind": "external",
@@ -41,7 +44,8 @@
    "logs": "none",
    "depends_on": [],
    "members": [],
-   "external": true
+   "external": true,
+   "aka": []
   }
  },
  "actions": {
@@ -64,7 +68,11 @@
     }
    ],
    "already": null,
-   "budget": "2/h"
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "restart_service": {
    "verb": "restart",
@@ -86,7 +94,11 @@
     }
    ],
    "already": null,
-   "budget": "2/h"
+   "budget": "2/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "compress_logs": {
    "verb": "compress_logs",
@@ -101,7 +113,11 @@
    "reversible": false,
    "when": [],
    "already": null,
-   "budget": "3/h"
+   "budget": "3/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "flag_log_level_info": {
    "verb": "set_switch",
@@ -126,7 +142,11 @@
     "op": "==",
     "value": 1
    },
-   "budget": "8/h"
+   "budget": "8/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "flag_degraded_on": {
    "verb": "set_switch",
@@ -157,7 +177,11 @@
     "op": "==",
     "value": 1
    },
-   "budget": "8/h"
+   "budget": "8/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "flag_degraded_off": {
    "verb": "set_switch",
@@ -194,7 +218,11 @@
     "op": "==",
     "value": 0
    },
-   "budget": "8/h"
+   "budget": "8/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "flag_recommendations_off": {
    "verb": "set_switch",
@@ -231,7 +259,11 @@
     "op": "==",
     "value": 1
    },
-   "budget": "8/h"
+   "budget": "8/h",
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "flag_log_level_debug": {
    "verb": "set_switch",
@@ -252,7 +284,11 @@
     }
    ],
    "already": null,
-   "budget": null
+   "budget": null,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   },
   "flag_recommendations_on": {
    "verb": "set_switch",
@@ -273,7 +309,11 @@
     }
    ],
    "already": null,
-   "budget": null
+   "budget": null,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "offered": true
   }
  },
  "runbooks": {
@@ -343,61 +383,84 @@
    "for_s": 0
   }
  ],
+ "recovery": {},
  "readings": {
   "shop.error_ratio_5xx": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "shop-blue.memory_high": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "shop-green.memory_high": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "shop.memory_high": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "shop.flag_log_level_info": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "shop.flag_degraded_mode_on": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "shop.flag_recommendations_off": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "payments.up_min_1m": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "payments.probe_1s": {
    "kind": "probe",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "count"
   },
   "client.success_ratio": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "ratio"
   },
   "client.checkout_p95_s": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null
+   "service": null,
+   "label": null,
+   "unit": "seconds"
   }
  },
  "verb_order": [

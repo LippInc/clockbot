@@ -57,15 +57,6 @@ _clock: Callable[[], float] = time.time   # tests replace it
 
 
 # ---- the view of the setup file -----------------------------------------------------------------------------
-def _plain(v: Any) -> Any:
-    """Tuples and read-only lists as plain lists, recursively, so the view is JSON as it stands."""
-    if isinstance(v, dict):
-        return {str(k): _plain(x) for k, x in v.items()}
-    if isinstance(v, (list, tuple)):
-        return [_plain(x) for x in v]
-    return v
-
-
 def _cond(c: Any, with_for: bool = True) -> dict:
     out = {"reading": c.reading, "op": c.op, "value": c.value}
     if with_for:
@@ -79,18 +70,10 @@ def _logs_kind(logs: str | None) -> str:
     return "file" if logs.startswith("file:") else logs      # a file path is never shown
 
 
-def _optional(out: dict, obj: Any, keys: tuple[str, ...]) -> None:
-    """Fields the loader may not carry yet are emitted when the object has them, left out when it does not."""
-    for k in keys:
-        if hasattr(obj, k):
-            out[k] = _plain(getattr(obj, k))
-
-
 def _service_view(svc: Any) -> dict:
     out = {"kind": svc.platform.kind, "health": svc.health is not None, "logs": _logs_kind(svc.logs),
            "depends_on": list(svc.depends_on), "members": list(svc.members),
-           "external": svc.platform.kind == "external"}
-    _optional(out, svc, ("aka",))
+           "external": svc.platform.kind == "external", "aka": list(svc.aka)}
     return out
 
 
@@ -101,15 +84,13 @@ def _action_view(a: Any) -> dict:
            "undo": a.undo, "reversible": a.reversible,
            "when": [_cond(c) for c in a.when],
            "already": _cond(a.already, with_for=False) if a.already is not None else None,
-           "budget": a.budget}
-    _optional(out, a, ("degrades", "cause", "description", "offered"))
+           "budget": a.budget, "degrades": a.degrades, "cause": a.cause, "description": a.description,
+           "offered": a.offered}
     return out
 
 
 def _reading_view(r: Any) -> dict:
-    out = {"kind": r.kind, "trust": r.trust, "service": r.service}
-    _optional(out, r, ("label", "unit"))
-    return out
+    return {"kind": r.kind, "trust": r.trust, "service": r.service, "label": r.label, "unit": r.unit}
 
 
 def profile_view(profile: Any) -> dict:
@@ -125,10 +106,8 @@ def profile_view(profile: Any) -> dict:
                      for alert, ids in profile.runbooks.items()},
         "runbook_fallback": profile.runbook_fallback,
         "impact": [_cond(c) for c in profile.impact],
+        "recovery": {alert: [_cond(c) for c in conds] for alert, conds in profile.recovery.items()},
     }
-    if hasattr(profile, "recovery"):
-        out["recovery"] = {alert: [_cond(c, with_for=False) for c in conds]
-                           for alert, conds in (profile.recovery or {}).items()}
     out["readings"] = {rid: _reading_view(r) for rid, r in profile.readings.items()}
     out["verb_order"] = list(VERB_ORDER)
     return out
