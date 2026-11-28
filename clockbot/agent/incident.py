@@ -1114,6 +1114,7 @@ class Manager:
         join between the check and the pass-on."""
         for mine in list(inc.verify_joined):
             if mine.get("status") == "resolved":
+                inc.alerts.remove(mine)  # not A's any more: the same alert firing again during A's hold is a new fault
                 continue
             inc.alerts.remove(mine)  # it belongs to the new incident now (a later resolve or refire finds that one)
             [new] = self.on_alerts([mine]) or [None]

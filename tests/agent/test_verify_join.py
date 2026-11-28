@@ -266,3 +266,19 @@ async def test_payments_down_with_the_error_rate_alert_still_firing_when_verifie
     [passed] = of_type(evs(m, a), "alert_passed_on")
     assert passed["incident"] == b and passed["alertname"] == "ShopErrorRateHigh"
     assert outcomes(evs(m, a))[0] == rep.HOLDING and outcomes(evs(m, b))
+
+
+async def test_a_joined_alert_that_resolved_and_fires_again_while_a_holds_gets_its_own_incident(tmp_path):
+    """A joined alert that resolved during the verify must leave A: if it stays in A's alerts, the same alert firing
+    again during A's hold (up to 1800 s) is taken as a refire of A, A closes RESOLVED and nobody handles the new fault.
+    Catches: the resolved branch of _pass_on_joined keeping the alert (review MED-1, probe P1)."""
+    clock, ops, m, pay, drive = payments_world(tmp_path)
+    [a] = m.on_alerts([pay])
+    await until(lambda: m.incidents[a].phase == incmod.HOLDING_PHASE, n=5000)
+    await asyncio.sleep(0)
+    m.on_alerts([alert("ShopErrorRateHigh", "e")])
+    await asyncio.gather(drain(m), drive())
+    handled = [i for i in m.incidents if i != a
+               and any(y["alertname"] == "ShopErrorRateHigh"
+                       for x in of_type(evs(m, i), "incident_opened") for y in x["alerts"])]
+    assert handled, "the refired alert was swallowed by the holding incident instead of opening its own"
