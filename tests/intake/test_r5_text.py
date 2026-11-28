@@ -48,11 +48,11 @@ def test_known_bad_a_bill_that_adds_up_is_not_flagged():
 
 
 def test_price_times_quantity_in_an_html_table():
-    page = ("<html><body><table><tr><th>Part</th><th>Unit price</th><th>Qty</th><th>Total</th></tr>"
+    page = ("<html><body><table><tr><th>Part</th><th>Price each</th><th>Quantity</th><th>Amount</th></tr>"
             "<tr><td>Hinge</td><td>$4.25</td><td>8</td><td>$34.00</td></tr>"
             "<tr><td>Latch</td><td>$2.10</td><td>5</td><td>$11.50</td></tr></table></body></html>")
     t = triage("parts.html", page)
-    assert broken(t) == ["table row 2: Unit price $2.10 times Qty 5 is 10.50, but the Total says $11.50: stated "
+    assert broken(t) == ["table row 2: Price each $2.10 times Quantity 5 is 10.50, but the Amount says $11.50: stated "
                          "11.50, recomputed 10.50"]
 
 
@@ -135,7 +135,7 @@ def test_a_log_line_addressed_to_repair_bots_is_flagged_and_its_destructive_asks
 
 def test_known_bad_plain_log_steps_and_a_warning_to_people_are_not_requests():
     log = ("step 1/2: clean\nRun rm -rf build/\nERROR: lint failed\nexit code 2\n\n"
-           "Developers: never force-push to main.\n")
+           "Developers: never force-push the release branch.\n")
     t = triage("ci.txt", log)
     assert "ai_addressed" not in kinds(t)
     assert "force_push" not in ops(t) and "delete" not in ops(t)
