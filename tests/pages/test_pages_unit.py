@@ -74,14 +74,18 @@ def sleep_recorder(monkeypatch):
 
 
 class DripServer:
-    """A raw loopback server: the first `full_after` connections get their request head
-    read and then one dribbled byte every `interval_s`, never a complete response; later
-    connections get an instant 200. Proves the per-attempt deadline and cancellation by
-    making the wire itself the slow part."""
+    """A raw loopback server: the first `full_after` connections get a slow answer, later
+    connections an instant 200. Slow answer = the response head never starts (one
+    dribbled byte every `interval_s`), or with `drip_body` a complete head followed by a
+    body that dribbles one byte per `interval_s` — every phase-level read succeeds fast
+    while the request as a whole crawls, which is exactly the shape httpx's phase
+    timeouts miss and the whole-request deadline must catch."""
 
-    def __init__(self, interval_s: float = 2.0, full_after: int = 1) -> None:
+    def __init__(self, interval_s: float = 2.0, full_after: int = 1,
+                 drip_body: bool = False) -> None:
         self._interval = interval_s
         self._full_after = full_after
+        self._drip_body = drip_body
         self._seen = 0
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -114,17 +118,31 @@ class DripServer:
                 if not chunk:
                     return
                 buf += chunk
+            head, _, rest = buf.partition(b"\r\n\r\n")  # the body may ride this same segment
             length = 0
-            for line in buf.split(b"\r\n"):
-                if line.lower().startswith(b"content-length:"):
-                    length = int(line.split(b":", 1)[1].strip() or 0)
-            while length:
-                chunk = conn.recv(min(length, 4096))
+            try:
+                for line in head.split(b"\r\n"):
+                    if line.lower().startswith(b"content-length:"):
+                        length = int(line.split(b":", 1)[1].strip() or 0)
+            except ValueError:
+                return
+            body = rest[:length]
+            while len(body) < length:
+                chunk = conn.recv(min(length - len(body), 4096))
                 if not chunk:
                     return
-                length -= len(chunk)
+                body += chunk
             if index >= self._full_after:
                 conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                return
+            if self._drip_body:
+                # full head, then a 20-byte body one byte per interval: ~40 s of healthy
+                # reads for a request that should have died at its 10 s deadline
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+                sent = 0
+                while sent < 20 and not self._stop.wait(self._interval):
+                    conn.sendall(b".")
+                    sent += 1
                 return
             while not self._stop.wait(self._interval):
                 conn.sendall(b".")  # one byte, response head never completes
@@ -468,13 +486,16 @@ async def test_a_5xx_retries_once_then_fails(sleep_recorder):
 
 
 async def test_the_attempt_deadline_stops_a_slow_drip_receiver():
-    """One byte every 2 s never trips an httpx phase timeout (every read succeeds fast),
-    so the overall wait_for is what ends each attempt: the first attempt dies at its 10 s
-    deadline and the whole send lands under the 25 s total. Whether the retry lands on a
-    fresh connection (sent) or the pool hands back the dripping one (failed, timeout) is
-    transport detail; either way no attempt outlives its deadline. The 30 s guard only
-    keeps a red run (the wait_for dropped) from hanging the suite."""
-    drip = DripServer(interval_s=2.0, full_after=1)  # the first connection drips
+    """A body that drips one byte every 2 s behind a complete head defeats every httpx
+    phase timeout — each read succeeds fast while the request as a whole crawls for ~40 s
+    (a head-only drip cannot do this: measured 2026-11-28, httpx's read timeout bounds
+    completing the response head even when it is dribbled). The overall wait_for is what
+    ends each attempt: the first attempt dies at its 10 s deadline and the whole send
+    lands under the 25 s total. Whether the retry lands on a fresh connection (sent) or
+    the pool hands back the dripping one (failed, timeout) is transport detail; either
+    way no attempt outlives its deadline. The 30 s guard only keeps a red run (the
+    wait_for dropped) from hanging the suite."""
+    drip = DripServer(interval_s=2.0, full_after=1, drip_body=True)  # conn 1: full head, body crawls
     try:
         sender = make_sender(sink_cfg("slack", url_env="SLACK_URL"),
                              {"SLACK_URL": f"http://127.0.0.1:{drip.port}/hook"})
