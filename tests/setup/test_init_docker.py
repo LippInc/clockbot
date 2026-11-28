@@ -91,7 +91,9 @@ def mk(name, service, image="acme/app:1", project="demo", exposed=(), published=
     if healthcheck:
         cfg["Healthcheck"] = healthcheck
     return {"Id": cid, "Name": "/" + name, "Config": cfg, "Args": [], "Mounts": [], "State": {"Running": running},
-            "HostConfig": {"RestartPolicy": {"Name": "no"}}, "NetworkSettings": {"Ports": ports}}
+            "HostConfig": {"RestartPolicy": {"Name": "no"}},
+            "NetworkSettings": {"Ports": ports, "Networks": ({f"{project}_default": {"Aliases": [service]}}
+                                                            if project else {})}}
 
 
 def run_init(tmp_path, containers, fetch=None, files=None, args=(), out_name="clockbot.yaml", clock=None):
@@ -420,12 +422,12 @@ def test_known_bad_the_draft_never_writes_a_word_only_a_human_may_write(tmp_path
             assert word not in said, (name, word)
         assert "mode: \"watch\"" in text
         n_actions = len(re.findall(r'^  "restart_', text, re.M))
-        assert text.count("    # stateless: true   # <- only you can say this; until then restart stops at ask") == n_actions
+        assert text.count("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == n_actions
 
 
 def test_every_restart_action_comes_with_the_stateless_comment_and_watch_mode(tmp_path):
     text, _ = notes_draft(tmp_path)
-    assert text.count("    # stateless: true   # <- only you can say this; until then restart stops at ask") == 1
+    assert text.count("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == 1
     assert '"restart_web": {verb: "restart", targets: ["web"], mode: "watch", budget: "2/h"}' in text
 
 
@@ -866,7 +868,7 @@ def test_every_commented_setting_line_loads_once_it_is_uncommented(tmp_path):
 def test_the_stateless_line_uncommented_is_a_valid_word_that_lifts_nothing_else(tmp_path):
     from clockbot.profile import load
     text, _ = notes_draft(tmp_path)
-    edited = text.replace("    # stateless: true   # <- only", "    stateless: true   # <- only", 1)
+    edited = text.replace("    # stateless: true   # <- lets", "    stateless: true   # <- lets", 1)
     assert edited != text
     (tmp_path / "e.yaml").write_text(edited, encoding="utf-8")
     p = load(tmp_path / "e.yaml")
