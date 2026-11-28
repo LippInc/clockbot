@@ -1,8 +1,9 @@
 """Runtime readings (contract section 6) from the platform driver's `state(service)`.
 
-Eight readings per service: `running`, `starts_10m`, `oom`, `memory_ratio`, `last_change_at`, and the
-three the hold-offs read, `acting`, `asleep` and `release_at` (none of those can be named in a setup
-file). A bool becomes 0 or 1; any other non-number reads not_checked ("wrong type"). The
+Nine readings per service: `running`, `starts_10m`, `oom`, `memory_ratio`, `last_change_at`, and the
+four the hold-offs read, `acting`, `asleep`, `release_at` and `rollout_at` (the newest ReplicaSet of
+any kind, k8s; a platform with no rollouts does not report it). The three that are not built-ins
+cannot be named in a setup file. A bool becomes 0 or 1; any other non-number reads not_checked ("wrong type"). The
 driver is handed the profile's `Service` object (what drivers are written against); the reading
 names still use the service id. The driver may answer sync or async: an `async def state` is
 awaited under one `STATE_TIMEOUT_S` deadline, a sync one runs on the package's own thread pool
@@ -23,7 +24,7 @@ import threading
 from .value import Value, not_checked, ok
 
 RUNTIME_KEYS = ("running", "starts_10m", "oom", "memory_ratio", "last_change_at",
-                "acting", "asleep", "release_at")
+                "acting", "asleep", "release_at", "rollout_at")
 STATE_TIMEOUT_S = 5.0
 
 # The readings package's own threads for blocking calls (a sync driver's `state()`, a disk stat, a
