@@ -5,11 +5,12 @@
 #   tools/drivers/k8s_live.sh --dry-run   print the plan, render the profile and its RBAC, create nothing
 #
 # Env: PYTHON (default python3; needs this repo's requirements), CLOCKBOT_TEST_BIN (where kind and kubectl are
-# installed when missing; default $HOME/.local/bin).
+# installed when missing; default $HOME/.local/bin), CLOCKBOT_TEST_CLUSTER (the cluster name this run creates and
+# deletes; default clockbot-test-kind).
 #
-# Creates only: the kind cluster clockbot-test-kind, inside it the namespace clockbot-test with deployments
-# clockbot-test-nginx, clockbot-test-redis and clockbot-test-other, the generated ServiceAccount, Role and
-# RoleBinding; a temporary directory (kubeconfig, token, profile); kind and kubectl in CLOCKBOT_TEST_BIN when they
+# Creates only: the kind cluster (default clockbot-test-kind), inside it the namespaces clockbot-test and
+# clockbot-test-b with deployments clockbot-test-nginx, -redis, -other, -pool (scale only) and -cache (second
+# namespace), the generated ServiceAccount (one, in clockbot-test), Roles and RoleBindings; a temporary directory (kubeconfig, token, profile); kind and kubectl in CLOCKBOT_TEST_BIN when they
 # were missing (kept). It never reads or changes any other cluster, kubeconfig or container.
 # Prints PASS or FAIL per line and the measured longest wait per step; exit 0 only when no line failed.
 set -u
@@ -20,8 +21,9 @@ KIND_SHA_AMD64=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
 KIND_SHA_ARM64=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
 KUBECTL_SHA_AMD64=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
 KUBECTL_SHA_ARM64=da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f
-CLUSTER=clockbot-test-kind
+CLUSTER="${CLOCKBOT_TEST_CLUSTER:-clockbot-test-kind}"   # the one cluster this run creates and deletes
 NS=clockbot-test
+NSB=clockbot-test-b
 IMG_V1=nginx:1.28.0-alpine
 IMG_V2=nginx:1.29.0-alpine
 IMG_REDIS=redis:7.4.2-alpine
@@ -58,20 +60,24 @@ app: {name: clockbot-test, description: "live test of the k8s driver", hold_s: 3
 services:
   nginx: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-nginx}, stateless: true, rollback_safe: true}
   redis: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-redis}, stateless: true}
+  pool: {platform: {kind: k8s, namespace: $NS, deployment: clockbot-test-pool}}
+  cache: {platform: {kind: k8s, namespace: $NSB, deployment: clockbot-test-cache}, stateless: true}
 actions:
   restart_nginx: {verb: restart, targets: [nginx], mode: watch, budget: 5/h}
   rollback_nginx: {verb: rollback, targets: [nginx], mode: watch, budget: 5/h}
   scale_nginx: {verb: scale, targets: [nginx], min_replicas: 1, max_replicas: 3, mode: watch}
   restart_redis: {verb: restart, targets: [redis], mode: watch, budget: 5/h}
+  scale_pool: {verb: scale, targets: [pool], max_replicas: 3, mode: watch}
+  restart_cache: {verb: restart, targets: [cache], mode: watch, budget: 5/h}
 YAML
 
 export PYTHONPATH="$ROOT${PYTHONPATH:+:$PYTHONPATH}"
-if ! "$PY" -m clockbot.drivers.k8s_rbac "$(winpath "$WORK/clockbot.yaml")" > "$WORK/rbac.yaml"; then die "could not render the RBAC (is $PY set up with the repo requirements?)"; fi
+if ! "$PY" -m clockbot.drivers.k8s_rbac "$(winpath "$WORK/clockbot.yaml")" --home-namespace "$NS" > "$WORK/rbac.yaml"; then die "could not render the RBAC (is $PY set up with the repo requirements?)"; fi
 say "-- rendered RBAC: $(grep -c '^kind:' "$WORK/rbac.yaml") objects"
 
 if [ "$DRY" = 1 ]; then
   say "plan: install kind $KIND_VERSION and kubectl $KUBECTL_VERSION if missing (sha256 checked); create cluster $CLUSTER;"
-  say "      namespace $NS; deployments clockbot-test-nginx ($IMG_V1), clockbot-test-redis ($IMG_REDIS), clockbot-test-other;"
+  say "      namespace $NS; deployments clockbot-test-nginx ($IMG_V1), clockbot-test-redis ($IMG_REDIS), -other, -pool, and -cache in $NSB;"
   say "      apply the RBAC below with admin rights; run the driver as the generated ServiceAccount only; delete the cluster."
   say "----- generated RBAC -----"; cat "$WORK/rbac.yaml"
   say "dry run: nothing was created"
@@ -107,6 +113,7 @@ say "-- creating cluster $CLUSTER"
 CREATED_CLUSTER=1
 kind create cluster --name "$CLUSTER" --kubeconfig "$KUBECONFIG" --wait 240s >"$WORK/kind.log" 2>&1 || { tail -20 "$WORK/kind.log"; die "kind create failed"; }
 kubectl create namespace "$NS" >/dev/null || die "namespace"
+kubectl create namespace "$NSB" >/dev/null || die "namespace b"
 kubectl apply -f - >/dev/null <<YAML || die "deployments"
 apiVersion: apps/v1
 kind: Deployment
@@ -144,8 +151,33 @@ spec:
     spec:
       containers:
       - {name: nginx, image: $IMG_V1}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: clockbot-test-pool, namespace: $NS}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: clockbot-test-pool}}
+  template:
+    metadata: {labels: {app: clockbot-test-pool}}
+    spec:
+      containers:
+      - {name: nginx, image: $IMG_V1}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: clockbot-test-cache, namespace: $NSB}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: clockbot-test-cache}}
+  template:
+    metadata: {labels: {app: clockbot-test-cache}}
+    spec:
+      containers:
+      - {name: redis, image: $IMG_REDIS}
 YAML
-for d in nginx redis other; do kubectl -n "$NS" rollout status "deployment/clockbot-test-$d" --timeout=240s >/dev/null || die "deployment clockbot-test-$d did not come up"; done
+for d in nginx redis other pool; do kubectl -n "$NS" rollout status "deployment/clockbot-test-$d" --timeout=240s >/dev/null || die "deployment clockbot-test-$d did not come up"; done
+kubectl -n "$NSB" rollout status deployment/clockbot-test-cache --timeout=240s >/dev/null || die "deployment clockbot-test-cache did not come up"
 kubectl apply -f "$(winpath "$WORK/rbac.yaml")" >/dev/null || die "applying the RBAC"
 kubectl -n "$NS" create token clockbot --duration=1h > "$WORK/token" || die "token"
 chmod 600 "$WORK/token"
@@ -155,7 +187,7 @@ export CLOCKBOT_K8S_API
 export CLOCKBOT_K8S_TOKEN_FILE="$(winpath "$WORK/token")"
 export CLOCKBOT_K8S_CA_FILE="$(winpath "$WORK/ca.crt")"
 export LIVE_PROFILE="$(winpath "$WORK/clockbot.yaml")"
-export LIVE_NS="$NS" LIVE_V1="$IMG_V1" LIVE_V2="$IMG_V2"
+export LIVE_NS="$NS" LIVE_NSB="$NSB" LIVE_V1="$IMG_V1" LIVE_V2="$IMG_V2"
 
 # ---- the driver, as the generated ServiceAccount only -------------------------------------------------------------
 cat > "$WORK/live_k8s.py" <<'PYEOF'
@@ -166,10 +198,11 @@ from clockbot.drivers.k8s import K8sDriver
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.profile import load
 
-NS, V1, V2 = os.environ["LIVE_NS"], os.environ["LIVE_V1"], os.environ["LIVE_V2"]
+NS, NSB, V1, V2 = os.environ["LIVE_NS"], os.environ["LIVE_NSB"], os.environ["LIVE_V1"], os.environ["LIVE_V2"]
 TOKEN = open(os.environ["CLOCKBOT_K8S_TOKEN_FILE"]).read().strip()
 fails = 0
 longest = {}
+declared = {}
 requests = {"n": 0}
 
 
@@ -186,8 +219,8 @@ def kc(*args):
     return r.stdout
 
 
-def pods(app):
-    items = json.loads(kc("-n", NS, "get", "pods", "-l", "app=" + app, "-o", "json"))["items"]
+def pods(app, ns=None):
+    items = json.loads(kc("-n", ns or NS, "get", "pods", "-l", "app=" + app, "-o", "json"))["items"]
     return [p for p in items if not p["metadata"].get("deletionTimestamp")]
 
 
@@ -206,6 +239,7 @@ async def timed(label, steps, token=None):
         t = time.monotonic()
         out.append(await s.fn(token))
         key = label + "." + s.name
+        declared[key] = s.longest_wait_s
         longest[key] = max(longest.get(key, 0.0), time.monotonic() - t)
     return out
 
@@ -267,6 +301,18 @@ async def main():
     await timed("restart_redis", drv.steps("restart", tr))
     report("restart works on the second deployment (redis)", len(pods("clockbot-test-redis")) == 1)
 
+    # one token, a second namespace
+    tc = await drv.resolve(prof.services["cache"])
+    before_c = {p["metadata"]["name"] for p in pods("clockbot-test-cache", NSB)}
+    await timed("restart_cache", drv.steps("restart", tc))
+    after_c = {p["metadata"]["name"] for p in pods("clockbot-test-cache", NSB)}
+    report("one token reaches a second namespace: restart of %s works" % tc, bool(after_c) and before_c.isdisjoint(after_c), "%s %s" % (before_c, after_c))
+
+    # a restart is not a release: after the rollback and the restart the previous release is the other image
+    st = await drv.state(nginx)
+    prev_img = kc("-n", NS, "get", "rs", st.get("previous_release_id", "none"), "-o", "jsonpath={.spec.template.spec.containers[0].image}", ) if "previous_release_id" in st else ""
+    report("a restart is not a release: the previous release is the older image (%s), not the pre-restart ReplicaSet" % prev_img, prev_img == V2, str(st))
+
     # ---- scale
     await timed("scale", drv.steps("scale", tn, {"replicas": "2", "min_replicas": 1, "max_replicas": 3}))
     ready = deployment("clockbot-test-nginx")["status"].get("readyReplicas")
@@ -277,6 +323,15 @@ async def main():
         report("scale outside bounds is refused before any call", False, "not refused")
     except DriverRefused:
         report("scale outside bounds is refused before any call", requests["n"] == n0, "%d calls" % (requests["n"] - n0))
+
+    # a deployment only a scale action targets: scale works, its pod template cannot be patched
+    tp = await drv.resolve(prof.services["pool"])
+    await timed("scale_pool", drv.steps("scale", tp, {"replicas": "2", "max_replicas": 3}))
+    report("scale of the scale-only deployment works", deployment("clockbot-test-pool")["status"].get("readyReplicas") == 2)
+    hh = {"Authorization": "Bearer " + TOKEN, "Content-Type": "application/strategic-merge-patch+json"}
+    rp = await http.request("PATCH", os.environ["CLOCKBOT_K8S_API"] + "/apis/apps/v1/namespaces/" + NS + "/deployments/clockbot-test-pool?dryRun=All",
+                            headers=hh, content=b'{"spec":{"template":{"spec":{"containers":[{"name":"nginx","image":"evil:1"}]}}}}')
+    report("an image patch on the scale-only deployment is refused by the platform (403)", rp.status_code == 403, str(rp.status_code))
 
     # ---- a kill during the rollout wait
     steps = drv.steps("restart", tn)
@@ -296,6 +351,7 @@ async def main():
         lat = time.monotonic() - stamp["t"]
         longest["kill_latency"] = lat
         report("a kill during the rollout wait stops the job within 1 s (took %.2f s)" % lat, lat <= 1.0)
+        report("  ... and within the declared longest_wait_s of the step (%.2f s)" % steps[1].longest_wait_s, lat <= steps[1].longest_wait_s)
     wait_settled("clockbot-test-nginx")
 
     # ---- forbidden calls and the undeclared deployment
@@ -329,9 +385,9 @@ async def main():
     except DriverError as exc:
         report("the credential cannot even read the undeclared deployment", "403" in str(exc), str(exc))
 
-    print("LONGEST per step (seconds, measured):")
+    print("LONGEST per step (seconds, measured) and the declared longest_wait_s:")
     for k in sorted(longest):
-        print("LONGEST %s %.2f" % (k, longest[k]))
+        print("LONGEST %s %.2f%s" % (k, longest[k], "  declared %.2f" % declared[k] if k in declared else ""))
     await http.aclose()
     print("RESULT %s (%d failed)" % ("PASS" if not fails else "FAIL", fails))
     return 1 if fails else 0
@@ -340,5 +396,5 @@ sys.exit(asyncio.run(main()))
 PYEOF
 "$PY" "$(winpath "$WORK/live_k8s.py")"
 RC=$?
-say "-- created by this run: cluster $CLUSTER (deleted next), namespace $NS, deployments clockbot-test-nginx/-redis/-other, ServiceAccount clockbot + Role + RoleBinding clockbot-driver, temp dir $WORK"
+say "-- created by this run: cluster $CLUSTER (deleted next), namespaces $NS and $NSB, deployments clockbot-test-nginx/-redis/-other/-pool and clockbot-test-cache, ServiceAccount clockbot (in $NS) + a Role and RoleBinding clockbot-driver in each namespace, temp dir $WORK"
 exit $RC
