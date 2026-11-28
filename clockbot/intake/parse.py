@@ -53,8 +53,8 @@ MAX_TOTAL_CHARS characters of text: past either limit the rest of the file
 is not read, and one warning, always listed, says how much was left out and
 from which place to which. No file can flood the reader with warnings: past
 MAX_WARNINGS they are counted, not listed, except a warning that text was
-not read (an attachment or part, markup that did not parse), which is always
-listed, first.
+not read (an attachment or part, markup that did not parse), or the one
+counting invisible characters taken out, which are always listed, first.
 
 Invisible Unicode is dealt with in every format, in the text and in the
 meta: tag characters (U+E0000 to U+E007F) and runs of two or more
@@ -136,8 +136,9 @@ class _Out:
     A file is untrusted, so it cannot flood the reader with warnings: the
     first MAX_WARNINGS are kept and the rest are counted in one last line.
     A warning that says text was not read (an attachment or a part that is
-    not read, markup that did not parse) is never counted away: those come
-    first, all of them.
+    not read, markup that did not parse), and the one counting the invisible
+    characters taken out, is never counted away: those come first, all of
+    them.
     """
 
     def __init__(self) -> None:
@@ -213,8 +214,8 @@ class _Out:
 
     @property
     def warnings(self) -> list[str]:
-        """The warnings to report: the ones about text not read, then the
-        first MAX_WARNINGS others, then one line counting the rest."""
+        """The warnings to report: the ones about text not read, the one about the invisible
+        characters taken out, then the first MAX_WARNINGS others, then one line counting the rest."""
         tail = []
         if self._dropped:
             tail = ["1 more warning left out" if self._dropped == 1
@@ -222,8 +223,9 @@ class _Out:
         return self._kept + self._listed + tail
 
     def warn(self, message: str, keep: bool = False, pin: bool = False) -> None:
-        """keep marks a warning that text was not read: it is never counted away. pin marks one that says the
-        checks left part of the text out: it is listed first within MAX_WARNINGS, so a later warning gives way."""
+        """keep marks a warning that text was not read, or the one counting the invisible characters taken
+        out: it is never counted away. pin marks one that says the checks left part of the text out: it is
+        listed first within MAX_WARNINGS, so a later warning gives way."""
         if keep:
             self._kept.append(message)
         elif pin and self._pinned < MAX_WARNINGS:

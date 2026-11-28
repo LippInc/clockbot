@@ -245,3 +245,21 @@ def test_a_cut_inside_an_attachment_names_the_attachment():
     doc = parse_bytes("huge.eml", eml("f0\n" + "".join("x" * 1_000_000 + "\n" for _ in range(5))))
     cuts = [w for w in doc.warnings if "stops at its limit" in w]
     assert cuts and "attachment:big.csv" in cuts[-1], cuts[-1]
+
+
+# ---- F17: the warning docstrings did not name the removed-invisible-characters warning ---------
+
+def test_the_removed_invisible_characters_warning_is_kept_like_the_docs_now_say():
+    """parse.py strips invisible Unicode and says so with keep=True: like the warnings about text
+    not read, that one is never counted away and comes first, which the docstrings must name."""
+    from clockbot.intake.parse import MAX_WARNINGS, _Out
+    out = _Out()
+    for i in range(MAX_WARNINGS + 5):
+        out.warn(f"filler {i}")
+    out.invisible = 3
+    out.warn("removed 3 invisible characters (zero-width, bidirectional and similar controls)",
+             keep=True)
+    listed = out.warnings
+    assert listed[0] == "removed 3 invisible characters (zero-width, bidirectional and similar controls)"
+    assert sum("filler" in w for w in listed) == MAX_WARNINGS
+    assert listed[-1] == "5 more warnings left out"
