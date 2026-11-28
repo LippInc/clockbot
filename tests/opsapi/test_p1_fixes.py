@@ -504,8 +504,20 @@ async def test_p10_a_control_character_in_a_param_value_is_refused_naming_the_pa
     assert r.driver.steps_calls == []
 
 
+# A free-text value with spaces or a tab goes into an http body, not an argv: loader round 6 refuses whitespace and
+# shell characters in a free regex value that becomes an argv element, and that is the loader's rule, not ours.
+NOTE_BODY_EXTRA = """  note_it:
+    verb: set_switch
+    targets: [web]
+    http: {method: POST, url_env: NOTE_URL, body: {note: "{msg}"}}
+    params: {msg: {regex: "^.{1,40}$", max_len: 40}}
+    when: [{reading: web.up, op: "==", value: 0}]
+    mode: ask
+"""
+
+
 async def test_a_tab_and_ordinary_text_in_a_param_value_are_allowed(tmp_path, monkeypatch):
-    r = build(tmp_path, monkeypatch, text=make_profile(extra_actions=NUL_EXTRA))
+    r = build(tmp_path, monkeypatch, text=make_profile(extra_actions=NOTE_BODY_EXTRA))
     for good in ("a\tb", "plain text, with: punctuation", "caf\u00e9"):
         c = await r.client.post("/v1/check/note_it", json={"params": {"msg": good}}, headers=AGENT)
         assert c.status_code == 200, (good, c.text)

@@ -16,6 +16,7 @@ from clockbot.opsapi.jobs import Cancelled, Step, StepFailed
 from clockbot.opsapi.readings import Reader, Value
 from clockbot.profile import load
 from tests.opsapi import test_registry_unit as ru
+from tests.opsapi.test_p1_fixes import NOTE_BODY_EXTRA
 from tests.opsapi.test_profile_ops import (AGENT, TOKEN, WEBHOOK, AwList, alert, approved, build, entries, healthy,
                                             make_profile, run, web_failing)
 
@@ -388,8 +389,9 @@ async def test_a_lone_surrogate_is_bad_params_and_never_a_500(tmp_path, monkeypa
     o = await r.client.post("/v1/ops/note_it", content=body.encode(), headers=hdr)
     assert o.status_code == 422 and o.json()["reason"] == "bad_params"
     assert r.driver.steps_calls == []
-    ok = await r.client.post("/v1/check/note_it", content='{"params": {"msg": "caf\\u00e9 \\ud83d\\ude00"}}'.encode(),
-                             headers=hdr)
+    body_rig = build(tmp_path / "body", monkeypatch, text=make_profile(extra_actions=NOTE_BODY_EXTRA))
+    ok = await body_rig.client.post("/v1/check/note_it", content=rb'{"params": {"msg": "caf\u00e9 \ud83d\ude00"}}',
+                                    headers=hdr)
     assert ok.status_code == 200, "a well-formed pair (an emoji) is not a lone surrogate"
 
 
