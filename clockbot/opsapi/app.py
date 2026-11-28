@@ -439,7 +439,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             return await reg.steps_for(registry, entry, prepared)
 
         return _Op(entry.id, entry.verb, entry.mode, entry.parse_params, evaluate, steps,
-                   reg.declaration_hash(entry.action))
+                   registry.declaration(entry))
 
     @app.post("/v1/check/{op}", dependencies=[Depends(agent_key)])
     async def check(op: str, body: dict = Body(default_factory=dict)):
@@ -714,6 +714,10 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             cur.update(profile=profile, registry=registry)
             log.append("config_loaded", sha256=profile.sha256, previous_sha256=previous,
                        mode_table=profile.mode_table(), why="reload", name=cur["path"].name)
+            # An approval is a yes to one declaration: any whose action, target services or undo action changed
+            # (or whose action is gone) is voided now, pending ones too, so a later yes cannot revive it.
+            for aid, was in approvals.void_stale(registry.declarations()):
+                log.append("approval_voided", approval_id=aid, was=was, by="reload", why="declaration_changed")
         return {"sha256": profile.sha256, "previous_sha256": previous, "mode_table": profile.mode_table()}
 
     # ---- alerts from Alertmanager ---------------------------------------------------------

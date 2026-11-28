@@ -41,10 +41,17 @@ class ParamsRefused(ValueError):
         super().__init__("; ".join(reasons))
 
 
-def declaration_hash(action: Action) -> str:
-    """sha256 of the action's declaration: its entry in the setup file as JSON with sorted keys. An approval
-    carries it, so a reload that changes the action voids the approvals asked before it."""
-    text = json.dumps(action.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+def declaration_hash(profile: Profile, action_id: str) -> str:
+    """sha256 of what an approval is a yes to (contract z17): the action's entry, the entry of every service it
+    targets (its platform block decides which container or release is touched), and the undo action's entry if it
+    has one, each as JSON with sorted keys. An approval carries it, so a reload that changes any of them voids
+    the approvals asked before it."""
+    action = profile.actions[action_id]
+    undo = profile.actions.get(action.undo) if action.undo else None
+    parts = {"action": [action_id, action.model_dump(mode="json")],
+             "services": {t: profile.services[t].model_dump(mode="json") for t in sorted(action.targets)},
+             "undo": [action.undo, undo.model_dump(mode="json")] if undo is not None else None}
+    text = json.dumps(parts, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -79,6 +86,13 @@ class Registry:
 
     def get(self, action_id: str) -> Entry | None:
         return self.entries.get(action_id)
+
+    def declaration(self, entry: Entry) -> str:
+        return declaration_hash(self.profile, entry.id)
+
+    def declarations(self) -> dict[str, str]:
+        """action id -> declaration hash, for every action of the file in force."""
+        return {aid: declaration_hash(self.profile, aid) for aid in self.entries}
 
     async def prepare(self, entry: Entry, params: dict) -> Prepared:
         """Run the verb's template. The runbook gate and the budget are added by `gate` and `budget_checks`."""

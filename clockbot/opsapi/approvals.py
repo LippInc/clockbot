@@ -89,6 +89,20 @@ class Approvals:
             self._save()
         return out
 
+    def void_stale(self, current: dict[str, str]) -> list[tuple[str, str]]:
+        """After a reload: void every pending or approved-unused approval whose declaration is not the one now in
+        force for its op (`current`: op -> hash; an op that is gone has none). Returns (id, status it had)."""
+        out = []
+        for a in list(self.items.values()):
+            was = self._expire(a)["status"]
+            if was not in ("pending", "approved") or a["used"] or a.get("declaration") == current.get(a["op"]):
+                continue
+            a.update(status="voided", voided_by="reload", voided_at=self.clock())
+            out.append((a["id"], was))
+        if out:
+            self._save()
+        return out
+
     def usable(self, aid: str, op: str, params: dict, declaration: str | None = None) -> tuple[bool, str]:
         """Whether `consume` would succeed right now. Changes nothing: a run that the evidence refuses must
         leave the approval unused. It holds for `APPROVAL_USE_S` after the human decided, and only while the
@@ -96,6 +110,8 @@ class Approvals:
         a = self.get(aid)
         if not a:
             return False, "no such approval"
+        if a["status"] == "voided" and a.get("voided_by") == "reload":
+            return False, "approval stale: the action's declaration changed"
         if a["status"] != "approved":
             return False, f"approval is {a['status']}"
         if a["used"]:
