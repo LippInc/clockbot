@@ -331,10 +331,22 @@ class VercelDriver:
         # and the rollback precondition reads "not checked".
         if last is False or from_alias:
             return out, internals
+        alias_target = alias_at = None
+        if isinstance(last, dict):
+            # An alias request that is not for the current release: deploys made after it went live in order
+            # (auto-assign is back on after a promote), deploys before it may not have. Without a dpl_ target
+            # the request cannot be read, so nothing is guessed.
+            alias_target, alias_at = last.get("toDeploymentId"), last.get("requestedAt")
+            if not (isinstance(alias_target, str) and _DPL_ID_RE.match(alias_target)):
+                return out, internals
         rows.sort(key=lambda d: d.get("created") or d.get("createdAt") or 0, reverse=True)
         ids = [d["uid"] for d in rows]
         if cur_id in ids and ids.index(cur_id) + 1 < len(ids):
             prev = rows[ids.index(cur_id) + 1]
+            if isinstance(last, dict) and prev["uid"] != alias_target:
+                made = prev.get("created") or prev.get("createdAt")
+                if not (isinstance(made, (int, float)) and isinstance(alias_at, (int, float)) and made >= alias_at):
+                    return out, internals          # made before the promote or rollback: the order may differ
             out["previous_release_id"] = prev["uid"]
             # Docs (instant rollback): Vercel "will roll back to a previous build" and treats the rolled-back
             # deployment "as a restored version of a previous deployment"; changelog: "a new immutable

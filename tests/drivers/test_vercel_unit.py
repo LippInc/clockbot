@@ -991,3 +991,71 @@ async def test_l3_a_retried_post_that_gets_409_without_a_landed_rollback_still_f
                   (lambda r: r.method == "POST", httpx.Response(409, json={}))]
     with pytest.raises(StepFailed, match="409"):
         await steps[1].fn(CancelToken())
+
+
+# ======================================================================================================
+# Fix round 2 (re-review R1 and two LOWs)
+# ======================================================================================================
+
+def _prev_keys(st):
+    return [k for k in st if k.startswith("previous_release")]
+
+
+async def test_r1_normal_push_after_a_rollback_and_a_promote_of_the_older_release_hides_previous():
+    # v2 good, v3 bad, rollback v3->v2, v2 promoted again, then a normal push v4 goes live.
+    # The release that served before v4 was v2, not v3 (the creation-order neighbour).
+    api = Api()
+    api.deps = {"deployments": [dep("dpl_v4", T + 4_800_000), dep("dpl_v3", T + 1_000_000), dep("dpl_v2", T)]}
+    last = {"fromDeploymentId": "dpl_v3", "toDeploymentId": "dpl_v2", "jobStatus": "succeeded",
+            "requestedAt": T + 1_400_000, "type": "promote"}
+    api.project = proj_at("dpl_v4", T + 4_800_000, last)
+    drv, _, _ = make(api)
+    st = await drv.state(SVC)
+    assert st["release_id"] == "dpl_v4" and _prev_keys(st) == []
+
+
+async def test_r1_pro_shape_rollback_to_v1_then_promote_v2_then_push_v4_hides_previous():
+    api = Api()
+    api.deps = {"deployments": [dep("dpl_v4", T + 6_000_000), dep("dpl_v3", T + 3_000_000),
+                                dep("dpl_v2", T + 1_000_000), dep("dpl_v1", T)]}
+    last = {"fromDeploymentId": "dpl_v1", "toDeploymentId": "dpl_v2", "jobStatus": "succeeded",
+            "requestedAt": T + 4_000_000, "type": "promote"}
+    api.project = proj_at("dpl_v4", T + 6_000_000, last)
+    drv, _, _ = make(api)
+    assert _prev_keys(await drv.state(SVC)) == []
+
+
+async def test_r1_a_deploy_made_after_the_alias_request_is_a_fine_previous():
+    # v1, v2 live in order; later v1 promoted at R; v3 pushed after R (v3 current), then v4 pushed: previous = v3
+    api = Api()
+    api.deps = {"deployments": [dep("dpl_v4", T + 9_000_000), dep("dpl_v3", T + 5_000_000), dep("dpl_v2", T + 1_000_000)]}
+    last = {"fromDeploymentId": "dpl_v2", "toDeploymentId": "dpl_v1", "jobStatus": "succeeded",
+            "requestedAt": T + 4_000_000, "type": "promote"}
+    api.project = proj_at("dpl_v4", T + 9_000_000, last)
+    drv, _, _ = make(api)
+    st = await drv.state(SVC)
+    assert st["previous_release_id"] == "dpl_v3" and st["previous_release_available"] == 1
+
+
+@pytest.mark.parametrize("last", [{}, {"jobStatus": "succeeded"}, {"toDeploymentId": "../x", "requestedAt": 1},
+                                  {"toDeploymentId": 7, "requestedAt": 1}])
+async def test_r1_an_alias_request_without_a_deployment_id_is_cannot_tell(last):
+    api = Api()
+    api.project["lastAliasRequest"] = last
+    drv, _, _ = make(api)
+    st = await drv.state(SVC)
+    assert st["release_id"] == V2 and _prev_keys(st) == []
+
+
+async def test_r1_an_alias_request_without_a_time_hides_a_previous_that_is_not_its_target():
+    api = Api()
+    api.project["lastAliasRequest"] = {"toDeploymentId": "dpl_other", "jobStatus": "succeeded"}
+    drv, _, _ = make(api)
+    assert _prev_keys(await drv.state(SVC)) == []
+
+
+def test_low_the_dot_dot_guard_in_the_name_rule_is_tested():
+    from clockbot.drivers.vercel import _NAME_RE, _is_name
+    assert _NAME_RE.match("a..b")                 # the pattern alone lets this through ...
+    assert not _is_name("a..b")                   # ... the guard is what refuses it
+    assert _is_name("my-app_1.2") and not _is_name("..") and not _is_name("a b")
