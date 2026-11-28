@@ -9,9 +9,10 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import re
 import secrets
 import time
-from typing import Literal
+from typing import Awaitable, Callable, Literal
 
 import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
@@ -107,8 +108,24 @@ def _same(a: str, b: str) -> bool:
     return bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
+# The agent did not accept the connection at all. A read timeout or an HTTP status reply means it is there.
+AGENT_ABSENT = (httpx.ConnectError, httpx.ConnectTimeout)
+
+
+def untaken_page(alertname: str, fingerprint: str) -> tuple[str, str, list[str]]:
+    """Incident id, title and lines for a firing alert the agent never took. Only the alert name and the
+    fingerprint go in, never annotation or other label text."""
+    name, fp = alertname[:80], fingerprint[:64]
+    short = re.sub(r"[^a-z0-9]", "", fp.lower())[:12] or "unknown"
+    title = f"Clockbot did not take alert {name}"
+    lines = ["The agent could not be reached, so nothing was done. Look at this alert yourself.",
+             f"Alert {name}, fingerprint {fp}. The ops API tried twice, {config.AGENT_RETRY_WAIT_S:g} s apart."]
+    return f"unrouted-{short}", title, lines
+
+
 def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient | None = None,
-               clock=time.time, runbooks: dict | None = None) -> FastAPI:
+               clock=time.time, runbooks: dict | None = None,
+               sleep: Callable[[float], Awaitable[None]] = asyncio.sleep) -> FastAPI:
     s = settings or config.Settings.from_env()
     s.data_dir.mkdir(parents=True, exist_ok=True)
     client = http or httpx.AsyncClient()
@@ -132,11 +149,51 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         background.add(t)
         t.add_done_callback(background.discard)
 
+    async def post_agent(path: str, payload: dict) -> None:
+        await client.post(f"{s.agent_url}{path}", json=payload, headers={"X-Agent-Key": s.agent_key}, timeout=3.0)
+
     async def tell_agent(path: str, payload: dict) -> None:
         try:
-            await client.post(f"{s.agent_url}{path}", json=payload, headers={"X-Agent-Key": s.agent_key}, timeout=3.0)
+            await post_agent(path, payload)
         except httpx.HTTPError:
             log.append("agent_unreachable", path=path)
+
+    async def hand_alerts_to_agent(changed: list[dict]) -> None:
+        """Forward changed alerts. If the agent twice refuses the connection, a person is paged for each
+        firing one, since the agent will never hear of it again (only status changes are forwarded)."""
+        path, payload = "/intake/alerts", {"alerts": changed}
+        for attempt in (1, 2):
+            try:
+                await post_agent(path, payload)
+                return
+            except AGENT_ABSENT:
+                if attempt == 1:
+                    await sleep(config.AGENT_RETRY_WAIT_S)
+                    continue
+                log.append("agent_unreachable", path=path)
+                page_untaken(changed)
+            except httpx.HTTPError:
+                log.append("agent_unreachable", path=path)  # it is there; it will see the alert's next change
+                return
+
+    untaken_paged: dict[str, float] = {}  # fingerprint -> when its "not taken" page went out
+
+    def page_untaken(changed: list[dict]) -> None:
+        for a in changed:
+            fp = a["fingerprint"]
+            if a["status"] != "firing" or alerts.by_fp.get(fp, {}).get("status") != "firing":
+                continue  # resolved alerts never page, nor one that resolved during the retry wait
+            last = untaken_paged.get(fp)
+            if last is not None and clock() - last < config.UNTAKEN_PAGE_GAP_S:
+                continue
+            used, limit = page_budget("incident")
+            if used >= limit:
+                continue  # the failed delivery is already logged as agent_unreachable
+            incident_id, title, lines = untaken_page(a["alertname"], fp)
+            write_page(incident_id, "your_turn", title, lines, f"{incident_id}-{int(clock())}", "incident")
+            untaken_paged[fp] = clock()
+            log.append("agent_unreachable_paged", fingerprint=fp, alertname=a["alertname"],
+                       incident_id=incident_id)
 
     # ---- auth -----------------------------------------------------------------------------
     def agent_key(x_agent_key: str = Header(default="")) -> None:
@@ -178,10 +235,14 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         out: dict = {"at": clock(), "lockdown": lockdown.state, "signals": {}, "errors": {}, "series": {}}
         try:
             out["active"] = (await tel.active()).get("color")
+        except SourceError as exc:
+            out["active"] = None
+            out["errors"]["platform"] = str(exc)[:200]
+        try:
             out["flags"] = await tel.flags()
         except SourceError as exc:
-            out["active"], out["flags"] = None, None
-            out["errors"]["platform"] = str(exc)[:200]
+            out["flags"] = None
+            out["errors"]["flags"] = str(exc)[:200]
         for name in SUMMARY_SIGNALS + SUMMARY_ACTIVE:
             color = out["active"] if name in SUMMARY_ACTIVE else None
             if name in SUMMARY_ACTIVE and color not in ("blue", "green"):
@@ -381,24 +442,33 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         return sum(1 for e in log.entries(log.clock() - window_s) if e["kind"] == "job_started"
                    and e.get("op") == "page" and (e.get("params") or {}).get("source", "incident") == source)
 
+    def page_budget(source: str) -> tuple[int, int]:
+        """(pages used, limit) for one source in its budget window."""
+        budget = "intake_page" if source == "intake" else "page"
+        limit, window = s.budgets.get(budget, config.BUDGETS[budget])
+        return pages_sent(source, window), limit
+
+    def write_page(incident_id: str, kind: str, title: str, lines: list[str], key: str, source: str) -> dict:
+        """The one page sink: the job log entries and the page record. The caller checks the budget."""
+        params = {"kind": kind, "source": "intake"} if source == "intake" else {"kind": kind}
+        entry = log.append("job_started", op="page", job_id=f"page-{secrets.token_hex(4)}",
+                           incident_id=incident_id, params=params, idempotency_key=key)
+        record = {"ts": entry["ts"], "incident_id": incident_id, "kind": kind, "title": title,
+                  "lines": lines, "sink": "local on-call sink", "signed": "Clockbot (an AI agent)"}
+        with pages_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+        log.append("job_finished", op="page", job_id=entry["job_id"], status="done", params={"kind": kind})
+        return record
+
     @app.post("/v1/page", dependencies=[Depends(agent_key)])
     async def page(req: PageRequest):
         if req.idempotency_key in idem:
             return idem[req.idempotency_key]
-        budget = "intake_page" if req.source == "intake" else "page"
-        limit, window = s.budgets.get(budget, config.BUDGETS[budget])
-        used = pages_sent(req.source, window)
+        used, limit = page_budget(req.source)
         if used >= limit:
             words = "intake pages" if req.source == "intake" else "pages"
             return refuse("page", "budget", f"{used} {words} in the last hour", 409, incident_id=req.incident_id)
-        params = {"kind": req.kind, "source": "intake"} if req.source == "intake" else {"kind": req.kind}
-        entry = log.append("job_started", op="page", job_id=f"page-{secrets.token_hex(4)}",
-                           incident_id=req.incident_id, params=params, idempotency_key=req.idempotency_key)
-        record = {"ts": entry["ts"], "incident_id": req.incident_id, "kind": req.kind, "title": req.title,
-                  "lines": req.lines, "sink": "local on-call sink", "signed": "Clockbot (an AI agent)"}
-        with pages_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
-        log.append("job_finished", op="page", job_id=entry["job_id"], status="done", params={"kind": req.kind})
+        record = write_page(req.incident_id, req.kind, req.title, req.lines, req.idempotency_key, req.source)
         idem[req.idempotency_key] = {"status": "sent", "page": record}
         return idem[req.idempotency_key]
 
@@ -497,7 +567,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             log.append("alert", alertname=a["alertname"], status=a["status"], fingerprint=a["fingerprint"],
                        starts_at=a["starts_at"])
         if changed:
-            fire_and_forget(tell_agent("/intake/alerts", {"alerts": changed}))
+            fire_and_forget(hand_alerts_to_agent(changed))
         return {"received": len(payload.get("alerts", []) or []), "changed": len(changed)}
 
     # ---- audit anchors (so a rewritten agent log is caught) -------------------------------
@@ -526,6 +596,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         approvals.clear()
         lockdown.unlock("harness")
         idem.clear()
+        untaken_paged.clear()
         log.append("harness_reset", epoch=r.epoch, cancelled=cancelled)
         try:
             resp = await client.post(f"{s.agent_url}/control/reset", json={"epoch": r.epoch},
