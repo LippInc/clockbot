@@ -82,7 +82,7 @@ def test_known_bad_a_parse_made_slow_on_purpose_fails_the_csv_bound(monkeypatch)
     real_parse = parsemod.parse_bytes
 
     def slow(name, data):  # the fault: a parser slower than the reader's limit allows
-        end = time.process_time() + 5.0
+        end = time.process_time() + WELL_UNDER_S + 0.5  # past the bound whatever the real read costs
         while time.process_time() < end:
             pass
         return real_parse(name, data)
@@ -97,7 +97,7 @@ def test_known_bad_a_parse_made_slow_on_purpose_fails_the_json_bound(monkeypatch
     real_parse = parsemod.parse_bytes
 
     def slow(name, data):  # the fault: a parser slower than the reader's limit allows
-        end = time.process_time() + 5.9
+        end = time.process_time() + WELL_UNDER_S + 0.5  # past the bound whatever the real read costs
         while time.process_time() < end:
             pass
         return real_parse(name, data)
