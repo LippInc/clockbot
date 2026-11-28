@@ -1317,7 +1317,7 @@ async def test_wait_healthy_fails_at_its_limit_and_names_it(env):
         with pytest.raises(StepFailed, match=r"does not answer healthy 60 s after the restart.*503") as e:
             await steps[2].fn(CancelToken())
     assert "SECRETVALUE" not in str(e.value) and "127.0.0.1" not in str(e.value)
-    assert srv.hits == 61
+    assert srv.hits == 60, "a probe needs time left: the ones at 0 s to 59 s; none at 60 s"
 
 
 async def test_wait_healthy_honours_the_cancel_token_at_least_once_a_second(env):
@@ -1396,3 +1396,143 @@ async def test_wait_healthy_never_probes_after_a_kill_and_stops_after_a_probe_th
         with pytest.raises(Cancelled):
             await steps[2].fn(token)
     assert env.clock.sleeps == [], "no sleep and no second probe after the kill"
+
+
+# ======================================================================================================================
+# Round 5: z24 (a reset counter), L3 (wait_healthy's limit is the true bound), z22 (the oom latch)
+# ======================================================================================================================
+async def test_a_count_that_fell_is_a_reset_and_the_crash_restarts_after_it_are_counted(env):
+    """M1 / A2: count 5, then a deliberate restart (count to 0) and 3 crash restarts before the next reading."""
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 5
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+    env.clock.t += 20
+    _bump(env, c, 3)
+    assert (await env.driver.state(env.web))["starts_10m"] == 3, "3 < 5 is a reset: the 3 are fresh restarts, never subtracted"
+    env.clock.t += 20
+    _bump(env, c, 4)
+    assert (await env.driver.state(env.web))["starts_10m"] == 4
+
+
+async def test_a_reading_with_no_count_keeps_the_last_count(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 5
+    await env.driver.state(env.web)
+    env.clock.t += 10
+    c["restart_count"] = None
+    assert (await env.driver.state(env.web)).get("starts_10m") == 0
+    env.clock.t += 10
+    _bump(env, c, 8)
+    assert (await env.driver.state(env.web))["starts_10m"] == 3, "8 against the 5 seen before the gap"
+
+
+async def test_clockbots_own_restart_resets_the_remembered_count_so_the_crash_restarts_after_it_count(env):
+    """A3: old count 2, Clockbot restarts (Docker resets to 0), 2 crash restarts: 2 == 2 would read 0 without this."""
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 2
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+    await run_steps(env.driver.steps("restart", "notes-web-1", {}))
+    assert c["restart_count"] == 0
+    env.clock.t += 10
+    _bump(env, c, 2)
+    assert (await env.driver.state(env.web))["starts_10m"] == 2
+
+
+async def test_clockbots_own_restart_on_a_high_old_count_then_three_crash_restarts_reads_three(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 5
+    await env.driver.state(env.web)
+    await run_steps(env.driver.steps("restart", "notes-web-1", {}))
+    env.clock.t += 10
+    _bump(env, c, 3)
+    assert (await env.driver.state(env.web))["starts_10m"] == 3
+
+
+async def test_a_restart_the_proxy_refused_does_not_touch_the_remembered_count(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 2
+    await env.driver.state(env.web)
+    env.docker.restart_status = 403
+    with pytest.raises(StepFailed):
+        await env.driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+    env.clock.t += 10
+    _bump(env, c, 2)                                                  # the container was never restarted: no new restarts
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+# ---- L3 ------------------------------------------------------------------------------------------------------------
+async def test_a_health_probe_started_near_the_end_gets_only_the_time_that_is_left(env, monkeypatch):
+    monkeypatch.setattr(docker_mod, "HEALTHY_WAIT_S", 4)
+    env.docker.add("notes-web-1")
+    orig = env.docker.handler
+    timeouts, probes = [], []
+
+    async def probe(request):
+        if request.url.host != "127.0.0.1":
+            return orig(request)
+        timeouts.append(request.extensions["timeout"]["read"])
+        probes.append(1)
+        if len(probes) == 1:
+            env.clock.t += 2.6                       # the first probe takes 2.6 s of the 4; after the 1 s pause 0.4 s are left
+            return httpx.Response(503)
+        try:
+            await asyncio.sleep(3)                   # the second hangs
+        finally:
+            env.clock.t += 0.4                       # and the wall time it was given passes
+        return httpx.Response(200)
+
+    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(probe))
+    steps = env.driver.steps("restart", "notes-web-1", {}, health="http://127.0.0.1:9/healthz")
+    await steps[0].fn(CancelToken())
+    await steps[1].fn(CancelToken())
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    with pytest.raises(StepFailed, match="does not answer healthy 4 s after the restart"):
+        await steps[2].fn(CancelToken())
+    assert loop.time() - t0 < 1.5, "the hanging probe ran past the time that was left"
+    assert len(timeouts) == 2 and timeouts[0] == 4.0 and 0.3 <= timeouts[1] <= 0.5, timeouts
+
+
+# ---- z22 -----------------------------------------------------------------------------------------------------------
+async def test_oom_stays_one_for_600_s_from_the_start_that_followed_an_oom_killed_exit(env):
+    c = env.docker.add("notes-web-1", running=False, OOMKilled=True)
+    assert (await env.driver.state(env.web))["oom"] == 1                       # exited by the OOM killer
+    env.clock.t += 30
+    c["state"].update(Running=True, Status="running", OOMKilled=False, StartedAt=iso(env.clock.t - 30))
+    assert (await env.driver.state(env.web))["oom"] == 1, "restarted 30 s ago: the latch holds"
+    env.clock.t += 569                                                         # 599 s after that start
+    assert (await env.driver.state(env.web))["oom"] == 1
+    env.clock.t += 2                                                           # 601 s after it
+    assert (await env.driver.state(env.web))["oom"] == 0
+
+
+async def test_oom_with_the_flag_still_set_while_running_latches_from_that_start(env):
+    c = env.docker.add("notes-web-1", started_ago=30, OOMKilled=True)
+    assert (await env.driver.state(env.web))["oom"] == 1
+    c["state"]["OOMKilled"] = False
+    env.clock.t += 500
+    assert (await env.driver.state(env.web))["oom"] == 1                       # 530 s after the start
+    env.clock.t += 100
+    assert (await env.driver.state(env.web))["oom"] == 0
+
+
+async def test_a_container_that_was_never_oom_killed_reads_oom_zero_after_restarts(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    assert (await env.driver.state(env.web))["oom"] == 0
+    c["state"]["StartedAt"] = iso(env.clock.t - 5)
+    assert (await env.driver.state(env.web))["oom"] == 0
+
+
+async def test_a_second_oom_kill_extends_the_latch_from_its_own_start(env):
+    c = env.docker.add("notes-web-1", running=False, OOMKilled=True)
+    await env.driver.state(env.web)
+    env.clock.t += 10
+    c["state"].update(Running=True, Status="running", OOMKilled=False, StartedAt=iso(env.clock.t - 1))
+    await env.driver.state(env.web)
+    env.clock.t += 400
+    c["state"].update(Running=False, Status="exited", OOMKilled=True)
+    assert (await env.driver.state(env.web))["oom"] == 1
+    env.clock.t += 5
+    c["state"].update(Running=True, Status="running", OOMKilled=False, StartedAt=iso(env.clock.t - 1))
+    env.clock.t += 590                                                         # 595 s after the second start, 995 after the first
+    assert (await env.driver.state(env.web))["oom"] == 1

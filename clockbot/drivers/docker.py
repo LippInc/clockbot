@@ -83,6 +83,9 @@ class TotalTimeout(httpx.TimeoutException):
 class _History:
     cid: str | None = None
     restart_count: int | None = None
+    oom_pending: bool = False         # an OOMKilled exit was seen and the start that follows it has not been
+    oom_started_raw: str | None = None
+    oom_until: float = 0.0            # `oom` stays 1 until then (z22): 600 s from the start that followed an OOMKilled exit
     first_seen: float = 0.0           # when the driver first saw this container id
     unknown: bool = False             # first seen with restarts behind it and a start inside the window: the count is not known yet
     events: deque = field(default_factory=deque)
@@ -96,6 +99,7 @@ class DockerDriver:
         self.http = http if http is not None else httpx.AsyncClient()
         self.clock = clock if clock is not None else SystemClock()
         self._history: dict[tuple[str, str], _History] = {}
+        self._key_of: dict[str, tuple[str, str]] = {}      # container name -> its service's history, for the restart step
 
     # ---- the wire ---------------------------------------------------------------------------------------------
     async def _send(self, method: str, path: str, params: dict | None, timeout: float) -> httpx.Response:
@@ -179,10 +183,12 @@ class DockerDriver:
         out: dict = {}
         if isinstance(st.get("Running"), bool):
             out["running"] = int(st["Running"])
-        if isinstance(st.get("OOMKilled"), bool):
-            out["oom"] = int(st["OOMKilled"])
         started_raw = st.get("StartedAt")
         started = parse_docker_time(started_raw)
+        self._key_of[name] = (project, svc)
+        oom = self._oom(project, svc, st, started_raw, started)
+        if oom is not None:
+            out["oom"] = oom
         if started is not None:
             out["last_change_at"] = int(started)
         count = info.get("RestartCount")
@@ -198,6 +204,25 @@ class DockerDriver:
             out["memory_ratio"] = ratio
         return out
 
+    def _oom(self, project: str, svc: str, st: dict, started_raw: Any, started: float | None) -> int | None:
+        """`oom` is 1 while Docker says OOMKilled and stays 1 for 600 s from the start that followed that exit (z22: a
+        latch, like k8s and systemd keep it), because Docker clears its flag on the next start. None: not readable."""
+        now = self.clock.now()
+        h = self._history.setdefault((project, svc), _History())
+        flag = st.get("OOMKilled")
+        if flag is True:
+            if st.get("Running") is True and started is not None:
+                h.oom_until = max(h.oom_until, started + STARTS_WINDOW_S)   # flag still set on a running container: its own start
+                h.oom_pending = False
+            else:
+                h.oom_pending, h.oom_started_raw = True, started_raw       # exited by the OOM killer: wait for the next start
+        elif h.oom_pending and st.get("Running") is True and started is not None and started_raw != h.oom_started_raw:
+            h.oom_until = max(h.oom_until, started + STARTS_WINDOW_S)
+            h.oom_pending = False
+        if flag is True or now < h.oom_until:
+            return 1
+        return int(flag) if isinstance(flag, bool) else None
+
     def _starts(self, project: str, svc: str, cid: str, count: int | None, started: float | None) -> int | None:
         """Restarts the platform made after an exit in the last 10 minutes (contract z15), or None when that is not known
         (never a guess).
@@ -210,7 +235,12 @@ class DockerDriver:
         may be a crash loop the driver did not watch, so the count is None until the driver has watched the service for the
         whole window or the latest start is older than the window. A recreated container does not end that; one that is
         itself unseen at first sight restarts the watch (its own unseen restarts lie in the window before now), a clean one
-        keeps the old deadline."""
+        keeps the old deadline.
+
+        A count lower than the last one seen is a reset (any deliberate restart resets Docker's counter): the new count is
+        added as fresh restarts, never subtracted. A reading with no count keeps the last one. The driver's own restart step
+        sets the remembered count to 0 (`_restarted`). One case is not seen: an operator's restart after which the count
+        climbs back to or past the old value between two readings."""
         now = self.clock.now()
         h = self._history.setdefault((project, svc), _History())
         inside = started is not None and now - started <= STARTS_WINDOW_S
@@ -222,7 +252,10 @@ class DockerDriver:
             h.unknown = h.unknown or unseen
         elif count is not None and h.restart_count is not None and count > h.restart_count:
             h.events.extend([now] * (count - h.restart_count))
-        h.restart_count = count
+        elif count is not None and h.restart_count is not None and count < h.restart_count:
+            h.events.extend([now] * count)   # a reset (a deliberate restart), then `count` restarts by the policy: never subtracted
+        if count is not None:                # a reading with no count keeps the last one
+            h.restart_count = count
         while h.events and h.events[0] < now - STARTS_WINDOW_S:
             h.events.popleft()
         if h.unknown and (now - h.first_seen >= STARTS_WINDOW_S or (started is not None and not inside)):
@@ -277,16 +310,17 @@ class DockerDriver:
                                 "for the container only, so fix `health` on the service")
         return parts
 
-    async def _healthy(self, url: str) -> tuple[bool, str]:
-        """One health probe, limited as a whole to HEALTH_REQUEST_TIMEOUT_S. The answer never names the address (it may
-        carry a token in its query)."""
+    async def _healthy(self, url: str, limit: float = HEALTH_REQUEST_TIMEOUT_S) -> tuple[bool, str]:
+        """One health probe, limited as a whole to `limit` seconds (at most HEALTH_REQUEST_TIMEOUT_S). The answer never
+        names the address (it may carry a token in its query)."""
+        limit = min(limit, HEALTH_REQUEST_TIMEOUT_S)
         parts = self._health_target(url)
         try:
             if parts.scheme == "tcp":
-                _, writer = await asyncio.wait_for(asyncio.open_connection(parts.hostname, parts.port), HEALTH_REQUEST_TIMEOUT_S)
+                _, writer = await asyncio.wait_for(asyncio.open_connection(parts.hostname, parts.port), limit)
                 writer.close()
                 return True, "a tcp connection was accepted"
-            r = await asyncio.wait_for(self.http.get(url, timeout=HEALTH_REQUEST_TIMEOUT_S), HEALTH_REQUEST_TIMEOUT_S)
+            r = await asyncio.wait_for(self.http.get(url, timeout=limit), limit)
         except asyncio.TimeoutError:
             return False, "health probe failed (TotalTimeout)"
         except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError) as exc:
@@ -309,6 +343,7 @@ class DockerDriver:
                 raise StepFailed(f"restart of {name}: {type(exc).__name__} ({get_call}, {post_call})") from exc
             if r.status_code != 204:
                 raise StepFailed(f"restart of {name} refused: status {r.status_code} ({get_call}, {post_call})")
+            self._restarted(name)
             return {"container": name, "previous_started_at": box["before"], "calls": [get_call, post_call]}
 
         async def wait_running(token: CancelToken) -> dict:
@@ -335,22 +370,30 @@ class DockerDriver:
         async def wait_healthy(token: CancelToken) -> dict:
             sleep = getattr(token, "sleep", None) or self.clock.sleep
             t0 = self.clock.now()
+            how = "no probe was made"
             while True:
                 token.check()
-                ok, how = await self._healthy(health)
+                left = HEALTHY_WAIT_S - (self.clock.now() - t0)
+                if left <= 0:
+                    raise StepFailed(f"{name} does not answer healthy {HEALTHY_WAIT_S} s after the restart ({how})")
+                ok, how = await self._healthy(health, left)   # a probe gets only the time that is left: the limit is the true end
                 token.check()
                 now = self.clock.now()
                 if ok:
                     return {"container": name, "healthy_after_s": round(now - t0, 1), "limit_s": HEALTHY_WAIT_S, "how": how}
-                if now - t0 >= HEALTHY_WAIT_S:
-                    raise StepFailed(f"{name} does not answer healthy {HEALTHY_WAIT_S} s after the restart ({how})")
-                await sleep(RESTART_POLL_S)
+                await sleep(max(0.0, min(RESTART_POLL_S, HEALTHY_WAIT_S - (now - t0))))
 
         out = [DriverStep("restart", restart, longest_wait_s=RESTART_HTTP_TIMEOUT_S),
                DriverStep("wait_running", wait_running, longest_wait_s=READ_TIMEOUT_S)]
         if health is not None:
             out.append(DriverStep("wait_healthy", wait_healthy, longest_wait_s=HEALTH_REQUEST_TIMEOUT_S))
         return out
+
+    def _restarted(self, name: str) -> None:
+        """Clockbot's own restart reset Docker's RestartCount: remember 0, so the crash restarts after it count from 0."""
+        key = self._key_of.get(name)
+        if key is not None and key in self._history and self._history[key].restart_count is not None:
+            self._history[key].restart_count = 0
 
     async def _inspect_state(self, name: str) -> dict:
         call = f"GET /containers/{name}/json"
