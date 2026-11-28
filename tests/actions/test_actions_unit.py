@@ -1113,7 +1113,10 @@ async def test_a_32_character_token_is_redacted_in_all_its_forms(tmp_path, monke
 
 
 # 6. a token cancelled just before the spawn: the job record is still whole
-async def test_a_token_cancelled_before_the_spawn_leaves_a_well_formed_cancelled_job(tmp_path):
+async def test_a_token_cancelled_before_the_spawn_leaves_a_well_formed_cancelled_job(tmp_path, monkeypatch):
+    from clockbot.actions import run as run_module
+    spawned: list = []
+    monkeypatch.setattr(run_module._group, "spawn", lambda *a, **k: spawned.append(a) or pytest.fail("spawned"))
     marker = tmp_path / "ran.txt"
     t = make(tmp_path, {"argv": argv_for(tmp_path, f"open({str(marker)!r}, 'w').write('x')\n")})
     (real,) = ActionRunner().steps("run_action", t, {})
@@ -1128,7 +1131,7 @@ async def test_a_token_cancelled_before_the_spawn_leaves_a_well_formed_cancelled
     assert set(rec) >= {"job_id", "op", "params", "status", "steps", "pending", "result"}
     assert rec["status"] == "cancelled" and rec["steps"] == [] and rec["pending"] == [real.name, "never"]
     assert rec["job_id"] == "j1" and rec["op"] == "act" and rec["params"] == {"p": "q"} and "error" not in rec
-    assert not marker.exists() and not pumps()
+    assert not spawned and not marker.exists() and not pumps()  # nothing was started
     assert jr.current is None  # the job is finished, not left "running"
     log = "".join(p.read_text(errors="replace") for p in (tmp_path / "data").rglob("*") if p.is_file())
     assert '"status": "cancelled"' in log and "job_finished" in log
