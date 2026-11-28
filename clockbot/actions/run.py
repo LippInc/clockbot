@@ -98,6 +98,15 @@ _CONFIRM_FIELDS = ("reading", "op", "value", "within_s")
 _MISSING = object()
 
 
+def _is_async(reader) -> bool:
+    """True for an `async def` function, a bound method or partial of one, and an object whose `__call__` is one."""
+    return inspect.iscoroutinefunction(reader) or inspect.iscoroutinefunction(getattr(reader, "__call__", None))
+
+
+def _name_of(reader) -> str:
+    return getattr(reader, "__name__", None) or type(reader).__name__
+
+
 class _ReaderBroken(Exception):
     """The confirm reader broke its contract, or cancelled itself; `.why` is the machine word."""
 
@@ -327,6 +336,9 @@ class ActionRunner:
             fields[name] = got
         if self.reader is None:
             raise ActionRefused([f"action {aid} has a confirm, but this runner was given no reader to check it with"])
+        if not _is_async(self.reader):  # inspected, never called: a sync body would run on the event loop
+            raise ActionRefused([f"action {aid}: reader_contract: the reader {_name_of(self.reader)} is not an async "
+                                 "function (it must be `async def reader(name)` returning a number or None)"])
         if not isinstance(fields["reading"], str) or not fields["reading"]:
             raise ActionRefused([f"action {aid} has a confirm whose `reading` is not a name"])
         if fields["op"] not in _OPS:
@@ -343,17 +355,11 @@ class ActionRunner:
     async def _read_once(self, reading: str, token: CancelToken, room_s: float) -> float | None:
         """One read through the reader, watched like an HTTP call: a kill drops it within CONFIRM_STOP_S, a reader
         that never answers is cut at `room_s`. Anything but a finite number (None, an error, a bool) is None."""
-        name = getattr(self.reader, "__name__", None) or type(self.reader).__name__
+        name = _name_of(self.reader)
 
         async def go():
             async with asyncio.timeout(max(room_s, 0.001)):
-                got = self.reader(reading)
-                if not inspect.isawaitable(got):  # a sync reader would block the loop and cannot be dropped on a kill
-                    if inspect.iscoroutine(got):
-                        got.close()
-                    raise _ReaderBroken("reader_contract", f"the reader {name} is not async: calling it did not give "
-                                                           "something to await (it must be `async def reader(name)`)")
-                return await got
+                return await self.reader(reading)  # `steps()` has already refused anything that is not async
 
         task = asyncio.ensure_future(go())
         task.add_done_callback(lambda t: t.cancelled() or t.exception())  # a call left behind never logs "unretrieved"
@@ -401,6 +407,20 @@ class ActionRunner:
                 return info
             await token.sleep(min(self.confirm_poll_s, end - now))
 
+    def _interrupted(self, aid: str, exc: BaseException, token: CancelToken, result: dict, started: float,
+                     where: str) -> None:
+        """The step was interrupted after its call answered or its command exited (confirm poll, wind-down). Never
+        returns. A kill (the token is set, or a Cancelled) raises `Cancelled(text, result)`: the answer is not thrown
+        away. Anything else that cancelled the task (an outer timeout, a shutdown) is not a kill: the original
+        CancelledError goes on, so asyncio's own timeouts keep working, with the result attached as `.result`."""
+        result["duration_s"] = round(self.clock() - started, 3)
+        if isinstance(exc, Cancelled) or token.cancelled:
+            result["outcome"] = "cancelled_after_call"
+            raise Cancelled(f"{aid}: killed {where}, and the step's result is attached", result) from None
+        result["outcome"] = "interrupted_after_call"
+        exc.result = result
+        raise exc
+
     async def _finish_confirm(self, aid: str, result: dict, c: _Confirm, token: CancelToken, step_end: float,
                               started: float, what: str, timeout_s: float) -> dict:
         """The poll after a call that answered (2xx) or a command that exited 0. Returns the result when the reading
@@ -410,14 +430,12 @@ class ActionRunner:
         result["confirm"] = info
         try:
             await self._confirm(c, token, step_end, info)
-        except (Cancelled, asyncio.CancelledError):
-            # JobRunner.kill() cancels the token and the task together, so a CancelledError is the usual form
-            result.update(outcome="cancelled_after_call", duration_s=round(self.clock() - started, 3))
-            raise Cancelled(f"{aid}: killed while waiting for {c.reading} to read {c.op} {c.value:g}; {what}, and "
-                            "the step's result is attached", result) from None
+        except (Cancelled, asyncio.CancelledError) as exc:
+            self._interrupted(aid, exc, token, result, started,
+                              f"while waiting for {c.reading} to read {c.op} {c.value:g}; {what}")
         except _ReaderBroken as exc:
-            result.update(outcome="failed", why=exc.why, reader=getattr(self.reader, "__name__", None)
-                          or type(self.reader).__name__, duration_s=round(self.clock() - started, 3))
+            result.update(outcome="failed", why=exc.why, reader=_name_of(self.reader),
+                          duration_s=round(self.clock() - started, 3))
             raise ActionFailed(f"{aid}: {exc.why}: {exc.detail}", result) from None
         result["duration_s"] = round(self.clock() - started, 3)
         if info["met"]:
@@ -468,6 +486,7 @@ class ActionRunner:
         pump = _Pump(group.proc.stdout)
         pump.start()
         timed_out = False
+        interrupted: BaseException | None = None
         try:
             while group.proc.poll() is None:
                 if time.monotonic() >= deadline:
@@ -479,9 +498,12 @@ class ActionRunner:
             end = time.monotonic() + 1.0
             while pump.is_alive() and time.monotonic() < end:
                 await asyncio.sleep(_POLL_S)
-        except BaseException:  # a kill (Cancelled, CancelledError) or anything else: the group must not outlive us
+        except BaseException as exc:  # a kill (Cancelled, CancelledError) or anything else: the group must not outlive us
+            answered = not timed_out and group.proc.poll() is not None  # the command had already exited by itself
             await self._stop_shielded(group)
-            raise
+            if not (answered and isinstance(exc, (Cancelled, asyncio.CancelledError))):
+                raise
+            interrupted = exc  # the wind-down was interrupted: the command did run; the result is built below
         finally:
             pump.done.set()  # a reader still waiting on a pipe that a member outside the group holds gives up now
             group.close()
@@ -493,6 +515,9 @@ class ActionRunner:
         outcome = "timeout" if timed_out else ("ok" if code == 0 else "failed")
         result.update(outcome=outcome, exit_code=code, duration_s=round(self.clock() - started, 3),
                       output=output, truncated=truncated, trust="UNTRUSTED")
+        if interrupted is not None:
+            self._interrupted(aid, interrupted, token, result, started,
+                              f"while stopping what the command left behind (it had exited with code {code})")
         if outcome == "ok":
             if confirm is not None:  # the group is gone; the poll is the rest of this step, inside its limit
                 return await self._finish_confirm(aid, result, confirm, token, deadline, started,

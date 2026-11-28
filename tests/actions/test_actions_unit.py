@@ -1551,9 +1551,8 @@ async def bool_reader(reading):
     return True
 
 
-@pytest.mark.parametrize("reader", [SyncReader(), not_a_number_reader, reading_object_reader, bool_reader,
-                                    lambda reading: 1],
-                         ids=["sync-callable", "string", "reading-object", "bool", "sync-lambda"])
+@pytest.mark.parametrize("reader", [not_a_number_reader, reading_object_reader, bool_reader],
+                         ids=["string", "reading-object", "bool"])  # (a sync reader is refused earlier: round F)
 async def test_a_reader_that_breaks_its_contract_fails_with_reader_contract_naming_the_reader(tmp_path, reader):
     t = http_confirm_target(tmp_path, reading="web.up", within_s=5)
     t0 = time.monotonic()
@@ -1562,8 +1561,7 @@ async def test_a_reader_that_breaks_its_contract_fails_with_reader_contract_nami
     msg, r = str(e.value), e.value.result
     assert "reader_contract" in msg and r["why"] == "reader_contract" and r["outcome"] == "failed" and r["status"] == 200
     assert "never read" not in msg  # not blamed on the reading
-    assert r["reader"] in msg and r["reader"] in ("SyncReader", "not_a_number_reader", "reading_object_reader", "bool_reader",
-                                                  "<lambda>")
+    assert r["reader"] in msg and r["reader"] in ("not_a_number_reader", "reading_object_reader", "bool_reader")
     assert time.monotonic() - t0 < 2.0  # fails on the first read, does not wait out the window
     assert "web.up" not in msg or "reader" in msg
 
@@ -1640,3 +1638,146 @@ def test_a_confirm_given_as_a_mapping_works_like_an_object(tmp_path):
     t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
     as_dict = ActionTarget("act", t.action.model_copy(update={"confirm": {"reading": "web.up", "op": "==", "value": 1, "within_s": 2}}))
     assert ActionRunner(reader=FakeReader([1])).steps("run_action", as_dict, {})
+
+
+# ======================================================================================================================
+# Round F: MED-E1 a kill in the wind-down after the command exited, LOW-E1 a cancel that is not a kill, LOW-E2 sync readers
+# ======================================================================================================================
+LEAVER_TERM_PROOF = ("import subprocess, sys\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
+                     "print('flipped')\n")  # exits 0 at once and leaves a member that ignores TERM
+
+
+def leaver_target(tmp_path: Path) -> tuple[ActionTarget, Path]:
+    beat = tmp_path / "beat.txt"
+    child = script(tmp_path, "heartbeat.py", HEARTBEAT)
+    t = make(tmp_path, {"argv": argv_for(tmp_path, LEAVER_TERM_PROOF, child, str(beat), name="leaver2.py")})
+    return t, beat
+
+
+# MED-E1
+async def test_a_job_runner_kill_in_the_wind_down_after_exit_zero_carries_the_commands_result(tmp_path):
+    t, beat = leaver_target(tmp_path)
+    (step,) = ActionRunner().steps("run_action", t, {})
+    rec = Recorder(step)
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    from clockbot.opsapi.jobs import Step
+    task = jr.start("j1", "act", {}, [Step(step.name, rec.fn)])
+    await wait_for(lambda: lines(beat) >= 3)  # the leader has exited 0; the runner is in its TERM grace for the member
+    await jr.kill()
+    assert task.done() and jr.results["j1"]["status"] == "cancelled"
+    assert isinstance(rec.exc, Cancelled), type(rec.exc).__name__  # not a bare CancelledError that drops the answer
+    r = rec.exc.result
+    assert r is not None and r["exit_code"] == 0 and r["outcome"] == "cancelled_after_call"
+    assert r["output"].strip() == "flipped" and r["action"] == "act" and r["trust"] == "UNTRUSTED"
+    await assert_flat(beat)  # the member was still stopped
+
+
+async def test_a_token_kill_by_itself_in_the_wind_down_also_carries_the_result(tmp_path):
+    t, beat = leaver_target(tmp_path)
+    (step,) = ActionRunner().steps("run_action", t, {})
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))
+    await wait_for(lambda: lines(beat) >= 3)
+    token.cancel()
+    try:
+        res = await task  # the wind-down does not look at the token: it may finish and report the command as ok
+        assert res["outcome"] == "ok" and res["exit_code"] == 0
+    except Cancelled as e:
+        assert e.result["exit_code"] == 0 and e.result["outcome"] == "cancelled_after_call"
+    await assert_flat(beat)
+
+
+async def test_a_kill_while_the_command_still_runs_has_nothing_to_record(tmp_path):
+    t, beat = tree_target(tmp_path)  # the leader is still running: no answer yet
+    (step,) = ActionRunner().steps("run_action", t, {})
+    rec = Recorder(step)
+    token = CancelToken()
+    task = asyncio.create_task(rec.fn(token))
+    await wait_for(lambda: lines(beat) >= 3)
+    token.cancel()
+    with pytest.raises(Cancelled) as e:
+        await task
+    assert e.value.result is None
+    await assert_flat(beat)
+
+
+# LOW-E1: a cancel that is not a kill stays a cancel (asyncio's timeouts and shutdown keep working)
+async def test_an_outer_timeout_during_the_confirm_poll_is_a_timeout_error_not_a_kill(tmp_path):
+    t = http_confirm_target(tmp_path, within_s=30)
+    (step,) = ActionRunner(http=ok_client(), reader=FakeReader([0]), confirm_poll_s=0.1).steps("run_action", t, {})
+    token = CancelToken()  # never set
+    with pytest.raises(TimeoutError):
+        async with asyncio.timeout(0.6):
+            await step.fn(token)
+    assert not token.cancelled
+
+
+async def test_a_bare_task_cancel_during_the_confirm_poll_stays_a_cancelled_task_with_the_result_attached(tmp_path):
+    reader = FakeReader([0])
+    t = http_confirm_target(tmp_path, within_s=30)
+    (step,) = ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.1).steps("run_action", t, {})
+    rec = Recorder(step)
+    task = asyncio.create_task(rec.fn(CancelToken()))  # the token is never set: no kill was asked
+    await wait_for(lambda: len(reader.calls) >= 2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert task.cancelled()
+    assert not isinstance(rec.exc, Cancelled) and isinstance(rec.exc, asyncio.CancelledError)
+    assert rec.exc.result["status"] == 200 and rec.exc.result["outcome"] == "interrupted_after_call"  # so the record can say why
+
+
+async def test_an_outer_cancel_in_the_wind_down_after_exit_zero_is_not_called_a_kill_either(tmp_path):
+    t, beat = leaver_target(tmp_path)
+    (step,) = ActionRunner().steps("run_action", t, {})
+    rec = Recorder(step)
+    task = asyncio.create_task(rec.fn(CancelToken()))
+    await wait_for(lambda: lines(beat) >= 3)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert not isinstance(rec.exc, Cancelled) and rec.exc.result["exit_code"] == 0
+    assert rec.exc.result["outcome"] == "interrupted_after_call"
+    await assert_flat(beat)
+
+
+# LOW-E2: a sync reader is refused before it is called
+@pytest.mark.parametrize("make_reader", [lambda calls: (lambda reading: calls.append(reading) or 1),
+                                         lambda calls: _SyncCallable(calls)], ids=["sync-lambda", "sync-callable"])
+async def test_a_sync_reader_is_refused_before_it_is_called_and_before_anything_runs(tmp_path, make_reader):
+    calls: list = []
+    marker = tmp_path / "ran.txt"
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, f"open({str(marker)!r}, 'w').write('x')\n")}), within_s=2)
+    with pytest.raises(ActionRefused) as e:
+        ActionRunner(reader=make_reader(calls)).steps("run_action", t, {})
+    msg = str(e.value)
+    assert "reader_contract" in msg and "act" in msg and "async" in msg
+    assert not calls, "the sync reader's body ran"  # its body never runs, not even once
+    assert not marker.exists()
+
+
+class _SyncCallable:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def __call__(self, reading):
+        self.calls.append(reading)
+        return 1
+
+
+def test_async_readers_of_every_shape_pass_the_check(tmp_path):
+    import functools
+
+    async def plain(reading):
+        return 1
+
+    class Obj:
+        async def __call__(self, reading):
+            return 1
+
+        async def method(self, reading):
+            return 1
+
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}))
+    for reader in (plain, Obj(), Obj().method, functools.partial(plain), FakeReader([1])):
+        assert ActionRunner(reader=reader).steps("run_action", t, {}), reader
