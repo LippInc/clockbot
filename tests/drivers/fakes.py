@@ -36,10 +36,19 @@ class FakeRun:
         for match, reply in self.rules:
             if match(argv):
                 return reply(argv) if callable(reply) else reply
+        if argv[0].endswith("journalctl"):                 # nobody scripted the journal: this user cannot read it
+            return JOURNAL_DENIED_REPLY
         raise AssertionError(f"unexpected command: {argv}")
 
     def ran(self, *words: str) -> list[list[str]]:
         return [a for a, _ in self.calls if all(w in a for w in words)]
+
+
+def journal_denied(argv) -> bool:
+    return argv[0].endswith("journalctl")
+
+
+JOURNAL_DENIED_REPLY = (1, "", "No journal files were opened due to insufficient permissions.")
 
 
 def show(**props) -> str:

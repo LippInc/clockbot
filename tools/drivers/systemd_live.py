@@ -17,7 +17,7 @@ from clockbot.drivers.base import DriverError
 from clockbot.drivers.proc import default_run
 from clockbot.drivers.systemd import SUDO, SYSTEMCTL, SystemdDriver
 from clockbot.opsapi.jobs import CancelToken, JobRunner, StepFailed
-from clockbot.opsapi.preconditions import MET, NOT_MET
+from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 from clockbot.profile import load
 from clockbot.profile.schema import Action
 
@@ -105,7 +105,11 @@ if role == "ops":
                                               and prop(unit, "MemoryCurrent") not in ("[not set]", "")))
         report(ok, f"state({sid}) matches systemctl show", f"driver said {got}")
     for c in run(driver.check(profile.actions["restart_web"], profile.services)):
-        report(c.state == MET, f"check: {c.name}", c.detail)
+        if c.name == "journal_readable:web":      # cbops is not in the systemd-journal group: not_checked, naming the group
+            report(c.state == NOT_CHECKED and "systemd-journal" in c.detail, f"check: {c.name} is not_checked and names the group",
+                   f"{c.state}: {c.detail}")
+        else:
+            report(c.state == MET, f"check: {c.name}", c.detail)
     report(policy_refuses("restart", "ssh.service"), "sudo policy refuses restart of ssh.service")
     report(policy_refuses("restart", RO), f"sudo policy refuses restart of the read-only unit {RO}")
     report(policy_refuses("stop", UNIT), f"sudo policy refuses stop of {UNIT}")
@@ -159,6 +163,17 @@ if role == "ops":
     os.unlink(os.path.join(work, "logs-own", "oom.go"))
     report(run(SystemdDriver(run=default_run).state(svc(oomu))).get("oom") == 0,
            "a fresh driver that never saw the kill reads oom 0 (the stated gap: it cannot know)")
+    # the default-RestartSec kill, read by a user who cannot read the journal: not a confident 0
+    fastu = f"{PREFIX}-oomf.service"
+    quiet = SystemdDriver(run=default_run)
+    report(run(quiet.state(svc(fastu))).get("oom") == 0, "before the kill (nothing restarted yet) oom reads 0")
+    open(os.path.join(work, "go", "oomf.go"), "w").close()
+    wait_for(lambda: prop(fastu, "NRestarts") == "1" and prop(fastu, "ActiveState") == "active", 20)
+    got = run(quiet.state(svc(fastu)))
+    report(prop(fastu, "Result") == "success" and "oom" not in got and quiet.why_left_out(fastu) == {"oom": "journal_unreadable"},
+           "default RestartSec, no journal access: systemd's Result is already success and oom is left out, why journal_unreadable "
+           "(not a confident 0)", f"Result {prop(fastu, 'Result')}, NRestarts {prop(fastu, 'NRestarts')}, driver said {got}, "
+                                  f"why {quiet.why_left_out(fastu)}")
     one = state_of(oneshot)
     report(one.get("running") == 1, "a oneshot unit with RemainAfterExit reads running 1 from ActiveState", f"driver said {one}")
 
@@ -229,6 +244,25 @@ if role == "ops":
            str(sorted(os.listdir(kill_dir))))
     report(took <= ksteps[0].longest_wait_s, f"the kill returned in {took:.2f} s, inside the step's longest wait "
                                               f"({ksteps[0].longest_wait_s:g} s)")
+
+elif role == "journal":
+    # a user in the systemd-journal group: the journal tells what the polls cannot see
+    fastu = f"{PREFIX}-oomj.service"
+    reader = SystemdDriver(run=default_run)
+    jc = {c.name: c for c in run(reader.check(profile.actions["restart_web"], profile.services))}["journal_readable:web"]
+    report(jc.state == MET, "check: journal_readable:web is met for a user in the systemd-journal group", f"{jc.state}: {jc.detail}")
+    report(run(reader.state(svc(fastu))).get("oom") == 0, "before the kill oom reads 0")
+    open(os.path.join(work, "go", "oomj.go"), "w").close()
+    wait_for(lambda: prop(fastu, "NRestarts") == "1" and prop(fastu, "ActiveState") == "active", 20)
+    got = run(reader.state(svc(fastu)))
+    report(prop(fastu, "Result") == "success" and got.get("oom") == 1,
+           "default RestartSec: systemd's Result is success again and the journal's oom-kill entry makes oom 1",
+           f"Result {prop(fastu, 'Result')}, NRestarts {prop(fastu, 'NRestarts')}, driver said {got}")
+    fresh = run(SystemdDriver(run=default_run).state(svc(fastu)))
+    report(fresh.get("oom") == 1, "a fresh driver that never saw the kill also reads oom 1 (the journal looks back over 600 s)",
+           f"driver said {fresh}")
+    clean = run(reader.state(svc(f"{PREFIX}-glob1.service")))
+    report(clean.get("oom") == 0, "a unit that never restarted reads oom 0", f"driver said {clean}")
 
 elif role == "agent":
     before = prop(UNIT, "ExecMainStartTimestamp")

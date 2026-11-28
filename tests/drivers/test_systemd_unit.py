@@ -14,7 +14,7 @@ from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.profile.schema import Action
 
-from .fakes import FakeClock, FakeRun, Svc, has, has_prefix, show
+from .fakes import JOURNAL_DENIED_REPLY, FakeClock, FakeRun, Svc, has, has_prefix, journal_denied, show
 
 UNIT = "cb-sample-web.service"
 SVC = Svc(kind="systemd", unit=UNIT)
@@ -44,7 +44,7 @@ def state_reply(**over):
 
 
 def state_run(**over):
-    return FakeRun((is_state, state_reply(**over)))
+    return FakeRun((is_state, state_reply(**over)), (journal_denied, JOURNAL_DENIED_REPLY))
 
 
 # ---- resolve ----------------------------------------------------------------------------------
@@ -232,9 +232,10 @@ def by_name(checks):
 async def test_check_restart_all_good():
     run = FakeRun(sudo_l({("restart", UNIT)}), LOADED)
     checks = await driver(run).check(action(), SERVICES)
-    assert all(c.state == MET for c in checks), checks
+    # the journal check is not_checked here (nobody scripted a journal: this user cannot read it); the others are met
+    assert all(c.state == MET for c in checks if c.name != "journal_readable:web"), checks
     assert [c.name for c in checks] == ["target_resolves:web", "restart_allowed:web", "undeclared_restart_refused:web",
-                                        "stop_refused:web"]
+                                        "stop_refused:web", "journal_readable:web"]
     assert [c[0] for c in run.calls if "-l" in c[0]] == [
         [SUDO, "-n", "-l", SYSTEMCTL, "restart", UNIT],
         [SUDO, "-n", "-l", SYSTEMCTL, "restart", "ssh.service"],
@@ -284,7 +285,7 @@ async def test_check_ignores_other_platforms_and_other_verbs():
     # a verb this driver does not run: only the unit-resolves proof, no sudo probe
     only = FakeRun(LOADED)
     got = await driver(only).check(action("run_action", argv=["/bin/true"]), SERVICES)
-    assert [c.name for c in got] == ["target_resolves:web"] and not only.ran("-l")
+    assert [c.name for c in got] == ["target_resolves:web", "journal_readable:web"] and not only.ran("-l")
 
 
 async def test_check_compress_logs_folder(tmp_path):

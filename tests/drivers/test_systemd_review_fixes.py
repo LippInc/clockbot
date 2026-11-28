@@ -16,7 +16,7 @@ from clockbot.drivers.systemd import SystemdDriver
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 
-from .fakes import FakeClock, FakeRun, Svc, has, has_prefix, show
+from .fakes import JOURNAL_DENIED_REPLY, FakeClock, FakeRun, Svc, has, has_prefix, journal_denied, show
 from .test_systemd_unit import (SERVICES, SUDO, SVC, SYSTEMCTL, T0, UNIT, LOADED, action, by_name, driver, state_reply,
                                 sudo_l)
 
@@ -35,7 +35,7 @@ def state_driver(clock=None, **over):
 
     def set_reply(**more):
         merged = {**over, **more}
-        run.rules = [(shows, state_reply(**merged))]
+        run.rules = [(journal_denied, JOURNAL_DENIED_REPLY), (shows, state_reply(**merged))]
     d.reply = set_reply
     set_reply()
     return d, clock
@@ -206,7 +206,7 @@ class FakeUnit:
         self.restart_fn = restart or (lambda argv: (0, "", ""))
         self.stamp, self.mono = int(T0) - 3600, 5_000_000
         self.active, self.sub, self.polls, self.kind, self.remain = "active", "running", None, kind, remain
-        self.run = FakeRun((has("restart"), self._restart), (shows, self._show))
+        self.run = FakeRun((has("restart"), self._restart), (shows, self._show), (journal_denied, JOURNAL_DENIED_REPLY))
 
     def _restart(self, argv):
         reply = self.restart_fn(argv)
@@ -447,7 +447,8 @@ async def test_the_forbidden_restart_is_never_a_name_the_file_declares():
 async def test_check_names_are_the_machine_names():
     run = FakeRun(sudo_l({("restart", UNIT)}), LOADED)
     got = [c.name for c in await driver(run).check(action(), SERVICES)]
-    assert got == ["target_resolves:web", "restart_allowed:web", "undeclared_restart_refused:web", "stop_refused:web"]
+    assert got == ["target_resolves:web", "restart_allowed:web", "undeclared_restart_refused:web", "stop_refused:web",
+                   "journal_readable:web"]
     assert all(c.source == "systemd" for c in await driver(run).check(action(), SERVICES))
 
 

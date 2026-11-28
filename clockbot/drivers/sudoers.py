@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import stat
 import re
 import sys
 
@@ -45,6 +46,14 @@ def check_systemctl_file(path: str) -> None:
     try:
         real = os.path.realpath(path)
         checked = [("it", os.lstat(path)), ("what it leads to", os.stat(path))]
+        # the path as given too: every part of it that is a link must be owned by root, so nobody else can repoint it
+        parts = path.split("/")
+        for k in range(2, len(parts)):
+            prefix = "/".join(parts[:k])
+            if os.path.islink(prefix):
+                checked.append((f"the link {prefix}", os.lstat(prefix)))
+            else:
+                checked.append((f"the folder {prefix}", os.stat(prefix)))
     except OSError:
         raise DriverError(f"systemctl path {path!r} refused: it does not exist on this host") from None
     folder = os.path.dirname(real)
@@ -54,10 +63,19 @@ def check_systemctl_file(path: str) -> None:
             break
         folder = os.path.dirname(folder)
     for label, st in checked:
-        if st.st_uid != 0 or st.st_mode & 0o022:
+        if st.st_uid != 0 or (st.st_mode & 0o022 and not stat.S_ISLNK(st.st_mode)):
             raise DriverError(f"systemctl path {path!r} refused: {label} must be owned by root and not writable by group "
                               f"or others (sudo runs the file as root, and whoever can replace it or a folder above it "
                               f"could run their own file as root)")
+
+
+def resolved_systemctl(path: str) -> str:
+    """The path to write into the grant line: the real path of what the given one leads to, so a link on the way can
+    not be repointed after the check. It must still be a program named exactly `systemctl`. The driver is built with the
+    same path. Run `check_systemctl_file` on the given path first."""
+    real = os.path.realpath(path)
+    check_command_path(real, "systemctl path (resolved)", "systemctl")
+    return real
 
 
 def restart_units(profile) -> list[str]:
@@ -116,7 +134,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.systemctl is not None:
             check_systemctl_file(args.systemctl)
-        sys.stdout.write(render_sudoers(profile, args.user, source=args.file, systemctl=args.systemctl or SYSTEMCTL))
+        systemctl = resolved_systemctl(args.systemctl) if args.systemctl is not None else SYSTEMCTL
+        sys.stdout.write(render_sudoers(profile, args.user, source=args.file, systemctl=systemctl))
     except DriverError as exc:
         print(exc, file=sys.stderr)
         return 2

@@ -63,9 +63,11 @@ done
 
 WORK=$(mktemp -d /tmp/clockbot-live.XXXXXX) || exit 2
 chmod 755 "$WORK"
-UNITS="crash burst oneshot oom glob1 glob2"
+UNITS="crash burst oneshot oom oomf oomj glob1 glob2"
+JUSER="$PREFIX-j"   # a throwaway user in the systemd-journal group, for the journal run only
 cleanup() {
-    rm -f "$LIVE" "$STAGE" "/run/$PREFIX-oom.count"
+    rm -f "$LIVE" "$STAGE" "/run/$PREFIX-oom.count" "/run/$PREFIX-oomf.count" "/run/$PREFIX-oomj.count"
+    userdel "$JUSER" >/dev/null 2>&1
     for n in $UNITS; do
         systemctl stop "$PREFIX-$n.service" >/dev/null 2>&1
         systemctl reset-failed "$PREFIX-$n.service" >/dev/null 2>&1
@@ -152,6 +154,20 @@ MemorySwapMax=0
 Restart=on-failure
 RestartSec=3
 EOF
+# the same kill with systemd's DEFAULT RestartSec (100 ms): Result is back to success before any reading (MEASURED, 259).
+# oomf is read by the ops user (no journal access), oomj by the throwaway journal user
+for n in oomf oomj; do
+    mkunit "$n" <<EOF
+[Unit]
+Description=live probe: killed for memory once, restarted at the default RestartSec
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python3 $WORK/oom_unit.py $WORK/go/$n.go /run/$PREFIX-$n.count
+MemoryMax=30M
+MemorySwapMax=0
+Restart=on-failure
+EOF
+done
 for n in glob1 glob2; do
     mkunit "$n" <<EOF
 [Unit]
@@ -162,11 +178,17 @@ EOF
 done
 systemctl daemon-reload
 systemctl mask "$PREFIX-masked.service" >/dev/null 2>&1
-systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" "$PREFIX-oom.service" \
+systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" "$PREFIX-oom.service" "$PREFIX-oomf.service" "$PREFIX-oomj.service" \
     "$PREFIX-glob1.service" "$PREFIX-glob2.service" >/dev/null 2>&1 || true
 
 # ---- folders for the check and the compress runs --------------------------------------------------------------------------
 install -d -m 0755 -o cbops -g cbops "$WORK/logs-own" "$WORK/logs-kill"
+install -d -m 1777 "$WORK/go"
+if getent group systemd-journal >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin -G systemd-journal "$JUSER" >/dev/null 2>&1 || JUSER=""
+else
+    JUSER=""
+fi
 install -d -m 0700 -o root -g root "$WORK/logs-root"
 
 # ---- render and install the sudoers file -----------------------------------------------------------------------------------
@@ -216,7 +238,9 @@ else
 fi
 
 # ---- the driver, as the ops user, as the agent user and as root ------------------------------------------------------------
-for role_user in "ops:cbops" "agent:cbagent" "root:root"; do
+ROLES="ops:cbops agent:cbagent root:root"
+[ -n "$JUSER" ] && ROLES="ops:cbops journal:$JUSER agent:cbagent root:root"
+for role_user in $ROLES; do
     role=${role_user%%:*}
     user=${role_user##*:}
     if [ "$user" = root ]; then

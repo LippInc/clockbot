@@ -52,9 +52,11 @@ def _swallow(fut: asyncio.Future) -> None:
         fut.exception()
 
 
-def verdict(st: os.stat_result, gz_present: bool) -> tuple[str, str] | None:
+def verdict(st: os.stat_result, gz_present: bool, tmp_present: bool = False) -> tuple[str, str] | None:
     """The one rule for a rotated file compress will not touch: None when it would be compressed, else (`refused` or
-    `skipped`, why). `compress_one` and `rotated_files` both use it, so what the template counts is what the job does."""
+    `skipped`, why). `compress_one` and `rotated_files` both use it, so what the template counts is what the job does.
+    `tmp_present` is for the count only: the job itself finds a leftover temp when it creates its own (exclusive) and
+    fails that file loudly, so a person removes it; the count leaves such a file out and `check_folder` names it."""
     if stat.S_ISLNK(st.st_mode):
         return "refused", "is a symlink"
     if not stat.S_ISREG(st.st_mode):
@@ -63,6 +65,8 @@ def verdict(st: os.stat_result, gz_present: bool) -> tuple[str, str] | None:
         return "refused", _other_names(st)
     if gz_present:
         return "skipped", "a .gz copy already exists"
+    if tmp_present:
+        return "skipped", "a leftover .gz.tmp is in the way; remove it by hand"
     return None
 
 
@@ -80,7 +84,8 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
             if not ROTATED_RE.fullmatch(e.name):
                 continue
             st = e.stat(follow_symlinks=False)
-            if include_links and stat.S_ISLNK(st.st_mode) or verdict(st, e.name + ".gz" in names) is None:
+            if include_links and stat.S_ISLNK(st.st_mode) or verdict(
+                    st, e.name + ".gz" in names, e.name + ".gz.tmp" in names) is None:
                 out.append(e.name)
         return sorted(out)
     except OSError:
@@ -145,6 +150,13 @@ def check_folder(sid: str, folder: str | None, source: str = "host") -> list[Che
     if not os.path.isdir(root):
         return [check("folder_exists", NOT_MET, f"{folder} is not a directory")]
     checks = [check("folder_exists", MET, root)]
+    try:
+        left = sorted(n for n in os.listdir(root) if n.endswith(".gz.tmp") and ROTATED_RE.fullmatch(n[:-len(".gz.tmp")]))
+    except OSError:
+        left = []
+    checks.append(check("folder_leftovers", NOT_MET if left else MET,
+                        (f"leftover temp copies block those files until removed by hand: {', '.join(left[:5])}"
+                         f"{' ...' if len(left) > 5 else ''}") if left else "no leftover .gz.tmp"))
     if not fd_ops():
         return checks + [check("folder_writable", NOT_CHECKED, "this host has no directory file descriptors, so "
                                                                  "compress_logs cannot run here")]

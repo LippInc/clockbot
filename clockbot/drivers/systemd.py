@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import json
+import os
 import re
 import secrets
 import threading
@@ -37,6 +39,7 @@ from .proc import RC_TIMEOUT, Run, default_run
 
 SYSTEMCTL = "/usr/bin/systemctl"
 SUDO = "/usr/bin/sudo"
+JOURNALCTL = "/usr/bin/journalctl"
 
 UNIT_RE = re.compile(r"^[A-Za-z0-9@._-]+\.service$")
 UNIT_RULE = r"a unit name must match ^[A-Za-z0-9@._-]+\.service$ and must not start with '-'"
@@ -57,6 +60,10 @@ STATE_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,NRestarts,Re
                "ActiveEnterTimestamp,InactiveExitTimestamp")
 EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic"
 START_LIMIT_RESULTS = ("start-limit-hit",)
+JOURNAL_LINES = 50            # most oom-kill entries one journal question brings back
+JOURNAL_GROUP = "systemd-journal"
+# what journalctl says when the user may not read the system journal (rc 1 on systemd 259; some versions exit 0 and hint)
+JOURNAL_DENIED = ("insufficient permissions", "not seeing messages from other users")
 
 FORBIDDEN_UNITS = ("ssh.service", "sshd.service")
 _KILLED = object()
@@ -134,16 +141,20 @@ class _History:
         self.events: collections.deque[float] = collections.deque()
         self.oom_seen_at: float | None = None  # when a reading showed Result=oom-kill and no start has followed yet
         self.oom_until = 0.0                   # the latch: oom stays 1 until then
+        self.oom_unknown_until = 0.0           # NRestarts rose, no Result seen, journal unreadable: oom not known until then
+        self.last_read_at: float | None = None  # the clock time of the last reading of this unit
 
 
 class SystemdDriver:
     def __init__(self, *, run: Run | None = None, http: httpx.AsyncClient | None = None, clock=None,
-                 systemctl: str = SYSTEMCTL, sudo: str = SUDO):
+                 systemctl: str = SYSTEMCTL, sudo: str = SUDO, journalctl: str = JOURNALCTL):
         self._run = run or default_run
         self._http = http
         self._clock = clock or SystemClock()
         self._systemctl = check_command_path(systemctl, "systemctl path", "systemctl")
         self._sudo = check_command_path(sudo, "sudo path", "sudo")
+        self._journalctl = check_command_path(journalctl, "journalctl path", "journalctl")
+        self._left_out: dict[str, dict[str, str]] = {}
         self._history: dict[str, _History] = {}
         self._declared: set[str] = set()
         self._lock = threading.Lock()
@@ -186,6 +197,7 @@ class SystemdDriver:
         if load != "loaded":
             with self._lock:
                 self._history.pop(unit, None)     # what it knew of an earlier unit of this name is no longer true
+                self._left_out.pop(unit, None)
             raise DriverError(f"unit not loaded: {unit} has LoadState {load!r} (masked, not found or in error), "
                               f"so none of its readings are known")
         out: dict[str, float | int] = {}
@@ -203,10 +215,13 @@ class SystemdDriver:
         if entered is not None:
             out["last_change_at"] = entered
         last = max((t for t in (entered, exited) if t is not None), default=None)
-        oom = self._oom(unit, p.get("Result") or None, last)
+        result, nrestarts = p.get("Result") or None, _uint(p.get("NRestarts"))
+        since = self._journal_question(unit, result, nrestarts, last)
+        found = await asyncio.to_thread(self._journal_oom, unit, since) if since is not None else False
+        oom = self._oom(unit, result, last, asked=since is not None, found=found)
         if oom is not None:
             out["oom"] = oom
-        starts = self._starts(unit, _uint(p.get("NRestarts")), last, p.get("Result") in START_LIMIT_RESULTS,
+        starts = self._starts(unit, nrestarts, last, p.get("Result") in START_LIMIT_RESULTS,
                               failed=active == "failed")
         if starts is not None:
             out["starts_10m"] = starts
@@ -256,22 +271,73 @@ class SystemdDriver:
                 return max(len(h.events), restarts)
             return None if h.unknown else len(h.events)
 
-    def _oom(self, unit: str, result: str | None, last: float | None) -> int | None:
-        """`oom` 1 while Result is oom-kill, and for 600 s from the start that followed an oom-kill this driver saw.
+    def _journal_question(self, unit: str, result: str | None, nrestarts: int | None, last: float | None) -> int | None:
+        """When the journal must be asked whether the unit was OOM-killed, the unix second to ask from, else None.
+
+        MEASURED on systemd 259 with the default RestartSec (100 ms): the unit is back `active` with `Result=success`
+        well inside a polling interval, and OOMKills, ExecMainStatus and the cgroup's oom_kill counter are all 0 again; only
+        the journal keeps the unit's own `Failed with result 'oom-kill'` (field UNIT_RESULT). So the question is asked when
+        a restart happened since the last reading (NRestarts rose, or fell and is above 0: a reset, then a new loop) and
+        Result does not already say oom-kill, and on the first reading of a unit that has restarted and started inside the
+        window (looking back over the whole window)."""
+        if result == "oom-kill":
+            return None
+        now = self._clock.now()
+        with self._lock:
+            h = self._history.get(unit)
+            if h is None or h.last_read_at is None:
+                if (nrestarts is None or nrestarts > 0) and last is not None and now - last <= WINDOW_S:
+                    return int(now - WINDOW_S)
+                return None
+            if nrestarts is not None and h.restarts is not None and (nrestarts > h.restarts or 0 < nrestarts < h.restarts):
+                return int(h.last_read_at) - 1
+            return None
+
+    def _journal_oom(self, unit: str, since: int) -> list[float] | None:
+        """The times (unix seconds) of the unit's `Failed with result 'oom-kill'` entries since `since`, or None when the
+        journal could not answer (the ops user may not read it, journalctl is missing or timed out)."""
+        rc, out, err = self._run([self._journalctl, "-u", unit, "UNIT_RESULT=oom-kill", "-o", "json", "--no-pager",
+                                  "--since", f"@{since}", "-n", str(JOURNAL_LINES)], SHOW_TIMEOUT_S)
+        text = (out + chr(10) + err).lower()
+        if rc != 0 or any(t in text for t in JOURNAL_DENIED):
+            return None
+        times: list[float] = []
+        for line in out.splitlines():
+            try:
+                e = json.loads(line)
+                if isinstance(e, dict) and e.get("UNIT_RESULT") == "oom-kill":
+                    times.append(int(e["__REALTIME_TIMESTAMP"]) / 1_000_000)
+            except (ValueError, KeyError, TypeError):
+                continue
+        return times
+
+    def _oom(self, unit: str, result: str | None, last: float | None, asked: bool = False,
+             found: list[float] | None | bool = False) -> int | None:
+        """`oom` 1 while Result is oom-kill, and for 600 s from the start that followed an oom-kill this driver saw, or
+        from the time of a kill entry the journal shows (`found`, when `asked`).
 
         MEASURED on systemd 259: Result stays `oom-kill` while the unit waits in `activating (auto-restart)` and goes back
         to `success` as soon as the restarted unit is `active`, so a reading alone would show 0 seconds after the kill.
         The driver remembers the kill (Result seen as oom-kill); the first reading after it that shows a start later than
         that reading begins the window (`last`, the later of ActiveEnter and InactiveExit; whole seconds). A Result that
-        went back to `success` with no start after it (reset-failed) is no start, so it latches nothing. A kill and the
-        restart that both fall between two readings are not seen (a stated gap). The latch survives the driver's own
-        restart step and is dropped when the unit is not loaded. With no Result and no latch the key is left out."""
+        went back to `success` with no start after it (reset-failed) is no start, so it latches nothing. With the default
+        RestartSec the kill is over before any reading: then the journal's entry latches from its own time, and when the
+        journal cannot be read the key is left out (why: journal_unreadable) for 600 s, never read as 0. The latch
+        survives the driver's own restart step and is dropped when the unit is not loaded. With no Result and no latch
+        the key is left out."""
         now = self._clock.now()
         with self._lock:
             h = self._history.setdefault(unit, _History())
+            h.last_read_at = now
+            if asked:
+                if found is None:
+                    h.oom_unknown_until = now + WINDOW_S
+                else:
+                    for t in found or []:
+                        h.oom_until = max(h.oom_until, t + WINDOW_S)
             if result == "oom-kill":
                 h.oom_seen_at = now
-                return 1
+                return self._oom_reason(unit, None, 1)
             if h.oom_seen_at is not None:
                 if last is not None and last >= h.oom_seen_at - 1:
                     h.oom_until = last + WINDOW_S      # the start that followed the kill
@@ -279,8 +345,38 @@ class SystemdDriver:
                 elif result is not None:
                     h.oom_seen_at = None               # Result reset with no start after it: nothing followed the kill
             if now < h.oom_until:
-                return 1
-            return 0 if result is not None else None
+                return self._oom_reason(unit, None, 1)
+            if now < h.oom_unknown_until:
+                return self._oom_reason(unit, "journal_unreadable", None)
+            return self._oom_reason(unit, None, 0 if result is not None else None)
+
+    def _oom_reason(self, unit: str, why: str | None, value: int | None) -> int | None:
+        if why:
+            self._left_out.setdefault(unit, {})["oom"] = why
+        else:
+            self._left_out.get(unit, {}).pop("oom", None)
+        return value
+
+    def why_left_out(self, unit: str) -> dict[str, str]:
+        """Why the last `state()` of this unit left a key out, where it is not just "systemd did not say": `oom` is
+        `journal_unreadable` for 600 s after a restart when the ops user cannot read the journal."""
+        with self._lock:
+            return dict(self._left_out.get(unit, {}))
+
+    async def _after_failed_restart(self, unit: str) -> None:
+        """The restart command exited non-zero. If sudo refused it, nothing ran and NRestarts is as it was; if sudo allowed
+        it and the start job then failed, systemd did reset it. Tell them apart by reading NRestarts once: lower than what is
+        remembered means it was reset (remember 0); not lower, leave it. If it cannot be read, remember 0: counting from 0
+        can only err high, and a high count blocks a restart, it never lets one through."""
+        try:
+            p = await asyncio.to_thread(self._show, unit, "ActiveState,NRestarts")
+            now_count = _uint(p.get("NRestarts"))
+        except DriverError:
+            now_count = None
+        with self._lock:
+            h = self._history.get(unit)
+            if h is not None and h.seen and (now_count is None or h.restarts is None or now_count < h.restarts):
+                h.restarts = 0
 
     def _own_restart(self, unit: str) -> None:
         """This driver's restart step ended: systemd has reset (or is resetting) NRestarts, so what is remembered is 0.
@@ -376,6 +472,7 @@ class SystemdDriver:
                 raise StepFailed(f"`systemctl restart {unit}` did not return within {RESTART_TIMEOUT_S:g} s; "
                                  f"systemd may still be restarting it")
             if rc != 0:
+                await self._after_failed_restart(unit)
                 raise StepFailed(f"`sudo systemctl restart {unit}` refused or failed (rc {rc}): {_short(err or out)}")
             self._own_restart(unit)
             return {"unit": unit, "limit_s": RESTART_TIMEOUT_S}
@@ -465,6 +562,7 @@ class SystemdDriver:
                 checks.extend(await self._check_restart(sid, unit, declared))
             elif action.verb == "compress_logs":
                 checks.extend(await asyncio.to_thread(hostfiles.check_folder, sid, action.folder, "systemd"))
+            checks.append(await self._check_journal(sid, unit))
         return checks
 
     async def _check_resolves(self, sid: str, svc) -> Check:
@@ -473,6 +571,26 @@ class SystemdDriver:
         except DriverError as exc:
             return Check(f"target_resolves:{sid}", NOT_MET, str(exc), source="systemd")
         return Check(f"target_resolves:{sid}", MET, f"{unit} is loaded", source="systemd")
+
+    async def _check_journal(self, sid: str, unit: str) -> Check:
+        """Can the ops user read this unit's journal? It is how the driver finds an OOM kill that is over before any
+        reading (MEASURED, default RestartSec). Not readable is `not_checked`, not a failure: oom is then left out for 600 s
+        after a restart instead of read as 0."""
+        name = f"journal_readable:{sid}"
+        rc, out, err = await asyncio.to_thread(
+            self._run, [self._journalctl, "-u", unit, "-o", "json", "--no-pager", "-n", "1"], SHOW_TIMEOUT_S)
+        text = (out + chr(10) + err).lower()
+        if rc != 0 or any(t in text for t in JOURNAL_DENIED):
+            return Check(name, NOT_CHECKED,
+                         f"this user cannot read the journal ({_short(err or out, 100)}); `oom` will read not_checked for "
+                         f"600 s after an automatic restart. Read access to the whole system journal is what the group "
+                         f"`{JOURNAL_GROUP}` gives (`usermod -aG {JOURNAL_GROUP} <ops user>`); Clockbot only asks "
+                         f"`journalctl -u <unit> UNIT_RESULT=oom-kill`", source="systemd")
+        if not any(line.startswith("{") for line in out.splitlines()):
+            return Check(name, NOT_CHECKED, "journalctl answers but holds no entry for this unit, so access cannot be "
+                                            "told from an empty journal", source="systemd")
+        uid = os.geteuid() if hasattr(os, "geteuid") else "?"
+        return Check(name, MET, f"journalctl -u {unit} answers as uid {uid}", source="systemd")
 
     async def _sudo_l(self, *args: str) -> tuple[int, str]:
         rc, out, err = await asyncio.to_thread(self._run, [self._sudo, "-n", "-l", self._systemctl, *args],
