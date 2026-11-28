@@ -290,15 +290,21 @@ def _takes(fn, name: str) -> bool:
 
 
 def _with_key(entry: Entry, key: str | None) -> Action:
-    """The declaration the runner gets, with `{idempotency_key}` in the http body filled with the request's key."""
+    """The declaration the runner gets, with `{idempotency_key}` in the http body and in `http.headers` filled with
+    the request's key. The profile's own declaration is never changed (a copy is filled)."""
     a = entry.action
-    if a.http is None or a.http.body is None:
+    if a.http is None or (a.http.body is None and not a.http.headers):
         return a
-    body = fill_key(a.http.body, key) if key is not None else a.http.body
-    if key is None and json.dumps(a.http.body).find(json.dumps(IDEMPOTENCY_TOKEN)) >= 0:
-        from ..drivers.base import DriverRefused
-        raise DriverRefused(f"{entry.id} sends the request's idempotency key, and this run has none")
-    return a.model_copy(update={"http": a.http.model_copy(update={"body": body})})
+    sends_key = (json.dumps(a.http.body).find(json.dumps(IDEMPOTENCY_TOKEN)) >= 0
+                 or IDEMPOTENCY_TOKEN in a.http.headers.values())
+    if key is None:
+        if sends_key:
+            from ..drivers.base import DriverRefused
+            raise DriverRefused(f"{entry.id} sends the request's idempotency key, and this run has none")
+        return a
+    body = fill_key(a.http.body, key) if a.http.body is not None else None
+    headers = {name: fill_key(v, key) for name, v in a.http.headers.items()}
+    return a.model_copy(update={"http": a.http.model_copy(update={"body": body, "headers": headers})})
 
 
 def alert_expiry_s(profile: Profile) -> float:
