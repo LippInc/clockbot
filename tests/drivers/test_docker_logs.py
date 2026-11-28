@@ -42,8 +42,9 @@ class LogDocker:
         self.calls: list[tuple[str, str, dict]] = []
         self.reply = lambda name, params: httpx.Response(200, content=b"")
 
-    def add(self, name, project="notes", service="web", state="running"):
-        self.containers[name] = {"project": project, "service": service, "state": state}
+    def add(self, name, project="notes", service="web", state="running", labels=None):
+        """`labels` overrides what the inspect says (the list is by the true project and service)."""
+        self.containers[name] = {"project": project, "service": service, "state": state, "labels": labels}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path, params = request.url.path, dict(request.url.params)
@@ -58,6 +59,10 @@ class LogDocker:
                    and (params.get("all") == "1" or c["state"] == "running")]
             return httpx.Response(200, json=out)
         parts = path.strip("/").split("/")
+        if len(parts) == 3 and parts[0] == "containers" and parts[2] == "json" and parts[1] in self.containers:
+            c = self.containers[parts[1]]
+            labels = {} if c.get("labels") is not None else {"com.docker.compose.project": c["project"], "com.docker.compose.service": c["service"]}
+            return httpx.Response(200, json={"State": {"Status": c["state"]}, "Config": {"Labels": c.get("labels") or labels}})
         if len(parts) == 3 and parts[0] == "containers" and parts[2] == "logs":
             if parts[1] not in self.containers:
                 return httpx.Response(404, json={"message": "No such container: " + parts[1]})
@@ -347,3 +352,18 @@ async def test_a_container_named_anywhere_but_the_setup_file_is_never_used(env):
                             "container_override": "other-web-1", "request_container": "other-web-1", "name": "other-web-1"})()
     await env.driver.logs(forged, 5)
     assert [p for _, p, _ in env.docker.calls if p.endswith("/logs")] == ["/containers/notes-web-1/logs"]
+
+
+async def test_a_container_with_the_right_name_and_the_wrong_project_label_is_not_read(env):
+    env.docker.add("notes-web-1", labels={"com.docker.compose.project": "other", "com.docker.compose.service": "web"})
+    served(env, frame(1, b"secret of another app\n"))
+    with pytest.raises(DriverError, match=r"project='other'.*service='web'.*not project='notes' service='web'"):
+        await env.driver.logs(env.web, 5)
+    assert not [c for c in env.docker.calls if c[1].endswith("/logs")], "the logs are never asked for"
+
+
+async def test_a_container_with_no_compose_labels_at_all_is_not_read(env):
+    env.docker.add("notes-web-1", labels={"note": "docker run --name notes-web-1"})
+    served(env, frame(1, b"x\n"))
+    with pytest.raises(DriverError, match="project=None and com.docker.compose.service=None"):
+        await env.driver.logs(env.web, 5)

@@ -47,6 +47,11 @@ def iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.") + "123456789Z"
 
 
+# an inspect answer whose compose labels are the declared service's, for the tests that write their own handler
+INSPECT_OK = {"State": {"StartedAt": iso(T0), "Running": True},
+              "Config": {"Labels": {"com.docker.compose.project": "notes", "com.docker.compose.service": "web"}}}
+
+
 class FakeClock:
     def __init__(self, start: float = T0):
         self.t = start
@@ -129,7 +134,7 @@ class FakeDocker:
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "GET" and parts[2] == "json":
             c = self._settle(parts[1])
             body = {"Id": c["id"], "Image": c["image"], "Created": c["created"], "State": c["state"], "HostConfig": {"Memory": c["memory"]},
-                    "Config": {"Env": [f"DB_PASSWORD={CANARY}"], "Labels": {"note": CANARY}}}
+                    "Config": {"Env": [f"DB_PASSWORD={CANARY}"], "Labels": {**c["labels"], "note": CANARY}}}
             if c["restart_count"] is not None:
                 body["RestartCount"] = c["restart_count"]
             return httpx.Response(200, json=body)
@@ -469,7 +474,7 @@ async def test_a_restart_that_times_out_on_the_wire_fails_loudly():
     def hang(request):
         if request.method == "POST":
             raise httpx.ReadTimeout("slow", request=request)
-        return httpx.Response(200, json={"State": {"StartedAt": iso(T0), "Running": True}})
+        return httpx.Response(200, json=INSPECT_OK)
 
     driver = DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(hang)), clock)
     with pytest.raises(StepFailed, match="restart of notes-web-1: ReadTimeout"):
@@ -1003,7 +1008,7 @@ async def test_a_restart_that_times_out_on_the_wire_names_its_calls():
     def hang(request):
         if request.method == "POST":
             raise httpx.ReadTimeout("slow", request=request)
-        return httpx.Response(200, json={"State": {"StartedAt": iso(T0), "Running": True}})
+        return httpx.Response(200, json=INSPECT_OK)
 
     driver = DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(hang)), clock)
     with pytest.raises(StepFailed, match=r"ReadTimeout.*GET /containers/notes-web-1/json.*POST /containers/notes-web-1/restart"):
@@ -1066,7 +1071,7 @@ async def test_a_restart_post_that_dribbles_is_cut_at_the_limit_as_a_whole(slow)
 
     async def read_fast_then_dribble(request):
         if request.method == "GET":
-            return httpx.Response(200, json={"State": {"StartedAt": iso(T0), "Running": True}})
+            return httpx.Response(200, json=INSPECT_OK)
         await asyncio.sleep(3)
         return httpx.Response(204)
 

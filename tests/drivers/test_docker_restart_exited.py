@@ -192,3 +192,50 @@ async def test_the_restart_step_still_restarts_a_container_in_its_restart_back_o
     env.docker.add("notes-web-1", Restarting=True, Status="restarting", Running=False)
     out = await env.driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
     assert out["container"] == "notes-web-1" and [c for c in env.docker.calls if c[0] == "POST"]
+
+
+# ---- LOW-3: the proxy's name rule lets a plain `docker run --name <project>-<service>-<n>` through; the labels must agree ----
+def _relabel(env, name, project=None, service=None, drop=False):
+    labels = env.docker.containers[name]["labels"]
+    if drop:
+        labels.clear()
+    else:
+        labels["com.docker.compose.project"] = project or labels["com.docker.compose.project"]
+        labels["com.docker.compose.service"] = service or labels["com.docker.compose.service"]
+
+
+@pytest.mark.parametrize("how", [dict(project="idrapp"), dict(service="worker"), dict(drop=True)])
+async def test_the_restart_step_refuses_a_container_whose_labels_are_not_the_declared_service(env, how):
+    crashed(env, "notes-web-1")
+    await env.driver.resolve(env.web, verb="restart")          # the caller resolved it; then the labels turned out to differ
+    _relabel(env, "notes-web-1", **how)
+    with pytest.raises(StepFailed, match=r"carries com.docker.compose.project=.* it is refused"):
+        await env.driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+    assert not [c for c in env.docker.calls if c[0] == "POST"], "no restart is ever sent to it"
+
+
+async def test_the_refusal_names_both_labels_and_the_declared_pair(env):
+    crashed(env, "notes-web-1")
+    await env.driver.resolve(env.web, verb="restart")
+    _relabel(env, "notes-web-1", project="idrapp")
+    with pytest.raises(StepFailed) as e:
+        await env.driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+    msg = str(e.value)
+    assert "com.docker.compose.project='idrapp'" in msg and "com.docker.compose.service='web'" in msg
+    assert "project='notes' service='web'" in msg
+
+
+async def test_without_a_declaration_the_name_must_agree_with_its_own_labels(env):
+    env.docker.add("idrapp-web-9", project="idrapp", service="web")         # a name that passes the proxy rule of project idrapp
+    _relabel(env, "idrapp-web-9", project="elsewhere")                      # ... but Compose never made it for that project
+    fresh = DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(env.docker.handler)), env.clock)
+    with pytest.raises(StepFailed, match="name of the form <project>-<service>-<number> for its own labels"):
+        await fresh.steps("restart", "idrapp-web-9", {})[0].fn(CancelToken())
+    assert not [c for c in env.docker.calls if c[0] == "POST"]
+
+
+async def test_state_reads_nothing_from_a_container_with_the_wrong_labels(env):
+    env.docker.add("notes-web-1")
+    assert (await env.driver.state(env.web))["running"] == 1
+    _relabel(env, "notes-web-1", project="idrapp")
+    assert await env.driver.state(env.web) == {}
