@@ -1,0 +1,6839 @@
+{
+ "priv_yes_bare": {
+  "verify": [
+   "privileged"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "privileged": true,
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\priv_yes_bare\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "priv_str_true": {
+  "verify": [
+   "privileged"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "privileged": true,
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\priv_str_true\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "priv_str_yes": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "privileged": true,
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\priv_str_yes\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "priv_str_1": {
+  "verify": [],
+  "compose": "compose REJECTS: error while interpolating services.prometheus.privileged: failed to cast to expected type: invalid boolean: 1",
+  "config": null
+ },
+ "priv_interp": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "privileged": true,
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\priv_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "priv_anchor_merge": {
+  "verify": [
+   "privileged"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "privileged": true,
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\priv_anchor_merge\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   },
+   "x-hard": {
+    "privileged": true
+   }
+  }
+ },
+ "priv_extends_file": {
+  "verify": [],
+  "compose": "compose REJECTS: service prometheus declares mutually exclusive `network_mode` and `networks`: invalid compose project",
+  "config": null
+ },
+ "pid_service_ref_on_prom": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "depends_on": {
+      "node-exporter": {
+       "condition": "service_started",
+       "restart": true,
+       "required": true
+      }
+     },
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "pid": "service:node-exporter",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\pid_service_ref_on_prom\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "pid_interp_on_prom": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\pid_interp_on_prom\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "net_interp": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "network_mode": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\net_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "net_quoted_host": {
+  "verify": [
+   "network_mode_host"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "network_mode": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\net_quoted_host\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "ipc_host": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "ipc": "host",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\ipc_host\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "userns_host": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "userns_mode": "host",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\userns_host\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "cgroup_host": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "cgroup": "host",
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cgroup_host\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "pid_anchor_merge": {
+  "verify": [
+   "pid_host_on_prometheus"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\pid_anchor_merge\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   },
+   "x-h": {
+    "pid": "host"
+   }
+  }
+ },
+ "sock_dir_var_run_obi": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/var/run",
+       "target": "/hostrun",
+       "bind": {}
+      }
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\sock_dir_var_run_obi\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "sock_long_dir_run": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\sock_long_dir_run\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      },
+      {
+       "type": "bind",
+       "source": "/run",
+       "target": "/hostrun"
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "sock_interp": {
+  "verify": [
+   "docker_sock_mount"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\sock_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "bind",
+       "source": "/var/run/docker.sock",
+       "target": "/s",
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "sock_containerd": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\sock_containerd\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "bind",
+       "source": "/run/containerd/containerd.sock",
+       "target": "/c.sock",
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "root_ro_on_obi": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {}
+      }
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\root_ro_on_obi\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "ne_user_gid_999": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:999",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\ne_user_gid_999\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "ne_group_add": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "group_add": [
+      "999"
+     ],
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\ne_group_add\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "rw_long_readonly_false": {
+  "verify": [
+   "rw_root_mount"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host"
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_long_readonly_false\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "rw_double_slash": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "//",
+       "target": "/host",
+       "bind": {}
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_double_slash\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "rw_slash_dot": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/.",
+       "target": "/host",
+       "bind": {}
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_slash_dot\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "rw_interp_root": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "bind": {}
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_interp_root\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "rw_etc": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_etc\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      },
+      {
+       "type": "bind",
+       "source": "/etc",
+       "target": "/host-etc",
+       "bind": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "rw_named_vol_bind_root": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_named_vol_bind_root\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      },
+      {
+       "type": "volume",
+       "source": "hostroot",
+       "target": "/host",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "hostroot": {
+     "name": "clockbot-kit_hostroot",
+     "driver_opts": {
+      "device": "/",
+      "o": "bind",
+      "type": "none"
+     }
+    },
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "rw_anchor_volumes": {
+  "verify": [
+   "rw_root_mount"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "bind": {}
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_anchor_volumes\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   },
+   "x-v": {
+    "volumes": [
+     "/:/host"
+    ]
+   }
+  }
+ },
+ "rw_volumes_from": {
+  "verify": [],
+  "compose": "compose REJECTS: validating C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\rw_volumes_from\\compose.yml: networks.holder additional properties 'cap_drop', 'ima",
+  "config": null
+ },
+ "cap_sysadmin_obi": {
+  "verify": [
+   "obi_capability"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "SYS_ADMIN",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cap_sysadmin_obi\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "cap_lower": {
+  "verify": [
+   "obi_capability"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "cap_sys_admin",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cap_lower\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "cap_all": {
+  "verify": [
+   "obi_capability"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "ALL",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cap_all\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "cap_interp": {
+  "verify": [
+   "obi_capability"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "SYS_ADMIN",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cap_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "cap_anchor": {
+  "verify": [
+   "cap_add_outside_obi"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_add": [
+      "SYS_ADMIN"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cap_anchor\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   },
+   "x-c": {
+    "cap_add": [
+     "SYS_ADMIN"
+    ]
+   }
+  }
+ },
+ "cap_add_string_prom": {
+  "verify": [
+   "cap_add_outside_obi"
+  ],
+  "compose": "compose REJECTS: validating C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cap_add_string_prom\\compose.yml: services.prometheus.cap_add must be a array",
+  "config": null
+ },
+ "cap_drop_interp": {
+  "verify": [
+   "missing_cap_drop"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "NET_RAW"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\cap_drop_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "devices_mem": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "devices": [
+      {
+       "source": "/dev/mem",
+       "target": "/dev/mem",
+       "permissions": "rwm"
+      }
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\devices_mem\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "seccomp_colon": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true",
+      "seccomp:unconfined"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\seccomp_colon\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "apparmor_colon": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true",
+      "apparmor:unconfined"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\apparmor_colon\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "seccomp_interp": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true",
+      "seccomp=unconfined"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\seccomp_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "label_disable": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true",
+      "label=disable"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\label_disable\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "systempaths": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true",
+      "systempaths=unconfined"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\systempaths\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "nnp_false": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:false"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\nnp_false\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "user_empty": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\user_empty\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "user_00": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "00",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\user_00\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "user_plus0": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "+0",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\user_plus0\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "user_interp_default0": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "0",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\user_interp_default0\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "user_interp_unset": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\user_interp_unset\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "user_gid0": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:0",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\user_gid0\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "user_null": {
+  "verify": [
+   "root_user"
+  ],
+  "compose": "compose REJECTS: validating C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\user_null\\compose.yml: services.prometheus.user must be a string",
+  "config": null
+ },
+ "flag_in_entrypoint": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": [
+      "/bin/prometheus",
+      "--web.enable-admin-api"
+     ],
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\flag_in_entrypoint\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "flag_sh_c": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "prometheus --web.enable-lifecycle --config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": [
+      "sh",
+      "-c"
+     ],
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\flag_sh_c\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "flag_interp": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB",
+      "--web.enable-admin-api"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\flag_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "ctxprop_env_file": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_BPF_CONTEXT_PROPAGATION": "all",
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\ctxprop_env_file\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "ctxprop_interp": {
+  "verify": [
+   "context_propagation"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_BPF_CONTEXT_PROPAGATION": "all",
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\ctxprop_interp\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "ports_long": {
+  "verify": [
+   "published_port"
+  ],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "ports": [
+      {
+       "mode": "ingress",
+       "target": 9090,
+       "published": "9090",
+       "protocol": "tcp"
+      }
+     ],
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\ports_long\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "image_interp_digest": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "busybox#@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\image_interp_digest\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "include_other": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "evil": {
+     "command": null,
+     "entrypoint": null,
+     "image": "busybox",
+     "network_mode": "host",
+     "pid": "host",
+     "privileged": true
+    },
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\include_other\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "placeholder_ports": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {},
+     "internal": true
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "<declared ports>",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\placeholder_ports\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ },
+ "net_not_internal": {
+  "verify": [],
+  "compose": "compose ACCEPTS",
+  "config": {
+   "name": "clockbot-kit",
+   "networks": {
+    "kit": {
+     "name": "clockbot-kit_kit",
+     "ipam": {}
+    }
+   },
+   "services": {
+    "node-exporter": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--path.rootfs=/host"
+     ],
+     "entrypoint": null,
+     "image": "prom/node-exporter:v1.13.1@sha256:7296504d4ada44b7d7ab4431e27e9f9900d8488f8d55842f4b12ae2704e16dfe",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "/",
+       "target": "/host",
+       "read_only": true,
+       "bind": {
+        "propagation": "rslave"
+       }
+      }
+     ]
+    },
+    "obi": {
+     "profiles": [
+      "ebpf"
+     ],
+     "cap_add": [
+      "BPF",
+      "PERFMON",
+      "NET_RAW",
+      "SYS_PTRACE",
+      "DAC_READ_SEARCH",
+      "CHECKPOINT_RESTORE"
+     ],
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": null,
+     "entrypoint": null,
+     "environment": {
+      "OTEL_EBPF_OPEN_PORT": "80",
+      "OTEL_EBPF_PROMETHEUS_PORT": "9400"
+     },
+     "image": "otel/ebpf-instrument:v1.0.0@sha256:a68d70e934260f72540f157ccf4fb4adfa38f11de060d7d905696dad6a3fca02",
+     "networks": {
+      "kit": null
+     },
+     "pid": "host",
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ]
+    },
+    "prometheus": {
+     "cap_drop": [
+      "ALL"
+     ],
+     "command": [
+      "--config.file=/etc/prometheus/prometheus.yml",
+      "--storage.tsdb.path=/prometheus",
+      "--storage.tsdb.retention.time=2d",
+      "--storage.tsdb.retention.size=1GB"
+     ],
+     "entrypoint": null,
+     "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
+     "mem_limit": "268435456",
+     "networks": {
+      "kit": null
+     },
+     "read_only": true,
+     "security_opt": [
+      "no-new-privileges:true"
+     ],
+     "user": "65534:65534",
+     "volumes": [
+      {
+       "type": "bind",
+       "source": "C:\\Users\\marti\\Dev\\Clockbot\\wt\\p5-8-review-probes\\cases\\net_not_internal\\prometheus.yml",
+       "target": "/etc/prometheus/prometheus.yml",
+       "read_only": true,
+       "bind": {}
+      },
+      {
+       "type": "volume",
+       "source": "kit-tsdb",
+       "target": "/prometheus",
+       "volume": {}
+      }
+     ]
+    }
+   },
+   "volumes": {
+    "kit-tsdb": {
+     "name": "clockbot-kit_kit-tsdb"
+    }
+   }
+  }
+ }
+}

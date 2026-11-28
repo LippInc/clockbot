@@ -466,7 +466,7 @@ class TestRuntimeExtras:
 
     def test_the_three_extra_keys_are_read(self):
         assert RUNTIME_KEYS[:5] == ("running", "starts_10m", "oom", "memory_ratio", "last_change_at")
-        assert set(RUNTIME_KEYS[5:]) == {"acting", "asleep", "release_at"}
+        assert set(RUNTIME_KEYS[5:]) == {"acting", "asleep", "release_at", "rollout_at"}
 
     async def test_the_extras_are_kept_and_a_bool_becomes_an_int(self):
         by = await self.read({"acting": True, "asleep": False, "release_at": 1234.5})
