@@ -304,8 +304,13 @@ def _json_lines(text: str, what: str) -> list:
     return out
 
 
-def list_containers(run: Run) -> list:
-    code, out = run(["docker", "ps", "-a", "--format", "{{json .}}"])
+def list_containers(run: Run, app: Optional[str] = None) -> list:
+    """`docker ps -a`; with `app`, only that Compose project's containers (so init never lists or inspects the rest of
+    the host). `app` was checked by `discover` (`_is_project`) and goes in as one argument, never through a shell."""
+    argv = ["docker", "ps", "-a"]
+    if app is not None:
+        argv += ["--filter", f"label={PROJECT_LABEL}={app}"]
+    code, out = run(argv + ["--format", "{{json .}}"])
     if code != 0:
         raise Refusal(f"could not run `docker ps` (exit {code}); is Docker installed, running, and "
                       "is this user allowed to use it?")
@@ -658,7 +663,7 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                       + PROJECT_FIX)
     skipped: list = []
     ids = []
-    for row in list_containers(run):
+    for row in list_containers(run, app):
         cid = row.get("ID")
         if isinstance(cid, str) and CONTAINER_ID_RE.fullmatch(cid):
             ids.append(cid)
@@ -670,6 +675,10 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
         ids_text = ", ".join(c for c, _w in refused)
         raise Refusal(f"found a Compose app (container {ids_text}), but its project name looks like a secret to the "
                       f"setup file ({refused[0][1]}), so init cannot draft it. " + PROJECT_FIX)
+    if not projects and app is not None:
+        # --app read only that project's containers: nothing else on the host was listed, so there is nothing to show
+        raise Refusal(f"no container of the Compose project {app} found (running or stopped). `docker compose ls -a` "
+                      "lists the projects Docker knows; --app takes the name in its first column" + listing)
     if not projects:
         raise Refusal("no Compose app found; init for systemd comes later, or name the app with --app "
                       "(containers started with plain `docker run` are not supported yet)" + listing)
