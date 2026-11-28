@@ -13,7 +13,11 @@ not_checked, from `triggers`, `slow_mixed`, `forecast`), and hands them to `Trac
   record as resolved with `ends_at` = tick. A fire MET wins over a clear MET at the same tick:
   contradictory evidence never resolves.
 - firing, neither test MET: nothing. Once `resolve_after_s` has passed with no re-assert, the
-  episode ends silently (the book expired it and said so); the next fire is a new episode.
+  episode ends silently (the book expired it and said so). The expired record is kept: if the
+  clear test is MET later while the target is idle, one `resolved` goes out with the old id (an
+  alert whose clear needs more fresh samples than the expiry allows, such as a restored
+  MemoryHigh, still resolves). A fire is a new episode and drops the kept record; a new
+  episode's id never repeats an old one's.
 
 Only MET moves an episode, so a not_checked verdict (empty rings after a restart, a dead source)
 never fires and never resolves. Hold-offs are applied here, not in `fire`: the target's service
@@ -57,6 +61,13 @@ from clockbot.readings.ring import HELD_NOT_CHECKED, MET, NOT_MET, POLL_S
 WATCHER_BLIND_FIRE_HOLD_S = 20.0
 # z16: every source kind but alertmanager and grafana expires a silent firing alert after 900 s.
 RESOLVE_AFTER_S = DEFAULT_RESOLVE_AFTER_S
+# The `for_s` default of every rule that has one (evals/p5-defaults.json, the test compares them),
+# for a target whose settings lack it.
+FOR_S_DEFAULTS = {"ServiceDown": 20, "SlowResponses": 60, "CustomerCheckFailing": 60,
+                  "MemoryHigh": 120, "DiskFilling": 60, "DiskFillingSoon": 3600}
+# The least a new episode's start moves past an old one's so the two ids differ (ids carry
+# milliseconds).
+ID_NUDGE_S = 0.001
 # A tick is skipped when it comes more than this many poll periods after the one before it.
 SKIPPED_TICK_POLLS = 1.5
 
@@ -98,6 +109,9 @@ class _State:
         self.alert: Alert | None = None  # the firing record; None = idle
         self.last_assert = 0.0  # the last tick the fire test was MET (or the restore)
         self.forward_due = False  # restored and not yet forwarded (M3)
+        self.expired: Alert | None = None  # the record the silent end left, kept to resolve later
+        self.last_start: float | None = None  # starts_at of the latest episode (ids never repeat)
+        self.last_end: float | None = None  # when the latest episode was resolved
         self.since: float | None = None  # first tick of the unbroken NOT_MET run
         self.last_tick: float | None = None
 
@@ -118,8 +132,8 @@ class Context:
         st = self._state
         if st.since is None or st.last_tick is None:
             return None
-        if self._now - st.last_tick > self._tracker._gap_s:
-            return None  # a tick was skipped since the run was last recorded
+        if not self._tracker._next_tick(st.last_tick, self._now):
+            return None  # a tick was skipped, or `now` is not after the last recorded tick
         return st.since
 
     def window_start(self, rule: str) -> float | None:
@@ -160,27 +174,39 @@ class Tracker:
         st.target = target
         self._record(st, fire, now)
         if st.alert is not None and now - st.last_assert > self._resolve_after_s:
-            st.alert = None  # the book expired it; a re-assert would read as a change
+            # The book expired it; a re-assert would read as a change. The record is kept: a
+            # clear test met later (an alert that needs more fresh samples than the expiry
+            # allows) still resolves it with its own id.
+            st.expired, st.alert = st.alert, None
             st.forward_due = False
         if st.alert is None:
-            if fire != MET or self._held_off(target, now, blocked):
-                return Step()
-            hold = _hold_s(target) if hold_s is None else float(hold_s)
-            st.alert = _firing_alert(self.source_id, target, now - hold, hold,
-                                     make_id(self.source_id, target.fingerprint, now - hold))
-            st.last_assert = now
-            st.forward_due = False
-            return Step(change=st.alert)
+            if fire == MET:
+                if self._held_off(target, now, blocked):
+                    return Step()
+                hold = _hold_s(target) if hold_s is None else float(hold_s)
+                starts_at = _new_starts_at(now - hold, st)
+                st.alert = _firing_alert(self.source_id, target, starts_at, hold,
+                                         make_id(self.source_id, target.fingerprint, starts_at))
+                st.expired = None  # a new episode supersedes the silently ended one
+                st.last_start = starts_at
+                st.last_assert = now
+                st.forward_due = False
+                return Step(change=st.alert)
+            if clear == MET and st.expired is not None:
+                resolved = _resolved(st.expired, target, now)
+                st.expired = None
+                st.last_end = now
+                return Step(change=resolved)
+            return Step()
         if fire == MET:
             st.last_assert = now
             forward, st.forward_due = st.forward_due, False
             return Step(reassert=st.alert, reforward=st.alert if forward else None)
         if clear == MET:
-            resolved = replace(st.alert, status="resolved", ends_at=now, annotations={
-                "summary": f"{target.rule} on {target.target}: clear test held, resolved at "
-                           f"tick {now:.0f}"})
+            resolved = _resolved(st.alert, target, now)
             st.alert = None
             st.forward_due = False
+            st.last_end = now
             return Step(change=resolved)
         return Step()
 
@@ -191,7 +217,8 @@ class Tracker:
 
     def restore(self, entries: Iterable[Mapping], now: float) -> Restored:
         """Put back every builtin key whose latest log line says firing. `entries` is the job
-        log's current epoch. Webhook alerts (other sources) and lines of other kinds say
+        log's current epoch. Call `reload` with the file's targets first: a key whose target
+        the tracker does not know is withdrawn as `target_gone`. Webhook alerts (other sources) and lines of other kinds say
         nothing; `alert_withdrawn` and `alert_expired` end a key."""
         latest: dict[str, Mapping | None] = {}
         for e in entries:
@@ -223,6 +250,8 @@ class Tracker:
                                      _hold_s(st.target), line["id"])
             st.last_assert = now
             st.forward_due = True
+            st.expired = None
+            st.last_start = st.alert.starts_at
             alerts.append(st.alert)
         return Restored(alerts=alerts, withdrawn=withdrawn)
 
@@ -255,6 +284,9 @@ class Tracker:
         """The harness reset: forget every episode and run, keep the targets."""
         for st in self._states.values():
             st.alert = None
+            st.expired = None
+            st.last_start = None
+            st.last_end = None
             st.forward_due = False
             st.since = None
             st.last_tick = None
@@ -282,8 +314,12 @@ class Tracker:
             return False
         return bool(self._track_of(target).blocks(target.rule, now))
 
+    def _next_tick(self, last_tick: float, now: float) -> bool:
+        """Is `now` the tick after `last_tick`: later, and within 1.5 polls?"""
+        return 0 < now - last_tick <= self._gap_s
+
     def _record(self, st: _State, fire: str, now: float) -> None:
-        if st.last_tick is not None and not 0 < now - st.last_tick <= self._gap_s:
+        if st.last_tick is not None and not self._next_tick(st.last_tick, now):
             st.since = None  # a skipped tick, or a clock that did not advance
         if fire == NOT_MET:
             if st.since is None:
@@ -301,7 +337,22 @@ def _check_verdict(which: str, v) -> None:
 def _hold_s(target) -> float:
     if target.rule == "WatcherBlind":
         return WATCHER_BLIND_FIRE_HOLD_S
-    return float(target.settings.get("for_s", 0.0))
+    return float(target.settings.get("for_s", FOR_S_DEFAULTS.get(target.rule, 0)))
+
+
+def _new_starts_at(starts_at: float, st: _State) -> float:
+    """A new episode starts after the last one ended and never at the last one's start, so the
+    id (`make_id` of the start, in milliseconds) is never an old episode's."""
+    if st.last_end is not None:
+        starts_at = max(starts_at, st.last_end)
+    if st.last_start is not None and starts_at <= st.last_start:
+        starts_at = st.last_start + ID_NUDGE_S
+    return starts_at
+
+
+def _resolved(alert: Alert, target, now: float) -> Alert:
+    return replace(alert, status="resolved", ends_at=now, annotations={
+        "summary": f"{target.rule} on {target.target}: clear test held, resolved at tick {now:.0f}"})
 
 
 def _firing_alert(source: str, target, starts_at: float, hold_s: float, alert_id: str) -> Alert:
