@@ -156,6 +156,8 @@ services:
       RUNBOOK_DIR: /app/runbooks
       CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"  # one value for the agent and the grader; tools/setup.py sets LIVE when a key is present
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      CLOCKBOT_INCIDENT_USD: "${CLOCKBOT_INCIDENT_USD:-}"  # model spend caps in dollars; unset = $0.25 per incident, $2 per UTC day
+      CLOCKBOT_DAY_USD: "${CLOCKBOT_DAY_USD:-}"
       HTTPS_PROXY: http://egress:3128
       NO_PROXY: opsapi,localhost
       INTAKE_DIR: /data/intake

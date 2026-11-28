@@ -24,7 +24,7 @@ from ..intake.service import install as install_intake
 from ..runbooks import load_runbooks
 from .audit import read_events, verify
 from .incident import LIVE, Limits, Manager, resolve_mode
-from .model import ModelGateway
+from .model import Caps, ModelGateway
 from .opsclient import OpsClient
 
 
@@ -47,7 +47,8 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None) -> 
         books = load_runbooks(os.environ.get("RUNBOOK_DIR") or None)
         api_key = os.environ.get("ANTHROPIC_API_KEY", "")
         mode = resolve_mode(os.environ)  # an unknown mode stops the start, never falls back
-        model = ModelGateway.from_key(api_key, runs) if mode == LIVE and api_key else None
+        caps = Caps.from_env(os.environ)  # a cap typed wrong stops the start
+        model = ModelGateway.from_key(api_key, runs, caps=caps) if mode == LIVE and api_key else None
         manager = Manager(ops, books, runs, limits=Limits.from_env(os.environ), secrets=tuple(v for v in (key, api_key) if v),
                           mode=mode, model=model)  # LIVE without a key stops the start too
     app = FastAPI(title="Clockbot agent", docs_url=None, redoc_url=None, openapi_url=None)

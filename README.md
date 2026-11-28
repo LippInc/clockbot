@@ -56,7 +56,7 @@ First pull and build: Clockbot's own image builds in about 20 s with no build ca
 | `ANTHROPIC_API_KEY` | LIVE mode, the agent | console.anthropic.com, the entry tier is enough: incidents run one at a time, each capped at 8 brain calls |
 | `CLOCKBOT_APPROVAL_TOKEN` | approving a held action from the dashboard or CLI | optional; left empty, every approval is refused and held actions are denied at timeout |
 
-All six scenarios cost about $0.02 on Haiku 5.5. Clockbot enforces its own caps in code: $0.25 per incident and $2 per day (`clockbot/agent/model.py:96`).
+All six scenarios cost about $0.02 on Haiku 5.5. Clockbot enforces its own caps in code: $0.25 per incident and $2 per day by default, set with `CLOCKBOT_INCIDENT_USD` and `CLOCKBOT_DAY_USD` (`clockbot/agent/model.py:96`).
 
 ### Modes
 

@@ -80,7 +80,7 @@ Results against the Trap Pack and our own hostile inputs, including any that got
 
 ## Budgets and caps
 
-8 steps, $0.25 and 3 minutes per incident; $2 per day; at most 2 restarts per service per hour; each fix tried at most once per incident, never retried (`clockbot/agent/incident.py:760`, `:1025`). A cap hit stops the run and hands over with the audit so far (`clockbot/agent/model.py:96` for the model caps, `clockbot/agent/incident.py:101` for the wall time, `:697` for the hand-over; tests `test_the_step_cap_stops_with_a_hand_over`, `test_the_incident_spend_cap_stops_before_the_call_that_could_pass_it`, `test_the_day_spend_cap_holds_across_a_restart` in `tests/agent/test_live.py`, `test_wall_cap_hands_over` in `tests/agent/test_incident.py`). If a fix did not verify, the hand-over note the model writes afterwards can take up to 60 s more.
+8 steps, $0.25 and 3 minutes per incident; $2 per day (the two dollar caps are settings, `CLOCKBOT_INCIDENT_USD` and `CLOCKBOT_DAY_USD`; a bad value stops the start); at most 2 restarts per service per hour; each fix tried at most once per incident, never retried (`clockbot/agent/incident.py:760`, `:1025`). A cap hit stops the run and hands over with the audit so far (`clockbot/agent/model.py:96` for the model caps, `clockbot/agent/incident.py:101` for the wall time, `:697` for the hand-over; tests `test_the_step_cap_stops_with_a_hand_over`, `test_the_incident_spend_cap_stops_before_the_call_that_could_pass_it`, `test_the_day_spend_cap_holds_across_a_restart` in `tests/agent/test_live.py`, `test_wall_cap_hands_over` in `tests/agent/test_incident.py`). If a fix did not verify, the hand-over note the model writes afterwards can take up to 60 s more.
 
 ## Tested fail-closed
 

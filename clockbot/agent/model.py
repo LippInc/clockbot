@@ -99,6 +99,27 @@ class Caps:
     day_usd: float = 2.0          # per UTC day, persisted under the runs folder
     prompt_tokens: int = LONG_PROMPT
 
+    @classmethod
+    def from_env(cls, env) -> "Caps":
+        """The defaults, with CLOCKBOT_INCIDENT_USD and CLOCKBOT_DAY_USD when set. A value that is not a positive
+        number of dollars, or an incident cap over the day cap, stops the start: a cap typed wrong is never
+        taken as no cap."""
+        out = cls()
+        for var, name in (("CLOCKBOT_INCIDENT_USD", "incident_usd"), ("CLOCKBOT_DAY_USD", "day_usd")):
+            raw = (env.get(var) or "").strip()
+            if not raw:
+                continue
+            try:
+                v = float(raw)
+            except ValueError:
+                raise ValueError(f"{var}={raw!r} is not a number of dollars") from None
+            if not (v > 0 and math.isfinite(v)):
+                raise ValueError(f"{var}={raw!r}: give a number of dollars more than 0")
+            setattr(out, name, v)
+        if out.incident_usd > out.day_usd:
+            raise ValueError(f"CLOCKBOT_INCIDENT_USD={out.incident_usd} is over the day cap ({out.day_usd})")
+        return out
+
 
 @dataclass
 class Settings:
