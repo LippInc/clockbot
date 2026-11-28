@@ -392,7 +392,7 @@ async def test_rollback_wants_the_service_healthy_before_the_release_where_sampl
     await w.prepare("rollback_api")  # first sample (down) at NOW: before the release
     w.clock.t += 20
     checks, _ = await w.prepare("rollback_api")
-    assert checks["healthy_before"].state == NOT_MET
+    assert "healthy_before" not in checks  # D4: the reads this process took are not tick samples; a source with no count gives no check
     w2 = world(tmp_path / "b")
     rollback_world(w2, release_at=NOW + 10)
     w2.set(api__up=1)
@@ -400,7 +400,7 @@ async def test_rollback_wants_the_service_healthy_before_the_release_where_sampl
     w2.set(api__up=0)
     w2.clock.t += 20
     checks, _ = await w2.prepare("rollback_api")
-    assert checks["healthy_before"].state == MET
+    assert "healthy_before" not in checks  # D4: same, the healthy-then-down world too (the span tests are in test_p2_templates)
     w3 = world(tmp_path / "c")
     rollback_world(w3)
     checks, _ = await w3.prepare("rollback_api")
