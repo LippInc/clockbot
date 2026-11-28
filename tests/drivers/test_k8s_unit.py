@@ -73,15 +73,22 @@ def rs_obj(name, rev, created, image, owner="dep-uid", uid=None, extra=None, ns=
                                   "spec": {"containers": [{"name": "c", "image": image}]}}}}
 
 
-def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None, started=None):
+def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None, started=None, init=None, sidecar=None):
     cs = {"name": "c", "restartCount": restarts}
     if started is not None:
         cs["state"] = {"running": {"startedAt": iso(started)}}
     if term:
         cs["lastState"] = {"terminated": {"reason": term[0], "finishedAt": iso(term[1])}}
+    status = {"startTime": iso(start), "containerStatuses": [cs]}
+    inits = []
+    for nm, n in (("init", init), ("sidecar", sidecar)):         # init containers and native sidecars
+        if n is not None:
+            inits.append({"name": nm, "restartCount": n, "lastState": {"terminated": {"reason": "Error", "finishedAt": iso(start + 1)}}})
+    if inits:
+        status["initContainerStatuses"] = inits
     return {"metadata": {"name": name, "uid": uid or "puid-" + name,
                          "ownerReferences": [{"kind": "ReplicaSet", "uid": rs_uid}]},
-            "status": {"startTime": iso(start), "containerStatuses": [cs]}}
+            "status": status}
 
 
 class Cluster:
@@ -492,10 +499,24 @@ async def test_a_crash_looping_pod_reads_its_restarts_and_the_busiest_pod_wins(d
     assert (await drv.state(svc()))["starts_10m"] == 4
 
 
-async def test_a_new_pod_that_is_already_restarting_is_left_out_at_first_sight(drv, cluster, clock):
+async def test_a_new_pod_crash_looping_from_its_first_seconds_is_counted_at_once(drv, cluster, clock):
+    """z28: a pod that started inside the window counts all its restarts at once; no first-sight guess."""
     assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 12
+    cluster.pods.append(pod_obj("api-ccc333-0", "uid-api-bbb222", clock.t - 10, restarts=1, term=("Error", clock.t - 5)))
+    assert (await drv.state(svc()))["starts_10m"] == 1                  # not left out for 590 s
     clock.t += 30
-    cluster.pods.append(pod_obj("api-ccc333-0", "uid-api-bbb222", clock.t - 20, restarts=2, term=("Error", clock.t - 5)))
+    cluster.pods[-1] = pod_obj("api-ccc333-0", "uid-api-bbb222", clock.t - 40, restarts=3, term=("Error", clock.t - 5))
+    assert (await drv.state(svc()))["starts_10m"] == 3
+
+
+async def test_a_new_pod_already_restarting_the_first_time_we_look_is_counted_at_once(drv, cluster, clock):
+    cluster.pods.append(pod_obj("api-ccc333-0", "uid-api-bbb222", T0 - 90, restarts=4, term=("Error", T0 - 5)))
+    assert (await drv.state(svc()))["starts_10m"] == 4
+
+
+async def test_a_pod_that_started_before_the_window_keeps_the_first_sight_rule(drv, cluster, clock):
+    cluster.pods.append(pod_obj("api-ccc333-0", "uid-api-bbb222", T0 - 700, restarts=4, term=("Error", T0 - 5)))
     assert "starts_10m" not in await drv.state(svc())
 
 
@@ -1119,7 +1140,113 @@ def test_the_patch_step_limit_covers_three_slow_calls():
 
 def test_side_effect_texts_name_the_next_apply_and_the_release_rolled_back_from():
     import clockbot.drivers.k8s as mod
-    assert "HPA" in mod.SIDE_EFFECT_SCALE and "next apply" in mod.SIDE_EFFECT_SCALE and "GitOps sync" in mod.SIDE_EFFECT_SCALE
+    assert "next apply" in mod.SIDE_EFFECT_SCALE and "GitOps sync" in mod.SIDE_EFFECT_SCALE
     assert "sets replicas" in mod.SIDE_EFFECT_SCALE
     assert "the next apply puts the manifest's template" in mod.SIDE_EFFECT_ROLLBACK
     assert "release rolled back from" in mod.SIDE_EFFECT_ROLLBACK
+
+
+# ==== fix round 3 ====================================================================================================
+
+async def old_pod_sequence(drv, cluster, clock, counts, **kw):
+    """Poll a pod that started long ago, setting its restartCount to each value in turn, 30 s apart."""
+    out = []
+    for n in counts:
+        cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=n, term=("Error", T0 - 3000) if n else None, **kw)
+        out.append((await drv.state(svc())).get("starts_10m"))
+        clock.t += 30
+    return out
+
+
+# ---- R2-M1 / z28: a known busier pod is not hidden by one unknown container -------------------------------------------
+
+async def test_one_unknown_container_that_cannot_beat_the_known_busiest_pod_does_not_blank_the_reading(drv, cluster, clock):
+    assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 60
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, term=("Error", clock.t - 5))
+    cluster.pods[1] = pod_obj("api-bbb222-9", "uid-api-bbb222", T0 - 3000, restarts=2, term=("Error", clock.t - 300))   # first seen now
+    assert (await drv.state(svc()))["starts_10m"] == 5
+
+
+async def test_an_unknown_container_that_could_beat_the_known_busiest_pod_blanks_the_reading(drv, cluster, clock):
+    assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 60
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, term=("Error", clock.t - 5))
+    cluster.pods[1] = pod_obj("api-bbb222-9", "uid-api-bbb222", T0 - 3000, restarts=9, term=("Error", clock.t - 300))
+    assert "starts_10m" not in await drv.state(svc())
+
+
+# ---- R2-L1 / z28: init containers and native sidecars count ------------------------------------------------------------------
+
+async def test_init_container_and_sidecar_restarts_count(drv, cluster, clock):
+    for kind in ("init", "sidecar"):
+        drv._rings.clear()
+        got = []
+        for n in (0, 2, 4, 8):
+            cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, **{kind: n})
+            got.append((await drv.state(svc()))["starts_10m"])
+            clock.t += 30
+        assert got == [0, 2, 4, 8], (kind, got)
+
+
+async def test_a_young_pod_whose_init_container_crash_loops_is_counted_at_once(drv, cluster, clock):
+    cluster.pods[0] = pod_obj("api-ccc333-0", "uid-api-bbb222", T0 - 20, init=3)
+    assert (await drv.state(svc()))["starts_10m"] == 3
+
+
+# ---- R2-L2 / z28 + z24: a restartCount that goes down for the same pod uid ------------------------------------------------
+
+async def test_a_lower_restart_count_for_the_same_pod_adds_the_new_count(drv, cluster, clock):
+    assert await old_pod_sequence(drv, cluster, clock, [0, 5]) == [0, 5]
+    clock.t += 30
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=1, term=("Error", clock.t - 5))
+    assert (await drv.state(svc()))["starts_10m"] == 6                 # 5 seen, then reset to 1: 1 fresh restart added
+    clock.t += 30
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=3, term=("Error", clock.t - 5))
+    assert (await drv.state(svc()))["starts_10m"] == 8
+
+
+async def test_a_reset_count_is_never_subtracted(drv, cluster, clock):
+    got = await old_pod_sequence(drv, cluster, clock, [0, 5, 0, 1, 2])
+    assert got == [0, 5, 5, 6, 7]                                       # the five hidden restarts of the probe stay counted
+
+
+# ---- R2-L3: a driver error at the end of the wait keeps its own reason -------------------------------------------------------
+
+async def test_a_403_in_the_last_moments_of_the_rollout_wait_is_not_read_as_a_timeout(drv, cluster, clock):
+    target = await drv.resolve(svc())
+    cluster.polls = 10_000
+    steps = drv.steps("restart", target)
+    await steps[0].fn(CancelToken())
+    start = clock.t
+    cluster.hook = lambda m, p: cluster._err(403) if (m == "GET" and p == DPATH and clock.t >= start + 300) else None
+    with pytest.raises(StepFailed) as e:
+        await steps[1].fn(CancelToken())
+    assert "403" in str(e.value) and "did not finish" not in str(e.value)
+
+
+# ---- R2-L4: the driver's own fullmatch on target names ------------------------------------------------------------------------
+
+@pytest.mark.parametrize("ns,dep", [("shop\n", "api"), ("shop", "api\n"), ("sh op", "api"), ("shop", "")])
+async def test_a_name_with_a_trailing_newline_or_a_space_is_refused_before_any_call(drv, cluster, ns, dep):
+    with pytest.raises(DriverRefused):
+        await drv.resolve(SimpleNamespace(platform=SimpleNamespace(kind="k8s", namespace=ns, deployment=dep)))
+    assert cluster.calls == []
+
+
+# ---- R2-L5: the HPA is named once --------------------------------------------------------------------------------------------
+
+def test_the_scale_side_effect_names_the_hpa_once_and_the_apply_that_puts_the_number_back():
+    import clockbot.drivers.k8s as mod
+    t = mod.SIDE_EFFECT_SCALE
+    assert t.count("HorizontalPodAutoscaler") == 1 and "HPA" not in t
+    assert "every 15 s" in t and "next apply or GitOps sync" in t and "sets replicas" in t and "puts that number back" in t
+
+
+# ---- z21: asleep leaves running and ready_ratio out (not 0), even when pods or a stale status remain ----------------------------
+
+async def test_asleep_leaves_running_and_ready_ratio_out_even_with_stale_ready_counts(drv, cluster):
+    cluster.dep["spec"]["replicas"] = 0
+    cluster.dep["status"].update(readyReplicas=2, replicas=2, updatedReplicas=0, availableReplicas=2)   # pods still terminating
+    st = await drv.state(svc())
+    assert st["asleep"] == 1 and "running" not in st and "ready_ratio" not in st

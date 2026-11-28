@@ -264,7 +264,7 @@ async def main():
     tr = await resolve("redis", redis)
     report("resolve: both declared deployments exist", (tn, tr) == (NS + "/clockbot-test-nginx", NS + "/clockbot-test-redis"), str((tn, tr)))
     if not (tn and tr):
-        return finish(http)
+        return await finish(http)
 
     st = await drv.state(nginx)
     want = {"running", "starts_10m", "oom", "last_change_at", "acting", "asleep", "ready_ratio", "release_id", "release_at"}
@@ -397,14 +397,16 @@ async def main():
     except DriverError as exc:
         report("the credential cannot even read the undeclared deployment", "403" in str(exc), str(exc))
 
-    return finish(http)
+    return await finish(http)
 
 
-def finish(http):
+async def finish(http):
     if "kill_latency" in longest:
         print("LONGEST kill_latency %.2f  (token cancel to the step stopping; declared longest_wait_s %.2f)"
               % (longest["kill_latency"], max(declared.values(), default=0.0)))
     print("RESULT %s (%d failed)" % ("PASS" if not fails else "FAIL", fails))
+    if http is not None:
+        await http.aclose()
     return 1 if fails else 0
 
 
@@ -413,7 +415,7 @@ async def guarded():
         return await main()
     except Exception as exc:
         report("the run itself: an unexpected error", False, "%s: %s" % (type(exc).__name__, str(exc)[:300]))
-        return finish(None)
+        return await finish(None)
 
 sys.exit(asyncio.run(guarded()))
 PYEOF

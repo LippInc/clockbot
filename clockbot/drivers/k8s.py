@@ -52,9 +52,9 @@ WINDOW_S = 600.0                  # the 10-minute ring of starts_10m and the win
 SIDE_EFFECT_ROLLBACK = ("a rollback changes only the Deployment's pod template; a GitOps controller (Argo CD self-heal, "
                         "Flux) or the next apply puts the manifest's template (the release rolled back from) back, and "
                         "Clockbot does not change either")
-SIDE_EFFECT_SCALE = ("the HPA, or the next apply or GitOps sync of a manifest that sets replicas, can undo it; a "
-                     "HorizontalPodAutoscaler on this Deployment overrides the count within seconds; Clockbot does not "
-                     "change either")
+SIDE_EFFECT_SCALE = ("a HorizontalPodAutoscaler on this Deployment overrides the count within seconds (its loop runs "
+                     "every 15 s by default), and the next apply or GitOps sync of a manifest that sets replicas puts that "
+                     "number back; Clockbot changes neither")
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"             # what `kubectl rollout restart` sets
 REVISION = "deployment.kubernetes.io/revision"
 REVISION_HISTORY = "deployment.kubernetes.io/revision-history"  # set on a ReplicaSet a rollback re-adopted
@@ -147,6 +147,10 @@ def _kget(obj: object, name: str):
     return obj.get(name) if isinstance(obj, dict) else getattr(obj, name, None)
 
 
+class RequestTimeout(DriverError):
+    """One request ran past its whole-request deadline (the reason names the method and path, never a body)."""
+
+
 class K8sDriver:
     """Services with platform `k8s{namespace, deployment}`. `target` is the string `<namespace>/<deployment>`."""
 
@@ -217,7 +221,7 @@ class K8sDriver:
                 if token is not None and token.cancelled:
                     raise Cancelled()
                 if time.monotonic() >= deadline:
-                    raise DriverError(f"{method} {urlsplit(url).path} timed out after {limit:g} s")
+                    raise RequestTimeout(f"{method} {urlsplit(url).path} timed out after {limit:g} s")
         finally:
             if not task.done():
                 task.cancel()
@@ -471,13 +475,16 @@ class K8sDriver:
             out["previous_release_live_s"] = began - pbegan
 
     def _pod_readings(self, out: dict, target: str, pods: list[dict], now: float, times: list[float]) -> None:
-        """starts_10m = the restarts the platform made after an exit (container restartCount) inside the window, for
-        the busiest pod (contract amendment z15). Deliberate restarts (a rollout restart, a deploy, Clockbot's own)
-        replace pods, whose count starts at 0, so they never count. First sight of a container: count 0 is 0; count
-        above 0 with its last start inside the window can not be told from a deliberate one, so the reading is left
-        out until that start is older than the window."""
+        """starts_10m = the restarts the platform made after an exit (container restartCount, init containers and
+        native sidecars included) inside the window, for the busiest pod (contract z15 and z28).
+        A deliberate restart or a deploy replaces the pod, so a restartCount is always a crash restart. A pod that
+        started inside the window counts all its restarts at once. An older pod: first sight with count 0 is 0; a
+        count above 0 whose last start is inside the window is unknown until that start is 10 min old; otherwise the
+        restarts the ring saw. A count that goes down for the same pod uid adds the new count (z24), never subtracts.
+        An unknown container blanks the reading only when its count could beat the busiest known pod."""
         sample: dict[tuple, tuple[int, float]] = {}   # container key -> (restartCount, unknown until)
         pod_keys: dict[object, list[tuple]] = {}
+        young: set[object] = set()
         oom = 0
         ring = [(t, smp) for t, smp in self._rings.get(target, []) if now - t <= WINDOW_S]
         latest: dict = {}
@@ -489,44 +496,62 @@ class K8sDriver:
             t0 = parse_time(status.get("startTime")) or parse_time(meta.get("creationTimestamp"))
             if t0 is not None:
                 times.append(t0)
+                if 0 <= now - t0 <= WINDOW_S:
+                    young.add(uid)
             pod_keys.setdefault(uid, [])
-            for cs in _l(status.get("containerStatuses")):
-                cs = _d(cs)
-                key = (uid, cs.get("name"))
-                count = _int(cs.get("restartCount"))
-                pod_keys[uid].append(key)
-                st_ = _d(cs.get("state"))
-                term = _d(_d(cs.get("lastState")).get("terminated"))
-                stamps = [parse_time(_d(st_.get("running")).get("startedAt")),
-                          parse_time(_d(st_.get("terminated")).get("startedAt")),
-                          parse_time(_d(st_.get("terminated")).get("finishedAt")),
-                          parse_time(term.get("startedAt")), parse_time(term.get("finishedAt"))]
-                stamps = [x for x in stamps if x is not None]
-                last_start = max(stamps) if stamps else None
-                fin = parse_time(term.get("finishedAt"))
-                if term.get("reason") == "OOMKilled" and fin is not None and 0 <= now - fin <= WINDOW_S:
-                    oom = 1
-                if key in latest:
-                    unknown_until = latest[key][1]            # carried: what was unknown stays unknown until then
-                elif count == 0:
-                    unknown_until = 0.0
-                else:
-                    unknown_until = (last_start + WINDOW_S) if last_start is not None else now + WINDOW_S
-                sample[key] = (count, unknown_until)
-        busiest, unknown = 0, False
-        for keys in pod_keys.values():
+            for group in ("initContainerStatuses", "containerStatuses"):
+                for cs in _l(status.get(group)):
+                    cs = _d(cs)
+                    key = (uid, group, cs.get("name"))
+                    count = _int(cs.get("restartCount"))
+                    pod_keys[uid].append(key)
+                    st_ = _d(cs.get("state"))
+                    term = _d(_d(cs.get("lastState")).get("terminated"))
+                    stamps = [parse_time(_d(st_.get("running")).get("startedAt")),
+                              parse_time(_d(st_.get("terminated")).get("startedAt")),
+                              parse_time(_d(st_.get("terminated")).get("finishedAt")),
+                              parse_time(term.get("startedAt")), parse_time(term.get("finishedAt"))]
+                    stamps = [x for x in stamps if x is not None]
+                    last_start = max(stamps) if stamps else None
+                    fin = parse_time(term.get("finishedAt"))
+                    if term.get("reason") == "OOMKilled" and fin is not None and 0 <= now - fin <= WINDOW_S:
+                        oom = 1
+                    if uid in young:
+                        unknown_until = 0.0                    # started inside the window: every restart is inside it
+                    elif key in latest:
+                        unknown_until = latest[key][1]         # carried: what was unknown stays unknown until then
+                    elif count == 0:
+                        unknown_until = 0.0
+                    else:
+                        unknown_until = (last_start + WINDOW_S) if last_start is not None else now + WINDOW_S
+                    sample[key] = (count, unknown_until)
+
+        def restarts(key) -> int:
+            """Restarts of one container inside the window: the steps of its counts, a drop adding the new count."""
+            seen = [smp[key][0] for _, smp in ring if key in smp]
+            now_count = sample[key][0]
+            prev = 0 if key[0] in young else (seen[0] if seen else now_count)
             total = 0
+            for c in (seen[1:] if key[0] not in young and seen else seen) + [now_count]:
+                total += c - prev if c >= prev else c
+                prev = c
+            return total
+
+        known: dict[object, int] = {}
+        unknown_bound: dict[object, int] = {}
+        for uid, keys in pod_keys.items():
+            known[uid] = 0
             for key in keys:
                 count, unknown_until = sample[key]
                 if now < unknown_until:
-                    unknown = True
-                    continue
-                base = next((smp[key][0] for _, smp in ring if key in smp), count)
-                total += max(0, count - base)
-            busiest = max(busiest, total)
+                    unknown_bound[uid] = unknown_bound.get(uid, 0) + count     # its restarts in the window are at most its count
+                else:
+                    known[uid] += restarts(key)
+        busiest = max(known.values(), default=0)
+        blank = any(known[uid] + extra > busiest for uid, extra in unknown_bound.items())
         ring.append((now, sample))
         self._rings[target] = ring
-        if not unknown:
+        if not blank:
             out["starts_10m"] = busiest
         out["oom"] = oom
 
@@ -610,7 +635,7 @@ class K8sDriver:
                 token.check()
                 try:
                     obj = await self._get_deployment(ns, dep, token=token, until=deadline)
-                except DriverError:
+                except RequestTimeout:
                     if self._clock.now() >= deadline - 0.05:   # the request in flight hit the limit: name the limit
                         raise StepFailed(f"the rollout of {ns}/{dep} did not finish in {ROLLOUT_WAIT_S:g} s") from None
                     raise
