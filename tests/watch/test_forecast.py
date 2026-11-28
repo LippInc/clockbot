@@ -327,6 +327,46 @@ def test_every_verdict_matches_the_oracle(seed, settings):
     assert {r[2] for r in rows} >= {MET, NOT_MET}
 
 
+# ---- latest ---------------------------------------------------------------------------------
+
+def test_latest_is_none_until_the_warm_up_is_done():
+    fc, target = Forecast(), Target()
+    assert fc.latest(target) is None  # no sample at all
+    rows, fc, target = drive(ramp(0.81, 0.06), 59.5)
+    assert len(fc.samples(target)) == 60 and fc.latest(target) is None
+    rows, fc, target = drive(ramp(0.81, 0.06), 60)
+    assert fc.latest(target) is not None
+
+
+def test_latest_at_minute_120_of_the_6_percent_an_hour_case():
+    _, fc, target = drive(ramp(0.81, 0.06), 120)
+    hours, used, t = fc.latest(target)
+    assert t == T0 + 120 * 60
+    assert used == pytest.approx(0.93)
+    assert hours == pytest.approx(0.07 / 0.06, abs=1e-6)  # about 1.17 h from full
+    # it is the newest sample, not the oldest or the first with a verdict
+    _, fc2, target2 = drive(ramp(0.81, 0.06), 90)
+    assert fc2.latest(target2)[2] == T0 + 90 * 60 and fc2.latest(target2)[0] > hours
+
+
+def test_latest_is_infinite_hours_on_a_flat_or_falling_disk():
+    for f in (lambda m: 0.95, ramp(0.95, -0.01)):
+        _, fc, target = drive(f, 90)
+        assert fc.latest(target)[0] == math.inf
+
+
+def test_latest_is_none_after_forget_and_reset_and_refuses_another_rule():
+    _, fc, target = drive(ramp(0.81, 0.06), 90)
+    assert fc.latest(target) is not None
+    fc.forget(target)
+    assert fc.latest(target) is None
+    _, fc, target = drive(ramp(0.81, 0.06), 90)
+    fc.reset()
+    assert fc.latest(target) is None
+    with pytest.raises(ValueError, match="only rule the forecast judges"):
+        fc.latest(Target(rule="DiskFilling"))
+
+
 # ---- gaps and missing readings --------------------------------------------------------------
 
 def dark(f, start_min, end_min):

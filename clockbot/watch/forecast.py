@@ -18,6 +18,8 @@ sample old enough to cover the window's start) is not_checked, and a not_checked
 fires or clears anything. A proven violation anywhere in the window wins over a gap-free but
 unproven sample, as in `Rings.held`.
 
+After a Clockbot restart a firing alert clears only after a fresh warm-up plus `for_s`.
+
 The verdict stores only what does not depend on the rule's numbers (`hours_to_full`), so a
 reload that changes `hours`, `above` or `for_s` judges the same history by the new numbers.
 
@@ -121,6 +123,16 @@ class Forecast:
     def samples(self, target) -> list[tuple[float, float]]:
         """The kept minute samples of one disk as (time, used_ratio), oldest first."""
         return [(s.t, s.used) for s in self._history.get(_disk_path(_rule_target(target)), ())]
+
+    def latest(self, target) -> tuple[float, float, float] | None:
+        """The newest sample's `(hours_to_full, used_ratio, t)`, or None while it has no verdict
+        (no sample yet, or the warm-up is not done). `hours_to_full` is `math.inf` for a flat or
+        falling disk. The alert sentence ("full in about N h") reads it."""
+        history = self._history.get(_disk_path(_rule_target(target)))
+        if not history or history[-1].hours_to_full is None:
+            return None
+        s = history[-1]
+        return (s.hours_to_full, s.used, s.t)
 
     def forget(self, target) -> None:
         """Drop one disk's history (its target left the file)."""
