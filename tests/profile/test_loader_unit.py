@@ -1891,3 +1891,66 @@ def test_the_profile_lists_are_tuples_that_cannot_be_changed_in_place(tmp_path):
 
 def test_a_non_list_where_a_list_belongs_still_says_list(tmp_path):
     named(refused(tmp_path, plus("  x: {verb: restart, targets: web}")), "actions.x.targets", "valid list")
+
+
+# ---- a missing file is named by its file name only; accept_wide_key; log patterns ---------------------------------------
+def test_a_missing_setup_file_is_named_by_file_name_only(tmp_path):
+    folder = tmp_path / "secret-customer-folder"
+    with pytest.raises(ProfileError) as e:
+        load(folder / "gone.yaml")
+    r = e.value.reasons[0]
+    assert "gone.yaml" in r.message and "cannot read the setup file" in r.message
+    assert "secret-customer-folder" not in str(e.value) and str(tmp_path) not in str(e.value)
+    assert r.line is None
+
+
+def test_an_unreadable_setup_file_is_named_by_file_name_only(tmp_path):
+    (tmp_path / "some-folder.yaml").mkdir()
+    with pytest.raises(ProfileError) as e:
+        load(tmp_path / "some-folder.yaml")
+    assert "some-folder.yaml" in e.value.reasons[0].message and str(tmp_path) not in str(e.value)
+
+
+@pytest.mark.parametrize("platform", [
+    "{kind: docker, project: n, service: web, accept_wide_key: true}", "{kind: systemd, unit: web.service, accept_wide_key: true}",
+    "{kind: k8s, namespace: p, deployment: web, accept_wide_key: true}", "{kind: render, service: srv-abc, accept_wide_key: true}",
+    "{kind: vercel, project: web, accept_wide_key: true}", "{kind: process, port: 80, accept_wide_key: true}",
+    "{kind: external, provider: neon, accept_wide_key: true}",
+])
+def test_a_platform_block_may_accept_a_wide_key(tmp_path, platform):
+    text = "version: 1\napp: {name: a}\nservices:\n  web: {platform: " + platform + "}\n"
+    assert load(write(tmp_path, text)).services["web"].platform.accept_wide_key is True
+
+
+def test_accept_wide_key_defaults_to_false_and_demo_may_carry_it(tmp_path):
+    assert load(write(tmp_path, GOOD)).services["web"].platform.accept_wide_key is False
+    (tmp_path / "sandbox").mkdir()
+    text = GOOD.replace("kind: docker, project: notes, service: web", "kind: demo, anything: 1, accept_wide_key: true")
+    p = load(write(tmp_path / "sandbox", text))
+    assert p.services["web"].platform.accept_wide_key is True
+    assert load(write(tmp_path / "sandbox", GOOD.replace("kind: docker, project: notes, service: web", "kind: demo"))
+                ).services["web"].platform.accept_wide_key is False
+
+
+@pytest.mark.parametrize("value", ["'true'", "1", "yes please", "[true]", "'false'", "null"])
+def test_a_non_bool_accept_wide_key_fails_with_the_quote_hint(tmp_path, value):
+    text = GOOD.replace("service: web}", f"service: web, accept_wide_key: {value}}}", 1)
+    r = named(refused(tmp_path, text), "services.web.platform.accept_wide_key", "web:", "true or false", "quote", line=4)
+
+
+LOG_FILE = LOG_BASE + "readings:\n  web.e: {%s: '%s'}\n"
+
+
+@pytest.mark.parametrize("kind", ["log_count", "log_text"])
+@pytest.mark.parametrize("pattern,why", [
+    ("(?=ERROR)x", "lookaround"), ("(?<=a)b", "lookaround"), ("(a)\\1", "backreference"), ("(?>a+)b", "atomic"),
+    ("a++b", "possessive"), ("a*+", "possessive"), ("(ERROR", "compile"), ("ERROR)", "compile"), ("a{1,1000}{1,1000}", "compile"),
+])
+def test_a_log_pattern_the_engine_refuses_fails_the_load(tmp_path, kind, pattern, why):
+    r = named(refused(tmp_path, LOG_FILE % (kind, pattern)), "readings.web.e." + kind, "web.e:", why, line=6)
+    assert "linear-time engine" in r.message
+
+
+@pytest.mark.parametrize("pattern", ["ERROR", "ERROR|WARN", "\\bfoo\\b", "(?i)timeout", "status=5[0-9]{2}", "a\\++", "[+]+", "^\\d{4}-\\d{2}"])
+def test_an_ordinary_log_pattern_loads_unanchored(tmp_path, pattern):
+    assert load(write(tmp_path, LOG_FILE % ("log_count", pattern))).readings["web.e"].log_count == pattern

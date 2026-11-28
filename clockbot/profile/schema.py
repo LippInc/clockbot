@@ -209,6 +209,7 @@ Name = Annotated[str, StringConstraints(pattern=NAME_RE)]
 # ---- platforms -------------------------------------------------------------------------------------
 class _Platform(BaseModel):
     model_config = _CFG
+    accept_wide_key: bool = False  # the owner accepts the one `forbidden_call_refused` check that a wide key cannot meet
 
 
 class Docker(_Platform):
@@ -279,6 +280,7 @@ class Demo(BaseModel):
     """The sandbox's own kind: free keys, and only legal in a file under sandbox/ (checked in load.py)."""
     model_config = ConfigDict(extra="allow", strict=True, frozen=True)
     kind: Literal["demo"]
+    accept_wide_key: bool = False
 
 
 Platform = Annotated[
@@ -345,6 +347,15 @@ class Reading(BaseModel):
     log_text: str | None = Field(None, min_length=1, max_length=500)
     http_body: str | None = None
     service: str | None = None  # whose logs, for log_count and log_text; load.py fills it in from the id prefix
+
+    @field_validator("log_count", "log_text")
+    @classmethod
+    def _log_pattern(cls, v):
+        """A log pattern is searched, not matched whole, so it needs no anchors; the engine rules are the same."""
+        problem = engine_problem(v, whole=False) if v is not None else None
+        if problem:
+            raise ValueError("the log pattern " + problem)
+        return v
 
     @field_validator("probe", "http_body")
     @classmethod
@@ -477,6 +488,29 @@ def _possessive(pattern: str) -> bool:
     return False
 
 
+def engine_problem(pattern: str, whole: bool) -> str | None:
+    """Why the linear-time engine cannot run an owner's pattern the way Python would, or None. `whole` also builds
+    the whole-value matcher a request param uses (`rust_rx`)."""
+    if _possessive(pattern):
+        return ("holds a possessive quantifier (`++`, `*+`, `?+`, `}+`); the linear-time engine and Python read it "
+                "differently, so write it without")
+    try:
+        _engine(pattern)  # on its own first: an unbalanced `)` must not hide inside the whole-value wrapper
+        if whole:
+            rust_rx(pattern)
+    except SchemaError as e:
+        why = str(e).strip().splitlines()[-1].removeprefix("error: ")[:160]
+        if "look-around" in why:
+            why = "lookaround is not supported"
+        elif "backreference" in why:
+            why = "backreferences are not supported"
+        elif "(?>" in str(e) or "unrecognized flag" in why:
+            why = "atomic groups are not supported"
+        return (f"does not compile with the linear-time engine ({why}); lookaround, backreferences and atomic "
+                "groups are not available")
+    return None
+
+
 def _anchored(pattern: str) -> bool:
     """`^...$` with the final `$` not escaped (`\\$` is a literal dollar; `\\\\$` is a backslash, then the anchor)."""
     if not (pattern.startswith("^") and pattern.endswith("$")):
@@ -508,22 +542,9 @@ class Param(BaseModel):
             return v
         if not _anchored(v):
             raise ValueError("`regex` must be anchored: it starts with ^ and ends with $ (an escaped \\$ does not count)")
-        if _possessive(v):
-            raise ValueError("`regex` holds a possessive quantifier (`++`, `*+`, `?+`, `}+`); the two regex engines "
-                             "read it differently, so write it without")
-        try:
-            _engine(v)  # on its own first: an unbalanced `)` must not hide inside the whole-value wrapper
-            rust_rx(v)
-        except SchemaError as e:
-            why = str(e).strip().splitlines()[-1].removeprefix("error: ")[:160]
-            if "look-around" in why:
-                why = "lookaround is not supported"
-            elif "backreference" in why:
-                why = "backreferences are not supported"
-            elif "(?>" in str(e) or "unrecognized flag" in why:
-                why = "atomic groups are not supported"
-            raise ValueError(f"`regex` does not compile with the linear-time engine ({why}); lookaround, "
-                             "backreferences and atomic groups are not available") from None
+        problem = engine_problem(v, whole=True)
+        if problem:
+            raise ValueError("`regex` " + problem)
         return v
 
     @model_validator(mode="after")

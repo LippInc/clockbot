@@ -57,7 +57,7 @@ def _read(path: Path) -> bytes:
         with open(path, "rb") as f:
             data = f.read(MAX_BYTES + 1)
     except OSError as e:
-        raise ProfileError([Reason("", None, f"cannot read the setup file: {e.strerror or type(e).__name__}")]) from None
+        raise ProfileError([Reason("", None, f"cannot read the setup file {path.name}: {e.strerror or type(e).__name__}")]) from None
     if len(data) > MAX_BYTES:
         raise ProfileError([Reason("", None, f"the setup file is larger than {MAX_BYTES // 1024} KB; "
                                               "that is the limit for a setup file")])
@@ -282,6 +282,9 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             msg = err["msg"].removeprefix("Value error, ")
         elif t == "literal_error":
             msg = f"`{field}` {echo(err.get('input'))} is not known. {err['msg']}"
+        elif t == "bool_type" and field == "accept_wide_key":
+            msg = ("`accept_wide_key` must be true or false, written bare: a quoted \"true\" or the number 1 is "
+                   "not a yes (no quotes)")
         elif field in RANGES:
             msg = range_message(field)
         elif t == "string_type" and any(x in _STATUS_LISTS + ("enum", "params_one_of") for x in loc):
