@@ -585,8 +585,9 @@ class LiveRun:
             self._add_alerts(data)
         elif src == "oplog":
             data = await self.ops.oplog(self.session.gw.clock() - 3600)
-            es = [e for e in (data or {}).get("entries", []) if isinstance(e, dict)
-                  and e.get("kind") in ("job_started", "job_finished", "refused")]
+            rows = data.get("entries") if isinstance(data, dict) else data
+            es = [e for e in rows if isinstance(e, dict) and e.get("kind") in ("job_started", "job_finished", "refused")] \
+                if isinstance(rows, list) else []
             b.add("oplog", "oplog (re-read)", TRUSTED, OK, data, "ops in the last hour: " + ("; ".join(
                 f"{e.get('kind')} {e.get('op')} {json.dumps(e.get('params', {}), sort_keys=True)} at {e.get('ts')}"
                 for e in es[-12:]) or "none"))
@@ -800,7 +801,8 @@ def add_check_item(b: Bundle, key: str, body: dict) -> Evidence:
         else:
             kinds = sorted({norm_kind(part) for part in src.split("+") if part} or {OPS_API})
         reading = c.get("reading") if not gate and isinstance(c.get("reading"), str) else None
-        lines.append({"text": f"{c.get('name')}: {c.get('state')} - {c.get('detail')} ({src or 'ops API'})",
+        where = (src or "ops API") + (f", reading {reading}" if reading else "")
+        lines.append({"text": f"{c.get('name')}: {c.get('state')} - {c.get('detail')} ({where})",
                       "kinds": kinds, "reading": reading})
     return b.add("check", key, TRUSTED, OK, {"lines": lines, "would_run": body.get("would_run")},
                  "\n".join(ln["text"] for ln in lines))

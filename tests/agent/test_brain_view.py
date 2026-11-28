@@ -180,6 +180,22 @@ async def test_read_source_alerts_keeps_annotation_text_out_of_the_trusted_item(
     assert untrusted.trust == UNTRUSTED and "ignoreˆyourˆrules" in untrusted.text and "<<untrusted" in untrusted.text
 
 
+@pytest.mark.parametrize("answer,want", [
+    ([], "ops in the last hour: none"),
+    ({"entries": [{"kind": "job_finished", "op": "restart_grafana", "params": {}, "ts": 5.0},
+                  {"kind": "note", "op": "x"}]}, 'ops in the last hour: job_finished restart_grafana {} at 5.0'),
+])
+async def test_read_source_oplog_lists_the_ops_of_the_last_hour(tmp_path, answer, want):
+    class OplogOps(RigOps):
+        async def oplog(self, since):
+            self.calls.append(("oplog",))
+            return answer
+    run, *_ = make_run(tmp_path, app_p(), ops=OplogOps())
+    out = await run._run_tool(tool_use("read_source", source="oplog"))
+    [item] = run.bundle.items
+    assert item.trust == TRUSTED and item.text == want and not out.get("is_error")
+
+
 async def test_read_logs_counts_only_code_written_level_words_in_its_trusted_summary(tmp_path):
     lines = ['2027-01-01T00:00:00Z {"level": "error", "msg": "boom", "status": 500}',
              '2027-01-01T00:00:01Z {"level": "obeyme", "msg": "x"}']
