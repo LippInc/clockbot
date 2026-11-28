@@ -260,11 +260,19 @@ def big(folder, name="app.log.1", mib=3):
     (folder / name).write_bytes(rnd * (mib * 16))
 
 
-async def test_the_token_is_looked_at_on_every_chunk_and_a_cancel_keeps_the_original(tmp_path):
+async def test_the_token_is_looked_at_on_every_chunk_and_a_cancel_keeps_the_original(tmp_path, monkeypatch):
     folder = make(tmp_path, "app.log")
     big(folder)
-    out = await run_one(folder, Chunks(3))                                  # cancelled on the 4th look: mid-file
+    real_read, reads = os.read, []
+
+    def counting(fd, n):
+        reads.append(n)
+        return real_read(fd, n)
+
+    monkeypatch.setattr(os, "read", counting)
+    out = await run_one(folder, Chunks(2))                                  # cancelled on the 3rd look: after two chunks
     assert "cancelled" in out and "original kept" in out["cancelled"] and "temporary copy removed" in out["cancelled"]
+    assert len(reads) == 2                                                  # it stopped between chunks, not at the end
     assert listing(folder) == ["app.log", "app.log.1"]
     assert (folder / "app.log.1").stat().st_size == 3 << 20
 
