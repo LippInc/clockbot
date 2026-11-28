@@ -2,8 +2,10 @@
 
 Legacy table = `runbooks/*.yaml` (each alert's `ops` for a firing alert, `on_resolve` for a resolved one, in file
 order) with the agent's `PRIORITY` re-ordering applied on top (`clockbot/agent/rules.py`, the order the agent tries
-a firing alert's ops in). The sandbox file must give the same order for every alert, through the A1 aliases (an
-action with `alias: {op, params}` stands for the agent's op `set_flag {name, value}`), and each entry's `on:` must
+a firing alert's ops in; read from the frozen golden record since part 7 took it out of the code). The sandbox file
+must give the same order for every alert. Part 7 dropped the A1 aliases from the file, so each flag action's id
+stands for its legacy key through LEGACY_KEY below (the same rename the grader's harness/opkeys.yaml makes); an
+action that still has `alias: {op, params}` stands for `set_flag {name, value}`. Each entry's `on:` must
 be `firing` for a legacy `ops` entry and `resolved` for an `on_resolve` entry. A plain id (no `on:`) allows firing
 or recently resolved, which is wider than the legacy table, so it counts as a disagreement.
 
@@ -34,12 +36,18 @@ def op_key(op: str, params: dict) -> str:
     return op
 
 
+# Part 7: the four flag actions' ids and the legacy keys they replace (map P10; harness/opkeys.yaml says the same).
+LEGACY_KEY = {"flag_log_level_info": "set_flag:log_level=info", "flag_degraded_on": "set_flag:degraded_mode=on",
+              "flag_degraded_off": "set_flag:degraded_mode=off",
+              "flag_recommendations_off": "set_flag:recommendations=off"}
+
+
 def legacy_priority() -> dict:
     try:
-        from clockbot.agent.rules import PRIORITY
+        from tests.golden.frozen import frozen_const
+        return frozen_const("clockbot.agent.rules", "PRIORITY")
     except Exception as e:  # noqa: BLE001
-        pytest.fail(f"cannot read the agent's legacy PRIORITY table from clockbot/agent/rules.py: {e!r}")
-    return PRIORITY
+        pytest.fail(f"cannot read the agent's legacy PRIORITY table from the frozen golden record: {e!r}")
 
 
 def legacy_table() -> dict[str, dict[str, list[str]]]:
@@ -82,7 +90,7 @@ def file_table(doc: dict) -> tuple[dict[str, dict[str, list[str]]], list[str]]:
             except KeyError as e:
                 problems.append(f"{where}: alias of {action_id!r} lacks {e}")
                 return None
-        return action_id  # the sandbox keeps today's op keys as its action ids
+        return LEGACY_KEY.get(action_id, action_id)  # the other ids are today's op keys
 
     out: dict[str, dict[str, list[str]]] = {}
     for alert, entries in (doc.get("runbooks") or {}).items():

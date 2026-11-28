@@ -98,7 +98,7 @@ def test_every_gap_of_the_first_draft_is_a_live_line_the_loader_understands(prof
                                                        "shop-green": "/var/log/shop/green"}  # z11
     for a in ("flag_log_level_info", "flag_degraded_on", "flag_degraded_off", "flag_recommendations_off"):
         act = profile.actions[a]
-        assert act.alias.op == "set_flag" and set(act.alias.params) == {"name", "value"}   # A1
+        assert act.alias is None                      # A1: part 7 dropped the aliases; the fix key is the action id
         assert act.http.headers_env == {"X-Platform-Key": "PLATFORM_KEY"}                   # HDR
         assert act.http.body["idempotency_key"] == "{idempotency_key}"                      # S1
         assert act.timeout_s == 5                                                            # T
