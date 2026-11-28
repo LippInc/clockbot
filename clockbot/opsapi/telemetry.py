@@ -219,9 +219,12 @@ class Telemetry:
             d = root / config.INVENTORY[svc]["color"]
             files = []
             if d.is_dir():
+                # One definition of "rotated" for the reading and the precondition: rotated_files, the files
+                # compress_logs checks for and compresses. Consumers count this flag, never a name of their own.
+                rotated = {p.name for p in rotated_files(d)}
                 for p in sorted(d.iterdir()):
                     if p.is_file() and not p.is_symlink():
-                        files.append({"name": p.name, "bytes": p.stat().st_size})
+                        files.append({"name": p.name, "bytes": p.stat().st_size, "rotated": p.name in rotated})
             folders[svc] = files
         return {"size_bytes": size, "used_bytes": used, "used_ratio": (used / size) if size else None,
                 "folders": folders}

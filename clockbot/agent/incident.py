@@ -790,7 +790,11 @@ class Manager:
                                "pick": f"Yes: its preconditions are met ({c.when}). Readings disagree: {text}"[:480],
                                "readings": readings})
 
-        if fixes:  # NO_ACTION or HANDOVER after a fix: the verifier decides, as in RULES
+        if fixes and not table_key:
+            # NO_ACTION or HANDOVER after a fix with no further table fix met: the verifier decides, as in RULES.
+            # When the table still has a fix with every precondition met (a second fault, such as slow payments
+            # after a bad deploy), the model declining it gets the same handling as before any fix, below:
+            # the signal, the one escalation per incident, then the question with both readings.
             inc.audit.append("decision", kind=rules.NO_ACTION if prop.kind == br.NO_ACTION else rules.HANDOVER,
                              reason=f"the model: {prop.reason}"[:400], candidate=None, outcomes=self._outcomes(table),
                              impact=None, source="live")
