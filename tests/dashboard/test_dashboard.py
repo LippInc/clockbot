@@ -86,8 +86,15 @@ async def test_status_names_the_source_that_is_down(client, up):
     assert body["summary"]["healthy"] is True  # the rest still shows
 
 
-async def test_config_gives_the_browser_the_injector_url(client):
-    assert (await client.get("/api/config")).json() == {"chaos_url": "http://localhost:8090"}
+async def test_config_gives_the_browser_the_injector_url_only_when_one_is_set(client, monkeypatch):
+    """Plan Q7: no injector unless a compose file sets one (the sandbox's does: docker-compose.yml, CHAOS_PUBLIC_URL)."""
+    assert (await client.get("/api/config")).json()["chaos_url"] == "http://localhost:8090"
+    monkeypatch.delenv("CHAOS_PUBLIC_URL", raising=False)
+    bare = create_app(http=httpx.AsyncClient(transport=httpx.MockTransport(Upstream().handle)), ops_url=OPS, agent_url=AGENT)
+    assert (await httpx.AsyncClient(transport=httpx.ASGITransport(app=bare), base_url="http://dash").get("/api/config")).json()["chaos_url"] is None
+    monkeypatch.setenv("CHAOS_PUBLIC_URL", "http://localhost:9999/")
+    env = create_app(http=httpx.AsyncClient(transport=httpx.MockTransport(Upstream().handle)), ops_url=OPS, agent_url=AGENT)
+    assert (await httpx.AsyncClient(transport=httpx.ASGITransport(app=env), base_url="http://dash").get("/api/config")).json()["chaos_url"] == "http://localhost:9999"
 
 
 async def test_dashboard_never_calls_the_injector(client, up):

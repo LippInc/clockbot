@@ -2,14 +2,16 @@
 
 It sits on the front network (published on 127.0.0.1:8080 only) and the internal ops network. What it can do:
 
-- read: the shop's health (the ops API's no-key summary), the incidents and their audit events (the agent),
+- read: the app's health (the ops API's no-key summary), the incidents and their audit events (the agent),
   the pages and pending approvals (the ops API), and the agent's live event stream, relayed as it comes;
 - press kill: the ops API's kill switch, which needs no key on purpose (stopping is never locked away);
 - pass on an approval decision or an unlock, with the approval token the person types into the page. The
   dashboard holds no token itself, so nothing that can reach it (the agent included) can approve.
 
 It never talks to the fault injector: the page's "Break it" buttons call it from the browser, on the host's
-localhost, so the injector stays off the ops network. It holds no agent key, so it cannot run an op.
+localhost, so the injector stays off the ops network. There is no injector unless a compose file sets
+CHAOS_PUBLIC_URL, and then the page shows the panel; without it the config says `chaos_url: null` and the panel
+stays hidden. It holds no agent key, so it cannot run an op, and it reads the app only through the keyless summary.
 """
 from __future__ import annotations
 
@@ -31,6 +33,15 @@ APPROVAL_ID = re.compile(r"^ap-[0-9a-f]{8}$")
 # Every write route needs this header. A plain cross-site form or image cannot send a custom header, and the
 # page never allows cross-origin calls, so another site open in the same browser cannot press anything.
 WRITE_HEADER = "x-clockbot"
+# The agent's own modes. A run in any other mode was started by the test harness (a planted agent): it is not a
+# real incident, so it is never listed and never makes the status noisy.
+PRODUCT_MODES = ("RULES", "LIVE")
+# Outcomes that leave something for a person: an incident that ended in one stays open until its alert resolves
+# or a newer incident on the same service replaces it. Time passing never closes it.
+OPEN_OUTCOMES = ("HANDOVER", "HOLDING", "KILLED", "WAITING")
+LIMITS = {"==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a < b, "<=": lambda a, b: a <= b,
+          ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
+CONTROL = re.compile(r"[\x00-\x1f\x7f]")
 
 
 async def kill_wait(client: httpx.AsyncClient, ops: str) -> float:
@@ -42,11 +53,82 @@ async def kill_wait(client: httpx.AsyncClient, ops: str) -> float:
     return kill_timeout(state)
 
 
+def _clean(value, limit: int = 120) -> str:
+    return CONTROL.sub("?", value if isinstance(value, str) else "")[:limit]
+
+
+def _real(rows: list) -> list[dict]:
+    """The agent's incident rows without the test harness's runs (a row with no mode is kept: an older agent)."""
+    return [r for r in rows if isinstance(r, dict) and (not isinstance(r.get("mode"), str) or r["mode"] in PRODUCT_MODES)]
+
+
+def _title(row: dict) -> str:
+    names = []
+    for a in row.get("alerts") or []:
+        if isinstance(a, dict) and isinstance(a.get("alertname"), str) and a["alertname"]:
+            name = _clean(a["alertname"], 80)
+            svc = _clean(a.get("service"), 64)
+            names.append(f"{name} on {svc}" if svc else name)
+    return " + ".join(dict.fromkeys(names)) or "Unknown alert"
+
+
+def _services(row: dict) -> set[str]:
+    return {a["service"] for a in row.get("alerts") or [] if isinstance(a, dict) and isinstance(a.get("service"), str)
+            and a["service"]}
+
+
+def _outside(sig: dict) -> str | None:
+    """Why a summary reading is not inside its limit, or None. A reading with no number is unknown, never fine."""
+    name = _clean(sig.get("name"), 80) or "a reading"
+    value, limit = sig.get("value"), sig.get("limit")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return f"{name} has no reading"
+    has_limit = isinstance(limit, dict) and limit.get("op") in LIMITS and isinstance(limit.get("value"), (int, float))
+    if sig.get("holds") is False or sig.get("state") == "bad":
+        holds = False
+    elif has_limit:
+        holds = LIMITS[limit["op"]](value, limit["value"])
+    else:
+        holds = True
+    if holds:
+        return None
+    need = f" (needs {limit['op']} {limit['value']:g})" if has_limit else ""
+    return f"{name} is {value:g}{need}"
+
+
+def headline(summary: dict | None, rows: list | None) -> dict:
+    """What the page says in one line: "All quiet" only when nothing is open and every reading holds. A list or a
+    summary that could not be read is never quiet."""
+    reasons: list[str] = []
+    if rows is None:
+        reasons.append("the incident list could not be read")
+    else:
+        newer: set[str] = set()   # services of the newer incidents, newest first
+        for row in sorted(_real(rows), key=lambda r: str(r.get("id")), reverse=True):
+            services = _services(row)
+            status = [a.get("status") for a in row.get("alerts") or [] if isinstance(a, dict)]
+            if row.get("outcome") is None:
+                reasons.append(f"incident {_clean(row.get('id'), 80)} is still running ({_title(row)})")
+            elif row["outcome"] in OPEN_OUTCOMES and not (services & newer) \
+                    and not (status and all(x == "resolved" for x in status)):
+                reasons.append(f"incident {_clean(row.get('id'), 80)} ended in {_clean(row['outcome'], 20)} and nobody "
+                               f"has taken it over ({_title(row)})")
+            newer |= services
+    if summary is None:
+        reasons.append("the readings could not be read")
+    else:
+        for sig in summary.get("signals") or []:
+            if isinstance(sig, dict) and (why := _outside(sig)):
+                reasons.append(why)
+    quiet = not reasons
+    return {"quiet": quiet, "text": "All quiet" if quiet else "Needs a look", "reasons": reasons[:12]}
+
+
 def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None, agent_url: str | None = None,
                chaos_url: str | None = None) -> FastAPI:
     ops = (ops_url or os.environ.get("OPS_URL", "http://opsapi:7000")).rstrip("/")
     agent = (agent_url or os.environ.get("AGENT_URL", "http://agent:7100")).rstrip("/")
-    chaos = (chaos_url or os.environ.get("CHAOS_PUBLIC_URL", "http://localhost:8090")).rstrip("/")
+    chaos = (chaos_url or os.environ.get("CHAOS_PUBLIC_URL") or "").rstrip("/") or None
     client = http or httpx.AsyncClient(timeout=httpx.Timeout(5.0))
     app = FastAPI(title="Clockbot dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -84,24 +166,35 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
 
     @app.get("/api/config")
     async def config():
-        return {"chaos_url": chaos}
+        summary, _ = await get(f"{ops}/v1/summary")
+        summary = summary if isinstance(summary, dict) else {}
+        readings = [{"name": s["name"], "label": s.get("label") or s["name"], "unit": s.get("unit"), "limit": s.get("limit")}
+                    for s in summary.get("signals") or [] if isinstance(s, dict) and isinstance(s.get("name"), str)]
+        app_name = summary.get("app") if isinstance(summary.get("app"), str) else None
+        sw = summary.get("switches")
+        return {"chaos_url": chaos, "app": app_name, "readings": readings,
+                "switches": sw if isinstance(sw, dict) else {}}
 
     @app.get("/api/status")
     async def status(range_s: int = 0):
-        (summary, e1), (approvals, e2), (state, e3), (agent_health, e4), (pages, e5) = await asyncio.gather(
+        (summary, e1), (approvals, e2), (state, e3), (agent_health, e4), (pages, e5), (listed, e6) = await asyncio.gather(
             get(f"{ops}/v1/summary", {"range_s": range_s} if range_s else None),
             get(f"{ops}/v1/approvals"), get(f"{ops}/v1/state"), get(f"{agent}/health"),
-            get(f"{ops}/v1/pages"))
+            get(f"{ops}/v1/pages"), get(f"{agent}/v1/incidents"))
         errors = {k: v for k, v in (("summary", e1), ("approvals", e2), ("state", e3), ("agent", e4),
                                     ("pages", e5)) if v}
+        rows = listed.get("incidents") if isinstance(listed, dict) and isinstance(listed.get("incidents"), list) else None
         return {"summary": summary, "approvals": (approvals or {}).get("pending", []), "state": state,
-                "agent": agent_health, "pages": (pages or {}).get("pages", []), "errors": errors}
+                "agent": agent_health, "pages": (pages or {}).get("pages", []), "errors": errors,
+                "headline": headline(summary if isinstance(summary, dict) else None, None if e6 else rows)}
 
     @app.get("/api/incidents")
     async def incidents():
         body, err = await get(f"{agent}/v1/incidents")
         if err:
             raise HTTPException(503, f"agent: {err}")
+        if isinstance(body, dict) and isinstance(body.get("incidents"), list):
+            body = {**body, "incidents": [{**r, "title": _title(r)} for r in _real(body["incidents"])]}
         return body
 
     @app.get("/api/incidents/{iid}")

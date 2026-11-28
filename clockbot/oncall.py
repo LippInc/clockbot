@@ -94,9 +94,13 @@ def describe(ev: dict) -> str:
         return f"{what}: {n} items from {', '.join(sources)}"
     if t == "start_state":
         bad = [r for r in d.get("reads") or [] if isinstance(r, dict) and r.get("state") != "pass"]
-        detail = "; ".join(f"{clean(r.get('query'), 60)} {num(r.get('value'))} (needs {clean(r.get('op'), 4)} "
-                           f"{num(r.get('threshold'))})" for r in bad)
-        return f"shop state {clean(d.get('state'), 20)} on {clean(d.get('active_color'), 20)}" + (f": {detail}" if detail else "")
+        detail = "; ".join(f"{clean(r.get('reading') or r.get('query'), 60)} {num(r.get('value'))} (needs "
+                           f"{clean(r.get('op'), 4)} {num(r.get('threshold'))})" for r in bad)
+        service = clean(d.get("service"), 60) if d.get("service") else ""
+        resolved = d.get("resolved") if isinstance(d.get("resolved"), dict) else {}
+        member = resolved.get(d.get("service")) if d.get("service") else None
+        where = (f" on {service}" if service else "") + (f" (serving {clean(member, 60)})" if member else "")
+        return f"app state {clean(d.get('state'), 20)}{where}" + (f": {detail}" if detail else "")
     if t == "decision":
         return f"decided {clean(d.get('kind'), 30)}: {clean(d.get('reason'))}"
     if t == "op_result":
