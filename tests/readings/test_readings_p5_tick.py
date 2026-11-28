@@ -1,0 +1,1313 @@
+"""P5-5a, the tick: fixed ticks, the whole-tick deadline, the blind rewrite, hooks, `count`,
+`value_at`, `tick_times`, `refresh`, `set_probe_skip`, z13 sampling through the source, and the
+p4 re-review's four ring/disk gaps (L2, L3, L4, L7).
+
+Time-shaped tests run on a virtual-time event loop (`VirtualLoop`): a sleep costs no real time and
+the loop's clock is the only clock, so a 9 s deadline, a 25 s hook and a 60 s kill drill all run
+in milliseconds and exactly. Fakes only: httpx MockTransport, async fake drivers, a fake tail.
+
+Each guard has a known-bad: either a variant class here that the same check must refuse
+(`PollThenWait`, `Sequential...`, `Queueing...`), or a planted one-line fault in the product shown
+red in the lane's return note.
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+import shutil
+import socket
+import threading
+import time
+from collections import namedtuple
+from types import SimpleNamespace
+
+import httpx
+import pytest
+
+from clockbot.profile import load
+from clockbot.readings import (
+    BLIND_READING, CONTROL_TIMEOUT_S, HEALTH_TIMEOUT_S, MET, NOT_CHECKED, NOT_MET, OK, POLL_S,
+    TICK_DEADLINE_S, ReadingsSource, Rings, not_checked, ok)
+from clockbot.readings import probe as probe_mod
+from clockbot.readings import source as source_mod
+from clockbot.readings.runtime import RUNTIME_KEYS
+
+BASE_T = 1_000_000.0  # the fake wall clock's origin; the virtual loop's time is added to it
+
+
+# ---- the virtual-time loop ------------------------------------------------------------------
+
+class VirtualLoop(asyncio.SelectorEventLoop):
+    """An event loop whose time only moves when every task is waiting on a timer: the select call
+    that would sleep for `timeout` advances the loop's clock by `timeout` instead. Nothing here
+    does real I/O except the loop's own wake-up socket, so no source may use a thread."""
+
+    def __init__(self):
+        super().__init__()
+        self._virtual = 0.0
+        real_select = self._selector.select
+
+        def select(timeout=None):
+            events = real_select(0)
+            if events:
+                return events
+            if timeout is None:
+                return real_select(0.005)
+            if timeout > 0:
+                self._virtual += timeout
+            return events
+
+        self._selector.select = select
+
+    def time(self) -> float:
+        return self._virtual
+
+
+def vrun(main):
+    """Run `async main(loop)` to the end on a fresh virtual loop and return its result."""
+    loop = VirtualLoop()
+    try:
+        return loop.run_until_complete(main(loop))
+    finally:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        for t in pending:
+            t.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.close()
+
+
+# ---- fakes ----------------------------------------------------------------------------------
+
+def yaml_of(services: dict[str, str | None], extra: str = "") -> str:
+    """A setup file with `services`: id to its health URL (None = no health)."""
+    out = ["version: 1", "app:", "  name: notes", "services:"]
+    for sid, health in services.items():
+        out.append(f"  {sid}:")
+        out.append(f"    platform: {{kind: docker, project: notes, service: {sid}}}")
+        if health:
+            out.append(f'    health: "{health}"')
+    return "\n".join(out) + "\n" + extra
+
+
+def profile_of(tmp_path, text: str):
+    path = tmp_path / "clockbot.yaml"
+    path.write_text(text, encoding="utf-8")
+    return load(path)
+
+
+THREE = {"web": "http://web:8000/healthz", "api": "http://api:8000/healthz",
+         "db": "http://db:8000/healthz"}
+
+STATE = {"running": True, "starts_10m": 0, "oom": False, "memory_ratio": 0.4,
+         "last_change_at": 900.0, "acting": False, "asleep": False, "release_at": 800.0}
+
+
+class Driver:
+    """An async driver: `state` takes `delay` seconds, then answers `state` (a dict)."""
+
+    def __init__(self, delay: float = 0.0, state: dict | None = None):
+        self.delay = delay
+        self.dict = dict(STATE if state is None else state)
+        self.calls = 0
+
+    async def state(self, service):
+        self.calls += 1
+        if self.delay:
+            await asyncio.sleep(self.delay)
+        return dict(self.dict)
+
+
+def http_of(handler) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def dns_error(request):
+    exc = httpx.ConnectError("name resolution failed", request=request)
+    exc.__cause__ = socket.gaierror(-2, "Name or service not known")
+    raise exc
+
+
+def refused_error(request):
+    exc = httpx.ConnectError("connection refused", request=request)
+    exc.__cause__ = ConnectionRefusedError(111, "refused")
+    raise exc
+
+
+def make_source(profile, handler, driver=None, loop=None, **kw) -> ReadingsSource:
+    """A source on `handler` and `driver`; with a virtual `loop` the clock is that loop's time."""
+    clock = (lambda: BASE_T + loop.time()) if loop is not None else (lambda: BASE_T)
+    kw.setdefault("log_tail", NoTail())
+    return ReadingsSource(profile, {"docker": driver if driver is not None else Driver()},
+                          http_of(handler), clock=clock, **kw)
+
+
+class NoTail:
+    def lines(self, service, since):
+        return []
+
+
+def ok_handler(request):
+    return httpx.Response(200)
+
+
+async def run_ticks(src, loop, seconds: float):
+    """`src.run` for `seconds` of virtual time; returns after it stops."""
+    stop = asyncio.Event()
+    task = asyncio.ensure_future(src.run(stop))
+    await asyncio.sleep(seconds)
+    stop.set()
+    await asyncio.wait_for(task, 30)
+
+
+def sample_at(src, name):
+    top = src.rings.ring(name).newest()
+    return None if top is None else top[1]
+
+
+# ---- the numbers ----------------------------------------------------------------------------
+
+def test_the_tick_numbers_are_the_maps():
+    assert POLL_S == 10.0          # map 1.7: tick 10 s
+    assert TICK_DEADLINE_S == 9.0  # map 1.7: poll deadline 9 s
+    assert HEALTH_TIMEOUT_S == 8.0 and CONTROL_TIMEOUT_S == 3.0
+    from clockbot.readings.runtime import STATE_TIMEOUT_S
+    assert STATE_TIMEOUT_S == 5.0
+    s = make_source(SimpleNamespace(services={}, readings={}, impact=[], actions={}, alerts=None),
+                    ok_handler)
+    assert s.poll_s == 10.0 and s.deadline_s == 9.0 and s.control is None
+
+
+def test_a_bad_poll_period_deadline_or_control_is_refused_naming_the_limit(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    for kw, word in (({"poll_s": 0}, "poll_s"), ({"deadline_s": -1}, "deadline_s"),
+                     ({"control": ("udp", "agent", 7100)}, "control"),
+                     ({"control": ("tcp", "agent", 70000)}, "1 to 65535"),
+                     ({"control": "agent:7100"}, "control")):
+        with pytest.raises(ValueError, match=word):
+            make_source(profile, ok_handler, **kw)
+
+
+# ---- fixed ticks ----------------------------------------------------------------------------
+
+class PollThenWait(ReadingsSource):
+    """Known-bad: the old loop, poll and then wait a whole period, so the cadence drifts by the
+    time each poll takes."""
+
+    async def run(self, stop_event):
+        while not stop_event.is_set():
+            await self.tick(self.clock())
+            try:
+                await asyncio.wait_for(stop_event.wait(), self.poll_s)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+
+class QueueingRun(ReadingsSource):
+    """Known-bad: an overrun tick is made up for at once, the missed ticks run back to back."""
+
+    async def run(self, stop_event):
+        loop = asyncio.get_running_loop()
+        due = loop.time()
+        while not stop_event.is_set():
+            await self.tick(self.clock())
+            due += self.poll_s
+            while due <= loop.time():
+                await self.tick(self.clock())  # catch up, one after another
+                due += self.poll_s
+            try:
+                await asyncio.wait_for(stop_event.wait(), max(0.0, due - loop.time()))
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+
+
+def start_times(cls, tmp_path, probe_s: float, seconds: float, hook_s=None, hook_first_only=True):
+    """The virtual start time of every tick `cls.run` makes in `seconds` (and the stamps)."""
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        async def handler(request):
+            await asyncio.sleep(probe_s)
+            return httpx.Response(200)
+
+        client = http_of(handler)
+        src = cls(profile, {"docker": Driver()}, client, clock=lambda: BASE_T + loop.time(),
+                  log_tail=NoTail())
+        starts, stamps = [], []
+        orig = src.tick
+
+        async def tick(now):
+            starts.append(loop.time())
+            stamps.append(now)
+            await orig(now)
+
+        src.tick = tick
+
+        if hook_s is not None:
+            calls = {"n": 0}
+
+            async def slow_hook(now):
+                calls["n"] += 1
+                if not hook_first_only or calls["n"] == 1:
+                    await asyncio.sleep(hook_s)
+
+            src.add_tick_hook(slow_hook)
+        await run_ticks(src, loop, seconds)
+        return starts, stamps, src
+
+    return vrun(main)
+
+
+def assert_fixed_grid(starts, period=10.0):
+    """Every tick starts a whole number of periods after the first, never later and never early."""
+    for s in starts:
+        k = round((s - starts[0]) / period)
+        assert abs(s - (starts[0] + k * period)) < 1e-6, f"tick at {s} is off the {period} s grid"
+
+
+def test_ticks_fall_on_a_fixed_grid_and_every_sample_carries_the_tick_time(tmp_path):
+    starts, stamps, src = start_times(ReadingsSource, tmp_path, probe_s=6.0, seconds=55.0)
+    assert starts == [0.0, 10.0, 20.0, 30.0, 40.0, 50.0]
+    assert stamps == [BASE_T + s for s in starts]
+    assert_fixed_grid(starts)
+    up = src.rings.ring("web.up").tick_samples()
+    assert [at for at, _ in up] == stamps  # each tick's samples are stamped with its start...
+    for name in ("web.up", "web.latency_s", "web.running", "clockbot.blind"):
+        assert [v.at for _at, v in src.rings.ring(name).tick_samples()] == stamps
+
+
+def test_known_bad_poll_then_wait_drifts_off_the_grid(tmp_path):
+    starts, _stamps, _src = start_times(PollThenWait, tmp_path, probe_s=6.0, seconds=55.0)
+    assert starts[:3] == [0.0, 16.0, 32.0]
+    with pytest.raises(AssertionError, match="off the 10.0 s grid"):
+        assert_fixed_grid(starts)
+
+
+def test_an_overrun_tick_is_skipped_and_never_queued(tmp_path):
+    # The first tick's hook runs 25 s: the ticks due at 10 and 20 passed. They are skipped; the
+    # next tick is the one due at 30, then 40.
+    starts, _stamps, src = start_times(ReadingsSource, tmp_path, probe_s=0.0, seconds=45.0,
+                                       hook_s=25.0)
+    assert starts == [0.0, 30.0, 40.0]
+    assert_fixed_grid(starts)
+    # ...and the skipped ones stay scheduled ticks: `ticks` counts them.
+    assert src.tick_times(BASE_T - 1, BASE_T + 45) == [BASE_T + t for t in (0, 10, 20, 30, 40)]
+
+
+def test_known_bad_a_queued_overrun_makes_up_the_missed_ticks(tmp_path):
+    starts, _stamps, _src = start_times(QueueingRun, tmp_path, probe_s=0.0, seconds=45.0,
+                                        hook_s=25.0)
+    assert starts[:3] == [0.0, 25.0, 25.0] and starts != [0.0, 30.0, 40.0]
+
+
+# ---- the 45 s kill drill --------------------------------------------------------------------
+
+def kill_drill(cls, tmp_path, phases=20):
+    """The map's 1.8 arithmetic in fake time: the app answers until `K`, then hangs. `K` is swept
+    over a whole tick period. Returns (worst MET tick offset from K, worst tick-return offset),
+    where MET is `held(up == 0, 20)` at a tick's own time."""
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    worst_met, worst_return = [], []
+    for i in range(phases):
+        kill = 5.0 + i * (POLL_S / phases)
+
+        async def main(loop, kill=kill):
+            async def handler(request):
+                if loop.time() >= kill:
+                    await asyncio.sleep(3600)  # hung: the 8 s health deadline gives `up 0`
+                return httpx.Response(200)
+
+            src = cls(profile, {"docker": Driver()}, http_of(handler),
+                      clock=lambda: BASE_T + loop.time(), log_tail=NoTail())
+            found = {}
+            orig = src.tick
+
+            async def tick(now):
+                await orig(now)
+                if "met" in found and "ret" not in found:
+                    found["ret"] = loop.time() - kill
+
+            async def hook(now):
+                if "met" not in found and src.held("web.up", "==", 0, 20, now=now) == MET:
+                    found["met"] = (now - BASE_T) - kill
+
+            src.tick = tick
+            src.add_tick_hook(hook)
+            await run_ticks(src, loop, kill + 70)
+            return found
+
+        found = vrun(main)
+        assert "met" in found and "ret" in found, f"never MET for kill at {kill}"
+        worst_met.append(found["met"])
+        worst_return.append(found["ret"])
+    return max(worst_met), max(worst_return)
+
+
+def test_a_killed_app_reads_held_down_by_k_plus_30_and_the_tick_returns_by_k_plus_39(tmp_path):
+    met, ret = kill_drill(ReadingsSource, tmp_path)
+    assert met <= 30.0, f"held(up == 0, 20) first MET {met:.1f} s after the kill"
+    assert ret <= 39.0, f"that tick returned {ret:.1f} s after the kill"
+
+
+def test_known_bad_poll_then_wait_alerts_later_than_45_s(tmp_path):
+    met, ret = kill_drill(PollThenWait, tmp_path, phases=10)
+    assert ret > 45.0 and met > 30.0, (met, ret)
+
+
+# ---- one 9 s deadline for the whole tick ----------------------------------------------------
+
+class SequentialInsideService(ReadingsSource):
+    """Known-bad: inside one service the state is read after the probe, not beside it."""
+
+    def _unit(self, key, now):
+        unit = super()._unit(key, now)
+        if key[0] == "state":
+            probe = super()._unit(("probe", key[1]), now)
+            inner = unit.run
+
+            async def run():
+                if probe.run is not None:
+                    await probe.run()
+                return await inner()
+
+            unit.run = run
+        return unit
+
+
+def three_service_tick(cls, tmp_path, probe_s, state_s, handler=None):
+    profile = profile_of(tmp_path, yaml_of(THREE))
+
+    async def main(loop):
+        async def slow(request):
+            await asyncio.sleep(probe_s)
+            return httpx.Response(200)
+
+        src = cls(profile, {"docker": Driver(delay=state_s)}, http_of(handler or slow),
+                  clock=lambda: BASE_T + loop.time(), log_tail=NoTail())
+        began = loop.time()
+        await src.tick(BASE_T)
+        return loop.time() - began, src
+
+    return vrun(main)
+
+
+def every_value_present(src, now=BASE_T):
+    for sid in THREE:
+        for key in ("up", "latency_s", *RUNTIME_KEYS):
+            v = sample_at(src, f"{sid}.{key}")
+            assert v is not None and v.at == now, f"{sid}.{key} has no value in the tick"
+
+
+def assert_side_by_side(took, src):
+    assert took <= 9.0, f"the tick took {took:.1f} s"
+    every_value_present(src)
+    for sid in THREE:  # the probe answered at 7.5 s and the state at 4.5 s: both real answers
+        assert sample_at(src, f"{sid}.up").state == OK and sample_at(src, f"{sid}.up").value == 1
+        assert sample_at(src, f"{sid}.running").state == OK
+
+
+def test_probe_and_state_run_side_by_side_inside_the_nine_second_deadline(tmp_path):
+    took, src = three_service_tick(ReadingsSource, tmp_path, probe_s=7.5, state_s=4.5)
+    assert_side_by_side(took, src)
+    assert took == pytest.approx(7.5)
+
+
+def test_known_bad_probe_then_state_in_sequence_takes_12_s_and_loses_the_state(tmp_path):
+    took, src = three_service_tick(SequentialInsideService, tmp_path, probe_s=7.5, state_s=4.5)
+    with pytest.raises(AssertionError):
+        assert_side_by_side(took, src)
+    assert sample_at(src, "web.running").why == "timeout"  # cut at 9 s, though it would answer
+
+
+def test_three_services_with_an_8_s_probe_and_a_5_s_state_end_within_9_s_with_every_value(tmp_path):
+    # The packet's literal case: the probe runs to its own 8 s limit, the state to its 5 s limit.
+    took, src = three_service_tick(ReadingsSource, tmp_path, probe_s=100.0, state_s=100.0)
+    assert took == pytest.approx(HEALTH_TIMEOUT_S) and took <= 9.0
+    every_value_present(src)
+    up = sample_at(src, "web.up")
+    assert up.state == OK and up.value == 0 and sample_at(src, "web.latency_s").why == "timeout"
+    assert sample_at(src, "web.running").state == NOT_CHECKED
+    assert sample_at(src, "web.running").why == "timeout"
+
+
+class SlowTail:
+    """A log tail whose read takes `seconds`."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+
+    async def lines(self, service, since):
+        await asyncio.sleep(self.seconds)
+        return ["ERROR boom"]
+
+
+def test_a_source_past_the_deadline_reads_not_checked_timeout_and_the_rest_are_kept(tmp_path):
+    text = yaml_of({"web": THREE["web"]}, "\nreadings:\n  web.bad_lines:\n    log_count: \"ERROR\"\n")
+    profile = profile_of(tmp_path, text)
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler),
+                             clock=lambda: BASE_T + loop.time(), log_tail=SlowTail(60.0))
+        began = loop.time()
+        await src.tick(BASE_T)
+        return loop.time() - began, src
+
+    took, src = vrun(main)
+    assert took == pytest.approx(9.0, abs=0.01)
+    late = sample_at(src, "web.bad_lines")
+    assert late.state == NOT_CHECKED and late.why == "timeout" and late.value is None
+    assert late.at == BASE_T and late.source == "log_count"
+    assert sample_at(src, "web.up").value == 1 and sample_at(src, "web.running").state == OK
+
+
+def test_a_source_that_ignores_its_cancellation_cannot_hold_the_tick_past_the_grace(tmp_path):
+    text = yaml_of({"web": THREE["web"]}, "\nreadings:\n  web.bad_lines:\n    log_count: \"ERROR\"\n")
+    profile = profile_of(tmp_path, text)
+
+    class Stubborn:
+        async def lines(self, service, since):
+            try:
+                await asyncio.sleep(1000)
+            except asyncio.CancelledError:
+                await asyncio.sleep(1000)  # swallows the first cancellation; the second ends it
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler),
+                             clock=lambda: BASE_T + loop.time(), log_tail=Stubborn())
+        began = loop.time()
+        await src.tick(BASE_T)
+        return loop.time() - began, src
+
+    took, src = vrun(main)
+    assert took <= 9.0 + source_mod.CANCEL_GRACE_S + 1e-6
+    assert sample_at(src, "web.bad_lines").why == "timeout"
+
+
+# ---- the blind verdict ----------------------------------------------------------------------
+
+def blind_run(tmp_path, handler, driver_state=None, services=None, skip=None, control=None,
+              extra="", ticks=1, open_connection=None, monkeypatch=None):
+    services = services or {"web": THREE["web"]}
+    profile = profile_of(tmp_path, yaml_of(services, extra))
+    if open_connection is not None:
+        monkeypatch.setattr(source_mod, "_open_connection", open_connection)
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver(state=driver_state)}, http_of(handler),
+                             clock=lambda: BASE_T + loop.time(), log_tail=NoTail(), control=control)
+        if skip:
+            src.set_probe_skip(skip)
+        for i in range(ticks):
+            await src.tick(BASE_T + 10.0 * i)
+        return src
+
+    return vrun(main)
+
+
+def assert_blind_stored(src, sid="web"):
+    """The blind tick stored the service's `up` and `latency_s` as not_checked, why watcher_blind."""
+    for key in ("up", "latency_s"):
+        v = sample_at(src, f"{sid}.{key}")
+        assert v.state == NOT_CHECKED and v.why == "watcher_blind" and v.value is None, \
+            f"{sid}.{key} stored {v.state} {v.value}"
+    assert sample_at(src, BLIND_READING).value == 1
+
+
+class BlindNotApplied(ReadingsSource):
+    """Known-bad: the verdict is computed but the samples are stored as they came."""
+
+    def _rewrite_blind(self, values, probed):
+        return values
+
+
+def test_a_blind_tick_stores_up_not_checked_watcher_blind(tmp_path):
+    # Every probe fails on a name that does not resolve, while the driver says "running": the
+    # watcher lost its network, not the app.
+    src = blind_run(tmp_path, dns_error)
+    assert_blind_stored(src)
+    assert sample_at(src, "web.running").value == 1 and sample_at(src, "web.running").state == OK
+    assert src.read("web.up").why == "watcher_blind" and src.read(BLIND_READING).value == 1
+
+
+def test_known_bad_a_blind_tick_that_stores_up_as_ok_0(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        src = BlindNotApplied(profile, {"docker": Driver()}, http_of(dns_error),
+                              clock=lambda: BASE_T + loop.time(), log_tail=NoTail())
+        await src.tick(BASE_T)
+        return src
+
+    src = vrun(main)
+    assert sample_at(src, "web.up").state == OK and sample_at(src, "web.up").value == 0
+    with pytest.raises(AssertionError, match="web.up stored ok 0"):
+        assert_blind_stored(src)
+
+
+def test_a_stopped_service_is_not_blind(tmp_path):
+    # The name fails to resolve and the driver says it is not running: the app is down.
+    src = blind_run(tmp_path, dns_error, driver_state={**STATE, "running": False})
+    assert sample_at(src, "web.up").state == OK and sample_at(src, "web.up").value == 0
+    assert sample_at(src, BLIND_READING).value == 0
+
+
+def test_a_timeout_and_a_refusal_are_not_blind_without_a_failing_control(tmp_path):
+    async def hang(request):
+        await asyncio.sleep(3600)
+
+    src = blind_run(tmp_path, hang)
+    assert sample_at(src, "web.up").value == 0 and sample_at(src, BLIND_READING).value == 0
+    src = blind_run(tmp_path, refused_error)
+    assert sample_at(src, "web.up").value == 0 and sample_at(src, BLIND_READING).value == 0
+
+
+def test_one_service_that_answers_keeps_the_tick_sighted(tmp_path):
+    def handler(request):
+        return httpx.Response(200) if request.url.host == "api" else dns_error(request)
+
+    src = blind_run(tmp_path, handler, services={"web": THREE["web"], "api": THREE["api"]})
+    assert sample_at(src, "web.up").value == 0 and sample_at(src, "api.up").value == 1
+    assert sample_at(src, BLIND_READING).value == 0
+
+
+def test_the_agent_control_failing_makes_every_refusal_blind(tmp_path, monkeypatch):
+    async def refuse(host, port):
+        raise ConnectionRefusedError(111, "refused")
+
+    src = blind_run(tmp_path, refused_error, control=("tcp", "agent", 7100),
+                    open_connection=refuse, monkeypatch=monkeypatch)
+    assert_blind_stored(src)
+
+
+def test_a_control_that_connects_leaves_a_refusal_as_it_is(tmp_path, monkeypatch):
+    class W:
+        def close(self):
+            pass
+
+        async def wait_closed(self):
+            pass
+
+    async def connect(host, port):
+        return object(), W()
+
+    src = blind_run(tmp_path, refused_error, control=("tcp", "agent", 7100),
+                    open_connection=connect, monkeypatch=monkeypatch)
+    assert sample_at(src, "web.up").value == 0 and sample_at(src, BLIND_READING).value == 0
+
+
+def test_a_control_that_never_connects_fails_after_3_s(tmp_path, monkeypatch):
+    async def never(host, port):
+        await asyncio.sleep(3600)
+
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    monkeypatch.setattr(source_mod, "_open_connection", never)
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(refused_error),
+                             clock=lambda: BASE_T + loop.time(), log_tail=NoTail(),
+                             control=("tcp", "agent", 7100))
+        began = loop.time()
+        await src.tick(BASE_T)
+        return loop.time() - began, src
+
+    took, src = vrun(main)
+    assert took == pytest.approx(CONTROL_TIMEOUT_S) and took <= 9.0
+    assert_blind_stored(src)
+
+
+def test_a_service_skipped_by_set_probe_skip_is_left_out_of_the_verdict(tmp_path):
+    # `api` is not probed: if it were passed to the verdict (as a not_checked `up`) no tick could
+    # ever read blind. `web` fails by dns while running, so the tick is blind; `api` keeps its
+    # own why.
+    src = blind_run(tmp_path, dns_error, services={"web": THREE["web"], "api": THREE["api"]},
+                    skip={"api": "free_hours"})
+    assert_blind_stored(src)
+    api = sample_at(src, "api.up")
+    assert api.state == NOT_CHECKED and api.why == "free_hours"
+
+
+def test_a_service_with_no_health_is_not_a_probe_for_the_verdict(tmp_path):
+    src = blind_run(tmp_path, dns_error, services={"web": THREE["web"], "job": None})
+    assert_blind_stored(src)
+    assert sample_at(src, "job.up").why == "no health url"
+
+
+def test_a_declared_probe_that_failed_to_connect_is_rewritten_too(tmp_path):
+    extra = '\nreadings:\n  edge.probe:\n    probe: "http://edge:9000/ready"\n'
+    src = blind_run(tmp_path, dns_error, extra=extra)
+    v = sample_at(src, "edge.probe")
+    assert v.state == NOT_CHECKED and v.why == "watcher_blind"
+
+
+def test_a_declared_probe_that_timed_out_is_not_rewritten(tmp_path):
+    async def handler(request):
+        if request.url.host == "edge":
+            await asyncio.sleep(3600)
+        dns_error(request)
+
+    extra = '\nreadings:\n  edge.probe:\n    probe: "http://edge:9000/ready"\n'
+    src = blind_run(tmp_path, handler, extra=extra)
+    assert_blind_stored(src)
+    v = sample_at(src, "edge.probe")
+    assert v.state == OK and v.value == 0  # a timeout is not a connect failure
+
+
+def test_refresh_after_a_blind_tick_gets_the_same_rewrite(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(dns_error),
+                             clock=lambda: BASE_T + loop.time(), log_tail=NoTail())
+        await src.tick(BASE_T)
+        got = await src.refresh(["web.up"], BASE_T + 3.0)
+        return src, got
+
+    src, got = vrun(main)
+    assert got["web.up"].state == NOT_CHECKED and got["web.up"].why == "watcher_blind"
+    assert got["web.up"].at == BASE_T + 3.0
+    assert sample_at(src, "web.latency_s").why == "watcher_blind"
+
+
+def test_known_bad_refresh_after_a_sighted_tick_keeps_the_probe_answer(tmp_path):
+    # The same refresh, but the last tick was not blind: the answer stands (ok 0).
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    state = {"fail": False}
+
+    def handler(request):
+        return dns_error(request) if state["fail"] else httpx.Response(200)
+
+    async def main(loop):
+        src = ReadingsSource(profile, {"docker": Driver()}, http_of(handler),
+                             clock=lambda: BASE_T + loop.time(), log_tail=NoTail())
+        await src.tick(BASE_T)  # sighted: web answers
+        state["fail"] = True
+        return await src.refresh(["web.up"], BASE_T + 3.0)
+
+    got = vrun(main)
+    assert got["web.up"].state == OK and got["web.up"].value == 0
+
+
+def test_a_busy_source_reads_like_any_other_not_checked(tmp_path, monkeypatch):
+    # The runtime reader may answer not_checked "busy" (a driver call still in flight): the tick
+    # stores it as it is, and a source that is not proven running cannot make the tick blind.
+    async def busy(service, driver, now, svc=None):
+        return [not_checked(f"{service}.{k}", "runtime", "busy", now) for k in RUNTIME_KEYS]
+
+    monkeypatch.setattr(source_mod, "runtime_readings", busy)
+    src = blind_run(tmp_path, dns_error)
+    v = sample_at(src, "web.running")
+    assert v.state == NOT_CHECKED and v.why == "busy" and v.value is None
+    assert sample_at(src, "web.up").value == 0 and sample_at(src, BLIND_READING).value == 0
+
+
+# ---- hooks ----------------------------------------------------------------------------------
+
+def test_hooks_run_after_the_samples_are_stored_with_the_tick_time_in_order(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    seen = []
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+
+        async def first(now):
+            top = src.rings.ring("web.up").newest()
+            seen.append(("first", now, top[0] if top else None, src.read("web.up").value))
+
+        def second(now):  # a plain function works too
+            seen.append(("second", now))
+
+        src.add_tick_hook(first)
+        src.add_tick_hook(second)
+        await src.tick(BASE_T + 10.0)
+        return src
+
+    vrun(main)
+    assert seen == [("first", BASE_T + 10.0, BASE_T + 10.0, 1), ("second", BASE_T + 10.0)]
+
+
+def test_a_raising_hook_is_logged_by_its_class_name_and_run_goes_on(tmp_path, caplog):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    good = []
+
+    class SecretBoom(RuntimeError):
+        pass
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+
+        async def bad(now):
+            raise SecretBoom("token=abc123")
+
+        async def fine(now):
+            good.append(now)
+
+        src.add_tick_hook(bad)
+        src.add_tick_hook(fine)
+        await run_ticks(src, loop, 25.0)
+
+    with caplog.at_level(logging.WARNING, logger="clockbot.readings.source"):
+        vrun(main)
+    assert good == [BASE_T, BASE_T + 10.0, BASE_T + 20.0]  # run() went on, and so did the next hook
+    text = "\n".join(r.getMessage() for r in caplog.records)
+    assert "SecretBoom" in text and "abc123" not in text
+
+
+def test_add_tick_hook_refuses_a_non_callable(tmp_path):
+    src = make_source(profile_of(tmp_path, yaml_of({"web": THREE["web"]})), ok_handler)
+    with pytest.raises(TypeError, match="callable"):
+        src.add_tick_hook("not a function")
+
+
+# ---- count, value_at, tick_times, refresh ---------------------------------------------------
+
+def ticked_source(tmp_path, downs=(), n=12, skipped=(), refresh_at=None):
+    """A source ticked at BASE_T + 10*i for i in range(n): `web.up` reads 0 at the indexes in
+    `downs`, 1 elsewhere; indexes in `skipped` have no tick (an overrun); one refresh at
+    `refresh_at` (seconds after BASE_T) answers 0."""
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+    state = {"down": False}
+
+    def handler(request):
+        return httpx.Response(500 if state["down"] else 200)
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        for i in range(n):
+            state["down"] = i in downs
+            if i in skipped:
+                src.ticks.add(BASE_T + 10.0 * i)  # scheduled, never ran
+            else:
+                await src.tick(BASE_T + 10.0 * i)
+            if refresh_at is not None and 10.0 * i <= refresh_at < 10.0 * (i + 1):
+                state["down"] = True  # the read-through answers 0, between ticks i and i + 1
+                await src.refresh(["web.up"], BASE_T + refresh_at)
+        return src
+
+    return vrun(main)
+
+
+def test_count_counts_the_hits_among_the_ticks_in_the_window(tmp_path):
+    src = ticked_source(tmp_path, downs={6, 7, 8})
+    # (start, end] = (BASE+0, BASE+110]: ticks 1..11 -> 11 ticks, 3 of them down
+    assert src.count("web.up", "==", 0, BASE_T, BASE_T + 110.0) == (3, 11)
+    assert src.count("web.up", "==", 1, BASE_T, BASE_T + 110.0) == (8, 11)
+    # start excluded, end included
+    assert src.count("web.up", "==", 0, BASE_T + 60.0, BASE_T + 80.0) == (2, 2)
+    assert src.count("web.up", "==", 0, BASE_T + 59.0, BASE_T + 70.0) == (2, 2)
+
+
+def test_count_ignores_a_refresh_sample_between_ticks_but_held_sees_it(tmp_path):
+    # Known-bad: a read-through sample taken between ticks must not raise `hits`.
+    src = ticked_source(tmp_path, downs=set(), refresh_at=115.0)
+    assert src.count("web.up", "==", 0, BASE_T, BASE_T + 120.0) == (0, 11)
+    assert src.rings.ring("web.up").newest()[1].value == 0  # the refresh sample is in the ring...
+    assert src.held("web.up", "==", 1, 20.0, now=BASE_T + 120.0) == NOT_MET  # ...and held sees it
+
+
+def test_a_not_checked_tick_sample_is_not_a_hit_and_a_skipped_tick_stays_in_ticks(tmp_path):
+    src = ticked_source(tmp_path, downs=set(), skipped={4})
+    assert src.count("web.up", "==", 1, BASE_T, BASE_T + 110.0) == (10, 11)  # tick 4 never ran
+    # a not_checked sample is a hit for neither op, and its tick stays in `ticks`
+    src.rings.append(ok("x.y", 1, "probe", BASE_T + 100.0), tick=True)
+    src.rings.append(not_checked("x.y", "probe", "timeout", BASE_T + 110.0), tick=True)
+    assert src.count("x.y", "==", 1, BASE_T + 90.0, BASE_T + 110.0) == (1, 2)
+    assert src.count("x.y", "!=", 1, BASE_T + 90.0, BASE_T + 110.0) == (0, 2)
+
+
+def test_count_of_a_text_reading_and_of_nothing_has_no_hits(tmp_path):
+    src = ticked_source(tmp_path, n=3)
+    assert src.count("web.nonexistent", "==", 0, BASE_T - 1, BASE_T + 100.0) == (0, 3)
+    assert src.count("web.up", "==", 0, BASE_T + 500.0, BASE_T + 600.0) == (0, 0)
+
+
+def test_count_refuses_an_unknown_operator(tmp_path):
+    src = ticked_source(tmp_path, n=2)
+    with pytest.raises(ValueError, match="op must be one of"):
+        src.count("web.up", "~=", 0, BASE_T, BASE_T + 10.0)
+
+
+def test_value_at_is_the_last_tick_sample_at_or_before_t_and_at_most_two_polls_old(tmp_path):
+    src = ticked_source(tmp_path, downs={5}, refresh_at=64.0)
+    v = src.value_at("web.up", BASE_T + 50.0)
+    assert v is not None and v.value == 0 and v.at == BASE_T + 50.0  # at t exactly
+    assert src.value_at("web.up", BASE_T + 59.9).value == 0          # 9.9 s old
+    assert src.value_at("web.up", BASE_T + 70.0).value == 1          # the newer tick
+    assert src.value_at("web.up", BASE_T + 64.0).value == 1          # not the refresh sample at 64
+    assert src.value_at("web.up", BASE_T - 0.1) is None               # before the first tick
+    # 2 x poll_s = 20 s: tick 11 is the newest (BASE + 110)
+    assert src.value_at("web.up", BASE_T + 130.0).at == BASE_T + 110.0
+    assert src.value_at("web.up", BASE_T + 130.1) is None
+    assert src.value_at("web.nonexistent", BASE_T + 50.0) is None
+
+
+def test_value_at_answers_a_not_checked_sample_as_it_is(tmp_path):
+    src = ticked_source(tmp_path, n=2)
+    src.rings.append(not_checked("web.up", "probe", "timeout", BASE_T + 20.0), tick=True)
+    v = src.value_at("web.up", BASE_T + 25.0)
+    assert v is not None and v.state == NOT_CHECKED and v.why == "timeout"
+
+
+def test_tick_times_are_the_scheduled_ticks_in_start_end(tmp_path):
+    src = ticked_source(tmp_path, n=6, skipped={2}, refresh_at=33.0)
+    assert src.tick_times(BASE_T, BASE_T + 50.0) == [BASE_T + 10.0 * i for i in range(1, 6)]
+    assert src.tick_times(BASE_T - 1, BASE_T) == [BASE_T]  # (start, end]: end included
+    assert src.tick_times(BASE_T, BASE_T + 10.0) == [BASE_T + 10.0]
+    assert src.tick_times(BASE_T + 10.0, BASE_T + 10.0) == []
+    assert src.tick_times(BASE_T + 60.0, BASE_T + 90.0) == []  # no refresh time in there
+
+
+def test_refresh_answers_each_name_and_refuses_what_is_no_reading(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+        got = await src.refresh(["web.up", "web.running", "nope", BLIND_READING], BASE_T + 4.0)
+        return src, got
+
+    src, got = vrun(main)
+    assert got["web.up"].value == 1 and got["web.up"].at == BASE_T + 4.0
+    assert got["web.running"].value == 1
+    assert got["nope"].state == NOT_CHECKED and got["nope"].why == "unknown reading"
+    assert got[BLIND_READING].state == NOT_CHECKED  # only a tick sets it
+    assert src.read("nope").why == "unknown reading"
+
+
+def test_read_answers_the_hold_off_keys_and_the_blind_reading(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        src = make_source(profile, ok_handler, loop=loop)
+        await src.tick(BASE_T)
+        return src
+
+    src = vrun(main)
+    for key in ("acting", "asleep", "release_at"):
+        assert src.read(f"web.{key}").state == OK
+    assert src.read("web.release_at").value == 800.0
+    assert src.read(BLIND_READING).value == 0 and src.read(BLIND_READING).trust == "TRUSTED"
+
+
+def test_a_refresh_taken_while_a_tick_polls_does_not_wipe_the_series(tmp_path):
+    # The tick's samples are stamped with its start and stored when the poll ends; a read-through
+    # sample taken meanwhile is newer. Storing the tick afterwards must keep both, in time order.
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}))
+
+    async def main(loop):
+        async def handler(request):
+            await asyncio.sleep(delay["s"])
+            return httpx.Response(200)
+
+        delay = {"s": 0.0}
+        src = make_source(profile, handler, loop=loop)
+        await src.tick(BASE_T)  # the series so far
+        delay["s"] = 6.0
+        ticking = asyncio.ensure_future(src.tick(BASE_T + 10.0))  # polls 6 s, stored at the end
+        await asyncio.sleep(1.0)
+        delay["s"] = 0.0
+        await src.refresh(["web.up"], BASE_T + 17.0)  # answers at once: stored before the tick
+        await ticking
+        return src
+
+    src = vrun(main)
+    ats = [at for at, _ in src.rings.ring("web.up")._samples]
+    assert ats == [BASE_T, BASE_T + 10.0, BASE_T + 17.0]
+    assert [at for at, _ in src.rings.ring("web.up").tick_samples()] == [BASE_T, BASE_T + 10.0]
+
+
+# ---- set_probe_skip -------------------------------------------------------------------------
+
+def test_set_probe_skip_makes_no_http_call_and_reads_free_hours(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"], "api": THREE["api"]}))
+    hosts = []
+
+    def handler(request):
+        hosts.append(request.url.host)
+        return httpx.Response(200)
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        src.set_probe_skip({"web": "free_hours"})
+        await src.tick(BASE_T)
+        first = list(hosts)
+        got = await src.refresh(["web.up", "web.latency_s"], BASE_T + 5.0)
+        return src, first, got
+
+    src, first, got = vrun(main)
+    assert first == ["api"] and hosts == ["api"], f"web was probed: {hosts}"
+    for key in ("up", "latency_s"):
+        v = sample_at(src, f"web.{key}")
+        assert v.state == NOT_CHECKED and v.why == "free_hours" and v.value is None
+    assert got["web.up"].why == "free_hours"
+    assert sample_at(src, "web.running").state == OK  # the driver is still read
+    assert sample_at(src, "api.up").value == 1
+
+
+def test_set_probe_skip_replaces_the_set_and_an_empty_one_probes_again(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"], "api": THREE["api"]}))
+    hosts = []
+
+    def handler(request):
+        hosts.append(request.url.host)
+        return httpx.Response(200)
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        src.set_probe_skip({"web": "free_hours"})
+        await src.tick(BASE_T)
+        src.set_probe_skip({"api": "free_hours"})
+        await src.tick(BASE_T + 10.0)
+        src.set_probe_skip({})
+        await src.tick(BASE_T + 20.0)
+        return src
+
+    src = vrun(main)
+    assert hosts == ["api", "web", "web", "api"]
+    assert sample_at(src, "web.up").value == 1 and sample_at(src, "api.up").value == 1
+
+
+def test_set_probe_skip_refuses_an_unknown_service_and_an_empty_why(tmp_path):
+    src = make_source(profile_of(tmp_path, yaml_of({"web": THREE["web"]})), ok_handler)
+    with pytest.raises(ValueError, match="'nope' is not a declared service"):
+        src.set_probe_skip({"nope": "free_hours"})
+    with pytest.raises(ValueError, match="non-empty string"):
+        src.set_probe_skip({"web": ""})
+    with pytest.raises(TypeError, match="mapping"):
+        src.set_probe_skip(["web"])
+    assert src._probe_skip == {}  # a refused call changes nothing
+
+
+# ---- z13 through the source -----------------------------------------------------------------
+
+def test_a_declared_probe_with_samples_3_fail_min_2_makes_three_requests(tmp_path, monkeypatch):
+    extra = '\nreadings:\n  edge.probe:\n    probe: "http://edge:9000/ready"\n'
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}, extra))
+    # The base loader does not know the z13 keys yet; the source reads them off the reading object.
+    profile.readings["edge.probe"] = SimpleNamespace(
+        kind="probe", probe="http://edge:9000/ready", samples=3, fail_min=2, gap_s=0.1,
+        timeout_s=3.0)
+    slept = []
+
+    async def fake_sleep(s):
+        slept.append(s)
+
+    monkeypatch.setattr(probe_mod, "_sleep", fake_sleep)
+    calls = []
+    answers = iter([200, 500, 200])  # one failure in three: fail_min 2 is not reached -> up
+
+    def handler(request):
+        if request.url.host == "edge":
+            calls.append(request.url.host)
+            return httpx.Response(next(answers))
+        return httpx.Response(200)
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        await src.tick(BASE_T)
+        return src
+
+    src = vrun(main)
+    assert calls == ["edge"] * 3 and slept == [0.1, 0.1]
+    assert sample_at(src, "edge.probe").value == 1
+
+
+def test_refresh_of_a_declared_probe_samples_the_same_way(tmp_path, monkeypatch):
+    extra = '\nreadings:\n  edge.probe:\n    probe: "http://edge:9000/ready"\n'
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}, extra))
+    profile.readings["edge.probe"] = SimpleNamespace(
+        kind="probe", probe="http://edge:9000/ready", samples=3, fail_min=2, gap_s=0.1,
+        timeout_s=3.0)
+
+    async def fake_sleep(s):
+        pass
+
+    monkeypatch.setattr(probe_mod, "_sleep", fake_sleep)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.host)
+        return httpx.Response(500)  # every sample fails: down once fail_min (2) are in
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        return await src.refresh(["edge.probe"], BASE_T)
+
+    got = vrun(main)
+    assert got["edge.probe"].value == 0
+    assert calls == ["edge", "edge"]  # settled at the second failure: sampling stopped
+
+
+# ---- kit disks ------------------------------------------------------------------------------
+
+def test_a_kit_disk_is_read_from_the_kit_and_answers_under_the_one_disk_name(tmp_path):
+    profile = SimpleNamespace(
+        services={}, readings={}, impact=[], actions={},
+        alerts=SimpleNamespace(sources=[SimpleNamespace(
+            kind="builtin", disks=[{"path": "/data", "from": "kit"}])]),
+        prometheus=SimpleNamespace(url="http://prom:9090", url_env=None))
+    seen = []
+
+    def handler(request):
+        seen.append(request.url.params["query"])
+        return httpx.Response(200, json={"status": "success", "data": {
+            "resultType": "vector", "result": [{"metric": {}, "value": [1.0, "0.42"]}]}})
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        await src.tick(BASE_T)
+        return src
+
+    src = vrun(main)
+    v = src.read("disk./data.used_ratio")
+    assert v.state == OK and v.value == pytest.approx(0.42) and v.source == "promql"
+    assert len(seen) == 1 and "node_filesystem_avail_bytes" in seen[0]  # one query, no forecast
+    assert src.read("disk./other.used_ratio").why == "not declared"
+
+
+# ---- p4 re-review: L2, L3, L4, L7 -----------------------------------------------------------
+
+async def ticked_for_window(tmp_path, for_s):
+    text = yaml_of({"web": THREE["web"]}, f"""
+impact:
+  - reading: "web.up"
+    op: "=="
+    value: 1
+    for_s: {for_s}
+""")
+    profile = profile_of(tmp_path, text)
+    src = make_source(profile, ok_handler)
+    for i in range(190):  # 190 ticks, 10 s apart: 1890 s of samples
+        await src.tick(BASE_T + 10.0 * i)
+    return src, BASE_T + 10.0 * 189
+
+
+async def test_l2_the_ring_keeps_the_longest_for_s_plus_two_poll_periods(tmp_path):
+    # for_s 1805 is not a multiple of the tick: with no margin the oldest kept sample sits 1800 s
+    # back, the window's start (1805 s back) has no sample at or before it, and `held` can never
+    # read MET. The margin is two poll periods: 1805 + 20.
+    src, last = await ticked_for_window(tmp_path, 1805)
+    assert src.rings.keep_s == 1805 + 2 * POLL_S
+    assert src.held("web.up", "==", 1, 1805, now=last) == MET
+    assert src.held("web.up", "==", 1, 1805, now=last + 5.0) == MET  # 5 s after the last tick
+
+
+async def test_l2_with_no_long_window_the_ring_keeps_15_minutes(tmp_path):
+    src = make_source(profile_of(tmp_path, yaml_of({"web": THREE["web"]})), ok_handler)
+    assert src.rings.keep_s == 900.0
+
+
+def test_l3_a_sample_stamped_more_than_one_poll_ahead_reads_clock_moved():
+    rings = Rings()
+    rings.append(ok("n", 1, "probe", 1011.0))
+    v = rings.latest("n", 1000.0, 30.0)
+    assert v.state == NOT_CHECKED and v.why == "clock moved" and v.value is None  # 11 s ahead
+    rings = Rings()
+    rings.append(ok("n", 1, "probe", 1010.0))
+    assert rings.latest("n", 1000.0, 30.0).value == 1  # exactly one poll ahead is still served
+
+
+async def test_l3_read_through_the_source_pins_the_same_margin(tmp_path):
+    clock = {"now": BASE_T}
+    src = ReadingsSource(profile_of(tmp_path, yaml_of({"web": THREE["web"]})),
+                         {"docker": Driver()}, http_of(ok_handler), clock=lambda: clock["now"],
+                         log_tail=NoTail())
+    await src.tick(BASE_T + 11.0)  # stamped 11 s ahead of the clock
+    v = src.read("web.up")
+    assert v.state == NOT_CHECKED and v.why == "clock moved"
+
+
+async def test_l4_a_hung_disk_stat_reads_timeout_and_never_blocks_the_loop(tmp_path, monkeypatch):
+    # The disk stat runs off the loop under its own deadline. A stat that blocks (a dead mount)
+    # must neither freeze the loop nor hold the tick: the heartbeat keeps beating and the
+    # reading reads not_checked, `timeout`.
+    text = yaml_of({"web": THREE["web"]}, """
+impact:
+  - reading: "disk.var_log.used_ratio"
+    op: ">"
+    value: 0.9
+    for_s: 0
+""")
+    profile = profile_of(tmp_path, text)
+    release = threading.Event()
+    DU = namedtuple("DU", ["total", "used", "free"])
+
+    def hung(path):
+        release.wait(5.0)  # a dead mount: blocks until released (bounded, so no stray thread)
+        return DU(10.0, 4.0, 6.0)
+
+    monkeypatch.setattr(shutil, "disk_usage", hung)
+    monkeypatch.setattr(source_mod, "DISK_TIMEOUT_S", 0.3)
+    src = make_source(profile, ok_handler)
+    gaps, stop = [], asyncio.Event()
+
+    async def heartbeat():
+        last = time.monotonic()
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    beat = asyncio.ensure_future(heartbeat())
+    began = time.monotonic()
+    try:
+        await src.tick(BASE_T)
+    finally:
+        took = time.monotonic() - began
+        stop.set()
+        await beat
+        release.set()
+    v = src.read("disk.var_log.used_ratio")
+    assert v.state == NOT_CHECKED and v.why == "timeout" and v.value is None
+    assert max(gaps) < 0.25, f"the loop stalled {max(gaps):.2f} s on the disk stat"
+    assert 0.25 < took < 1.5, f"the tick took {took:.2f} s"
+
+
+def test_l7_a_violation_in_the_sample_that_covers_the_window_start_reads_not_met():
+    # `held` takes the sample at or before the window's start as the value at the start, so a
+    # violation there is a proven violation: 970 is bad, the window is 975..1000.
+    rings = Rings()
+    for at, val in ((970.0, 0), (990.0, 1), (1000.0, 1)):
+        rings.append(ok("n", val, "probe", at))
+    assert rings.held("n", "==", 1, 25.0, 1000.0) == NOT_MET  # window start 975: covered by 970
+    assert rings.held("n", "==", 1, 5.0, 1000.0) == MET       # window start 995: covered by 990
+
+
+# ---- the shared executor: the tick's deadline cannot be starved ------------------------------
+# Which pool each call of the tick runs on (the loop's default executor is the one the probes'
+# name lookups use, `loop.getaddrinfo`, so nothing else of ours may hold its threads):
+#   health and declared probes, kit disks, control connect   the loop (sockets); name lookups use
+#                                                            the default executor, which only
+#                                                            lookups use
+#   disk stat (`disk_reading`)                               this file's private pool, one stat in
+#                                                            flight per path (`busy` while parked)
+#   sync driver `state()`                                    runtime.py's private pool (P5-5b p4
+#                                                            round 2); async drivers need none
+#   log tail read                                            the loop (a short file read)
+
+class OneSocketServer:
+    """A real loopback HTTP server that answers 200 to everything."""
+
+    async def __aenter__(self):
+        async def handle(reader, writer):
+            try:
+                await reader.readuntil(b"\r\n\r\n")
+                writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                await writer.drain()
+            except (OSError, asyncio.IncompleteReadError):
+                pass
+            finally:
+                writer.close()
+
+        # `localhost` may resolve to ::1 first: serve both families on one port, so a connection
+        # never waits on a refusal.
+        probe = socket.socket()
+        probe.bind(("127.0.0.1", 0))
+        self.port = probe.getsockname()[1]
+        probe.close()
+        try:
+            self.server = await asyncio.start_server(handle, ["127.0.0.1", "::1"], self.port)
+        except OSError:  # no IPv6 here: the name cannot resolve to it either
+            self.server = await asyncio.start_server(handle, "127.0.0.1", self.port)
+        return self
+
+    async def __aexit__(self, *exc):
+        self.server.close()
+        await self.server.wait_closed()
+
+
+async def small_default_pool(workers: int, stuck: int, release: threading.Event):
+    """Make the running loop's default executor `workers` threads and park `stuck` of them, as
+    `stuck` lookups that never answer would (a 2-vCPU host has 6 workers). Returns the pool."""
+    from concurrent.futures import ThreadPoolExecutor
+    pool = ThreadPoolExecutor(max_workers=workers)
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(pool)
+    parked = [loop.run_in_executor(None, release.wait, 30.0) for _ in range(stuck)]
+    await asyncio.sleep(0.05)  # let the threads start
+    return pool, parked
+
+
+async def healthy_service_source(tmp_path, port, driver, extra="", **kw):
+    # `localhost` is a name: resolving it goes through the loop's default executor, as a real
+    # service's name does.
+    profile = profile_of(tmp_path, yaml_of({"web": f"http://localhost:{port}/healthz"}, extra))
+    src = ReadingsSource(profile, {"docker": driver}, httpx.AsyncClient(),
+                         clock=lambda: BASE_T, log_tail=NoTail(), deadline_s=1.5, **kw)
+    return src
+
+
+async def test_l8_four_stuck_lookups_and_a_hung_disk_stat_do_not_make_a_healthy_service_read_down(
+        tmp_path, monkeypatch):
+    release = threading.Event()
+    DU = namedtuple("DU", ["total", "used", "free"])
+
+    def hung_stat(path):
+        release.wait(20.0)
+        return DU(10.0, 4.0, 6.0)
+
+    monkeypatch.setattr(shutil, "disk_usage", hung_stat)
+    monkeypatch.setattr(source_mod, "DISK_TIMEOUT_S", 0.2)
+    extra = """
+impact:
+  - reading: "disk.data.used_ratio"
+    op: ">"
+    value: 0.9
+    for_s: 0
+"""
+    loop = asyncio.get_running_loop()
+    old_default = getattr(loop, "_default_executor", None)
+    pool, parked = await small_default_pool(6, 4, release)
+    try:
+        async with OneSocketServer() as server:
+            src = await healthy_service_source(tmp_path, server.port, Driver(), extra)
+            reads = []
+            for i in range(4):  # a dead mount, tick after tick: each tick used to park one more thread
+                await src.tick(BASE_T + 10.0 * i)
+                reads.append(src.rings.ring("web.up").newest()[1])
+            disk = [v for _at, v in src.rings.ring("disk.data.used_ratio")._samples]
+        assert [v.value for v in reads] == [1, 1, 1, 1], [(v.state, v.value, v.why) for v in reads]
+        assert [v.why for v in disk] == ["timeout", "busy", "busy", "busy"]  # one stat in flight
+    finally:
+        release.set()
+        await asyncio.gather(*parked)
+        src.close()
+        pool.shutdown(wait=True)
+        loop.set_default_executor(old_default) if old_default is not None else None
+
+
+class HungSyncDriver:
+    """A driver whose `state` blocks a thread until released."""
+
+    def __init__(self, release):
+        self.release = release
+
+    def state(self, service):
+        self.release.wait(20.0)
+        return dict(STATE)
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "needs lane/p5-5b's p4 round 2 (a7e0651: runtime.py's private pool and one call in flight "
+    "per source). Until it merges, a sync driver's `state()` runs on the loop's default executor "
+    "and each tick parks one more thread there. When it merges this passes, strict xfail "
+    "fails the run, and the mark is deleted."))
+async def test_l8_four_stuck_lookups_and_a_hung_sync_driver_do_not_make_a_healthy_service_read_down(
+        tmp_path):
+    release = threading.Event()
+    loop = asyncio.get_running_loop()
+    old_default = getattr(loop, "_default_executor", None)
+    pool, parked = await small_default_pool(6, 4, release)
+    try:
+        async with OneSocketServer() as server:
+            src = await healthy_service_source(tmp_path, server.port, HungSyncDriver(release))
+            reads = []
+            for i in range(3):
+                await src.tick(BASE_T + 10.0 * i)
+                reads.append(src.rings.ring("web.up").newest()[1])
+        assert [v.value for v in reads] == [1, 1, 1], [(v.state, v.value, v.why) for v in reads]
+    finally:
+        release.set()
+        await asyncio.gather(*parked)
+        src.close()
+        pool.shutdown(wait=True)
+        loop.set_default_executor(old_default) if old_default is not None else None

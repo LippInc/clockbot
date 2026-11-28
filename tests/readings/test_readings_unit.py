@@ -1054,19 +1054,20 @@ impact:
         assert len(driver.calls) >= 4  # at least two full polls happened before the stop
 
     async def test_run_survives_a_raising_poll(self, tmp_path, monkeypatch):
-        # Known-bad guard: one poll that raises must not end the loop — run() keeps polling.
+        # Known-bad guard: one tick that raises must not end the loop — run() keeps ticking.
+        # (P5-5a, changed on purpose: run() now calls `tick(now)`, not `poll_once()`.)
         src, driver, _s, _h = make_source(tmp_path, monkeypatch)
         src.poll_s = 0.02
-        real_poll = src.poll_once
+        real_poll = src.tick
         polls = {"n": 0}
 
-        async def flaky():
+        async def flaky(now):
             polls["n"] += 1
             if polls["n"] == 1:
                 raise RuntimeError("boom")
-            await real_poll()
+            await real_poll(now)
 
-        src.poll_once = flaky
+        src.tick = flaky
         stop = asyncio.Event()
         task = asyncio.create_task(src.run(stop))
         await asyncio.sleep(0.5)  # the first, raising poll has happened by now
