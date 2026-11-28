@@ -87,6 +87,26 @@ def sample(v) -> dict:
     return {"metric": {"job": "web"}, "value": [1000.0, str(v)]}
 
 
+async def trickle_server(chunks: int = 8, delay: float = 1.0):
+    """A real loopback HTTP server: headers at once, then 1 byte every `delay` seconds — the
+    shape httpx's per-read timeout never catches (no MockTransport can produce it)."""
+    async def handle(reader, writer):
+        try:
+            await reader.read(65536)
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\nConnection: close\r\n\r\n"
+                         % (chunks + 2))
+            for _ in range(chunks):
+                await asyncio.sleep(delay)
+                writer.write(b" ")
+            await writer.drain()
+        except OSError:
+            pass
+        finally:
+            writer.close()
+    server = await asyncio.start_server(handle, "127.0.0.1", 0)
+    return server, server.sockets[0].getsockname()[1]
+
+
 # ---- profiles -------------------------------------------------------------------------------
 
 BASE = """\
@@ -169,10 +189,15 @@ class TestProbe:
 
     @pytest.mark.parametrize("status,expected", [(500, 0), (399, 1), (400, 0), (503, 0)])
     async def test_status_bands(self, status, expected):
+        # Latency is a number only for a working probe (200-399): a bad status has none.
         up, latency = await probe_health(f"http://web:8000/{status}",
                                          http_of(lambda r: httpx.Response(status)), 1000.0,
                                          "web.up", "web.latency_s")
-        assert up.value == expected and latency.state == OK
+        assert up.value == expected
+        if status == 399:
+            assert latency.state == OK and latency.why is None
+        else:
+            assert latency.state == NOT_CHECKED and latency.why == f"http {status}"
 
     async def test_timeout_reads_up_0_and_latency_not_checked(self):
         # Known-bad guard: if the timeout branch ever returned up 1, a hung page would read
@@ -186,14 +211,14 @@ class TestProbe:
         assert up.value == 0 and up.state == OK
         assert latency.state == NOT_CHECKED and latency.value is None and latency.why == "timeout"
 
-    async def test_connect_error_is_up_0_with_measured_latency(self):
+    async def test_connect_error_is_up_0_and_latency_not_checked(self):
         def boom(request):
             raise httpx.ConnectError("refused", request=request)
 
         up, latency = await probe_health("http://web:8000/healthz", http_of(boom), 1000.0,
                                          "web.up", "web.latency_s")
         assert up.value == 0 and up.state == OK
-        assert latency.state == OK and latency.why is None
+        assert latency.state == NOT_CHECKED and latency.value is None and latency.why == "ConnectError"
 
     async def test_redirect_is_not_followed(self):
         seen = []
@@ -225,11 +250,12 @@ class TestProbe:
             await server.wait_closed()
         assert up.value == 1 and latency.state == OK and latency.value >= 0
 
-    async def test_tcp_refused_is_up_0_with_measured_latency(self):
+    async def test_tcp_refused_is_up_0_and_latency_not_checked(self):
         up, latency = await probe_health(f"tcp://127.0.0.1:{closed_port()}", None, 1000.0,
                                          "db.up", "db.latency_s")
         assert up.value == 0 and up.state == OK
-        assert latency.state == OK and latency.why is None
+        assert latency.state == NOT_CHECKED and latency.value is None
+        assert latency.why == "ConnectionRefusedError"
 
     async def test_tcp_timeout_is_up_0_and_latency_not_checked(self, monkeypatch):
         async def never(host, port):
@@ -276,6 +302,42 @@ class TestProbe:
         v = await probe_body("tcp://127.0.0.1:1", http_of(lambda r: httpx.Response(200)),
                              1000.0, "edge.body")
         assert v.state == NOT_CHECKED and v.why == "bad url"
+
+    async def test_trickled_body_times_out_within_3_5_s(self):
+        # Known-bad guard: httpx's per-read timeout never fires while a body trickles in, so the
+        # probe needs one total deadline — remove it and this runs past 8 s reading up 1.
+        server, port = await trickle_server()
+        http = httpx.AsyncClient()
+        try:
+            t0 = time.monotonic()
+            up, latency = await probe_health(f"http://127.0.0.1:{port}/h", http, 1000.0,
+                                             "w.up", "w.latency_s")
+            took = time.monotonic() - t0
+        finally:
+            await http.aclose()
+            server.close()
+            await server.wait_closed()
+        assert took < 3.5, f"a trickled body took {took:.2f}s, want the total 3 s deadline"
+        assert up.value == 0 and up.state == OK
+        assert latency.state == NOT_CHECKED and latency.value is None and latency.why == "timeout"
+
+    async def test_body_keeps_2000_characters_of_multibyte_text(self):
+        # 3000 x "é" is 6000 bytes: the cap must keep 2000 characters, not cut mid-code-point.
+        v = await probe_body("http://edge:9000/status",
+                             http_of(lambda r: httpx.Response(200, text="é" * 3000)),
+                             1000.0, "edge.body")
+        assert v.state == OK and v.value == "é" * 2000
+        assert "�" not in v.value, "a cut code point leaked through as U+FFFD"
+
+    async def test_bad_port_reads_bad_url(self):
+        # The loader refuses bad-port URLs, but a caller that skips it must not crash the poll.
+        up, latency = await probe_health("http://h:99999/x", http_of(lambda r: httpx.Response(200)),
+                                         1000.0, "w.up", "w.latency_s")
+        assert up.state == NOT_CHECKED and up.why == "bad url"
+        assert latency.state == NOT_CHECKED
+        body = await probe_body("http://h:abc/x", http_of(lambda r: httpx.Response(200)),
+                                1000.0, "w.body")
+        assert body.state == NOT_CHECKED and body.why == "bad url"
 
 
 # ---- promql ---------------------------------------------------------------------------------
