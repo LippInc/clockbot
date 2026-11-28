@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import time
 
 from clockbot.profile.schema import DISK_READING_RE, SERVICE_READINGS
 
-from .host import declared_disk_paths, disk_reading
+from .host import declared_disk_paths, disk_reading, disk_reading_name
 from .logs import LOG_WINDOW_S, FileLogTail, log_count_value, log_text_value
 from .promql import PromqlQueries
 from .probe import probe_body, probe_health, probe_reading
@@ -24,6 +25,9 @@ from .runtime import runtime_readings
 from .value import Value, not_checked
 
 READ_MAX_AGE_S = 30.0
+DISK_TIMEOUT_S = 2.0
+
+log = logging.getLogger(__name__)
 
 
 def _ring_keep_s(profile, poll_s: float) -> float:
@@ -87,13 +91,22 @@ class ReadingsSource:
                 value = not_checked(rid, reading.kind, type(exc).__name__, now)
             self.rings.append(value)
         for path in self.disk_paths:
-            self.rings.append(disk_reading(path, now))
+            try:
+                value = await asyncio.wait_for(asyncio.to_thread(disk_reading, path, now),
+                                               DISK_TIMEOUT_S)
+            except Exception as exc:  # a broken disk stat is one reading, not a dead poll
+                value = not_checked(disk_reading_name(path), "host", type(exc).__name__, now)
+            self.rings.append(value)
 
     async def run(self, stop_event) -> None:
         """Poll every `poll_s` seconds until `stop_event` is set. The event's wait doubles as the
-        sleep, so a stop is noticed immediately instead of after the current nap."""
+        sleep, so a stop is noticed immediately instead of after the current nap. A poll that
+        raises anyway is logged with the exception's name and the loop carries on."""
         while not stop_event.is_set():
-            await self.poll_once()
+            try:
+                await self.poll_once()
+            except Exception as exc:
+                log.warning("readings poll skipped a cycle: %s", type(exc).__name__)
             try:
                 await asyncio.wait_for(stop_event.wait(), self.poll_s)
             except (asyncio.TimeoutError, TimeoutError):

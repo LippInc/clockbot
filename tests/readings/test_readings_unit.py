@@ -1033,6 +1033,44 @@ impact:
         await asyncio.wait_for(task, 5.0)
         assert len(driver.calls) >= 4  # at least two full polls happened before the stop
 
+    async def test_run_survives_a_raising_poll(self, tmp_path, monkeypatch):
+        # Known-bad guard: one poll that raises must not end the loop — run() keeps polling.
+        src, driver, _s, _h = make_source(tmp_path, monkeypatch)
+        src.poll_s = 0.02
+        real_poll = src.poll_once
+        polls = {"n": 0}
+
+        async def flaky():
+            polls["n"] += 1
+            if polls["n"] == 1:
+                raise RuntimeError("boom")
+            await real_poll()
+
+        src.poll_once = flaky
+        stop = asyncio.Event()
+        task = asyncio.create_task(src.run(stop))
+        await asyncio.sleep(0.5)  # the first, raising poll has happened by now
+        assert not task.done(), f"run() ended on the raising poll: {task.exception()}"
+        deadline = time.monotonic() + 20.0  # Windows: each poll pays ~2 s of refused connect
+        while len(driver.calls) < 4 and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        stop.set()
+        await asyncio.wait_for(task, 5.0)
+        assert polls["n"] >= 2  # the second poll ran after the raising one
+
+    async def test_disk_reading_that_raises_value_error_reads_not_checked(self, tmp_path, monkeypatch):
+        # Known-bad guard: an exotic disk_usage failure must not kill the whole poll; the
+        # reading answers not_checked naming the error.
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+
+        def bad_usage(p):
+            raise ValueError("no disk")
+
+        monkeypatch.setattr(shutil, "disk_usage", bad_usage)
+        await src.poll_once()
+        v = src.read(f"disk.{src.disk_paths[0]}.used_ratio")
+        assert v.state == NOT_CHECKED and v.why == "ValueError" and v.value is None
+
     async def test_service_without_health_reads_no_health_url(self, tmp_path, monkeypatch):
         yaml_text = base_yaml(tmp_path).replace('    health: "http://web:8000/healthz"\n', "")
         src, _d, _s, _h = make_source(tmp_path, monkeypatch, text=yaml_text)
