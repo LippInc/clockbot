@@ -843,7 +843,7 @@ def test_a_start_before_rollout_at_still_counts():
     _baseline_rollout(f)
     f.tick(T0 - 3.0, up=0)
     f.tick(T0, up=0, rollout_at=T0 - 1.0)
-    f.tick(T0 + 10.0, up=0, last_change_at=T0 - 2.0)  # dated before the rollout
+    f.tick(T0 + 10.0, up=0, last_change_at=T0 - 3.0)  # dated 2 s before the rollout: past the margin
     assert f.starts() == 1
 
 

@@ -59,6 +59,15 @@ Customer kept up while `acting` is 1 and `start_s` after it reads 0 - and the st
 reading is a baseline. It is never used for the rollback template (release_at and previous_release_*;
 the track reads neither of the latter).
 
+A chain of release or rollout hold-offs - each armed while another is still up, as a GitOps or CI
+loop re-rolling every 30 s does, `acting` stretching them - keeps a rule quiet for at most
+`release_holdoff_max_s` (600 s) from the chain's FIRST arm. A re-arm inside the chain never moves
+that end; the chain ends only when no release-armed hold-off is up on its own terms. After the
+cap the starts count again in the tracker's own count (CrashLooping can fire on it even when
+the driver's count stays low). A start dated up to `JOB_HEAD_S` (1 s) before the latest
+`release_at`/`rollout_at` still counts as the release's own: the start is stamped by a node clock,
+the release by the API server's.
+
 Tracker count (map 1.5): a new `last_change_at` counts as one start only when the tick before
 read proven down (`up == 0`, no health: `running == 0`), no Clockbot job covers it
 (job start - 1 s <= value <= job end + 10 s; a running job covers up to now + 10 s, and a job
@@ -120,6 +129,8 @@ class _Hold:
     armed_at: float
     end: float | None = None  # frozen once ended (good probe, asleep 0, or expiry); None while open
     from_release: bool = False  # armed by a release (ServiceDown or Slow/Customer)
+    natural_end: float | None = None  # when it ended on its own terms, chain cap aside (frozen)
+    cap: float | None = None  # the chain's end: a release-armed hold-off never outlives it
     same_tick_probe_ends: bool = False  # a good probe on the arming tick ends it (watch-start only)
     last_acting: float | None = None  # _SLOW_RELEASE only: the latest tick acting read 1
     cleared_at: float | None = None  # _SLOW_RELEASE: the first acting 0 after the latest 1
@@ -146,6 +157,7 @@ class ServiceTrack:
         self._prev_release: float | None = None  # the last proven `release_at` value
         self._prev_rollout: float | None = None  # the last proven `rollout_at` value (k8s only)
         self._last_unexplained: float | None = None  # the last unexplained-start arm (H5)
+        self._chain_cap: float | None = None  # first arm of the current release chain + the cap
 
     # -- the tick -----------------------------------------------------------------
     def observe(self, now: float, view, jobs) -> None:
@@ -161,6 +173,10 @@ class ServiceTrack:
 
         # Expiry first, so an acting run that starts after a hold-off ended cannot re-open it.
         for hold in self._holds:
+            if hold.natural_end is None:
+                natural = self._natural_candidate(hold)
+                if natural is not None and now >= natural:
+                    hold.natural_end = natural
             if hold.end is None:
                 candidate = self._end_candidate(hold)
                 if candidate is not None and now >= candidate:
@@ -185,6 +201,14 @@ class ServiceTrack:
                            and (rollout > self._prev_rollout
                                 or self._prev_rollout > now + self.poll_s))
         rollout_event = release_changed or rollout_changed
+        # A chain of overlapping release/rollout hold-offs (a GitOps or CI loop re-rolling every
+        # 30 s) keeps a rule quiet for at most `release_holdoff_max_s` from its FIRST arm: a
+        # re-arm inside the chain never moves that end, and the chain lasts as long as some
+        # release-armed hold-off is up on its own terms. After the cap, starts count again.
+        chain_alive = any(h.from_release and h.natural_end is None for h in self._holds)
+        if rollout_event and (not chain_alive or self._chain_cap is None):
+            self._chain_cap = now + self.release_holdoff_max_s
+        rollout_live = rollout_event and now < self._chain_cap  # this tick's event is still held
         # A value moving back is no start (k8s: the newest pod went away) - unless the value
         # before is ahead of our clock by more than a poll: no real start is dated in the
         # future, so that value is from before a clock step back, and any other value is new.
@@ -200,8 +224,8 @@ class ServiceTrack:
                             rollout if rollout is not None else self._prev_rollout)
                 if v is not None]
         release_ref = max(refs) if refs else None
-        release_start = (start_new and not rollout_event and release_ref is not None
-                         and change >= release_ref
+        release_start = (start_new and not rollout_live and release_ref is not None
+                         and change >= release_ref - JOB_HEAD_S  # node clock vs API-server clock
                          and any(h.from_release and self._is_active(h, now) for h in self._holds))
         start_first = change is not None and self._prev_change is None
         start_event = start_new or start_first
@@ -216,9 +240,9 @@ class ServiceTrack:
             self._arm(_SD, now, same_tick_probe_ends=True)
             self._arm(_SLOW_WATCH, now, same_tick_probe_ends=True)
         if rollout_event:
-            self._arm(_SD, now, from_release=True)
-            self._arm(_SLOW_RELEASE, now, from_release=True)
-        if start_event and start_young and not rollout_event and not release_start:
+            self._arm(_SD, now, from_release=True, cap=self._chain_cap)
+            self._arm(_SLOW_RELEASE, now, from_release=True, cap=self._chain_cap)
+        if start_event and start_young and not rollout_live and not release_start:
             if job_covered or self._last_unexplained is None \
                     or now - self._last_unexplained >= ARM_LIMIT_S:
                 self._arm(_SD, now)
@@ -228,7 +252,7 @@ class ServiceTrack:
 
         # `acting` stretches only a release-armed Slow/Customer hold-off (D4).
         for hold in self._holds:
-            if hold.kind == _SLOW_RELEASE and self._is_active(hold, now):
+            if hold.kind == _SLOW_RELEASE and hold.natural_end is None:
                 if acting is not None and acting == 1.0:
                     hold.last_acting = now
                     hold.cleared_at = None
@@ -246,6 +270,7 @@ class ServiceTrack:
                 if (hold.kind in (_SD, _SLOW_WATCH) and hold.end is None
                         and (hold.armed_at < now or hold.same_tick_probe_ends)):
                     hold.end = now
+                    hold.natural_end = now
         if asleep is not None and asleep == 0.0:
             for hold in self._holds:
                 if hold.kind == _ASLEEP and hold.end is None:
@@ -256,7 +281,7 @@ class ServiceTrack:
 
         # The tracker's count (map 1.5). The arm limit does not gate it: every crash start
         # counts, whether or not its hold-off arms.
-        if (start_new and not job_covered and not rollout_event and not release_start
+        if (start_new and not job_covered and not rollout_live and not release_start
                 and self._prev_down):
             self._starts.append(change)  # the start's timestamp is the last_change_at value
 
@@ -279,6 +304,7 @@ class ServiceTrack:
         self._holds = []
         self._starts = []
         self._last_unexplained = None
+        self._chain_cap = None
         self._watch_started = False
         self._started_at = now
         self._last_now = now
@@ -322,12 +348,20 @@ class ServiceTrack:
 
     # -- internals ----------------------------------------------------------------
     def _arm(self, kind: str, now: float, same_tick_probe_ends: bool = False,
-             from_release: bool = False) -> None:
-        self._holds.append(_Hold(kind=kind, armed_at=now, from_release=from_release,
+             from_release: bool = False, cap: float | None = None) -> None:
+        self._holds.append(_Hold(kind=kind, armed_at=now, from_release=from_release, cap=cap,
                                  same_tick_probe_ends=same_tick_probe_ends))
 
     def _end_candidate(self, hold: _Hold) -> float | None:
-        """When this hold-off ends, as far as is known now. None: no end known (asleep)."""
+        """When this hold-off ends, as far as is known now: its own end, cut at the end of its
+        release chain. None: no end known (asleep)."""
+        candidate = self._natural_candidate(hold)
+        if candidate is not None and hold.cap is not None:
+            candidate = min(candidate, hold.cap)
+        return candidate
+
+    def _natural_candidate(self, hold: _Hold) -> float | None:
+        """When this hold-off ends on its own terms, the chain cap aside."""
         if hold.kind == _ASLEEP:
             return None  # no cap
         if hold.kind == _SLOW_RELEASE:
