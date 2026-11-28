@@ -103,3 +103,14 @@ def test_an_out_of_range_dtstart_is_unreadable_not_a_crash():
     assert dc.calendar_conflicts([{"dtstart": "00000101T1200Z", "tzid": ""}], said, ["UTC"]) == []
     assert dc.calendar_conflicts([{"dtstart": "20270115T1430Z", "tzid": ""}], said, ["UTC"]) == []
     assert dc.calendar_conflicts([{"dtstart": "20270115T0930Z", "tzid": ""}], said, ["UTC"]) != []
+
+
+# ---- F7: a URL was found on the redacted text and came out cut short, without its host --------
+
+def test_a_link_with_a_secret_keeps_its_host_in_the_flag():
+    from clockbot.intake.parse import parse_bytes
+    from clockbot.intake.triage import RulesClassifier
+    t = RulesClassifier({}).classify(parse_bytes("n.txt", b"see https://ops:hunter22@db.example.org/x now"))
+    links = [f for f in t.flags if f.kind == "link"]
+    assert links and "db.example.org" in links[0].quote
+    assert "hunter22" not in links[0].quote

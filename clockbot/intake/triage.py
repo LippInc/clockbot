@@ -711,10 +711,9 @@ class RulesClassifier:
         for seg in scan:
             if seg.where.startswith("header:"):
                 continue  # the sender's own address is not a finding
-            shown = ts.redact(seg.text, values)  # a listed link is written down: user:secret@host loses its secret
-            for rx in (URL, EMAIL):
-                for m in rx.finditer(shown):
-                    v = m.group(0).rstrip(".,;:")
+            for rx in (URL, EMAIL):  # found on the original text: the redaction mark has a space and cuts a URL short
+                for m in rx.finditer(seg.text):
+                    v = ts.redact(m.group(0).rstrip(".,;:"), values)  # a listed link: user:secret@host loses its secret
                     if v not in seen and len(seen) < 20:
                         seen.add(v)
                         t.flags.append(Flag("link", clean(seg.where, 120), clean(v, 160), FLAG_WHY["link"],
