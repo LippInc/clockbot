@@ -341,3 +341,44 @@ def test_generated_files_hold_no_dollar_and_no_yaml_indirection():
         assert "$" not in text
     events = list(yaml.parse(generate.compose_text(kit_disks=("/data/a&b", "/data/x*y!z"))))
     assert not any(isinstance(e, yaml.AliasEvent) or getattr(e, "anchor", None) or getattr(e, "tag", None) for e in events)
+
+
+# ---- round 3: invisible characters, normal form, ASCII messages ------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ["char", "point", "category"],
+    [("\x85", "U+0085", "Cc"), ("\u2028", "U+2028", "Zl"), ("\u2029", "U+2029", "Zp"), ("\u200b", "U+200B", "Cf")],
+    ids=["NEL", "LS", "PS", "zero-width-space"],
+)
+def test_a_kit_disk_path_with_an_invisible_character_is_refused_naming_its_code_point(char, point, category):
+    with pytest.raises(ValueError) as caught:
+        generate.compose_text(kit_disks=(f"/da{char}ta",))
+    message = str(caught.value)
+    assert point in message and category in message and "control character" in message, message
+    assert message.isascii(), message
+
+
+@pytest.mark.parametrize("path", ["/data/", "//data", "/data/./x", "/data/../x", "/data//x", "/a/b/"])
+def test_the_generator_never_writes_a_kit_disk_path_verify_refuses(path):
+    with pytest.raises(ValueError, match="normal form"):
+        generate.compose_text(kit_disks=(path,))
+    with pytest.raises(ValueError, match="normal form"):
+        generate.kit_disk_paths((SimpleNamespace(path=path, from_="kit"),))
+
+
+def test_a_kit_disk_path_in_normal_form_is_still_written_and_verify_agrees():
+    from clockbot.kit.verify import compose
+
+    paths = ("/", "/data", "/var/log", "/mnt/my disk", "/d\u00e4t\u00e4")
+    assert compose(generate.compose_text(kit_disks=paths), kit_disks=paths).clean
+
+
+def test_every_refusal_message_of_the_generator_is_ascii():
+    for path in ("/d\u00e4t\u00e4:x", "/d\u00e4t\u00e4/", "\uff0fdata", "/da\u200bta"):
+        with pytest.raises(ValueError) as caught:
+            generate.kit_disk_paths((path,))
+        assert str(caught.value).isascii(), str(caught.value)
+    with pytest.raises(ValueError) as caught:
+        generate.normalize_open_ports(["\u0668\u0660"])
+    assert str(caught.value).isascii(), str(caught.value)

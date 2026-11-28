@@ -561,3 +561,41 @@ def test_the_interpolation_detail_reads_cleanly_with_no_doubled_braces():
     (finding,) = refusal(changed(good(), PROM_MEM, "    privileged: ${KIT_PRIV:-true}\n" + PROM_MEM))
     assert "{{" not in finding.detail and "}}" not in finding.detail, finding.detail
     assert "Compose fills ${...} from the shell" in finding.detail, finding.detail
+
+
+# ---- round 3 ----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ["escape", "point"], [("\x85", "U+0085"), ("\u2028", "U+2028"), ("\u2029", "U+2029"), ("\u200b", "U+200B")],
+    ids=["NEL", "LS", "PS", "zero-width-space"],
+)
+def test_a_kit_disk_with_an_invisible_character_is_refused_naming_its_code_point(escape, point):
+    # the file the review built: YAML would fold NEL/LS/PS to a space and mount "/da ta"
+    text = changed(good(), NE_VOLUMES, NE_VOLUMES + f'      - "/da{escape}ta:/host/da{escape}ta:ro,rslave"\n')
+    (finding,) = refusal(text)
+    assert (finding.rule, finding.service) == ("bad_kit_disk", "node-exporter"), finding.detail
+    assert point in finding.detail, finding.detail
+
+
+def test_finding_details_are_ascii_so_a_cp1252_console_cannot_crash():
+    # a non-normal non-ASCII kit disk (bad_kit_disk), a non-ASCII extra mount (differs_from_generated),
+    # a non-ASCII duplicate key, a non-ASCII open port, a non-ASCII `$` excerpt, a non-ASCII compose_config value
+    texts = [
+        changed(good(), NE_VOLUMES, NE_VOLUMES + '      - "/d\u00e4t\u00e4/:/host/d\u00e4t\u00e4/:ro,rslave"\n'),
+        changed(good(), NE_VOLUMES, NE_VOLUMES + '      - "/d\u00e4t\u00e4\uff1a:/host/x:ro,rslave"\n'),
+        changed(good(), PROM_TAIL, PROM_TAIL + '      - "/d\u00e4t\u00e4:/x"\n'),
+        changed(good(), "  obi:\n", "  obi:\n    \u00e4: 1\n    \u00e4: 2\n"),
+        changed(good(), OBI_ENV, OBI_ENV.replace('"80,443"', '"\u0668\u0660"')),
+        changed(good(), PROM_MEM, "    mem_limit: \u00e4$\n" + PROM_MEM),
+    ]
+    for text in texts:
+        findings = compose(text).findings
+        assert findings, text
+        for finding in findings:
+            assert finding.detail.isascii(), finding.detail
+    # the non-ASCII byte is shown as an escape, not dropped
+    (finding,) = refusal(texts[2])
+    assert "\xe4" in finding.detail, finding.detail
+    (finding,) = verify.compose_config({"a": "d\u00e4t\u00e4"}, {"a": "x"}).findings
+    assert finding.detail.isascii() and "\xe4" in finding.detail, finding.detail
