@@ -64,6 +64,14 @@ def clock(ts: Any) -> str:
         return "?"
 
 
+def num_ts(ts: Any, default: float = 0.0) -> float:
+    """The event's time as a number, or a fallback when it is missing, null or not a number (as clock() shows '?')."""
+    try:
+        return float(ts)
+    except (TypeError, ValueError):
+        return default
+
+
 def params_text(params: Any) -> str:
     if not isinstance(params, dict) or not params:
         return ""
@@ -279,9 +287,9 @@ class Oncall:
                                                                    f"chain BROKEN at line {res.bad_line}: {clean(res.reason)}"))
         if not events:
             return EXIT_OK if res.ok else EXIT_BAD
-        t0 = float(events[0].get("ts", 0))
+        t0 = num_ts(events[0].get("ts"))
         for ev in events:
-            dt = float(ev.get("ts", t0)) - t0
+            dt = num_ts(ev.get("ts"), t0) - t0
             self.say(f"{clock(ev.get('ts'))} +{dt:6.1f}s  {describe(ev)}")
         return EXIT_OK if res.ok else EXIT_BAD
 
