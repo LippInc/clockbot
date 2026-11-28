@@ -314,8 +314,45 @@ class Http(BaseModel):
         return self
 
 
-_SHELLS = {"sh", "bash", "dash", "zsh", "ash", "fish", "ksh", "csh", "tcsh", "cmd", "powershell", "pwsh"}
-_SHELL_FLAGS = {"-c", "-lc", "-ic", "/c", "/k", "-command", "-encodedcommand"}
+# A `{name}` that could be a param: the one whole-token rule (the action runner uses it too). Other braces are text.
+PARAM_TOKEN_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")
+
+SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ksh", "mksh", "ash", "fish", "csh", "tcsh", "busybox", "cmd",
+                    "powershell", "pwsh"})
+INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "lua", "deno", "bun", "rscript",
+                          "osascript"})
+RUNNERS = frozenset({"ssh", "su", "sudo", "doas", "runuser", "env", "xargs", "nohup", "setsid", "timeout", "nice",
+                     "ionice", "chroot", "stdbuf", "flock", "systemd-run", "docker", "podman", "kubectl", "nsenter"})
+RUNS_TEXT = SHELLS | INTERPRETERS | RUNNERS  # a regex param after one of these would be run as a command
+
+
+def _prefixes(word: str) -> set[str]:
+    return {"-" + word[:i] for i in range(1, len(word) + 1)}
+
+
+_PWSH_FLAGS = _prefixes("command") | _prefixes("encodedcommand")
+
+
+def argv_base(element: str) -> str:
+    """The program name of an argv element: lowercase, folder, `.exe` and a version suffix (`python3.12`) dropped."""
+    base = re.split(r"[\\/]", element)[-1].lower().removesuffix(".exe")
+    return re.sub(r"[0-9]+(\.[0-9]+)*$", "", base)
+
+
+def shell_command_flag(argv: list[str]) -> tuple[str, str] | None:
+    """(shell, flag) when a shell in argv is given a command flag: a short-option cluster holding `c` (`-c`,
+    `-ec`, `-lc`), `/c`, `/k`, or a prefix of PowerShell's -Command / -EncodedCommand."""
+    for i, e in enumerate(argv):
+        base = argv_base(e)
+        if base not in SHELLS:
+            continue
+        for x in argv[i + 1:]:
+            if (re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", x) or x.lower() in ("/c", "/k")
+                    or (base in ("powershell", "pwsh") and x.lower() in _PWSH_FLAGS)):
+                return base, x
+    return None
+
+
 _SHELL_META = (";", "$(", "${", "`", "&&", "||", "|", "\n", "\r")
 BUDGET_RE = re.compile(r"^([0-9]{1,3})/(h|day)$")
 
@@ -445,11 +482,9 @@ class Action(BaseModel):
                 raise ValueError(
                     f"argv[{i}] holds the shell character `{bad.strip() or 'newline'}`; argv is run without a "
                     "shell, so a shell string is refused (one list element per argument)")
-        for i, e in enumerate(v):
-            base = re.split(r"[\\/]", e)[-1].lower()
-            base = base[:-4] if base.endswith(".exe") else base
-            if base in _SHELLS and any(x.lower() in _SHELL_FLAGS for x in v[i + 1:]):
-                raise ValueError(f"argv runs a shell with a command flag (`{base} -c`); a shell string is refused")
+        hit = shell_command_flag(v)
+        if hit is not None:
+            raise ValueError(f"argv runs a shell with a command flag (`{hit[0]} {hit[1]}`); a shell string is refused")
         return v
 
     @model_validator(mode="after")

@@ -1289,3 +1289,70 @@ def test_a_bad_prometheus_block_does_not_also_say_it_is_missing(tmp_path):
 
 def test_prometheus_is_a_top_level_key_and_the_sample_declares_it():
     assert load(EXAMPLES / "clockbot.yaml").prometheus is not None
+
+
+# =====================================================================================================
+# Round 3 (amendments (f) to (w) of the contract, the lead's calls on the Opus review)
+# =====================================================================================================
+import json as _json
+
+
+def run_line(argv: list, params: str = "", extra: str = "", targets: str = "[web]", name: str = "x") -> str:
+    p = f", params: {params}" if params else ""
+    return (f"  {name}: {{verb: run_action, targets: {targets}, argv: {_json.dumps(argv)}, "
+            f"when: {WHEN_DB_DOWN}{p}{extra}}}")
+
+
+# ---- (f) shells: command-flag clusters; regex params after shells, interpreters and runners ---------------
+SHELL_BAD = [["/bin/bash", f, "x"] for f in ("-c", "-ec", "-ce", "-xc", "-euc", "-cx", "-lec", "-lc", "-ic")] + [
+    ["/bin/sh", "-e", "-c", "x"], ["/usr/bin/env", "bash", "-c", "x"], ["/usr/bin/pwsh", "-enc", "x"],
+    ["C:/Windows/System32/cmd.exe", "/C", "x"], ["/usr/bin/pwsh", "-Command", "x"],
+    ["/usr/bin/busybox", "sh", "-c", "x"], ["/bin/zsh", "-ic", "x"], ["/usr/bin/mksh", "-c", "x"],
+    ["/usr/bin/powershell", "-e", "x"], ["/usr/bin/powershell.exe", "-COM", "x"], ["/bin/cmd", "/k", "x"],
+]
+SHELL_GOOD = [["/bin/bash", "/opt/app/scripts/rotate.sh"], ["/bin/bash", "-e", "/opt/app/x.sh"],
+              ["/usr/bin/systemctl", "restart", "x"], ["/usr/bin/docker", "compose", "-p", "notes", "restart", "web"],
+              ["/usr/bin/curl", "-c", "jar", "http://x"], ["/bin/sh", "/opt/x.sh", "-x"]]
+
+
+@pytest.mark.parametrize("argv", SHELL_BAD, ids=lambda a: " ".join(a))
+def test_a_shell_with_a_command_flag_is_refused(tmp_path, argv):
+    reasons = refused(tmp_path, plus(run_line(argv)))
+    r = [r for r in reasons if r.path.startswith("actions.x.argv")]
+    assert r and "shell" in r[0].message and r[0].line == 8, [str(x) for x in reasons]
+
+
+@pytest.mark.parametrize("argv", SHELL_GOOD, ids=lambda a: " ".join(a))
+def test_ordinary_command_lines_still_load(tmp_path, argv):
+    assert load(write(tmp_path, plus(run_line(argv)))).actions["x"].argv == argv
+
+
+CMD = '{cmd: {regex: "^[a-z ]{1,50}$", max_len: 50}}'
+
+
+@pytest.mark.parametrize("argv", [
+    ["/bin/bash", "-e", "{cmd}"], ["/usr/bin/python3", "-c", "{cmd}"], ["/usr/bin/python3.12", "{cmd}"],
+    ["/usr/bin/ssh", "host", "{cmd}"], ["/usr/bin/sudo", "{cmd}"], ["/usr/bin/env", "{cmd}"],
+    ["/usr/bin/node", "{cmd}"], ["/usr/bin/xargs", "-n1", "{cmd}"], ["/usr/bin/timeout", "5", "{cmd}"],
+    ["/usr/bin/docker", "exec", "web", "{cmd}"], ["/usr/bin/kubectl", "exec", "p", "--", "{cmd}"],
+    ["/usr/bin/Perl.exe", "{cmd}"], ["/opt/x/ruby3.2", "{cmd}"], ["/usr/bin/nsenter", "-t", "1", "{cmd}"],
+], ids=lambda a: " ".join(a))
+def test_a_regex_param_after_a_shell_interpreter_or_runner_is_refused(tmp_path, argv):
+    reasons = refused(tmp_path, plus(run_line(argv, params=CMD)))
+    r = [r for r in reasons if r.path.startswith("actions.x.argv")]
+    assert r and "x:" in r[0].message and "`{cmd}`" in r[0].message and "regex" in r[0].message, [str(x) for x in reasons]
+
+
+def test_an_enum_param_after_a_runner_and_a_regex_param_after_a_plain_tool_are_allowed(tmp_path):
+    enum = "{cmd: {enum: [status, restart]}}"
+    assert load(write(tmp_path, plus(run_line(["/usr/bin/sudo", "/usr/bin/systemctl", "{cmd}", "x"], params=enum))))
+    assert load(write(tmp_path, plus(run_line(["/usr/bin/curl", "-s", "{cmd}"], params=CMD))))
+    assert load(write(tmp_path, plus(run_line(["/opt/app/tool", "{cmd}"], params=CMD))))
+    # the token comes BEFORE the runner: nothing earlier runs it
+    assert load(write(tmp_path, plus(run_line(["/opt/app/tool", "{cmd}", "/usr/bin/ssh"], params=CMD))))
+
+
+def test_a_longer_string_reason_names_every_offending_token(tmp_path):
+    reasons = refused(tmp_path, plus(run_line(["/usr/bin/t", "{flag}-{ghost}"], params=FLAG_PARAMS)))
+    r = named(reasons, "actions.x.argv.1", "x:", "longer string")
+    assert "`{ghost}`" in r.message and "`{flag}`" in r.message

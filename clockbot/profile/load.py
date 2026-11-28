@@ -19,6 +19,7 @@ from .schema import (
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule,
+    PARAM_TOKEN_RE, RUNS_TEXT, argv_base,
 )
 from .verbs import (
     CEILING_ACTION_WORDS, CEILING_ASK, CEILING_SERVICE_WORD, COMMON_FIELDS, PLATFORM_KINDS, VERBS,
@@ -383,7 +384,8 @@ def _token_reasons(aid: str, label: str, text: str, declared: dict) -> list[str]
         return []
     names = [n if secret_rule(n) is None else "name" for n in found]
     if len(found) > 1 or text != "{" + found[0] + "}":
-        return [f"{aid}: {label} uses `{{{names[0]}}}` inside a longer string; a param may be used only as a "
+        shown = ", ".join(f"`{{{n}}}`" for n in dict.fromkeys(names))
+        return [f"{aid}: {label} uses {shown} inside a longer string; a param may be used only as a "
                 "whole `{name}` token (a list element or a value of its own)"]
     if found[0] in declared:
         return []
@@ -564,6 +566,14 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             for i, e in enumerate(act.argv or []):
                 for msg in _token_reasons(aid, f"argv[{i}]", e, declared):
                     ctx.add(("actions", aid, "argv", i), msg)
+                m = _TOKEN.fullmatch(e)
+                spec = act.params.get(m.group(1)) if m else None
+                if spec is not None and spec.regex is not None:
+                    runner = next((b for b in (argv_base(x) for x in act.argv[:i]) if b in RUNS_TEXT), None)
+                    if runner:
+                        ctx.add(("actions", aid, "argv", i),
+                                f"{aid}: argv[{i}] puts the regex param `{{{m.group(1)}}}` after `{runner}`, which runs "
+                                "text as a command; use an enum param there (the owner writes every enum value)")
             if act.http is not None:
                 for path, text in _body_strings(act.http.body, ("actions", aid, "http", "body")):
                     for msg in _token_reasons(aid, "an http body value", text, declared):
