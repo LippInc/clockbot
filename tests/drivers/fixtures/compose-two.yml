@@ -1,0 +1,11 @@
+# Two services for the live check of the Docker driver (tools/drivers/docker_live.sh). Pinned tags, no published
+# ports, no volumes. The project name comes from `docker compose -p`, so the containers are <project>-web-1 and
+# <project>-cache-1 (Compose's default names). `web` has a memory limit (a memory_ratio reading); `cache` has none.
+services:
+  web:
+    image: nginx:1.27-alpine
+    mem_limit: 128m
+    restart: "no"
+  cache:
+    image: redis:7.4-alpine
+    restart: "no"
