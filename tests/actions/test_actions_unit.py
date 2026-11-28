@@ -20,7 +20,7 @@ from clockbot.actions.run import STOP_WORST_CASE_S
 from clockbot.opsapi.jobs import CancelToken, Cancelled, JobRunner
 from clockbot.opsapi.preconditions import MET, NOT_MET
 from clockbot.opsapi.oplog import Lockdown, OpsLog
-from clockbot.profile import load
+from clockbot.profile import ProfileError, load
 
 BASE = """\
 version: 1
@@ -40,6 +40,13 @@ def make(tmp_path: Path, body: dict, aid: str = "act", verb: str = "run_action")
     path = tmp_path / "clockbot.yaml"
     path.write_text(BASE + f"  {aid}: {json.dumps(spec)}\n", encoding="utf-8")
     return ActionTarget(aid, load(path).actions[aid])
+
+
+def past_loader(t: ActionTarget, **fields) -> ActionTarget:
+    """The loader now refuses some files outright (a batch file as the program, Content-Type with a body). The runner
+    keeps its own refusal as a second layer for a caller that skipped the loader, so a test builds a loadable action
+    and puts the refused field in with `model_copy`, the way the older tests already do."""
+    return ActionTarget(t.action_id, t.action.model_copy(update=fields))
 
 
 def script(tmp_path: Path, name: str, code: str) -> str:
@@ -106,11 +113,18 @@ async def assert_flat(p: Path) -> None:
 
 
 # ---- render ---------------------------------------------------------------------------------------------------
-def test_render_replaces_whole_tokens_only(tmp_path):
+def test_render_replaces_whole_tokens_only(tmp_path, monkeypatch):
+    import importlib
     t = make(tmp_path, {"argv": ["/bin/tool", "--fixed", "{flag}", "plain"],
                         "params": {"flag": {"regex": "^[a-z{}]{1,20}$", "max_len": 20}}})
     assert render(t.action, {"flag": "on"}) == ["/bin/tool", "--fixed", "on", "plain"]
-    # a value that looks like another token is not substituted a second time
+    # The shared request check now refuses a brace in a value that goes into argv, so the value `{flag}` never gets as far
+    # as being substituted ...
+    with pytest.raises(ActionRefused) as e:
+        render(t.action, {"flag": "{flag}"})
+    assert "brace" in str(e.value) and "{flag}" not in str(e.value)
+    # ... and with that check taken away (a gap in it), render itself still does not substitute a second time
+    monkeypatch.setattr(importlib.import_module("clockbot.actions.render"), "check_request", lambda action, params: [])
     assert render(t.action, {"flag": "{flag}"})[2] == "{flag}"
 
 
@@ -467,7 +481,13 @@ def test_other_names_are_not_batch_files(name):
 @pytest.mark.parametrize("name", ["TOOL.BAT", "x.cmd.", "x.cmd "])
 def test_steps_refuses_a_batch_file_as_argv0_on_every_os_naming_the_action_and_the_rule(tmp_path, name):
     marker = tmp_path / "ran.txt"
-    t = make(tmp_path, {"argv": [str(tmp_path / name), "{v}"], "params": {"v": {"enum": ["a"]}}}, aid="flip")
+    spec = {"argv": [str(tmp_path / name), "{v}"], "params": {"v": {"enum": ["a"]}}}
+    if name == "TOOL.BAT":  # the loader now refuses this one itself ("x.cmd." and "x.cmd " still load: the runner is the net)
+        with pytest.raises(ProfileError) as pe:
+            make(tmp_path, spec, aid="flip")
+        assert "batch file" in str(pe.value.reasons[0].message)
+    base = make(tmp_path, {"argv": [PY, "{v}"], "params": {"v": {"enum": ["a"]}}}, aid="flip")
+    t = past_loader(base, argv=(str(tmp_path / name), "{v}"))  # the runner's own refusal, whatever the loader did
     with pytest.raises(ActionRefused) as e:
         ActionRunner().steps("run_action", t, {"v": "a"})
     msg = str(e.value)
@@ -487,7 +507,10 @@ async def test_windows_batch_file_never_lets_a_request_value_reach_cmd_exe(tmp_p
     bat.write_text("@echo off\r\necho arg1=[%1]\r\n", encoding="ascii")
     marker = tmp_path / "INJECTED.txt"
     value = f"x&echo.>{marker}"
-    t = make(tmp_path, {"argv": [str(bat), "{v}"], "params": {"v": {"enum": ["plain", value]}}})
+    with pytest.raises(ProfileError):  # the loader now refuses the file itself
+        make(tmp_path, {"argv": [str(bat), "{v}"], "params": {"v": {"enum": ["plain", value]}}})
+    base = make(tmp_path, {"argv": [PY, "{v}"], "params": {"v": {"enum": ["plain", value]}}})
+    t = past_loader(base, argv=(str(bat), "{v}"))  # the runner's own layer, for a caller that skipped the loader
     runner = ActionRunner(env_allow=("PATH", "SYSTEMROOT", "COMSPEC"))
     refused = False
     try:
@@ -531,8 +554,24 @@ def test_render_and_steps_refuse_a_nul_or_lone_surrogate_naming_the_param_only(t
 
 @pytest.mark.parametrize("value", GOOD_ODD_VALUES)
 def test_other_odd_characters_still_render_because_the_owners_regex_governs_them(tmp_path, value):
+    """Every character the shared request rule lets through renders, as one argv element and as a body value, and the
+    owner's regex is the only other rule. A C0 control character (other than tab) is now refused by that shared rule
+    itself, in argv and in a body alike: the refusal names the param and never echoes the value."""
+    from clockbot.profile import check_request
     t = make(tmp_path, REGEX_ACTION)
-    assert render(t.action, {"v": value}) == ["/bin/tool", value]
+    body = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x", "body": {"k": "{v}"}},
+                           "params": {"v": {"regex": "^.{1,20}$", "max_len": 20}}})
+    if check_request(t.action, {"v": value}):
+        for target in (t, body):
+            with pytest.raises(ActionRefused) as e:
+                render(target.action, {"v": value})
+            assert "`v`" in str(e.value)  # the param is named (argv has its own, wider wording; a body says "control character")
+            assert target is t or "control character" in str(e.value)
+            assert_value_not_echoed(str(e.value), value)
+        assert value in ("ab", "")  # only the C0 cases are refused; nothing else slipped into the refusal
+    else:
+        assert render(t.action, {"v": value}) == ["/bin/tool", value]
+        assert render(body.action, {"v": value})[2] == {"k": value}
 
 
 async def test_a_nul_in_a_command_is_a_failed_step_naming_the_type_only(tmp_path):
@@ -627,7 +666,9 @@ async def test_check_returns_the_shared_check_records(tmp_path, monkeypatch):
 async def test_check_reports_a_batch_file_as_not_met(tmp_path):
     bat = tmp_path / "tool.bat"
     bat.write_text("@echo off\r\n")
-    (c,) = await ActionRunner().check(make(tmp_path, {"argv": [str(bat)]}))
+    with pytest.raises(ProfileError):  # the loader now refuses the file itself
+        make(tmp_path, {"argv": [str(bat)]})
+    (c,) = await ActionRunner().check(past_loader(make(tmp_path, {"argv": [PY]}), argv=(str(bat),)))
     assert c.state == NOT_MET and "batch" in c.detail
 
 
@@ -907,8 +948,13 @@ async def test_header_values_never_reach_the_job_log_or_the_job_record(tmp_path,
 def test_a_content_type_header_with_a_json_body_is_refused_before_anything_runs(tmp_path):
     with_body = {"method": "POST", "url": "https://api.example.com/x", "body": {"a": 1},
                  "headers_env": {"content-TYPE": "CT_ENV"}}
-    with pytest.raises(ActionRefused) as e:
-        ActionRunner().steps("run_action", make(tmp_path, {"http": with_body}), {})
+    with pytest.raises(ProfileError) as pe:  # the loader now refuses it itself
+        make(tmp_path, {"http": with_body})
+    assert "Content-Type" in pe.value.reasons[0].message
+    base = make(tmp_path, {"http": {k: v for k, v in with_body.items() if k != "headers_env"}})
+    past = past_loader(base, http=base.action.http.model_copy(update={"headers_env": with_body["headers_env"]}))
+    with pytest.raises(ActionRefused) as e:  # the runner's own layer for a caller that skipped the loader
+        ActionRunner().steps("run_action", past, {})
     assert "act" in str(e.value) and "Content-Type" in str(e.value) and "CT_ENV" not in str(e.value)
     no_body = {k: v for k, v in with_body.items() if k != "body"}
     (step,) = ActionRunner().steps("run_action", make(tmp_path, {"http": no_body}), {})  # no body: the owner's header stands
@@ -1137,7 +1183,10 @@ async def test_a_token_cancelled_before_the_spawn_leaves_a_well_formed_cancelled
     await jr.start("j1", "act", {"p": "q"}, [Step(real.name, cancel_then_run), Step("never", real.fn)])
     rec = jr.results["j1"]
     assert set(rec) >= {"job_id", "op", "params", "status", "steps", "pending", "result"}
-    assert rec["status"] == "cancelled" and rec["steps"] == [] and rec["pending"] == [real.name, "never"]
+    assert rec["status"] == "cancelled" and rec["pending"] == ["never"]  # the step that was started is no longer pending
+    (killed,) = rec["steps"]  # contract z25: a started step that was killed is recorded, never "not run"
+    assert killed["step"] == real.name and killed["ok"] is False and killed["killed"] is True and killed["note"]
+    assert "status" not in killed  # it had not answered: not "cancelled_after_effect"
     assert rec["job_id"] == "j1" and rec["op"] == "act" and rec["params"] == {"p": "q"} and "error" not in rec
     assert not spawned and not marker.exists() and not pumps()  # nothing was started
     assert jr.current is None  # the job is finished, not left "running"
@@ -1326,7 +1375,11 @@ async def test_a_kill_during_the_poll_ends_cancelled_through_the_job_runner(tmp_
     await wait_for(lambda: len(reader.calls) >= 3)
     t0 = time.monotonic()
     await jr.kill()
-    assert task.done() and jr.results["j1"]["status"] == "cancelled" and jr.results["j1"]["steps"] == []
+    assert task.done() and jr.results["j1"]["status"] == "cancelled"
+    (recorded,) = jr.results["j1"]["steps"]  # contract z25: the answer that came before the kill is recorded with it
+    assert recorded["step"] == "run_act" and recorded["ok"] is False and recorded["killed"] is True
+    assert recorded["status"] == "cancelled_after_effect" and recorded["outcome"] == "cancelled_after_call"
+    assert jr.results["j1"]["pending"] == []
     n = len(reader.calls)
     await asyncio.sleep(0.3)
     assert len(reader.calls) == n, "the poll went on after the kill"
@@ -1406,6 +1459,13 @@ class Recorder:
     def __init__(self, step):
         self.step, self.exc = step, None
 
+    @property
+    def driver_step(self):
+        """The recording step as a DriverStep that keeps the real step's `longest_wait_s`: the job runner's kill waits
+        that long (plus a second) before it cancels the task, so a plain Step would be cancelled mid-stop."""
+        from clockbot.drivers.base import DriverStep
+        return DriverStep(self.step.name, self.fn, longest_wait_s=self.step.longest_wait_s)
+
     async def fn(self, token):
         try:
             return await self.step.fn(token)
@@ -1450,7 +1510,7 @@ async def test_a_job_runner_kill_during_the_poll_also_carries_the_answer(tmp_pat
     rec = Recorder(step)
     jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
     from clockbot.opsapi.jobs import Step
-    jr.start("j1", "act", {}, [Step(step.name, rec.fn)])
+    jr.start("j1", "act", {}, [rec.driver_step])
     await wait_for(lambda: len(reader.calls) >= 2)
     await jr.kill()
     assert jr.results["j1"]["status"] == "cancelled"
@@ -1673,14 +1733,38 @@ async def test_a_job_runner_kill_in_the_wind_down_after_exit_zero_carries_the_co
     rec = Recorder(step)
     jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
     from clockbot.opsapi.jobs import Step
-    task = jr.start("j1", "act", {}, [Step(step.name, rec.fn)])
+    task = jr.start("j1", "act", {}, [rec.driver_step])  # keeps longest_wait_s: the kill waits for the stop to end
+    await leader_has_exited(beat)
+    answer = await jr.kill()
+    # The job runner now waits the step's declared worst case (3.04 s) plus a second before it cancels the task, and the
+    # wind-down ends well inside that: the step finishes by itself, so the job is done and the record says what ran.
+    assert task.done() and answer["confirmed"] is True and jr.results["j1"]["status"] == "done"
+    (recorded,) = jr.results["j1"]["steps"]
+    assert recorded["ok"] is True and recorded["exit_code"] == 0 and recorded["outcome"] == "ok"
+    assert recorded["output"].strip() == "flipped" and recorded["action"] == "act" and recorded["trust"] == "UNTRUSTED"
+    assert rec.exc is None
+    await assert_flat(beat)  # the member was still stopped
+
+
+async def test_a_job_runner_that_cancels_the_task_mid_wind_down_still_gets_the_commands_result(tmp_path):
+    """A step that does not declare its worst case gets the job runner's default wait (a second); the task is then
+    cancelled while the runner is still stopping the member, and the answer must not be lost."""
+    t, beat = leaver_target(tmp_path)
+    (step,) = ActionRunner().steps("run_action", t, {})
+    rec = Recorder(step)
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    from clockbot.opsapi.jobs import Step
+    task = jr.start("j1", "act", {}, [Step(step.name, rec.fn)])  # a plain Step: no longest_wait_s
     await leader_has_exited(beat)
     await jr.kill()
+    await asyncio.wait([task], timeout=8)  # the stop finishes by itself after the cancel (the stop is shielded)
     assert task.done() and jr.results["j1"]["status"] == "cancelled"
     assert isinstance(rec.exc, Cancelled), type(rec.exc).__name__  # not a bare CancelledError that drops the answer
     r = rec.exc.result
     assert r is not None and r["exit_code"] == 0 and r["outcome"] == "cancelled_after_call"
     assert r["output"].strip() == "flipped" and r["action"] == "act" and r["trust"] == "UNTRUSTED"
+    (recorded,) = jr.results["j1"]["steps"]
+    assert recorded["status"] == "cancelled_after_effect" and recorded["exit_code"] == 0
     await assert_flat(beat)  # the member was still stopped
 
 
@@ -1798,13 +1882,13 @@ def test_async_readers_of_every_shape_pass_the_check(tmp_path):
 # ======================================================================================================================
 # Round G: MED-F1 the result goes to Cancelled by keyword, LOW-F1 an answer that lands with a kill is kept
 # ======================================================================================================================
-def test_cancelled_takes_its_result_by_keyword_only_like_the_job_runners_real_class():
-    """p1's Cancelled is `__init__(self, *args, result=None)`: a result passed by position goes into `args` (and so into
-    the step's note), not into `.result`. This lane's own class must behave the same, so a positional call is seen."""
-    r = {"status": 200}
-    assert Cancelled("text", result=r).result is r and Cancelled("text", result=r).args == ("text",)
-    positional = Cancelled("text", r)
-    assert positional.result is None and positional.args == ("text", r)  # what a positional call would do to a record
+def test_cancelled_keeps_its_result_in_both_forms_and_never_puts_it_in_the_text():
+    """p1's Cancelled is `__init__(self, text="", result=None)`: the result, by keyword or by position, is `.result` and
+    never part of `args`, so it can never reach a note through `str(exc)`."""
+    r = {"status": 200, "output": "SERVERTEXT"}
+    for c in (Cancelled("text", result=r), Cancelled("text", r)):
+        assert c.result is r and c.args == ("text",) and str(c) == "text" and "SERVERTEXT" not in repr(c.args)
+    assert Cancelled().result is None and Cancelled().args == ("",)
 
 
 @pytest.mark.parametrize("kind", ["http", "argv"])
