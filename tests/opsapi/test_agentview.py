@@ -777,6 +777,41 @@ async def test_summary_p_has_p_impact_and_liveness_and_no_switches(app_p):
     assert b["switches"] == {} and b["resolved"] == {} and b["lockdown"] is None
 
 
+async def test_summary_names_the_app_and_lists_the_readings_that_did_not_answer(sandbox):
+    """Lane C's sealed shape: `app` (the file's name) and `errors`, `{reading id: short word}`. Known-bad: no `app`,
+    no `errors`, an error that carries a message."""
+    rd = sandbox_readings()
+    rd.values["client.success_ratio"] = RuntimeError("secret token abc123 in the message")
+    rd.values["shop-green.up"] = ok("shop-green.up", float("inf"), "probe", NOW)
+    async with client_for(make_app(sandbox, rd, sandbox_drivers())) as c:
+        b = (await c.get("/v1/summary")).json()
+    assert b["app"] == sandbox.app.name
+    assert b["errors"]["client.success_ratio"] == "RuntimeError" and "abc123" not in json.dumps(b)
+    assert b["errors"] == {"client.success_ratio": "RuntimeError", "shop-green.up": "not_checked"}
+    assert all(isinstance(w, str) and 0 < len(w) <= 40 and " " not in w for w in b["errors"].values())
+
+
+async def test_summary_errors_is_empty_when_every_reading_answers_and_app_is_the_other_apps_name(app_p, sandbox):
+    async with client_for(make_app(app_p, p_readings(), p_drivers())) as c:
+        b = (await c.get("/v1/summary")).json()
+    assert b["errors"] == {} and b["app"] == app_p.app.name != sandbox.app.name
+    async with client_for(make_app(app_p, None, p_drivers())) as c:
+        b = (await c.get("/v1/summary")).json()
+    assert set(b["errors"]) == {f"{s}.up" for s in app_p.services}
+
+
+async def test_summary_carries_no_owner_prose_but_the_name_and_the_reading_labels(tmp_path):
+    """Known-bad: a description, a cause or an action's words in the keyless summary."""
+    f = tmp_path / "clockbot.yaml"
+    f.write_text(OWNER_FILE, encoding="utf-8")
+    p = load(f)
+    async with client_for(make_app(p, FakeReadings({"web.up": v("web.up", 1, "probe")}))) as c:
+        text = (await c.get("/v1/summary")).text
+    for prose in (p.app.description, "Restarts the web container.", "Puts the site in maintenance.", "the site", "notes web"):
+        assert prose not in text, prose
+    assert json.loads(text)["app"] == "notes"
+
+
 # ---- fixtures ------------------------------------------------------------------------------------------------
 def write_fixtures() -> None:
     FIXTURES.mkdir(exist_ok=True)

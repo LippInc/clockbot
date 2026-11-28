@@ -15,8 +15,10 @@ Routes
   GET /v1/logs/{service}          the tail of a service declared `logs: docker|systemd`; every other service 404.
   GET /v1/probe/{service}         the health reading of a service that declares a health URL; others 404.
   GET /v1/folders                 TRUSTED largest-files listing of each compress folder and declared disk.
-  GET /v1/summary                 impact lines, then each service's liveness, the `already` switches (no key,
-                                  like the dashboard's read of the built-in table was).
+  GET /v1/summary                 the app's name, impact lines, then each service's liveness, the `already`
+                                  switches, and `errors` (reading id -> a short word, for each reading that did not
+                                  answer). No key, like the dashboard's read of the built-in table was; it carries no
+                                  owner prose but the name and the reading labels.
 
 The seam (set by the app in profile mode): `app.state.profile` (a loaded `Profile`), `app.state.readings` (an
 object with `read(name) -> Value`, sync or async), `app.state.drivers` (service id -> that service's driver). Optional:
@@ -215,6 +217,16 @@ async def _read(readings: Any, name: str, trust: str = "TRUSTED") -> dict:
     except Exception as exc:       # a dead source is not_checked, whatever way it dies
         return {"value": None, "state": "not_checked", "source": "readings", "at": _clock(), "trust": trust,
                 "why": type(exc).__name__}
+
+
+_ERROR_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]{0,39}")
+
+
+def _error_kind(vd: dict) -> str:
+    """The short word for a reading that did not answer: the exception class name when the source raised (the
+    `why` of such an answer), else `not_checked`. Never a sentence, never a message."""
+    why = vd.get("why")
+    return why if isinstance(why, str) and _ERROR_WORD.fullmatch(why) else "not_checked"
 
 
 def trusted_number(vd: dict) -> float | int | None:
@@ -498,6 +510,7 @@ def build_router(agent_key: Callable) -> APIRouter:
         profile, readings, drivers = state_of(request)
         signals: list[dict] = []
         seen: set[str] = set()
+        errors: dict[str, str] = {}     # reading id -> a short word, for each reading that did not answer
 
         async def signal(name: str, limit: dict | None) -> None:
             if name in seen:
@@ -505,6 +518,8 @@ def build_router(agent_key: Callable) -> APIRouter:
             seen.add(name)
             _, decl, trust = known_reading(profile, name)
             vd = await read(readings, name, trust)
+            if vd.get("state") != "ok":
+                errors[name] = _error_kind(vd)
             num = trusted_number(vd)
             holds = None if num is None or limit is None else _holds(limit["op"], num, limit["value"])
             label = getattr(decl, "label", None) or name
@@ -522,7 +537,10 @@ def build_router(agent_key: Callable) -> APIRouter:
         for aid, a in profile.actions.items():
             if a.already is not None:
                 known, decl, trust = known_reading(profile, a.already.reading)
-                switches[aid] = trusted_number(await read(readings, a.already.reading, trust)) if known else None
+                vd = await read(readings, a.already.reading, trust) if known else None
+                if vd is not None and vd.get("state") != "ok":
+                    errors.setdefault(a.already.reading, _error_kind(vd))
+                switches[aid] = trusted_number(vd) if vd is not None else None
 
         async def resolve(sid: str, svc: Any) -> tuple[str, str | None]:
             member, _ = await _resolved_member(drivers.get(sid), svc)
@@ -530,8 +548,8 @@ def build_router(agent_key: Callable) -> APIRouter:
 
         pairs = await asyncio.gather(*(resolve(sid, s) for sid, s in profile.services.items() if s.members))
         lock = getattr(getattr(request.app.state, "lockdown", None), "state", None)
-        return {"at": _clock(), "lockdown": lock, "signals": signals, "switches": switches,
-                "resolved": {sid: m for sid, m in pairs if m is not None}}
+        return {"app": profile.app.name, "at": _clock(), "lockdown": lock, "errors": errors, "signals": signals,
+                "switches": switches, "resolved": {sid: m for sid, m in pairs if m is not None}}
 
     return router
 
