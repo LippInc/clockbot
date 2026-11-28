@@ -145,7 +145,9 @@ class _Redactor(logging.Filter):
 
 _REDACTOR = _Redactor()
 _HTTP_LOGGERS = ("httpx", "httpcore", "httpcore.connection", "httpcore.http11",
-                 "httpcore.http2", "httpcore.proxy", "httpcore.socks")
+                 "httpcore.http2", "httpcore.proxy", "httpcore.socks",
+                 # only if HTTP/2 is ever turned on: h2 and hpack log frames and headers
+                 "h2", "h2.connection", "h2.stream", "hpack", "hpack.hpack", "hpack.table")
 
 
 def quiet_http_loggers() -> None:
