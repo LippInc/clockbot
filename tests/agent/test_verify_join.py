@@ -197,8 +197,8 @@ async def test_an_alert_that_arrives_while_an_incident_holds_opens_its_own_incid
 
 
 # ---- the payments-down shape, end to end on the fakes ---------------------------------------------------------
-def payments_world(tmp_path, join_at=6.0, resolve_at=14.0):
-    """PaymentsUnreachable -> degraded mode on; customers stay hurt until 20 s after the flag; the error-rate alert
+def payments_world(tmp_path, join_at=6.0, resolve_at=55.0, recover_at=45.0):
+    """PaymentsUnreachable -> degraded mode on; customers stay hurt until `recover_at` s after the flag; the error-rate alert
     fires `join_at` s after the flag (during A's verify) and clears `resolve_at` s after it (None = never)."""
     clock, ops, m = setup(tmp_path, holding_poll_s=5)
     pay = alert("PaymentsUnreachable", "p", service="payments")
@@ -233,7 +233,7 @@ def payments_world(tmp_path, join_at=6.0, resolve_at=14.0):
         if resolve_at is not None and not st["cleared"] and t - st["t_flag"] >= resolve_at:
             st["cleared"] = True
             m.on_alerts([alert("ShopErrorRateHigh", "e", status="resolved")])
-        return 0.55 if t - st["t_flag"] < 20 else 1.0
+        return 0.55 if t - st["t_flag"] < recover_at else 1.0
     ops.metrics[("client_success_ratio", None)] = success
 
     async def drive():  # the dependency's alert flips inside back(); poll it while holding
@@ -247,12 +247,13 @@ async def test_payments_down_with_the_error_rate_alert_during_verify_is_one_inci
     clock, ops, m, pay, drive = payments_world(tmp_path)
     [a] = m.on_alerts([pay])
     await asyncio.gather(drain(m), drive())
+    assert your_turn(ops) == []  # no needless "your turn" page
     assert list(m.incidents) == [a]  # no second incident
     e = evs(m, a)
     assert [x["alertname"] for x in of_type(e, "alert_attached")[0]["alerts"]] == ["ShopErrorRateHigh"]
     assert of_type(e, "alert_attached")[0]["phase"] == "verifying"
     assert outcomes(e) == [rep.HOLDING, rep.RESOLVED]
-    assert your_turn(ops) == [] and {p["incident_id"] for p in ops.pages} == {a}
+    assert {p["incident_id"] for p in ops.pages} == {a}
     assert ops.ran() == ["set_flag:degraded_mode=on", "set_flag:degraded_mode=off"]
 
 
