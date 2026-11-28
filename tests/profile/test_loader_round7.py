@@ -218,3 +218,21 @@ def test_the_not_allowed_reason_lists_the_verbs_that_take_the_field(tmp_path):
     r = named(refused(tmp_path, p5(rb("r", '[{reading: web.up, op: "==", value: 0}]', "restart", extra=", min_previous_live_s: 120"))),
               "actions.r.min_previous_live_s", "rollback")
     assert "set_switch" not in r.message
+
+
+# ==== P3: the code's own check names, all of them ======================================================================================
+NEW_RESERVED = ["dependencies_healthy", "docker_target", "failing_now", "name_unique", "page_action", "platform_idle",
+                "previous_live_long_enough", "previous_release_id", "room_to_scale", "target_resolves", "trigger"]
+
+
+@pytest.mark.parametrize("name", NEW_RESERVED)
+def test_a_code_check_name_is_refused_as_a_when_label(tmp_path, name):
+    named(refused(tmp_path, p5(rb("r", '[{reading: "{service}.up", op: "==", value: 0, name: ' + name + "}]"))),
+          "actions.r.when.0.name", "r:", f"`{name}`", "label")
+
+
+def test_every_reserved_name_is_unique_and_id_shaped():
+    from clockbot.profile.schema import RESERVED_CHECK_NAMES
+    import re
+    assert len(set(RESERVED_CHECK_NAMES)) == len(RESERVED_CHECK_NAMES) and set(NEW_RESERVED) <= set(RESERVED_CHECK_NAMES)
+    assert all(re.fullmatch(r"[a-z][a-z0-9_]*", n) for n in RESERVED_CHECK_NAMES)

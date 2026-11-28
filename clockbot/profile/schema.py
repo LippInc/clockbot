@@ -78,6 +78,8 @@ RESERVED_CHECK_NAMES: tuple[str, ...] = (
     "errors_on_new_version", "previous_version_healthy", "previous_release_available", "previous_release_warm",
     "healthy_before", "memory_high", "log_volume_full", "rotated_files_present", "dependency_failing",
     "dependency_healthy_window", "flag_differs", "leak_recurred", "forbidden_call_refused",
+    "dependencies_healthy", "docker_target", "failing_now", "name_unique", "page_action", "platform_idle",
+    "previous_live_long_enough", "previous_release_id", "room_to_scale", "target_resolves", "trigger",
 )
 IDEMPOTENCY_TOKEN = "{idempotency_key}"  # reserved: the request's own key, for an http header or body value only
 SERVICE_TOKEN = "{service}"              # in a restart or rollback `when`: the target this run acts on
