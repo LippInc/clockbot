@@ -20,13 +20,14 @@ from .schema import (
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule, path_part,
-    PARAM_TOKEN_RE, norm_disk_path, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
+    PARAM_TOKEN_RE, has_dot_dot, norm_disk_path, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
 )
 from .rules import RULES, RULE_LIST, RULE_NAMES, setting_problem
 from .verbs import (
     CEILING_ACTION_WORDS, CEILING_ASK, CEILING_SERVICE_WORD, COMMON_FIELDS, PLATFORM_KINDS, VERBS,
 )
 
+RESERVED_SERVICE_ID = "app"  # the app-wide group's name in built-in alert fingerprints
 MAX_BYTES = 64 * 1024      # a larger file is refused before it is parsed
 MAX_NODES = 5000           # YAML nodes, counted as if every alias were written out
 MAX_DEPTH = 32             # nesting of lists and mappings
@@ -382,6 +383,12 @@ def _section_map(ctx: _Ctx, raw: Any, name: str, model: type[BaseModel], id_re: 
                     if id_re == ID_RE else f"{what} id {echo(key)} is not a valid name")
             failed.add(key)
             continue
+        if name == "services" and key == RESERVED_SERVICE_ID:
+            ctx.add((name, key), f"service id `{RESERVED_SERVICE_ID}` is reserved: it names the app-wide group in the built-in "
+                                 "alerts (`builtin/CustomerCheckFailing/app`), so a service of that name would collide; "
+                                 "rename the service")
+            failed.add(key)
+            continue
         obj = _build_action(ctx, val, (name, key), partials) if partials is not None \
             else _build(ctx, model, val, (name, key))
         if obj is None:
@@ -478,9 +485,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         svc, _, tail = name.partition(".")
         if svc in known_services and tail in SERVICE_READINGS:
             return TRUSTED, "built-in"
-        if DISK_READING_RE.fullmatch(name):
+        m = DISK_READING_RE.fullmatch(name)
+        if m and not has_dot_dot(m.group(1)):
             return TRUSTED, "host"
-        return None
+        return None  # (a disk name with a `..` part is not a reading: not_a_reading says why)
 
     def unavailable(name: str) -> list[str]:
         """Built-in readings a service cannot give: up and latency_s need a health URL; an external service has
@@ -497,6 +505,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         return []
 
     def not_a_reading(name: str) -> str:
+        m = DISK_READING_RE.fullmatch(name)
+        if m and has_dot_dot(m.group(1)):
+            return (f"{_shown_path(name)}, a disk reading whose path holds a `..` part; a disk path must be absolute and "
+                    "hold no `..` (it would step out of the folder you name), like every other disk path in the file")
         return (f"{echo(name)}, which is not a reading: use `<service>.<built-in>` (" + ", ".join(SERVICE_READINGS)
                 + "), `disk.<path>.used_ratio` or a name declared under `readings`")
 
