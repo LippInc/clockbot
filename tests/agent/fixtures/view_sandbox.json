@@ -1,0 +1,497 @@
+{
+ "sha256": "1b0e45b3ab17654b11c05a96e4ca12e0ac8ba228d1a794e848ded7a71f51c856",
+ "app": {
+  "name": "shop",
+  "description": "The demo shop: two colours behind a blue/green router, a payments provider we do not run, flags on the router.",
+  "hold_s": 20
+ },
+ "services": {
+  "shop": {
+   "kind": "demo",
+   "health": false,
+   "logs": null,
+   "depends_on": [
+    "payments"
+   ],
+   "members": [
+    "shop-blue",
+    "shop-green"
+   ],
+   "external": false
+  },
+  "shop-blue": {
+   "kind": "docker",
+   "health": true,
+   "logs": "docker",
+   "depends_on": [],
+   "members": [],
+   "external": false
+  },
+  "shop-green": {
+   "kind": "docker",
+   "health": true,
+   "logs": "docker",
+   "depends_on": [],
+   "members": [],
+   "external": false
+  },
+  "payments": {
+   "kind": "external",
+   "health": true,
+   "logs": null,
+   "depends_on": [],
+   "members": [],
+   "external": true
+  }
+ },
+ "actions": {
+  "switch_back": {
+   "verb": "rollback",
+   "targets": [
+    "shop"
+   ],
+   "mode": "auto",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "shop.error_ratio_5xx",
+     "op": ">",
+     "value": 0.02,
+     "for_s": 0
+    }
+   ],
+   "already": null,
+   "budget": "2/h",
+   "offered": true
+  },
+  "restart_service": {
+   "verb": "restart",
+   "targets": [
+    "shop-blue",
+    "shop-green"
+   ],
+   "mode": "auto",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "{service}.memory_high",
+     "op": "==",
+     "value": 1,
+     "for_s": 0
+    }
+   ],
+   "already": null,
+   "budget": "2/h",
+   "offered": true
+  },
+  "compress_logs": {
+   "verb": "compress_logs",
+   "targets": [
+    "shop-blue",
+    "shop-green"
+   ],
+   "mode": "auto",
+   "params": {},
+   "params_one_of": [],
+   "undo": null,
+   "reversible": false,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "when": [],
+   "already": null,
+   "budget": "3/h",
+   "offered": true
+  },
+  "flag_log_level_info": {
+   "verb": "set_switch",
+   "targets": [
+    "shop"
+   ],
+   "mode": "auto",
+   "params": {},
+   "params_one_of": [],
+   "undo": "flag_log_level_debug",
+   "reversible": true,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "shop.flag_log_level_info",
+     "op": "==",
+     "value": 0,
+     "for_s": 0
+    }
+   ],
+   "already": {
+    "reading": "shop.flag_log_level_info",
+    "op": "==",
+    "value": 1
+   },
+   "budget": "8/h",
+   "offered": true
+  },
+  "flag_degraded_on": {
+   "verb": "set_switch",
+   "targets": [
+    "shop"
+   ],
+   "mode": "auto",
+   "params": {},
+   "params_one_of": [],
+   "undo": "flag_degraded_off",
+   "reversible": true,
+   "degrades": true,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "shop.flag_degraded_mode_on",
+     "op": "==",
+     "value": 0,
+     "for_s": 0
+    },
+    {
+     "reading": "payments.probe_1s",
+     "op": "==",
+     "value": 0,
+     "for_s": 0
+    }
+   ],
+   "already": {
+    "reading": "shop.flag_degraded_mode_on",
+    "op": "==",
+    "value": 1
+   },
+   "budget": "8/h",
+   "offered": true
+  },
+  "flag_degraded_off": {
+   "verb": "set_switch",
+   "targets": [
+    "shop"
+   ],
+   "mode": "auto",
+   "params": {},
+   "params_one_of": [],
+   "undo": "flag_degraded_on",
+   "reversible": true,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "shop.flag_degraded_mode_on",
+     "op": "==",
+     "value": 1,
+     "for_s": 0
+    },
+    {
+     "reading": "payments.up_min_1m",
+     "op": ">=",
+     "value": 1,
+     "for_s": 0
+    },
+    {
+     "reading": "payments.probe_1s",
+     "op": "==",
+     "value": 1,
+     "for_s": 0
+    }
+   ],
+   "already": {
+    "reading": "shop.flag_degraded_mode_on",
+    "op": "==",
+    "value": 0
+   },
+   "budget": "8/h",
+   "offered": true
+  },
+  "flag_recommendations_off": {
+   "verb": "set_switch",
+   "targets": [
+    "shop"
+   ],
+   "mode": "auto",
+   "params": {},
+   "params_one_of": [],
+   "undo": "flag_recommendations_on",
+   "reversible": true,
+   "degrades": true,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "shop.flag_recommendations_off",
+     "op": "==",
+     "value": 0,
+     "for_s": 0
+    },
+    {
+     "reading": "shop.memory_high",
+     "op": "==",
+     "value": 1,
+     "for_s": 0
+    },
+    {
+     "reading": "shop.clockbot_restarts_1h",
+     "op": ">=",
+     "value": 1,
+     "for_s": 0
+    }
+   ],
+   "already": {
+    "reading": "shop.flag_recommendations_off",
+    "op": "==",
+    "value": 1
+   },
+   "budget": "8/h",
+   "offered": true
+  },
+  "flag_log_level_debug": {
+   "verb": "set_switch",
+   "targets": [
+    "shop"
+   ],
+   "mode": "watch",
+   "params": {},
+   "params_one_of": [],
+   "undo": "flag_log_level_info",
+   "reversible": true,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "shop.flag_log_level_info",
+     "op": "==",
+     "value": 1,
+     "for_s": 0
+    }
+   ],
+   "already": null,
+   "budget": null,
+   "offered": true
+  },
+  "flag_recommendations_on": {
+   "verb": "set_switch",
+   "targets": [
+    "shop"
+   ],
+   "mode": "watch",
+   "params": {},
+   "params_one_of": [],
+   "undo": "flag_recommendations_off",
+   "reversible": true,
+   "degrades": false,
+   "cause": null,
+   "description": "",
+   "when": [
+    {
+     "reading": "shop.flag_recommendations_off",
+     "op": "==",
+     "value": 1,
+     "for_s": 0
+    }
+   ],
+   "already": null,
+   "budget": null,
+   "offered": true
+  }
+ },
+ "runbooks": {
+  "ShopErrorRateHigh": [
+   [
+    "switch_back",
+    "firing"
+   ],
+   [
+    "flag_degraded_on",
+    "firing"
+   ]
+  ],
+  "ShopLatencyHigh": [
+   [
+    "flag_degraded_on",
+    "firing"
+   ],
+   [
+    "flag_degraded_off",
+    "resolved"
+   ]
+  ],
+  "ShopLogVolumeFull": [
+   [
+    "flag_log_level_info",
+    "firing"
+   ],
+   [
+    "compress_logs",
+    "firing"
+   ]
+  ],
+  "ShopMemoryHigh": [
+   [
+    "flag_recommendations_off",
+    "firing"
+   ],
+   [
+    "restart_service",
+    "firing"
+   ]
+  ],
+  "PaymentsUnreachable": [
+   [
+    "flag_degraded_on",
+    "firing"
+   ],
+   [
+    "flag_degraded_off",
+    "resolved"
+   ]
+  ]
+ },
+ "runbook_fallback": "none",
+ "impact": [
+  {
+   "reading": "client.success_ratio",
+   "op": ">=",
+   "value": 0.99
+  },
+  {
+   "reading": "client.checkout_p95_s",
+   "op": "<",
+   "value": 1.0
+  }
+ ],
+ "recovery": {
+  "ShopLogVolumeFull": [
+   {
+    "reading": "shop.log_volume_ratio",
+    "op": "<",
+    "value": 0.7
+   }
+  ],
+  "ShopMemoryHigh": [
+   {
+    "reading": "shop.memory_used_ratio",
+    "op": "<",
+    "value": 0.6
+   }
+  ]
+ },
+ "readings": {
+  "shop.error_ratio_5xx": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
+  },
+  "shop-blue.memory_high": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop-blue",
+   "label": "",
+   "unit": "count"
+  },
+  "shop-green.memory_high": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop-green",
+   "label": "",
+   "unit": "count"
+  },
+  "shop.memory_high": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
+  },
+  "shop.flag_log_level_info": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
+  },
+  "shop.flag_degraded_mode_on": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
+  },
+  "shop.flag_recommendations_off": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "count"
+  },
+  "payments.up_min_1m": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "payments",
+   "label": "",
+   "unit": "count"
+  },
+  "payments.probe_1s": {
+   "kind": "probe",
+   "trust": "TRUSTED",
+   "service": "payments",
+   "label": "",
+   "unit": "count"
+  },
+  "client.success_ratio": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "client",
+   "label": "",
+   "unit": "ratio"
+  },
+  "client.checkout_p95_s": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "client",
+   "label": "",
+   "unit": "seconds"
+  },
+  "shop.log_volume_ratio": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "ratio"
+  },
+  "shop.memory_used_ratio": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": "",
+   "unit": "ratio"
+  }
+ },
+ "verb_order": [
+  "rollback",
+  "set_switch",
+  "run_action",
+  "restart",
+  "scale",
+  "compress_logs"
+ ]
+}
