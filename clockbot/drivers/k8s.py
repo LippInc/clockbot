@@ -480,9 +480,13 @@ class K8sDriver:
         A deliberate restart or a deploy replaces the pod, so a restartCount is always a crash restart. A pod that
         started inside the window counts all its restarts at once. An older pod: first sight with count 0 is 0; a
         count above 0 whose last start is inside the window is unknown until that start is 10 min old; otherwise the
-        restarts the ring saw. A count that goes down for the same pod uid adds the new count (z24), never subtracts.
+        restarts the ring saw. A young pod first seen late: its restarts before our first look are unknown (bounded by the
+        count then) until that look is 10 min old. A count that goes down for the same pod uid adds the new count (z24), never subtracts.
         An unknown container blanks the reading only when its count could beat the busiest known pod."""
-        sample: dict[tuple, tuple[int, float]] = {}   # container key -> (restartCount, unknown until)
+        # container key -> (restartCount, unknown until, early until, early count): `early` is a young pod's count at
+        # our first look, whose restarts may reach into the window once the pod is older than it (z28)
+        sample: dict[tuple, tuple[int, float, float, int]] = {}
+        forced_blank = False
         pod_keys: dict[object, list[tuple]] = {}
         young: set[object] = set()
         oom = 0
@@ -503,7 +507,14 @@ class K8sDriver:
                 for cs in _l(status.get(group)):
                     cs = _d(cs)
                     key = (uid, group, cs.get("name"))
-                    count = _int(cs.get("restartCount"))
+                    raw = cs.get("restartCount")
+                    if isinstance(raw, int) and not isinstance(raw, bool):
+                        count = raw
+                    elif key in latest:
+                        count = latest[key][0]                 # a partial answer without a count keeps the last one (z24)
+                    else:
+                        forced_blank = True                    # never seen with a count: nothing to say about this container
+                        continue
                     pod_keys[uid].append(key)
                     st_ = _d(cs.get("state"))
                     term = _d(_d(cs.get("lastState")).get("terminated"))
@@ -524,7 +535,13 @@ class K8sDriver:
                         unknown_until = 0.0
                     else:
                         unknown_until = (last_start + WINDOW_S) if last_start is not None else now + WINDOW_S
-                    sample[key] = (count, unknown_until)
+                    if key in latest:
+                        early_until, early_count = latest[key][2], latest[key][3]
+                    elif uid in young and count > 0:
+                        early_until, early_count = now + WINDOW_S, count     # first look at a young pod that already restarted
+                    else:
+                        early_until, early_count = 0.0, 0
+                    sample[key] = (count, unknown_until, early_until, early_count)
 
         def restarts(key) -> int:
             """Restarts of one container inside the window: the steps of its counts, a drop adding the new count."""
@@ -542,13 +559,16 @@ class K8sDriver:
         for uid, keys in pod_keys.items():
             known[uid] = 0
             for key in keys:
-                count, unknown_until = sample[key]
+                count, unknown_until, early_until, early_count = sample[key]
                 if now < unknown_until:
                     unknown_bound[uid] = unknown_bound.get(uid, 0) + count     # its restarts in the window are at most its count
                 else:
                     known[uid] += restarts(key)
+                    if uid not in young and now < early_until:
+                        # first looked at when the pod was young: its restarts before that look may be inside the window
+                        unknown_bound[uid] = unknown_bound.get(uid, 0) + early_count
         busiest = max(known.values(), default=0)
-        blank = any(known[uid] + extra > busiest for uid, extra in unknown_bound.items())
+        blank = forced_blank or any(known[uid] + extra > busiest for uid, extra in unknown_bound.items())
         ring.append((now, sample))
         self._rings[target] = ring
         if not blank:

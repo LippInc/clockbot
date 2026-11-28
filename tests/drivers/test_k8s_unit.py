@@ -75,6 +75,8 @@ def rs_obj(name, rev, created, image, owner="dep-uid", uid=None, extra=None, ns=
 
 def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None, started=None, init=None, sidecar=None):
     cs = {"name": "c", "restartCount": restarts}
+    if restarts is None:                                          # a partial answer: no restartCount at all
+        del cs["restartCount"]
     if started is not None:
         cs["state"] = {"running": {"startedAt": iso(started)}}
     if term:
@@ -1250,3 +1252,77 @@ async def test_asleep_leaves_running_and_ready_ratio_out_even_with_stale_ready_c
     cluster.dep["status"].update(readyReplicas=2, replicas=2, updatedReplicas=0, availableReplicas=2)   # pods still terminating
     st = await drv.state(svc())
     assert st["asleep"] == 1 and "running" not in st and "ready_ratio" not in st
+
+
+# ==== fix round 4 ====================================================================================================
+
+# ---- R3-L2: a pod answer with no restartCount is not a reset -------------------------------------------------------------
+
+async def test_a_missing_restart_count_keeps_the_last_count_and_is_not_a_reset(drv, cluster, clock):
+    """The reviewer's probe: counts 5, 5, absent, 5, 5 with no real restart read 5 for ten minutes (a phantom crash loop)."""
+    got = []
+    for n in (5, 5, None, 5, 5):
+        cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 5000, restarts=n, term=("Error", T0 - 5000) if n else None)
+        got.append((await drv.state(svc())).get("starts_10m"))
+        clock.t += 10
+    assert got == [0, 0, 0, 0, 0]
+
+
+async def test_a_missing_restart_count_in_the_middle_of_a_real_climb_does_not_hide_it(drv, cluster, clock):
+    got = []
+    for n in (0, 2, None, 3):
+        cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 5000, restarts=n, term=("Error", clock.t - 5) if n else None)
+        got.append((await drv.state(svc())).get("starts_10m"))
+        clock.t += 10
+    assert got == [0, 2, 2, 3]
+
+
+async def test_a_container_never_seen_with_a_count_leaves_the_reading_out(drv, cluster, clock):
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 5000, restarts=None)
+    assert "starts_10m" not in await drv.state(svc())
+
+
+# ---- R3-L1: a young pod first seen late loses nothing silently when it turns ten minutes old ---------------------------------
+
+async def crash_loop_polls(drv, cluster, clock, first_age, last_age):
+    """A pod that crashes once a minute, polled every 10 s from `first_age` to `last_age` seconds of age."""
+    start = clock.t - first_age
+    rows = []
+    while clock.t - start <= last_age:
+        age = clock.t - start
+        n = int(age // 60)
+        cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", start, restarts=n, term=("Error", start + n * 60) if n else None)
+        v = (await drv.state(svc())).get("starts_10m")
+        true = sum(1 for k in range(1, n + 1) if clock.t - (start + k * 60) <= 600)
+        rows.append((int(age), v, true))
+        clock.t += 10
+    return rows
+
+
+async def test_a_young_pod_first_seen_late_is_left_out_not_undercounted_when_it_turns_ten_minutes_old(drv, cluster, clock):
+    rows = await crash_loop_polls(drv, cluster, clock, first_age=300, last_age=950)
+    for age, v, true in rows:
+        if age <= 600:
+            assert v == true, (age, v, true)                 # young: every restart counted
+        elif age < 900:
+            assert v is None, (age, v, true)                 # its first look was inside the window: the early restarts are unknown
+        else:
+            assert v is not None and true - 1 <= v <= true, (age, v, true)     # the first look is 10 min old: exact (one poll of slack)
+
+
+async def test_a_young_pod_first_seen_with_no_restarts_is_never_left_out_at_the_age_boundary(drv, cluster, clock):
+    rows = await crash_loop_polls(drv, cluster, clock, first_age=10, last_age=900)
+    assert all(v is not None for _, v, _ in rows)
+    assert all(true - 1 <= v <= true for age, v, true in rows if age > 600)
+
+
+async def test_a_young_pod_first_seen_late_that_cannot_win_does_not_blank_the_reading(drv, cluster, clock):
+    """Another pod is known to be busier than any restart the late pod could have hidden."""
+    start = clock.t - 300
+    cluster.pods = [pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 5000),
+                    pod_obj("api-bbb222-9", "uid-api-bbb222", start, restarts=2, term=("Error", start + 200))]
+    await drv.state(svc())
+    clock.t += 400                                           # the late pod is now 700 s old; its two early restarts are unknown
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 5000, restarts=7, term=("Error", clock.t - 5))
+    cluster.pods[1] = pod_obj("api-bbb222-9", "uid-api-bbb222", start, restarts=2, term=("Error", start + 200))
+    assert (await drv.state(svc()))["starts_10m"] == 7
