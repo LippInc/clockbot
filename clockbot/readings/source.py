@@ -111,7 +111,7 @@ class ReadingsSource:
             up = not_checked(up_name, "probe", "no health url", now)
             latency = not_checked(latency_name, "probe", "no health url", now)
         return [up, latency,
-                *(await runtime_readings(sid, self.drivers.get(svc.platform.kind), now))]
+                *(await runtime_readings(sid, self.drivers.get(svc.platform.kind), now, svc=svc))]
 
     async def _declared_value(self, rid: str, reading, now: float) -> Value:
         if reading.kind == "promql":

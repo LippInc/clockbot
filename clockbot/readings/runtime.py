@@ -1,27 +1,39 @@
 """Runtime readings (contract section 6) from the platform driver's `state(service)`.
 
 Five readings per service: `running`, `starts_10m`, `oom`, `memory_ratio`, `last_change_at`. The
-driver may answer sync or async (awaited when `inspect.isawaitable`). A key the driver does not
-report reads not_checked ("driver does not report it") — a missing fact is never a zero — and a
-driver that raises reads all five not_checked: a broken driver must not look like an outage.
+driver is handed the profile's `Service` object (what drivers are written against); the reading
+names still use the service id. The driver may answer sync or async: an `async def state` is
+awaited under one `STATE_TIMEOUT_S` deadline, a sync one runs in `asyncio.to_thread` under the
+same deadline — a slow driver never blocks the poll loop, and a hung one reads not_checked
+("timeout") instead of stalling it. A key the driver does not report reads not_checked ("driver
+does not report it") — a missing fact is never a zero — and a driver that raises reads all five
+not_checked: a broken driver must not look like an outage.
 """
 from __future__ import annotations
 
+import asyncio
 import inspect
 import math
 
 from .value import Value, not_checked, ok
 
 RUNTIME_KEYS = ("running", "starts_10m", "oom", "memory_ratio", "last_change_at")
+STATE_TIMEOUT_S = 5.0
 
 
-async def runtime_readings(service: str, driver, now: float) -> list[Value]:
+async def runtime_readings(service: str, driver, now: float, svc=None) -> list[Value]:
     if driver is None:
         return [not_checked(f"{service}.{k}", "runtime", "no driver", now) for k in RUNTIME_KEYS]
+    arg = service if svc is None else svc
     try:
-        state = driver.state(service)
-        if inspect.isawaitable(state):
-            state = await state
+        if inspect.iscoroutinefunction(driver.state):
+            state = await asyncio.wait_for(driver.state(arg), STATE_TIMEOUT_S)
+        else:
+            state = await asyncio.wait_for(asyncio.to_thread(driver.state, arg), STATE_TIMEOUT_S)
+            if inspect.isawaitable(state):
+                state = await asyncio.wait_for(state, STATE_TIMEOUT_S)
+    except (asyncio.TimeoutError, TimeoutError):
+        return [not_checked(f"{service}.{k}", "runtime", "timeout", now) for k in RUNTIME_KEYS]
     except Exception as exc:  # the driver is the app's side: any raise reads "not checked"
         return [not_checked(f"{service}.{k}", "runtime", type(exc).__name__, now)
                 for k in RUNTIME_KEYS]

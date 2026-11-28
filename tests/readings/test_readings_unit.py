@@ -498,6 +498,57 @@ class TestRuntime:
         by_name = {v.name: v for v in values}
         assert by_name["web.memory_ratio"].why == "non-finite"
 
+    async def test_driver_gets_the_service_object(self, tmp_path):
+        # fix 8: drivers are written against the platform's Service object, not a bare id string.
+        profile = profile_from(tmp_path, base_yaml(tmp_path))
+        svc = profile.services["web"]
+
+        class PickyDriver:
+            def state(self, arg):
+                if not hasattr(arg, "platform"):
+                    raise TypeError("driver needs the Service object")
+                return dict(DEFAULT_STATE)
+
+        values = await runtime_readings("web", PickyDriver(), 1000.0, svc=svc)
+        assert all(v.state == OK for v in values)
+
+    async def test_sync_driver_does_not_block_the_loop(self):
+        # fix 8: a sync state() runs in a thread, so the loop keeps its 0.1 s heartbeat.
+        class SlowDriver:
+            def state(self, arg):
+                time.sleep(2.0)
+                return dict(DEFAULT_STATE)
+
+        beats: list[float] = []
+
+        async def heartbeat():
+            loop = asyncio.get_running_loop()
+            while True:
+                beats.append(loop.time())
+                await asyncio.sleep(0.1)
+
+        hb = asyncio.create_task(heartbeat())
+        try:
+            await asyncio.sleep(0.3)  # a few beats land before the slow state call
+            await runtime_readings("web", SlowDriver(), 1000.0)
+        finally:
+            hb.cancel()
+        gaps = [b - a for a, b in zip(beats, beats[1:])]
+        assert len(beats) > 10 and max(gaps) < 0.5
+
+    async def test_hung_driver_reads_timeout_within_6_s(self):
+        # fix 8: a driver that never answers reads not_checked "timeout" at the 5 s deadline.
+        class HungDriver:
+            async def state(self, arg):
+                await asyncio.sleep(8.0)
+                return dict(DEFAULT_STATE)
+
+        started = time.monotonic()
+        values = await runtime_readings("web", HungDriver(), 1000.0)
+        took = time.monotonic() - started
+        assert took < 6.0
+        assert all(v.state == NOT_CHECKED and v.why == "timeout" for v in values)
+
 
 # ---- host -----------------------------------------------------------------------------------
 
@@ -855,7 +906,7 @@ class TestSource:
         assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").trust == "TRUSTED"
         text = src.read("web.bad_text")
         assert text.value == ["ERROR x"] and text.trust == "UNTRUSTED"
-        assert driver.calls == ["web", "db"]
+        assert [c.platform.service for c in driver.calls] == ["web", "db"]  # fix 8: Service objects
         assert sorted(seen_hosts) == ["edge", "edge", "prom", "web"]
 
     async def test_read_does_no_io(self, tmp_path, monkeypatch):
