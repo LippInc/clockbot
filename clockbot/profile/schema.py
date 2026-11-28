@@ -29,7 +29,7 @@ from pydantic_core import ValidationError as PydanticValidationError
 from ..secretshape import (  # the secret-shape rule has one home (standard library only); every name stays importable here
     ECHO_RE, SLACK_HOOK, _CAMEL_WORD, _HEX_BLOB, _KEY_PREFIX, _MAX_RUN, _RUN, _SECRET_VALUES, _camel_name, _long_token,
     _name_in_words, _name_word, _names_only, _pieces, echo, path_part, secret_rule)
-from .ownertext import owner_text_problem, plain_text_problem
+from .ownertext import owner_text_problem, plain_text_problem, script_of
 from .verbs import VERB_ORDER
 
 ID_RE = r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"          # service, action and source ids; no dot, so a reading splits cleanly
@@ -295,6 +295,14 @@ def rule_words(v):
     return v
 
 
+def _joins_non_latin(word: str, k: int) -> bool:
+    """A ZWNJ or ZWJ at word[k] sits between two letters of a script other than Latin, Cyrillic and Greek (Persian
+    `می\u200cخواهم` needs it); next to those scripts it could hide a word, and the owner-text rule refuses it there."""
+    near = word[k - 1:k] + word[k + 1:k + 2] if k > 0 else ""
+    return (0 < k < len(word) - 1 and len(near) == 2
+            and all(unicodedata.category(c)[0] in "LM" and script_of(c) not in ("LATIN", "CYRILLIC", "GREEK") for c in near))
+
+
 class Service(BaseModel):
     model_config = _CFG
     platform: Platform
@@ -325,7 +333,8 @@ class Service(BaseModel):
     @classmethod
     def _aka(cls, v):
         for i, word in enumerate(v):
-            plain = all(unicodedata.category(ch)[0] in "LM" or unicodedata.category(ch) == "Nd" or ch in " -" for ch in word)
+            plain = all(unicodedata.category(ch)[0] in "LM" or unicodedata.category(ch) == "Nd" or ch in " -"
+                        or (ch in "\u200c\u200d" and _joins_non_latin(word, k)) for k, ch in enumerate(word))
             named = any(unicodedata.category(ch)[0] == "L" or unicodedata.category(ch) == "Nd" for ch in word)
             if not (2 <= len(word) <= 40 and plain and named):
                 raise ValueError(f"`aka` entry {i + 1} must be 2 to 40 characters of letters (any language), digits, space and `-`, "

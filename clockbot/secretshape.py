@@ -21,6 +21,7 @@ _RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
 _MAX_RUN = re.compile(r"(?<![/.A-Za-z0-9+_-])[A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2}")
 _KEY_PREFIX = re.compile(r"([A-Za-z][A-Za-z0-9_.-]{0,31})=(?!=|$)")
 _HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
+_UUID_SHAPE = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}(?![0-9A-Fa-f])")
 SLACK_HOOK = "hooks.slack.com/services/"
 
 
@@ -66,8 +67,8 @@ def _long_token(value: str) -> bool:
             body = run.strip("=")
             if len(run) < 32:
                 continue
-            if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
-                return True
+            if re.fullmatch(r"[0-9a-fA-F]{32,}", body) or _UUID_SHAPE.search(body):
+                return True  # a hex run, or an 8-4-4-4-12 hex group sequence (a UUID) however many name words stand before it
             if not (re.search(r"[0-9]", body) and re.search(r"[A-Za-z]", body)):
                 continue
             if "=" in body and _names_only(body):

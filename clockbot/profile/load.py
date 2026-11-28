@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
@@ -478,11 +479,14 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
     known_actions = set(actions) | failed_actions
 
     # aka: another name for a service must point at one service (intake matches a claim by it)
-    by_id = {sid.casefold(): sid for sid in known_services}
+    def fold(text: str) -> str:  # full-width and other look-alike forms equal their plain ones
+        return unicodedata.normalize("NFKC", " ".join(text.split())).casefold()
+
+    by_id = {fold(sid): sid for sid in known_services}
     aka_of: dict[str, str] = {}
     for sid, svc in services.items():
         for i, word in enumerate(svc.aka):
-            key = " ".join(word.split()).casefold()
+            key = fold(word)
             other = by_id.get(key)
             if other is not None and other != sid:
                 ctx.add(("services", sid, "aka", i), f"{sid}: `aka` entry {i + 1} is the id of service {echo(other)}; "
