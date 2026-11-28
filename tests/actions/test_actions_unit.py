@@ -721,3 +721,42 @@ async def test_a_redacted_value_cut_by_the_4000_character_limit_is_not_left_half
     body = "z" * 3975 + " https://hooks.example.com/T0/SECRETPATH tail"  # the 4,000th character falls inside the URL
     res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=body))), t)
     assert "hooks" not in res["output"] and "https" not in res["output"] and "<redacted>" in res["output"]
+
+
+# L6: the reader thread and the pipe do not outlive the step
+ESCAPEE = "import os, sys, time\nos.setsid()\nopen(sys.argv[1], 'w').write(str(os.getpid()))\ntime.sleep(25)\n"
+LEAVER = """\
+import os, subprocess, sys, time
+subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])
+end = time.time() + 10
+while time.time() < end and not (os.path.exists(sys.argv[2]) and open(sys.argv[2]).read()):
+    time.sleep(0.05)
+print("left")
+"""
+
+
+def pumps() -> list:
+    import threading
+    return [t for t in threading.enumerate() if type(t).__name__ == "_Pump" and t.is_alive()]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="leaving the group with setsid is POSIX only")
+async def test_a_member_that_left_the_group_and_holds_the_pipe_does_not_keep_the_reader_or_the_pipe(tmp_path):
+    import signal
+    pidfile = tmp_path / "escapee.pid"
+    esc = script(tmp_path, "escapee.py", ESCAPEE)
+    t = make(tmp_path, {"argv": argv_for(tmp_path, LEAVER, esc, str(pidfile), name="leaver.py")})
+    fds = lambda: len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else 0  # noqa: E731
+    before = fds()
+    try:
+        res = await run(ActionRunner(), t)
+        assert res["outcome"] == "ok" and res["output"].strip() == "left"
+        assert pidfile.read_text().strip().isdigit()  # the escapee is alive and still holds our pipe's write end
+        await wait_for(lambda: not pumps(), 2.0)  # the reader gave up and closed its end
+        assert fds() <= before, f"{fds() - before} descriptors left open"
+    finally:
+        if pidfile.exists() and pidfile.read_text().strip().isdigit():
+            try:
+                os.kill(int(pidfile.read_text()), signal.SIGKILL)
+            except OSError:
+                pass
