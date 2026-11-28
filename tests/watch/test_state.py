@@ -387,7 +387,9 @@ def test_other_sources_and_other_kinds_of_line_are_not_restored():
              alert_line(a, kind="alert_reforwarded"), hook]
     got = tracker(tg).restore([alert_line(a)] + noise, 5000.0)
     assert [x.id for x in got.alerts] == [a.id]
-    assert tracker(tg).restore(noise, 5000.0).alerts == []  # restored/reforwarded lines say nothing
+    assert got.withdrawn == []  # a webhook sender's line is nobody's to withdraw either
+    alone = tracker(tg).restore(noise, 5000.0)  # restored/reforwarded lines say nothing
+    assert alone.alerts == [] and alone.withdrawn == []
 
 
 def test_a_restored_alert_whose_target_is_gone_is_withdrawn_never_restored():
@@ -694,6 +696,16 @@ def test_ctx_hands_window_start_and_starts_10m_to_the_services_track():
     assert ctx.window_start("ServiceDown") == 1234.0
     assert ctx.window_start("SlowResponses") is None
     assert ctx.starts_10m(1290.0) == 2 and track.starts_asked_at == 1290.0
+
+
+def test_ctx_window_start_answers_every_rule_name_it_is_asked_for():
+    """P5-3b asks for "SlowResponses" (slow_b), the ServiceDown B test for "ServiceDown"."""
+    track = FakeTrack()
+    track.windows = {"ServiceDown": 1234.0, "SlowResponses": 1300.0}
+    for tg in (down(), FakeTarget("SlowResponses", "web", "web", {"above_s": 2.0, "for_s": 60})):
+        ctx = tracker(tg, track=track).context(tg, 1400.0)
+        assert ctx.window_start("SlowResponses") == 1300.0  # whichever target's context asks
+        assert ctx.window_start("ServiceDown") == 1234.0
 
 
 def test_ctx_for_a_target_with_no_service_has_no_track_to_ask():
