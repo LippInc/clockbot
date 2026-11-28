@@ -355,7 +355,7 @@ async def test_resolve_never_does_a_label_search(drv, cluster):
 # ---- state: every key -------------------------------------------------------------------------------------------------
 
 SEVEN = {"running", "starts_10m", "oom", "memory_ratio", "last_change_at", "acting", "asleep", "ready_ratio"}
-RELEASE = {"release_id", "release_at", "previous_release_id", "previous_release_live_s",
+RELEASE = {"release_id", "release_at", "rollout_at", "previous_release_id", "previous_release_live_s",
            "previous_release_pinned", "previous_release_available"}
 
 
@@ -1378,3 +1378,114 @@ async def test_an_init_containers_exit_time_is_not_a_start(drv, cluster):
     cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, started=T0 - 3000, init=1)     # init: lastState finished at start + 1
     st = await drv.state(svc())
     assert st["last_change_at"] == T0 - 3000
+
+
+# ==== fix round 6 ====================================================================================================
+# last_change_at: a pod's first run is ONE start; rollout_at: the newest ReplicaSet of any kind (for the track to hold off on)
+
+def cstat(name, *, running=None, waiting=False, term_start=None, term_fin=None, last_start=None, last_fin=None, restarts=0):
+    cs = {"name": name, "restartCount": restarts}
+    if running is not None:
+        cs["state"] = {"running": {"startedAt": iso(running)}}
+    elif term_start is not None:
+        cs["state"] = {"terminated": {"startedAt": iso(term_start), "finishedAt": iso(term_fin), "reason": "Error"}}
+    elif waiting:
+        cs["state"] = {"waiting": {"reason": "PodInitializing"}}
+    if last_start is not None:
+        cs["lastState"] = {"terminated": {"startedAt": iso(last_start), "finishedAt": iso(last_fin), "reason": "Error"}}
+    return cs
+
+
+def pod_with(name, rs_uid, start, main, init=None):
+    status = {"startTime": iso(start), "containerStatuses": [main]}
+    if init is not None:
+        status["initContainerStatuses"] = [init]
+    return {"metadata": {"name": name, "uid": "puid-" + name, "ownerReferences": [{"kind": "ReplicaSet", "uid": rs_uid}]},
+            "status": status}
+
+
+async def test_a_replacement_pod_with_a_slow_init_container_moves_last_change_at_once(drv, cluster, clock):
+    """The reviewer's probe S1b: a node failure, then a replacement pod whose 30 s init runs 16..46 and whose main starts at 47."""
+    cluster.rs = [rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25")]
+    old = T0 - 3000
+    seen = []
+    for rel in range(0, 90, 10):
+        clock.t = T0 + rel
+        if rel < 15:
+            cluster.pods = [pod_with("api-bbb222-1", "uid-api-bbb222", old, cstat("c", running=old),
+                                     init=cstat("init", term_start=old - 20, term_fin=old - 1))]
+        elif rel < 47:
+            cluster.pods = [pod_with("api-bbb222-2", "uid-api-bbb222", T0 + 15, cstat("c", waiting=True), init=cstat("init", running=T0 + 16))]
+        else:
+            cluster.pods = [pod_with("api-bbb222-2", "uid-api-bbb222", T0 + 15, cstat("c", running=T0 + 47),
+                                     init=cstat("init", term_start=T0 + 16, term_fin=T0 + 46))]
+        seen.append((await drv.state(svc()))["last_change_at"])
+    moves = [b for a, b in zip(seen, seen[1:]) if b != a]
+    assert moves == [T0 + 16], seen                          # one move for one replacement pod (the main start at 47 is the same run)
+
+
+async def test_a_crash_looping_main_container_still_moves_it_after_the_pods_first_run(drv, cluster, clock):
+    cluster.rs = [rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25")]
+    got = []
+    for rel, (cur, prev, n) in ((0, (T0 - 90, None, 0)), (10, (T0 + 5, T0 - 90, 1)), (30, (T0 + 25, T0 + 5, 2)), (70, (T0 + 65, T0 + 25, 3))):
+        clock.t = T0 + rel
+        main = cstat("c", running=cur, restarts=n, last_start=prev, last_fin=(cur - 1) if prev else None)
+        cluster.pods = [pod_with("api-bbb222-1", "uid-api-bbb222", T0 - 101, main, init=cstat("init", term_start=T0 - 100, term_fin=T0 - 91))]
+        got.append((await drv.state(svc()))["last_change_at"])
+    assert got == [T0 - 100, T0 + 5, T0 + 25, T0 + 65]       # the first run at the init's start, then each restart
+
+
+async def test_an_app_containers_current_exit_time_is_not_a_start(drv, cluster):
+    cluster.pods = [pod_with("api-bbb222-1", "uid-api-bbb222", T0 - 3000,
+                             cstat("c", term_start=T0 - 3000, term_fin=T0 - 20))]                   # exited 20 s ago
+    assert (await drv.state(svc()))["last_change_at"] == T0 - 3000
+    cluster.pods = [pod_with("api-bbb222-1", "uid-api-bbb222", T0 - 3000,
+                             {"name": "c", "restartCount": 0, "state": {"terminated": {"finishedAt": iso(T0 - 20), "reason": "Error"}}})]   # no start time at all
+    assert "last_change_at" not in await drv.state(svc())
+
+
+# ---- the rollout seam: a `kubectl rollout restart` is not a release, but the track can hold off on rollout_at ---------------------
+
+async def test_rollout_at_is_the_newest_replicaset_of_any_kind_and_release_at_ignores_a_restart(drv, cluster):
+    cluster.rs = [rs_obj("api-aaa111", 1, T0 - 7200, "nginx:1.24"), rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25"),
+                  rs_obj("api-ccc333", 3, T0 - 40, "nginx:1.25", restarted=iso(T0 - 40))]
+    st = await drv.state(svc())
+    assert st["rollout_at"] == T0 - 40                       # the restart's ReplicaSet
+    assert st["release_at"] == T0 - 3600 and st["release_id"] == "api-ccc333"        # a restart is still not a release
+
+
+async def test_a_rollout_restart_of_three_replicas_is_explained_by_rollout_at_and_acting_at_every_move(drv, cluster, clock):
+    """Every tick at which last_change_at moves must be one the track can hold off: rollout_at set and <= the start,
+    acting 1, release_at unchanged. (The track must not count these toward CrashLooping.)"""
+    cluster.dep["spec"]["replicas"] = 3
+    old = T0 - 3000
+    rs_old = rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25")
+    rs_new = rs_obj("api-ccc333", 3, T0 + 100, "nginx:1.25", restarted=iso(T0 + 100))
+    rows = []
+    for tick in range(-3, 22):
+        clock.t = T0 + 100 + tick * 10
+        rolling = tick >= 0
+        new_ticks = [1 + 4 * i for i in range(3)]                          # new pod i is created and its container starts here
+        n_new = sum(1 for t in new_ticks if rolling and tick >= t)
+        old_left = 3 - sum(1 for t in new_ticks if rolling and tick >= t + 3)  # old pod i goes once new pod i is ready
+        pods = [pod_with(f"api-bbb222-{i}", "uid-api-bbb222", old, cstat("c", running=old)) for i in range(old_left)]
+        for i in range(n_new):
+            started = T0 + 100 + new_ticks[i] * 10 - 4
+            pods.append(pod_with(f"api-ccc333-{i}", "uid-api-ccc333", started - 1, cstat("c", running=started)))
+        cluster.rs = [rs_old] + ([rs_new] if rolling else [])
+        cluster.pods = pods
+        total = len(pods)
+        cluster.dep["metadata"]["generation"] = 4 if rolling else 3
+        cluster.dep["status"].update(observedGeneration=cluster.dep["metadata"]["generation"], replicas=total, updatedReplicas=n_new if rolling else 3,
+                                     readyReplicas=min(3, total), availableReplicas=min(3, total))
+        if not rolling:
+            cluster.dep["status"].update(updatedReplicas=3)
+        st = await drv.state(svc())
+        rows.append((tick, st["last_change_at"], st.get("rollout_at"), st["acting"], st.get("release_at"), st.get("release_id")))
+    moved = [(a, b) for a, b in zip(rows, rows[1:]) if b[1] != a[1]]
+    assert len(moved) >= 3                                     # one move per replaced pod
+    for _, row in moved:
+        tick, lca, rollout_at, acting, release_at, _ = row
+        assert rollout_at == T0 + 100 and rollout_at <= lca and acting == 1, row
+    assert {r[4] for r in rows} == {T0 - 3600}                 # release_at never moved: the restart is not a release
+    assert rows[-1][3] == 0                                    # and the rollout ends (acting 0)
