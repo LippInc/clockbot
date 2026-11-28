@@ -185,13 +185,15 @@ def _is_id(v) -> bool:
 
 
 _HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+_NUMERIC_LABEL = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")      # inet_aton reads these as parts of an IPv4 address
 
 
 def usable_host(name: str) -> bool:
     """Can this Compose service name be the host in a URL? Every dot-separated label starts and ends with a letter
-    or digit (letters, digits, `_` and `-` between), and the name is not all digits (`9` reads as an address)."""
+    or digit (letters, digits, `_` and `-` between), and the name does not read as an IPv4 address: a name whose
+    labels are all decimal or `0x` hex numbers (`9`, `1.2`, `0x7f`) resolves as one."""
     labels = name.split(".")
-    return all(_HOST_LABEL.fullmatch(lb) for lb in labels) and not all(lb.isdigit() for lb in labels)
+    return all(_HOST_LABEL.fullmatch(lb) for lb in labels) and not all(_NUMERIC_LABEL.fullmatch(lb) for lb in labels)
 
 
 def _is_name(v) -> bool:
@@ -731,9 +733,13 @@ def render(found: Found) -> str:
             add(f"    health: {q(s.health_url)}")
         elif s.kind == "database":
             port = preferred_store_port(s)
-            tcp = f"tcp://{s.name}:{port}" if port else f"tcp://{s.name}:<port>"
-            add(f"    # health: {q(tcp)}   # <- a database does not answer HTTP; write a tcp:// address "
-                "if you want it probed, then remove the first #")
+            port_text = str(port) if port else "<port>"
+            if usable_host(s.name):
+                add(f"    # health: {q(f'tcp://{s.name}:{port_text}')}   # <- a database does not answer HTTP; write a "
+                    "tcp:// address if you want it probed, then remove the first #")
+            else:
+                add("    # No health URL: a database does not answer HTTP, and its name is not a usable host name on "
+                    f"the network. To have it probed, write a line  health: \"tcp://<a usable host name>:{port_text}\"  here.")
         else:
             why = s.health_note or "no health URL found"
             port = str(s.exposed[0]) if s.exposed else "<port>"

@@ -1191,3 +1191,40 @@ def test_n2_prometheus_under_an_unusable_name_gets_no_url_block(tmp_path):
     assert code == 0 and "http://9:9090" not in text
     assert "not a usable host name, so no prometheus: block is written" in text
     assert load(tmp_path / "clockbot.yaml").prometheus is None
+
+
+# =====================================================================================================
+# Fix round 3 (round 2 re-review R2-1, R2-2)
+# =====================================================================================================
+@pytest.mark.parametrize("name", ["db.", "9", "a..b"])
+def test_r2_1_a_database_with_an_unusable_host_name_gets_prose_not_a_tcp_line(tmp_path, name):
+    from clockbot.profile import load
+    if name == "db.":
+        name = "db-"                                    # NAME_RE refuses a trailing dot; a trailing dash is as bad
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name, image="postgres:16", exposed=[5432]), mk("a-2", "web")])
+    assert code == 0
+    assert f"tcp://{name}" not in text and "tcp://<a usable host name>:5432" in text
+    assert not [ln for ln in text.splitlines() if re.match(r"\s*#\s*health:", ln)]      # nothing to uncomment by accident
+    load(tmp_path / "clockbot.yaml")
+
+
+def test_r2_1_a_database_with_a_usable_name_keeps_its_loadable_tcp_line(tmp_path):
+    code, text, *_ = run_init(tmp_path, [mk("a-1", "db", image="postgres:16", exposed=[5432])])
+    assert '# health: "tcp://db:5432"' in text
+
+
+@pytest.mark.parametrize("name", ["0x7f", "0xcafe", "0X7F", "0x7f.0x1", "1.0x7f", "0x7f.0.0.1", "017", "0x"])
+def test_r2_2_names_that_resolve_as_addresses_are_not_usable_hosts(tmp_path, name):
+    f = Fetch({"http://127.0.0.1:8080/health": 200})
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name, exposed=[8000], published={8000: 8080}),
+                                                mk("a-2", "web")], f)
+    assert code == 0 and f.calls == []
+    assert f"http://{name}" not in text and not [ln for ln in uncommented(text) if "health:" in ln]
+    assert "is not a usable host name on the network" in "\n".join(said)
+
+
+@pytest.mark.parametrize("name", ["0xg", "0x7fz", "a0x7f", "x0x7f", "0x7f-a", "cafe", "0xcafe.web", "web0x7f"])
+def test_r2_2_names_that_only_look_like_hex_still_get_health_urls(tmp_path, name):
+    f = Fetch({"http://127.0.0.1:8080/health": 200})
+    code, text, *_ = run_init(tmp_path, [mk("a-1", name, exposed=[8000], published={8000: 8080})], f)
+    assert code == 0 and f'health: "http://{name}:8000/health"' in text
