@@ -223,8 +223,8 @@ with open(go + ".lives", "a") as f:
 n = len(open(go + ".lives").read())
 
 
-def hog():
-    subprocess.Popen([sys.executable, "-c", "import time; x = [bytearray(1 << 20) for _ in range(400)]; time.sleep(100)"])
+def hog():   # the child is the one the kernel picks (a parent killed instead would restart the unit again)
+    subprocess.Popen([sys.executable, "-c", "import time; open('/proc/self/oom_score_adj', 'w').write('1000'); x = [bytearray(1 << 20) for _ in range(400)]; time.sleep(100)"])
 
 
 if n == 1:

@@ -227,7 +227,7 @@ if role == "ops":
     def shown(out):
         return dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
 
-    outcome = None
+    outcome, tries = None, []
     for n in (1, 2, 3):
         qu = f"{PREFIX}-oomq{n}.service"
         goq = os.path.join(work, "go", f"oomq{n}.go")
@@ -252,18 +252,20 @@ if role == "ops":
             if seen.get("OOMKills") == "1" and seen.get("NRestarts") == "1":     # life 2, its child killed
                 a = (dict(seen), got.get("oom"))
         if a is None:
+            tries.append(f"unit {n}: life 2 never read with OOMKills 1, last {dict(seen)}")
             continue
         qs.skew = 700.0                                          # its latch is over
         time.sleep(max(0.0, t_go + 1.0 - time.time()))           # life 3 is up, its child killed, before the next reading
         got = run(qd.state(svc(qu)))
         b = (dict(seen), got.get("oom"))
+        tries.append(f"unit {n}: first {a}, second {b}")
         if (b[0].get("NRestarts") == "2" and b[0].get("OOMKills") == "1"
                 and a[0].get("InactiveExitTimestamp") == b[0].get("InactiveExitTimestamp")):
             outcome = (a, b)
             break
     if outcome is None:
         report(False, "N7-L1: two starts inside one wall-clock second with OOMKills 1 in both could not be arranged in 3 attempts "
-                      "(timing), so the same-second case was NOT tested")
+                      "(timing), so the same-second case was NOT tested", " | ".join(tries))
     else:
         a, b = outcome
         report(a[1] == 1 and b[1] == 1 and a[0]["InactiveExitTimestampMonotonic"] != b[0]["InactiveExitTimestampMonotonic"],
