@@ -55,6 +55,11 @@ def check_request(action: Action, params: dict) -> list[str]:
         problem = value_problem(name, spec, params[name])
         if problem:
             reasons.append(problem)
+        elif name == "replicas" and action.verb == "scale":
+            lo = 1 if action.min_replicas is None else action.min_replicas
+            hi = action.max_replicas
+            if not lo <= int(params[name]) <= hi:
+                reasons.append(f"param `replicas` must be from {lo} to {hi}")
     if action.params_one_of and not reasons:
         rest = {k: v for k, v in params.items() if k != "service"}
         if rest not in action.params_one_of:

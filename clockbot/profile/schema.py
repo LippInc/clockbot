@@ -538,10 +538,12 @@ class Action(BaseModel):
 
     def all_params(self) -> dict[str, Param]:
         """The declared params, plus the implicit `service` (an enum of the targets, in order) when the action
-        has more than one target."""
+        has more than one target, plus `replicas` (digits) on a `scale` action."""
         out: dict[str, Param] = dict(self.params)
         if len(self.targets) > 1:
             out["service"] = Param(enum=list(self.targets))
+        if self.verb == "scale":  # the request names the count; check_request holds it to [min, max]
+            out["replicas"] = Param(regex="^[0-9]+$", max_len=5)
         return out
 
     @field_validator("folder")

@@ -468,6 +468,29 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                     f"{sid}: platform kind demo is only allowed in a file under sandbox/ "
                     "(it must never be pointed at a real app)")
 
+    # depends_on cycles (a service on itself is reported above)
+    order = list(services)
+    graph = {sid: [d for d in svc.depends_on if d in services and d != sid] for sid, svc in services.items()}
+    state: dict[str, int] = {}
+
+    def walk(node: str, trail: list[str]) -> None:
+        state[node] = 1
+        for d in graph[node]:
+            if state.get(d) == 1:
+                cyc = trail[trail.index(d):] + [d]
+                first = min(cyc[:-1], key=order.index)
+                at = services[first].depends_on.index(cyc[cyc.index(first) + 1])
+                ctx.add(("services", first, "depends_on", at),
+                        f"{first}: depends_on forms a cycle ({' -> '.join(cyc)}); services in a cycle can never be "
+                        "healthy first")
+            elif d not in state:
+                walk(d, trail + [d])
+        state[node] = 2
+
+    for sid in graph:
+        if sid not in state:
+            walk(sid, [sid])
+
     # declared readings
     for rid, r in list(readings.items()):
         head, dot, tail = rid.partition(".")
@@ -523,8 +546,11 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if verb.needs_targets and not act.targets and "targets" not in dropped:
             ctx.add(("actions", aid, "targets"), f"{aid}: verb {verb.name} needs at least one service in `targets`")
 
-        # targets: declared, and on a platform this verb can run on
+        # targets: declared, once each, and on a platform this verb can run on
         for i, t in enumerate(act.targets):
+            if t in act.targets[:i]:
+                ctx.add(("actions", aid, "targets", i), f"{aid}: target {echo(t)} is listed twice")
+                continue
             if t not in known_services:
                 ctx.add(("actions", aid, "targets", i), f"{aid}: target {echo(t)} is not a declared service")
                 continue
@@ -553,9 +579,24 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             ctx.add(("actions", aid, "when"),
                     f"{aid}: a log count is never the only input of a `when`; add a probe, runtime or promql reading")
 
-        # undo
+        # undo: another set_switch or run_action that covers every target of this action
         if act.undo is not None and act.undo not in known_actions:
             ctx.add(("actions", aid, "undo"), f"{aid}: undo names {echo(act.undo)}, which is not a declared action")
+        elif act.undo == aid:
+            ctx.add(("actions", aid, "undo"), f"{aid}: undo names the action itself; an undo is another action that reverses it")
+        elif act.undo is not None:
+            other, other_dropped = actions.get(act.undo), frozenset()
+            if other is None and act.undo in partials:
+                other, other_dropped = partials[act.undo]
+            if other is not None:
+                if other.verb not in ("set_switch", "run_action"):
+                    ctx.add(("actions", aid, "undo"),
+                            f"{aid}: undo {echo(act.undo)} must be a set_switch or run_action, not {other.verb}")
+                elif "targets" not in other_dropped and "targets" not in dropped:
+                    gap = [t for t in act.targets if t not in other.targets]
+                    if gap:
+                        ctx.add(("actions", aid, "undo"),
+                                f"{aid}: undo {echo(act.undo)} must cover every target of {aid}; missing: " + ", ".join(gap))
         if act.reversible and act.irreversible:
             ctx.add(("actions", aid, "irreversible"), f"{aid}: `reversible: true` and `irreversible: true` contradict each other")
 
@@ -585,7 +626,11 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                         f"{aid}: `service` is an implicit param (an action with several targets gets it by itself, "
                         "an enum of its targets); do not declare it")
             declared = act.all_params()
+            used: set[str] = set()
             for i, e in enumerate(act.argv or []):
+                tok = _TOKEN.fullmatch(e)
+                if tok:
+                    used.add(tok.group(1))
                 for msg in _token_reasons(aid, f"argv[{i}]", e, declared):
                     ctx.add(("actions", aid, "argv", i), msg)
                 m = _TOKEN.fullmatch(e)
@@ -598,6 +643,9 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                                 "text as a command; use an enum param there (the owner writes every enum value)")
             if act.http is not None:
                 for path, text in _body_strings(act.http.body, ("actions", aid, "http", "body")):
+                    tok = _TOKEN.fullmatch(text)
+                    if tok:
+                        used.add(tok.group(1))
                     for msg in _token_reasons(aid, "an http body value", text, declared):
                         ctx.add(path, msg)
                 for key_path in _body_keys(act.http.body, ("actions", aid, "http", "body")):
@@ -610,6 +658,12 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                     ctx.add(("actions", aid, "http", "url"),
                             f"{aid}: the http url holds a `{{name}}` token; a param may be used in argv and in "
                             "body values only")
+            if "argv" not in dropped and "http" not in dropped:
+                for name in act.params:
+                    if name not in used:
+                        ctx.add(("actions", aid, "params", name),
+                                f"{aid}: param {echo(name)} is declared but no argv element or body value uses it as a "
+                                "whole `{name}` token")
             if "params_one_of" not in dropped:
                 for i, entry in enumerate(act.params_one_of):
                     path = ("actions", aid, "params_one_of", i)

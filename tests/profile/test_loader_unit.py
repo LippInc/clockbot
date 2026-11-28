@@ -959,11 +959,6 @@ def test_a_failed_params_field_does_not_pile_on_token_reasons(tmp_path):
     named(reasons, "actions.x.params.flag.enum", "enum")
 
 
-def test_params_are_allowed_on_every_verb_but_unknown_keys_still_fail(tmp_path):
-    text = plus('  x: {verb: restart, targets: [web], params: {why: {enum: [a]}}}')
-    assert load(write(tmp_path, text)).actions["x"].params["why"].enum == ["a"]
-
-
 # ---- 5. check_request: the one home of request-param rules ---------------------------------------------
 @pytest.fixture()
 def acts(tmp_path):
@@ -971,7 +966,7 @@ def acts(tmp_path):
         flag_action(extra=f", params_one_of: {ONE_OF}"),
         "  both: {verb: restart, targets: [db, web]}",
         "  plain: {verb: restart, targets: [web]}",
-        flag_action(name="free", body="{}", params='{flag: {enum: [a, b]}, n: {regex: "^[a-z]{1,5}$", max_len: 5}}'),
+        flag_action(name="free", body='{f: "{flag}", n: "{n}"}', params='{flag: {enum: [a, b]}, n: {regex: "^[a-z]{1,5}$", max_len: 5}}'),
     )
     return load(write(tmp_path, text)).actions
 
@@ -1629,3 +1624,139 @@ def test_timeout_s_belongs_to_set_switch_and_run_action_only(tmp_path):
 @pytest.mark.parametrize("v", ["1.0", "true", "'1'", "2"])
 def test_version_must_be_exactly_the_int_1(tmp_path, v):
     named(refused(tmp_path, GOOD.replace("version: 1", f"version: {v}")), "version", "version must be 1")
+
+
+# ---- (m) undo -------------------------------------------------------------------------------------------------
+def sw(name: str, targets: str = "[web]", extra: str = "", verb: str = "set_switch") -> str:
+    return (f"  {name}: {{verb: {verb}, targets: {targets}, argv: [/usr/bin/true], when: {WHEN_DB_DOWN}{extra}}}")
+
+
+def test_an_undo_may_not_name_the_action_itself(tmp_path):
+    named(refused(tmp_path, plus(sw("m", extra=", undo: m, reversible: true, mode: auto"))),
+          "actions.m.undo", "m:", "itself", line=8)
+
+
+@pytest.mark.parametrize("other,why", [
+    ("  p: {verb: page}", "set_switch or run_action"),
+    ("  p: {verb: restart, targets: [web]}", "set_switch or run_action"),
+    ("  p: {verb: compress_logs, targets: [web], folder: /var/log/w, ratio: 0.9}", "set_switch or run_action"),
+])
+def test_an_undo_must_be_a_set_switch_or_run_action(tmp_path, other, why):
+    reasons = refused(tmp_path, plus(other, sw("m", extra=", undo: p, reversible: true, mode: auto")))
+    named(reasons, "actions.m.undo", "m:", "`p`", why, line=9)
+
+
+def test_an_undo_must_cover_every_target_of_the_action(tmp_path):
+    reasons = refused(tmp_path, plus(sw("u", "[web]"), sw("m", "[web, db]", ", undo: u, reversible: true")))
+    r = named(reasons, "actions.m.undo", "m:", "`u`", "every target", "missing: db", line=9)
+    assert r.message.endswith("missing: db")
+
+
+def test_an_undo_that_covers_the_targets_loads(tmp_path):
+    p = load(write(tmp_path, plus(sw("u", "[db, web]", verb="run_action"), sw("m", "[web, db]", ", undo: u, reversible: true"),
+                                  sw("n", "[web]", ", undo: u, reversible: true, mode: auto"))))
+    assert p.actions["m"].undo == "u" and p.mode_table()["n"] == "auto"
+
+
+# ---- (o) params only where they are used -------------------------------------------------------------------------
+@pytest.mark.parametrize("verb,extra", [
+    ("restart", ""), ("rollback", ""), ("compress_logs", ", folder: /var/log/w, ratio: 0.9"),
+])
+def test_params_are_refused_on_verbs_that_do_not_substitute(tmp_path, verb, extra):
+    reasons = refused(tmp_path, plus(f"  x: {{verb: {verb}, targets: [web], params: {{why: {{enum: [a]}}}}{extra}}}"))
+    named(reasons, "actions.x.params", "x:", f"not allowed on verb {verb}")
+    reasons = refused(tmp_path, plus(f"  x: {{verb: {verb}, targets: [web], params_one_of: [{{why: a}}]{extra}}}"))
+    named(reasons, "actions.x.params_one_of", f"not allowed on verb {verb}")
+
+
+def test_params_are_refused_on_scale_and_page(tmp_path):
+    k8s = "version: 1\napp: {name: a}\nservices:\n  api: {platform: {kind: k8s, namespace: p, deployment: api}}\n"
+    named(refused(tmp_path, k8s + "actions:\n  g: {verb: scale, targets: [api], max_replicas: 4, params: {n: {enum: [a]}}}\n"),
+          "actions.g.params", "not allowed on verb scale")
+    named(refused(tmp_path, plus("  p: {verb: page, params: {n: {enum: [a]}}}")), "actions.p.params", "not allowed on verb page")
+
+
+def test_a_declared_param_nothing_uses_fails_the_load(tmp_path):
+    reasons = refused(tmp_path, plus(flag_action(body='{name: "{flag}"}')))
+    named(reasons, "actions.set_flag.params.value", "set_flag:", "`value`", "no argv element or body value", line=8)
+    assert not any("`flag`" in r.message for r in reasons)
+
+
+def test_a_param_used_only_inside_a_longer_string_is_still_unused(tmp_path):
+    reasons = refused(tmp_path, plus(flag_action(body='{name: "{flag}", value: "v={value}"}')))
+    named(reasons, "actions.set_flag.http.body.value", "longer string")
+    assert any(r.path == "actions.set_flag.params.value" and "no argv element" in r.message for r in reasons)
+
+
+K8S_SCALE = ("version: 1\napp: {name: a}\nservices:\n  api: {platform: {kind: k8s, namespace: p, deployment: api}}\n"
+             "  web: {platform: {kind: k8s, namespace: p, deployment: web}}\n")
+
+
+def scale_action(tmp_path, line: str):
+    return load(write(tmp_path, K8S_SCALE + "actions:\n" + line + "\n")).actions["g"]
+
+
+def test_scale_gets_an_implicit_replicas_param(tmp_path):
+    from clockbot.profile import check_request
+    a = scale_action(tmp_path, "  g: {verb: scale, targets: [api], max_replicas: 6, min_replicas: 2}")
+    assert list(a.all_params()) == ["replicas"] and a.params == {}
+    assert check_request(a, {"replicas": "2"}) == [] and check_request(a, {"replicas": "6"}) == []
+    for bad, frag in (("1", "from 2 to 6"), ("7", "from 2 to 6"), ("0", "from 2 to 6"), ("100000", "replicas"), ("x", "replicas"),
+                      ("-3", "replicas"), ("3.0", "replicas"), ("", "replicas"), (" 3", "replicas"), ("3\n", "replicas")):
+        r = check_request(a, {"replicas": bad})
+        assert len(r) == 1 and "`replicas`" in r[0] and frag in r[0], (bad, r)
+    assert check_request(a, {"replicas": 3}) and check_request(a, {}) == ["missing param `replicas`"]
+    assert any("unknown" in x for x in check_request(a, {"replicas": "3", "extra": "1"}))
+
+
+def test_scale_min_replicas_defaults_to_1(tmp_path):
+    from clockbot.profile import check_request
+    a = scale_action(tmp_path, "  g: {verb: scale, targets: [api], max_replicas: 4}")
+    assert check_request(a, {"replicas": "1"}) == [] and "from 1 to 4" in check_request(a, {"replicas": "0"})[0]
+    z = scale_action(tmp_path, "  g: {verb: scale, targets: [api], max_replicas: 4, min_replicas: 0}")
+    assert check_request(z, {"replicas": "0"}) == []
+
+
+def test_scale_over_two_targets_takes_service_and_replicas(tmp_path):
+    from clockbot.profile import check_request
+    a = scale_action(tmp_path, "  g: {verb: scale, targets: [api, web], max_replicas: 4}")
+    assert list(a.all_params()) == ["service", "replicas"]
+    assert check_request(a, {"service": "web", "replicas": "2"}) == []
+    assert check_request(a, {"replicas": "2"}) == ["missing param `service`"]
+
+
+def test_a_non_scale_action_gets_no_replicas(tmp_path):
+    p = load(write(tmp_path, plus(flag_action())))
+    assert "replicas" not in p.actions["set_flag"].all_params() and "replicas" not in p.actions["restart_web"].all_params()
+
+
+# ---- (p) duplicate targets and depends_on cycles ---------------------------------------------------------------------
+def test_a_duplicate_target_fails_the_load(tmp_path):
+    reasons = refused(tmp_path, plus("  x: {verb: restart, targets: [web, db, web]}"))
+    named(reasons, "actions.x.targets.2", "x:", "`web`", "twice", line=8)
+
+
+def svc_file(deps: dict[str, list[str]]) -> str:
+    lines = ["version: 1", "app: {name: a}", "services:"]
+    for name, d in deps.items():
+        lines.append(f"  {name}: {{platform: {{kind: docker, project: n, service: {name}}}, depends_on: [{', '.join(d)}]}}")
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("deps", [{"a": ["b"], "b": ["a"]}, {"a": ["b"], "b": ["c"], "c": ["a"]},
+                                  {"a": [], "b": ["c"], "c": ["d"], "d": ["c"]}])
+def test_a_depends_on_cycle_fails_the_load_once(tmp_path, deps):
+    reasons = refused(tmp_path, svc_file(deps))
+    cyc = [r for r in reasons if "cycle" in r.message]
+    assert len(cyc) == 1 and cyc[0].path.startswith("services.") and "depends_on" in cyc[0].path, [str(r) for r in reasons]
+    assert " -> " in cyc[0].message
+
+
+def test_a_service_depending_on_itself_is_reported_once_as_itself(tmp_path):
+    reasons = refused(tmp_path, svc_file({"a": ["a"]}))
+    assert [r.message for r in reasons] == ["a: depends_on names itself"]
+
+
+@pytest.mark.parametrize("deps", [{"a": ["b", "c"], "b": ["d"], "c": ["d"], "d": []}, {"a": ["b"], "b": [], "c": ["b"]}])
+def test_a_diamond_or_a_chain_is_not_a_cycle(tmp_path, deps):
+    assert load(write(tmp_path, svc_file(deps)))

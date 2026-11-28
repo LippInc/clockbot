@@ -15,9 +15,8 @@ PLATFORM_KINDS = (
 )
 MODES = ("watch", "ask", "auto")
 
-# `params` and `params_one_of` are common: a request to any verb may carry declared, checked params (a driver's
-# `steps(verb, target, params)` receives them); only argv and HTTP bodies can also use them as `{name}` tokens.
-COMMON_FIELDS = ("verb", "targets", "mode", "budget", "params", "params_one_of")
+# `params` and `params_one_of` are allowed only on the verbs that substitute them (set_switch and run_action).
+COMMON_FIELDS = ("verb", "targets", "mode", "budget")
 
 # How a verb's ceiling is lifted.
 CEILING_AUTO = "auto"                  # auto needs no word
@@ -58,7 +57,7 @@ VERBS: dict[str, Verb] = {
     "set_switch": Verb(
         "set_switch", None,
         one_of=(("http", "argv"),),
-        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s"),
+        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s", "params", "params_one_of"),
         ceiling=CEILING_ACTION_WORDS, needs_when=True,
     ),
     "compress_logs": Verb(
@@ -69,7 +68,7 @@ VERBS: dict[str, Verb] = {
     "run_action": Verb(
         "run_action", None,
         one_of=(("http", "argv"),),
-        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s"),
+        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s", "params", "params_one_of"),
         ceiling=CEILING_ACTION_WORDS, needs_when=True,
     ),
     "page": Verb("page", None, ceiling=CEILING_AUTO, needs_targets=False),
