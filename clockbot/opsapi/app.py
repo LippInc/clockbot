@@ -3,10 +3,23 @@
 It exposes a closed list of operations with validated parameters, computes every
 precondition itself from trusted telemetry, runs each change as a stepped job that a kill can
 cancel between steps, and writes its own job log. The agent can ask; this service decides.
+
+Profile mode (`CLOCKBOT_PROFILE=<path>`): the actions, templates and gate come from the setup file (`registry.py`,
+`verbs.py`); the templates read the readings source given as `readings` (W1: without one the start is refused, naming
+why), whose poll this app runs for as long as it lives (amendment (z23)); alerts come in on
+`POST /v1/alerts/in/{source_id}` with that source's own secret, and `/v1/alerts/webhook` is an alias for the file's
+one alertmanager source (none or several: 404 naming why). Legacy mode (unset or `legacy`) is today's built-in table,
+unchanged; with `CLOCKBOT_PROFILE_SHADOW=<path>` it also logs the file's decision beside each legacy one
+(`shadow.py`), and legacy keeps deciding.
+
+What profile mode puts on `app.state` for the agent's read side (`agentview.py`), and only in profile mode:
+`profile` (the loaded `clockbot.profile.Profile`), `registry` (the `registry.Registry` in force), `readings` (the
+readings source object passed as `readings`), `drivers` (dict: service id -> that service's platform driver object).
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hmac
 import json
 import logging
@@ -15,6 +28,7 @@ import re
 import secrets
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Literal
 
@@ -24,13 +38,22 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from ..alerts.adapters import ADAPTERS
+from ..alerts.book import AlertBook as FileAlertBook
+from ..alerts.replay import ReplayGuard
 from ..profile import Profile, ProfileError, Reason, load as load_profile
 from ..runbooks import load_runbooks
-from . import config, jobs, preconditions as pre, registry as reg
+from . import config, jobs, preconditions as pre, registry as reg, shadow as shadow_mod
 from .approvals import Approvals
 from .oplog import AlertBook, Lockdown, OpsLog
 from .readings import NoReadings, Reader, settle
 from .telemetry import QUERIES, SourceError, Telemetry
+from .verbs import RCheck
+
+try:  # the agent's read side in profile mode, built by its own lane; a base without it still starts
+    from .agentview import router as agentview_router
+except ImportError:
+    agentview_router = None
 
 
 class _Strict(BaseModel):
@@ -193,9 +216,14 @@ class _Op:
     verb: str | None
     mode: str | None
     parse: Callable[[dict], dict]                              # raises ValidationError or ParamsRefused
-    evaluate: Callable[[dict], Awaitable[tuple[list, dict, Any]]]  # checks (the runbook gate first), plan, extra
+    evaluate: Callable[..., Awaitable[tuple[list, dict, Any]]]  # (params, key=None) -> checks (gate first), plan, extra
     steps: Callable[[dict, dict, Any, Any], Awaitable[list]]       # params, plan, extra, request -> steps
     declaration: str | None = None                             # hash of the action's declaration (None: legacy)
+    bind: Callable[[dict], "_Op"] | None = None                # an alias op (A1): the member these params pick
+    action: str | None = None                                  # the file's action id, when it is not `id` (A1)
+
+    def bound(self, params: dict) -> "_Op":
+        return self.bind(params) if self.bind is not None else self
 
 
 def _clean(node: Any) -> Any:
@@ -245,6 +273,44 @@ def _profile_path() -> str:
     return "" if v in ("", "legacy") else v
 
 
+def _shadow_path() -> str:
+    """CLOCKBOT_PROFILE_SHADOW: a setup file whose decisions are logged beside legacy's, or "" for none."""
+    return os.environ.get("CLOCKBOT_PROFILE_SHADOW", "").strip()
+
+
+NO_READINGS = ("a setup file is loaded, but no readings source was given: every template decides on TRUSTED "
+               "readings, so the ops API will not start without one (pass `readings=` to create_app; the launcher "
+               "builds the readings package's ReadingsSource)")
+
+
+def _rfc3339(t: float | None) -> str | None:
+    if t is None:
+        return None
+    return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def _source_secrets(profile: Profile) -> dict[str, str]:
+    """Each alert source's secret, read once from the env var the file names (never logged, never echoed)."""
+    out = {}
+    for src in profile.alerts.sources:
+        env = getattr(src, "secret_env", None)
+        out[src.id] = os.environ.get(env, "") if env else ""
+    return out
+
+
+def _resolve_after(profile: Profile) -> dict[str, float]:
+    return {src.id: float(getattr(src, "resolve_after_s", 900)) for src in profile.alerts.sources}
+
+
+def _replay_window_s(profile: Profile) -> float:
+    return float(max([getattr(src, "max_skew_s", 0) or 0 for src in profile.alerts.sources] + [900]))
+
+
+def _service_drivers(profile: Profile, drivers: dict) -> dict:
+    """service id -> the driver object of its platform kind, for every service whose kind has one."""
+    return {sid: drivers[svc.platform.kind] for sid, svc in profile.services.items() if svc.platform.kind in drivers}
+
+
 def _load_file(path: Path) -> Profile:
     """Load the setup file. A file that cannot be opened is one reason that names the file, never its folder."""
     try:
@@ -259,7 +325,9 @@ def _load_file(path: Path) -> Profile:
 def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient | None = None,
                clock=time.time, runbooks: dict | None = None,
                sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-               drivers: dict | None = None, readings: Any = None) -> FastAPI:
+               drivers: dict | None = None, readings: Any = None, actions: Any = None) -> FastAPI:
+    """`readings` is the readings source (contract section 5; required with a setup file, W1). `actions` replaces the
+    action runner the registry would build (tests); production leaves it None."""
     s = settings or config.Settings.from_env()
     # httpx and httpcore log every request's URL (query string included) at INFO: nothing of the kind may reach
     # a log (contract z27), whatever the root level is.
@@ -278,19 +346,64 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     driver_table = drivers if drivers is not None else reg.default_drivers()
     # The setup file in force (None = today's built-in table). A broken or missing file raises ProfileError
     # here, before the app exists: there is never a silent fallback to the built-in table.
-    cur: dict[str, Any] = {"path": None, "profile": None, "registry": None}
+    cur: dict[str, Any] = {"path": None, "profile": None, "registry": None, "secrets": {}}
+    book = FileAlertBook()           # profile mode's alert book (clockbot.alerts): per-source expiry, Alert records
+    replay = ReplayGuard(900.0)
+    alert_seen: dict[str, dict] = {}  # book key -> first, last and resolved times, for the agent's alert view
+    shadow: shadow_mod.Shadow | None = None
     if _profile_path():
         path = Path(_profile_path())
         profile = _load_file(path)
-        cur.update(path=path, profile=profile, registry=reg.build(profile, driver_table, reader, clock, log))
+        if _shadow_path():
+            raise ProfileError([Reason("", None, "CLOCKBOT_PROFILE_SHADOW compares a setup file with the built-in "
+                                                 "table, so it needs CLOCKBOT_PROFILE=legacy; unset one of them")])
+        if readings is None:
+            raise ProfileError([Reason("", None, NO_READINGS)])
+        cur.update(path=path, profile=profile,
+                   registry=reg.build(profile, driver_table, reader, clock, log, runner=actions),
+                   secrets=_source_secrets(profile))
         alerts.expire_after_s = reg.alert_expiry_s(profile)
+        book = FileAlertBook(_resolve_after(profile))
+        replay = ReplayGuard(_replay_window_s(profile))
         log.append("config_loaded", sha256=profile.sha256, mode_table=profile.mode_table(), why="start",
                    name=path.name)
+    elif _shadow_path():
+        if readings is None:
+            raise ProfileError([Reason("", None, "shadow mode: " + NO_READINGS)])
+        shadow = shadow_mod.Shadow.start(Path(_shadow_path()), driver_table, readings, clock, log,
+                                         s.data_dir / shadow_mod.SHADOW_FILE, _load_file)
     op_lock = asyncio.Lock()
     idem: dict[str, dict] = {}
     background: set[asyncio.Task] = set()
 
-    app = FastAPI(title="Clockbot ops API", docs_url=None, redoc_url=None)
+    poll_source = readings if (cur["profile"] is not None or shadow is not None) else None
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app):
+        """With a setup file (or a shadow file) the readings poll runs whatever `rules` says (amendment (z23)): the
+        templates read its samples. It stops with the app."""
+        stop = asyncio.Event()
+        task = None
+        run = getattr(poll_source, "run", None) if poll_source is not None else None
+        if callable(run):
+            async def poll() -> None:
+                try:
+                    await settle(run(stop))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001  (the poll's own loop logs its ticks; this is its end)
+                    logging.getLogger(__name__).warning("readings poll stopped: %s", type(exc).__name__)
+            task = asyncio.create_task(poll())
+        try:
+            yield
+        finally:
+            stop.set()
+            if task is not None:
+                done, _ = await asyncio.wait({task}, timeout=2.0)
+                if not done:
+                    task.cancel()
+
+    app = FastAPI(title="Clockbot ops API", docs_url=None, redoc_url=None, lifespan=lifespan)
 
     @app.exception_handler(RequestValidationError)
     async def validation_failed(request: Request, exc: RequestValidationError) -> JSONResponse:
@@ -301,6 +414,18 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         return JSONResponse({"detail": _clean(rows)}, 422)
     app.state.log, app.state.lockdown, app.state.alerts, app.state.runner = log, lockdown, alerts, runner
     app.state.approvals, app.state.tel = approvals, tel
+
+    def seam() -> None:
+        """The agent's read side (agentview.py) reads these, in profile mode only (see the module docstring)."""
+        app.state.profile = cur["profile"]
+        app.state.registry = cur["registry"]
+        app.state.readings = readings
+        app.state.drivers = _service_drivers(cur["profile"], driver_table)
+
+    if cur["profile"] is not None:
+        seam()
+        if agentview_router is not None:
+            app.include_router(agentview_router)
 
     def fire_and_forget(coro) -> None:
         t = asyncio.create_task(coro)
@@ -336,10 +461,15 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
 
     untaken_paged: dict[str, float] = {}  # fingerprint -> when its "not taken" page went out
 
+    def still_firing(a: dict) -> bool:
+        if cur["profile"] is not None:  # the file's book: the same source and fingerprint, firing now
+            return any(x.key == a.get("key") for x in book.firing(clock()))
+        return alerts.by_fp.get(a["fingerprint"], {}).get("status") == "firing"
+
     def page_untaken(changed: list[dict]) -> None:
         for a in changed:
             fp = a["fingerprint"]
-            if a["status"] != "firing" or alerts.by_fp.get(fp, {}).get("status") != "firing":
+            if a["status"] != "firing" or not still_firing(a):
                 continue  # resolved alerts never page, nor one that resolved during the retry wait
             last = untaken_paged.get(fp)
             if last is not None and clock() - last < config.UNTAKEN_PAGE_GAP_S:
@@ -492,8 +622,22 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     async def oplog(since: float | None = None):
         return {"epoch": log.epoch, "entries": log.entries(since)}
 
+    def alert_view(a) -> dict:
+        """A profile-mode alert in the record shape the agent reads today, plus `source`, `id`, `severity`, `service`
+        and the book `key`. `fingerprint` stays the sender's own."""
+        seen = alert_seen.get(a.key, {})
+        return {"fingerprint": a.fingerprint, "alertname": a.name, "labels": dict(a.labels), "status": a.status,
+                "starts_at": _rfc3339(a.starts_at), "ends_at": _rfc3339(a.ends_at),
+                "annotations": dict(a.annotations), "first_seen": seen.get("first"), "last_seen": seen.get("last"),
+                "resolved_seen": seen.get("resolved"), "source": a.source, "id": a.id, "severity": a.severity,
+                "service": a.service, "key": a.key}
+
     @app.get("/v1/alerts", dependencies=[Depends(agent_key)])
     async def list_alerts():
+        if cur["profile"] is not None:
+            now = clock()
+            return {"firing": [alert_view(a) for a in book.firing(now)],
+                    "recently_resolved": [alert_view(a) for a in book.recently_resolved(config.ALERT_RECENT_S, now)]}
         return {"firing": alerts.firing(), "recently_resolved": alerts.recently_resolved(config.ALERT_RECENT_S)}
 
     # ---- preconditions --------------------------------------------------------------------
@@ -522,31 +666,58 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         return jobs.set_flag_steps(tel, params["name"], params["value"], req.idempotency_key, req.reason)
 
     def lookup(op: str) -> _Op | None:
-        """The action of this id: the setup file's when one is loaded, else today's built-in four."""
+        """The action of this id: the setup file's when one is loaded, else today's built-in four. With a file, an
+        alias op (A1) is found too; its handle is bound to one member once the params are parsed (`_Op.bound`)."""
         registry: reg.Registry | None = cur["registry"]
         if registry is None:
             if op not in OP_PARAMS:
                 return None
             return _Op(op, None, None, lambda raw: parse_legacy(op, raw),
-                       lambda params: evaluate_legacy(op, params),
+                       lambda params, key=None: evaluate_legacy(op, params),
                        lambda params, plan, extra, req: steps_legacy(op, params, plan, req))
         entry = registry.get(op)
-        if entry is None:
+        if entry is not None:
+            return file_op(registry, entry, op, entry.parse_params, registry.declaration(entry))
+        group = registry.alias(op)
+        if group is None:
             return None
+        declaration = registry.alias_declaration(group)
 
-        async def evaluate(params: dict) -> tuple[list, dict, Any]:
+        def parse(raw: dict) -> dict:
+            group.pick(raw)
+            return dict(raw)
+
+        def bind(params: dict) -> _Op:
+            member = group.pick(params)
+            return file_op(registry, member, op, parse, declaration, member_params={})
+
+        first = group.members[0]
+        return _Op(op, first.verb, first.mode, parse, None, None, declaration, bind=bind)  # type: ignore[arg-type]
+
+    def file_op(registry: reg.Registry, entry: reg.Entry, op: str, parse, declaration: str,
+                member_params: dict | None = None) -> _Op:
+        """The handle of one file action, answering to `op` (its id, or its alias op with the alias's params)."""
+        def own(params: dict) -> dict:
+            return params if member_params is None else member_params
+
+        async def evaluate(params: dict, key: str | None = None) -> tuple[list, dict, Any]:
+            p = own(params)
             if not entry.runs_jobs:  # a `page` action: pages go through /v1/page, never through an op
-                note = pre.Check("page_action", pre.NOT_MET, "page actions are sent through /v1/page, not run here")
-                return [registry.gate(entry, params, alerts), note], {}, None
-            prepared = await registry.prepare(entry, params)
-            return [registry.gate(entry, params, alerts), *prepared.checks,
-                    *registry.budget_checks(entry, log)], prepared.plan, prepared
+                note = RCheck("page_action", pre.NOT_MET, "page actions are sent through /v1/page, not run here")
+                return [registry.gate(entry, p, book), note], {}, None
+            prepared = await registry.prepare(entry, p, key)
+            return [registry.gate(entry, p, book), *prepared.checks,
+                    *registry.budget_checks(entry, log, p)], prepared.plan, prepared
 
         async def steps(params: dict, plan: dict, prepared: Any, req: "OpRequest") -> list:
             return await reg.steps_for(registry, entry, prepared)
 
-        return _Op(entry.id, entry.verb, entry.mode, entry.parse_params, evaluate, steps,
-                   registry.declaration(entry))
+        return _Op(op, entry.verb, entry.mode, parse, evaluate, steps, declaration,
+                   action=entry.id if entry.id != op else None)
+
+    async def shadow_compare(op: str, params: dict, checks: list, would_run: bool) -> None:
+        if shadow is not None:
+            await shadow.compare(op, params, checks, would_run, alerts, lockdown.locked)
 
     @app.post("/v1/check/{op}", dependencies=[Depends(agent_key)])
     async def check(op: str, body: dict = Body(default_factory=dict)):
@@ -555,6 +726,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             raise HTTPException(404, "unknown op")
         try:
             params = handle.parse(CheckRequest.model_validate(body).params)
+            handle = handle.bound(params)
         except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
             raise HTTPException(422, _refusal_detail(exc))
         checks, plan, _ = await handle.evaluate(params)
@@ -563,8 +735,11 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         out = {"op": op, "params": params,
                "would_run": pre.all_met(checks) and not lockdown.locked and handle.mode != "watch",
                "lockdown": lockdown.locked, "checks": [c.as_dict() for c in checks], "plan": plan}
+        await shadow_compare(op, params, checks, out["would_run"])
         if handle.mode is not None:
             out.update(mode=handle.mode, verb=handle.verb)
+            if handle.action:
+                out["action"] = handle.action
         if handle.mode == "ask":
             out["needs_approval"] = True
         return out
@@ -587,6 +762,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         try:
             req = OpRequest.model_validate(body)
             params = handle.parse(req.params)
+            handle = handle.bound(params)
         except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
             return refuse(op, "bad_params", json.dumps(_refusal_detail(exc))[:500], 422)
         if req.idempotency_key in idem:
@@ -612,9 +788,11 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return refuse(op[:40], "unknown_op", "not on the op list", 404)
             try:
                 params = handle.parse(req.params)
+                handle = handle.bound(params)
             except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
                 return refuse(op, "bad_params", json.dumps(_refusal_detail(exc))[:500], 422)
-            checks, plan, extra = await handle.evaluate(params)
+            checks, plan, extra = await handle.evaluate(params, req.idempotency_key)
+            await shadow_compare(op, params, checks, pre.all_met(checks) and not lockdown.locked)
             # The mode gate: before any job, and before any approval is looked at.
             if handle.mode == "watch":
                 return op_refused(handle, "mode_watch", "this action is in watch mode: it only reports what it "
@@ -630,11 +808,12 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 if not ok:
                     return refuse(op, "approval_invalid", why, 409, incident_id=req.incident_id)
                 gate = checks[0]
-                checks = [pre.Check("runbook_allows", pre.MET, f"released by approval {req.approval_id}"
-                                    f" (alert gate: {gate.detail})", gate.value, source="approvals"),
+                row = RCheck if handle.mode is not None else pre.Check  # profile lines carry reading/source_kind
+                checks = [row("runbook_allows", pre.MET, f"released by approval {req.approval_id}"
+                              f" (alert gate: {gate.detail})", gate.value, source="approvals"),
                           *checks[1:],
-                          pre.Check("approved", pre.MET, f"approved by a human: {req.approval_id}", req.approval_id,
-                                    source="approvals")]
+                          row("approved", pre.MET, f"approved by a human: {req.approval_id}", req.approval_id,
+                              source="approvals")]
             if not pre.all_met(checks):
                 return refuse(op, "precondition_not_met", "a precondition is not met", 409,
                               incident_id=req.incident_id, checks=[c.as_dict() for c in checks])
@@ -651,6 +830,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                     return refuse(op, "approval_invalid", why, 409, incident_id=req.incident_id)
             job_id = f"job-{secrets.token_hex(4)}"
             more = {"verb": handle.verb, "mode": handle.mode} if handle.mode is not None else {}
+            if handle.action:
+                more["action"] = handle.action  # A1: the file's action the alias op ran
             log.append("job_started", job_id=job_id, op=op, params=params, incident_id=req.incident_id,
                        idempotency_key=req.idempotency_key, approval_id=req.approval_id, reason=req.reason,
                        plan=plan, checks=[c.as_dict() for c in checks], **more)
@@ -734,6 +915,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             raise HTTPException(404, "unknown op")
         try:
             params = handle.parse(req.params)
+            handle = handle.bound(params)
         except (ValidationError, reg.ParamsRefused, UnicodeError) as exc:
             raise HTTPException(422, _refusal_detail(exc))
         a = approvals.create(req.incident_id, req.op, params, req.question, req.pick, req.readings,
@@ -817,14 +999,16 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return JSONResponse({"reason": "busy"}, 409)
             try:
                 profile = _load_file(cur["path"])
-                registry = reg.build(profile, driver_table, reader, clock, log)
+                registry = reg.build(profile, driver_table, reader, clock, log, runner=actions)
             except ProfileError as exc:
                 rows = [{"path": r.path, "line": r.line, "message": r.message} for r in exc.reasons]
                 log.append("config_reload_refused", reasons=rows, name=cur["path"].name)
                 return JSONResponse({"reason": "profile_invalid", "reasons": rows}, 422)
             previous = cur["profile"].sha256
-            cur.update(profile=profile, registry=registry)
+            cur.update(profile=profile, registry=registry, secrets=_source_secrets(profile))
             alerts.expire_after_s = reg.alert_expiry_s(profile)
+            book._resolve_after = _resolve_after(profile)  # the book (and its alerts) stays; each source's expiry follows the file
+            seam()
             log.append("config_loaded", sha256=profile.sha256, previous_sha256=previous,
                        mode_table=profile.mode_table(), why="reload", name=cur["path"].name)
             # An approval is a yes to one declaration: any whose action, target services or undo action changed
@@ -833,9 +1017,61 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 log.append("approval_voided", approval_id=aid, was=was, by="reload", why="declaration_changed")
         return {"sha256": profile.sha256, "previous_sha256": previous, "mode_table": profile.mode_table()}
 
+    # ---- alerts from the file's sources (profile mode) --------------------------------------
+    async def take_alerts(src, request: Request) -> JSONResponse | dict:
+        """One body from one declared source: its adapter (auth with the source's own secret, parse), the replay
+        guard for signed bodies, the book, one `alert` log line per change, then the agent is told. A refused body
+        changes nothing and is answered with the refusal's name only."""
+        if src.kind == "builtin":
+            return JSONResponse({"detail": "the builtin source has no route: Clockbot raises its alerts itself"}, 404)
+        adapter = ADAPTERS.get(src.kind)
+        if adapter is None:
+            return JSONResponse({"detail": f"alert sources of kind {src.kind} are not served by this ops API yet"}, 404)
+        raw = await request.body()
+        now = clock()
+        info = {**src.model_dump(mode="json", by_alias=True), "id": src.id, "services": list(cur["profile"].services)}
+        parsed = adapter.parse(raw, dict(request.headers), info, cur["secrets"].get(src.id, ""), now)
+        if parsed.refusal:
+            status = 401 if parsed.refusal == "bad_signature" else 413 if parsed.refusal == "too_large" else 400
+            return JSONResponse({"refused": parsed.refusal}, status)
+        if parsed.replay_key and replay.seen(f"{src.id}:{parsed.replay_key}", now):
+            return {"received": len(parsed.alerts), "changed": 0, "replayed": True}
+        changed = book.ingest(parsed.alerts, now)
+        for a in parsed.alerts:
+            seen = alert_seen.setdefault(a.key, {"first": now})
+            seen["last"] = now
+            seen["resolved"] = now if a.status == "resolved" else None
+        views = []
+        for a in changed:
+            log.append("alert", alertname=a.name, status=a.status, fingerprint=a.fingerprint,
+                       starts_at=_rfc3339(a.starts_at), service=a.service, source=a.source, key=a.key, id=a.id)
+            views.append(alert_view(a))
+        if views:
+            fire_and_forget(hand_alerts_to_agent(views))
+        return {"received": len(parsed.alerts), "changed": len(changed), **(parsed.reply or {})}
+
+    @app.post("/v1/alerts/in/{source_id}")
+    async def alerts_in(source_id: str, request: Request):
+        profile = cur["profile"]
+        if profile is None:
+            return JSONResponse({"detail": "no setup file is loaded (legacy mode): alerts come in on "
+                                           "/v1/alerts/webhook"}, 404)
+        src = next((x for x in profile.alerts.sources if x.id == source_id), None)
+        if src is None:
+            return JSONResponse({"detail": "unknown alert source"}, 404)
+        return await take_alerts(src, request)
+
     # ---- alerts from Alertmanager ---------------------------------------------------------
     @app.post("/v1/alerts/webhook")
     async def webhook(request: Request, authorization: str = Header(default="")):
+        if cur["profile"] is not None:
+            # With a file this route is an alias for the file's one alertmanager source (p5-common point 14).
+            ams = [x for x in cur["profile"].alerts.sources if x.kind == "alertmanager"]
+            if len(ams) != 1:
+                why = ("the setup file declares no alertmanager source" if not ams else
+                       f"the setup file declares {len(ams)} alertmanager sources, so this route cannot tell which")
+                return JSONResponse({"detail": f"{why}; post to /v1/alerts/in/<source id> instead"}, 404)
+            return await take_alerts(ams[0], request)
         if not _same(authorization, f"Bearer {s.webhook_token}" if s.webhook_token else ""):
             raise HTTPException(401, "webhook token required")
         try:
@@ -876,6 +1112,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         cancelled = await runner.kill()
         log.new_epoch(r.epoch)
         alerts.clear()
+        book.clear()
+        alert_seen.clear()
         approvals.clear()
         lockdown.unlock("harness")
         idem.clear()
