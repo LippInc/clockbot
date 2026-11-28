@@ -1,0 +1,40 @@
+{
+ "deployments": [
+  {
+   "uid": "dpl_TESTv2000000000000000000",
+   "name": "web",
+   "projectId": "prj_TESTproject00000000000000",
+   "url": "web-x.vercel.app",
+   "created": 1700000600000,
+   "createdAt": 1700000600000,
+   "ready": 1700000600000,
+   "state": "READY",
+   "readyState": "READY",
+   "readySubstate": "PROMOTED",
+   "type": "LAMBDAS",
+   "target": "production",
+   "aliasAssigned": 1700000601000,
+   "isRollbackCandidate": true
+  },
+  {
+   "uid": "dpl_TESTv1000000000000000000",
+   "name": "web",
+   "projectId": "prj_TESTproject00000000000000",
+   "url": "web-x.vercel.app",
+   "created": 1700000000000,
+   "createdAt": 1700000000000,
+   "ready": 1700000000000,
+   "state": "READY",
+   "readyState": "READY",
+   "readySubstate": "PROMOTED",
+   "type": "LAMBDAS",
+   "target": "production",
+   "aliasAssigned": 1700000001000,
+   "isRollbackCandidate": true
+  }
+ ],
+ "pagination": {
+  "count": 2,
+  "next": null
+ }
+}
