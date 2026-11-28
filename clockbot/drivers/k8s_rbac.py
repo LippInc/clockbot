@@ -38,7 +38,7 @@ def _dump(doc: dict) -> str:
 def render_rbac(profile, home_namespace: str = HOME_NAMESPACE) -> str:
     """The YAML (LF): the one ServiceAccount in `home_namespace`, and a Role and RoleBinding in every namespace the
     profile's k8s services live in."""
-    if not _NAME_RE.match(home_namespace):
+    if not _NAME_RE.fullmatch(home_namespace):
         raise ValueError("the home namespace is not a namespace name")
     declared: dict[str, set[str]] = {}
     patched: dict[str, set[str]] = {}
@@ -65,6 +65,7 @@ def render_rbac(profile, home_namespace: str = HOME_NAMESPACE) -> str:
             "# Read-only except `patch` on the named deployments below; no delete, create, exec or secrets.\n"
             f"# The one account is {SERVICE_ACCOUNT} in namespace {home_namespace}: "
             f"kubectl -n {home_namespace} create token {SERVICE_ACCOUNT}\n"]
+    docs.append(_dump({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": home_namespace}}))
     docs.append(_dump({"apiVersion": "v1", "kind": "ServiceAccount",
                        "metadata": {"name": SERVICE_ACCOUNT, "namespace": home_namespace}}))
     for ns in sorted(declared):
@@ -92,7 +93,7 @@ def main(argv: list[str]) -> int:
     home = HOME_NAMESPACE
     if len(argv) == 3 and argv[1] == "--home-namespace":
         argv, home = argv[:1], argv[2]
-    if len(argv) != 1 or not _NAME_RE.match(home):
+    if len(argv) != 1 or not _NAME_RE.fullmatch(home):
         sys.stderr.write("usage: python -m clockbot.drivers.k8s_rbac <clockbot.yaml> [--home-namespace <namespace>]\n")
         return 2
     from clockbot.profile import ProfileError, load

@@ -73,8 +73,10 @@ def rs_obj(name, rev, created, image, owner="dep-uid", uid=None, extra=None, ns=
                                   "spec": {"containers": [{"name": "c", "image": image}]}}}}
 
 
-def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None):
+def pod_obj(name, rs_uid, start, restarts=0, term=None, uid=None, started=None):
     cs = {"name": "c", "restartCount": restarts}
+    if started is not None:
+        cs["state"] = {"running": {"startedAt": iso(started)}}
     if term:
         cs["lastState"] = {"terminated": {"reason": term[0], "finishedAt": iso(term[1])}}
     return {"metadata": {"name": name, "uid": uid or "puid-" + name,
@@ -338,7 +340,7 @@ async def test_resolve_never_does_a_label_search(drv, cluster):
 
 # ---- state: every key -------------------------------------------------------------------------------------------------
 
-SEVEN = {"running", "starts_10m", "oom", "memory_ratio", "last_change_at", "acting"}
+SEVEN = {"running", "starts_10m", "oom", "memory_ratio", "last_change_at", "acting", "asleep"}
 RELEASE = {"release_id", "release_at", "previous_release_id", "previous_release_live_s",
            "previous_release_pinned", "previous_release_available"}
 
@@ -382,7 +384,7 @@ async def test_memory_ratio_is_left_out_when_a_limit_is_missing(drv, cluster):
 async def test_lists_that_fail_leave_their_keys_out_but_a_failed_deployment_get_raises(drv, cluster):
     cluster.inject[("GET", f"/apis/apps/v1/namespaces/{NS}/replicasets")] = [cluster._err(403)]
     st = await drv.state(svc())
-    assert set(st) == {"running", "acting", "last_change_at"}
+    assert set(st) == {"running", "acting", "asleep", "last_change_at"}
     cluster.inject[("GET", f"/apis/apps/v1/namespaces/{NS}/deployments/{DEP}")] = [cluster._err(403)]
     with pytest.raises(DriverError, match="403"):
         await drv.state(svc())
@@ -393,7 +395,7 @@ async def test_running_needs_every_replica_ready_and_some(drv, cluster):
     assert (await drv.state(svc()))["running"] == 0
     cluster.dep["spec"]["replicas"] = 0
     cluster.dep["status"].update(readyReplicas=0, replicas=0, updatedReplicas=0, availableReplicas=0)
-    assert (await drv.state(svc()))["running"] == 0
+    assert "running" not in await drv.state(svc())                     # asleep: running is left out
 
 
 async def test_acting_while_a_rollout_is_in_progress(drv, cluster):
@@ -418,26 +420,84 @@ async def test_oom_only_when_killed_for_memory_inside_ten_minutes(drv, cluster, 
     assert (await drv.state(svc()))["oom"] == 0
 
 
-async def test_starts_10m_counts_restart_increases_in_the_ring_and_new_pods(drv, cluster, clock):
-    assert (await drv.state(svc()))["starts_10m"] == 0
+async def test_starts_10m_counts_restart_count_increases_the_ring_saw(drv, cluster, clock):
+    assert (await drv.state(svc()))["starts_10m"] == 0                 # first sight, count 0 = 0
     clock.t += 120
     cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=2, term=("Error", clock.t - 30))
-    assert (await drv.state(svc()))["starts_10m"] == 2          # 0 -> 2 since the first sample
-    clock.t += 120
-    cluster.pods.append(pod_obj("api-bbb222-3", "uid-api-bbb222", clock.t - 20))
-    assert (await drv.state(svc()))["starts_10m"] == 2          # the busiest pod: the 2 restarts of pod 1 (the new pod counts 1)
-    clock.t += 700                                                # the ring slides past every old sample
+    assert (await drv.state(svc()))["starts_10m"] == 2                 # 0 -> 2 since the first sample
+    clock.t += 700                                                     # the ring slides past every old sample
     cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=3, term=("Error", clock.t - 10))
     st = await drv.state(svc())
-    assert st["starts_10m"] == 1                                  # no sample left in the window: last termination counts once
+    assert "starts_10m" not in st                                      # no sample in the window, last start inside it: unknown
 
 
-async def test_starts_10m_without_history_uses_the_last_termination_as_a_lower_bound(drv, cluster):
+async def test_first_sight_with_restarts_and_a_recent_last_start_is_left_out(drv, cluster):
     cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, term=("Error", T0 - 30))
-    assert (await drv.state(svc()))["starts_10m"] == 1
-    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, term=("Error", T0 - 3000))
+    assert "starts_10m" not in await drv.state(svc())
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, started=T0 - 20)
     drv._rings.clear()
+    assert "starts_10m" not in await drv.state(svc())                  # a running container started 20 s ago: same
+
+
+async def test_first_sight_with_restarts_and_an_old_last_start_reads_zero(drv, cluster):
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, term=("Error", T0 - 3000))
     assert (await drv.state(svc()))["starts_10m"] == 0
+    drv._rings.clear()
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, started=T0 - 2000)
+    assert (await drv.state(svc()))["starts_10m"] == 0
+
+
+async def test_a_left_out_first_sight_becomes_known_once_its_last_start_leaves_the_window(drv, cluster, clock):
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=5, term=("Error", T0 - 30))
+    assert "starts_10m" not in await drv.state(svc())
+    clock.t += 300
+    assert "starts_10m" not in await drv.state(svc())                  # 330 s after that start: still inside the window
+    clock.t += 400                                                     # 730 s after it
+    assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 30
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=6, term=("Error", clock.t - 5))
+    assert (await drv.state(svc()))["starts_10m"] == 1                 # a restart the platform made after we knew the base
+
+
+async def test_deliberate_restarts_never_count(drv, cluster, clock):
+    """A rollout restart, a deploy or a Clockbot restart replace pods: new pods start with restartCount 0."""
+    assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 30
+    cluster.pods = [pod_obj(f"api-ccc333-{i}", "uid-api-bbb222", clock.t - 10) for i in range(3)]
+    assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 30
+    cluster.pods = [pod_obj(f"api-ddd444-{i}", "uid-api-bbb222", clock.t - 5) for i in range(3)]
+    assert (await drv.state(svc()))["starts_10m"] == 0
+
+
+async def test_a_crash_looping_pod_reads_its_restarts_and_the_busiest_pod_wins(drv, cluster, clock):
+    assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 60
+    cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=4, term=("Error", clock.t - 5))
+    cluster.pods[1] = pod_obj("api-bbb222-2", "uid-api-bbb222", T0 - 3000, restarts=1, term=("Error", clock.t - 5))
+    assert (await drv.state(svc()))["starts_10m"] == 4
+
+
+async def test_a_new_pod_that_is_already_restarting_is_left_out_at_first_sight(drv, cluster, clock):
+    assert (await drv.state(svc()))["starts_10m"] == 0
+    clock.t += 30
+    cluster.pods.append(pod_obj("api-ccc333-0", "uid-api-bbb222", clock.t - 20, restarts=2, term=("Error", clock.t - 5)))
+    assert "starts_10m" not in await drv.state(svc())
+
+
+# ---- asleep: a deployment scaled to zero ---------------------------------------------------------------------------
+
+async def test_a_deployment_scaled_to_zero_is_asleep_and_has_no_running_reading(drv, cluster):
+    cluster.dep["spec"]["replicas"] = 0
+    cluster.dep["status"].update(readyReplicas=0, replicas=0, updatedReplicas=0, availableReplicas=0)
+    cluster.pods = []
+    st = await drv.state(svc())
+    assert st["asleep"] == 1 and "running" not in st
+
+
+async def test_a_deployment_with_replicas_is_not_asleep(drv, cluster):
+    st = await drv.state(svc())
+    assert st["asleep"] == 0 and st["running"] == 1
 
 
 @pytest.mark.parametrize("image,pinned", [("nginx:1.24", True), ("nginx@sha256:" + "a" * 64, True), ("nginx:latest", False),
@@ -933,23 +993,12 @@ async def test_rollback_after_a_restart_goes_to_the_older_image_and_refuses_the_
 
 # ---- LOW4: starts_10m is the busiest pod -----------------------------------------------------------------------------
 
-async def test_a_rollout_of_three_replicas_reads_one_start(drv, cluster, clock):
-    cluster.pods = [pod_obj(f"api-ccc333-{i}", "uid-api-bbb222", T0 - 30) for i in range(3)]
-    assert (await drv.state(svc()))["starts_10m"] == 1
-
-
-async def test_a_new_pod_that_already_restarted_counts_its_restarts_too(drv, cluster):
-    cluster.pods = [pod_obj("api-ccc333-0", "uid-api-bbb222", T0 - 90, restarts=2, term=("Error", T0 - 10)),
-                    pod_obj("api-ccc333-1", "uid-api-bbb222", T0 - 30)]
-    assert (await drv.state(svc()))["starts_10m"] == 3
-
-
 # ---- LOW2, LOW3, LOW7: what a step and a check say about side effects and grants ---------------------------------------
 
 async def test_rollback_and_scale_results_state_their_platform_side_effects(drv, cluster):
     target = await drv.resolve(svc())
     rb = await run(drv.steps("rollback", target, {"previous_release_id": "api-aaa111"}))
-    assert "GitOps" in rb[0]["side_effects"] and "kubectl apply" in rb[0]["side_effects"]
+    assert "GitOps" in rb[0]["side_effects"] and "next apply" in rb[0]["side_effects"]
     sc = await run(drv.steps("scale", target, {"replicas": "3", "max_replicas": 4}))
     assert "HorizontalPodAutoscaler" in sc[0]["side_effects"]
 
@@ -965,3 +1014,98 @@ async def test_check_names_the_least_grant_and_the_way_out_of_a_wide_key(drv, cl
     cluster.delete_status = 200
     bad = next(c for c in await drv.check(p.actions["restart_api"], p.services) if c.name.endswith("refuses_pod_delete"))
     assert "k8s_rbac" in bad.detail
+
+
+# ==== fix round 2 ====================================================================================================
+
+# ---- N1: a release is a run of neighbouring revisions -----------------------------------------------------------------
+
+async def test_the_same_template_again_after_another_release_starts_a_new_release(drv, cluster):
+    """a rev1, b rev2, restart of b rev3, then `set image` back to a (a plus restartedAt) as rev4."""
+    cluster.rs = [rs_obj("api-aaa111", 1, T0 - 7200, "nginx:1.24"),
+                  rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25"),
+                  rs_obj("api-ccc333", 3, T0 - 1800, "nginx:1.25", restarted=iso(T0 - 1800)),
+                  rs_obj("api-ddd444", 4, T0 - 60, "nginx:1.24", restarted=iso(T0 - 1800))]
+    st = await drv.state(svc())
+    assert st["release_id"] == "api-ddd444"
+    assert st["release_at"] == T0 - 60                       # not rev1's creation time
+    assert st["previous_release_id"] == "api-ccc333"
+    assert st["previous_release_live_s"] == (T0 - 60) - (T0 - 3600)    # the previous release (b) began at T0-3600
+
+
+# ---- N2: the request in flight at the rollout limit ---------------------------------------------------------------------
+
+async def test_the_request_in_flight_at_the_rollout_limit_gets_the_time_left_and_the_reason_names_the_limit(token_file, monkeypatch):
+    import time
+    import clockbot.drivers.k8s as mod
+    from clockbot.drivers.base import SystemClock
+    monkeypatch.setattr(mod, "ROLLOUT_WAIT_S", 1.0)
+    monkeypatch.setattr(mod, "POLL_S", 0.2)
+    cluster = Cluster(polls=10_000)
+    state = {"n": 0}
+
+    async def drip():
+        for _ in range(100):
+            await asyncio.sleep(0.5)
+            yield b" "
+
+    async def handler(req):
+        if req.method == "GET" and req.url.path == DPATH:
+            state["n"] += 1
+            if state["n"] >= 3:                                  # the polls near the limit hang
+                return httpx.Response(200, content=drip(), headers={"content-type": "application/json"})
+        return cluster.handle(req)
+    d = K8sDriver(api_url="https://kube.test", token_file=token_file, clock=SystemClock(),
+                  http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    target = await d.resolve(svc())
+    steps = d.steps("restart", target)
+    await steps[0].fn(CancelToken())
+    t0 = time.monotonic()
+    with pytest.raises(StepFailed) as e:
+        await steps[1].fn(CancelToken())
+    assert time.monotonic() - t0 < 1.0 + 0.6                     # not 1.0 + a 10 s request deadline
+    assert "did not finish in 1 s" in str(e.value) and "timed out" not in str(e.value)
+
+
+# ---- N3: the patch step limit covers its calls and is enforced -------------------------------------------------------------
+
+async def test_a_patch_step_ends_at_its_limit_when_the_server_drips(token_file, monkeypatch):
+    import time
+    import clockbot.drivers.k8s as mod
+    monkeypatch.setattr(mod, "PATCH_STEP_LIMIT_S", 1.0)
+    cluster = Cluster()
+
+    async def drip():
+        for _ in range(100):
+            await asyncio.sleep(0.5)
+            yield b" "
+
+    async def handler(req):
+        if req.method == "PATCH":
+            return httpx.Response(200, content=drip(), headers={"content-type": "application/json"})
+        return cluster.handle(req)
+    d = K8sDriver(api_url="https://kube.test", token_file=token_file, clock=FakeClock(),
+                  http=httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    target = await d.resolve(svc())
+    for verb, params in (("restart", {}), ("rollback", {"previous_release_id": "api-aaa111"}),
+                         ("scale", {"replicas": "2", "max_replicas": 3})):
+        t0 = time.monotonic()
+        with pytest.raises(StepFailed, match="did not finish in 1 s"):
+            await d.steps(verb, target, params)[0].fn(CancelToken())
+        assert time.monotonic() - t0 < 2.5, verb
+
+
+def test_the_patch_step_limit_covers_three_slow_calls():
+    import clockbot.drivers.k8s as mod
+    # GET deployment, GET replicasets, PATCH: each up to a 10 s request, a 30 s retry nap and a second 10 s request
+    assert mod.PATCH_STEP_LIMIT_S >= 3 * (mod.REQUEST_TIMEOUT_S * 2 + mod.RETRY_CAP_S)
+
+
+# ---- N4: side-effect texts ---------------------------------------------------------------------------------------------
+
+def test_side_effect_texts_name_the_next_apply_and_the_release_rolled_back_from():
+    import clockbot.drivers.k8s as mod
+    assert "HPA" in mod.SIDE_EFFECT_SCALE and "next apply" in mod.SIDE_EFFECT_SCALE and "GitOps sync" in mod.SIDE_EFFECT_SCALE
+    assert "sets replicas" in mod.SIDE_EFFECT_SCALE
+    assert "the next apply puts the manifest's template" in mod.SIDE_EFFECT_ROLLBACK
+    assert "release rolled back from" in mod.SIDE_EFFECT_ROLLBACK

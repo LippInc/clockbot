@@ -164,3 +164,22 @@ def test_the_cli_as_a_module_and_a_bad_file(tmp_path):
     r = subprocess.run([sys.executable, "-m", "clockbot.drivers.k8s_rbac", str(bad)], cwd=ROOT, capture_output=True)
     assert r.returncode == 1 and r.stdout == b""
     assert subprocess.run([sys.executable, "-m", "clockbot.drivers.k8s_rbac"], cwd=ROOT, capture_output=True).returncode == 2
+
+
+# ---- N5 ---------------------------------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("bad", ["ops\n", "Ops", "-ops", "ops-", "", "a b", "x" * 64])
+def test_the_home_namespace_must_be_a_whole_namespace_name(bad):
+    with pytest.raises(ValueError):
+        render_rbac(load(FIXTURES / "k8s-shop.yaml"), home_namespace=bad)
+    assert main([str(FIXTURES / "k8s-watch-only.yaml"), "--home-namespace", bad]) == 2
+
+
+def test_the_rendered_yaml_creates_the_home_namespace_before_the_service_account():
+    text, ds = docs()
+    assert [d["kind"] for d in ds[:2]] == ["Namespace", "ServiceAccount"]
+    assert ds[0]["metadata"] == {"name": "clockbot"} and ds[1]["metadata"]["namespace"] == "clockbot"
+    ds2 = [d for d in yaml.safe_load_all(render_rbac(load(FIXTURES / "k8s-shop.yaml"), home_namespace="ops")) if d]
+    assert ds2[0] == {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "ops"}}
+    assert [d["kind"] for d in ds2].count("Namespace") == 1                  # only the home namespace, never an app's
+    assert "# no service" not in text

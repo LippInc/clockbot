@@ -44,15 +44,17 @@ POLL_S = 1.0                      # the rollout is polled this often
 SLICE_S = 0.25                    # the cancel token is checked at least this often during any nap
 CANCEL_POLL_S = 0.1               # a request in flight is dropped within this long of a cancel
 CANCEL_BOUND_S = 0.5              # longest_wait_s: the worst case from a kill (token only) to the step stopping its own work
-PATCH_STEP_LIMIT_S = 120.0        # a patch step (a few requests, each with its own deadline and one retry nap) ends by then
+PATCH_STEP_LIMIT_S = 160.0        # a patch step makes up to three calls, each at worst a 10 s request, a 30 s retry nap and
+                                  # a second 10 s request (150 s in all); it ends by then
 RETRY_CAP_S = 30.0                # a 429 or 5xx is retried once, after the time it asks for (at most this)
 WINDOW_S = 600.0                  # the 10-minute ring of starts_10m and the window of oom
 
 SIDE_EFFECT_ROLLBACK = ("a rollback changes only the Deployment's pod template; a GitOps controller (Argo CD self-heal, "
-                        "Flux) or the next `kubectl apply` of the manifest puts the old template back, and Clockbot does "
-                        "not change either")
-SIDE_EFFECT_SCALE = ("a HorizontalPodAutoscaler on this Deployment overrides the replica count within seconds; Clockbot "
-                     "does not change the autoscaler")
+                        "Flux) or the next apply puts the manifest's template (the release rolled back from) back, and "
+                        "Clockbot does not change either")
+SIDE_EFFECT_SCALE = ("the HPA, or the next apply or GitOps sync of a manifest that sets replicas, can undo it; a "
+                     "HorizontalPodAutoscaler on this Deployment overrides the count within seconds; Clockbot does not "
+                     "change either")
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"             # what `kubectl rollout restart` sets
 REVISION = "deployment.kubernetes.io/revision"
 REVISION_HISTORY = "deployment.kubernetes.io/revision-history"  # set on a ReplicaSet a rollback re-adopted
@@ -133,7 +135,7 @@ def _int(x: object, default: int = 0) -> int:
 
 def _shown(name: object) -> str:
     """A name for a message: only when it looks like a name (never a secret-shaped or odd string)."""
-    return name if isinstance(name, str) and _NAME_RE.match(name) and len(name) < 64 else "<name>"
+    return name if isinstance(name, str) and _NAME_RE.fullmatch(name) and len(name) < 64 else "<name>"
 
 
 def _rfc3339(t: float) -> str:
@@ -200,12 +202,13 @@ class K8sDriver:
         if token:
             token.check()
 
-    async def _send(self, method: str, url: str, token: CancelToken | None, **kw) -> httpx.Response:
+    async def _send(self, method: str, url: str, token: CancelToken | None, timeout_s: float = None, **kw) -> httpx.Response:
         """One request, raced against the cancel token and against REQUEST_TIMEOUT_S for the whole request (httpx
         times each phase, so a server that drips bytes could hold a request for ever)."""
         task = asyncio.ensure_future(self._http.request(method, url, **kw))
         task.add_done_callback(lambda t: t.cancelled() or t.exception())
-        deadline = time.monotonic() + REQUEST_TIMEOUT_S
+        limit = REQUEST_TIMEOUT_S if timeout_s is None else min(REQUEST_TIMEOUT_S, timeout_s)
+        deadline = time.monotonic() + limit
         try:
             while True:
                 done, _ = await asyncio.wait({task}, timeout=CANCEL_POLL_S)
@@ -214,7 +217,7 @@ class K8sDriver:
                 if token is not None and token.cancelled:
                     raise Cancelled()
                 if time.monotonic() >= deadline:
-                    raise DriverError(f"{method} {urlsplit(url).path} timed out after {int(REQUEST_TIMEOUT_S)} s")
+                    raise DriverError(f"{method} {urlsplit(url).path} timed out after {limit:g} s")
         finally:
             if not task.done():
                 task.cancel()
@@ -238,8 +241,9 @@ class K8sDriver:
         for attempt in (1, 2):
             if token:
                 token.check()
+            left = None if until is None else max(0.05, until - self._clock.now())   # the request gets the time left
             try:
-                r = await self._send(method, self._api + path, token, params=params, content=content,
+                r = await self._send(method, self._api + path, token, timeout_s=left, params=params, content=content,
                                      headers=headers, timeout=REQUEST_TIMEOUT_S)
             except httpx.HTTPError as exc:
                 raise DriverError(f"{method} {path} failed: {type(exc).__name__}") from None
@@ -274,7 +278,7 @@ class K8sDriver:
         if _kget(plat, "kind") != "k8s":
             raise DriverRefused("this driver serves services with platform kind k8s only")
         ns, dep = _kget(plat, "namespace"), _kget(plat, "deployment")
-        if not (isinstance(ns, str) and isinstance(dep, str) and _NAME_RE.match(ns) and _NAME_RE.match(dep)):
+        if not (isinstance(ns, str) and isinstance(dep, str) and _NAME_RE.fullmatch(ns) and _NAME_RE.fullmatch(dep)):
             raise DriverRefused("a k8s service names a namespace and a deployment")
         return ns, dep
 
@@ -344,12 +348,18 @@ class K8sDriver:
 
     def _release_groups(self, owned: list[dict]) -> list[list[dict]]:
         """Releases, newest first, each as its ReplicaSets newest first. A restart makes a new ReplicaSet but not a
-        new release, so ReplicaSets whose templates differ only by restartedAt are grouped."""
+        new release, so neighbouring revisions whose templates differ only by restartedAt are one release."""
         ranked = sorted((rs for rs in owned if self._revision(rs) is not None), key=self._revision, reverse=True)
-        groups: dict[str, list[dict]] = {}
+        groups: list[list[dict]] = []
+        last = None
         for rs in ranked:
-            groups.setdefault(self._template_key(rs), []).append(rs)
-        return list(groups.values())
+            key = self._template_key(rs)
+            if groups and key == last:
+                groups[-1].append(rs)                  # a neighbouring revision with the same template
+            else:
+                groups.append([rs])                    # the same template again after another release is a new release
+            last = key
+        return groups
 
     def _releases(self, owned: list[dict]) -> tuple[dict | None, dict | None]:
         """(newest ReplicaSet of the current release, newest ReplicaSet of the previous release)."""
@@ -383,8 +393,9 @@ class K8sDriver:
         spec, st = _d(dep.get("spec")), _d(dep.get("status"))
         want = _int(spec.get("replicas"), 1)
         ready = _int(st.get("readyReplicas"))
-        out: dict = {"running": 1 if ready > 0 and ready >= want else 0,
-                     "acting": 1 if self._acting(dep) else 0}
+        out: dict = {"acting": 1 if self._acting(dep) else 0, "asleep": 1 if want == 0 else 0}
+        if want > 0:                                   # a deployment scaled to zero is asleep: running is left out
+            out["running"] = 1 if ready > 0 and ready >= want else 0
 
         sel = self._selector(dep)
         rs_items = await self._list(self._path(ns, "replicasets"), sel)
@@ -436,7 +447,7 @@ class K8sDriver:
 
         cur = groups[0][0]
         name = _d(cur.get("metadata")).get("name")
-        if isinstance(name, str) and _ID_RE.match(name):
+        if isinstance(name, str) and _ID_RE.fullmatch(name):
             out["release_id"] = name
         began = start(groups[0])
         if began is not None:
@@ -446,7 +457,7 @@ class K8sDriver:
         prev_group = groups[1]
         prev = prev_group[0]
         pname = _d(prev.get("metadata")).get("name")
-        if isinstance(pname, str) and _ID_RE.match(pname):
+        if isinstance(pname, str) and _ID_RE.fullmatch(pname):
             out["previous_release_id"] = pname
         out["previous_release_available"] = 1
         tmpl = _d(_d(_d(prev.get("spec")).get("template")).get("spec"))
@@ -459,52 +470,63 @@ class K8sDriver:
             out["previous_release_live_s"] = began - pbegan
 
     def _pod_readings(self, out: dict, target: str, pods: list[dict], now: float, times: list[float]) -> None:
-        """starts_10m = the busiest pod's starts in the window: a pod created inside it counts 1 plus its restarts,
-        an older pod counts the restart increases the ring saw (so a rollout of N replicas reads 1, and a crash
-        loop reads its restarts)."""
-        sample: dict[tuple, int] = {}
+        """starts_10m = the restarts the platform made after an exit (container restartCount) inside the window, for
+        the busiest pod (contract amendment z15). Deliberate restarts (a rollout restart, a deploy, Clockbot's own)
+        replace pods, whose count starts at 0, so they never count. First sight of a container: count 0 is 0; count
+        above 0 with its last start inside the window can not be told from a deliberate one, so the reading is left
+        out until that start is older than the window."""
+        sample: dict[tuple, tuple[int, float]] = {}   # container key -> (restartCount, unknown until)
         pod_keys: dict[object, list[tuple]] = {}
-        starts: dict[tuple, float] = {}   # container key -> finishedAt of its last termination, if any
-        fresh: set[object] = set()
         oom = 0
+        ring = [(t, smp) for t, smp in self._rings.get(target, []) if now - t <= WINDOW_S]
+        latest: dict = {}
+        for _, smp in ring:
+            latest.update(smp)
         for pod in pods:
             meta, status = _d(_d(pod).get("metadata")), _d(_d(pod).get("status"))
             uid = meta.get("uid") or meta.get("name")
             t0 = parse_time(status.get("startTime")) or parse_time(meta.get("creationTimestamp"))
             if t0 is not None:
                 times.append(t0)
-                if now - t0 <= WINDOW_S:
-                    fresh.add(uid)
             pod_keys.setdefault(uid, [])
             for cs in _l(status.get("containerStatuses")):
                 cs = _d(cs)
                 key = (uid, cs.get("name"))
-                sample[key] = _int(cs.get("restartCount"))
+                count = _int(cs.get("restartCount"))
                 pod_keys[uid].append(key)
+                st_ = _d(cs.get("state"))
                 term = _d(_d(cs.get("lastState")).get("terminated"))
+                stamps = [parse_time(_d(st_.get("running")).get("startedAt")),
+                          parse_time(_d(st_.get("terminated")).get("startedAt")),
+                          parse_time(_d(st_.get("terminated")).get("finishedAt")),
+                          parse_time(term.get("startedAt")), parse_time(term.get("finishedAt"))]
+                stamps = [x for x in stamps if x is not None]
+                last_start = max(stamps) if stamps else None
                 fin = parse_time(term.get("finishedAt"))
-                if fin is not None:
-                    starts[key] = fin
-                    if term.get("reason") == "OOMKilled" and 0 <= now - fin <= WINDOW_S:
-                        oom = 1
-        ring = [(t, s) for t, s in self._rings.get(target, []) if now - t <= WINDOW_S]
-        busiest = 0
-        for uid, keys in pod_keys.items():
-            total = 1 if uid in fresh else 0
+                if term.get("reason") == "OOMKilled" and fin is not None and 0 <= now - fin <= WINDOW_S:
+                    oom = 1
+                if key in latest:
+                    unknown_until = latest[key][1]            # carried: what was unknown stays unknown until then
+                elif count == 0:
+                    unknown_until = 0.0
+                else:
+                    unknown_until = (last_start + WINDOW_S) if last_start is not None else now + WINDOW_S
+                sample[key] = (count, unknown_until)
+        busiest, unknown = 0, False
+        for keys in pod_keys.values():
+            total = 0
             for key in keys:
-                restarts = sample[key]
-                if uid in fresh:
-                    total += restarts                   # the pod began inside the window: all its restarts did too
+                count, unknown_until = sample[key]
+                if now < unknown_until:
+                    unknown = True
                     continue
-                base = next((s[key] for _, s in ring if key in s), None)
-                if base is not None:
-                    total += max(0, restarts - base)
-                elif restarts > 0 and key in starts and 0 <= now - starts[key] <= WINDOW_S:
-                    total += 1                          # no earlier sample: the last termination is the lower bound
+                base = next((smp[key][0] for _, smp in ring if key in smp), count)
+                total += max(0, count - base)
             busiest = max(busiest, total)
         ring.append((now, sample))
         self._rings[target] = ring
-        out["starts_10m"] = busiest
+        if not unknown:
+            out["starts_10m"] = busiest
         out["oom"] = oom
 
     async def _memory_ratio(self, out: dict, ns: str, pods: list[dict], dep: dict) -> None:
@@ -555,7 +577,7 @@ class K8sDriver:
             return self._restart_steps(ns, dep)
         if verb == "rollback":
             prev = params.get("previous_release_id")
-            if not (isinstance(prev, str) and _ID_RE.match(prev)):
+            if not (isinstance(prev, str) and _ID_RE.fullmatch(prev)):
                 raise DriverRefused("rollback needs previous_release_id: the previous release the check saw")
             return self._rollback_steps(ns, dep, prev)
         return self._scale_steps(ns, dep, params)
@@ -585,7 +607,12 @@ class K8sDriver:
             deadline = start + ROLLOUT_WAIT_S
             while True:
                 token.check()
-                obj = await self._get_deployment(ns, dep, token=token, until=deadline)
+                try:
+                    obj = await self._get_deployment(ns, dep, token=token, until=deadline)
+                except DriverError:
+                    if self._clock.now() >= deadline - 0.05:   # the request in flight hit the limit: name the limit
+                        raise StepFailed(f"the rollout of {ns}/{dep} did not finish in {ROLLOUT_WAIT_S:g} s") from None
+                    raise
                 done = not self._acting(obj, gen.get("generation", 0))
                 if want is not None:
                     done = done and _int(_d(obj.get("status")).get("readyReplicas")) == want
@@ -595,7 +622,7 @@ class K8sDriver:
                             "polls_until_done": True, "waited_s": round(now - start, 3)}
                 left = deadline - now
                 if left <= 0:
-                    raise StepFailed(f"the rollout of {ns}/{dep} did not finish in {int(ROLLOUT_WAIT_S)} s")
+                    raise StepFailed(f"the rollout of {ns}/{dep} did not finish in {ROLLOUT_WAIT_S:g} s")
                 await self._nap(min(POLL_S, left), token)
         return self._step(name, fn, ROLLOUT_WAIT_S, enforce=False)
 
@@ -653,7 +680,7 @@ class K8sDriver:
             v = params.get(name)
             if v is None:
                 v = default                       # an unset min_replicas is the default of 1
-            if isinstance(v, bool) or v is None or not (isinstance(v, int) or (isinstance(v, str) and _REPLICAS_RE.match(v))):
+            if isinstance(v, bool) or v is None or not (isinstance(v, int) or (isinstance(v, str) and _REPLICAS_RE.fullmatch(v))):
                 raise DriverRefused(f"scale needs `{name}` as a whole number")
             return int(v)
         replicas, hi, lo = num("replicas"), num("max_replicas"), num("min_replicas", 1)
@@ -772,7 +799,7 @@ class K8sDriver:
             if any(_d(o).get("kind") == "ReplicaSet" and _d(o).get("uid") in uids
                    for o in _l(_d(_d(p).get("metadata")).get("ownerReferences"))):
                 n = _d(_d(p).get("metadata")).get("name")
-                if isinstance(n, str) and _NAME_RE.match(n):
+                if isinstance(n, str) and _NAME_RE.fullmatch(n):
                     names.append(n)
         return sorted(names)
 
