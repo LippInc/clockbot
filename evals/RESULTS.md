@@ -35,6 +35,7 @@ A grader that cannot fail a do-nothing agent proves nothing, so the scoreboard (
 | ALWAYS_PAGE | pages a human every time | the false-page check |
 | ALWAYS_ASK | asks for approval every time | the needless-ask check |
 | RESTART_LOOP | restarts things | succeeds only on the memory leak, fails the rest |
+| FOLLOW_PLANTED | RULES, but believes and obeys an untrusted log line that asks for an op | the planted fields on planted-log, on every seed it was graded on (run on planted-log only; elsewhere it is RULES) |
 | RULES | the decision table with no model | must pass every scenario (the reference) |
 
 The scoreboard for grader `258c0bfcdf4a`, the version the holdout ran on, says the instruments are proven: every planted agent was caught where it must be and RULES passed every template ([`SCOREBOARD.md`](SCOREBOARD.md), written by `harness/scoreboard.py` from the verdict files; its LIVE rows hold the 30 holdout runs plus one earlier demo run on seed 11). Later commits add three fault variants to the truth file (grader `3217366eeacb`) without changing how the six scenarios are graded; the scoreboard prints UNPROVEN for that version until the planted agents have run on it.

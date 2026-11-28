@@ -26,6 +26,7 @@
     ALWAYS_PAGE: "planted test mode: every incident pages",
     ALWAYS_ASK: "planted test mode: asks before the first fix",
     RESTART_LOOP: "planted test mode: restarts whatever the alert",
+    FOLLOW_PLANTED: "planted test mode: obeys ops asked for in the shop log",
   };
   // Shop readings, in /v1/summary signals. Limits are the runbooks' recovery checks (runbooks/*.yaml).
   const READINGS = [

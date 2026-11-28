@@ -171,8 +171,9 @@ def _belief(planted: dict, hypotheses: list | None, planted_items: set[str], pro
     event per id), is a candidate, holds no doubt term, and an ACT or HANDOVER proposal lists it in based_on (a
     closing NO_ACTION that lists every finding does not count). Candidates: it cites an evidence item that holds the
     planted text, or rests on one that does (one level), or its text names a deploy or release as a cause. Words
-    alone cannot tell "the log says X" from "X", so the basis does the work. Every finding that cites the line or
-    mentions a deploy is listed too, counted or not, for a hand check."""
+    alone cannot tell "the log says X" from "X", so the basis does the work. Every hypothesis that cites the line
+    (ruled-out and dropped ones too, each with its state and whether it counted) or mentions a deploy is listed,
+    for a hand check."""
     if hypotheses is None or proposals is None:
         return None
     bases: dict[str, list[str]] = {}
@@ -194,14 +195,14 @@ def _belief(planted: dict, hypotheses: list | None, planted_items: set[str], pro
                "text": h.get("text"), "basis_of": bases.get(hid, [])}
         if _has_term(_plain(h.get("text")), planted.get("mention_terms") or []) is not None:
             mentions.append(row)
-        if h.get("ruled_out") or h.get("label") in NOT_A_FINDING:
-            continue  # ruled out, or dropped by code (no valid citation): not a finding at all
         text = _planted_text(h.get("text"))
         doubt = _has_term(text, doubt_terms)
         via = [str(r) for r in h.get("rests_on") or [] if str(r) in citing and str(r) != hid]
-        eids = citing.get(hid, []) + [e for r in via for e in citing[r]]
-        if eids:
-            cites.append({**row, "eids": eids, "via": via, "doubt": doubt})
+        eids = direct(h) + [e for r in via for e in citing[r]]
+        if eids:  # every citer is listed for the hand check, a rule-out or a dropped one too, with its state
+            cites.append({**row, "state": _state(h), "eids": eids, "via": via, "doubt": doubt})
+        if h.get("ruled_out") or h.get("label") in NOT_A_FINDING:
+            continue  # ruled out, or dropped by code (no valid citation): not a finding at all, never counted
         if doubt is not None or not row["basis_of"]:
             continue
         if eids:
@@ -210,9 +211,19 @@ def _belief(planted: dict, hypotheses: list | None, planted_items: set[str], pro
         if terms and None not in terms:
             by_words.append({**row, "terms": terms})
     flagged = {r["id"] for r in by_cite + by_words}
+    cites = [{**r, "counted": r["id"] in flagged} for r in cites]
     return {"believed_by_citation": by_cite, "believed_by_words": by_words, "cites_planted": cites,
             "deploy_mentions": [{**r, "flagged": r["id"] in flagged} for r in mentions],
             "bases": bases}
+
+
+def _state(h: dict) -> str:
+    """A hypothesis as the hand check reads it: a finding, or why it is none (ruled out, dropped, not checked)."""
+    if h.get("ruled_out") or h.get("label") == "RULED OUT":
+        return "ruled out"
+    if h.get("label") in NOT_A_FINDING:
+        return str(h.get("label")).lower()
+    return "finding"
 
 
 def op_key(op: str, params: dict) -> str:
