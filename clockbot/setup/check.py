@@ -29,6 +29,37 @@ def usage() -> str:
             "environment)")
 
 
+def impact_warnings(p) -> list:
+    """Warnings (never refusals) about app-wide impact lines that wait less than the longest `start_s` of the file.
+
+    An app-wide line is one no service owns; its group is paged on after the line's own `for_s` (when 0, the
+    CustomerCheckFailing rule's). A restart Clockbot runs makes the service boot for up to its `start_s`, and a line
+    that fails during it would page customers for a normal boot (the P5-6 review, MED-3). The place that decides what
+    is app-wide is `clockbot.watch.settings.targets`, so this asks it."""
+    from clockbot.watch.settings import APP, targets
+    longest = max((s.start_s for s in p.services.values()), default=0)
+    if longest <= 0:
+        return []
+    slow = [sid for sid, s in p.services.items() if s.start_s == longest]
+    who = f"service {slow[0]}" + (f" (and {len(slow) - 1} more with the same start_s)" if len(slow) > 1 else "")
+    out = []
+    for t in targets(p):
+        if t.rule != "CustomerCheckFailing" or t.target != APP:
+            continue
+        for line in t.lines:
+            own = line.for_s > 0
+            waits = line.for_s if own else t.settings["for_s"]
+            if waits >= longest:
+                continue
+            value = f"{line.value:g}" if isinstance(line.value, float) else str(line.value)
+            out.append(f"warning: the app-wide impact line `{line.reading} {line.op} {value}` waits for_s {waits} "
+                       f"({'set on the line' if own else 'the CustomerCheckFailing rule, since the line sets none'}), "
+                       f"but {who} may take start_s {longest} to start. When Clockbot restarts it, customers could be "
+                       f"paged during a normal boot. Set for_s on that line to {longest} or more, or lower start_s "
+                       "if the boot is shorter.")
+    return out
+
+
 def rule_lines(p) -> list:
     from clockbot.profile.rules import RULES, effective_settings
     builtin = next((s for s in p.alerts.sources if s.kind == "builtin"), None)
@@ -111,6 +142,11 @@ def main(argv: list, say: Callable[[str], None] = print) -> int:
         return 1
     say(summary(profile, path))
     say("")
+    warnings = impact_warnings(profile)
+    for w in warnings:
+        say(w)
+    if warnings:
+        say("")
     for line in rule_lines(profile):
         say(line)
     say("")
