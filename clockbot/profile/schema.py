@@ -25,6 +25,9 @@ import yaml
 from pydantic_core import SchemaError, SchemaValidator, core_schema
 from pydantic_core import ValidationError as PydanticValidationError
 
+from ..secretshape import (  # the secret-shape rule has one home (standard library only); every name stays importable here
+    ECHO_RE, SLACK_HOOK, _CAMEL_WORD, _HEX_BLOB, _KEY_PREFIX, _MAX_RUN, _RUN, _SECRET_VALUES, _camel_name, _long_token,
+    _name_in_words, _name_word, _names_only, _pieces, echo, path_part, secret_rule)
 from .verbs import VERB_ORDER
 
 ID_RE = r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"          # service, action and source ids; no dot, so a reading splits cleanly
@@ -37,6 +40,9 @@ READING_ID_RE = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
 SERVICE_READINGS: tuple[str, ...] = (
     "up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at",
     "clockbot_restarts_1h",  # restarts Clockbot's own jobs made in the last hour: the ops API's own record, TRUSTED
+    # newest ReplicaSet of any kind, incl. a restartedAt-only one (k8s); the track's rollout hold-off reads it; never used
+    # by the rollback template. The platform's own record, TRUSTED like every built-in.
+    "rollout_at",
 )
 BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
 DISK_READING_RE = re.compile(r"disk\.((?:[A-Za-z]:[/\\]|/)\S*)\.used_ratio")  # use fullmatch; the path is absolute (`/..` or `C:/..`)
@@ -95,105 +101,6 @@ def range_message(name: str) -> str:
     if name == "ratio":
         return "`ratio` must be a number from 0 to 1 (0 itself is not allowed)"
     return f"`{name}` must be a whole number from {lo} to {hi}"
-
-
-# ---- secrets, and echoing a user's value -----------------------------------------------------------
-_SECRET_VALUES = [
-    (re.compile(r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
-    (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
-    (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
-    (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
-    (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
-    (re.compile(r"-----BEGIN"), "-----BEGIN"),
-]
-_RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
-# A maximal run of standard base64 (with `/` and `+`), as an AWS secret key is; a run that starts with `/` is a path.
-_MAX_RUN = re.compile(r"(?<![/.A-Za-z0-9+_-])[A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2}")
-_KEY_PREFIX = re.compile(r"([A-Za-z][A-Za-z0-9_.-]{0,31})=(?!=|$)")
-_HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
-SLACK_HOOK = "hooks.slack.com/services/"
-
-
-_CAMEL_WORD = re.compile(r"(?:[A-Z]?[a-z]+|[0-9]+)(?:[A-Z][a-z]+|[0-9]+)*")
-
-
-def _camel_name(part: str) -> bool:
-    """A name written in words: CamelCase or lower-case words and digits, joined by `-`, `_` or `.`. A base64 run
-    is not: it breaks the pattern (two capitals in a row, a digit between letters)."""
-    return bool(part) and all(w and _CAMEL_WORD.fullmatch(w) for w in re.split(r"[-_.]", part))
-
-
-def _names_only(run: str) -> bool:
-    """A run of `/`- or `=`-joined names (a cloud resource path, a key=value of words): no `+`, every part a name."""
-    return "+" not in run and all(_camel_name(p) for p in re.split(r"[/=]", run.strip("=")))
-
-
-def _name_word(w: str) -> bool:
-    """A single-case word (or digits) of under 20 characters that is not a hex blob."""
-    return 0 < len(w) < 20 and (w.islower() or w.isupper() or w.isdigit()) and not _HEX_BLOB.fullmatch(w)
-
-
-def _pieces(value: str):
-    """The parts of a value to look at for a long token: a URL's path and query pieces, with a `key=` prefix taken off
-    (a padding `=` inside a base64 run is not a key)."""
-    for piece in re.split(r"[/?&]", value):
-        m = _KEY_PREFIX.match(piece)
-        if m and not (len(m.group(1)) >= 16 and re.search(r"[0-9]", m.group(1))):
-            piece = piece[m.end():]
-        yield piece
-
-
-def _long_token(value: str) -> bool:
-    """A run of 32 or more base64/hex characters anywhere in the value, except a name: 2 or more `_`/`-` joined
-    words that are each a short single-case word."""
-    for m in _MAX_RUN.finditer(value):
-        if (re.search(r"[A-Z]", m.group()) and re.search(r"[a-z]", m.group()) and re.search(r"[0-9]", m.group())
-                and not _names_only(m.group())):
-            return True
-    for piece in _pieces(value):
-        for m in _RUN.finditer(piece):
-            run = m.group()
-            body = run.strip("=")
-            if len(run) < 32:
-                continue
-            if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
-                return True
-            if not (re.search(r"[0-9]", body) and re.search(r"[A-Za-z]", body)):
-                continue
-            if "=" in body and _names_only(body):
-                continue
-            words = re.split(r"[_-]", body)
-            if len(words) > 1 and all(_name_word(w) for w in words):
-                continue
-            return True
-    return False
-
-
-def path_part(part: object) -> str:
-    """A key or index as a reason may show it: as is when id-shaped and not secret-shaped, else `<key>`."""
-    t = str(part)
-    return t if ECHO_RE.fullmatch(t) and secret_rule(t) is None else "<key>"
-ECHO_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-
-
-def secret_rule(value: str) -> str | None:
-    """Why a value looks like a secret (contract section 8), or None."""
-    for rx, label in _SECRET_VALUES:
-        if rx.search(value):
-            return f"it starts like a `{label}` credential"
-    if SLACK_HOOK in value:
-        return "it is a Slack webhook URL, whose path is the secret"
-    if _long_token(value):
-        return "it holds 32 or more characters of base64 or hex"
-    return None
-
-
-def echo(value: object) -> str:
-    """A user's value as a reason may show it: in backticks when it is id-shaped and not secret-shaped, else
-    the words `this value`."""
-    if isinstance(value, str) and ECHO_RE.fullmatch(value) and secret_rule(value) is None:
-        return f"`{value}`"
-    return "this value"
 
 
 @dataclass(frozen=True)

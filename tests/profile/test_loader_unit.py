@@ -92,8 +92,9 @@ def test_exports_match_the_contract():
     import clockbot.profile as pkg
     seven = ("up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at")
     eight = seven + ("clockbot_restarts_1h",)  # L1: the ops API's own job record
-    assert pkg.SERVICE_READINGS == eight
-    assert BUILTIN_READINGS == eight + ("disk.<path>.used_ratio",)
+    nine = eight + ("rollout_at",)  # round 13: the platform's newest-rollout time, read by the track's hold-off
+    assert pkg.SERVICE_READINGS == nine
+    assert BUILTIN_READINGS == nine + ("disk.<path>.used_ratio",)
     assert callable(pkg.check_request)
 
 
