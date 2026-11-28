@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -98,6 +99,52 @@ def parse_log_line(raw: str) -> dict:
 
 def _num(v: Any) -> str:
     return "no data" if v is None else (f"{v:.4g}" if isinstance(v, float) else str(v))
+
+
+# File names in the log folders are written by the managed service: data, never text the model may read as an
+# instruction. Only this character set passes (anything else becomes "?", as `ls -q` shows it), long names are
+# cut, and a name whose words read like an instruction is withheld (its size and a hash prefix stay).
+NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+NAME_MAX = 64
+NAME_KEEP = 40
+LARGEST_FILES = 5  # per log folder, as `du` would show them first on a full disk
+
+
+def safe_name(raw: Any) -> str:
+    raw = str(raw)
+    from .brain import instruction_like  # one definition of "reads like an instruction" (brain imports us)
+    if instruction_like(re.sub(r"[^A-Za-z0-9]+", " ", raw)):
+        digest = hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:12]
+        return f"[name withheld: reads like an instruction, sha256 {digest}]"
+    clean = NAME_UNSAFE.sub("?", raw)
+    if len(clean) > NAME_MAX:
+        clean = f"{clean[:NAME_KEEP]}...({len(raw)} chars)"
+    return clean
+
+
+def _size(v: Any) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _largest_files(files: Any, volume: Any) -> str:
+    """The largest files of one folder with their sizes, then how many more and their total."""
+    rows = [(safe_name(f.get("name")), _size(f.get("bytes"))) for f in (files if isinstance(files, list) else [])
+            if isinstance(f, dict)]
+    if not rows:
+        return "no files"
+    rows.sort(key=lambda r: (r[1] is None, -(r[1] or 0), r[0]))
+    vol = _size(volume)
+    shown = []
+    for name, n in rows[:LARGEST_FILES]:
+        if n is None:
+            shown.append(f"{name} size unknown")
+            continue
+        share = f" ({round(100 * n / vol)}% of the volume)" if vol and n / vol >= 0.01 else ""
+        shown.append(f"{name} {n} B{share}")
+    rest = rows[LARGEST_FILES:]
+    if rest:
+        shown.append(f"and {len(rest)} more files ({sum(n or 0 for _, n in rest)} B)")
+    return ", ".join(shown)
 
 
 async def collect(ops: OpsClient, alert: dict, runbook: Any, now: float, into: Bundle | None = None) -> Bundle:
@@ -195,9 +242,15 @@ def render(name: str, data: Any) -> str:
             f"#{e.get('id')} {e.get('kind')} by {e.get('actor')} {e.get('from_color', e.get('name', ''))}->{e.get('to_color', e.get('new', ''))} at {e.get('ts')}"
             for e in es) or "no entries")
     if name == "disk":
-        folders = data.get("folders", {})
-        rotated = {k: sum(1 for f in v if f["name"] != "app.log") for k, v in folders.items()}
-        return f"log volume {_num(data.get('used_ratio'))} used of {data.get('size_bytes')} bytes; rotated files {json.dumps(rotated, sort_keys=True)}"
+        folders = data.get("folders") or {}
+        # Rotated is the ops API's own flag (the files compress_logs checks for), so the two never disagree.
+        rotated = {safe_name(k): sum(1 for f in v or [] if isinstance(f, dict) and f.get("rotated") is True)
+                   for k, v in folders.items()}
+        parts = [f"log volume {_num(data.get('used_ratio'))} used of {data.get('size_bytes')} bytes",
+                 f"rotated files (app.log.<n>, what compress_logs can compress) {json.dumps(rotated, sort_keys=True)}"]
+        parts += [f"largest files in {safe_name(k)}: {_largest_files(folders[k], data.get('size_bytes'))}"
+                  for k in sorted(folders, key=str)]
+        return "; ".join(parts)
     if name == "oplog":
         es = [e for e in data.get("entries", []) if e.get("kind") in ("job_started", "job_finished", "refused")]
         return "ops in the last hour: " + ("; ".join(f"{e.get('kind')} {e.get('op')} {json.dumps(e.get('params', {}), sort_keys=True)} at {e.get('ts')}" for e in es[-12:]) or "none")
