@@ -1,0 +1,118 @@
+"""The shape of a secret in a user's value (contract section 8), and how a value may be shown in a reason.
+
+One home for the rule: the loader (`clockbot.profile.schema`) and `clockbot init` both use it from here. This module
+imports the standard library only (`re`), so a caller that must not pull in pydantic or yaml can import it alone.
+"""
+from __future__ import annotations
+
+import re
+
+# ---- secrets, and echoing a user's value -----------------------------------------------------------
+_SECRET_VALUES = [
+    (re.compile(r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
+    (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
+    (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
+    (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
+    (re.compile(r"-----BEGIN"), "-----BEGIN"),
+]
+_RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
+# A maximal run of standard base64 (with `/` and `+`), as an AWS secret key is; a run that starts with `/` is a path.
+_MAX_RUN = re.compile(r"(?<![/.A-Za-z0-9+_-])[A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2}")
+_KEY_PREFIX = re.compile(r"([A-Za-z][A-Za-z0-9_.-]{0,31})=(?!=|$)")
+_HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
+SLACK_HOOK = "hooks.slack.com/services/"
+
+
+_CAMEL_WORD = re.compile(r"(?:[A-Z]?[a-z]+|[0-9]+)(?:[A-Z][a-z]+|[0-9]+)*")
+
+
+def _camel_name(part: str) -> bool:
+    """A name written in words: CamelCase or lower-case words and digits, joined by `-`, `_` or `.`. A base64 run
+    is not: it breaks the pattern (two capitals in a row, a digit between letters)."""
+    return bool(part) and all(w and _CAMEL_WORD.fullmatch(w) for w in re.split(r"[-_.]", part))
+
+
+def _names_only(run: str) -> bool:
+    """A run of `/`- or `=`-joined names (a cloud resource path, a key=value of words): no `+`, every part a name."""
+    return "+" not in run and all(_camel_name(p) for p in re.split(r"[/=]", run.strip("=")))
+
+
+def _name_word(w: str) -> bool:
+    """A single-case word (or digits) of under 20 characters that is not a hex blob."""
+    return 0 < len(w) < 20 and (w.islower() or w.isupper() or w.isdigit()) and not _HEX_BLOB.fullmatch(w)
+
+
+def _pieces(value: str):
+    """The parts of a value to look at for a long token: a URL's path and query pieces, with a `key=` prefix taken off
+    (a padding `=` inside a base64 run is not a key)."""
+    for piece in re.split(r"[/?&]", value):
+        m = _KEY_PREFIX.match(piece)
+        if m and not (len(m.group(1)) >= 16 and re.search(r"[0-9]", m.group(1))):
+            piece = piece[m.end():]
+        yield piece
+
+
+def _long_token(value: str) -> bool:
+    """A run of 32 or more base64/hex characters anywhere in the value, except a name: 2 or more `_`/`-` joined
+    words that are each a short single-case word."""
+    for m in _MAX_RUN.finditer(value):
+        if (re.search(r"[A-Z]", m.group()) and re.search(r"[a-z]", m.group()) and re.search(r"[0-9]", m.group())
+                and not _names_only(m.group())):
+            return True
+    for piece in _pieces(value):
+        for m in _RUN.finditer(piece):
+            run = m.group()
+            body = run.strip("=")
+            if len(run) < 32:
+                continue
+            if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
+                return True
+            if not (re.search(r"[0-9]", body) and re.search(r"[A-Za-z]", body)):
+                continue
+            if "=" in body and _names_only(body):
+                continue
+            if _name_in_words(re.split(r"[_-]", body)):
+                continue
+            return True
+    return False
+
+
+def _name_in_words(words: list[str]) -> bool:
+    """2 or more words that are each a short single-case word make a name. A word that looks like hex (`db01`, a git
+    short sha `7f3a9c2`) still counts as a name word when it is at most 8 characters, the hex-looking words (hex
+    blobs and all-digit words) are fewer than half of the words, and some word of 3 or more characters holds a letter
+    g-z (z1b). A UUID, `deploy-<uuid>` and a run of hex groups fail that."""
+    if len(words) < 2 or not all(_name_word(w) or (_HEX_BLOB.fullmatch(w) and len(w) <= 8) for w in words):
+        return False
+    if not any(_HEX_BLOB.fullmatch(w) for w in words):
+        return True
+    hexish = sum(1 for w in words if _HEX_BLOB.fullmatch(w) or w.isdigit())
+    return hexish * 2 < len(words) and any(len(w) >= 3 and re.search(r"[g-zG-Z]", w) for w in words)
+
+
+def path_part(part: object) -> str:
+    """A key or index as a reason may show it: as is when id-shaped and not secret-shaped, else `<key>`."""
+    t = str(part)
+    return t if ECHO_RE.fullmatch(t) and secret_rule(t) is None else "<key>"
+ECHO_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+
+
+def secret_rule(value: str) -> str | None:
+    """Why a value looks like a secret (contract section 8), or None."""
+    for rx, label in _SECRET_VALUES:
+        if rx.search(value):
+            return f"it starts like a `{label}` credential"
+    if SLACK_HOOK in value:
+        return "it is a Slack webhook URL, whose path is the secret"
+    if _long_token(value):
+        return "it holds 32 or more characters of base64 or hex"
+    return None
+
+
+def echo(value: object) -> str:
+    """A user's value as a reason may show it: in backticks when it is id-shaped and not secret-shaped, else
+    the words `this value`."""
+    if isinstance(value, str) and ECHO_RE.fullmatch(value) and secret_rule(value) is None:
+        return f"`{value}`"
+    return "this value"
