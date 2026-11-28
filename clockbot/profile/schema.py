@@ -627,9 +627,14 @@ def text_runner_before(argv: list[str], i: int) -> str | None:
     return None
 
 
-_OPTION_VALUES = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U"}, "doas": {"-u", "-C"},
-                  "env": {"-u", "-C", "-S"}, "nice": {"-n"}, "ionice": {"-c", "-n", "-p"}, "timeout": {"-k", "-s"},
-                  "runuser": {"-u", "-g"}, "chroot": {"--userspec"}}
+_OPTION_VALUES = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-r", "-t", "-U", "--user", "--group", "--host", "--prompt",
+             "--chdir", "--chroot", "--role", "--type", "--other-user", "--close-from"},
+    "doas": {"-u", "-C", "--user"}, "env": {"-u", "-C", "-S", "--unset", "--chdir", "--split-string"},
+    "nice": {"-n", "--adjustment"}, "ionice": {"-c", "-n", "-p", "--class", "--classdata", "--pid"},
+    "timeout": {"-k", "-s", "--kill-after", "--signal"}, "runuser": {"-u", "-g", "-G", "-l", "--user", "--group", "--chdir"},
+    "chroot": {"--userspec", "--groups"}, "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+}
 
 
 def program_positions(argv: list[str]) -> set[int]:
@@ -641,14 +646,21 @@ def program_positions(argv: list[str]) -> set[int]:
         if base not in RUNNERS:
             continue
         k = j + 1
+        unknown = False  # an option this table does not know may take the next element as its value
         while k < len(argv):
             x = argv[k]
             if x.startswith("-"):
-                k += 2 if x in _OPTION_VALUES.get(base, ()) else 1
+                if x in _OPTION_VALUES.get(base, ()):
+                    k += 2
+                else:
+                    unknown = unknown or "=" not in x
+                    k += 1
             elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", x) or re.fullmatch(r"[0-9]+(\.[0-9]+)?[smhd]?", x):
                 k += 1
             else:
                 pos.add(k)
+                if unknown and k + 1 < len(argv) and not argv[k + 1].startswith("-"):
+                    pos.add(k + 1)  # that element may have been a value, so the next one may be the program
                 break
     return pos
 

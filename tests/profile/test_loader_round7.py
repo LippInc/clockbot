@@ -5,7 +5,7 @@ import pytest
 
 from clockbot.profile import load
 from tests.profile.test_loader_round5 import probe, svcs, dk
-from tests.profile.test_loader_unit import named, refused, write
+from tests.profile.test_loader_unit import named, plus, refused, run_line, write
 
 
 def total_message(tmp_path, extra: str):
@@ -236,3 +236,24 @@ def test_every_reserved_name_is_unique_and_id_shaped():
     import re
     assert len(set(RESERVED_CHECK_NAMES)) == len(RESERVED_CHECK_NAMES) and set(NEW_RESERVED) <= set(RESERVED_CHECK_NAMES)
     assert all(re.fullmatch(r"[a-z][a-z0-9_]*", n) for n in RESERVED_CHECK_NAMES)
+
+
+# ==== P6: an unknown option value must not hide cmd from the program rule ===========================================================
+@pytest.mark.parametrize("argv", [
+    ["/usr/bin/stdbuf", "-o", "L", "cmd", "/c", "dir"], ["/usr/bin/stdbuf", "-i", "0", "-e", "L", "cmd", "/c", "x"],
+    ["/usr/bin/sudo", "--user", "root", "cmd", "/c", "dir"], ["/usr/bin/doas", "--user", "root", "pwsh", "-Command", "x"],
+    ["/usr/bin/sudo", "--group", "wheel", "cmd", "/c", "x"], ["/usr/bin/runuser", "--chdir", "/srv", "cmd", "/c", "x"],
+    ["/usr/bin/sudo", "--made-up-option", "value", "cmd", "/c", "x"], ["/usr/bin/sudo", "-X", "value", "powershell", "-enc", "x"],
+    ["/usr/bin/sudo", "--user=root", "cmd", "/c", "x"], ["/usr/bin/stdbuf", "-oL", "cmd", "/c", "x"],
+])
+def test_an_option_value_does_not_hide_cmd_or_pwsh(tmp_path, argv):
+    reasons = refused(tmp_path, plus(run_line(argv, name="x")))
+    assert any(r.path == "actions.x.argv" for r in reasons), [str(r) for r in reasons]
+
+
+@pytest.mark.parametrize("argv", [
+    ["/usr/bin/sudo", "-E", "/usr/bin/apt-get", "install", "pwsh"], ["/usr/bin/stdbuf", "-o", "L", "/opt/app/tool", "cmd"],
+    ["/usr/bin/sudo", "--user", "root", "/usr/bin/apt-get", "install", "-y", "pwsh"],
+])
+def test_an_ordinary_runner_line_that_only_names_cmd_still_loads(tmp_path, argv):
+    assert load(write(tmp_path, plus(run_line(argv, name="x")))).actions["x"].argv == tuple(argv)
