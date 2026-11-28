@@ -1,0 +1,63 @@
+[
+  {
+    "event": {
+      "id": "evt-d0000000000a",
+      "timestamp": "2026-11-28T12:02:00Z",
+      "serviceId": "srv-d0cjkelq67qs70c2pugg",
+      "type": "server_available",
+      "details": {}
+    },
+    "cursor": "c-evt-d0000000000a"
+  },
+  {
+    "event": {
+      "id": "evt-d0000000000b",
+      "timestamp": "2026-11-28T12:01:00Z",
+      "serviceId": "srv-d0cjkelq67qs70c2pugg",
+      "type": "server_restarted",
+      "details": {
+        "triggeredByUser": null
+      }
+    },
+    "cursor": "c-evt-d0000000000b"
+  },
+  {
+    "event": {
+      "id": "evt-d0000000000c",
+      "timestamp": "2026-11-28T11:58:00Z",
+      "serviceId": "srv-d0cjkelq67qs70c2pugg",
+      "type": "server_failed",
+      "details": {
+        "instanceID": "srv-d0cjkelq67qs70c2pugg-abcde",
+        "reason": {
+          "oomKilled": {}
+        }
+      }
+    },
+    "cursor": "c-evt-d0000000000c"
+  },
+  {
+    "event": {
+      "id": "evt-d0000000000d",
+      "timestamp": "2026-11-28T11:40:00Z",
+      "serviceId": "srv-d0cjkelq67qs70c2pugg",
+      "type": "server_restarted",
+      "details": {
+        "triggeredByUser": null
+      }
+    },
+    "cursor": "c-evt-d0000000000d"
+  },
+  {
+    "event": {
+      "id": "evt-d0000000000e",
+      "timestamp": "2026-11-28T11:50:00Z",
+      "serviceId": "srv-d0cjkelq67qs70c2pugg",
+      "type": "deploy_ended",
+      "details": {
+        "deployId": "dep-d0live000003"
+      }
+    },
+    "cursor": "c-evt-d0000000000e"
+  }
+]
