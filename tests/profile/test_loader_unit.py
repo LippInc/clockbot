@@ -1531,3 +1531,101 @@ def test_a_many_service_app_with_no_service_pages_only(tmp_path):
     p = load(write(tmp_path, plus("runbooks:", "  HighErrorRate: [restart_web]")))
     assert p.runbook_for("HighErrorRate", None) == []
     assert p.runbook_for("HighErrorRate", "web") == ["restart_web"]
+
+
+# ---- (k) headers_env ---------------------------------------------------------------------------------------
+def http_line(http: str, name: str = "m", extra: str = "") -> str:
+    return f"  {name}: {{verb: set_switch, targets: [web], http: {http}, when: {WHEN_DB_DOWN}{extra}}}"
+
+
+def test_headers_env_loads_names_only(tmp_path):
+    h = http_line('{method: PATCH, url: "http://web/x", headers_env: {Authorization: VERCEL_TOKEN, X-Api-Key: MY_KEY}, body: {a: 1}}')
+    a = load(write(tmp_path, plus(h))).actions["m"]
+    assert dict(a.http.headers_env) == {"Authorization": "VERCEL_TOKEN", "X-Api-Key": "MY_KEY"}
+
+
+@pytest.mark.parametrize("headers,path,fragments", [
+    ("{Authorization: 'Bearer abc'}", "actions.m.http.headers_env.Authorization", ("NAME of an environment variable",)),
+    ("{Authorization: vercel_token}", "actions.m.http.headers_env.Authorization", ("NAME of an environment variable",)),
+    ("{'Bad Name': TOKEN_X}", "actions.m.http.headers_env", ("header name",)),
+    ("{'X:Y': TOKEN_X}", "actions.m.http.headers_env", ("header name",)),
+    ("{" + ", ".join(f"H{i}: TOKEN_{i}X" for i in range(9)) + "}", "actions.m.http.headers_env", ("at most 8",)),
+    ("[Authorization]", "actions.m.http.headers_env", ("NAME of an environment variable",)),
+    ("Authorization", "actions.m.http.headers_env", ("NAME of an environment variable",)),
+])
+def test_a_bad_headers_env_fails_the_load(tmp_path, headers, path, fragments):
+    h = http_line('{method: POST, url: "http://web/x", headers_env: ' + headers + "}")
+    named(refused(tmp_path, plus(h)), path, *fragments)
+
+
+# ---- (l) no token in a body key; the one token rule is exported ----------------------------------------------
+def test_a_param_token_in_a_body_key_fails_the_load(tmp_path):
+    h = flag_action(body='{"{flag}": true, ok: "{value}"}')
+    r = named(refused(tmp_path, plus(h)), "actions.set_flag.http.body.<key>", "set_flag:", "body key", "`{name}`", line=8)
+    assert "flag" not in r.message.replace("set_flag", "")
+    assert load(write(tmp_path, plus(flag_action())))
+
+
+def test_param_token_re_is_exported_and_is_the_whole_token_rule():
+    from clockbot.profile import PARAM_TOKEN_RE
+    assert PARAM_TOKEN_RE.fullmatch("{flag}") and PARAM_TOKEN_RE.fullmatch("{a-b_1}")
+    assert not PARAM_TOKEN_RE.fullmatch("{1}") and not PARAM_TOKEN_RE.fullmatch("{.Names}") and not PARAM_TOKEN_RE.fullmatch("{ }")
+    assert PARAM_TOKEN_RE.findall("x{a}y{b}") == ["a", "b"]
+
+
+# ---- (n) full matches --------------------------------------------------------------------------------------
+@pytest.mark.parametrize("budget", ['"2/h\\n"', '"2/day\\n"'])
+def test_a_budget_with_a_trailing_newline_is_refused(tmp_path, budget):
+    named(refused(tmp_path, plus(f"  x: {{verb: restart, targets: [web], budget: {budget}}}")), "actions.x.budget", "n from 1 to 100")
+
+
+@pytest.mark.parametrize("reading", ['"disk./v.used_ratio\\n"', "disk.relative.used_ratio", "disk..used_ratio", "disk.v/x.used_ratio"])
+def test_a_disk_reading_is_a_full_match_with_an_absolute_path(tmp_path, reading):
+    reasons = refused(tmp_path, plus("impact:", f'  - {{reading: {reading}, op: ">", value: 1}}'))
+    named(reasons, "impact.0.reading", "which is not a reading")
+
+
+@pytest.mark.parametrize("reading", ["disk./.used_ratio", "disk./var/log.used_ratio", "disk./mnt/data-1.used_ratio"])
+def test_an_absolute_disk_reading_still_loads(tmp_path, reading):
+    assert load(write(tmp_path, plus("impact:", f'  - {{reading: {reading}, op: ">", value: 1}}'))).impact[0].reading == reading
+
+
+# ---- (r) the quote hint reaches enum and params_one_of ----------------------------------------------------------
+@pytest.mark.parametrize("params,path", [
+    ("{mode: {enum: [NO, SE]}}", "actions.x.params.mode.enum.0"),
+    ("{mode: {enum: [1, 2]}}", "actions.x.params.mode.enum.0"),
+    ("{mode: {enum: [on, off]}}", "actions.x.params.mode.enum.0"),
+])
+def test_the_quote_hint_reaches_enum_values(tmp_path, params, path):
+    text = plus(f'  x: {{verb: set_switch, targets: [web], http: {{method: POST, url: "http://w/x", body: {{a: "{{mode}}"}}}}, when: {WHEN_DB_DOWN}, params: {params}}}')
+    r = named(refused(tmp_path, text), path)
+    assert "quote" in r.message and "string" in r.message
+
+
+def test_the_quote_hint_reaches_params_one_of(tmp_path):
+    text = plus(flag_action(extra=", params_one_of: [{flag: a, value: 1}]"))
+    r = named(refused(tmp_path, text), "actions.set_flag.params_one_of.0.value")
+    assert "quote" in r.message
+
+
+# ---- (w) timeout_s -------------------------------------------------------------------------------------------
+def test_timeout_s_defaults_to_60_and_takes_1_to_600(tmp_path):
+    p = load(write(tmp_path, plus(http_line('{method: POST, url: "http://web/x"}'),
+                                  http_line('{method: POST, url: "http://web/x"}', "n", ", timeout_s: 600"))))
+    assert p.actions["m"].timeout_s == 60 and p.actions["n"].timeout_s == 600
+
+
+@pytest.mark.parametrize("value", ["0", "601", "-1", "'5'", "1.5", "true"])
+def test_timeout_s_out_of_range_says_from_1_to_600(tmp_path, value):
+    text = plus(http_line('{method: POST, url: "http://web/x"}', "m", f", timeout_s: {value}"))
+    named(refused(tmp_path, text), "actions.m.timeout_s", "from 1 to 600")
+
+
+def test_timeout_s_belongs_to_set_switch_and_run_action_only(tmp_path):
+    named(refused(tmp_path, plus("  x: {verb: restart, targets: [web], timeout_s: 30}")), "actions.x.timeout_s", "not allowed on verb restart")
+
+
+# ---- the version must be the int 1 (extra review lead) --------------------------------------------------------
+@pytest.mark.parametrize("v", ["1.0", "true", "'1'", "2"])
+def test_version_must_be_exactly_the_int_1(tmp_path, v):
+    named(refused(tmp_path, GOOD.replace("version: 1", f"version: {v}")), "version", "version must be 1")

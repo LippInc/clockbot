@@ -218,6 +218,12 @@ def _scan_secrets(data: Any, ctx: _Ctx) -> None:
                     ctx.add(p, f"{_owner(p)}a key looks like a secret ({key_rule}); a secret goes in an "
                                "environment variable, named by a key ending _env")
                     continue
+                if k == "headers_env" and isinstance(v, dict):
+                    for hk, hv in v.items():
+                        if not (isinstance(hv, str) and re.fullmatch(ENV_RE, hv)):
+                            ctx.add(p + (hk,), f"{_owner(p)}the value of header `{path_part(hk)}` must hold the NAME of an "
+                                               "environment variable (capital letters, digits and _), never a value")
+                    continue
                 if k.endswith("_env"):
                     if not (isinstance(v, str) and re.fullmatch(ENV_RE, v)):
                         ctx.add(p, f"{_owner(p)}`{path_part(k)}` must hold the NAME of an environment variable "
@@ -278,8 +284,9 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             msg = f"`{field}` {echo(err.get('input'))} is not known. {err['msg']}"
         elif field in RANGES:
             msg = range_message(field)
-        elif t == "string_type" and any(x in _STATUS_LISTS for x in loc):
-            msg = "Input should be text: put quotes around numbers and true/false (like '0' or 'true')"
+        elif t == "string_type" and any(x in _STATUS_LISTS + ("enum", "params_one_of") for x in loc):
+            msg = ("Input should be a valid string: put quotes around numbers and true/false (YAML reads NO, off "
+                   "and 0 as not text), like '0' or 'NO'")
         else:
             msg = err["msg"]
         p = base + tuple(int(x) if x.isdigit() else x for x in loc)
@@ -409,6 +416,16 @@ def _body_strings(node: Any, path: tuple):
             yield from _body_strings(v, path + (i,))
 
 
+def _body_keys(node: Any, path: tuple):
+    if isinstance(node, dict):
+        for k, v in node.items():
+            yield path + (k,)
+            yield from _body_keys(v, path + (k,))
+    elif isinstance(node, list):
+        for i, v in enumerate(node):
+            yield from _body_keys(v, path + (i,))
+
+
 def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[str], readings: dict[str, Reading],
                  failed_readings: set[str], raw_readings: dict,
                  actions: dict[str, Action], failed_actions: set[str], partials: Partials, impact: list[Condition],
@@ -427,7 +444,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         svc, _, tail = name.partition(".")
         if svc in known_services and tail in SERVICE_READINGS:
             return TRUSTED, "built-in"
-        if DISK_READING_RE.match(name):
+        if DISK_READING_RE.fullmatch(name):
             return TRUSTED, "host"
         return None
 
@@ -583,6 +600,11 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                 for path, text in _body_strings(act.http.body, ("actions", aid, "http", "body")):
                     for msg in _token_reasons(aid, "an http body value", text, declared):
                         ctx.add(path, msg)
+                for key_path in _body_keys(act.http.body, ("actions", aid, "http", "body")):
+                    key = key_path[-1]
+                    if _TOKEN.search(key):
+                        ctx.add(key_path, f"{aid}: an http body key holds a `{{name}}` token; a param may be used in "
+                                          "body values and argv, never in a key")
                 url = act.http.url or ""
                 if _TOKEN.search(url):
                     ctx.add(("actions", aid, "http", "url"),
@@ -641,7 +663,7 @@ def load(path: str | Path) -> Profile:
     # version
     if "version" not in raw:
         ctx.add((), "missing required key `version` (this loader reads `version: 1`)")
-    elif raw["version"] != 1 or isinstance(raw["version"], bool):
+    elif type(raw["version"]) is not int or raw["version"] != 1:
         ctx.add(("version",), "version must be 1 (the only schema this loader reads)")
 
     app = _build(ctx, App, raw["app"], ("app",)) if "app" in raw else None

@@ -58,7 +58,7 @@ VERBS: dict[str, Verb] = {
     "set_switch": Verb(
         "set_switch", None,
         one_of=(("http", "argv"),),
-        allowed=("http", "argv", "when", "undo", "reversible", "irreversible"),
+        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s"),
         ceiling=CEILING_ACTION_WORDS, needs_when=True,
     ),
     "compress_logs": Verb(
@@ -69,7 +69,7 @@ VERBS: dict[str, Verb] = {
     "run_action": Verb(
         "run_action", None,
         one_of=(("http", "argv"),),
-        allowed=("http", "argv", "when", "undo", "reversible", "irreversible"),
+        allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s"),
         ceiling=CEILING_ACTION_WORDS, needs_when=True,
     ),
     "page": Verb("page", None, ceiling=CEILING_AUTO, needs_targets=False),

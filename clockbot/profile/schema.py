@@ -29,7 +29,7 @@ SERVICE_READINGS: tuple[str, ...] = (
     "up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at",
 )
 BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
-DISK_READING_RE = re.compile(r"^disk\.(\S+)\.used_ratio$")
+DISK_READING_RE = re.compile(r"disk\.(/\S*)\.used_ratio")  # use fullmatch; the path is absolute
 
 TRUSTED = "TRUSTED"
 UNTRUSTED = "UNTRUSTED"
@@ -46,7 +46,7 @@ LOG_SOURCES = ("docker", "systemd", "none")
 RANGES: dict[str, tuple[int, int]] = {
     "hold_s": (0, 600), "for_s": (0, 3600), "port": (1, 65535), "ratio": (0, 1),
     "min_replicas": (0, 10000), "max_replicas": (1, 10000), "max_len": (1, 200),
-    "resolve_after_s": (60, 86400), "max_skew_s": (1, 3600),
+    "resolve_after_s": (60, 86400), "max_skew_s": (1, 3600), "timeout_s": (1, 600),
 }
 
 
@@ -335,6 +335,16 @@ class Http(BaseModel):
     url: str | None = None
     url_env: str | None = None
     body: dict[str, Any] | None = None
+    headers_env: dict[str, str] = Field(default_factory=dict)  # header name -> NAME of the env var holding its value
+
+    @field_validator("headers_env")
+    @classmethod
+    def _headers(cls, v):
+        if len(v) > 8:
+            raise ValueError("`headers_env` takes at most 8 headers")
+        for name in v:
+            _header_name(name)
+        return v
 
     @field_validator("url")
     @classmethod
@@ -388,7 +398,7 @@ def shell_command_flag(argv: list[str]) -> tuple[str, str] | None:
 
 
 _SHELL_META = (";", "$(", "${", "`", "&&", "||", "|", "\n", "\r")
-BUDGET_RE = re.compile(r"^([0-9]{1,3})/(h|day)$")
+BUDGET_RE = re.compile(r"([0-9]{1,3})/(h|day)")
 
 
 def _engine(pattern: str) -> SchemaValidator:
@@ -504,6 +514,7 @@ class Action(BaseModel):
     ratio: float | None = Field(None, gt=0, le=1)
     min_replicas: int | None = Field(None, **_ge_le("min_replicas"))
     max_replicas: int | None = Field(None, **_ge_le("max_replicas"))
+    timeout_s: int = Field(60, **_ge_le("timeout_s"))  # the action runner's limit for a set_switch or run_action
     params: dict[Id, Param] = Field(default_factory=dict)
     params_one_of: list[dict[str, str]] = Field(default_factory=list)  # [] = any combination of the declared params
 
@@ -512,7 +523,7 @@ class Action(BaseModel):
     def _budget(cls, v):
         if v is None:
             return v
-        m = BUDGET_RE.match(v) if isinstance(v, str) else None
+        m = BUDGET_RE.fullmatch(v) if isinstance(v, str) else None
         if not (m and 1 <= int(m.group(1)) <= 100):
             raise ValueError('budget must be a string like "<n>/h" or "<n>/day", n from 1 to 100')
         return v
