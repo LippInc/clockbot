@@ -187,3 +187,27 @@ async def test_a_signed_body_seen_twice_is_answered_200_and_changes_nothing(make
     again = await rig.client.post("/v1/alerts/in/hook", content=raw, headers=h)
     assert first.status_code == 200 and first.json()["changed"] == 1, first.text
     assert again.status_code == 200 and again.json().get("replayed") is True
+
+
+# ---- F6: the alert book's public, validated resolve_after setter; a reload uses it ---------------------
+async def test_f6_reload_sets_each_sources_expiry_through_the_books_validated_setter(make):
+    from clockbot.alerts.book import AlertBook
+    am = lambda secs: AM.replace("}", f", resolve_after_s: {secs}}}")  # noqa: E731
+    rig = make(profile_text(RESTART, sources=am(600)))
+    await rig.alert("Down", "web")
+    rig.path.write_text(profile_text(RESTART, sources=am(120)), encoding="utf-8", newline="\n")
+    r = await rig.client.post("/v1/reload", headers={"X-Approval-Token": "approve-test-token"})
+    assert r.status_code == 200, r.text
+    assert (await rig.client.get("/v1/alerts", headers=AGENT)).json()["firing"], "the alert stayed in the book"
+    rig.clock.t += 200  # past the new 120 s, inside the old 600 s: the alert already in the book follows the file
+    assert (await rig.client.get("/v1/alerts", headers=AGENT)).json()["firing"] == []
+    book = AlertBook({"am": 600})
+    for bad in ({"am": 0}, {"am": -5}, {"am": float("nan")}, {"am": float("inf")}, {"am": True}, {"am": "600"},
+                {"": 600}, {7: 600}):
+        with pytest.raises(ValueError):
+            book.set_resolve_after(bad)
+    with pytest.raises(TypeError):
+        book.set_resolve_after([("am", 600)])
+    assert book._deadline({"alert": type("A", (), {"source": "am"})()}) == 600.0, "a refused value changes nothing"
+    book.set_resolve_after({"am": 120})
+    assert book._deadline({"alert": type("A", (), {"source": "am"})()}) == 120.0

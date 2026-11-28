@@ -4,6 +4,7 @@ All time comes in through the `now` arguments — the book never reads a clock.
 """
 from __future__ import annotations
 
+import math
 from typing import Iterable, Mapping
 
 from .record import Alert
@@ -17,9 +18,26 @@ class AlertBook:
 
     def __init__(self, resolve_after: Mapping[str, float] | None = None):
         """`resolve_after` maps a source id to its resolve_after_s; unnamed sources use the
-        default. The loader bounds the value (60-86400), not this class."""
-        self._resolve_after = dict(resolve_after or {})
+        default. The loader bounds the value (60-86400); this class only refuses what is not a
+        source id and a finite positive number of seconds (`set_resolve_after`)."""
+        self._resolve_after: dict[str, float] = {}
+        self.set_resolve_after(resolve_after or {})
         self._by_key: dict[str, dict] = {}
+
+    def set_resolve_after(self, resolve_after: Mapping[str, float]) -> None:
+        """Replace the per-source resolve_after_s (a reload does this: the book and its alerts stay,
+        each source's expiry follows the new file). Every key must be a non-empty source id and
+        every value a finite number of seconds above 0; anything else raises and changes nothing."""
+        if not isinstance(resolve_after, Mapping):
+            raise TypeError(f"resolve_after must map source ids to seconds, not {type(resolve_after).__name__}")
+        checked: dict[str, float] = {}
+        for sid, secs in resolve_after.items():
+            if not isinstance(sid, str) or not sid:
+                raise ValueError(f"resolve_after: a source id must be a non-empty string, not {sid!r}")
+            if isinstance(secs, bool) or not isinstance(secs, (int, float)) or not math.isfinite(secs) or secs <= 0:
+                raise ValueError(f"resolve_after: {sid} needs a finite number of seconds above 0, not {secs!r}")
+            checked[sid] = float(secs)
+        self._resolve_after = checked
 
     def ingest(self, alerts: Iterable[Alert], now: float) -> list[Alert]:
         """Keep what the sender sent; return the alerts whose status changed (a first sighting

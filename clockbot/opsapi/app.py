@@ -1007,7 +1007,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             previous = cur["profile"].sha256
             cur.update(profile=profile, registry=registry, secrets=_source_secrets(profile))
             alerts.expire_after_s = reg.alert_expiry_s(profile)
-            book._resolve_after = _resolve_after(profile)  # the book (and its alerts) stays; each source's expiry follows the file
+            book.set_resolve_after(_resolve_after(profile))  # the book (and its alerts) stays; each source's expiry follows the file
             seam()
             log.append("config_loaded", sha256=profile.sha256, previous_sha256=previous,
                        mode_table=profile.mode_table(), why="reload", name=cur["path"].name)
