@@ -52,6 +52,7 @@ class FakeRender:
         self.events = load("render-events.json")
         self.memory = load("render-memory.json")
         self.limit = load("render-memory-limit.json")
+        self.instances = load("render-instances.json")
         self.calls: list[tuple[str, str, dict]] = []
         self.queue: dict[tuple[str, str], list[httpx.Response]] = {}
         self.dynamic: dict[tuple[str, str], object] = {}
@@ -87,6 +88,8 @@ class FakeRender:
             return httpx.Response(404, json={"message": "nope"})
         if m == "GET" and path == f"/services/{SID}/events":
             return httpx.Response(200, json=self.events)
+        if m == "GET" and path == f"/services/{SID}/instances":
+            return httpx.Response(200, json=self.instances)
         if m == "GET" and path == "/metrics/memory":
             return httpx.Response(200, json=self.memory)
         if m == "GET" and path == "/metrics/memory-limit":
@@ -178,7 +181,7 @@ async def test_state_every_key():
         "running": 1,
         "starts_10m": 2,                        # server_restarted 12:01 + server_failed 11:58; 11:40 is outside
         "memory_ratio": pytest.approx(0.5),     # 256 MB of 512 MB, newest point
-        "last_change_at": pytest.approx(NOW - 180),   # server_available 12:02 is the newest change
+        "last_change_at": pytest.approx(NOW - 240),   # server_restarted 12:01 is the newest change
         "release_id": LIVE,
         "release_at": pytest.approx(NOW - 900),       # live deploy finished 11:50
         "previous_release_id": PREV,
@@ -301,23 +304,24 @@ async def test_steps_refuse_an_undeclared_target_before_any_call():
 
 # ---- restart -----------------------------------------------------------------------------------------
 
-def make_available_after(fake: FakeRender, delay_s: float):
-    """Events: a new server_available shows `delay_s` after the restart call."""
+def make_available_after(fake: FakeRender, delay_s: float, ready=True):
+    """Instances: a new one shows `delay_s` after the restart call (ready, or not yet ready)."""
     t0 = {}
 
-    def events(request):
-        rows = list(fake.events)
-        if "t" in t0 and fake.clock.now() >= t0["t"] + delay_s:
-            rows.insert(0, {"event": {"id": "evt-d0new0000001", "timestamp": "2026-11-28T12:05:30Z",
-                                      "serviceId": SID, "type": "server_available", "details": {}},
-                            "cursor": "c"})
+    def instances(request):
+        rows = list(fake.instances)
+        if "t" in t0:
+            new = {"id": SID + "-newxy", "createdAt": "2026-11-28T12:05:01Z", "status": "RUNNING"}
+            if ready is not None:
+                new["ready"] = ready if fake.clock.now() >= t0["t"] + delay_s else False
+            rows.append(new)
         return httpx.Response(200, json=rows)
 
     def restart(request):
         t0["t"] = fake.clock.now()
         return httpx.Response(200)
 
-    fake.dynamic[("GET", f"/services/{SID}/events")] = events
+    fake.dynamic[("GET", f"/services/{SID}/instances")] = instances
     fake.dynamic[("POST", f"/services/{SID}/restart")] = restart
 
 
@@ -332,7 +336,7 @@ async def test_restart_steps_then_wait_until_available():
     out1 = await steps[0].fn(tok)
     assert {"method": "POST", "path": f"/services/{SID}/restart", "status": 200} in out1["api"]
     out2 = await steps[1].fn(tok)
-    assert out2["live"] is True
+    assert out2["live"] is True and out2["ready_reported"] is True
     assert fake.paths("POST") == [f"/services/{SID}/restart"]
     assert 6 <= sum(fake.clock.slept) <= 10
     assert all(s <= 1.0 for s in fake.clock.slept)           # the wait sleeps in slices of at most one second
@@ -347,9 +351,31 @@ async def test_restart_wait_times_out_after_180_seconds():
     steps = drv.steps("restart", SID, {})
     tok = CancelToken()
     await steps[0].fn(tok)
-    with pytest.raises(DriverError, match="did not report available within 180 s"):
+    with pytest.raises(DriverError, match="no new ready instance within 180 s"):
         await steps[1].fn(tok)
     assert 180 <= sum(fake.clock.slept) <= 183
+
+
+async def test_restart_wait_is_not_fooled_by_the_old_instance_or_an_unready_new_one():
+    fake = FakeRender()
+    make_available_after(fake, 1000)          # the new instance never turns ready
+    drv = await resolved(fake)
+    steps = drv.steps("restart", SID, {})
+    tok = CancelToken()
+    await steps[0].fn(tok)
+    with pytest.raises(DriverError, match="no new ready instance"):
+        await steps[1].fn(tok)
+
+
+async def test_restart_wait_accepts_a_new_instance_that_reports_no_ready_key_and_says_so():
+    fake = FakeRender()
+    make_available_after(fake, 0, ready=None)
+    drv = await resolved(fake)
+    steps = drv.steps("restart", SID, {})
+    tok = CancelToken()
+    await steps[0].fn(tok)
+    out = await steps[1].fn(tok)
+    assert out["live"] is True and out["ready_reported"] is False
 
 
 async def test_restart_wait_fails_fast_when_render_reports_the_server_failed():

@@ -31,7 +31,7 @@ ENV_KEY = "RENDER_API_KEY"
 
 SRV_ID = re.compile(r"^srv-[0-9a-z]{6,40}$")
 DEP_ID = re.compile(r"^dep-[0-9a-z]{6,40}$")
-EVT_ID = re.compile(r"^evt-[0-9a-z]{6,40}$")
+INSTANCE_ID = re.compile(r"^srv-[0-9a-z]{6,40}-[0-9a-z]{3,16}$")
 SAFE_WORD = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 
 RESTART_WAIT_S = 180.0
@@ -366,7 +366,7 @@ class RenderDriver:
                        and (_ts(e.get("timestamp")) or 0) >= now - STARTS_WINDOW_S]
             out["starts_10m"] = len(counted)
             for e in events:
-                if e["type"] in START_EVENTS | {"server_available"}:
+                if e["type"] in START_EVENTS:
                     t = _ts(e.get("timestamp"))
                     if t is not None:
                         last_change.append(t)
@@ -400,6 +400,15 @@ class RenderDriver:
             return self._restart_steps(target)
         return self._rollback_steps(target, params)
 
+    async def _instances(self, sid: str, token: CancelToken | None = None) -> list[dict]:
+        resp = await self._call("GET", f"/services/{sid}/instances", token=token)
+        body = self._json(resp)
+        out = []
+        for row in body if isinstance(body, list) else []:
+            if isinstance(row, dict) and isinstance(row.get("id"), str) and INSTANCE_ID.match(row["id"]):
+                out.append(row)
+        return out
+
     def _restart_steps(self, sid: str) -> list[DriverStep]:
         ctx: dict = {}
 
@@ -408,35 +417,40 @@ class RenderDriver:
             now = self._clock.now()
             svc = await self._service(sid)
             self._refuse_if_suspended(svc, sid)
-            ctx["baseline"] = {e["id"] for e in await self._events(sid, now - 3600, token)}
+            # what to compare against, read before the restart so the wait cannot be fooled by the old instance
+            ctx["instances"] = {i["id"] for i in await self._instances(sid, token)}
+            ctx["events"] = {e["id"] for e in await self._events(sid, now - 3600, token)}
             path = f"/services/{sid}/restart"
             resp = await self._call("POST", path, token=token)
             ctx["since"] = now
-            return {"api": [_api("GET", f"/services/{sid}"), _api("GET", f"/services/{sid}/events"),
-                            _api("POST", path, resp.status_code)]}
+            return {"api": [_api("GET", f"/services/{sid}"), _api("GET", f"/services/{sid}/instances"),
+                            _api("GET", f"/services/{sid}/events"), _api("POST", path, resp.status_code)]}
 
         async def wait_live(token: CancelToken) -> dict:
+            """Live again = a new instance (an id not seen before the restart) that the platform reports ready.
+            The instance list documents only `id` and `createdAt`; `ready` is what the API returns today
+            (observed in the live run, not in the OpenAPI schema), so an instance with no `ready` key counts
+            once it exists and the result says so."""
             deadline = self._clock.now() + RESTART_WAIT_S
-            calls = 0
+            polls = 0
             while True:
                 token.check()
                 events = await self._events(sid, ctx["since"] - 60, token)
-                calls += 1
-                fresh = [e for e in events if e["id"] not in ctx["baseline"]]
-                if any(e["type"] in ("server_failed", "server_hardware_failure") for e in fresh):
+                if any(e["id"] not in ctx["events"] and e["type"] in ("server_failed", "server_hardware_failure")
+                       for e in events):
                     raise DriverError(f"Render reports the server failed after the restart of {sid}")
-                if any(e["type"] == "server_available" for e in fresh):
-                    svc = await self._service(sid)
-                    calls += 1
-                    if svc.get("suspended") != "suspended":
-                        return {"live": True, "polls": calls,
-                                "api": [_api("GET", f"/services/{sid}/events"), _api("GET", f"/services/{sid}")]}
+                fresh = [i for i in await self._instances(sid, token) if i["id"] not in ctx["instances"]]
+                polls += 1
+                ready = [i for i in fresh if i.get("ready") is True or "ready" not in i]
+                if ready:
+                    return {"live": True, "polls": polls, "ready_reported": "ready" in ready[0],
+                            "api": [_api("GET", f"/services/{sid}/events"), _api("GET", f"/services/{sid}/instances")]}
                 if self._clock.now() >= deadline:
-                    raise DriverError(f"Render service {sid} did not report available within "
+                    raise DriverError(f"Render service {sid} had no new ready instance within "
                                       f"{int(RESTART_WAIT_S)} s of the restart")
                 await self._sleep(POLL_EVERY_S, token)
 
-        return [DriverStep("restart_request", request, longest_wait_s=HTTP_TIMEOUT_S * 3),
+        return [DriverStep("restart_request", request, longest_wait_s=HTTP_TIMEOUT_S * 4),
                 DriverStep("wait_until_live", wait_live, longest_wait_s=RESTART_WAIT_S)]
 
     def _rollback_steps(self, sid: str, params: dict) -> list[DriverStep]:
