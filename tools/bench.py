@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -58,6 +59,16 @@ def _holder(d: Path) -> str:
         return "unknown (no owner note)"
 
 
+def _along_path(cmd: list[str]) -> list[str]:
+    """Windows starts a bare name from System32 before PATH, so `bash` there is WSL's bash, which cannot see
+    C:/ paths. Look a bare name up along PATH first, as the calling shell would."""
+    if os.name == "nt" and cmd and not os.path.dirname(cmd[0]):
+        found = shutil.which(cmd[0])
+        if found:
+            return [found, *cmd[1:]]
+    return cmd
+
+
 def run(label: str, wait_s: float, cmd: list[str]) -> int:
     d = bench_dir()
     d.mkdir(parents=True, exist_ok=True)
@@ -76,7 +87,7 @@ def run(label: str, wait_s: float, cmd: list[str]) -> int:
     owner.write_text(json.dumps({"label": label, "pid": os.getpid(), "cmd": " ".join(cmd)[:200],
                                  "since": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}), encoding="utf-8")
     try:
-        return subprocess.run(cmd).returncode
+        return subprocess.run(_along_path(cmd)).returncode
     finally:
         try:
             owner.unlink()

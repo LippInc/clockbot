@@ -52,3 +52,18 @@ def test_the_machine_is_free_again_after_the_holder_ends_even_by_a_crash(tmp_pat
 def test_run_without_a_command_is_refused(tmp_path):
     r = _bench(tmp_path, "run", "--label", "t")
     assert r.returncode == 2
+
+
+def test_a_bare_command_name_is_found_along_path_like_the_calling_shell_does(tmp_path):
+    # Windows' process start looks in System32 before PATH, so a bare `bash` there was WSL's bash, which cannot
+    # see C:/ paths: soak4 (2026-11-28) died at once with "No such file or directory". The tool now looks the
+    # name up along PATH first, so the shell the caller sees is the shell that runs.
+    import shutil
+    bash = shutil.which("bash")
+    if os.name != "nt" or not bash or "system32" in bash.lower():
+        import pytest
+        pytest.skip("needs a non-System32 bash first on PATH (Git bash on Windows)")
+    script = tmp_path / "s.sh"
+    script.write_text("exit 7\n", encoding="utf-8")
+    r = _bench(tmp_path, "run", "--label", "t", "--", "bash", script.as_posix())
+    assert r.returncode == 7, (r.returncode, r.stderr[-300:])
