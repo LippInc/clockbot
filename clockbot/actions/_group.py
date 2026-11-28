@@ -2,7 +2,8 @@
 
 `Group.terminate()` asks politely (SIGTERM to the group; CTRL_BREAK to the new process group on Windows),
 `Group.kill()` is final (SIGKILL to the group; TerminateJobObject), `Group.alive()` says whether any member
-is still running. Starting a command is `spawn(argv, env, cwd)`: no shell, no stdin, stdout and stderr on one pipe.
+is still running. Starting a command is `spawn(argv, env)`: no shell, no stdin, the working folder `work_dir()`, stdout and
+stderr on one pipe.
 """
 from __future__ import annotations
 

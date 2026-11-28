@@ -24,7 +24,9 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from clockbot.drivers.base import Check, DriverError
 from clockbot.opsapi.jobs import CancelToken, Step, StepFailed
+from clockbot.opsapi.preconditions import MET, NOT_MET
 from clockbot.profile.schema import Action
 
 from . import _group
@@ -47,16 +49,13 @@ class ActionTarget:
     action: Action
 
 
-@dataclass(frozen=True)
-class Check:
-    name: str
-    ok: bool
-    detail: str
+class ActionFailed(DriverError, StepFailed):
+    """The command or call did not succeed: it ran and failed, timed out, or could not start at all. The message
+    names the action and the limit (an exit code, a status, a time, an exception type) and holds no output and no
+    value; `.result` is the full step result (with the UNTRUSTED output).
 
-
-class ActionFailed(StepFailed):
-    """The command or call ran and did not succeed. The message holds no output; `.result` is the full step
-    result (with the UNTRUSTED output)."""
+    A `DriverError`, because the runner acts as the driver of `set_switch` and `run_action` (contract section 6);
+    also a `StepFailed`, which is what the job runner turns into a failed job."""
 
     def __init__(self, message: str, result: dict):
         super().__init__(message)
@@ -107,21 +106,29 @@ class ActionRunner:
         return {}
 
     def check(self, target: ActionTarget) -> list[Check]:
-        """Read-only proof that the action can start: argv[0] exists and is executable, or the url_env variable
-        is set. Nothing is run and nothing is called."""
+        """Read-only proof that the action can start: argv[0] exists, is executable and is not a batch file, or the
+        url_env variable is set. Nothing is run and nothing is called. A detail names a path or a variable, never a
+        value from the environment."""
         a = target.action
+
+        def one(name: str, ok: bool, detail: str) -> list[Check]:
+            return [Check(name, MET if ok else NOT_MET, detail, source="action runner")]
+
         if a.argv is not None:
             path = a.argv[0]
+            if is_batch_file(path):
+                return one("argv0_executable", False, f"{path} is a batch file (.bat or .cmd); the runner refuses it "
+                           "because Windows would run its arguments through cmd.exe")
             ok = os.path.isfile(path) and os.access(path, os.X_OK)
-            return [Check("argv0_executable", ok,
-                          f"{path} " + ("exists and is executable" if ok else "is missing or not executable"))]
+            return one("argv0_executable", ok, f"{path} " + ("exists and is executable" if ok
+                                                             else "is missing or not executable"))
         if a.http is not None and a.http.url_env is not None:
             ok = bool(os.environ.get(a.http.url_env))
-            return [Check("url_env_set", ok,
-                          f"environment variable {a.http.url_env} is " + ("set" if ok else "not set (or empty)"))]
+            return one("url_env_set", ok, f"environment variable {a.http.url_env} is "
+                       + ("set" if ok else "not set (or empty)"))
         if a.http is not None:
-            return [Check("url_fixed", True, "the url is written in the file; nothing to probe")]
-        return [Check("runnable", False, "the action has neither argv nor http")]
+            return one("url_fixed", True, "the url is written in the file; nothing to probe")
+        return one("runnable", False, "the action has neither argv nor http")
 
     def steps(self, verb: str, target: ActionTarget, params: dict) -> list[Step]:
         """One step that runs the action. Renders now (and so refuses now) rather than inside the job."""

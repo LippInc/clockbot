@@ -17,6 +17,7 @@ import pytest
 
 from clockbot.actions import ActionFailed, ActionRefused, ActionRunner, ActionTarget, render
 from clockbot.opsapi.jobs import CancelToken, Cancelled, JobRunner
+from clockbot.opsapi.preconditions import MET, NOT_MET
 from clockbot.opsapi.oplog import Lockdown, OpsLog
 from clockbot.profile import load
 
@@ -281,19 +282,19 @@ def test_resolve_state_and_check(tmp_path, monkeypatch):
     t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
     assert runner.resolve(t) == "web" and runner.state(t) == {}
     (c,) = runner.check(t)
-    assert c.ok
+    assert c.state == MET
     gone = make(tmp_path, {"argv": [str(tmp_path / "missing"), "x"]})
-    assert not runner.check(gone)[0].ok
+    assert runner.check(gone)[0].state == NOT_MET
     notexec = tmp_path / "plain.txt"
     notexec.write_text("x")
     if os.name != "nt":  # on Windows every existing file passes os.access
-        assert not runner.check(make(tmp_path, {"argv": [str(notexec)]}))[0].ok
+        assert runner.check(make(tmp_path, {"argv": [str(notexec)]}))[0].state == NOT_MET
     h = make(tmp_path, {"http": {"method": "POST", "url_env": "CHK_URL_ENV"}})
     monkeypatch.delenv("CHK_URL_ENV", raising=False)
-    assert not runner.check(h)[0].ok and "CHK_URL_ENV" in runner.check(h)[0].detail
+    assert runner.check(h)[0].state == NOT_MET and "CHK_URL_ENV" in runner.check(h)[0].detail
     monkeypatch.setenv("CHK_URL_ENV", "https://h.example.com/x")
-    assert runner.check(h)[0].ok
-    assert runner.check(make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}))[0].ok
+    assert runner.check(h)[0].state == MET
+    assert runner.check(make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}))[0].state == MET
 
 
 def test_runner_timeout_is_bounded():
@@ -566,3 +567,46 @@ async def test_a_job_whose_step_hits_a_bad_value_ends_failed_not_running(tmp_pat
         await jr.start(job, "act", {}, [Step("run_act", fn)])
         assert jr.results[job]["status"] == "failed", jr.results[job]
         assert "act:" in jr.results[job]["error"] and "a\x00b" not in jr.results[job]["error"]
+
+
+# Shared names (contract section 6): the runner acts as the driver of set_switch and run_action
+def test_action_failed_is_a_driver_error_and_still_a_step_failure():
+    from clockbot.drivers.base import DriverError
+    from clockbot.opsapi.jobs import StepFailed
+    assert issubclass(ActionFailed, DriverError) and issubclass(ActionFailed, StepFailed)
+    try:
+        raise ActionFailed("act: exit code 3", {"outcome": "failed"})
+    except DriverError as e:  # what a registry that treats the runner as a driver writes
+        assert isinstance(e, ActionFailed) and e.result == {"outcome": "failed"} and "exit code 3" in str(e)
+
+
+async def test_a_failed_step_is_caught_by_except_driver_error(tmp_path):
+    from clockbot.drivers.base import DriverError
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "import sys\nsys.exit(3)\n")})
+    with pytest.raises(DriverError):
+        await run(ActionRunner(), t)
+    with pytest.raises(DriverError):  # "could not start" is also a DriverError
+        await run(ActionRunner(), make(tmp_path, {"argv": [str(tmp_path / "no-such-command")]}))
+
+
+def test_check_returns_the_shared_check_records(tmp_path, monkeypatch):
+    from clockbot.drivers.base import Check
+    from clockbot.opsapi.preconditions import Check as PreCheck
+    assert Check is PreCheck
+    runner = ActionRunner()
+    monkeypatch.setenv("CHK2_URL_ENV", "https://h.example.com/SECRETPATH")
+    for target in (make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}),
+                   make(tmp_path, {"argv": [str(tmp_path / "missing")]}),
+                   make(tmp_path, {"http": {"method": "POST", "url_env": "CHK2_URL_ENV"}}),
+                   make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}})):
+        for c in runner.check(target):
+            assert isinstance(c, Check) and c.state in (MET, NOT_MET) and c.name and c.detail
+            assert "SECRETPATH" not in c.detail and "SECRETPATH" not in repr(c)
+            assert isinstance(c.as_dict(), dict)
+
+
+def test_check_reports_a_batch_file_as_not_met(tmp_path):
+    bat = tmp_path / "tool.bat"
+    bat.write_text("@echo off\r\n")
+    (c,) = ActionRunner().check(make(tmp_path, {"argv": [str(bat)]}))
+    assert c.state == NOT_MET and "batch" in c.detail
