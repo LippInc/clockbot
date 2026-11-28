@@ -95,7 +95,7 @@ These rules are enforced in code, and each one has a test that feeds it a violat
 
 ## What a judge needs
 
-Docker with Compose v2, Make, about 1 GB of free RAM for the containers (540 MiB measured during a live demo; each shop is capped at 256 MB), and an Anthropic API key (the entry tier is enough: incidents run one at a time, each capped at 8 brain calls). `oncall`, the command line, runs as `docker compose run --rm oncall <command>` (`clockbot/oncall.py`). A full six-scenario run costs about [TBD: $]. Without a key, Clockbot runs in RULES mode at $0.
+Docker with Compose v2, Make, about 1 GB of free RAM for the containers (540 MiB measured during a live demo; each shop is capped at 256 MB), and an Anthropic API key (the entry tier is enough: incidents run one at a time, each capped at 8 brain calls). `oncall`, the command line, runs as `docker compose run --rm oncall <command>` (`clockbot/oncall.py`). A full six-scenario run costs about $0.02 (measured during the build: two LIVE runs of the six, $0.019 each, 1 to 6 Claude Haiku 5.5 calls per incident; each call's cost is in the incident's `audit.jsonl`). A harder incident that escalates to Claude Sonnet 5.5 costs up to about $0.06. Without a key, Clockbot runs in RULES mode at $0.
 
 ## How it was built
 
