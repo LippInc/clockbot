@@ -232,7 +232,8 @@ class ViewOps:
 
     async def alerts(self) -> dict:
         self._down("alerts")
-        return self.live_alerts
+        la = self.live_alerts
+        return la() if callable(la) else la
 
     async def oplog(self, since=None) -> dict:
         self._down("oplog")
