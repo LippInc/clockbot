@@ -625,6 +625,7 @@ async def test_masking_reads_a_bounded_line_not_the_whole_line(app_p, monkeypatc
     d = by_id(app_p, FakeDriver({}, logs=[big, crossing], asynchronous=True))
     async with client_for(make_app(app_p, p_readings(), d)) as c:
         got = (await c.get("/v1/logs/victoriametrics?tail=5", headers=KEY)).json()["lines"]
+    assert seen, "the masker this test watches was never called (moved to secretshape? patch that one)"
     assert max(seen) <= 2 * agentview.LOG_LINE_CHARS
     assert all(len(x) <= agentview.LOG_LINE_CHARS for x in got)
     assert raw_key[:10] not in got[1] and got[1].endswith("[secret masked]"[: 2000 - 1990])
