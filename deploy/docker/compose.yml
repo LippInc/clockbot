@@ -5,7 +5,8 @@
 #
 # What joins what:
 #   app      YOUR app's Compose network (external: it must already exist). Only the ops API joins it, so it can read
-#            your health URLs and receive your alerts. Nothing else of Clockbot is on it.
+#            your health URLs and receive your alerts. Nothing else of Clockbot is on it. A request from it gets
+#            /health and the alert routes only (CLOCKBOT_OPS_TRUSTED_ALIAS below).
 #   opsnet   internal. The ops API, the agent, the dashboard, oncall and the egress proxy talk here.
 #   dockops  internal. The ops API and the Docker socket proxy, nobody else.
 #   front    the dashboard's published port (127.0.0.1 only).
@@ -86,10 +87,16 @@ services:
       ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:-}"
       RUNBOOK_DIR: /app/runbooks
       DOCKER_URL: http://sockproxy:2375
+      # From your app's network only /health and alert intake answer; everything else only on opsnet, where this
+      # alias exists (clockbot/opsapi/origin.py). The ops API stops at start if the alias does not resolve.
+      CLOCKBOT_OPS_TRUSTED_ALIAS: opsapi-ops
     volumes:
       - opsdata:/data
       - "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"
-    networks: [opsnet, app, dockops]
+    networks:
+      opsnet: {aliases: [opsapi-ops]}
+      app: {}
+      dockops: {}
     depends_on:
       sockproxy: {condition: service_started}
     healthcheck:

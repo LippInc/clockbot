@@ -39,12 +39,20 @@ ENVFILE="$ROOT/deploy/docker/.env"
 WORK="$(mktemp -d)"
 FAILS=0
 MADE_ENV=0
+# INSTALL_IMAGE: build and run the Python services under another tag (a shared server keeps clockbot-install:local
+# for whoever else uses it); empty = the file's own tag
+EXTRA=()
+if [ -n "${INSTALL_IMAGE:-}" ]; then
+  echo 'services:' >"$WORK/image.yml"
+  for s in proxyconf opsapi agent dashboard oncall egress; do echo "  $s: {image: \"$INSTALL_IMAGE\"}" >>"$WORK/image.yml"; done
+  EXTRA=(-f "$WORK/image.yml")
+fi
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1${2:+: $2}"; FAILS=$((FAILS + 1)); }
 say() { echo "---- $*"; }
 
-dc() { docker compose -p "$PROJECT" -f "$COMPOSE" "$@"; }
+dc() { docker compose -p "$PROJECT" -f "$COMPOSE" "${EXTRA[@]}" "$@"; }
 
 cleanup() {
   say "cleanup: down -v on the projects this run started"
@@ -88,14 +96,17 @@ write_keys() {
 }
 
 # call SERVICE METHOD PATH [JSON [HEADER-ENV]]: one HTTP call made from inside SERVICE to the ops API
-# (http://opsapi:7000), with the key read from that container's own environment. Prints "<status> <body>".
+# (http://opsapi:7000; from inside opsapi itself http://localhost:7000, because there the name opsapi can resolve to
+# the app-network address, which answers /health and alert intake only), with the key read from that container's own
+# environment. Prints "<status> <body>".
 call() {
-  local svc="$1" method="$2" path="$3" body="${4:-}" keyenv="${5:-AGENT_KEY}"
-  dc exec -T "$svc" python - "$method" "$path" "$body" "$keyenv" <<'PY' 2>&1
+  local svc="$1" method="$2" path="$3" body="${4:-}" keyenv="${5:-AGENT_KEY}" base="http://opsapi:7000"
+  [ "$svc" = opsapi ] && base="http://localhost:7000"
+  dc exec -T "$svc" python - "$method" "$path" "$body" "$keyenv" "$base" <<'PY' 2>&1
 import os, sys, urllib.request, urllib.error
-method, path, body, keyenv = sys.argv[1:5]
+method, path, body, keyenv, base = sys.argv[1:6]
 hdr = {"AGENT_KEY": "X-Agent-Key", "APPROVAL_TOKEN": "X-Approval-Token"}[keyenv]
-req = urllib.request.Request("http://opsapi:7000" + path, method=method,
+req = urllib.request.Request(base + path, method=method,
                              data=body.encode() if body else None,
                              headers={hdr: os.environ.get(keyenv, ""), "Content-Type": "application/json"})
 try:
@@ -121,6 +132,17 @@ except urllib.error.HTTPError as e:
 except Exception as e:
     print("ERR", type(e).__name__)
 PY
+}
+
+# appcall URL [POST-BODY [HEADER]]: one request made from inside the app's own nginx container (busybox wget, the
+# owner's app network); prints the HTTP status, or ERR when nothing answered
+appcall() {
+  local url="$1" body="${2:-}" hdr="${3:-}" args=(-S -O /dev/null -T 6)
+  [ -n "$body" ] && args+=(--post-data="$body" --header="Content-Type: application/json")
+  [ -n "$hdr" ] && args+=(--header="$hdr")
+  local s
+  s="$(docker exec "$(docker compose -p "$APP_PROJECT" ps -q web)" wget "${args[@]}" "$url" 2>&1 | grep -o 'HTTP/1\.[01] [0-9]*' | tail -1 | cut -d' ' -f2)"
+  echo "${s:-ERR}"
 }
 
 # reach SERVICE URL: exit 0 when a request from inside SERVICE to URL got any HTTP answer, 1 when it could not connect.
@@ -234,6 +256,11 @@ fi
 PROJECT="$CB_PROJECT"
 APP_NETWORK="${APP_PROJECT}_default"; export APP_NETWORK
 export CLOCKBOT_FILE="$WORK/clockbot.yaml"
+# the "appside" alert source's bearer: made here for this run (not one of the .env keys), handed to the ops API
+# through ops.env and to the app-side check below; never printed
+LIVE_APPSIDE_TOKEN="$("$PYTHON" -c 'import secrets; print(secrets.token_hex(16))')"
+echo "LIVE_APPSIDE_TOKEN=$LIVE_APPSIDE_TOKEN" >"$WORK/ops.env"
+export CLOCKBOT_OPS_ENV="$WORK/ops.env"
 preflight "$APP_PROJECT" "$CB_PROJECT"
 
 say "the app: $FIXTURE as project $APP_PROJECT"
@@ -270,7 +297,8 @@ text = head + sep + rest
 # the app's alert tool posts to the ops API: one Alertmanager source, its secret read from ALERT_WEBHOOK_TOKEN
 text = text.replace('    - {id: "builtin", kind: "builtin", rules: "on"}',
                     '    - {id: "builtin", kind: "builtin", rules: "on"}' + chr(10) +
-                    '    - {id: "am", kind: "alertmanager", secret_env: "ALERT_WEBHOOK_TOKEN", service_label: "service"}')
+                    '    - {id: "am", kind: "alertmanager", secret_env: "ALERT_WEBHOOK_TOKEN", service_label: "service"}' + chr(10) +
+                    '    - {id: "appside", kind: "alertmanager", secret_env: "LIVE_APPSIDE_TOKEN", service_label: "service"}')
 assert '"am"' in text
 auto = re.sub(r'("restart_web": \{verb: "restart", targets: \["web"\], mode: )"watch"', r'\1"auto"', text)
 assert auto != text and "stateless: true" in rest
@@ -325,6 +353,46 @@ if reach opsapi "http://web:80/"; then pass "control: the ops API reaches nginx 
 out="$(dc exec -T agent python -c 'import os; print(sorted(k for k in os.environ if any(w in k for w in ("TOKEN","PLATFORM","HARNESS","APPROVAL","VERCEL","DOCKER"))))' 2>&1)"
 [ "$out" = "[]" ] && pass "the agent's environment holds no approval, webhook, platform or Docker variable" || fail "the agent's environment holds no token" "$out"
 if dc exec -T agent test -e /etc/clockbot/clockbot.yaml 2>/dev/null; then fail "the setup file is not in the agent"; else pass "the setup file is not in the agent (it reads GET /v1/profile)"; fi
+
+say "from the app network (inside ${APP_PROJECT}-web-1): /health and alert intake only"
+OPS_APP_IP="$(docker inspect "$(dc ps -q opsapi)" --format "{{(index .NetworkSettings.Networks \"$APP_NETWORK\").IPAddress}}")"
+OPS_OPS_IP="$(docker inspect "$(dc ps -q opsapi)" --format "{{(index .NetworkSettings.Networks \"${CB_PROJECT}_opsnet\").IPAddress}}")"
+LOCK='{"by":"dashboard","reason":"spoofed from the app network"}'
+for base in "http://opsapi:7000" "http://$OPS_APP_IP:7000"; do
+  how="by name"; [ "$base" = "http://opsapi:7000" ] || how="by IP $OPS_APP_IP"
+  out="$(appcall "$base/health")"; [ "$out" = 200 ] && pass "app network, $how: GET /health 200" || fail "app network, $how: GET /health 200" "$out"
+  for path in /v1/oplog /v1/state /v1/summary /v1/pages /v1/approvals; do
+    out="$(appcall "$base$path")"; [ "$out" = 403 ] && pass "app network, $how: GET $path 403" || fail "app network, $how: GET $path 403" "$out"
+  done
+  out="$(appcall "$base/v1/lockdown" "$LOCK")"; [ "$out" = 403 ] && pass "app network, $how: POST /v1/lockdown 403" || fail "app network, $how: POST /v1/lockdown 403" "$out"
+  out="$(appcall "$base/v1/kill" "$LOCK")"; [ "$out" = 403 ] && pass "app network, $how: POST /v1/kill 403" || fail "app network, $how: POST /v1/kill 403" "$out"
+done
+RESOLVED='{"version":"4","status":"resolved","alerts":[{"status":"resolved","fingerprint":"live-origin-1","labels":{"alertname":"LiveOriginProbe","service":"cache"},"annotations":{},"startsAt":"2026-01-01T00:00:00Z","endsAt":"2026-01-01T00:05:00Z"}]}'
+out="$(appcall "http://opsapi:7000/v1/alerts/in/appside" "$RESOLVED" "Authorization: Bearer $LIVE_APPSIDE_TOKEN")"
+[ "$out" = 200 ] && pass "app network: alert intake with its bearer accepted (200)" || fail "app network: alert intake with its bearer accepted" "$out"
+out="$(appcall "http://opsapi:7000/v1/alerts/in/appside" "$RESOLVED" "Authorization: Bearer wrong-token")"
+[ "$out" = 401 ] && pass "app network: alert intake with a wrong bearer refused by the route itself (401)" || fail "app network: alert intake with a wrong bearer refused" "$out"
+# Linux takes a packet for any own address on any interface: an app container that can set a route sends to the ops
+# API's ops-network address through its app-network interface. That arrives on the trusted address, from outside the
+# ops subnet, and must still get 403 (the reply could only go back over the app network).
+out="$(docker run --rm --network "$APP_NETWORK" --cap-add NET_ADMIN --label clockbot.live=origin --entrypoint sh nginx:1.27-alpine -c \
+  "ip route add $OPS_OPS_IP/32 via $OPS_APP_IP && for p in /health /v1/oplog; do wget -S -O /dev/null -T 6 http://$OPS_OPS_IP:7000\$p 2>&1 | grep -o 'HTTP/1\.[01] [0-9]*' | tail -1 | cut -d' ' -f2; done" 2>&1 | tr '\n' ' ')"
+echo "     app container with a route to $OPS_OPS_IP via $OPS_APP_IP: /health, /v1/oplog -> $out"
+case "$out" in "200 403 ") pass "routed to the ops-network address from the app network: /health 200, /v1/oplog 403";;
+  *" 200 "*|*"200 200"*) fail "routed to the ops-network address from the app network, /v1/oplog is refused" "$out";;
+  *) pass "routed to the ops-network address from the app network: no answer at all (Docker drops it): $out";; esac
+out="$(call opsapi GET /v1/state)"; case "$out" in *'"locked":false'*) pass "nothing from the app network locked Clockbot (lockdown false)";; *) fail "lockdown is still off" "$(echo "$out" | cut -c1-200)";; esac
+
+say "the dashboard, on Clockbot's own network, with no key"
+out="$(curl -s "http://127.0.0.1:$CLOCKBOT_DASHBOARD_PORT/api/status")"
+"$PYTHON" -c 'import json,sys; d=json.loads(sys.argv[1]); sys.exit(0 if d.get("summary") and not d.get("errors") else 1)' "$out" \
+  && pass "the dashboard reads /v1/summary, approvals, state and pages (no errors)" || fail "the dashboard reads the ops API" "$(echo "$out" | cut -c1-300)"
+out="$(curl -s -X POST -H 'x-clockbot: 1' -w ' %{http_code}' "http://127.0.0.1:$CLOCKBOT_DASHBOARD_PORT/api/kill")"
+case "$out" in *'"locked":true'*" 200") pass "the dashboard's kill button locks Clockbot (200 locked)";; *) fail "the dashboard's kill button" "$out";; esac
+out="$(call opsapi POST /v1/unlock '{"by":"live check"}' APPROVAL_TOKEN)"; case "$out" in "200 "*'"locked":false'*) pass "unlocked with the approval token";; *) fail "unlock" "$out";; esac
+out="$(call dashboard POST /v1/lockdown '{"by":"dashboard","reason":"live check"}')"
+case "$out" in "200 "*'"locked":true'*) pass "from the dashboard's container, POST /v1/lockdown answers (200 locked)";; *) fail "lockdown from the dashboard's container" "$out";; esac
+out="$(call opsapi POST /v1/unlock '{"by":"live check"}' APPROVAL_TOKEN)"; case "$out" in "200 "*'"locked":false'*) pass "unlocked again";; *) fail "unlock again" "$out";; esac
 
 # from here the agent would act on the outage itself: stop it, so the calls below are the only ones
 dc stop agent >/dev/null 2>&1

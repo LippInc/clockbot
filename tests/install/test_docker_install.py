@@ -12,6 +12,8 @@ must be caught (the same approach as tests/test_compose_isolation.py, which guar
 6 published ports bind 127.0.0.1.
 7 no sandbox service or path.
 8 `docker compose config` fails naming APP_NETWORK when it is unset, and passes when it is set.
+10 (MED-1) the ops API sets CLOCKBOT_OPS_TRUSTED_ALIAS to an alias it has on opsnet alone, so a request from the app
+  network gets /health and alert intake only (clockbot/opsapi/origin.py, tests/install/test_origin.py).
 """
 from __future__ import annotations
 
@@ -197,6 +199,23 @@ def install_problems(compose) -> list[str]:
         if (services.get(n) or {}).get("env_file"):
             out.append(f"{n} reads an env_file")
 
+    # 10 (MED-1): the ops API knows which of its addresses is on opsnet, by an alias that exists there only
+    ops = services.get("opsapi") or {}
+    alias = str((ops.get("environment") or {}).get("CLOCKBOT_OPS_TRUSTED_ALIAS") or "")
+    ops_nets = ops.get("networks") if isinstance(ops.get("networks"), dict) else {}
+    if not alias:
+        out.append("opsapi does not set CLOCKBOT_OPS_TRUSTED_ALIAS (every route would answer the app network)")
+    else:
+        for n, s in services.items():
+            nets = s.get("networks") if isinstance(s.get("networks"), dict) else {}
+            for net, conf in nets.items():
+                if alias in ((conf or {}).get("aliases") or []) and not (n == "opsapi" and net == OPS):
+                    out.append(f"the trusted alias {alias} is on {n}'s {net} network, not opsapi's {OPS} alone")
+        if alias not in ((ops_nets.get(OPS) or {}).get("aliases") or []):
+            out.append(f"the trusted alias {alias} is not opsapi's alias on {OPS}")
+        if alias in services:
+            out.append(f"the trusted alias {alias} is also a service name (it resolves on every network)")
+
     # 5: the setup file
     holders = {n for n, s in services.items() if any(_is_file_mount(v) for v in _mounts(s))}
     if holders != FILE_HOLDERS:
@@ -283,6 +302,14 @@ def test_planted_breaks_are_caught():
         "agent writable": lambda c: s(c)["agent"].update({"read_only": False}),
         "agent host net": lambda c: s(c)["agent"].update({"network_mode": "host"}),
         "dashboard gets the agent key": lambda c: s(c)["dashboard"]["environment"].update({"AGENT_KEY": "x"}),
+        # 10
+        "no trusted alias": lambda c: s(c)["opsapi"]["environment"].pop("CLOCKBOT_OPS_TRUSTED_ALIAS"),
+        "trusted alias on the app network": lambda c: s(c)["opsapi"]["networks"].update(
+            {"app": {"aliases": ["opsapi-ops"]}}),
+        "trusted alias not on opsnet": lambda c: s(c)["opsapi"]["networks"].update({"opsnet": {}}),
+        "trusted alias is the service name": lambda c: s(c)["opsapi"]["environment"].update(
+            {"CLOCKBOT_OPS_TRUSTED_ALIAS": "opsapi"}),
+        "opsnet list form drops the alias": lambda c: s(c)["opsapi"].update({"networks": ["opsnet", "app", "dockops"]}),
         # 5
         "setup file into agent": lambda c: s(c)["agent"]["volumes"].append(
             "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"),
@@ -323,6 +350,8 @@ def test_each_planted_break_is_named_by_a_problem_about_it():
             "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"), "setup file is mounted into"),
         "dashboard on all interfaces": (lambda c: s(c)["dashboard"].update({"ports": ["8080:8080"]}), "beyond localhost"),
         "chaos service": (lambda c: s(c).update({"chaos": {"image": "x"}}), "chaos"),
+        "no trusted alias": (lambda c: s(c)["opsapi"]["environment"].pop("CLOCKBOT_OPS_TRUSTED_ALIAS"),
+                             "CLOCKBOT_OPS_TRUSTED_ALIAS"),
     }
     for name, (mutate, word) in cases.items():
         assert any(word in p for p in _break(mutate)), (name, _break(mutate))
