@@ -1,0 +1,17 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    stateless: true
+    start_s: 0
+    rules: {ServiceDown: {for_s: 0}, SlowResponses: {above_s: 0.1, for_s: 600}, CrashLooping: {starts: 2}, MemoryHigh: {above: 0.96, for_s: 600}}
+  worker:
+    platform: {kind: docker, project: notes, service: worker}
+    rules: {ServiceDown: {for_s: 600}, CrashLooping: {starts: 20}, MemoryHigh: {above: 0.01, for_s: 0}, OutOfMemory: on}
+impact:
+  - {reading: web.up, op: ">=", value: 1}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: {ServiceDown: {for_s: 600}, SlowResponses: {above_s: 7.9}, CustomerCheckFailing: {for_s: 0}, CrashLooping: {starts: 3}, MemoryHigh: {above: 0.5}, DiskFilling: {above: 0.99, for_s: 600}, DiskFillingSoon: {hours: 24, above: 0.01, for_s: 7200}, OutOfMemory: on, WatcherBlind: off}, disks: ["/var/log/notes"]}
