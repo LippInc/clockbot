@@ -1,0 +1,11 @@
+# Two namespaces: api scales and rolls back, worker only restarts, cache is watched only.
+version: 1
+app: {name: shop, description: "api and worker on Kubernetes, cache watched only.", hold_s: 30}
+services:
+  api: {platform: {kind: k8s, namespace: shop, deployment: api}, health: "http://api:9000/ready", stateless: true, rollback_safe: true}
+  worker: {platform: {kind: k8s, namespace: shop, deployment: worker}, stateless: true}
+  cache: {platform: {kind: k8s, namespace: data, deployment: cache}, stateful: true}
+actions:
+  restart_api: {verb: restart, targets: [api, worker], mode: watch, budget: 2/h}
+  scale_api: {verb: scale, targets: [api], min_replicas: 1, max_replicas: 4, mode: watch}
+  rollback_api: {verb: rollback, targets: [api], mode: watch, budget: 1/h}

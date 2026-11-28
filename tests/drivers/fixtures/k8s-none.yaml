@@ -1,0 +1,5 @@
+# No k8s service: the generator grants nothing.
+version: 1
+app: {name: plain, description: "a docker app.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: plain, service: web}, health: "http://web:8000/healthz"}

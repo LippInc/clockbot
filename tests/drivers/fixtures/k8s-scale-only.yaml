@@ -1,0 +1,9 @@
+# A deployment only a scale action targets must never be patchable as a whole (its template stays out of reach).
+version: 1
+app: {name: pools, description: "a worker pool that only scales, a web that restarts.", hold_s: 30}
+services:
+  pool: {platform: {kind: k8s, namespace: pools, deployment: sc}}
+  web: {platform: {kind: k8s, namespace: pools, deployment: web}, stateless: true}
+actions:
+  scale_pool: {verb: scale, targets: [pool], max_replicas: 5, mode: watch}
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
