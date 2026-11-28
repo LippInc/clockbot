@@ -20,7 +20,7 @@ from typing import Annotated, Any, Literal, TypeVar, Union
 from urllib.parse import urlsplit
 
 from pydantic import (
-    BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator,
+    AfterValidator, BaseModel, BeforeValidator, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator,
 )
 from pydantic_core import SchemaError, SchemaValidator, core_schema
 from pydantic_core import ValidationError as PydanticValidationError
@@ -48,6 +48,8 @@ READING_TRUST: dict[str, str] = {
     "log_text": UNTRUSTED, "http_body": UNTRUSTED,
 }
 
+# Platform kinds whose API key Clockbot cannot always narrow: only these may carry `accept_wide_key`.
+CREDENTIAL_KINDS = ("k8s", "vercel", "render", "railway", "netlify", "cloudflare", "fly", "heroku")
 ALERT_KINDS = ("builtin", "alertmanager", "grafana", "generic", "uptime_kuma", "sentry", "checkly", "sns")
 LOG_SOURCES = ("docker", "systemd", "none")
 
@@ -925,9 +927,21 @@ class Prometheus(BaseModel):
         return self
 
 
+class FrozenList(list):
+    """A list that refuses every change: a loaded profile's runbook lists (plain lists, because the contract tests
+    compare them to lists) cannot be edited in place."""
+
+    def _refuse(self, *args, **kwargs):
+        raise TypeError("a loaded profile is read-only")
+
+    __setitem__ = __delitem__ = __iadd__ = __imul__ = _refuse
+    append = extend = insert = pop = remove = clear = sort = reverse = _refuse
+
+
 class Profile(BaseModel):
-    """A loaded, cross-checked setup file. The profile is read-only: its list fields are tuples, and callers never
-    change its dicts (`services`, `actions`, `readings`, `runbooks`) or anything inside them."""
+    """A loaded, cross-checked setup file. The profile is read-only: its list fields are tuples (the runbook lists
+    are read-only lists), and callers never change its dicts (`services`, `actions`, `readings`, `runbooks`) or
+    anything inside them."""
     model_config = _CFG
     version: Literal[1]
     app: App
@@ -936,7 +950,7 @@ class Profile(BaseModel):
     readings: dict[str, Reading] = Field(default_factory=dict)
     alerts: Alerts = Field(default_factory=Alerts)
     actions: dict[str, Action] = Field(default_factory=dict)
-    runbooks: dict[str, list[str]] = Field(default_factory=dict)  # lists: test_contract compares them to lists
+    runbooks: dict[str, Annotated[list[str], AfterValidator(FrozenList)]] = Field(default_factory=dict)
     page: Page | None = None
     prometheus: Prometheus | None = None
     sha256: str

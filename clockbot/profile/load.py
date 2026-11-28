@@ -16,7 +16,7 @@ from pydantic import BaseModel, ValidationError
 
 from .params import value_problem
 from .schema import (
-    COMPILE_BUDGET_S, _budget,
+    COMPILE_BUDGET_S, CREDENTIAL_KINDS, _budget,
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule, path_part,
@@ -221,6 +221,10 @@ def _scan_secrets(data: Any, ctx: _Ctx) -> None:
                     continue
                 if k == "headers_env" and isinstance(v, dict):
                     for hk, hv in v.items():
+                        hrule = secret_rule(hk)
+                        if hrule:
+                            ctx.add(p + (hk,), f"{_owner(p)}a header name looks like a secret ({hrule}); "
+                                               "a header name is a word like Authorization or X-Api-Key")
                         if not (isinstance(hv, str) and re.fullmatch(ENV_RE, hv)):
                             ctx.add(p + (hk,), f"{_owner(p)}the value of header `{path_part(hk)}` must hold the NAME of an "
                                                "environment variable (capital letters, digits and _), never a value")
@@ -379,7 +383,7 @@ def _unique(reasons: list[Reason]) -> list[Reason]:
 
 
 # ---- cross-checks (contract section 7 and the verb table) ------------------------------------------
-_TOKEN = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")  # a `{name}` that could be a param; other braces are text
+PARAM_TOKEN_RE = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")  # a `{name}` that could be a param; other braces are text
 
 
 def _raw_kind(raw: Any) -> tuple[str, str]:
@@ -390,12 +394,12 @@ def _raw_kind(raw: Any) -> tuple[str, str]:
         if kinds:
             k = next((k for k in kinds if READING_TRUST[k] == UNTRUSTED), kinds[0])
             return READING_TRUST[k], k
-    return TRUSTED, "declared"  # no kind key at all: its own reason says so
+    return UNTRUSTED, "unknown"  # no kind key, or not a mapping: its own reason says so, and it fails closed
 
 
 def _token_reasons(aid: str, label: str, text: str, declared: dict) -> list[str]:
     """A param may be used only as a whole `{name}` token, and only a declared one."""
-    found = _TOKEN.findall(text)
+    found = PARAM_TOKEN_RE.findall(text)
     if not found:
         return []
     names = [n if secret_rule(n) is None else "name" for n in found]
@@ -479,8 +483,16 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             elif dep not in known_services:
                 ctx.add(("services", sid, "depends_on", i),
                         f"{sid}: depends_on names {echo(dep)}, which is not a declared service")
+            elif dep in services and services[dep].health is None:
+                ctx.add(("services", sid, "depends_on", i),
+                        f"{sid}: depends_on names {echo(dep)}, which has no health, so {echo(dep)} can never be seen "
+                        "healthy; give it a `health` URL, or take it out of depends_on")
         if svc.stateless and svc.stateful:
             ctx.add(("services", sid, "stateless"), f"{sid}: `stateless: true` and `stateful: true` contradict each other")
+        if getattr(svc.platform, "accept_wide_key", False) and svc.platform.kind not in CREDENTIAL_KINDS:
+            ctx.add(("services", sid, "platform", "accept_wide_key"),
+                    f"{sid}: accept_wide_key is for a platform whose credential Clockbot cannot narrow "
+                    f"({', '.join(CREDENTIAL_KINDS)}); a {svc.platform.kind} service has none to accept")
         if svc.platform.kind == "demo" and not in_sandbox:
             ctx.add(("services", sid, "platform", "kind"),
                     f"{sid}: platform kind demo is only allowed in a file under sandbox/ "
@@ -624,6 +636,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                 if other.verb not in ("set_switch", "run_action"):
                     ctx.add(("actions", aid, "undo"),
                             f"{aid}: undo {echo(act.undo)} must be a set_switch or run_action, not {other.verb}")
+                elif other.irreversible and act.mode == "auto":
+                    ctx.add(("actions", aid, "undo"),
+                            f"{aid}: undo {echo(act.undo)} is `irreversible: true`, which never runs without a human, "
+                            f"so it cannot undo an action that runs by itself (mode auto)")
                 elif "targets" not in other_dropped and "targets" not in dropped:
                     gap = [t for t in act.targets if t not in other.targets]
                     if gap:
@@ -660,12 +676,12 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             declared = act.all_params()
             used: set[str] = set()
             for i, e in enumerate(act.argv or []):
-                tok = _TOKEN.fullmatch(e)
+                tok = PARAM_TOKEN_RE.fullmatch(e)
                 if tok:
                     used.add(tok.group(1))
                 for msg in _token_reasons(aid, f"argv[{i}]", e, declared):
                     ctx.add(("actions", aid, "argv", i), msg)
-                m = _TOKEN.fullmatch(e)
+                m = PARAM_TOKEN_RE.fullmatch(e)
                 spec = act.params.get(m.group(1)) if m else None
                 if spec is not None and spec.regex is not None:
                     runner = next((b for b in (argv_base(x) for x in act.argv[:i]) if b in RUNS_TEXT), None)
@@ -674,19 +690,25 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                                 f"{aid}: argv[{i}] puts the regex param `{{{m.group(1)}}}` after `{runner}`, which runs "
                                 "text as a command; use an enum param there (the owner writes every enum value)")
             if act.http is not None:
+                if act.http.body is not None:
+                    for hname in act.http.headers_env:
+                        if hname.lower() == "content-type":
+                            ctx.add(("actions", aid, "http", "headers_env", hname),
+                                    f"{aid}: headers_env names Content-Type, but this action sends a body and the "
+                                    "runner sets Content-Type itself")
                 for path, text in _body_strings(act.http.body, ("actions", aid, "http", "body")):
-                    tok = _TOKEN.fullmatch(text)
+                    tok = PARAM_TOKEN_RE.fullmatch(text)
                     if tok:
                         used.add(tok.group(1))
                     for msg in _token_reasons(aid, "an http body value", text, declared):
                         ctx.add(path, msg)
                 for key_path in _body_keys(act.http.body, ("actions", aid, "http", "body")):
                     key = key_path[-1]
-                    if _TOKEN.search(key):
+                    if PARAM_TOKEN_RE.search(key):
                         ctx.add(key_path, f"{aid}: an http body key holds a `{{name}}` token; a param may be used in "
                                           "body values and argv, never in a key")
                 url = act.http.url or ""
-                if _TOKEN.search(url):
+                if PARAM_TOKEN_RE.search(url):
                     ctx.add(("actions", aid, "http", "url"),
                             f"{aid}: the http url holds a `{{name}}` token; a param may be used in argv and in "
                             "body values only")

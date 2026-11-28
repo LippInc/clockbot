@@ -1741,7 +1741,7 @@ def test_a_duplicate_target_fails_the_load(tmp_path):
 def svc_file(deps: dict[str, list[str]]) -> str:
     lines = ["version: 1", "app: {name: a}", "services:"]
     for name, d in deps.items():
-        lines.append(f"  {name}: {{platform: {{kind: docker, project: n, service: {name}}}, depends_on: [{', '.join(d)}]}}")
+        lines.append(f"  {name}: {{platform: {{kind: docker, project: n, service: {name}}}, health: 'http://{name}/h', depends_on: [{', '.join(d)}]}}")
     return "\n".join(lines) + "\n"
 
 
@@ -1914,22 +1914,17 @@ def test_an_unreadable_setup_file_is_named_by_file_name_only(tmp_path):
 
 
 @pytest.mark.parametrize("platform", [
-    "{kind: docker, project: n, service: web, accept_wide_key: true}", "{kind: systemd, unit: web.service, accept_wide_key: true}",
     "{kind: k8s, namespace: p, deployment: web, accept_wide_key: true}", "{kind: render, service: srv-abc, accept_wide_key: true}",
-    "{kind: vercel, project: web, accept_wide_key: true}", "{kind: process, port: 80, accept_wide_key: true}",
-    "{kind: external, provider: neon, accept_wide_key: true}",
+    "{kind: vercel, project: web, accept_wide_key: true}",
 ])
 def test_a_platform_block_may_accept_a_wide_key(tmp_path, platform):
     text = "version: 1\napp: {name: a}\nservices:\n  web: {platform: " + platform + "}\n"
     assert load(write(tmp_path, text)).services["web"].platform.accept_wide_key is True
 
 
-def test_accept_wide_key_defaults_to_false_and_demo_may_carry_it(tmp_path):
+def test_accept_wide_key_defaults_to_false_on_every_platform(tmp_path):
     assert load(write(tmp_path, GOOD)).services["web"].platform.accept_wide_key is False
     (tmp_path / "sandbox").mkdir()
-    text = GOOD.replace("kind: docker, project: notes, service: web", "kind: demo, anything: 1, accept_wide_key: true")
-    p = load(write(tmp_path / "sandbox", text))
-    assert p.services["web"].platform.accept_wide_key is True
     assert load(write(tmp_path / "sandbox", GOOD.replace("kind: docker, project: notes, service: web", "kind: demo"))
                 ).services["web"].platform.accept_wide_key is False
 
@@ -2204,3 +2199,108 @@ def test_secret_env_on_another_page_kind_fails_naming_the_kind(tmp_path, page, k
 def test_a_page_secret_env_must_be_an_env_name(tmp_path, value):
     named(refused(tmp_path, plus(f"page: {{kind: webhook, url_env: HOOK_URL, secret_env: {value}}}")),
           "page.secret_env", "NAME of an environment variable")
+
+
+# ---- L4: the seven smaller items; Content-Type; _raw_kind fails closed ---------------------------------------------------------
+def test_an_undo_that_is_irreversible_is_refused_when_the_action_runs_by_itself(tmp_path):
+    text = plus(sw("u", "[web]", ", irreversible: true"), sw("m", "[web]", ", undo: u, reversible: true, mode: auto"))
+    named(refused(tmp_path, text), "actions.m.undo", "m:", "`u`", "irreversible", "mode auto", line=9)
+    for mode in ("watch", "ask"):  # a human is there: allowed
+        assert load(write(tmp_path, plus(sw("u", "[web]", ", irreversible: true"),
+                                         sw("m", "[web]", f", undo: u, reversible: true, mode: {mode}"))))
+
+
+SVC_DEP = ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}, "
+           "health: 'http://web/h', stateless: true, depends_on: [db]}\n"
+           "  db: {platform: {kind: docker, project: n, service: db}}\n")
+
+
+def test_depends_on_a_service_with_no_health_fails_naming_both_and_the_way_out(tmp_path):
+    r = named(refused(tmp_path, SVC_DEP), "services.web.depends_on.0", "web:", "`db`", "no health", "`health`", line=4)
+    assert load(write(tmp_path, SVC_DEP.replace("service: db}}", "service: db}, health: 'tcp://db:5432'}")))
+    ext = SVC_DEP.replace("{kind: docker, project: n, service: db}", "{kind: external}")
+    named(refused(tmp_path, ext), "services.web.depends_on.0", "no health")
+
+
+def test_a_secret_shaped_header_name_fails_the_load_and_is_never_echoed(tmp_path):
+    name = "AbCdEfGh0123456789AbCdEfGh0123456789-x"
+    h = http_line("{method: POST, url: 'https://x.example.com/a', headers_env: {" + name + ": TOKEN_X}}")
+    reasons = refused(tmp_path, plus(h))
+    assert any("looks like a secret" in r.message and r.path.endswith("<key>") for r in reasons), [str(r) for r in reasons]
+    no_echo(reasons, name)
+
+
+@pytest.mark.parametrize("platform,kind", [("{kind: docker, project: n, service: web", "docker"),
+                                           ("{kind: systemd, unit: web.service", "systemd"), ("{kind: process, port: 80", "process"),
+                                           ("{kind: external", "external")])
+def test_accept_wide_key_only_where_the_platform_has_a_credential(tmp_path, platform, kind):
+    text = f"version: 1\napp: {{name: a}}\nservices:\n  web: {{platform: {platform}, accept_wide_key: true}}}}\n"
+    named(refused(tmp_path, text), "services.web.platform.accept_wide_key", "web:", kind, "credential", line=4)
+
+
+@pytest.mark.parametrize("platform", ["{kind: k8s, namespace: p, deployment: web", "{kind: vercel, project: web",
+                                      "{kind: render, service: srv-abc", "{kind: railway, service: web, environment: prod",
+                                      "{kind: netlify, site: web", "{kind: cloudflare, worker: web", "{kind: fly, app: web",
+                                      "{kind: heroku, app: web"])
+def test_accept_wide_key_loads_on_credentialed_platforms(tmp_path, platform):
+    text = f"version: 1\napp: {{name: a}}\nservices:\n  web: {{platform: {platform}, accept_wide_key: true}}}}\n"
+    assert load(write(tmp_path, text)).services["web"].platform.accept_wide_key is True
+
+
+def test_demo_may_not_carry_accept_wide_key(tmp_path):
+    (tmp_path / "sandbox").mkdir()
+    text = GOOD.replace("kind: docker, project: notes, service: web", "kind: demo, accept_wide_key: true")
+    named(refused(tmp_path / "sandbox", text), "services.web.platform.accept_wide_key", "demo")
+
+
+def test_load_py_uses_the_exported_token_rule():
+    import sys
+    import clockbot.profile.load  # noqa: F401  (the package exports a function called `load`, so take the module from sys.modules)
+    L = sys.modules["clockbot.profile.load"]
+    from clockbot.profile import PARAM_TOKEN_RE
+    assert not hasattr(L, "_TOKEN") and L.PARAM_TOKEN_RE is PARAM_TOKEN_RE
+
+
+def test_runbook_lists_cannot_be_changed_in_place(tmp_path):
+    p = load(write(tmp_path, plus("runbooks:", "  HighErr: [restart_web]")))
+    assert p.runbooks == {"HighErr": ["restart_web"]}  # still equal to a plain list (test_contract compares them)
+    for op in (lambda l: l.append("x"), lambda l: l.__setitem__(0, "x"), lambda l: l.pop(), lambda l: l.clear(),
+               lambda l: l.extend(["x"]), lambda l: l.insert(0, "x"), lambda l: l.sort(), lambda l: l.remove("restart_web")):
+        with pytest.raises(TypeError):
+            op(p.runbooks["HighErr"])
+    assert p.runbook_for("HighErr", "web") == ["restart_web"] and isinstance(p.runbook_for("HighErr", "web"), list)
+    p.runbook_for("HighErr", "web").append("x")  # the answer is a copy
+    assert p.runbooks["HighErr"] == ["restart_web"]
+
+
+def test_check_request_on_a_scale_without_max_replicas_gives_a_reason_not_a_crash():
+    from clockbot.profile import check_request
+    from clockbot.profile.schema import Action
+    a = Action.model_validate({"verb": "scale", "targets": ["api"]})
+    r = check_request(a, {"replicas": "3"})
+    assert len(r) == 1 and "max_replicas" in r[0] and "`replicas`" in r[0]
+
+
+# ---- Content-Type with a body; _raw_kind -----------------------------------------------------------------------------------------
+@pytest.mark.parametrize("name", ["Content-Type", "content-type", "CONTENT-TYPE"])
+def test_a_content_type_header_on_an_action_with_a_body_fails_the_load(tmp_path, name):
+    h = http_line("{method: POST, url: 'https://x.example.com/a', body: {a: 1}, headers_env: {" + name + ": CT_ENV}}")
+    r = named(refused(tmp_path, plus(h)), "actions.m.http.headers_env." + name, "m:", "Content-Type", "body", line=8)
+
+
+def test_a_content_type_header_without_a_body_is_allowed(tmp_path):
+    h = http_line("{method: POST, url: 'https://x.example.com/a', headers_env: {Content-Type: CT_ENV, Accept: ACC_ENV}}")
+    assert load(write(tmp_path, plus(h)))
+
+
+@pytest.mark.parametrize("raw", [None, {}, {"service": "web"}, {"nonsense": 1}, "text", 5, ["a"]])
+def test_a_failed_reading_of_unknown_shape_counts_as_untrusted(raw):
+    from clockbot.profile.load import _raw_kind
+    assert _raw_kind(raw) == ("UNTRUSTED", "unknown"), raw
+
+
+def test_a_failed_reading_with_a_kind_key_keeps_its_kind():
+    from clockbot.profile.load import _raw_kind
+    assert _raw_kind({"promql": "y"}) == ("TRUSTED", "promql")
+    assert _raw_kind({"log_text": "x", "promql": "y"}) == ("UNTRUSTED", "log_text")
+    assert _raw_kind({"log_text": None}) == ("UNTRUSTED", "log_text")
