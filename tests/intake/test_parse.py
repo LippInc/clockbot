@@ -1209,39 +1209,56 @@ def seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
     return time.perf_counter() - start, doc
 
 
-# Speed is checked as growth, so the checks hold on a slow machine as on a
-# fast one: a hostile shape is parsed at a size k and at GROWTH times k, and
-# the larger may take at most MAX_GROWTH times as long. Linear cost gives
-# about 4, quadratic about 16.
+# Speed is checked as growth on CPU time, time.process_time(), so the checks hold on a busy machine as
+# on a quiet one: other processes stretch wall time but not this process's CPU, and the parser is plain
+# code running here in the test process. A hostile shape is parsed at a size k and at GROWTH times k,
+# and the larger may cost at most MAX_GROWTH times as much CPU. Linear cost gives about 4, quadratic
+# about 16.
 GROWTH = 4
 MAX_GROWTH = 8.0
-# Under this a time is mostly noise: it is the best of three runs.
-SHORT_RUN = 0.05
-# A shape this quick at the larger size is too short to time, and cannot hang.
+# A shape this quick to parse at the larger size is too short to time, and cannot hang: it counts as
+# linear. The process clock here ticks in about 16 ms steps, so a single parse under about 50 ms of
+# wall time would be mostly noise.
 TOO_QUICK_TO_TIME = 0.02
 # A hang guard only; no parse here comes near it on any machine.
 HANG_SECONDS = 30.0
+# Each side of a ratio is measured over repeats sized so the batch lasts about this much wall time,
+# which keeps the clock's 16 ms steps small against the measurement even for a parse that costs a
+# millisecond. The repeat count stays capped so a lying wall estimate cannot stretch the batch, and
+# never below 4 repeats, about a quarter of one clock step.
+MEASURE_SECONDS = 0.25
+MEASURE_REPEATS_MAX = 100
 
 
-def best_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
-    secs, doc = seconds(name, data)
-    if secs < SHORT_RUN:
-        secs = min(secs, seconds(name, data)[0], seconds(name, data)[0])
-    assert secs < HANG_SECONDS, f"{name} took {secs:.1f}s"
-    return secs, doc
+def cpu_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
+    """CPU seconds of one parse of data, and the doc. A parse the clock cannot see on its own is
+    measured again over repeats sized from its wall time, and the per parse cost is the batch divided
+    by the repeats."""
+    wall0 = time.perf_counter()
+    start = time.process_time()
+    doc = parse_bytes(name, data)
+    one = time.process_time() - start
+    one_wall = time.perf_counter() - wall0
+    if one < MEASURE_SECONDS and one_wall < MEASURE_SECONDS:
+        repeats = min(MEASURE_REPEATS_MAX, max(4, int(MEASURE_SECONDS / max(one_wall, 0.004))))
+        start = time.process_time()
+        for _ in range(repeats):
+            doc = parse_bytes(name, data)
+        one = (time.process_time() - start) / repeats
+    assert time.perf_counter() - wall0 < HANG_SECONDS, f"{name} took {time.perf_counter() - wall0:.1f}s"
+    return one, doc
 
 
 def growth(name: str, make, k: int) -> tuple[float, ParsedDoc]:
-    """How many times longer make(GROWTH * k) takes to parse than make(k),
-    and the doc of the larger. A ratio over the bound is measured again,
-    twice at most, and the best is kept: a burst of load on the machine
-    cannot fail it, a parse that grows faster than linear fails every time.
-    A shape too quick to time counts as linear."""
+    """How many times more CPU make(GROWTH * k) costs to parse than make(k), and the doc of the larger.
+    A ratio over the bound is measured again, twice at most, and the best is kept: a burst of load on
+    the machine cannot fail it, a parse that grows faster than linear fails every time. A shape too
+    quick to time counts as linear."""
     small, large = make(k), make(GROWTH * k)
     best = float("inf")
     for _ in range(3):
-        t_small, _doc = best_seconds(name, small)
-        t_large, doc = best_seconds(name, large)
+        t_small, _doc = cpu_seconds(name, small)
+        t_large, doc = cpu_seconds(name, large)
         ratio = t_large / max(t_small, 1e-9)
         print(f"growth {name} {ratio:.2f} ({t_small:.3f}s, {t_large:.3f}s)")
         if t_large < TOO_QUICK_TO_TIME:
@@ -1260,8 +1277,8 @@ def assert_linear(name: str, make, k: int) -> ParsedDoc:
 
 
 def test_r2_10_the_timer_counts_the_parse(monkeypatch):
-    # A parser that takes 0.3 s must be timed at 0.3 s or more, so a slow
-    # parser fails the speed test below.
+    # The wall clock the hang guard reads must count a parse that takes 0.3 s at 0.3 s or more. (The
+    # growth checks below read CPU time instead, where a sleeping parser would hide from them.)
     import sys
 
     def slow(name, data):
@@ -1276,9 +1293,13 @@ def test_r2_10_the_timer_counts_the_parse(monkeypatch):
 def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monkeypatch):
     import sys
 
-    def taking(cost):
+    def burning(cost):
+        # A fake parser whose cost is CPU, the way the real one costs: the growth check reads CPU time,
+        # so a sleeper would hide from it.
         def parse(name, data):
-            time.sleep(cost(len(data)))
+            total = 0
+            for i in range(cost(len(data))):
+                total += i * i
             return ParsedDoc(path_name=name, format="txt", ok=True)
         return parse
 
@@ -1286,15 +1307,16 @@ def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monk
         return b"x" * k
 
     me = sys.modules[__name__]
-    # Cubic: 0.01 s at the small size, 0.64 s at four times it (64 times). A quadratic fake (16 times) once came out
-    # at 2.8 times inside a full suite run on a loaded laptop, since the small parse is the one load stretches;
-    # 64 times leaves room for that and still fails a real parse that grows faster than linear.
-    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.64 * (n / 4000) ** 3))
+    # Quadratic: about 10 ms of CPU at the small size, 16 times it at four times the size. The larger
+    # side must cost more than TOO_QUICK_TO_TIME, or the cap that excuses shapes too quick to hang
+    # would count this fake as linear. CPU ratios hold on a loaded machine, where a wall-clock ratio
+    # once read a quadratic fake as 2.8 times.
+    monkeypatch.setattr(me, "parse_bytes", burning(lambda n: (n // 500) ** 2 * 20_000))
     assert growth("square.txt", make, 1000)[0] > MAX_GROWTH
     # A fixed cost, and a cost that grows with the size, both pass.
-    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.06))
+    monkeypatch.setattr(me, "parse_bytes", burning(lambda n: 200_000))
     assert growth("fixed.txt", make, 1000)[0] < MAX_GROWTH
-    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.1 * n / 4000))
+    monkeypatch.setattr(me, "parse_bytes", burning(lambda n: 50 * n))
     assert growth("linear.txt", make, 1000)[0] < MAX_GROWTH
 
 
