@@ -968,3 +968,66 @@ def test_a_crash_loop_inside_a_release_or_rollout_holdoff_is_not_hidden(marker):
     assert f.t.blocks("ServiceDown", T0 + 300.0) is False  # held only start_s, not while acting
     assert f.starts(T0 + 300.0) == 0  # the exempt starts stay out of the tracker's count
     assert f.view.read("web.starts_10m").value == 14  # the driver's count is passed on untouched
+
+
+# === Fix round 3: a chain of release/rollout hold-offs is capped from its first arm ==========
+def _reroll_loop(marker, acting, seconds=900.0, restart_every=20.0, reroll_every=30.0):
+    """A new release_at / rollout_at every 30 s while every pod crash-loops (a start every 20 s,
+    the app down on every tick). Ticks every 5 s from T0; the first arm is at T0."""
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0 - 3.0, release_at=T0 - 610.0)
+    seen = {}
+    t = T0
+    while t <= T0 + seconds:
+        k = int((t - T0) // reroll_every)
+        kw = {"up": 0, marker: T0 - 1.0 + k * reroll_every}
+        if acting is not None:
+            kw["acting"] = acting
+        if (t - T0) % restart_every == 5.0:
+            kw["last_change_at"] = t - 1.0
+        f.tick(t, **kw)
+        seen[t - T0] = (f.t.blocks("ServiceDown", t), f.starts(t))
+        t += 5.0
+    return f, seen
+
+
+@pytest.mark.parametrize("marker,acting", [("rollout_at", 1), ("release_at", 1), ("release_at", None)])
+def test_a_reroll_loop_goes_quiet_for_600s_from_its_first_arm_not_for_ever(marker, acting):
+    f, seen = _reroll_loop(marker, acting)
+    assert seen[300.0][0] is True  # held while the chain runs
+    assert seen[595.0] == (True, 0)  # nothing counted inside the cap
+    assert seen[600.0][0] is False  # ServiceDown eligible at the cap, one poll to spare
+    assert seen[600.0 + 10.0][1] >= 1  # starts count again in the tracker's own count
+    assert seen[700.0][1] >= 3  # CrashLooping's 3 in 10 min is reached by the tracker
+
+
+def test_separate_rollouts_20_minutes_apart_each_get_a_full_holdoff():
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0, up=0, acting=1, rollout_at=T0 - 1.0)
+    for t in range(10, 701, 10):
+        f.tick(T0 + t, up=0, acting=1)
+    assert f.t.blocks("SlowResponses", T0 + 590.0) is True
+    assert f.t.blocks("SlowResponses", T0 + 601.0) is False
+    f.tick(T0 + 720.0, up=1, acting=0)  # over
+    for t in range(1190, 1201, 10):
+        f.tick(T0 + t, up=1, acting=0)
+    f.tick(T0 + 1200.0, up=0, acting=1, rollout_at=T0 + 1199.0)  # a second, separate rollout
+    for t in range(1210, 1901, 10):
+        f.tick(T0 + t, up=0, acting=1)
+    assert f.t.blocks("SlowResponses", T0 + 1200.0 + 590.0) is True  # its own full hold-off
+    assert f.t.blocks("SlowResponses", T0 + 1200.0 + 601.0) is False
+
+
+# R6-SEAM-2: a node clock a little behind makes a release's own start look older.
+def test_a_start_half_a_second_before_the_release_is_still_the_releases():
+    f = Feed(started_at=T0 - 100.0)
+    _release_then_start(f, T0 - 1.0 - 0.5)  # release_at is T0 - 1
+    assert f.starts() == 0
+
+
+def test_a_start_two_seconds_before_the_release_is_a_crash_start():
+    f = Feed(started_at=T0 - 100.0)
+    _release_then_start(f, T0 - 1.0 - 2.0)
+    assert f.starts() == 1
