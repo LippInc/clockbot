@@ -5,7 +5,7 @@ services:
     platform: {kind: systemd, unit: cb-sample-web.service}
     health: "http://127.0.0.1:18080/"
     stateless: true
-  cron:
-    platform: {kind: systemd, unit: cron.service}
+  journal:
+    platform: {kind: systemd, unit: systemd-journald.service}
 actions:
   restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
