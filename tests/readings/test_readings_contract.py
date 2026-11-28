@@ -898,7 +898,16 @@ def test_catastrophic_regex_reads_not_checked_quickly(tmp_path, monkeypatch):
     assert proc.returncode == 0, f"the poll child failed:\n{proc.stdout}\n{proc.stderr}"
     result = [ln for ln in proc.stdout.splitlines() if ln.startswith("RESULT")]
     assert result, f"no RESULT line in the child output:\n{proc.stdout}\n{proc.stderr}"
-    assert "not_checked" in result[0], f"the catastrophic pattern read as {result[0]!r}"
+    # Lead amendment 2026-11-28 15:00 UTC (p4 Opus review): with the linear-time regex engine the
+    # pattern no longer backtracks, so the honest answer for a non-matching line is a count of 0.
+    # The guard this test pins is "never a stall, never a wrong count": not_checked or 0 both pass.
+    fields = dict(part.split("=", 1) for part in result[0].split()[1:] if "=" in part)
+    if "not_checked" not in fields.get("state", ""):
+        try:
+            count = float(fields.get("value", "nan"))
+        except ValueError:
+            count = float("nan")
+        assert count == 0, f"the catastrophic pattern read as {result[0]!r}, want not_checked or 0"
     elapsed = [ln for ln in proc.stdout.splitlines() if ln.startswith("ELAPSED")]
     assert elapsed, "no ELAPSED line in the child output"
     took = float(elapsed[0].split()[1])
