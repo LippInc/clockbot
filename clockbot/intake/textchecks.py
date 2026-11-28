@@ -80,7 +80,7 @@ _PREFIX = r"(?:[A-Za-z][\w.-]{0,40}[_.-])?"
 _WORD_NAME = (_PREFIX + r"(?:api[_ -]?key|access[_ -]?key|secret(?:[_ -]?key)?|signing[_ -]?key|private[_ -]?key"
               r"|auth[_-]?token|access[_-]?token|refresh[_-]?token|token|password|passwd|pwd|passphrase|passcode"
               r"|pin[_-]?code|client[_-]?secret|session[_-]?(?:id|key|token)|cookie|credentials?)(?:[_-][A-Za-z0-9]{1,20})?")
-_WORD_ASSIGN = re.compile(r"(?i)\b(" + _WORD_NAME + r")([\"']?\s*(?:=|:)\s*|\s+(?:is|was)\s+)" + _VALUE)
+_WORD_ASSIGN = re.compile(r"(?i)\b(" + _WORD_NAME + r")([\"']?\s*(?:=|:)\s*|\s+(?:is|was)\s+|\s+-\s+)" + _VALUE)
 # Environment-style names ending in a secret word (DB_PASS, MAIL_PASSWORD, APP_SECRET, PAYMENT_KEY): = or : only.
 _ENV_ASSIGN = re.compile(r"(?i)\b([A-Za-z][A-Za-z0-9]{0,30}(?:[_.-][A-Za-z0-9]{1,30}){0,5}[_.-](?:key|pass|pw|pwd"
                          r"|secret|token))"  # bounded parts: a long dotted run costs a bounded look at each word
@@ -92,6 +92,11 @@ _FOR_ASSIGN = re.compile(r"(?i)\b((?:password|passphrase|passcode|pin|secret|tok
                          r"[\w .@/-]{1,40}?)(\s+(?:is|was)\s+|\s*[:=]\s*)" + _VALUE)
 _ASSIGNS = (_WORD_ASSIGN, _ENV_ASSIGN, _BARE_ASSIGN, _FOR_ASSIGN)
 _KEEP_HEAD = [
+    re.compile(r"(?i)((?:^|[\s:/])_?auth(?:token)?\s*=\s*)[^\s\"',;]{3,}"),                      # .npmrc _authToken=
+    re.compile(r"(?i)\b(pin(?:\s*code)?(?:\s+(?:is|number|no\.?))?\s*[:=#]?\s*)\d{3,10}\b"),        # PIN 4471
+    # a user/secret pair after login words: "credentials are admin/...", "log in with ops/..."
+    re.compile(r"(?i)\b((?:credentials?|log ?in|sign ?in|login)(?:\s+(?:are|is|with|as|using))*\s*:?\s*"
+               r"[\w.@-]{1,40}/)[^\s\"',;/]{3,200}"),
     re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,20}://[^\s:/@]{1,64}:)[^\s@/]{1,200}(?=@)"),          # user:secret@host
     re.compile(r"(?i)\b(authori[sz]ation\s*[:=]\s*[\"']?(?:basic|bearer|token|digest)\s+)[^\s\"',;]{4,}"),
 ]

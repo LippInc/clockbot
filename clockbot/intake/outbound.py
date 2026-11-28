@@ -198,12 +198,14 @@ UNMARKED_PAGE = ("not sent: this ops client cannot mark a page as intake's, and 
 
 
 def _takes_source(fn: Any) -> bool:
-    """True when the client's page() accepts a source argument (by name, or any keyword)."""
+    """True only when the client's page() names a source parameter. A page(**kwargs) could drop it silently, and
+    an intake page must never reach the real incidents' budget unmarked."""
     try:
-        params = inspect.signature(fn).parameters.values()
+        params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    return any(p.name == "source" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+    p = params.get("source")
+    return p is not None and p.kind in (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 
 
 class GuardedOps:
