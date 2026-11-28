@@ -111,7 +111,11 @@ def turn(build: Callable[[dict], list[dict]], **kw) -> Callable[[dict], dict]:
 
 
 def gateway(tmp_path, script: Script, clock, **kw) -> ModelGateway:
+    # base_url pinned: the SDK would otherwise honor the machine's ANTHROPIC_BASE_URL (this
+    # machine routes it through api.z.ai/api/anthropic), and the recorded request paths
+    # (asserted as /v1/messages) would change with the shell the suite runs from.
     client = anthropic.AsyncAnthropic(api_key=FAKE_KEY, max_retries=0,
+                                      base_url="https://api.anthropic.com",
                                       http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(script.handler)))
     return ModelGateway(client, tmp_path, clock=clock, sleep=clock.sleep, secrets=(FAKE_KEY,), jitter=lambda: 0.5, **kw)
 
