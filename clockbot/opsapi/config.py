@@ -36,7 +36,8 @@ BUDGETS: dict[str, tuple[int, int]] = {
     "restart_service": (2, 3600),
     "compress_logs": (3, 3600),
     "set_flag": (8, 3600),
-    "page": (30, 3600),
+    "page": (30, 3600),          # pages for real incidents; intake pages never count here
+    "intake_page": (10, 3600),   # pages sent for outside files (intake sends at most one per 10 minutes)
 }
 DAY_MUTATION_CAP = 24
 

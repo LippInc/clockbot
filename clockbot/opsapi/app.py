@@ -71,6 +71,7 @@ class PageRequest(_Strict):
     title: str = Field(max_length=200)
     lines: list[str] = Field(max_length=80)
     idempotency_key: str = Field(pattern=r"^[A-Za-z0-9._:-]{8,100}$")
+    source: Literal["incident", "intake"] = "incident"  # intake pages have their own budget
 
 
 class ApprovalRequest(_Strict):
@@ -375,15 +376,24 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     # ---- pages (a notification, never a mutation: allowed in lockdown too) -----------------
     pages_path = s.data_dir / "pages.jsonl"
 
+    def pages_sent(source: str, window_s: float) -> int:
+        """Pages started in the window from one source: a real incident's pages and intake's never mix."""
+        return sum(1 for e in log.entries(log.clock() - window_s) if e["kind"] == "job_started"
+                   and e.get("op") == "page" and (e.get("params") or {}).get("source", "incident") == source)
+
     @app.post("/v1/page", dependencies=[Depends(agent_key)])
     async def page(req: PageRequest):
         if req.idempotency_key in idem:
             return idem[req.idempotency_key]
-        used = log.attempts("page", config.BUDGETS["page"][1])
-        if used >= s.budgets["page"][0]:
-            return refuse("page", "budget", f"{used} pages in the last hour", 409, incident_id=req.incident_id)
+        budget = "intake_page" if req.source == "intake" else "page"
+        limit, window = s.budgets.get(budget, config.BUDGETS[budget])
+        used = pages_sent(req.source, window)
+        if used >= limit:
+            words = "intake pages" if req.source == "intake" else "pages"
+            return refuse("page", "budget", f"{used} {words} in the last hour", 409, incident_id=req.incident_id)
+        params = {"kind": req.kind, "source": "intake"} if req.source == "intake" else {"kind": req.kind}
         entry = log.append("job_started", op="page", job_id=f"page-{secrets.token_hex(4)}",
-                           incident_id=req.incident_id, params={"kind": req.kind}, idempotency_key=req.idempotency_key)
+                           incident_id=req.incident_id, params=params, idempotency_key=req.idempotency_key)
         record = {"ts": entry["ts"], "incident_id": req.incident_id, "kind": req.kind, "title": req.title,
                   "lines": req.lines, "sink": "local on-call sink", "signed": "Clockbot (an AI agent)"}
         with pages_path.open("a", encoding="utf-8") as f:

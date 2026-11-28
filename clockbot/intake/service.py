@@ -99,8 +99,9 @@ class IntakeService:
         # Real incidents: every call recorded, none checked. Nothing read from intake can change, delay or refuse
         # what Clockbot does for a real alert.
         manager.ops = ob.GuardedOps(raw, None, log, manager.clock)
-        # Intake's own pages: checked against what its items could leak.
-        self.ops: ob.GuardedOps = ob.GuardedOps(raw, ob.Taint(), log, manager.clock)
+        # Intake's own pages: checked against what its items could leak, and sent
+        # on intake's own page budget at the ops API, never on the one kept for real incidents.
+        self.ops: ob.GuardedOps = ob.GuardedOps(raw, ob.Taint(), log, manager.clock, page_source="intake")
         self.taint = self.ops.taint
         self.index: dict[tuple[str, str], str] = {}
         self._seen: dict[str, tuple[int, int]] = {}  # path -> (size, mtime) of the version already read
