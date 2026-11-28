@@ -51,7 +51,7 @@ async def test_a_second_compress_after_a_reused_name_frees_bytes(tmp_path):
     out = await run_job(d)
     new_gz = d / f"app.log.1.{STAMP}.gz"
     assert out["bytes_freed"] > 0 and out["bytes_freed"] == len(NEW) - new_gz.stat().st_size
-    assert listing(d) == ["app.log", "app.log.1.gz", f"app.log.1.{STAMP}.gz"]
+    assert listing(d) == sorted(["app.log", "app.log.1.gz", f"app.log.1.{STAMP}.gz"])
     assert gzip.decompress(new_gz.read_bytes()) == NEW
     assert (d / "app.log.1.gz").read_bytes() == old_gz           # the old copy: byte for byte what it was
     assert (d / "app.log").read_bytes() == b"live"
@@ -64,7 +64,7 @@ async def test_a_third_round_gets_its_own_name_and_keeps_both_older_copies(tmp_p
     monkeypatch.setattr(gzname, "utc_stamp", lambda: "20261128T231543Z")
     out = await run_job(d)
     assert out["bytes_freed"] > 0
-    assert listing(d) == ["app.log.1.20261128T231543Z.gz", "app.log.1.gz", f"app.log.1.{STAMP}.gz"]
+    assert listing(d) == sorted(["app.log.1.20261128T231543Z.gz", "app.log.1.gz", f"app.log.1.{STAMP}.gz"])
 
 
 # ---- (a) the earlier compress was cut off between its rename and its unlink -------------------------------------------

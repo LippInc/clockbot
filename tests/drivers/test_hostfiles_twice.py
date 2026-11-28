@@ -71,7 +71,7 @@ async def test_a_second_compress_after_a_reused_name_frees_bytes(tmp_path):
     new_gz = d / f"app.log.1.{STAMP}.gz"
     assert out["bytes_before"] == len(NEW) and out["bytes_after"] == new_gz.stat().st_size < len(NEW)
     assert out["copy"] == new_gz.name
-    assert listing(d) == ["app.log", "app.log.1.gz", f"app.log.1.{STAMP}.gz"]
+    assert listing(d) == sorted(["app.log", "app.log.1.gz", f"app.log.1.{STAMP}.gz"])
     assert gzip.decompress(new_gz.read_bytes()) == NEW
     assert (d / "app.log.1.gz").read_bytes() == old_gz           # the old copy: byte for byte what it was
     assert (d / "app.log").read_bytes() == b"live"
@@ -84,7 +84,7 @@ async def test_a_third_round_gets_its_own_name_and_keeps_both_older_copies(tmp_p
     monkeypatch.setattr(gzname, "utc_stamp", lambda: "20261128T231543Z")
     out = await run_one(d)
     assert out["bytes_after"] < out["bytes_before"]
-    assert listing(d) == ["app.log.1.20261128T231543Z.gz", "app.log.1.gz", f"app.log.1.{STAMP}.gz"]
+    assert listing(d) == sorted(["app.log.1.20261128T231543Z.gz", "app.log.1.gz", f"app.log.1.{STAMP}.gz"])
 
 
 async def test_the_new_copy_keeps_the_mode_and_times_of_its_source(tmp_path):
@@ -197,7 +197,7 @@ async def test_a_new_name_that_appears_while_compressing_is_never_overwritten(tm
     out = await run_one(d)
     assert "was not overwritten" in out["refused"]
     assert (d / f"app.log.1.{STAMP}.gz").read_bytes() == b"theirs" and (d / "app.log.1").read_bytes() == NEW
-    assert listing(d) == ["app.log.1", "app.log.1.gz", f"app.log.1.{STAMP}.gz"]
+    assert listing(d) == sorted(["app.log.1", "app.log.1.gz", f"app.log.1.{STAMP}.gz"])
 
 
 # ---- refusals stay as they are --------------------------------------------------------------------------------------

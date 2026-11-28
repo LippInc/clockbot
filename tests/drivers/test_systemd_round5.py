@@ -263,7 +263,7 @@ def test_a_rotated_file_with_a_leftover_gz_tmp_is_not_counted_and_check_names_it
         (folder / n).write_bytes(b"x" * 40)
     (folder / "a.log.1.gz.tmp").write_bytes(b"half")
     assert hf.rotated_files(str(folder)) == ["b.log.2"]
-    assert hf.verdict(os.lstat(folder / "a.log.1"), False, tmp_present=True)[0] == "skipped"
+    assert hf.verdict(os.lstat(folder / "a.log.1"), tmp_present=True)[0] == "skipped"
     got = {c.name: c for c in hf.check_folder("web", str(folder), "systemd")}
     assert got["folder_leftovers:web"].state == NOT_MET and "a.log.1.gz.tmp" in got["folder_leftovers:web"].detail
 

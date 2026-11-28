@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import os
+import stat
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -17,7 +18,7 @@ from typing import Awaitable, Callable
 
 import httpx
 
-from . import config
+from . import config, gzname
 from .oplog import Lockdown, OpsLog
 from .telemetry import SourceError, Telemetry, rotated_files
 
@@ -331,11 +332,57 @@ def restart_steps(tel: Telemetry, service: str) -> list[Step]:
     return [Step("find_container", find), Step("restart", restart), Step("wait_healthy", wait_healthy)]
 
 
+def _lexists(p: Path) -> bool:
+    return os.path.lexists(p)
+
+
+def _is_complete_copy(src: Path, gz: Path) -> bool:
+    """True only when `gz` is a regular file (not a link) that decompresses, whole, to exactly the bytes of `src`: the same
+    byte count and CRC32 (`gzname`), and `src` did not change while it was read. The `.gz` is only read."""
+    try:
+        if not stat.S_ISREG(gz.lstat().st_mode):
+            return False
+        with gz.open("rb") as f:
+            theirs = gzname.gz_digest(f.read)
+        if theirs is None:
+            return False
+        before = src.stat()
+        with src.open("rb") as f:
+            mine = gzname.plain_digest(f.read)
+        after = src.stat()
+    except OSError:
+        return False
+    return (mine == theirs and mine[0] == before.st_size == after.st_size
+            and before.st_mtime_ns == after.st_mtime_ns)
+
+
 def _gzip_one(src: Path) -> dict:
+    """gzip one rotated log. The rule for a `.gz` already there (an app that rotates by renaming makes the same names
+    again) is gzname's, and the product driver (clockbot/drivers/hostfiles.py) follows it too: a complete copy means an
+    earlier compress was cut off, so the original goes (`finished an earlier compress`); any other `.gz` is never
+    overwritten, appended to or deleted, and the file is compressed to `<name>.<UTC stamp>[-2..-9].gz`."""
     dst = src.with_name(src.name + ".gz")
-    if dst.exists():
-        return {"file": src.name, "skipped": "compressed copy exists"}
-    tmp = src.with_name(src.name + ".gz.tmp")
+    if not _lexists(dst):
+        return _gzip_to(src, dst, later=False)
+    if _is_complete_copy(src, dst):
+        size = src.stat().st_size
+        src.unlink()
+        return {"file": src.name, "finished": gzname.FINISHED, "bytes_freed": size}
+    for name in gzname.later_gz_names(src.name):
+        new = src.with_name(name)
+        tmp = src.with_name(name + ".tmp")
+        if _lexists(new) or _lexists(tmp):
+            continue
+        try:
+            os.close(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))   # ours now: nobody's file is truncated
+        except FileExistsError:
+            continue
+        return _gzip_to(src, new, later=True)
+    return {"file": src.name, "skipped": gzname.NO_FREE_NAME}
+
+
+def _gzip_to(src: Path, dst: Path, later: bool) -> dict:
+    tmp = dst.with_name(dst.name + ".tmp")
     before = src.stat().st_size
     crc = 0
     try:
@@ -349,12 +396,22 @@ def _gzip_one(src: Path) -> dict:
                 check = zlib.crc32(chunk, check)
         if check != crc:
             raise StepFailed(f"{src.name}: compressed copy does not match")
-        os.replace(tmp, dst)
+        if later:
+            try:
+                os.link(tmp, dst)            # never overwrites: a name that appeared meanwhile stays what it is
+            except FileExistsError:
+                return {"file": src.name, "skipped": f"{dst.name} appeared while compressing; it was not overwritten"}
+            tmp.unlink()
+        else:
+            os.replace(tmp, dst)
         src.unlink()
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    return {"file": src.name, "bytes_before": before, "bytes_after": dst.stat().st_size}
+    out = {"file": src.name, "bytes_before": before, "bytes_after": dst.stat().st_size}
+    if later:
+        out["copy"] = dst.name
+    return out
 
 
 def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
@@ -368,7 +425,8 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
                 continue
             token.check()
             done.append(await asyncio.to_thread(_gzip_one, p))
-        freed = sum(d.get("bytes_before", 0) - d.get("bytes_after", 0) for d in done)
+        freed = sum(d["bytes_freed"] if "bytes_freed" in d else d.get("bytes_before", 0) - d.get("bytes_after", 0)
+                    for d in done)
         return {"files": done, "bytes_freed": freed}
 
     async def measure(token: CancelToken) -> dict:

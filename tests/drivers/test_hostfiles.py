@@ -376,11 +376,13 @@ async def test_compress_rotated_files_only(tmp_path):
 
 
 async def test_compress_never_overwrites_a_gz_that_is_already_there(tmp_path):
+    """The rule for a `.gz` already there is in tests/drivers/test_hostfiles_twice.py: the copy stays what it was, and the
+    file is compressed to a new name."""
     folder = make(tmp_path, "app.log", "app.log.1")
     (folder / "app.log.1.gz").write_bytes(b"someone else's copy")
     out = await run_one(folder)
-    assert out["skipped"] == "a .gz copy already exists"
-    assert (folder / "app.log.1.gz").read_bytes() == b"someone else's copy" and (folder / "app.log.1").exists()
+    assert (folder / "app.log.1.gz").read_bytes() == b"someone else's copy"
+    assert out["copy"].startswith("app.log.1.") and out["copy"].endswith("Z.gz") and not (folder / "app.log.1").exists()
 
 
 async def test_compress_refuses_a_real_symlink_out_of_the_folder(tmp_path):
@@ -579,18 +581,18 @@ def test_known_bad_a_folder_of_only_hard_linked_rotated_files_reads_not_present(
     assert hf.rotated_files(str(folder)) == []
 
 
-def test_a_rotated_file_with_its_gz_already_there_is_not_counted(tmp_path):
+def test_a_rotated_file_with_its_gz_already_there_is_counted_because_the_job_acts_on_it(tmp_path):
     folder = make(tmp_path, "app.log", "app.log.5", "app.log.6", size=50)
     (folder / "app.log.5.gz").write_bytes(b"x")
-    assert hf.rotated_files(str(folder)) == ["app.log.6"]
+    assert hf.rotated_files(str(folder)) == ["app.log.5", "app.log.6"]
 
 
 async def test_the_count_and_the_job_agree_on_a_mixed_folder(tmp_path):
     folder = make(tmp_path, "app.log", "a.log.1", "b.log.2", "c.log.3", "d.log.4", size=50)
     os.link(folder / "b.log.2", tmp_path / "elsewhere")                    # two names: refused
-    (folder / "c.log.3.gz").write_bytes(b"x")                              # copy exists: skipped
+    (folder / "c.log.3.gz").write_bytes(b"x")                              # an earlier copy exists: a new name is used
     counted = hf.rotated_files(str(folder))
-    assert counted == ["a.log.1", "d.log.4"]
+    assert counted == ["a.log.1", "c.log.3", "d.log.4"]
     out = [await s.fn(CancelToken()) for s in steps_of(folder)]
     done = sorted(o["file"] for o in out if "bytes_after" in o)
     assert done == counted                                                 # exactly what was counted was compressed
@@ -601,10 +603,10 @@ def test_the_verdict_is_one_rule_for_both(tmp_path):
     f = tmp_path / "x.log.1"
     f.write_bytes(b"x")
     st = os.lstat(f)
-    assert hf.verdict(st, False) is None
-    assert hf.verdict(st, True) == ("skipped", "a .gz copy already exists")
+    assert hf.verdict(st) is None
+    assert hf.verdict(st, tmp_present=True)[0] == "skipped"
     os.link(f, tmp_path / "y")
-    assert hf.verdict(os.lstat(f), False)[0] == "refused" and "st_nlink 2" in hf.verdict(os.lstat(f), False)[1]
+    assert hf.verdict(os.lstat(f))[0] == "refused" and "st_nlink 2" in hf.verdict(os.lstat(f))[1]
 
 
 async def test_a_changed_log_result_says_the_original_is_kept_and_so_is_the_copy(tmp_path, monkeypatch):

@@ -15,6 +15,14 @@ copy is made `O_EXCL`; owner (root only), mode and times are set on its descript
 never overwrites; the original is deleted only if its name still leads to the very file that was read. The cancel token
 is looked at on every chunk (`CHUNK`, 256 KiB) and once more before the delete. Linux only: on a host without directory
 descriptors `compress_steps` raises DriverRefused and `rotated_files` still lists (it opens nothing for writing).
+
+A rotated name that comes back (the app renames `app.log.1` upward and makes `app.log.1` again) finds the `.gz` of an
+earlier compress beside it. The one rule for that is written out in `clockbot/opsapi/gzname.py` (the legacy arm,
+`opsapi/jobs.py` `_gzip_one`, follows the same rule): a `.gz` that reads back, whole, to exactly the bytes of the file
+(same byte count and CRC32) means an earlier compress was cut off after publishing and before deleting, so the original
+is deleted and the result says `finished an earlier compress`; any other `.gz` stays untouched and the file is compressed
+to `<name>.<UTC yyyymmddTHHMMSSZ>.gz` (`-2` to `-9` if that is taken, then skipped with a reason). `rotated_files` counts
+such a file, because the job acts on it.
 """
 from __future__ import annotations
 
@@ -28,6 +36,7 @@ import struct
 import threading
 import zlib
 
+from clockbot.opsapi import gzname
 from clockbot.opsapi.jobs import CancelToken, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 
@@ -52,28 +61,32 @@ def _swallow(fut: asyncio.Future) -> None:
         fut.exception()
 
 
-def verdict(st: os.stat_result, gz_present: bool, tmp_present: bool = False) -> tuple[str, str] | None:
-    """The one rule for a rotated file compress will not touch: None when it would be compressed, else (`refused` or
-    `skipped`, why). `compress_one` and `rotated_files` both use it, so what the template counts is what the job does.
+def verdict(st: os.stat_result, tmp_present: bool = False, no_free_name: bool = False) -> tuple[str, str] | None:
+    """The one rule for a rotated file compress will not touch: None when it would act on it (compress it, or finish an
+    earlier compress), else (`refused` or `skipped`, why). `compress_one` and `rotated_files` both use it, so what the
+    template counts is what the job does. A `.gz` beside the file is no reason to leave it (see `gzname`).
     `tmp_present` is for the count only: the job itself finds a leftover temp when it creates its own (exclusive) and
-    fails that file loudly, so a person removes it; the count leaves such a file out and `check_folder` names it."""
+    fails that file loudly, so a person removes it; the count leaves such a file out and `check_folder` names it.
+    `no_free_name` is the case of a `.gz` already there and all nine names for a second copy taken."""
     if stat.S_ISLNK(st.st_mode):
         return "refused", "is a symlink"
     if not stat.S_ISREG(st.st_mode):
         return "refused", "is not a regular file"
     if st.st_nlink > 1:
         return "refused", _other_names(st)
-    if gz_present:
-        return "skipped", "a .gz copy already exists"
     if tmp_present:
         return "skipped", "a leftover .gz.tmp is in the way; remove it by hand"
+    if no_free_name:
+        return "skipped", gzname.NO_FREE_NAME
     return None
 
 
 def rotated_files(folder: str, include_links: bool = False) -> list[str]:
     """Names of the files in `folder` that compress would really touch: they match the rotation pattern and pass
-    `verdict` (a regular file with one name, with no `.gz` beside it). A hard-linked file, a file whose `.gz` exists and a
-    symlink are left out, so `rotated_files_present` is not true for a folder where the job would do nothing. With
+    `verdict` (a regular file with one name). A hard-linked file, a symlink, a file with a leftover `.gz.tmp` and a file
+    whose `.gz` exists with all nine second-copy names taken are left out, so `rotated_files_present` is not true for a
+    folder where the job would do nothing. A file whose `.gz` exists is counted: the job compresses it again to a new
+    name, or finishes the earlier compress (`gzname`). With
     `include_links` a symlink is listed too. A folder that is not a directory raises DriverError."""
     try:
         with os.scandir(os.path.realpath(folder)) as it:
@@ -84,8 +97,9 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
             if not ROTATED_RE.fullmatch(e.name):
                 continue
             st = e.stat(follow_symlinks=False)
+            no_free = e.name + ".gz" in names and gzname.free_later_name(e.name, names.__contains__) is None
             if include_links and stat.S_ISLNK(st.st_mode) or verdict(
-                    st, e.name + ".gz" in names, e.name + ".gz.tmp" in names) is None:
+                    st, e.name + ".gz.tmp" in names, no_free) is None:
                 out.append(e.name)
         return sorted(out)
     except OSError:
@@ -289,9 +303,12 @@ def _compress_in(dfd: int, name: str, stop) -> dict:
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
     except FileNotFoundError:
         return {"file": name, "skipped": "the file is gone"}
-    why = verdict(st, _present(dfd, gz))
+    why = verdict(st)
     if why is not None:
         return {"file": name, why[0]: why[1]}
+    gz_present = _present(dfd, gz)
+    if gz_present and _present(dfd, tmp):
+        raise StepFailed(f"{name}: a leftover {tmp} is in the way; remove it by hand")
     try:
         src = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK, dir_fd=dfd)
     except FileNotFoundError:
@@ -308,23 +325,114 @@ def _compress_in(dfd: int, name: str, stop) -> dict:
             return _refused(name, "changed while being opened")
         if fst.st_nlink > 1:
             return _refused(name, _other_names(fst))
+        if gz_present:
+            try:
+                complete = _is_complete_copy(dfd, gz, src, fst, stop)
+            except _Stop:
+                return {"file": name, "cancelled": "kill seen: nothing changed"}
+            if complete:
+                return _finish_earlier(dfd, name, src, fst, stop)
+            os.lseek(src, 0, os.SEEK_SET)
+            return _compress_beside(dfd, name, src, fst, stop)
+        return _compress_to(dfd, name, gz, src, fst, stop)
+    finally:
+        os.close(src)
+
+
+def _compress_to(dfd: int, name: str, gz: str, src: int, fst: os.stat_result, stop) -> dict:
+    """The first compress of `name`: temp `<gz>.tmp` (exclusive; one already there is somebody's and fails the file)."""
+    tmp = gz + ".tmp"
+    try:
+        tmp_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dfd)
+    except FileExistsError:
+        raise StepFailed(f"{name}: a leftover {tmp} is in the way; remove it by hand") from None
+    except OSError as exc:
+        raise StepFailed(f"{name}: cannot make {tmp} ({exc.strerror}); nothing done") from None
+    return _with_temp(dfd, name, gz, tmp, src, fst, tmp_fd, stop)
+
+
+def _compress_beside(dfd: int, name: str, src: int, fst: os.stat_result, stop) -> dict:
+    """`name.gz` is there and is not a complete copy of `name` (another round's, or not ours): leave it alone and compress
+    to the first free `<name>.<stamp>[-k].gz`. A name or temp already taken is stepped over (never opened for writing);
+    all nine taken is a skip with a reason."""
+    for gz in gzname.later_gz_names(name):
+        tmp = gz + ".tmp"
+        if _present(dfd, gz) or _present(dfd, tmp):
+            continue
         try:
             tmp_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dfd)
         except FileExistsError:
-            raise StepFailed(f"{name}: a leftover {tmp} is in the way; remove it by hand") from None
+            continue                      # it appeared since we looked: somebody else's, stepped over
         except OSError as exc:
             raise StepFailed(f"{name}: cannot make {tmp} ({exc.strerror}); nothing done") from None
-        try:
-            return _copy_and_publish(dfd, name, gz, tmp, src, fst, tmp_fd, stop)
-        except _Stop:
-            return {"file": name, "cancelled": "kill seen: original kept, temporary copy removed"}
-        except OSError as exc:
-            raise StepFailed(f"{name}: {exc.strerror} (errno {exc.errno}); original kept") from None
-        finally:
-            os.close(tmp_fd)
-            _unlink_quiet(dfd, tmp)      # removes the temp NAME (never followed); a published `.gz` is another name and stays
+        out = _with_temp(dfd, name, gz, tmp, src, fst, tmp_fd, stop)
+        if "bytes_after" in out:
+            out["copy"] = gz
+        return out
+    return {"file": name, "skipped": gzname.NO_FREE_NAME}
+
+
+def _with_temp(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.stat_result, tmp_fd: int, stop) -> dict:
+    try:
+        return _copy_and_publish(dfd, name, gz, tmp, src, fst, tmp_fd, stop)
+    except _Stop:
+        return {"file": name, "cancelled": "kill seen: original kept, temporary copy removed"}
+    except OSError as exc:
+        raise StepFailed(f"{name}: {exc.strerror} (errno {exc.errno}); original kept") from None
     finally:
-        os.close(src)
+        os.close(tmp_fd)
+        _unlink_quiet(dfd, tmp)      # removes the temp NAME (never followed); a published `.gz` is another name and stays
+
+
+def _is_complete_copy(dfd: int, gz: str, src: int, fst: os.stat_result, stop) -> bool:
+    """True only when `gz` is a regular file (opened `O_NOFOLLOW`, never a link) that decompresses, whole, to exactly the
+    bytes of the log: the same byte count and CRC32 (`gzname.gz_digest`, `gzname.plain_digest`), and the log did not
+    change while it was read. Anything else (not gzip, cut short, trailing bytes, other bytes, a link) is False. The `.gz`
+    is only read, never written."""
+    try:
+        gfd = os.open(gz, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK, dir_fd=dfd)
+    except OSError:
+        return False
+    try:
+        if not stat.S_ISREG(os.fstat(gfd).st_mode):
+            return False
+
+        def reader(fd):
+            def one(n):
+                _look(stop)
+                return os.read(fd, n)
+            return one
+
+        try:
+            theirs = gzname.gz_digest(reader(gfd))
+        except OSError:
+            return False
+        if theirs is None:
+            return False
+        mine = gzname.plain_digest(reader(src))
+        after = os.fstat(src)
+        return (mine == theirs and mine[0] == fst.st_size and after.st_size == fst.st_size
+                and after.st_mtime_ns == fst.st_mtime_ns)
+    finally:
+        os.close(gfd)
+
+
+def _finish_earlier(dfd: int, name: str, src: int, fst: os.stat_result, stop) -> dict:
+    """An earlier compress was cut off between its publish and its delete: the copy is whole, so the original goes, by the
+    same guard as the delete of a fresh compress (the name still leads to the file that was read)."""
+    if stop():
+        return {"file": name, "cancelled": "kill seen: nothing changed"}
+    try:
+        cur = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        cur = None
+    if cur is None or (cur.st_dev, cur.st_ino) != (fst.st_dev, fst.st_ino) or cur.st_nlink != 1:
+        return {"file": name, "refused": CHANGED}
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return {"file": name, "refused": CHANGED}
+    return {"file": name, "finished": gzname.FINISHED, "bytes_freed": fst.st_size}
 
 
 def _look(stop) -> None:
