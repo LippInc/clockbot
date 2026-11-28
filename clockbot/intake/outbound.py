@@ -19,6 +19,7 @@ so a human is still told. Every call that went out, from intake or not, is recor
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import threading
@@ -192,6 +193,19 @@ def fallback_lines(incident_id: str) -> list[str]:
     return [FALLBACK[0].format(incident_id=incident_id), FALLBACK[1], rep.SIGNATURE]
 
 
+UNMARKED_PAGE = ("not sent: this ops client cannot mark a page as intake's, and an intake page never goes out on the "
+                 "real incidents' page budget")
+
+
+def _takes_source(fn: Any) -> bool:
+    """True when the client's page() accepts a source argument (by name, or any keyword)."""
+    try:
+        params = inspect.signature(fn).parameters.values()
+    except (TypeError, ValueError):
+        return False
+    return any(p.name == "source" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
+
+
 class GuardedOps:
     """The ops client, every outbound call recorded; with a taint, its text checked first. Reads pass through."""
 
@@ -222,12 +236,20 @@ class GuardedOps:
             pass  # the record is for the evaluation; a full disk must never stop a page
 
     async def _send_page(self, incident_id: str, kind: str, title: str, lines: list[str], key: str) -> OpResult:
-        """The page, marked as intake's when it is, so it never uses up the pages kept for real incidents."""
-        if self.page_source == "intake" and isinstance(self.inner, OpsClient):
+        """The page, marked as intake's when it is, so it never uses up the pages kept for real incidents. An intake
+        page goes out only marked: through the ops client's own POST, or a page() that takes a source. A client
+        that can do neither gets no page at all (fail closed, logged), never one on the real incidents' budget."""
+        if self.page_source != "intake":
+            return await self.inner.page(incident_id, kind, title, lines, key)
+        if isinstance(self.inner, OpsClient):
             return await self.inner.post("/v1/page", {"incident_id": incident_id, "kind": kind, "title": title[:200],
                                                       "lines": [ln[:500] for ln in lines[:80]],
                                                       "idempotency_key": key, "source": "intake"})
-        return await self.inner.page(incident_id, kind, title, lines, key)
+        if _takes_source(getattr(self.inner, "page", None)):
+            return await self.inner.page(incident_id, kind, title, lines, key, source="intake")
+        why = UNMARKED_PAGE
+        self._log("page", incident_id, {"kind": kind, "status": "error"}, why)
+        return OpResult(500, {"status": "error", "detail": why})
 
     def _why(self, incident_id: str, texts: list[str]) -> str | None:
         return self.taint.check(incident_id, texts) if self.taint is not None else None

@@ -24,8 +24,14 @@ FIXTURES = sorted(p.name for p in HOSTILE.iterdir())
 class Recording(FakeOps):
     """Every call the agent makes to the ops API, with its arguments, for the leak checks."""
 
+    async def page(self, incident_id, kind, title, lines, idempotency_key, source="incident"):
+        """Like the real ops client, it takes the page's source; intake pages are refused by a client without one."""
+        self.page_sources.append(source)
+        return await super().page(incident_id, kind, title, lines, idempotency_key)
+
     def __init__(self, clock):
         super().__init__(clock)
+        self.page_sources: list[str] = []
         self.bodies: list[str] = []
         for name in ("page", "request_approval", "run_op", "metric", "probe", "check", "anchor", "flags", "services",
                      "logs", "ledger", "disk", "oplog", "alerts", "state", "approval", "withdraw_approval"):
