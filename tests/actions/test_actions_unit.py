@@ -31,7 +31,7 @@ services:
 actions:
 """
 WHEN = [{"reading": "web.up", "op": "==", "value": 0}]
-PY = sys.executable
+PY = os.path.abspath(sys.executable)  # a relative venv path (.venv/bin/python -m pytest) would be refused by the loader: commands must be absolute
 
 
 def make(tmp_path: Path, body: dict, aid: str = "act", verb: str = "run_action") -> ActionTarget:
