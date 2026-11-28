@@ -340,7 +340,7 @@ async def test_resolve_never_does_a_label_search(drv, cluster):
 
 # ---- state: every key -------------------------------------------------------------------------------------------------
 
-SEVEN = {"running", "starts_10m", "oom", "memory_ratio", "last_change_at", "acting", "asleep"}
+SEVEN = {"running", "starts_10m", "oom", "memory_ratio", "last_change_at", "acting", "asleep", "ready_ratio"}
 RELEASE = {"release_id", "release_at", "previous_release_id", "previous_release_live_s",
            "previous_release_pinned", "previous_release_available"}
 
@@ -384,18 +384,32 @@ async def test_memory_ratio_is_left_out_when_a_limit_is_missing(drv, cluster):
 async def test_lists_that_fail_leave_their_keys_out_but_a_failed_deployment_get_raises(drv, cluster):
     cluster.inject[("GET", f"/apis/apps/v1/namespaces/{NS}/replicasets")] = [cluster._err(403)]
     st = await drv.state(svc())
-    assert set(st) == {"running", "acting", "asleep", "last_change_at"}
+    assert set(st) == {"running", "ready_ratio", "acting", "asleep", "last_change_at"}
     cluster.inject[("GET", f"/apis/apps/v1/namespaces/{NS}/deployments/{DEP}")] = [cluster._err(403)]
     with pytest.raises(DriverError, match="403"):
         await drv.state(svc())
 
 
-async def test_running_needs_every_replica_ready_and_some(drv, cluster):
-    cluster.dep["status"]["readyReplicas"] = 1
-    assert (await drv.state(svc()))["running"] == 0
+async def test_running_is_any_ready_replica_and_ready_ratio_is_ready_over_wanted(drv, cluster):
+    cluster.dep["spec"]["replicas"] = 3
+    cluster.dep["status"].update(replicas=3, updatedReplicas=3, availableReplicas=1, readyReplicas=1)
+    st = await drv.state(svc())
+    assert st["running"] == 1 and st["ready_ratio"] == pytest.approx(1 / 3)          # one of three ready is not "down"
+    cluster.dep["status"].update(availableReplicas=0, readyReplicas=0)
+    st = await drv.state(svc())
+    assert st["running"] == 0 and st["ready_ratio"] == 0
+    cluster.dep["status"].update(availableReplicas=3, readyReplicas=3)
+    st = await drv.state(svc())
+    assert st["running"] == 1 and st["ready_ratio"] == 1
+    cluster.dep["status"].update(availableReplicas=4, readyReplicas=4)               # a surge: more ready than wanted
+    assert (await drv.state(svc()))["ready_ratio"] == pytest.approx(4 / 3)
+
+
+async def test_ready_ratio_and_running_are_left_out_when_asleep(drv, cluster):
     cluster.dep["spec"]["replicas"] = 0
     cluster.dep["status"].update(readyReplicas=0, replicas=0, updatedReplicas=0, availableReplicas=0)
-    assert "running" not in await drv.state(svc())                     # asleep: running is left out
+    st = await drv.state(svc())
+    assert st["asleep"] == 1 and "running" not in st and "ready_ratio" not in st
 
 
 async def test_acting_while_a_rollout_is_in_progress(drv, cluster):

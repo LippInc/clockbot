@@ -267,9 +267,9 @@ async def main():
         return finish(http)
 
     st = await drv.state(nginx)
-    want = {"running", "starts_10m", "oom", "last_change_at", "acting", "asleep", "release_id", "release_at"}
+    want = {"running", "starts_10m", "oom", "last_change_at", "acting", "asleep", "ready_ratio", "release_id", "release_at"}
     report("state: readings present on a healthy deployment with one release (no previous_release_* keys: there is none)",
-           want <= set(st) and st["running"] == 1 and st["acting"] == 0 and st["oom"] == 0 and st["asleep"] == 0 and st["starts_10m"] == 0
+           want <= set(st) and st["running"] == 1 and st["acting"] == 0 and st["oom"] == 0 and st["asleep"] == 0 and st["ready_ratio"] == 1 and st["starts_10m"] == 0
            and not any(k.startswith("previous_release") for k in st), "state=%s" % st)
     print("INFO memory_ratio " + ("present" if "memory_ratio" in st else "left out (no metrics-server in kind)"))
 

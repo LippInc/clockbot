@@ -395,7 +395,8 @@ class K8sDriver:
         ready = _int(st.get("readyReplicas"))
         out: dict = {"acting": 1 if self._acting(dep) else 0, "asleep": 1 if want == 0 else 0}
         if want > 0:                                   # a deployment scaled to zero is asleep: running is left out
-            out["running"] = 1 if ready > 0 and ready >= want else 0
+            out["running"] = 1 if ready > 0 else 0          # contract z21: any ready replica; ready_ratio says how many
+            out["ready_ratio"] = ready / want
 
         sel = self._selector(dep)
         rs_items = await self._list(self._path(ns, "replicasets"), sel)
