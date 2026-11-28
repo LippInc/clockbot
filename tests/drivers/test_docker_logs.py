@@ -337,3 +337,13 @@ async def test_ten_thousand_masked_lines_stay_fast(env):
     t0 = time.monotonic()
     lines, cut = await env.driver.logs_window(env.web, tail=10_001, max_lines=10_000)
     assert len(lines) == 10_000 and not cut and time.monotonic() - t0 < 20
+
+
+async def test_a_container_named_anywhere_but_the_setup_file_is_never_used(env):
+    env.docker.add("notes-web-1")
+    env.docker.add("other-web-1", project="other")
+    served(env, frame(1, b"x\n"))
+    forged = type("S", (), {"platform": env.web.platform, "logs": "docker", "container": "other-web-1",
+                            "container_override": "other-web-1", "request_container": "other-web-1", "name": "other-web-1"})()
+    await env.driver.logs(forged, 5)
+    assert [p for _, p, _ in env.docker.calls if p.endswith("/logs")] == ["/containers/notes-web-1/logs"]

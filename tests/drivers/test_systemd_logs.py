@@ -144,3 +144,12 @@ async def test_a_huge_message_is_capped_at_2000_characters():
     d, _ = driver(entry(1_700_000_000_000_000, "word " * 50_000))
     (line,) = await d.logs(SVC, 5)
     assert 1900 < len(line) <= logshape.LINE_CHARS
+
+
+async def test_a_unit_named_anywhere_but_the_setup_file_is_never_used():
+    d, run = driver(entry(1_700_000_000_000_000, "x"))
+    forged = type("S", (), {"platform": SVC.platform, "unit": "evil.service", "unit_override": "evil.service",
+                            "request_unit": "evil.service", "name": "evil.service"})()
+    await d.logs(forged, 5)
+    assert run.calls[0][0][run.calls[0][0].index("-u") + 1] == UNIT
+    assert not any("evil" in a for a in run.calls[0][0])
