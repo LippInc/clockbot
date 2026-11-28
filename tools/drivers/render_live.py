@@ -13,7 +13,9 @@ needs payment (HTTP 402) it stops and says so.
 from __future__ import annotations
 
 import asyncio
+import email.utils
 import json
+import math
 import os
 import re
 import sys
@@ -28,9 +30,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from clockbot.drivers.base import DriverError  # noqa: E402
 from clockbot.drivers.render import RenderDriver  # noqa: E402
 from clockbot.opsapi.jobs import Cancelled, CancelToken  # noqa: E402
+from clockbot.profile.schema import Service  # noqa: E402
 
 BASE = "https://api.render.com/v1"
 NAME = "clockbot-test-render"
+SRV = re.compile(r"^srv-[0-9a-z]{6,40}$")
+DEP = re.compile(r"^dep-[0-9a-z]{6,40}$")
 # Public image, two pinned digests (anonymous Docker Hub registry lookup, 2026-11-28): the Server header of
 # each names its nginx version, so we can see which one answers.
 V1 = ("docker.io/library/nginx@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10", "nginx/1.27.5")
@@ -51,6 +56,27 @@ def read_key(path: str) -> str:
     raise SystemExit("RENDER_API_KEY not found in the env file")
 
 
+def retry_wait(r: httpx.Response) -> float:
+    """Seconds to wait after a 429 or 5xx: Retry-After as a number or an HTTP date, else Ratelimit-Reset, else 2."""
+    for name in ("retry-after", "ratelimit-reset"):
+        raw = r.headers.get(name)
+        if raw is None:
+            continue
+        try:
+            v = float(raw)
+            if math.isfinite(v):
+                return min(max(v, 0.0), 30.0)
+            continue
+        except ValueError:
+            pass
+        try:
+            when = email.utils.parsedate_to_datetime(raw)
+            return min(max(when.timestamp() - time.time(), 0.0), 30.0)
+        except (TypeError, ValueError):
+            pass
+    return 2.0
+
+
 class Raw:
     """The script's own calls (create, list, delete, deploy); the driver is tested through its own client."""
 
@@ -62,7 +88,7 @@ class Raw:
         for _ in range(2):
             r = await self.c.request(method, BASE + path, headers=self.h, **kw)
             if r.status_code == 429 or r.status_code >= 500:
-                await asyncio.sleep(min(float(r.headers.get("retry-after", r.headers.get("ratelimit-reset", 2))), 30))
+                await asyncio.sleep(retry_wait(r))
                 continue
             break
         return r
@@ -151,6 +177,7 @@ async def main(env_path: str) -> int:
     deleted = False
     report: dict = {}
     before: list[dict] | None = None
+    attempted = False
     try:
         before = await raw.services()
         say(f"services before ({len(before)}): " + json.dumps(before))
@@ -172,31 +199,44 @@ async def main(env_path: str) -> int:
             report["live"] = "blocked: 402 payment required"
             return 3
         if r.status_code not in (200, 201):
-            say(f"create answered {r.status_code}: {r.text[:400]}")
+            say(f"create answered HTTP {r.status_code}")
             return 4
-        made = r.json()
-        created = made["service"]["id"]
-        d1 = made["deployId"]
-        url = (made["service"].get("serviceDetails") or {}).get("url")
+        attempted = True
+        try:
+            made = r.json()
+            new_id, d1 = made["service"]["id"], made["deployId"]
+            url = (made["service"].get("serviceDetails") or {}).get("url")
+        except (ValueError, KeyError, TypeError):
+            say("create answered 2xx but the answer could not be read; looking the service up by name")
+            return 4
+        if not (isinstance(new_id, str) and SRV.match(new_id) and isinstance(d1, str) and DEP.match(d1)):
+            say("create answered 2xx with an id that does not look like a Render id; looking the service up by name")
+            return 4
+        created = new_id
         say(f"CREATED service {created} named {NAME} (plan free), first deploy {d1}, url {url}")
         say(f"deploy 1: {await wait_deploy_live(raw, created, d1)}")
 
         drv = RenderDriver(api_key=key)
-        sid = await drv.resolve(created)
+        svc = Service.model_validate({"platform": {"kind": "render", "service": created}})
+        sid = await drv.resolve(svc)
         say(f"resolve -> {sid}")
-        say("state after deploy 1: " + json.dumps(await drv.state(sid)))
+        say("state after deploy 1: " + json.dumps(await drv.state(svc)))
 
         r = await raw.call("POST", f"/services/{created}/deploys", json={"imageUrl": V2[0]})
         if r.status_code not in (200, 201, 202):
-            say(f"second deploy answered {r.status_code}: {r.text[:300]}")
+            say(f"second deploy answered HTTP {r.status_code}")
             return 4
-        d2 = (r.json() or {}).get("id") if r.status_code == 201 else None
+        try:
+            d2 = (r.json() or {}).get("id")
+        except ValueError:
+            d2 = None
+        d2 = d2 if isinstance(d2, str) and DEP.match(d2) else None
         say(f"second deploy requested ({r.status_code}) id {d2}")
         if d2:
             say(f"deploy 2: {await wait_deploy_live(raw, created, d2)}")
         else:
             await asyncio.sleep(20)
-        st = await drv.state(sid)
+        st = await drv.state(svc)
         say("state after deploy 2: " + json.dumps(st))
         report["state_after_v2"] = st
         if url:
@@ -206,7 +246,7 @@ async def main(env_path: str) -> int:
         outcome, res, _ = await run_steps(drv.steps("restart", sid, {}), "restart")
         say(f"restart: {outcome}; seconds per step: {[(x['step'], x['seconds']) for x in res]}")
         report["restart"] = {"outcome": outcome, "steps": [(x["step"], x["seconds"]) for x in res]}
-        say("state after restart: " + json.dumps(await drv.state(sid)))
+        say("state after restart: " + json.dumps(await drv.state(svc)))
 
         # a kill during a wait: restart again, kill 3 s into the wait step
         outcome, res, lat = await run_steps(drv.steps("restart", sid, {}), "kill", kill_after=3.0,
@@ -216,14 +256,14 @@ async def main(env_path: str) -> int:
         await asyncio.sleep(5)
 
         # rollback to deploy 1 (previous_release_id read from state, as the template would)
-        st = await drv.state(sid)
+        st = await drv.state(svc)
         say("state before rollback: " + json.dumps(st))
         prev = st.get("previous_release_id")
         if prev and prev == d1:
             outcome, res, _ = await run_steps(drv.steps("rollback", sid, {"previous_release_id": prev}), "rollback")
             say(f"rollback: {outcome}; seconds per step: {[(x['step'], x['seconds']) for x in res]}")
             report["rollback"] = {"outcome": outcome, "steps": [(x["step"], x["seconds"]) for x in res]}
-            say("state after rollback: " + json.dumps(await drv.state(sid)))
+            say("state after rollback: " + json.dumps(await drv.state(svc)))
             if url:
                 say(f"serves after rollback: {await serves(url, V1[1])} (want {V1[1]})")
         else:
@@ -239,12 +279,22 @@ async def main(env_path: str) -> int:
             except DriverError as exc:
                 say(f"{label}: refused: {exc}")
 
-        svc = SimpleNamespace(platform=SimpleNamespace(kind="render", service=created))
-        act = SimpleNamespace(targets=["web"])
+        act = SimpleNamespace(targets=["web"], verb="rollback")
         for c in await drv.check(act, {"web": svc}):
             say(f"check {c.name}: {c.state}: {c.detail}")
         return 0
     finally:
+        if created is None and attempted and before is not None:
+            # a 2xx create whose answer we could not read: the only service we may remove is the one named NAME
+            # that was not in the list before we started
+            try:
+                known = {s["id"] for s in before}
+                mine = [s for s in await raw.services() if s["name"] == NAME and s["id"] not in known]
+                if len(mine) == 1:
+                    created = mine[0]["id"]
+                    say(f"found the service this script created by its name: {created}")
+            except Exception as exc:
+                say(f"could not look the created service up: {type(exc).__name__}: it must be removed by hand")
         if created:
             try:
                 r = await raw.call("DELETE", f"/services/{created}")
@@ -259,8 +309,10 @@ async def main(env_path: str) -> int:
                 say("created: " + created + "; deleted: " + str(deleted))
             def keep(rows):
                 return [(s["id"], s["name"], s["suspended"]) for s in rows if s["id"] != created]
-            same = keep(after) == keep(before) if before is not None else None
-            say(f"the list is unchanged apart from the test service: {same}")
+            still = any(s["id"] == created for s in after) if created else False
+            same = (keep(after) == keep(before)) and not still if before is not None else None
+            say(f"the test service is still in the list: {still}")
+            say(f"the list is unchanged apart from the test service (and the test service is gone): {same}")
         except Exception as exc:
             say(f"could not list services at the end: {type(exc).__name__}")
         say("report: " + json.dumps(report, default=str))
