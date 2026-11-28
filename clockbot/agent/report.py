@@ -496,7 +496,7 @@ def build(incident_id: str, events: list[dict]) -> Report:
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
                                   "approval_decided", "proposal", "escalation", "checker", "model_unavailable",
-                                  "handover_settle_end", "page_held_back", "basis_check")]
+                                  "handover_settle_end", "page_held_back", "basis_check", "alert_passed_on")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     impacts = [ev["data"].get("impact") for ev in by_type.get("decision", []) if ev["data"].get("impact")]
     cause = cause_for(alerts, [op_key(a["op"] or "", a["params"] or {}) for a in done], outcome,
@@ -518,6 +518,11 @@ def _summary(ev: dict) -> str:
         return f": {d.get('status')} - {d.get('reason')}"
     if t == "outcome":
         return f": {d.get('outcome')}"
+    if t == "alert_attached" and d.get("phase") == "verifying":
+        names = ", ".join(a.get("alertname", "?") for a in d.get("alerts", []))
+        return f": {names} joined while the fix was being checked"
+    if t == "alert_passed_on":
+        return f": {d.get('alertname', '?')} passed on to incident {d.get('incident')}: still firing after this one closed"
     if t in ("incident_opened", "alert_attached"):
         return ": " + ", ".join(a.get("alertname", "?") for a in d.get("alerts", []))
     if t == "page":
