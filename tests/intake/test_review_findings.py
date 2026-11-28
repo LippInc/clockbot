@@ -538,7 +538,7 @@ def assert_the_loop_never_stood_still(gaps: list[float]) -> None:
 
 
 async def test_f2_many_quiet_files_in_one_scan_never_stall_the_loop(tmp_path):
-    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=120.0)  # a guard of the loop, not of the read's speed
+    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=180.0)  # a guard of the loop, not of the read's speed
     quiet_files(s, QUIET_FILES)
     got, gaps = await scan_with_ticker(s)
     assert len(got) == QUIET_FILES
@@ -727,8 +727,9 @@ async def test_r4_a_file_full_of_codes_never_stalls_the_loop_after_the_reader(tm
     # The reader gets 120 s here, not its own 10 s limit: this guard is about the loop, not the read's
     # speed, and under 21 busy processes a loaded reader needed more than 10 s (round 1) and more than 30 s
     # (round 3) for this 389 KB file, so the file was refused and the guard had nothing left to look at. The service's
-    # own item limit (90 s by default) would cut it off first, so it gets 120 s as well.
-    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=120.0)
+    # own item limit (90 s by default) would cut it off first, so it gets 180 s: more than the reader's, or the two
+    # race and a hung reader reads as an item error and not as the file refused.
+    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=180.0)
     data = many_codes_file()
     assert 300_000 < len(data) < 1_000_000
     (s.intake_dir / "notes.txt").write_bytes(data)
@@ -742,7 +743,7 @@ async def test_r4_a_file_full_of_codes_never_stalls_the_loop_after_the_reader(tm
 
 
 async def test_known_bad_work_after_the_reader_blocked_on_the_loop_fails_the_codes_guard(tmp_path, monkeypatch):
-    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=120.0)
+    clock, ops, m, s = world(tmp_path, read_timeout_s=120.0, item_timeout_s=180.0)
     (s.intake_dir / "notes.txt").write_bytes(many_codes_file())
     real_build = svcmod.itemreport.build
     calls = 0
