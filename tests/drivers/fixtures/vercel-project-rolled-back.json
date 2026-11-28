@@ -1,0 +1,29 @@
+{
+ "id": "prj_TESTproject00000000000000",
+ "name": "web",
+ "accountId": "team_TEST",
+ "lastAliasRequest": {
+  "fromDeploymentId": "dpl_TESTv2000000000000000000",
+  "toDeploymentId": "dpl_TESTv1000000000000000000",
+  "jobStatus": "succeeded",
+  "requestedAt": 1700001500000,
+  "type": "rollback"
+ },
+ "live": false,
+ "targets": {
+  "production": {
+   "id": "dpl_TESTv1000000000000000000",
+   "readyState": "READY",
+   "readyAt": 1700000000000,
+   "createdAt": 1700000000000,
+   "target": "production",
+   "name": "web",
+   "alias": [
+    "web.vercel.app"
+   ],
+   "aliasAssigned": 1700000601000,
+   "aliasError": null,
+   "readySubstate": "PROMOTED"
+  }
+ }
+}
