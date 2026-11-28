@@ -269,3 +269,25 @@ def test_a_runbook_list_dumps_with_every_yaml_dumper(tmp_path, dumper):
         pytest.skip("this PyYAML has no libyaml")
     p = load(write(tmp_path, plus("runbooks:", "  H: [restart_web]")))
     assert yaml.load(yaml.dump(p.runbooks, Dumper=cls), Loader=yaml.SafeLoader) == {"H": ["restart_web"]}
+
+
+# ==== P8: a runbook with one bad entry still has its other ids cross-checked =======================================================================
+def test_one_bad_runbook_entry_does_not_hide_an_undeclared_id_beside_it(tmp_path):
+    text = plus("runbooks:", "  A: [nope, {action: restart_web, on: both}, ghost]")
+    reasons = refused(tmp_path, text)
+    named(reasons, "runbooks.A.1", "`on`", "firing", "resolved")
+    named(reasons, "runbooks.A.0", "runbook A:", "`nope`", "not a declared action")
+    named(reasons, "runbooks.A.2", "`ghost`", "not a declared action")
+    assert len(reasons) == 3
+
+
+# ==== P9: a leading @ in a free value (curl -d @/etc/passwd) ==================================================================================
+@pytest.mark.parametrize("value", ["@/etc/passwd", "@x", "@"])
+def test_a_free_regex_value_in_argv_may_not_start_with_an_at_sign(value):
+    from clockbot.profile import check_request
+    from clockbot.profile.schema import Action
+    a = Action.model_validate({"verb": "run_action", "targets": ["web"], "argv": ["/usr/bin/curl", "-d", "{cmd}", "http://x/"],
+                               "params": {"cmd": {"regex": "^.*$", "max_len": 60}}})
+    reasons = check_request(a, {"cmd": value})
+    assert len(reasons) == 1 and "`cmd`" in reasons[0] and "`@`" in reasons[0] and "argv" in reasons[0], reasons
+    assert check_request(a, {"cmd": "user@host"}) == []
