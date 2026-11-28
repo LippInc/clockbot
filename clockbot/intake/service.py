@@ -415,6 +415,7 @@ class IntakeService:
             st.verdict, st.checks, st.asked = verdict, checks, st.asked + asked
             st.inc.audit.append("intake_attached", item_id=item_id, sha256=doc.sha256[:16], format=_fmt(doc),
                                 service=service, verdict=verdict)
+            self.taint.link(item_id, st.inc.id)  # its distinctive tokens are guarded on this incident's pages too
             self._write_incident_report(st)
             return {"outcome": ATTACHED, "incident_id": st.inc.id, "page": False, "counted": True}
         return await self._open(item_id, doc, checks, verdict, service, asked)
