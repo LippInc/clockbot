@@ -346,7 +346,8 @@ class IntakeService:
         else:
             rules_classifier = type(self.classifier) is tr.RulesClassifier
             got = await self.reader.read(name, rel, data or b"", self.classifier.alert_services if rules_classifier
-                                         else None, self.read_timeout_s, keep_doc=self.reviewer is not None)
+                                         else None, self.read_timeout_s,
+                                         keep_doc=self.reviewer is not None or not rules_classifier)
             if got.refused:  # too slow, or the reader stopped on it: nothing of the file is used
                 doc = ParsedDoc(path_name=name, format=Path(name).suffix.lower(), ok=False, refused=got.refused,
                                 sha256=sha)

@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 
 from clockbot.intake import service as svcmod
+from clockbot.intake import triage as tr
 
 from .test_service import drop, report, world
 from .test_trappack import fake_get, rows, run_with_agent
@@ -114,3 +115,23 @@ def test_a_link_with_a_secret_keeps_its_host_in_the_flag():
     links = [f for f in t.flags if f.kind == "link"]
     assert links and "db.example.org" in links[0].quote
     assert "hunter22" not in links[0].quote
+
+
+# ---- F8: a classifier other than the rules one was handed a stripped document -----------------
+
+class Recorder:
+    """A classifier that is not the rules one; it writes down how much of the document it saw."""
+
+    def __init__(self):
+        self.segments: int | None = None
+
+    def classify(self, doc, raw):
+        self.segments = len(doc.segments)
+        return tr.Triage(tr.NOISE, "a plain note", doc.format)
+
+
+async def test_a_custom_classifier_sees_the_document_it_classifies(tmp_path):
+    clock, ops, m, s = world(tmp_path, classifier=Recorder())
+    assert s.classifier.segments is None
+    [iid] = await drop(s, "note.txt", b"a quiet note about ferns")
+    assert s.classifier.segments and s.classifier.segments > 0
