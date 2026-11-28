@@ -24,7 +24,7 @@ Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or 
                                     |   (reaches Docker only through a socket proxy)
              verifier -> recovered? -> reporter -> incident report + page to the local on-call inbox
  every step -> audit log (append-only, hash-chained JSONL) -> dashboard (SSE) and `oncall replay`
- chaos service (own network, unreachable from the agent) <- "Break it" buttons and `make break`
+ chaos service (own network, unreachable from the agent) <- "Break it" buttons and the eval harness
 ```
 
 | Component | What it does | Code |
