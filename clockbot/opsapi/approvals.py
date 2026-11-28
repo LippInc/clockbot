@@ -35,12 +35,15 @@ class Approvals:
             self._save()
         return a
 
-    def create(self, incident_id: str, op: str, params: dict, question: str, pick: str, readings: list) -> dict:
+    def create(self, incident_id: str, op: str, params: dict, question: str, pick: str, readings: list,
+               declaration: str | None = None) -> dict:
+        """`declaration` is the sha256 of the action's declaration in force (None in legacy mode, where an
+        approval is bound to the op and its params only)."""
         aid = f"ap-{secrets.token_hex(4)}"
         now = self.clock()
         a = {"id": aid, "incident_id": incident_id, "op": op, "params": params, "question": question[:500],
              "pick": pick[:500], "readings": readings[:4], "status": "pending", "created_at": now,
-             "expires_at": now + config.APPROVAL_HOLD_S, "used": False}
+             "expires_at": now + config.APPROVAL_HOLD_S, "used": False, "declaration": declaration}
         self.items[aid] = a
         self._save()
         return a
@@ -69,20 +72,27 @@ class Approvals:
         self._save()
         return a
 
-    def deny_pending(self, by: str) -> list[str]:
-        """The kill switch: every pending request is denied, so nobody approves an op nothing will run."""
-        ids = []
+    def void_unused(self, by: str) -> list[tuple[str, str]]:
+        """Kill and lockdown: every approval nobody has used is voided, the pending ones (denied) and the
+        approved ones (voided). Returns (id, status it had) for the audit line of each."""
+        out = []
         for a in list(self.items.values()):
-            if self._expire(a)["status"] == "pending":
+            was = self._expire(a)["status"]
+            if was == "pending":
                 a.update(status="denied", decided_by=by, decided_at=self.clock())
-                ids.append(a["id"])
-        if ids:
+            elif was == "approved" and not a["used"]:
+                a.update(status="voided", voided_by=by, voided_at=self.clock())
+            else:
+                continue
+            out.append((a["id"], was))
+        if out:
             self._save()
-        return ids
+        return out
 
-    def usable(self, aid: str, op: str, params: dict) -> tuple[bool, str]:
+    def usable(self, aid: str, op: str, params: dict, declaration: str | None = None) -> tuple[bool, str]:
         """Whether `consume` would succeed right now. Changes nothing: a run that the evidence refuses must
-        leave the approval unused."""
+        leave the approval unused. It holds for `APPROVAL_USE_S` after the human decided, and only while the
+        action's declaration (`declaration`, a hash; None in legacy mode) is the one it was asked under."""
         a = self.get(aid)
         if not a:
             return False, "no such approval"
@@ -92,10 +102,14 @@ class Approvals:
             return False, "approval already used"
         if a["op"] != op or a["params"] != params:
             return False, "approval was for a different op or parameters"
+        if self.clock() >= a.get("decided_at", 0) + config.APPROVAL_USE_S:
+            return False, "approval expired"
+        if a.get("declaration") != declaration:
+            return False, "approval stale: the action's declaration changed"
         return True, "ok"
 
-    def consume(self, aid: str, op: str, params: dict) -> tuple[bool, str]:
-        ok, why = self.usable(aid, op, params)
+    def consume(self, aid: str, op: str, params: dict, declaration: str | None = None) -> tuple[bool, str]:
+        ok, why = self.usable(aid, op, params, declaration)
         if not ok:
             return False, why
         self.items[aid]["used"] = True

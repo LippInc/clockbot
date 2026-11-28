@@ -137,6 +137,7 @@ class _Op:
     parse: Callable[[dict], dict]                              # raises ValidationError or ParamsRefused
     evaluate: Callable[[dict], Awaitable[tuple[list, dict, Any]]]  # checks (the runbook gate first), plan, extra
     steps: Callable[[dict, dict, Any, Any], Awaitable[list]]       # params, plan, extra, request -> steps
+    declaration: str | None = None                             # hash of the action's declaration (None: legacy)
 
 
 def _refusal_detail(exc: Exception) -> Any:
@@ -437,7 +438,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         async def steps(params: dict, plan: dict, prepared: Any, req: "OpRequest") -> list:
             return await reg.steps_for(registry, entry, prepared)
 
-        return _Op(entry.id, entry.verb, entry.mode, entry.parse_params, evaluate, steps)
+        return _Op(entry.id, entry.verb, entry.mode, entry.parse_params, evaluate, steps,
+                   reg.declaration_hash(entry.action))
 
     @app.post("/v1/check/{op}", dependencies=[Depends(agent_key)])
     async def check(op: str, body: dict = Body(default_factory=dict)):
@@ -503,7 +505,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             if req.approval_id:
                 # An approval adds a human yes; it releases the runbook gate and nothing else. Every other check
                 # (evidence, budget, day cap) must read met now, or the approval stays unused.
-                ok, why = approvals.usable(req.approval_id, op, params)
+                ok, why = approvals.usable(req.approval_id, op, params, handle.declaration)
                 if not ok:
                     return refuse(op, "approval_invalid", why, 409, incident_id=req.incident_id)
                 gate = checks[0]
@@ -523,7 +525,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return refuse(op, "driver_error", f"the driver could not build the steps ({type(exc).__name__})",
                               502, incident_id=req.incident_id)
             if req.approval_id:
-                ok, why = approvals.consume(req.approval_id, op, params)
+                ok, why = approvals.consume(req.approval_id, op, params, handle.declaration)
                 if not ok:
                     return refuse(op, "approval_invalid", why, 409, incident_id=req.incident_id)
             job_id = f"job-{secrets.token_hex(4)}"
@@ -611,7 +613,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             params = handle.parse(req.params)
         except (ValidationError, reg.ParamsRefused) as exc:
             raise HTTPException(422, _refusal_detail(exc))
-        a = approvals.create(req.incident_id, req.op, params, req.question, req.pick, req.readings)
+        a = approvals.create(req.incident_id, req.op, params, req.question, req.pick, req.readings,
+                             handle.declaration)
         log.append("approval_requested", approval_id=a["id"], op=req.op, params=params, incident_id=req.incident_id)
         return a
 
@@ -643,14 +646,21 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         return a
 
     # ---- kill switch and lockdown ---------------------------------------------------------
+    def void_approvals(by: str) -> None:
+        """Every approval nobody has used, pending or approved, is voided, with one audit line each."""
+        voided = approvals.void_unused(by)
+        for aid, was in voided:
+            log.append("approval_voided", approval_id=aid, was=was, by=by)
+        pending = [aid for aid, was in voided if was == "pending"]
+        if pending:
+            log.append("approvals_denied", by=by, approval_ids=pending)
+
     @app.post("/v1/kill")
     async def kill(a: Actor = Body(default_factory=Actor)):
         t_kill = clock()
         lockdown.lock(a.by, a.reason or "kill switch")
         log.append("kill", by=a.by, reason=a.reason, at=t_kill)
-        denied = approvals.deny_pending("kill switch")
-        if denied:
-            log.append("approvals_denied", by="kill switch", approval_ids=denied)
+        void_approvals("kill switch")
         cancelled = await runner.kill()
         log.append("kill_done", by=a.by, cancelled=cancelled)
         fire_and_forget(tell_agent("/control/kill", {"by": a.by, "at": t_kill}))
@@ -660,6 +670,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     async def lock(a: Actor = Body(default_factory=Actor)):
         lockdown.lock(a.by, a.reason or "lockdown")
         log.append("lockdown", by=a.by, reason=a.reason)
+        void_approvals("lockdown")
         return {"locked": True}
 
     @app.post("/v1/unlock", dependencies=[Depends(approval_token)])

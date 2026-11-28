@@ -10,6 +10,8 @@ every decision is a template in `verbs.py` plus the runbook gate here.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,6 +39,13 @@ class ParamsRefused(ValueError):
     def __init__(self, reasons: list[str]):
         self.reasons = reasons
         super().__init__("; ".join(reasons))
+
+
+def declaration_hash(action: Action) -> str:
+    """sha256 of the action's declaration: its entry in the setup file as JSON with sorted keys. An approval
+    carries it, so a reload that changes the action voids the approvals asked before it."""
+    text = json.dumps(action.model_dump(mode="json"), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 @dataclass(frozen=True)
