@@ -18,10 +18,11 @@ exception's name, so one broken source never stops a tick.
 period after the last one was due, never a period after it finished, so the cadence does not
 drift. A tick that overruns skips the grid times it passed; they are never queued.
 
-The disk stat is the one blocking call here: it runs on a pool of its own (never the loop's
-default executor, which the probes' name lookups use), one stat in flight per path; a stat
-that has not returned by the next tick reads not_checked, why `busy`, and no thread is parked
-per tick. Everything else of this file's is a socket or a short file read on the loop.
+The blocking calls (a disk stat, a log file read, a sync driver's `state()`) run on the
+readings package's own pool, one call in flight per source (`runtime.run_sync`): a call that
+has not returned by the next tick reads not_checked, why `busy`, and past its deadline `timeout`.
+They never use the loop's default executor, which the probes' name lookups share. Probes, the
+agent control and kit disks are sockets on the loop.
 
 `refresh(names, now)` is the read-through: it reads the named readings fresh, applies the blind
 rewrite when the last tick was blind, and stores the samples so `held` sees them. `count`,
@@ -33,16 +34,15 @@ import asyncio
 import inspect
 import logging
 import time
-from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 
 from clockbot.profile.schema import DISK_READING_RE, SERVICE_READINGS
 
 from .blind import CONNECT_CAUSES, judge
-from .host import (declared_disk_paths, disk_reading, disk_reading_name, kit_disk_paths,
+from .host import (declared_disk_paths, disk_reading_async, disk_reading_name, kit_disk_paths,
                    kit_disk_reading)
-from .logs import LOG_WINDOW_S, FileLogTail, log_count_value, log_text_value
+from .logs import LOG_WINDOW_S, FileLogTail, LogBusy, log_count_value, log_text_value
 from .promql import PromqlQueries
 from .probe import probe_body, probe_health, probe_reading
 from .ring import _OPS, POLL_S, RING_KEEP_S, Rings, TickLog
@@ -50,7 +50,6 @@ from .runtime import RUNTIME_KEYS, runtime_readings
 from .value import OK, Value, not_checked, ok
 
 READ_MAX_AGE_S = 30.0
-DISK_TIMEOUT_S = 2.0
 # Map 1.7 "Poll deadline 9 s" (the lead's H2 answer): one deadline for the whole tick, 1 s of room
 # in the 10 s tick. The health probe (8 s, probe.py) and the driver state (5 s, runtime.py) each
 # fit inside it because they run side by side, not one after the other.
@@ -65,7 +64,7 @@ CANCEL_GRACE_S = 0.1
 BLIND_READING = "clockbot.blind"  # map 1.6: 1 on a blind tick, else 0
 BLIND_WHY = "watcher_blind"       # map 1.6: why the rewritten samples read not_checked
 TIMEOUT_WHY = "timeout"           # why a source past the deadline reads not_checked
-BUSY_WHY = "busy"                 # why a disk stat still in flight from an earlier tick reads
+BUSY_WHY = "busy"                 # why a log read still in flight from an earlier tick reads
 
 # `<service>.<name>` readings `read()` answers: the file's built-ins, and the three the hold-offs
 # read (`acting`, `asleep`, `release_at`), which a setup file cannot name.
@@ -136,19 +135,9 @@ class ReadingsSource:
         self.disk_paths = declared_disk_paths(profile)
         self.kit_paths = kit_disk_paths(profile)
         self.log_tail = log_tail if log_tail is not None else FileLogTail.from_profile(profile, clock=clock)
-        # The disk stat is the one blocking call this file makes. It runs on its own pool, never the
-        # loop's default executor (which the probes' name lookups share), with at most one stat in
-        # flight per path: a dead mount costs one parked thread, not one more every tick.
-        self._disk_pool = ThreadPoolExecutor(max_workers=max(1, len(self.disk_paths)),
-                                             thread_name_prefix="clockbot-disk")
-        self._disk_flight: dict[str, asyncio.Future] = {}
         self._hooks: list[Callable] = []
         self._probe_skip: dict[str, str] = {}
         self._blind = False
-
-    def close(self) -> None:
-        """Release the disk pool's threads (a stat still hung is left to end on its own)."""
-        self._disk_pool.shutdown(wait=False, cancel_futures=True)
 
     # ---- reading --------------------------------------------------------------------------
 
@@ -375,17 +364,9 @@ class ReadingsSource:
             name = disk_reading_name(path)
 
             async def disk() -> list[Value]:
-                flight = self._disk_flight.get(path)
-                if flight is not None and not flight.done():
-                    return [not_checked(name, "host", BUSY_WHY, now)]  # the last stat has not returned
-                flight = asyncio.get_running_loop().run_in_executor(
-                    self._disk_pool, disk_reading, path, now)
-                flight.add_done_callback(_consume)
-                self._disk_flight[path] = flight
-                try:  # shield: a timeout leaves the stat running, and `flight` stays not done
-                    return [await asyncio.wait_for(asyncio.shield(flight), DISK_TIMEOUT_S)]
-                except (asyncio.TimeoutError, TimeoutError):
-                    return [not_checked(name, "host", TIMEOUT_WHY, now)]
+                # On the readings pool under the disk deadline (timeout, then busy while the stat
+                # hangs): never the loop and never its default executor.
+                return [await disk_reading_async(path, now)]
             return _Unit([name], "host", run=disk)
         if kind == "kit":
             path = key[1]
@@ -494,9 +475,17 @@ class ReadingsSource:
         if self.log_tail is None or reading.service is None:
             return not_checked(rid, reading.kind, "no log source", now)
         try:
-            lines = self.log_tail.lines(reading.service, now - LOG_WINDOW_S)
-            if inspect.isawaitable(lines):
-                lines = await lines
+            alines = getattr(self.log_tail, "alines", None)
+            if alines is not None:  # the file read on the readings pool, under its own deadline
+                lines = await alines(reading.service, now - LOG_WINDOW_S)
+            else:
+                lines = self.log_tail.lines(reading.service, now - LOG_WINDOW_S)
+                if inspect.isawaitable(lines):
+                    lines = await lines
+        except LogBusy:
+            return not_checked(rid, reading.kind, BUSY_WHY, now)
+        except (asyncio.TimeoutError, TimeoutError):
+            return not_checked(rid, reading.kind, TIMEOUT_WHY, now)
         except Exception as exc:
             return not_checked(rid, reading.kind, type(exc).__name__, now)
         lines = list(lines)

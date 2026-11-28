@@ -6,7 +6,7 @@ ambiguous. Trust is fixed by the source kind, never by the content, and nothing 
 a number.
 """
 from .blind import CONNECT_CAUSES, judge
-from .host import (declared_disk_paths, disk_reading, disk_reading_name, kit_disk_forecast_query,
+from .host import (declared_disk_paths, disk_reading, disk_reading_async, disk_reading_name,
                    kit_disk_paths, kit_disk_reading, kit_disk_used_query)
 from .logs import (LOG_WINDOW_S, REGEX_BUDGET_S, FileLogTail, LogTail, log_count_value,
                    log_text_value, match_lines)
@@ -22,7 +22,7 @@ from .value import NOT_CHECKED, OK, TRUST_BY_SOURCE, Value, not_checked, ok
 __all__ = [
     "ReadingsSource", "READ_MAX_AGE_S", "TICK_DEADLINE_S", "CONTROL_TIMEOUT_S", "BLIND_READING",
     "BLIND_WHY", "judge", "CONNECT_CAUSES", "HEALTH_TIMEOUT_S", "TickLog",
-    "kit_disk_paths", "kit_disk_reading", "kit_disk_used_query", "kit_disk_forecast_query",
+    "kit_disk_paths", "kit_disk_reading", "kit_disk_used_query", "disk_reading_async",
     "Value", "ok", "not_checked", "OK", "NOT_CHECKED", "TRUST_BY_SOURCE",
     "Ring", "Rings", "MET", "NOT_MET", "HELD_NOT_CHECKED", "POLL_S", "RING_KEEP_S",
     "probe_health", "probe_reading", "probe_body", "PROBE_TIMEOUT_S", "BODY_MAX_BYTES",

@@ -28,6 +28,7 @@ from clockbot.profile import load
 from clockbot.readings import (
     BLIND_READING, CONTROL_TIMEOUT_S, HEALTH_TIMEOUT_S, MET, NOT_CHECKED, NOT_MET, OK, POLL_S,
     TICK_DEADLINE_S, ReadingsSource, Rings, not_checked, ok)
+from clockbot.readings import host as host_mod
 from clockbot.readings import probe as probe_mod
 from clockbot.readings import source as source_mod
 from clockbot.readings.runtime import RUNTIME_KEYS
@@ -1135,7 +1136,7 @@ impact:
         return DU(10.0, 4.0, 6.0)
 
     monkeypatch.setattr(shutil, "disk_usage", hung)
-    monkeypatch.setattr(source_mod, "DISK_TIMEOUT_S", 0.3)
+    monkeypatch.setattr(host_mod, "DISK_TIMEOUT_S", 0.3)
     src = make_source(profile, ok_handler)
     gaps, stop = [], asyncio.Event()
 
@@ -1178,11 +1179,11 @@ def test_l7_a_violation_in_the_sample_that_covers_the_window_start_reads_not_met
 #   health and declared probes, kit disks, control connect   the loop (sockets); name lookups use
 #                                                            the default executor, which only
 #                                                            lookups use
-#   disk stat (`disk_reading`)                               this file's private pool, one stat in
-#                                                            flight per path (`busy` while parked)
-#   sync driver `state()`                                    runtime.py's private pool (P5-5b p4
-#                                                            round 2); async drivers need none
-#   log tail read                                            the loop (a short file read)
+#   disk stat, log file read                                 runtime.py's private pool via
+#                                                            `disk_reading_async` / `alines`, one
+#                                                            call in flight per source (`busy`)
+#   sync driver `state()`                                    the same private pool (`run_sync`);
+#                                                            async drivers need none
 
 class OneSocketServer:
     """A real loopback HTTP server that answers 200 to everything."""
@@ -1246,7 +1247,7 @@ async def test_l8_four_stuck_lookups_and_a_hung_disk_stat_do_not_make_a_healthy_
         return DU(10.0, 4.0, 6.0)
 
     monkeypatch.setattr(shutil, "disk_usage", hung_stat)
-    monkeypatch.setattr(source_mod, "DISK_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(host_mod, "DISK_TIMEOUT_S", 0.2)
     extra = """
 impact:
   - reading: "disk.data.used_ratio"
@@ -1270,7 +1271,6 @@ impact:
     finally:
         release.set()
         await asyncio.gather(*parked)
-        src.close()
         pool.shutdown(wait=True)
         loop.set_default_executor(old_default) if old_default is not None else None
 
@@ -1286,11 +1286,6 @@ class HungSyncDriver:
         return dict(STATE)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "needs lane/p5-5b's p4 round 2 (a7e0651: runtime.py's private pool and one call in flight "
-    "per source). Until it merges, a sync driver's `state()` runs on the loop's default executor "
-    "and each tick parks one more thread there. When it merges this passes, strict xfail "
-    "fails the run, and the mark is deleted."))
 async def test_l8_four_stuck_lookups_and_a_hung_sync_driver_do_not_make_a_healthy_service_read_down(
         tmp_path):
     release = threading.Event()
@@ -1308,6 +1303,96 @@ async def test_l8_four_stuck_lookups_and_a_hung_sync_driver_do_not_make_a_health
     finally:
         release.set()
         await asyncio.gather(*parked)
-        src.close()
         pool.shutdown(wait=True)
         loop.set_default_executor(old_default) if old_default is not None else None
+
+
+# ---- the log read and the disk stat are off the loop (P5-5b's helpers, live in the tick) ------
+
+LOG_TEXT = """
+readings:
+  web.bad_lines:
+    log_count: "ERROR"
+"""
+
+
+class AsyncTail:
+    """A tail with both calls: `alines` is the one the tick must use. `lines` must never run on
+    the loop (it would be a blocking file read)."""
+
+    def __init__(self):
+        self.async_calls = 0
+
+    def lines(self, service, since):
+        raise AssertionError("the tick called the blocking `lines` instead of `alines`")
+
+    async def alines(self, service, since):
+        self.async_calls += 1
+        return ["ERROR a", "ERROR b"]
+
+
+async def test_the_log_read_goes_through_alines_when_the_tail_has_it(tmp_path):
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}, LOG_TEXT))
+    tail = AsyncTail()
+    src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler), clock=lambda: BASE_T,
+                         log_tail=tail)
+    await src.tick(BASE_T)
+    v = src.read("web.bad_lines")
+    assert v.state == OK and v.value == 2, (v.state, v.value, v.why)
+    assert tail.async_calls == 1
+
+
+async def test_a_tail_with_only_lines_still_reads(tmp_path):
+    class Plain:
+        def lines(self, service, since):
+            return ["ERROR a"]
+
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}, LOG_TEXT))
+    src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler), clock=lambda: BASE_T,
+                         log_tail=Plain())
+    await src.tick(BASE_T)
+    assert src.read("web.bad_lines").value == 1
+
+
+async def test_a_hung_log_file_read_never_stalls_the_loop_and_then_reads_busy(tmp_path, monkeypatch):
+    # A real `FileLogTail` whose read blocks (a dead mount): `alines` runs it on the pool under its
+    # deadline, so the loop's heartbeat keeps beating; the next tick reads `busy`.
+    from clockbot.readings import logs as logs_mod
+    release = threading.Event()
+    log_path = tmp_path / "web.log"
+    log_path.write_text("", encoding="utf-8")
+
+    def hung_lines(self, service, since):
+        release.wait(20.0)
+        return []
+
+    monkeypatch.setattr(logs_mod.FileLogTail, "lines", hung_lines)
+    monkeypatch.setattr(logs_mod, "LOG_READ_TIMEOUT_S", 0.3)
+    text = yaml_of({"web": THREE["web"]}, LOG_TEXT).replace(
+        f'    health: "{THREE["web"]}"' + chr(10), f'    health: "{THREE["web"]}"' + chr(10)
+        + f'    logs: "file:{log_path.as_posix()}"' + chr(10))
+    profile = profile_of(tmp_path, text)
+    src = ReadingsSource(profile, {"docker": Driver()}, http_of(ok_handler), clock=lambda: BASE_T)
+    gaps, stop = [], asyncio.Event()
+
+    async def heartbeat():
+        last = time.monotonic()
+        while not stop.is_set():
+            await asyncio.sleep(0.02)
+            now = time.monotonic()
+            gaps.append(now - last)
+            last = now
+
+    beat = asyncio.ensure_future(heartbeat())
+    try:
+        await src.tick(BASE_T)
+        first = src.read("web.bad_lines")
+        await src.tick(BASE_T + 10.0)
+        second = src.read("web.bad_lines")
+    finally:
+        stop.set()
+        await beat
+        release.set()
+    assert first.state == NOT_CHECKED and first.why == "timeout", (first.state, first.why)
+    assert second.state == NOT_CHECKED and second.why == "busy", (second.state, second.why)
+    assert max(gaps) < 0.25, f"the loop stalled {max(gaps):.2f} s on the log read"
