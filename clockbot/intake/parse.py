@@ -144,6 +144,7 @@ class _Out:
         self.segments: list[Segment] = []
         self._kept: list[str] = []  # text not read: never folded into the count
         self._listed: list[str] = []
+        self._pinned = 0  # the first ones listed are pinned: a part the checks left out, never counted away
         self._dropped = 0
         self.invisible = 0  # zero-width and bidirectional control characters removed
         self.chars = 0  # characters of text in the segments
@@ -220,10 +221,19 @@ class _Out:
                     else f"{self._dropped} more warnings left out"]
         return self._kept + self._listed + tail
 
-    def warn(self, message: str, keep: bool = False) -> None:
-        """keep marks a warning that text was not read: it is never counted away."""
+    def warn(self, message: str, keep: bool = False, pin: bool = False) -> None:
+        """keep marks a warning that text was not read: it is never counted away. pin marks one that says the
+        checks left part of the text out: it is listed first within MAX_WARNINGS, so a later warning gives way."""
         if keep:
             self._kept.append(message)
+        elif pin and self._pinned < MAX_WARNINGS:
+            self._listed.insert(self._pinned, message)
+            self._pinned += 1
+            if len(self._listed) > MAX_WARNINGS:
+                self._listed.pop()
+                self._dropped += 1
+        elif pin:
+            self._dropped += 1
         elif len(self._listed) < MAX_WARNINGS:
             self._listed.append(message)
         else:
@@ -237,8 +247,8 @@ class _Out:
         """Add the warnings of a sub-part (an html part or an attachment) under the same cap."""
         for w in other._kept:
             self.warn(w, keep=True)
-        for w in other._listed:
-            self.warn(w)
+        for i, w in enumerate(other._listed):
+            self.warn(w, pin=i < other._pinned)
         self.count_dropped(other._dropped)
         self.invisible += other.invisible
         if other.cut:
@@ -2726,9 +2736,16 @@ def _check_json_records(path: str, recs: list, out: _Out) -> None:
     """The table checks on an array of json objects: each finding names the record's path and field."""
     records = [(f"{path}[{i}]", r) for i, r in enumerate(recs[:_dc.MAX_RECORDS]) if isinstance(r, dict)]
     cols: list[str] = []
+    seen: set[str] = set()
     for _, r in records:
-        cols += [str(k) for k, v in r.items() if str(k) not in cols and not isinstance(v, (dict, list))]
-    for message in _dc.check_records(records, cols[:60], json_style=True, check_duplicates=True):
+        for k, v in r.items():
+            if str(k) not in seen and not isinstance(v, (dict, list)):
+                seen.add(str(k))
+                cols.append(str(k))
+    skipped = _dc.skipped_note(len(cols), sum(1 for r in recs if isinstance(r, dict)))
+    if skipped:
+        out.warn(f"{path}: {skipped}", pin=True)
+    for message in _dc.check_records(records, cols, json_style=True, check_duplicates=True):
         out.warn(message)
 
 
@@ -2903,14 +2920,18 @@ def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             if len(table) < _dc.MAX_RECORDS:
                 table.append((n, row))
     meta["rows"] = n
-    _check_csv_table(header, table, out)
+    _check_csv_table(header, table, out, n)
     return meta, out.segments
 
 
-def _check_csv_table(header: list[str], table: list[tuple[int, list[str]]], out: _Out) -> None:
+def _check_csv_table(header: list[str], table: list[tuple[int, list[str]]], out: _Out, n_rows: int = 0) -> None:
     """The checks that need the whole table: values per column, a closing total row, price times quantity.
-    Only the first MAX_COLUMNS columns are checked, as in json, so a wide sheet reads as fast as a narrow one."""
+    Only the first MAX_COLUMNS columns are checked, as in json, so a wide sheet reads as fast as a narrow one;
+    what the bounds leave out is said in a warning the report lists as not checked."""
     width = len(header)
+    skipped = _dc.skipped_note(width, max(n_rows, len(table)))
+    if skipped:
+        out.warn(skipped, pin=True)
     names = [h.strip() for h in header][:_dc.MAX_COLUMNS]
     table = [(n, row[:_dc.MAX_COLUMNS]) for n, row in table]
     records = [(f"row {n}", dict(zip(names, (c.strip() for c in row)))) for n, row in table

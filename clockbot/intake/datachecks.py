@@ -2,7 +2,8 @@
 
 Pure functions, no I/O. The parser and the triage call them; each finding is a plain sentence that starts with
 where it is ("row 4 ...", "$.items[2].year ..."), so the report can point at the row. Every check is bounded:
-at most MAX_RECORDS records and MAX_NUMBERS numbers per check, whatever the file holds.
+at most MAX_COLUMNS columns and MAX_CELLS values per table, whatever the file holds, and what a bound leaves out
+is said in one line (skipped_note) that the report lists as not checked.
 
 What is checked, on CSV rows and json arrays of records alike:
 - time that goes backwards, within one id when there is an id column, else across the file (only in a file
@@ -129,12 +130,30 @@ def _time_column(columns: list[str], records: list[Record]) -> str | None:
     return None
 
 
+def rows_read(n_columns: int) -> int:
+    """How many records the column checks read in a table this wide: about MAX_CELLS values in all."""
+    return max(2, min(MAX_RECORDS, MAX_CELLS // max(1, min(n_columns, MAX_COLUMNS))))
+
+
+def skipped_note(n_columns: int, n_rows: int) -> str | None:
+    """One line on what the bounds left out of the value checks, or None when the whole table was read."""
+    cols = min(n_columns, MAX_COLUMNS)
+    rows = min(n_rows, rows_read(n_columns))
+    parts = []
+    if n_columns > cols:
+        parts.append(f"the first {cols} of {n_columns} columns")
+    if n_rows > rows:
+        parts.append(f"the first {rows} of {n_rows} rows")
+    return f"value checks read only {' and '.join(parts)}" if parts else None
+
+
 def check_records(records: list[Record], columns: list[str], *, json_style: bool = False,
                   today: date | None = None, check_duplicates: bool = False) -> list[str]:
     """Every value check on one table. `records` are (label, {column: value}); CSV values are strings.
-    At most MAX_COLUMNS columns and about MAX_CELLS values are read, so a wide table costs what a narrow one does."""
+    At most MAX_COLUMNS columns and about MAX_CELLS values are read, so a wide table costs what a narrow one does;
+    skipped_note says what that leaves out."""
     columns = columns[:MAX_COLUMNS]
-    records = records[:max(2, min(MAX_RECORDS, MAX_CELLS // max(1, len(columns))))]
+    records = records[:rows_read(len(columns))]
     today = today or TODAY()
     out: list[str] = []
     if len(records) < 2:
@@ -241,7 +260,7 @@ def _numeric_column(records: list[Record], col: str, js: bool, scale: str) -> li
     """Checks on one column, each pass linear or one sort: sentinels, percent range, letters, another unit."""
     raw = [(label, r[col], _is_total_row(r)) for label, r in records
            if col in r and r[col] is not None and str(r[col]).strip() != ""]
-    nums = [(label, v, number(v), total) for label, v, total in raw[:MAX_NUMBERS]]
+    nums = [(label, v, number(v), total) for label, v, total in raw]  # bounded by the table's MAX_CELLS
     good = [(label, v, x) for label, v, x, total in nums if x is not None and not total]
     if len(good) < 2 or len(good) < 0.6 * len(nums):
         return []
@@ -382,7 +401,7 @@ def line_totals(header: list[str], rows: list[tuple[str, list[str]]]) -> list[st
     if None in (total_i, price_i, qty_i):
         return []
     out = []
-    for label, row in rows[:MAX_NUMBERS]:
+    for label, row in rows[:MAX_RECORDS]:
         if max(total_i, price_i, qty_i) >= len(row):
             continue
         p, q, t = number(row[price_i]), number(row[qty_i]), number(row[total_i])

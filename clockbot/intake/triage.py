@@ -719,6 +719,9 @@ class RulesClassifier:
                 t.not_checked.append(f"the reader stopped listing problems: {clean(w, 80)}")
             elif re.search(r"\bis not read\b|did not parse", low):
                 t.not_checked.append(f"not opened: {clean(w, 160)}")
+            elif "value checks read only the first" in low:
+                past = [f"{what} past {n}" for n, what in re.findall(r"first (\d+) of \d+ (columns|rows)", low)]
+                t.not_checked.append(f"not checked: {', '.join(past)} ({clean(w, 160)})")
             else:
                 m = re.match(r"(row|event) (\d+)\b", low)
                 path = re.match(r"(\$[^\s:]*)", w)
