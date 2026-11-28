@@ -125,7 +125,7 @@ def _interpolation(text: str) -> Finding:
         None,
         "interpolation",
         f'line {line}, column {column}: a "$" in the file (`$$` included), here: {excerpt!r}. Compose fills '
-        "{{...}} from the shell and the .env file, so the value a container runs with cannot be known here; "
+        "${...} from the shell and the .env file, so the value a container runs with cannot be known here; "
         "the generated file holds none",
     )
 
