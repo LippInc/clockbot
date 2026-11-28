@@ -1697,10 +1697,15 @@ class _HtmlCollector(HTMLParser):
             # The file has tags of its own for elements the parser opened by
             # itself. A browser never has both: the real element is that one,
             # the synthetic frames give way, and the root font size is taken
-            # from the real html element.
-            for part in ("body", "html"):
-                frame = self._synthetic.pop(part, None)
-                if frame is not None and frame in self._stack:
+            # from the real html element. A real element replaces a synthetic
+            # one only while nothing has opened under it yet; once content
+            # sits inside, the late tag folds into what is open, as a browser
+            # folds a repeated html or body start tag into the element it
+            # already has, and never pops open elements out of the hiding.
+            for part in (("body", "html") if tag == "html" else ("body",)):
+                frame = self._synthetic.get(part)
+                if frame is not None and self._stack[-1] is frame:  # nothing opened under it yet
+                    self._synthetic.pop(part)
                     self._pop_until((part,))
                     if part == "html":
                         self._html_seen = False
