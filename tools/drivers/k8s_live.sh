@@ -190,6 +190,8 @@ spec:
   template:
     metadata: {labels: {app: clockbot-test-probe}}
     spec:
+      initContainers:
+      - {name: wait, image: $IMG_V1, command: ["sh", "-c", "sleep 6"]}
       containers:
       - name: probe
         image: $IMG_V1
@@ -391,6 +393,7 @@ async def main():
     tq = await resolve("probe", prof.services["probe"])
     if tq:
         st0 = await drv.state(prof.services["probe"])
+        st1_release_at = st0.get("release_at")
         kc("-n", NS, "exec", "deploy/clockbot-test-probe", "--", "rm", "/tmp/ready")
         flipped = None
         for _ in range(40):
@@ -405,6 +408,23 @@ async def main():
                flipped is not None and "last_change_at" in st0 and st1.get("last_change_at") == st0["last_change_at"] and st1.get("running") == 0,
                "flipped=%s st0=%s st1=%s" % (flipped, st0, st1))
         kc("-n", NS, "exec", "deploy/clockbot-test-probe", "--", "touch", "/tmp/ready")
+        wait_settled("clockbot-test-probe")
+
+        # a replacement pod with a 6 s init container is ONE start for last_change_at (not an init start and a main start)
+        base = (await drv.state(prof.services["probe"])).get("last_change_at")
+        t_rr = time.time()
+        kc("-n", NS, "rollout", "restart", "deployment/clockbot-test-probe")
+        values = []
+        for _ in range(45):
+            v = (await drv.state(prof.services["probe"])).get("last_change_at")
+            if v is not None and v != base and (not values or values[-1] != v):
+                values.append(v)
+            await asyncio.sleep(1)
+        wait_settled("clockbot-test-probe")
+        st_rr = await drv.state(prof.services["probe"])
+        report("a replacement pod with an init container moves last_change_at once (%s)" % values, len(values) == 1, str(values))
+        report("an operator's rollout restart is no release: rollout_at moved (%.0f s ago), release_at did not" % (time.time() - st_rr.get("rollout_at", 0)),
+               st_rr.get("rollout_at", 0) >= t_rr - 5 and st_rr.get("release_at") == st1_release_at, "rollout_at=%s release_at=%s before=%s" % (st_rr.get("rollout_at"), st_rr.get("release_at"), st1_release_at))
 
     # ---- a kill during the rollout wait
     steps = drv.steps("restart", tn)
