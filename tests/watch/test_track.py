@@ -587,9 +587,9 @@ def test_clock_step_back_forgets_the_old_era_arm_limit():
     crash(f, T0, T0 - 1.0)  # counted, takes the arm limit at T0
     f.tick(T0 + 30.0, up=1)  # the hold-off ends
     back = T0 + 40.0 - 3600.0
-    f.tick(back, up=1, last_change_at=back - 900.0)  # step back; healthy, the watch-start ends
+    f.tick(back, up=1)  # step back; healthy, the watch-start ends; the old value is 1 h ahead
     f.tick(back + 5.0, up=0)
-    crash(f, back + 40.0, back + 39.0)  # a start older than the pre-step value, in the new era
+    crash(f, back + 40.0, back + 39.0)  # a new start dated before the pre-step value
     assert f.t.blocks("ServiceDown", back + 41.0) is True
     assert f.starts(back + 41.0) == 1
 
@@ -714,6 +714,15 @@ def test_a_start_seen_with_up_1_holds_until_the_next_good_tick():
     f = Feed(started_at=T0 - 100.0)
     steady(f, T0 - 10.0)
     f.tick(T0, up=1, last_change_at=T0 - 0.5)  # the probe answered from the old process
+    assert f.blocks("ServiceDown") is True
+    f.tick(T0 + 10.0, up=1)
+    assert f.blocks("ServiceDown") is False
+
+
+def test_a_release_seen_with_up_1_holds_until_the_next_good_tick():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, up=1, release_at=T0 - 0.5)  # a release: the same race as a start
     assert f.blocks("ServiceDown") is True
     f.tick(T0 + 10.0, up=1)
     assert f.blocks("ServiceDown") is False

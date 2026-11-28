@@ -29,9 +29,8 @@ can page for the rest of such a rollout (map 1.4: memory only; to be said in the
 
 A wall clock that steps back by more than one poll restarts the track as the rings restart
 their series: no hold-off, start or arm limit of the old era survives, Clockbot's start is
-the step tick, and watch-start arms again. The platform's `last_change_at` and `release_at`
-are taken afresh on the step tick as the baseline (a start after the step may read an older
-value than one before it, so the old ones cannot be compared with).
+the step tick, and watch-start arms again. The platform's last `last_change_at` and
+`release_at` are kept: they are not times of ours, so the step itself is no start or release.
 
 Hold-offs (map 1.4): the ServiceDown hold-off (armed by start, release, watch-start) ends at
 the first good probe (`up == 1`; a no-health service: `running == 1`, L2) or `start_s` after
@@ -139,8 +138,7 @@ class ServiceTrack:
         """One poll tick: see the events, arm and end hold-offs, keep the count."""
         if self._started_at is None:
             self._started_at = now  # Clockbot's first tick (map 1.2), never a wall-clock read here
-        restarted = self._last_now is not None and now < self._last_now - POLL_S
-        if restarted:
+        if self._last_now is not None and now < self._last_now - POLL_S:
             self._restart(now)  # the wall clock stepped back: the old era's times are a lie
         else:  # a step back of less than a poll is jitter: the latest tick time stands
             self._last_now = now if self._last_now is None else max(self._last_now, now)
@@ -160,14 +158,16 @@ class ServiceTrack:
         asleep = _proven_number(view.read(f"{self.service}.asleep"))
         change = _proven_number(view.read(f"{self.service}.last_change_at"))
         release = _proven_number(view.read(f"{self.service}.release_at"))
-        if restarted:  # the platform's values are re-read as the baseline: no start or release
-            self._prev_change, self._prev_release = change, release  # is seen on the step tick
 
         # Events (map 1.4).
         release_changed = (release is not None and self._prev_release is not None
                            and release != self._prev_release)
+        # A value moving back is no start (k8s: the newest pod went away) - unless the value
+        # before is ahead of our clock by more than a poll: no real start is dated in the
+        # future, so that value is from before a clock step back, and any other value is new.
         start_new = (change is not None and self._prev_change is not None
-                     and change > self._prev_change)  # a value moving back is no start (k8s)
+                     and change != self._prev_change
+                     and (change > self._prev_change or self._prev_change > now + POLL_S))
         start_first = change is not None and self._prev_change is None
         start_event = start_new or start_first
         start_young = change is not None and now - change < self.start_s  # an old start arms nothing
@@ -208,7 +208,8 @@ class ServiceTrack:
         good_probe = (up == 1.0) if self.has_health else (running == 1.0)
         if good_probe:
             for hold in self._holds:
-                if hold.kind in (_SD, _SLOW_WATCH) and hold.end is None                         and (hold.armed_at < now or hold.same_tick_probe_ends):
+                if (hold.kind in (_SD, _SLOW_WATCH) and hold.end is None
+                        and (hold.armed_at < now or hold.same_tick_probe_ends)):
                     hold.end = now
         if asleep is not None and asleep == 0.0:
             for hold in self._holds:
@@ -235,8 +236,8 @@ class ServiceTrack:
     def _restart(self, now: float) -> None:
         """The clock stepped back more than one poll: restart as the rings restart their series.
         No hold-off, start or arm limit of the old era survives, and Clockbot's start is now, so
-        the B window never starts in the future. Watch-start arms again at this tick. `observe`
-        then takes this tick's `last_change_at` and `release_at` as the new baseline."""
+        the B window never starts in the future. Watch-start arms again at this tick. The last
+        `last_change_at` and `release_at` stay: they are the platform's, not times of ours."""
         self._holds = []
         self._starts = []
         self._last_unexplained = None
