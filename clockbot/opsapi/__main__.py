@@ -1,3 +1,4 @@
+import os
 import sys
 
 import uvicorn
@@ -6,6 +7,10 @@ from ..profile import ProfileError
 from .app import create_app
 
 if __name__ == "__main__":
+    if os.environ.get("CLOCKBOT_PROFILE", "").strip() not in ("", "legacy"):
+        # a setup file: the launcher builds its drivers and readings from the environment
+        from .launch import main
+        sys.exit(main(os.environ))
     try:
         app = create_app()
     except ProfileError as exc:
