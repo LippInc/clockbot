@@ -120,3 +120,91 @@ def test_visudo_accepts_the_rendered_file(tmp_path):
     f.write_text(render_sudoers(load(FIXTURE), "cbops", source=str(FIXTURE)), encoding="utf-8")
     done = subprocess.run(["visudo", "-cf", str(f)], capture_output=True, text=True)
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+# ---- one systemctl path, and a renderer that checks its own lines (visudo -cf is a syntax gate only) ------------
+GOOD_LINE = "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart cb-sample-web.service"
+
+
+def test_the_systemctl_path_is_one_setting_for_the_line_and_the_driver(tmp_path):
+    from clockbot.drivers.systemd import SystemdDriver
+    p = profile_with(tmp_path, "  r: {verb: restart, targets: [web], mode: watch}")
+    text = render_sudoers(p, "cbops", systemctl="/bin/systemctl")
+    assert grant_lines(text) == ["cbops ALL=(root) NOPASSWD: /bin/systemctl restart cb-sample-web.service"]
+    assert SystemdDriver(systemctl="/bin/systemctl")._systemctl == "/bin/systemctl"
+    assert grant_lines(render_sudoers(p, "cbops")) == [GOOD_LINE]          # the default is the driver's default
+    assert SystemdDriver()._systemctl == "/usr/bin/systemctl"
+
+
+@pytest.mark.parametrize("path", ["/usr/bin/system*", "systemctl", "/usr/bin/systemctl restart *", "/usr/bin/../bin/systemctl",
+                                  "/usr/bin/system?tl", "", None, "/usr/bin/systemctl\n", "/usr/bin/system ctl",
+                                  "/usr/bin//systemctl", "/usr/bin/systemctl,/bin/sh", "ALL"])
+def test_a_systemctl_path_with_a_wildcard_a_space_or_no_root_is_refused_by_both(tmp_path, path):
+    from clockbot.drivers.systemd import SystemdDriver
+    p = profile_with(tmp_path, "  r: {verb: restart, targets: [web], mode: watch}")
+    with pytest.raises(DriverError, match="absolute path"):
+        render_sudoers(p, "cbops", systemctl=path)
+    with pytest.raises(DriverError, match="absolute path"):
+        SystemdDriver(systemctl=path)
+
+
+@pytest.mark.parametrize("line", [
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart *",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart a*.service",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart a?.service",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart [ab].service",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart ALL",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart UNITS",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl *",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl",
+    "cbops ALL=(root) NOPASSWD: ALL",
+    "cbops ALL=(root) NOPASSWD: CMDS",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart a.service, /bin/sh",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart -x.service",
+    "OPS ALL=(root) NOPASSWD: /usr/bin/systemctl restart a.service",
+    "%wheel ALL=(root) NOPASSWD: /usr/bin/systemctl restart a.service",
+    "cbops ALL=(ALL) NOPASSWD: /usr/bin/systemctl restart a.service",
+    "cbops ALL=(root) NOPASSWD:SETENV: /usr/bin/systemctl restart a.service",
+    "cbops ALL=(root) PASSWD: /usr/bin/systemctl restart a.service",
+    "cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart a.service ",
+    GOOD_LINE + "\n",
+    GOOD_LINE + "\ncbagent ALL=(ALL) NOPASSWD: ALL",
+])
+def test_the_grant_line_check_refuses_wildcards_aliases_and_anything_but_the_one_exact_shape(line):
+    with pytest.raises(DriverError, match="grant line"):
+        sudoers.check_grant_line(line)
+
+
+def test_the_grant_line_check_passes_the_lines_the_renderer_writes(tmp_path):
+    p = profile_with(tmp_path, "  r: {verb: restart, targets: [web, api], mode: watch}")
+    for line in grant_lines(render_sudoers(p, "cbops")):
+        sudoers.check_grant_line(line)
+    sudoers.check_grant_line(GOOD_LINE)
+
+
+def test_the_renderer_checks_every_line_it_writes_before_returning_it(tmp_path, monkeypatch):
+    p = profile_with(tmp_path, "  r: {verb: restart, targets: [web], mode: watch}")
+    for bad in ("a*.service", "x.service, /bin/sh", "ALL", "-x.service", "a b.service"):
+        monkeypatch.setattr(sudoers, "restart_units", lambda profile, bad=bad: [bad])
+        with pytest.raises(DriverError, match="grant line"):
+            render_sudoers(p, "cbops")
+
+
+@pytest.mark.skipif(shutil.which("visudo") is None, reason="visudo is not on PATH")
+def test_visudo_only_checks_syntax_so_the_renderer_is_the_gate_for_content(tmp_path):
+    wide = tmp_path / "wide"
+    wide.write_text("cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart *\n", encoding="utf-8")
+    done = subprocess.run(["visudo", "-cf", str(wide)], capture_output=True, text=True)
+    assert done.returncode == 0, "visudo is expected to accept a wildcard grant: it checks syntax, not content"
+    with pytest.raises(DriverError, match="grant line"):
+        sudoers.check_grant_line(wide.read_text().strip())
+
+
+def test_cli_takes_the_systemctl_path_too():
+    run = lambda *a: subprocess.run([sys.executable, "-m", "clockbot.drivers.sudoers", *a], capture_output=True,
+                                    text=True, cwd=Path(__file__).parents[2])
+    ok = run(str(FIXTURE), "--user", "cbops", "--systemctl", "/bin/systemctl")
+    assert ok.returncode == 0 and grant_lines(ok.stdout) == [
+        "cbops ALL=(root) NOPASSWD: /bin/systemctl restart cb-sample-web.service"]
+    bad = run(str(FIXTURE), "--user", "cbops", "--systemctl", "/usr/bin/system*")
+    assert bad.returncode == 2 and "absolute path" in bad.stderr and bad.stdout == ""

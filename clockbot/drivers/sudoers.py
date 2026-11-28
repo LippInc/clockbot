@@ -2,7 +2,11 @@
 
 `render_sudoers(profile, user)` gives one line per declared systemd unit that some `restart` action targets,
 and nothing else: no wildcard, no other command, no `ALL` as a command. A unit the file does not name never
-appears. `python -m clockbot.drivers.sudoers <clockbot.yaml> --user <name>` prints it.
+appears. `python -m clockbot.drivers.sudoers <clockbot.yaml> --user <name> [--systemctl <path>]` prints it.
+
+`visudo -cf` checks only that a file is valid sudoers syntax: it accepts `restart *` and an unknown alias. So the
+content gate is here: every line is checked by `check_grant_line` before it is returned, and the setup check
+(`SystemdDriver.check`) asks sudo itself what the ops user may run.
 """
 from __future__ import annotations
 
@@ -12,10 +16,24 @@ import re
 import sys
 
 from .base import DriverError
-from .systemd import SYSTEMCTL, unit_of
+from .systemd import SYSTEMCTL, check_command_path, unit_of
 
 USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 USER_RULE = "a user name must match ^[a-z_][a-z0-9_-]{0,31}$"
+# The one shape a grant line may have. A lower-case user cannot be an alias (aliases are upper case), the command is an
+# absolute path with no wildcard character, the unit ends in .service: there is no `*`, `?`, `[`, `,`, `ALL` or alias.
+GRANT_RE = re.compile(r"(?P<user>[a-z_][a-z0-9_-]{0,31}) ALL=\(root\) NOPASSWD: (?P<cmd>/[A-Za-z0-9._+/-]+) restart "
+                      r"(?P<unit>[A-Za-z0-9@._-]+\.service)")
+
+
+def check_grant_line(line: str) -> None:
+    """Refuse any grant line that is not exactly `<user> ALL=(root) NOPASSWD: <abs path> restart <one literal unit>`."""
+    m = GRANT_RE.fullmatch(line) if isinstance(line, str) else None
+    if m is None or m["unit"].startswith("-") or ".." in m["cmd"].split("/") or "//" in m["cmd"]:
+        shown = line if isinstance(line, str) and len(line) <= 120 else "(too long or not text)"
+        raise DriverError(f"grant line {shown!r} refused: a grant is exactly "
+                          f"`<user> ALL=(root) NOPASSWD: <absolute path> restart <one literal unit>.service`; "
+                          f"wildcards, aliases, lists and ALL are never written (visudo -cf checks syntax only)")
 
 
 def restart_units(profile) -> list[str]:
@@ -37,10 +55,11 @@ def restart_units(profile) -> list[str]:
     return units
 
 
-def render_sudoers(profile, user: str, source: str | None = None) -> str:
+def render_sudoers(profile, user: str, source: str | None = None, systemctl: str = SYSTEMCTL) -> str:
     if not isinstance(user, str) or not USER_RE.fullmatch(user):
         shown = user if isinstance(user, str) and re.fullmatch(r"[\w.-]{1,40}", user) else "(not a plain name)"
         raise DriverError(f"user {shown!r} refused: {USER_RULE}")
+    systemctl = check_command_path(systemctl, "systemctl path")
     name = re.sub(r"[^A-Za-z0-9_.-]", "?", os.path.basename(source.replace("\\", "/")))[:80] if source else None
     origin = f"{name} (sha256 {profile.sha256[:12]})" if name else f"a setup file (sha256 {profile.sha256[:12]})"
     units = restart_units(profile)
@@ -48,8 +67,10 @@ def render_sudoers(profile, user: str, source: str | None = None) -> str:
              "# One line per declared systemd unit that a restart action targets; nothing else is granted."]
     if not units:
         lines.append("# No restart action targets a systemd unit in that file: nothing is granted.")
-    lines += [f"{user} ALL=(root) NOPASSWD: {SYSTEMCTL} restart {unit}" for unit in units]
-    return "\n".join(lines) + "\n"
+    grants = [f"{user} ALL=(root) NOPASSWD: {systemctl} restart {unit}" for unit in units]
+    for line in grants:
+        check_grant_line(line)
+    return "\n".join(lines + grants) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -57,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
                                  description="Print the sudoers lines for the systemd units a setup file restarts.")
     ap.add_argument("file", help="the clockbot.yaml")
     ap.add_argument("--user", required=True, help="the OS user that runs the ops API")
+    ap.add_argument("--systemctl", default=SYSTEMCTL, help="absolute path of systemctl on this host (default %(default)s)")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     from clockbot.profile import ProfileError, load
     try:
@@ -66,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
             print(reason, file=sys.stderr)
         return 1
     try:
-        sys.stdout.write(render_sudoers(profile, args.user, source=args.file))
+        sys.stdout.write(render_sudoers(profile, args.user, source=args.file, systemctl=args.systemctl))
     except DriverError as exc:
         print(exc, file=sys.stderr)
         return 2
