@@ -26,8 +26,8 @@ class Cancelled(Exception):
     """A step stopped because of a kill. `result` (optional, a dict) is what the step had already done when the
     kill landed (its call answered, its confirm poll was stopped): the job record keeps it."""
 
-    def __init__(self, *args, result: dict | None = None):
-        super().__init__(*args)
+    def __init__(self, text: str = "", result: dict | None = None):
+        super().__init__(text)    # the text alone: the result never lands in str(exc)
         self.result = result
 
 
@@ -146,7 +146,7 @@ class JobRunner:
             state["status"] = "done"
         except asyncio.CancelledError as exc:
             if token.cancelled:  # a kill asked for it
-                self._killed(state, None, killed)
+                self._killed(state, exc, killed)
             else:                # nobody asked: the step (or something under it) cancelled itself
                 state["status"] = "failed"
                 state["error"] = state["why"] = STEP_CANCELLED_ITSELF
@@ -177,7 +177,7 @@ class JobRunner:
                 self.current = None
         return state
 
-    def _killed(self, state: dict, exc: Cancelled | None, killed: list[str]) -> None:
+    def _killed(self, state: dict, exc: BaseException | None, killed: list[str]) -> None:
         """A step stopped by a kill. It had started, so it is never "not run". Its own words win (a driver says
         what may still happen); with a `result` (its call had answered) the step is `cancelled_after_effect` and
         keeps that result, cut like every other output."""
@@ -185,7 +185,8 @@ class JobRunner:
         ran = state["running_step"]
         if ran is None:
             return
-        text = str(exc) if exc is not None else ""
+        # Only a Cancelled's own text is the note; a task cancel has none (its text is not a driver's words).
+        text = str(exc) if isinstance(exc, Cancelled) else ""
         note = _clip(text) if text else KILLED_NOTE
         result = getattr(exc, "result", None)
         rec: dict = {"step": ran.name, "ok": False, "killed": True, "note": note}
@@ -214,6 +215,8 @@ class JobRunner:
             state["outcome"] = out["outcome"]
         late = self._late(state)
         more = {"why": why} if why else {}
+        if ran.name in state["pending"]:   # it is recorded now: not "pending" any more (steps that never ran stay)
+            state["pending"].remove(ran.name)
         state["steps"].append({**out, "step": ran.name, "ok": False, **more, **late})
         self.log.append("step_failed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=out,
                         **more, **late)

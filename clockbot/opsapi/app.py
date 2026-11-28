@@ -210,6 +210,27 @@ def _clean(node: Any) -> Any:
     return node
 
 
+_LOC_WORDS = {"body", "query", "path", "header", "cookie"}
+
+
+def _safe_loc(err: dict) -> list:
+    """Where a validation error is, without a name the sender chose: a list position, a part of the request, or a
+    declared field of one of the request models stays; an unexpected key becomes `<unexpected key>`, any other
+    unknown name `<key>`."""
+    fields = {n for m in (OpRequest, CheckRequest, PageRequest, ApprovalRequest, Decision, Actor, Anchor,
+                          HarnessReset) for n in m.model_fields}
+    parts = list(err.get("loc", ()))
+    out = []
+    for i, p in enumerate(parts):
+        if isinstance(p, int) or p in _LOC_WORDS or p in fields:
+            out.append(p)
+        elif err.get("type") == "extra_forbidden" and i == len(parts) - 1:
+            out.append("<unexpected key>")
+        else:
+            out.append("<key>")
+    return out
+
+
 def _refusal_detail(exc: Exception) -> Any:
     if isinstance(exc, UnicodeError):  # pydantic cannot hold a lone surrogate and says so with this
         return ["a request value holds a lone surrogate (U+D800 to U+DFFF), which is not valid text"]
@@ -275,7 +296,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     async def validation_failed(request: Request, exc: RequestValidationError) -> JSONResponse:
         """A body that does not validate is a 422 that names where and why, never what was sent: FastAPI's own
         handler echoes the input, and a lone surrogate in it cannot be encoded (a 500)."""
-        rows = [{"loc": list(e.get("loc", ())), "msg": str(e.get("msg", "")), "type": str(e.get("type", ""))}
+        rows = [{"loc": _safe_loc(e), "msg": str(e.get("msg", "")), "type": str(e.get("type", ""))}
                 for e in exc.errors()]
         return JSONResponse({"detail": _clean(rows)}, 422)
     app.state.log, app.state.lockdown, app.state.alerts, app.state.runner = log, lockdown, alerts, runner
