@@ -78,6 +78,7 @@ async def test_a_missing_oomkills_property_changes_nothing():
 def test_oomkills_is_one_of_the_properties_asked_for():
     from clockbot.drivers import systemd as sd
     assert "OOMKills" in sd.STATE_PROPS.split(",")
+    assert "InactiveExitTimestampMonotonic" in sd.STATE_PROPS.split(",")      # N8-L2: the start stamp the restart test reads
 
 
 # ---- N5-L2: the journal is asked after a counter reset and a new loop -------------------------------------------------
@@ -294,4 +295,20 @@ async def test_the_same_monotonic_start_and_the_same_count_latches_nothing_and_n
     # a reading with no monotonic stamp (an older systemd): the whole-second start still tells a newer start
     d.reply(OOMKills="1", InactiveExitTimestampMonotonic="", ActiveEnterTimestamp=unix(clock.t - 1),
             InactiveExitTimestamp=unix(clock.t - 1))
+    assert (await d.state(SVC))["oom"] == 1
+
+
+# ---- N8-L1: a reboot (the monotonic clock starts again) ---------------------------------------------------------------------
+async def test_known_bad_after_a_reboot_a_smaller_monotonic_stamp_and_a_later_start_with_oomkills_1_reads_oom_1():
+    started = unix(T0 - 30)
+    d, clock = journal_driver((0, "", ""), OOMKills="1", Result="success", NRestarts="0", ActiveEnterTimestamp=started,
+                              InactiveExitTimestamp=started, InactiveExitTimestampMonotonic="900000000000")
+    assert (await d.state(SVC))["oom"] == 1                  # a kill since that start: latched
+    clock.t += 700
+    assert (await d.state(SVC))["oom"] == 0                  # the latch is over; remembered: count 1, start T0-30, mono 9e11
+    clock.t += 5
+    # the host rebooted: the monotonic clock began again (a much smaller stamp), the wall clock went on (a later start), and a
+    # child was killed again (count 1 again): the whole-second start is the fallback and must still say "a newer start"
+    later = unix(clock.t - 2)
+    d.reply(OOMKills="1", ActiveEnterTimestamp=later, InactiveExitTimestamp=later, InactiveExitTimestampMonotonic="30000000")
     assert (await d.state(SVC))["oom"] == 1
