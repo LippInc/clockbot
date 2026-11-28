@@ -8,7 +8,7 @@ a bad secret and requires the named refusal.
 
 All `now` values are far from the real clock (real epoch is about 1.79e9 in 2026; these are 1e6 and
 2e6, weeks after 1970). A module that secretly reads the clock fails these, because every cutoff
-computed from time.time() lands about 780 million seconds away from the ones the test asks for.
+computed from time.time() lands about 1.79 billion seconds away from the ones the test asks for.
 
 Two details the contract leaves open are flagged inline and in the return note:
 - how parse() learns the declared service ids: this file passes them as source["services"],
