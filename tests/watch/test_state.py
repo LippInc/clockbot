@@ -944,6 +944,44 @@ def test_an_id_nudge_never_pushes_a_start_past_now():
     assert again.starts_at <= 100.0 and again.id != first.id
 
 
+# Round 4 (L158): on a forward clock an old episode's id never comes back.
+
+def test_fire_silent_end_fire_silent_end_fire_never_repeats_an_id_on_a_forward_clock():
+    """Known-bad: a silent end does not count as an end, so the new starts keep flooring at the
+    same old end and the third fire gets the first one's id (@7220.000)."""
+    tg = down(for_s=300)
+    tr = tracker(tg, resolve_after_s=60.0)
+    ids = [fired(tr, tg, 7000.0).id]
+    tr.step(tg, MET, NOT_MET, 7190.0)
+    assert tr.step(tg, NOT_MET, MET, 7220.0).change.status == "resolved"  # last end: 7220
+    ids.append(fired(tr, tg, 7330.0).id)  # starts_at 7220.000 (floored at the end)
+    assert tr.step(tg, NC, NC, 7391.0).change is None  # a silent end
+    ids.append(fired(tr, tg, 7392.0).id)  # 7220.001 (the nudge)
+    assert tr.step(tg, NC, NC, 7453.0).change is None  # a silent end
+    third = fired(tr, tg, 7454.0)
+    ids.append(third.id)
+    assert len(set(ids)) == 4, ids
+    assert third.starts_at >= 7391.0  # after the last silent end, not floored at 7220 again
+
+
+def test_a_fixed_random_forward_clock_run_never_repeats_an_id():
+    """Seed 54, for_s 300, resolve_after_s 60: fires, silent ends and resolves in a random order on
+    a clock that only moves forward; every firing id is new."""
+    import random
+    rng = random.Random(54)
+    tg = down(for_s=300)
+    tr = tracker(tg, resolve_after_s=60.0)
+    now, ids = 7000.0, []
+    for _ in range(600):
+        now += rng.choice((10.0, 10.0, 10.0, 30.0, 61.0, 70.0))
+        fire, clear = rng.choice(((MET, NOT_MET), (NC, NC), (NOT_MET, MET), (NC, NC)))
+        out = tr.step(tg, fire, clear, now)
+        if out.change is not None and out.change.status == "firing":
+            ids.append(out.change.id)
+    assert len(ids) > 20  # the run really fires many episodes
+    assert len(ids) == len(set(ids))
+
+
 # LOW-9: the two plants that survived round 2.
 
 def test_after_a_reset_a_clear_resolves_nothing_from_the_old_epoch():
