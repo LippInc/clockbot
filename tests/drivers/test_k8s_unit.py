@@ -5,6 +5,7 @@ the lane's return note shows each red once with the code broken.
 """
 from __future__ import annotations
 
+import asyncio
 import copy
 import json
 from pathlib import Path
@@ -60,12 +61,15 @@ def dep_obj(name=DEP, ns=NS, replicas=2, gen=3, uid="dep-uid", image="nginx:1.25
                        "conditions": [{"type": "Available", "lastTransitionTime": iso(T0 - 5000)}]}}
 
 
-def rs_obj(name, rev, created, image, owner="dep-uid", uid=None, extra=None, ns=NS):
+def rs_obj(name, rev, created, image, owner="dep-uid", uid=None, extra=None, ns=NS, restarted=None):
     ann = {"deployment.kubernetes.io/revision": str(rev), **(extra or {})}
+    tmeta = {"labels": {"app": DEP, "pod-template-hash": name.split("-")[-1]}}
+    if restarted:
+        tmeta["annotations"] = {"kubectl.kubernetes.io/restartedAt": restarted}
     return {"metadata": {"name": name, "namespace": ns, "uid": uid or "uid-" + name, "annotations": ann,
                          "creationTimestamp": iso(created),
                          "ownerReferences": [{"kind": "Deployment", "uid": owner, "name": DEP, "controller": True}]},
-            "spec": {"template": {"metadata": {"labels": {"app": DEP, "pod-template-hash": name.split("-")[-1]}},
+            "spec": {"template": {"metadata": tmeta,
                                   "spec": {"containers": [{"name": "c", "image": image}]}}}}
 
 
@@ -96,6 +100,9 @@ class Cluster:
         self.delete_status = 403
         self.undeclared_status = 403
         self.leak = None   # a body text to return in every error
+        self.expected = TOKEN
+        self.hook = None   # hook(method, path) -> Response | None, asked before the routes
+        self.metrics_version = "v1beta1"
 
     @property
     def seen(self):
@@ -134,7 +141,11 @@ class Cluster:
         body = json.loads(req.content) if req.content else None
         params = dict(req.url.params)
         self.calls.append((m, path, params, body, req.headers.get("content-type", "")))
-        assert req.headers["authorization"] == "Bearer " + TOKEN
+        assert req.headers["authorization"] == "Bearer " + self.expected
+        if self.hook:
+            forced = self.hook(m, path)
+            if forced is not None:
+                return forced
         q = self.inject.get((m, path))
         if q:
             return q.pop(0)
@@ -163,7 +174,7 @@ class Cluster:
         if path == f"/api/v1/namespaces/{NS}/pods" and m == "GET":
             return httpx.Response(200, json={"items": self.pods})
         if path.startswith("/apis/metrics.k8s.io/") and m == "GET":
-            if self.metrics is None:
+            if self.metrics is None or "/" + self.metrics_version + "/" not in path:
                 return self._err(404, "NotFound")
             return httpx.Response(200, json={"items": self.metrics})
         if path.startswith(f"/api/v1/namespaces/{NS}/pods/") and m == "DELETE":
@@ -355,12 +366,11 @@ async def test_state_selects_by_the_deployments_own_selector_and_owner(drv, clus
 
 
 async def test_a_key_the_platform_does_not_report_is_left_out(drv, cluster):
-    # no metrics-server (404): memory_ratio absent; one ReplicaSet only: no previous release keys but available 0
+    # no metrics-server (404): memory_ratio absent; one ReplicaSet only: no previous_* keys at all
     cluster.rs = [rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25")]
     st = await drv.state(svc())
     assert "memory_ratio" not in st
-    assert st["previous_release_available"] == 0
-    assert not {"previous_release_id", "previous_release_pinned", "previous_release_live_s"} & set(st)
+    assert not {k for k in st if k.startswith("previous_release")}          # no different release: previous_* left out
 
 
 async def test_memory_ratio_is_left_out_when_a_limit_is_missing(drv, cluster):
@@ -415,7 +425,7 @@ async def test_starts_10m_counts_restart_increases_in_the_ring_and_new_pods(drv,
     assert (await drv.state(svc()))["starts_10m"] == 2          # 0 -> 2 since the first sample
     clock.t += 120
     cluster.pods.append(pod_obj("api-bbb222-3", "uid-api-bbb222", clock.t - 20))
-    assert (await drv.state(svc()))["starts_10m"] == 3          # plus one pod started inside the window
+    assert (await drv.state(svc()))["starts_10m"] == 2          # the busiest pod: the 2 restarts of pod 1 (the new pod counts 1)
     clock.t += 700                                                # the ring slides past every old sample
     cluster.pods[0] = pod_obj("api-bbb222-1", "uid-api-bbb222", T0 - 3000, restarts=3, term=("Error", clock.t - 10))
     st = await drv.state(svc())
@@ -596,7 +606,7 @@ async def test_5xx_then_success(drv, cluster):
     assert await drv.resolve(svc()) == "shop/api"
 
 
-async def test_a_step_fails_with_the_status_after_two_5xx_and_a_kill_stops_the_retry_wait(drv, cluster, clock):
+async def test_a_kill_during_the_retry_wait_of_a_step_stops_it(drv, cluster, clock):
     target = await drv.resolve(svc())
     cluster.inject[("GET", DPATH)] = [httpx.Response(503, headers={"retry-after": "20"}, json={}),
                                       httpx.Response(503, json={})]
@@ -732,3 +742,226 @@ async def test_a_rotated_token_file_is_picked_up(drv, cluster, token_file):
     os.utime(token_file, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
     with pytest.raises(AssertionError):                          # the fake server insists on the old token
         await drv.resolve(svc())
+
+
+# ==== fix round 1 ====================================================================================================
+
+# ---- MED3: a DriverError inside a step is a StepFailed with a plain reason ----------------------------------------
+
+@pytest.mark.parametrize("verb,params", [("restart", {}), ("rollback", {"previous_release_id": "api-aaa111"}),
+                                         ("scale", {"replicas": "2", "max_replicas": 3})])
+async def test_a_driver_error_inside_any_step_is_a_step_failed_never_an_escaping_error(drv, cluster, verb, params):
+    target = await drv.resolve(svc())
+    steps = drv.steps(verb, target, params)
+    cluster.hook = lambda m, p: httpx.Response(500, json={}) if p == DPATH and m == "GET" else None
+    cluster.inject[("PATCH", DPATH + "/scale")] = [httpx.Response(500, json={}), httpx.Response(500, json={})]
+    token = CancelToken()
+    failed = 0
+    for st in steps:
+        try:
+            await st.fn(token)
+        except StepFailed as exc:
+            failed += 1
+            assert "500" in str(exc)
+            no_secret(str(exc))
+            break
+        except DriverError:
+            pytest.fail("a DriverError escaped a step")
+    assert failed == 1
+
+
+async def test_a_missing_token_inside_a_step_is_a_step_failed(clock, cluster, tmp_path):
+    d = K8sDriver(api_url="https://kube.test", token_file=str(tmp_path / "nope"),
+                  http=httpx.AsyncClient(transport=httpx.MockTransport(cluster.handle)), clock=clock)
+    d._declared["shop/api"] = (NS, DEP)
+    with pytest.raises(StepFailed, match="no service account token"):
+        await d.steps("restart", "shop/api")[0].fn(CancelToken())
+
+
+# ---- MED5: every step names its limit; a wait stops at it -----------------------------------------------------------
+
+async def test_every_step_result_names_its_limit_successes_too(drv, cluster):
+    target = await drv.resolve(svc())
+    for verb, params in (("restart", {}), ("rollback", {"previous_release_id": "api-aaa111"}),
+                         ("scale", {"replicas": "3", "max_replicas": 4})):
+        steps = drv.steps(verb, target, params)
+        for st, res in zip(steps, await run(steps)):
+            assert res["limit_s"] > 0, (verb, st.name)
+            if st.name.startswith("wait"):
+                assert res["limit_s"] == 300.0
+
+
+async def test_a_wait_with_slow_retry_waits_still_stops_at_its_limit(drv, cluster, clock):
+    target = await drv.resolve(svc())
+    cluster.polls = 10_000
+    steps = drv.steps("restart", target)
+    await steps[0].fn(CancelToken())
+    start = clock.t
+    n = {"i": 0}
+
+    def hook(m, p):
+        if m == "GET" and p == DPATH:
+            n["i"] += 1
+            if n["i"] % 2:
+                return httpx.Response(429, headers={"retry-after": "30"}, json={})
+        return None
+    cluster.hook = hook
+    with pytest.raises(StepFailed, match="did not finish in 300 s"):
+        await steps[1].fn(CancelToken())
+    assert clock.t - start <= 300.0 + 1e-6, clock.t - start
+
+
+# ---- LOW1: a cancel drops the request in flight ----------------------------------------------------------------------
+
+def dripping_driver(token_file, drips=6, gap=2.0):
+    async def drip():
+        for _ in range(drips):
+            await asyncio.sleep(gap)
+            yield b" "
+
+    async def handler(req):
+        return httpx.Response(200, content=drip(), headers={"content-type": "application/json"})
+    return K8sDriver(api_url="https://kube.test", token_file=token_file,
+                     http=httpx.AsyncClient(transport=httpx.MockTransport(handler)), clock=FakeClock())
+
+
+async def test_a_cancel_drops_a_request_that_a_dripping_server_keeps_alive(token_file):
+    import time
+    d = dripping_driver(token_file)
+    token = CancelToken()
+    asyncio.get_running_loop().call_later(1.0, token.cancel)
+    t0 = time.monotonic()
+    with pytest.raises(Cancelled):
+        await d._call("GET", "/apis/apps/v1/namespaces/shop/deployments/api", token=token)
+    assert time.monotonic() - t0 < 1.6
+
+
+async def test_a_request_with_no_token_still_ends_at_the_request_deadline(token_file, monkeypatch):
+    import time
+    import clockbot.drivers.k8s as mod
+    monkeypatch.setattr(mod, "REQUEST_TIMEOUT_S", 1.0)
+    d = dripping_driver(token_file)
+    t0 = time.monotonic()
+    with pytest.raises(DriverError, match="timed out"):
+        await d._call("GET", "/apis/apps/v1/namespaces/shop/deployments/api")
+    assert time.monotonic() - t0 < 2.0
+
+
+async def test_the_declared_longest_wait_is_the_token_only_worst_case_not_the_request_timeout(drv, cluster):
+    target = await drv.resolve(svc())
+    for verb, params in (("restart", {}), ("rollback", {"previous_release_id": "api-aaa111"}),
+                         ("scale", {"replicas": "3", "max_replicas": 4})):
+        assert all(0 < s.longest_wait_s <= 0.5 for s in drv.steps(verb, target, params))
+
+
+# ---- small ones -----------------------------------------------------------------------------------------------------
+
+async def test_a_surge_above_the_wanted_replicas_is_still_running(drv, cluster):
+    cluster.dep["status"].update(readyReplicas=3, replicas=3, updatedReplicas=2, availableReplicas=3)
+    st = await drv.state(svc())
+    assert st["running"] == 1 and st["acting"] == 1
+
+
+async def test_an_unset_min_replicas_means_the_default_of_one(drv, cluster):
+    target = await drv.resolve(svc())
+    assert len(drv.steps("scale", target, {"replicas": "2", "max_replicas": 3, "min_replicas": None})) == 2
+    with pytest.raises(DriverRefused):
+        drv.steps("scale", target, {"replicas": "0", "max_replicas": 3, "min_replicas": None})
+    with pytest.raises(DriverRefused):
+        drv.steps("scale", target, {"replicas": "2", "max_replicas": None})
+
+
+async def test_a_changed_token_is_used_even_when_the_mtime_was_put_back(drv, cluster, token_file):
+    import os
+    await drv.resolve(svc())
+    st = os.stat(token_file)
+    Path(token_file).write_text("another-service-account-token\n")
+    os.utime(token_file, ns=(st.st_atime_ns, st.st_mtime_ns))        # same mtime, new content
+    cluster.expected = "another-service-account-token"
+    assert await drv.resolve(svc()) == "shop/api"
+
+
+async def test_the_metrics_version_that_answered_is_remembered(drv, cluster):
+    cluster.metrics = [{"metadata": {"name": "api-bbb222-1"}, "containers": [{"name": "c", "usage": {"memory": "64Mi"}}]}]
+    assert "memory_ratio" in await drv.state(svc())
+    cluster.calls.clear()
+    assert "memory_ratio" in await drv.state(svc())
+    metric_calls = [p for _, p in cluster.seen if "metrics.k8s.io" in p]
+    assert metric_calls == ["/apis/metrics.k8s.io/v1beta1/namespaces/shop/pods"]
+
+
+# ---- MED4: a restart is not a release ---------------------------------------------------------------------------------
+
+def after_restart(cluster, at=T0 - 100):
+    cluster.rs = [rs_obj("api-aaa111", 1, T0 - 7200, "nginx:1.24"), rs_obj("api-bbb222", 2, T0 - 3600, "nginx:1.25"),
+                  rs_obj("api-ccc333", 3, at, "nginx:1.25", restarted=iso(at))]
+
+
+async def test_a_restart_is_not_a_release_the_previous_release_is_the_older_image(drv, cluster):
+    after_restart(cluster)
+    st = await drv.state(svc())
+    assert st["release_id"] == "api-ccc333"                  # the newest ReplicaSet of the current release
+    assert st["previous_release_id"] == "api-aaa111"         # never the pre-restart ReplicaSet of the same image
+    assert st["release_at"] == T0 - 3600                     # the release began when its first ReplicaSet did
+    assert st["previous_release_live_s"] == 3600 and st["previous_release_pinned"] == 1
+
+
+async def test_several_restarts_are_still_one_release(drv, cluster):
+    after_restart(cluster)
+    cluster.rs.append(rs_obj("api-ddd444", 4, T0 - 50, "nginx:1.25", restarted=iso(T0 - 50)))
+    st = await drv.state(svc())
+    assert st["release_id"] == "api-ddd444" and st["previous_release_id"] == "api-aaa111"
+
+
+async def test_with_only_restarts_there_is_no_previous_release_at_all(drv, cluster):
+    cluster.rs = [rs_obj("api-bbb222", 1, T0 - 3600, "nginx:1.25"),
+                  rs_obj("api-ccc333", 2, T0 - 100, "nginx:1.25", restarted=iso(T0 - 100))]
+    st = await drv.state(svc())
+    assert st["release_id"] == "api-ccc333" and st["release_at"] == T0 - 3600
+    assert not {k for k in st if k.startswith("previous_release")}
+
+
+async def test_rollback_after_a_restart_goes_to_the_older_image_and_refuses_the_same_image_one(drv, cluster):
+    after_restart(cluster)
+    target = await drv.resolve(svc())
+    with pytest.raises(StepFailed, match="previous release changed"):
+        await run(drv.steps("rollback", target, {"previous_release_id": "api-bbb222"}))
+    assert cluster.patched() == []
+    await run(drv.steps("rollback", target, {"previous_release_id": "api-aaa111"}))
+    assert cluster.patched()[0][3][0]["value"]["spec"]["containers"][0]["image"] == "nginx:1.24"
+
+
+# ---- LOW4: starts_10m is the busiest pod -----------------------------------------------------------------------------
+
+async def test_a_rollout_of_three_replicas_reads_one_start(drv, cluster, clock):
+    cluster.pods = [pod_obj(f"api-ccc333-{i}", "uid-api-bbb222", T0 - 30) for i in range(3)]
+    assert (await drv.state(svc()))["starts_10m"] == 1
+
+
+async def test_a_new_pod_that_already_restarted_counts_its_restarts_too(drv, cluster):
+    cluster.pods = [pod_obj("api-ccc333-0", "uid-api-bbb222", T0 - 90, restarts=2, term=("Error", T0 - 10)),
+                    pod_obj("api-ccc333-1", "uid-api-bbb222", T0 - 30)]
+    assert (await drv.state(svc()))["starts_10m"] == 3
+
+
+# ---- LOW2, LOW3, LOW7: what a step and a check say about side effects and grants ---------------------------------------
+
+async def test_rollback_and_scale_results_state_their_platform_side_effects(drv, cluster):
+    target = await drv.resolve(svc())
+    rb = await run(drv.steps("rollback", target, {"previous_release_id": "api-aaa111"}))
+    assert "GitOps" in rb[0]["side_effects"] and "kubectl apply" in rb[0]["side_effects"]
+    sc = await run(drv.steps("scale", target, {"replicas": "3", "max_replicas": 4}))
+    assert "HorizontalPodAutoscaler" in sc[0]["side_effects"]
+
+
+async def test_check_names_the_least_grant_and_the_way_out_of_a_wide_key(drv, cluster):
+    p = profile()
+    chk = await drv.check(p.actions["scale_api"], p.services)
+    dep = next(c for c in chk if c.name == "k8s.api.deployment")
+    assert "read" in dep.detail and "scale subresource" in dep.detail and "patch deployment" not in dep.detail
+    chk = await drv.check(p.actions["restart_api"], p.services)
+    assert "patch deployment api" in next(c for c in chk if c.name == "k8s.api.deployment").detail
+    assert "namespace" in next(c for c in chk if c.name == "k8s.api.can_patch").detail
+    cluster.delete_status = 200
+    bad = next(c for c in await drv.check(p.actions["restart_api"], p.services) if c.name.endswith("refuses_pod_delete"))
+    assert "k8s_rbac" in bad.detail

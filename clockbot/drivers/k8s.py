@@ -16,17 +16,19 @@ Nothing a response says is echoed: a reason holds a status code, a fixed word an
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import re
 import ssl
+import time
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from urllib.parse import quote, urlsplit
 
 import httpx
 
-from clockbot.opsapi.jobs import CancelToken, StepFailed
+from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 
 from .base import Check, DriverError, DriverRefused, DriverStep, SystemClock
 
@@ -36,13 +38,21 @@ DEFAULT_API = "https://kubernetes.default.svc"
 DEFAULT_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 DEFAULT_CA_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
-REQUEST_TIMEOUT_S = 10.0          # one request on the wire: the longest wait a kill cannot shorten
+REQUEST_TIMEOUT_S = 10.0          # one request, start to end (httpx times phases, so the driver times the whole request)
 ROLLOUT_WAIT_S = 300.0            # a restart, rollback or scale waits this long for the rollout, then fails
 POLL_S = 1.0                      # the rollout is polled this often
-SLICE_S = 0.25                    # the cancel token is checked at least this often during any wait (the contract asks every second)
+SLICE_S = 0.25                    # the cancel token is checked at least this often during any nap
+CANCEL_POLL_S = 0.1               # a request in flight is dropped within this long of a cancel
+CANCEL_BOUND_S = 0.5              # longest_wait_s: the worst case from a kill (token only) to the step stopping its own work
+PATCH_STEP_LIMIT_S = 120.0        # a patch step (a few requests, each with its own deadline and one retry nap) ends by then
 RETRY_CAP_S = 30.0                # a 429 or 5xx is retried once, after the time it asks for (at most this)
 WINDOW_S = 600.0                  # the 10-minute ring of starts_10m and the window of oom
 
+SIDE_EFFECT_ROLLBACK = ("a rollback changes only the Deployment's pod template; a GitOps controller (Argo CD self-heal, "
+                        "Flux) or the next `kubectl apply` of the manifest puts the old template back, and Clockbot does "
+                        "not change either")
+SIDE_EFFECT_SCALE = ("a HorizontalPodAutoscaler on this Deployment overrides the replica count within seconds; Clockbot "
+                     "does not change the autoscaler")
 RESTARTED_AT = "kubectl.kubernetes.io/restartedAt"             # what `kubectl rollout restart` sets
 REVISION = "deployment.kubernetes.io/revision"
 REVISION_HISTORY = "deployment.kubernetes.io/revision-history"  # set on a ReplicaSet a rollback re-adopted
@@ -154,27 +164,24 @@ class K8sDriver:
             raise DriverError("the API server URL has no host")
         self._clock = clock or SystemClock()
         self._token: str | None = None
-        self._token_mtime: int | None = None
         self._load_token()
         if http is None:
             ctx = ssl.create_default_context(cafile=ca) if os.path.isfile(ca) else ssl.create_default_context()
             http = httpx.AsyncClient(verify=ctx, timeout=REQUEST_TIMEOUT_S)
         self._http = http
+        self._metrics_version: str | None = None
         self._declared: dict[str, tuple[str, str]] = {}      # target -> (namespace, deployment)
         self._rings: dict[str, list[tuple[float, dict]]] = {}  # target -> [(time, {(pod uid, container): restarts})]
 
     # ---- credential and calls -------------------------------------------------------------------
 
     def _load_token(self) -> None:
-        """Read the token file. The file is the credential store (a pod's service account token is rotated in
-        place by the kubelet), so it is re-read when its modification time changes; nothing else reads it."""
+        """Read the token file on every call. The file is the credential store (a pod's service account token is
+        rotated in place by the kubelet); it is small, and reading it each time follows its content, not its
+        modification time. Nothing else reads the credential."""
         try:
-            mtime = os.stat(self._token_file).st_mtime_ns
-            if mtime == self._token_mtime and self._token:
-                return
             with open(self._token_file, encoding="utf-8") as fh:
                 self._token = fh.read().strip() or None
-            self._token_mtime = mtime
         except OSError:
             self._token = None
 
@@ -193,11 +200,31 @@ class K8sDriver:
         if token:
             token.check()
 
+    async def _send(self, method: str, url: str, token: CancelToken | None, **kw) -> httpx.Response:
+        """One request, raced against the cancel token and against REQUEST_TIMEOUT_S for the whole request (httpx
+        times each phase, so a server that drips bytes could hold a request for ever)."""
+        task = asyncio.ensure_future(self._http.request(method, url, **kw))
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())
+        deadline = time.monotonic() + REQUEST_TIMEOUT_S
+        try:
+            while True:
+                done, _ = await asyncio.wait({task}, timeout=CANCEL_POLL_S)
+                if done:
+                    return task.result()
+                if token is not None and token.cancelled:
+                    raise Cancelled()
+                if time.monotonic() >= deadline:
+                    raise DriverError(f"{method} {urlsplit(url).path} timed out after {int(REQUEST_TIMEOUT_S)} s")
+        finally:
+            if not task.done():
+                task.cancel()
+
     async def _call(self, method: str, path: str, *, params: dict | None = None, body=None,
                     content_type: str | None = None, token: CancelToken | None = None,
-                    trace: list | None = None) -> tuple[int, dict]:
-        """One API call. A 429 or a 5xx is retried once after the time it asks for (at most RETRY_CAP_S);
-        any other status is returned to the caller. The trace gets the method and path (never the query)."""
+                    trace: list | None = None, until: float | None = None) -> tuple[int, dict]:
+        """One API call. A 429 or a 5xx is retried once after the time it asks for (at most RETRY_CAP_S, and never
+        past `until`, a time on the driver's clock); any other status is returned to the caller. The trace gets
+        the method and path (never the query)."""
         self._load_token()
         if not self._token:
             raise DriverError("no service account token is readable at the configured token file")
@@ -212,8 +239,8 @@ class K8sDriver:
             if token:
                 token.check()
             try:
-                r = await self._http.request(method, self._api + path, params=params, content=content,
-                                             headers=headers, timeout=REQUEST_TIMEOUT_S)
+                r = await self._send(method, self._api + path, token, params=params, content=content,
+                                     headers=headers, timeout=REQUEST_TIMEOUT_S)
             except httpx.HTTPError as exc:
                 raise DriverError(f"{method} {path} failed: {type(exc).__name__}") from None
             if (r.status_code == 429 or r.status_code >= 500) and attempt == 1:
@@ -221,7 +248,12 @@ class K8sDriver:
                     wait = float(r.headers.get("retry-after", "1"))
                 except ValueError:
                     wait = 1.0
-                await self._nap(min(max(wait, 0.0), RETRY_CAP_S), token)
+                wait = min(max(wait, 0.0), RETRY_CAP_S)
+                if until is not None:
+                    wait = min(wait, max(0.0, until - self._clock.now()))
+                    if wait <= 0:
+                        return r.status_code, {}
+                await self._nap(wait, token)
                 continue
             try:
                 data = r.json() if r.content else {}
@@ -253,9 +285,9 @@ class K8sDriver:
         return self._declared[target]
 
     async def _get_deployment(self, ns: str, dep: str, trace: list | None = None,
-                              token: CancelToken | None = None) -> dict:
+                              token: CancelToken | None = None, until: float | None = None) -> dict:
         path = self._path(ns, "deployments", dep)
-        status, data = await self._call("GET", path, token=token, trace=trace)
+        status, data = await self._call("GET", path, token=token, trace=trace, until=until)
         if status == 404:
             raise DriverError(f"deployment {ns}/{dep} does not exist")
         if status != 200:
@@ -297,13 +329,32 @@ class K8sDriver:
         v = _d(_d(rs.get("metadata")).get("annotations")).get(REVISION)
         return int(v) if isinstance(v, str) and v.isdigit() else None
 
+    @staticmethod
+    def _template_key(rs: dict) -> str:
+        """The pod template without what a restart or the controller adds (the restartedAt annotation and the
+        pod-template-hash label): two ReplicaSets with the same key are one release."""
+        t = json.loads(json.dumps(_d(_d(rs.get("spec")).get("template"))))
+        meta = _d(t.get("metadata"))
+        _d(meta.get("labels")).pop(POD_TEMPLATE_HASH, None)
+        ann = _d(meta.get("annotations"))
+        ann.pop(RESTARTED_AT, None)
+        if "annotations" in meta and not ann:
+            del meta["annotations"]
+        return json.dumps(t, sort_keys=True)
+
+    def _release_groups(self, owned: list[dict]) -> list[list[dict]]:
+        """Releases, newest first, each as its ReplicaSets newest first. A restart makes a new ReplicaSet but not a
+        new release, so ReplicaSets whose templates differ only by restartedAt are grouped."""
+        ranked = sorted((rs for rs in owned if self._revision(rs) is not None), key=self._revision, reverse=True)
+        groups: dict[str, list[dict]] = {}
+        for rs in ranked:
+            groups.setdefault(self._template_key(rs), []).append(rs)
+        return list(groups.values())
+
     def _releases(self, owned: list[dict]) -> tuple[dict | None, dict | None]:
-        """(current, previous) ReplicaSets: the two highest revision numbers, as `kubectl rollout undo` picks."""
-        ranked = sorted(((self._revision(rs), rs) for rs in owned if self._revision(rs) is not None),
-                        key=lambda x: x[0], reverse=True)
-        cur = ranked[0][1] if ranked else None
-        prev = ranked[1][1] if len(ranked) > 1 else None
-        return cur, prev
+        """(newest ReplicaSet of the current release, newest ReplicaSet of the previous release)."""
+        g = self._release_groups(owned)
+        return (g[0][0] if g else None), (g[1][0] if len(g) > 1 else None)
 
     async def _list(self, path: str, params: dict | None, trace: list | None = None,
                     token: CancelToken | None = None) -> list | None:
@@ -332,7 +383,7 @@ class K8sDriver:
         spec, st = _d(dep.get("spec")), _d(dep.get("status"))
         want = _int(spec.get("replicas"), 1)
         ready = _int(st.get("readyReplicas"))
-        out: dict = {"running": 1 if ready > 0 and ready == want else 0,
+        out: dict = {"running": 1 if ready > 0 and ready >= want else 0,
                      "acting": 1 if self._acting(dep) else 0}
 
         sel = self._selector(dep)
@@ -367,24 +418,34 @@ class K8sDriver:
             t = parse_time(_d(_d(rs).get("metadata")).get("creationTimestamp"))
             if t is not None:
                 times.append(t)
-        cur, prev = self._releases(owned)
-        if cur is None:
+        groups = self._release_groups(owned)
+        if not groups:
             return
-        cmeta = _d(cur.get("metadata"))
-        cname = cmeta.get("name")
-        if isinstance(cname, str) and _ID_RE.match(cname):
-            out["release_id"] = cname
-        # A ReplicaSet a rollback re-adopted keeps its old creation time, so its age says nothing about when it
-        # became current or how long it served: those readings are then left out (the template reads "not checked").
-        readopted = REVISION_HISTORY in _d(cmeta.get("annotations"))
-        created = parse_time(cmeta.get("creationTimestamp"))
-        if created is not None and not readopted:
-            out["release_at"] = created
-        if prev is None:
-            out["previous_release_available"] = 0
-            return
-        pmeta = _d(prev.get("metadata"))
-        pname = pmeta.get("name")
+
+        def start(group: list[dict]) -> float | None:
+            """When a release began: the creation of its first ReplicaSet. A ReplicaSet a rollback re-adopted keeps
+            its old creation time, so then (and when a time does not parse) it is not known."""
+            created = []
+            for rs in group:
+                meta = _d(rs.get("metadata"))
+                t = parse_time(meta.get("creationTimestamp"))
+                if t is None or REVISION_HISTORY in _d(meta.get("annotations")):
+                    return None
+                created.append(t)
+            return min(created)
+
+        cur = groups[0][0]
+        name = _d(cur.get("metadata")).get("name")
+        if isinstance(name, str) and _ID_RE.match(name):
+            out["release_id"] = name
+        began = start(groups[0])
+        if began is not None:
+            out["release_at"] = began
+        if len(groups) < 2:
+            return                                     # no different release to go back to: previous_* left out
+        prev_group = groups[1]
+        prev = prev_group[0]
+        pname = _d(prev.get("metadata")).get("name")
         if isinstance(pname, str) and _ID_RE.match(pname):
             out["previous_release_id"] = pname
         out["previous_release_available"] = 1
@@ -392,54 +453,58 @@ class K8sDriver:
         images = [_d(c).get("image") for c in _l(tmpl.get("containers")) + _l(tmpl.get("initContainers"))]
         if images:
             out["previous_release_pinned"] = 1 if all(image_pinned(i) for i in images) else 0
-        pcreated = parse_time(pmeta.get("creationTimestamp"))
-        if (created is not None and pcreated is not None and not readopted
-                and REVISION_HISTORY not in _d(pmeta.get("annotations")) and created >= pcreated):
-            # DERIVED: the previous ReplicaSet served from its own creation until the current one was created.
-            out["previous_release_live_s"] = created - pcreated
+        pbegan = start(prev_group)
+        if began is not None and pbegan is not None and began >= pbegan:
+            # DERIVED: the previous release served from the creation of its first ReplicaSet until the current one began.
+            out["previous_release_live_s"] = began - pbegan
 
     def _pod_readings(self, out: dict, target: str, pods: list[dict], now: float, times: list[float]) -> None:
+        """starts_10m = the busiest pod's starts in the window: a pod created inside it counts 1 plus its restarts,
+        an older pod counts the restart increases the ring saw (so a rollout of N replicas reads 1, and a crash
+        loop reads its restarts)."""
         sample: dict[tuple, int] = {}
+        pod_keys: dict[object, list[tuple]] = {}
         starts: dict[tuple, float] = {}   # container key -> finishedAt of its last termination, if any
-        started_pods = 0
+        fresh: set[object] = set()
         oom = 0
-        fresh_keys: set[tuple] = set()
         for pod in pods:
             meta, status = _d(_d(pod).get("metadata")), _d(_d(pod).get("status"))
             uid = meta.get("uid") or meta.get("name")
             t0 = parse_time(status.get("startTime")) or parse_time(meta.get("creationTimestamp"))
-            is_new = t0 is not None and now - t0 <= WINDOW_S
             if t0 is not None:
                 times.append(t0)
-            if is_new:
-                started_pods += 1
+                if now - t0 <= WINDOW_S:
+                    fresh.add(uid)
+            pod_keys.setdefault(uid, [])
             for cs in _l(status.get("containerStatuses")):
                 cs = _d(cs)
                 key = (uid, cs.get("name"))
-                restarts = _int(cs.get("restartCount"))
-                sample[key] = restarts
+                sample[key] = _int(cs.get("restartCount"))
+                pod_keys[uid].append(key)
                 term = _d(_d(cs.get("lastState")).get("terminated"))
                 fin = parse_time(term.get("finishedAt"))
                 if fin is not None:
                     starts[key] = fin
                     if term.get("reason") == "OOMKilled" and 0 <= now - fin <= WINDOW_S:
                         oom = 1
-                if is_new:
-                    fresh_keys.add(key)
         ring = [(t, s) for t, s in self._rings.get(target, []) if now - t <= WINDOW_S]
-        total = started_pods
-        for key, restarts in sample.items():
-            if key in fresh_keys:
-                total += restarts                       # the pod began inside the window: all its restarts did too
-                continue
-            base = next((s[key] for _, s in ring if key in s), None)
-            if base is not None:
-                total += max(0, restarts - base)
-            elif restarts > 0 and key in starts and 0 <= now - starts[key] <= WINDOW_S:
-                total += 1                              # no earlier sample: the last termination is the lower bound
+        busiest = 0
+        for uid, keys in pod_keys.items():
+            total = 1 if uid in fresh else 0
+            for key in keys:
+                restarts = sample[key]
+                if uid in fresh:
+                    total += restarts                   # the pod began inside the window: all its restarts did too
+                    continue
+                base = next((s[key] for _, s in ring if key in s), None)
+                if base is not None:
+                    total += max(0, restarts - base)
+                elif restarts > 0 and key in starts and 0 <= now - starts[key] <= WINDOW_S:
+                    total += 1                          # no earlier sample: the last termination is the lower bound
+            busiest = max(busiest, total)
         ring.append((now, sample))
         self._rings[target] = ring
-        out["starts_10m"] = total
+        out["starts_10m"] = busiest
         out["oom"] = oom
 
     async def _memory_ratio(self, out: dict, ns: str, pods: list[dict], dep: dict) -> None:
@@ -455,10 +520,15 @@ class K8sDriver:
             return
         names = {_d(_d(p).get("metadata")).get("name") for p in pods}
         items = None
-        for ver in ("v1", "v1beta1"):
+        order = [self._metrics_version] if self._metrics_version else []
+        order += [v for v in ("v1", "v1beta1") if v not in order]
+        for ver in order:
             items = await self._list(f"/apis/metrics.k8s.io/{ver}/namespaces/{quote(ns, safe='')}/pods", None)
             if items is not None:
+                self._metrics_version = ver             # remember which version answered
                 break
+        else:
+            self._metrics_version = None
         ratios = []
         for it in items or []:
             if _d(_d(it).get("metadata")).get("name") not in names:
@@ -490,23 +560,44 @@ class K8sDriver:
             return self._rollback_steps(ns, dep, prev)
         return self._scale_steps(ns, dep, params)
 
+    def _step(self, name: str, fn, limit_s: float, enforce: bool) -> DriverStep:
+        """A step whose failures are all StepFailed with a plain reason (a DriverError never escapes), whose result
+        names its total limit, and, when `enforce`, which ends at that limit. A wait enforces its own limit on the
+        driver's clock, so it passes enforce=False."""
+        async def guarded(token: CancelToken) -> dict:
+            try:
+                out = await (asyncio.wait_for(fn(token), limit_s) if enforce else fn(token))
+            except (StepFailed, Cancelled):
+                raise
+            except asyncio.TimeoutError:
+                raise StepFailed(f"{name} did not finish in {int(limit_s)} s") from None
+            except DriverError as exc:
+                raise StepFailed(str(exc)) from None
+            except Exception as exc:
+                raise StepFailed(f"{name} failed: {type(exc).__name__}") from None
+            out["limit_s"] = limit_s
+            return out
+        return DriverStep(name, guarded, longest_wait_s=CANCEL_BOUND_S)
+
     def _wait_step(self, ns: str, dep: str, name: str, gen: dict, want: int | None = None) -> DriverStep:
         async def fn(token: CancelToken) -> dict:
             start = self._clock.now()
+            deadline = start + ROLLOUT_WAIT_S
             while True:
                 token.check()
-                obj = await self._get_deployment(ns, dep, token=token)
+                obj = await self._get_deployment(ns, dep, token=token, until=deadline)
                 done = not self._acting(obj, gen.get("generation", 0))
                 if want is not None:
                     done = done and _int(_d(obj.get("status")).get("readyReplicas")) == want
-                waited = self._clock.now() - start
+                now = self._clock.now()
                 if done:
                     return {"calls": [{"method": "GET", "path": self._path(ns, "deployments", dep)}],
-                            "polls_until_done": True, "waited_s": round(waited, 3)}
-                if waited >= ROLLOUT_WAIT_S:
+                            "polls_until_done": True, "waited_s": round(now - start, 3)}
+                left = deadline - now
+                if left <= 0:
                     raise StepFailed(f"the rollout of {ns}/{dep} did not finish in {int(ROLLOUT_WAIT_S)} s")
-                await self._nap(POLL_S, token)
-        return DriverStep(name, fn, longest_wait_s=max(REQUEST_TIMEOUT_S, POLL_S))
+                await self._nap(min(POLL_S, left), token)
+        return self._step(name, fn, ROLLOUT_WAIT_S, enforce=False)
 
     def _restart_steps(self, ns: str, dep: str) -> list[DriverStep]:
         gen: dict = {}
@@ -524,7 +615,7 @@ class K8sDriver:
                 raise StepFailed(str(self._fail("PATCH", path, status)))
             gen["generation"] = _int(_d(data.get("metadata")).get("generation"))
             return {"calls": trace, "target": f"{ns}/{dep}"}
-        return [DriverStep("patch_restarted_at", patch, longest_wait_s=REQUEST_TIMEOUT_S),
+        return [self._step("patch_restarted_at", patch, PATCH_STEP_LIMIT_S, enforce=True),
                 self._wait_step(ns, dep, "wait_rollout", gen)]
 
     def _rollback_steps(self, ns: str, dep: str, expected_prev: str) -> list[DriverStep]:
@@ -553,13 +644,15 @@ class K8sDriver:
             if status != 200:
                 raise StepFailed(str(self._fail("PATCH", path, status)))
             gen["generation"] = _int(_d(data.get("metadata")).get("generation"))
-            return {"calls": trace, "target": f"{ns}/{dep}", "rolled_back_to": pname}
-        return [DriverStep("patch_template_to_previous", patch, longest_wait_s=REQUEST_TIMEOUT_S),
+            return {"calls": trace, "target": f"{ns}/{dep}", "rolled_back_to": pname, "side_effects": SIDE_EFFECT_ROLLBACK}
+        return [self._step("patch_template_to_previous", patch, PATCH_STEP_LIMIT_S, enforce=True),
                 self._wait_step(ns, dep, "wait_rollout", gen)]
 
     def _scale_steps(self, ns: str, dep: str, params: dict) -> list[DriverStep]:
         def num(name: str, default: int | None = None) -> int:
-            v = params.get(name, default)
+            v = params.get(name)
+            if v is None:
+                v = default                       # an unset min_replicas is the default of 1
             if isinstance(v, bool) or v is None or not (isinstance(v, int) or (isinstance(v, str) and _REPLICAS_RE.match(v))):
                 raise DriverRefused(f"scale needs `{name}` as a whole number")
             return int(v)
@@ -574,8 +667,8 @@ class K8sDriver:
                                             content_type=PATCH_MERGE, token=token, trace=trace)
             if status != 200:
                 raise StepFailed(str(self._fail("PATCH", path, status)))
-            return {"calls": trace, "target": f"{ns}/{dep}", "replicas": replicas}
-        return [DriverStep("patch_scale", patch, longest_wait_s=REQUEST_TIMEOUT_S),
+            return {"calls": trace, "target": f"{ns}/{dep}", "replicas": replicas, "side_effects": SIDE_EFFECT_SCALE}
+        return [self._step("patch_scale", patch, PATCH_STEP_LIMIT_S, enforce=True),
                 self._wait_step(ns, dep, "wait_ready", {}, want=replicas)]
 
     # ---- check ----------------------------------------------------------------------------------
@@ -608,7 +701,15 @@ class K8sDriver:
         except (DriverError, DriverRefused) as exc:
             return [Check(pre + "deployment", "not_met", str(exc), source="k8s api")]
         ns, dep = self._declared[target]
-        out.append(Check(pre + "deployment", "met", f"GET deployment {target} returned the one named", source="k8s api"))
+        if verb == "scale":
+            grant = f"write only: the scale subresource of deployment {dep} (its pod template stays out of reach)"
+        elif verb in ("restart", "rollback"):
+            grant = f"write only: patch deployment {dep}"
+        else:
+            grant = "no write"
+        out.append(Check(pre + "deployment", "met",
+                         f"GET deployment {target} returned the one named. Least grant: read {target}, its ReplicaSets "
+                         f"and pods (read only); {grant}", source="k8s api"))
         dpath = self._path(ns, "deployments", dep)
 
         async def probe(method, path, **kw):
@@ -621,7 +722,9 @@ class K8sDriver:
         # the credential can do the verb: a dry-run patch (authorization is identical to the real one)
         if verb in ("restart", "rollback"):
             st, why = await probe("PATCH", dpath, params={"dryRun": "All"}, body={}, content_type=PATCH_STRATEGIC)
-            out.append(self._can(pre + "can_patch", st, why, f"PATCH {dpath} (dry run)"))
+            out.append(self._can(pre + "can_patch", st, why, f"PATCH {dpath} (dry run)",
+                                 " (a Deployment patch reaches its whole namespace: keep declared apps in a namespace "
+                                 "of their own, with no powerful service accounts in it)"))
         elif verb == "scale":
             spath = dpath + "/scale"
             st, why = await probe("PATCH", spath, params={"dryRun": "All"}, body={}, content_type=PATCH_MERGE)
@@ -674,9 +777,9 @@ class K8sDriver:
         return sorted(names)
 
     @staticmethod
-    def _can(name: str, status: int | None, why: str, what: str) -> Check:
+    def _can(name: str, status: int | None, why: str, what: str, note: str = "") -> Check:
         if status is not None and 200 <= status < 300:
-            return Check(name, "met", f"{what} was allowed ({status})", value=status, source="k8s api")
+            return Check(name, "met", f"{what} was allowed ({status}){note}", value=status, source="k8s api")
         if status == 403:
             return Check(name, "not_met", f"{what} was refused with 403: the credential lacks this permission",
                          value=status, source="k8s api")
@@ -690,6 +793,7 @@ class K8sDriver:
                          threshold=403, source="k8s api")
         if status is not None and (200 <= status < 300 or status in (404, 409, 422)):
             return Check(name, "not_met", f"{what} was NOT refused (status {status}): the credential is wider "
-                         f"than the setup file declares{note}", value=status, threshold=403, source="k8s api")
+                         f"than the setup file declares. Way out: apply the RBAC from `python -m clockbot.drivers.k8s_rbac "
+                         f"clockbot.yaml` and use the token of that ServiceAccount{note}", value=status, threshold=403, source="k8s api")
         return Check(name, "not_checked", f"{what} could not be judged ({status if status else why}){note}",
                      value=status, threshold=403, source="k8s api")
