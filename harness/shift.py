@@ -14,8 +14,9 @@ world back to the baseline the next fault's truth assumes and keeps what the ops
 and closed incidents, the job log and every op and page budget counted from it, the repeat-page backstop, a latched
 lockdown. The job log's epoch must stay the one the start made; a tidy that reset it stops the shift.
 
-After every tidy the shift waits until customers are fine again (client success ratio back at 0.99, at most 90 s;
-the tidy's shop restart costs a few seconds of errors). A normal fault then waits its gap, then for the pre-probe (a
+After every tidy the shift waits until customers are fine again: 40 s at least (the tidy's shop restart costs a few
+seconds of errors, which reach the 30 s client window late), then until the client success ratio is back at 0.99,
+120 s at most. A normal fault then waits its gap, then for the pre-probe (a
 failure makes it VOID; the shift goes on). A back-to-back fault breaks as soon as the previous fault's hold has
 ended, the tidy has returned and customers are fine: the pre-probe runs once, its findings go into the verdict's
 facts, and only a chaos run still active stops it.
@@ -57,8 +58,13 @@ RUN_ID_OK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")  # a run id is a f
 # them for half a minute more. Every truth assumes customers start fine (the runbooks' recovery line, 0.99), so after
 # the tidy the shift waits for that line before the next fault, a back-to-back one too. Shift 20261128T075655Z-s1
 # broke a false alarm 2 s after a tidy: Clockbot read the restart's 0.95 and paged for it.
+# The errors reach the window late: a failed client request counts only when its 5 s timeout ends (traffic
+# CLIENT_TIMEOUT) and Prometheus scrapes every 5 s, so right after the tidy the ratio can still read 1.0. Shift
+# 20261128T082753Z-s1 read 1.0 at once and Clockbot read 0.95 twenty seconds later. So the settle always waits
+# SETTLE_MIN_S (30 s window + 5 s timeout + 5 s scrape) before it believes the ratio.
 SETTLE_RATIO = 0.99
-SETTLE_MAX_S = 90.0
+SETTLE_MIN_S = 40.0
+SETTLE_MAX_S = 120.0
 SETTLE_POLL_S = 5.0
 
 
@@ -291,9 +297,10 @@ class Shift:
         return {**info, "ok": True}
 
     def settle(self) -> dict:
-        """Wait, at most SETTLE_MAX_S, until the client success ratio is back at SETTLE_RATIO after a tidy. No sleep
-        when it already is, so a back-to-back fault still breaks as soon as customers are fine."""
+        """Wait SETTLE_MIN_S after a tidy (the restart's errors reach the client window late), then until the client
+        success ratio is at SETTLE_RATIO, at most SETTLE_MAX_S in all. A back-to-back fault breaks right after."""
         t0 = self.clock()
+        self.sleep(SETTLE_MIN_S)
         while True:
             ratio = self.w.prom(QUERIES["client_success_ratio"])
             waited = round(self.clock() - t0, 1)
