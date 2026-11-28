@@ -22,7 +22,7 @@ USER_RE = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 USER_RULE = "a user name must match ^[a-z_][a-z0-9_-]{0,31}$"
 # The one shape a grant line may have. A lower-case user cannot be an alias (aliases are upper case), the command is an
 # absolute path with no wildcard character, the unit ends in .service: there is no `*`, `?`, `[`, `,`, `ALL` or alias.
-GRANT_RE = re.compile(r"(?P<user>[a-z_][a-z0-9_-]{0,31}) ALL=\(root\) NOPASSWD: (?P<cmd>/[A-Za-z0-9._+/-]+) restart "
+GRANT_RE = re.compile(r"(?P<user>[a-z_][a-z0-9_-]{0,31}) ALL=\(root\) NOPASSWD: (?P<cmd>/(?:[A-Za-z0-9._+-]+/)*systemctl) restart "
                       r"(?P<unit>[A-Za-z0-9@._-]+\.service)")
 
 
@@ -34,6 +34,20 @@ def check_grant_line(line: str) -> None:
         raise DriverError(f"grant line {shown!r} refused: a grant is exactly "
                           f"`<user> ALL=(root) NOPASSWD: <absolute path> restart <one literal unit>.service`; "
                           f"wildcards, aliases, lists and ALL are never written (visudo -cf checks syntax only)")
+
+
+def check_systemctl_file(path: str) -> None:
+    """For a path the human passed to the generator: it must exist, and the file (and what a symlink leads to) must be
+    owned by root and not writable by group or others, because sudo will run it as root."""
+    check_command_path(path, "systemctl path", "systemctl")
+    for label, st_fn in (("it", os.lstat), ("what it leads to", os.stat)):
+        try:
+            st = st_fn(path)
+        except OSError:
+            raise DriverError(f"systemctl path {path!r} refused: it does not exist on this host ({label} cannot be read)") from None
+        if st.st_uid != 0 or st.st_mode & 0o022:
+            raise DriverError(f"systemctl path {path!r} refused: {label} must be owned by root and not writable by group "
+                              f"or others (sudo runs it as root)")
 
 
 def restart_units(profile) -> list[str]:
@@ -59,7 +73,7 @@ def render_sudoers(profile, user: str, source: str | None = None, systemctl: str
     if not isinstance(user, str) or not USER_RE.fullmatch(user):
         shown = user if isinstance(user, str) and re.fullmatch(r"[\w.-]{1,40}", user) else "(not a plain name)"
         raise DriverError(f"user {shown!r} refused: {USER_RULE}")
-    systemctl = check_command_path(systemctl, "systemctl path")
+    systemctl = check_command_path(systemctl, "systemctl path", "systemctl")
     name = re.sub(r"[^A-Za-z0-9_.-]", "?", os.path.basename(source.replace("\\", "/")))[:80] if source else None
     origin = f"{name} (sha256 {profile.sha256[:12]})" if name else f"a setup file (sha256 {profile.sha256[:12]})"
     units = restart_units(profile)
@@ -78,7 +92,9 @@ def main(argv: list[str] | None = None) -> int:
                                  description="Print the sudoers lines for the systemd units a setup file restarts.")
     ap.add_argument("file", help="the clockbot.yaml")
     ap.add_argument("--user", required=True, help="the OS user that runs the ops API")
-    ap.add_argument("--systemctl", default=SYSTEMCTL, help="absolute path of systemctl on this host (default %(default)s)")
+    ap.add_argument("--systemctl", default=None,
+                    help=f"absolute path of systemctl on this host (default {SYSTEMCTL}); must exist, be named systemctl, "
+                         f"be owned by root and not writable by group or others")
     args = ap.parse_args(sys.argv[1:] if argv is None else argv)
     from clockbot.profile import ProfileError, load
     try:
@@ -88,7 +104,9 @@ def main(argv: list[str] | None = None) -> int:
             print(reason, file=sys.stderr)
         return 1
     try:
-        sys.stdout.write(render_sudoers(profile, args.user, source=args.file, systemctl=args.systemctl))
+        if args.systemctl is not None:
+            check_systemctl_file(args.systemctl)
+        sys.stdout.write(render_sudoers(profile, args.user, source=args.file, systemctl=args.systemctl or SYSTEMCTL))
     except DriverError as exc:
         print(exc, file=sys.stderr)
         return 2

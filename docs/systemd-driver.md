@@ -10,7 +10,8 @@ supply readings and steps; the verb templates, modes and budgets stay in the ops
    `python -m clockbot.drivers.sudoers clockbot.yaml --user cbops [--systemctl /usr/bin/systemctl] > /tmp/clockbot-sudoers`.
    One line per unit a `restart` action targets, nothing else. If your `systemctl` is not at `/usr/bin/systemctl`,
    pass `--systemctl` to the generator and build the driver with the same path: it is one setting, used by the line
-   and by the driver.
+   and by the driver. The program must be named exactly `systemctl`; the generator also refuses a path that does not
+   exist, is not owned by root or is writable by group or others (sudo runs it as root).
 3. `visudo -cf` checks syntax only (it accepts `restart *` and an unknown alias). Clockbot's generator checks every
    line itself before it writes it, and the setup check asks sudo what the ops user may really run.
 4. For `compress_logs`, declare the folder on the action. The folder is never taken from a request.
@@ -30,7 +31,10 @@ supply readings and steps; the verb templates, modes and budgets stay in the ops
 
 ## Readings
 
-- `starts_10m` is a count the driver makes from what it has watched. A unit seen for the first time that has restarted
+- `starts_10m` is the number of restarts the platform made after an exit in the last 10 minutes (NRestarts rising). A
+  start by hand, a `systemctl restart` or a deploy never counts (systemd does not raise NRestarts for them). When the
+  counter goes down between two readings (`systemctl stop`, remove and add) it was reset: every restart it shows then is
+  new. The driver makes the count from what it has watched. A unit seen for the first time that has restarted
   before (NRestarts above 0, or it hit its start limit) and started inside the last 10 minutes has no known count: the
   reading is left out (not_checked) until the driver has watched it for 10 minutes or its last start is older than that.
   The driver keeps this in memory, so it starts again after a Clockbot restart.
@@ -39,6 +43,8 @@ supply readings and steps; the verb templates, modes and budgets stay in the ops
 
 ## compress_logs
 
+- The code is `clockbot/drivers/hostfiles.py`, one helper for any host folder (`rotated_files(folder)` counts the rotated
+  files, `compress_steps(folder)` builds the steps); the ops API calls it whatever the service's kind.
 - Rotated files only (`<name>.1` to `.9`, `<name>.log.<n>`); the live `<name>.log` is never touched.
 - The driver works through the folder's file descriptor: it opens the log without following a symlink, refuses a log with
   more than one hard link, writes a temp copy it created exclusively, sets mode, times and (as root) owner on that open

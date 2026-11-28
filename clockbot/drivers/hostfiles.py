@@ -1,0 +1,392 @@
+"""Host files: the one fd-safe compress of rotated log files, and the count of them (contract section 6, (z11)).
+
+One product helper for every caller that compresses a log folder on the host the ops API runs on, whatever the kind of
+the service the folder belongs to: the systemd driver's steps, and the ops API's compress template. It holds
+
+- `rotated_files(folder)`: the files in a folder that match the rotation pattern (the template's `rotated_files_present`);
+- `compress_steps(folder)`: one job step per rotated file, built on `compress_one`;
+- `compress_one(...)`: gzip one file through file descriptors (below);
+- `check_folder(...)`: read-only-ish proofs that this process can write the folder and refuses a symlink out of it.
+
+Compress works through the folder's file descriptor and the file's own descriptors, never through a path that could be
+swapped (the watched app can write the folder): the folder is opened `O_DIRECTORY|O_NOFOLLOW` and its device and inode
+checked; the log is opened by name with `dir_fd` and `O_NOFOLLOW`; a log with a second hard link is refused; the temp
+copy is made `O_EXCL`; owner (root only), mode and times are set on its descriptor; it is published by a hard link that
+never overwrites; the original is deleted only if its name still leads to the very file that was read. The cancel token
+is looked at on every chunk (`CHUNK`, 256 KiB) and once more before the delete. Linux only: on a host without directory
+descriptors `compress_steps` raises DriverRefused and `rotated_files` still lists (it opens nothing for writing).
+"""
+from __future__ import annotations
+
+import asyncio
+import errno
+import os
+import re
+import secrets
+import stat
+import struct
+import threading
+import zlib
+
+from clockbot.opsapi.jobs import CancelToken, StepFailed
+from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
+
+from .base import Check, DriverError, DriverRefused, DriverStep
+
+COMPRESS_WAIT_S = 5.0         # one chunk plus an fsync: the longest wait of a compress step after a kill
+COMPRESS_JOIN_S = 10.0        # after a task cancel: how long to let the worker put things back
+
+# Rotated logs: `<name>.1` to `<name>.9`, or `<name>.log.<n>`. A `.gz` name and a live `<name>.log` never match.
+ROTATED_RE = re.compile(r"^(?:.+\.log\.[0-9]{1,6}|.+\.[1-9])$")
+CHUNK = 256 * 1024
+_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+CHANGED = "the log changed during compress; nothing deleted"
+
+
+def _swallow(fut: asyncio.Future) -> None:
+    """Mark a future we stopped waiting for as looked at (its result or error is not wanted any more)."""
+    if not fut.cancelled():
+        fut.exception()
+
+
+def rotated_files(folder: str, include_links: bool = False) -> list[str]:
+    """Names of the files in `folder` that match the rotation pattern, sorted. Regular files only, unless
+    `include_links` (the compress steps list a symlink too, so it is refused by name). A folder that is not a directory
+    raises DriverError."""
+    try:
+        with os.scandir(os.path.realpath(folder)) as it:
+            return sorted(e.name for e in it if ROTATED_RE.fullmatch(e.name)
+                          and (e.is_file(follow_symlinks=False) or (include_links and e.is_symlink())))
+    except OSError:
+        raise DriverError(f"the folder {folder!r} is not a directory this process can list") from None
+
+
+def compress_steps(folder: str) -> list[DriverStep]:
+    """One step per rotated file of the declared folder. `folder` is the action's declared folder, never a request value."""
+    if not fd_ops():
+        raise DriverRefused("compress_logs needs directory file descriptors (a Linux host); this host has none")
+    root = os.path.realpath(folder)
+    try:
+        dfd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError:
+        raise DriverError(f"compress_logs: the declared folder {folder!r} is not a directory") from None
+    try:
+        st = os.fstat(dfd)
+        ident = (st.st_dev, st.st_ino)
+        names = sorted(e.name for e in os.scandir(dfd)
+                       if ROTATED_RE.fullmatch(e.name) and (e.is_symlink() or e.is_file(follow_symlinks=False)))
+    finally:
+        os.close(dfd)
+
+    def one(name: str) -> DriverStep:
+        async def fn(token: CancelToken) -> dict:
+            token.check()
+            halt = threading.Event()
+            fut = asyncio.ensure_future(
+                asyncio.to_thread(compress_one, root, ident, name, lambda: halt.is_set() or token.cancelled))
+            fut.add_done_callback(_swallow)
+            try:
+                return await asyncio.shield(fut)
+            except asyncio.CancelledError:
+                halt.set()                    # a kill that cancels the task: the worker puts things back first
+                await asyncio.wait({fut}, timeout=COMPRESS_JOIN_S)
+                raise
+        return DriverStep(f"compress:{name}", fn, longest_wait_s=COMPRESS_WAIT_S)
+
+    return [one(n) for n in names]
+
+
+# ---- check: the folder -----------------------------------------------------------------------------
+_FD_OPS = (bool(_O_DIRECTORY) and bool(_O_NOFOLLOW) and os.open in os.supports_dir_fd
+           and os.link in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd
+           and hasattr(os, "fchmod"))
+
+
+def fd_ops() -> bool:
+    """True on a host that can do everything compress_logs needs through descriptors (Linux). Decided at import, so a
+    test that swaps `os.link` for a wrapper does not turn it off."""
+    return _FD_OPS
+
+
+def check_folder(sid: str, folder: str | None, source: str = "host") -> list[Check]:
+    """Proofs for a folder compress_logs will work in, as the user this process runs as (the detail says which uid)."""
+    def check(name, state, detail):
+        return Check(f"{name}:{sid}", state, detail, source=source)
+
+    if not folder:
+        return [check("folder_declared", NOT_MET, "the action declares no folder")]
+    root = os.path.realpath(folder)
+    if not os.path.isdir(root):
+        return [check("folder_exists", NOT_MET, f"{folder} is not a directory")]
+    checks = [check("folder_exists", MET, root)]
+    if not fd_ops():
+        return checks + [check("folder_writable", NOT_CHECKED, "this host has no directory file descriptors, so "
+                                                                 "compress_logs cannot run here")]
+    try:
+        dfd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        return checks + [check("folder_writable", NOT_MET, f"{root} cannot be opened ({exc.strerror})")]
+    try:
+        st = os.fstat(dfd)
+        ident = (st.st_dev, st.st_ino)
+        uid = os.geteuid() if hasattr(os, "geteuid") else "?"
+        marker = f".clockbot-check-{secrets.token_hex(6)}"
+        try:
+            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dfd)
+            os.close(fd)
+            os.unlink(marker, dir_fd=dfd)
+        except OSError as exc:
+            checks.append(check("folder_writable", NOT_MET, f"this process (uid {uid}) cannot create a file in {root} "
+                                                            f"({exc.strerror}); compress_logs would fail here"))
+            return checks + [check("outside_symlink_refused", NOT_CHECKED, "needs a folder this process can write")]
+        checks.append(check("folder_writable", MET, f"created and removed {marker} in {root} as uid {uid} "
+                                                   f"(the check proves what this process can do, not another user)"))
+        checks.append(_check_symlink_refused(sid, root, ident, dfd, source))
+    finally:
+        os.close(dfd)
+    return checks
+
+
+def _check_symlink_refused(sid: str, root: str, ident, dfd: int, source: str) -> Check:
+    """Make a symlink named like a rotated log, pointing out of the folder, and run the real compress on it: it must
+    be refused and leave no copy. The link is removed afterwards."""
+    name = f".clockbot-check-{secrets.token_hex(6)}.1"
+    label = f"outside_symlink_refused:{sid}"
+    try:
+        os.symlink(os.path.dirname(root) or "/", name, dir_fd=dfd)
+    except OSError as exc:
+        return Check(label, NOT_CHECKED, f"could not make the probe link ({exc.strerror})", source=source)
+    try:
+        result = compress_one(root, ident, name, lambda: False)
+        stray = [n for n in (name + ".gz", name + ".gz.tmp") if _present(dfd, n)]
+    finally:
+        _unlink_quiet(dfd, name)
+        for n in (name + ".gz", name + ".gz.tmp"):
+            _unlink_quiet(dfd, n)
+    if "refused" in result and not stray:
+        return Check(label, MET, f"a symlink out of the folder is refused ({result['refused']})", source=source)
+    return Check(label, NOT_MET, f"a symlink out of the folder was NOT refused: {result}", source=source)
+
+
+# ---- compress_logs: one file, through file descriptors -----------------------------------------------
+class _Stop(Exception):
+    """The kill was seen inside the worker."""
+
+
+def _refused(name: str, why: str) -> dict:
+    return {"file": name, "refused": why}
+
+
+def _other_names(st: os.stat_result) -> str:
+    return f"has other names (st_nlink {st.st_nlink}); a log with a second hard link is never compressed"
+
+
+def _present(dfd: int, name: str) -> bool:
+    try:
+        os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def _unlink_quiet(dfd: int, name: str) -> None:
+    """Remove a name this code made (a temp, a probe). Gone already is fine; a directory swapped in under the name stays
+    and is reported (a leftover the next run refuses by name), never a raw OSError."""
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        if exc.errno not in (errno.EISDIR, errno.EPERM):
+            raise
+        raise StepFailed(f"{name} was replaced by something that is not a file ({exc.strerror}); it is left in "
+                         f"place, remove it by hand") from None
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        view = view[os.write(fd, view):]
+
+
+def _fsync_dir(dfd: int) -> None:
+    try:
+        os.fsync(dfd)
+    except OSError as exc:
+        if exc.errno != errno.EINVAL:     # a filesystem that cannot fsync a directory
+            raise
+
+
+def _open_folder(root: str, ident: tuple[int, int]) -> int:
+    try:
+        dfd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
+    except OSError as exc:
+        raise StepFailed(f"the declared folder cannot be opened ({exc.strerror}); nothing done") from None
+    st = os.fstat(dfd)
+    if (st.st_dev, st.st_ino) != ident:
+        os.close(dfd)
+        raise StepFailed("the declared folder was replaced since the steps were built; nothing done")
+    return dfd
+
+
+def compress_one(root: str, ident: tuple[int, int], name: str, stop) -> dict:
+    """gzip one rotated file of the declared folder. Everything goes through the folder's file descriptor and the file's
+    own descriptors, never through a path that could be swapped: the log is opened `O_NOFOLLOW` by name, the temp copy
+    is made `O_EXCL`, its mode, owner and times are set on its descriptor, it is published by a hard link that never
+    overwrites, and the original is deleted only if the name still leads to the very file that was read."""
+    dfd = _open_folder(root, ident)
+    try:
+        return _compress_in(dfd, name, stop)
+    finally:
+        os.close(dfd)
+
+
+def _compress_in(dfd: int, name: str, stop) -> dict:
+    gz, tmp = name + ".gz", name + ".gz.tmp"
+    try:
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return {"file": name, "skipped": "the file is gone"}
+    if stat.S_ISLNK(st.st_mode):
+        return _refused(name, "is a symlink")
+    if not stat.S_ISREG(st.st_mode):
+        return _refused(name, "is not a regular file")
+    if st.st_nlink > 1:
+        return _refused(name, _other_names(st))
+    if _present(dfd, gz):
+        return {"file": name, "skipped": "a .gz copy already exists"}
+    try:
+        src = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK, dir_fd=dfd)
+    except FileNotFoundError:
+        return {"file": name, "skipped": "the file is gone"}
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return _refused(name, "is a symlink")
+        raise StepFailed(f"{name}: cannot be opened ({exc.strerror}); nothing done") from None
+    try:
+        fst = os.fstat(src)
+        if not stat.S_ISREG(fst.st_mode):
+            return _refused(name, "is not a regular file")
+        if not os.path.samestat(st, fst):
+            return _refused(name, "changed while being opened")
+        if fst.st_nlink > 1:
+            return _refused(name, _other_names(fst))
+        try:
+            tmp_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dfd)
+        except FileExistsError:
+            raise StepFailed(f"{name}: a leftover {tmp} is in the way; remove it by hand") from None
+        except OSError as exc:
+            raise StepFailed(f"{name}: cannot make {tmp} ({exc.strerror}); nothing done") from None
+        try:
+            return _copy_and_publish(dfd, name, gz, tmp, src, fst, tmp_fd, stop)
+        except _Stop:
+            return {"file": name, "cancelled": "kill seen: original kept, temporary copy removed"}
+        except OSError as exc:
+            raise StepFailed(f"{name}: {exc.strerror} (errno {exc.errno}); original kept") from None
+        finally:
+            os.close(tmp_fd)
+            _unlink_quiet(dfd, tmp)      # a name, never followed: whatever sits there goes, a published copy stays
+    finally:
+        os.close(src)
+
+
+def _look(stop) -> None:
+    if stop():
+        raise _Stop()
+
+
+def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.stat_result, tmp_fd: int,
+                      stop) -> dict:
+    # 1. write: gzip header, deflate chunk by chunk (the token is looked at on every chunk), crc and length trailer
+    mtime = min(max(int(fst.st_mtime), 0), 0xFFFFFFFF)
+    _write_all(tmp_fd, b"\x1f\x8b\x08\x00" + struct.pack("<I", mtime) + b"\x00\x03")
+    comp, crc_in, n_in = zlib.compressobj(6, zlib.DEFLATED, -15), 0, 0
+    while True:
+        _look(stop)
+        chunk = os.read(src, CHUNK)
+        if not chunk:
+            break
+        n_in += len(chunk)
+        crc_in = zlib.crc32(chunk, crc_in)
+        _write_all(tmp_fd, comp.compress(chunk))
+    _write_all(tmp_fd, comp.flush() + struct.pack("<II", crc_in & 0xFFFFFFFF, n_in & 0xFFFFFFFF))
+    os.fsync(tmp_fd)
+    # 2. read the copy back through the same descriptor and compare it with what was read from the log
+    os.lseek(tmp_fd, 0, os.SEEK_SET)
+    inflate, n_back, crc_back = zlib.decompressobj(31), 0, 0
+    try:
+        while True:
+            _look(stop)
+            data = os.read(tmp_fd, CHUNK)
+            if not data:
+                break
+            while data:
+                part = inflate.decompress(data, CHUNK)
+                n_back += len(part)
+                crc_back = zlib.crc32(part, crc_back)
+                data = inflate.unconsumed_tail
+                if data:
+                    _look(stop)
+    except zlib.error as exc:
+        raise StepFailed(f"{name}: the compressed copy does not read back ({exc}); nothing deleted") from None
+    if not inflate.eof or inflate.unused_data:
+        raise StepFailed(f"{name}: the compressed copy is cut short or has trailing bytes; nothing deleted")
+    after = os.fstat(src)
+    if (n_back != n_in or crc_back != crc_in or n_in != fst.st_size or after.st_size != fst.st_size
+            or after.st_mtime_ns != fst.st_mtime_ns):
+        raise StepFailed(f"{name}: changed while being compressed, or the compressed copy does not match "
+                         f"(read {n_in}, copy holds {n_back}, file is {after.st_size}); nothing deleted")
+    # 3. owner (only root may), mode and times, all on the descriptor of the file that was made here
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        os.fchown(tmp_fd, fst.st_uid, fst.st_gid)
+    os.fchmod(tmp_fd, stat.S_IMODE(fst.st_mode) & 0o777)   # no setuid or setgid bit on a gzip
+    os.utime(tmp_fd, ns=(fst.st_atime_ns, fst.st_mtime_ns))
+    os.fsync(tmp_fd)
+    _look(stop)
+    # 4. publish: a hard link that never overwrites and never follows a symlink at the temp name
+    try:
+        os.link(tmp, gz, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+    except FileExistsError:
+        return _refused(name, f"{gz} appeared while compressing; it was not overwritten")
+    except OSError as exc:
+        raise StepFailed(f"{name}: cannot publish {gz} by hard link ({exc.strerror}); no copy is made without hard "
+                         f"links, the original is kept") from None
+    mine = os.fstat(tmp_fd)
+    try:
+        pub = os.stat(gz, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        pub = None
+    if pub is None or not os.path.samestat(mine, pub):
+        if pub is not None and stat.S_ISLNK(pub.st_mode):
+            _unlink_quiet(dfd, gz)       # a link to the symlink that was swapped in: only the name goes
+        return _refused(name, f"the temporary copy was replaced while compressing, so {gz} was not published; "
+                              f"nothing deleted")
+    _fsync_dir(dfd)
+    # 5. one more look right before the delete, and the name must still lead to the file that was read
+    if stop():
+        _remove_published(dfd, gz, mine)
+        return {"file": name, "cancelled": "kill seen: original kept, the published copy removed"}
+    try:
+        cur = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        cur = None
+    now_src = os.fstat(src)
+    if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
+        return {"file": name, "refused": CHANGED, "copy_kept": gz}
+    try:
+        os.unlink(name, dir_fd=dfd)    # the one thing this driver deletes
+    except FileNotFoundError:
+        return {"file": name, "refused": CHANGED, "copy_kept": gz}
+    return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
+
+
+def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> None:
+    try:
+        cur = os.stat(gz, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if os.path.samestat(mine, cur):
+        _unlink_quiet(dfd, gz)

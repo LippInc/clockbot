@@ -14,20 +14,15 @@ declared unit. Everything else (`show`, `sudo -n -l ...` probes) is read-only an
 Waits. A step never blocks past a kill: the blocking calls (`systemctl show`, the restart child, a health request)
 run in a worker and the step looks at the cancel token every `POLL_S` (1 s) while it waits, so `longest_wait_s` of the
 restart steps is that slice. A restart already requested is not recalled by a kill: systemd finishes it. compress_logs
-looks at the token on every chunk (at most 1 MiB) and once more before it deletes anything.
+looks at the token on every chunk (256 KiB) and once more before it deletes anything (see hostfiles.py).
 """
 from __future__ import annotations
 
 import asyncio
 import collections
-import errno
-import os
 import re
 import secrets
-import stat
-import struct
 import threading
-import zlib
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -36,6 +31,7 @@ import httpx
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 
+from . import hostfiles
 from .base import Check, DriverError, DriverRefused, DriverStep, SystemClock
 from .proc import RC_TIMEOUT, Run, default_run
 
@@ -51,8 +47,6 @@ RESTART_TIMEOUT_S = 100.0     # the restart step's total limit: the unit's own s
 SERVES_TIMEOUT_S = 60.0       # the wait step's total limit
 HEALTH_TIMEOUT_S = 5.0        # one health request
 POLL_S = 1.0                  # how often a waiting step looks at the cancel token (the contract's "at least once a second")
-COMPRESS_WAIT_S = 5.0         # compress_logs: one chunk plus an fsync
-COMPRESS_JOIN_S = 10.0        # after a task cancel: how long to let the worker put things back
 WINDOW_S = 600.0              # starts_10m
 ACTING_STATES = ("activating", "deactivating", "reloading")
 OLD_SYSTEMD = ("`systemctl show --timestamp=unix` needs systemd 248 or newer; this host's systemctl does not "
@@ -60,30 +54,26 @@ OLD_SYSTEMD = ("`systemctl show --timestamp=unix` needs systemd 248 or newer; th
 OLD_SYSTEMD_TEXTS = ("timestamp", "unrecognized option", "unknown option", "invalid value: unix")
 
 STATE_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,NRestarts,Result,MemoryCurrent,MemoryMax,"
-               "ActiveEnterTimestamp,InactiveExitTimestamp,InactiveExitTimestampMonotonic")
+               "ActiveEnterTimestamp,InactiveExitTimestamp")
 EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic"
 START_LIMIT_RESULTS = ("start-limit-hit",)
-
-# Rotated logs: `<name>.1` to `<name>.9`, or `<name>.log.<n>`. A `.gz` name and a live `<name>.log` never match.
-ROTATED_RE = re.compile(r"^(?:.+\.log\.[0-9]{1,6}|.+\.[1-9])$")
-CHUNK = 256 * 1024
-_O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
-_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
-_O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
-_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
-CHANGED = "the log changed during compress; nothing deleted"
 
 FORBIDDEN_UNITS = ("ssh.service", "sshd.service")
 _KILLED = object()
 
 
-def check_command_path(path, what: str) -> str:
-    """An absolute path of letters, digits and `. _ + - /` only: no wildcard, no space, no `..`, no list separator."""
+def check_command_path(path, what: str, program: str) -> str:
+    """An absolute path of letters, digits and `. _ + - /` only (no wildcard, no space, no `..`, no list separator) whose
+    last part is exactly `program`: a setting that names the systemctl (or sudo) program cannot name a shell or an
+    interpreter, which sudo would then run as root."""
     if (not isinstance(path, str) or not PATH_RE.fullmatch(path) or "//" in path
             or any(part in (".", "..") for part in path.split("/"))):
         shown = path if isinstance(path, str) and len(path) <= 80 else "(not text or too long)"
         raise DriverError(f"{what} {shown!r} refused: it must be an absolute path made of letters, digits and "
                           f". _ + - / only (no wildcard, no space, no `..`)")
+    if path.rsplit("/", 1)[1] != program:
+        raise DriverError(f"{what} {path!r} refused: the program must be named exactly `{program}` "
+                          f"(any other program would run as root through the sudoers line)")
     return path
 
 
@@ -134,15 +124,13 @@ def _swallow(fut: asyncio.Future) -> None:
 
 
 class _History:
-    """What the driver has seen of one unit's starts."""
+    """What the driver has seen of one unit's automatic restarts."""
 
     def __init__(self) -> None:
         self.seen = False
         self.first_seen = 0.0
         self.unknown = False                  # first seen with restarts behind it and a start inside the window
         self.restarts: int | None = None
-        self.key: int | None = None
-        self.unmatched = 0                    # NRestarts bumps whose new start has not been seen yet
         self.events: collections.deque[float] = collections.deque()
 
 
@@ -152,8 +140,8 @@ class SystemdDriver:
         self._run = run or default_run
         self._http = http
         self._clock = clock or SystemClock()
-        self._systemctl = check_command_path(systemctl, "systemctl path")
-        self._sudo = check_command_path(sudo, "sudo path")
+        self._systemctl = check_command_path(systemctl, "systemctl path", "systemctl")
+        self._sudo = check_command_path(sudo, "sudo path", "sudo")
         self._history: dict[str, _History] = {}
         self._declared: set[str] = set()
         self._lock = threading.Lock()
@@ -194,6 +182,8 @@ class SystemdDriver:
         p = await asyncio.to_thread(self._show, unit, STATE_PROPS)
         load = p.get("LoadState")
         if load != "loaded":
+            with self._lock:
+                self._history.pop(unit, None)     # what it knew of an earlier unit of this name is no longer true
             raise DriverError(f"unit not loaded: {unit} has LoadState {load!r} (masked, not found or in error), "
                               f"so none of its readings are known")
         out: dict[str, float | int] = {}
@@ -213,48 +203,38 @@ class SystemdDriver:
         if entered is not None:
             out["last_change_at"] = entered
         last = max((t for t in (entered, exited) if t is not None), default=None)
-        starts = self._starts(unit, _uint(p.get("NRestarts")), last,
-                              _uint(p.get("InactiveExitTimestampMonotonic")) or None,
-                              p.get("Result") in START_LIMIT_RESULTS)
+        starts = self._starts(unit, _uint(p.get("NRestarts")), last, p.get("Result") in START_LIMIT_RESULTS)
         if starts is not None:
             out["starts_10m"] = starts
         return out
 
-    def _starts(self, unit: str, restarts: int | None, last: float | None, key: int | None,
-                limit_hit: bool) -> int | None:
-        """Starts in the last 10 minutes, or None when that is not known (never a guess).
+    def _starts(self, unit: str, restarts: int | None, last: float | None, limit_hit: bool) -> int | None:
+        """Restarts the platform made after an exit in the last 10 minutes (NRestarts rising), or None when that is not
+        known (never a guess). A start Clockbot or an operator made (`systemctl restart`, a deploy) never counts: systemd
+        does not raise NRestarts for it (VERIFIED on systemd 259: restart leaves it at 0, a killed process with
+        Restart=always raises it).
 
-        A start is one NRestarts bump (an automatic restart) or, with no bump waiting for it, a new start attempt
-        (`key`, the monotonic time the unit last left inactive: a manual restart). A bump comes just before the start it
-        announces, so the start that follows a bump is not counted again.
+        NRestarts goes back to 0 when the unit is stopped (also stop + reset-failed, and remove + add). So a reading
+        lower than the one before means the counter was reset in between: every restart it now shows is new, whatever the
+        old value was (a new release that crash-loops into its start limit between two readings is counted, not hidden
+        behind the old unit's bigger number).
 
-        A unit seen for the first time that has restarted before (or whose count is missing, or that hit its start limit)
-        and whose last start is inside the window may be in a crash loop this driver did not watch: its count is None
-        until the driver has watched it for the whole window, or until its last start is older than the window. A unit
-        that hit its start limit never grows NRestarts again, so it stays unknown by the same rule, not read as 1."""
+        A unit seen for the first time with NRestarts 0 has made no restart: 0. With NRestarts above 0 (or missing, or
+        a start limit hit) and a last start inside the window it may be in a crash loop this driver did not watch: its
+        count is None until the driver has watched it for the whole window, or until its last start is older than the
+        window. A unit that hit its start limit never grows NRestarts again, so it stays unknown by the same rule."""
         now = self._clock.now()
         inside = last is not None and now - last <= WINDOW_S
         with self._lock:
             h = self._history.setdefault(unit, _History())
             if not h.seen:
-                h.seen, h.first_seen, h.unmatched = True, now, 0
+                h.seen, h.first_seen = True, now
                 h.unknown = (restarts is None or restarts > 0 or limit_hit) and (last is None or inside)
-                if inside:
-                    h.events.append(last)
-            else:
-                grew = restarts is not None and h.restarts is not None and restarts > h.restarts
-                bumped = restarts - h.restarts if grew else 0
-                changed = key is not None and key != h.key
-                pending = h.unmatched + bumped
-                new = bumped
-                if changed:
-                    if pending == 0:
-                        new = 1                # a start nobody counted: a manual restart
-                    pending = 0                # the start seen now is the latest: every bump before it is matched
-                h.unmatched = pending
+            elif restarts is not None and h.restarts is not None:
+                new = restarts - h.restarts if restarts > h.restarts else restarts if restarts < h.restarts else 0
                 if new:
-                    h.events.extend([last if changed and last is not None else now] * new)
-            h.restarts, h.key = restarts, key
+                    h.events.extend([now] * new)
+            h.restarts = restarts
             while h.events and h.events[0] < now - WINDOW_S:
                 h.events.popleft()
             if h.unknown and (now - h.first_seen >= WINDOW_S or (last is not None and not inside)):
@@ -274,7 +254,7 @@ class SystemdDriver:
             return self._restart_steps(unit, health)
         if not folder:
             raise DriverError("compress_logs needs the action's declared folder (Action.folder); none was given")
-        return self._compress_steps(folder)
+        return hostfiles.compress_steps(folder)
 
     def _target(self, target) -> str:
         """The last stop before argv: the target is checked again, whatever the caller did with it."""
@@ -331,6 +311,8 @@ class SystemdDriver:
             try:
                 reply = await self._poll(asyncio.to_thread(self._run, argv, RESTART_TIMEOUT_S), token)
             except asyncio.CancelledError:
+                if not token.cancelled:
+                    raise                        # cancelled for another reason (shutdown): not a kill, pass it on
                 task = asyncio.current_task()
                 if task is not None:
                     task.uncancel()              # the next step's token check ends the job; this result is kept
@@ -359,7 +341,7 @@ class SystemdDriver:
                             "how": how}
                 if now - started >= SERVES_TIMEOUT_S:
                     raise StepFailed(f"{unit} does not serve {SERVES_TIMEOUT_S:g} s after the restart ({how})")
-                await self._clock.sleep(1.0)
+                await self._clock.sleep(POLL_S)
                 token.check()
 
         return [DriverStep("restart", restart, longest_wait_s=POLL_S),
@@ -403,40 +385,6 @@ class SystemdDriver:
             return False, f"health probe failed ({type(exc).__name__})"
         return 200 <= r.status_code < 300, f"health answered {r.status_code}"
 
-    # ---- compress_logs steps -------------------------------------------------------------------
-    def _compress_steps(self, folder: str) -> list[DriverStep]:
-        if not _fd_ops():
-            raise DriverRefused("compress_logs needs directory file descriptors (a Linux host); this host has none")
-        root = os.path.realpath(folder)
-        try:
-            dfd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-        except OSError:
-            raise DriverError(f"compress_logs: the declared folder {folder!r} is not a directory") from None
-        try:
-            st = os.fstat(dfd)
-            ident = (st.st_dev, st.st_ino)
-            names = sorted(e.name for e in os.scandir(dfd)
-                           if ROTATED_RE.fullmatch(e.name) and (e.is_symlink() or e.is_file(follow_symlinks=False)))
-        finally:
-            os.close(dfd)
-
-        def one(name: str) -> DriverStep:
-            async def fn(token: CancelToken) -> dict:
-                token.check()
-                halt = threading.Event()
-                fut = asyncio.ensure_future(
-                    asyncio.to_thread(_compress_one, root, ident, name, lambda: halt.is_set() or token.cancelled))
-                fut.add_done_callback(_swallow)
-                try:
-                    return await asyncio.shield(fut)
-                except asyncio.CancelledError:
-                    halt.set()                    # a kill that cancels the task: the worker puts things back first
-                    await asyncio.wait({fut}, timeout=COMPRESS_JOIN_S)
-                    raise
-            return DriverStep(f"compress:{name}", fn, longest_wait_s=COMPRESS_WAIT_S)
-
-        return [one(n) for n in names]
-
     # ---- check: read-only probes --------------------------------------------------------------
     async def check(self, action, services: Mapping[str, object]) -> list[Check]:
         """Proves, for every systemd target of the action: the unit resolves, the ops user may do the verb, and the
@@ -463,7 +411,7 @@ class SystemdDriver:
             if action.verb == "restart":
                 checks.extend(await self._check_restart(sid, unit, declared))
             elif action.verb == "compress_logs":
-                checks.extend(await asyncio.to_thread(_check_folder, sid, action.folder))
+                checks.extend(await asyncio.to_thread(hostfiles.check_folder, sid, action.folder, "systemd"))
         return checks
 
     async def _check_resolves(self, sid: str, svc) -> Check:
@@ -515,288 +463,3 @@ def _running(active: str | None, sub: str | None, kind: str | None, remain: str 
     if active is None or sub is None:
         return None
     return 1 if (active == "active" and sub == "running") else 0
-
-
-# ---- check: the folder -----------------------------------------------------------------------------
-_FD_OPS = (bool(_O_DIRECTORY) and bool(_O_NOFOLLOW) and os.open in os.supports_dir_fd
-           and os.link in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd
-           and hasattr(os, "fchmod"))
-
-
-def _fd_ops() -> bool:
-    """True on a host that can do everything compress_logs needs through descriptors (Linux). Decided at import, so a
-    test that swaps `os.link` for a wrapper does not turn it off."""
-    return _FD_OPS
-
-
-def _check_folder(sid: str, folder: str | None) -> list[Check]:
-    def check(name, state, detail):
-        return Check(f"{name}:{sid}", state, detail, source="systemd")
-
-    if not folder:
-        return [check("folder_declared", NOT_MET, "the action declares no folder")]
-    root = os.path.realpath(folder)
-    if not os.path.isdir(root):
-        return [check("folder_exists", NOT_MET, f"{folder} is not a directory")]
-    checks = [check("folder_exists", MET, root)]
-    if not _fd_ops():
-        return checks + [check("folder_writable", NOT_CHECKED, "this host has no directory file descriptors, so "
-                                                                 "compress_logs cannot run here")]
-    try:
-        dfd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-    except OSError as exc:
-        return checks + [check("folder_writable", NOT_MET, f"{root} cannot be opened ({exc.strerror})")]
-    try:
-        st = os.fstat(dfd)
-        ident = (st.st_dev, st.st_ino)
-        uid = os.geteuid() if hasattr(os, "geteuid") else "?"
-        marker = f".clockbot-check-{secrets.token_hex(6)}"
-        try:
-            fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dfd)
-            os.close(fd)
-            os.unlink(marker, dir_fd=dfd)
-        except OSError as exc:
-            checks.append(check("folder_writable", NOT_MET, f"this process (uid {uid}) cannot create a file in {root} "
-                                                            f"({exc.strerror}); compress_logs would fail here"))
-            return checks + [check("outside_symlink_refused", NOT_CHECKED, "needs a folder this process can write")]
-        checks.append(check("folder_writable", MET, f"created and removed {marker} in {root} as uid {uid} "
-                                                   f"(the check proves what this process can do, not another user)"))
-        checks.append(_check_symlink_refused(sid, root, ident, dfd))
-    finally:
-        os.close(dfd)
-    return checks
-
-
-def _check_symlink_refused(sid: str, root: str, ident, dfd: int) -> Check:
-    """Make a symlink named like a rotated log, pointing out of the folder, and run the real compress on it: it must
-    be refused and leave no copy. The link is removed afterwards."""
-    name = f".clockbot-check-{secrets.token_hex(6)}.1"
-    label = f"outside_symlink_refused:{sid}"
-    try:
-        os.symlink(os.path.dirname(root) or "/", name, dir_fd=dfd)
-    except OSError as exc:
-        return Check(label, NOT_CHECKED, f"could not make the probe link ({exc.strerror})", source="systemd")
-    try:
-        result = _compress_one(root, ident, name, lambda: False)
-        stray = [n for n in (name + ".gz", name + ".gz.tmp") if _present(dfd, n)]
-    finally:
-        _unlink_quiet(dfd, name)
-        for n in (name + ".gz", name + ".gz.tmp"):
-            _unlink_quiet(dfd, n)
-    if "refused" in result and not stray:
-        return Check(label, MET, f"a symlink out of the folder is refused ({result['refused']})", source="systemd")
-    return Check(label, NOT_MET, f"a symlink out of the folder was NOT refused: {result}", source="systemd")
-
-
-# ---- compress_logs: one file, through file descriptors -----------------------------------------------
-class _Stop(Exception):
-    """The kill was seen inside the worker."""
-
-
-def _refused(name: str, why: str) -> dict:
-    return {"file": name, "refused": why}
-
-
-def _other_names(st: os.stat_result) -> str:
-    return f"has other names (st_nlink {st.st_nlink}); a log with a second hard link is never compressed"
-
-
-def _present(dfd: int, name: str) -> bool:
-    try:
-        os.stat(name, dir_fd=dfd, follow_symlinks=False)
-    except FileNotFoundError:
-        return False
-    return True
-
-
-def _unlink_quiet(dfd: int, name: str) -> None:
-    try:
-        os.unlink(name, dir_fd=dfd)
-    except FileNotFoundError:
-        pass
-
-
-def _write_all(fd: int, data: bytes) -> None:
-    view = memoryview(data)
-    while view:
-        view = view[os.write(fd, view):]
-
-
-def _fsync_dir(dfd: int) -> None:
-    try:
-        os.fsync(dfd)
-    except OSError as exc:
-        if exc.errno != errno.EINVAL:     # a filesystem that cannot fsync a directory
-            raise
-
-
-def _open_folder(root: str, ident: tuple[int, int]) -> int:
-    try:
-        dfd = os.open(root, os.O_RDONLY | _O_DIRECTORY | _O_NOFOLLOW | _O_CLOEXEC)
-    except OSError as exc:
-        raise StepFailed(f"the declared folder cannot be opened ({exc.strerror}); nothing done") from None
-    st = os.fstat(dfd)
-    if (st.st_dev, st.st_ino) != ident:
-        os.close(dfd)
-        raise StepFailed("the declared folder was replaced since the steps were built; nothing done")
-    return dfd
-
-
-def _compress_one(root: str, ident: tuple[int, int], name: str, stop) -> dict:
-    """gzip one rotated file of the declared folder. Everything goes through the folder's file descriptor and the file's
-    own descriptors, never through a path that could be swapped: the log is opened `O_NOFOLLOW` by name, the temp copy
-    is made `O_EXCL`, its mode, owner and times are set on its descriptor, it is published by a hard link that never
-    overwrites, and the original is deleted only if the name still leads to the very file that was read."""
-    dfd = _open_folder(root, ident)
-    try:
-        return _compress_in(dfd, name, stop)
-    finally:
-        os.close(dfd)
-
-
-def _compress_in(dfd: int, name: str, stop) -> dict:
-    gz, tmp = name + ".gz", name + ".gz.tmp"
-    try:
-        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-    except FileNotFoundError:
-        return {"file": name, "skipped": "the file is gone"}
-    if stat.S_ISLNK(st.st_mode):
-        return _refused(name, "is a symlink")
-    if not stat.S_ISREG(st.st_mode):
-        return _refused(name, "is not a regular file")
-    if st.st_nlink > 1:
-        return _refused(name, _other_names(st))
-    if _present(dfd, gz):
-        return {"file": name, "skipped": "a .gz copy already exists"}
-    try:
-        src = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK, dir_fd=dfd)
-    except FileNotFoundError:
-        return {"file": name, "skipped": "the file is gone"}
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            return _refused(name, "is a symlink")
-        raise StepFailed(f"{name}: cannot be opened ({exc.strerror}); nothing done") from None
-    try:
-        fst = os.fstat(src)
-        if not stat.S_ISREG(fst.st_mode):
-            return _refused(name, "is not a regular file")
-        if not os.path.samestat(st, fst):
-            return _refused(name, "changed while being opened")
-        if fst.st_nlink > 1:
-            return _refused(name, _other_names(fst))
-        try:
-            tmp_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dfd)
-        except FileExistsError:
-            raise StepFailed(f"{name}: a leftover {tmp} is in the way; remove it by hand") from None
-        except OSError as exc:
-            raise StepFailed(f"{name}: cannot make {tmp} ({exc.strerror}); nothing done") from None
-        try:
-            return _copy_and_publish(dfd, name, gz, tmp, src, fst, tmp_fd, stop)
-        except _Stop:
-            return {"file": name, "cancelled": "kill seen: original kept, temporary copy removed"}
-        except OSError as exc:
-            raise StepFailed(f"{name}: {exc.strerror} (errno {exc.errno}); original kept") from None
-        finally:
-            os.close(tmp_fd)
-            _unlink_quiet(dfd, tmp)      # a name, never followed: whatever sits there goes, a published copy stays
-    finally:
-        os.close(src)
-
-
-def _look(stop) -> None:
-    if stop():
-        raise _Stop()
-
-
-def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.stat_result, tmp_fd: int,
-                      stop) -> dict:
-    # 1. write: gzip header, deflate chunk by chunk (the token is looked at on every chunk), crc and length trailer
-    mtime = min(max(int(fst.st_mtime), 0), 0xFFFFFFFF)
-    _write_all(tmp_fd, b"\x1f\x8b\x08\x00" + struct.pack("<I", mtime) + b"\x00\x03")
-    comp, crc_in, n_in = zlib.compressobj(6, zlib.DEFLATED, -15), 0, 0
-    while True:
-        _look(stop)
-        chunk = os.read(src, CHUNK)
-        if not chunk:
-            break
-        n_in += len(chunk)
-        crc_in = zlib.crc32(chunk, crc_in)
-        _write_all(tmp_fd, comp.compress(chunk))
-    _write_all(tmp_fd, comp.flush() + struct.pack("<II", crc_in & 0xFFFFFFFF, n_in & 0xFFFFFFFF))
-    os.fsync(tmp_fd)
-    # 2. read the copy back through the same descriptor and compare it with what was read from the log
-    os.lseek(tmp_fd, 0, os.SEEK_SET)
-    inflate, n_back, crc_back = zlib.decompressobj(31), 0, 0
-    try:
-        while True:
-            _look(stop)
-            data = os.read(tmp_fd, CHUNK)
-            if not data:
-                break
-            while data:
-                part = inflate.decompress(data, CHUNK)
-                n_back += len(part)
-                crc_back = zlib.crc32(part, crc_back)
-                data = inflate.unconsumed_tail
-                if data:
-                    _look(stop)
-    except zlib.error as exc:
-        raise StepFailed(f"{name}: the compressed copy does not read back ({exc}); nothing deleted") from None
-    if not inflate.eof or inflate.unused_data:
-        raise StepFailed(f"{name}: the compressed copy is cut short or has trailing bytes; nothing deleted")
-    after = os.fstat(src)
-    if (n_back != n_in or crc_back != crc_in or n_in != fst.st_size or after.st_size != fst.st_size
-            or after.st_mtime_ns != fst.st_mtime_ns):
-        raise StepFailed(f"{name}: changed while being compressed, or the compressed copy does not match "
-                         f"(read {n_in}, copy holds {n_back}, file is {after.st_size}); nothing deleted")
-    # 3. owner (only root may), mode and times, all on the descriptor of the file that was made here
-    if hasattr(os, "geteuid") and os.geteuid() == 0:
-        os.fchown(tmp_fd, fst.st_uid, fst.st_gid)
-    os.fchmod(tmp_fd, stat.S_IMODE(fst.st_mode))
-    os.utime(tmp_fd, ns=(fst.st_atime_ns, fst.st_mtime_ns))
-    os.fsync(tmp_fd)
-    _look(stop)
-    # 4. publish: a hard link that never overwrites and never follows a symlink at the temp name
-    try:
-        os.link(tmp, gz, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
-    except FileExistsError:
-        return _refused(name, f"{gz} appeared while compressing; it was not overwritten")
-    except OSError as exc:
-        raise StepFailed(f"{name}: cannot publish {gz} by hard link ({exc.strerror}); no copy is made without hard "
-                         f"links, the original is kept") from None
-    mine = os.fstat(tmp_fd)
-    try:
-        pub = os.stat(gz, dir_fd=dfd, follow_symlinks=False)
-    except FileNotFoundError:
-        pub = None
-    if pub is None or not os.path.samestat(mine, pub):
-        if pub is not None and stat.S_ISLNK(pub.st_mode):
-            _unlink_quiet(dfd, gz)       # a link to the symlink that was swapped in: only the name goes
-        return _refused(name, f"the temporary copy was replaced while compressing, so {gz} was not published; "
-                              f"nothing deleted")
-    _fsync_dir(dfd)
-    # 5. one more look right before the delete, and the name must still lead to the file that was read
-    if stop():
-        _remove_published(dfd, gz, mine)
-        return {"file": name, "cancelled": "kill seen: original kept, the published copy removed"}
-    try:
-        cur = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-    except FileNotFoundError:
-        cur = None
-    now_src = os.fstat(src)
-    if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
-        return {"file": name, "refused": CHANGED, "copy_kept": gz}
-    try:
-        os.unlink(name, dir_fd=dfd)    # the one thing this driver deletes
-    except FileNotFoundError:
-        return {"file": name, "refused": CHANGED, "copy_kept": gz}
-    return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
-
-
-def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> None:
-    try:
-        cur = os.stat(gz, dir_fd=dfd, follow_symlinks=False)
-    except FileNotFoundError:
-        return
-    if os.path.samestat(mine, cur):
-        _unlink_quiet(dfd, gz)

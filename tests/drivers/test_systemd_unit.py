@@ -5,6 +5,7 @@ import sys
 
 import pytest
 
+from clockbot.drivers import hostfiles
 from clockbot.drivers import systemd as sd
 from clockbot.drivers.base import DriverError, DriverRefused, DriverStep
 from clockbot.drivers.proc import RC_TIMEOUT, default_run
@@ -166,21 +167,26 @@ async def test_starts_counts_nrestarts_growth_and_forgets_after_ten_minutes():
     assert await reading(8, int(clock.t) - 731) == 0          # all older than 10 minutes
 
 
-async def test_starts_counts_a_manual_restart_that_nrestarts_does_not_show():
+async def test_starts_never_counts_a_start_nrestarts_does_not_show():
+    # (z15): the platform's restarts after an exit only; an operator's `systemctl restart` or a deploy never counts
     clock, run = FakeClock(T0), FakeRun()
     d = SystemdDriver(run=run, clock=clock)
     run.rules = [(is_state, state_reply(ActiveEnterTimestamp=f"@{int(T0) - 3600}"))]
     assert (await d.state(SVC))["starts_10m"] == 0
     clock.t += 20
-    run.rules = [(is_state, state_reply(ActiveEnterTimestamp=f"@{int(clock.t) - 5}"))]
-    assert (await d.state(SVC))["starts_10m"] == 1
+    run.rules = [(is_state, state_reply(ActiveEnterTimestamp=f"@{int(clock.t) - 5}"))]   # restarted by hand 5 s ago
+    assert (await d.state(SVC))["starts_10m"] == 0
+    clock.t += 20
+    run.rules = [(is_state, state_reply(ActiveEnterTimestamp=f"@{int(clock.t) - 5}"))]   # and again
+    assert (await d.state(SVC))["starts_10m"] == 0
 
 
 async def test_starts_are_kept_per_unit():
-    run = FakeRun((is_state, state_reply(ActiveEnterTimestamp=f"@{int(T0) - 5}")))
+    run = FakeRun((is_state, state_reply(NRestarts="2", ActiveEnterTimestamp=f"@{int(T0) - 5}")))
     d = SystemdDriver(run=run, clock=FakeClock(T0))
-    assert (await d.state(SVC))["starts_10m"] == 1
-    assert (await d.state(Svc(kind="systemd", unit="other.service")))["starts_10m"] == 1
+    assert "starts_10m" not in await d.state(SVC)                          # first sight of a looping unit: unknown
+    run.rules = [(is_state, state_reply(NRestarts="0", ActiveEnterTimestamp=f"@{int(T0) - 5}"))]
+    assert (await d.state(Svc(kind="systemd", unit="other.service")))["starts_10m"] == 0   # not that unit's history
 
 
 async def test_default_run_is_no_shell_and_scrubbed(tmp_path):
@@ -285,7 +291,7 @@ async def test_check_compress_logs_folder(tmp_path):
     run = FakeRun(LOADED)
     ok = by_name(await driver(run).check(action("compress_logs", folder=str(tmp_path), ratio=0.8), SERVICES))
     assert ok["folder_exists:web"].state == MET
-    if sd._fd_ops():
+    if hostfiles.fd_ops():
         assert [ok[n].state for n in ("folder_writable:web", "outside_symlink_refused:web")] == [MET, MET]
         assert "as uid" in ok["folder_writable:web"].detail            # it says whose write it proved
     else:
@@ -330,7 +336,7 @@ def test_a_verb_the_driver_does_not_run_is_a_driver_refused_that_names_the_way_o
         driver(FakeRun()).steps("rollback", UNIT, {})
 
 
-@pytest.mark.skipif(sd._fd_ops(), reason="this host has directory file descriptors")
+@pytest.mark.skipif(hostfiles.fd_ops(), reason="this host has directory file descriptors")
 def test_a_host_without_directory_descriptors_refuses_compress_logs_by_name(tmp_path):
     with pytest.raises(DriverRefused, match="directory file descriptors"):
         driver(FakeRun()).steps("compress_logs", UNIT, {}, folder=str(tmp_path))

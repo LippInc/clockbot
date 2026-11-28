@@ -1,4 +1,4 @@
-"""compress_logs through file descriptors: every race the review found, injected deterministically.
+"""The host-files helper (clockbot/drivers/hostfiles.py): compress_logs through file descriptors: every race the review found, injected deterministically.
 
 Linux only (directory file descriptors, O_NOFOLLOW, hard links with dir_fd); the Windows run skips this file."""
 from __future__ import annotations
@@ -13,6 +13,7 @@ import zlib
 
 import pytest
 
+from clockbot.drivers import hostfiles as hf
 from clockbot.drivers import systemd as sd
 from clockbot.drivers.base import DriverError
 from clockbot.drivers.systemd import SystemdDriver
@@ -87,7 +88,7 @@ async def test_a_temp_name_swapped_for_a_symlink_before_the_publish_changes_noth
 
 
 def test_the_driver_source_has_no_path_based_chmod_chown_link_rename_or_gzip_open():
-    text = open(sd.__file__, encoding="utf-8").read()
+    text = open(hf.__file__, encoding="utf-8").read() + open(sd.__file__, encoding="utf-8").read()
     for forbidden in ("os.chmod(", "os.chown(", "os.link(tmp, dst)", "os.rename(tmp", "gzip.open("):
         assert forbidden not in text, f"{forbidden} acts on a path that may be swapped"
 
@@ -97,7 +98,7 @@ def test_the_driver_source_has_no_path_based_chmod_chown_link_rename_or_gzip_ope
 async def test_a_log_that_changed_during_the_compress_is_refused_and_nothing_is_deleted(tmp_path, monkeypatch, how):
     folder = make(tmp_path, "app.log", "app.log.1")
     log = folder / "app.log.1"
-    real = sd._fsync_dir
+    real = hf._fsync_dir
 
     def change(*a, **k):
         if how == "renamed away":                                          # logrotate runs between copy and delete
@@ -278,14 +279,14 @@ async def test_the_token_is_looked_at_on_every_chunk_and_a_cancel_keeps_the_orig
 
 
 async def test_the_chunk_is_at_most_one_mib():
-    assert sd.CHUNK <= 1 << 20
+    assert hf.CHUNK <= 1 << 20
 
 
 async def test_one_more_look_right_before_the_unlink_removes_the_published_copy_and_keeps_the_original(tmp_path,
                                                                                                          monkeypatch):
     folder = make(tmp_path, "app.log", "app.log.1")
     token = CancelToken()
-    real = sd._fsync_dir
+    real = hf._fsync_dir
 
     def kill_now(*a, **k):
         token.cancel()                                                      # the kill lands after the publish
@@ -348,11 +349,11 @@ async def test_run_as_root_the_gz_keeps_the_owner_of_the_original(tmp_path):
 
 async def test_an_empty_log_and_a_log_of_exactly_one_chunk(tmp_path):
     folder = make(tmp_path, "app.log", "a.log.1", "b.log.2", size=0)
-    (folder / "b.log.2").write_bytes(b"z" * sd.CHUNK)
+    (folder / "b.log.2").write_bytes(b"z" * hf.CHUNK)
     out = [await s.fn(CancelToken()) for s in steps_of(folder)]
-    assert [o["bytes_before"] for o in out] == [0, sd.CHUNK]
+    assert [o["bytes_before"] for o in out] == [0, hf.CHUNK]
     assert gzip.decompress((folder / "a.log.1.gz").read_bytes()) == b""
-    assert gzip.decompress((folder / "b.log.2.gz").read_bytes()) == b"z" * sd.CHUNK
+    assert gzip.decompress((folder / "b.log.2.gz").read_bytes()) == b"z" * hf.CHUNK
 
 
 # ---- the rest of compress_logs (kept from the first round, on the fd code) ---------------------------------------------
@@ -371,7 +372,7 @@ async def test_compress_rotated_files_only(tmp_path):
     assert listing(folder) == ["app.log", "app.log.1.gz", "app.log.10.gz", "app.log.2.gz", "keep.0", "notes.txt",
                                "old.log.1.gz", "subdir.1", "syslog.3.gz", "x.log.12.gz"]
     assert (folder / "app.log").exists() and (folder / "old.log.1.gz").read_bytes() == b"already"
-    assert all(s.longest_wait_s == sd.COMPRESS_WAIT_S for s in steps)
+    assert all(s.longest_wait_s == hf.COMPRESS_WAIT_S for s in steps)
 
 
 async def test_compress_never_overwrites_a_gz_that_is_already_there(tmp_path):
@@ -449,7 +450,7 @@ def test_compress_without_a_folder_is_refused():
 
 # ---- check(): the folder proofs fail on a known-bad ---------------------------------------------------------------------
 def folder_check(folder):
-    return {c.name: c for c in sd._check_folder("web", str(folder))}
+    return {c.name: c for c in hf.check_folder("web", str(folder), "systemd")}
 
 
 def test_check_proves_write_access_with_a_real_file_and_leaves_nothing_behind(tmp_path):
@@ -501,13 +502,69 @@ def test_check_as_another_user_a_root_only_folder_is_not_writable():
             try:
                 os.setgid(65534)
                 os.setuid(65534)
-                got = {c.name: c for c in sd._check_folder("web", folder)}
+                got = {c.name: c for c in hf.check_folder("web", folder)}
                 writable = got.get("folder_writable:web")
                 code = 0 if writable is not None and writable.state in ("not_met", "not_checked") else 1
             finally:
                 os._exit(code)
         _, status = os.waitpid(pid, 0)
         assert os.WEXITSTATUS(status) == 0
-        assert {c.name: c.state for c in sd._check_folder("web", folder)}["folder_writable:web"] == "met"   # root can, which proves nothing
+        assert {c.name: c.state for c in hf.check_folder("web", folder)}["folder_writable:web"] == "met"   # root can, which proves nothing
     finally:
         shutil.rmtree(base, ignore_errors=True)
+
+
+# ---- rotated_files: the count the compress template reads (z11) -------------------------------------------------------------
+def test_rotated_files_lists_what_matches_the_rotation_pattern_and_nothing_else(tmp_path):
+    folder = make(tmp_path, "app.log", "app.log.1", "app.log.10", "syslog.3", "x.log.12", size=50)
+    for n in ("old.log.1.gz", "app.log.1.gz.tmp", "keep.0", "notes.txt"):
+        (folder / n).write_text("x")
+    (folder / "subdir.1").mkdir()
+    assert hf.rotated_files(str(folder)) == ["app.log.1", "app.log.10", "syslog.3", "x.log.12"]
+    assert len(hf.rotated_files(str(folder))) == 4
+
+
+def test_rotated_files_counts_regular_files_only_unless_asked_for_links(tmp_path):
+    folder = make(tmp_path, "app.log.1", size=50)
+    if hasattr(os, "symlink"):
+        try:
+            os.symlink(tmp_path / "elsewhere", folder / "app.log.2")
+        except (OSError, NotImplementedError):
+            pytest.skip("this account cannot make a symlink")
+        assert hf.rotated_files(str(folder)) == ["app.log.1"]
+        assert hf.rotated_files(str(folder), include_links=True) == ["app.log.1", "app.log.2"]
+
+
+def test_rotated_files_of_a_missing_folder_is_a_named_error(tmp_path):
+    with pytest.raises(DriverError, match="not a directory"):
+        hf.rotated_files(str(tmp_path / "missing"))
+
+
+def test_rotated_files_is_the_helper_the_driver_steps_are_built_from(tmp_path):
+    folder = make(tmp_path, "app.log", "app.log.1", "app.log.2", size=50)
+    assert [s.name for s in steps_of(folder)] == [f"compress:{n}" for n in hf.rotated_files(str(folder))]
+    assert steps_of is not hf.compress_steps and hf.compress_steps(str(folder))[0].name == "compress:app.log.1"
+
+
+# ---- N-L1, N-L2 -------------------------------------------------------------------------------------------------------------------
+async def test_a_temp_name_swapped_for_a_directory_is_a_named_failure_not_a_raw_oserror(tmp_path, monkeypatch):
+    folder = make(tmp_path, "app.log", "app.log.1")
+    real_link = os.link
+
+    def swap(src, dst, *a, **k):
+        tmp = folder / "app.log.1.gz.tmp"
+        tmp.unlink()
+        tmp.mkdir()
+        return real_link(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "link", swap)
+    with pytest.raises(StepFailed, match="remove it by hand"):
+        await run_one(folder)
+    assert (folder / "app.log.1").exists()
+
+
+async def test_setuid_and_setgid_bits_are_not_copied_onto_the_gz(tmp_path):
+    folder = make(tmp_path, "app.log", "app.log.1", mode=0o644)
+    os.chmod(folder / "app.log.1", 0o6755)
+    await run_one(folder)
+    assert stat.S_IMODE((folder / "app.log.1.gz").stat().st_mode) == 0o755

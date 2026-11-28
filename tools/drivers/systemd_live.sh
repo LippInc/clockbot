@@ -171,6 +171,12 @@ else
     pass "a wildcard grant is refused by the renderer's check (this visudo refuses it too)"
 fi
 rm -f "$WORK/wide.out"
+# the generator must not write a grant for any program but systemctl, whatever --systemctl says
+if "$PY" -m clockbot.drivers.sudoers "$FIXTURE" --user cbops --systemctl /bin/bash >/dev/null 2>&1; then
+    fail "the generator refuses --systemctl /bin/bash"
+else
+    pass "the generator refuses --systemctl /bin/bash (a grant must name systemctl)"
+fi
 
 install -m 0440 -o root -g root "$WORK/sudoers.out" "$STAGE"
 if visudo -cf "$STAGE" >/dev/null 2>&1; then

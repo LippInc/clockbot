@@ -1,6 +1,7 @@
 """The generated sudoers lines: exactly one per restart-targeted systemd unit, and nothing else."""
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -200,11 +201,72 @@ def test_visudo_only_checks_syntax_so_the_renderer_is_the_gate_for_content(tmp_p
         sudoers.check_grant_line(wide.read_text().strip())
 
 
+@pytest.mark.parametrize("path", ["/bin/bash", "/usr/bin/python3", "/usr/bin/env", "/usr/bin/sudoedit", "/bin/sh",
+                                  "/usr/bin/systemctl.sh", "/usr/bin/systemctl/bash", "/opt/systemctl/run",
+                                  "/usr/bin/xsystemctl", "/usr/bin/Systemctl", "/systemctl-evil", "/usr/bin/"])
+def test_a_program_that_is_not_systemctl_is_refused_by_the_renderer_the_driver_and_the_grant_check(tmp_path, path):
+    from clockbot.drivers.systemd import SystemdDriver
+    p = profile_with(tmp_path, "  r: {verb: restart, targets: [web], mode: watch}")
+    with pytest.raises(DriverError, match="systemctl"):
+        render_sudoers(p, "cbops", systemctl=path)
+    with pytest.raises(DriverError, match="systemctl"):
+        SystemdDriver(systemctl=path)
+    with pytest.raises(DriverError, match="grant line"):
+        sudoers.check_grant_line(f"cbops ALL=(root) NOPASSWD: {path} restart cb-sample-web.service")
+
+
+def test_the_sudo_setting_must_be_named_sudo():
+    from clockbot.drivers.systemd import SystemdDriver
+    with pytest.raises(DriverError, match="sudo"):
+        SystemdDriver(sudo="/bin/bash")
+    SystemdDriver(sudo="/usr/lib/cargo/bin/sudo")
+
+
+@pytest.mark.parametrize("path", ["/opt/ops/bin/systemctl", "/usr/bin/systemctl", "/bin/systemctl"])
+def test_a_systemctl_in_another_folder_is_fine_when_it_is_named_systemctl(tmp_path, path):
+    p = profile_with(tmp_path, "  r: {verb: restart, targets: [web], mode: watch}")
+    line = grant_lines(render_sudoers(p, "cbops", systemctl=path))[0]
+    sudoers.check_grant_line(line)
+    assert line == f"cbops ALL=(root) NOPASSWD: {path} restart cb-sample-web.service"
+
+
+def run_cli(*a):
+    return subprocess.run([sys.executable, "-m", "clockbot.drivers.sudoers", *a], capture_output=True, text=True,
+                          cwd=Path(__file__).parents[2])
+
+
+def test_cli_refuses_a_systemctl_path_that_is_a_wildcard_or_another_program_or_missing(tmp_path):
+    for bad, word in (("/usr/bin/system*", "absolute path"), ("/bin/bash", "systemctl"),
+                      ("/nowhere-p6b/bin/systemctl", "does not exist")):
+        out = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", bad)
+        assert out.returncode == 2 and word in out.stderr and out.stdout == "", (bad, out.stderr)
+
+
+linux_root = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root: ownership checks")
+
+
+@linux_root
+def test_cli_refuses_a_systemctl_file_others_can_write_or_that_root_does_not_own(tmp_path):
+    f = tmp_path / "systemctl"
+    f.write_text("#!/bin/sh" + chr(10))
+    os.chmod(tmp_path, 0o755)
+    os.chmod(f, 0o755)
+    ok = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+    assert ok.returncode == 0 and f"NOPASSWD: {f} restart cb-sample-web.service" in ok.stdout, ok.stderr
+    os.chmod(f, 0o775)
+    bad = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+    assert bad.returncode == 2 and "not writable by group or others" in bad.stderr and bad.stdout == ""
+    os.chmod(f, 0o755)
+    os.chown(f, 1234, 0)
+    bad = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+    assert bad.returncode == 2 and "owned by root" in bad.stderr
+
+
+@linux_root
 def test_cli_takes_the_systemctl_path_too():
-    run = lambda *a: subprocess.run([sys.executable, "-m", "clockbot.drivers.sudoers", *a], capture_output=True,
-                                    text=True, cwd=Path(__file__).parents[2])
-    ok = run(str(FIXTURE), "--user", "cbops", "--systemctl", "/bin/systemctl")
-    assert ok.returncode == 0 and grant_lines(ok.stdout) == [
-        "cbops ALL=(root) NOPASSWD: /bin/systemctl restart cb-sample-web.service"]
-    bad = run(str(FIXTURE), "--user", "cbops", "--systemctl", "/usr/bin/system*")
-    assert bad.returncode == 2 and "absolute path" in bad.stderr and bad.stdout == ""
+    import shutil
+    real = shutil.which("systemctl")
+    if real is None:
+        pytest.skip("no systemctl on this host")
+    ok = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", real)
+    assert ok.returncode == 0 and grant_lines(ok.stdout) == [f"cbops ALL=(root) NOPASSWD: {real} restart cb-sample-web.service"]

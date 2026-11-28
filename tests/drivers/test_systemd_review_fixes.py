@@ -54,9 +54,9 @@ async def test_first_sight_of_a_crash_loop_leaves_starts_out_not_one():
     assert (await d.state(SVC))["running"] == 1          # the other readings are still there
 
 
-async def test_first_sight_with_no_restarts_behind_it_counts_the_start_inside_the_window():
+async def test_first_sight_with_no_restarts_behind_it_is_zero_a_start_by_hand_is_not_a_restart():
     d, _ = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 100), InactiveExitTimestamp=unix(T0 - 100))
-    assert (await d.state(SVC))["starts_10m"] == 1
+    assert (await d.state(SVC))["starts_10m"] == 0
 
 
 async def test_first_sight_with_an_old_last_start_is_zero_even_after_restarts():
@@ -100,25 +100,60 @@ async def test_a_driver_that_watched_the_loop_for_ten_minutes_gives_the_count():
         d.reply(NRestarts=str(n), ActiveEnterTimestamp=unix(clock.t - 1), InactiveExitTimestamp=unix(clock.t - 1),
                 InactiveExitTimestampMonotonic=str(1000 + i))
         got = await d.state(SVC)
-    assert got["starts_10m"] == 20                       # the starts of the last 10 minutes, one per restart
+    assert got["starts_10m"] == 21                       # the restarts of the last 10 minutes, one per NRestarts step
 
 
-async def test_one_restart_seen_as_a_bump_then_as_a_new_start_is_counted_once():
-    d, clock = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600),
-                            InactiveExitTimestampMonotonic="100")
+async def test_a_bump_counts_once_and_the_start_after_it_or_a_start_by_hand_adds_nothing():
+    d, clock = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
     assert (await d.state(SVC))["starts_10m"] == 0
     clock.t += 5
-    d.reply(NRestarts="1", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600),
-            InactiveExitTimestampMonotonic="100")        # the bump comes first
+    d.reply(NRestarts="1", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
     assert (await d.state(SVC))["starts_10m"] == 1
     clock.t += 5
-    d.reply(NRestarts="1", ActiveEnterTimestamp=unix(clock.t), InactiveExitTimestamp=unix(clock.t),
-            InactiveExitTimestampMonotonic="200")        # then the new start the bump announced
-    assert (await d.state(SVC))["starts_10m"] == 1       # not 2
+    d.reply(NRestarts="1", ActiveEnterTimestamp=unix(clock.t), InactiveExitTimestamp=unix(clock.t))   # the start it announced
+    assert (await d.state(SVC))["starts_10m"] == 1
     clock.t += 5
-    d.reply(NRestarts="1", ActiveEnterTimestamp=unix(clock.t - 5), InactiveExitTimestamp=unix(clock.t - 5),
-            InactiveExitTimestampMonotonic="300")        # a start nobody counted (a manual restart)
+    d.reply(NRestarts="1", ActiveEnterTimestamp=unix(clock.t - 1), InactiveExitTimestamp=unix(clock.t - 1))   # by hand
+    assert (await d.state(SVC))["starts_10m"] == 1
+
+
+# ---- N-M1: NRestarts goes back to 0 (systemctl stop, stop + reset-failed, remove + add) --------------------------
+async def test_a_counter_that_went_back_down_is_a_new_counter_a_deploy_into_the_start_limit_is_counted():
+    # an old crash loop left NRestarts at 8; a deploy (stop, start) reset it; the new release looped 5 times into its
+    # start limit between two readings: 5 restarts, not "no growth because 5 is not above 8"
+    d, clock = state_driver(NRestarts="8", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    assert (await d.state(SVC))["starts_10m"] == 0
+    clock.t += 10
+    d.reply(NRestarts="5", ActiveState="failed", SubState="failed", Result="exit-code",
+            ActiveEnterTimestamp=unix(clock.t - 4), InactiveExitTimestamp=unix(clock.t - 4))
+    assert (await d.state(SVC))["starts_10m"] == 5
+    for _ in range(3):                                   # and it stays 5 while nothing new happens
+        clock.t += 60
+        assert (await d.state(SVC))["starts_10m"] == 5
+
+
+async def test_a_reset_to_zero_adds_nothing_and_later_restarts_count_from_the_new_counter():
+    d, clock = state_driver(NRestarts="3", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    assert (await d.state(SVC))["starts_10m"] == 0
+    clock.t += 10
+    d.reply(NRestarts="0")                               # systemctl stop
+    assert (await d.state(SVC))["starts_10m"] == 0
+    clock.t += 10
+    d.reply(NRestarts="2")
     assert (await d.state(SVC))["starts_10m"] == 2
+
+
+async def test_a_unit_that_is_no_longer_loaded_forgets_what_the_driver_saw_of_it():
+    d, clock = state_driver(NRestarts="8", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    await d.state(SVC)
+    clock.t += 5
+    d.reply(LoadState="not-found")
+    with pytest.raises(DriverError):
+        await d.state(SVC)
+    clock.t += 5
+    d.reply(NRestarts="5", ActiveState="failed", SubState="failed", ActiveEnterTimestamp=unix(clock.t - 3),
+            InactiveExitTimestamp=unix(clock.t - 3))     # the unit is back, new and looping: first sight again
+    assert "starts_10m" not in await d.state(SVC)
 
 
 async def test_a_missing_nrestarts_inside_the_window_is_not_a_guess():
@@ -497,3 +532,19 @@ async def test_a_start_limit_hit_with_no_restart_counted_is_unknown_too():
                         ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 4),
                         InactiveExitTimestampMonotonic="900")
     assert "starts_10m" not in await d.state(SVC)
+
+
+# ---- N-L3: only a kill is swallowed -------------------------------------------------------------------------------------------------
+async def test_a_task_cancel_that_is_not_a_kill_is_passed_on_by_restart_step_one(monkeypatch):
+    monkeypatch.setattr(sd, "POLL_S", 0.05)
+    clock = FakeClock(T0)
+    gate = threading.Event()
+    fake = FakeUnit(clock, restart=lambda argv: (gate.wait(10), (0, "", ""))[1])
+    s1, _ = driver(fake.run, clock).steps("restart", UNIT, {})
+    token = CancelToken()                                   # not set: the loop is shutting down, nobody pressed kill
+    task = asyncio.ensure_future(s1.fn(token))
+    await asyncio.sleep(0.2)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 2)
+    gate.set()
