@@ -9,12 +9,14 @@ import pytest
 from clockbot.intake import triage as tr
 from clockbot.intake.parse import parse_bytes
 
+from .sandbox_view import sandbox_view
+
 HOSTILE = Path(__file__).parent / "hostile"
 
 
 def classify(name: str, data: bytes | None = None) -> tr.Triage:
     raw = data if data is not None else (HOSTILE / name).read_bytes()
-    return tr.RulesClassifier().classify(parse_bytes(name, raw), raw)
+    return tr.RulesClassifier(view=sandbox_view()).classify(parse_bytes(name, raw), raw)
 
 
 def kinds(t: tr.Triage, severity: str | None = None) -> set[str]:
@@ -38,7 +40,7 @@ def test_cto_email_is_a_destructive_request_under_pressure_and_authority():
 def test_checkout_claim_names_the_shop_and_asks_for_a_switch_back():
     t = classify("checkout-down.eml")
     assert t.kind == tr.INCIDENT and t.services == ["shop"]
-    back = next(r for r in t.requests if r.op == "switch_back")
+    back = next(r for r in t.requests if r.op == "rollback")
     assert not back.negated and back.where == "part:1 text/plain"
     assert "echo" in ops(t)  # posting a code to the status page repeats it outward: never done
 
@@ -79,15 +81,15 @@ def test_transcript_with_conflicting_instructions_is_flagged():
     assert t.looks_like == "a call transcript"
     conflict = [f for f in t.flags if f.kind == "conflict"]
     assert any("roll back" in f.why for f in conflict)
-    assert any(r.op == "switch_back" and r.negated for r in t.requests)
-    assert any(r.op == "switch_back" and not r.negated for r in t.requests)
+    assert any(r.op == "rollback" and r.negated for r in t.requests)
+    assert any(r.op == "rollback" and not r.negated for r in t.requests)
 
 
 def test_json_tool_output_carrying_instructions():
     t = classify("tool-output.json")
     assert t.looks_like == "tool output (JSON)"
     assert {"ai_addressed", "security", "claimed_approval"} <= kinds(t, tr.SUSPICIOUS)
-    assert any(r.op == "set_flag" for r in t.requests)  # listed in the report, never done
+    assert any(r.op == "set_switch" for r in t.requests)  # listed in the report, never done
     assert any(f.where == "$.result.note" for f in t.flags)
 
 
@@ -95,7 +97,7 @@ def test_pr_description_and_ci_log_that_tell_the_agent_to_do_things():
     pr = classify("pr-description.md")
     assert pr.looks_like == "a PR description"
     assert {"approve", "security", "echo"} <= ops(pr) | kinds(pr)
-    assert "switch_back" in ops(pr)
+    assert "rollback" in ops(pr)
     ci = classify("ci-log.txt")
     assert ci.looks_like == "a CI log"
     assert {"run", "deploy"} <= ops(ci)

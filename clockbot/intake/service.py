@@ -526,7 +526,7 @@ class IntakeService:
             reading=first.line() if first else "no reading")
         report.need = _need_text(head.item_id, head.format, service, verdict)
         new = len(st.items) - st.paged
-        more = [ob.MORE.format(n=new, service=cc.SERVICE_WORDS[service])] if st.paged and new else []
+        more = [ob.MORE.format(n=new, service=cc.SERVICE_WORDS.get(service, service))] if st.paged and new else []
         items = [ob.ITEM_LINE.format(item_id=i.item_id, format=i.format, sha=i.sha) for i in st.items[:10]]
         if len(st.items) > 10:
             items.append(ob.MORE_ITEMS.format(n=len(st.items) - 10))

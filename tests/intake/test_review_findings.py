@@ -179,13 +179,14 @@ async def test_f4_a_kill_closes_an_open_intake_incident(tmp_path):
 
 
 # ---- finding 5: UNKNOWN only when a key reading is missing ------------------------------------------------------
-async def test_f5_one_optional_reading_with_no_data_does_not_make_the_shop_unknown(tmp_path):
+async def test_f5_an_impact_line_with_no_data_is_unknown_never_healthy(tmp_path):
+    """The owner wrote that line as part of "the app is fine": a missing value is unknown, never fine (contract 3)."""
     clock, ops, m, s = world(tmp_path)
-    ops.metrics[("client_checkout_p95_s", None)] = float("nan")  # no checkouts in the window: normal at night
+    ops.metrics[("client_checkout_p95_s", None)] = float("nan")
     [iid] = await drop(s, "checkout-down.eml")
     r = report(s, iid)
-    assert r["check"]["verdict"] == "HEALTHY" and r["outcome"] == "claim_not_confirmed" and ops.pages == []
-    assert any(n.startswith("customer checkout p95 in seconds: no data") for n in r["not_checked"])
+    assert r["check"]["verdict"] == "UNKNOWN" and r["outcome"] == "incident_opened" and len(ops.pages) == 1
+    assert any(n.startswith("impact line client.checkout_p95_s: no data") for n in r["not_checked"])
 
 
 async def test_f5_a_key_reading_with_no_data_is_still_unknown_and_pages(tmp_path):
@@ -196,11 +197,14 @@ async def test_f5_a_key_reading_with_no_data_is_still_unknown_and_pages(tmp_path
     assert r["check"]["verdict"] == "UNKNOWN" and r["outcome"] == "incident_opened" and len(ops.pages) == 1
 
 
-def test_f5_every_service_names_its_key_readings_from_its_own_specs():
+def test_f5_every_declared_service_names_its_key_readings_from_its_own_specs():
     from clockbot.intake import claimcheck as cc
-    assert set(cc.KEY) == set(cc.SPECS)
-    for service, keys in cc.KEY.items():
-        assert keys and keys <= {s.name for s in cc.SPECS[service]}
+    from .sandbox_view import sandbox_view
+    view = sandbox_view()
+    for service in ("shop", "shop-blue", "payments", "clockbot"):
+        specs, keys = cc.specs_for(service, view, {"shop": "shop-blue"})
+        assert keys and keys <= {s.name for s in specs}, service
+    assert cc.specs_for("nothing-declared", view) == ((), frozenset())
 
 
 # ---- finding 2: parsing and triage never block the event loop; hard size and time limits -------------------------
@@ -385,16 +389,16 @@ async def test_r4_items_that_time_out_after_opening_their_incident_still_page_un
     clock, ops, m, s = world(tmp_path, red=True, item_timeout_s=0.5)
     ops.metrics[("payments_up", None)] = 0.0
     ops.probes["payments"] = False
-    ops.probes["platform"] = False
-    orig = ops.services
+    ops.probes["shop-blue"] = False
+    orig = ops.oplog
 
-    async def slow_services(*a, **k):  # the ops API is slow in the evidence step: every item runs out of time
+    async def slow_oplog(*a, **k):  # the ops API is slow in the evidence step: every item runs out of time
         await asyncio.sleep(2)
         return await orig(*a, **k)
-    ops.services = slow_services
+    ops.oplog = slow_oplog
     sent = page_times(clock, ops)
     for i, text in enumerate([b"The shop is down right now.", b"Card payments are failing right now.",
-                              b"The platform router is down right now."]):
+                              b"shop-blue is down right now."]):
         [iid] = await drop(s, f"c{i}.txt", text)
         assert report(s, iid)["outcome"] == "error"
         clock.t += 30

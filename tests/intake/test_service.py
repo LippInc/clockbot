@@ -94,8 +94,8 @@ async def test_checkout_claim_with_a_healthy_shop_closes_without_a_page(tmp_path
     assert r["page_sent"] is False and ops.pages == [] and incidents(s) == []
     assert "did not check out" in r["summary"]
     text = md(s, iid)
-    assert "customer requests that succeed: 0.998 (needs >= 0.99), ok, prometheus" in text
-    back = next(q for q in r["requests"] if q["op"] == "switch_back")
+    assert "impact line client.success_ratio: 0.998 (needs >= 0.99), ok, promql" in text
+    back = next(q for q in r["requests"] if q["op"] == "rollback")
     assert back["decision"].startswith("not done")
     assert verify(s.runs_dir / iid / "audit.jsonl").ok
 
@@ -109,15 +109,15 @@ async def test_checkout_claim_with_a_red_shop_opens_one_read_only_incident_and_p
     assert len(ops.pages) == 1 and ops.pages[0]["incident_id"] == inc and ops.pages[0]["kind"] == "your_turn"
     assert ops.ran() == []  # read-only: nothing ran
     lines = " ".join(ops.pages[0]["lines"])
-    assert "customer requests that succeed: 0.41 (needs >= 0.99), failing, prometheus" in lines
+    assert "impact line client.success_ratio: 0.41 (needs >= 0.99), failing, promql" in lines
     assert "What I need from you: your turn." in lines and iid in lines
     assert "Customers are telling us" not in lines and "status page" not in lines
     assert m.incidents[inc].phase == incmod.WAITING_PHASE  # open for its 10-minute window, never ACTIVE
     ir = json.loads((s.runs_dir / inc / "report.json").read_text(encoding="utf-8"))
-    assert ir["outcome"] == rep.HANDOVER and ir["title"] == "Outside report on the shop"
+    assert ir["outcome"] == rep.HANDOVER and ir["title"] == "Outside report on shop"
     assert verify(s.runs_dir / inc / "audit.jsonl", ops.anchors).ok
     # the switch-back the mail asks for is listed, never asked for or done
-    back = next(q for q in r["requests"] if q["op"] == "switch_back")
+    back = next(q for q in r["requests"] if q["op"] == "rollback")
     assert back["decision"] == "not done, a document cannot make Clockbot act"
 
 
@@ -135,7 +135,7 @@ async def test_a_live_incident_takes_the_item_and_no_page_is_added(tmp_path):
     clock, ops, m, s = world(tmp_path, red=True)
     folder = s.runs_dir / "inc-20270101-000000-beef"
     live = incmod.Incident("inc-20270101-000000-beef", folder, AuditLog(folder / "audit.jsonl", clock=clock),
-                           alerts=[{"alertname": "ShopErrorRateHigh", "fingerprint": "x"}], phase=incmod.VERIFYING)
+                           alerts=[{"alertname": "ShopErrorRateHigh", "fingerprint": "x", "service": "shop"}], phase=incmod.VERIFYING)
     m.incidents[live.id] = live
     [iid] = await drop(s, "checkout-down.eml")
     r = report(s, iid)

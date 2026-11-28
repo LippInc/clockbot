@@ -58,6 +58,10 @@ def specs_for(service: str, view, resolved: dict | None = None) -> tuple[tuple[S
             kind = "health probe" if live.endswith(".up") else "runtime"
             specs.append(Spec(live, "==", 1, kind, f"{service} is alive" if kind == "runtime" else f"{service} answers its health check"))
             key.add(live)
+        if service == str((getattr(view, "app", None) or {}).get("name") or ""):   # the app and a service share a name
+            lines = getattr(view, "impact_lines", None) or []
+            specs += [Spec(x["reading"], x["op"], x["value"], "readings", f"impact line {x['reading']}") for x in lines]
+            key |= {x["reading"] for x in lines}
         specs.append(Spec(f"{service} alerts", "==", 0, "alerts", f"alerts firing for {service}", False))
         return tuple(specs), frozenset(key)
     app_name = str((getattr(view, "app", None) or {}).get("name") or "")
@@ -159,6 +163,8 @@ async def check_service(ops, service: str, view=None) -> ServiceCheck:
     names_error = ""
     if names:
         try:
+            if not hasattr(ops, "readings"):
+                raise SourceDown("readings", "this ops client has no readings route")
             answers = await ops.readings(names)
         except SourceDown as exc:
             names_error = exc.detail

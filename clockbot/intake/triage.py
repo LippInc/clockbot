@@ -501,6 +501,10 @@ def _phrases(sid: str, aka=()) -> list[str]:
     return list(dict.fromkeys(p.strip().lower() for p in out if p and p.strip()))
 
 
+# A service id is one word: "shop-blue" is never also "shop". The same rule the name test uses for identifiers.
+_WORD_L, _WORD_R = r"(?<![\w-])(?:", r")(?![\w-])"
+
+
 def _alternation(words) -> str:
     return "|".join(re.escape(w) for w in sorted(set(words), key=lambda w: (-len(w), w)))
 
@@ -538,14 +542,14 @@ class RulesClassifier:
         self.known = known if known is not None else known_of(view)
         services = self.known.get("services") or {}
         declared = {p for ph in services.values() for p in ph}
-        self.ours: list[tuple[str, re.Pattern]] = [(sid, _rx(r"\b(?:" + _alternation(ph) + r")\b"))
+        self.ours: list[tuple[str, re.Pattern]] = [(sid, _rx(_WORD_L + _alternation(ph) + _WORD_R))
                                                    for sid, ph in services.items() if ph]
         name = str(self.known.get("app") or "")
         if name and name not in services:
             words = list(APP_WORDS) + ([name.lower()] if len(name) >= OUR_APP_MIN else [])
-            self.ours.append((name, _rx(r"\b(?:" + _alternation(words) + r")\b")))
+            self.ours.append((name, _rx(_WORD_L + _alternation(words) + _WORD_R)))
         mine = [w for w in CLOCKBOT_WORDS if w not in declared]
-        self.ours.append((CLOCKBOT, _rx(r"\b(?:" + _alternation(mine) + r")\b")))
+        self.ours.append((CLOCKBOT, _rx(_WORD_L + _alternation(mine) + _WORD_R)))
         self.verbs = list(VERBS)
         phrases = self.known.get("switches") or []
         if phrases:

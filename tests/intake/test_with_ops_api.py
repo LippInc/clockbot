@@ -49,7 +49,7 @@ async def test_every_fixture_on_a_red_shop_gives_one_page_the_ops_api_accepts_an
     ids = await svc.scan_once()
     assert len(ids) == len(list(HOSTILE.iterdir()))
     pages = (await http.get("http://opsapi/v1/pages")).json()["pages"]
-    assert [(p["kind"], p["title"]) for p in pages] == [("your_turn", "Outside report on the shop")]
+    assert [(p["kind"], p["title"]) for p in pages] == [("your_turn", "Outside report on shop")]
     opened = [json.loads((tmp_path / "runs" / i / "report.json").read_text(encoding="utf-8")) for i in ids]
     assert [r["page_status"] for r in opened if r["outcome"] == "incident_opened"] == ["sent"]  # not the fallback
     assert [e for e in app.state.log.entries() if e["kind"] == "job_started" and e.get("op") != "page"] == []

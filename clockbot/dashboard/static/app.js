@@ -639,6 +639,7 @@
     const root = $("health");
     const head = h("div", { class: "health-head" },
       h("h2", { class: "label", id: "health-name", text: "App" }),
+      h("p", { class: "headline", id: "headline", role: "status" }),
       h("p", { class: "health-live", id: "health-live" }),
       h("ul", { class: "flags", id: "flags", "aria-label": "Switches" }));
     const err = h("p", { class: "health-err", id: "health-err", hidden: true });
@@ -659,6 +660,16 @@
     } else err.hidden = true;
     const appName = (sum && typeof sum.app === "string" && sum.app) || S.app;
     $("health-name").textContent = appName || "App";
+    // The one line a person reads first: "All quiet" only when the server found nothing open and every reading
+    // inside its limit; otherwise it says it needs a look and lists why (the server wrote the reasons).
+    const hl = st && st.headline;
+    const line = $("headline");
+    if (hl && typeof hl.text === "string") {
+      const why = Array.isArray(hl.reasons) ? hl.reasons.slice(0, 4).map((x) => clip(x, 90)) : [];
+      line.textContent = hl.quiet ? hl.text : [hl.text, ...why].join(" · ");
+      line.className = `headline ${hl.quiet ? "quiet" : "noisy"}`;
+      line.title = Array.isArray(hl.reasons) ? hl.reasons.join(" / ") : "";
+    } else { line.textContent = ""; line.className = "headline"; line.title = ""; }
     // which member serves a service, for the services that have members (never a colour)
     const res = sum && sum.resolved && typeof sum.resolved === "object" ? sum.resolved : {};
     const served = Object.keys(res).sort().map((k) => `${k} served by ${res[k]}`).join(" · ");
