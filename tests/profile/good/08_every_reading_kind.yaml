@@ -1,0 +1,21 @@
+# Every declared reading kind (promql, probe, log_count, log_text, http_body) and every built-in reading.
+version: 1
+app: {name: readings, description: "Uses each reading kind.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: rd, service: web}, health: "http://web:8000/healthz", stateless: true, logs: docker}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+  - {reading: web.errors, op: "<", value: 1}
+readings:
+  web.errors: {promql: 'sum(rate(http_requests_total{job="web",code=~"5.."}[1m]))'}
+  web.ready: {probe: "http://web:8000/ready"}
+  web.error_lines: {log_count: "ERROR"}
+  web.last_error: {log_text: "ERROR"}
+  web.status_page: {http_body: "http://web:8000/status"}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 3/day}
+  quiet_errors: {verb: run_action, targets: [web], argv: [/usr/local/bin/quiet], when: [{reading: web.errors, op: ">", value: 5}, {reading: web.error_lines, op: ">=", value: 10, for_s: 60}], mode: watch}
+  probe_reset: {verb: run_action, targets: [web], argv: [/usr/local/bin/reset], when: [{reading: web.ready, op: "==", value: 0}, {reading: web.memory_ratio, op: ">", value: 0.9}, {reading: web.oom, op: "!=", value: 0}], mode: watch}
+  builtin_reset: {verb: run_action, targets: [web], argv: [/usr/local/bin/reset2], when: [{reading: web.running, op: "==", value: 0}, {reading: web.starts_10m, op: "<=", value: 2}, {reading: web.last_change_at, op: ">", value: 0}], mode: watch}
+page: {kind: ntfy, url_env: NTFY_URL}

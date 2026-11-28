@@ -1,0 +1,12 @@
+# One restart action over two targets: the service param is implicit (an enum of the targets, contract section 8).
+version: 1
+app: {name: duo, description: "Two services restarted through one action.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: duo, service: web}, health: "http://web:8000/healthz", stateless: true}
+  api: {platform: {kind: docker, project: duo, service: api}, health: "http://api:9000/ready", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_service: {verb: restart, targets: [web, api], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}

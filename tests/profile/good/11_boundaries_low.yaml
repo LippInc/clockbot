@@ -1,0 +1,12 @@
+# Lowest allowed values: hold_s 0, for_s 0, budget 1/h, the shortest env var name (two characters).
+version: 1
+app: {name: edge, description: "Low edge.", hold_s: 0}
+services:
+  web: {platform: {kind: docker, project: edge, service: web}, health: "http://web:8000/healthz", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 1/h}
+  quick_fix: {verb: run_action, targets: [web], argv: [/usr/local/bin/fix], when: [{reading: web.up, op: "==", value: 0, for_s: 0}], mode: watch}
+page: {kind: ntfy, url_env: NT}

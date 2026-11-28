@@ -1,0 +1,17 @@
+# Several services with depends_on; built-in alert rules switched off; one action per service.
+version: 1
+app: {name: shopfront, description: "Three tiers: web depends on api, api depends on db.", hold_s: 45}
+services:
+  web: {platform: {kind: docker, project: front, service: web}, health: "http://web:8000/healthz", depends_on: [api], stateless: true, logs: docker}
+  api: {platform: {kind: docker, project: front, service: api}, health: "http://api:9000/ready", depends_on: [db], stateless: true}
+  db: {platform: {kind: docker, project: front, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+  - {reading: api.up, op: "==", value: 1}
+  - {reading: db.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: off}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+  restart_api: {verb: restart, targets: [api], mode: watch, budget: 3/h}
+  restart_db: {verb: restart, targets: [db], mode: watch, budget: 1/day}
+page: {kind: ntfy, url_env: NTFY_URL}

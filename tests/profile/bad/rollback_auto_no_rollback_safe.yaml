@@ -1,0 +1,14 @@
+# expect: actions.rollback_api.mode | rollback_safe
+version: 1
+app: {name: notes, description: "A small notes app.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", depends_on: [db], stateless: true}
+  db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
+  api: {platform: {kind: k8s, namespace: notes, deployment: api}, health: "http://api:9000/ready", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+  rollback_api: {verb: rollback, targets: [api], mode: auto, budget: 1/h}  # <-- bad
+page: {kind: ntfy, url_env: NTFY_URL}

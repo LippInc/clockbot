@@ -1,0 +1,13 @@
+# Systemd units on one host.
+version: 1
+app: {name: hostapp, description: "An app run as two systemd units.", hold_s: 20}
+services:
+  api: {platform: {kind: systemd, unit: hostapp-api.service}, health: "http://127.0.0.1:8080/healthz", depends_on: [queue], stateless: true}
+  queue: {platform: {kind: systemd, unit: hostapp-queue.service}, health: "tcp://127.0.0.1:6379", stateful: true}
+impact:
+  - {reading: api.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_api: {verb: restart, targets: [api], mode: watch, budget: 2/h}
+  restart_queue: {verb: restart, targets: [queue], mode: watch, budget: 1/h}
+page: {kind: ntfy, url_env: NTFY_URL}
