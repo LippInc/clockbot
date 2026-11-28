@@ -18,8 +18,14 @@ What counts, and how:
   captured modules is opsapi.config.Settings.from_env, a classmethod capture never calls, whose
   key and token fields default to "" and live on a class, not a captured name.
 
+Part 7 status: kept for the record, no longer a gate. sandbox_today.json is frozen at its last capture
+(sha256 pinned in tests/golden/frozen.py and tests/golden/test_golden.py); no lane re-captures it, and
+`--check` is not run by any test (part 7 changes these modules on purpose, so a stale answer is expected).
+Do not run the write form: it would overwrite the frozen record and the sha pin would go red. Parity tests
+read the record through tests.golden.frozen.
+
 Usage:
-  python tests/golden/capture.py            # write tests/golden/sandbox_today.json
+  python tests/golden/capture.py            # write tests/golden/sandbox_today.json (frozen: do not)
   python tests/golden/capture.py --check    # exit 0 when current, exit 1 naming the changed keys when stale
 """
 from __future__ import annotations
