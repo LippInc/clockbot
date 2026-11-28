@@ -1222,8 +1222,9 @@ CPU_TARGET = 0.25
 # A parse too quick to reach CPU_TARGET within this many parses reads as noise and cannot hang: it
 # counts as linear.
 REPEATS_MAX = 5000
-# A hang guard only, on the wall clock; no parse here comes near it on any machine.
-HANG_SECONDS = 30.0
+# A hang guard only, on the wall clock; no parse here comes near it on any machine. 30 s was too near on a
+# Windows laptop under 21 busy processes (deep.html took 40 s of wall time for CPU it spends in about a tenth of that).
+HANG_SECONDS = 120.0
 
 
 def cpu_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc, bool]:
