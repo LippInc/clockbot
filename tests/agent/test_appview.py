@@ -136,3 +136,38 @@ async def test_every_reading_line_of_a_trusted_item_names_its_reading_as_its_own
     assert notes and all(ln["reading"] is None for ln in notes)  # the idle member's note reads nothing
     # and the audit copy of each item keeps the same lines
     assert all(e.as_audit()["data"]["lines"] == e.data["lines"] for e in items)
+
+
+# ---- check_readings takes an offered key (lead ruling 2) --------------------------------------------------------------
+def test_check_readings_of_a_one_target_action_takes_its_bare_id():
+    v = AppView(view_dict("sandbox"))
+    assert v.check_readings("flag_degraded_on") == ["shop.flag_degraded_mode_on", "payments.probe_1s"]
+
+
+def test_check_readings_of_a_multi_target_key_fills_its_own_target_only():
+    v = AppView(view_dict("sandbox"))
+    assert v.check_readings("restart_service:shop-green") == ["shop-green.memory_high"]
+    assert v.check_readings("restart_service:shop-blue") == ["shop-blue.memory_high"]
+
+
+def test_known_bad_the_bare_id_of_a_multi_target_action_is_no_key_and_names_its_keys():
+    v = AppView(view_dict("sandbox"))
+    with pytest.raises(ValueError) as e:
+        v.check_readings("restart_service")
+    assert "restart_service:shop-blue" in str(e.value) and "restart_service:shop-green" in str(e.value)
+
+
+def test_known_bad_a_key_the_view_does_not_offer_is_refused():
+    v = AppView(view_dict("sandbox"))
+    for key in ("restart_service:db", "flag_log_level_debug", "drop_db"):
+        with pytest.raises(ValueError):
+            v.check_readings(key)
+
+
+# ---- what lane B reads off the view, under these names (lead ruling 3) ---------------------------------------------------
+def test_the_attributes_lane_b_reads_are_there():
+    d = view_dict("sandbox")
+    v = AppView(d)
+    assert (v.sha256, v.app, v.services, v.actions, v.readings, v.runbooks, v.runbook_fallback, v.impact_lines,
+            v.verb_order) == (d["sha256"], d["app"], d["services"], d["actions"], d["readings"], d["runbooks"],
+                              d["runbook_fallback"], d["impact"], d["verb_order"])

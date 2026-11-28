@@ -79,7 +79,10 @@ def cause_for(alertnames: list[str], fix_keys: list[str], outcome: str, impact_s
         a = (view.actions.get(aid) if view is not None else None) or {}
         if not a:
             continue
-        reads = view.check_readings(key)
+        try:
+            reads = view.check_readings(key)
+        except ViewError:  # a key the view does not offer (any more): its verb still speaks, its readings do not
+            reads = []
         deps = [view.reading_service(r) for r in reads
                 if any(view.reading_service(r) in view.depends_on(s) for s in view.services)]
         if a.get("cause") in FAULT_CLASSES:

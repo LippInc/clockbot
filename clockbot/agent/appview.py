@@ -297,20 +297,21 @@ class AppView:
     def _fill(reading: str, target: str | None) -> str:
         return reading.replace(TEMPLATE, target) if target and TEMPLATE in reading else reading
 
-    def check_readings(self, action_or_key: str) -> list[str]:
-        """The readings the action's own `when` and `already` lines read. A key with a target fills `{service}` with
-        it; a bare multi-target action id gives the reading of every target."""
-        aid, _, target = action_or_key.partition(":")
-        a = self.actions.get(aid)
-        if a is None:
-            return []
+    def check_readings(self, key: str) -> list[str]:
+        """The readings an offered fix's own `when` and `already` lines read, `{service}` filled with its target. It
+        takes an offered key (`<action id>`, or `<action id>:<target>` for an action with two or more targets); the
+        bare id of an action with two or more targets is no key, and raises ViewError naming its keys."""
+        if key not in self._offered:
+            aid = str(key).partition(":")[0]
+            keys = [k for k in self._offered if k.startswith(aid + ":")]
+            if keys and aid == key:
+                raise ViewError(f"{key!r} has {len(keys)} targets, so it is no key: name one of {', '.join(keys)}")
+            raise ViewError(f"{key!r} is not a fix this app offers")
+        aid, params = self.parse_key(key)
+        a = self.actions[aid]
+        target = self.target_of(aid, params)
         lines = list(a.get("when") or []) + ([a["already"]] if a.get("already") else [])
-        targets = [target] if target else list(a["targets"])
-        out: list[str] = []
-        for c in lines:
-            r = c["reading"]
-            out += [self._fill(r, t) for t in targets] if TEMPLATE in r else [r]
-        return list(dict.fromkeys(out))
+        return list(dict.fromkeys(self._fill(c["reading"], target) for c in lines))
 
     # ---- runbooks ---------------------------------------------------------------------------------------------
     def runbook_entries(self, alert: str, service: str | None, phase: str | None = None) -> list[tuple[str, str]]:
