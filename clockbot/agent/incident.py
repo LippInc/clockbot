@@ -30,8 +30,10 @@ from .model import CapHit, ModelGateway, ModelUnavailable
 from .opsclient import OpsClient, SourceDown
 
 ACTIVE, VERIFYING, HOLDING_PHASE, WAITING_PHASE, CLOSED = "active", "verifying", "holding", "waiting", "closed"
-# Only an ACTIVE incident (collect, decide, act) takes new alerts. One that fires later, while a fix is being
-# verified or held, opens its own incident, so no alert is ever attached where nothing will read it.
+# An ACTIVE incident (collect, decide, act) takes new alerts. So does one that is VERIFYING its fix, and only until
+# the verify result is in: what joined then is read at the close (handed over with the rest, or passed on to a new
+# incident of its own when the fix verified and the alert still fires). One that fires later, while a fix is held or
+# waits for an answer, opens its own incident, so no alert is ever attached where nothing will read it.
 MAX_FIXES = 3
 
 # CLOCKBOT_MODE. RULES is the product's $0 mode. The others are evaluation instruments, never product modes:
@@ -189,6 +191,8 @@ class Incident:
     paged_kind: str | None = None    # the kind of the last page it sent
     paged_at: float | None = None    # when that page was accepted (a WAITING incident has no closed_at yet)
     asked: bool = False              # it filed (or tried to file) an approval request: an op was tried
+    verify_open: bool = False        # VERIFYING and the verify result is not in yet: a new alert may still join
+    verify_joined: list[dict] = field(default_factory=list)  # the alerts that joined while the fix was verified
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -247,6 +251,10 @@ class Manager:
     def active_incident(self) -> Incident | None:
         return next((i for i in self.incidents.values() if i.phase == ACTIVE), None)
 
+    def verifying_incident(self) -> Incident | None:
+        """An incident whose fix is being verified and whose verify result is not in yet."""
+        return next((i for i in self.incidents.values() if i.phase == VERIFYING and i.verify_open), None)
+
     def on_alerts(self, alerts: list[dict]) -> list[str]:
         """Called with the alerts whose state changed. Synchronous on purpose: no await between looking for
         the open incident and registering a new one, so two webhooks can never open two incidents."""
@@ -281,6 +289,14 @@ class Manager:
             if inc:
                 inc.alerts.append(dict(a))
                 inc.audit.append("alert_attached", alerts=[_alert_view(a)])
+                touched.append(inc.id)
+                continue
+            inc = self.verifying_incident()
+            if inc:
+                mine = dict(a)
+                inc.alerts.append(mine)
+                inc.verify_joined.append(mine)  # the same dict: its status follows the alert
+                inc.audit.append("alert_attached", alerts=[_alert_view(a)], phase=VERIFYING)
                 touched.append(inc.id)
                 continue
             inc = self._open([dict(a)])
@@ -1055,6 +1071,7 @@ class Manager:
 
     async def _verify_and_close(self, inc: Incident, alertnames: list[str]) -> None:
         inc.phase, inc.step = VERIFYING, "verify"
+        inc.verify_open = True
         books = [self.runbooks[n] for n in alertnames if n in self.runbooks]
         rb = books[0]
         checks: dict[str, dict] = {}
@@ -1067,6 +1084,9 @@ class Manager:
         v = await verifier.verify(self.ops, merged, self.clock, self.sleep, self.limits.verify_poll_s,
                                   self.limits.verify_max_s, self.limits.hold_s)
         inc.audit.append("verify_result", **v.as_dict())
+        inc.verify_open = False  # from here no alert joins: what joined is settled below, in one synchronous step
+        if v.status == verifier.RECOVERED:
+            self._pass_on_joined(inc)
         if v.status != verifier.RECOVERED:
             # A fix that did not verify ends in a hand-over with fresh evidence; it is never retried.
             inc.step = "fresh evidence"
@@ -1086,6 +1106,22 @@ class Manager:
             return
         await self._finish(inc, rep.HOLDING, "degraded mode is on while the dependency is out", close=False)
         await self._hold(inc)
+
+    def _pass_on_joined(self, inc: Incident) -> None:
+        """The fix verified. An alert that joined while it was verified and is still firing is a fault the fix may
+        not cover: it goes to an incident of its own, the way a fresh alert would (no wait, no poll: its status is the
+        one on_alerts keeps). One that resolved meanwhile is not passed on. Nothing awaits in here, so no alert can
+        join between the check and the pass-on."""
+        for mine in list(inc.verify_joined):
+            if mine.get("status") == "resolved":
+                continue
+            inc.alerts.remove(mine)  # it belongs to the new incident now (a later resolve or refire finds that one)
+            [new] = self.on_alerts([mine]) or [None]
+            if new is None:
+                inc.alerts.append(mine)
+                continue
+            inc.audit.append("alert_passed_on", alertname=mine.get("alertname"), fingerprint=mine.get("fingerprint"),
+                             incident=new, why="still firing after this incident's fix verified")
 
     async def _live_diagnosis(self, inc: Incident, rb: Any, why: str) -> None:
         """LIVE, after a fix that did not verify: fresh evidence into the model's bundle (new ids, so its

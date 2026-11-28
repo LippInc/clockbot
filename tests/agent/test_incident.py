@@ -296,7 +296,9 @@ async def test_restart_hands_over_incidents_a_crash_left_open(tmp_path):
 
 
 # ---- review findings (each test fails on the code before its fix) -------------------------------------
-async def test_an_alert_that_fires_during_verify_opens_its_own_incident(tmp_path):
+async def test_an_alert_that_fires_during_verify_joins_that_incident_and_is_passed_on_if_still_firing(tmp_path):
+    # Was: it opened its own incident at once. Now it joins the verifying incident (tests/agent/test_verify_join.py
+    # has the whole contract); the fix verifies and the alert still fires, so it goes to a new incident then.
     clock, ops, m = setup(tmp_path)
     ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
     [first] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
@@ -306,9 +308,12 @@ async def test_an_alert_that_fires_during_verify_opens_its_own_incident(tmp_path
             break
     assert m.incidents[first].phase == incmod.VERIFYING
     [second] = m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
-    assert second != first
+    assert second == first
     await finish(m)
-    assert [e["data"]["outcome"] for e in events(m, second) if e["type"] == "outcome"]
+    await finish(m)
+    [third] = [i for i in m.incidents if i != first]
+    assert [e["data"]["incident"] for e in events(m, first) if e["type"] == "alert_passed_on"] == [third]
+    assert [e["data"]["outcome"] for e in events(m, third) if e["type"] == "outcome"]
 
 
 async def test_a_refired_alert_counts_as_firing_again(tmp_path):
