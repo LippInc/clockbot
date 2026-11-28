@@ -982,7 +982,9 @@ def _stylesheet_rules(css: str) -> tuple[list[tuple[str | None, str, tuple]], bo
 def _hides(decls: list) -> bool:
     """True when the declarations hide an element on a white page."""
     style = _cascade(decls)
-    return bool(_own_reasons(style, {}, None, _font_size(16.0, style.get("font-size"))))
+    own_bg = _own_background(decls)
+    return bool(_own_reasons(style, {}, _norm_color(own_bg) if own_bg else None,
+                             _font_size(16.0, style.get("font-size"))))
 
 
 def _leading_number(value: str):

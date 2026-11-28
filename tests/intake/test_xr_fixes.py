@@ -160,3 +160,13 @@ def test_an_out_of_range_alpha_is_clamped_like_a_browser_clamps_it():
     doc = parse_bytes("a-ok.html", b'<p style="color:rgba(0,0,0,5)">shown</p>')
     segs = [s for s in doc.segments if s.text == "shown"]
     assert segs and not segs[0].hidden
+
+
+# ---- F11: a complex-selector rule's own background was ignored in the hide check --------------
+
+def test_a_complex_selector_rule_is_judged_with_its_own_background():
+    from clockbot.intake.parse import parse_bytes
+    doc = parse_bytes("s.html", b'<style>div > p {color:#123456;background:#123456}</style><div><p>x</p></div>')
+    assert any("stylesheet rule for 'div > p' may hide text and is not applied" in w for w in doc.warnings)
+    doc = parse_bytes("s-ok.html", b'<style>div > p {color:#fff;background:#000}</style><div><p>x</p></div>')
+    assert not any("may hide text and is not applied" in w for w in doc.warnings)
