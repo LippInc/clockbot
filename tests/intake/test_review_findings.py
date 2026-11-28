@@ -376,16 +376,19 @@ def quiet_files(s, count: int, body: bytes = QUIET_BODY) -> None:
 
 
 # How long one scan may leave the loop unserved. The fault this guard exists for, intake reading back on
-# the event loop, left the loop unserved for about 0.6 to 0.9 s on every one of these 40 files, twice
-# measured: 0.56 to 0.72 s in the round 1 review, 0.69 to 0.86 s in round 2, each against a clean largest
-# gap of 0.05 to 0.07 s. The bound counts the gaps of STALL_S or more and allows two: one or two late
-# wakeups are a loaded machine's scheduler, three are a loop being blocked over and over. Of the review's
-# two forms this is the count, not the second-largest gap: a second-largest bound lets a third long stall
-# through, and fails as soon as two hiccup. What it gives up is a single stall, however long; where one
-# file is read, the long-stall guard catches that, and the thread guard below catches any read on the
-# loop at all, however short.
+# the event loop, left the loop unserved for about 0.6 to 0.9 s on every one of these 40 files, three times
+# measured: 0.56 to 0.72 s in the round 1 review, 0.69 to 0.86 s in round 2, and 40 of 40 files stalled
+# for 0.3 s or more in the third (worst gap 0.80 s), each against a clean largest gap of 0.05 to 0.07 s.
+# The bound counts the gaps of STALL_S or more and allows STALLS_ALLOWED, a quarter of the files: under 21
+# busy processes the clean scan was seen with 4 such gaps (0.52, 0.37, 0.34, 0.34 s), which are the
+# scheduler's late wakeups, while the fault makes every file stall, so it sits at 40 against the bound of
+# 10. (The first bound here was 2, and failed one of three loaded runs.) Of the review's two forms this is
+# the count, not the second-largest gap: a second-largest bound lets a third long stall through, and fails
+# as soon as two hiccup. What it gives up is a single stall, however long; where one file is read, the
+# long-stall guard catches that, and the thread guard below catches any read on the loop at all, however
+# short.
 STALL_S = 0.3
-STALLS_ALLOWED = 2
+STALLS_ALLOWED = 10
 
 
 def stalls(gaps: list[float]) -> int:
@@ -411,7 +414,7 @@ async def test_f2_many_quiet_files_in_one_scan_never_stall_the_loop(tmp_path):
 
 async def test_known_bad_reads_that_stall_the_loop_again_and_again_fail_the_quiet_files_guard(tmp_path, monkeypatch):
     clock, ops, m, s = world(tmp_path)
-    quiet_files(s, 12)
+    quiet_files(s, 16)
     real_read, real_to_thread = svcmod.IntakeService._read, asyncio.to_thread
 
     def slow(self, path, st):  # a read that takes a third of a second, as a slow disk gives
@@ -425,8 +428,8 @@ async def test_known_bad_reads_that_stall_the_loop_again_and_again_fail_the_quie
     monkeypatch.setattr(svcmod.IntakeService, "_read", slow)
     monkeypatch.setattr(svcmod.asyncio, "to_thread", reads_on_the_loop)
     got, gaps = await scan_with_ticker(s)
-    # Every file stalled the loop once (a loaded machine may add a late wakeup of its own, so not exactly 12).
-    assert len(got) == 12 and stalls(gaps) >= 12, sorted(gaps, reverse=True)[:4]
+    # Every file stalled the loop once (a loaded machine may add a late wakeup of its own, so not exactly 16).
+    assert len(got) == 16 and stalls(gaps) >= 16, sorted(gaps, reverse=True)[:4]
     with pytest.raises(AssertionError, match="left unserved") as caught:
         assert_the_loop_kept_serving(gaps)
     print(f"the quiet files guard failed on the plant: {caught.value}")
