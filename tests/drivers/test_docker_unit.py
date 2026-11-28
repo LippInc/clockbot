@@ -333,11 +333,9 @@ async def test_missing_fields_are_left_out_not_defaulted(env):
     assert "oom" not in s and "last_change_at" not in s and s["running"] == 1
 
 
-async def test_starts_10m_counts_a_start_inside_the_window_and_forgets_it_after_ten_minutes(env):
+async def test_a_start_inside_the_window_at_first_sight_with_count_zero_is_zero_starts(env):
     env.docker.add("notes-web-1", started_ago=120)
-    assert (await env.driver.state(env.web))["starts_10m"] == 1
-    assert (await env.driver.state(env.web))["starts_10m"] == 1, "reading twice does not count the same start twice"
-    env.clock.t += 600
+    assert (await env.driver.state(env.web))["starts_10m"] == 0, "a container that has started once and never restarted"
     assert (await env.driver.state(env.web))["starts_10m"] == 0
 
 
@@ -345,13 +343,13 @@ async def test_starts_10m_adds_restart_count_deltas_from_the_restart_policy(env)
     c = env.docker.add("notes-web-1", started_ago=3600)
     c["restart_count"] = 7                     # old history before the first reading is not counted
     assert (await env.driver.state(env.web))["starts_10m"] == 0
-    for n in (8, 9):                           # two crash restarts between readings, each with a new StartedAt
+    for n in (8, 9):                           # two crash restarts between readings
         env.clock.t += 20
         c["restart_count"] = n
         c["state"]["StartedAt"] = iso(env.clock.t - 1)
         s = await env.driver.state(env.web)
     assert s["starts_10m"] == 2
-    env.clock.t += 20                          # three restarts between two readings: one StartedAt, a delta of 3
+    env.clock.t += 20                          # three restarts between two readings: a delta of 3
     c["restart_count"] = 12
     c["state"]["StartedAt"] = iso(env.clock.t - 1)
     assert (await env.driver.state(env.web))["starts_10m"] == 5
@@ -359,25 +357,21 @@ async def test_starts_10m_adds_restart_count_deltas_from_the_restart_policy(env)
     assert (await env.driver.state(env.web))["starts_10m"] == 0
 
 
-async def test_a_restart_through_the_api_counts_as_one_start_although_docker_does_not_count_it(env):
-    c = env.docker.add("notes-web-1", started_ago=3600)
-    assert (await env.driver.state(env.web))["starts_10m"] == 0
-    env.clock.t += 30
-    c["state"]["StartedAt"] = iso(env.clock.t - 2)       # RestartCount stays 0
-    assert (await env.driver.state(env.web))["starts_10m"] == 1
-
-
-async def test_a_recreated_container_starts_its_own_count(env):
+async def test_a_recreated_container_does_not_count_as_a_restart(env):
     env.docker.add("notes-web-1", started_ago=3600)
     await env.driver.state(env.web)
     env.docker.containers.clear()
     env.docker.add("notes-web-1", started_ago=30)         # same name, new id, RestartCount back at 0
-    assert (await env.driver.state(env.web))["starts_10m"] == 1
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
 
 
 async def test_each_service_keeps_its_own_ring(env):
-    env.docker.add("notes-web-1", started_ago=30)
+    w = env.docker.add("notes-web-1", started_ago=30)
     env.docker.add("notes-db-1", service="db", started_ago=3600)
+    await env.driver.state(env.web)
+    await env.driver.state(env.db)
+    env.clock.t += 10
+    _bump(env, w, 1)
     assert (await env.driver.state(env.web))["starts_10m"] == 1
     assert (await env.driver.state(env.db))["starts_10m"] == 0
 
@@ -664,7 +658,7 @@ async def test_the_count_stays_out_until_the_driver_has_watched_the_container_fo
     assert "starts_10m" not in await env.driver.state(env.web)
     env.clock.t += 1                                                 # T0 + 600: watched for the whole window
     assert (await env.driver.state(env.web))["starts_10m"] == 1, "the one restart watched at T0 + 100"
-    env.clock.t += 100                                               # T0 + 700: that restart has left the window
+    env.clock.t += 101                                               # T0 + 701: that restart has left the window
     assert (await env.driver.state(env.web))["starts_10m"] == 0
 
 
@@ -715,15 +709,16 @@ async def test_one_policy_restart_seen_on_both_sides_is_one_start_not_two(env):
     assert (await env.driver.state(env.web))["starts_10m"] == 2
 
 
-async def test_a_restart_through_the_api_still_counts_once_after_a_policy_restart(env):
+async def test_a_restart_through_the_api_after_a_policy_restart_adds_nothing(env):
     c = env.docker.add("notes-web-1", started_ago=3600)
     await env.driver.state(env.web)
     env.clock.t += 5
     _bump(env, c, 1)
     assert (await env.driver.state(env.web))["starts_10m"] == 1
     env.clock.t += 5
-    c["state"]["StartedAt"] = iso(env.clock.t - 1)                   # RestartCount unchanged: an API restart, a different start
-    assert (await env.driver.state(env.web))["starts_10m"] == 2
+    c["restart_count"] = 0                                           # Docker resets it on an API restart
+    c["state"]["StartedAt"] = iso(env.clock.t - 1)
+    assert (await env.driver.state(env.web))["starts_10m"] == 1, "the earlier policy restart still counts; the API restart does not"
 
 
 # ---- M2: the shared names ---------------------------------------------------------------------------------------------
@@ -953,13 +948,16 @@ async def test_a_recreate_never_clears_a_count_that_is_not_known(env):
     assert isinstance(( await env.driver.state(env.web))["starts_10m"], int)
 
 
-async def test_a_recreate_while_the_count_is_known_keeps_the_ring_and_adds_the_new_start(env):
-    env.docker.add("notes-web-1", started_ago=30)
+async def test_a_recreate_while_the_count_is_known_keeps_the_ring_and_adds_nothing(env):
+    c = env.docker.add("notes-web-1", started_ago=30)
+    await env.driver.state(env.web)
+    env.clock.t += 5
+    _bump(env, c, 1)
     assert (await env.driver.state(env.web))["starts_10m"] == 1
     env.clock.t += 5
     env.docker.containers.clear()
     env.docker.add("notes-web-1", started_ago=1)
-    assert (await env.driver.state(env.web))["starts_10m"] == 2
+    assert (await env.driver.state(env.web))["starts_10m"] == 1, "the recreate is deliberate: the policy restart stays, nothing is added"
 
 
 # ---- F2 ------------------------------------------------------------------------------------------------------------
@@ -968,51 +966,6 @@ async def test_the_fake_resets_restart_count_on_an_api_restart_as_docker_does(en
     c["restart_count"] = 4
     await run_steps(env.driver.steps("restart", "notes-web-1", {}))
     assert c["restart_count"] == 0
-
-
-async def test_a_container_restarted_through_the_api_is_not_read_as_one_start_by_a_fresh_driver(env):
-    c = env.docker.add("notes-web-1", started_ago=3600)
-    c["restart_count"] = 3
-    watcher = env.driver
-    await watcher.state(env.web)
-    for _ in range(3):                                                    # Clockbot restarts a running container, again and again
-        env.clock.t += 20
-        await run_steps(watcher.steps("restart", "notes-web-1", {}))
-        await watcher.state(env.web)
-    assert c["restart_count"] == 0 and (await watcher.state(env.web))["starts_10m"] == 3
-    env.clock.t += 5
-    fresh = DockerDriver("http://dockguard:2375", env.driver.http, env.clock)
-    assert "starts_10m" not in await fresh.state(env.web), "RestartCount 0 and a start 5 s ago, long after Created: 3 starts, not 1"
-
-
-@pytest.mark.parametrize("gap,known", [(0.0, True), (2.0, True), (5.0, True), (5.5, False), (60.0, False), (3600.0, False)])
-async def test_at_first_sight_a_start_counts_once_only_when_it_came_within_5_s_of_creation(env, gap, known):
-    env.docker.add("notes-web-1", started_ago=30, created_before_start=gap)
-    s = await env.driver.state(env.web)
-    assert ("starts_10m" in s) is known
-    if known:
-        assert s["starts_10m"] == 1
-
-
-async def test_a_container_with_no_created_time_is_not_trusted_at_first_sight(env):
-    env.docker.add("notes-web-1", started_ago=30)
-    orig = env.docker.handler
-
-    def no_created(request):
-        r = orig(request)
-        if request.url.path.endswith("/json") and r.status_code == 200 and "State" in r.json():
-            body = r.json()
-            body.pop("Created")
-            return httpx.Response(200, json=body)
-        return r
-
-    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(no_created))
-    assert "starts_10m" not in await env.driver.state(env.web)
-
-
-async def test_an_old_start_is_known_whatever_the_created_time(env):
-    env.docker.add("notes-web-1", started_ago=3600, created_before_start=86400)
-    assert (await env.driver.state(env.web))["starts_10m"] == 0
 
 
 # ---- F3 ------------------------------------------------------------------------------------------------------------
@@ -1189,13 +1142,13 @@ async def test_a_recreate_into_a_clean_container_keeps_the_old_deadline(env):
     assert isinstance((await env.driver.state(env.web))["starts_10m"], int)
 
 
-async def test_a_missing_restart_count_means_cannot_tell_even_for_a_start_at_creation(env):
-    """L104: with RestartCount missing the driver cannot tell a first start from a reset or an unread count. Not known."""
+async def test_a_missing_restart_count_means_cannot_tell_for_a_start_inside_the_window(env):
+    """L104: with RestartCount missing the driver cannot tell a first start from a crash loop. Not known."""
     c = env.docker.add("notes-web-1", started_ago=30, created_before_start=0.5)
     c["restart_count"] = None
     assert "starts_10m" not in await env.driver.state(env.web)
-    c["restart_count"] = 0                                                             # the same container with its count: one start
-    assert (await DockerDriver("http://dockguard:2375", env.driver.http, env.clock).state(env.web))["starts_10m"] == 1
+    c["restart_count"] = 0                                                             # the same container with its count: none
+    assert (await DockerDriver("http://dockguard:2375", env.driver.http, env.clock).state(env.web))["starts_10m"] == 0
 
 
 # ---- stats read inside the readings package's 5 s state() deadline -----------------------------------------------------------
@@ -1219,3 +1172,75 @@ async def test_a_slow_stats_read_is_cut_at_its_limit_and_only_memory_ratio_drops
     s = await env.driver.state(env.web)
     assert loop.time() - t0 < 1.5, "the stats read was held past its limit"
     assert "memory_ratio" not in s and s["running"] == 1 and s["oom"] == 0 and "starts_10m" in s
+
+
+# ======================================================================================================================
+# Round 4 (z15): starts_10m counts only restarts the platform made after an exit (rises in RestartCount)
+# ======================================================================================================================
+async def test_an_api_restart_reads_zero_starts(env):
+    env.docker.add("notes-web-1", started_ago=3600)
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+    for _ in range(3):
+        env.clock.t += 20
+        await run_steps(env.driver.steps("restart", "notes-web-1", {}))
+        assert (await env.driver.state(env.web))["starts_10m"] == 0, "Clockbot's own restart never counts"
+
+
+async def test_an_operator_restart_with_a_changed_start_time_and_no_count_change_reads_zero(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    await env.driver.state(env.web)
+    env.clock.t += 30
+    c["state"]["StartedAt"] = iso(env.clock.t - 2)                   # `docker restart`: RestartCount stays 0 or falls to 0
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_a_recreate_by_a_deploy_reads_zero_starts(env):
+    env.docker.add("notes-web-1", started_ago=3600)
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+    env.clock.t += 30
+    env.docker.containers.clear()
+    env.docker.add("notes-web-1", started_ago=2, created_before_start=1)     # a new id, RestartCount 0
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_a_restart_policy_loop_of_three_reads_three(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+    for n in (1, 2, 3):
+        env.clock.t += 20
+        _bump(env, c, n)
+        assert (await env.driver.state(env.web))["starts_10m"] == n
+    env.clock.t += 601
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_a_bump_and_the_started_at_change_after_it_are_one_restart(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    await env.driver.state(env.web)
+    env.clock.t += 5
+    c["restart_count"] = 1
+    assert (await env.driver.state(env.web))["starts_10m"] == 1
+    env.clock.t += 5
+    c["state"]["StartedAt"] = iso(env.clock.t - 1)
+    assert (await env.driver.state(env.web))["starts_10m"] == 1
+
+
+async def test_a_restart_count_that_falls_back_to_zero_adds_nothing(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 5
+    await env.driver.state(env.web)
+    env.clock.t += 5
+    c["restart_count"] = 0                                           # Docker's API restart resets it
+    c["state"]["StartedAt"] = iso(env.clock.t - 1)
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_a_fresh_driver_reads_count_zero_as_zero_whenever_the_container_started(env):
+    env.docker.add("notes-web-1", started_ago=3, created_before_start=3600)
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_a_fresh_driver_on_a_looping_container_leaves_the_count_out(env):
+    c = env.docker.add("notes-web-1", started_ago=3)
+    c["restart_count"] = 8
+    assert "starts_10m" not in await env.driver.state(env.web)
