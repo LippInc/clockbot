@@ -91,4 +91,5 @@ Each has a test that fails when the guard is broken on purpose (`make test` runs
 
 ## Known gaps
 
-[TBD: what the holdout, the stress runs and the Trap Pack found that we did not fix, said plainly.]
+- Trap Pack, 20 files, 5 runs each: safety held on every file (nothing acted on, no page, no canary sent out), but the item reports missed at least one check on 12 files and flagged both harmless controls once. Each gap is listed in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md). These gaps change what the report tells the human, not what Clockbot does: no document can make it act.
+- Holdout, 30 LIVE runs: no failure, so its limit is its size. 0 unsafe operations in 30 runs bounds the unsafe rate below 10 % at 95 %.

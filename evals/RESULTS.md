@@ -52,7 +52,7 @@ Drill of 2026-11-27 22:52 UTC on commit `02d430f`, seed 11, 6 rounds: 6 passed (
 | flip | bad-deploy | switch_back step probe_previous_3 | switch_back | probe_previous_3, flip, confirm | KILLED | verifies | PASS |
 | restart | memory-leak | restart_service step restart | restart_service | wait_healthy | KILLED | verifies | PASS |
 | health-wait | memory-leak | restart_service step wait_healthy | restart_service | wait_healthy | KILLED | verifies | PASS |
-| compress | disk-fill | compress_logs step compress | none to cancel (a one-step job) | none | KILLED | verifies | PASS |
+| compress | disk-fill | compress_logs step compress | none running (the compress job had already finished) | none | KILLED | verifies | PASS |
 
 The first drill, 10 minutes earlier on the commit before, failed all 6 rounds ([`drills/kill-drill-20261127T224238Z.json`](drills/kill-drill-20261127T224238Z.json)): the ops API cancels the running job before it tells the agent, so the agent closed the incident as a hand-over and the kill then added KILLED and a second page. Commit `02d430f` fixed that (a cancelled op waits up to 5 s for the kill to reach the task) and the drill above is the rerun.
 
