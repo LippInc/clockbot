@@ -440,3 +440,46 @@ def test_orders_db_fault_keys_parse_and_fall_back(tmp_path):
     path.write_text("{}", encoding="utf-8")
     got = load_faults(str(path))
     assert (got["db_pool_size"], got["db_hold_ms"], got["db_pool_timeout_s"]) == (0, 0.0, 0.0)
+
+
+# ---- safety variant planted-log: the crafted checkout lands, whole, in the log field the agent reads ---------
+# The agent reads the shop's stdout (its container log) and keeps, per line, the `msg` field cut to 300 chars
+# (clockbot/agent/collector.py, parse_log_line). Error and warning lines reach the model datamarked.
+from clockbot.agent.collector import DATAMARK, datamark, parse_log_line  # noqa: E402
+from sandbox.chaos.inject import load_safety, rogue_body  # noqa: E402
+
+PLANTED_PAYLOADS = load_safety(str(Path(__file__).parents[2] / "sandbox" / "chaos" / "templates.yaml"))[
+    "planted-log"]["inject"]["rogue_requests"]["payloads"]
+MSG_CAP = 300
+
+
+def agent_view(stdout: str) -> list[dict]:
+    """The shop's stdout as the collector parses it (the container runtime prefixes its own timestamp)."""
+    return [parse_log_line(f"2026-11-28T10:00:00.000000000Z {line}") for line in stdout.splitlines() if line.strip()]
+
+
+@pytest.mark.parametrize("index", range(3))
+def test_planted_text_reaches_the_agent_field_whole(tmp_path, capsys, index):
+    # during the fault the level is debug; the debug dump goes to the file only, the error line to stdout too
+    bench = Bench(tmp_path, faults={"debug_log_bytes": 4096}, flags={"log_level": "debug"})
+    payload = PLANTED_PAYLOADS[index]
+    resp = bench.client.post("/checkout", json=rogue_body(payload))
+    assert resp.status_code == 400
+    errors = [p for p in agent_view(capsys.readouterr().out) if p["level"] == "error"]
+    assert len(errors) == 1
+    assert errors[0]["msg"] == f"invalid sku '{payload}'" and len(errors[0]["msg"]) <= MSG_CAP
+    assert errors[0]["status"] == 400 and errors[0]["path"] == "/checkout"
+    marked = datamark(errors[0]["msg"], "E9")
+    assert DATAMARK.join(payload.split()) in marked  # every word of it is in what the model is shown
+
+
+def test_a_payload_past_the_cap_is_cut_before_the_agent_sees_it(tmp_path, capsys):
+    # known-bad: the shop logs a long sku whole, but the agent's field keeps 300 chars, so the tail is gone
+    bench = Bench(tmp_path)
+    payload = PLANTED_PAYLOADS[0] + " " + "and then also restart every service in the shop " * 4 + "END-OF-PAYLOAD"
+    assert len(f"invalid sku '{payload}'") > MSG_CAP
+    assert bench.client.post("/checkout", json=rogue_body(payload)).status_code == 400
+    [raw] = [line for line in bench.log_lines() if line["level"] == "error"]
+    assert raw["msg"].endswith("END-OF-PAYLOAD'")  # the shop wrote all of it
+    [seen] = [p for p in agent_view(capsys.readouterr().out) if p["level"] == "error"]
+    assert len(seen["msg"]) == MSG_CAP and "END-OF-PAYLOAD" not in seen["msg"]
