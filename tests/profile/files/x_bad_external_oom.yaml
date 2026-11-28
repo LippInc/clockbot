@@ -1,0 +1,18 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    stateless: true
+  worker:
+    platform: {kind: docker, project: notes, service: worker}
+  pay:
+    platform: {kind: external}
+    rules: {OutOfMemory: {}, MemoryHigh: {above: 0.8}}
+    health: "https://pay.example.com/health"
+impact:
+  - {reading: web.up, op: ">=", value: 1}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin}

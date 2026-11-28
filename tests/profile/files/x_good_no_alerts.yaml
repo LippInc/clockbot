@@ -1,0 +1,13 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    stateless: true
+    start_s: 90
+    rules: {SlowResponses: {above_s: 3.0}, MemoryHigh: {above: 0.93}, OutOfMemory: off}
+  worker:
+    platform: {kind: docker, project: notes, service: worker}
+impact:
+  - {reading: web.up, op: ">=", value: 1}

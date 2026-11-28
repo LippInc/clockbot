@@ -1,0 +1,15 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    stateless: true
+  worker:
+    platform: {kind: docker, project: notes, service: worker}
+    rules: {SlowResponses: {above_s: 3}}
+impact:
+  - {reading: web.up, op: ">=", value: 1}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin}

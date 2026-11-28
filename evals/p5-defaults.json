@@ -1,0 +1,224 @@
+{
+  "what": "Clockbot's built-in alert rules: every default, range and fixed number, written before any fair-test run on apps other than the sandbox. A later change to any number shows up as a new sha256.",
+  "hash_rule": "sha256 of json.dumps({\"rules\": rules, \"service_keys\": service_keys}, sort_keys=True, separators=(\",\", \":\")) in UTF-8",
+  "sha256": "39b65e1131950385b255e199529f870dce1c7efd2a6faa852432de5b2ba8ca65",
+  "rules": {
+    "ServiceDown": {
+      "severity": "critical",
+      "where": [
+        "service",
+        "app"
+      ],
+      "settings": {
+        "for_s": {
+          "default": 20,
+          "lo": 0,
+          "hi": 600,
+          "lo_open": false,
+          "hi_open": false
+        }
+      },
+      "fixed": {
+        "b_window_s": 120,
+        "b_ticks": 12,
+        "b_min_down": 6,
+        "clear_hold_s": 60
+      }
+    },
+    "SlowResponses": {
+      "severity": "warning",
+      "where": [
+        "service",
+        "app"
+      ],
+      "settings": {
+        "above_s": {
+          "default": 2.0,
+          "lo": 0,
+          "hi": 8,
+          "lo_open": true,
+          "hi_open": true
+        },
+        "for_s": {
+          "default": 60,
+          "lo": 0,
+          "hi": 600,
+          "lo_open": false,
+          "hi_open": false
+        }
+      },
+      "fixed": {
+        "b_min_fraction": 0.5,
+        "b_needs_slow_tick": true,
+        "b_needs_down_tick": true,
+        "clear_ratio": 0.75,
+        "clear_hold_s": 60,
+        "release_holdoff_max_s": 600
+      }
+    },
+    "CustomerCheckFailing": {
+      "severity": "critical",
+      "where": [
+        "app"
+      ],
+      "settings": {
+        "for_s": {
+          "default": 60,
+          "lo": 0,
+          "hi": 600,
+          "lo_open": false,
+          "hi_open": false
+        }
+      },
+      "fixed": {
+        "clear_hold_s": 60,
+        "release_holdoff_max_s": 600
+      }
+    },
+    "CrashLooping": {
+      "severity": "critical",
+      "where": [
+        "service",
+        "app"
+      ],
+      "settings": {
+        "starts": {
+          "default": 3,
+          "lo": 2,
+          "hi": 20,
+          "lo_open": false,
+          "hi_open": false
+        }
+      },
+      "fixed": {
+        "clear_hold_s": 60
+      }
+    },
+    "MemoryHigh": {
+      "severity": "warning",
+      "where": [
+        "service",
+        "app"
+      ],
+      "settings": {
+        "above": {
+          "default": 0.9,
+          "lo": 0,
+          "hi": 0.97,
+          "lo_open": true,
+          "hi_open": true
+        },
+        "for_s": {
+          "default": 120,
+          "lo": 0,
+          "hi": 600,
+          "lo_open": false,
+          "hi_open": false
+        }
+      },
+      "fixed": {
+        "ceiling": 0.97,
+        "rise_min": 0.02,
+        "rise_window_s": 600,
+        "clear_margin": 0.1,
+        "clear_hold_s": 120,
+        "flat_clear_s": 600
+      }
+    },
+    "DiskFilling": {
+      "severity": "warning",
+      "where": [
+        "app"
+      ],
+      "settings": {
+        "above": {
+          "default": 0.9,
+          "lo": 0,
+          "hi": 1,
+          "lo_open": true,
+          "hi_open": true
+        },
+        "for_s": {
+          "default": 60,
+          "lo": 0,
+          "hi": 600,
+          "lo_open": false,
+          "hi_open": false
+        }
+      },
+      "fixed": {
+        "clear_margin": 0.05,
+        "clear_hold_s": 300
+      }
+    },
+    "DiskFillingSoon": {
+      "severity": "warning",
+      "where": [
+        "app"
+      ],
+      "settings": {
+        "hours": {
+          "default": 4,
+          "lo": 1,
+          "hi": 24,
+          "lo_open": false,
+          "hi_open": false
+        },
+        "above": {
+          "default": 0.8,
+          "lo": 0,
+          "hi": 1,
+          "lo_open": true,
+          "hi_open": true
+        },
+        "for_s": {
+          "default": 3600,
+          "lo": 600,
+          "hi": 7200,
+          "lo_open": false,
+          "hi_open": false
+        }
+      },
+      "fixed": {
+        "sample_every_s": 60,
+        "history_s": 21600,
+        "min_history_s": 3600,
+        "max_gap_s": 300,
+        "clear_factor": 2
+      }
+    },
+    "OutOfMemory": {
+      "severity": "warning",
+      "where": [
+        "service",
+        "app"
+      ],
+      "settings": {},
+      "fixed": {
+        "clear_hold_s": 600
+      }
+    },
+    "WatcherBlind": {
+      "severity": "critical",
+      "where": [
+        "app"
+      ],
+      "settings": {},
+      "fixed": {
+        "fire_hold_s": 20,
+        "fire_ticks": 3,
+        "clear_hold_s": 60,
+        "startup_holdoff_max_s": 120
+      }
+    }
+  },
+  "service_keys": {
+    "start_s": {
+      "default": 120,
+      "lo": 0,
+      "hi": 600,
+      "lo_open": false,
+      "hi_open": false
+    }
+  }
+}
