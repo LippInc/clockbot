@@ -993,7 +993,9 @@ def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: di
                 elif ext and name in ("CrashLooping", "MemoryHigh", "OutOfMemory"):
                     ctx.add(p, f"{sid} is an external service, so {name} settings can never apply (an external service "
                                "has no runtime readings; write `off`, or leave it out)")
-        if not rules:
+        # only an entry that expects something to run (`on` or settings) can contradict a missing or switched-off
+        # builtin source; a map of `off` entries says nothing that will not hold
+        if not any({True: "on", False: "off"}.get(v, v) != "off" if isinstance(v, bool) else v != "off" for v in rules.values()):
             continue
         here = f"services.{path_part(sid)}.rules (line {ctx.line_of(base)})"
         if first is None and not default_builtin:

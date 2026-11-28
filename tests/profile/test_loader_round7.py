@@ -79,3 +79,22 @@ def test_a_huge_integer_in_impact_or_when_is_refused_not_a_crash(tmp_path):
     text = ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}, health: 'http://w/h'}\n"
             "impact:\n  - {reading: web.up, op: '>=', value: " + BIG + "}\n")
     named(refused(tmp_path, text), "impact.0.value", "finite number")
+
+
+# ==== P5-1 review LOW-2: a service map of `off` entries only is no contradiction =================================================
+def with_services_rules(rules: str, sources: str) -> str:
+    return ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}, health: 'http://w/h', "
+            "rules: " + rules + "}\nalerts:\n  sources: [" + sources + "]\n")
+
+
+@pytest.mark.parametrize("sources", ["{id: builtin, kind: builtin, rules: off}", "{id: am, kind: alertmanager, secret_env: AM_SECRET}"])
+def test_a_service_rules_map_of_off_entries_loads_without_rules_or_without_a_builtin_source(tmp_path, sources):
+    p = load(write(tmp_path, with_services_rules("{OutOfMemory: off, MemoryHigh: off}", sources)))
+    assert p.services["web"].rules == {"OutOfMemory": "off", "MemoryHigh": "off"}
+
+
+@pytest.mark.parametrize("rules", ["{OutOfMemory: on}", "{MemoryHigh: {above: 0.8}}", "{OutOfMemory: off, ServiceDown: on}"])
+@pytest.mark.parametrize("sources,words", [("{id: builtin, kind: builtin, rules: off}", "rules: off"),
+                                           ("{id: am, kind: alertmanager, secret_env: AM_SECRET}", "no builtin source")])
+def test_an_on_or_settings_entry_is_still_a_contradiction(tmp_path, rules, sources, words):
+    named(refused(tmp_path, with_services_rules(rules, sources)), "services.web.rules", "services.web.rules", words)
