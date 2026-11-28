@@ -95,8 +95,9 @@ _KEEP_HEAD = [
     re.compile(r"(?i)((?:^|[\s:/])_?auth(?:token)?\s*=\s*)[^\s\"',;]{3,}"),                      # .npmrc _authToken=
     re.compile(r"(?i)\b(pin(?:\s*code)?(?:\s+(?:is|number|no\.?))?\s*[:=#]?\s*)\d{3,10}\b"),        # PIN 4471
     # a user/secret pair after login words: "credentials are admin/...", "log in with ops/..."
-    re.compile(r"(?i)\b((?:credentials?|log ?in|sign ?in|login)(?:\s+(?:are|is|with|as|using))*\s*:?\s*"
-               r"[\w.@-]{1,40}/)[^\s\"',;/]{3,200}"),
+    # (a word of its own, so not the "login" inside a host name such as help-login.example.org)
+    re.compile(r"(?i)(?<![\w.@/-])((?:credentials?|log ?in|sign ?in|login)(?:\s+(?:are|is|with|as|using))*"
+               r"(?:\s*:\s*|\s+)[\w.@-]{1,40}/)[^\s\"',;/]{3,200}"),
     re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,20}://[^\s:/@]{1,64}:)[^\s@/]{1,200}(?=@)"),          # user:secret@host
     re.compile(r"(?i)\b(authori[sz]ation\s*[:=]\s*[\"']?(?:basic|bearer|token|digest)\s+)[^\s\"',;]{4,}"),
 ]
@@ -133,8 +134,11 @@ def redact(text: str, values: "set[str] | frozenset[str]" = frozenset()) -> str:
         return f"{m.group(1)}{m.group(2)}{REDACTED}"
     for rx in _ASSIGNS:
         s = rx.sub(assign, s)
+    def head(m: re.Match) -> str:
+        # a value already redacted stays as it is, so redacting twice gives what redacting once gives
+        return m.group(0) if m.string.startswith(REDACTED, m.end(1)) else m.group(1) + REDACTED
     for rx in _KEEP_HEAD:
-        s = rx.sub(lambda m: m.group(1) + REDACTED, s)
+        s = rx.sub(head, s)
     for rx in _SHAPES:
         s = rx.sub(REDACTED, s)
     for v in sorted(values, key=len, reverse=True)[:50]:

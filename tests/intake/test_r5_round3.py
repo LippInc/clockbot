@@ -225,3 +225,22 @@ async def test_known_bad_a_page_that_only_takes_kwargs_is_not_trusted_with_an_in
     g = ob.GuardedOps(inner, ob.Taint(), tmp_path / "o.jsonl", page_source="intake")
     r = await g.page("inc-k-1", "your_turn", "Outside report", ["line"], "intake-key-0003")
     assert inner.pages == [] and r.body["status"] == "error"
+
+
+def test_known_bad_a_login_word_inside_a_host_name_does_not_redact_the_path():
+    from clockbot.intake.textchecks import redact
+    text = "open https://help-login.example.org/start or the sign-in.example.org/menu page"
+    assert redact(text) == text
+
+
+@pytest.mark.parametrize("shape", [
+    "publish using //registry.example.net/:_authToken=%s today.",
+    "the door PIN 4471 works, and so does %s.",
+    "credentials are admin/%s ok.",
+    "api key - %s works.",
+    "visit https://ops:%s@db.example.org/x now",
+])
+def test_redacting_twice_gives_what_redacting_once_gives(shape):
+    from clockbot.intake.textchecks import redact
+    once = redact(shape % WORDS)
+    assert redact(once) == once, once
