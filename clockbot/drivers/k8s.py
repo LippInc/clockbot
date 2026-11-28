@@ -38,7 +38,8 @@ DEFAULT_CA_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 
 REQUEST_TIMEOUT_S = 10.0          # one request on the wire: the longest wait a kill cannot shorten
 ROLLOUT_WAIT_S = 300.0            # a restart, rollback or scale waits this long for the rollout, then fails
-POLL_S = 1.0                      # the cancel token is checked at least this often during any wait
+POLL_S = 1.0                      # the rollout is polled this often
+SLICE_S = 0.25                    # the cancel token is checked at least this often during any wait (the contract asks every second)
 RETRY_CAP_S = 30.0                # a 429 or 5xx is retried once, after the time it asks for (at most this)
 WINDOW_S = 600.0                  # the 10-minute ring of starts_10m and the window of oom
 
@@ -181,12 +182,12 @@ class K8sDriver:
         return "/apis/apps/v1/namespaces/" + quote(ns, safe="") + "/" + "/".join(quote(r, safe="") for r in rest)
 
     async def _nap(self, seconds: float, token: CancelToken | None) -> None:
-        """Wait `seconds` in slices of at most POLL_S, checking the cancel token before and after each slice."""
+        """Wait `seconds` in slices of at most SLICE_S, checking the cancel token before and after each slice."""
         left = seconds
         while left > 0:
             if token:
                 token.check()
-            step = min(POLL_S, left)
+            step = min(SLICE_S, left)
             await self._clock.sleep(step)
             left -= step
         if token:

@@ -466,7 +466,7 @@ async def test_restart_patches_restarted_at_then_waits_for_the_rollout(drv, clus
     assert body["spec"]["template"]["metadata"]["annotations"]["kubectl.kubernetes.io/restartedAt"] == iso(T0)
     assert out[0]["calls"][-1] == {"method": "PATCH", "path": path}
     assert all(set(c) == {"method", "path"} for r in out for c in r["calls"])          # never the query or headers
-    assert out[1]["waited_s"] == 2.0 and clock.sleeps == [1.0, 1.0]                      # two polls of the fake rollout
+    assert out[1]["waited_s"] == 2.0 and sum(clock.sleeps) == 2.0 and max(clock.sleeps) == 0.25                      # two polls of the fake rollout
     assert cluster.dep["status"]["updatedReplicas"] == 2
 
 
@@ -483,7 +483,7 @@ async def test_the_rollout_wait_gives_up_after_300_seconds(drv, cluster, clock):
     cluster.polls = 10_000
     with pytest.raises(StepFailed, match="did not finish in 300 s"):
         await run(drv.steps("restart", target))
-    assert 299 <= len(clock.sleeps) <= 301 and max(clock.sleeps) == 1.0
+    assert 299 <= sum(clock.sleeps) <= 301 and max(clock.sleeps) == 0.25
 
 
 async def test_a_kill_between_steps_stops_before_the_wait(drv, cluster):
@@ -508,8 +508,8 @@ async def test_a_kill_during_the_rollout_wait_stops_within_one_second_of_fake_ti
     clock.on_sleep = lambda c: token.cancel() if c.t - start >= 3 else None
     with pytest.raises(Cancelled):
         await steps[1].fn(token)
-    assert clock.t - start <= 3.0 + 1.0
-    assert max(clock.sleeps) <= 1.0
+    assert clock.t - start <= 3.0 + 0.25
+    assert max(clock.sleeps) <= 0.25
 
 
 # ---- steps: rollback ----------------------------------------------------------------------------------------------
@@ -566,7 +566,7 @@ DPATH = f"/apis/apps/v1/namespaces/{NS}/deployments/{DEP}"
 async def test_429_then_success_waits_what_it_asks_and_goes_on(drv, cluster, clock):
     cluster.inject[("GET", DPATH)] = [httpx.Response(429, headers={"retry-after": "3"}, json={})]
     assert await drv.resolve(svc()) == "shop/api"
-    assert clock.sleeps == [1.0, 1.0, 1.0]
+    assert sum(clock.sleeps) == 3.0 and max(clock.sleeps) <= 0.25
     assert len(cluster.calls) == 2
 
 
@@ -581,7 +581,7 @@ async def test_429_twice_fails_with_the_status_and_no_third_try(drv, cluster):
 async def test_the_retry_wait_is_capped_at_thirty_seconds(drv, cluster, clock):
     cluster.inject[("GET", DPATH)] = [httpx.Response(429, headers={"retry-after": "9999"}, json={})]
     await drv.resolve(svc())
-    assert sum(clock.sleeps) == 30.0 and max(clock.sleeps) <= 1.0
+    assert sum(clock.sleeps) == 30.0 and max(clock.sleeps) <= 0.25
 
 
 async def test_5xx_is_retried_once_then_fails_with_the_status(drv, cluster):
@@ -605,7 +605,7 @@ async def test_a_step_fails_with_the_status_after_two_5xx_and_a_kill_stops_the_r
     clock.on_sleep = lambda c: token.cancel()
     with pytest.raises(Cancelled):
         await steps[0].fn(token)
-    assert clock.sleeps == [1.0]
+    assert clock.sleeps == [0.25]
 
 
 async def test_a_transport_error_names_the_class_only(drv, cluster, token_file, clock):
