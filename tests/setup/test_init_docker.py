@@ -133,7 +133,8 @@ def test_web_db_cache_app_loads_and_every_mode_is_watch(tmp_path):
     assert p.mode_table() == {"restart_web": "watch"}
     web = p.services["web"]
     assert web.health == "http://web:8000/healthz"
-    assert web.depends_on == ["db", "cache"]
+    assert tuple(web.depends_on) == ()                     # db and cache have no health line, so no depends_on
+    assert 'depends on "db", "cache", which have no health line yet' in text
     assert web.logs == "docker" and not web.stateless
     assert p.services["db"].stateful and p.services["cache"].stateful
     assert p.app.name == "notes" and p.app.description == ""
@@ -164,10 +165,10 @@ def test_app_without_published_ports_loads_and_every_mode_is_watch(tmp_path):
     assert fetch.calls == []                                      # nothing is published, so nothing is asked
     p = load(tmp_path / "clockbot.yaml")
     assert set(p.services) == {"api", "worker"}
-    assert p.services["worker"].depends_on == ["api"]
+    assert tuple(p.services["worker"].depends_on) == ()     # api has no health line (nothing is published)
     assert p.mode_table() == {"restart_api": "watch", "restart_worker": "watch"}
     assert all(s.health is None for s in p.services.values())
-    assert p.impact == []
+    assert list(p.impact) == []
     assert re.search(r'^\s*# No health URL found \(no published port, so init could not ask it\)', text, re.M)
     assert not [ln for ln in text.splitlines() if ln.lstrip().startswith("# health:")]
     assert "no published port" in "\n".join(said)
@@ -365,7 +366,8 @@ def test_depends_on_keeps_only_declared_id_shaped_services(tmp_path):
           mk("a-2", "db")]
     code, text, *_ = run_init(tmp_path, cs)
     assert code == 0 and "ghost" not in text and "$(id)" not in text
-    assert load(tmp_path / "clockbot.yaml").services["web"].depends_on == ["db"]
+    assert tuple(load(tmp_path / "clockbot.yaml").services["web"].depends_on) == ()
+    assert 'depends on "db", which has no health line yet' in text
 
 
 def test_an_image_with_a_registry_port_tag_and_digest_gives_only_its_repository_name(tmp_path):
@@ -469,7 +471,7 @@ def test_a_draft_with_no_restartable_service_is_valid(tmp_path):
 
 def test_a_service_whose_action_id_would_be_too_long_gets_no_action_and_says_so(tmp_path):
     from clockbot.profile import load
-    name = "a" * 60
+    name = "abcdefgh-" * 6 + "abcdefghi"              # plain words, so the loader takes the name; "restart_" + it is over 64
     code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
     assert code == 0 and f"restart_{name}" not in text and "action id would be over 64 characters" in "\n".join(said)
     p = load(tmp_path / "clockbot.yaml")
@@ -1078,7 +1080,7 @@ def test_l1_a_dotted_or_digit_first_service_is_kept_under_a_derived_id(tmp_path)
     assert set(p.services) == {"api_v2", "api_v2_2", "s_1web"}
     assert p.services["api_v2_2"].platform.service == "api.v2"
     assert p.services["api_v2_2"].health == "http://api.v2:8000/health"
-    assert p.services["s_1web"].depends_on == ["api_v2_2", "api_v2"]
+    assert p.services["s_1web"].depends_on == ("api_v2_2",)        # api_v2 has no health line: not written
     assert set(p.actions) == {"restart_api_v2", "restart_api_v2_2", "restart_s_1web"}
     assert [c.reading for c in p.impact] == ["api_v2_2.up"]
     out = "\n".join(said)
@@ -1086,14 +1088,15 @@ def test_l1_a_dotted_or_digit_first_service_is_kept_under_a_derived_id(tmp_path)
 
 
 def test_l2_the_name_limit_in_the_message_is_the_limit_that_is_applied(tmp_path):
-    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "n" * 63), mk("a-2", "m" * 64), mk("a-3", "web")])
-    assert code == 0 and f'"{"n" * 63}":' in text and "m" * 64 not in text
+    n63 = "abcdefgh-" * 6 + "abcdefghi"
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", n63), mk("a-2", "m" * 64), mk("a-3", "web")])
+    assert code == 0 and f'"{n63}":' in text and "m" * 64 not in text
     assert "63 characters at most" in "\n".join(said) and "64 characters at most" not in "\n".join(said)
 
 
 # ---- L3: a service without an action does not get the stateless offer -------------------------------
 def test_l3_a_service_with_no_restart_action_gets_no_stateless_offer(tmp_path):
-    name = "c" * 60
+    name = "abcdefgh-" * 6 + "abcdefghi"
     code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
     assert text.count("# stateless: true") == 1
     stateless_line = next(ln for ln in said if "services.<name>.stateless" in ln)
@@ -1228,3 +1231,162 @@ def test_r2_2_names_that_only_look_like_hex_still_get_health_urls(tmp_path, name
     f = Fetch({"http://127.0.0.1:8080/health": 200})
     code, text, *_ = run_init(tmp_path, [mk("a-1", name, exposed=[8000], published={8000: 8080})], f)
     assert code == 0 and f'health: "http://{name}:8000/health"' in text
+
+
+# =====================================================================================================
+# Round 4 (integration dry run, clash 5): what init writes must always load with the real loader
+# =====================================================================================================
+def _all_fixture_runs():
+    """(label, containers, fetch, files) for every fixture app, with health answered and unanswered."""
+    runs = []
+    for name in ("notes", "monitored", "quiet"):
+        runs.append((f"{name}/none", load_fixture(name), Fetch({}), {AM_PATH: AM_TEXT}))
+        cs = load_fixture(name)
+        answers = {}
+        for c in cs:                                        # every published port answers /health
+            for _k, binds in (c["NetworkSettings"]["Ports"] or {}).items():
+                for b in binds or []:
+                    ip = "127.0.0.1" if b["HostIp"] in ("0.0.0.0", "") else b["HostIp"]
+                    answers[f"http://{ip}:{b['HostPort']}/health"] = 200
+        runs.append((f"{name}/all", load_fixture(name), Fetch(answers), {AM_PATH: AM_TEXT}))
+    return runs
+
+
+def test_round_trip_every_fixture_app_loads_with_the_real_loader(tmp_path):
+    from clockbot.profile import load
+    for i, (label, cs, f, files) in enumerate(_all_fixture_runs()):
+        d = tmp_path / f"r{i}"
+        d.mkdir()
+        code, text, said, *_ = run_init(d, cs, f, files)
+        assert code == 0, (label, said)
+        p = load(d / "clockbot.yaml")                       # raises ProfileError with every reason on a bad file
+        assert set(p.mode_table().values()) <= {"watch"}, label
+
+
+CORPUS = [
+    ["web", "db"], ["a" * 31, "b"], ["inventory-sync-job-abc1234", "web"], ["notification-dispatcher-worker", "web"],
+    ["x1" * 20, "web"], ["a" * 40, "web"], ["Web9" * 10, "web"], ["deadbeef" * 5, "web"], ["0123456789" * 4, "web"],
+    ["api.v2", "1web", "web_front", "My-Svc"], ["a" * 63, "b"], ["svc-" + "z" * 27, "web"], ["a" * 23, "web"],
+    ["a" * 24, "web"], ["worker-" + "9" * 30, "web"],
+]
+
+
+@pytest.mark.parametrize("names", CORPUS)
+def test_round_trip_odd_service_names_never_make_a_file_the_loader_refuses(tmp_path, names):
+    from clockbot.profile import load
+    cs = [mk(f"c-{i}", n, exposed=[8000], published={8000: 9000 + i},
+             depends=(f"{names[0]}:service_started:true" if i else None))
+          for i, n in enumerate(names)]
+    f = Fetch({f"http://127.0.0.1:{9000 + i}/health": 200 for i in range(0, len(names), 2)})
+    code, text, said, *_ = run_init(tmp_path, cs, f)
+    if code == 0:
+        load(tmp_path / "clockbot.yaml")
+    else:
+        assert "nothing to write" in said[0]       # every service was refused: a loud stop, never a bad file
+
+
+def test_round_trip_a_depends_on_chain_and_stopped_and_odd_hosts_load(tmp_path):
+    from clockbot.profile import load
+    cs = [mk("a-1", "web", exposed=[8000], published={8000: 8080},
+             depends="api:service_started:true,db:service_healthy:true"),
+          mk("a-2", "api", exposed=[8001], published={8001: 8081}, depends="db:service_started:true"),
+          mk("a-3", "db", image="postgres:16", exposed=[5432]),
+          mk("a-4", "9", exposed=[8002], published={8002: 8082}),
+          mk("a-5", "jobs", exposed=[8003], published={8003: 8083}, running=False)]
+    f = Fetch({"http://127.0.0.1:8080/health": 200, "http://127.0.0.1:8081/health": 200})
+    code, text, *_ = run_init(tmp_path, cs, f)
+    assert code == 0
+    load(tmp_path / "clockbot.yaml")
+
+
+# ---- depends_on only names a service that has a health line --------------------------------------------
+def test_r4_a_dependency_without_a_health_line_is_not_written_and_a_comment_says_what_to_do(tmp_path):
+    from clockbot.profile import load
+    cs = [mk("a-1", "web", exposed=[8000], published={8000: 8080}, depends="db:service_healthy:true"),
+          mk("a-2", "db", image="postgres:16", exposed=[5432])]
+    code, text, said, *_ = run_init(tmp_path, cs, Fetch({"http://127.0.0.1:8080/health": 200}))
+    assert code == 0 and not [ln for ln in uncommented(text) if "depends_on" in ln]
+    assert 'Compose says this service depends on "db", which has no health line yet, so depends_on is not written' in text
+    assert 'write  depends_on: ["db"]  here' in text
+    assert "services.web.depends_on" in "\n".join(said)
+    assert tuple(load(tmp_path / "clockbot.yaml").services["web"].depends_on) == ()
+
+
+def test_r4_a_dependency_with_a_health_line_is_still_written(tmp_path):
+    from clockbot.profile import load
+    cs = [mk("a-1", "web", exposed=[8000], published={8000: 8080}, depends="api:service_started:true,db:x:y"),
+          mk("a-2", "api", exposed=[8001], published={8001: 8081}),
+          mk("a-3", "db", image="postgres:16", exposed=[5432])]
+    f = Fetch({"http://127.0.0.1:8080/health": 200, "http://127.0.0.1:8081/health": 200})
+    code, text, *_ = run_init(tmp_path, cs, f)
+    assert code == 0 and '    depends_on: ["api"]' in text and 'depends on "db"' in text
+    assert tuple(load(tmp_path / "clockbot.yaml").services["web"].depends_on) == ("api",)
+
+
+def test_r4_once_the_owner_gives_the_database_a_health_line_the_dependency_loads(tmp_path):
+    from clockbot.profile import load
+    cs = [mk("a-1", "web", exposed=[8000], published={8000: 8080}, depends="db:service_healthy:true"),
+          mk("a-2", "db", image="postgres:16", exposed=[5432])]
+    code, text, *_ = run_init(tmp_path, cs, Fetch({"http://127.0.0.1:8080/health": 200}))
+    edited = text.replace('    # health: "tcp://db:5432"   # <-', '    health: "tcp://db:5432"   # <-', 1)
+    lines = edited.splitlines()
+    i = next(n for n, ln in enumerate(lines) if "Compose says this service depends on" in ln)
+    lines[i] = '    depends_on: ["db"]'
+    assert edited != text
+    (tmp_path / "e.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    assert tuple(load(tmp_path / "e.yaml").services["web"].depends_on) == ("db",)
+
+
+# ---- a name that the loader would read as a secret is refused at init ----------------------------------------
+LIMIT_WORDS = "32 or more characters"
+
+
+@pytest.mark.parametrize("name", ["a" * 40, "x1" * 20, "deadbeef" * 5, "0123456789" * 4, "Web9" * 10,
+                                  "worker-" + "9" * 30, "inventory-sync-job-abc1234-extra-1"])
+def test_r4_a_service_name_the_loader_reads_as_a_secret_is_skipped_naming_the_limit(tmp_path, name):
+    from clockbot.profile import load
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
+    assert code == 0 and name not in text and '"web":' in text
+    out = "\n".join(said)
+    assert LIMIT_WORDS in out and "the setup file reads" in out
+    load(tmp_path / "clockbot.yaml")
+
+
+@pytest.mark.parametrize("name", ["notification-dispatcher-worker", "a" * 23, "svc-" + "z" * 27])
+def test_r4_long_names_made_of_plain_words_still_load(tmp_path, name):
+    from clockbot.profile import load
+    code, text, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
+    assert code == 0
+    assert name in load(tmp_path / "clockbot.yaml").services
+
+
+def test_r4_a_restart_action_id_that_would_be_read_as_a_secret_is_not_written(tmp_path):
+    from clockbot.profile import load
+    name = "inventory-sync-job-abc1234"          # 26 characters: fine as a key; "restart_" + it is 34 and has digits
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
+    assert code == 0 and f"restart_{name}" not in text and "# stateless: true" in text
+    p = load(tmp_path / "clockbot.yaml")
+    assert name in p.services and set(p.actions) == {"restart_web"}
+    assert LIMIT_WORDS in "\n".join(said)
+
+
+def test_r4_a_project_name_the_loader_reads_as_a_secret_is_refused_at_init(tmp_path):
+    proj = "p9" * 20
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project=proj)])
+    assert code == 2 and text is None and proj not in "\n".join(said)
+    assert LIMIT_WORDS in "\n".join(said)
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project="demo")], args=[f"--app={proj}"])
+    assert code == 2 and LIMIT_WORDS in said[0]
+
+
+def test_r4_init_agrees_with_the_loaders_own_secret_rule_on_every_name_it_accepts(tmp_path):
+    # drift guard: whatever the loader's rule becomes, a name init accepts must not be one it reads as a secret
+    from clockbot.profile.schema import secret_rule
+    pool = ["a" * 31, "a" * 32, "a" * 40, "x1" * 16, "Web9" * 8, "deadbeef" * 4, "0123456789" * 3 + "ab",
+            "notification-dispatcher-worker", "inventory-sync-job-abc1234", "svc-" + "z" * 27, "worker-" + "9" * 30,
+            "a-b-c-d-e-f-g-h-i-j-k-l-m-n-o-p", "ab12cd34-ef56ab78-cd90ef12-ab34cd56", "Ab" * 20, "a_b" * 12]
+    for n in pool:
+        for text in (n, f"restart_{n}"):
+            if I.name_is_safe(text):
+                assert secret_rule(text) is None, text
+    assert not I.name_is_safe("a" * 32) and I.name_is_safe("a" * 31) and I.name_is_safe("notification-dispatcher-worker")
