@@ -15,12 +15,14 @@ What this module reads (duck-typed, nothing is imported from the part that build
   (or None), `settings` (a mapping; a missing key reads the rule's default), `health` (True when
   the service has a health url; ServiceDown reads `<svc>.up` then, else `<svc>.running`) and
   `lines` (CustomerCheckFailing only: the group's impact lines, each with `reading`, `op`,
-  `value`).
+  `value` and `for_s`; a line's own `for_s` above 0 is used, else the rule's `for_s`).
+  A service rule's `service` is never None, and every setting is a validated number; either
+  breach is refused by name.
 - `ctx`: `window_start(rule) -> float | None` (the end of that rule's latest hold-off for the
   service and Clockbot's start; None = no limit), `starts_10m(t) -> int` (the tracker's own
-  count of starts in the 600 s before `t`) and `not_met_since() -> float | None` (the tick
-  time from which this target's fire test has read NOT_MET at every tick up to the tick before
-  the current one; None when it has not).
+  count of starts in the 600 s before `t`) and `not_met_since(rule, target) -> float | None`
+  (the tick time from which that target's fire test has read NOT_MET at every tick up to the
+  tick before the current one; None when it has not).
 
 DiskFillingSoon is judged by `clockbot.watch.forecast`, and SlowResponses trigger B by
 `clockbot.watch.slow_mixed`; `fire` for SlowResponses is trigger A only and a call for
@@ -61,6 +63,11 @@ FIXED: dict[str, dict[str, float]] = {
 
 BLIND_READING = "clockbot.blind"
 
+# Tolerances, not tunables: they only absorb float error and never move a documented number.
+RISE_TOLERANCE = 1e-9   # 0.93 - 0.91 must read as the rise of 0.02 it is
+WINDOW_EDGE_S = 1e-6    # `tick_times` is (start, end]; this keeps the tick at the window's start
+ROUND_PLACES = 9        # `above - margin` and `ratio * above_s` are rounded to this many places
+
 _OPPOSITE = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", "<=": ">", ">": "<="}
 
 
@@ -68,7 +75,17 @@ def _setting(target, key: str):
     rule = target.rule
     if rule not in DEFAULTS:
         raise ValueError(f"unknown rule {rule!r}; the rules are {', '.join(DEFAULTS)}")
-    return target.settings.get(key, DEFAULTS[rule][key])
+    value = target.settings.get(key, DEFAULTS[rule][key])
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{rule} setting {key!r} must be a number, got {value!r}")
+    return value
+
+
+def _service(target) -> str:
+    """The service a service rule reads; a target with none is refused by name."""
+    if not target.service:
+        raise ValueError(f"{target.rule} needs a service; target {target.target!r} has none")
+    return target.service
 
 
 def _all(*results: str) -> str:
@@ -100,7 +117,8 @@ def _number_at(view, name: str, t: float) -> float | None:
 # ---- ServiceDown -----------------------------------------------------------------------------
 
 def _down_reading(target) -> str:
-    return f"{target.service}.up" if target.health else f"{target.service}.running"
+    service = _service(target)
+    return f"{service}.up" if target.health else f"{service}.running"
 
 
 def down_a(view, reading: str, for_s: float, now: float) -> str:
@@ -139,14 +157,14 @@ def _service_down_clear(target, view, ctx, now):
 # ---- SlowResponses (trigger A) --------------------------------------------------------------
 
 def _slow_fire(target, view, ctx, now):
-    return view.held(f"{target.service}.latency_s", ">", _setting(target, "above_s"),
+    return view.held(f"{_service(target)}.latency_s", ">", _setting(target, "above_s"),
                      _setting(target, "for_s"), now)
 
 
 def _slow_clear(target, view, ctx, now):
     fixed = FIXED["SlowResponses"]
-    return view.held(f"{target.service}.latency_s", "<=",
-                     round(fixed["clear_ratio"] * _setting(target, "above_s"), 9),
+    return view.held(f"{_service(target)}.latency_s", "<=",
+                     round(fixed["clear_ratio"] * _setting(target, "above_s"), ROUND_PLACES),
                      fixed["clear_hold_s"], now)
 
 
@@ -160,15 +178,22 @@ def _opposite(op: str) -> str:
             f"impact line operator {op!r} is not one of {', '.join(_OPPOSITE)}") from None
 
 
+def _lines(target):
+    if not target.lines:
+        raise ValueError(f"{target.rule} target {target.target!r} has no impact lines")
+    return target.lines
+
+
 def _customer_fire(target, view, ctx, now):
-    for_s = _setting(target, "for_s")
-    return _any(*(view.held(ln.reading, _opposite(ln.op), ln.value, for_s, now)
-                  for ln in target.lines))
+    rule_for_s = _setting(target, "for_s")
+    return _any(*(view.held(ln.reading, _opposite(ln.op), ln.value,
+                            ln.for_s if ln.for_s > 0 else rule_for_s, now)
+                  for ln in _lines(target)))
 
 
 def _customer_clear(target, view, ctx, now):
     hold = FIXED["CustomerCheckFailing"]["clear_hold_s"]
-    return _all(*(view.held(ln.reading, ln.op, ln.value, hold, now) for ln in target.lines))
+    return _all(*(view.held(ln.reading, ln.op, ln.value, hold, now) for ln in _lines(target)))
 
 
 # ---- CrashLooping ----------------------------------------------------------------------------
@@ -176,7 +201,7 @@ def _customer_clear(target, view, ctx, now):
 def _crash_fire(target, view, ctx, now):
     starts = _setting(target, "starts")
     tracker = ctx.starts_10m(now)
-    driver = _number_at(view, f"{target.service}.starts_10m", now)
+    driver = _number_at(view, f"{_service(target)}.starts_10m", now)
     if driver is None:
         # the driver's count is unknown: the tracker's own count is a lower bound, so it can
         # fire the rule but can never say "below"
@@ -187,11 +212,12 @@ def _crash_fire(target, view, ctx, now):
 def _crash_clear(target, view, ctx, now):
     starts = _setting(target, "starts")
     hold = FIXED["CrashLooping"]["clear_hold_s"]
-    driver = view.held(f"{target.service}.starts_10m", "<", starts, hold, now)
-    ticks = view.tick_times(now - hold - 1e-6, now)  # the tick at `now - hold` included
+    driver = view.held(f"{_service(target)}.starts_10m", "<", starts, hold, now)
+    ticks = view.tick_times(now - hold - WINDOW_EDGE_S, now)  # the tick at `now - hold` included
     if not ticks:
-        return NOT_CHECKED
-    own = NOT_MET if any(ctx.starts_10m(t) >= starts for t in ticks) else MET
+        own = NOT_CHECKED  # nothing to ask the tracker about; the driver can still prove NOT_MET
+    else:
+        own = NOT_MET if any(ctx.starts_10m(t) >= starts for t in ticks) else MET
     return _all(driver, own)
 
 
@@ -199,14 +225,14 @@ def _crash_clear(target, view, ctx, now):
 
 def _memory_fire(target, view, ctx, now):
     fixed = FIXED["MemoryHigh"]
-    name = f"{target.service}.memory_ratio"
+    name = f"{_service(target)}.memory_ratio"
     above, for_s = _setting(target, "above"), _setting(target, "for_s")
     newest = _number_at(view, name, now)
     older = _number_at(view, name, now - fixed["rise_window_s"])
     if newest is None or older is None:
         rising = NOT_CHECKED
     else:
-        rising = MET if newest - older >= fixed["rise_min"] - 1e-9 else NOT_MET
+        rising = MET if newest - older >= fixed["rise_min"] - RISE_TOLERANCE else NOT_MET
     high_and_rising = _all(view.held(name, ">=", above, for_s, now), rising)
     at_ceiling = view.held(name, ">=", fixed["ceiling"], for_s, now)
     return _any(high_and_rising, at_ceiling)
@@ -214,8 +240,8 @@ def _memory_fire(target, view, ctx, now):
 
 def _memory_clear(target, view, ctx, now):
     fixed = FIXED["MemoryHigh"]
-    name = f"{target.service}.memory_ratio"
-    below = view.held(name, "<", round(_setting(target, "above") - fixed["clear_margin"], 9),
+    name = f"{_service(target)}.memory_ratio"
+    below = view.held(name, "<", round(_setting(target, "above") - fixed["clear_margin"], ROUND_PLACES),
                       fixed["clear_hold_s"], now)
     # A service that settles high and flat clears once: the fire test read NOT_MET (never
     # not_checked) at every tick for 600 s, this tick included.
@@ -223,7 +249,7 @@ def _memory_clear(target, view, ctx, now):
     if fired == NOT_CHECKED:
         flat = NOT_CHECKED
     else:
-        since = ctx.not_met_since()
+        since = ctx.not_met_since(target.rule, target.target)
         flat = MET if (fired == NOT_MET and since is not None
                        and now - since >= fixed["flat_clear_s"]) else NOT_MET
     return _any(below, flat)
@@ -246,21 +272,21 @@ def _disk_fire(target, view, ctx, now):
 def _disk_clear(target, view, ctx, now):
     fixed = FIXED["DiskFilling"]
     return view.held(disk_reading_name(_disk_path(target)), "<",
-                     round(_setting(target, "above") - fixed["clear_margin"], 9),
+                     round(_setting(target, "above") - fixed["clear_margin"], ROUND_PLACES),
                      fixed["clear_hold_s"], now)
 
 
 # ---- OutOfMemory -----------------------------------------------------------------------------
 
 def _oom_fire(target, view, ctx, now):
-    x = _number_at(view, f"{target.service}.oom", now)
+    x = _number_at(view, f"{_service(target)}.oom", now)
     if x is None:
         return NOT_CHECKED
     return MET if x == 1 else NOT_MET
 
 
 def _oom_clear(target, view, ctx, now):
-    return view.held(f"{target.service}.oom", "==", 0, FIXED["OutOfMemory"]["clear_hold_s"], now)
+    return view.held(f"{_service(target)}.oom", "==", 0, FIXED["OutOfMemory"]["clear_hold_s"], now)
 
 
 # ---- WatcherBlind ----------------------------------------------------------------------------

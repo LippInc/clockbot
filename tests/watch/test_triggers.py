@@ -27,6 +27,7 @@ from clockbot.watch.triggers import clear, fire
 NOT_CHECKED = "not_checked"
 POLL = 10.0
 NOW = 100000.0
+B_TICKS = triggers.FIXED["ServiceDown"]["b_ticks"]  # ticks in a full trigger B window
 MISSING = object()  # a tick that carries no sample for this reading
 
 _OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le,
@@ -96,6 +97,7 @@ class Line:
     reading: str
     op: str
     value: float
+    for_s: int = 0  # an impact line's own for_s (schema `Condition`); 0 = the owner wrote none
 
 
 class FakeCtx:
@@ -103,6 +105,7 @@ class FakeCtx:
         self.tracker = tracker
         self.window = window_start
         self.since = not_met_since
+        self.since_asked: list[tuple[str, str]] = []
 
     def window_start(self, rule):
         return self.window
@@ -110,7 +113,8 @@ class FakeCtx:
     def starts_10m(self, t):
         return self.tracker(t) if callable(self.tracker) else self.tracker
 
-    def not_met_since(self):
+    def not_met_since(self, rule, target):
+        self.since_asked.append((rule, target))
         return self.since
 
 
@@ -164,9 +168,10 @@ def test_r1_a_service_with_no_health_reads_running():
     assert fire(sd, down_for(20, name="web.up"), FakeCtx(), NOW) == NOT_CHECKED  # wrong reading
 
 
-def flapping(down_ticks, total_ticks=12):
+def flapping(down_ticks, total_ticks=B_TICKS):
     """`down_ticks` of the last `total_ticks` ticks down, spread so no 3 are in a row."""
     pattern = {6: [1, 0] * 6, 5: [1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 1]}[down_ticks]
+    assert len(pattern) == total_ticks
     v = FakeView()
     ticks = [NOW - 10 * i for i in range(total_ticks - 1, -1, -1)]
     # a long good history first, so trigger A has nothing to hold
@@ -195,7 +200,7 @@ def test_r1_known_bad_a_75_second_boot_window_does_not_fire_b():
     v = seed(FakeView(), 300, {"web.up": lambda t: 0 if boot_start <= t < boot_start + 75 else 1})
     first_good = boot_start + 80
     assert fire(tgt("ServiceDown"), v, FakeCtx(window_start=first_good), NOW) == NOT_MET
-    # without the hold-off end the boot's down ticks are inside the window: 8 of 12
+    # without the hold-off end the boot's down ticks are inside the window: 7 of 12
     assert v.count("web.up", "==", 0, NOW - 120, NOW)[0] >= 6
 
 
@@ -215,7 +220,7 @@ def test_r1_b_counts_tick_samples_only():
         v.tick(t, {"web.up": up})
         if i < 11:
             v.read_through(t + 5, "web.up", 0)
-    assert v.count("web.up", "==", 0, NOW - 120, NOW) == (5, 12)
+    assert v.count("web.up", "==", 0, NOW - 120, NOW) == (5, B_TICKS)
     assert fire(tgt("ServiceDown"), v, FakeCtx(), NOW) == NOT_MET
 
 
@@ -556,6 +561,90 @@ def test_a_window_with_no_samples_fires_and_clears_nothing(rule, extra):
     assert fire(target, FakeView(), ctx, NOW) in (NOT_CHECKED, NOT_MET)
     assert fire(target, FakeView(), ctx, NOW) != MET
     assert clear(target, FakeView(), ctx, NOW) != MET
+
+
+# ---- round 2 --------------------------------------------------------------------------------
+
+def test_a_full_trigger_b_window_holds_b_ticks_ticks_at_the_default_poll():
+    v = seed(FakeView(), 300, {"web.up": 1})
+    assert len(v.tick_times(NOW - triggers.FIXED["ServiceDown"]["b_window_s"], NOW)) == B_TICKS
+
+
+def test_med1_the_flat_clear_asks_the_ctx_by_rule_and_target():
+    ctx = FakeCtx(not_met_since=NOW - 600)
+    mh = tgt("MemoryHigh", target="web")
+    assert clear(mh, const("web.memory_ratio", 0.93), ctx, NOW) == MET
+    assert ctx.since_asked == [("MemoryHigh", "web")]
+
+
+def test_low1_a_customer_check_with_no_impact_lines_is_refused_by_name():
+    target = tgt("CustomerCheckFailing", target="app", service=None, lines=())
+    for call in (fire, clear):
+        with pytest.raises(ValueError, match="CustomerCheckFailing target 'app' has no impact lines"):
+            call(target, const("api.ok", 1), FakeCtx(), NOW)
+
+
+@pytest.mark.parametrize("bad", [None, True, float("nan"), "60"])
+def test_low2_a_setting_that_is_not_a_number_is_refused_by_name(bad):
+    target = tgt("MemoryHigh", settings={"for_s": bad})
+    with pytest.raises(ValueError, match="MemoryHigh setting 'for_s' must be a number"):
+        fire(target, const("web.memory_ratio", 0.93), FakeCtx(), NOW)
+
+
+@pytest.mark.parametrize("rule", ["ServiceDown", "SlowResponses", "CrashLooping", "MemoryHigh",
+                                  "OutOfMemory"])
+def test_low2_a_service_rule_with_no_service_is_refused_by_name(rule):
+    target = tgt(rule, target="app", service=None)
+    for call in (fire, clear):
+        with pytest.raises(ValueError, match=f"{rule} needs a service"):
+            call(target, const("web.up", 1), FakeCtx(), NOW)
+
+
+def test_low3_the_crash_clear_asks_the_tracker_at_now_minus_60_but_not_at_now_minus_70():
+    cl = tgt("CrashLooping")
+    low = const("web.starts_10m", 1)
+    assert clear(cl, low, FakeCtx(tracker=lambda t: 3 if t == NOW - 60 else 1), NOW) == NOT_MET
+    assert clear(cl, low, FakeCtx(tracker=lambda t: 3 if t == NOW - 70 else 1), NOW) == MET
+
+
+def test_low4_the_tolerances_are_named_constants():
+    assert 0 < triggers.RISE_TOLERANCE < 1e-6
+    assert 0 < triggers.WINDOW_EDGE_S < 1.0
+    assert triggers.ROUND_PLACES >= 6
+
+
+def test_low6_a_proven_driver_count_reads_not_met_even_when_no_tick_fell_in_the_last_60_s():
+    cl = tgt("CrashLooping")
+    v = FakeView()
+    for t in range(int(NOW) - 300, int(NOW) + 1, 10):  # samples between ticks only
+        v.read_through(float(t), "web.starts_10m", 3)
+    assert v.tick_times(NOW - 61, NOW) == []
+    assert clear(cl, v, FakeCtx(tracker=0), NOW) == NOT_MET
+    calm = FakeView()
+    for t in range(int(NOW) - 300, int(NOW) + 1, 10):
+        calm.read_through(float(t), "web.starts_10m", 0)
+    assert clear(cl, calm, FakeCtx(tracker=0), NOW) == NOT_CHECKED  # nothing proves it either way
+
+
+def test_low7_an_impact_lines_own_for_s_is_used_when_the_owner_wrote_one():
+    own = tgt("CustomerCheckFailing", target="app", service=None,
+              lines=(Line("api.ok", ">=", 1, for_s=300),))
+    assert fire(own, const("api.ok", 0, secs=200), FakeCtx(), NOW) == NOT_CHECKED  # 300 s not held
+    assert fire(own, const("api.ok", 0, secs=310), FakeCtx(), NOW) == MET
+    shorter = tgt("CustomerCheckFailing", target="app", service=None,
+                  lines=(Line("api.ok", ">=", 1, for_s=30),))
+    assert fire(shorter, const("api.ok", 0, secs=40), FakeCtx(), NOW) == MET  # not the rule's 60
+
+
+def test_low7_a_line_with_no_for_s_of_its_own_uses_the_rules_for_s():
+    plain = tgt("CustomerCheckFailing", target="app", service=None,
+                lines=(Line("api.ok", ">=", 1),))
+    assert fire(plain, const("api.ok", 0, secs=50), FakeCtx(), NOW) == NOT_CHECKED  # rule's 60
+    assert fire(plain, const("api.ok", 0, secs=70), FakeCtx(), NOW) == MET
+    mixed = tgt("CustomerCheckFailing", target="app", service=None,
+                lines=(Line("api.ok", ">=", 1), Line("api.p95", "<", 0.8, for_s=300)))
+    v = seed(FakeView(), 100, {"api.ok": 0, "api.p95": 0.1})
+    assert fire(mixed, v, FakeCtx(), NOW) == MET  # line 1 fires on the rule's 60 s; line 2 is fine
 
 
 # ---- every number is the committed table's --------------------------------------------------
