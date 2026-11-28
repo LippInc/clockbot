@@ -1373,9 +1373,12 @@ class _HtmlCollector(HTMLParser):
         self._keys_winners: dict[tuple, tuple] = {}
         # A browser makes the html and body elements itself when the file
         # has no tags for them, and the rules for them apply all the same.
+        self._synthetic: dict[str, _Frame] = {}
         for tag in ("html", "body"):
             if tag in self.rules:
-                self._start(tag, [], again=True)
+                frame = self._start(tag, [], again=True)
+                if frame is not None:
+                    self._synthetic[tag] = frame
 
     def _rule_decls(self, tag: str, attrs: dict) -> tuple:
         """The declarations of the stylesheet rules that match the element,
@@ -1682,6 +1685,17 @@ class _HtmlCollector(HTMLParser):
         formatting element a second time around later text: its attribute
         text was reported the first time."""
         attrs = _first_attrs(raw_attrs)
+        if not again and self._synthetic and tag in ("html", "body"):
+            # The file has tags of its own for elements the parser opened by
+            # itself. A browser never has both: the real element is that one,
+            # the synthetic frames give way, and the root font size is taken
+            # from the real html element.
+            for part in ("body", "html"):
+                frame = self._synthetic.pop(part, None)
+                if frame is not None and frame in self._stack:
+                    self._pop_until((part,))
+                    if part == "html":
+                        self._html_seen = False
         if not again:
             if tag == "meta":
                 # A meta tag is named by name, property (Open Graph),

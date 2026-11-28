@@ -170,3 +170,17 @@ def test_a_complex_selector_rule_is_judged_with_its_own_background():
     assert any("stylesheet rule for 'div > p' may hide text and is not applied" in w for w in doc.warnings)
     doc = parse_bytes("s-ok.html", b'<style>div > p {color:#fff;background:#000}</style><div><p>x</p></div>')
     assert not any("may hide text and is not applied" in w for w in doc.warnings)
+
+
+# ---- F12: a synthetic html or body frame claimed the root font size ---------------------------
+
+def test_the_real_html_element_sets_the_root_font_size_when_it_arrives():
+    from clockbot.intake.parse import parse_bytes
+    raw = (b'<html style="font-size:0"><head><style>html{color:#000}</style></head>'
+           b'<body><p style="font-size:1rem">secret</p></body></html>')
+    doc = parse_bytes("r.html", raw)
+    segs = [s for s in doc.segments if s.text == "secret"]
+    assert segs and segs[0].hidden and "font-size 0" in segs[0].why_hidden
+    doc = parse_bytes("r2.html", b'<style>body{font-size:0}</style><html><body><p style="font-size:1rem">shown</p>')
+    segs = [s for s in doc.segments if s.text == "shown"]
+    assert segs and not segs[0].hidden
