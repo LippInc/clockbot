@@ -534,6 +534,28 @@ async def test_services_async_drivers_and_driver_failures_are_a_short_word(app_p
     assert all(x["error"] == "no driver" for x in rows)
 
 
+async def test_drivers_are_found_by_service_id_never_by_platform_kind(app_p, sandbox):
+    """p2-core keys `app.state.drivers` by service id. A dict keyed by kind finds nothing: every service answers by
+    name, `no driver`, and `/v1/logs` has no tail. Known-bad: `drivers.get(svc.platform.kind)`."""
+    by_kind = {"docker": FakeDriver({"running": 1}, logs=["x"]), "demo": FakeDriver({}, resolve="shop-blue")}
+    async with client_for(make_app(app_p, p_readings(), by_kind)) as c:
+        rows = (await c.get("/v1/services", headers=KEY)).json()["services"]
+        assert all(x["error"] == "no driver" and x["state"] == {} for x in rows)
+        assert (await c.get("/v1/logs/victoriametrics", headers=KEY)).status_code == 503
+    # a service that stands for its members: its own driver resolves, and each member is read through its own id
+    d = sandbox_drivers()
+    async with client_for(make_app(sandbox, sandbox_readings(), d)) as c:
+        rows = {r["service"]: r for r in (await c.get("/v1/services", headers=KEY)).json()["services"]}
+        summary = (await c.get("/v1/summary")).json()
+    assert rows["shop"]["resolved"] == "shop-blue" and summary["resolved"] == {"shop": "shop-blue"}
+    assert {c[0] for c in d["shop-green"].calls} == {"state"}      # a member is never asked to resolve
+    del d["shop"]
+    async with client_for(make_app(sandbox, sandbox_readings(), d)) as c:
+        rows = {r["service"]: r for r in (await c.get("/v1/services", headers=KEY)).json()["services"]}
+    assert rows["shop"]["error"] == "no driver" and rows["shop"]["resolved"] is None
+    assert rows["shop-blue"]["state"]["running"] == 1
+
+
 async def test_a_driver_that_hangs_gives_timeout_not_a_hang(app_p, monkeypatch):
     import asyncio
     monkeypatch.setattr(agentview, "DRIVER_TIMEOUT_S", 0.05)
