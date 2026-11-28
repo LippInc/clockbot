@@ -77,11 +77,11 @@ time.sleep(60)
 """
 
 
-def tree_target(tmp_path: Path) -> tuple[ActionTarget, Path]:
+def tree_target(tmp_path: Path, **extra) -> tuple[ActionTarget, Path]:
     beat = tmp_path / "beat.txt"
     child = script(tmp_path, "heartbeat.py", HEARTBEAT)
     argv = argv_for(tmp_path, PARENT, child, str(beat), name="parent.py")
-    return make(tmp_path, {"argv": argv}), beat
+    return make(tmp_path, {"argv": argv, **extra}), beat
 
 
 async def wait_for(cond, seconds: float = 10.0) -> None:
@@ -277,31 +277,36 @@ def test_steps_refuses_a_verb_the_runner_does_not_carry_or_that_is_not_the_actio
         ActionRunner().steps("set_switch", t, {})  # the action is a run_action
 
 
-def test_resolve_state_and_check(tmp_path, monkeypatch):
+async def test_resolve_state_and_check(tmp_path, monkeypatch):
     runner = ActionRunner()
+
+    async def states(target) -> list:
+        return [(c.state, c.detail) for c in await runner.check(target)]
     t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
-    assert runner.resolve(t) == "web" and runner.state(t) == {}
-    (c,) = runner.check(t)
-    assert c.state == MET
+    assert await runner.resolve(t) == "web" and await runner.state(t) == {}
+    assert [st for st, _ in await states(t)] == [MET]
     gone = make(tmp_path, {"argv": [str(tmp_path / "missing"), "x"]})
-    assert runner.check(gone)[0].state == NOT_MET
+    assert [st for st, _ in await states(gone)] == [NOT_MET]
     notexec = tmp_path / "plain.txt"
     notexec.write_text("x")
     if os.name != "nt":  # on Windows every existing file passes os.access
-        assert runner.check(make(tmp_path, {"argv": [str(notexec)]}))[0].state == NOT_MET
+        assert [st for st, _ in await states(make(tmp_path, {"argv": [str(notexec)]}))] == [NOT_MET]
     h = make(tmp_path, {"http": {"method": "POST", "url_env": "CHK_URL_ENV"}})
     monkeypatch.delenv("CHK_URL_ENV", raising=False)
-    assert runner.check(h)[0].state == NOT_MET and "CHK_URL_ENV" in runner.check(h)[0].detail
+    (st, detail), = await states(h)
+    assert st == NOT_MET and "CHK_URL_ENV" in detail
     monkeypatch.setenv("CHK_URL_ENV", "https://h.example.com/x")
-    assert runner.check(h)[0].state == MET
-    assert runner.check(make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}))[0].state == MET
+    assert [st for st, _ in await states(h)] == [MET]
+    fixed = make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}})
+    assert [st for st, _ in await states(fixed)] == [MET]
+    # check(action, services): the second argument is the profile's services (contract section 6); the runner has no use for it
+    assert [c.state for c in await runner.check(t, {})] == [MET]
 
 
-def test_runner_timeout_is_bounded():
-    for bad in (0, -1, 601):
-        with pytest.raises(ValueError):
-            ActionRunner(timeout_s=bad)
-    assert ActionRunner().timeout_s == 60.0
+async def test_a_per_action_timeout_replaces_the_constructors(tmp_path):
+    with pytest.raises(TypeError):
+        ActionRunner(timeout_s=1.0)  # the limit is the action's own `timeout_s` (amendment (w))
+    assert not hasattr(ActionRunner(), "timeout_s")
 
 
 async def test_a_cancelled_token_starts_nothing(tmp_path):
@@ -340,15 +345,15 @@ async def test_a_kill_by_token_alone_also_ends_the_group(tmp_path):
     token.cancel()
     with pytest.raises(Cancelled):
         await task
-    assert time.monotonic() - t0 < 3.0
+    assert time.monotonic() - t0 < step.longest_wait_s  # the step's own statement of its worst case
     await assert_flat(beat)
 
 
 async def test_timeout_ends_the_group_and_fails_the_step(tmp_path):
-    t, beat = tree_target(tmp_path)
+    t, beat = tree_target(tmp_path, timeout_s=1)  # the action's own limit (amendment (w))
     t0 = time.monotonic()
     with pytest.raises(ActionFailed) as e:
-        await run(ActionRunner(timeout_s=1.0), t)
+        await run(ActionRunner(), t)
     took = time.monotonic() - t0
     assert took < 1.0 + 3.0, f"{took:.2f} s"
     assert "timed out after 1 s" in str(e.value) and e.value.result["outcome"] == "timeout"
@@ -506,8 +511,10 @@ def test_render_and_steps_refuse_a_nul_or_lone_surrogate_naming_the_param_only(t
         with pytest.raises(ActionRefused) as e:
             call()
         msg = str(e.value)
-        assert "v" in e.value.reasons[0].split() and "NUL" in msg and "surrogate" in msg
-        assert not any(ch in msg for ch in value if ch not in "ab")  # no odd character of the value is echoed
+        assert "`v`" in msg or " v " in msg  # names the param (the loader's own reason or ours)
+        if "\x00" in value:  # the loader lets a NUL through: ours is the refusal
+            assert "NUL" in msg and "surrogate" in msg
+        assert not any(ch in msg for ch in value if not ch.isalnum())  # no odd character of the value is echoed
 
 
 @pytest.mark.parametrize("value", GOOD_ODD_VALUES)
@@ -589,7 +596,7 @@ async def test_a_failed_step_is_caught_by_except_driver_error(tmp_path):
         await run(ActionRunner(), make(tmp_path, {"argv": [str(tmp_path / "no-such-command")]}))
 
 
-def test_check_returns_the_shared_check_records(tmp_path, monkeypatch):
+async def test_check_returns_the_shared_check_records(tmp_path, monkeypatch):
     from clockbot.drivers.base import Check
     from clockbot.opsapi.preconditions import Check as PreCheck
     assert Check is PreCheck
@@ -599,16 +606,16 @@ def test_check_returns_the_shared_check_records(tmp_path, monkeypatch):
                    make(tmp_path, {"argv": [str(tmp_path / "missing")]}),
                    make(tmp_path, {"http": {"method": "POST", "url_env": "CHK2_URL_ENV"}}),
                    make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}})):
-        for c in runner.check(target):
+        for c in await runner.check(target):
             assert isinstance(c, Check) and c.state in (MET, NOT_MET) and c.name and c.detail
             assert "SECRETPATH" not in c.detail and "SECRETPATH" not in repr(c)
             assert isinstance(c.as_dict(), dict)
 
 
-def test_check_reports_a_batch_file_as_not_met(tmp_path):
+async def test_check_reports_a_batch_file_as_not_met(tmp_path):
     bat = tmp_path / "tool.bat"
     bat.write_text("@echo off\r\n")
-    (c,) = ActionRunner().check(make(tmp_path, {"argv": [str(bat)]}))
+    (c,) = await ActionRunner().check(make(tmp_path, {"argv": [str(bat)]}))
     assert c.state == NOT_MET and "batch" in c.detail
 
 
@@ -760,3 +767,216 @@ async def test_a_member_that_left_the_group_and_holds_the_pipe_does_not_keep_the
                 os.kill(int(pidfile.read_text()), signal.SIGKILL)
             except OSError:
                 pass
+
+
+# ======================================================================================================================
+# Round B: (k) headers_env, (l) PARAM_TOKEN_RE, (w) per-action timeout_s, the async check, DriverRefused, longest_wait_s
+# ======================================================================================================================
+def test_render_itself_refuses_nul_and_surrogates_when_check_request_is_skipped(tmp_path, monkeypatch):
+    import importlib
+    r = importlib.import_module("clockbot.actions.render")  # the package attribute `render` is the function
+    t = make(tmp_path, REGEX_ACTION)
+    monkeypatch.setattr(r, "check_request", lambda action, params: [])  # as if the loader's rule had a gap
+    for _, value in BAD_VALUES:
+        with pytest.raises(ActionRefused) as e:
+            render(t.action, {"v": value})
+        assert "param v" in str(e.value) and "NUL" in str(e.value)
+        assert not any(ch in str(e.value) for ch in value if not ch.isalnum())
+    assert render(t.action, {"v": "fine"}) == ["/bin/tool", "fine"]
+
+
+# (l) one whole-token rule, in one place
+def test_render_uses_the_loaders_token_rule_not_its_own():
+    import importlib
+    r = importlib.import_module("clockbot.actions.render")
+    from clockbot.profile import PARAM_TOKEN_RE
+    assert r.PARAM_TOKEN_RE is PARAM_TOKEN_RE
+    assert not hasattr(r, "_TOKEN")
+
+
+# questions settled by the lead: ActionRefused is a DriverRefused; check, resolve and state are async
+def test_action_refused_is_a_driver_refused_so_except_driver_error_catches_it(tmp_path):
+    from clockbot.drivers.base import DriverError, DriverRefused
+    assert issubclass(ActionRefused, DriverRefused) and issubclass(ActionRefused, DriverError)
+    assert issubclass(ActionRefused, ValueError)
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
+    with pytest.raises(DriverError) as e:
+        ActionRunner().steps("restart", t, {})
+    assert isinstance(e.value, ActionRefused) and e.value.reasons
+
+
+def test_steps_stay_sync_and_check_resolve_state_are_coroutines(tmp_path):
+    import inspect
+    r = ActionRunner()
+    assert not inspect.iscoroutinefunction(r.steps)
+    assert all(inspect.iscoroutinefunction(f) for f in (r.check, r.resolve, r.state))
+
+
+# (k) headers_env
+HDR = {"method": "POST", "url": "https://api.example.com/x",
+       "headers_env": {"X-Hook-Key": "HOOK_KEY_ENV", "Authorization": "HOOK_AUTH_ENV"}}
+
+
+def hdr_env(monkeypatch, key="key-one-SECRETKEY1", auth="Bearer tok-SECRETTOK1"):
+    monkeypatch.setenv("HOOK_KEY_ENV", key)
+    monkeypatch.setenv("HOOK_AUTH_ENV", auth)
+
+
+async def test_headers_env_values_are_read_when_the_step_runs_and_sent(tmp_path, monkeypatch):
+    hdr_env(monkeypatch)
+    calls: list[httpx.Request] = []
+    t = make(tmp_path, {"http": HDR})
+    (step,) = ActionRunner(http=client(lambda r: httpx.Response(204), calls)).steps("run_action", t, {})
+    monkeypatch.setenv("HOOK_KEY_ENV", "key-two-SECRETKEY2")  # changed after the step was built: read at run time
+    res = await step.fn(CancelToken())
+    assert calls[0].headers["x-hook-key"] == "key-two-SECRETKEY2"
+    assert calls[0].headers["authorization"] == "Bearer tok-SECRETTOK1"
+    blob = repr(res).lower()
+    assert "secretkey" not in blob and "secrettok" not in blob  # no value in the step result
+    assert "x-hook-key" not in blob and "authorization" not in blob  # no header name either
+
+
+async def test_a_header_env_var_that_is_unset_or_empty_is_a_failed_step_naming_the_variable(tmp_path, monkeypatch):
+    t = make(tmp_path, {"http": HDR})
+    for missing in (None, ""):
+        hdr_env(monkeypatch)
+        if missing is None:
+            monkeypatch.delenv("HOOK_AUTH_ENV")
+        else:
+            monkeypatch.setenv("HOOK_AUTH_ENV", missing)
+        calls: list[httpx.Request] = []
+        runner = ActionRunner(http=client(lambda r: httpx.Response(204), calls))
+        (step,) = runner.steps("run_action", t, {})  # building the step is fine: the variable is read when it runs
+        with pytest.raises(ActionFailed) as e:
+            await step.fn(CancelToken())
+        assert "HOOK_AUTH_ENV" in str(e.value) and "act" in str(e.value)
+        assert "SECRETKEY" not in str(e.value) and "SECRETKEY" not in repr(e.value.result)
+        assert not calls and e.value.result["outcome"] == "failed" and e.value.result["status"] is None
+
+
+@pytest.mark.parametrize("bad", ["a\r\nX-Evil: 1", "a\nb", "a\rb"], ids=["crlf", "lf", "cr"])  # (an env value cannot hold NUL)
+async def test_a_header_value_with_a_line_break_or_nul_is_a_failed_step_naming_the_variable(tmp_path, monkeypatch, bad):
+    hdr_env(monkeypatch, key=bad)
+    calls: list[httpx.Request] = []
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=client(lambda r: httpx.Response(204), calls)), make(tmp_path, {"http": HDR}))
+    assert "HOOK_KEY_ENV" in str(e.value) and "X-Evil" not in str(e.value) and "X-Evil" not in repr(e.value.result)
+    assert not calls
+
+
+async def test_header_values_are_redacted_from_a_server_that_echoes_them(tmp_path, monkeypatch):
+    hdr_env(monkeypatch)
+    t = make(tmp_path, {"http": HDR})
+    echoes = [lambda r: str(dict(r.headers)), lambda r: "token is " + r.headers["authorization"].split()[1],
+              lambda r: "key=" + r.headers["x-hook-key"]]
+    for echo in echoes:
+        res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=echo(r)))), t)
+        assert "SECRETKEY" not in repr(res) and "SECRETTOK" not in repr(res) and "<redacted>" in res["output"], res["output"]
+    with pytest.raises(ActionFailed) as e:  # a failing call keeps its output too, redacted the same way
+        await run(ActionRunner(http=client(lambda r: httpx.Response(500, text=str(dict(r.headers))))), t)
+    assert "SECRETKEY" not in repr(e.value.result) and "<redacted>" in e.value.result["output"]
+    # a server that echoes nothing of ours: the output is left as it is
+    assert (await run(ActionRunner(http=client(lambda r: httpx.Response(200, text="fine"))), t))["output"] == "fine"
+
+
+async def test_header_values_never_reach_the_job_log_or_the_job_record(tmp_path, monkeypatch):
+    from clockbot.opsapi.jobs import Step
+    hdr_env(monkeypatch)
+    t = make(tmp_path, {"http": HDR})
+    (step,) = ActionRunner(http=client(lambda r: httpx.Response(200, text=str(dict(r.headers))))).steps("run_action", t, {})
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    await jr.start("j1", "act", {}, [Step(step.name, step.fn)])
+    assert jr.results["j1"]["status"] == "done"
+    on_disk = "".join(p.read_text(errors="replace") for p in (tmp_path / "data").rglob("*") if p.is_file())
+    assert "step_done" in on_disk and "<redacted>" in on_disk
+    assert "SECRETKEY" not in on_disk and "SECRETTOK" not in on_disk and "SECRETKEY" not in repr(jr.results)
+
+
+def test_a_content_type_header_with_a_json_body_is_refused_before_anything_runs(tmp_path):
+    with_body = {"method": "POST", "url": "https://api.example.com/x", "body": {"a": 1},
+                 "headers_env": {"content-TYPE": "CT_ENV"}}
+    with pytest.raises(ActionRefused) as e:
+        ActionRunner().steps("run_action", make(tmp_path, {"http": with_body}), {})
+    assert "act" in str(e.value) and "Content-Type" in str(e.value) and "CT_ENV" not in str(e.value)
+    no_body = {k: v for k, v in with_body.items() if k != "body"}
+    (step,) = ActionRunner().steps("run_action", make(tmp_path, {"http": no_body}), {})  # no body: the owner's header stands
+    assert step.name == "run_act"
+
+
+async def test_check_has_one_record_per_header_env_var_naming_the_variable_never_the_value(tmp_path, monkeypatch):
+    hdr_env(monkeypatch)
+    monkeypatch.delenv("HOOK_AUTH_ENV")
+    cs = await ActionRunner().check(make(tmp_path, {"http": HDR}))
+    assert [c.name for c in cs if not c.name.startswith("header_env_set")] == ["url_fixed"] and len(cs) == 3
+    cs = [c for c in cs if c.name.startswith("header_env_set")]
+    ok = next(c for c in cs if "HOOK_KEY_ENV" in c.detail)
+    bad = next(c for c in cs if "HOOK_AUTH_ENV" in c.detail)
+    assert ok.state == MET and bad.state == NOT_MET
+    assert "SECRETKEY" not in repr(cs) and "X-Hook-Key" not in repr(cs)
+    url_env = {"method": "POST", "url_env": "CHK3_URL_ENV", "headers_env": {"X-A": "HOOK_KEY_ENV"}}
+    monkeypatch.setenv("CHK3_URL_ENV", "https://h.example.com/x")
+    cs = await ActionRunner().check(make(tmp_path, {"http": url_env}))
+    assert sorted(c.name for c in cs) == ["header_env_set:HOOK_KEY_ENV", "url_env_set"] and all(c.state == MET for c in cs)
+
+
+# (w) the action's own timeout_s
+SLEEP_2S = "import time\ntime.sleep(2)\n"
+
+
+async def test_each_action_has_its_own_timeout(tmp_path):
+    runner = ActionRunner()
+    short = make(tmp_path, {"argv": argv_for(tmp_path, SLEEP_2S, name="s.py"), "timeout_s": 1}, aid="short")
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await run(runner, short)
+    assert time.monotonic() - t0 < 1.0 + 3.0
+    assert "timed out after 1 s" in str(e.value) and e.value.result["outcome"] == "timeout"
+    assert e.value.result["timeout_s"] == 1
+    roomy = make(tmp_path, {"argv": argv_for(tmp_path, SLEEP_2S, name="s2.py"), "timeout_s": 30}, aid="roomy")
+    res = await run(runner, roomy)  # the same command, another action, another limit
+    assert res["outcome"] == "ok" and res["timeout_s"] == 30
+    default = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n", name="d.py")}, aid="dflt")
+    assert (await run(runner, default))["timeout_s"] == 60  # the loader's default
+
+
+async def test_an_http_call_is_limited_by_the_actions_timeout_and_names_it(tmp_path):
+    async def hang(request):
+        await asyncio.sleep(30)
+        return httpx.Response(200)
+    cl = httpx.AsyncClient(transport=httpx.MockTransport(hang))
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}, "timeout_s": 1})
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=cl), t)
+    assert 0.9 < time.monotonic() - t0 < 3.0
+    assert "timed out after 1 s" in str(e.value) and e.value.result["outcome"] == "timeout"
+    assert e.value.result["timeout_s"] == 1
+
+
+# longest_wait_s (contract section 6, settled 15:00 UTC)
+def test_steps_are_driver_steps_naming_their_longest_wait(tmp_path):
+    from clockbot.actions.run import HTTP_STOP_S, STOP_WORST_CASE_S, TERM_GRACE_S
+    from clockbot.drivers.base import DriverStep
+    (a,) = ActionRunner().steps("run_action", make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}), {})
+    (h,) = ActionRunner().steps("run_action", make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}), {})
+    assert isinstance(a, DriverStep) and isinstance(h, DriverStep)
+    # a kill sends TERM, waits at most the 2 s grace, sends KILL, waits at most 1 s for the leader, plus two 20 ms polls
+    assert a.longest_wait_s == STOP_WORST_CASE_S == pytest.approx(TERM_GRACE_S + 1.0 + 0.04)
+    assert a.longest_wait_s >= 2.01  # measured on Linux: a TERM-ignoring member makes the kill take 2.01 s
+    assert h.longest_wait_s == HTTP_STOP_S <= 0.5  # the call is dropped at the next 50 ms look at the token
+
+
+async def test_the_http_step_stops_on_the_token_alone_within_its_longest_wait(tmp_path):
+    async def hang(request):
+        await asyncio.sleep(30)
+        return httpx.Response(200)
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}})
+    (step,) = ActionRunner(http=httpx.AsyncClient(transport=httpx.MockTransport(hang))).steps("run_action", t, {})
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))  # nobody cancels the task: the token is the only signal
+    await asyncio.sleep(0.3)
+    t0 = time.monotonic()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        await task
+    assert time.monotonic() - t0 < step.longest_wait_s + 0.2

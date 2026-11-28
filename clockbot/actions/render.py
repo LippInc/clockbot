@@ -13,10 +13,10 @@ from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
-from clockbot.profile import check_request
+from clockbot.drivers.base import DriverRefused
+from clockbot.profile import PARAM_TOKEN_RE, check_request
 from clockbot.profile.schema import Action
 
-_TOKEN = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")
 _UNENCODABLE = re.compile(r"[\x00\ud800-\udfff]")  # a NUL cannot be in a command; a lone surrogate has no UTF-8 form
 
 
@@ -28,7 +28,7 @@ def is_batch_file(path: str) -> bool:
     return path.rstrip(". ").lower().endswith((".bat", ".cmd"))
 
 
-class ActionRefused(ValueError):
+class ActionRefused(DriverRefused, ValueError):
     """The action may not run as asked. `.reasons` names each limit that was broken; a reason never holds a
     request value or an environment value."""
 
@@ -38,7 +38,7 @@ class ActionRefused(ValueError):
 
 
 def _whole_token(text: str, values: dict[str, str]) -> str:
-    m = _TOKEN.fullmatch(text)
+    m = PARAM_TOKEN_RE.fullmatch(text)
     if m is not None and m.group(1) in values:
         return values[m.group(1)]
     return text
@@ -75,7 +75,7 @@ def render(action: Action, params: dict) -> list[str] | tuple[str, str, dict | N
     when the loader was skipped), for any reason `check_request` gives, for a param value holding NUL or a lone
     surrogate (every other character is left to the owner's own regex), for a `url_env` that is unset, empty or not a
     URL, and for an action with neither."""
-    if action.argv is not None and _TOKEN.fullmatch(action.argv[0]):  # the loader refuses this; a caller that skipped it
+    if action.argv is not None and PARAM_TOKEN_RE.fullmatch(action.argv[0]):  # the loader refuses this; a caller that skipped it
         raise ActionRefused(["argv[0] is a {name} token; the program to run can never come from a request"])
     reasons = check_request(action, params)
     if reasons:

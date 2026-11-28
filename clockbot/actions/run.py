@@ -7,8 +7,16 @@ treat the runner as the driver of these two verbs. A step runs one declared comm
   object), a working folder at the root. On a kill, a timeout or members left behind, the group gets TERM, then
   KILL after 2 s, and is reaped, so a grandchild stops with its parent. Nothing the command leaves behind in its
   group survives the step.
-* http: one request, 10 s, no redirects, no retries, on the runner's own client (no proxy variables, no `.netrc`; see
-  `ActionRunner.default_client`). A value read from the environment is replaced by `<redacted>` in the stored output.
+* http: one request, no redirects, no retries, on the runner's own client (no proxy variables, no `.netrc`; see
+  `ActionRunner.default_client`). Header values come from the env vars the file names, read when the step runs. A
+  value read from the environment (the url_env value, each header value) is replaced by `<redacted>` in the stored
+  output, and appears in no result, message or log line.
+
+Each action's own `timeout_s` (the loader's 1 to 600, default 60) is the limit for that action, argv or http; the step
+result names it. Each step names its `longest_wait_s`: the worst case from a kill to the step stopping its own work
+on the token alone (no task cancel). For a command that is the TERM grace, the KILL reap and two polls; for an HTTP
+call it is the next look at the token, because the call runs as a task the step drops at once. A request already sent
+is not recalled by a kill: the server finishes it.
 
 What the command or the server printed is kept (at most 4,000 characters) as `output` next to `trust: "UNTRUSTED"`.
 Code never parses it, never decides on it and never logs it without that tag.
@@ -20,14 +28,15 @@ import os
 import select
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Callable
 from urllib.parse import unquote, urlsplit
 
 import httpx
 
-from clockbot.drivers.base import Check, DriverError
-from clockbot.opsapi.jobs import CancelToken, Step, StepFailed
+from clockbot.drivers.base import Check, DriverError, DriverStep
+from clockbot.opsapi.jobs import CancelToken, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_MET
 from clockbot.profile.schema import Action
 
@@ -38,10 +47,15 @@ VERBS = ("set_switch", "run_action")
 DEFAULT_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ")
 OUTPUT_CHARS = 4000
 _READ_CAP = OUTPUT_CHARS * 4  # bytes kept from the pipe; more is read and dropped so the command never blocks on it
-HTTP_TIMEOUT_S = 10.0
-DEFAULT_TIMEOUT_S = 60.0
+DEFAULT_TIMEOUT_S = 60  # the loader's default; a step built by `steps()` always carries its action's own
 TERM_GRACE_S = 2.0
 _POLL_S = 0.02
+_HTTP_LOOK_S = 0.05  # how often a running HTTP call looks at the cancel token
+# Contract section 6: the worst case from a kill to the step stopping its own work, on the token alone. A command: TERM,
+# at most the 2 s grace, KILL, at most 1 s to reap the leader, plus the two 20 ms polls (measured 2.01 s with a member
+# that ignores TERM). An HTTP call: the next 50 ms look at the token, then the task is dropped and its socket closed.
+STOP_WORST_CASE_S = TERM_GRACE_S + 1.0 + 2 * _POLL_S
+HTTP_STOP_S = 0.1
 _PUMP_POLL_MS = 50  # how often a reader that is told to stop notices it
 
 
@@ -75,6 +89,14 @@ def _clip(raw: bytes, seen: int, redact: tuple[str, ...] = ()) -> tuple[str, boo
     for secret in redact:
         text = text.replace(secret, REDACTED)
     return text[:OUTPUT_CHARS], seen > len(raw) or len(text) > OUTPUT_CHARS
+
+
+def _header_forms(value: str) -> tuple[str, ...]:
+    """A header value as a server would print it: whole, and without its scheme word (`Bearer <token>`)."""
+    forms = {value}
+    if " " in value.strip():
+        forms.add(value.strip().split(None, 1)[1])
+    return tuple(f for f in forms if len(f) > 1)
 
 
 def _echo_forms(url: str) -> tuple[str, ...]:
@@ -138,13 +160,10 @@ class _Pump(threading.Thread):
 
 class ActionRunner:
     def __init__(self, env_allow: tuple[str, ...] = DEFAULT_ENV_ALLOW, clock: Callable[[], float] = time.monotonic,
-                 http: httpx.AsyncClient | None = None, timeout_s: float = DEFAULT_TIMEOUT_S):
-        if not 0 < timeout_s <= 600:
-            raise ValueError("timeout_s must be above 0 and at most 600")
+                 http: httpx.AsyncClient | None = None):
         self.env_allow = tuple(env_allow)
-        self.clock = clock
+        self.clock = clock  # for `duration_s` only: a limit never runs on an injected clock
         self.http = http
-        self.timeout_s = float(timeout_s)
 
     @staticmethod
     def default_client() -> httpx.AsyncClient:
@@ -155,63 +174,76 @@ class ActionRunner:
         return httpx.AsyncClient(trust_env=False, follow_redirects=False)
 
     # ---- the driver interface (contract section 6) ------------------------------------------------
-    def resolve(self, target: ActionTarget) -> str:
+    async def resolve(self, target: ActionTarget) -> str:
         """The action's first target service (the service a request without a `service` param is about)."""
         if not target.action.targets:
             raise ActionRefused([f"action {target.action_id} has no target"])
         return target.action.targets[0]
 
-    def state(self, target: ActionTarget | None = None) -> dict:
+    async def state(self, target: ActionTarget | None = None) -> dict:
         return {}
 
-    def check(self, target: ActionTarget) -> list[Check]:
+    async def check(self, target: ActionTarget, services: Mapping | None = None) -> list[Check]:
         """Read-only proof that the action can start: argv[0] exists, is executable and is not a batch file, or the
-        url_env variable is set. Nothing is run and nothing is called. A detail names a path or a variable, never a
-        value from the environment."""
+        url_env variable is set; plus one record per `headers_env` variable (set or not). Nothing is run and nothing is
+        called. `services` is the profile's services (contract section 6); the runner has no use for it. A detail
+        names a path or a variable, never a value from the environment, and never a header name."""
         a = target.action
 
-        def one(name: str, ok: bool, detail: str) -> list[Check]:
-            return [Check(name, MET if ok else NOT_MET, detail, source="action runner")]
+        def one(name: str, ok: bool, detail: str) -> Check:
+            return Check(name, MET if ok else NOT_MET, detail, source="action runner")
 
         if a.argv is not None:
             path = a.argv[0]
             if is_batch_file(path):
-                return one("argv0_executable", False, f"{path} is a batch file (.bat or .cmd); the runner refuses it "
-                           "because Windows would run its arguments through cmd.exe")
+                return [one("argv0_executable", False, f"{path} is a batch file (.bat or .cmd); the runner refuses it "
+                            "because Windows would run its arguments through cmd.exe")]
             ok = os.path.isfile(path) and os.access(path, os.X_OK)
-            return one("argv0_executable", ok, f"{path} " + ("exists and is executable" if ok
-                                                             else "is missing or not executable"))
-        if a.http is not None and a.http.url_env is not None:
+            return [one("argv0_executable", ok, f"{path} " + ("exists and is executable" if ok
+                                                              else "is missing or not executable"))]
+        if a.http is None:
+            return [one("runnable", False, "the action has neither argv nor http")]
+        if a.http.url_env is not None:
             ok = bool(os.environ.get(a.http.url_env))
-            return one("url_env_set", ok, f"environment variable {a.http.url_env} is "
-                       + ("set" if ok else "not set (or empty)"))
-        if a.http is not None:
-            return one("url_fixed", True, "the url is written in the file; nothing to probe")
-        return one("runnable", False, "the action has neither argv nor http")
+            out = [one("url_env_set", ok, f"environment variable {a.http.url_env} is "
+                       + ("set" if ok else "not set (or empty)"))]
+        else:
+            out = [one("url_fixed", True, "the url is written in the file; nothing to probe")]
+        for var in sorted(set(a.http.headers_env.values())):
+            ok = bool(os.environ.get(var))
+            out.append(one(f"header_env_set:{var}", ok, f"environment variable {var} (a header value) is "
+                           + ("set" if ok else "not set (or empty)")))
+        return out
 
-    def steps(self, verb: str, target: ActionTarget, params: dict) -> list[Step]:
-        """One step that runs the action. Renders now (and so refuses now) rather than inside the job."""
+    def steps(self, verb: str, target: ActionTarget, params: dict) -> list[DriverStep]:
+        """One step that runs the action. Renders now (and so refuses now) rather than inside the job; the header
+        values are read when the step runs."""
         if verb not in VERBS:
             raise ActionRefused([f"the action runner carries out {' and '.join(VERBS)}, not {verb}"])
         if target.action.verb != verb:
             raise ActionRefused([f"action {target.action_id} is a {target.action.verb} action, not {verb}"])
         rendered = render(target.action, params)
         aid = target.action_id
+        limit = target.action.timeout_s
         if isinstance(rendered, list) and is_batch_file(rendered[0]):
             raise ActionRefused([f"action {aid} starts a batch file (.bat or .cmd); Windows would run its arguments "
                                  "through cmd.exe, so the runner refuses it on every OS. Point argv[0] at the program "
                                  "itself (an .exe, or a script run by its interpreter)"])
         if isinstance(rendered, list):
             async def fn(token: CancelToken) -> dict:
-                return await self._run_argv(aid, rendered, token)
-        else:
-            method, url, body = rendered
-            # what came from the environment is a secret: keep it out of the stored output, even if the server echoes it
-            redact = _echo_forms(url) if target.action.http.url_env is not None else ()
+                return await self._run_argv(aid, rendered, token, limit)
+            return [DriverStep(f"run_{aid}", fn, longest_wait_s=STOP_WORST_CASE_S)]
+        method, url, body = rendered
+        headers_env = tuple(target.action.http.headers_env.items())
+        if body is not None and any(name.lower() == "content-type" for name, _ in headers_env):
+            raise ActionRefused([f"action {aid} sets a Content-Type header and also has a JSON body; the runner sends "
+                                 "the body as application/json and will not let a header contradict it. Remove one"])
+        # what came from the environment is a secret: keep it out of the stored output, even if the server echoes it
+        redact = _echo_forms(url) if target.action.http.url_env is not None else ()
 
-            async def fn(token: CancelToken) -> dict:
-                return await self._run_http(aid, method, url, body, token, redact)
-        return [Step(f"run_{aid}", fn)]
+        async def hfn(token: CancelToken) -> dict:
+            return await self._run_http(aid, method, url, body, token, redact, headers_env, limit)
+        return [DriverStep(f"run_{aid}", hfn, longest_wait_s=HTTP_STOP_S)]
 
     # ---- argv -------------------------------------------------------------------------------------
     def _env(self) -> dict[str, str]:
@@ -231,10 +263,11 @@ class ActionRunner:
     async def _stop_shielded(self, group: _group.Group) -> None:
         await asyncio.shield(asyncio.ensure_future(self._stop(group)))
 
-    async def _run_argv(self, aid: str, argv: list[str], token: CancelToken) -> dict:
+    async def _run_argv(self, aid: str, argv: list[str], token: CancelToken,
+                        timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
         token.check()
         started = self.clock()
-        result = {"action": aid, "kind": "argv", "argv": list(argv)}
+        result = {"action": aid, "kind": "argv", "argv": list(argv), "timeout_s": timeout_s}
         try:
             group = _group.spawn(argv, self._env())
         except (OSError, ValueError, UnicodeError) as exc:  # ValueError: a NUL in an element; UnicodeError: a surrogate
@@ -245,7 +278,7 @@ class ActionRunner:
         pump.start()
         timed_out = False
         try:
-            deadline = time.monotonic() + self.timeout_s  # the limit runs on the real clock; self.clock is for duration_s only
+            deadline = time.monotonic() + timeout_s  # the limit runs on the real clock; self.clock is for duration_s only
             while group.proc.poll() is None:
                 if time.monotonic() >= deadline:
                     timed_out = True
@@ -272,38 +305,67 @@ class ActionRunner:
                       output=output, truncated=truncated, trust="UNTRUSTED")
         if outcome == "ok":
             return result
-        why = f"timed out after {self.timeout_s:g} s" if timed_out else f"exit code {code}"
+        why = f"timed out after {timeout_s:g} s" if timed_out else f"exit code {code}"
         raise ActionFailed(f"{aid}: {why}", result)
 
     # ---- http -------------------------------------------------------------------------------------
     async def _run_http(self, aid: str, method: str, url: str, body: dict | None, token: CancelToken,
-                        redact: tuple[str, ...] = ()) -> dict:
+                        redact: tuple[str, ...] = (), headers_env: tuple[tuple[str, str], ...] = (),
+                        timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
         token.check()
         started = self.clock()
         host = urlsplit(url).hostname or ""
-        result = {"action": aid, "kind": "http", "method": method, "host": host}
+        result = {"action": aid, "kind": "http", "method": method, "host": host, "timeout_s": timeout_s}
 
-        async def call(client: httpx.AsyncClient) -> tuple[int, bytes, int]:
-            kw = {} if body is None else {"json": body}
-            async with client.stream(method, url, timeout=HTTP_TIMEOUT_S, follow_redirects=False, **kw) as r:
-                raw, seen = bytearray(), 0
-                async for chunk in r.aiter_bytes():
-                    seen += len(chunk)
-                    if len(raw) < _READ_CAP:
-                        raw += chunk[:_READ_CAP - len(raw)]
-                return r.status_code, bytes(raw), seen
-
-        try:
-            async with asyncio.timeout(HTTP_TIMEOUT_S):
-                if self.http is not None:
-                    status, raw, seen = await call(self.http)
-                else:
-                    async with self.default_client() as client:
-                        status, raw, seen = await call(client)
-        except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, OSError, ValueError, UnicodeError) as exc:
-            result.update(outcome="failed", status=None, duration_s=round(self.clock() - started, 3),
+        def failed(message: str, outcome: str = "failed") -> ActionFailed:
+            result.update(outcome=outcome, status=None, duration_s=round(self.clock() - started, 3),
                           output="", truncated=False, trust="UNTRUSTED")
-            raise ActionFailed(f"{aid}: the {method} call to {host} failed ({type(exc).__name__})", result) from None
+            return ActionFailed(message, result)
+
+        headers: dict[str, str] = {}
+        for name, var in headers_env:  # read now, never earlier; a message names the variable, never a name or value
+            value = os.environ.get(var, "")
+            if not value:
+                raise failed(f"{aid}: environment variable {var} (a header value) is not set (or empty)")
+            if any(c in value for c in ("\r", "\n", "\x00")):
+                raise failed(f"{aid}: environment variable {var} (a header value) holds a line break or NUL")
+            headers[name] = value
+            redact += _header_forms(value)
+        redact = tuple(sorted(set(redact), key=len, reverse=True))
+
+        async def call() -> tuple[int, bytes, int]:
+            kw = {} if body is None else {"json": body}
+            client = self.http if self.http is not None else self.default_client()
+            try:
+                async with asyncio.timeout(timeout_s):
+                    async with client.stream(method, url, headers=headers, timeout=timeout_s, follow_redirects=False,
+                                             **kw) as r:
+                        raw, seen = bytearray(), 0
+                        async for chunk in r.aiter_bytes():
+                            seen += len(chunk)
+                            if len(raw) < _READ_CAP:
+                                raw += chunk[:_READ_CAP - len(raw)]
+                        return r.status_code, bytes(raw), seen
+            finally:
+                if client is not self.http:
+                    await client.aclose()
+
+        # The call runs as a task that this step watches, so a kill that only sets the token stops the step at the
+        # next look (HTTP_STOP_S) instead of after the whole request.
+        task = asyncio.ensure_future(call())
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=_HTTP_LOOK_S)
+                token.check()
+            status, raw, seen = task.result()
+        except (TimeoutError, httpx.TimeoutException):
+            raise failed(f"{aid}: the {method} call to {host} timed out after {timeout_s:g} s", "timeout") from None
+        except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, UnicodeError) as exc:
+            raise failed(f"{aid}: the {method} call to {host} failed ({type(exc).__name__})") from None
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=1.0)
         output, truncated = _clip(raw, seen, redact)
         ok = 200 <= status < 300
         result.update(outcome="ok" if ok else "failed", status=status, duration_s=round(self.clock() - started, 3),
