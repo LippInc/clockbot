@@ -13,8 +13,8 @@ computed from time.time() lands about 780 million seconds away from the ones the
 Two details the contract leaves open are flagged inline and in the return note:
 - how parse() learns the declared service ids: this file passes them as source["services"],
   the only channel parse()'s signature leaves;
-- the AlertBook constructor: this file uses AlertBook(sources={id: source dict}), with
-  resolve_after_s read from each source and 900 when absent.
+- the AlertBook constructor: settled by the lead at review as AlertBook(resolve_after={source id:
+  resolve_after_s}), 900 for a source it does not name (the builder's form; the loader bounds the value).
 """
 from __future__ import annotations
 
@@ -105,6 +105,8 @@ def same_time(actual, given: str) -> bool:
         return actual == given
     if isinstance(actual, datetime):
         return actual == datetime.fromisoformat(given.replace("Z", "+00:00"))
+    if isinstance(actual, (int, float)) and not isinstance(actual, bool):  # unix seconds (settled at review)
+        return actual == datetime.fromisoformat(given.replace("Z", "+00:00")).timestamp()
     return False
 
 
@@ -128,9 +130,10 @@ def make_alert(**over) -> Alert:
 
 
 def make_book(**source_over) -> AlertBook:
-    """The book fed the source configs, so it reads resolve_after_s per source (900 when absent)."""
-    return AlertBook(sources={"am": {"id": "am", "kind": "alertmanager",
-                                     "secret_env": "AM_TOKEN", **source_over}})
+    """The book fed each source's resolve_after_s (900 when a source is not named)."""
+    if "resolve_after_s" in source_over:
+        return AlertBook(resolve_after={"am": source_over["resolve_after_s"]})
+    return AlertBook()
 
 
 # ---- refusals: a status that is neither firing nor resolved ---------------------------
@@ -319,10 +322,7 @@ def test_book_ingest_returns_only_changed_alerts():
 
 def test_book_keys_alerts_by_source_and_fingerprint():
     # Alert.key is source:fingerprint, so the same fingerprint under two sources is two records.
-    book = AlertBook(sources={
-        "am": {"id": "am", "kind": "alertmanager", "secret_env": "AM_TOKEN"},
-        "am2": {"id": "am2", "kind": "alertmanager", "secret_env": "AM_TOKEN"},
-    })
+    book = AlertBook()
     a = make_alert()
     b = make_alert(source="am2", id="am2:f42a2b0f95d0c8ac")
     changed = book.ingest([a, b], now=NOW)
