@@ -60,6 +60,7 @@ cleanup() {
     PROJECT="$CBP_PROJECT" APP_NETWORK="${P_NET:-x}" CLOCKBOT_FILE="$WORK/p.yaml" dc down -v --remove-orphans >/dev/null 2>&1
   else
     PROJECT="$CB_PROJECT" APP_NETWORK="${APP_NETWORK:-x}" CLOCKBOT_FILE="$WORK/clockbot.yaml" dc down -v --remove-orphans >/dev/null 2>&1
+    PROJECT="${CB_PROJECT}miss" APP_NETWORK="${APP_NETWORK:-x}" CLOCKBOT_FILE="$WORK/nofile.yaml" dc down -v --remove-orphans >/dev/null 2>&1
     docker compose -p "$APP_PROJECT" -f "$FIXTURE" down -v --remove-orphans >/dev/null 2>&1
   fi
   if [ "$MADE_ENV" = 1 ]; then rm -f "$ENVFILE"; fi
@@ -261,7 +262,7 @@ export CLOCKBOT_FILE="$WORK/clockbot.yaml"
 LIVE_APPSIDE_TOKEN="$("$PYTHON" -c 'import secrets; print(secrets.token_hex(16))')"
 echo "LIVE_APPSIDE_TOKEN=$LIVE_APPSIDE_TOKEN" >"$WORK/ops.env"
 export CLOCKBOT_OPS_ENV="$WORK/ops.env"
-preflight "$APP_PROJECT" "$CB_PROJECT"
+preflight "$APP_PROJECT" "$CB_PROJECT" "${CB_PROJECT}miss"
 
 say "the app: $FIXTURE as project $APP_PROJECT"
 if docker compose -p "$APP_PROJECT" -f "$FIXTURE" up -d >"$WORK/app.out" 2>&1; then pass "the app is up"; else fail "the app is up" "$(tail -5 "$WORK/app.out")"; exit 1; fi
@@ -506,6 +507,13 @@ if dc up -d --force-recreate proxyconf sockproxy opsapi >"$WORK/recreate.out" 2>
 out="$(call opsapi GET /v1/state)"; case "$out" in "200 "*'"restart_web":"auto"'*|"200 "*restart_web*auto*) pass "the ops API now runs the changed file (restart_web auto again)";; *) fail "the ops API runs the changed file" "$out";; esac
 out="$(proxy_call GET /containers/${APP_PROJECT}-web-1/json)"; [ "$out" = 200 ] && pass "the re-rendered proxy rule still reads the declared nginx container" || fail "the re-rendered proxy rule" "$out"
 out="$(proxy_call POST /containers/${APP_PROJECT}-cache-1/restart)"; [ "$out" = 403 ] && pass "and still refuses a restart of redis (403)" || fail "the re-rendered proxy rule refuses redis" "$out"
+
+say "a setup file that does not exist (project ${CB_PROJECT}miss)"
+out="$(PROJECT="${CB_PROJECT}miss" CLOCKBOT_FILE="$WORK/nofile.yaml" dc up -d --no-build proxyconf 2>&1 | tail -1)"
+echo "     up: $(echo "$out" | cut -c1-200)"
+if [ -e "$WORK/nofile.yaml" ]; then fail "a missing setup file leaves nothing in its place on the host" "$(ls -ld "$WORK/nofile.yaml")"
+else pass "a missing setup file stops the start and leaves nothing in its place on the host"; fi
+PROJECT="${CB_PROJECT}miss" CLOCKBOT_FILE="$WORK/nofile.yaml" dc down -v --remove-orphans >/dev/null 2>&1
 
 say "all containers of $CB_PROJECT"
 dc ps -a --format '{{.Service}} {{.State}} {{.Health}}'

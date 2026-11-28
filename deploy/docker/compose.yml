@@ -16,7 +16,8 @@
 # by `proxyconf` each time the stack starts (clockbot.drivers.dockguard): only the declared containers, only the
 # declared verbs. If the file does not render, nothing else starts.
 #
-# Files (all relative to this folder; set CLOCKBOT_FILE to use another path):
+# Files (all relative to this folder; set CLOCKBOT_FILE to use another path). The single-file mounts say
+# create_host_path: false, so a missing file stops the start instead of leaving a root-owned directory in its place.
 #   clockbot.yaml  your setup file (python tools/setup.py init --out deploy/docker/clockbot.yaml). Read-only into
 #                  opsapi and proxyconf; the agent reads it through GET /v1/profile, never from disk.
 #   .env           keys (python tools/setup.py deploy/docker/.env). Compose reads it for the ${...} below.
@@ -56,14 +57,16 @@ services:
       - rm -f /rules/rendered.cfg && python -m clockbot.drivers.dockguard /etc/clockbot/clockbot.yaml > /rules/rendered.cfg.new && mv /rules/rendered.cfg.new /rules/rendered.cfg
     volumes:
       - rules:/rules
-      - "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"
+      - {type: bind, source: "${CLOCKBOT_FILE:-./clockbot.yaml}", target: /etc/clockbot/clockbot.yaml, read_only: true,
+         bind: {create_host_path: false}}
 
   sockproxy:
     image: tecnativa/docker-socket-proxy:v0.4.1
     restart: unless-stopped
     entrypoint: ["haproxy", "-f", "/rules/rendered.cfg"]
     volumes:
-      - ${DOCKER_SOCKET:-/var/run/docker.sock}:/var/run/docker.sock:ro
+      - {type: bind, source: "${DOCKER_SOCKET:-/var/run/docker.sock}", target: /var/run/docker.sock, read_only: true,
+         bind: {create_host_path: false}}
       - rules:/rules:ro
     networks: [dockops]
     depends_on:
@@ -93,7 +96,8 @@ services:
       CLOCKBOT_OPS_TRUSTED_ALIAS: opsapi-ops
     volumes:
       - opsdata:/data
-      - "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"
+      - {type: bind, source: "${CLOCKBOT_FILE:-./clockbot.yaml}", target: /etc/clockbot/clockbot.yaml, read_only: true,
+         bind: {create_host_path: false}}
     networks:
       opsnet: {aliases: [opsapi-ops]}
       app: {}

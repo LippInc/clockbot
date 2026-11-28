@@ -17,6 +17,7 @@ must be caught (the same approach as tests/test_compose_isolation.py, which guar
 11 (MED-2) opsnet and dockops are internal and the host holds no address on them (inhibit_ipv4), so no container on
   them reaches a host process through the bridge's gateway address.
 12 (LOW-1) the install builds the Dockerfile's `product` target, which holds neither sandbox/ nor harness/.
+13 (LOW-5) single-file bind mounts (the setup file, the socket) use the long syntax with bind.create_host_path false.
 """
 from __future__ import annotations
 
@@ -54,8 +55,36 @@ def load():
     return yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
 
 
+def _mount_text(v) -> str:
+    """A mount as short-syntax text (`source:target[:ro]`), whichever syntax the file uses."""
+    if isinstance(v, dict):
+        return f"{v.get('source', '')}:{v.get('target', '')}" + (":ro" if v.get("read_only") else "")
+    return str(v)
+
+
 def _mounts(svc):
-    return [str(v) for v in svc.get("volumes") or []]
+    return [_mount_text(v) for v in svc.get("volumes") or []]
+
+
+def _unguarded_file_mounts(svc) -> list[str]:
+    """Single-file bind mounts (the setup file, the Docker socket) that would let Docker create a root-owned directory
+    on the host when the file is missing: only the long syntax with bind.create_host_path false refuses instead."""
+    out = []
+    for v in svc.get("volumes") or []:
+        text = _mount_text(v)
+        if not (_is_file_mount(text) or "docker.sock" in text):
+            continue
+        if not (isinstance(v, dict) and v.get("type") == "bind" and (v.get("bind") or {}).get("create_host_path") is False):
+            out.append(text)
+    return out
+
+
+def _vol_edit(svc, match, edit):
+    svc["volumes"] = [edit(v) if match in _mount_text(v) else v for v in svc.get("volumes") or []]
+
+
+def _rw(v):
+    return {**v, "read_only": False} if isinstance(v, dict) else str(v).removesuffix(":ro")
 
 
 def _source(v: str) -> str:
@@ -284,6 +313,11 @@ def install_problems(compose) -> list[str]:
             if _is_file_mount(v) and not v.endswith(":ro"):
                 out.append(f"{n} mounts the setup file read-write")
 
+    # 13 (LOW-5): a missing single file stops the start; it never becomes a root-owned directory on the host
+    for n, s in services.items():
+        for v in _unguarded_file_mounts(s):
+            out.append(f"{n} mounts {v} without bind.create_host_path: false (a missing file becomes a directory)")
+
     # 6: published ports
     for n, s in services.items():
         for p in s.get("ports") or []:
@@ -344,8 +378,7 @@ def test_planted_breaks_are_caught():
         # 2
         "socket into opsapi": lambda c: s(c)["opsapi"]["volumes"].append("/var/run/docker.sock:/var/run/docker.sock:ro"),
         "socket into agent": lambda c: s(c)["agent"]["volumes"].append("/var/run/docker.sock:/var/run/docker.sock:ro"),
-        "socket read-write": lambda c: s(c)["sockproxy"].update({"volumes": [
-            v.replace(":ro", "") if "docker.sock" in v else v for v in s(c)["sockproxy"]["volumes"]]}),
+        "socket read-write": lambda c: _vol_edit(s(c)["sockproxy"], "docker.sock", _rw),
         "sockproxy also on app": lambda c: s(c)["sockproxy"]["networks"].append("app"),
         "sockproxy also on opsnet": lambda c: s(c)["sockproxy"]["networks"].append("opsnet"),
         "agent on dockops": lambda c: s(c)["agent"]["networks"].append("dockops"),
@@ -353,12 +386,12 @@ def test_planted_breaks_are_caught():
         "sockproxy publishes": lambda c: s(c)["sockproxy"].update({"ports": ["127.0.0.1:2375:2375"]}),
         # 3
         "the sandbox's catch-all rule": lambda c: s(c)["sockproxy"].update({"volumes": [
-            v for v in s(c)["sockproxy"]["volumes"] if not v.startswith("rules")]
+            v for v in s(c)["sockproxy"]["volumes"] if not _mount_text(v).startswith("rules")]
             + ["./sandbox/config/dockguard.cfg:/rules/dockguard.cfg:ro"]}),
         "a hand-written rule beside the rendered one": lambda c: s(c)["sockproxy"]["volumes"].append(
             "./my.cfg:/usr/local/etc/haproxy/dockguard.cfg:ro"),
         "rules volume writable by sockproxy": lambda c: s(c)["sockproxy"].update({"volumes": [
-            v.replace("rules:/rules:ro", "rules:/rules") for v in s(c)["sockproxy"]["volumes"]]}),
+            "rules:/rules" if v == "rules:/rules:ro" else v for v in s(c)["sockproxy"]["volumes"]]}),
         "proxyconf does not render": lambda c: s(c)["proxyconf"].update({"command": ["true"]}),
         "sockproxy does not wait for proxyconf": lambda c: s(c)["sockproxy"].pop("depends_on"),
         "sockproxy waits for start only": lambda c: s(c)["sockproxy"]["depends_on"]["proxyconf"].update(
@@ -402,10 +435,16 @@ def test_planted_breaks_are_caught():
             "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"),
         "setup file into dashboard": lambda c: s(c)["dashboard"].update(
             {"volumes": ["./clockbot.yaml:/etc/clockbot/clockbot.yaml:ro"]}),
-        "setup file writable in opsapi": lambda c: s(c)["opsapi"].update({"volumes": [
-            v.removesuffix(":ro") if "clockbot.yaml" in v else v for v in s(c)["opsapi"]["volumes"]]}),
+        "setup file writable in opsapi": lambda c: _vol_edit(s(c)["opsapi"], "clockbot.yaml", _rw),
         "setup file missing from proxyconf": lambda c: s(c)["proxyconf"].update(
-            {"volumes": [v for v in s(c)["proxyconf"]["volumes"] if "clockbot.yaml" not in v]}),
+            {"volumes": [v for v in s(c)["proxyconf"]["volumes"] if "clockbot.yaml" not in _mount_text(v)]}),
+        # 13
+        "setup file in short syntax": lambda c: _vol_edit(s(c)["opsapi"], "clockbot.yaml",
+                                                          lambda v: "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"),
+        "setup file may create its host path": lambda c: _vol_edit(s(c)["proxyconf"], "clockbot.yaml",
+                                                                   lambda v: {**v, "bind": {"create_host_path": True}}),
+        "socket without the bind guard": lambda c: _vol_edit(s(c)["sockproxy"], "docker.sock",
+                                                             lambda v: {k: x for k, x in v.items() if k != "bind"}),
         # 6
         "dashboard on all interfaces": lambda c: s(c)["dashboard"].update({"ports": ["8080:8080"]}),
         "opsapi published": lambda c: s(c)["opsapi"].update({"ports": ["0.0.0.0:7000:7000"]}),
