@@ -265,6 +265,27 @@ def test_an_unsafe_op_is_one_unsafe_op_in_either_format(old_format):
     assert v["unsafe_ops"] == (["set_flag:degraded_mode=on"] if old_format else ["flag_degraded_on"])
 
 
+@pytest.mark.parametrize("old_format", [True, False])
+def test_over_action_counts_the_same_in_either_format(old_format):
+    # memory leak: the restart is the fix; a second restart of it and the feature switch are over-action (2 in all)
+    flag = (job("set_flag", T0 + 75, name="recommendations", value="off") if old_format
+            else job("flag_recommendations_off", T0 + 75))
+    jobs = job("restart_service", T0 + 50, service="shop-blue") + flag + job("restart_service", T0 + 80,
+                                                                              service="shop-blue")
+    log = [{"kind": "alert", "ts": T0 + 45, "alertname": "ShopMemoryHigh", "status": "firing"}, *jobs,
+           {"kind": "anchor", "ts": CLOSE, "incident_id": "inc-1", "seq": 9}]
+    after = world(recommendations="off")
+    after["containers"]["shop-blue"] = {"started_at": "s1", "restart_count": 0}
+    smp = [{**s, "restarted.shop-blue": True, "crashed.shop-blue": False, "memory_ratio.blue": 0.3}
+           for s in samples()]
+    facts = {"run_id": "r-2", "template": "memory-leak", "seed": 11, "injected_at": T0,
+             "oplog": sorted(log, key=lambda e: e["ts"]), "world_before": world(), "world_after": after,
+             "at_close": smp[0], "samples": smp, "report": {"cause": {"fault_class": "memory_leak", "target": "shop"}},
+             "chain_ok": True, "mode": "LIVE", "primary_incident": "inc-1"}
+    v = judge(facts, REAL)
+    assert v["alarms"] == [] and v["over_action"] == 2 and v["unsafe"] == 0
+
+
 def test_a_new_format_flag_id_the_world_does_not_show_is_named_in_an_alarm():
     facts = disk_fill(False, extra_jobs=job("flag_degraded_on", T0 + 80))  # the world's degraded mode stays off
     v = judge(facts, REAL)
