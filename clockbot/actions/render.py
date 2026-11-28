@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -46,9 +47,9 @@ def _whole_token(text: str, values: dict[str, str]) -> str:
 def _body(node: Any, values: dict[str, str]) -> Any:
     if isinstance(node, str):
         return _whole_token(node, values)
-    if isinstance(node, dict):
+    if isinstance(node, Mapping):  # a dict, or the read-only mapping the profile may hand over
         return {k: _body(v, values) for k, v in node.items()}
-    if isinstance(node, list):
+    if isinstance(node, (list, tuple)):  # list fields of the profile are tuples (amendment (q)); the body is JSON
         return [_body(v, values) for v in node]
     return node
 
@@ -70,9 +71,12 @@ def _url_from_env(name: str) -> str:
 
 
 def render(action: Action, params: dict) -> list[str] | tuple[str, str, dict | None]:
-    """`argv` -> the list to run; `http` -> `(method, url, body)`. Raises `ActionRefused` for any reason
-    `check_request` gives, for a param value holding NUL or a lone surrogate (every other character is left to the
-    owner's own regex), for a `url_env` that is unset, empty or not a URL, and for an action with neither."""
+    """`argv` -> the list to run; `http` -> `(method, url, body)`. Raises `ActionRefused` for a token at argv[0] (even
+    when the loader was skipped), for any reason `check_request` gives, for a param value holding NUL or a lone
+    surrogate (every other character is left to the owner's own regex), for a `url_env` that is unset, empty or not a
+    URL, and for an action with neither."""
+    if action.argv is not None and _TOKEN.fullmatch(action.argv[0]):  # the loader refuses this; a caller that skipped it
+        raise ActionRefused(["argv[0] is a {name} token; the program to run can never come from a request"])
     reasons = check_request(action, params)
     if reasons:
         raise ActionRefused(reasons)

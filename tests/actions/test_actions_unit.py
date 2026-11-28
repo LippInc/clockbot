@@ -189,8 +189,8 @@ def test_url_env_unset_or_empty_is_refused_naming_only_the_variable(tmp_path, mo
 async def test_hostile_looking_value_is_one_argv_element_and_never_interpreted(tmp_path, monkeypatch):
     marker = tmp_path / "injected"
     value = f"a b; $(touch {marker}) \"q\" 'r' `x` && | > < $HOME %PATH% \\"
-    t = make(tmp_path, {"argv": argv_for(tmp_path, DUMP_ARGV, "{v}"),
-                        "params": {"v": {"regex": "^[ -~]{1,200}$", "max_len": 200}}})
+    # an enum param: the loader lets it follow an interpreter (amendment (f)); a regex param there is refused
+    t = make(tmp_path, {"argv": argv_for(tmp_path, DUMP_ARGV, "{v}"), "params": {"v": {"enum": ["plain", value]}}})
     res = await run(ActionRunner(), t, {"v": value})
     assert res["outcome"] == "ok"
     assert json.loads(res["output"]) == [value]
@@ -610,3 +610,32 @@ def test_check_reports_a_batch_file_as_not_met(tmp_path):
     bat.write_text("@echo off\r\n")
     (c,) = ActionRunner().check(make(tmp_path, {"argv": [str(bat)]}))
     assert c.state == NOT_MET and "batch" in c.detail
+
+
+# L2: a token as argv[0] is refused even when the loader was skipped
+def test_render_refuses_a_token_at_argv0_even_without_the_loader(tmp_path):
+    t = make(tmp_path, {"argv": ["/bin/tool", "{flag}"], "params": {"flag": {"enum": ["/bin/evil", "on"]}}})
+    for bad_argv in (["{flag}", "x"], ["{flag}"], ["{unknown}", "{flag}"]):
+        a = t.action.model_copy(update={"argv": bad_argv})
+        with pytest.raises(ActionRefused) as e:
+            render(a, {"flag": "/bin/evil"})
+        assert "argv[0]" in str(e.value) and "/bin/evil" not in str(e.value)
+        with pytest.raises(ActionRefused):
+            ActionRunner().steps("run_action", ActionTarget("act", a), {"flag": "/bin/evil"})
+    longer = t.action.model_copy(update={"argv": ["/bin/{flag}", "{flag}"]})  # not a whole token: just a name
+    assert render(longer, {"flag": "on"}) == ["/bin/{flag}", "on"]
+    assert render(t.action, {"flag": "on"}) == ["/bin/tool", "on"]
+
+
+# (q): tuples and any Mapping in the body, tuples in argv
+def test_render_treats_a_tuple_like_a_list_and_any_mapping_like_a_dict(tmp_path):
+    from types import MappingProxyType
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x", "body": {"k": "{name}"}},
+                        "params": {"name": {"enum": ["beta"]}}})
+    body = {"l": ("{name}", "keep"), "m": MappingProxyType({"k": "{name}", "n": (("{name}",), 2)}), "s": "{name}"}
+    h = t.action.http.model_copy(update={"body": body})
+    got = render(t.action.model_copy(update={"http": h}), {"name": "beta"})[2]
+    assert got == {"l": ["beta", "keep"], "m": {"k": "beta", "n": [["beta"], 2]}, "s": "beta"}
+    assert not any("{name}" in repr(v) for v in got.values())
+    a = make(tmp_path, {"argv": ["/bin/tool", "{flag}"], "params": {"flag": {"enum": ["on"]}}}).action
+    assert render(a.model_copy(update={"argv": ("/bin/tool", "--x", "{flag}")}), {"flag": "on"}) == ["/bin/tool", "--x", "on"]
