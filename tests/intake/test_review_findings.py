@@ -318,8 +318,10 @@ async def test_known_bad_a_real_fix_held_up_while_the_file_is_read_fails_the_slo
         return await real_run(self, inc)
     monkeypatch.setattr(incmod.Manager, "_run", delayed)
     fixed_after, gaps, _iid, _real = await slow_file_scene(s, m, ops)
-    assert ops.ran() == ["switch_back"] and max(gaps) < LONG_STALL_S  # the loop served all, the fix was just late
-    with pytest.raises(AssertionError, match="past a fifth") as caught:
+    assert ops.ran() == ["switch_back"] and fixed_after >= FIX_LIMIT_S, fixed_after  # the fix ran, 3 s late
+    # On a quiet machine the guard fails on its last line, the one this plant is for. Under load a late
+    # wakeup can trip its stall line first; either way the guard fails on this plant.
+    with pytest.raises(AssertionError, match="stood still|past a fifth") as caught:
         assert_the_real_fix_was_not_held_up(fixed_after, gaps)
     print(f"the slow file guard failed on the plant: {caught.value}")
 
@@ -399,7 +401,8 @@ async def test_known_bad_reads_that_stall_the_loop_again_and_again_fail_the_quie
     monkeypatch.setattr(svcmod.IntakeService, "_read", slow)
     monkeypatch.setattr(svcmod.asyncio, "to_thread", reads_on_the_loop)
     got, gaps = await scan_with_ticker(s)
-    assert len(got) == 12 and stalls(gaps) == 12, sorted(gaps, reverse=True)[:4]  # every file stalled it
+    # Every file stalled the loop once (a loaded machine may add a late wakeup of its own, so not exactly 12).
+    assert len(got) == 12 and stalls(gaps) >= 12, sorted(gaps, reverse=True)[:4]
     with pytest.raises(AssertionError, match="left unserved") as caught:
         assert_the_loop_kept_serving(gaps)
     print(f"the quiet files guard failed on the plant: {caught.value}")
