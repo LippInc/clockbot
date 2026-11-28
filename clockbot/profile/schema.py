@@ -70,6 +70,8 @@ PROBE_WORDS: dict[str, str] = {
     "timeout_s": "`timeout_s` must be a number of seconds from 0.2 to 10",
 }
 
+PROBE_BUDGET_S = 8.0  # (z32) a declared probe reading, all its samples and gaps in the worst case, must fit one tick's probe budget
+
 # Names the code's own checks use: a `when` line's `name:` is only a label, and may not pass for one of these.
 RESERVED_CHECK_NAMES: tuple[str, ...] = (
     "approved", "budget", "day_cap", "runbook_allows", "deploy_in_window", "deploy_still_active",
@@ -496,6 +498,14 @@ class Reading(BaseModel):
         sampling = [f for f in PROBE_WORDS if f in self.model_fields_set]
         if kinds[0] != "probe" and sampling:
             raise ValueError(", ".join(f"`{f}`" for f in sampling) + f" belong to a probe reading only, not a {kinds[0]} reading")
+        if kinds[0] == "probe":
+            worst = self.samples * self.timeout_s + (self.samples - 1) * self.gap_s
+            if round(worst, 9) > PROBE_BUDGET_S:
+                gaps = self.samples - 1
+                raise ValueError(
+                    f"samples {self.samples} x timeout_s {self.timeout_s:g} + {gaps} {'gap' if gaps == 1 else 'gaps'} x "
+                    f"{self.gap_s:g} s = {worst:g} s; a probe reading must finish within {PROBE_BUDGET_S:g} s, the "
+                    "tick's probe budget (use fewer samples, a shorter timeout_s or a shorter gap_s)")
         return self
 
     @model_serializer(mode="wrap")

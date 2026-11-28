@@ -1,0 +1,62 @@
+"""Loader round 7: amendment (z32), a declared probe reading must fit the tick's 8 s probe budget."""
+from __future__ import annotations
+
+import pytest
+
+from clockbot.profile import load
+from tests.profile.test_loader_round5 import probe, svcs, dk
+from tests.profile.test_loader_unit import named, refused, write
+
+
+def total_message(tmp_path, extra: str):
+    return named(refused(tmp_path, probe(extra)), "readings.web.p", "web.p:")
+
+
+def test_the_defaults_fit_the_budget_and_total_three_seconds(tmp_path):
+    r = load(write(tmp_path, probe(""))).readings["web.p"]
+    assert (r.samples, r.timeout_s, r.gap_s) == (1, 3.0, 1.0)
+    assert r.samples * r.timeout_s + (r.samples - 1) * r.gap_s == 3.0  # one 3 s sample, no gaps: well inside 8 s
+
+
+def test_samples_three_with_the_default_timeout_and_gap_is_refused_naming_the_numbers(tmp_path):
+    r = total_message(tmp_path, ", samples: 3")
+    assert ("samples 3 x timeout_s 3 + 2 gaps x 1 s = 11 s; a probe reading must finish within 8 s, "
+            "the tick's probe budget") in r.message
+
+
+@pytest.mark.parametrize("extra,total", [
+    (", samples: 5, timeout_s: 1, gap_s: 0.7525", "8.01"),
+    (", samples: 2, timeout_s: 4, gap_s: 0.1", "8.1"),
+    (", samples: 1, timeout_s: 10", "10"),
+    (", samples: 5, fail_min: 5, gap_s: 5, timeout_s: 10", "70"),
+    (", samples: 2, timeout_s: 3.95, gap_s: 0.2", "8.1"),
+])
+def test_a_probe_reading_over_eight_seconds_is_refused_with_its_total(tmp_path, extra, total):
+    r = total_message(tmp_path, extra)
+    assert f"= {total} s" in r.message and "within 8 s" in r.message and "probe budget" in r.message
+    assert "timeout_s" in r.message and "gap" in r.message and "samples" in r.message
+
+
+@pytest.mark.parametrize("extra", [
+    ", samples: 5, timeout_s: 1, gap_s: 0.75",          # 5 + 4 x 0.75 = 8.0: the boundary loads
+    ", samples: 2, timeout_s: 3.95, gap_s: 0.1",        # 7.9 + 0.1 = 8.0
+    ", samples: 1, timeout_s: 8",                        # one 8 s sample
+    ", samples: 3, timeout_s: 2, gap_s: 1",              # 6 + 2 = 8
+    ", samples: 3, fail_min: 2, gap_s: 0.3, timeout_s: 1",  # the sandbox's 3.6 s
+])
+def test_a_probe_reading_up_to_eight_seconds_loads(tmp_path, extra):
+    assert load(write(tmp_path, probe(extra))).readings["web.p"]
+
+
+def test_only_a_probe_reading_has_a_budget(tmp_path):
+    text = svcs(dk("web")) + "readings:\n  web.e: {log_count: x}\n"
+    assert load(write(tmp_path, text)).readings["web.e"].kind == "log_count"
+
+
+# ---- z13 on this loader: samples 1-5 and fail_min 1..samples (review L1) -----------------------------------------------------------
+@pytest.mark.parametrize("extra,field,words", [
+    (", samples: 0", "samples", "from 1 to 5"), (", samples: 6", "samples", "from 1 to 5"),
+    (", fail_min: 0", "fail_min", "from 1"), (", samples: 3, fail_min: 4", "fail_min", "`samples` 3"),
+])
+def test_z13_ranges_are_refused_by_name(tmp_path, extra, field, words):
+    named(refused(tmp_path, probe(extra)), f"readings.web.p.{field}", f"`{field}`", words)
