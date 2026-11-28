@@ -11,6 +11,8 @@ from the closed list, no action, or a hand-over. Everything it says is checked h
   text is at most ONE SOURCE, and the report names the untrusted ids.
 - A rule-out the model writes needs an evidence id and the quoted text from a trusted source that answered;
   without both it is "not checked".
+- A fix must rest on a live finding about its own condition (LiveRun.basis_gap, from the evidence sources in
+  rules.CONDITION_EVIDENCE); incident.py sends a fix without one back to the model once, and never stops it.
 - Whether a fix runs is never decided here: the ops API computes its own preconditions (see incident.py).
 
 The action checker is a separate, quarantined call: it sees the proposed op, its parameters, the trusted
@@ -24,10 +26,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .audit import AuditLog
-from .collector import FAILED, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, LOG_KEEP, LOG_TAIL, parse_log_line, render
+from .collector import (FAILED, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, LOG_KEEP, LOG_TAIL, metric_text,
+                        parse_log_line, render)
 from .model import HAIKU, SONNET, IncidentModel, Reply
 from .opsclient import OpsClient, SourceDown
-from .rules import GATE_CHECKS, op_key
+from .rules import GATE_CHECKS, condition_of, op_key
 
 # ---- the closed lists (the ops API refuses anything else on its own) --------------------------------------
 ACTIONS = ("switch_back", "restart_service:shop-blue", "restart_service:shop-green", "compress_logs:shop-blue",
@@ -110,7 +113,7 @@ HOW TO WORK
 - Start from the evidence bundle in the first message. The runbook items list, for each alert, the fixes allowed and the condition for each.
 - Use a read tool only when the bundle lacks something you need. Every model turn is a step and you have at most 8, so read in parallel and decide early.
 - Record your findings with record_hypothesis, several in one turn if you like, including the causes you rule out.
-- End every turn that is not only reads with exactly one propose call: ACT with one fix from the list, NO_ACTION, or HANDOVER. Put the ids of the findings the proposal rests on in based_on and cite the evidence that supports it. The reason is one or two plain sentences a person woken in the night can act on.
+- End every turn that is not only reads with exactly one propose call: ACT with one fix from the list, NO_ACTION, or HANDOVER. Put the ids of the findings the proposal rests on in based_on and cite the evidence that supports it. For a fix, based_on must hold a finding you recorded, not ruled out, that cites live evidence of that fix's own condition (a payments reading for degraded mode, the deploy ledger or error readings for a switch back); code sends a fix without one back to you once. The reason is one or two plain sentences a person woken in the night can act on.
 - Then stop. Code answers your proposal in the tool result, with the precondition results when a fix did not pass.
 
 THE FIXES (the closed list; nothing else exists)
@@ -359,6 +362,71 @@ class Proposal:
                 "flagged": self.flagged, "trusted_cited": self.trusted_eids}
 
 
+SEND_BACK_MIN_S = 60.0     # a basis send-back needs this much wall time left: one more turn, the checker, the op
+SEND_BACK_MIN_USD = 0.05   # and this much spend left under the incident and day caps, for the same
+
+
+def _ids(ids: list[str]) -> str:
+    return ids[0] if len(ids) == 1 else ", ".join(ids[:-1]) + " and " + ids[-1]
+
+
+def _is(ids: list[str]) -> str:
+    return "is" if len(ids) == 1 else "are"
+
+
+@dataclass
+class BasisGap:
+    """Why a proposed fix does not rest on a live finding about its own condition (rules.CONDITION_EVIDENCE):
+    (a) a finding it rests on is about that condition and ruled out, or (b) none of the live findings it rests
+    on cites evidence from the source that condition rests on."""
+    key: str
+    name: str                 # the fix as the model is told it: the flag for set_flag, else the op
+    condition: str
+    needs: str                # the evidence it needs, in words
+    based_on: list[str]
+    no_evidence: bool         # (b)
+    ruled_cited: list[str]    # (a): in based_on, about the condition, ruled out
+    ruled_other: list[str]    # rule-outs about the condition it does not cite: named, never a trigger
+    elsewhere: list[str]      # live findings about the condition that based_on leaves out
+
+    def missing(self) -> str:
+        """For the report."""
+        parts = []
+        if self.no_evidence:
+            parts.append(f"none of the findings it cites holds {self.needs} evidence" if self.based_on
+                         else "it cites no finding")
+            if self.elsewhere:
+                parts.append(f"{_ids(self.elsewhere)} {'holds' if len(self.elsewhere) == 1 else 'hold'} that "
+                             f"evidence but {_is(self.elsewhere)} not cited")
+        ruled = self.ruled_cited + self.ruled_other
+        if ruled:
+            parts.append(f"{_ids(ruled)}, about {self.needs}, {_is(ruled)} ruled out")
+        return "; ".join(parts)
+
+    def message(self) -> str:
+        """For the model, as the tool error on its propose call."""
+        parts = []
+        if self.no_evidence:
+            parts.append(f"none of the findings you cite holds {self.needs} evidence" if self.based_on
+                         else "you cite no finding for it")
+        ruled = self.ruled_cited + self.ruled_other
+        if ruled:
+            parts.append(f"{_ids(ruled)}, which {_is(ruled)} about {self.needs}, {_is(ruled)} ruled out")
+        out = f"{self.name} rests on {self.condition}; " + ", and ".join(parts) + "."
+        if self.no_evidence and self.elsewhere:
+            out += (f" {_ids(self.elsewhere)} {'holds' if len(self.elsewhere) == 1 else 'hold'} that evidence but "
+                    f"{_is(self.elsewhere)} not in based_on.")
+        ask = ("Record the finding this fix rests on, citing that evidence" if self.no_evidence
+               else f"Take {_ids(self.ruled_cited)} out of based_on")
+        if ruled:
+            ask += f", or revise {_ids(ruled)}"
+        return f"{out} {ask}, then propose again."
+
+
+class SentBack(str):
+    """The code's answer to a proposal it sends back to the model: given as a tool error on the propose call."""
+
+
 class BrainStop(Exception):
     """The model's output stayed unusable after one repair attempt and the escalation: hand over."""
 
@@ -380,6 +448,8 @@ class LiveRun:
         self.findings: dict[str, Finding] = {}
         self.pending: list[dict] = []          # tool results waiting for the next user turn
         self.propose_id: str | None = None     # the propose call the code has not answered yet
+        self.sent_back: set[str] = set()       # op families sent back once for their basis (incident.py)
+        self.held: Proposal | None = None      # the fix sent back, until the model's next proposal is judged
         self.step = 0
         names = ", ".join(f"{a.get('alertname')} ({a.get('status', 'firing')})" for a in alerts) or "none"
         self.messages: list[dict] = [{"role": "user", "content": (
@@ -410,11 +480,14 @@ class LiveRun:
             effort=s.escalation_effort if self.escalated else s.brain_effort, counts_as_step=True)
 
     async def propose(self, answer: str | None = None) -> Proposal:
-        """Run model turns until one valid proposal. `answer` is the code's reply to the previous proposal."""
-        if self.propose_id is not None:
-            self.pending.append(_result(self.propose_id, answer or "noted"))
-            self.propose_id = None
+        """Run model turns until one valid proposal. `answer` is the code's reply to the previous proposal (a tool
+        error when it is a SentBack)."""
         note: str | None = None
+        if self.propose_id is not None:
+            self.pending.append(_result(self.propose_id, str(answer or "noted"), isinstance(answer, SentBack)))
+            self.propose_id = None
+        elif answer:
+            note = str(answer)  # no propose call is open (its turn ended in a cap or unusable output): as text
         repaired = False
         while True:
             reply = await self._call(note)
@@ -533,11 +606,9 @@ class LiveRun:
             for c in colors:
                 v = (await self.ops.metric(q, c)).get("value")
                 vals[c or "all"] = v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else None
-            shown = ", ".join(f"{k}={'no data' if v is None else (f'{v:.4g}' if isinstance(v, float) else v)}"
-                              for k, v in vals.items())
             label = f"{q} ({'all' if q in COLORLESS or color == 'all' else color})"
             b.add("metrics", label, TRUSTED, OK if any(v is not None for v in vals.values()) else "empty", vals,
-                  f"{q}: {shown}")
+                  metric_text(q, vals, b.active_color))
         elif name == "read_logs":
             svc = inp["service"]
             raw = await self.ops.logs(svc, LOG_TAIL)
@@ -592,6 +663,64 @@ class LiveRun:
         if f.mismatches:
             parts.append("citation problems: " + "; ".join(f.mismatches))
         return " ".join(parts) + "."
+
+    # ---- what a fix rests on ----------------------------------------------------------------------------
+    def _about(self, f: Finding, key: str, sources: frozenset) -> bool:
+        """Does the finding itself cite evidence from a source the fix's condition rests on? Read from each cited
+        item's source and its query or service (the title code gave it), never from text. A citation counts when
+        its quote holds in a trusted item that answered. The ops API's precondition answer for this very fix
+        counts by its condition lines, never by its header or a gate line."""
+        for c in f.citations:
+            ev = self.bundle.by_id(str(c.get("eid")))
+            if ev is None or not c.get("found") or c.get("status") != OK or c.get("trust") != TRUSTED:
+                continue
+            if ev.source == "check":
+                if ev.title == key and c.get("kinds") and OPS_API not in c["kinds"]:
+                    return True
+            elif (ev.source, None) in sources or (ev.source, ev.title.split(" (")[0]) in sources:
+                return True
+        return False
+
+    def _holds(self, f: Finding, key: str, sources: frozenset, seen: set[str]) -> bool:
+        """A live finding holds the evidence when it cites it, or rests on a live finding that does."""
+        if f.id in seen or f.ruled_out or f.label == DROPPED:
+            return False
+        seen.add(f.id)
+        return self._about(f, key, sources) or any(
+            self._holds(b, key, sources, seen) for b in (self.findings.get(r) for r in f.rests_on) if b is not None)
+
+    def basis_gap(self, prop: Proposal) -> BasisGap | None:
+        """None when an ACT proposal rests on a live finding about its own fix's condition, or is a fix the table
+        does not list; else what is missing."""
+        cond = condition_of(prop.key) if prop.kind == ACT and prop.key else None
+        if cond is None:
+            return None
+        what, needs, sources = cond
+        ids = list(dict.fromkeys(prop.based_on))
+        cited = [f for f in (self.findings.get(h) for h in ids) if f is not None]
+        ruled_cited = [f.id for f in cited if f.ruled_out and self._about(f, prop.key, sources)]
+        no_evidence = not any(self._holds(f, prop.key, sources, set()) for f in cited)
+        if not ruled_cited and not no_evidence:
+            return None
+        others = [f for f in self.findings.values() if f.id not in ids]
+        ruled_other = [f.id for f in others if f.ruled_out and self._about(f, prop.key, sources)]
+        elsewhere = [f.id for f in others if self._holds(f, prop.key, sources, set())]
+        name = str(prop.params.get("name")) if prop.op == "set_flag" else str(prop.op)
+        return BasisGap(prop.key, name, what, needs, ids, no_evidence, ruled_cited, ruled_other, elsewhere)
+
+    def room_to_ask_again(self) -> str | None:
+        """None when a send-back still leaves room for the model's answer, the checker and the op; else why not.
+        A send-back never spends what the fix itself needs."""
+        s = self.session
+        caps = s.gw.caps
+        if s.steps >= caps.max_steps:
+            return f"the {caps.max_steps} model steps are used up"
+        if s.remaining_s() < SEND_BACK_MIN_S:
+            return f"{max(s.remaining_s(), 0):.0f} s of wall time left"
+        left = min(caps.incident_usd - s.spent, caps.day_usd - s.gw.day.spent(s.gw.clock()) - s.gw.day.pending)
+        if left < SEND_BACK_MIN_USD:
+            return f"${max(left, 0):.4f} of model spend left"
+        return None
 
     # ---- the action checker (quarantined: trusted evidence only) -----------------------------------------
     def checker_request(self, words: str, op: str, params: dict, when: str, checks: list[dict],

@@ -27,6 +27,8 @@ GLOBAL_QUERIES = ("client_success_ratio", "client_checkout_p95_s", "payments_up"
 LOG_TAIL = 300
 LOG_KEEP = 40
 DATAMARK = "ˆ"  # spotlighting: the model sees untrusted text with this mark between words
+COLORS = ("blue", "green")
+IDLE_NOTE = "is from the idle color: no customer traffic, not evidence of health"
 
 
 @dataclass
@@ -62,6 +64,11 @@ class Bundle:
                       hashlib.sha256(text.encode("utf-8")).hexdigest())
         self.items.append(ev)
         self.called.append(source)
+        if source == "flags":
+            # The router's active color is whatever the latest flags read says; a read that failed leaves it
+            # unknown, never the old value (a switch back may have moved it).
+            color = ((data or {}).get("active") or {}).get("color") if status == OK and isinstance(data, dict) else None
+            self.active_color = color if color in COLORS else None
         return ev
 
     def get(self, source: str, title: str | None = None) -> Evidence | None:
@@ -99,6 +106,24 @@ def parse_log_line(raw: str) -> dict:
 
 def _num(v: Any) -> str:
     return "no data" if v is None else (f"{v:.4g}" if isinstance(v, float) else str(v))
+
+
+def metric_text(query: str, vals: dict, active: str | None) -> str:
+    """A metric reading as the model sees it: 'q: blue=x, green=y', then, for every per-color reading, which color
+    served customer traffic when it was read and a note on each value from the idle color. The note is fixed at
+    read time: after a switch back an earlier reading still says which color was idle then. The values come first
+    and unchanged, so a quote of them still matches; the note is extra text, never a changed value."""
+    text = f"{query}: " + ", ".join(f"{k}={_num(v)}" for k, v in vals.items())
+    per_color = [k for k in vals if k in COLORS]
+    if not per_color:
+        return text
+    if active not in COLORS:
+        return text + "; which color served customer traffic when read is not known (no router state was read)"
+    text += f"; when read, customer traffic went to {active} (the active color)"
+    for k in per_color:
+        if k != active:
+            text += f"; {k}={_num(vals[k])} {IDLE_NOTE}"
+    return text
 
 
 def add_alert(b: Bundle, alert: dict) -> list[Evidence]:
@@ -216,8 +241,7 @@ async def collect(ops: OpsClient, alert: dict, runbook: Any, now: float, into: B
             b.add("metrics", q, TRUSTED, FAILED, error=errors.get(q, "no answer"), text=f"{q}: not available")
             continue
         empty = all(v is None for v in vals.values())
-        b.add("metrics", q, TRUSTED, EMPTY if empty else OK, vals,
-              f"{q}: " + ", ".join(f"{k}={_num(v)}" for k, v in vals.items()))
+        b.add("metrics", q, TRUSTED, EMPTY if empty else OK, vals, metric_text(q, vals, active))
 
     for color in colors:
         svc = f"shop-{color}"

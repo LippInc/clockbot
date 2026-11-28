@@ -49,6 +49,37 @@ CAUSE_BY_FIX = {
     "set_flag:recommendations=off": ("memory_leak", "shop"),
 }
 
+# What each fix's own condition rests on, as the evidence that can show it: (an evidence item's source, its
+# query or service, or None for any). LIVE only: a model's fix must rest on a finding that cites one of these
+# (brain.py, LiveRun.basis_gap); whether it runs is still the ops API's own checks. Keyed by op key or family:
+# (the condition in words, the evidence in words, the sources).
+_LOG_VOLUME = ("the log volume filling up", "disk or log volume",
+               frozenset({("disk", None), ("metrics", "log_volume_ratio")}))
+CONDITION_EVIDENCE: dict[str, tuple[str, str, frozenset]] = {
+    "switch_back": ("a bad deploy: a deploy shortly before the alert and errors on the new version",
+                    "deploy ledger or per-color error",
+                    frozenset({("ledger", None), ("metrics", "error_ratio_5xx"), ("metrics", "error_ratio_all"),
+                               ("log_summary", "shop-blue"), ("log_summary", "shop-green")})),
+    "set_flag:degraded_mode=on": ("payments being slow or failing", "payments",
+                                  frozenset({("metrics", "payments_p95_s"), ("metrics", "payments_error_rate"),
+                                             ("metrics", "payments_up"), ("metrics", "payments_up_min_1m"),
+                                             ("probe", "payments")})),
+    "restart_service": ("memory high or growing in that container", "memory",
+                        frozenset({("metrics", "memory_ratio"), ("metrics", "memory_rss_bytes"),
+                                   ("metrics", "memory_growth_bytes_per_s")})),
+    "compress_logs": _LOG_VOLUME,
+    "set_flag:log_level=info": _LOG_VOLUME,
+}
+
+
+def condition_of(key: str) -> tuple[str, str, frozenset] | None:
+    """The CONDITION_EVIDENCE entry of an op key; None for an op the table does not list."""
+    return CONDITION_EVIDENCE.get(key) or CONDITION_EVIDENCE.get(_family(key))
+
+
+def op_family(key: str) -> str:
+    return _family(key)
+
 
 def cause_for(alertnames: list[str], fix_keys: list[str], outcome: str, impact_state: str | None = None) -> dict:
     """Cause from the first fix that names one; degraded mode is a dependency fault, slow or down by its alert.

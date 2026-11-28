@@ -620,8 +620,9 @@ class Manager:
     # ---- LIVE: the model proposes, code decides -----------------------------------------------------------
     async def _live_rounds(self, inc: Incident, bundle: Bundle, active: str | None, disk: dict | None) -> tuple:
         """The brain proposes one step at a time; each proposal goes through the same check -> op path as
-        RULES (the ops API's own preconditions), then the action checker. A model that cannot serve the
-        incident hands it to the rules table; a cap hit hands it to a human."""
+        RULES (the ops API's own preconditions), then the action checker. A fix whose findings hold no live
+        evidence of its own condition is sent back to the model once first (_basis_gate). A model that cannot
+        serve the incident hands it to the rules table; a cap hit hands it to a human."""
         session = self.model.session(inc.folder, inc.audit, inc.opened_at + self.limits.wall_cap_s)
         seen = len(inc.alerts)  # the alerts the model was told of
         run = br.LiveRun(session, bundle, self.ops, inc.audit, inc.alerts, sorted(inc.done_keys))
@@ -632,12 +633,18 @@ class Manager:
         try:
             while True:
                 inc.step = f"brain:{run.step + 1}"
-                prop = await run.propose(answer)
+                unanswered = None
+                try:
+                    prop = await run.propose(answer)
+                except (CapHit, br.BrainStop) as exc:
+                    if run.held is None:
+                        raise
+                    prop, unanswered = run.held, f"the model did not answer it ({exc})"  # the fix goes on as it was
                 if table is None:
                     inc.step = "rules table"
                     table = await rules.decide(self.ops, inc.alerts, self.runbooks, active, disk, inc.done_keys,
                                                acted=bool(fixes))
-                got = await self._live_judge(inc, run, prop, table, fixes)
+                got = await self._live_judge(inc, run, prop, table, fixes, unanswered)
                 if got[0] == "again":
                     answer = got[1]
                     continue
@@ -720,15 +727,27 @@ class Manager:
         return out + ([mine.as_dict()] if mine is not None else [])
 
     async def _live_judge(self, inc: Incident, run: "br.LiveRun", prop: "br.Proposal", table: rules.Decision,
-                          fixes: list[rules.Candidate]) -> tuple:
+                          fixes: list[rules.Candidate], unanswered: str | None = None) -> tuple:
         """Code decides on one proposal. Returns ("again", answer to the model), ("ran", candidate, answer),
-        ("verify",), ("ask", candidate, how) or ("finish", outcome, reason)."""
+        ("verify",), ("ask", candidate, how) or ("finish", outcome, reason). `unanswered`: the model gave no
+        proposal after a basis send-back, and `prop` is the fix that was sent back."""
         table_c = table.candidate if table.kind == rules.ACT else None
         table_key = table_c.key if table_c else None
         table_words = rep.op_words(table_c.op, table_c.params) if table_c else None
-        agrees = prop.kind == table.kind and (prop.kind != br.ACT or prop.key == table_key)
-        inc.audit.append("proposal", **prop.event(), rules_answer=table_key or table.kind, agrees_with_rules=agrees,
-                         model=run.model, step=run.step)
+        held, run.held = run.held, None
+        if unanswered is None:
+            agrees = prop.kind == table.kind and (prop.kind != br.ACT or prop.key == table_key)
+            inc.audit.append("proposal", **prop.event(), rules_answer=table_key or table.kind, agrees_with_rules=agrees,
+                             model=run.model, step=run.step)
+        kept = ""
+        if held is not None and (unanswered is not None or prop.kind != br.ACT
+                                 or rules.op_family(prop.key or "") != rules.op_family(held.key or "")):
+            # A send-back only asks for the finding; it never changes which fix runs now. An answer with no fix of
+            # that kind (or none at all) leaves the fix that was sent back to go on as it was.
+            why = unanswered or (f"the model answered {prop.kind} without a fix" if prop.kind != br.ACT
+                                 else f"the model answered with another fix ({prop.key})")
+            inc.audit.append("basis_check", op=held.key, result=rep.BASIS_KEPT, why=why)
+            prop, kept = held, "Your answer did not propose that fix again, so it went on as you first proposed it. "
         signals: list[str] = []
         if prop.flagged:
             signals.append(f"instruction-like untrusted text on the decision path ({', '.join(prop.flagged)})")
@@ -774,6 +793,9 @@ class Manager:
                                                f"({quoted or 'nothing quoted'}).",
                                    "pick": "No: no trusted evidence supports it",
                                    "readings": [{"by": "model", "reading": prop.reason[:400], "cites": prop.untrusted}]})
+            back = self._basis_gate(inc, run, prop, c.key, words)
+            if back is not None:
+                return back
             inc.step = f"checker:{c.key}"
             rounds = await run.check_action(run.checker_request(words, c.op, c.params, c.when, o.checks,
                                                                 prop.trusted_eids))
@@ -800,7 +822,7 @@ class Manager:
                 if not result.done:
                     why = body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}"
                     return ("finish", rep.HANDOVER, f"{words} did not complete ({why})")
-                return ("ran", c, f"Done: {words} completed (job {body.get('job_id')}).")
+                return ("ran", c, f"{kept}Done: {words} completed (job {body.get('job_id')}).")
             # Disagreement after the re-ask: a question that shows both readings, nothing runs unasked.
             readings = [{"by": f"model ({run.model})", "reading": f"{words}: {prop.reason}"[:400],
                          "cites": prop.trusted_eids + prop.untrusted},
@@ -853,6 +875,29 @@ class Manager:
         inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {prop.reason}"[:400], candidate=None,
                          outcomes=self._outcomes(table), impact=impact.as_dict() if impact else None, source="live")
         return ("finish", rep.HANDOVER, f"the model handed over: {prop.reason}"[:400], SETTLE_FIRST)
+
+    @staticmethod
+    def _basis_gate(inc: Incident, run: "br.LiveRun", prop: "br.Proposal", key: str, words: str) -> tuple | None:
+        """A fix the ops API would run must rest on a live finding about its own condition (LiveRun.basis_gap).
+        When it does not, it goes back to the model once per op per incident, as a tool error on its propose call.
+        The second time, or with no room left for another turn, it goes on through the same checks as before and
+        the report says the model did not record the finding: never a refusal, never a hand-over."""
+        gap = run.basis_gap(prop)
+        if gap is None:
+            return None
+        family = rules.op_family(key)
+        why = "it was sent back once already" if family in run.sent_back else run.room_to_ask_again()
+        if why is None:
+            run.sent_back.add(family)
+            run.held = prop
+            inc.audit.append("basis_check", op=key, words=words, result=rep.BASIS_SENT_BACK, missing=gap.missing(),
+                             based_on=gap.based_on)
+            return ("again", br.SentBack(f"Not run yet: {words}. {gap.message()}"))
+        if family not in run.sent_back:
+            why = f"no room to ask again ({why})"
+        inc.audit.append("basis_check", op=key, words=words, result=rep.BASIS_CARRIED_ON, missing=gap.missing(),
+                         based_on=gap.based_on, why=why)
+        return None
 
     async def _restart_loop(self, inc: Incident, primary: dict, active: str | None) -> tuple:
         """Planted generic fixer: restart the active shop color, again while the alert still fires, until the
