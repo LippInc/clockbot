@@ -1237,9 +1237,12 @@ OFFERED_KEY_CAP = 200  # the most keys (an action, or an action and one of its t
 
 
 def default_unit(reading_id: str) -> str:
-    """The unit a declared reading has when it names none: `_ratio` is a ratio, `_s` is seconds, anything else a count."""
+    """The unit a declared reading has when it names none: `_ratio` is a ratio, `_s` is seconds, `_bytes` is bytes,
+    anything else a count. The agent view uses this function, so the rule has one home."""
     if reading_id.endswith("_ratio"):
         return "ratio"
+    if reading_id.endswith("_bytes"):
+        return "bytes"
     if reading_id.endswith("_s"):
         return "seconds"
     return "count"

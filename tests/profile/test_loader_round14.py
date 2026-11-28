@@ -206,7 +206,8 @@ def probe(rid: str, extra: str = "") -> str:
 
 
 @pytest.mark.parametrize("rid,unit", [("disk_used_ratio", "ratio"), ("p95_s", "seconds"), ("errors", "count"), ("up_ratio_s", "seconds"),
-                                      ("web.queue_len", "count"), ("ratio", "count"), ("s", "count"), ("latency_ratio", "ratio")])
+                                      ("web.queue_len", "count"), ("ratio", "count"), ("s", "count"), ("latency_ratio", "ratio"),
+                                      ("mem_bytes", "bytes"), ("web.rss_bytes", "bytes"), ("bytes", "count"), ("disk_bytes_s", "seconds")])
 def test_the_default_unit_comes_from_the_id_suffix(tmp_path, rid, unit):
     assert default_unit(rid) == unit
     assert load(write(tmp_path, GOOD + probe(rid))).readings[rid].unit == unit
