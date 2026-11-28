@@ -1,0 +1,783 @@
+"""Unit tests for clockbot/readings: fakes only — httpx MockTransport, a fake driver, a fake
+clock, temp files for logs. No network, no Docker.
+
+Four of these are the lane's known-bad guards: the probe-timeout test, the two-sample Prometheus
+test, the log_text trust test and the held-with-a-not_checked-sample test must each fail when
+their guard is removed (shown failing in the lane return note).
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import shutil
+import socket
+import time
+from collections import namedtuple
+from dataclasses import FrozenInstanceError
+
+import httpx
+import pytest
+
+from clockbot.profile import load
+from clockbot.readings import (
+    MET, NOT_CHECKED, NOT_MET, OK, FileLogTail, PromqlQueries, Rings, RUNTIME_KEYS,
+    ReadingsSource, Value, declared_disk_paths, disk_reading, log_count_value, log_text_value,
+    match_lines, not_checked, ok, probe_body, probe_health, probe_reading, runtime_readings,
+)
+from clockbot.readings import probe as probe_mod
+
+DU = namedtuple("DU", ["total", "used", "free"])
+
+
+# ---- fakes ----------------------------------------------------------------------------------
+
+class FakeClock:
+    def __init__(self, now: float = 1000.0):
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, s: float) -> None:
+        self.now += s
+
+
+DEFAULT_STATE = {
+    "running": True, "starts_10m": 0, "oom": False,
+    "memory_ratio": 0.4, "last_change_at": 900.0,
+}
+
+
+class FakeDriver:
+    def __init__(self, state=None, error=None):
+        self._state = DEFAULT_STATE if state is None else state
+        self.error = error
+        self.calls: list[str] = []
+
+    def state(self, service):
+        self.calls.append(service)
+        if self.error is not None:
+            raise self.error
+        return self._state
+
+
+class AsyncFakeDriver(FakeDriver):
+    async def state(self, service):
+        return super().state(service)
+
+
+def closed_port() -> int:
+    """A loopback port with nothing listening: connect is refused, fast."""
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+def http_of(handler) -> httpx.AsyncClient:
+    return httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+
+def prom_body(samples) -> dict:
+    return {"status": "success", "data": {"resultType": "vector", "result": samples}}
+
+
+def sample(v) -> dict:
+    return {"metric": {"job": "web"}, "value": [1000.0, str(v)]}
+
+
+# ---- profiles -------------------------------------------------------------------------------
+
+BASE = """\
+version: 1
+app:
+  name: notes
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    logs: "file:{log_path}"
+  db:
+    platform: {kind: docker, project: notes, service: db}
+    health: "tcp://127.0.0.1:{db_port}"
+"""
+
+FULL_EXTRA = """
+prometheus:
+  url: "http://prom:9090"
+impact:
+  - reading: "disk.var_log.used_ratio"
+    op: ">"
+    value: 0.9
+    for_s: 300
+readings:
+  web.errors:
+    promql: "sum(rate(web_errors_total[5m]))"
+  edge.probe:
+    probe: "http://edge:9000/ready"
+  edge.body:
+    http_body: "http://edge:9000/status"
+  web.bad_lines:
+    log_count: "ERROR"
+  web.bad_text:
+    log_text: "ERROR"
+"""
+
+ENV_EXTRA = """
+prometheus:
+  url_env: CLOCKBOT_PROM_URL
+readings:
+  web.errors:
+    promql: "up"
+"""
+
+
+def base_yaml(tmp_path, extra: str = "") -> str:
+    return (BASE.replace("{log_path}", (tmp_path / "web.log").as_posix())
+                .replace("{db_port}", str(closed_port()))
+            + extra)
+
+
+def full_yaml(tmp_path) -> str:
+    return base_yaml(tmp_path, FULL_EXTRA)
+
+
+def profile_from(tmp_path, text: str):
+    p = tmp_path / "clockbot.yaml"
+    p.write_text(text, encoding="utf-8")
+    return load(p)
+
+
+# ---- probe ----------------------------------------------------------------------------------
+
+class TestProbe:
+    async def test_200_is_up_1_with_measured_latency(self):
+        seen = {}
+
+        def handler(request):
+            seen["timeout"] = request.extensions.get("timeout")
+            return httpx.Response(200)
+
+        up, latency = await probe_health("http://web:8000/healthz", http_of(handler), 1000.0,
+                                         "web.up", "web.latency_s")
+        assert up.value == 1 and up.state == OK
+        assert up.source == "probe" and up.trust == "TRUSTED"
+        assert latency.state == OK and latency.why is None
+        assert 0 <= latency.value < 3
+        assert seen["timeout"]["connect"] == 3.0 and seen["timeout"]["read"] == 3.0  # the 3 s budget
+
+    @pytest.mark.parametrize("status,expected", [(500, 0), (399, 1), (400, 0), (503, 0)])
+    async def test_status_bands(self, status, expected):
+        up, latency = await probe_health(f"http://web:8000/{status}",
+                                         http_of(lambda r: httpx.Response(status)), 1000.0,
+                                         "web.up", "web.latency_s")
+        assert up.value == expected and latency.state == OK
+
+    async def test_timeout_reads_up_0_and_latency_not_checked(self):
+        # Known-bad guard: if the timeout branch ever returned up 1, a hung page would read
+        # healthy. MockTransport cannot elapse a real timeout (httpx enforces timeouts below the
+        # transport fake), so the fake raises the exact exception a real transport raises.
+        def timed_out(request):
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        up, latency = await probe_health("http://web:8000/healthz", http_of(timed_out), 1000.0,
+                                         "web.up", "web.latency_s")
+        assert up.value == 0 and up.state == OK
+        assert latency.state == NOT_CHECKED and latency.value is None and latency.why == "timeout"
+
+    async def test_connect_error_is_up_0_with_measured_latency(self):
+        def boom(request):
+            raise httpx.ConnectError("refused", request=request)
+
+        up, latency = await probe_health("http://web:8000/healthz", http_of(boom), 1000.0,
+                                         "web.up", "web.latency_s")
+        assert up.value == 0 and up.state == OK
+        assert latency.state == OK and latency.why is None
+
+    async def test_redirect_is_not_followed(self):
+        seen = []
+
+        def redirect(request):
+            seen.append(str(request.url))
+            return httpx.Response(302, headers={"Location": "http://elsewhere:1/next"})
+
+        up, _ = await probe_health("http://web:8000/healthz", http_of(redirect), 1000.0,
+                                   "web.up", "web.latency_s")
+        assert up.value == 1  # the 302 itself is a 3xx answer
+        assert len(seen) == 1  # and the Location was never fetched
+
+    @pytest.mark.parametrize("url", ["http:///nohost", "ftp://x", "tcp://127.0.0.1"])
+    async def test_bad_url_reads_not_checked(self, url):
+        up, latency = await probe_health(url, http_of(lambda r: httpx.Response(200)), 1000.0,
+                                         "web.up", "web.latency_s")
+        assert up.state == NOT_CHECKED and latency.state == NOT_CHECKED
+        assert up.why == "bad url" and up.value is None
+
+    async def test_tcp_open_is_up_1(self):
+        server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            up, latency = await probe_health(f"tcp://127.0.0.1:{port}", None, 1000.0,
+                                             "db.up", "db.latency_s")
+        finally:
+            server.close()
+            await server.wait_closed()
+        assert up.value == 1 and latency.state == OK and latency.value >= 0
+
+    async def test_tcp_refused_is_up_0_with_measured_latency(self):
+        up, latency = await probe_health(f"tcp://127.0.0.1:{closed_port()}", None, 1000.0,
+                                         "db.up", "db.latency_s")
+        assert up.value == 0 and up.state == OK
+        assert latency.state == OK and latency.why is None
+
+    async def test_tcp_timeout_is_up_0_and_latency_not_checked(self, monkeypatch):
+        async def never(host, port):
+            await asyncio.sleep(5.0)
+
+        monkeypatch.setattr(probe_mod, "_open_connection", never)
+        monkeypatch.setattr(probe_mod, "PROBE_TIMEOUT_S", 0.05)
+        up, latency = await probe_health("tcp://10.255.255.1:9", None, 1000.0,
+                                         "db.up", "db.latency_s")
+        assert up.value == 0 and up.state == OK
+        assert latency.state == NOT_CHECKED and latency.why == "timeout"
+
+    async def test_probe_reading_is_the_up_half(self):
+        v = await probe_reading("http://edge:9000/ready",
+                                http_of(lambda r: httpx.Response(200)), 1000.0, "edge.probe")
+        assert v.name == "edge.probe" and v.value == 1 and v.trust == "TRUSTED"
+
+    async def test_body_is_text_and_untrusted(self):
+        v = await probe_body("http://edge:9000/status",
+                             http_of(lambda r: httpx.Response(200, text="body-here")),
+                             1000.0, "edge.body")
+        assert v.value == "body-here" and v.trust == "UNTRUSTED" and v.source == "http_body"
+
+    async def test_body_capped_at_2000_chars(self):
+        v = await probe_body("http://edge:9000/status",
+                             http_of(lambda r: httpx.Response(200, content=b"x" * 5000)),
+                             1000.0, "edge.body")
+        assert isinstance(v.value, str) and len(v.value) == 2000
+
+    async def test_body_any_completed_status_has_a_body(self):
+        v = await probe_body("http://edge:9000/status",
+                             http_of(lambda r: httpx.Response(503, text="degraded")),
+                             1000.0, "edge.body")
+        assert v.value == "degraded" and v.state == OK
+
+    async def test_body_timeout_reads_not_checked(self):
+        def timed_out(request):
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        v = await probe_body("http://edge:9000/status", http_of(timed_out), 1000.0, "edge.body")
+        assert v.state == NOT_CHECKED and v.why == "timeout"
+
+    async def test_body_rejects_non_http_url(self):
+        v = await probe_body("tcp://127.0.0.1:1", http_of(lambda r: httpx.Response(200)),
+                             1000.0, "edge.body")
+        assert v.state == NOT_CHECKED and v.why == "bad url"
+
+
+# ---- promql ---------------------------------------------------------------------------------
+
+class TestPromql:
+    async def test_one_finite_sample_is_ok(self, tmp_path):
+        seen = {}
+
+        def handler(request):
+            seen["url"] = str(request.url)
+            seen["query"] = request.url.params.get("query")
+            return httpx.Response(200, json=prom_body([sample(7.5)]))
+
+        profile = profile_from(tmp_path, full_yaml(tmp_path))
+        v = await PromqlQueries(profile, http_of(handler)).read("web.errors", "sum(rate(x[5m]))", 1000.0)
+        assert v.state == OK and v.value == 7.5
+        assert v.source == "promql" and v.trust == "TRUSTED"
+        assert seen["url"].split("?")[0].endswith("/api/v1/query")
+        assert seen["query"] == "sum(rate(x[5m]))"
+
+    @pytest.mark.parametrize("samples,why", [
+        ([], "no sample"),
+        ([sample(1), sample(2)], "2 samples"),
+        ([sample("NaN")], "NaN"),
+        ([sample("+Inf")], "Inf"),
+    ])
+    async def test_ambiguous_answers_are_not_checked(self, tmp_path, samples, why):
+        # Known-bad guard: two samples must never read ok (which one would it even be?).
+        profile = profile_from(tmp_path, full_yaml(tmp_path))
+        http = http_of(lambda r: httpx.Response(200, json=prom_body(samples)))
+        v = await PromqlQueries(profile, http).read("web.errors", "up", 1000.0)
+        assert v.state == NOT_CHECKED and v.value is None and v.why == why
+
+    async def test_non_200_names_the_status(self, tmp_path):
+        profile = profile_from(tmp_path, full_yaml(tmp_path))
+        http = http_of(lambda r: httpx.Response(503, text="nope"))
+        v = await PromqlQueries(profile, http).read("web.errors", "up", 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "http 503"
+
+    @pytest.mark.parametrize("body", [
+        "<html>hi</html>",
+        {"status": "error", "data": {}},
+        {"status": "success", "data": {}},
+        {"status": "success", "data": {"result": [{"metric": {}, "value": [1000.0, "oops"]}]}},
+        {"status": "success", "data": {"result": [{"metric": {}, "value": [1000.0]}]}},
+    ])
+    async def test_bad_bodies_are_not_checked(self, tmp_path, body):
+        profile = profile_from(tmp_path, full_yaml(tmp_path))
+        if isinstance(body, str):
+            http = http_of(lambda r: httpx.Response(200, text=body))
+        else:
+            http = http_of(lambda r: httpx.Response(200, json=body))
+        v = await PromqlQueries(profile, http).read("web.errors", "up", 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "bad body"
+
+    async def test_no_prometheus_block(self, tmp_path):
+        profile = profile_from(tmp_path, base_yaml(tmp_path))
+        v = await PromqlQueries(profile, http_of(lambda r: httpx.Response(200))).read(
+            "web.errors", "up", 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "no prometheus url"
+
+    async def test_url_env_missing(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("CLOCKBOT_PROM_URL", raising=False)
+        profile = profile_from(tmp_path, base_yaml(tmp_path, ENV_EXTRA))
+        v = await PromqlQueries(profile, http_of(lambda r: httpx.Response(200))).read(
+            "web.errors", "up", 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "no prometheus url"
+
+    async def test_url_env_is_read_once_at_construction(self, tmp_path, monkeypatch):
+        profile = profile_from(tmp_path, base_yaml(tmp_path, ENV_EXTRA))
+        seen = []
+
+        def handler(request):
+            seen.append(str(request.url))
+            return httpx.Response(200, json=prom_body([sample(7)]))
+
+        monkeypatch.setenv("CLOCKBOT_PROM_URL", "http://prom:9090")
+        queries = PromqlQueries(profile, http_of(handler))
+        monkeypatch.delenv("CLOCKBOT_PROM_URL")
+        v = await queries.read("web.errors", "up", 1000.0)
+        assert v.value == 7 and seen == ["http://prom:9090/api/v1/query?query=up"]
+
+    async def test_timeout_is_not_checked(self, tmp_path):
+        def timed_out(request):
+            raise httpx.ReadTimeout("timed out", request=request)
+
+        profile = profile_from(tmp_path, full_yaml(tmp_path))
+        v = await PromqlQueries(profile, http_of(timed_out)).read("web.errors", "up", 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "timeout"
+
+
+# ---- runtime --------------------------------------------------------------------------------
+
+class TestRuntime:
+    async def test_full_state_reads_five_values(self):
+        driver = FakeDriver()
+        values = await runtime_readings("web", driver, 1000.0)
+        assert [v.name for v in values] == [f"web.{k}" for k in RUNTIME_KEYS]
+        assert all(v.state == OK and v.source == "runtime" for v in values)
+        by_name = {v.name: v.value for v in values}
+        assert by_name == {"web.running": 1, "web.starts_10m": 0, "web.oom": 0,
+                           "web.memory_ratio": 0.4, "web.last_change_at": 900.0}
+
+    async def test_missing_key_is_not_checked_never_zero(self):
+        state = {**DEFAULT_STATE, "oom": None}
+        values = await runtime_readings("web", FakeDriver(state=state), 1000.0)
+        by_name = {v.name: v for v in values}
+        assert by_name["web.oom"].state == NOT_CHECKED
+        assert by_name["web.oom"].why == "driver does not report it"
+        assert by_name["web.running"].state == OK
+
+    async def test_driver_that_raises_reads_all_five_not_checked(self):
+        values = await runtime_readings("web", FakeDriver(error=RuntimeError("boom")), 1000.0)
+        assert all(v.state == NOT_CHECKED and v.why == "RuntimeError" for v in values)
+
+    async def test_async_driver_is_awaited(self):
+        values = await runtime_readings("web", AsyncFakeDriver(), 1000.0)
+        assert all(v.state == OK for v in values)
+
+    async def test_no_driver_reads_not_checked(self):
+        values = await runtime_readings("web", None, 1000.0)
+        assert all(v.state == NOT_CHECKED and v.why == "no driver" for v in values)
+
+    async def test_non_dict_state_reads_all_five_not_checked(self):
+        values = await runtime_readings("web", FakeDriver(state="nope"), 1000.0)
+        assert all(v.state == NOT_CHECKED and v.why == "bad state" for v in values)
+
+    async def test_wrong_type_reads_not_checked(self):
+        state = {**DEFAULT_STATE, "running": "yes"}
+        values = await runtime_readings("web", FakeDriver(state=state), 1000.0)
+        by_name = {v.name: v for v in values}
+        assert by_name["web.running"].why == "wrong type"
+
+    async def test_non_finite_reads_not_checked(self):
+        state = {**DEFAULT_STATE, "memory_ratio": float("inf")}
+        values = await runtime_readings("web", FakeDriver(state=state), 1000.0)
+        by_name = {v.name: v for v in values}
+        assert by_name["web.memory_ratio"].why == "non-finite"
+
+
+# ---- host -----------------------------------------------------------------------------------
+
+class TestHost:
+    async def test_real_directory_reads_a_ratio(self, tmp_path):
+        v = disk_reading(tmp_path.as_posix(), 1000.0)
+        assert v.state == OK and 0.0 <= v.value <= 1.0
+        assert v.name == f"disk.{tmp_path.as_posix()}.used_ratio"
+        assert v.source == "host" and v.trust == "TRUSTED"
+
+    async def test_missing_path_reads_not_checked(self, tmp_path):
+        v = disk_reading(str(tmp_path / "nope"), 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "no such path"
+
+    async def test_zero_size_reads_not_checked(self, monkeypatch):
+        monkeypatch.setattr(shutil, "disk_usage", lambda p: DU(0, 0, 0))
+        v = disk_reading("some_path", 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "no size"
+
+    def test_declared_paths_come_from_impact(self, tmp_path):
+        profile = profile_from(tmp_path, full_yaml(tmp_path))
+        assert declared_disk_paths(profile) == ["var_log"]
+
+
+# ---- logs -----------------------------------------------------------------------------------
+
+class TestMatchLines:
+    def test_counts_matches_and_respects_the_line_cap(self):
+        lines = ["ERROR a", "ok line", "x" * 2500 + "ERROR tail", "ERROR " + "y" * 3000]
+        found, why = match_lines("ERROR", lines)
+        assert why is None
+        assert found == ["ERROR a", "ERROR " + "y" * 3000]  # the capped-away tail no longer matches
+
+    def test_bad_regex_reads_not_checked_reason(self):
+        found, why = match_lines("(unclosed", ["ERROR a"])
+        assert found == [] and why == "bad regex"
+
+    def test_over_budget_batch_is_stopped(self):
+        # The mechanism itself: the clock is checked between lines, so a slow regex on a batch
+        # (the spec's "over 50 ms on a 1,000-line batch") stops with a named reason.
+        found, why = match_lines("ERROR", ["ERROR"] * 500, budget_s=0.0)
+        assert why == "regex too slow"
+
+    def test_log_count_value_is_trusted(self):
+        v = log_count_value("web.bad_lines", "ERROR", ["ERROR a", "ok", "ERROR b"], 1000.0)
+        assert v.state == OK and v.value == 2 and v.trust == "TRUSTED"
+
+    def test_log_text_value_keeps_last_five_and_is_untrusted(self):
+        # Known-bad guard: if log_text ever read TRUSTED, app text could gate an action.
+        lines = [f"ERROR {i}" for i in range(8)]
+        v = log_text_value("web.bad_text", "ERROR", lines, 1000.0)
+        assert v.state == OK and v.trust == "UNTRUSTED"
+        assert v.value == ["ERROR 3", "ERROR 4", "ERROR 5", "ERROR 6", "ERROR 7"]
+
+    def test_log_text_lines_cut_at_300(self):
+        v = log_text_value("web.bad_text", "ERROR", ["ERROR " + "y" * 1000], 1000.0)
+        assert len(v.value[0]) == 300
+
+    def test_regex_failure_reads_not_checked(self):
+        v = log_count_value("web.bad_lines", "(unclosed", ["ERROR a"], 1000.0)
+        assert v.state == NOT_CHECKED and v.why == "bad regex"
+
+
+class TestFileLogTail:
+    async def test_first_call_reads_a_recently_written_file(self, tmp_path):
+        path = tmp_path / "web.log"
+        path.write_text("ERROR old\nok line\n", encoding="utf-8")
+        tail = FileLogTail({"web": str(path)})
+        assert tail.lines("web", time.time() - 60) == ["ERROR old", "ok line"]
+
+    def test_later_calls_answer_lines_written_since(self, tmp_path):
+        path = tmp_path / "web.log"
+        path.write_text("ERROR old\n", encoding="utf-8")
+        clock = FakeClock(1000.0)
+        tail = FileLogTail({"web": str(path)}, clock=clock)
+        assert tail.lines("web", 940.0) == ["ERROR old"]
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("ERROR new\n")
+        clock.advance(10.0)
+        assert tail.lines("web", 1005.0) == ["ERROR new"]  # the old line has left the window
+
+    def test_truncated_file_is_reread_from_the_start(self, tmp_path):
+        path = tmp_path / "web.log"
+        path.write_text("ERROR old\n", encoding="utf-8")
+        clock = FakeClock(1000.0)
+        tail = FileLogTail({"web": str(path)}, clock=clock)
+        assert tail.lines("web", 940.0) == ["ERROR old"]
+        clock.advance(20.0)
+        path.write_text("fresh\n", encoding="utf-8")  # shorter than before: a real truncation
+        assert tail.lines("web", 1015.0) == ["fresh"]
+
+    async def test_stale_file_is_skipped_but_future_appends_are_not(self, tmp_path):
+        path = tmp_path / "web.log"
+        path.write_text("ERROR old\n", encoding="utf-8")
+        old = time.time() - 3600
+        os.utime(path, (old, old))
+        tail = FileLogTail({"web": str(path)})
+        assert tail.lines("web", time.time() - 60) == []
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("ERROR new\n")
+        assert tail.lines("web", time.time() - 60) == ["ERROR new"]
+
+    def test_lines_leave_the_window(self, tmp_path):
+        path = tmp_path / "web.log"
+        path.write_text("ERROR old\n", encoding="utf-8")
+        clock = FakeClock(1000.0)
+        tail = FileLogTail({"web": str(path)}, clock=clock)
+        assert tail.lines("web", 940.0) == ["ERROR old"]
+        clock.advance(100.0)
+        assert tail.lines("web", 1040.0) == []
+
+    async def test_missing_path_reads_empty(self, tmp_path):
+        tail = FileLogTail({"web": str(tmp_path / "none.log")})
+        assert tail.lines("web", time.time() - 60) == []
+
+    def test_from_profile_reads_file_declared_services(self, tmp_path):
+        profile = profile_from(tmp_path, base_yaml(tmp_path))
+        tail = FileLogTail.from_profile(profile)
+        assert set(tail.paths) == {"web"}
+
+
+# ---- value ----------------------------------------------------------------------------------
+
+class TestValue:
+    def test_not_checked_carries_no_number(self):
+        v = not_checked("web.up", "probe", "timeout", 1000.0)
+        assert v.value is None and v.state == NOT_CHECKED and v.why == "timeout"
+        assert v.source == "probe" and v.trust == "TRUSTED" and v.at == 1000.0
+
+    def test_trust_is_fixed_by_the_source_kind(self):
+        assert ok("n", 1, "log_count", 1000.0).trust == "TRUSTED"
+        assert ok("n", 1, "promql", 1000.0).trust == "TRUSTED"
+        assert ok("n", "text", "log_text", 1000.0).trust == "UNTRUSTED"
+        assert ok("n", "text", "http_body", 1000.0).trust == "UNTRUSTED"
+        nc = not_checked("n", "log_text", "bad regex", 1000.0)
+        assert nc.trust == "UNTRUSTED"
+
+    def test_value_is_frozen(self):
+        v = ok("n", 1, "probe", 1000.0)
+        with pytest.raises(FrozenInstanceError):
+            v.value = 2
+
+
+# ---- ring -----------------------------------------------------------------------------------
+
+class TestRing:
+    def test_latest_returns_the_freshest_sample(self):
+        rings = Rings()
+        rings.append(ok("n", 1, "probe", 1000.0))
+        rings.append(ok("n", 2, "probe", 1010.0))
+        assert rings.latest("n", 1015.0, 30.0).value == 2
+
+    def test_stale_sample_reads_not_checked(self):
+        rings = Rings()
+        rings.append(ok("n", 1, "probe", 1000.0))
+        v = rings.latest("n", 1031.0, 30.0)
+        assert v.state == NOT_CHECKED and v.why == "stale" and v.value is None
+
+    def test_no_samples_reads_not_checked(self):
+        v = Rings().latest("n", 1000.0, 30.0)
+        assert v.state == NOT_CHECKED and v.why == "no samples"
+
+    def test_out_of_order_samples_are_dropped(self):
+        rings = Rings()
+        rings.append(ok("n", 1, "probe", 1000.0))
+        rings.append(ok("n", 2, "probe", 990.0))  # late answer from an earlier poll
+        assert rings.latest("n", 1005.0, 30.0).value == 1
+        assert len(rings.ring("n")) == 1
+
+    def _covered(self, rings, values, times):
+        for t, val in zip(times, values):
+            rings.append(ok("n", val, "probe", t) if not isinstance(val, str)
+                         else not_checked("n", "probe", val, t))
+
+    def test_held_met_when_every_sample_satisfies(self):
+        rings = Rings()
+        self._covered(rings, [0.5] * 4, [970.0, 980.0, 990.0, 1000.0])
+        assert rings.held("n", ">", 0.2, 30.0, 1000.0) == MET
+
+    def test_held_not_met_on_one_violation(self):
+        rings = Rings()
+        self._covered(rings, [0.5, 0.5, 0.5, 0.1], [970.0, 980.0, 990.0, 1000.0])
+        assert rings.held("n", ">", 0.2, 30.0, 1000.0) == NOT_MET
+
+    def test_held_not_checked_on_a_not_checked_sample(self):
+        # Known-bad guard: one missing sample inside the window must never read MET.
+        rings = Rings()
+        self._covered(rings, [0.5, 0.5, 0.5, "timeout"], [970.0, 980.0, 990.0, 1000.0])
+        assert rings.held("n", ">", 0.2, 30.0, 1000.0) == NOT_CHECKED
+
+    def test_held_not_checked_on_a_text_sample(self):
+        # Every numeric sample satisfies the comparison, so the only problem in the window is the
+        # text reading — and that must read not_checked, never MET. (A window with a real
+        # violation plus a text sample reads NOT_MET: the violation is proven.)
+        rings = Rings()
+        for t in (970.0, 980.0, 990.0):
+            rings.append(ok("n", 1, "probe", t))
+        rings.append(ok("n", ["some text"], "log_text", 1000.0))
+        assert rings.held("n", "==", 1, 30.0, 1000.0) == NOT_CHECKED
+
+    def test_held_not_checked_without_coverage(self):
+        rings = Rings()
+        self._covered(rings, [0.5, 0.5], [990.0, 1000.0])
+        assert rings.held("n", ">", 0.2, 30.0, 1000.0) == NOT_CHECKED
+
+    def test_held_not_checked_on_a_gap(self):
+        rings = Rings()
+        self._covered(rings, [0.5, 0.5], [960.0, 1000.0])  # 40 s apart, poll period 10 s
+        assert rings.held("n", ">", 0.2, 30.0, 1000.0) == NOT_CHECKED
+
+    def test_held_for_s_zero_uses_the_boundary_sample(self):
+        rings = Rings()
+        rings.append(ok("n", 0.5, "probe", 1000.0))
+        assert rings.held("n", ">", 0.2, 0.0, 1000.0) == MET
+        assert rings.held("n", ">", 0.6, 0.0, 1000.0) == NOT_MET
+
+    def test_ring_keeps_15_minutes_and_held_respects_it(self):
+        rings = Rings()
+        t = 50.0
+        while t <= 1000.0:
+            rings.append(ok("n", 0.5, "probe", t))
+            t += 10.0
+        assert len(rings.ring("n")) == 91  # 100..1000 survive the prune
+        assert rings.held("n", ">", 0.2, 940.0, 1000.0) == NOT_CHECKED  # start 60 is gone
+        assert rings.held("n", ">", 0.2, 880.0, 1000.0) == MET          # start 120 is covered
+
+
+# ---- source ---------------------------------------------------------------------------------
+
+def integration_router(state, seen_hosts):
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_hosts.append(request.url.host)
+        if request.url.host == "web":
+            return httpx.Response(200 if state["web_ok"] else 500, text="ok")
+        if request.url.host == "prom":
+            return httpx.Response(200, json=prom_body([sample(7)]))
+        if request.url.host == "edge":
+            return httpx.Response(200, text="body-here")
+        return httpx.Response(500)
+
+    return handler
+
+
+def make_source(tmp_path, monkeypatch, text=None, state=None):
+    monkeypatch.setattr(shutil, "disk_usage", lambda p: DU(10.0, 4.2, 5.8))
+    yaml_text = full_yaml(tmp_path) if text is None else text
+    profile = profile_from(tmp_path, yaml_text)
+    (tmp_path / "web.log").write_text("ERROR x\nok line\n", encoding="utf-8")
+    driver = FakeDriver()
+    state = state if state is not None else {"web_ok": True}
+    seen_hosts: list = []
+    src = ReadingsSource(profile, {"docker": driver}, http_of(integration_router(state, seen_hosts)),
+                         clock=FakeClock(1000.0))
+    return src, driver, state, seen_hosts
+
+
+class TestSource:
+    async def test_poll_once_fills_every_kind(self, tmp_path, monkeypatch):
+        src, driver, state, seen_hosts = make_source(tmp_path, monkeypatch)
+        await src.poll_once()
+
+        assert src.read("web.up").value == 1 and src.read("web.up").source == "probe"
+        assert src.read("web.latency_s").state == OK and 0 <= src.read("web.latency_s").value < 3
+        assert src.read("db.up").value == 0  # refused: nothing listens there
+        assert src.read("db.up").state == OK
+        assert src.read("web.running").value == 1 and src.read("web.running").source == "runtime"
+        assert src.read("web.memory_ratio").value == 0.4
+        assert src.read("web.errors").value == 7 and src.read("web.errors").source == "promql"
+        assert src.read("edge.probe").value == 1
+        body = src.read("edge.body")
+        assert body.value == "body-here" and body.trust == "UNTRUSTED"
+        disk = src.read("disk.var_log.used_ratio")
+        assert disk.state == OK and disk.value == pytest.approx(0.42)
+        assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").trust == "TRUSTED"
+        text = src.read("web.bad_text")
+        assert text.value == ["ERROR x"] and text.trust == "UNTRUSTED"
+        assert driver.calls == ["web", "db"]
+        assert sorted(seen_hosts) == ["edge", "edge", "prom", "web"]
+
+    async def test_read_does_no_io(self, tmp_path, monkeypatch):
+        src, driver, state, seen_hosts = make_source(tmp_path, monkeypatch)
+        await src.poll_once()
+        seen_hosts.clear()
+        driver.calls.clear()
+        for name in ("web.up", "web.latency_s", "db.up", "web.running", "web.errors",
+                     "edge.probe", "edge.body", "disk.var_log.used_ratio",
+                     "web.bad_lines", "web.bad_text"):
+            src.read(name)
+        assert seen_hosts == [] and driver.calls == []
+
+    async def test_read_before_poll_reads_no_samples(self, tmp_path, monkeypatch):
+        src, _driver, _state, _hosts = make_source(tmp_path, monkeypatch)
+        v = src.read("web.up")
+        assert v.state == NOT_CHECKED and v.why == "no samples"
+
+    @pytest.mark.parametrize("name", ["web2.up", "nope", "web.not_a_builtin"])
+    async def test_unknown_reading_reads_not_checked(self, tmp_path, monkeypatch, name):
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        v = src.read(name)
+        assert v.state == NOT_CHECKED and v.why == "unknown reading"
+
+    async def test_undeclared_disk_path_reads_not_declared(self, tmp_path, monkeypatch):
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        v = src.read("disk.other_path.used_ratio")
+        assert v.state == NOT_CHECKED and v.why == "not declared"
+
+    async def test_read_goes_stale_after_30s(self, tmp_path, monkeypatch):
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        await src.poll_once()
+        clock = src.clock
+        clock.advance(29.0)
+        assert src.read("web.up").state == OK
+        clock.advance(2.0)
+        v = src.read("web.up")
+        assert v.state == NOT_CHECKED and v.why == "stale"
+
+    async def test_held_over_polls(self, tmp_path, monkeypatch):
+        src, _d, state, _h = make_source(tmp_path, monkeypatch)
+        await src.poll_once()  # t=1000
+        src.clock.advance(10.0)
+        await src.poll_once()  # t=1010
+        assert src.held("web.up", "==", 1, 10.0) == MET
+        state["web_ok"] = False
+        src.clock.advance(10.0)
+        await src.poll_once()  # t=1020, web answers 500
+        assert src.held("web.up", "==", 1, 20.0) == NOT_MET
+        assert src.held("web.up", "==", 1, 0.0) == NOT_MET
+        assert src.held("web.up", "==", 1, 40.0) == NOT_CHECKED  # start 980 predates every sample
+
+    async def test_run_polls_until_the_stop_event(self, tmp_path, monkeypatch):
+        src, driver, _s, _h = make_source(tmp_path, monkeypatch)
+        src.poll_s = 0.02
+        stop = asyncio.Event()
+        task = asyncio.create_task(src.run(stop))
+        # Each poll pays this Windows machine's ~2 s refused-connect wait for the db port, so
+        # wait on real time for the second full poll instead of sleeping a fixed span.
+        deadline = time.monotonic() + 20.0
+        while len(driver.calls) < 4 and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        stop.set()
+        await asyncio.wait_for(task, 5.0)
+        assert len(driver.calls) >= 4  # at least two full polls happened before the stop
+
+    async def test_service_without_health_reads_no_health_url(self, tmp_path, monkeypatch):
+        yaml_text = base_yaml(tmp_path).replace('    health: "http://web:8000/healthz"\n', "")
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch, text=yaml_text)
+        await src.poll_once()
+        up = src.read("web.up")
+        assert up.state == NOT_CHECKED and up.why == "no health url"
+        assert src.read("web.running").state == OK
+
+    async def test_a_raising_source_never_stops_the_poll(self, tmp_path, monkeypatch):
+        def broken(request):
+            raise RuntimeError("exploded")
+
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        src.promql = PromqlQueries(src.profile, http_of(broken))
+        await src.poll_once()
+        v = src.read("web.errors")
+        assert v.state == NOT_CHECKED and v.why == "RuntimeError"
+        assert src.read("web.up").state == OK  # the rest of the poll went through
+
+    async def test_log_poll_uses_the_window(self, tmp_path, monkeypatch):
+        src, _d, _s, _h = make_source(tmp_path, monkeypatch)
+        await src.poll_once()
+        assert src.read("web.bad_lines").value == 1
