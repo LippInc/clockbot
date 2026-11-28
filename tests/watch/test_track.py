@@ -1089,14 +1089,15 @@ def test_a_start_on_a_reroll_tick_after_the_cap_is_counted():
     assert f.starts() == 1
 
 
-# V4: acting is followed by a release hold-off that is cut by the cap but not over on its own
-# terms; a new rollout 270 s later (acting 1 all along) is still the same chain.
+# V4: acting is followed by a release hold-off that the chain's cap has cut but that is not over
+# on its own terms: the last re-roll (T0 + 630, acting 1 all along) is up until T0 + 1230, so a
+# new rollout at T0 + 1210 is still the same chain, whose cap is long past.
 def test_acting_keeps_a_capped_chain_alive():
     f = Feed(started_at=T0 - 100.0)
     _baseline_rollout(f)
     for k in range(0, 22):  # re-rolls to T0 + 630, past the cap at T0 + 600
         f.tick(T0 + 30.0 * k, up=0, acting=1, rollout_at=T0 - 1.0 + 30.0 * k)
-    for t in range(640, 900, 10):
+    for t in range(640, 1210, 10):
         f.tick(T0 + float(t), up=0, acting=1)  # no more re-rolls, acting stays 1
-    f.tick(T0 + 900.0, up=0, acting=1, rollout_at=T0 + 899.0)  # one more
-    assert f.t.blocks("SlowResponses", T0 + 910.0) is False  # the chain's cap is long past
+    f.tick(T0 + 1210.0, up=0, acting=1, rollout_at=T0 + 1209.0)  # one more
+    assert f.t.blocks("SlowResponses", T0 + 1220.0) is False
