@@ -352,6 +352,22 @@ def test_a_mount_that_is_not_a_kit_disk_is_refused_naming_it(mount, needle):
     assert needle in finding.detail, finding.detail
 
 
+@pytest.mark.parametrize("escape", ["\\t", "\\x01", "\\x1f", "\\x7f"])
+def test_a_kit_disk_with_a_control_character_is_refused_not_a_crash(escape):
+    # the YAML escape decodes to a path the generator cannot write; verify must answer, not raise
+    text = changed(good(), NE_VOLUMES, NE_VOLUMES + f'      - "/da{escape}ta:/host/da{escape}ta:ro,rslave"\n')
+    findings = compose(text).findings
+    assert findings and all(f.rule in RULES for f in findings), findings
+    (finding,) = refusal(text)
+    assert (finding.rule, finding.service) == ("bad_kit_disk", "node-exporter"), finding.detail
+    assert "control character" in finding.detail, finding.detail
+
+
+def test_a_kit_disk_with_a_backslash_or_quote_in_it_is_clean_when_written_as_the_generator_writes_it():
+    for path in ("/a" + chr(92) + "b", '/a"b', "/a'b", "/my data", "/a #b", "/dätä"):
+        assert compose(good(kit_disks=(path,)), kit_disks=(path,)).clean, path
+
+
 def test_the_root_mount_with_read_write_off_in_long_form_is_a_difference():
     # the same mount as the generated one, spelled long with read_only false: the comparison names it
     (finding,) = refusal(changed(good(), NE_VOLUMES, "    volumes:\n      - {type: bind, source: /, target: /host, read_only: false}\n"))
