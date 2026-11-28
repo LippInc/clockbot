@@ -180,6 +180,13 @@ def p_drivers(logs=("line one", "line two")) -> dict:
 SANDBOX_WORDS = ("shop", "payments", "blue", "green", "router", "flag_", "switch_back", "degraded_mode")
 
 
+def test_the_module_docstring_does_not_promise_a_create_app_test_it_does_not_have():
+    """Known-bad: the line that said the real `create_app` test was at the end of this file (there is none here: it is
+    written in the merge train, once p2-core and this lane are on one branch)."""
+    assert "at the end of this file" not in __doc__
+    assert "merge train" in __doc__ and "create_app" in __doc__
+
+
 # ---- the view -----------------------------------------------------------------------------------------------
 def test_view_fixtures_equal_the_function_of_the_file(sandbox, app_p):
     """Every view fixture anyone writes for part 7 is `profile_view(load(file))`: byte for byte, key order too
