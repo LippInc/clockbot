@@ -1,0 +1,546 @@
+"""Tests for the per-service track: hold-offs (map 1.4) and the tracker's start count (map 1.5).
+
+The eight packet checks, each with its known-bad:
+  1. the hold-off ends at the first good probe (L2: a no-health service held the whole
+     `start_s` while `running` is 1) - `test_no_health_holdoff_ends_when_running_reads_1`;
+  2. the arm limit (H5; a crash loop that re-arms every start) - `test_crash_loop_arms_once_per_600s`;
+  3. a Clockbot-job start and a release always arm, and watch-start arms after a Clockbot
+     restart (D3; a restart 5 min after a deploy gets no hold-off) - `test_watch_start_arms_...`;
+  4. a release hold-off on ServiceDown ends `start_s` after it armed (M2; a Recreate deploy
+     silent for 600 s) - `test_release_holdoff_ends_start_s_after_armed`;
+  5. `acting` never arms ServiceDown (D4; a k8s pod failure with `acting 1` holds ServiceDown)
+     - `test_acting_alone_never_arms_servicedown`;
+  6. asleep blocks R1 and R3 - `test_asleep_blocks_r1_and_r3`;
+  7. the tracker count (an operator restart of a healthy app is counted)
+     - `test_operator_restart_of_healthy_app_is_not_counted`;
+  8. `window_start` for B - `test_window_start_is_the_latest_holdoff_end`.
+
+The fakes follow `build/returns/p5-3.md`'s attribute list: the view answers `read(name)`,
+the context methods under test are `blocks(rule, now)`, `window_start(rule)`, `starts_10m(t)`.
+Values come from the real `clockbot.readings.value` factories, so trust is the product's own.
+"""
+import json
+import subprocess
+
+import pytest
+
+from clockbot.readings.value import Value, not_checked, ok
+from clockbot.watch.track import (
+    ARM_LIMIT_S,
+    COUNT_WINDOW_S,
+    DEFAULT_RELEASE_HOLDOFF_MAX_S,
+    DEFAULT_START_S,
+    JOB_TAIL_S,
+    ServiceTrack,
+)
+
+T0 = 1000.0  # an arbitrary wall-clock second
+BLIND = "blind"  # sentinel: this reading read not_checked this tick
+
+
+class FakeView:
+    """The 4.7 view, narrowed to what `observe` reads: `read(name)`."""
+
+    def __init__(self):
+        self.values = {}
+
+    def read(self, name):
+        v = self.values.get(name)
+        return v if v is not None else not_checked(name, "runtime", "no samples", 0.0)
+
+
+class FakeJob:
+    """The proposed job-store record: `.started_at`, `.ended_at` (None = still running)."""
+
+    def __init__(self, started_at, ended_at=None):
+        self.started_at = started_at
+        self.ended_at = ended_at
+
+
+class FakeJobs:
+    """The proposed read interface on the ops API's job store: `for_service(service, now)`."""
+
+    def __init__(self, jobs=()):
+        self._jobs = list(jobs)
+
+    def for_service(self, service, now):
+        return list(self._jobs)
+
+
+class Feed:
+    """Ticks a track the way the poll does: readings carry forward, each tick re-stamps them."""
+
+    def __init__(self, service="web", has_health=True, started_at=None, **kw):
+        self.service = service
+        self.view = FakeView()
+        self.jobs = None
+        self.t = ServiceTrack(service, has_health, started_at=started_at, **kw)
+        self.current = {}
+        self.now = None
+
+    def tick(self, now, **readings):
+        for key, val in readings.items():
+            name = f"{self.service}.{key}"
+            if isinstance(val, Value):
+                self.current[name] = val
+            elif val == BLIND:
+                self.current[name] = not_checked(name, "runtime", "timeout", now)
+            else:
+                src = "probe" if key == "up" else "runtime"
+                self.current[name] = ok(name, val, src, now)
+        self.view.values = dict(self.current)
+        self.now = now
+        self.t.observe(now, self.view, self.jobs)
+        return self.t
+
+    def set_jobs(self, jobs):
+        self.jobs = jobs
+
+    def blocks(self, rule):
+        return self.t.blocks(rule, self.now)
+
+    def starts(self, t=None):
+        return self.t.starts_10m(self.now if t is None else t)
+
+
+def steady(feed, t):
+    """A healthy tick at rest: watch-start's hold-offs end at once on the good probe."""
+    feed.tick(t, up=1, running=1, acting=0, asleep=0,
+              last_change_at=t - 600.0, release_at=t - 600.0)
+
+
+def crash(feed, t, change_at):
+    """One crash tick: the service reads down and `last_change_at` moved."""
+    feed.tick(t, up=0, running=0, last_change_at=change_at)
+
+
+# The pinned interface (map 4.7).
+def test_service_track_has_the_pinned_methods():
+    for name in ("observe", "blocks", "window_start", "starts_10m"):
+        assert callable(getattr(ServiceTrack, name))
+
+
+def test_observe_accepts_no_job_store():
+    t = ServiceTrack("web", True, started_at=T0 - 100.0)
+    t.observe(T0, FakeView(), None)  # jobs=None: nothing is ever job-covered
+    assert t.blocks("ServiceDown", T0) is True  # watch-start still armed
+
+
+# --- Check 1 / L2: the hold-off ends at the first good probe ------------------------------
+def test_sd_holdoff_ends_at_first_good_probe():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)
+    assert f.blocks("ServiceDown") is True
+    f.tick(T0 + 50.0, up=1)
+    assert f.blocks("ServiceDown") is False
+
+
+def test_no_health_holdoff_ends_when_running_reads_1():
+    f = Feed(service="worker", has_health=False, started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)
+    assert f.blocks("ServiceDown") is True
+    f.tick(T0 + 60.0, running=1)
+    assert f.blocks("ServiceDown") is False  # L2: running == 1 is the good probe here
+
+
+def test_with_health_only_up_ends_the_holdoff():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)
+    f.tick(T0 + 50.0, running=1)  # running says 1 but the health probe still says down
+    assert f.blocks("ServiceDown") is True
+    f.tick(T0 + 60.0, up=1)
+    assert f.blocks("ServiceDown") is False
+
+
+def test_holdoff_needs_a_proven_good_probe():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)
+    f.tick(T0 + 50.0, up=BLIND)
+    assert f.blocks("ServiceDown") is True
+    f.tick(T0 + 60.0, up=Value(value=1, state="ok", source="runtime", at=T0 + 60.0,
+                               trust="UNTRUSTED"))
+    assert f.blocks("ServiceDown") is True  # an untrusted 1 is no proof
+    f.tick(T0 + 70.0, up=1)
+    assert f.blocks("ServiceDown") is False
+
+
+def test_sd_holdoff_ends_start_s_after_armed():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)
+    assert f.t.blocks("ServiceDown", T0 + 119.0) is True
+    assert f.t.blocks("ServiceDown", T0 + 121.0) is False  # start_s after it armed, probe or not
+
+
+def test_start_s_zero_holds_nothing():
+    f = Feed(start_s=0.0, started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0, running=0)  # down tick
+    crash(f, T0, T0 - 1.0)
+    assert f.blocks("ServiceDown") is False
+    assert f.blocks("SlowResponses") is False
+    assert f.starts() == 1  # the count does not care about start_s
+
+
+# --- Check 2 / H5: the arm limit ----------------------------------------------------------
+def test_crash_loop_arms_once_per_600s():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)  # crash 1: arms (the limit is empty)
+    f.tick(T0 + 30.0, up=1)  # back up: the hold-off ends
+    crash(f, T0 + 60.0, T0 + 59.0)  # crash 2, 60 s later: the limit refuses
+    assert f.blocks("ServiceDown") is False
+    f.tick(T0 + 700.0, up=1)  # past the 600 s limit
+    crash(f, T0 + 730.0, T0 + 729.0)
+    assert f.blocks("ServiceDown") is True
+
+
+def test_arm_limit_is_per_service():
+    web = Feed(started_at=T0 - 100.0)
+    worker = Feed(service="worker", has_health=False, started_at=T0 - 100.0)
+    steady(web, T0 - 10.0)
+    crash(web, T0, T0 - 1.0)  # web arms at T0
+    steady(worker, T0 - 5.0)
+    crash(worker, T0 + 30.0, T0 + 29.0)  # worker has its own limit
+    assert worker.t.blocks("ServiceDown", T0 + 31.0) is True
+
+
+# --- Check 3 / D3: a job start and a release always arm; watch-start arms -----------------
+def test_job_start_arms_past_the_limit():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 20.0)
+    f.tick(T0 - 15.0, up=0)  # down tick
+    crash(f, T0 - 10.0, T0 - 11.0)  # unexplained: arms, is counted, takes the limit for 600 s
+    f.tick(T0 + 100.0, up=1)  # hold-off ends
+    f.set_jobs(FakeJobs([FakeJob(started_at=T0 + 113.0)]))  # a Clockbot job, still running
+    crash(f, T0 + 115.0, T0 + 114.0)  # 125 s after the unexplained arm: the limit would refuse
+    assert f.t.blocks("ServiceDown", T0 + 120.0) is True  # D3: a job start always arms
+    assert f.starts(T0 + 116.0) == 1  # the job start is not counted; the crash start is
+
+
+def test_release_arms_past_the_limit():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 20.0)
+    f.tick(T0 - 15.0, up=0)  # down tick
+    crash(f, T0 - 10.0, T0 - 11.0)  # unexplained arm, limit taken until T0 - 10 + 600
+    f.tick(T0 + 100.0, up=1)
+    f.tick(T0 + 115.0, release_at=T0 + 114.0, up=0)  # a release: always arms (D3)
+    assert f.t.blocks("ServiceDown", T0 + 120.0) is True
+    assert f.starts(T0 + 116.0) == 1  # the release-tick start is not counted either
+
+
+def test_watch_start_arms_after_a_clockbot_restart():
+    """Packet known-bad: a Clockbot restart 5 min after a deploy gets no hold-off.
+
+    First sight of both readings: the start value is 300 s old (no young arm) and the first
+    `release_at` is not a release, so only watch-start can arm."""
+    f = Feed(started_at=T0)  # Clockbot started now
+    f.tick(T0, up=0, running=0, last_change_at=T0 - 300.0, release_at=T0 - 300.0)
+    assert f.blocks("ServiceDown") is True
+    assert f.blocks("SlowResponses") is True
+    assert f.blocks("CustomerCheckFailing") is True
+
+
+def test_first_sight_young_start_arms_and_takes_the_limit():
+    """At first sight a value younger than start_s also counts as a start (map 1.4).
+
+    The young arm is unexplained, so it takes the arm limit: a crash 30 s later must not
+    re-arm. With an old first-sight value there is no young arm, so the crash does arm."""
+    young = Feed(started_at=T0)
+    young.tick(T0, up=0, running=0, last_change_at=T0 - 30.0)
+    young.tick(T0 + 30.0, up=1)
+    crash(young, T0 + 60.0, T0 + 59.0)
+    assert young.t.blocks("ServiceDown", T0 + 70.0) is False  # the young arm took the limit
+
+    old = Feed(started_at=T0)
+    old.tick(T0, up=0, running=0, last_change_at=T0 - 300.0)
+    old.tick(T0 + 30.0, up=1)
+    crash(old, T0 + 60.0, T0 + 59.0)
+    assert old.t.blocks("ServiceDown", T0 + 70.0) is True  # no young arm, the limit is free
+
+
+# --- Check 4 / M2: a release-armed hold-off ends start_s after it armed --------------------
+def test_release_holdoff_ends_start_s_after_armed():
+    """A Recreate deploy whose service never comes healthy: held 120 s, not 600."""
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, release_at=T0 - 1.0, up=0)  # a release, service stays down, no acting report
+    assert f.t.blocks("ServiceDown", T0 + 110.0) is True
+    assert f.t.blocks("ServiceDown", T0 + 121.0) is False  # M2: start_s after it armed
+    assert f.t.blocks("SlowResponses", T0 + 121.0) is False  # no acting: cleared at once
+
+
+def test_release_holdoff_with_acting_stretches_slow_but_not_sd():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, release_at=T0 - 1.0, up=0, acting=1)
+    f.tick(T0 + 100.0, acting=1, up=0)
+    assert f.t.blocks("ServiceDown", T0 + 125.0) is False  # SD: start_s after armed
+    assert f.t.blocks("SlowResponses", T0 + 125.0) is True  # the release hold-off stretches
+    f.tick(T0 + 200.0, acting=0)
+    assert f.t.blocks("SlowResponses", T0 + 310.0) is True  # acting 0 at T0+200 + start_s
+    assert f.t.blocks("SlowResponses", T0 + 325.0) is False
+
+
+def test_release_holdoff_caps_at_600s():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, release_at=T0 - 1.0, up=0, acting=1)
+    f.tick(T0 + 700.0, acting=1, up=0)  # acting never reads 0
+    assert f.t.blocks("SlowResponses", T0 + 590.0) is True
+    assert f.t.blocks("SlowResponses", T0 + 601.0) is False  # the cap
+
+
+def test_acting_zero_then_one_then_zero_moves_the_clear():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, release_at=T0 - 1.0, up=0, acting=0)  # a 0 before any 1: no clear yet
+    f.tick(T0 + 50.0, acting=1)
+    f.tick(T0 + 100.0, acting=0)
+    assert f.t.blocks("SlowResponses", T0 + 210.0) is True  # cleared at T0+100, + start_s
+    assert f.t.blocks("SlowResponses", T0 + 225.0) is False
+
+
+# --- Check 5 / D4: acting never arms ServiceDown -------------------------------------------
+def test_acting_alone_never_arms_servicedown():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    for t in (T0, T0 + 40.0, T0 + 130.0):
+        f.tick(t, up=0, running=0, acting=1)  # systemd mid-stop: acting 1, no start event
+        assert f.blocks("ServiceDown") is False
+
+
+def test_acting_does_not_stretch_servicedown():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)  # SD armed until T0 + start_s
+    f.tick(T0 + 100.0, acting=1, up=0)
+    assert f.t.blocks("ServiceDown", T0 + 125.0) is False  # acting stretches nothing on SD
+
+
+def test_acting_does_not_stretch_a_start_holdoff():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    crash(f, T0, T0 - 1.0)  # a start-armed slow hold-off
+    f.tick(T0 + 100.0, acting=1, up=0)
+    assert f.t.blocks("SlowResponses", T0 + 125.0) is False  # only release holds stretch
+
+
+# --- Check 6 / asleep: blocks R1, R2 and R3 of that service (D5) ---------------------------
+def test_asleep_blocks_r1_and_r3():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, asleep=1, up=0, running=0)
+    assert f.blocks("ServiceDown") is True
+    assert f.blocks("SlowResponses") is True
+    assert f.blocks("CustomerCheckFailing") is True
+    assert f.t.blocks("MemoryHigh", T0) is False  # no hold-offs outside R1/R2/R3
+
+
+def test_asleep_ends_when_it_reads_zero():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, asleep=1, up=0)
+    f.tick(T0 + 300.0, asleep=0, up=0)
+    assert f.blocks("ServiceDown") is False
+
+
+def test_asleep_has_no_cap():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, asleep=1, up=0)
+    f.tick(T0 + 2000.0, asleep=1, up=0)
+    assert f.blocks("ServiceDown") is True  # still asleep 33 min in: still held
+
+
+def test_asleep_is_not_ended_by_a_good_probe():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, asleep=1, up=0)
+    f.tick(T0 + 30.0, asleep=1, up=1)  # only asleep == 0 ends it
+    assert f.blocks("ServiceDown") is True
+
+
+def test_asleep_flap_re_arms():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, asleep=1, up=0)
+    f.tick(T0 + 100.0, asleep=0, up=0)
+    assert f.blocks("ServiceDown") is False
+    f.tick(T0 + 200.0, asleep=1, up=0)
+    assert f.blocks("ServiceDown") is True  # a fresh hold-off
+
+
+# --- Check 7 / 1.5: the tracker's start count ----------------------------------------------
+def test_operator_restart_of_healthy_app_is_not_counted():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)  # the tick before reads up == 1
+    crash(f, T0, T0 - 1.0)
+    assert f.starts() == 0  # the tracker never saw it down: not a crash start
+    assert f.blocks("ServiceDown") is True  # it still arms once (H5 covers an operator restart)
+
+
+def test_operator_restart_of_a_down_app_is_counted():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0 - 5.0, T0 - 600.0)  # down tick
+    crash(f, T0, T0 - 1.0)  # new value with the tick before proven down
+    assert f.starts() == 1
+
+
+def test_no_health_down_condition_uses_running():
+    f = Feed(service="worker", has_health=False, started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, running=0)
+    crash(f, T0, T0 - 1.0)
+    assert f.starts() == 1
+
+
+def test_prev_tick_blind_is_not_a_down_tick():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=BLIND)
+    crash(f, T0, T0 - 1.0)
+    assert f.starts() == 0  # unproven: errs under; the driver's count still catches a loop
+
+
+def test_with_health_down_condition_uses_up():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0, running=1)  # health says down, the container is up
+    crash(f, T0, T0 - 1.0)
+    assert f.starts() == 1
+
+
+def test_first_sight_is_never_counted():
+    f = Feed(started_at=T0)
+    f.tick(T0, up=0, last_change_at=T0 - 30.0)  # young first sight: arms, but no count
+    assert f.starts() == 0
+
+
+def test_job_covered_start_is_not_counted():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    f.set_jobs(FakeJobs([FakeJob(started_at=T0 - 2.0)]))
+    crash(f, T0, T0 - 1.0)
+    assert f.starts() == 0
+
+
+def test_release_change_is_not_counted():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    f.tick(T0, last_change_at=T0 - 1.0, release_at=T0 - 1.0, up=0)
+    assert f.starts() == 0
+
+
+def test_count_window_is_600s_from_the_change_value():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 20.0)
+    f.tick(T0 - 15.0, up=0, running=0)  # down tick, no change
+    crash(f, T0, T0 - 16.0)  # start 1, recorded at its value T0-16 (prev tick down)
+    f.tick(T0 + 500.0, up=0, last_change_at=T0 + 499.0)  # start 2 (prev tick down)
+    assert f.starts(T0 + 501.0) == 2
+    assert f.starts(T0 + 599.0) == 1  # the T0-16 start left the window
+    assert f.starts(T0 + 1099.0) == 0
+
+
+def test_tracker_starts_empty_each_clockbot_start():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 - 5.0, up=0)
+    crash(f, T0, T0 - 1.0)
+    assert f.starts() == 1
+    fresh = Feed(started_at=T0 + 30.0)  # a restart: new track, empty memory
+    assert fresh.starts(T0 + 31.0) == 0
+
+
+# --- Check 8 / window_start for B ----------------------------------------------------------
+def test_window_start_is_the_latest_holdoff_end():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)  # SD + slow start, armed T0, end T0+120
+    assert f.t.window_start("ServiceDown") == T0  # while active: provisional armed time
+    assert f.t.blocks("ServiceDown", T0 + 125.0) is False
+    assert f.t.window_start("ServiceDown") == T0 + 120.0  # the ended hold-off's end
+
+
+def test_window_start_moves_to_a_later_holdoff():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    crash(f, T0, T0 - 1.0)
+    f.tick(T0 + 130.0, up=0, last_change_at=T0 + 129.0)  # past the limit? no: 130 s < 600, no arm
+    assert f.t.window_start("ServiceDown") == T0 + 120.0  # only the first hold-off exists
+
+
+def test_window_start_family_split():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0, release_at=T0 - 1.0, up=0, acting=1)  # SD ends T0+120; slow runs to T0+320
+    f.tick(T0 + 100.0, acting=1, up=0)
+    f.tick(T0 + 200.0, acting=0)
+    assert f.t.window_start("ServiceDown") == T0 + 120.0
+    assert f.t.window_start("SlowResponses") == T0 + 320.0
+    assert f.t.window_start("CustomerCheckFailing") == T0 + 320.0
+
+
+def test_window_start_with_no_holdoff_is_clockbot_start():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)  # watch-start's hold-offs ended at once on the good probe
+    assert f.t.window_start("ServiceDown") == T0 - 10.0  # the watch-start hold-off's end
+    assert f.t.window_start("MemoryHigh") == T0 - 100.0  # no hold-offs: Clockbot's start
+
+
+def test_window_start_answers_every_rule_name():
+    f = Feed(started_at=T0)
+    f.tick(T0, up=0, last_change_at=T0 - 30.0)
+    for rule in ("ServiceDown", "SlowResponses", "CustomerCheckFailing", "MemoryHigh",
+                 "DiskFilling", "OutOfMemory", "WatcherBlind", "SomethingElse"):
+        assert isinstance(f.t.window_start(rule), float)
+
+
+def test_window_start_uses_the_provisional_armed_time_while_asleep():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    f.tick(T0 + 400.0, asleep=1, up=0)  # an open-ended hold-off: no end known yet
+    assert f.t.window_start("ServiceDown") == T0 + 400.0
+    assert f.t.window_start("SlowResponses") == T0 + 400.0
+    f.tick(T0 + 450.0, asleep=0, up=0)
+    assert f.t.window_start("ServiceDown") == T0 + 450.0
+
+
+# --- Blocks basics -------------------------------------------------------------------------
+def test_blocks_are_false_once_nothing_holds():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 10.0)
+    for rule in ("ServiceDown", "SlowResponses", "CustomerCheckFailing", "MemoryHigh"):
+        assert f.t.blocks(rule, T0 - 9.0) is False
+
+
+# --- The numbers (p5-defaults.json; the map's fixed ones pinned as literals) ----------------
+def _defaults():
+    try:
+        with open("evals/p5-defaults.json", "r", encoding="utf-8") as fh:
+            return json.load(fh)
+    except FileNotFoundError:
+        blob = subprocess.run(
+            ["git", "show", "8fc206a:evals/p5-defaults.json"],
+            capture_output=True, text=True, check=True).stdout
+        return json.loads(blob)
+
+
+def test_track_numbers_are_the_tables():
+    table = _defaults()
+    assert DEFAULT_START_S == table["service_keys"]["start_s"]["default"] == 120
+    slow = table["rules"]["SlowResponses"]["fixed"]["release_holdoff_max_s"]
+    cust = table["rules"]["CustomerCheckFailing"]["fixed"]["release_holdoff_max_s"]
+    assert DEFAULT_RELEASE_HOLDOFF_MAX_S == slow == cust == 600
+    assert ARM_LIMIT_S == 600.0  # H5: once per 600 s (contract z15; map 1.7, fixed in code)
+    assert COUNT_WINDOW_S == 600.0  # the tracker window == the starts_10m window (z15)
+    assert JOB_TAIL_S == 10.0  # map 1.5: job end + 10 s
