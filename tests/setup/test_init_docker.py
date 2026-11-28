@@ -73,7 +73,7 @@ AM_NO_REPEAT = (FIX / "alertmanager-no-repeat.yml").read_text(encoding="utf-8")
 
 
 def mk(name, service, image="acme/app:1", project="demo", exposed=(), published=None, labels=None, depends=None,
-       oneoff=False, healthcheck=None, cmd=None, env=None):
+       oneoff=False, healthcheck=None, cmd=None, env=None, running=True):
     """One container's `docker inspect` entry, with only what init may read (and noise it must not copy)."""
     lab = {"com.docker.compose.project": project, "com.docker.compose.service": service,
            "com.docker.compose.oneoff": "True" if oneoff else "False"}
@@ -90,18 +90,19 @@ def mk(name, service, image="acme/app:1", project="demo", exposed=(), published=
     cfg = {"Image": image, "Labels": lab, "Cmd": cmd, "Env": env or [], "ExposedPorts": {f"{p}/tcp": {} for p in exposed}}
     if healthcheck:
         cfg["Healthcheck"] = healthcheck
-    return {"Id": cid, "Name": "/" + name, "Config": cfg, "Args": [], "Mounts": [],
+    return {"Id": cid, "Name": "/" + name, "Config": cfg, "Args": [], "Mounts": [], "State": {"Running": running},
             "HostConfig": {"RestartPolicy": {"Name": "no"}}, "NetworkSettings": {"Ports": ports}}
 
 
-def run_init(tmp_path, containers, fetch=None, files=None, args=(), out_name="clockbot.yaml"):
+def run_init(tmp_path, containers, fetch=None, files=None, args=(), out_name="clockbot.yaml", clock=None):
     """-> (exit code, draft text or None, printed lines, docker fake, fetch fake)."""
     docker = Docker(containers)
     fetch = fetch or Fetch()
     said: list = []
     out = tmp_path / out_name
+    extra = {} if clock is None else {"clock": clock}
     code = I.main(["--out", str(out), *args], run=docker, fetch=fetch, read_file=read_files(files or {}),
-                  say=said.append)
+                  say=said.append, **extra)
     return code, (out.read_text(encoding="utf-8") if out.exists() else None), said, docker, fetch
 
 
@@ -167,7 +168,8 @@ def test_app_without_published_ports_loads_and_every_mode_is_watch(tmp_path):
     assert p.mode_table() == {"restart_api": "watch", "restart_worker": "watch"}
     assert all(s.health is None for s in p.services.values())
     assert p.impact == []
-    assert re.search(r'^\s*# health: "http://api:8000/<path>".*no published port', text, re.M)
+    assert re.search(r'^\s*# No health URL found \(no published port, so init could not ask it\)', text, re.M)
+    assert not [ln for ln in text.splitlines() if ln.lstrip().startswith("# health:")]
     assert "no published port" in "\n".join(said)
 
 
@@ -202,7 +204,7 @@ def test_a_service_nothing_answers_gets_no_health_line_and_a_comment_saying_what
     code, text, said, *_ = run_init(tmp_path, load_fixture("notes"), Fetch())
     assert code == 0
     assert not [ln for ln in uncommented(text) if "health:" in ln]
-    assert re.search(r'# health: "http://web:8000/<path>".*none of the 7 usual paths', text)
+    assert re.search(r'# No health URL found \(none of the 7 usual paths.*"http://web:8000/<your path>"', text)
     assert "# impact: no service has a health URL yet" in text
     assert load(tmp_path / "clockbot.yaml").services["web"].health is None
     assert "services.web.health: not found" in "\n".join(said)
@@ -221,13 +223,13 @@ def test_only_the_first_six_published_ports_are_tried_and_the_summary_says_so(tm
     f = Fetch()
     code, text, said, *_ = run_init(tmp_path, [c], f)
     assert code == 0 and len(f.calls) == 6 * 7
-    assert "only the first 6 published ports were tried" in "\n".join(said)
+    assert "only the first 6 container ports were tried" in "\n".join(said)
 
 
 # ---- discovery: what init asks of Docker, and its refusals -------------------------------------------
 def test_init_only_reads_it_runs_docker_ps_and_inspect_and_nothing_else(tmp_path):
     _, _, _, docker, _ = run_init(tmp_path, load_fixture("notes"))
-    assert docker.calls[0] == ["docker", "ps", "--format", "{{json .}}"]
+    assert docker.calls[0] == ["docker", "ps", "-a", "--format", "{{json .}}"]
     assert all(c[:2] in (["docker", "ps"], ["docker", "inspect"]) for c in docker.calls)
     assert all(not a.startswith("-") for c in docker.calls if c[1] == "inspect" for a in c[2:])
 
@@ -335,12 +337,12 @@ def test_other_non_id_shaped_service_names_are_skipped(tmp_path, name):
     assert "skipped: not id-shaped" in "\n".join(said)
 
 
-@pytest.mark.parametrize("name", ["api.v2", "1web", "_x"])
+@pytest.mark.parametrize("name", ["_x", ".x", "-x"])
 def test_names_the_setup_file_would_refuse_are_skipped_naming_the_limit(tmp_path, name):
     from clockbot.profile import load
     code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "api")])
     assert code == 0 and name not in text
-    assert "starts with a letter, then letters, digits, _ or -, 64 characters at most" in "\n".join(said)
+    assert "starting with a letter or digit, 63 characters at most" in "\n".join(said)
     load(tmp_path / "clockbot.yaml")
 
 
@@ -381,7 +383,8 @@ def test_an_image_name_that_is_not_id_shaped_is_left_out(tmp_path):
 def test_every_string_value_in_the_draft_is_quoted(tmp_path):
     for name, f in (("notes", NOTES_HEALTH), ("monitored", Fetch({"http://127.0.0.1:9000/health": 200})),
                     ("quiet", Fetch())):
-        code, text, *_ = run_init(tmp_path, load_fixture(name), f, {AM_PATH: AM_TEXT})
+        (tmp_path / name).mkdir()
+        code, text, *_ = run_init(tmp_path / name, load_fixture(name), f, {AM_PATH: AM_TEXT})
         assert code == 0
         for ln in uncommented(text):
             body = re.sub(r'"(?:[^"\\]|\\.)*"', '""', ln)        # drop the quoted strings
@@ -400,7 +403,8 @@ def all_drafts(tmp_path):
     out = {}
     for name, f in (("notes", NOTES_HEALTH), ("monitored", Fetch({"http://127.0.0.1:9000/health": 200})),
                     ("quiet", Fetch())):
-        code, text, said, *_ = run_init(tmp_path, load_fixture(name), f, {AM_PATH: AM_TEXT})
+        (tmp_path / name).mkdir()
+        code, text, said, *_ = run_init(tmp_path / name, load_fixture(name), f, {AM_PATH: AM_TEXT})
         assert code == 0
         out[name] = (text, "\n".join(said))
     return out
@@ -413,13 +417,13 @@ def test_known_bad_the_draft_never_writes_a_word_only_a_human_may_write(tmp_path
             assert word not in text, (name, word)
             assert word not in said, (name, word)
         assert "mode: \"watch\"" in text
-        assert re.search(r"^    # stateless: true   <- only you can say this; until then restart stops at ask$", text, re.M) \
-            or name == "quiet" or "stateless: true" in text
+        n_actions = len(re.findall(r'^  "restart_', text, re.M))
+        assert text.count("    # stateless: true   # <- only you can say this; until then restart stops at ask") == n_actions
 
 
 def test_every_restart_action_comes_with_the_stateless_comment_and_watch_mode(tmp_path):
     text, _ = notes_draft(tmp_path)
-    assert text.count("    # stateless: true   <- only you can say this; until then restart stops at ask") == 1
+    assert text.count("    # stateless: true   # <- only you can say this; until then restart stops at ask") == 1
     assert '"restart_web": {verb: "restart", targets: ["web"], mode: "watch", budget: "2/h"}' in text
 
 
@@ -486,10 +490,10 @@ def test_the_tools_get_commented_sources_and_a_printed_snippet_and_nothing_of_th
     assert re.search(r'^    # - \{id: "grafana", kind: "grafana", secret_env: "CLOCKBOT_GRAFANA_TOKEN", auth: "bearer"', text, re.M)
     assert re.search(r'^    # - \{id: "kuma", kind: "uptime_kuma", secret_env: "CLOCKBOT_KUMA_TOKEN"\}', text, re.M)
     assert "/v1/alerts/in/am" in out and "credentials_file" in out and "continue: true" in out
-    assert "/v1/alerts/in/grafana" in out and "/v1/alerts/in/kuma" in out and "Additional headers" in out
+    assert "/v1/alerts/in/grafana" in out and "/v1/alerts/in/kuma" in out and "Additional Headers" in out
     for word in ("credentials_file", "webhook_configs", "continue: true", "/v1/alerts/in/"):
         assert word not in text                                       # printed for the owner, never written
-    assert "Alerting, Contact points" in out and "Settings, Notifications" in out
+    assert "Settings, Notifications, Setup Notification" in out
 
 
 @pytest.mark.parametrize("which", ["am", "grafana", "kuma"])
@@ -517,7 +521,8 @@ def test_prometheus_without_a_known_port_stays_a_comment(tmp_path):
     from clockbot.profile import load
     code, text, *_ = run_init(tmp_path, [mk("a-1", "metrics", image="prom/prometheus:v2")])
     assert code == 0 and not [ln for ln in uncommented(text) if ln.startswith("prometheus")]
-    assert "# prometheus:" in text and load(tmp_path / "clockbot.yaml").prometheus is None
+    assert "# Prometheus found as service metrics, but no port is known" in text
+    assert load(tmp_path / "clockbot.yaml").prometheus is None
 
 
 # ---- amendment z16: Alertmanager's repeat_interval sets resolve_after_s -------------------------------
@@ -529,7 +534,7 @@ def test_z16_an_alertmanager_config_sets_resolve_after_s_to_repeat_interval_plus
     # AM_TEXT: top route repeat_interval 6h (21600 s), a nested route 1h30m; the largest counts: 21600 + 900
     code, text, said, *_ = monitored(tmp_path)
     assert "resolve_after_s: 22500" in am_line(text)
-    assert "resolve_after_s is 22500 (its repeat_interval + 900 s)" in "\n".join(said)
+    assert "resolve_after_s is 22500 (its largest repeat_interval + 900 s)" in "\n".join(said)
     assert text.count("resolve_after_s") == 1
 
 
@@ -557,7 +562,8 @@ def test_z16_durations_in_the_config(tmp_path, conf, expect):
 def test_z16_a_value_over_the_files_limit_is_written_as_the_limit_and_the_summary_says_so(tmp_path):
     code, text, said, *_ = monitored(tmp_path, files={AM_PATH: "route:\n  repeat_interval: 30d\n"})
     assert "resolve_after_s: 86400" in am_line(text)
-    assert "over the file's limit of 86400 s" in "\n".join(said)
+    assert "resolve_after_s is 86400 (the file's limit is 86400 s; repeat_interval + 900 s would be 2592900 s)" \
+        in "\n".join(said)
 
 
 def test_z16_no_alertmanager_config_found_leaves_the_key_out(tmp_path):
@@ -566,10 +572,11 @@ def test_z16_no_alertmanager_config_found_leaves_the_key_out(tmp_path):
     assert "resolve_after_s is left out: the Alertmanager config could not be read" in "\n".join(said)
 
 
-def test_z16_a_config_without_repeat_interval_leaves_the_key_out(tmp_path):
+def test_z16_a_config_without_any_repeat_interval_counts_alertmanagers_4h_default(tmp_path):
+    # the top route sets none, so Alertmanager's own 4 h (14400 s) is what every route inherits: 14400 + 900
     code, text, said, *_ = monitored(tmp_path, files={AM_PATH: AM_NO_REPEAT})
-    assert "resolve_after_s" not in text
-    assert "sets no repeat_interval" in "\n".join(said)
+    assert "resolve_after_s: 15300" in am_line(text)
+    assert "the top route sets no repeat_interval, so Alertmanager's own 14400 s (4 h) counts" in "\n".join(said)
 
 
 def test_z16_an_alertmanager_with_no_bind_mounted_config_leaves_the_key_out(tmp_path):
@@ -633,19 +640,11 @@ def test_force_overwrites_and_writes_no_new_file(tmp_path):
     assert not (tmp_path / "clockbot.yaml.new").exists()
 
 
-def test_a_second_run_replaces_the_earlier_new_file(tmp_path):
-    (tmp_path / "clockbot.yaml").write_text("mine\n", encoding="utf-8")
-    (tmp_path / "clockbot.yaml.new").write_text("old draft\n", encoding="utf-8")
-    code, _, said, *_ = run_init(tmp_path, load_fixture("notes"))
-    assert code == 0 and (tmp_path / "clockbot.yaml.new").read_text(encoding="utf-8").startswith("# clockbot")
-    assert (tmp_path / "clockbot.yaml").read_text(encoding="utf-8") == "mine\n"
-
-
 def test_an_unwritable_out_path_is_exit_2(tmp_path):
     said: list = []
     code = I.main(["--out", str(tmp_path / "no-such-dir" / "c.yaml")], run=Docker(load_fixture("notes")),
                   fetch=Fetch(), read_file=read_files({}), say=said.append)
-    assert code == 2 and "could not write" in said[0]
+    assert code == 2 and any("could not write" in ln for ln in said)
 
 
 def test_nothing_is_written_when_discovery_refuses(tmp_path):
@@ -799,3 +798,353 @@ def test_a_large_app_stays_under_the_loaders_size_limit_and_loads(tmp_path):
     code, text, *_ = run_init(tmp_path, cs)
     assert code == 0 and len(text.encode()) < 64 * 1024
     assert len(load(tmp_path / "clockbot.yaml").services) == 60
+
+
+# =====================================================================================================
+# Fix round 1 (review MED M1-M6, LOW L1-L12): each test below was red against the first version
+# =====================================================================================================
+SETTING = re.compile(r"^(\s*)# ((?:- )?\{|(?:health|stateless|stateful|prometheus|page|depends_on|resolve_after_s): )")
+
+
+def probe_drafts(tmp_path) -> dict:
+    """Name -> draft text, for apps covering every kind of commented line init writes."""
+    prom_no_port = [mk("a-1", "metrics", image="prom/prometheus:v2"), mk("a-2", "web", exposed=[8000]),
+                    mk("a-3", "store", image="postgres:16", exposed=[5432])]
+    cases = [("notes", load_fixture("notes"), Fetch({"http://127.0.0.1:8080/healthz": 200}), {}),
+             ("notes-nohealth", load_fixture("notes"), Fetch(), {}),
+             ("monitored", load_fixture("monitored"), Fetch(), {AM_PATH: AM_TEXT}),
+             ("quiet", load_fixture("quiet"), Fetch(), {}),
+             ("prom-no-port", prom_no_port, Fetch(), {})]
+    out = {}
+    for name, cs, f, files in cases:
+        (tmp_path / name).mkdir()
+        code, text, said, *_ = run_init(tmp_path / name, cs, f, files)
+        assert code == 0, (name, said)
+        out[name] = text
+    return out
+
+
+def test_every_commented_setting_line_loads_once_it_is_uncommented(tmp_path):
+    # the "uncomment one line and it still loads" rule, for the lines every owner touches first
+    from clockbot.profile import ProfileError, load
+    tried, failed = 0, []
+    for name, text in probe_drafts(tmp_path).items():
+        base = tmp_path / f"{name}.yaml"
+        base.write_text(text, encoding="utf-8")
+        load(base)
+        lines = text.splitlines()
+        for i, ln in enumerate(lines):
+            m = SETTING.match(ln)
+            if not m:
+                continue
+            tried += 1
+            new = lines[:]
+            new[i] = m.group(1) + ln[len(m.group(1)) + 2:]
+            path = tmp_path / f"{name}.{i}.yaml"
+            path.write_text("\n".join(new) + "\n", encoding="utf-8")
+            try:
+                load(path)
+            except ProfileError as e:
+                failed.append(f"{name}:{i + 1}: {ln.strip()[:60]} -> {e.reasons[0].message[:70]}")
+    assert tried >= 15, tried          # the probe really found lines to try
+    assert not failed, failed
+
+
+def test_the_stateless_line_uncommented_is_a_valid_word_that_lifts_nothing_else(tmp_path):
+    from clockbot.profile import load
+    text, _ = notes_draft(tmp_path)
+    edited = text.replace("    # stateless: true   # <- only", "    stateless: true   # <- only", 1)
+    assert edited != text
+    (tmp_path / "e.yaml").write_text(edited, encoding="utf-8")
+    p = load(tmp_path / "e.yaml")
+    assert p.services["web"].stateless is True and set(p.mode_table().values()) == {"watch"}
+
+
+@pytest.mark.parametrize("option,kind", [('{kind: "ntfy", url_env: "NTFY_URL"}', "ntfy"),
+                                          ('{kind: "slack", url_env: "SLACK_WEBHOOK_URL"}', "slack")])
+def test_replacing_the_page_line_with_one_of_the_offered_options_loads(tmp_path, option, kind):
+    from clockbot.profile import load
+    text, _ = notes_draft(tmp_path)
+    assert text.count("\npage:") == 1                                  # one page line, so a swap never duplicates it
+    assert f"#   {option}" in text
+    page_line = next(ln for ln in text.splitlines() if ln.startswith("page:"))
+    (tmp_path / "e.yaml").write_text(text.replace(page_line, f"page: {option}"), encoding="utf-8")
+    assert load(tmp_path / "e.yaml").page.kind == kind
+
+
+# ---- M3: databases by name parts, and by well-known ports ----------------------------------------------
+MORE_DBS = ["timescale/timescaledb:2.14.2-pg16", "postgis/postgis:16-3.4", "mysql/mysql-server:8.0",
+            "redis/redis-stack-server:7.2.0-v9", "mcr.microsoft.com/mssql/server:2022-latest",
+            "confluentinc/cp-kafka:7.6.0", "cockroachdb/cockroach:v23.2.4", "eqalpha/keydb",
+            "docker.dragonflydb.io/dragonflydb/dragonfly", "neo4j:5", "couchdb:3", "influxdb:2.7", "minio/minio",
+            "nats:2", "scylladb/scylla", "percona:8", "ankane/pgvector", "supabase/postgres:15.1.0.147"]
+
+
+@pytest.mark.parametrize("image", MORE_DBS)
+def test_m3_database_images_are_recognised_by_the_words_in_their_name_alone(tmp_path, image):
+    from clockbot.profile import load
+    f = Fetch()
+    cs = [mk("a-1", "store", image=image, exposed=[8080], published={8080: 18080}), mk("a-2", "web")]
+    code, text, said, *_ = run_init(tmp_path, cs, f)
+    assert code == 0 and f.calls == []                                 # no HTTP request to a database
+    p = load(tmp_path / "clockbot.yaml")
+    assert p.services["store"].stateful is True and set(p.actions) == {"restart_web"}
+
+
+@pytest.mark.parametrize("port", [5432, 3306, 1433, 27017, 6379, 11211, 5672, 9092, 9200, 9042, 2379, 2181, 26257,
+                                  7687, 5984, 8086, 4222])
+def test_m3_a_well_known_store_port_marks_an_unknown_image_stateful(tmp_path, port):
+    from clockbot.profile import load
+    f = Fetch()
+    code, text, *_ = run_init(tmp_path, [mk("a-1", "store", image="acme/thing:1", exposed=[port],
+                                            published={port: 18000}), mk("a-2", "web", exposed=[8000])], f)
+    assert code == 0 and f.calls == []
+    p = load(tmp_path / "clockbot.yaml")
+    assert p.services["store"].stateful and "restart_store" not in p.actions
+
+
+@pytest.mark.parametrize("image", ["prometheuscommunity/postgres-exporter:v0.15", "oliver006/redis_exporter:v1",
+                                   "nginx:1.27", "acme/app:1", "acme/api-gateway:2"])
+def test_m3_exporters_and_ordinary_apps_are_not_databases(tmp_path, image):
+    f = Fetch({"http://127.0.0.1:18000/health": 200})
+    code, text, *_ = run_init(tmp_path, [mk("a-1", "svc", image=image, exposed=[9187], published={9187: 18000})], f)
+    assert code == 0 and "restart_svc" in text and "stateful" not in text and f.calls
+
+
+@pytest.mark.parametrize("image,exposed,port", [("rabbitmq:3-management", [4369, 5671, 5672, 15672, 25672], 5672),
+                                                  ("cassandra:5", [7000, 7001, 7199, 9042, 9160], 9042),
+                                                  ("etcd-thing", [2380, 2379], 2379)])
+def test_l5_the_tcp_suggestion_uses_the_stores_own_port_not_the_lowest(tmp_path, image, exposed, port):
+    code, text, *_ = run_init(tmp_path, [mk("a-1", "store", image=image, exposed=exposed)])
+    assert f'# health: "tcp://store:{port}"' in text
+
+
+# ---- M4: one deadline, skip a timed-out port, one probe per container port, a whole-run budget -----------
+def test_m4_default_fetch_has_one_deadline_even_when_the_server_drips_its_answer(tmp_path):
+    import socket
+    import time as _t
+    srv = socket.socket()
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(1)
+    port = srv.getsockname()[1]
+
+    def drip():
+        c, _ = srv.accept()
+        c.recv(4096)
+        try:
+            for b in b"HTTP/1.1 200 OK\r\n":          # one byte every 0.2 s: each read is quick, the whole is not
+                c.sendall(bytes([b]))
+                _t.sleep(0.2)
+        except OSError:
+            pass
+        c.close()
+
+    t = threading.Thread(target=drip, daemon=True)
+    t.start()
+    t0 = _t.monotonic()
+    try:
+        r = I.default_fetch(f"http://127.0.0.1:{port}/health", 1.0)
+        took = _t.monotonic() - t0
+    finally:
+        srv.close()
+    assert r is None and took < 1.6, (r, took)
+
+
+def test_m4_a_port_that_times_out_is_not_asked_its_other_paths(tmp_path, monkeypatch):
+    import time as _t
+    monkeypatch.setattr(I, "FETCH_TIMEOUT_S", 0.05)
+    calls = []
+
+    def slow(url, timeout_s):
+        calls.append(url)
+        _t.sleep(0.06)
+        return None
+
+    code, text, *_ = run_init(tmp_path, load_fixture("notes"), slow)
+    assert code == 0 and len(calls) == 1
+
+
+def test_m4_a_refused_port_is_still_asked_every_path(tmp_path):
+    f = Fetch()                                  # answers None at once: a refusal, not a timeout
+    run_init(tmp_path, load_fixture("notes"), f)
+    assert len(f.calls) == 7
+
+
+def test_m4_replicas_publishing_one_container_port_are_one_port(tmp_path):
+    cs = [mk(f"a-{i}", "worker", exposed=[8000], published={8000: 30000 + i}) for i in range(20)]
+    f = Fetch()
+    code, text, said, *_ = run_init(tmp_path, cs, f)
+    assert code == 0 and len(f.calls) == 7
+    assert "only the first" not in "\n".join(said)
+
+
+class Clock:
+    def __init__(self):
+        self.t = 0.0
+
+    def __call__(self):
+        return self.t
+
+
+def test_m4_the_whole_probing_phase_stops_at_its_limit_and_names_it(tmp_path, monkeypatch):
+    from clockbot.profile import load
+    monkeypatch.setattr(I, "PROBE_BUDGET_S", 3)
+    clock = Clock()
+
+    def tick(url, timeout_s):
+        clock.t += 1.0                           # each answer-less fetch costs 1 s of the (fake) clock
+        return None
+
+    cs = [mk("a-1", "alpha", exposed=[8000], published={8000: 18001}),
+          mk("a-2", "beta", exposed=[8000], published={8000: 18002})]
+    f_calls = []
+    code, text, said, *_ = run_init(tmp_path, cs, lambda u, t: f_calls.append(u) or tick(u, t), clock=clock)
+    out = "\n".join(said)
+    assert code == 0 and len(f_calls) == 3       # the third second ends it, so beta is never asked
+    assert "health probing stopped at the 3 s limit; not asked (or not finished): alpha, beta" in out
+    assert "health probing stopped at the 3 s limit before it was asked" in text
+    load(tmp_path / "clockbot.yaml")
+
+
+def test_m4_a_progress_line_is_printed_for_each_service_before_the_summary(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, load_fixture("monitored"), Fetch())
+    first = next(i for i, ln in enumerate(said) if ln.startswith("Found Compose app"))
+    asking = [ln for ln in said[:first] if ln.startswith("asking ")]
+    assert len(asking) == 5 and asking[0].startswith("asking alertmanager for a health URL")
+
+
+# ---- M5: the top route's inherited 4 h counts ----------------------------------------------------------
+def test_m5_a_child_route_alone_does_not_shorten_the_expiry_below_the_inherited_default(tmp_path):
+    conf = 'route:\n  receiver: "x"\n  routes:\n    - receiver: "x"\n      repeat_interval: 1h\nreceivers:\n  - name: "x"\n'
+    code, text, said, *_ = monitored(tmp_path, files={AM_PATH: conf})
+    assert "resolve_after_s: 15300" in am_line(text) and "resolve_after_s: 4500" not in text
+
+
+def test_m5_a_child_list_written_at_the_keys_own_indent_is_not_the_top_route(tmp_path):
+    conf = 'route:\n  receiver: x\n  routes:\n  - receiver: x\n    repeat_interval: 1h\n'
+    code, text, *_ = monitored(tmp_path, files={AM_PATH: conf})
+    assert "resolve_after_s: 15300" in am_line(text)
+
+
+def test_m5_a_top_route_that_sets_its_own_interval_means_no_default_is_counted(tmp_path):
+    conf = 'route:\n  receiver: x\n  repeat_interval: 30m\n  routes:\n    - receiver: x\n      repeat_interval: 1h\n'
+    code, text, *_ = monitored(tmp_path, files={AM_PATH: conf})
+    assert "resolve_after_s: 4500" in am_line(text)             # the largest written value, 1h + 900 s
+
+
+def test_m5_a_flow_style_route_is_not_read_and_the_key_is_left_out(tmp_path):
+    code, text, said, *_ = monitored(tmp_path, files={AM_PATH: 'route: {receiver: x, repeat_interval: 12h}\n'})
+    assert "resolve_after_s" not in text and "no block-style `route:`" in "\n".join(said)
+
+
+# ---- M6, L13, L14: the printed steps -----------------------------------------------------------------
+def test_m6_the_alertmanager_steps_merge_into_the_owners_config_and_keep_their_default_receiver(tmp_path):
+    code, text, said, *_ = monitored(tmp_path)
+    lines = [ln for ln in said]
+    out = "\n".join(lines)
+    assert "  receivers:" not in lines and "  route:" not in lines     # never a second top-level block to paste
+    assert "a config with two of them is refused" in out
+    assert "Make this the FIRST entry of `route.routes:`" in out
+    assert "Make this the LAST entry of `route.routes:`" in out
+    first = out.index("Make this the FIRST")
+    last = out.index("Make this the LAST")
+    assert out.index("continue: true", first) < last
+    assert out.count('receiver: "<your current route receiver>"') >= 3
+
+
+def test_l13_l14_the_grafana_and_kuma_steps_use_the_vendors_own_field_names(tmp_path):
+    code, text, said, *_ = monitored(tmp_path)
+    out = "\n".join(said)
+    assert "Alerts & IRM, Alerting, Notification configuration, Contact points tab" in out
+    assert "Authentication Header Scheme = Bearer, Authentication Header Credentials = the secret" in out
+    assert "Notification policies tab" in out
+    assert "Setup Notification, type Webhook" in out and "Request Body: Preset - application/json" in out
+    assert "Turn on Additional Headers" in out and "HTTP Method on POST" in out
+    assert "Additional headers:" not in out and "Authorization header: scheme" not in out
+
+
+# ---- L1, L2: names ------------------------------------------------------------------------------------
+def test_l1_a_dotted_or_digit_first_service_is_kept_under_a_derived_id(tmp_path):
+    from clockbot.profile import load
+    cs = [mk("a-1", "api.v2", exposed=[8000], published={8000: 8080}),
+          mk("a-2", "1web", depends="api.v2:service_started:true,api_v2:service_started:true"),
+          mk("a-3", "api_v2")]
+    f = Fetch({"http://127.0.0.1:8080/health": 200})
+    code, text, said, *_ = run_init(tmp_path, cs, f)
+    assert code == 0
+    p = load(tmp_path / "clockbot.yaml")
+    assert set(p.services) == {"api_v2", "api_v2_2", "s_1web"}
+    assert p.services["api_v2_2"].platform.service == "api.v2"
+    assert p.services["api_v2_2"].health == "http://api.v2:8000/health"
+    assert p.services["s_1web"].depends_on == ["api_v2_2", "api_v2"]
+    assert set(p.actions) == {"restart_api_v2", "restart_api_v2_2", "restart_s_1web"}
+    assert [c.reading for c in p.impact] == ["api_v2_2.up"]
+    out = "\n".join(said)
+    assert "service api.v2 is written as api_v2_2" in out and "service 1web is written as s_1web" in out
+
+
+def test_l2_the_name_limit_in_the_message_is_the_limit_that_is_applied(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "n" * 63), mk("a-2", "m" * 64), mk("a-3", "web")])
+    assert code == 0 and f'"{"n" * 63}":' in text and "m" * 64 not in text
+    assert "63 characters at most" in "\n".join(said) and "64 characters at most" not in "\n".join(said)
+
+
+# ---- L3: a service without an action does not get the stateless offer -------------------------------
+def test_l3_a_service_with_no_restart_action_gets_no_stateless_offer(tmp_path):
+    name = "c" * 60
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
+    assert text.count("# stateless: true") == 1
+    stateless_line = next(ln for ln in said if "services.<name>.stateless" in ln)
+    assert name not in stateless_line and "web" in stateless_line
+
+
+# ---- L8: an earlier .new is not replaced when it differs -------------------------------------------------
+def test_l8_an_earlier_new_file_that_differs_is_not_replaced(tmp_path):
+    (tmp_path / "clockbot.yaml").write_text("mine\n", encoding="utf-8")
+    (tmp_path / "clockbot.yaml.new").write_text("my edits\n", encoding="utf-8")
+    code, text, said, *_ = run_init(tmp_path, load_fixture("notes"))
+    assert code == 2
+    assert (tmp_path / "clockbot.yaml.new").read_text(encoding="utf-8") == "my edits\n"
+    assert (tmp_path / "clockbot.yaml").read_text(encoding="utf-8") == "mine\n"
+    assert any("already holds a different earlier draft" in ln and "--force" in ln for ln in said)
+
+
+def test_l8_an_earlier_new_file_that_is_the_same_draft_is_fine(tmp_path):
+    (tmp_path / "clockbot.yaml").write_text("mine\n", encoding="utf-8")
+    assert run_init(tmp_path, load_fixture("notes"))[0] == 0
+    code, text, said, *_ = run_init(tmp_path, load_fixture("notes"))
+    assert code == 0 and "identical to the draft already there" in "\n".join(said)
+
+
+def test_l8_a_symbolic_link_is_never_written_through(tmp_path, monkeypatch):
+    real = Path.is_symlink
+    monkeypatch.setattr(Path, "is_symlink", lambda self: self.name == "clockbot.yaml" or real(self))
+    code, text, said, *_ = run_init(tmp_path, load_fixture("notes"))
+    assert code == 2 and any("symbolic link" in ln for ln in said)
+    assert not (tmp_path / "clockbot.yaml").exists()
+
+
+# ---- L10, L11: stopped services, and the plain `docker run` hint -----------------------------------
+def test_l10_a_stopped_service_stays_in_the_draft_and_is_not_asked(tmp_path):
+    from clockbot.profile import load
+    cs = [mk("a-1", "web", exposed=[8000], published={8000: 8080}),
+          mk("a-2", "jobs", exposed=[8001], published={8001: 8081}, running=False)]
+    f = Fetch({"http://127.0.0.1:8080/health": 200})
+    code, text, said, *_ = run_init(tmp_path, cs, f)
+    assert code == 0 and all("8081" not in u for u, _t in f.calls)
+    assert "NOT RUNNING when init looked" in text and "not running now" in "\n".join(said)
+    assert set(load(tmp_path / "clockbot.yaml").services) == {"web", "jobs"}
+
+
+def test_l10_a_project_with_nothing_running_is_not_an_app(tmp_path):
+    cs = [mk("a-1", "web", project="alive"), mk("b-1", "web", project="old", running=False),
+          mk("c-1", "tool", project=None, running=False)]
+    code, text, said, *_ = run_init(tmp_path, cs)
+    assert code == 0 and 'name: "alive"' in text
+    assert not any("container tool" in ln for ln in said)                   # a stopped stray is not worth a line
+
+
+def test_l11_the_no_app_message_says_plain_docker_run_is_not_supported(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, [mk("loose-1", None, project=None)])
+    assert code == 2 and "containers started with plain `docker run` are not supported yet" in said[0]
+    assert "no Compose app found; init for systemd comes later, or name the app with --app" in said[0]
