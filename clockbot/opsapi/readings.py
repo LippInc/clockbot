@@ -21,6 +21,7 @@ from typing import Callable
 
 OK, NOT_CHECKED = "ok", "not_checked"
 HISTORY_PER_READING = 400
+MAX_READING_AGE_S = 60  # a value stamped older than this is not a reading: the source stopped refreshing it
 MAX_SAMPLE_GAP_S = 30  # a `for_s` line is proven only when no two samples (or a sample and now) are further apart
 
 
@@ -85,6 +86,8 @@ class Reader:
             trust = getattr(getattr(v, "trust", None), "value", getattr(v, "trust", None))
             val = getattr(v, "value", None)
             at = float(getattr(v, "at", now))
+            if not math.isfinite(at):
+                raise ValueError("the reading's time is not a number")
         except Exception as exc:  # a dead source is not_checked, whatever way it dies
             r = Reading(name, False, None, f"not checked ({type(exc).__name__})", now)
         else:
@@ -92,8 +95,12 @@ class Reader:
                 r = Reading(name, False, None, "not checked", now)
             elif trust != Trust.TRUSTED.value:
                 r = Reading(name, False, None, "not checked: the reading is not trusted", now)
-            elif isinstance(val, bool) or not isinstance(val, (int, float)) or val != val:
-                r = Reading(name, False, None, "not checked: the reading is not a number", now)
+            elif isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+                r = Reading(name, False, None, "not checked: the reading is not a number (inf and nan are not readings)", now)
+            elif now - at > MAX_READING_AGE_S:
+                r = Reading(name, False, None,
+                            f"not checked: the reading is {now - at:.0f} s old (older than {MAX_READING_AGE_S} s)",
+                            now)
             else:
                 r = Reading(name, True, val, "", at)
         self.history.setdefault(name, deque(maxlen=HISTORY_PER_READING)).append(

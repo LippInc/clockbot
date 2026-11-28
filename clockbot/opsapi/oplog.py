@@ -13,6 +13,8 @@ import threading
 import time
 from pathlib import Path
 
+from ..alerts.book import DEFAULT_RESOLVE_AFTER_S
+
 
 def _atomic_write(path: Path, data: dict) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
@@ -119,6 +121,9 @@ class Lockdown:
         _atomic_write(self.path, self.state)
 
 
+ALERT_EXPIRY_S = DEFAULT_RESOLVE_AFTER_S
+
+
 class AlertBook:
     """Alerts as Alertmanager sent them. Names, labels and times are trusted; annotation text is not."""
 
@@ -149,7 +154,10 @@ class AlertBook:
         return changed
 
     def firing(self) -> list[dict]:
-        return [a for a in self.by_fp.values() if a["status"] == "firing"]
+        """Firing and not yet past ALERT_EXPIRY_S since the sender last said so: a sender that never resolves
+        an alert (or died) stops allowing anything after the same 15 minutes the setup file's alert book uses."""
+        now = self.clock()
+        return [a for a in self.by_fp.values() if a["status"] == "firing" and now - a["last_seen"] <= ALERT_EXPIRY_S]
 
     def recently_resolved(self, within_s: float) -> list[dict]:
         cut = self.clock() - within_s

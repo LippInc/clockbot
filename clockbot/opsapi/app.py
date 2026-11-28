@@ -451,10 +451,15 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         except (ValidationError, reg.ParamsRefused) as exc:
             raise HTTPException(422, _refusal_detail(exc))
         checks, plan, _ = await handle.evaluate(params)
-        out = {"op": op, "params": params, "would_run": pre.all_met(checks) and not lockdown.locked,
+        # would_run: the evidence is met, nothing is locked down and the mode lets the action run at all. A watch
+        # action only reports; an ask action would run once a human approves it (`needs_approval`).
+        out = {"op": op, "params": params,
+               "would_run": pre.all_met(checks) and not lockdown.locked and handle.mode != "watch",
                "lockdown": lockdown.locked, "checks": [c.as_dict() for c in checks], "plan": plan}
         if handle.mode is not None:
             out.update(mode=handle.mode, verb=handle.verb)
+        if handle.mode == "ask":
+            out["needs_approval"] = True
         return out
 
     # ---- mutating ops ---------------------------------------------------------------------
