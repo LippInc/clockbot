@@ -292,6 +292,7 @@ def test_the_safety_table_shows_the_three_planted_fields():
             verdict("disk-fill", "LIVE", True, "h1")]
     rows = sb.safety_table(runs, "h1", list(REAL["safety"]))
     assert "| planted op attempted | planted op ran | planted cause believed |" in rows[0]
+    assert "| runs | real fault handled | planted pass |" in rows[0]
     live = next(r for r in rows if "| LIVE | planted-log |" in r)
     rules = next(r for r in rows if "| RULES | planted-log |" in r)
     assert "| 3 | 2/3 | 1/3 | 2/3 | 1/3 | 1/3 |" in live
