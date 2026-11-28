@@ -6,9 +6,11 @@ never repeats a request value in a reason (a request is the model's text, not th
 """
 from __future__ import annotations
 
-import re
+from pydantic_core import ValidationError
 
-from .schema import Action, Param, echo
+from .schema import PARAM_TOKEN_RE, Action, Param, echo, rust_rx
+
+ARGV_BAD = ";|&$`<>()!'\"\\*?[]~#{}"  # beside any whitespace
 
 
 def _unwanted(ch: str) -> bool:
@@ -30,7 +32,9 @@ def value_problem(name: str, spec: Param, value: object, show_value: bool = Fals
         return f"{what} is not one of its enum values ({', '.join(spec.enum)})"
     if len(value) > (spec.max_len or 0):
         return f"{what} is longer than its max_len {spec.max_len}"
-    if re.fullmatch(spec.regex or "", value) is None:  # fullmatch: a `$` does not let a trailing newline through
+    try:
+        rust_rx(spec.regex).validate_python(value)  # linear time, whole value, no trailing newline
+    except ValidationError:
         return f"{what} does not match its regex {spec.regex}"
     return None
 
@@ -42,6 +46,7 @@ def check_request(action: Action, params: dict) -> list[str]:
     if not isinstance(params, dict):
         return ["params must be a mapping of param name to text"]
     allowed = action.all_params()
+    in_argv = {m.group(1) for e in (action.argv or ()) if (m := PARAM_TOKEN_RE.fullmatch(e))}
     reasons: list[str] = []
     for name in params:
         if name in allowed:
@@ -60,6 +65,20 @@ def check_request(action: Action, params: dict) -> list[str]:
         problem = value_problem(name, spec, params[name])
         if problem:
             reasons.append(problem)
+        elif name in in_argv and spec.regex is not None and (params[name].startswith("-")
+                                                              or any(c.isspace() or c in ARGV_BAD for c in params[name])):
+            # a backstop for any program: text that becomes an argv element may not look like an option, a shell line
+            # or a command string (a program that takes `-c 'two words'` runs it)
+            reasons.append(f"param `{name}` is used in argv, so its value may not start with `-` or hold a space, a "
+                           "quote, a backslash, a glob character (* ? [ ] ~ #), a brace or any of ! ; | & $ ` < > ( ) "
+                           "(a free-text value belongs in an http body, or narrow the regex)")
+        elif name == "replicas" and action.verb == "scale":
+            lo = 1 if action.min_replicas is None else action.min_replicas
+            hi = action.max_replicas
+            if hi is None:
+                reasons.append("param `replicas` cannot be checked: this scale action has no `max_replicas`")
+            elif not lo <= int(params[name]) <= hi:
+                reasons.append(f"param `replicas` must be from {lo} to {hi}")
     if action.params_one_of and not reasons:
         rest = {k: v for k, v in params.items() if k != "service"}
         if rest not in action.params_one_of:
