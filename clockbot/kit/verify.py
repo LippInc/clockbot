@@ -47,8 +47,14 @@ from typing import Sequence
 
 import yaml
 
-from clockbot.kit.generate import EBPF_RED_LINE, MAX_OPEN_PORTS, compose_text, kit_disk_paths, normalize_open_ports
-from clockbot.profile.schema import has_dot_dot, norm_disk_path
+from clockbot.kit.generate import (
+    EBPF_RED_LINE,
+    MAX_OPEN_PORTS,
+    compose_text,
+    is_normal_kit_disk,
+    kit_disk_paths,
+    normalize_open_ports,
+)
 
 #: Every rule a finding can name.
 RULES: frozenset[str] = frozenset({
@@ -74,6 +80,12 @@ class Finding:
     rule: str
     detail: str
     kind: str = REFUSAL
+
+    def __post_init__(self) -> None:
+        # a detail is printed on whatever console the owner has (cp1252 included): ASCII only, a character
+        # that is not ASCII shows as its escape. The values are already shown through ascii(); this covers the
+        # text a YAML error or a key name brings in.
+        object.__setattr__(self, "detail", self.detail.encode("ascii", "backslashreplace").decode("ascii"))
 
 
 @dataclass(frozen=True)
@@ -124,7 +136,7 @@ def _interpolation(text: str) -> Finding:
     return Finding(
         None,
         "interpolation",
-        f'line {line}, column {column}: a "$" in the file (`$$` included), here: {excerpt!r}. Compose fills '
+        f'line {line}, column {column}: a "$" in the file (`$$` included), here: {ascii(excerpt)}. Compose fills '
         "${...} from the shell and the .env file, so the value a container runs with cannot be known here; "
         "the generated file holds none",
     )
@@ -186,11 +198,6 @@ def _kit_disk_shape(entry: object) -> tuple[str, object] | None:
     return None
 
 
-def _normal_kit_disk(path: str) -> bool:
-    """The loader's one normal form for a disk path, and a path of the host the kit reads under /host."""
-    return path.startswith("/") and not has_dot_dot(path) and norm_disk_path(path) == path
-
-
 def _bad_open_ports(problem: str) -> Finding:
     return Finding(
         "obi",
@@ -205,13 +212,13 @@ def _bad_kit_disk(entry: object, source: str | None) -> Finding:
         return Finding(
             "node-exporter",
             "bad_kit_disk",
-            f"node-exporter mounts {entry!r}, which is not a kit-disk mount; a kit disk is written "
+            f"node-exporter mounts {ascii(entry)}, which is not a kit-disk mount; a kit disk is written "
             f"/data:/host/data:{_MOUNT_MODE} (the host path, read-only, at /host plus the same path)",
         )
     return Finding(
         "node-exporter",
         "bad_kit_disk",
-        f"kit disk {source!r} is not in normal form: a kit disk path is a path of the host the kit's "
+        f"kit disk {ascii(source)} is not in normal form: a kit disk path is a path of the host the kit's "
         "node-exporter reads under /host, so it starts with / and holds no //, no /., no trailing / and no ..",
     )
 
@@ -224,15 +231,15 @@ def _choices(services: dict) -> tuple[bool, tuple[int, ...], tuple[str, ...]] | 
         environment = services["obi"].get("environment")
         value = environment.get(_OPEN_PORT) if isinstance(environment, dict) else None
         if not isinstance(environment, dict):
-            return _bad_open_ports(f"obi's environment is {environment!r}, not a mapping with {_OPEN_PORT}")
+            return _bad_open_ports(f"obi's environment is {ascii(environment)}, not a mapping with {_OPEN_PORT}")
         if value is None:
             return _bad_open_ports(f"obi has no {_OPEN_PORT}")
         if not isinstance(value, str):
-            return _bad_open_ports(f"obi's {_OPEN_PORT} is {value!r}, not a string")
+            return _bad_open_ports(f"obi's {_OPEN_PORT} is {ascii(value)}, not a string")
         try:
             ports = normalize_open_ports(value.split(","))
         except ValueError as exc:
-            return _bad_open_ports(f"obi's {_OPEN_PORT} is {value!r}: {exc}")
+            return _bad_open_ports(f"obi's {_OPEN_PORT} is {ascii(value)}: {exc}")
     node_exporter = services.get("node-exporter")
     disks: list[str] = []
     if isinstance(node_exporter, dict):
@@ -245,7 +252,7 @@ def _choices(services: dict) -> tuple[bool, tuple[int, ...], tuple[str, ...]] | 
                 if shape is None or shape[1] != "/host" + shape[0]:
                     return _bad_kit_disk(entry, None)
                 source = shape[0]
-                if not _normal_kit_disk(source):
+                if not is_normal_kit_disk(source):
                     return _bad_kit_disk(entry, source)
                 try:
                     kit_disk_paths((source,))   # the generator's own limits: no colon, no control character
@@ -270,7 +277,7 @@ def _show(value: object) -> str:
         return "<missing>"
     if value is _ABSENT:
         return "<absent>"
-    text = repr(value)
+    text = ascii(value)
     return text if len(text) <= _SHOW_LIMIT else text[: _SHOW_LIMIT - 3] + "..."
 
 
@@ -321,10 +328,10 @@ def _not_a_compose(doc: object) -> Finding:
     if "services" not in doc:
         return Finding(None, "not_a_compose", "the file is not a compose file: it has no services")
     if not isinstance(services, dict) or not services:
-        return Finding(None, "not_a_compose", f"the file is not a compose file: services is {services!r}, not a mapping of services")
+        return Finding(None, "not_a_compose", f"the file is not a compose file: services is {ascii(services)}, not a mapping of services")
     for name, service in services.items():
         if not isinstance(service, dict):
-            return Finding(None, "not_a_compose", f"the file is not a compose file: services.{name} is {service!r}, not a mapping")
+            return Finding(None, "not_a_compose", f"the file is not a compose file: services.{name} is {ascii(service)}, not a mapping")
     raise AssertionError("called on a compose file")
 
 

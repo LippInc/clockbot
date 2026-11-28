@@ -17,7 +17,10 @@ node-exporter (`kit_disks`). Everything else in the file is generated.
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections.abc import Iterable, Sequence
+
+from clockbot.profile.schema import has_dot_dot, norm_disk_path
 
 PROMETHEUS_IMAGE = (
     "prom/prometheus:v3.16.0@sha256:"
@@ -188,7 +191,7 @@ def normalize_open_ports(ports: Iterable[int | str]) -> tuple[int, ...]:
     for port in ports:
         text = str(port)
         if not _DIGITS.fullmatch(text) or not 1 <= int(text) <= 65535:
-            raise ValueError(f"open port {port!r} is not a number from 1 to 65535 written in plain digits")
+            raise ValueError(f"open port {ascii(port)} is not a number from 1 to 65535 written in plain digits")
         value = int(text)
         if value in out:
             raise ValueError(f"open port {value} is listed twice")
@@ -198,28 +201,51 @@ def normalize_open_ports(ports: Iterable[int | str]) -> tuple[int, ...]:
     return tuple(out)
 
 
+#: Unicode categories no kit-disk path may hold: control (Cc, NEL included), format (Cf, the zero-width
+#: characters), line separator (Zl) and paragraph separator (Zp). YAML folds NEL, LS and PS to a space, so the
+#: mount line would name another path than the one declared.
+_HIDDEN_CATEGORIES = ("Cc", "Cf", "Zl", "Zp")
+
+
+def is_normal_kit_disk(path: str) -> bool:
+    """A kit-disk path in the loader's one normal form (`norm_disk_path`) that starts with / and holds no `..`:
+    no `//`, no `/.`, no trailing `/`. The generator writes only such a path, and `verify` refuses any other."""
+    return path.startswith("/") and not has_dot_dot(path) and norm_disk_path(path) == path
+
+
 def kit_disk_paths(kit_disks: Sequence = ()) -> tuple[str, ...]:
     """The kit-disk paths the compose mounts on node-exporter, in the order given. Each is a plain path or an
     object with a `.path` (the loader's disk). A kit disk is a path on the host the kit's node-exporter reads
     under /host, so it starts with / (a drive path like C:/data has no place under /host); it holds no colon
-    (Compose's short mount syntax splits on colons), no `$` (Compose would fill it from the environment) and
-    no control character. The root disk needs no mount of its own: node-exporter already mounts /:/host:ro,rslave.
-    The loader stores a disk path in its one normal form, so that form is trusted here and not checked again;
-    verify refuses a path in the file that is not in it."""
+    (Compose's short mount syntax splits on colons), no `$` (Compose would fill it from the environment), no
+    control character and no invisible one (Unicode categories Cc, Cf, Zl, Zp; the refusal names the code point),
+    and it is in the loader's one normal form (`is_normal_kit_disk`): the file written here is one `verify`
+    accepts. The root disk needs no mount of its own: node-exporter already mounts /:/host:ro,rslave.
+    Every message is ASCII."""
     paths: list[str] = []
     for disk in kit_disks:
         path = getattr(disk, "path", disk)
         if not path.startswith("/"):
             raise ValueError(
-                f"kit disk {path!r}: a kit disk is a path on the host the kit's node-exporter reads under /host, "
+                f"kit disk {ascii(path)}: a kit disk is a path on the host the kit's node-exporter reads under /host, "
                 "so it starts with /"
             )
         if ":" in path:
-            raise ValueError(f"kit disk {path!r}: a kit disk path holds no colon (the mount line splits on colons)")
+            raise ValueError(f"kit disk {ascii(path)}: a kit disk path holds no colon (the mount line splits on colons)")
         if "$" in path:
-            raise ValueError(f"kit disk {path!r}: a kit disk path holds no `$` (Compose would fill it from the environment)")
-        if any(ord(char) < 32 or ord(char) == 127 for char in path):
-            raise ValueError(f"kit disk {path!r}: a kit disk path holds no tab, newline or other control character")
+            raise ValueError(f"kit disk {ascii(path)}: a kit disk path holds no `$` (Compose would fill it from the environment)")
+        for char in path:
+            category = unicodedata.category(char)
+            if category in _HIDDEN_CATEGORIES:
+                raise ValueError(
+                    f"kit disk {ascii(path)}: a kit disk path holds no control character, line or paragraph "
+                    f"separator or invisible format character; it holds U+{ord(char):04X} (category {category})"
+                )
+        if not is_normal_kit_disk(path):
+            raise ValueError(
+                f"kit disk {ascii(path)} is not in normal form: a kit disk path holds no //, no /., no trailing / "
+                "and no .."
+            )
         if path == "/":
             continue
         if path in paths:

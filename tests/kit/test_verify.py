@@ -567,7 +567,7 @@ def test_the_interpolation_detail_reads_cleanly_with_no_doubled_braces():
 
 
 @pytest.mark.parametrize(
-    ["escape", "point"], [("\x85", "U+0085"), ("\u2028", "U+2028"), ("\u2029", "U+2029"), ("\u200b", "U+200B")],
+    ["escape", "point"], [("\\x85", "U+0085"), ("\\u2028", "U+2028"), ("\\u2029", "U+2029"), ("\\u200b", "U+200B")],
     ids=["NEL", "LS", "PS", "zero-width-space"],
 )
 def test_a_kit_disk_with_an_invisible_character_is_refused_naming_its_code_point(escape, point):
@@ -596,6 +596,6 @@ def test_finding_details_are_ascii_so_a_cp1252_console_cannot_crash():
             assert finding.detail.isascii(), finding.detail
     # the non-ASCII byte is shown as an escape, not dropped
     (finding,) = refusal(texts[2])
-    assert "\xe4" in finding.detail, finding.detail
+    assert "\\xe4" in finding.detail, finding.detail
     (finding,) = verify.compose_config({"a": "d\u00e4t\u00e4"}, {"a": "x"}).findings
-    assert finding.detail.isascii() and "\xe4" in finding.detail, finding.detail
+    assert finding.detail.isascii() and "\\xe4" in finding.detail, finding.detail
