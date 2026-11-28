@@ -9,10 +9,8 @@ readings layer reads as `not_checked`: never a guess, never a default number.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import re
-import time
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -20,44 +18,23 @@ from typing import Any
 
 import httpx
 
+from clockbot.drivers.base import Check, DriverError, DriverRefused, DriverStep, SystemClock
 from clockbot.opsapi.jobs import CancelToken, Step, StepFailed
-from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET, Check
+from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 
-RESTART_STOP_S = 10               # `POST .../restart?t=10`: the longest uninterruptible wait, plus Docker's own stop and start
-RESTART_HTTP_TIMEOUT_S = 40.0     # the one request on the wire while Docker stops and starts the container
+RESTART_STOP_S = 10               # `POST .../restart?t=10`: Docker waits this long for the container to stop before it kills it
+RESTART_HTTP_TIMEOUT_S = 40.0     # the one request on the wire while Docker stops and starts the container: step 1's longest wait
 RESTART_WAIT_S = 60               # how long step 2 waits for the container to run again
 RESTART_POLL_S = 1.0              # step 2 checks kill at least this often
 STARTS_WINDOW_S = 600             # `starts_10m`
-READ_TIMEOUT_S = 10.0
+READ_TIMEOUT_S = 10.0             # one GET: step 2's longest wait (each poll is one GET)
 STATS_TIMEOUT_S = 20.0
 ACTING_STATUSES = ("restarting", "removing", "created")
 
 # What `check` sends to prove the proxy refuses: a container name no declared service can have, and a create.
-UNDECLARED_NAME = "clockbot-probe-undeclared-0"
-
-
-class DriverError(Exception):
-    """A refusal or a failure that names its limit (a count, a status, a name)."""
-
-
-class DriverRefused(DriverError):
-    """The driver will not do this verb on this platform; the message says why and what to do instead."""
-
-
-@dataclass
-class DriverStep(Step):
-    """A job step that also names its longest uninterruptible wait, in seconds (contract section 6)."""
-    longest_wait_s: float = 0.0
-
-
-class SystemClock:
-    """The clock a driver takes: `now()` in unix seconds and `await sleep(seconds)`. Tests pass a fake one."""
-
-    def now(self) -> float:
-        return time.time()
-
-    async def sleep(self, seconds: float) -> None:
-        await asyncio.sleep(seconds)
+# Every declared name is `<project>-<service>-<number>` (`container_name_re`), so a name that does not end in `-<digits>`
+# can never be one, whatever project and service a setup file declares. This one is also a name Docker accepts.
+UNDECLARED_NAME = "clockbot-probe-undeclared"
 
 
 def container_name_re(project: str, service: str) -> re.Pattern:
@@ -66,7 +43,8 @@ def container_name_re(project: str, service: str) -> re.Pattern:
 
 
 def parse_docker_time(raw: Any) -> float | None:
-    """Docker's RFC 3339 time with nanoseconds as unix seconds; its zero time (never started) is None."""
+    """Docker's RFC 3339 time with nanoseconds as unix seconds. Its zero time (`0001-01-01T00:00:00Z`, a container
+    that never started) and anything before 1970 is None, and so is a time that cannot be put in UTC."""
     if not isinstance(raw, str):
         return None
     m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", raw)
@@ -77,9 +55,12 @@ def parse_docker_time(raw: Any) -> float | None:
         dt = datetime.fromisoformat(f"{base}.{(frac or '0')[:6].ljust(6, '0')}{'+00:00' if tz == 'Z' else tz}")
     except ValueError:
         return None
-    if dt.year < 1970:
+    if dt.year < 1970:   # the regex lets year 0001 through: this is where Docker's zero time is turned away
         return None
-    return dt.astimezone(timezone.utc).timestamp()
+    try:
+        return dt.astimezone(timezone.utc).timestamp()
+    except (OverflowError, OSError, ValueError):
+        return None
 
 
 def _platform(service: Any) -> tuple[str, str]:
@@ -95,6 +76,9 @@ class _History:
     cid: str | None = None
     restart_count: int | None = None
     started_raw: str | None = None
+    first_seen: float = 0.0           # when the driver first saw this container id
+    unknown: bool = False             # first seen with restarts behind it and a start inside the window: the count is not known yet
+    unmatched: int = 0                # RestartCount bumps whose new StartedAt has not been seen yet (one restart, seen twice)
     events: deque = field(default_factory=deque)
 
 
@@ -126,7 +110,8 @@ class DockerDriver:
     async def _containers(self, project: str, service: str, all_: bool) -> list[tuple[str, str, bool]]:
         """(name, id, running) of every container carrying this project and service label."""
         filt = json.dumps({"label": [f"com.docker.compose.project={project}",
-                                     f"com.docker.compose.service={service}"]}, separators=(",", ":"))
+                                     f"com.docker.compose.service={service}",
+                                     "com.docker.compose.oneoff=False"]}, separators=(",", ":"))   # not a `docker compose run` one
         params = {"filters": filt}
         if all_:
             params["all"] = "1"
@@ -188,7 +173,9 @@ class DockerDriver:
         count = info.get("RestartCount")
         count = count if isinstance(count, int) and not isinstance(count, bool) else None
         if started is not None or count is not None:
-            out["starts_10m"] = self._starts(project, svc, cid, count, started_raw if started is not None else None, started)
+            starts = self._starts(project, svc, cid, count, started_raw if started is not None else None, started)
+            if starts is not None:   # None: not known yet (a crash loop that began before the driver looked): not_checked
+                out["starts_10m"] = starts
         if st:
             out["acting"] = bool(st.get("Restarting")) or str(st.get("Status", "")).lower() in ACTING_STATUSES
         ratio = await self._memory_ratio(name, info, st)
@@ -196,26 +183,45 @@ class DockerDriver:
             out["memory_ratio"] = ratio
         return out
 
-    def _starts(self, project: str, svc: str, cid: str, count: int | None, started_raw: str | None, started: float | None) -> int:
-        """Starts seen in the last 10 minutes: RestartCount deltas between readings (policy restarts) and a changed
-        StartedAt (a manual or API restart, which Docker does not count), kept in a ring per service."""
+    def _starts(self, project: str, svc: str, cid: str, count: int | None, started_raw: str | None, started: float | None) -> int | None:
+        """Starts seen in the last 10 minutes, or None when that is not known (never a guess).
+
+        One start is counted per restart Docker makes: a RestartCount bump (a policy restart) or, without a bump, a changed
+        StartedAt (an API restart, which Docker does not count). Docker bumps RestartCount when the container exits and
+        changes StartedAt when the back-off ends, so a bump and the StartedAt change after it are one restart: a bump waits
+        in `unmatched` for its StartedAt and is not counted again.
+
+        A container seen for the first time (or under a new id) that has restarted before (or whose count is missing) and
+        started inside the window may be in a crash loop the driver did not watch: its count is None until the driver has
+        watched it for the whole window, or until its latest start is older than the window."""
         now = self.clock.now()
         h = self._history.setdefault((project, svc), _History())
-        new = 0
+        inside = started is not None and now - started <= STARTS_WINDOW_S
         if h.cid is None or h.cid != cid:
-            # first sight, or a recreated container: its own start counts when it lies inside the window
-            if started is not None and now - started <= STARTS_WINDOW_S:
-                new = 1
+            # first sight, or a recreated container: its own latest start counts when it lies inside the window
+            h.cid, h.first_seen, h.unmatched = cid, now, 0
+            h.unknown = (count is None or count > 0) and (started is None or inside)
+            if inside:
+                h.events.append(started)
         else:
-            if count is not None and h.restart_count is not None and count > h.restart_count:
-                new = count - h.restart_count
-            if started_raw is not None and started_raw != h.started_raw:
-                new = max(new, 1)
-        if new and started is not None:
-            h.events.extend([started] * new)
-        h.cid, h.restart_count, h.started_raw = cid, count, started_raw
+            bumped = count - h.restart_count if count is not None and h.restart_count is not None and count > h.restart_count else 0
+            changed = started_raw is not None and started_raw != h.started_raw
+            pending = h.unmatched + bumped
+            new = bumped
+            if changed:
+                if pending == 0:
+                    new = 1            # a start Docker did not count: an API restart
+                pending = 0            # the StartedAt seen now is the latest start: every bump before it is matched
+            h.unmatched = pending
+            if new:
+                h.events.extend([started if changed and started is not None else now] * new)
+        h.restart_count, h.started_raw = count, started_raw
         while h.events and h.events[0] < now - STARTS_WINDOW_S:
             h.events.popleft()
+        if h.unknown and (now - h.first_seen >= STARTS_WINDOW_S or (started is not None and not inside)):
+            h.unknown = False
+        if h.unknown:
+            return None
         return sum(1 for t in h.events if t >= now - STARTS_WINDOW_S)
 
     async def _memory_ratio(self, name: str, info: dict, st: dict) -> float | None:
@@ -250,6 +256,7 @@ class DockerDriver:
 
     def _restart_steps(self, name: str) -> list[Step]:
         box: dict = {}
+        get_call = f"GET /containers/{name}/json"
 
         async def restart(token: CancelToken) -> dict:
             token.check()
@@ -262,12 +269,16 @@ class DockerDriver:
                 raise StepFailed(f"restart of {name}: {type(exc).__name__}") from exc
             if r.status_code != 204:
                 raise StepFailed(f"restart of {name} refused: status {r.status_code}")
-            return {"container": name, "previous_started_at": box["before"]}
+            return {"container": name, "previous_started_at": box["before"],
+                    "calls": [get_call, f"POST /containers/{name}/restart"]}
 
         async def wait_running(token: CancelToken) -> dict:
+            sleep = getattr(token, "sleep", None) or self.clock.sleep   # the token's, so a kill ends the wait at once
             t0 = self.clock.now()
+            gets = 0
             while True:
                 token.check()
+                gets += 1
                 try:
                     cur = await self._inspect_state(name)
                 except StepFailed:
@@ -275,13 +286,14 @@ class DockerDriver:
                         raise
                     cur = {}
                 if cur.get("Running") is True and not cur.get("Restarting") and cur.get("StartedAt") != box.get("before"):
-                    return {"container": name, "running_after_s": round(self.clock.now() - t0, 1), "started_at": cur.get("StartedAt")}
+                    return {"container": name, "running_after_s": round(self.clock.now() - t0, 1),
+                            "started_at": cur.get("StartedAt"), "calls": [f"{get_call} x{gets}"]}
                 if self.clock.now() - t0 >= RESTART_WAIT_S:
                     raise StepFailed(f"{name} is not running with a new start time {RESTART_WAIT_S} s after the restart")
-                await self.clock.sleep(RESTART_POLL_S)
+                await sleep(RESTART_POLL_S)
 
-        return [DriverStep("restart", restart, longest_wait_s=float(RESTART_STOP_S)),
-                DriverStep("wait_running", wait_running, longest_wait_s=RESTART_POLL_S)]
+        return [DriverStep("restart", restart, longest_wait_s=RESTART_HTTP_TIMEOUT_S),
+                DriverStep("wait_running", wait_running, longest_wait_s=READ_TIMEOUT_S)]
 
     async def _inspect_state(self, name: str) -> dict:
         try:
@@ -301,24 +313,61 @@ class DockerDriver:
     # ---- check (read-only probes; the two forbidden calls must be refused) --------------------------------------
     async def check(self, action: Any, services: dict) -> list[Check]:
         """Proves, for each docker target of `action` (a profile Action; `services` = Profile.services): it resolves,
-        its record can be read, and the proxy refuses an undeclared restart and a create."""
+        its record can be read, no other container carries its declared name (one unfiltered list, read-only), and the proxy
+        refuses an undeclared restart and a create."""
         checks: list[Check] = []
         targets = [t for t in getattr(action, "targets", [])
                    if getattr(getattr(services.get(t), "platform", None), "kind", None) == "docker"]
         if not targets:
             return [Check("docker_target", NOT_MET, "the action has no service on a docker platform", source="docker")]
+        listing = await self._all_containers()
         for t in targets:
             try:
                 name = await self.resolve(services[t])
             except DriverError as exc:
                 checks.append(Check(f"target_resolves:{t}", NOT_MET, str(exc), source="docker"))
                 checks.append(Check(f"inspect_allowed:{t}", NOT_CHECKED, "no container to read", source="docker"))
-                continue
-            checks.append(Check(f"target_resolves:{t}", MET, f"{t} is container {name}", name, source="docker"))
-            checks.append(await self._probe_read(t, name))
+            else:
+                checks.append(Check(f"target_resolves:{t}", MET, f"{t} is container {name}", name, source="docker"))
+                checks.append(await self._probe_read(t, name))
+            checks.append(self._name_unique(t, services[t], listing))
         checks.append(await self._probe_refused("undeclared_restart_refused", "POST", f"/containers/{UNDECLARED_NAME}/restart"))
         checks.append(await self._probe_refused("create_refused", "POST", "/containers/create"))
         return checks
+
+    async def _all_containers(self) -> list | Check:
+        """Every container on the host, running or not (names and labels only are read): one read-only call. A Check
+        (not_checked) when the list cannot be read."""
+        try:
+            items = await self._get_json("/containers/json", {"all": "1"})
+        except DriverError as exc:
+            return Check("name_unique", NOT_CHECKED, str(exc), source="docker")
+        if not isinstance(items, list):
+            return Check("name_unique", NOT_CHECKED, "docker GET /containers/json: the answer is not a list", source="docker")
+        return items
+
+    @staticmethod
+    def _name_unique(svc: str, service: Any, listing: list | Check) -> Check:
+        """NOT_MET naming the container when one that carries this service's declared name is not the labelled one
+        (another Compose project, or a plain `docker run --name`): the proxy rule goes by name, labels are what resolve trusts."""
+        label = f"name_unique:{svc}"
+        if isinstance(listing, Check):
+            return Check(label, NOT_CHECKED, listing.detail, source="docker")
+        project, compose_service = _platform(service)
+        pat = container_name_re(project, compose_service)
+        for item in listing:
+            if not isinstance(item, dict):
+                continue
+            labels = item.get("Labels") if isinstance(item.get("Labels"), dict) else {}
+            ours = (labels.get("com.docker.compose.project") == project and labels.get("com.docker.compose.service") == compose_service)
+            for n in item.get("Names") or []:
+                name = n[1:] if isinstance(n, str) and n.startswith("/") else None
+                if name and pat.fullmatch(name) and not ours:
+                    return Check(label, NOT_MET,
+                                 f"container {name} has the name of {project}/{compose_service} but is not that Compose service "
+                                 f"(another project, or a container made by hand); the proxy rule goes by name, so remove or rename it",
+                                 name, source="docker")
+        return Check(label, MET, f"no other container carries the name of {project}/{compose_service}", source="docker")
 
     async def _probe_read(self, svc: str, name: str) -> Check:
         try:

@@ -7,15 +7,17 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 import httpx
 import pytest
 
-from clockbot.drivers.docker import (
-    RESTART_WAIT_S, DockerDriver, DriverError, DriverRefused, DriverStep, parse_docker_time,
-)
+import clockbot.drivers.base as base
+import clockbot.drivers.docker as docker_mod
+from clockbot.drivers.base import DriverError, DriverRefused, DriverStep
+from clockbot.drivers.docker import RESTART_WAIT_S, UNDECLARED_NAME, DockerDriver, container_name_re, parse_docker_time
 from clockbot.opsapi.jobs import Cancelled, CancelToken, JobRunner, Step, StepFailed
 from clockbot.opsapi.oplog import Lockdown, OpsLog
 from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
@@ -23,6 +25,7 @@ from clockbot.profile import load
 
 T0 = 1_800_000_000.0   # the fake clock's start, unix seconds
 MB = 1024 * 1024
+CANARY = "canary-7f3a9c-never-leave-the-driver"   # planted in the container's env and in every error body
 
 PROFILE = """\
 version: 1
@@ -30,9 +33,11 @@ app: {name: notes}
 services:
   web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", stateless: true}
   db: {platform: {kind: docker, project: notes, service: db}, stateful: true}
+  ab: {platform: {kind: docker, project: a, service: b-c}, stateless: true}
   job: {platform: {kind: systemd, unit: job.service}}
 actions:
   restart_web: {verb: restart, targets: [web], mode: watch}
+  restart_ab: {verb: restart, targets: [ab], mode: watch}
   restart_job: {verb: restart, targets: [job], mode: watch}
 """
 
@@ -70,10 +75,17 @@ class FakeDocker:
         self.comes_back = True       # a restart brings the container up with a new StartedAt
         self.back_after_s = 0.0
         self._pending: dict[str, float] = {}
+        self._ids = 0
 
-    def add(self, name: str, project="notes", service="web", running=True, memory=0, started_ago=3600.0, **state) -> dict:
+    def _next_id(self) -> int:
+        self._ids += 1        # never reused: a recreated container has a new id
+        return self._ids
+
+    def add(self, name: str, project="notes", service="web", running=True, memory=0, started_ago=3600.0, oneoff=False, **state) -> dict:
+        labels = {} if project is None else {"com.docker.compose.project": project, "com.docker.compose.service": service,
+                                             "com.docker.compose.oneoff": "True" if oneoff else "False"}
         c = {
-            "id": ("%064x" % (len(self.containers) + 1)), "project": project, "service": service,
+            "id": ("%064x" % self._next_id()), "project": project, "service": service, "labels": labels,
             "state": {"Status": "running" if running else "exited", "Running": running, "Restarting": False, "OOMKilled": False,
                       "StartedAt": iso(self.clock.t - started_ago), **state},
             "restart_count": 0, "memory": memory,
@@ -95,26 +107,28 @@ class FakeDocker:
         self.calls.append((method, path))
         self.queries.append(dict(request.url.params))
         if self.fail_all:
-            return httpx.Response(500, text="boom")
+            return httpx.Response(500, text="boom " + CANARY)
         if path.startswith(tuple(self.denied_prefix)) and self.denied_prefix:
-            return httpx.Response(403, text="403 Forbidden")
+            return httpx.Response(403, text="403 Forbidden " + CANARY)
         parts = path.strip("/").split("/")
         if method == "GET" and path == "/containers/json":
-            filt = json.loads(request.url.params["filters"])["label"]
-            want = {k: v for k, v in (x.split("=", 1) for x in filt)}
+            raw = request.url.params.get("filters")
+            want = {k: v for k, v in (x.split("=", 1) for x in json.loads(raw)["label"])} if raw else {}
             all_ = request.url.params.get("all") == "1"
             out = []
             for name, c in self.containers.items():
                 c = self._settle(name)
-                if want.get("com.docker.compose.project") != c["project"] or want.get("com.docker.compose.service") != c["service"]:
+                if any(c["labels"].get(k) != v for k, v in want.items()):
                     continue
                 if not all_ and not c["state"]["Running"]:
                     continue
-                out.append({"Id": c["id"], "Names": ["/" + name], "State": "running" if c["state"]["Running"] else "exited"})
+                out.append({"Id": c["id"], "Names": ["/" + name], "State": "running" if c["state"]["Running"] else "exited",
+                            "Labels": c["labels"]})
             return httpx.Response(200, json=out)
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "GET" and parts[2] == "json":
             c = self._settle(parts[1])
-            body = {"Id": c["id"], "State": c["state"], "HostConfig": {"Memory": c["memory"]}}
+            body = {"Id": c["id"], "State": c["state"], "HostConfig": {"Memory": c["memory"]},
+                    "Config": {"Env": [f"DB_PASSWORD={CANARY}"], "Labels": {"note": CANARY}}}
             if c["restart_count"] is not None:
                 body["RestartCount"] = c["restart_count"]
             return httpx.Response(200, json=body)
@@ -127,18 +141,24 @@ class FakeDocker:
             if self.restart_status == 204 and self.comes_back:
                 c["state"].update(Running=False, Status="restarting")
                 self._pending[parts[1]] = self.clock.t + self.back_after_s
-            return httpx.Response(self.restart_status)
+            return httpx.Response(self.restart_status, text=CANARY if self.restart_status != 204 else "")
         if self.leaky:   # no proxy in the way: Docker answers for itself
             if method == "POST" and parts[0] == "containers" and parts[-1] == "restart":
                 return httpx.Response(404, json={"message": "No such container"})
             if method == "POST" and path == "/containers/create":
                 return httpx.Response(400, json={"message": "invalid JSON: EOF"})
-        return httpx.Response(403, text="403 Forbidden")
+        return httpx.Response(403, text="403 Forbidden " + CANARY)
 
 
 @pytest.fixture
-def env():
+def env(monkeypatch):
     clock = FakeClock()
+
+    async def token_sleep(self, seconds):   # the real one waits on the wall clock: here it spends the fake clock, then honours a kill
+        await clock.sleep(seconds)
+        self.check()
+
+    monkeypatch.setattr(CancelToken, "sleep", token_sleep)
     docker = FakeDocker(clock)
     http = httpx.AsyncClient(transport=httpx.MockTransport(docker.handler))
     driver = DockerDriver("http://dockguard:2375", http, clock)
@@ -163,7 +183,8 @@ async def test_resolve_one_running_container_gives_its_name_and_asks_by_both_lab
     env.docker.add("other-web-1", project="other")
     assert await env.driver.resolve(env.web) == "notes-web-1"
     q = env.docker.queries[0]
-    assert json.loads(q["filters"]) == {"label": ["com.docker.compose.project=notes", "com.docker.compose.service=web"]}
+    assert json.loads(q["filters"]) == {
+        "label": ["com.docker.compose.project=notes", "com.docker.compose.service=web", "com.docker.compose.oneoff=False"]}
     assert "all" not in q, "resolve asks for running containers only"
 
 
@@ -375,7 +396,7 @@ def test_restart_is_two_steps_and_each_names_its_longest_uninterruptible_wait(en
     steps = env.driver.steps("restart", "notes-web-1", {})
     assert [s.name for s in steps] == ["restart", "wait_running"]
     assert all(isinstance(s, DriverStep) and isinstance(s, Step) for s in steps)
-    assert [s.longest_wait_s for s in steps] == [10.0, 1.0]
+    assert [s.longest_wait_s for s in steps] == [40.0, 10.0], "the POST times out at 40 s, each poll's GET at 10 s"
 
 
 async def run_steps(steps, token=None):
@@ -533,7 +554,8 @@ async def test_check_passes_when_the_target_resolves_reads_and_the_proxy_refuses
     env.docker.add("notes-web-1")
     checks = await env.driver.check(env.profile.actions["restart_web"], env.profile.services)
     assert [(c.name, c.state) for c in checks] == [
-        ("target_resolves:web", MET), ("inspect_allowed:web", MET), ("undeclared_restart_refused", MET), ("create_refused", MET)]
+        ("target_resolves:web", MET), ("inspect_allowed:web", MET), ("name_unique:web", MET),
+        ("undeclared_restart_refused", MET), ("create_refused", MET)]
     assert by_name(checks)["target_resolves:web"].value == "notes-web-1"
 
 
@@ -542,7 +564,7 @@ async def test_check_is_read_only_apart_from_the_two_calls_the_proxy_must_refuse
     await env.driver.check(env.profile.actions["restart_web"], env.profile.services)
     assert set(env.docker.calls) == {
         ("GET", "/containers/json"), ("GET", "/containers/notes-web-1/json"),
-        ("POST", "/containers/clockbot-probe-undeclared-0/restart"), ("POST", "/containers/create")}
+        ("POST", f"/containers/{UNDECLARED_NAME}/restart"), ("POST", "/containers/create")}
 
 
 async def test_check_reports_a_proxy_that_wrongly_allows_the_forbidden_calls_as_failed(env):
@@ -608,3 +630,299 @@ async def test_check_of_an_action_with_no_docker_target_fails_and_names_it(env):
     checks = await env.driver.check(env.profile.actions["restart_job"], env.profile.services)
     assert len(checks) == 1 and checks[0].state == NOT_MET and "no service on a docker platform" in checks[0].detail
     assert env.docker.calls == []
+
+
+# ======================================================================================================================
+# Review fixes (p6a-fix): crash-loop count, shared names, named calls, honest waits, name collisions, canary, one-offs
+# ======================================================================================================================
+def _bump(env, c, count, started_ago=1.0):
+    """What Docker does when the restart policy brings a crashed container back: RestartCount up, a new StartedAt."""
+    c["restart_count"] = count
+    c["state"]["StartedAt"] = iso(env.clock.t - started_ago)
+
+
+# ---- M1 + L1: a crash loop is never read as one start ----------------------------------------------------------------
+async def test_a_container_already_in_a_crash_loop_is_not_read_as_one_start_at_first_sight(env):
+    c = env.docker.add("notes-web-1", started_ago=3)
+    c["restart_count"] = 8
+    s = await env.driver.state(env.web)
+    assert "starts_10m" not in s, "8 restarts and a start 3 s ago: the count of starts in the window is not known, not 1"
+    assert s["running"] == 1 and s["oom"] == 0 and s["acting"] is False, "every other key is still read"
+
+
+async def test_the_count_stays_out_until_the_driver_has_watched_the_container_for_ten_minutes(env):
+    c = env.docker.add("notes-web-1", started_ago=3)
+    c["restart_count"] = 8
+    await env.driver.state(env.web)                                  # first sight at T0
+    env.clock.t += 100
+    _bump(env, c, 9)                                                 # a policy restart while watched
+    assert "starts_10m" not in await env.driver.state(env.web)
+    env.clock.t += 499                                               # T0 + 599
+    assert "starts_10m" not in await env.driver.state(env.web)
+    env.clock.t += 1                                                 # T0 + 600: watched for the whole window
+    assert (await env.driver.state(env.web))["starts_10m"] == 1, "the one restart watched at T0 + 100"
+    env.clock.t += 100                                               # T0 + 700: that restart has left the window
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_the_count_comes_back_early_when_the_latest_start_is_older_than_the_window(env):
+    c = env.docker.add("notes-web-1", started_ago=3)
+    c["restart_count"] = 8
+    await env.driver.state(env.web)
+    env.clock.t += 598                                               # RestartCount and StartedAt unchanged; the start is now 601 s old
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_an_old_start_with_a_high_restart_count_is_known_at_first_sight(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 8
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+
+
+async def test_a_recreated_container_that_is_already_looping_is_unknown_again(env):
+    env.docker.add("notes-web-1", started_ago=3600)
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+    env.docker.containers.clear()
+    c = env.docker.add("notes-web-1", started_ago=3)                 # a new id
+    c["restart_count"] = 5
+    assert "starts_10m" not in await env.driver.state(env.web)
+
+
+async def test_a_missing_restart_count_with_a_start_inside_the_window_is_not_read_as_one_start(env):
+    c = env.docker.add("notes-web-1", started_ago=3)
+    c["restart_count"] = None
+    assert "starts_10m" not in await env.driver.state(env.web)
+
+
+async def test_one_policy_restart_seen_on_both_sides_is_one_start_not_two(env):
+    """Docker bumps RestartCount when the container exits and changes StartedAt only when the back-off ends."""
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    c["restart_count"] = 8
+    assert (await env.driver.state(env.web))["starts_10m"] == 0
+    env.clock.t += 5
+    c["restart_count"] = 9                                           # exited: the count is up, StartedAt is still the old one
+    assert (await env.driver.state(env.web))["starts_10m"] == 1
+    env.clock.t += 5
+    c["state"]["StartedAt"] = iso(env.clock.t - 1)                   # the back-off ended: the same restart, a new StartedAt
+    assert (await env.driver.state(env.web))["starts_10m"] == 1, "the same restart, counted once"
+    env.clock.t += 5
+    assert (await env.driver.state(env.web))["starts_10m"] == 1, "reading again changes nothing"
+    env.clock.t += 5
+    _bump(env, c, 10)                                                # the next crash, both fields moved between two readings
+    assert (await env.driver.state(env.web))["starts_10m"] == 2
+
+
+async def test_a_restart_through_the_api_still_counts_once_after_a_policy_restart(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    await env.driver.state(env.web)
+    env.clock.t += 5
+    _bump(env, c, 1)
+    assert (await env.driver.state(env.web))["starts_10m"] == 1
+    env.clock.t += 5
+    c["state"]["StartedAt"] = iso(env.clock.t - 1)                   # RestartCount unchanged: an API restart, a different start
+    assert (await env.driver.state(env.web))["starts_10m"] == 2
+
+
+# ---- M2: the shared names ---------------------------------------------------------------------------------------------
+def test_the_driver_uses_the_shared_names_not_its_own_copies():
+    for name in ("DriverError", "DriverRefused", "DriverStep", "SystemClock", "Check"):
+        assert getattr(docker_mod, name) is getattr(base, name), f"clockbot.drivers.docker.{name} is not clockbot.drivers.base.{name}"
+    assert docker_mod.DriverError is base.DriverError
+
+
+async def test_an_error_from_resolve_is_caught_as_the_shared_driver_error(env):
+    with pytest.raises(base.DriverError):
+        await env.driver.resolve(env.web)
+
+
+async def test_check_returns_the_shared_check_records(env):
+    env.docker.add("notes-web-1")
+    checks = await env.driver.check(env.profile.actions["restart_web"], env.profile.services)
+    assert checks and all(type(c) is base.Check for c in checks)
+    assert isinstance(DockerDriver().clock, base.SystemClock)
+
+
+# ---- M3: the step results name their calls ------------------------------------------------------------------------------
+async def test_step_one_names_its_two_calls_and_never_a_query_string(env):
+    env.docker.add("notes-web-1")
+    out = await env.driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+    assert out["calls"] == ["GET /containers/notes-web-1/json", "POST /containers/notes-web-1/restart"]
+    assert out["container"] == "notes-web-1" and "previous_started_at" in out
+    assert "?" not in json.dumps(out["calls"]) and "t=10" not in json.dumps(out)
+
+
+async def test_step_two_names_its_get_once_with_the_number_of_times_it_was_made(env):
+    env.docker.add("notes-web-1", started_ago=3600)
+    env.docker.back_after_s = 3
+    steps = env.driver.steps("restart", "notes-web-1", {})
+    token = CancelToken()
+    await steps[0].fn(token)
+    gets_before = len([c for c in env.docker.calls if c == ("GET", "/containers/notes-web-1/json")])
+    out = await steps[1].fn(token)
+    gets = len([c for c in env.docker.calls if c == ("GET", "/containers/notes-web-1/json")]) - gets_before
+    assert gets == 4 and out["calls"] == ["GET /containers/notes-web-1/json x4"], "one at once, then one after each of 3 sleeps"
+    assert "?" not in json.dumps(out["calls"])
+
+
+async def test_step_two_that_is_already_back_names_one_get(env):
+    env.docker.add("notes-web-1")
+    out = await run_steps(env.driver.steps("restart", "notes-web-1", {}))
+    assert out[1]["calls"] == ["GET /containers/notes-web-1/json x1"]
+
+
+# ---- L3: honest waits ----------------------------------------------------------------------------------------------------
+async def test_the_wait_sleeps_with_the_cancel_tokens_sleep_when_it_has_one(env):
+    env.docker.add("notes-web-1")
+    env.docker.comes_back = False
+    env.docker.containers["notes-web-1"]["state"].update(Running=False, Status="exited")
+    steps = env.driver.steps("restart", "notes-web-1", {})
+    slept = []
+
+    class Token(CancelToken):
+        async def sleep(self, seconds):
+            slept.append(seconds)
+            env.clock.t += seconds                   # the time passes, but not through the driver's clock
+            if len(slept) == 2:
+                self.cancel()
+            self.check()
+
+    token = Token()
+    await steps[0].fn(token)
+    with pytest.raises(Cancelled):
+        await steps[1].fn(token)
+    assert slept == [1.0, 1.0] and env.clock.sleeps == [], "the waits are the token's; the clock's sleep is not used"
+
+
+async def test_the_wait_sleeps_with_the_clock_when_the_token_has_no_sleep(env):
+    env.docker.add("notes-web-1")
+    env.docker.comes_back = False
+    env.docker.containers["notes-web-1"]["state"].update(Running=False, Status="exited")
+    steps = env.driver.steps("restart", "notes-web-1", {})
+
+    class BareToken:
+        def check(self):
+            pass
+
+    await steps[0].fn(BareToken())
+    with pytest.raises(StepFailed, match="60 s after the restart"):
+        await steps[1].fn(BareToken())
+    assert env.clock.sleeps == [1.0] * 60
+
+
+# ---- L4 + open question 3: a name that belongs to someone else --------------------------------------------------------------
+async def test_a_container_with_the_declared_name_but_no_compose_labels_is_named_in_a_failed_check(env):
+    env.docker.add("notes-web-1", project=None)                      # `docker run --name notes-web-1`
+    checks = by_name(await env.driver.check(env.profile.actions["restart_web"], env.profile.services))
+    c = checks["name_unique:web"]
+    assert c.state == NOT_MET and "notes-web-1" in c.detail and "notes/web" in c.detail
+    assert checks["target_resolves:web"].state == NOT_MET, "and nothing resolves: the labelled container is absent"
+
+
+async def test_a_container_of_another_project_with_the_declared_name_is_named_in_a_failed_check(env):
+    # project `a` service `b-c` and project `a-b` service `c` both give a-b-c-<n>
+    env.docker.add("a-b-c-1", project="a-b", service="c")
+    checks = by_name(await env.driver.check(env.profile.actions["restart_ab"], env.profile.services))
+    c = checks["name_unique:ab"]
+    assert c.state == NOT_MET and "a-b-c-1" in c.detail
+
+
+async def test_the_labelled_container_alone_is_not_a_collision(env):
+    env.docker.add("notes-web-1")
+    env.docker.add("notes-db-1", service="db")
+    env.docker.add("someone-elses-1", project=None)
+    env.docker.add("other-web-1", project="other")
+    checks = by_name(await env.driver.check(env.profile.actions["restart_web"], env.profile.services))
+    assert checks["name_unique:web"].state == MET
+
+
+async def test_a_stopped_container_with_the_declared_name_and_no_labels_is_also_named(env):
+    env.docker.add("notes-web-1", project=None, running=False)
+    checks = by_name(await env.driver.check(env.profile.actions["restart_web"], env.profile.services))
+    assert checks["name_unique:web"].state == NOT_MET
+
+
+async def test_the_collision_check_is_one_read_only_list_call_with_no_filter(env):
+    env.docker.add("notes-web-1")
+    await env.driver.check(env.profile.actions["restart_web"], env.profile.services)
+    unfiltered = [q for (m, p), q in zip(env.docker.calls, env.docker.queries)
+                  if (m, p) == ("GET", "/containers/json") and "filters" not in q]
+    assert len(unfiltered) == 1 and unfiltered[0] == {"all": "1"}
+
+
+async def test_the_collision_check_is_not_checked_when_the_list_cannot_be_read(env):
+    env.docker.add("notes-web-1")
+    orig = env.docker.handler
+
+    def no_unfiltered_list(request):
+        if request.url.path == "/containers/json" and "filters" not in request.url.params:
+            return httpx.Response(403, text="403 Forbidden")
+        return orig(request)
+
+    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(no_unfiltered_list))
+    checks = by_name(await env.driver.check(env.profile.actions["restart_web"], env.profile.services))
+    assert checks["name_unique:web"].state == NOT_CHECKED and "403" in checks["name_unique:web"].detail
+    assert checks["target_resolves:web"].state == MET
+
+
+# ---- L6: nothing from the container's own record leaves the driver ------------------------------------------------------------
+async def test_a_canary_in_the_container_env_appears_in_no_output_of_the_driver(env):
+    env.docker.add("notes-web-1", memory=512 * MB)
+    seen: list[str] = [json.dumps(await env.driver.state(env.web))]
+    seen += [repr(c) for c in await env.driver.check(env.profile.actions["restart_web"], env.profile.services)]
+    seen.append(await env.driver.resolve(env.web))
+    seen.append(json.dumps(await run_steps(env.driver.steps("restart", "notes-web-1", {}))))
+    assert not any(CANARY in x for x in seen)
+    # the error texts too: a refused restart and a 500 (both bodies carry the canary), a dead proxy, two containers
+    for status in (403, 500):
+        env.docker.restart_status = status
+        with pytest.raises(StepFailed) as e:
+            await env.driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+        assert CANARY not in str(e.value)
+    env.docker.restart_status = 204
+    env.docker.fail_all = True
+    with pytest.raises(DriverError) as e:
+        await env.driver.resolve(env.web)
+    assert CANARY not in str(e.value)
+    assert await env.driver.state(env.web) == {}
+    assert not any(CANARY in repr(c) for c in await env.driver.check(env.profile.actions["restart_web"], env.profile.services))
+    with pytest.raises(StepFailed) as e:
+        await env.driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+    assert CANARY not in str(e.value)
+    env.docker.fail_all = False
+    env.docker.add("notes-web-2")
+    with pytest.raises(DriverError) as e:
+        await env.driver.resolve(env.web)
+    assert CANARY not in str(e.value)
+
+
+# ---- L7: a `docker compose run` container ------------------------------------------------------------------------------------
+async def test_a_one_off_compose_run_container_never_breaks_resolve_or_state(env):
+    env.docker.add("notes-web-1")
+    env.docker.add("notes-web-run-5f3a9b1c2d4e", oneoff=True)       # same project and service labels, another name
+    assert await env.driver.resolve(env.web) == "notes-web-1"
+    assert (await env.driver.state(env.web))["running"] == 1
+    q = json.loads(env.docker.queries[0]["filters"])
+    assert "com.docker.compose.oneoff=False" in q["label"], "the list asks for regular containers only"
+    checks = by_name(await env.driver.check(env.profile.actions["restart_web"], env.profile.services))
+    assert checks["target_resolves:web"].state == MET and checks["name_unique:web"].state == MET
+
+
+# ---- L44: the probe name ------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("project,service", [
+    ("clockbot", "probe-undeclared"), ("clockbot-probe", "undeclared"), ("clockbot-probe-undeclared", "x"),
+    ("a", "b"), ("clockbot", "probe"), ("1", "2"), ("a.b", "c.d"), ("a@b:c", "d_e"), ("x-" * 20 + "y", "z"),
+])
+def test_the_probe_name_is_one_that_no_declared_service_can_have(project, service):
+    assert not container_name_re(project, service).fullmatch(UNDECLARED_NAME), "a declared service could own the probe name"
+    assert not UNDECLARED_NAME[-1].isdigit(), "every declared name ends in -<number>; this one does not"
+    assert re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*", UNDECLARED_NAME), "and Docker would accept it as a name"
+
+
+# ---- L82: the zero time and the far edge ---------------------------------------------------------------------------------------------
+def test_docker_zero_time_is_none_and_a_time_past_the_far_edge_is_none_not_a_crash():
+    assert parse_docker_time("0001-01-01T00:00:00Z") is None
+    assert parse_docker_time("0001-01-01T00:00:00.000000000Z") is None
+    assert parse_docker_time("1969-12-31T23:59:59Z") is None
+    assert parse_docker_time("1970-01-01T00:00:00Z") == 0.0
+    assert parse_docker_time("9999-12-31T23:59:59-01:00") is None, "converting to UTC would leave the calendar"
+    assert parse_docker_time("2027-13-45T00:00:00Z") is None
