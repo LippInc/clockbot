@@ -181,7 +181,9 @@ async def test_the_count_and_the_job_list_the_same_files(tmp_path, shape):
     d = folder_of(tmp_path, _shapes()[shape])
     counted = sorted(p.name for p in telemetry.rotated_files(d))
     acted = []
-    for p in telemetry.rotated_files(d):
+    for p in sorted(d.iterdir()):                  # every rotated-looking file, not only the counted ones
+        if not telemetry.ROTATED.match(p.name):
+            continue
         got = jobs._gzip_one(p)
         if "bytes_before" in got or "finished" in got:
             acted.append(p.name)
