@@ -295,15 +295,15 @@ def _probe(opts: str) -> str:
 
 
 PROBE_BAD = [
-    ("samples", "samples: @V@", "2", "0", ("1", "5")),
-    ("samples", "samples: @V@", "5", "6", ("1", "5")),
-    ("gap_s", "samples: 2, gap_s: @V@", "0.1", "0.05", ("0.1", "5")),
-    ("gap_s", "samples: 2, gap_s: @V@", "5", "5.5", ("0.1", "5")),
-    ("fail_min", "samples: 3, fail_min: @V@", "3", "0", ("1", "samples")),
-    ("fail_min", "samples: 3, fail_min: @V@", "3", "4", ("samples",)),
+    ("samples", "samples: @V@, timeout_s: 0.8, gap_s: 0.5", "2", "0", ("1", "5")),
+    ("samples", "samples: @V@, timeout_s: 0.8, gap_s: 0.5", "5", "6", ("1", "5")),
+    ("gap_s", "samples: 2, timeout_s: 1, gap_s: @V@", "0.1", "0.05", ("0.1", "5")),
+    ("gap_s", "samples: 2, timeout_s: 1, gap_s: @V@", "5", "5.5", ("0.1", "5")),
+    ("fail_min", "samples: 3, timeout_s: 1, fail_min: @V@", "3", "0", ("1", "samples")),
+    ("fail_min", "samples: 3, timeout_s: 1, fail_min: @V@", "3", "4", ("samples",)),
     ("fail_min", "fail_min: @V@", "1", "2", ("samples",)),  # samples defaults to 1
     ("timeout_s", "timeout_s: @V@", "0.2", "0.1", ("0.2", "10")),
-    ("timeout_s", "timeout_s: @V@", "10", "10.5", ("0.2", "10")),
+    ("timeout_s", "timeout_s: @V@", "8", "10.5", ("0.2", "10")),  # 8 s is the real ceiling at samples 1 (z32); 10.5 breaks the range itself
 ]
 
 
@@ -313,8 +313,21 @@ def test_z13_probe_options_out_of_range(tmp_path, key, opts, good, bad, limits):
 
 
 def test_z13_probe_options_at_their_boundaries_load(tmp_path):
-    for opts in ("samples: 5, gap_s: 5, fail_min: 5, timeout_s: 10", "samples: 1, gap_s: 0.1, fail_min: 1, timeout_s: 0.2"):
-        load(write(tmp_path, _probe(opts)))
+    """Each boundary inside a set that fits z32 (samples x timeout_s + (samples - 1) x gap_s <= 8 s)."""
+    for i, opts in enumerate((
+            "samples: 5, gap_s: 0.75, fail_min: 5, timeout_s: 1",   # samples 5 and fail_min 5; exactly 8.0 s, the z32 edge
+            "samples: 1, gap_s: 5, fail_min: 1, timeout_s: 3",      # gap_s 5 (a single sample never waits)
+            "timeout_s: 8",                                         # the largest timeout that fits at samples 1
+            "samples: 1, gap_s: 0.1, fail_min: 1, timeout_s: 0.2",  # the low set
+    )):
+        load(write(tmp_path / f"b{i}", _probe(opts)))
+
+
+def test_z32_a_probe_whose_worst_case_is_over_8_seconds_is_refused(tmp_path):
+    """samples x timeout_s + (samples - 1) x gap_s: 2 x 4 + 1 x 0.5 = 8.5 s."""
+    tpl = mk(readings=(f'  web.ready: {{probe: "http://web:8000/ready", samples: 2, timeout_s: @V@, gap_s: 0.5}}  {MARK}',))
+    r = check_pair(tmp_path, tpl, "3.75", "4", "web.ready", "8", path_prefix="readings.web.ready")  # 3.75 gives exactly 8.0
+    assert r.path.startswith("readings.web.ready")
 
 
 # ---------------------------------------------------------------------------------------------------------
