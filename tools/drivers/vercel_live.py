@@ -170,6 +170,9 @@ async def main(env_path: Path) -> int:
                 if "v2" not in body:
                     problems.append(f"production URL did not serve v2 before rollback: {body!r}")
 
+            pre = (await api(c, "GET", f"/v9/projects/{pid}", {"rollbackInfo": "true"})).json()
+            say(f"before any rollback: lastAliasRequest present={'lastAliasRequest' in pre} value={pre.get('lastAliasRequest')}")
+
             # kill during the wait: run recheck, skip the POST, wait for a state that never comes
             steps = drv.steps("rollback", target, {"previous_release_id": v1})
             tok = CancelToken()
@@ -206,6 +209,10 @@ async def main(env_path: Path) -> int:
             say("state after:", {k: (round(v, 1) if isinstance(v, float) else v) for k, v in st2.items()})
             if st2.get("release_id") != v1:
                 problems.append("state after rollback does not show v1 current")
+            if any(k.startswith("previous_release") for k in st2):
+                problems.append("previous_release_* still read after a rollback (it must be left out)")
+            else:
+                say("  OK previous_release_* left out after the rollback")
             if url:
                 body = await fetch("v1")
                 say(f"production URL after rollback serves: {body!r}")
