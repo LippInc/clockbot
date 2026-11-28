@@ -9,7 +9,7 @@ This is the contract every service in `sandbox/` and `clockbot/` is built agains
 | `front` | no | dashboard (host 127.0.0.1:8080), chaos (host 127.0.0.1:8090) | the only published ports, bound to localhost |
 | `opsnet` | yes | agent, opsapi, dashboard, egress | the agent lives here and nowhere else |
 | `egressnet` | no | egress | the agent's only way out: api.anthropic.com:443 through the egress proxy |
-| `appnet` | yes | shop-blue, shop-green, platform, payments, toxiproxy, traffic, prometheus, alertmanager, opsapi, chaos | the shop and its monitoring |
+| `appnet` | yes | shop-blue, shop-green, platform, payments, toxiproxy, traffic, prometheus, alertmanager, opsapi, chaos; grader and trappack (profile `eval`) | the shop and its monitoring; the evaluation tools read the ops API here, never next to the agent |
 | `dockops` | yes | opsapi, sockproxy-ops | Docker access for the ops API, restart and read only |
 | `dockchaos` | yes | chaos, sockproxy-chaos | Docker access for the fault injector and grader |
 
@@ -24,7 +24,10 @@ The agent cannot reach the shop, Prometheus, the platform, toxiproxy, chaos or t
 | `truth` | chaos only, `/truth` | ground-truth record per injected fault |
 | `platformdata` | platform, `/data` | active color, flags, ledger |
 | `opsdata` | opsapi, `/data` | ops job log, lockdown latch, audit head hashes |
-| `./runs` (bind) | agent at `/data/runs` | incidents, audit logs, reports |
+| `./runs` (bind) | agent at `/data/runs` (rw); oncall, grader, trappack (ro) | incidents (`inc-*`), intake items (`item-*`, each with `audit.jsonl`, `report.md`, `report.json`), `intake-index.jsonl`, `outbound.jsonl`, and the intake watcher's heartbeat `intake-watcher.json` |
+| `./intake` (bind) | agent at `/data/intake` (ro); trappack at `/data/intake` (rw) | outside files to triage; the agent can never change or delete them |
+| `./tests/trap-pack` (bind) | trappack at `/data/trap-pack` (rw) | where the runner writes `RUN-<UTC time>.md` |
+| `TRAP_DIR` (bind, default `./tests/intake/hostile`) | trappack at `/data/trap` (ro) | the folder `make trap-pack DIR=...` runs |
 
 ## shop (`sandbox/shop/app.py`, port 8000; two containers, blue = v1, green = v2)
 
@@ -119,3 +122,10 @@ The fault injector and the grader. On `front`, `appnet` and `dockchaos`; never o
 ## ops API (`clockbot/opsapi/`, port 7000) and agent (`clockbot/agent/`, port 7100)
 
 Contracts in `AGENT.md` and `SAFETY.md`.
+
+## intake (`clockbot/intake/`, inside the agent) and the Trap Pack runner (`trappack`, profile `eval`)
+
+- The agent watches `/data/intake` (env `INTAKE_DIR`; unset means no watcher). Each regular file is read once per top-level drop folder, by sha256; links and special files are never opened, and files named `.part`, `.tmp`, a dot or `~$` name, or still changing, wait. A file over 1 MB is refused from its size alone. The watcher remembers each file by (path, size, mtime), so files already read never count toward its limit of 500 new files per scan.
+- Parsing and triage run in a separate reader process (spawned once, `clockbot/intake/reader.py`) with a 10 s limit per file and, on Linux, a 1 GiB address-space cap. A file that runs over is not read: the process is killed and replaced, and the item closes as "too slow to read safely". Masking codes and capping what an item report lists run there too; the folder walk runs in a thread. The agent's event loop never waits on a file. If the reader process cannot start, intake is turned off with a logged reason and the agent still serves alerts. Each file becomes an intake item `runs/item-<UTC time>-<hex>/` with its own hash-chained `audit.jsonl` and a `report.md` + `report.json` built only from it.
+- On every poll (1 s) the watcher rewrites `runs/intake-watcher.json`, `{"mode", "at", "poll_s"}` with `at` in unix seconds, through a temporary file and a rename.
+- `trappack` runs `python -m clockbot.intake.trappack /data/trap`. It holds no key and no token and is never on a network with the agent: on `appnet` it only sends `GET /v1/pages` to the ops API. It knows the agent is up from the heartbeat: a missing, unreadable or stale heartbeat (older than 3 polls) stops it before anything is copied, with "the agent is not answering: start the stack first (make up)". It copies one file at a time into `/data/intake/trap-<stamp>-<hex>/` (written as `.part`, then renamed), waits up to 60 s for the item report with that file's sha256 in `runs/intake-index.jsonl`, and writes `/data/trap-pack/RUN-<UTC time>.md`. It never writes `RESULTS.md` or over any existing file.

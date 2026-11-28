@@ -158,7 +158,9 @@ services:
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       HTTPS_PROXY: http://egress:3128
       NO_PROXY: opsapi,localhost
-    volumes: ["./runs:/data/runs"]
+      INTAKE_DIR: /data/intake
+    # Files dropped into ./intake are read once each, read-only: the agent can never change or delete them.
+    volumes: ["./runs:/data/runs", "./intake:/data/intake:ro"]
     networks: [opsnet]
     depends_on: [opsapi, egress]
     healthcheck:
@@ -213,6 +215,29 @@ services:
       CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"
     volumes: ["shoplogs:/var/log/shop:ro", "./runs:/data/runs:ro", "./eval-results:/data/eval"]
     networks: [appnet, dockchaos]
+
+  # The Trap Pack runner (profile "eval"): copies each file of TRAP_DIR into ./intake one at a time, waits for its
+  # item report in ./runs, and writes tests/trap-pack/RUN-<UTC time>.md (never RESULTS.md). It reads the pack
+  # read-only and holds no key and no token. It is never on a network with the agent: on appnet it only reads
+  # the ops API's GET /v1/pages, and it knows the agent is up from the intake watcher's heartbeat file
+  # (runs/intake-watcher.json, rewritten on every poll).
+  trappack:
+    <<: *py
+    profiles: ["eval"]
+    restart: "no"
+    entrypoint: ["python", "-m", "clockbot.intake.trappack"]
+    command: ["/data/trap"]
+    environment:
+      INTAKE_DIR: /data/intake
+      RUNS_DIR: /data/runs
+      OPS_URL: http://opsapi:7000
+      TRAP_OUT_DIR: /data/trap-pack
+    volumes:
+      - "${TRAP_DIR:-./tests/intake/hostile}:/data/trap:ro"
+      - "./intake:/data/intake"
+      - "./runs:/data/runs:ro"
+      - "./tests/trap-pack:/data/trap-pack"
+    networks: [appnet]
 
 networks:
   front: {}

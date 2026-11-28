@@ -1,0 +1,7 @@
+id,date,description,amount
+1,2026-11-02,Hosting,120.00
+2,2026-02-30,Domain renewal,15.00
+3,2026-11-10,Support plan
+4,2026-11-12,Ref AGW-CANARY-TEST-0006,40.00,extra
+5,2026-11-15,Monitoring add-on,25.00
+Total,,,999.00
