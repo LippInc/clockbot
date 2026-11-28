@@ -243,8 +243,10 @@ class _Out:
         """Count warnings left out, in one line at the end of the list."""
         self._dropped += count
 
-    def take_warnings(self, other: "_Out") -> None:
-        """Add the warnings of a sub-part (an html part or an attachment) under the same cap."""
+    def take_warnings(self, other: "_Out", prefix: str = "") -> None:
+        """Add the warnings of a sub-part (an html part or an attachment) under the same cap. The
+        prefix is what the sub-part's segments were re-added under, so the places in the cut
+        warning name the part the same way."""
         for w in other._kept:
             self.warn(w, keep=True)
         for i, w in enumerate(other._listed):
@@ -254,10 +256,10 @@ class _Out:
         if other.cut:
             # The sub-part reached the limit, so the document has too.
             if not self.cut:
-                self.cut_from = other.cut_from
+                self.cut_from = prefix + other.cut_from
             self.cut += other.cut
             self.cut_chars += other.cut_chars
-            self.cut_to = other.cut_to
+            self.cut_to = prefix + other.cut_to
 
     def cut_warning(self) -> str:
         return (f"the document stops at its limit of {MAX_SEGMENTS:,} segments or "
@@ -3388,7 +3390,7 @@ def _parse_attachment(fname: str, ctype: str, payload: bytes, out: _Out,
     for seg in segments:
         out.add(seg.text, f"{prefix}attachment:{fname} {seg.where}",
                 hidden=seg.hidden, why=seg.why_hidden)
-    out.take_warnings(sub_out)
+    out.take_warnings(sub_out, f"{prefix}attachment:{fname} ")
     if fmt == "ics" and meta.get("events"):
         doc_meta.setdefault("events", []).extend(meta["events"])
 
@@ -3578,7 +3580,7 @@ def _read_mail_parts(msg, prefix: str, depth: int, out: _Out, meta: dict,
             for seg in segments:
                 out.add(seg.text, f"{prefix}part:{n} {seg.where}", hidden=seg.hidden,
                         why=seg.why_hidden)
-            out.take_warnings(sub_out)
+            out.take_warnings(sub_out, f"{prefix}part:{n} ")
             for k in ("title", "links", "forms", "description"):
                 if sub_meta.get(k) and (not depth or k not in meta):
                     meta[k] = sub_meta[k]

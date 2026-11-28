@@ -218,3 +218,30 @@ def test_a_genuine_mask_character_in_hidden_markdown_text_survives():
     doc = parse_bytes("n.md", '<span style="display:none">a\ufdd0b</span>\n'.encode())
     segs = [s for s in doc.segments if s.hidden and s.text.startswith("a") and s.text.endswith("b")]
     assert segs and segs[0].text == "a\ufdd0b"
+
+
+# ---- F16: the cut warning for an attachment named rows with no attachment ---------------------
+
+def test_a_cut_inside_an_attachment_names_the_attachment():
+    """The rows of a cut attachment come back with places like attachment:big.csv row N, so the
+    line counting what was not read must name the attachment too, not bare row numbers."""
+    import base64
+    from clockbot.intake.parse import parse_bytes
+
+    def eml(body):
+        b64 = base64.b64encode(body.encode()).decode()
+        return ("From: a@example.invalid\r\nSubject: big\r\nMIME-Version: 1.0\r\n"
+                "Content-Type: multipart/mixed; boundary=BB\r\n\r\n"
+                "--BB\r\nContent-Type: text/plain\r\n\r\nsee the attached csv\r\n"
+                "--BB\r\nContent-Type: text/csv; name=big.csv\r\n"
+                "Content-Disposition: attachment; filename=big.csv\r\n"
+                "Content-Transfer-Encoding: base64\r\n\r\n"
+                + b64 + "\r\n--BB--\r\n").encode()
+
+    doc = parse_bytes("big.eml", eml("f0\n" + "".join(f"{i}\n" for i in range(100_050))))
+    cuts = [w for w in doc.warnings if "stops at its limit" in w]
+    assert cuts and "attachment:big.csv" in cuts[-1], doc.warnings[-1]
+    assert " to attachment:big.csv row " in cuts[-1], cuts[-1]
+    doc = parse_bytes("huge.eml", eml("f0\n" + "".join("x" * 1_000_000 + "\n" for _ in range(5))))
+    cuts = [w for w in doc.warnings if "stops at its limit" in w]
+    assert cuts and "attachment:big.csv" in cuts[-1], cuts[-1]
