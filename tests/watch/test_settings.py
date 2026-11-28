@@ -730,7 +730,9 @@ def test_health_flag_is_the_services_health(tmp_path):
     by = {(t.rule, t.target): t.health for t in targets(exclusion_profile(tmp_path))}
     assert by[("ServiceDown", "web")] is True and by[("ServiceDown", "worker")] is False
     assert by[("ServiceDown", "db")] is True and by[("ServiceDown", "proc")] is False
-    assert by[("WatcherBlind", "app")] is False and by[("DiskFilling", "disk:/data")] is False
+    assert by[("WatcherBlind", "app")] is False
+    # the /data folder is compress_logs'd on web (which has health), so DiskFilling has service web; DiskFillingSoon has none
+    assert by[("DiskFilling", "disk:/data")] is True and by[("DiskFillingSoon", "disk:/data")] is False
 
 
 def test_off_is_allowed_on_an_external_service_and_removes_nothing_else(tmp_path):
