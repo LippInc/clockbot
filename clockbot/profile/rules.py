@@ -133,7 +133,7 @@ def setting_problem(rule: str, key: str, value) -> str | None:
     """Why `value` is not allowed for a setting of a rule, or None. The reason holds the whole limit."""
     spec = RULES[rule]["settings"][key]
     limit = limit_words(rule, key)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or (isinstance(value, float) and not math.isfinite(value)):
         return f"`{key}` must be a number: {limit}"
     if isinstance(spec["default"], int) and not isinstance(value, int):
         return f"`{key}` must be {limit}"

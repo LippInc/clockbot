@@ -60,3 +60,22 @@ def test_only_a_probe_reading_has_a_budget(tmp_path):
 ])
 def test_z13_ranges_are_refused_by_name(tmp_path, extra, field, words):
     named(refused(tmp_path, probe(extra)), f"readings.web.p.{field}", f"`{field}`", words)
+
+
+# ==== P5-1 review LOW-1: a huge integer is refused with the limit, never a traceback =========================================================
+BIG = "9" * 400
+
+
+@pytest.mark.parametrize("setting,words", [("ServiceDown: {for_s: %s}", "from 0 to 600"), ("ServiceDown: {for_s: -%s}", "from 0 to 600"),
+                                           ("MemoryHigh: {above: %s}", "above 0 and below 0.97"), ("CrashLooping: {starts: -%s}", "from 2 to 20")])
+def test_a_huge_integer_setting_is_refused_with_the_whole_limit(tmp_path, setting, words):
+    text = ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}, health: 'http://w/h'}\n"
+            "alerts:\n  sources: [{id: builtin, kind: builtin, rules: {" + (setting % BIG) + "}}]\n")
+    reasons = refused(tmp_path, text)
+    assert len(reasons) == 1 and words in reasons[0].message, [str(r) for r in reasons]
+
+
+def test_a_huge_integer_in_impact_or_when_is_refused_not_a_crash(tmp_path):
+    text = ("version: 1\napp: {name: a}\nservices:\n  web: {platform: {kind: docker, project: n, service: web}, health: 'http://w/h'}\n"
+            "impact:\n  - {reading: web.up, op: '>=', value: " + BIG + "}\n")
+    named(refused(tmp_path, text), "impact.0.value", "finite number")

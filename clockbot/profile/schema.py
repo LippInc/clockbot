@@ -419,7 +419,7 @@ class _Cond(BaseModel):
     @field_validator("value")
     @classmethod
     def _value(cls, v):
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)) or abs(v) > 1.7e308:
             raise ValueError("value must be a finite number")
         return v
 
