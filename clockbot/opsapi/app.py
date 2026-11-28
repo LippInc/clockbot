@@ -493,6 +493,15 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return refuse(op, "lockdown", "locked down; a human must unlock", 409, incident_id=req.incident_id)
             if runner.busy:
                 return refuse(op, "busy", "another change is running", 409, incident_id=req.incident_id)
+            # A reload may have swapped the file while this request waited for the lock: it is judged by the
+            # file in force now (the action, its params, its mode), never by the one it queued under.
+            handle = lookup(op)
+            if handle is None:
+                return refuse(op[:40], "unknown_op", "not on the op list", 404)
+            try:
+                params = handle.parse(req.params)
+            except (ValidationError, reg.ParamsRefused) as exc:
+                return refuse(op, "bad_params", json.dumps(_refusal_detail(exc))[:500], 422)
             checks, plan, extra = await handle.evaluate(params)
             # The mode gate: before any job, and before any approval is looked at.
             if handle.mode == "watch":

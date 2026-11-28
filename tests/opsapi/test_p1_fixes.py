@@ -138,3 +138,62 @@ async def test_legacy_mode_an_approval_expires_and_the_kill_voids_it(env):  # no
     after = await use(aid2, "idem-key-lg03")
     assert after.status_code == 409 and world.restarts == []
     assert (await client.get(f"/v1/approvals/{aid2}")).json()["status"] != "approved"
+
+
+# ---- item 2 (M1): a request queued behind a reload is judged by the file in force when it holds the lock -----
+
+def _slow_db_resolve(rig, entered, gate):
+    orig = rig.driver.resolve
+
+    def resolve(service):
+        if getattr(service, "platform", None) is not None and service.platform.service == "db" or service == "db":
+            async def slow():
+                entered.set()
+                await gate.wait()
+                return orig(service)
+            return slow()
+        return orig(service)
+    rig.driver.resolve = resolve
+
+
+async def _queue_behind_a_reload(rig, new_text, request):
+    web_failing(rig)
+    await alert(rig)
+    gate, entered = asyncio.Event(), asyncio.Event()
+    _slow_db_resolve(rig, entered, gate)
+    b = asyncio.create_task(run(rig, "restart_any", {"service": "db"}))      # holds op_lock
+    await asyncio.wait_for(entered.wait(), 2)
+    rig.path.write_text(new_text, encoding="utf-8")
+    c = asyncio.create_task(rig.client.post("/v1/reload", headers=TOKEN))    # queues on op_lock
+    await asyncio.sleep(0.1)
+    a = asyncio.create_task(request())                                       # queues behind the reload
+    await asyncio.sleep(0.1)
+    gate.set()
+    await b
+    rc = await c
+    assert rc.status_code == 200, rc.text
+    return await a
+
+
+async def test_p2_a_request_queued_behind_a_reload_obeys_the_new_mode(rig):
+    ra = await _queue_behind_a_reload(rig, make_profile(restart_web_mode="watch"), lambda: run(rig, "restart_web"))
+    assert ra.json().get("reason") == "mode_watch", "restart_web ran in the mode the reload had just removed"
+    assert rig.driver.steps_calls == []
+
+
+async def test_a_request_queued_behind_a_reload_that_removed_its_action_is_unknown_op(rig):
+    ra = await _queue_behind_a_reload(rig, make_profile(include_level=False),
+                                      lambda: run(rig, "set_level", {"level": "info"}))
+    assert ra.status_code == 404 and ra.json()["reason"] == "unknown_op"
+
+
+async def test_a_request_queued_behind_a_reload_is_checked_against_the_new_params(rig):
+    narrowed = make_profile().replace("params: {level: {enum: [info, debug]}}", "params: {level: {enum: [info]}}")
+    assert narrowed != make_profile()
+    ra = await _queue_behind_a_reload(rig, narrowed, lambda: run(rig, "set_level", {"level": "debug"}))
+    assert ra.status_code == 422 and ra.json()["reason"] == "bad_params"
+
+
+async def test_a_request_queued_behind_a_reload_that_changed_nothing_still_runs(rig):
+    ra = await _queue_behind_a_reload(rig, make_profile(), lambda: run(rig, "restart_web"))
+    assert ra.status_code == 200 and ra.json()["status"] == "done", ra.text
