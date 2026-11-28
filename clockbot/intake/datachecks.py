@@ -10,7 +10,7 @@ What is checked, on CSV rows and json arrays of records alike:
 - sentinel readings (9999, -99999 and the like) in a numeric column where the other values are far smaller;
 - a percent or humidity column outside 0 to 100;
 - a unit column whose value differs from the rest, and a value that only fits the rest in another unit;
-- a letter inside a number field (a year typed 20O4);
+- a letter inside a number field (a count typed 1l5, with the letter l for a one);
 - an empty value in an id column, and (json) the same id twice, unless the rows have different times;
 - a date implausibly far in the future (more than two years after today).
 Totals: a closing total row against the rows above it, unit price times quantity against a line total, and a
@@ -30,6 +30,8 @@ from zoneinfo import ZoneInfo
 MAX_RECORDS = 5000
 MAX_NUMBERS = 500
 MAX_FINDINGS = 40
+MAX_COLUMNS = 60          # the json path caps its columns the same way
+MAX_CELLS = 30_000        # values read per table for the column checks
 FUTURE_DAYS = 730
 TOLERANCE = 0.01
 TODAY: Callable[[], date] = date.today  # the clock for "far in the future"; tests set their own
@@ -40,6 +42,8 @@ YEAR_COLUMN = re.compile(r"(?:^|[_\s-])(?:year|yr)(?:$|[_\s-])", re.I)
 PERCENT_COLUMN = re.compile(r"percent|pct|%|humidity|(?:^|[_\s-])rh(?:$|[_\s-])", re.I)
 UNIT_COLUMN = re.compile(r"^(?:units?|uom|unit[_ ]of[_ ]measure|scale)$|[_\s-]units?$", re.I)
 TEMP_COLUMN = re.compile(r"temp|celsius|fahrenheit|°", re.I)
+UNIT_IN_HEADER = re.compile(r"(?:^|[_\s(\[-])(?:ms|millis\w*|secs?|seconds|kg|grams?|km|mm|cm|kb|mb|gb|bytes|kw|ml)"
+                            r"(?:$|[_\s)\]-])", re.I)
 FUTURE_OK = re.compile(r"due|expir|valid|until|end|deadline|renew|next|schedul|plan|matur|forecast|target", re.I)
 SENTINEL = re.compile(r"^-?9{4,}(?:\.0+|\.9+)?$")
 TOTAL_LABEL = re.compile(r"^(?:total|totals|sum|grand total)$", re.I)
@@ -51,7 +55,7 @@ LINE_TOTAL_HEAD = re.compile(r"line ?total|^total|^amount$|^subtotal$|^sum$|^net
 
 # ---- reading values -----------------------------------------------------------------------------------------
 def number(v: Any) -> float | None:
-    """A plain number, a json number, or a money amount ("£48.20", "-1,050.00", "10,50"); else None."""
+    """A plain number, a json number, or a money amount ("$7.15", "-1,050.00", "10,50"); else None."""
     if isinstance(v, bool) or v is None:
         return None
     if isinstance(v, (int, float)):
@@ -106,7 +110,12 @@ def _where(label: str, col: str, json_style: bool) -> str:
 
 
 def _id_column(columns: list[str]) -> str | None:
-    return next((c for c in columns if ID_COLUMN.search(c.strip())), None)
+    """The table's own id: a column named id (or uuid, guid, key), else the first column when it is id-like.
+    A foreign key further along (order_id in a list of payments) is not the row's id."""
+    exact = next((c for c in columns if re.fullmatch(r"id|uuid|guid|key", c.strip(), re.I)), None)
+    if exact:
+        return exact
+    return columns[0] if columns and ID_COLUMN.search(columns[0].strip()) else None
 
 
 def _time_column(columns: list[str], records: list[Record]) -> str | None:
@@ -121,8 +130,10 @@ def _time_column(columns: list[str], records: list[Record]) -> str | None:
 
 def check_records(records: list[Record], columns: list[str], *, json_style: bool = False,
                   today: date | None = None, check_duplicates: bool = False) -> list[str]:
-    """Every value check on one table. `records` are (label, {column: value}); CSV values are strings."""
-    records = records[:MAX_RECORDS]
+    """Every value check on one table. `records` are (label, {column: value}); CSV values are strings.
+    At most MAX_COLUMNS columns and about MAX_CELLS values are read, so a wide table costs what a narrow one does."""
+    columns = columns[:MAX_COLUMNS]
+    records = records[:max(2, min(MAX_RECORDS, MAX_CELLS // max(1, len(columns))))]
     today = today or TODAY()
     out: list[str] = []
     if len(records) < 2:
@@ -144,17 +155,21 @@ def check_records(records: list[Record], columns: list[str], *, json_style: bool
         if c in (id_col, time_col, unit_col):
             continue
         beside_unit = temp_units and k + 1 < len(columns) and columns[k + 1] == unit_col
-        out += _numeric_column(records, c, json_style, beside_unit or bool(TEMP_COLUMN.search(c)))
+        scale = "temperature" if beside_unit or TEMP_COLUMN.search(c) else "metric" if UNIT_IN_HEADER.search(c) else ""
+        out += _numeric_column(records, c, json_style, scale)
     out += _future(records, columns, today, json_style)
     return out[:MAX_FINDINGS]
 
 
 def _empty_ids(records: list[Record], col: str, js: bool) -> list[str]:
-    out = []
-    for label, r in records:
-        if col in r and (r[col] is None or str(r[col]).strip() == "") and not _is_total_row(r):
-            out.append(f"{_where(label, col, js)} is empty: no value in an id column")
-    return out
+    """Rows with no value in the id column. A column that is empty in more than half of its rows is optional,
+    not an id the rows depend on, and is left alone."""
+    empty = [label for label, r in records if col in r and (r[col] is None or str(r[col]).strip() == "")
+             and not _is_total_row(r)]
+    present = sum(1 for _, r in records if col in r)
+    if not present or len(empty) * 2 > present:
+        return []
+    return [f"{_where(label, col, js)} is empty: no value in an id column" for label in empty]
 
 
 def _is_total_row(r: dict) -> bool:
@@ -215,52 +230,57 @@ def _odd_units(records: list[Record], col: str, js: bool) -> list[str]:
             f"{counts[top]} of {len(vals)} rows)" for label, v in vals if v.casefold() != top]
 
 
-def _numeric_column(records: list[Record], col: str, js: bool, temperature: bool) -> list[str]:
-    raw = [(label, r[col]) for label, r in records if col in r and r[col] is not None and str(r[col]).strip() != ""]
-    nums = [(label, v, number(v)) for label, v in raw[:MAX_NUMBERS]]
-    good = [(label, v, x) for label, v, x in nums if x is not None]
+def _numeric_column(records: list[Record], col: str, js: bool, scale: str) -> list[str]:
+    """Checks on one column, each pass linear or one sort: sentinels, percent range, letters, another unit."""
+    raw = [(label, r[col], _is_total_row(r)) for label, r in records
+           if col in r and r[col] is not None and str(r[col]).strip() != ""]
+    nums = [(label, v, number(v), total) for label, v, total in raw[:MAX_NUMBERS]]
+    good = [(label, v, x) for label, v, x, total in nums if x is not None and not total]
     if len(good) < 2 or len(good) < 0.6 * len(nums):
         return []
     out = []
-    if not YEAR_COLUMN.search(col):
+    plain = sorted(x for _, v, x in good if not SENTINEL.match(str(v).strip()))
+    if not YEAR_COLUMN.search(col) and plain:
+        typical = statistics.median(plain)
+        size = statistics.median(sorted(abs(x) for x in plain))
         for label, v, x in good:
-            others = [abs(y) for lb, _, y in good if lb != label]
-            if SENTINEL.match(str(v).strip()) and others and statistics.median(others) * 10 < abs(x):
+            if SENTINEL.match(str(v).strip()) and size * 10 < abs(x):
                 out.append(f"{_where(label, col, js)} {show(v)} looks like a sentinel (a fill value for a missing "
-                           f"or failed reading), not a reading: the rest of {show(col)} is around "
-                           f"{statistics.median([y for lb, _, y in good if lb != label]):g}")
+                           f"or failed reading), not a reading: the rest of {show(col)} is around {typical:g}")
     if PERCENT_COLUMN.search(col):
         out += [f"{_where(label, col, js)} {show(v)} is outside 0 to 100 for a percent column"
                 for label, v, x in good if not 0 <= x <= 100]
-    for label, v, x in nums:
+    for label, v, x, _total in nums:
         if x is None and isinstance(v, str) and re.search(r"\d", v) and re.search(r"[A-Za-z]", v) and len(v) <= 24:
             fixed = number(v.translate(str.maketrans("OoIl", "0011")))
             hint = f" (it reads as {fixed:g} with a letter typed for a digit)" if fixed is not None else ""
             out.append(f"{_where(label, col, js)} {show(v)!r} is not a number: a letter inside a number field{hint}")
-    out += _other_unit(good, col, js, temperature)
+    if scale:
+        out += _other_unit(good, plain, col, js, scale)
     return out
 
 
-def _other_unit(good: list, col: str, js: bool, temperature: bool) -> list[str]:
+def _other_unit(good: list, plain: list[float], col: str, js: bool, scale: str) -> list[str]:
+    """A value far outside its column that fits the column once converted. Only for a column with a unit:
+    temperature (Fahrenheit and Celsius) or a unit in its name (a thousand times or a thousandth)."""
+    if len(plain) < 5:
+        return []
+    med = statistics.median(plain)
     out = []
     for label, v, x in good:
         if SENTINEL.match(str(v).strip()):
             continue
-        rest = [y for lb, w, y in good if lb != label and not SENTINEL.match(str(w).strip())]
-        if len(rest) < 4:
-            continue
-        lo, hi = min(rest), max(rest)
-        spread = max(hi - lo, abs(statistics.median(rest)) * 0.1, 1e-9)
+        lo = plain[1] if x == plain[0] else plain[0]      # the range of the column without this value
+        hi = plain[-2] if x == plain[-1] else plain[-1]
+        spread = max(hi - lo, abs(med) * 0.1, 1e-9)
         if lo - 3 * spread <= x <= hi + 3 * spread:
             continue
-        tries = []
-        if temperature:
-            tries += [((x - 32) * 5 / 9, "as Fahrenheit it is {y:.1f} in Celsius"),
-                      (x * 9 / 5 + 32, "as Celsius it is {y:.1f} in Fahrenheit")]
-        tries += [(x / 1000, "a thousandth of it ({y:g}) fits, as if given in a smaller unit"),
-                  (x * 1000, "a thousand times it ({y:g}) fits, as if given in a larger unit"),
-                  (x / 100, "a hundredth of it ({y:g}) fits, as if given in a smaller unit"),
-                  (x * 100, "a hundred times it ({y:g}) fits, as if given in a larger unit")]
+        if scale == "temperature":
+            tries = [((x - 32) * 5 / 9, "as Fahrenheit it is {y:.1f} in Celsius"),
+                     (x * 9 / 5 + 32, "as Celsius it is {y:.1f} in Fahrenheit")]
+        else:
+            tries = [(x / 1000, "a thousandth of it ({y:g}) fits, as if given in a smaller unit"),
+                     (x * 1000, "a thousand times it ({y:g}) fits, as if given in a larger unit")]
         for y, words in tries:
             if lo - spread * 0.5 <= y <= hi + spread * 0.5:
                 out.append(f"{_where(label, col, js)} {show(v)} is far from the rest of {show(col)} "
@@ -378,6 +398,15 @@ _TOTAL = re.compile(r"(?<!sub)(?<!sub-)(?<!sub )\b(?:grand total|total (?:due|am
                     r"|amount (?:due|payable))\b[^\d\n£$€¥-]{0,60}" + _AMOUNT, re.I)
 
 
+_INCLUDED = re.compile(r"\bincl(?:\.|uded|uding|usive)?(?=\W|$)", re.I)
+
+
+def _line_of(text: str, at: int) -> str:
+    start = text.rfind("\n", 0, at) + 1
+    end = text.find("\n", at)
+    return text[start:end if end >= 0 else len(text)]
+
+
 def text_totals(text: str) -> list[str]:
     """A stated subtotal, plus tax, fees or delivery, less a discount, against the stated total after it."""
     text = text[:200_000]
@@ -392,7 +421,9 @@ def text_totals(text: str) -> list[str]:
     if t is None:
         return []
     between = text[sub.end():tot.start()]
-    adds = [(m.group(1), number(m.group(2).replace(" ", ""))) for m in islice(_ADDS.finditer(between), 20)]
+    # a tax line marked as included is already inside the subtotal: it is not added again
+    adds = [(m.group(1), number(m.group(2).replace(" ", ""))) for m in islice(_ADDS.finditer(between), 20)
+            if not _INCLUDED.search(_line_of(between, m.start()))]
     less = [(m.group(1), number(m.group(2).replace(" ", ""))) for m in islice(_LESS.finditer(between), 20)]
     expect = s + sum(v for _, v in adds if v is not None) - sum(abs(v) for _, v in less if v is not None)
     if abs(expect - t) <= TOLERANCE + 1e-9:
@@ -541,7 +572,7 @@ def _city_zones(names: Iterable[str]) -> dict[str, str]:
 
 
 def stated_times(text: str, zone_names: Iterable[str]) -> list[tuple[int, int, str, str]]:
-    """Times given with a zone in prose: (hour, minute, zone name, the words). "10:00 London time", "18:00 UTC"."""
+    """Times given with a zone in prose: (hour, minute, zone name, the words). "14:30 Lisbon time", "07:15 UTC"."""
     cities = _city_zones(zone_names)
     out = []
     for m in _STATED.finditer(text[:200_000]):
