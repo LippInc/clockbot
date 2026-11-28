@@ -534,6 +534,49 @@ async def test_nothing_to_fix_while_customers_hurt_escalates_then_hands_over(tmp
     assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn"
 
 
+# ---- query_metric colors ----------------------------------------------------------------------------------
+def _one_query(query, color):
+    return turn(lambda body: [use("query_metric", query=query, color=color)])
+
+
+def _metric_texts(tmp_path, iid):
+    return [i["text"] for e in of_type(events_of(tmp_path, iid), "evidence") if e.get("from_tool") == "query_metric"
+            for i in e["items"]]
+
+
+async def test_a_per_color_query_asked_for_all_colors_reads_both_colors(tmp_path):
+    script = Script(brain=[_one_query("payments_p95_s", "all"), s1_turn(),
+                           message(propose("NO_ACTION", reason="Traffic is back on blue."))], checker=[verdict("yes")])
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.metrics[("payments_p95_s", "blue")] = 0.05
+    ops.metrics[("payments_p95_s", "green")] = 1.9
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert ("metric", "payments_p95_s", None) not in ops.calls  # the ops API refuses a per-color query with no color
+    assert "payments_p95_s: blue=0.05, green=1.9" in _metric_texts(tmp_path, iid)
+
+
+async def test_a_colorless_query_never_sends_a_color(tmp_path):
+    script = Script(brain=[_one_query("payments_up", "blue"), s1_turn(),
+                           message(propose("NO_ACTION", reason="Traffic is back on blue."))], checker=[verdict("yes")])
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.metrics[("payments_up", None)] = 1
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert ("metric", "payments_up", "blue") not in ops.calls
+    assert "payments_up: all=1" in _metric_texts(tmp_path, iid)
+
+
+def test_the_metric_tool_says_which_queries_take_no_color():
+    from clockbot.agent.brain import BRAIN_TOOLS, COLORLESS
+    desc = next(t["description"] for t in BRAIN_TOOLS if t["name"] == "query_metric")
+    no_color = desc.split(" take no color")[0]
+    assert all(q in no_color for q in COLORLESS)
+    assert "payments_p95_s" not in no_color and "payments_error_rate" not in no_color
+
+
 # ---- caps -------------------------------------------------------------------------------------------------
 def reader(body):
     return [use("query_metric", query="memory_ratio", color="green")]

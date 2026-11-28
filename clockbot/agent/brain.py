@@ -166,8 +166,9 @@ BRAIN_TOOLS = sorted([
            "based_on": {"type": "array", "items": {"type": "string"},
                         "description": "Ids of the recorded findings this proposal rests on."},
            "citations": _CITATIONS}),
-    _tool("query_metric", "Read one Prometheus metric now. Use color all for the customer-side and payments "
-          "queries, which take no color.",
+    _tool("query_metric", "Read one Prometheus metric now. " + ", ".join(sorted(COLORLESS)) + " take no color "
+          "(give all). Every other query is per shop color, payments_p95_s and payments_error_rate included (the "
+          "shop's calls to payments): give blue or green, or all for both colors.",
           {"query": {"type": "string", "enum": list(QUERY_NAMES)},
            "color": {"type": "string", "enum": ["blue", "green", "all"]}}),
     _tool("read_logs", "Read the recent warning and error log lines of one service. The message text is "
@@ -525,12 +526,18 @@ class LiveRun:
         b = self.bundle
         if name == "query_metric":
             q, color = inp["query"], inp["color"]
-            c = None if (color == "all" or q in COLORLESS) else color
-            v = (await self.ops.metric(q, c)).get("value")
-            v = v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else None
-            label = f"{q} ({c or 'all'})"
-            b.add("metrics", label, TRUSTED, OK if v is not None else "empty", {c or "all": v},
-                  f"{q}: {c or 'all'}={'no data' if v is None else (f'{v:.4g}' if isinstance(v, float) else v)}")
+            # A per-color query asked for all colors reads both colors, as the collector does; the ops API
+            # refuses a per-color query with no color.
+            colors: list[str | None] = [None] if q in COLORLESS else (["blue", "green"] if color == "all" else [color])
+            vals: dict[str, float | int | None] = {}
+            for c in colors:
+                v = (await self.ops.metric(q, c)).get("value")
+                vals[c or "all"] = v if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v else None
+            shown = ", ".join(f"{k}={'no data' if v is None else (f'{v:.4g}' if isinstance(v, float) else v)}"
+                              for k, v in vals.items())
+            label = f"{q} ({'all' if q in COLORLESS or color == 'all' else color})"
+            b.add("metrics", label, TRUSTED, OK if any(v is not None for v in vals.values()) else "empty", vals,
+                  f"{q}: {shown}")
         elif name == "read_logs":
             svc = inp["service"]
             raw = await self.ops.logs(svc, LOG_TAIL)
