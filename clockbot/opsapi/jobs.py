@@ -78,6 +78,7 @@ KILL_WAIT_SLACK_S = 1.0    # the wait after the declared time, before the task i
 KILL_TASK_SLACK_S = 0.5    # how long a task cancel is given to end the step before the kill reads "not confirmed"
 KILLED_NOTE = "started, not finished; it may have taken effect"
 KILL_CONFIRMED, KILL_NOT_CONFIRMED = "killed", "kill sent, not confirmed"
+KILL_TOO_LATE_NOTE = "the kill arrived after the step ended"
 CANCELLED_AFTER_EFFECT = "cancelled_after_effect"
 STEP_CANCELLED_ITSELF = "step_cancelled_itself"
 
@@ -232,9 +233,10 @@ class JobRunner:
 
     async def kill(self) -> dict | None:
         """Stop the running job (contract z18): cancel its token, wait for the running step to stop on its own, at
-        most its `longest_wait_s` plus a second, and only then cancel the task. `result` says "killed" only when
-        the job has stopped; otherwise "kill sent, not confirmed", and a step that finishes later is recorded as it
-        ended with `killed_late`."""
+        most its `longest_wait_s` plus a second, and only then cancel the task. `result` follows the job's record:
+        "killed" when the record says cancelled, "done" or "failed" (with a note) when the job ended by itself
+        inside the wait, "kill sent, not confirmed" when the job has not stopped; a step that finishes later is
+        recorded as it ended with `killed_late`."""
         cur = self.current
         if not cur:
             return None
@@ -257,9 +259,16 @@ class JobRunner:
             state["kill_unconfirmed"] = True
             killed = [ran.name] if ran is not None and state["running_step"] is ran else []
             cancelled = [n for n in state["pending"] if n not in killed]
-        return {"job_id": cur["job_id"], "op": state["op"], "cancelled_steps": cancelled, "killed_steps": killed,
-                "confirmed": confirmed, "result": KILL_CONFIRMED if confirmed else KILL_NOT_CONFIRMED,
-                "job_status": state["status"]}
+        out = {"job_id": cur["job_id"], "op": state["op"], "cancelled_steps": cancelled, "killed_steps": killed,
+               "confirmed": confirmed, "job_status": state["status"]}
+        if not confirmed:
+            out["result"] = KILL_NOT_CONFIRMED
+        elif state["status"] == "cancelled":   # the record says the kill stopped it ("killed", or killed after effect)
+            out["result"] = KILL_CONFIRMED
+        else:                                  # the job ended by itself inside the wait: the answer says so
+            out["result"] = state["status"]
+            out["note"] = KILL_TOO_LATE_NOTE
+        return out
 
 
 # ---- the steps of each op ---------------------------------------------------------------------
