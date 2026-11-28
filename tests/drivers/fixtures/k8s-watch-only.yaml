@@ -1,0 +1,5 @@
+# k8s services with no action at all: the Role may read, never patch.
+version: 1
+app: {name: quiet, description: "one deployment, watched only.", hold_s: 30}
+services:
+  web: {platform: {kind: k8s, namespace: quiet, deployment: web}, health: "http://web:8000/healthz"}
