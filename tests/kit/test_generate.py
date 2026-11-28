@@ -283,7 +283,7 @@ def test_the_root_disk_needs_no_mount_of_its_own():
     # node-exporter already mounts /:/host:ro,rslave, which is the root disk
     text = generate.compose_text(kit_disks=("/", "/data"))
     assert "    volumes:\n      - /:/host:ro,rslave\n      - /data:/host/data:ro,rslave\n    networks:\n" in text
-    assert text.count(":/host") == 2
+    assert generate.kit_disk_paths(("/", "/")) == ()
 
 
 def test_a_kit_disk_may_come_as_an_object_with_a_path():
