@@ -1,7 +1,8 @@
 """Per-reading rings (contract section 5): the last 15 minutes of `(at, Value)` samples per reading.
 
 `latest` answers `read()`: the newest sample inside a max age, otherwise not_checked ("stale" /
-"no samples"), never an old number.
+"no samples"), never an old number — and never a sample stamped ahead of the wall clock
+("clock moved": the clock stepped back and the series has not caught up).
 
 `held` answers a `when` check with `for_s`: the window counts as held only when the samples
 cover it end to end — a sample at or before its start, no gap over two poll periods anywhere up
@@ -51,7 +52,7 @@ class Ring:
     def append(self, value: Value) -> None:
         at = value.at
         if self._samples and at < self._samples[-1][0]:
-            return  # a poll answered out of order; the series stays ascending
+            self._samples.clear()  # the clock stepped back: the old series is a lie, restart it
         while self._samples and self._samples[0][0] < at - self.keep_s:
             self._samples.popleft()
         self._samples.append((at, value))
@@ -82,13 +83,17 @@ class Rings:
     def append(self, value: Value) -> None:
         self.ring(value.name).append(value)
 
-    def latest(self, name: str, now: float, max_age_s: float) -> Value:
-        """The newest sample inside `max_age_s`; older (or never sampled) answers not_checked."""
+    def latest(self, name: str, now: float, max_age_s: float, poll_s: float = POLL_S) -> Value:
+        """The newest sample inside `max_age_s`; older (or never sampled) answers not_checked.
+        A sample stamped more than one poll period ahead of `now` answers not_checked
+        "clock moved": the wall clock stepped back and the series has not caught up."""
         ring = self._rings.get(name)
         top = ring.newest() if ring else None
         if top is None:
             return not_checked(name, "ring", "no samples", now)
         at, value = top
+        if at > now + poll_s:
+            return not_checked(name, value.source, "clock moved", now)
         if now - at > max_age_s:
             return not_checked(name, value.source, "stale", now)
         return value

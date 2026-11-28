@@ -659,12 +659,23 @@ class TestRing:
         v = Rings().latest("n", 1000.0, 30.0)
         assert v.state == NOT_CHECKED and v.why == "no samples"
 
-    def test_out_of_order_samples_are_dropped(self):
+    def test_clock_step_back_clears_the_series(self):
+        # A wall-clock step back (NTP correction, VM resume) makes the old series a lie: the
+        # first sample older than the newest clears the ring and the series restarts.
+        # (Changed on purpose from `test_out_of_order_samples_are_dropped`, which dropped the
+        # late sample and kept the stale series.)
         rings = Rings()
         rings.append(ok("n", 1, "probe", 1000.0))
-        rings.append(ok("n", 2, "probe", 990.0))  # late answer from an earlier poll
-        assert rings.latest("n", 1005.0, 30.0).value == 1
+        rings.append(ok("n", 2, "probe", 990.0))  # the clock stepped back 10 s between polls
+        assert rings.latest("n", 995.0, 30.0).value == 2
         assert len(rings.ring("n")) == 1
+
+    def test_future_stamp_reads_clock_moved(self):
+        # Known-bad guard: a sample stamped ahead of now must never serve as fresh.
+        rings = Rings()
+        rings.append(ok("n", 1, "probe", 1310.0))
+        v = rings.latest("n", 1000.0, 30.0)
+        assert v.state == NOT_CHECKED and v.why == "clock moved" and v.value is None
 
     def _covered(self, rings, values, times):
         for t, val in zip(times, values):
@@ -847,6 +858,38 @@ class TestSource:
         assert src.held("web.up", "==", 1, 20.0) == NOT_MET
         assert src.held("web.up", "==", 1, 0.0) == NOT_MET
         assert src.held("web.up", "==", 1, 40.0) == NOT_CHECKED  # start 980 predates every sample
+
+    async def test_clock_step_back_never_serves_the_old_value(self, tmp_path, monkeypatch):
+        # M1, the probe_clock scenario: an NTP step / VM resume walks the wall clock back 5 min
+        # while the service goes down. Today the old up=1 series survives and read() answers
+        # ok 1 stamped 230 s in the future.
+        monkeypatch.setattr(shutil, "disk_usage", lambda p: DU(10.0, 4.2, 5.8))
+        yaml_text = f"""version: 1
+app:
+  name: notes
+services:
+  web:
+    platform: {{kind: docker, project: notes, service: web}}
+    health: "http://web:8000/healthz"
+    logs: "file:{(tmp_path / 'web.log').as_posix()}"
+"""
+        profile = profile_from(tmp_path, yaml_text)
+        (tmp_path / "web.log").write_text("", encoding="utf-8")
+        state = {"web_ok": True}
+        clock = FakeClock(1000.0)
+        src = ReadingsSource(profile, {"docker": FakeDriver()},
+                             http_of(integration_router(state, [])), clock=clock)
+        for _ in range(3):
+            await src.poll_once()
+            clock.advance(10.0)
+        clock.now -= 300.0        # the wall clock steps back 5 minutes
+        state["web_ok"] = False   # and the service is now down
+        for _ in range(6):
+            await src.poll_once()
+            clock.advance(10.0)
+        v = src.read("web.up")
+        assert v.value == 0 and v.state == OK, f"read {v.state} {v.value} for a down service"
+        assert v.at <= clock.now, f"a sample stamped {v.at - clock.now:.0f} s in the future"
 
     async def test_run_polls_until_the_stop_event(self, tmp_path, monkeypatch):
         src, driver, _s, _h = make_source(tmp_path, monkeypatch)
