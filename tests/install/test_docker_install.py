@@ -12,10 +12,11 @@ must be caught (the same approach as tests/test_compose_isolation.py, which guar
 6 published ports bind 127.0.0.1.
 7 no sandbox service or path.
 8 `docker compose config` fails naming APP_NETWORK when it is unset, and passes when it is set.
-11 (MED-2) opsnet and dockops are internal and the host holds no address on them (inhibit_ipv4), so no container on
-  them reaches a host process through the bridge's gateway address.
 10 (MED-1) the ops API sets CLOCKBOT_OPS_TRUSTED_ALIAS to an alias it has on opsnet alone, so a request from the app
   network gets /health and alert intake only (clockbot/opsapi/origin.py, tests/install/test_origin.py).
+11 (MED-2) opsnet and dockops are internal and the host holds no address on them (inhibit_ipv4), so no container on
+  them reaches a host process through the bridge's gateway address.
+12 (LOW-1) the install builds the Dockerfile's `product` target, which holds neither sandbox/ nor harness/.
 """
 from __future__ import annotations
 
@@ -75,6 +76,47 @@ def _strings(node):
             yield from _strings(v)
     elif node is not None:
         yield str(node)
+
+
+def dockerfile_stages(text: str) -> list[tuple[str, str, list[str]]]:
+    """(name, base, COPY/ADD sources) for each stage of a Dockerfile, in order."""
+    stages: list[tuple[str, str, list[str]]] = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        m = re.match(r"(?i)FROM\s+(\S+)(?:\s+AS\s+(\S+))?", line)
+        if m:
+            stages.append(((m.group(2) or "").lower(), m.group(1).lower(), []))
+        elif re.match(r"(?i)(COPY|ADD)\s", line) and stages:
+            args = [a for a in line.split()[1:] if not a.startswith("--")]
+            stages[-1][2].extend(a.rstrip("/") for a in args[:-1])
+    return stages
+
+
+def dockerfile_problems(text: str) -> list[str]:
+    out = []
+    stages = dockerfile_stages(text)
+    by_name = {s[0]: s for s in stages if s[0]}
+    if "product" not in by_name:
+        return ["the Dockerfile has no product stage"]
+
+    def lineage(name):            # the stage and every named stage it is built FROM
+        seen = []
+        while name in by_name and name not in seen:
+            seen.append(name)
+            name = by_name[name][1]
+        return seen
+    for name in lineage("product"):
+        bad = [x for x in by_name[name][2] if x.split("/")[0] in ("sandbox", "harness", ".", "*")]
+        if bad:
+            out.append(f"the product image copies {bad} (stage {name})")
+    if "clockbot" not in by_name["product"][2]:
+        out.append("the product stage does not copy clockbot/")
+    last = stages[-1]
+    if last[0] == "product" or "product" not in lineage(last[0])[1:]:
+        out.append("the last stage (what a plain `build: .` gives the sandbox) is not built on product")
+    elif not {"sandbox", "harness"} <= {x.split("/")[0] for x in last[2]}:
+        out.append("the last stage does not add sandbox/ and harness/ (the sandbox's services need them)")
+    return out
 
 
 def inhibits_ipv4(net) -> bool:
@@ -205,6 +247,11 @@ def install_problems(compose) -> list[str]:
         if (services.get(n) or {}).get("env_file"):
             out.append(f"{n} reads an env_file")
 
+    # 12 (LOW-1): the product image, without the sandbox's world and the grader
+    build = (services.get("opsapi") or {}).get("build")
+    if not isinstance(build, dict) or build.get("target") != "product":
+        out.append("opsapi does not build the Dockerfile's product target (the image would carry sandbox/ and harness/)")
+
     # 11 (MED-2): no gateway address of the host on the internal networks
     for net in (OPS, DOCKOPS):
         if not inhibits_ipv4(networks.get(net)):
@@ -264,6 +311,27 @@ def _break(mutate):
     return install_problems(c)
 
 
+def test_the_dockerfile_has_a_product_stage_without_sandbox_and_harness():
+    assert dockerfile_problems((REPO / "Dockerfile").read_text(encoding="utf-8")) == []
+
+
+def test_dockerfile_breaks_are_caught():
+    real = (REPO / "Dockerfile").read_text(encoding="utf-8")
+    head = real.split("FROM product AS sandbox")[0]
+    planted = {
+        "one stage, as before": "FROM python:3.12-slim\nCOPY clockbot ./clockbot\nCOPY sandbox ./sandbox\n"
+                                "COPY harness ./harness\n",
+        "sandbox in product": real.replace("COPY runbooks ./runbooks", "COPY runbooks ./runbooks\nCOPY sandbox ./sandbox", 1),
+        "truth in product": real.replace("COPY runbooks ./runbooks", "COPY runbooks harness/truth.yaml ./", 1),
+        "the whole tree in product": real.replace("COPY clockbot ./clockbot", "COPY . .", 1),
+        "last stage not on product": head + "FROM python:3.12-slim AS sandbox\nCOPY sandbox ./sandbox\nCOPY harness ./harness\n",
+        "product is the last stage": head,
+        "the sandbox stage drops harness": real.replace("COPY harness ./harness\n", ""),
+    }
+    for name, text in planted.items():
+        assert text != real and dockerfile_problems(text), name
+
+
 def test_planted_breaks_are_caught():
     s = lambda c: c["services"]
     planted = {
@@ -314,6 +382,9 @@ def test_planted_breaks_are_caught():
         "agent writable": lambda c: s(c)["agent"].update({"read_only": False}),
         "agent host net": lambda c: s(c)["agent"].update({"network_mode": "host"}),
         "dashboard gets the agent key": lambda c: s(c)["dashboard"]["environment"].update({"AGENT_KEY": "x"}),
+        # 12
+        "the full image": lambda c: s(c)["opsapi"]["build"].pop("target"),
+        "the sandbox target": lambda c: s(c)["opsapi"]["build"].update({"target": "sandbox"}),
         # 11
         "opsnet gives the host a gateway": lambda c: c["networks"]["opsnet"].pop("driver_opts"),
         "dockops gives the host a gateway": lambda c: c["networks"]["dockops"].update(

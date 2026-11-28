@@ -402,6 +402,10 @@ if reach opsapi "http://web:80/"; then pass "control: the ops API reaches nginx 
 out="$(dc exec -T agent python -c 'import os; print(sorted(k for k in os.environ if any(w in k for w in ("TOKEN","PLATFORM","HARNESS","APPROVAL","VERCEL","DOCKER"))))' 2>&1)"
 [ "$out" = "[]" ] && pass "the agent's environment holds no approval, webhook, platform or Docker variable" || fail "the agent's environment holds no token" "$out"
 if dc exec -T agent test -e /etc/clockbot/clockbot.yaml 2>/dev/null; then fail "the setup file is not in the agent"; else pass "the setup file is not in the agent (it reads GET /v1/profile)"; fi
+for s in agent opsapi; do
+  out="$(dc exec -T "$s" sh -c 'for d in /app/sandbox /app/harness; do [ -e "$d" ] && echo "$d"; done; true' 2>&1)"
+  [ -z "$out" ] && pass "the $s image is the product one: no /app/sandbox, no /app/harness" || fail "the $s image holds the sandbox or the grader" "$out"
+done
 
 say "from the app network (inside ${APP_PROJECT}-web-1): /health and alert intake only"
 OPS_APP_IP="$(docker inspect "$(dc ps -q opsapi)" --format "{{(index .NetworkSettings.Networks \"$APP_NETWORK\").IPAddress}}")"

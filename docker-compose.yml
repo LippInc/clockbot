@@ -154,6 +154,8 @@ services:
   # ---- the agent: only on the internal ops network; its one way out is the egress proxy ----
   agent:
     <<: *py
+    image: clockbot-py:product        # the Dockerfile's product target: no sandbox/, no harness/ (the grader's truth)
+    build: {context: ., target: product}
     command: ["python", "-m", "clockbot.agent"]
     environment:
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"

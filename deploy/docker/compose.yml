@@ -75,6 +75,7 @@ services:
     build:
       context: ../..
       dockerfile: Dockerfile
+      target: product      # Clockbot alone: the sandbox's world and the grader (sandbox/, harness/) are not in it
     command: ["python", "-m", "clockbot.opsapi"]
     init: true  # a reaper for grandchildren a killed job leaves behind
     env_file:
