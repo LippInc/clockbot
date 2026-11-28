@@ -23,7 +23,12 @@ from .telemetry import SourceError, Telemetry, rotated_files
 
 
 class Cancelled(Exception):
-    pass
+    """A step stopped because of a kill. `result` (optional, a dict) is what the step had already done when the
+    kill landed (its call answered, its confirm poll was stopped): the job record keeps it."""
+
+    def __init__(self, *args, result: dict | None = None):
+        super().__init__(*args)
+        self.result = result
 
 
 class StepFailed(Exception):
@@ -73,6 +78,8 @@ KILL_WAIT_SLACK_S = 1.0    # the wait after the declared time, before the task i
 KILL_TASK_SLACK_S = 0.5    # how long a task cancel is given to end the step before the kill reads "not confirmed"
 KILLED_NOTE = "started, not finished; it may have taken effect"
 KILL_CONFIRMED, KILL_NOT_CONFIRMED = "killed", "kill sent, not confirmed"
+CANCELLED_AFTER_EFFECT = "cancelled_after_effect"
+STEP_CANCELLED_ITSELF = "step_cancelled_itself"
 
 
 def _clip(node, depth: int = 0):
@@ -124,16 +131,15 @@ class JobRunner:
                 state["pending"].remove(step.name)
                 self.log.append("step_done", job_id=job_id, op=op, step=step.name, detail=out, **late)
             state["status"] = "done"
-        except (Cancelled, asyncio.CancelledError) as exc:
-            state["status"] = "cancelled"
-            ran = state["running_step"]
-            if ran is not None:  # it had started: a kill does not say it never ran
-                # The step's own words win (a driver says what may still happen); a task cancel has none.
-                note = _clip(str(exc)) if isinstance(exc, Cancelled) and str(exc) else KILLED_NOTE
-                killed.append(ran.name)
-                state["pending"].remove(ran.name)
-                state["steps"].append({"step": ran.name, "ok": False, "killed": True, "note": note})
-                self.log.append("step_killed", job_id=job_id, op=op, step=ran.name, detail=note)
+        except asyncio.CancelledError:
+            if token.cancelled:  # a kill asked for it
+                self._killed(state, None, killed)
+            else:                # nobody asked: the step (or something under it) cancelled itself
+                state["status"] = "failed"
+                state["error"] = state["why"] = STEP_CANCELLED_ITSELF
+                self._failed_step(state, None, why=STEP_CANCELLED_ITSELF)
+        except Cancelled as exc:
+            self._killed(state, exc, killed)
         except (StepFailed, SourceError, httpx.HTTPError, OSError) as exc:
             state["status"] = "failed"
             state["error"] = str(exc)
@@ -152,12 +158,35 @@ class JobRunner:
             self.log.append("job_finished", job_id=job_id, op=op, params=params, status=state["status"],
                             cancelled_steps=list(state["pending"]) if state["status"] == "cancelled" else [],
                             killed_steps=killed, error=state.get("error"),
+                            **({"why": state["why"]} if state.get("why") else {}),
                             **({"killed_late": True} if state.get("killed_late") else {}))
             if self.current and self.current["job_id"] == job_id:
                 self.current = None
         return state
 
-    def _failed_step(self, state: dict, exc: BaseException) -> None:
+    def _killed(self, state: dict, exc: Cancelled | None, killed: list[str]) -> None:
+        """A step stopped by a kill. It had started, so it is never "not run". Its own words win (a driver says
+        what may still happen); with a `result` (its call had answered) the step is `cancelled_after_effect` and
+        keeps that result, cut like every other output."""
+        state["status"] = "cancelled"
+        ran = state["running_step"]
+        if ran is None:
+            return
+        text = str(exc) if exc is not None else ""
+        note = _clip(text) if text else KILLED_NOTE
+        result = getattr(exc, "result", None)
+        rec: dict = {"step": ran.name, "ok": False, "killed": True, "note": note}
+        extra: dict = {}
+        if isinstance(result, dict):
+            out = _clip(result)
+            rec = {**out, **rec, "status": CANCELLED_AFTER_EFFECT}
+            extra = {"status": CANCELLED_AFTER_EFFECT, "result": out}
+        killed.append(ran.name)
+        state["pending"].remove(ran.name)
+        state["steps"].append(rec)
+        self.log.append("step_killed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=note, **extra)
+
+    def _failed_step(self, state: dict, exc: BaseException | None, why: str | None = None) -> None:
         """The step that failed keeps what it reported (its `.result`), cut like every other output; the step's own
         word for `step` and `ok` is never taken."""
         ran = state["running_step"]
@@ -166,8 +195,10 @@ class JobRunner:
         result = getattr(exc, "result", None)
         out = _clip(result) if isinstance(result, dict) else {}
         late = self._late(state)
-        state["steps"].append({**out, "step": ran.name, "ok": False, **late})
-        self.log.append("step_failed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=out, **late)
+        more = {"why": why} if why else {}
+        state["steps"].append({**out, "step": ran.name, "ok": False, **more, **late})
+        self.log.append("step_failed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=out,
+                        **more, **late)
 
     @staticmethod
     def _late(state: dict) -> dict:

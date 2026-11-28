@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import hmac
 import json
+import logging
 import os
 import secrets
 import time
@@ -182,6 +183,10 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
                drivers: dict | None = None, readings: Any = None) -> FastAPI:
     s = settings or config.Settings.from_env()
+    # httpx and httpcore log every request's URL (query string included) at INFO: nothing of the kind may reach
+    # a log (contract z27), whatever the root level is.
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     s.data_dir.mkdir(parents=True, exist_ok=True)
     client = http or httpx.AsyncClient()
     tel = Telemetry(s, client, clock)
@@ -571,7 +576,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
 
     def _job_view(state: dict) -> dict:
         return {"status": state["status"], "steps": state["steps"], "pending": state["pending"],
-                "error": state.get("error"), **({"killed_late": True} if state.get("killed_late") else {})}
+                "error": state.get("error"), **({"killed_late": True} if state.get("killed_late") else {}),
+                **({"why": state["why"]} if state.get("why") else {})}
 
     @app.get("/v1/jobs/{job_id}", dependencies=[Depends(agent_key)])
     async def job(job_id: str):
