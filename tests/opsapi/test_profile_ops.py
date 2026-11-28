@@ -178,11 +178,17 @@ class FakeDriver:
         self.ran: list[str] = []
         self.hold: asyncio.Event | None = None
 
-    def resolve(self, service: str):
-        return Target(f"target:{service}")
+    @staticmethod
+    def _id(service):
+        return getattr(service.platform, "deployment", None) or service.platform.service
 
-    def state(self, service: str):
+    def resolve(self, service):
+        """`service` is the profile's Service object (contract section 6); this fake's ids are the docker names."""
+        return Target(f"target:{self._id(service)}")
+
+    def state(self, service):
         r = self.readings.values
+        service = self._id(service)
         return AwDict({k: r[f"{service}.{k}"] for k in ("running", "starts_10m", "oom", "memory_ratio",
                                                          "last_change_at") if f"{service}.{k}" in r})
 
@@ -393,7 +399,7 @@ async def test_fake_driver_records_every_steps_call_and_every_step_that_runs():
     clock = Clock()
     d = FakeDriver(FakeReadings(clock))
     assert d.steps_calls == [] and d.ran == []
-    steps = await d.steps("restart", d.resolve("web"), {"service": "web"})
+    steps = await d.steps("restart", "target:web", {"service": "web"})
     assert [c.verb for c in d.steps_calls] == ["restart"] and service_of(d.steps_calls[0].target) == "web"
     assert d.ran == []  # nothing runs until the job runs the steps
     for st in steps:

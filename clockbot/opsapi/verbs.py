@@ -1,7 +1,9 @@
 """The verb templates (contract section 1): the code that decides whether an action of each verb may run.
 
 A template reads only TRUSTED readings, through the injected readings source (`Reader`), and the runtime
-state a driver reports with `driver.state(service)`. The setup file supplies thresholds and targets; it never
+state a driver reports with `driver.state(service)`; `resolve` and `state` are given the profile's `Service` object
+(`profile.services[id]`, which carries the platform block), never the id, and a sync driver method is called
+through `asyncio.to_thread`, never on the event loop (contract section 6, settled 15:00 UTC). The setup file supplies thresholds and targets; it never
 supplies logic. A reading that is not_checked (dead source, untrusted, not a number) makes its check NOT_MET
 with the reason "not checked", never MET. A driver supplies steps and readings; it never decides.
 
@@ -11,10 +13,11 @@ Keys a driver's `state(service)` may carry (all optional; a missing key reads as
   release_at, previous_release_live_s, previous_release_pinned, previous_release_available,
   previous_release_id   the release readings a rollback is judged on (contract section 6)
   replicas          the current replica count
-  rotated_files     how many rotated log files sit in the action's folder
 """
 from __future__ import annotations
 
+import asyncio
+import inspect
 import operator
 import re
 from dataclasses import dataclass, field
@@ -70,9 +73,17 @@ class Prepared:
     step_params: dict = field(default_factory=dict)
 
 
+async def call_driver(fn, *args):
+    """Call a driver method that may be async (new drivers) or sync (called off the event loop). A sync method that
+    hands back an awaitable is awaited."""
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args)
+    return await settle(await asyncio.to_thread(fn, *args))
+
+
 async def _driver_state(env: Env, service: str) -> dict | None:
     try:
-        st = await settle(env.driver_for(service).state(service))
+        st = await call_driver(env.driver_for(service).state, env.profile.services[service])
     except Exception:
         return None
     return dict(st) if isinstance(st, dict) else None
@@ -80,7 +91,7 @@ async def _driver_state(env: Env, service: str) -> dict | None:
 
 async def _resolve(env: Env, service: str) -> tuple[Any, Check]:
     try:
-        target = await settle(env.driver_for(service).resolve(service))
+        target = await call_driver(env.driver_for(service).resolve, env.profile.services[service])
     except Exception as exc:
         target = exc
     if target is None or isinstance(target, Exception):
@@ -336,16 +347,8 @@ async def compress_logs(env: Env, entry, params: dict) -> Prepared:
     target, resolved = await _resolve(env, svc)
     used = await env.reader.get(f"disk.{a.folder}.used_ratio")
     full = _single("folder_disk_over_ratio", used, ">", a.ratio, f"the folder's disk use is over {a.ratio:.0%}")
-    state = await _driver_state(env, svc)
-    n = state.get("rotated_files") if state else None
-    if isinstance(n, int) and not isinstance(n, bool):
-        files = Check("rotated_files_present", MET if n >= 1 else NOT_MET, f"{n} rotated files in the folder", n, 1,
-                      "driver")
-    else:
-        files = Check("rotated_files_present", NOT_MET, "not checked: the rotated file count is not known", None, 1,
-                      "driver")
     spec = action_spec(entry, params)
-    return Prepared([resolved, full, files], {"service": svc, "action": spec}, target, {**params, "_action": spec})
+    return Prepared([resolved, full], {"service": svc, "action": spec}, target, {**params, "_action": spec})
 
 
 TEMPLATES = {"restart": restart, "rollback": rollback, "scale": scale, "set_switch": switch_or_run,

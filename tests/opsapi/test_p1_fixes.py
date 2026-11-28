@@ -146,7 +146,7 @@ def _slow_db_resolve(rig, entered, gate):
     orig = rig.driver.resolve
 
     def resolve(service):
-        if getattr(service, "platform", None) is not None and service.platform.service == "db" or service == "db":
+        if service.platform.service == "db":
             async def slow():
                 entered.set()
                 await gate.wait()

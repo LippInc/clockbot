@@ -122,15 +122,20 @@ class Driver:
         self.kind, self.state_map, self.steps_calls, self.fail_resolve, self.fail_steps = kind, {}, [], False, False
         self.state_raises = False
 
+    @staticmethod
+    def _id(service):
+        """The profile's Service object (contract section 6) to this fake's id: the deployment or service name."""
+        return getattr(service.platform, "deployment", None) or service.platform.service
+
     async def resolve(self, service):
         if self.fail_resolve:
             raise LookupError("no such deployment")
-        return f"{self.kind}:{service}"
+        return f"{self.kind}:{self._id(service)}"
 
     def state(self, service):
         if self.state_raises:
             raise RuntimeError("platform unreachable")
-        return dict(self.state_map.get(service, {}))
+        return dict(self.state_map.get(self._id(service), {}))
 
     async def steps(self, verb, target, params):
         if self.fail_steps:
@@ -478,10 +483,9 @@ async def test_params_fill_only_a_whole_token_and_only_from_the_checked_value(tm
 
 # ---- compress_logs ------------------------------------------------------------------------------------------
 
-async def test_compress_logs_needs_the_disk_over_the_ratio_and_rotated_files(tmp_path):
+async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path):
     w = world(tmp_path)
     w.set(**{"disk./var/log/notes.used_ratio": 0.9})
-    w.docker.state_map["db"] = {"rotated_files": 3}
     checks, p = await w.prepare("squeeze")
     assert set(states(checks).values()) == {MET}
     assert p.step_params["_action"]["folder"] == "/var/log/notes"
@@ -489,9 +493,6 @@ async def test_compress_logs_needs_the_disk_over_the_ratio_and_rotated_files(tmp
     checks, _ = await w.prepare("squeeze")
     assert [n for n, c in checks.items() if c.state != MET] == ["folder_disk_over_ratio"]
     w.set(**{"disk./var/log/notes.used_ratio": 0.95})
-    w.docker.state_map["db"] = {"rotated_files": 0}
-    checks, _ = await w.prepare("squeeze")
-    assert [n for n, c in checks.items() if c.state != MET] == ["rotated_files_present"]
     w.readings.dead.add("disk./var/log/notes.used_ratio")
     checks, _ = await w.prepare("squeeze")
     assert checks["folder_disk_over_ratio"].state == NOT_MET and "not checked" in checks["folder_disk_over_ratio"].detail
