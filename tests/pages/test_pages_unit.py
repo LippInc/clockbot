@@ -82,10 +82,13 @@ class DripServer:
     timeouts miss and the whole-request deadline must catch."""
 
     def __init__(self, interval_s: float = 2.0, full_after: int = 1,
-                 drip_body: bool = False) -> None:
+                 drip_body: bool = False, drip_head: bool = False,
+                 body_status: int = 200) -> None:
         self._interval = interval_s
         self._full_after = full_after
         self._drip_body = drip_body
+        self._drip_head = drip_head
+        self._body_status = body_status
         self._seen = 0
         self._stop = threading.Event()
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -138,14 +141,23 @@ class DripServer:
             if self._drip_body:
                 # full head, then a 20-byte body one byte per interval: ~40 s of healthy
                 # reads for a request that should have died at its 10 s deadline
-                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+                conn.sendall(f"HTTP/1.1 {self._body_status} X\r\nContent-Length: 20\r\n\r\n".encode())
                 sent = 0
                 while sent < 20 and not self._stop.wait(self._interval):
                     conn.sendall(b".")
                     sent += 1
                 return
+            if self._drip_head:
+                # a VALID head, one byte per interval, never finished: every read succeeds
+                # in time (httpx's read timeout is per read) while the head never completes.
+                # (The old "." bytes were not HTTP at all: h11 refused them at once.)
+                for byte in b"HTTP/1.1 200 OK\r\nX-Pad: " + b"a" * 200:
+                    if self._stop.wait(self._interval):
+                        return
+                    conn.sendall(bytes([byte]))
+                return
             while not self._stop.wait(self._interval):
-                conn.sendall(b".")  # one byte, response head never completes
+                conn.sendall(b".")  # not HTTP: the peer is refused at once
         except OSError:
             pass
         finally:
@@ -153,6 +165,10 @@ class DripServer:
                 conn.close()
             except OSError:
                 pass
+
+    @property
+    def connections(self) -> int:
+        return self._seen
 
     def close(self) -> None:
         self._stop.set()
@@ -408,16 +424,23 @@ async def test_the_webhook_body_carries_the_cleaned_page_and_the_cut_line():
 # ---- the URL rule --------------------------------------------------------------------------
 
 @pytest.mark.parametrize("url", [
-    "http://example.com/t", "http://8.8.8.8/t", "http://169.254.1.1/t",
-    "http://100.64.0.1/t", "http://192.0.2.10/t", "http://[2001:db8::1]/t",
+    "http://example.com/t", "http://8.8.8.8/t", "http://192.0.2.10/t", "http://[2001:db8::1]/t",
     "ftp://127.0.0.1/t",
+    # z30: only the reserved private suffixes, never a look-alike or a bare .lan
+    "http://ntfy.lan/t", "http://ntfy.monitoring/t", "http://evil.internal.example.com/t", "http://a..local/t",
+    "http://internal.example.com/t", "http://localhost.example.com/t",
+    # outside the explicit networks (not is_private): documentation, benchmarking, CGNAT's
+    # neighbours, site-local, a mapped public address, a public 172 neighbour
+    "http://198.18.0.1/t", "http://100.128.0.1/t", "http://100.63.255.255/t",
+    "http://172.32.0.1/t", "http://169.255.0.1/t", "http://[fec0::1]/t",
+    "http://[::ffff:8.8.8.8]/t", "http://[2001:db8::1%25eth0]/t", "http://0.0.0.0/t",
 ])
 async def test_http_is_refused_unless_loopback_private_or_single_label(url):
     client, calls = capture()
     sender = make_sender(sink_cfg("ntfy", url_env="NTFY_URL"), {"NTFY_URL": url}, http=client)
     result = await sender.send(record())
     assert result.status == "failed"
-    assert result.why == "http only to loopback, private or single-label hosts"
+    assert result.why == page_senders.URL_WHY
     assert result.attempts == 0 and calls == []
 
 
@@ -426,6 +449,15 @@ async def test_http_is_refused_unless_loopback_private_or_single_label(url):
     "http://127.0.0.1:8080/t", "http://localhost/t", "http://10.1.2.3/t",
     "http://172.16.0.9/t", "http://172.31.255.254/t", "http://192.168.1.20/t",
     "http://ntfy/t", "http://[::1]/t",
+    # z30: carrier-grade NAT (Tailscale), IPv4 link-local, IPv6 unique-local and link-local
+    # (a zone id is allowed), a mapped private address, and the reserved private suffixes,
+    # any case, with or without the root dot
+    "http://100.64.0.1/t", "http://100.127.255.254/t", "http://169.254.1.1/t",
+    "http://[fd00::1]/t", "http://[fc00::5]/t", "http://[fe80::1]/t", "http://[fe80::1%25eth0]/t",
+    "http://[::ffff:10.0.0.1]/t",
+    "http://ntfy.internal/t", "http://NTFY.Internal./t", "http://ntfy.home.arpa/t",
+    "http://ntfy.local/t", "http://ntfy.monitoring.svc.cluster.local/t",
+    "http://ntfy./t",
 ])
 async def test_https_anywhere_and_http_to_private_hosts_are_allowed(url):
     client, calls = capture()
@@ -499,34 +531,59 @@ async def test_a_5xx_retries_once_then_fails(sleep_recorder):
 
 
 async def test_the_attempt_deadline_stops_a_slow_drip_receiver():
-    """A body that drips one byte every 2 s behind a complete head defeats every httpx
-    phase timeout — each read succeeds fast while the request as a whole crawls for ~40 s
-    (a head-only drip cannot do this: measured 2026-11-28, httpx's read timeout bounds
-    completing the response head even when it is dribbled). The overall deadline (asyncio.timeout around the request) is what
-    ends each attempt: the first attempt dies at its 10 s deadline and the whole send
-    lands under the 25 s total. Whether the retry lands on a fresh connection (sent) or
-    the pool hands back the dripping one (failed, timeout) is transport detail; either
-    way no attempt outlives its deadline. The 30 s guard only keeps a red run (the
-    overall deadline dropped) from hanging the suite."""
-    drip = DripServer(interval_s=2.0, full_after=1, drip_body=True)  # conn 1: full head, body crawls
+    """A response HEAD dribbled one valid byte every 2 s defeats every httpx phase timeout:
+    each read succeeds in time while the head never completes (~400 s of it). The overall
+    deadline (asyncio.timeout around the request) is what ends each attempt: the first
+    dies at its 10 s deadline (no status was ever seen, so a retry is right) and the whole
+    send lands under the 25 s total. The 30 s guard only keeps a red run (the deadline
+    dropped) from hanging the suite."""
+    drip = DripServer(interval_s=2.0, full_after=1, drip_head=True)  # conn 1: head crawls
     try:
         sender = make_sender(sink_cfg("slack", url_env="SLACK_URL"),
                              {"SLACK_URL": f"http://127.0.0.1:{drip.port}/hook"})
         started = time.perf_counter()
         result = await asyncio.wait_for(sender.send(record()), timeout=30.0)
         elapsed = time.perf_counter() - started
-        assert result.attempts == 2
-        assert 10 <= result.took_s <= 25.5  # one 10 s deadline, plus retry and attempt 2
+        assert result.attempts == 2 and result.status == "sent"  # the retry got a fresh peer
+        assert 10 <= result.took_s <= 25.5  # one 10 s deadline, plus the delay and attempt 2
         assert elapsed <= 26
-        if result.status == "failed":
-            assert result.why == "timeout"
+        await sender.aclose()
+    finally:
+        drip.close()
+
+
+async def test_a_2xx_status_is_delivery_even_if_the_body_trickles_and_is_never_retried():
+    """z30/N1: once the status line says 2xx the page is delivered. A sink that answers 200
+    and then trickles its body (one byte per 2 s for ~40 s) gets the page ONCE; the body is
+    drained best-effort for at most a second and the outcome is never revisited."""
+    drip = DripServer(interval_s=2.0, full_after=10**9, drip_body=True)
+    try:
+        sender = make_sender(sink_cfg("slack", url_env="SLACK_URL"),
+                             {"SLACK_URL": f"http://127.0.0.1:{drip.port}/hook"})
+        result = await asyncio.wait_for(sender.send(record()), timeout=30.0)
+        assert result.status == "sent" and result.http_status == 200
+        assert result.attempts == 1 and drip.connections == 1  # the receiver took it once
+        assert result.took_s < 4
+        await sender.aclose()
+    finally:
+        drip.close()
+
+
+async def test_a_5xx_head_with_a_trickling_body_is_still_retried_at_once(sleep_recorder):
+    drip = DripServer(interval_s=2.0, full_after=1, drip_body=True, body_status=503)
+    try:
+        sender = make_sender(sink_cfg("slack", url_env="SLACK_URL"),
+                             {"SLACK_URL": f"http://127.0.0.1:{drip.port}/hook"})
+        result = await asyncio.wait_for(sender.send(record()), timeout=30.0)
+        assert result.status == "sent" and result.attempts == 2  # 503 retried, then 200
+        assert result.took_s < 4 and sleep_recorder == [1.0]
         await sender.aclose()
     finally:
         drip.close()
 
 
 async def test_cancelling_the_send_stops_it_promptly():
-    drip = DripServer(interval_s=2.0, full_after=10**9)  # every attempt drips forever
+    drip = DripServer(interval_s=2.0, full_after=10**9, drip_head=True)  # every attempt crawls
     try:
         sender = make_sender(sink_cfg("slack", url_env="SLACK_URL"),
                              {"SLACK_URL": f"http://127.0.0.1:{drip.port}/hook"})

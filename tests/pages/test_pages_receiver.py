@@ -14,6 +14,7 @@ import time
 import pytest
 
 from clockbot.pages import make_sender
+from clockbot.pages import senders as page_senders
 from tests.pages._receiver import Receiver
 from clockbot.alerts.adapters import generic
 
@@ -132,6 +133,6 @@ async def test_an_http_url_to_a_public_name_never_reaches_the_wire():
         result = await sender.send(record())
         await sender.aclose()
         assert result.status == "failed"
-        assert result.why == "http only to loopback, private or single-label hosts"
+        assert result.why == page_senders.URL_WHY
         assert result.attempts == 0
         assert rx.count() == 0  # refused before any request existed
