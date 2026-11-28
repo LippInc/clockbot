@@ -155,6 +155,32 @@ asyncio.run(main())
 PY
 }
 
+# alert STATUS: the app's alert tool tells the ops API that ServiceDown on web is firing or resolved (Alertmanager v4 body,
+# bearer token read from the ops API container's own environment; posted from inside that container)
+alert() {
+  dc exec -T opsapi python - "$1" <<'PY' 2>&1
+import json, os, sys, urllib.request, urllib.error
+status = sys.argv[1]
+body = {"version": "4", "status": status, "alerts": [{"status": status, "fingerprint": "live0001",
+        "labels": {"alertname": "ServiceDown", "service": "web", "severity": "page"}, "annotations": {},
+        "startsAt": "2026-01-01T00:00:00Z", "endsAt": "0001-01-01T00:00:00Z" if status == "firing" else "2026-01-01T00:05:00Z"}]}
+req = urllib.request.Request("http://localhost:7000/v1/alerts/in/am", data=json.dumps(body).encode(), method="POST",
+                             headers={"Authorization": "Bearer " + os.environ.get("ALERT_WEBHOOK_TOKEN", ""),
+                                      "Content-Type": "application/json"})
+try:
+    r = urllib.request.urlopen(req, timeout=10)
+    print(r.status, r.read().decode()[:200])
+except urllib.error.HTTPError as e:
+    print(e.code, e.read().decode()[:200])
+PY
+}
+
+# break_web: the app's nginx keeps running but its workers stop answering (SIGSTOP), so its health probe fails while the
+# container is still there for the driver to find; a restart is what brings it back
+break_web() {
+  docker compose -p "$APP_PROJECT" exec -T web sh -c 'for p in $(ps -o pid,args | grep "nginx: worker" | grep -v grep | while read a b; do echo $a; done); do kill -STOP $p; done' >/dev/null 2>&1
+}
+
 wait_healthy() {  # wait_healthy SERVICE SECONDS
   local i
   for i in $(seq 1 "$2"); do
@@ -239,6 +265,12 @@ text = text.replace('description: ""', 'description: "a two-service fixture for 
 head, sep, rest = text.partition('  "web":')
 rest = re.sub(r'^    # stateless: true.*$', '    stateless: true', rest, count=1, flags=re.M)
 text = head + sep + rest
+# the app's alert tool posts to the ops API: one Alertmanager source, its secret read from ALERT_WEBHOOK_TOKEN
+text = text.replace('    - {id: "builtin", kind: "builtin", rules: "on"}',
+                    '    - {id: "builtin", kind: "builtin", rules: "on"}
+'
+                    '    - {id: "am", kind: "alertmanager", secret_env: "ALERT_WEBHOOK_TOKEN", service_label: "service"}')
+assert '"am"' in text
 auto = re.sub(r'("restart_web": \{verb: "restart", targets: \["web"\], mode: )"watch"', r'\1"auto"', text)
 assert auto != text and "stateless: true" in rest
 open(sys.argv[2], "w", encoding="utf-8", newline="\n").write(auto)
@@ -296,7 +328,8 @@ if dc exec -T agent test -e /etc/clockbot/clockbot.yaml 2>/dev/null; then fail "
 dc stop agent >/dev/null 2>&1
 
 say "restart through the ops API, restart_web auto"
-docker compose -p "$APP_PROJECT" stop web >/dev/null 2>&1
+out="$(alert firing)"; case "$out" in "200 "*) pass "the alert tool's ServiceDown for web reached the ops API on the app network side (${out%% *})";; *) fail "the alert reached the ops API" "$out";; esac
+break_web
 ready=0
 for i in $(seq 1 40); do
   out="$(call opsapi POST /v1/check/restart_web '{}')"
@@ -304,7 +337,8 @@ for i in $(seq 1 40); do
   sleep 2
 done
 echo "     check: $(echo "$out" | cut -c1-260)"
-[ "$ready" = 1 ] && pass "with nginx down, the check says would_run true" || fail "with nginx down, the check says would_run true" "$out"
+[ "$ready" = 1 ] && pass "with nginx wedged and the alert firing, the check says would_run true" || fail "with nginx wedged and the alert firing, the check says would_run true" "$out"
+reach opsapi "http://web:80/" && fail "nginx is wedged before the restart" "it answered" || pass "nginx is wedged before the restart (no answer on the app network)"
 out="$(call opsapi POST /v1/ops/restart_web '{"incident_id":"inc-live-1","idempotency_key":"live-restart-0001","reason":"live check","wait_s":60}')"
 echo "     run: $(echo "$out" | cut -c1-300)"
 case "$out" in "200 "*'"status":"done"'*) pass "the restart through the ops API ran (status done)";; *) fail "the restart through the ops API ran" "$out";; esac
@@ -315,18 +349,19 @@ say "the same action in watch"
 cat "$WORK/clockbot.watch.yaml" >"$WORK/clockbot.yaml"      # in place: the bind mount follows the file, not a new one
 out="$(call opsapi POST /v1/reload '' APPROVAL_TOKEN)"
 case "$out" in "200 "*) pass "reload took the watch file";; *) fail "reload took the watch file" "$out";; esac
-docker compose -p "$APP_PROJECT" stop web >/dev/null 2>&1
+break_web
 for i in $(seq 1 40); do
   out="$(call opsapi POST /v1/check/restart_web '{}')"
-  case "$out" in *'"state":"met"'*|*'"met":true'*|*'is down'*) break;; esac
+  case "$out" in *'"name":"trigger","state":"met"'*) break;; esac
   sleep 2
 done
 echo "     check: $(echo "$out" | cut -c1-260)"
-case "$out" in *'"would_run":false'*'"mode":"watch"'*|*'"mode":"watch"'*'"would_run":false'*) pass "in watch the check answers would_run false (mode watch), nginx down";; *) fail "in watch the check answers would_run false" "$out";; esac
+case "$out" in *'"name":"trigger","state":"met"'*) pass "nginx is wedged again and the check sees the trigger met";; *) fail "the check sees the trigger met" "$out";; esac
+case "$out" in *'"would_run":false'*'"mode":"watch"'*) pass "in watch the check answers would_run false (mode watch)";; *) fail "in watch the check answers would_run false" "$out";; esac
 out="$(call opsapi POST /v1/ops/restart_web '{"incident_id":"inc-live-2","idempotency_key":"live-restart-0002","reason":"live check"}')"
 case "$out" in "409 "*mode_watch*) pass "in watch the run is refused (mode_watch)";; *) fail "in watch the run is refused" "$out";; esac
-if docker compose -p "$APP_PROJECT" ps web --format '{{.State}}' | grep -q exited; then pass "nginx was not touched in watch (still stopped)"; else fail "nginx was not touched in watch"; fi
-docker compose -p "$APP_PROJECT" start web >/dev/null 2>&1
+if reach opsapi "http://web:80/"; then fail "nginx was not touched in watch" "it answers again"; else pass "nginx was not touched in watch (still wedged)"; fi
+docker compose -p "$APP_PROJECT" restart web >/dev/null 2>&1
 
 say "what is refused"
 out="$(call opsapi POST /v1/ops/restart_cache '{"incident_id":"inc-live-3","idempotency_key":"live-restart-0003"}')"
