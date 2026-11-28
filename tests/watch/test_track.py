@@ -466,9 +466,9 @@ def test_window_start_is_the_latest_holdoff_end():
     f = Feed(started_at=T0 - 100.0)
     steady(f, T0 - 10.0)
     crash(f, T0, T0 - 1.0)  # SD + slow start, armed T0, end T0+120
-    assert f.t.window_start("ServiceDown") == T0  # while active: provisional armed time
-    assert f.t.blocks("ServiceDown", T0 + 125.0) is False
-    assert f.t.window_start("ServiceDown") == T0 + 120.0  # the ended hold-off's end
+    assert f.t.window_start("ServiceDown") == T0 + 120.0  # active: the scheduled end stands in
+    assert f.t.blocks("ServiceDown", T0 + 125.0) is False  # over - and the window must not
+    assert f.t.window_start("ServiceDown") == T0 + 120.0  # fall back to armed T0: held time counts
 
 
 def test_window_start_moves_to_a_later_holdoff():

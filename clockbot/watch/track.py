@@ -1,0 +1,274 @@
+"""The per-service track (map 1.4 and 1.5): hold-off events, hold-offs, and the start count.
+
+One `ServiceTrack` per service, built at Clockbot start and fed at every tick with
+`observe(now, view, jobs)`. It answers the hold-off questions the state tracker asks:
+
+- `blocks(rule, now)`: is a hold-off blocking that rule's line for this service right now?
+  "ServiceDown" (R1 A and B) is blocked by the ServiceDown hold-off and by asleep;
+  "SlowResponses" and "CustomerCheckFailing" (R2, R3) by the Slow/Customer hold-offs and by
+  asleep (D5). Every other rule name reads False - no hold-off exists for it.
+- `window_start(rule)`: the later of the end of the latest hold-off of that rule's family and
+  Clockbot's start - the floor for ServiceDown B's window (H1, read by P5-3b's `down_b`).
+  It answers every rule name (P5-3b asks it for "SlowResponses" too). A hold-off that has not
+  ended yet contributes its scheduled end (`start_s` after it armed); the asleep hold-off has
+  none - its armed time stands in (B is blocked while it is active anyway). The asleep hold-off
+  counts in both families: it blocks R1 as well as R2 and R3.
+- `starts_10m(t)`: the tracker's own count of starts in the 600 s before `t` (contract z15),
+  the second input of CrashLooping's fire and clear.
+
+Events seen per service per tick (TRUSTED readings only): a start (`last_change_at` reads a
+new value; at first sight a value younger than `start_s` also counts), a release
+(`release_at` reads a new value - the first appearance is not a release, P5-blind Q7),
+asleep (`asleep == 1`), and watch-start (Clockbot's first tick, once per Clockbot start).
+
+Hold-offs (map 1.4): the ServiceDown hold-off (armed by start, release, watch-start) ends at
+the first good probe (`up == 1`; a no-health service: `running == 1`, L2) or `start_s` after
+it armed (M2: a release-armed one too). The Slow/Customer start hold-off ends `start_s` after
+it armed. The Slow/Customer release hold-off ends `start_s` after `acting` reads 0 - at once
+if the driver has no acting - capped 600 s after it armed. The Slow/Customer watch-start
+hold-off ends at the first good probe or `start_s`. The asleep hold-off ends when `asleep`
+reads 0, with no cap. `acting` never arms a ServiceDown hold-off (D4) and never stretches a
+start-armed one: only a release-armed Slow/Customer hold-off stretches while `acting` is 1.
+
+Arm limit (H5): a start that no record explains arms at most once per service per 600 s. A
+start inside a Clockbot job on this service always arms (D3), and a release always arms. A
+start on the same tick as a release is the release's business - the release arms; the start
+does not arm a second time. Job-covered and release-tick starts are never counted by the
+tracker (map 1.5).
+
+Tracker count (map 1.5): a new `last_change_at` counts as one start only when the tick before
+read proven down (`up == 0`, no health: `running == 0`), no Clockbot job covers it
+(job start <= value <= job end + 10 s; a running job covers up to now + 10 s), and
+`release_at` did not change. The start's timestamp is the `last_change_at` value. First sight
+never counts (the documented map 1.5 gap), and a blind tick before the change counts nothing:
+both err under, and the driver's own count still catches a crash loop. The count lives in
+memory and starts empty at each Clockbot start.
+
+`jobs` is the ops API's job store (4.7); its read interface is set in the P5-6 brief. This
+module proposes and uses: `jobs.for_service(service, now)` returning records with
+`.started_at` (unix seconds) and `.ended_at` (unix seconds, or None while running). `None`
+means no job store: nothing is job-covered. The constructor signature is this packet's
+proposal; 4.7 pins only the four methods.
+"""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+from clockbot.profile.schema import TRUSTED
+from clockbot.readings.value import OK
+
+DEFAULT_START_S = 120.0  # p5-defaults.json `service_keys.start_s.default` (range 0-600, closed)
+DEFAULT_RELEASE_HOLDOFF_MAX_S = 600.0  # p5-defaults.json `release_holdoff_max_s`, both rules
+ARM_LIMIT_S = 600.0  # H5: an unexplained start arms once per 600 s (contract z15; map 1.3: fixed in code)
+COUNT_WINDOW_S = 600.0  # the tracker's window, the same as starts_10m's (contract z15)
+JOB_TAIL_S = 10.0  # map 1.5: a job covers a start up to job end + 10 s
+PRUNE_S = 3600.0  # an ended hold-off is forgotten after an hour
+STARTS_GRACE_S = 120.0  # kept starts a little past the window: starts_10m(t) may look back
+
+_SD = "servicedown"  # blocks R1 A and B
+_SLOW_START = "slow_start"  # } together they block R2 and R3
+_SLOW_RELEASE = "slow_release"  # }
+_SLOW_WATCH = "slow_watch"  # }
+_ASLEEP = "asleep"  # blocks R1, R2 and R3 lines of this service (D5)
+
+_SD_FAMILY = (_SD,)
+_SLOW_FAMILY = (_SLOW_START, _SLOW_RELEASE, _SLOW_WATCH)
+_R1_R2_R3_FAMILIES = _SD_FAMILY + _SLOW_FAMILY + (_ASLEEP,)
+
+
+def _proven_number(value) -> float | None:
+    """The number of a proven reading: state ok, trust TRUSTED, a finite number. Else None."""
+    if value is None or value.state != OK or value.trust != TRUSTED:
+        return None
+    raw = value.value
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        return None
+    return float(raw)
+
+
+@dataclass
+class _Hold:
+    kind: str
+    armed_at: float
+    end: float | None = None  # frozen once ended (good probe, asleep 0, or expiry); None while open
+    last_acting: float | None = None  # _SLOW_RELEASE only: the latest tick acting read 1
+    cleared_at: float | None = None  # _SLOW_RELEASE: the first acting 0 after the latest 1
+
+
+class ServiceTrack:
+    """Hold-offs and the start count for one service (map 1.4, 1.5)."""
+
+    def __init__(self, service: str, has_health: bool, start_s: float = DEFAULT_START_S,
+                 release_holdoff_max_s: float = DEFAULT_RELEASE_HOLDOFF_MAX_S,
+                 started_at: float | None = None):
+        self.service = service
+        self.has_health = bool(has_health)
+        self.start_s = float(start_s)
+        self.release_holdoff_max_s = float(release_holdoff_max_s)
+        self._started_at = time.time() if started_at is None else float(started_at)
+        self._holds: list[_Hold] = []
+        self._starts: list[float] = []  # the tracker's start timestamps (`last_change_at` values)
+        self._watch_started = False
+        self._prev_down = False  # the tick before read proven down
+        self._prev_change: float | None = None  # the last proven `last_change_at` value
+        self._prev_release: float | None = None  # the last proven `release_at` value
+        self._last_unexplained: float | None = None  # the last unexplained-start arm (H5)
+
+    # -- the tick -----------------------------------------------------------------
+    def observe(self, now: float, view, jobs) -> None:
+        """One poll tick: see the events, arm and end hold-offs, keep the count."""
+        first = not self._watch_started
+        self._watch_started = True
+
+        # Expiry first, so an acting run that starts after a hold-off ended cannot re-open it.
+        for hold in self._holds:
+            if hold.end is None:
+                candidate = self._end_candidate(hold)
+                if candidate is not None and now >= candidate:
+                    hold.end = candidate
+
+        up = _proven_number(view.read(f"{self.service}.up"))
+        running = _proven_number(view.read(f"{self.service}.running"))
+        acting = _proven_number(view.read(f"{self.service}.acting"))
+        asleep = _proven_number(view.read(f"{self.service}.asleep"))
+        change = _proven_number(view.read(f"{self.service}.last_change_at"))
+        release = _proven_number(view.read(f"{self.service}.release_at"))
+
+        # Events (map 1.4).
+        release_changed = (release is not None and self._prev_release is not None
+                           and release != self._prev_release)
+        start_new = (change is not None and self._prev_change is not None
+                     and change != self._prev_change)
+        start_first_young = (change is not None and self._prev_change is None
+                             and now - change < self.start_s)
+        start_event = start_new or start_first_young
+        job_covered = start_event and self._job_covers(jobs, change, now)
+        asleep_on = asleep is not None and asleep == 1.0
+
+        # Arming. watch-start once per Clockbot start; a release always arms (D3); a job start
+        # always arms; an unexplained start once per 600 s (H5). A start on the release tick is
+        # the release's business: the release arms, the start does not arm a second time.
+        if first:
+            self._arm(_SD, now)
+            self._arm(_SLOW_WATCH, now)
+        if release_changed:
+            self._arm(_SD, now)
+            self._arm(_SLOW_RELEASE, now)
+        if start_event and not release_changed:
+            if job_covered or self._last_unexplained is None \
+                    or now - self._last_unexplained >= ARM_LIMIT_S:
+                self._arm(_SD, now)
+                self._arm(_SLOW_START, now)
+                if not job_covered:
+                    self._last_unexplained = now
+
+        # `acting` stretches only a release-armed Slow/Customer hold-off (D4).
+        for hold in self._holds:
+            if hold.kind == _SLOW_RELEASE and self._is_active(hold, now):
+                if acting is not None and acting == 1.0:
+                    hold.last_acting = now
+                    hold.cleared_at = None
+                elif (acting is not None and acting == 0.0
+                        and hold.last_acting is not None and hold.cleared_at is None):
+                    hold.cleared_at = now
+
+        # Ends. A good probe ends the ServiceDown and Slow/Customer watch-start hold-offs armed
+        # at or before this tick - a healthy service is not held (L2), including one armed now.
+        good_probe = (up == 1.0) if self.has_health else (running == 1.0)
+        if good_probe:
+            for hold in self._holds:
+                if hold.kind in (_SD, _SLOW_WATCH) and hold.end is None:
+                    hold.end = now
+        if asleep is not None and asleep == 0.0:
+            for hold in self._holds:
+                if hold.kind == _ASLEEP and hold.end is None:
+                    hold.end = now
+        if asleep_on and not any(h.kind == _ASLEEP and self._is_active(h, now)
+                                 for h in self._holds):
+            self._arm(_ASLEEP, now)
+
+        # The tracker's count (map 1.5). The arm limit does not gate it: every crash start
+        # counts, whether or not its hold-off arms.
+        if start_new and not job_covered and not release_changed and self._prev_down:
+            self._starts.append(change)  # the start's timestamp is the last_change_at value
+
+        # Bookkeeping for the next tick.
+        self._prev_down = (up == 0.0) if self.has_health else (running == 0.0)
+        if change is not None:
+            self._prev_change = change
+        if release is not None:
+            self._prev_release = release
+        self._starts = [s for s in self._starts if s > now - COUNT_WINDOW_S - STARTS_GRACE_S]
+        self._holds = [h for h in self._holds if h.end is None or h.end >= now - PRUNE_S]
+
+    # -- the questions ------------------------------------------------------------
+    def blocks(self, rule: str, now: float) -> bool:
+        """Is a hold-off blocking that rule's line for this service at `now`? (map 1.4)"""
+        if rule == "ServiceDown":
+            kinds, with_asleep = _SD_FAMILY, True
+        elif rule in ("SlowResponses", "CustomerCheckFailing"):
+            kinds, with_asleep = _SLOW_FAMILY, True
+        else:
+            return False  # no hold-off exists for any other rule
+        for hold in self._holds:
+            if hold.kind in kinds or (with_asleep and hold.kind == _ASLEEP):
+                if self._is_active(hold, now):
+                    return True
+        return False
+
+    def window_start(self, rule: str) -> float:
+        """The later of the end of the latest hold-off of the rule's family and Clockbot's
+        start. While a hold-off is active its armed time stands in for its end."""
+        if rule == "ServiceDown":
+            kinds = _SD_FAMILY + (_ASLEEP,)
+        elif rule in ("SlowResponses", "CustomerCheckFailing"):
+            kinds = _SLOW_FAMILY + (_ASLEEP,)
+        else:
+            kinds = ()  # no hold-off exists for any other rule: Clockbot's start
+        latest = self._started_at
+        for hold in self._holds:
+            if hold.kind in kinds:
+                end = hold.end if hold.end is not None else self._end_candidate(hold)
+                if end is None:  # open-ended (asleep) and not ended yet: the armed time
+                    end = hold.armed_at
+                latest = max(latest, end)
+        return latest
+
+    def starts_10m(self, now: float) -> int:
+        """The tracker's own count of starts in the 600 s before `now` (contract z15)."""
+        return sum(1 for s in self._starts if now - COUNT_WINDOW_S < s <= now)
+
+    # -- internals ----------------------------------------------------------------
+    def _arm(self, kind: str, now: float) -> None:
+        self._holds.append(_Hold(kind=kind, armed_at=now))
+
+    def _end_candidate(self, hold: _Hold) -> float | None:
+        """When this hold-off ends, as far as is known now. None: no end known (asleep)."""
+        if hold.kind == _ASLEEP:
+            return None  # no cap
+        if hold.kind == _SLOW_RELEASE:
+            cap = hold.armed_at + self.release_holdoff_max_s
+            if hold.last_acting is not None and hold.cleared_at is None:
+                return cap  # acting has run and has not read 0 yet: the cap is the only end
+            cleared = hold.cleared_at if hold.cleared_at is not None else hold.armed_at
+            return min(cleared + self.start_s, cap)
+        return hold.armed_at + self.start_s  # _SD, _SLOW_START, _SLOW_WATCH
+
+    def _is_active(self, hold: _Hold, now: float) -> bool:
+        if hold.end is not None:
+            return now < hold.end
+        candidate = self._end_candidate(hold)
+        return candidate is None or now < candidate
+
+    def _job_covers(self, jobs, change_at: float | None, now: float) -> bool:
+        """Does a Clockbot job on this service cover the start (map 1.5: job start <= the new
+        value <= job end + 10 s; a running job covers up to now + 10 s)?"""
+        if jobs is None or change_at is None:
+            return False
+        for job in jobs.for_service(self.service, now):
+            ended = job.ended_at if job.ended_at is not None else now
+            if job.started_at <= change_at <= ended + JOB_TAIL_S:
+                return True
+        return False
