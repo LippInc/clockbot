@@ -93,7 +93,7 @@ button:disabled { cursor: default; opacity: 0.55; }
 }
 .btn:hover:not(:disabled) { border-color: var(--blue-soft); background: rgba(154, 174, 255, 0.12); }
 .btn.small { padding: 4px 10px; font-size: 12px; }
-.btn.ghost { background: transparent; }
+.btn.quiet { background: transparent; }
 .btn.approve { background: var(--green); border-color: var(--green); color: #03140b; }
 .btn.approve:hover:not(:disabled) { background: #8af0bb; border-color: #8af0bb; }
 .btn.deny:hover:not(:disabled) { border-color: var(--red); background: rgba(255, 77, 94, 0.1); }

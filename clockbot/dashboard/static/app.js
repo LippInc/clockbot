@@ -913,7 +913,7 @@
     }
     kids.push(rail(r, d));
     kids.push(h("p", { class: "ro-line dim", text: lines.join(" ") }));
-    if (S.pinned) kids.push(h("p", { class: "ro-line" }, h("button", { type: "button", class: "btn ghost small", onclick: backToLive, text: "Back to live" })));
+    if (S.pinned) kids.push(h("p", { class: "ro-line" }, h("button", { type: "button", class: "btn quiet small", onclick: backToLive, text: "Back to live" })));
     box.replaceChildren(...kids);
   }
   // Where the incident is, in five stages, each with the time it was reached (from the audit log).
@@ -1334,7 +1334,7 @@
       const think = thinking(d);
       if (think) kids.push(think);
     }
-    if (S.pinned) kids.push(h("p", { class: "pinned" }, "You are looking at a past incident. ", h("button", { type: "button", class: "btn ghost small", onclick: backToLive, text: "Back to live" })));
+    if (S.pinned) kids.push(h("p", { class: "pinned" }, "You are looking at a past incident. ", h("button", { type: "button", class: "btn quiet small", onclick: backToLive, text: "Back to live" })));
     head.replaceChildren(...kids);
     renderStale();
   }
