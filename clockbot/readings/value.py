@@ -1,0 +1,52 @@
+"""The reading value (contract section 5): what `read(name)` answers for one named reading.
+
+`value` is a number for every TRUSTED reading and text for UNTRUSTED ones. A source that is dead,
+slow, stale or ambiguous answers `not_checked`: `value` is None and `why` names the short reason
+for the log. Trust is fixed by the source kind, never by the content.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from clockbot.profile.schema import TRUSTED, UNTRUSTED
+
+OK = "ok"
+NOT_CHECKED = "not_checked"
+
+# Trust by source kind (contract section 5). An unknown source kind reads UNTRUSTED: a source
+# the contract never named has no earned trust, whichever state it answers in.
+TRUST_BY_SOURCE: dict[str, str] = {
+    "probe": TRUSTED,
+    "runtime": TRUSTED,
+    "host": TRUSTED,
+    "promql": TRUSTED,
+    "log_count": TRUSTED,
+    "log_text": UNTRUSTED,
+    "http_body": UNTRUSTED,
+}
+
+
+@dataclass(frozen=True)
+class Value:
+    """One reading's answer. The first five fields are the contract's shape; `name` and `why` ride
+    along for logs and reports (both factories always fill them)."""
+
+    value: float | int | str | list[str] | None
+    state: str  # OK | NOT_CHECKED
+    source: str  # probe | runtime | host | promql | log_count | log_text | http_body
+    at: float  # unix seconds of the read
+    trust: str  # TRUSTED | UNTRUSTED
+    name: str = ""
+    why: str | None = None  # set when not_checked: the short reason for the log
+
+
+def ok(name: str, value, source: str, now: float, trust: str | None = None) -> Value:
+    """A checked answer; trust comes from the source kind unless it is given."""
+    return Value(value=value, state=OK, source=source, at=now, name=name,
+                 trust=trust if trust is not None else TRUST_BY_SOURCE.get(source, UNTRUSTED))
+
+
+def not_checked(name: str, source: str, why: str, now: float) -> Value:
+    """The source could not be asked, or its answer means nothing: no number, ever."""
+    return Value(value=None, state=NOT_CHECKED, source=source, at=now, name=name,
+                 trust=TRUST_BY_SOURCE.get(source, UNTRUSTED), why=why)
