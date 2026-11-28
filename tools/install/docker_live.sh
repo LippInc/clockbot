@@ -328,7 +328,7 @@ if dc exec -T agent test -e /etc/clockbot/clockbot.yaml 2>/dev/null; then fail "
 dc stop agent >/dev/null 2>&1
 
 say "restart through the ops API, restart_web auto"
-out="$(alert firing)"; case "$out" in "200 "*) pass "the alert tool's ServiceDown for web reached the ops API on the app network side (${out%% *})";; *) fail "the alert reached the ops API" "$out";; esac
+out="$(alert firing)"; case "$out" in "200 "*) pass "the ops API took a ServiceDown alert for web from its Alertmanager source (${out%% *})";; *) fail "the ops API took the alert" "$out";; esac
 break_web
 ready=0
 for i in $(seq 1 40); do
