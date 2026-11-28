@@ -891,6 +891,34 @@ services:
         assert v.value == 0 and v.state == OK, f"read {v.state} {v.value} for a down service"
         assert v.at <= clock.now, f"a sample stamped {v.at - clock.now:.0f} s in the future"
 
+    async def test_held_window_of_1800_s_can_read_met(self, tmp_path, monkeypatch):
+        # Known-bad guard: a profile whose longest `for_s` is 1800 s needs a ring that keeps
+        # that window plus two poll periods; the 15-minute default loses the window's start and
+        # held reads not_checked forever.
+        yaml_text = f"""version: 1
+app:
+  name: notes
+services:
+  web:
+    platform: {{kind: docker, project: notes, service: web}}
+    health: "http://web:8000/healthz"
+    logs: "file:{(tmp_path / 'web.log').as_posix()}"
+impact:
+  - reading: "web.up"
+    op: "=="
+    value: 1
+    for_s: 1800
+"""
+        profile = profile_from(tmp_path, yaml_text)
+        (tmp_path / "web.log").write_text("", encoding="utf-8")
+        src = ReadingsSource(profile, {"docker": FakeDriver()},
+                             http_of(integration_router({"web_ok": True}, [])),
+                             clock=FakeClock(1000.0))
+        for _ in range(183):  # 183 polls, 10 s apart: just over the 1800 s window
+            await src.poll_once()
+            src.clock.advance(10.0)
+        assert src.held("web.up", "==", 1, 1800.0) == MET
+
     async def test_run_polls_until_the_stop_event(self, tmp_path, monkeypatch):
         src, driver, _s, _h = make_source(tmp_path, monkeypatch)
         src.poll_s = 0.02

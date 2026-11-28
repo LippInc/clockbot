@@ -19,11 +19,21 @@ from .host import declared_disk_paths, disk_reading
 from .logs import LOG_WINDOW_S, FileLogTail, log_count_value, log_text_value
 from .promql import PromqlQueries
 from .probe import probe_body, probe_health, probe_reading
-from .ring import POLL_S, Rings
+from .ring import POLL_S, RING_KEEP_S, Rings
 from .runtime import runtime_readings
 from .value import Value, not_checked
 
 READ_MAX_AGE_S = 30.0
+
+
+def _ring_keep_s(profile, poll_s: float) -> float:
+    """The ring keeps at least 15 minutes, or the profile's longest `for_s` (over `impact` and
+    every action's `when`) plus two poll periods — a `held` window must stay provable."""
+    conds = list(getattr(profile, "impact", None) or [])
+    for action in (getattr(profile, "actions", None) or {}).values():
+        conds.extend(getattr(action, "when", None) or [])
+    largest = max((c.for_s for c in conds), default=0)
+    return max(RING_KEEP_S, largest + 2 * poll_s)
 
 
 class ReadingsSource:
@@ -33,7 +43,7 @@ class ReadingsSource:
         self.http = http
         self.clock = clock
         self.poll_s = poll_s
-        self.rings = Rings()
+        self.rings = Rings(keep_s=_ring_keep_s(profile, poll_s))
         self.promql = PromqlQueries(profile, http)
         self.disk_paths = declared_disk_paths(profile)
         self.log_tail = log_tail if log_tail is not None else FileLogTail.from_profile(profile, clock=clock)
