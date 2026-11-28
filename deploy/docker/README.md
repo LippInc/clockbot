@@ -2,7 +2,7 @@
 
 From an app that is already running under Docker Compose to Clockbot watching it. Run everything from the Clockbot
 folder; `compose.yml` here is the only file you start. Python 3.12 with `pip install -r requirements.txt` is needed for
-`init` and `check` (they read your app and your file); the containers bring their own.
+`init` and `check` (they read your app and your file); the containers bring their own. Docker Compose 2.24 or newer.
 
 ## 1. Draft the setup file
 
@@ -29,8 +29,9 @@ what it needs.
 python tools/setup.py deploy/docker/.env      # random keys; existing values are kept
 ```
 
-Add `ANTHROPIC_API_KEY=...` to that file to let the agent use the model (the agent is the only service that gets it;
-without it Clockbot runs on rules, at no cost). Anything else your setup file names (a page's `url_env`, an alert
+To let the agent use the model, put your key on the `ANTHROPIC_API_KEY=` line of that file and change
+`CLOCKBOT_MODE=RULES` to `CLOCKBOT_MODE=LIVE` (the agent is the only service that gets the key; without it Clockbot
+runs on rules, at no cost). Anything else your setup file names (a page's `url_env`, an alert
 source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`) goes in `deploy/docker/ops.env`, one
 `NAME=value` per line: it reaches the ops API only.
 
