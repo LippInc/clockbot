@@ -16,8 +16,6 @@ def value_problem(name: str, spec: Param, value: object, show_value: bool = Fals
     only when the caller says so (the loader does, for a value the owner wrote)."""
     if not isinstance(value, str):
         return f"param `{name}` must be a string"
-    if any(ord(ch) < 32 and ch != "\t" for ch in value):
-        return f"param `{name}` holds a control character (NUL or another C0 character; only tab is allowed)"
     what = f"param `{name}` {echo(value)}" if show_value else f"param `{name}`"
     if spec.enum is not None:
         if value in spec.enum:
@@ -61,4 +59,9 @@ def check_request(action: Action, params: dict) -> list[str]:
             names = ", ".join(f"`{n}`" for n in action.params)
             combos = " | ".join(", ".join(f"{k}={v}" for k, v in entry.items()) for entry in action.params_one_of)
             reasons.append(f"the params {names} are not one of the allowed combinations (allowed: {combos})")
+    for name, value in params.items():  # a control character is refused whatever the param's own rule says
+        if (name in allowed and isinstance(value, str) and any(ord(ch) < 32 and ch != "\t" for ch in value)
+                and not any(f"`{name}`" in r for r in reasons)):
+            reasons.append(f"param `{name}` holds a control character (NUL or another C0 character; only tab is "
+                           "allowed)")
     return reasons

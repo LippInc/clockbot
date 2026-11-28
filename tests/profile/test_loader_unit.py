@@ -1294,7 +1294,18 @@ def test_prometheus_is_a_top_level_key_and_the_sample_declares_it():
 def test_check_request_refuses_a_control_character_except_tab_naming_the_param(acts):
     for bad in ("a\u0000b", "a\u0001", "\u001f", "x\u001b[0m"):
         r = cr(acts, "free", {"flag": "a", "n": bad})
-        assert any("`n`" in x and "control character" in x for x in r), (bad, r)
+        assert any("`n`" in x for x in r), (bad, r)  # this param's own regex also refuses it; P10 (opsapi) has a regex that lets it pass
         assert not any(bad in x for x in r), "a reason never repeats the request's value"
-    tab = cr(acts, "free", {"flag": "b", "n": "a	b"})  # this param's regex refuses a tab; the control rule does not
+    tab = cr(acts, "free", {"flag": "b", "n": "a\tb"})  # this param's regex refuses a tab; the control rule does not
     assert all("control character" not in x for x in tab)
+
+
+def test_check_request_control_character_rule_holds_where_the_params_own_regex_lets_it_through(tmp_path):
+    from clockbot.profile import check_request
+    text = plus(flag_action(name="anyval", body='{a: "{n}"}', params='{n: {regex: "^.{1,5}$", max_len: 5}}'))
+    a = load(write(tmp_path, text)).actions["anyval"]
+    assert check_request(a, {"n": "abc"}) == [] and check_request(a, {"n": "a\tb"}) == []
+    for bad in ("a\u0000b", "\u0001", "x\u001fy"):
+        r = check_request(a, {"n": bad})
+        assert len(r) == 1 and "`n`" in r[0] and "control character" in r[0], (bad, r)
+        assert bad not in r[0]
