@@ -13,8 +13,8 @@ from clockbot.profile.schema import TRUSTED, UNTRUSTED
 OK = "ok"
 NOT_CHECKED = "not_checked"
 
-# Trust by source kind (contract section 5). An unknown source kind reads TRUSTED, which only
-# matters once a value exists: a not_checked value carries no number either way.
+# Trust by source kind (contract section 5). An unknown source kind reads UNTRUSTED: a source
+# the contract never named has no earned trust, whichever state it answers in.
 TRUST_BY_SOURCE: dict[str, str] = {
     "probe": TRUSTED,
     "runtime": TRUSTED,
@@ -43,10 +43,10 @@ class Value:
 def ok(name: str, value, source: str, now: float, trust: str | None = None) -> Value:
     """A checked answer; trust comes from the source kind unless it is given."""
     return Value(value=value, state=OK, source=source, at=now, name=name,
-                 trust=trust if trust is not None else TRUST_BY_SOURCE.get(source, TRUSTED))
+                 trust=trust if trust is not None else TRUST_BY_SOURCE.get(source, UNTRUSTED))
 
 
 def not_checked(name: str, source: str, why: str, now: float) -> Value:
     """The source could not be asked, or its answer means nothing: no number, ever."""
     return Value(value=None, state=NOT_CHECKED, source=source, at=now, name=name,
-                 trust=TRUST_BY_SOURCE.get(source, TRUSTED), why=why)
+                 trust=TRUST_BY_SOURCE.get(source, UNTRUSTED), why=why)

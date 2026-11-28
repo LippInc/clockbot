@@ -726,6 +726,11 @@ class TestValue:
         nc = not_checked("n", "log_text", "bad regex", 1000.0)
         assert nc.trust == "UNTRUSTED"
 
+    def test_unknown_source_kind_is_untrusted(self):
+        # fix 12: a source the contract never named has no earned trust, in either state.
+        assert ok("x", 1, "mystery", 1000.0).trust == "UNTRUSTED"
+        assert not_checked("x", "mystery", "why not", 1000.0).trust == "UNTRUSTED"
+
     def test_value_is_frozen(self):
         v = ok("n", 1, "probe", 1000.0)
         with pytest.raises(FrozenInstanceError):
