@@ -774,7 +774,7 @@ class Manager:
                              result=rep.BASIS_KEPT, why=why)
             prop, kept = held, "Your answer did not propose that fix again, so it went on as you first proposed it. "
         signals: list[str] = []
-        mirror = False  # set when the only reason to ask again is the hand-over's stale customer reading
+        mirror = False  # set when the hand-over's stale customer reading is among the reasons to ask again
         if prop.flagged:
             signals.append(f"instruction-like untrusted text on the decision path ({', '.join(prop.flagged)})")
         model_reading = f"the model ({run.model}) reads it as: {prop.reason}"
