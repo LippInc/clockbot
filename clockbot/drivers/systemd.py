@@ -211,10 +211,10 @@ class SystemdDriver:
     def _starts(self, unit: str, restarts: int | None, last: float | None, limit_hit: bool) -> int | None:
         """Restarts the platform made after an exit in the last 10 minutes (NRestarts rising), or None when that is not
         known (never a guess). A start Clockbot or an operator made (`systemctl restart`, a deploy) never counts: systemd
-        does not raise NRestarts for it (VERIFIED on systemd 259: restart leaves it at 0, a killed process with
-        Restart=always raises it).
+        does not raise NRestarts for it (VERIFIED on systemd 259: a restart by hand leaves it at 0 or resets it to 0,
+        a killed process with Restart=always raises it).
 
-        NRestarts goes back to 0 when the unit is stopped (also stop + reset-failed, and remove + add). So a reading
+        NRestarts goes back to 0 when the unit is stopped or restarted by hand (also stop + reset-failed, and remove + add). So a reading
         lower than the one before means the counter was reset in between: every restart it now shows is new, whatever the
         old value was (a new release that crash-loops into its start limit between two readings is counted, not hidden
         behind the old unit's bigger number).

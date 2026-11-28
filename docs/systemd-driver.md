@@ -33,7 +33,7 @@ supply readings and steps; the verb templates, modes and budgets stay in the ops
 
 - `starts_10m` is the number of restarts the platform made after an exit in the last 10 minutes (NRestarts rising). A
   start by hand, a `systemctl restart` or a deploy never counts (systemd does not raise NRestarts for them). When the
-  counter goes down between two readings (`systemctl stop`, remove and add) it was reset: every restart it shows then is
+  counter goes down between two readings (`systemctl stop`, a restart by hand, remove and add) it was reset: every restart it shows then is
   new. The driver makes the count from what it has watched. A unit seen for the first time that has restarted
   before (NRestarts above 0, or it hit its start limit) and started inside the last 10 minutes has no known count: the
   reading is left out (not_checked) until the driver has watched it for 10 minutes or its last start is older than that.
