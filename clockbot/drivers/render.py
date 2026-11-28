@@ -27,7 +27,7 @@ from typing import Any
 
 import httpx
 
-from clockbot.opsapi.jobs import CancelToken
+from clockbot.opsapi.jobs import Cancelled, CancelToken
 
 from .base import Check, DriverError, DriverRefused, DriverStep, SystemClock
 
@@ -197,12 +197,17 @@ class RenderDriver:
             room = self._left(budget)
             if room is not None and room <= 0:
                 raise DriverError(f"{what}: the {budget[1]} s limit of this step ran out")
+            # a request never outlives the step: the smaller of one request's bound and the time left
+            bound = HTTP_TIMEOUT_S if room is None else min(HTTP_TIMEOUT_S, room)
             try:
-                async with asyncio.timeout(HTTP_TIMEOUT_S):
+                async with asyncio.timeout(bound):
                     resp = await self._http.request(method, BASE_URL + path, params=params, json=body,
                                                     headers=headers)
             except TimeoutError:
-                raise DriverError(f"{what} timed out after {HTTP_TIMEOUT_S:g} s") from None
+                if token is not None and token.cancelled:
+                    raise Cancelled() from None      # a kill landed during the request: the job was cancelled
+                acted = "; Render may have acted on it, so check the service" if method == "POST" else ""
+                raise DriverError(f"{what} timed out after {bound:g} s{acted}") from None
             except httpx.HTTPError as exc:
                 raise DriverError(f"{what} failed: {type(exc).__name__}") from None
             code = resp.status_code
@@ -630,7 +635,10 @@ class RenderDriver:
 
         async def wait_live(token: CancelToken) -> dict:
             budget = self._budget(ROLLBACK_WAIT_S)
-            new_id = ctx["new_id"]
+            new_id = ctx.get("new_id")
+            if not new_id:
+                raise DriverError(f"there is no rollback deploy of {sid} to wait for: the request step did not "
+                                  f"run or Render named none")
             path = f"/services/{sid}/deploys/{new_id}"
             polls = 0
             while True:
@@ -652,6 +660,11 @@ class RenderDriver:
 
     # ---- check -----------------------------------------------------------------------------------
 
+    @classmethod
+    def _wide_key_detail(cls, verb: Any) -> str:
+        """The one line the owner may accept: the per-workspace key fact, the way out, and the least grant."""
+        return f"{FORBIDDEN_CALL_DETAIL} {cls._grant_detail(verb)}"
+
     @staticmethod
     def _grant_detail(verb: Any) -> str:
         read = "read on every declared service: Services Read, Deploys Read, Monitoring Read (events, metrics)"
@@ -663,8 +676,8 @@ class RenderDriver:
         else:
             write = ("rollback: Deploys Run (Trigger rollbacks); restart: the API keys page names no permission "
                      "for it (undocumented)")
-        return (f"least grant: {read}; write only on the services an action acts on, {write}. "
-                f"No read-only probe shows which grants this key holds")
+        return (f"Least grant for this action: {read}; write only on the services an action acts on, {write}. "
+                f"No read-only probe shows which grants this key holds.")
 
     async def check(self, action: Any, services: dict) -> list[Check]:
         """Read-only proof for the Render services an action targets: it resolves, the key reads its deploys,
@@ -704,11 +717,9 @@ class RenderDriver:
             else:
                 checks.append(Check(f"render.{who}.reads_deploys", "not_checked",
                                     "not read: the service did not resolve", source="render"))
-            checks.append(Check(f"render.{who}.least_grant", "not_checked", self._grant_detail(verb),
-                                source="render docs: api-keys"))
             # Docs (https://render.com/docs/api-keys.md): a key is limited to one workspace and given
             # permissions per resource type; no per-service limit exists. So the forbidden call (touching
             # another service) cannot be refused by the platform: never a fake pass.
-            checks.append(Check(f"render.{who}.forbidden_call_refused", "not_met", FORBIDDEN_CALL_DETAIL,
+            checks.append(Check(f"render.{who}.forbidden_call_refused", "not_met", self._wide_key_detail(verb),
                                 source="render docs: api-keys"))
         return checks

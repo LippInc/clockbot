@@ -56,6 +56,23 @@ def read_key(path: str) -> str:
     raise SystemExit("RENDER_API_KEY not found in the env file")
 
 
+def found_by_name(before: list[dict], current: list[dict]) -> str | None:
+    """The id of the one service named NAME that was not in the list before the run, or None when there is none.
+    The id comes from the platform's answer, so it must look like a service id before it can reach a DELETE path;
+    a wrong shape, or two candidates, stops the cleanup (the service must then be removed by hand)."""
+    known = {s["id"] for s in before}
+    mine = [s for s in current if s.get("name") == NAME and s.get("id") not in known]
+    if not mine:
+        return None
+    if len(mine) > 1:
+        raise RuntimeError(f"{len(mine)} services named {NAME} appeared; none was deleted, remove them by hand")
+    sid = mine[0].get("id")
+    if not (isinstance(sid, str) and SRV.match(sid)):
+        raise RuntimeError(f"the service found by name has an id that does not look like a Render id; "
+                           f"nothing was deleted, remove it by hand")
+    return sid
+
+
 def retry_wait(r: httpx.Response) -> float:
     """Seconds to wait after a 429 or 5xx: Retry-After as a number or an HTTP date, else Ratelimit-Reset, else 2."""
     for name in ("retry-after", "ratelimit-reset"):
@@ -288,11 +305,12 @@ async def main(env_path: str) -> int:
             # a 2xx create whose answer we could not read: the only service we may remove is the one named NAME
             # that was not in the list before we started
             try:
-                known = {s["id"] for s in before}
-                mine = [s for s in await raw.services() if s["name"] == NAME and s["id"] not in known]
-                if len(mine) == 1:
-                    created = mine[0]["id"]
+                created = found_by_name(before, await raw.services())
+                if created:
                     say(f"found the service this script created by its name: {created}")
+            except RuntimeError as exc:
+                say(f"CLEANUP STOPPED: {exc}")
+                raise
             except Exception as exc:
                 say(f"could not look the created service up: {type(exc).__name__}: it must be removed by hand")
         if created:

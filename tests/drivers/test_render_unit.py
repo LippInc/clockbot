@@ -782,7 +782,7 @@ async def test_check_proves_resolve_and_deploys_and_reports_the_forbidden_call_a
     assert by["resolves"].state == "met" and by["reads_deploys"].state == "met"
     forbidden = by["forbidden_call_refused"]
     assert forbidden.state == "not_met"
-    assert forbidden.detail == FORBIDDEN_CALL_DETAIL
+    assert forbidden.detail.startswith(FORBIDDEN_CALL_DETAIL)
     assert not all_met(checks)           # a platform that cannot refuse the forbidden call never reads as ready
     assert all(m == "GET" for m, _, _ in fake.calls)    # read-only probes only
 
@@ -941,21 +941,135 @@ async def test_a_post_answered_5xx_is_never_retried_but_a_429_is():
     assert fake.paths("POST").count(f"/services/{SID}/rollback") == 3
 
 
-async def test_check_names_the_least_grant_per_verb_and_the_way_out():
+async def test_check_names_the_least_grant_in_the_wide_key_line_and_has_no_row_of_its_own():
     fake = FakeRender()
     for verb, needs, absent in (("rollback", "Deploys Run", None), ("restart", "undocumented", "Deploys Run")):
         action, services = profile_bits(verb=verb)
         checks = await fake.driver().check(action, services)
         by = {c.name.rsplit(".", 1)[1]: c for c in checks}
-        grant = by["least_grant"]
-        assert grant.state == "not_checked"
-        assert "Services Read" in grant.detail and "Monitoring Read" in grant.detail and needs in grant.detail
-        if absent:
-            assert absent not in grant.detail
+        assert "least_grant" not in by
         wide = by["forbidden_call_refused"]
         assert wide.state == "not_met"
         assert wide.detail.startswith("Render keys reach every service in this workspace; no narrower key exists")
         assert "accept_wide_key: true" in wide.detail and "scoped key" in wide.detail
+        assert "Services Read" in wide.detail and "Monitoring Read" in wide.detail and needs in wide.detail
+        if absent:
+            assert absent not in wide.detail.split("Least grant", 1)[1]
+
+
+async def test_check_with_the_wide_key_accepted_leaves_every_row_met_or_accepted():
+    """The setup check, not the driver, turns the wide-key row into `accepted` (contract 6, 15:00). Simulate that
+    one mapping and require that nothing else in check() blocks: no not_checked row, no other not_met row."""
+    fake = FakeRender()
+    action, services = profile_bits(verb="rollback")
+    checks = await fake.driver().check(action, services)
+    blocking = [c.name for c in checks if c.state != "met"]
+    assert blocking == [f"render.web.forbidden_call_refused"]          # without accept_wide_key: only this row
+    accepted = [("accepted" if c.name.endswith("forbidden_call_refused") else c.state) for c in checks]
+    assert set(accepted) <= {"met", "accepted"}
+
+
+# ---- fix round 2: request timeout inside the step limit, kill vs timeout, guards ----------------------------
+
+def recording_timeout(monkeypatch, fake, log):
+    """Wrap asyncio.timeout as the driver sees it, noting each request's timeout and the clock when it started."""
+    import clockbot.drivers.render as mod
+
+    class Shim:
+        @staticmethod
+        def timeout(delay):
+            log.append((delay, fake.clock.now()))
+            return asyncio.timeout(delay)
+
+    monkeypatch.setattr(mod, "asyncio", Shim)
+
+
+async def test_each_request_gets_the_smaller_of_15_s_and_the_time_left_in_the_step(monkeypatch):
+    fake = FakeRender()
+    drv = await resolved(fake)
+    steps = drv.steps("restart", SID, {})
+    tok = CancelToken()
+    await steps[0].fn(tok)
+    log: list = []
+    recording_timeout(monkeypatch, fake, log)
+    start = fake.clock.now()
+    orig = fake.handler
+
+    def handler(request):
+        fake.clock._now += log[-1][0]          # a slow server that uses its whole timeout on every request
+        return orig(request)
+
+    drv._http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    with pytest.raises(DriverError):
+        await steps[1].fn(tok)
+    assert fake.clock.now() - start <= 180 + 1e-6                  # never past limit_s by a request
+    assert log and all(d <= 15 for d, _ in log)
+    assert all(d <= (start + 180) - at + 1e-6 for d, at in log)    # each timeout fits in the time left
+    assert min(d for d, _ in log) < 15                             # and it really was cut near the end
+
+
+async def test_a_kill_during_a_request_that_then_times_out_is_cancelled_not_failed(monkeypatch):
+    import clockbot.drivers.render as mod
+    monkeypatch.setattr(mod, "HTTP_TIMEOUT_S", 0.2)
+    tok = CancelToken()
+
+    async def slow(request):
+        tok.cancel()                      # the kill lands while the request is on the wire
+        await asyncio.sleep(5)
+        return httpx.Response(200, json={})
+
+    drv = RenderDriver(api_key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(slow)), clock=FakeClock())
+    with pytest.raises(Cancelled):
+        await drv._call("GET", f"/services/{SID}", token=tok)
+
+
+async def test_a_post_that_times_out_says_render_may_have_acted(monkeypatch):
+    import clockbot.drivers.render as mod
+    monkeypatch.setattr(mod, "HTTP_TIMEOUT_S", 0.2)
+
+    async def slow(request):
+        await asyncio.sleep(5)
+        return httpx.Response(200)
+
+    drv = RenderDriver(api_key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(slow)), clock=FakeClock())
+    with pytest.raises(DriverError, match="may have acted") as ei:
+        await drv._call("POST", f"/services/{SID}/restart", token=CancelToken())
+    assert "timed out" in str(ei.value)
+    with pytest.raises(DriverError) as ej:
+        await drv._call("GET", f"/services/{SID}", token=CancelToken())
+    assert "may have acted" not in str(ej.value) and "timed out" in str(ej.value)
+
+
+async def test_the_rollback_wait_without_a_rollback_deploy_id_is_a_driver_error_not_a_key_error():
+    fake = FakeRender()
+    drv = await resolved(fake)
+    steps = drv.steps("rollback", SID, {"previous_release_id": PREV})
+    with pytest.raises(DriverError, match="no rollback deploy"):
+        await steps[2].fn(CancelToken())          # the request step never ran
+    assert fake.paths("POST") == [] and fake.calls[-1][1] == f"/services/{SID}"      # and nothing was called
+
+
+def live_tool():
+    import importlib.util
+    path = Path(__file__).resolve().parents[2] / "tools" / "drivers" / "render_live.py"
+    spec = importlib.util.spec_from_file_location("render_live_under_test", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_live_tool_cleanup_checks_the_shape_of_an_id_found_by_name():
+    tool = live_tool()
+    before = [{"id": "srv-d0aaaaaaaaaaaaaaaaaa", "name": "other"}]
+    ok = before + [{"id": "srv-d0cjkelq67qs70c2pugg", "name": tool.NAME}]
+    assert tool.found_by_name(before, ok) == "srv-d0cjkelq67qs70c2pugg"
+    assert tool.found_by_name(before, before) is None
+    for bad in ("../services/srv-d0aaaaaaaaaaaaaaaaaa", "srv-x/../owners", "", "dep-d0cjkelq67qs70c2pugg"):
+        with pytest.raises(RuntimeError, match="by hand"):
+            tool.found_by_name(before, before + [{"id": bad, "name": tool.NAME}])
+    twice = ok + [{"id": "srv-d0bbbbbbbbbbbbbbbbbb", "name": tool.NAME}]
+    with pytest.raises(RuntimeError, match="by hand"):
+        tool.found_by_name(before, twice)               # two candidates: never pick one
 
 
 # ---- extra-review leads ------------------------------------------------------------------------------
