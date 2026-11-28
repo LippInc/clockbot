@@ -297,8 +297,19 @@ def _slow_part(env: Env, svc: str, latency: Reading) -> tuple[str, str, str] | N
     return state, say, f"{svc}.latency_s"
 
 
+def down_reading(env: Env, svc: str) -> str:
+    """The reading that says `svc` is down (0) or not (1): ServiceDown's own choice, asked of the watcher's rule
+    (`clockbot.watch.triggers._down_reading`, the one home of it): `<svc>.up` for a service with a health address,
+    `<svc>.running` for one without, whose `up` is never checked. So a ServiceDown alert and the template that
+    answers it read the same thing."""
+    svc_def = env.profile.services[svc]
+    return rule_tests._down_reading(SimpleNamespace(rule="ServiceDown", target=svc, service=svc,
+                                                    health=bool(svc_def.health)))
+
+
 async def _builtin_restart_trigger(env: Env, svc: str) -> RCheck:
-    up, oom, mem, latency = [await env.reader.get(f"{svc}.{k}") for k in ("up", "oom", "memory_ratio", "latency_s")]
+    up, oom, mem, latency = [await env.reader.get(n) for n in
+                             (down_reading(env, svc), f"{svc}.oom", f"{svc}.memory_ratio", f"{svc}.latency_s")]
     ceiling = RULES["MemoryHigh"]["fixed"]["ceiling"]
     numbers = rule_numbers(env.profile, "MemoryHigh", svc)
     parts: list[tuple[str, str, str]] = []
@@ -332,7 +343,8 @@ async def restart(env: Env, entry, params: dict, key: str | None = None) -> Prep
     svc = entry.service_of(params)
     target, resolved = await _resolve(env, svc)
     deps = list(env.profile.services[svc].depends_on)
-    names = (_when_names(entry, svc) if entry.action.when else [f"{svc}.{k}" for k in ("up", "latency_s", "oom", "memory_ratio")])
+    names = (_when_names(entry, svc) if entry.action.when
+             else [down_reading(env, svc)] + [f"{svc}.{k}" for k in ("latency_s", "oom", "memory_ratio")])
     await env.reader.refresh(names + [f"{svc}.starts_10m"] + [f"{d}.up" for d in deps])
     if entry.action.when:
         trigger = [await _line(env, c, svc) for c in entry.action.when]
@@ -396,7 +408,7 @@ def _history_lines(env: Env, entry, svc: str) -> list[tuple[str, str, float]]:
     lines (down; slower than SlowResponses' `above_s`)."""
     if entry.action.when:
         return [(_for(c.reading, svc), c.op, c.value) for c in entry.action.when]
-    lines = [(f"{svc}.up", "==", 0)]
+    lines = [(down_reading(env, svc), "==", 0)]
     if env.profile.services[svc].health:
         lines.append((f"{svc}.latency_s", ">", rule_numbers(env.profile, "SlowResponses", svc)["above_s"]))
     return lines
@@ -439,7 +451,7 @@ async def rollback(env: Env, entry, params: dict, key: str | None = None) -> Pre
     svc = entry.service_of(params)
     a = entry.action
     target, resolved = await _resolve(env, svc)
-    names = _when_names(entry, svc) if a.when else [f"{svc}.up", f"{svc}.latency_s"]
+    names = _when_names(entry, svc) if a.when else [down_reading(env, svc), f"{svc}.latency_s"]
     await env.reader.refresh(names)
     state = await _driver_state(env, svc)
     checks = [resolved]
@@ -475,7 +487,7 @@ async def rollback(env: Env, entry, params: dict, key: str | None = None) -> Pre
     if a.when:
         checks.extend([await _line(env, c, svc) for c in a.when])
     else:
-        up, latency = await env.reader.get(f"{svc}.up"), await env.reader.get(f"{svc}.latency_s")
+        up, latency = await env.reader.get(down_reading(env, svc)), await env.reader.get(f"{svc}.latency_s")
         parts = [(NOT_CHECKED, _dead(up), up.name) if not up.usable else
                  ((MET, f"{svc} is down", up.name) if up.value == 0 else (NOT_MET, f"{svc} is up", up.name))]
         slow = _slow_part(env, svc, latency)
