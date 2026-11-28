@@ -110,7 +110,7 @@ async def test_a_log_that_changed_during_the_compress_is_refused_and_nothing_is_
             os.link(log, folder / "other-name")
         return real(*a, **k)
 
-    monkeypatch.setattr(sd, "_fsync_dir", change)
+    monkeypatch.setattr(hf, "_fsync_dir", change)
     out = await run_one(folder)
     assert out["refused"] == CHANGED and out["file"] == "app.log.1"
     survivors = listing(folder)
@@ -292,7 +292,7 @@ async def test_one_more_look_right_before_the_unlink_removes_the_published_copy_
         token.cancel()                                                      # the kill lands after the publish
         return real(*a, **k)
 
-    monkeypatch.setattr(sd, "_fsync_dir", kill_now)
+    monkeypatch.setattr(hf, "_fsync_dir", kill_now)
     out = await run_one(folder, token)
     assert "cancelled" in out and listing(folder) == ["app.log", "app.log.1"]    # copy removed: back where it was
 
@@ -478,7 +478,7 @@ def test_check_known_bad_a_folder_this_process_cannot_write_is_not_met(tmp_path,
 
 def test_check_known_bad_a_compress_that_follows_a_symlink_out_of_the_folder_is_not_met(tmp_path, monkeypatch):
     folder = make(tmp_path, "app.log")
-    monkeypatch.setattr(sd, "_compress_one", lambda root, ident, name, stop: {"file": name, "bytes_before": 1,
+    monkeypatch.setattr(hf, "compress_one", lambda root, ident, name, stop: {"file": name, "bytes_before": 1,
                                                                               "bytes_after": 1})
     got = folder_check(folder)
     assert got["outside_symlink_refused:web"].state == "not_met" and "NOT refused" in got["outside_symlink_refused:web"].detail
