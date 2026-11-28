@@ -76,9 +76,12 @@ _SECRET_VALUES = [
     (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
     (re.compile(r"-----BEGIN"), "-----BEGIN"),
 ]
-_PIECES = re.compile(r"[/?&]|=(?![=]|$)")      # a URL's path and query pieces, and `key=value`; base64 padding stays
-_RUN = re.compile(r"[A-Za-z0-9+_-]+={0,2}")
+_RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
+# A maximal run of standard base64 (with `/` and `+`), as an AWS secret key is; a run that starts with `/` is a path.
+_MAX_RUN = re.compile(r"(?<![/.A-Za-z0-9+_-])[A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2}")
+_KEY_PREFIX = re.compile(r"([A-Za-z][A-Za-z0-9_.-]{0,31})=(?!=|$)")
 _HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
+SLACK_HOOK = "hooks.slack.com/services/"
 
 
 def _name_word(w: str) -> bool:
@@ -86,13 +89,26 @@ def _name_word(w: str) -> bool:
     return 0 < len(w) < 20 and (w.islower() or w.isupper() or w.isdigit()) and not _HEX_BLOB.fullmatch(w)
 
 
+def _pieces(value: str):
+    """The parts of a value to look at for a long token: a URL's path and query pieces, with a `key=` prefix taken off
+    (a padding `=` inside a base64 run is not a key)."""
+    for piece in re.split(r"[/?&]", value):
+        m = _KEY_PREFIX.match(piece)
+        if m and not (len(m.group(1)) >= 16 and re.search(r"[0-9]", m.group(1))):
+            piece = piece[m.end():]
+        yield piece
+
+
 def _long_token(value: str) -> bool:
     """A run of 32 or more base64/hex characters anywhere in the value, except a name: 2 or more `_`/`-` joined
     words that are each a short single-case word."""
-    for piece in _PIECES.split(value):
+    for m in _MAX_RUN.finditer(value):
+        if re.search(r"[A-Z]", m.group()) and re.search(r"[a-z]", m.group()) and re.search(r"[0-9]", m.group()):
+            return True
+    for piece in _pieces(value):
         for m in _RUN.finditer(piece):
             run = m.group()
-            body = run.rstrip("=")
+            body = run.strip("=")
             if len(run) < 32:
                 continue
             if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
@@ -118,6 +134,8 @@ def secret_rule(value: str) -> str | None:
     for rx, label in _SECRET_VALUES:
         if rx.search(value):
             return f"it starts like a `{label}` credential"
+    if SLACK_HOOK in value:
+        return "it is a Slack webhook URL, whose path is the secret"
     if _long_token(value):
         return "it holds 32 or more characters of base64 or hex"
     return None

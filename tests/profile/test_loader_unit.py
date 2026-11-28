@@ -2050,3 +2050,50 @@ def test_powershell_without_the_file_form_fails_the_load(tmp_path, argv):
 ], ids=lambda a: " ".join(a))
 def test_powershell_with_the_file_form_loads(tmp_path, argv):
     assert load(write(tmp_path, plus(run_line(argv)))).actions["x"].argv == tuple(argv)
+
+
+# ---- M2: standard base64 (/ and +), a padding = inside a run, a Slack webhook URL ------------------------------------------
+AWS_DOCS = "wJalrXUtnFEMI/K7M" + "DENG/bPxRfiCYEXAMPLEKEY"
+MISSED_BEFORE = [
+    AWS_DOCS, "Ab3dE/fGh1jKlMn0" + "pQrS/tUvWxYz0123456789AbC", "QUJDREVGR0hJSktM" + "TU5PUFFS=U1RVVldYWVowMTIzNDU2Nzg5",
+    "q9X+2mV/8kLp3Rt+" + "Yw7Zs1Nf/Ub4Hc6Je0Ga5Dx", "token=dGhpcyBpcyBhIHZ" + "lcnkgbG9uZyBzZWNyZXQgdmFsdWU=",
+    "https://hooks.slack.com/services/T024BE7LD/B01234ABCDE/" + "aBcDeFgHiJkLmNoPqRsTuVwX",
+    "key: " + AWS_DOCS, "(" + AWS_DOCS + ")", "AWS_SECRET=" + AWS_DOCS,
+]
+NAMES_THAT_PASS = [
+    "payments-api-worker-v2-production-eu", "turn_maintenance_mode_off_for_web2", "worker_sk-queue.service",
+    "/var/lib/docker/volumes/app_data_2024/_data/logs", "https://grafana.example.com/d/abc123/service-overview-production-2",
+    "restart the web service when the health check fails twice", "/api/v1/organizations/Acme2024/projects/Alpha",
+    "https://example.com/a/b/c/d/e/f/g/h/i/j/k/l/m/n/o/p/q/r/s/t/u/v/w/x/y/z/0/1/2/3/4",
+    "histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket[5m])))",
+    "ratio=0.95&window=15m&service=payments-api-worker-v2-production-eu",
+]
+
+
+@pytest.mark.parametrize("value", MISSED_BEFORE, ids=lambda v: v[:32])
+def test_standard_base64_and_a_slack_webhook_are_secrets(value):
+    from clockbot.profile.schema import secret_rule
+    assert secret_rule(value), value
+
+
+@pytest.mark.parametrize("value", NAMES_THAT_PASS, ids=lambda v: v[:32])
+def test_the_new_scan_adds_no_false_positive_on_names_paths_and_urls(value):
+    from clockbot.profile.schema import secret_rule
+    assert secret_rule(value) is None, value
+
+
+def test_an_aws_secret_in_a_body_or_an_argv_fails_the_load(tmp_path):
+    body = plus(f'  x: {{verb: run_action, targets: [web], http: {{method: POST, url: "https://x.example.com/a", '
+                f"body: {{aws_secret_access_key: '{AWS_DOCS}'}}}}, when: {WHEN_DB_DOWN}}}")
+    r = named(refused(tmp_path, body), "actions.x.http.body.aws_secret_access_key", "looks like a secret")
+    argv = plus(f"  x: {{verb: run_action, targets: [web], argv: [/usr/bin/aws, --secret, '{AWS_DOCS}'], when: {WHEN_DB_DOWN}}}")
+    named(refused(tmp_path, argv), "actions.x.argv.2", "looks like a secret")
+    for text in (body, argv):
+        no_echo(refused(tmp_path, text), AWS_DOCS)
+
+
+def test_a_slack_webhook_url_fails_the_load_wherever_it_sits(tmp_path):
+    url = "https://hooks.slack.com/services/T024BE7LD/B01234ABCDE/" + "aBcDeFgHiJkLmNoPqRsTuVwX"
+    reasons = refused(tmp_path, plus(f'  x: {{verb: run_action, targets: [web], http: {{method: POST, url: "{url}"}}, when: {WHEN_DB_DOWN}}}'))
+    named(reasons, "actions.x.http.url", "looks like a secret")
+    no_echo(reasons, "aBcDeFgHiJkLmNoPqRsTuVwX")
