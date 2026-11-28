@@ -1633,6 +1633,10 @@ class _HtmlCollector(HTMLParser):
         if rule and any(self._scope.get(t) for t in rule[0]):
             self._close_implied(*rule)
             return
+        if tag in ("tr", "tbody", "thead", "tfoot") and (self._open.get("td") or self._open.get("th")):
+            # A new row or table section closes the cell it is born in, as a
+            # browser closes it without an end tag.
+            self._close_implied(("td", "th"), ("table",))
         rule = _TABLE_PARTS.get(tag)
         if rule and any(self._open.get(t) for t in rule[0]):
             self._close_implied(*rule)

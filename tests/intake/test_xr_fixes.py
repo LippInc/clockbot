@@ -184,3 +184,17 @@ def test_the_real_html_element_sets_the_root_font_size_when_it_arrives():
     doc = parse_bytes("r2.html", b'<style>body{font-size:0}</style><html><body><p style="font-size:1rem">shown</p>')
     segs = [s for s in doc.segments if s.text == "shown"]
     assert segs and not segs[0].hidden
+
+
+# ---- F13: a row start inside an open cell nested there instead of closing it ------------------
+
+def test_a_new_row_closes_the_cell_it_is_born_in():
+    from clockbot.intake.parse import parse_bytes
+    doc = parse_bytes("t.html", b'<table><tr style="color:#fff"><td>first<tr><td>second</table>')
+    segs = {s.text: s for s in doc.segments if s.text in ("first", "second")}
+    assert segs.get("first") is not None and segs["first"].hidden
+    assert segs.get("second") is not None and not segs["second"].hidden
+    doc = parse_bytes("t2.html", b'<table><tr><td style="background:#000;color:#fff">dark'
+                                 b'<tr><td style="color:#fff">secret</table>')
+    segs = {s.text: s for s in doc.segments if s.text in ("dark", "secret")}
+    assert segs.get("secret") is not None and segs["secret"].hidden
