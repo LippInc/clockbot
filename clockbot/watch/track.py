@@ -52,6 +52,13 @@ A start dated no earlier than the latest `release_at`, read while a release hold
 is the release's own start (a Recreate deploy shows `release_at` a tick before the replacement
 pod starts): it is not counted and does not arm as an unexplained start.
 
+`rollout_at` (k8s only; absent elsewhere, then nothing changes) is the newest ReplicaSet of any
+kind. When it moves forward it arms the same hold-offs as a release - ServiceDown, and Slow/
+Customer kept up while `acting` is 1 and `start_s` after it reads 0 - and the starts inside them
+(value >= the latest release_at/rollout_at) are the rollout's own, as for a release. Its first
+reading is a baseline. It is never used for the rollback template (release_at and previous_release_*;
+the track reads neither of the latter).
+
 Tracker count (map 1.5): a new `last_change_at` counts as one start only when the tick before
 read proven down (`up == 0`, no health: `running == 0`), no Clockbot job covers it
 (job start - 1 s <= value <= job end + 10 s; a running job covers up to now + 10 s, and a job
@@ -137,6 +144,7 @@ class ServiceTrack:
         self._prev_down = False  # the tick before read proven down
         self._prev_change: float | None = None  # the last proven `last_change_at` value
         self._prev_release: float | None = None  # the last proven `release_at` value
+        self._prev_rollout: float | None = None  # the last proven `rollout_at` value (k8s only)
         self._last_unexplained: float | None = None  # the last unexplained-start arm (H5)
 
     # -- the tick -----------------------------------------------------------------
@@ -164,10 +172,19 @@ class ServiceTrack:
         asleep = _proven_number(view.read(f"{self.service}.asleep"))
         change = _proven_number(view.read(f"{self.service}.last_change_at"))
         release = _proven_number(view.read(f"{self.service}.release_at"))
+        rollout = _proven_number(view.read(f"{self.service}.rollout_at"))  # absent: None
 
         # Events (map 1.4).
         release_changed = (release is not None and self._prev_release is not None
                            and release != self._prev_release)
+        # `rollout_at` (k8s: a ReplicaSet of any kind was created, `rollout restart` included)
+        # arms the release hold-offs as `release_at` does. Its first reading is a baseline;
+        # a value moving back (a ReplicaSet deleted) is no rollout.
+        rollout_changed = (rollout is not None and self._prev_rollout is not None
+                           and rollout != self._prev_rollout
+                           and (rollout > self._prev_rollout
+                                or self._prev_rollout > now + self.poll_s))
+        rollout_event = release_changed or rollout_changed
         # A value moving back is no start (k8s: the newest pod went away) - unless the value
         # before is ahead of our clock by more than a poll: no real start is dated in the
         # future, so that value is from before a clock step back, and any other value is new.
@@ -178,9 +195,12 @@ class ServiceTrack:
         # replacement pod starts. A start dated no earlier than the latest release, read while a
         # release hold-off is still active, is the release's own start: it is not a crash start
         # and not an unexplained arm. (Holds of this tick are not armed yet: the release tick's
-        # own start is `release_changed`'s business.)
-        release_ref = release if release is not None else self._prev_release
-        release_start = (start_new and not release_changed and release_ref is not None
+        # own start is the rollout event's business.)
+        refs = [v for v in (release if release is not None else self._prev_release,
+                            rollout if rollout is not None else self._prev_rollout)
+                if v is not None]
+        release_ref = max(refs) if refs else None
+        release_start = (start_new and not rollout_event and release_ref is not None
                          and change >= release_ref
                          and any(h.from_release and self._is_active(h, now) for h in self._holds))
         start_first = change is not None and self._prev_change is None
@@ -195,10 +215,10 @@ class ServiceTrack:
         if first:
             self._arm(_SD, now, same_tick_probe_ends=True)
             self._arm(_SLOW_WATCH, now, same_tick_probe_ends=True)
-        if release_changed:
+        if rollout_event:
             self._arm(_SD, now, from_release=True)
             self._arm(_SLOW_RELEASE, now, from_release=True)
-        if start_event and start_young and not release_changed and not release_start:
+        if start_event and start_young and not rollout_event and not release_start:
             if job_covered or self._last_unexplained is None \
                     or now - self._last_unexplained >= ARM_LIMIT_S:
                 self._arm(_SD, now)
@@ -236,7 +256,7 @@ class ServiceTrack:
 
         # The tracker's count (map 1.5). The arm limit does not gate it: every crash start
         # counts, whether or not its hold-off arms.
-        if (start_new and not job_covered and not release_changed and not release_start
+        if (start_new and not job_covered and not rollout_event and not release_start
                 and self._prev_down):
             self._starts.append(change)  # the start's timestamp is the last_change_at value
 
@@ -246,6 +266,8 @@ class ServiceTrack:
             self._prev_change = change
         if release is not None:
             self._prev_release = release
+        if rollout is not None:
+            self._prev_rollout = rollout
         self._starts = [s for s in self._starts if s > now - COUNT_WINDOW_S - STARTS_GRACE_S]
         self._holds = [h for h in self._holds if h.end is None or h.end >= now - PRUNE_S]
 
