@@ -427,6 +427,17 @@ def test_a_clock_that_steps_back_starts_the_history_again():
     assert fc.fire(target, None, None, T0 + 6000) == NOT_CHECKED
 
 
+def test_a_clock_stepped_back_while_the_disk_cannot_be_read_proves_nothing():
+    fc, target = Forecast(), Target()
+    rows, fc, target = drive(ramp(0.81, 0.06), 150)
+    assert rows[-1][1] == MET
+    back = T0 + 120 * 60  # 30 min before the newest sample
+    fc.observe(target, Feed(lambda m: None), back)  # unreadable: the history is not wiped
+    assert fc.samples(target)[-1][0] == T0 + 150 * 60
+    assert fc.fire(target, None, None, back) == NOT_CHECKED
+    assert fc.clear(target, None, None, back) == NOT_CHECKED
+
+
 # ---- settings, targets, housekeeping --------------------------------------------------------
 
 def test_a_reload_judges_the_same_history_by_the_new_numbers():

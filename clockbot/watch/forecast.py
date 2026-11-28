@@ -30,7 +30,8 @@ only evidence. `view` needs `value_at(name, t)` (map section 4.7), `target` the 
 `triggers` reads (`rule`, `target`, `settings`). Nothing here reads the clock or the disk. The
 history is in memory only: a Clockbot restart, `reset()` or a clock that steps back starts the
 warm-up again, and a firing alert restored after a restart clears only after a fresh warm-up
-and `for_s`.
+and `for_s`. Even a small step back of the clock wipes the history (the rule is then blind for
+about 120 min at the defaults): it errs safe and matches the readings rings.
 """
 from __future__ import annotations
 
