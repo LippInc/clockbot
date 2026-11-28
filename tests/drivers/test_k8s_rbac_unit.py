@@ -31,13 +31,55 @@ def rules_for(r, resource, verb):
     return [x for x in r["rules"] if resource in x["resources"] and verb in x["verbs"]]
 
 
-def test_one_service_account_role_and_binding_per_namespace():
+def allowed(ds, ns, verb, resource, name, group="apps", sa=("clockbot", "clockbot")):
+    """Would the one ServiceAccount `sa` = (namespace, name) be let do `verb` on `resource`/`name` in `ns`? A tiny RBAC
+    evaluator over the rendered objects: a RoleBinding in `ns` naming the account, its Role's rules (additive)."""
+    for rb in (d for d in ds if d["kind"] == "RoleBinding" and d["metadata"]["namespace"] == ns):
+        if not any(x == {"kind": "ServiceAccount", "name": sa[1], "namespace": sa[0]} for x in rb["subjects"]):
+            continue
+        r = next((d for d in ds if d["kind"] == "Role" and d["metadata"]["namespace"] == ns
+                  and d["metadata"]["name"] == rb["roleRef"]["name"]), None)
+        for rule in (r or {}).get("rules", []):
+            if (group in rule["apiGroups"] and resource in rule["resources"] and verb in rule["verbs"]
+                    and (not rule.get("resourceNames") or name in rule["resourceNames"])):
+                return True
+    return False
+
+
+def test_one_service_account_in_the_home_namespace_and_a_role_binding_in_each_declared_namespace():
     _, ds = docs()
-    kinds = sorted((d["kind"], d["metadata"]["namespace"]) for d in ds)
-    assert kinds == sorted([(k, ns) for ns in ("data", "shop") for k in ("ServiceAccount", "Role", "RoleBinding")])
+    assert [(d["kind"], d["metadata"]["namespace"], d["metadata"]["name"]) for d in ds if d["kind"] == "ServiceAccount"]         == [("ServiceAccount", "clockbot", "clockbot")]
+    for kind in ("Role", "RoleBinding"):
+        assert sorted(d["metadata"]["namespace"] for d in ds if d["kind"] == kind) == ["data", "shop"]
     for rb in (d for d in ds if d["kind"] == "RoleBinding"):
-        assert rb["subjects"] == [{"kind": "ServiceAccount", "name": "clockbot", "namespace": rb["metadata"]["namespace"]}]
+        assert rb["subjects"] == [{"kind": "ServiceAccount", "name": "clockbot", "namespace": "clockbot"}]
         assert rb["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "clockbot-driver"}
+
+
+def test_the_home_namespace_is_a_parameter():
+    ds = [d for d in yaml.safe_load_all(render_rbac(load(FIXTURES / "k8s-shop.yaml"), home_namespace="ops")) if d]
+    assert [d["metadata"]["namespace"] for d in ds if d["kind"] == "ServiceAccount"] == ["ops"]
+    assert all(rb["subjects"][0]["namespace"] == "ops" for rb in ds if rb["kind"] == "RoleBinding")
+    assert allowed(ds, "data", "get", "deployments", "cache", sa=("ops", "clockbot"))
+
+
+def test_one_token_reaches_the_deployments_of_both_namespaces():
+    _, ds = docs()
+    assert allowed(ds, "shop", "get", "deployments", "api") and allowed(ds, "data", "get", "deployments", "cache")
+    assert allowed(ds, "shop", "patch", "deployments", "worker")
+    assert not allowed(ds, "data", "patch", "deployments", "cache")          # watched only
+    assert not allowed(ds, "shop", "get", "deployments", "undeclared")
+    assert not allowed(ds, "shop", "get", "deployments", "cache")            # a name declared in the other namespace
+    assert not allowed(ds, "other", "get", "deployments", "api")             # a namespace nobody declared
+
+
+def test_a_scale_only_deployment_can_be_scaled_but_its_template_cannot_be_patched():
+    text = render_rbac(load(FIXTURES / "k8s-scale-only.yaml"))
+    ds = [d for d in yaml.safe_load_all(text) if d]
+    assert allowed(ds, "pools", "patch", "deployments/scale", "sc") and allowed(ds, "pools", "get", "deployments", "sc")
+    assert not allowed(ds, "pools", "patch", "deployments", "sc")            # an image patch must be refused
+    assert allowed(ds, "pools", "patch", "deployments", "web")               # restart target keeps patch
+    assert not allowed(ds, "pools", "patch", "deployments/scale", "web")
 
 
 def test_get_and_patch_only_on_the_named_deployments():
@@ -86,6 +128,13 @@ def test_nothing_else_is_granted(name):
             if "patch" in rule["verbs"]:
                 assert rule["resourceNames"], "a patch rule without resourceNames would reach every deployment"
             assert "nonResourceURLs" not in rule
+
+
+def test_the_cli_takes_the_home_namespace(capsysbinary):
+    assert main([str(FIXTURES / "k8s-watch-only.yaml"), "--home-namespace", "ops"]) == 0
+    ds = [d for d in yaml.safe_load_all(capsysbinary.readouterr().out.decode()) if d]
+    assert [d["metadata"]["namespace"] for d in ds if d["kind"] == "ServiceAccount"] == ["ops"]
+    assert main([str(FIXTURES / "k8s-watch-only.yaml"), "--home-namespace", "Not A Name"]) == 2
 
 
 def test_no_k8s_service_grants_nothing():
