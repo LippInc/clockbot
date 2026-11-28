@@ -27,8 +27,8 @@ restart is not a release (Q7), watch-start ends at the first good probe, and fro
 `last_change_at` younger than `start_s` holds Slow/Customer. SlowResponses or CustomerCheckFailing
 can page for the rest of such a rollout (map 1.4: memory only; to be said in the docs).
 
-A wall clock that steps back by more than one poll restarts the track as the rings restart
-their series: no hold-off, start or arm limit of the old era survives, Clockbot's start is
+A wall clock that steps back by more than one poll (`poll_s`, default the readings `POLL_S`)
+restarts the track as the rings restart their series: no hold-off, start or arm limit of the old era survives, Clockbot's start is
 the step tick, and watch-start arms again. The platform's last `last_change_at` and
 `release_at` are kept: they are not times of ours, so the step itself is no start or release.
 
@@ -47,6 +47,10 @@ start inside a Clockbot job on this service always arms (D3), and a release alwa
 start on the same tick as a release is the release's business - the release arms; the start
 does not arm a second time. Job-covered and release-tick starts are never counted by the
 tracker (map 1.5).
+
+A start dated no earlier than the latest `release_at`, read while a release hold-off is active,
+is the release's own start (a Recreate deploy shows `release_at` a tick before the replacement
+pod starts): it is not counted and does not arm as an unexplained start.
 
 Tracker count (map 1.5): a new `last_change_at` counts as one start only when the tick before
 read proven down (`up == 0`, no health: `running == 0`), no Clockbot job covers it
@@ -108,6 +112,7 @@ class _Hold:
     kind: str
     armed_at: float
     end: float | None = None  # frozen once ended (good probe, asleep 0, or expiry); None while open
+    from_release: bool = False  # armed by a release (ServiceDown or Slow/Customer)
     same_tick_probe_ends: bool = False  # a good probe on the arming tick ends it (watch-start only)
     last_acting: float | None = None  # _SLOW_RELEASE only: the latest tick acting read 1
     cleared_at: float | None = None  # _SLOW_RELEASE: the first acting 0 after the latest 1
@@ -118,11 +123,12 @@ class ServiceTrack:
 
     def __init__(self, service: str, has_health: bool, start_s: float = DEFAULT_START_S,
                  release_holdoff_max_s: float = DEFAULT_RELEASE_HOLDOFF_MAX_S,
-                 started_at: float | None = None):
+                 started_at: float | None = None, poll_s: float = POLL_S):
         self.service = service
         self.has_health = bool(has_health)
         self.start_s = float(start_s)
         self.release_holdoff_max_s = float(release_holdoff_max_s)
+        self.poll_s = float(poll_s)  # the poll period; P5-6 passes ReadingsSource's
         self._started_at = None if started_at is None else float(started_at)  # None: first observe
         self._last_now: float | None = None
         self._holds: list[_Hold] = []
@@ -138,7 +144,7 @@ class ServiceTrack:
         """One poll tick: see the events, arm and end hold-offs, keep the count."""
         if self._started_at is None:
             self._started_at = now  # Clockbot's first tick (map 1.2), never a wall-clock read here
-        if self._last_now is not None and now < self._last_now - POLL_S:
+        if self._last_now is not None and now < self._last_now - self.poll_s:
             self._restart(now)  # the wall clock stepped back: the old era's times are a lie
         else:  # a step back of less than a poll is jitter: the latest tick time stands
             self._last_now = now if self._last_now is None else max(self._last_now, now)
@@ -167,7 +173,16 @@ class ServiceTrack:
         # future, so that value is from before a clock step back, and any other value is new.
         start_new = (change is not None and self._prev_change is not None
                      and change != self._prev_change
-                     and (change > self._prev_change or self._prev_change > now + POLL_S))
+                     and (change > self._prev_change or self._prev_change > now + self.poll_s))
+        # R5-SEAM: a Recreate deploy's new ReplicaSet (release_at) shows a tick before its
+        # replacement pod starts. A start dated no earlier than the latest release, read while a
+        # release hold-off is still active, is the release's own start: it is not a crash start
+        # and not an unexplained arm. (Holds of this tick are not armed yet: the release tick's
+        # own start is `release_changed`'s business.)
+        release_ref = release if release is not None else self._prev_release
+        release_start = (start_new and not release_changed and release_ref is not None
+                         and change >= release_ref
+                         and any(h.from_release and self._is_active(h, now) for h in self._holds))
         start_first = change is not None and self._prev_change is None
         start_event = start_new or start_first
         start_young = change is not None and now - change < self.start_s  # an old start arms nothing
@@ -181,9 +196,9 @@ class ServiceTrack:
             self._arm(_SD, now, same_tick_probe_ends=True)
             self._arm(_SLOW_WATCH, now, same_tick_probe_ends=True)
         if release_changed:
-            self._arm(_SD, now)
-            self._arm(_SLOW_RELEASE, now)
-        if start_event and start_young and not release_changed:
+            self._arm(_SD, now, from_release=True)
+            self._arm(_SLOW_RELEASE, now, from_release=True)
+        if start_event and start_young and not release_changed and not release_start:
             if job_covered or self._last_unexplained is None \
                     or now - self._last_unexplained >= ARM_LIMIT_S:
                 self._arm(_SD, now)
@@ -221,7 +236,8 @@ class ServiceTrack:
 
         # The tracker's count (map 1.5). The arm limit does not gate it: every crash start
         # counts, whether or not its hold-off arms.
-        if start_new and not job_covered and not release_changed and self._prev_down:
+        if (start_new and not job_covered and not release_changed and not release_start
+                and self._prev_down):
             self._starts.append(change)  # the start's timestamp is the last_change_at value
 
         # Bookkeeping for the next tick.
@@ -283,8 +299,9 @@ class ServiceTrack:
         return sum(1 for s in self._starts if now - COUNT_WINDOW_S < s <= now)
 
     # -- internals ----------------------------------------------------------------
-    def _arm(self, kind: str, now: float, same_tick_probe_ends: bool = False) -> None:
-        self._holds.append(_Hold(kind=kind, armed_at=now,
+    def _arm(self, kind: str, now: float, same_tick_probe_ends: bool = False,
+             from_release: bool = False) -> None:
+        self._holds.append(_Hold(kind=kind, armed_at=now, from_release=from_release,
                                  same_tick_probe_ends=same_tick_probe_ends))
 
     def _end_candidate(self, hold: _Hold) -> float | None:
