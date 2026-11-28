@@ -437,3 +437,43 @@ async def test_r4_the_folder_walk_never_stalls_the_loop(tmp_path):
     stop.set()
     await tick
     assert took > 0.2 and gaps and max(gaps) < 0.2, (took, max(gaps) if gaps else None)
+
+
+# ---- round 4, review finding 5: a file swapped for a FIFO (or anything not regular) after the listing ----------------
+async def test_r4_a_file_that_is_not_regular_once_opened_is_refused_and_never_read(tmp_path, monkeypatch):
+    import stat as statmod
+    from clockbot.intake import service as svcmod
+    clock, ops, m, s = world(tmp_path)
+    (s.intake_dir / "swap.txt").write_bytes(b"x" * 4321)  # regular at the listing
+    real = os.fstat
+
+    def fstat(fd):  # Windows has no FIFOs: report the opened file as one, as Linux would after a swap
+        st = real(fd)
+        if st.st_size == 4321:
+            return os.stat_result((statmod.S_IFIFO | 0o644,) + tuple(st)[1:])
+        return st
+    monkeypatch.setattr(svcmod.os, "fstat", fstat)
+    [iid] = await s.scan_once()
+    r = report(s, iid)
+    assert r["outcome"] == "unreadable" and "not a regular file" in r["summary"] and r["size"] == 4321
+    assert "O_NONBLOCK" in svcmod.IntakeService._read.__code__.co_consts  # asked for wherever the OS has it
+
+
+# ---- round 4, review finding 4: files that keep changing never blind the watcher -------------------------------------
+async def test_r4_500_files_that_keep_changing_never_hide_a_new_one(tmp_path):
+    from clockbot.intake import service as svcmod
+    clock, ops, m, s = world(tmp_path)
+    s.settle_scans = 2  # the production default
+    churn = [s.intake_dir / f"a-{i:03}.log" for i in range(svcmod.MAX_FILES_PER_SCAN)]
+    for f in churn:
+        f.write_bytes(b"x")
+    (s.intake_dir / "zz-claim.txt").write_bytes(b"The shop is down right now.")
+    got = []
+    for n in range(4):
+        for f in churn:  # a writer appends a byte to each between polls: none of them ever settles
+            with open(f, "ab") as fh:
+                fh.write(b"x")
+            st = f.stat()
+            os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns + 10_000_000 * (n + 1)))
+        got += await s.scan_once()
+    assert [report(s, i)["file_name"] for i in got] == ["zz-claim.txt"]

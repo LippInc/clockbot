@@ -59,7 +59,7 @@ ITEM_TIMEOUT_S = 90.0
 REVIEW_TIMEOUT_S = 30.0
 PAGE_EVERY_S = 600.0      # at most one intake page per 10 minutes, across all services; also an intake window
 INTAKE_ALERT = "IntakeClaim"
-MAX_FILES_PER_SCAN = 500  # new files per scan; files already read never count
+MAX_FILES_PER_SCAN = 500  # settled new files read per scan; files already read or still changing never count
 MAX_DEPTH = 6
 SKIP_SUFFIXES = (".part", ".tmp", ".crdownload", ".swp", ".partial", "~")
 INDEX = "intake-index.jsonl"
@@ -150,15 +150,15 @@ class IntakeService:
             except OSError:
                 pass
 
-    def _walk(self) -> list[tuple[Path, str, os.stat_result]]:
-        """The files to look at in this scan: every file except those already read in the version seen (same
-        path, size and mtime), at most MAX_FILES_PER_SCAN of them. Known files are skipped before the limit
-        counts, so however many have piled up, a new one is always reached."""
+    def _walk(self) -> tuple[list[tuple[Path, str, os.stat_result]], set[str]]:
+        """Every file in the folder except those already read in the version seen (same path, size and mtime), and
+        the paths present. Runs in a thread. Known files are skipped here, and the per-scan limit is applied later
+        to settled files only, so neither files already read nor files that keep changing hide a new one."""
         out: list[tuple[Path, str, os.stat_result]] = []
+        present: set[str] = set()
         root = self.intake_dir
         if root is None or not root.is_dir():
-            return out
-        present: set[str] = set()
+            return out, present
         for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
             depth = len(Path(dirpath).relative_to(root).parts)
             dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and depth < MAX_DEPTH)
@@ -172,23 +172,26 @@ class IntakeService:
                 except OSError:
                     continue
                 present.add(rel)
-                if self._seen.get(rel) == (st.st_size, st.st_mtime_ns):
-                    continue
-                if len(out) < MAX_FILES_PER_SCAN:
+                if self._seen.get(rel) != (st.st_size, st.st_mtime_ns):
                     out.append((p, rel, st))
-        for rel in [r for r in self._seen if r not in present]:
-            del self._seen[rel]  # a file that went away: forget it, so the memory stays the folder's size
-        return out
+        return out, present
 
     async def scan_once(self) -> list[str]:
-        """Read every new, settled file once. Returns the item ids written in this scan."""
+        """Read every new, settled file once, at most MAX_FILES_PER_SCAN of them. Returns the item ids written."""
         done: list[str] = []
         await self.tick()
-        for path, rel, st in await asyncio.to_thread(self._walk):  # listing a big folder never stalls the loop
+        found, present = await asyncio.to_thread(self._walk)  # listing a big folder never stalls the loop
+        for table in (self._seen, self._pending):
+            for rel in [r for r in table if r not in present]:
+                del table[rel]  # a file that went away: forget it, so the memory stays the folder's size
+        settled = []
+        for path, rel, st in found:
             sig = (st.st_size, st.st_mtime_ns, st.st_mode)
             if self.settle_scans > 1 and self._pending.get(rel) != sig:
                 self._pending[rel] = sig  # seen for the first time, or still changing: look again next scan
                 continue
+            settled.append((path, rel, st))
+        for path, rel, st in settled[:MAX_FILES_PER_SCAN]:
             self._pending.pop(rel, None)
             self._seen[rel] = (st.st_size, st.st_mtime_ns)
             iid = await self.process_path(path, rel, st)
@@ -217,6 +220,13 @@ class IntakeService:
                                                     f"not read", index_key=key)
         try:
             sha, data, size = await asyncio.to_thread(self._read, path, st)
+        except NotRegular:
+            key = (scope, f"path:{rel}")
+            if key in self.index:
+                return None
+            return await self.process_bytes(name, None, scope=scope, rel=rel, size=st.st_size, sha="",
+                                            refused="not a regular file once opened (a link, a pipe or a device was "
+                                                    "swapped in), not read", index_key=key)
         except OSError as exc:
             return await self.process_bytes(name, None, scope=scope, rel=rel, size=st.st_size, sha="",
                                             refused=f"could not read the file ({exc.strerror or 'read error'})",
@@ -229,8 +239,15 @@ class IntakeService:
     def _read(self, path: Path, st: os.stat_result) -> tuple[str, bytes | None, int]:
         """The sha256 and the bytes of the file, reading at most one byte past the limit (a file that grew past
         it since the listing is refused). Never follows a link."""
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+        flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+                 | getattr(os, "O_NONBLOCK", 0))  # a FIFO swapped in after the listing must not hang the open
         fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise NotRegular(str(path))
+        except BaseException:
+            os.close(fd)
+            raise
         with os.fdopen(fd, "rb") as fh:
             data = fh.read(self.max_bytes + 1)
         sha = hashlib.sha256(data).hexdigest()
@@ -532,6 +549,10 @@ class IntakeService:
         if a.status_code != 200:
             inc.audit.append("anchor_failed", http=a.status_code)
         return status
+
+
+class NotRegular(OSError):
+    """The path was a regular file at the listing and is not one once opened."""
 
 
 @dataclass
