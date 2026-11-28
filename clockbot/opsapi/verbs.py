@@ -16,6 +16,7 @@ Keys a driver's `state(service)` may carry (all optional; a missing key reads as
 from __future__ import annotations
 
 import operator
+import re
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -32,6 +33,9 @@ DEFAULT_BUDGETS = {                   # when the action declares no budget: (cou
     "compress_logs": (3, 3600), "run_action": (2, 3600), "page": (30, 3600),
 }
 WINDOW_S = {"h": 3600, "day": 86400}
+# A release id as a driver reports it: a revision, a version, a commit or a digest (`sha256:...`). No space, no
+# control character, at most 200 characters.
+RELEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/+=-]{0,199}")
 
 OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt,
        ">=": operator.ge}
@@ -162,6 +166,11 @@ def _key(state: dict | None, name: str):
     return None if isinstance(v, bool) or not isinstance(v, (int, float)) else v
 
 
+def _release_id(state: dict | None, name: str) -> str | None:
+    v = state.get(name) if state else None
+    return v if isinstance(v, str) and RELEASE_ID_RE.fullmatch(v) else None
+
+
 def _flag(name: str, v, say_yes: str, say_no: str) -> Check:
     if v is None:
         return Check(name, NOT_MET, f"not checked: the driver did not report {name}", None, 1, "driver")
@@ -211,11 +220,20 @@ async def rollback(env: Env, entry, params: dict) -> Prepared:
         checks.append(Check("healthy_before", MET if ok else NOT_MET,
                             f"{svc} was up in every sample before the release" if ok
                             else f"{svc} was not up before the release", None, 1, "readings"))
-    sp = dict(params)
-    prev = state.get("previous_release_id") if state else None
-    if isinstance(prev, str):
-        sp["previous_release_id"] = prev
-    return Prepared(checks, {"service": svc}, target, sp)
+    prev = _release_id(state, "previous_release_id")
+    if prev is None:
+        checks.append(Check("previous_release_id", NOT_MET,
+                            "not checked: the driver did not report an id-shaped previous_release_id, so there is "
+                            "nothing to roll back to that a check saw", None, None, "driver"))
+    else:
+        checks.append(Check("previous_release_id", MET, f"the previous release is {prev}", prev, None, "driver"))
+    sp, plan = dict(params), {"service": svc}
+    current = _release_id(state, "release_id")
+    for key, val in (("release_id", current), ("previous_release_id", prev)):
+        if val is not None:
+            sp[key] = val
+            plan[key] = val
+    return Prepared(checks, plan, target, sp)
 
 
 # ---- scale ---------------------------------------------------------------------------------------------

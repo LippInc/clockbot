@@ -290,3 +290,72 @@ async def test_after_a_flood_a_few_sparse_checks_prove_the_span(rig):
         rig.clock.t += 20
         c = await rig.client.post("/v1/check/maint_off", json={}, headers=AGENT)
     assert _when_rows(c)[0][1] == "met", _when_rows(c)
+
+
+# ---- item 4 (M3): a rollback needs the previous_release_id it is checked against, and logs release_id -----------
+import httpx
+
+from clockbot.opsapi import app as opsapp
+from tests.opsapi.test_profile_ops import Clock, FakeDriver, FakeReadings
+
+ROLLBACK_EXTRA = "  rollback_api: {verb: rollback, targets: [api], mode: auto}\n"
+
+
+def rollback_profile() -> str:
+    t = make_profile(extra_actions=ROLLBACK_EXTRA)
+    t = t.replace("impact:", "  api:\n    platform: {kind: k8s, namespace: notes, deployment: api}\n"
+                             "    health: \"http://api:8000/healthz\"\n    rollback_safe: true\nimpact:", 1)
+    return t.replace("HighErrorRate: [", "ApiDown: [rollback_api]\n  HighErrorRate: [", 1)
+
+
+async def _rollback(tmp_path, monkeypatch, **release):
+    path = tmp_path / "setup" / "clockbot.yaml"
+    path.parent.mkdir(parents=True)
+    path.write_text(rollback_profile(), encoding="utf-8")
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
+    monkeypatch.setenv("AM_TOKEN", "hook-test-token")
+    clock = Clock()
+    rd = FakeReadings(clock)
+    docker, k8s = FakeDriver(rd), FakeDriver(rd)
+    state = {"release_at": clock() - 120, "previous_release_live_s": 7200, "previous_release_pinned": 1,
+             "previous_release_available": 1, **release}
+    k8s.state = lambda svc: AwDict({k: v for k, v in state.items() if v is not None})
+    from clockbot.opsapi import config as cfg
+    s = cfg.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", platform_key="pk", project="clockbot",
+                     agent_key="agent-test-key", approval_token="approve-test-token", harness_key="h",
+                     webhook_token="hook-test-token")
+    app = opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))),
+                            clock=clock, drivers={"docker": docker, "k8s": k8s}, readings=rd)
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://o")
+    rd.set("api.up", 0)
+    await c.post("/v1/alerts/webhook", json={"alerts": [{"status": "firing", "fingerprint": "f1",
+                 "labels": {"alertname": "ApiDown", "service": "api"}}]},
+                 headers={"Authorization": "Bearer hook-test-token"})
+    r = await c.post("/v1/ops/rollback_api", json={"params": {}, "incident_id": "inc-p7",
+                     "idempotency_key": "idem-p7-0001"}, headers=AGENT)
+    return r, k8s, app
+
+
+async def test_p7_rollback_without_previous_release_id_is_not_met_before_any_job(tmp_path, monkeypatch):
+    r, k8s, app = await _rollback(tmp_path, monkeypatch)
+    assert r.status_code == 409 and r.json()["reason"] == "precondition_not_met", r.text
+    row = [c for c in r.json()["checks"] if c["name"] == "previous_release_id"]
+    assert len(row) == 1 and row[0]["state"] == "not_met" and "not checked" in row[0]["detail"], r.json()["checks"]
+    assert k8s.steps_calls == [] and "job_started" not in [e["kind"] for e in app.state.log.entries()]
+
+
+@pytest.mark.parametrize("bad", ["", "two words", "rev\nision", 7, "x" * 300])
+async def test_a_previous_release_id_that_is_not_id_shaped_is_not_met(tmp_path, monkeypatch, bad):
+    r, k8s, _ = await _rollback(tmp_path, monkeypatch, previous_release_id=bad)
+    assert r.status_code == 409 and k8s.steps_calls == []
+    assert {c["name"]: c["state"] for c in r.json()["checks"]}["previous_release_id"] == "not_met"
+
+
+@pytest.mark.parametrize("good", ["rev-41", "sha256:ab12cd34", "v1.2.3", "a1b2c3d"])
+async def test_a_rollback_with_its_release_ids_runs_with_them_and_logs_the_release_id(tmp_path, monkeypatch, good):
+    r, k8s, app = await _rollback(tmp_path, monkeypatch, previous_release_id=good, release_id="rev-42")
+    assert r.status_code == 200 and r.json()["status"] == "done", r.text
+    assert k8s.steps_calls[0].params["previous_release_id"] == good
+    assert k8s.steps_calls[0].params["release_id"] == "rev-42"
+    started = [e for e in app.state.log.entries() if e["kind"] == "job_started"][0]
+    assert started["plan"]["release_id"] == "rev-42" and started["plan"]["previous_release_id"] == good
