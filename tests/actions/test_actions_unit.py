@@ -639,3 +639,85 @@ def test_render_treats_a_tuple_like_a_list_and_any_mapping_like_a_dict(tmp_path)
     assert not any("{name}" in repr(v) for v in got.values())
     a = make(tmp_path, {"argv": ["/bin/tool", "{flag}"], "params": {"flag": {"enum": ["on"]}}}).action
     assert render(a.model_copy(update={"argv": ("/bin/tool", "--x", "{flag}")}), {"flag": "on"}) == ["/bin/tool", "--x", "on"]
+
+
+# L3: the runner owns its HTTP client
+def test_the_default_http_client_ignores_the_environment_and_never_follows_redirects(monkeypatch):
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    c = ActionRunner.default_client()
+    assert c.trust_env is False and c.follow_redirects is False
+    mine = httpx.AsyncClient()
+    assert ActionRunner(http=mine).http is mine  # an injected client is used as given (tests; the part 8 egress client)
+
+
+async def test_a_call_without_an_injected_client_uses_the_default_client_and_closes_it(tmp_path, monkeypatch):
+    t = make(tmp_path, {"http": {"method": "GET", "url": "https://api.example.com/x"}})
+    made: list[httpx.AsyncClient] = []
+
+    def fake_default():
+        made.append(httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, text="hi")),
+                                      trust_env=False, follow_redirects=False))
+        return made[-1]
+    monkeypatch.setattr(ActionRunner, "default_client", staticmethod(fake_default))
+    assert (await run(ActionRunner(), t))["output"] == "hi"
+    assert len(made) == 1 and made[0].is_closed
+    cl = client(lambda r: httpx.Response(200, text="injected"))
+    assert (await run(ActionRunner(http=cl), t))["output"] == "injected"
+    assert len(made) == 1 and not cl.is_closed  # the injected client is the caller's: not replaced, not closed
+
+
+async def test_proxy_environment_variables_do_not_apply_to_a_call(tmp_path, monkeypatch):
+    """A real loopback call with HTTP_PROXY pointing at a dead port: it only succeeds when the proxy is ignored."""
+    import http.server
+    import threading
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"direct")
+
+        def log_message(self, *a):
+            pass
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+        monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")
+        monkeypatch.setenv("NO_PROXY", "")
+        t = make(tmp_path, {"http": {"method": "GET", "url": f"http://127.0.0.1:{srv.server_address[1]}/x"}})
+        res = await run(ActionRunner(), t)
+        assert res["outcome"] == "ok" and res["output"] == "direct"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# L4: an env-sourced value is never kept in the stored output
+async def test_the_url_env_value_is_redacted_from_a_server_that_echoes_the_request(tmp_path, monkeypatch):
+    secret_url = "https://hooks.example.com/T0/SECRETPATH?x=1"
+    monkeypatch.setenv("ECHO_URL_ENV", secret_url)
+    t = make(tmp_path, {"http": {"method": "POST", "url_env": "ECHO_URL_ENV"}})
+    echoes = [lambda r: f"you called {r.url}", lambda r: f"{r.method} {r.url.raw_path.decode()} HTTP/1.1",
+              lambda r: f"path={r.url.path}", lambda r: f"{secret_url} and again {secret_url}"]
+    for echo in echoes:
+        res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=echo(r)))), t)
+        assert "SECRETPATH" not in repr(res) and "<redacted>" in res["output"], res["output"]
+    with pytest.raises(ActionFailed) as e:  # a failing call keeps the output too, redacted the same way
+        await run(ActionRunner(http=client(lambda r: httpx.Response(500, text=f"bad {r.url}"))), t)
+    assert "SECRETPATH" not in repr(e.value.result) and "<redacted>" in e.value.result["output"]
+    assert e.value.result["output"].startswith("bad ")
+    # no echo: the output is unchanged; a fixed url written in the file is not a secret and is left alone
+    assert (await run(ActionRunner(http=client(lambda r: httpx.Response(200, text="fine"))), t))["output"] == "fine"
+    fixed = make(tmp_path, {"http": {"method": "GET", "url": "https://api.example.com/x"}})
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=f"at {r.url}"))), fixed)
+    assert res["output"] == "at https://api.example.com/x"
+
+
+async def test_a_redacted_value_cut_by_the_4000_character_limit_is_not_left_half_visible(tmp_path, monkeypatch):
+    monkeypatch.setenv("ECHO2_URL_ENV", "https://hooks.example.com/T0/SECRETPATH")
+    t = make(tmp_path, {"http": {"method": "POST", "url_env": "ECHO2_URL_ENV"}})
+    body = "z" * 3975 + " https://hooks.example.com/T0/SECRETPATH tail"  # the 4,000th character falls inside the URL
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text=body))), t)
+    assert "hooks" not in res["output"] and "https" not in res["output"] and "<redacted>" in res["output"]

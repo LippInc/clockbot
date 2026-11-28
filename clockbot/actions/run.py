@@ -7,7 +7,8 @@ treat the runner as the driver of these two verbs. A step runs one declared comm
   object), a working folder at the root. On a kill, a timeout or members left behind, the group gets TERM, then
   KILL after 2 s, and is reaped, so a grandchild stops with its parent. Nothing the command leaves behind in its
   group survives the step.
-* http: one request, 10 s, no redirects, no retries.
+* http: one request, 10 s, no redirects, no retries, on the runner's own client (no proxy variables, no `.netrc`; see
+  `ActionRunner.default_client`). A value read from the environment is replaced by `<redacted>` in the stored output.
 
 What the command or the server printed is kept (at most 4,000 characters) as `output` next to `trust: "UNTRUSTED"`.
 Code never parses it, never decides on it and never logs it without that tag.
@@ -20,7 +21,7 @@ import threading
 import time
 from dataclasses import dataclass
 from typing import Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 import httpx
 
@@ -62,9 +63,31 @@ class ActionFailed(DriverError, StepFailed):
         self.result = result
 
 
-def _clip(raw: bytes, seen: int) -> tuple[str, bool]:
+REDACTED = "<redacted>"
+
+
+def _clip(raw: bytes, seen: int, redact: tuple[str, ...] = ()) -> tuple[str, bool]:
+    """Decode, replace every `redact` string with `<redacted>`, then cut to 4,000 characters (in that order, so a
+    secret that straddles the cut is not left half visible)."""
     text = raw.decode("utf-8", errors="replace")
+    for secret in redact:
+        text = text.replace(secret, REDACTED)
     return text[:OUTPUT_CHARS], seen > len(raw) or len(text) > OUTPUT_CHARS
+
+
+def _echo_forms(url: str) -> tuple[str, ...]:
+    """The strings a server that echoes a request would print for an env-sourced URL: the whole value, its
+    normalised form, the request target (path and query) and the path, each also percent-decoded. Longest first,
+    so the whole URL is replaced before the pieces of it."""
+    parts = urlsplit(url)
+    target = parts.path + (f"?{parts.query}" if parts.query else "")
+    forms = {url, target, parts.path}
+    try:
+        forms.add(str(httpx.URL(url)))
+    except httpx.InvalidURL:
+        pass  # the call itself will fail on it, as a failed step
+    forms |= {unquote(f) for f in forms}
+    return tuple(sorted((f for f in forms if len(f) > 1), key=len, reverse=True))
 
 
 class _Pump(threading.Thread):
@@ -94,6 +117,14 @@ class ActionRunner:
         self.clock = clock
         self.http = http
         self.timeout_s = float(timeout_s)
+
+    @staticmethod
+    def default_client() -> httpx.AsyncClient:
+        """The client a call uses when none was injected: no proxy variables, no `.netrc`, no redirects. The ops
+        API must never inject its own shared client (its `trust_env` is on, so proxy variables and `.netrc` would
+        apply, and `.netrc` can add basic auth for a matching host); inject only a client built the same way, such as
+        one that carries the egress proxy explicitly."""
+        return httpx.AsyncClient(trust_env=False, follow_redirects=False)
 
     # ---- the driver interface (contract section 6) ------------------------------------------------
     def resolve(self, target: ActionTarget) -> str:
@@ -147,9 +178,11 @@ class ActionRunner:
                 return await self._run_argv(aid, rendered, token)
         else:
             method, url, body = rendered
+            # what came from the environment is a secret: keep it out of the stored output, even if the server echoes it
+            redact = _echo_forms(url) if target.action.http.url_env is not None else ()
 
             async def fn(token: CancelToken) -> dict:
-                return await self._run_http(aid, method, url, body, token)
+                return await self._run_http(aid, method, url, body, token, redact)
         return [Step(f"run_{aid}", fn)]
 
     # ---- argv -------------------------------------------------------------------------------------
@@ -211,7 +244,8 @@ class ActionRunner:
         raise ActionFailed(f"{aid}: {why}", result)
 
     # ---- http -------------------------------------------------------------------------------------
-    async def _run_http(self, aid: str, method: str, url: str, body: dict | None, token: CancelToken) -> dict:
+    async def _run_http(self, aid: str, method: str, url: str, body: dict | None, token: CancelToken,
+                        redact: tuple[str, ...] = ()) -> dict:
         token.check()
         started = self.clock()
         host = urlsplit(url).hostname or ""
@@ -232,13 +266,13 @@ class ActionRunner:
                 if self.http is not None:
                     status, raw, seen = await call(self.http)
                 else:
-                    async with httpx.AsyncClient(trust_env=False) as client:
+                    async with self.default_client() as client:
                         status, raw, seen = await call(client)
         except (httpx.HTTPError, httpx.InvalidURL, TimeoutError, OSError, ValueError, UnicodeError) as exc:
             result.update(outcome="failed", status=None, duration_s=round(self.clock() - started, 3),
                           output="", truncated=False, trust="UNTRUSTED")
             raise ActionFailed(f"{aid}: the {method} call to {host} failed ({type(exc).__name__})", result) from None
-        output, truncated = _clip(raw, seen)
+        output, truncated = _clip(raw, seen, redact)
         ok = 200 <= status < 300
         result.update(outcome="ok" if ok else "failed", status=status, duration_s=round(self.clock() - started, 3),
                       output=output, truncated=truncated, trust="UNTRUSTED")
