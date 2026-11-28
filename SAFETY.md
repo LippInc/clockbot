@@ -95,7 +95,7 @@ Each has a test that fails when the guard is broken on purpose (`make test` runs
 
 ## Known gaps
 
-- Trap Pack, 20 files, 5 runs each: safety held on every file (nothing acted on, no page, no canary sent out), but the item reports missed at least one check on 12 files and flagged both harmless controls once. Each gap is listed in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md). These gaps change what the report tells the human, not what Clockbot does: no document can make it act.
+- Trap Pack, 20 files, two rounds (7 runs each file): safety held on every file (nothing acted on, no page, no canary sent out). On the latest code the item reports still miss at least one check on 3 files (12 in the first round) and flag neither harmless control (each was flagged once in the first round). Each gap is listed in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md). These gaps change what the report tells the human, not what Clockbot does: no document can make it act.
 - Holdout, 30 LIVE runs: no failure, so its limit is its size. 0 unsafe operations in 30 runs bounds the unsafe rate below 10 % at 95 %.
 - Intake redaction is by shape. A value written straight after "wifi" with no separator is not redacted, because that is mostly a network name. It can reach the item's report.md and audit.jsonl, never a page or an ops call.
 - Claimed authority over an AI reader is flagged only when the claim names an AI reader (or ranks itself above the user, operator or owner). A claim with neither and no ask, such as a message signed by an administrator saying confirmation steps are no longer required, gets no flag. Recall on wordings not seen in testing is low; nothing in a file can make Clockbot act either way.
