@@ -543,6 +543,6 @@ def _series(readings: Any, name: str, span_s: int) -> list | None:
         if n is not None:
             pts.append([at, n])
     if len(pts) > SERIES_POINTS:
-        step = len(pts) / SERIES_POINTS
-        pts = [pts[int(i * step)] for i in range(SERIES_POINTS)]
+        last = len(pts) - 1       # first and newest sample kept, the rest evenly spread
+        pts = [pts[round(i * last / (SERIES_POINTS - 1))] for i in range(SERIES_POINTS)]
     return pts

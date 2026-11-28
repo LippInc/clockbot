@@ -442,6 +442,22 @@ async def test_readings_series(sandbox):
     assert "series" not in plain.json()["client.success_ratio"]
 
 
+@pytest.mark.parametrize("n", [121, 240, 900])
+async def test_series_thinning_always_keeps_the_newest_sample(sandbox, n):
+    """Known-bad: `pts[int(i * step)]` stops short of the last sample (n=121 ended at 119)."""
+    from clockbot.readings.ring import Rings
+    rings = Rings()
+    for i in range(n):
+        rings.append(ok("client.success_ratio", float(i), "promql", NOW - n + i))
+    rd = sandbox_readings()
+    rd.rings = rings
+    async with client_for(make_app(sandbox, rd)) as c:
+        r = await c.get("/v1/readings?name=client.success_ratio&range_s=900", headers=KEY)
+    s = r.json()["client.success_ratio"]["series"]
+    assert len(s) == 120 and s[-1] == [NOW - 1, float(n - 1)] and s[0] == [NOW - n, 0.0]
+    assert [p[0] for p in s] == sorted(set(p[0] for p in s))
+
+
 # ---- services -----------------------------------------------------------------------------------------------
 async def test_services_state_is_trusted_numbers_only_and_resolved_is_a_declared_member(sandbox):
     """Known-bads: a string in the driver's state is carried; `resolved` names whatever the driver says."""
