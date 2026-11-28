@@ -80,10 +80,10 @@ def _long_token(value: str) -> bool:
 
 def _name_in_words(words: list[str]) -> bool:
     """2 or more words that are each a short single-case word make a name. A word that looks like hex (`db01`, a git
-    short sha `7f3a9c2`) still counts as a name word when it is at most 8 characters, the hex-looking words (hex
+    short sha `7f3a9c2`) still counts as a name word when it is at most 12 characters (a git short sha), the hex-looking words (hex
     blobs and all-digit words) are fewer than half of the words, and some word of 3 or more characters holds a letter
     g-z (z1b). A UUID, `deploy-<uuid>` and a run of hex groups fail that."""
-    if len(words) < 2 or not all(_name_word(w) or (_HEX_BLOB.fullmatch(w) and len(w) <= 8) for w in words):
+    if len(words) < 2 or not all(_name_word(w) or (_HEX_BLOB.fullmatch(w) and len(w) <= 12) for w in words):
         return False
     if not any(_HEX_BLOB.fullmatch(w) for w in words):
         return True

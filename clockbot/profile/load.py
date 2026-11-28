@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ValidationError
 
+from .ownertext import plain_text_problem
 from .params import value_problem
 from .schema import (
     COMPILE_BUDGET_S, CREDENTIAL_KINDS, _budget,
@@ -471,9 +472,26 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                  failed_readings: set[str], raw_readings: dict,
                  actions: dict[str, Action], failed_actions: set[str], partials: Partials, impact: list[Condition],
                  runbooks: dict[str, list[str]], alerts: Alerts | None, file_path: Path,
-                 has_prometheus: bool = True, recovery: dict[str, list[Condition]] | None = None) -> None:
+                 has_prometheus: bool = True, recovery: dict[str, list[Condition]] | None = None,
+                 runbook_fallback: str = "generated") -> None:
     known_services = set(services) | failed_services
     known_actions = set(actions) | failed_actions
+
+    # aka: another name for a service must point at one service (intake matches a claim by it)
+    by_id = {sid.casefold(): sid for sid in known_services}
+    aka_of: dict[str, str] = {}
+    for sid, svc in services.items():
+        for i, word in enumerate(svc.aka):
+            key = " ".join(word.split()).casefold()
+            other = by_id.get(key)
+            if other is not None and other != sid:
+                ctx.add(("services", sid, "aka", i), f"{sid}: `aka` entry {i + 1} is the id of service {echo(other)}; "
+                        "an aka names this service, not another")
+            elif key in aka_of and aka_of[key] != sid:
+                ctx.add(("services", sid, "aka", i), f"{sid}: `aka` entry {i + 1} is also an aka of service {echo(aka_of[key])}; "
+                        "one name points at one service")
+            else:
+                aka_of.setdefault(key, sid)
 
     def resolve(name: str) -> tuple[str, str] | None:
         """(trust, kind) of a named reading, or None when no such reading exists."""
@@ -623,9 +641,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
     trusted_lines("impact", ("impact",), impact)
     known_alerts = set(RULES) | set(runbooks)
     for alert, lines in (recovery or {}).items():
-        if alert not in known_alerts:
-            ctx.add(("recovery", alert), f"recovery names the alert {echo(alert)}, which this file does not know; an alert is "
-                    "one of the built-in rules (" + ", ".join(RULES) + ") or one named under `runbooks`")
+        if alert not in known_alerts and runbook_fallback == "none":  # a generated runbook answers any alert the monitoring sends
+            ctx.add(("recovery", alert), f"recovery names the alert {echo(alert)}, which this file does not know; with "
+                    "`runbook_fallback: none` an alert is one of the built-in rules (" + ", ".join(RULES)
+                    + ") or one named under `runbooks`")
         trusted_lines(f"recovery {path_part(alert)}", ("recovery", alert), lines)
 
     # actions: the valid ones, then the ones that lost fields to a schema failure (what is left is still checked)
@@ -1114,6 +1133,9 @@ def _load(path: str | Path) -> Profile:
             for name, lst in rec_raw.items():
                 if not (1 <= len(name) <= 128):
                     ctx.add(("recovery", name), "an alert name is 1 to 128 characters")
+                elif plain_text_problem(name):
+                    ctx.add(("recovery", name), f"recovery {path_part(name)}: the alert name is text the agent is shown, and "
+                            + plain_text_problem(name))
                 elif not isinstance(lst, list) or not lst:
                     ctx.add(("recovery", name), f"recovery {path_part(name)}: must be a non-empty list of reading checks "
                                                 "(leave the alert out to ask for nothing beyond the impact lines)")
@@ -1136,6 +1158,9 @@ def _load(path: str | Path) -> Profile:
             for name, lst in rb_raw.items():
                 if not (1 <= len(name) <= 128):
                     ctx.add(("runbooks", name), "an alert name is 1 to 128 characters")
+                elif plain_text_problem(name):
+                    ctx.add(("runbooks", name), f"runbook {path_part(name)}: the alert name is text the agent is shown, and "
+                            + plain_text_problem(name))
                 elif not isinstance(lst, list) or not lst:
                     ctx.add(("runbooks", name), f"runbook {path_part(name)}: must be a non-empty list of action ids "
                                                 "(or `{action: <id>, on: firing|resolved}` entries)")
@@ -1185,13 +1210,14 @@ def _load(path: str | Path) -> Profile:
     raw_readings = raw.get("readings") if isinstance(raw.get("readings"), dict) else {}
     _cross_check(ctx, services, failed_services, readings, failed_readings, raw_readings, actions, failed_actions,
                  partials, impact, runbooks, alerts, p,
-                 has_prometheus=raw.get("prometheus") is not None, recovery=recovery)
+                 has_prometheus=raw.get("prometheus") is not None, recovery=recovery,
+                 runbook_fallback=fallback)
 
     keys = offered_keys_of(actions, runbooks, fallback)
     if len(keys) > OFFERED_KEY_CAP:
         ctx.add(("actions",), f"the file offers {len(keys)} fix keys to the agent, and the limit is {OFFERED_KEY_CAP} (a key is an "
-                "action, or an action and one of its targets when it has two or more); take actions out of the runbooks, or give "
-                "fewer targets to an action")
+                "action, or an action and one of its targets when it has two or more); take actions out of the runbooks, give "
+                "fewer targets to an action, or set `runbook_fallback: none` and list under `runbooks` the actions to offer")
 
     _rule_checks(ctx, raw, services, actions, partials, impact, raw.get("prometheus") is not None)
 
