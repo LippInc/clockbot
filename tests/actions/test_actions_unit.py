@@ -1643,8 +1643,13 @@ def test_a_confirm_given_as_a_mapping_works_like_an_object(tmp_path):
 # ======================================================================================================================
 # Round F: MED-E1 a kill in the wind-down after the command exited, LOW-E1 a cancel that is not a kill, LOW-E2 sync readers
 # ======================================================================================================================
-LEAVER_TERM_PROOF = ("import subprocess, sys\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
-                     "print('flipped')\n")  # exits 0 at once and leaves a member that ignores TERM
+# Exits 0 and leaves a member that ignores TERM, but only once that member has written its first line, i.e. has already
+# set itself to ignore TERM. (Exiting at once raced on Python 3.12: the runner's TERM could reach the member before it had
+# set up, and the default action ended it, so the test saw no heartbeat at all.)
+LEAVER_TERM_PROOF = ("import os, subprocess, sys, time\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\n"
+                     "end = time.time() + 10\n"
+                     "while time.time() < end and not (os.path.exists(sys.argv[2]) and open(sys.argv[2]).read()):\n"
+                     "    time.sleep(0.02)\nprint('flipped')\n")
 
 
 def leaver_target(tmp_path: Path) -> tuple[ActionTarget, Path]:
@@ -1781,3 +1786,87 @@ def test_async_readers_of_every_shape_pass_the_check(tmp_path):
     t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}))
     for reader in (plain, Obj(), Obj().method, functools.partial(plain), FakeReader([1])):
         assert ActionRunner(reader=reader).steps("run_action", t, {}), reader
+
+
+# ======================================================================================================================
+# Round G: MED-F1 the result goes to Cancelled by keyword, LOW-F1 an answer that lands with a kill is kept
+# ======================================================================================================================
+def test_cancelled_takes_its_result_by_keyword_only_like_the_job_runners_real_class():
+    """p1's Cancelled is `__init__(self, *args, result=None)`: a result passed by position goes into `args` (and so into
+    the step's note), not into `.result`. This lane's own class must behave the same, so a positional call is seen."""
+    r = {"status": 200}
+    assert Cancelled("text", result=r).result is r and Cancelled("text", result=r).args == ("text",)
+    positional = Cancelled("text", r)
+    assert positional.result is None and positional.args == ("text", r)  # what a positional call would do to a record
+
+
+@pytest.mark.parametrize("kind", ["http", "argv"])
+async def test_a_kill_after_the_answer_keeps_the_result_in_result_and_the_servers_text_out_of_the_message(tmp_path, kind):
+    reader = FakeReader([0])
+    if kind == "http":
+        t = http_confirm_target(tmp_path, within_s=30)
+        runner = ActionRunner(http=client(lambda r: httpx.Response(200, text="SERVERTEXT-UNTRUSTED")), reader=reader,
+                              confirm_poll_s=0.1)
+    else:
+        t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "print('SERVERTEXT-UNTRUSTED')\n")}), within_s=30)
+        runner = ActionRunner(reader=reader, confirm_poll_s=0.1)
+    (step,) = runner.steps("run_action", t, {})
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))
+    await wait_for(lambda: len(reader.calls) >= 2)
+    token.cancel()
+    with pytest.raises(Cancelled) as e:
+        await task
+    assert e.value.result is not None and "SERVERTEXT-UNTRUSTED" in e.value.result["output"]
+    assert len(e.value.args) == 1 and isinstance(e.value.args[0], str)  # the text only: nothing else rode along in args
+    assert "SERVERTEXT" not in str(e.value) and "SERVERTEXT" not in repr(e.value.args)
+
+
+# LOW-F1: an answer that lands in the same look as the kill is read, not thrown away
+async def test_an_http_answer_that_lands_with_the_kill_is_kept(tmp_path):
+    token = CancelToken()
+
+    def answer_and_die(request):
+        token.cancel()  # the kill is set as the answer arrives
+        return httpx.Response(200, text="DONE-ANSWER")
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}})
+    (step,) = ActionRunner(http=client(answer_and_die)).steps("run_action", t, {})
+    res = await step.fn(token)  # with no confirm the step is finished: the answer goes in the record
+    assert res["status"] == 200 and res["output"] == "DONE-ANSWER" and res["outcome"] == "ok"
+
+
+async def test_an_http_answer_that_lands_with_the_kill_reaches_the_confirm_which_ends_cancelled_with_it(tmp_path):
+    token = CancelToken()
+
+    def answer_and_die(request):
+        token.cancel()
+        return httpx.Response(200, text="DONE-ANSWER")
+    t = http_confirm_target(tmp_path, within_s=30)
+    (step,) = ActionRunner(http=client(answer_and_die), reader=FakeReader([0])).steps("run_action", t, {})
+    with pytest.raises(Cancelled) as e:
+        await step.fn(token)
+    r = e.value.result
+    assert r["status"] == 200 and r["output"] == "DONE-ANSWER" and r["outcome"] == "cancelled_after_call"
+
+
+async def test_a_reader_answer_that_lands_with_the_kill_is_kept(tmp_path):
+    token = CancelToken()
+
+    async def answer_and_die(reading):
+        token.cancel()
+        return 1  # the reading holds, and the answer arrives with the kill
+    t = http_confirm_target(tmp_path, within_s=30)
+    (step,) = ActionRunner(http=ok_client(), reader=answer_and_die).steps("run_action", t, {})
+    res = await step.fn(token)
+    assert res["confirm"]["met"] is True and res["confirm"]["last"] == 1 and res["status"] == 200
+
+
+async def test_a_kill_with_no_answer_yet_is_still_a_plain_cancel(tmp_path):
+    step = http_step(tmp_path, hang, timeout_s=60)
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))
+    await asyncio.sleep(0.2)
+    token.cancel()
+    with pytest.raises(Cancelled) as e:
+        await task
+    assert e.value.result is None

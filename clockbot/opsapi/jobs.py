@@ -26,8 +26,8 @@ class Cancelled(Exception):
     """A kill ended the step. `result` is the step's result when the step had already got an answer (a call that
     answered, a command that exited) before the kill; the job runner records it. None = nothing to record."""
 
-    def __init__(self, text: str = "", result: dict | None = None):
-        super().__init__(text)
+    def __init__(self, *args, result: dict | None = None):  # `result` by keyword only, exactly like p1's class
+        super().__init__(*args)
         self.result = result
 
 

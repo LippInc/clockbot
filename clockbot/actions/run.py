@@ -366,7 +366,8 @@ class ActionRunner:
         try:
             while not task.done():
                 await asyncio.wait({task}, timeout=_HTTP_LOOK_S)
-                token.check()
+                if not task.done():  # an answer that landed with the kill is read first (the next poll sees the kill)
+                    token.check()
             if task.cancelled():  # we did not cancel it (that happens in `finally`) and no kill is asked here
                 token.check()
                 raise _ReaderBroken("step_cancelled_itself", f"the reader {name} was cancelled while no kill was asked")
@@ -416,7 +417,7 @@ class ActionRunner:
         result["duration_s"] = round(self.clock() - started, 3)
         if isinstance(exc, Cancelled) or token.cancelled:
             result["outcome"] = "cancelled_after_call"
-            raise Cancelled(f"{aid}: killed {where}, and the step's result is attached", result) from None
+            raise Cancelled(f"{aid}: killed {where}, and the step's result is attached", result=result) from None
         result["outcome"] = "interrupted_after_call"
         exc.result = result
         raise exc
@@ -585,7 +586,8 @@ class ActionRunner:
         try:
             while not task.done():
                 await asyncio.wait({task}, timeout=_HTTP_LOOK_S)
-                token.check()
+                if not task.done():  # an answer that landed with the kill is read first, so the record carries it
+                    token.check()
             status, raw, seen = task.result()
         except _LimitElapsed:
             raise failed(f"{aid}: the {method} call to {host} timed out after {timeout_s:g} s", "timeout") from None
