@@ -91,8 +91,9 @@ def _starts_at(value, now: float) -> float:
 def _build(element, fields: dict, source: dict, services: set, now: float):
     """One element -> (Alert, None), (None, None) for an ignored status, or (None, refusal).
     A required field absent, null, or an empty string (which names nothing) refuses the whole
-    body naming the first field it lacks. Status is never missing-refused: an empty or unknown
-    status goes through the value lists and refuses unknown_status naming the text."""
+    body naming the first field it lacks. An absent or null status refuses missing_field:status;
+    an empty or unknown status text goes through the value lists and refuses unknown_status
+    naming the text."""
     values: dict[str, str] = {}
     for key in ("name", "status", "fingerprint"):
         value = _lookup(element, fields.get(key))
