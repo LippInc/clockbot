@@ -21,8 +21,9 @@ chmod 644 deploy/docker/clockbot.yaml                       # the containers run
 ```
 
 Only `docker` and `external` services work in this install (the ops API runs in a container: no `systemd` or `process`
-host services). `k8s` and `vercel` need credentials Compose does not hold; the ops API then stops at start and names
-what it needs.
+host services). `vercel` works with `VERCEL_TOKEN` (and `VERCEL_TEAM_ID` for a team) in `deploy/docker/ops.env`
+(step 2). `k8s` needs `CLOCKBOT_K8S_API` and a token file mounted into the ops API (`CLOCKBOT_K8S_TOKEN_FILE`), which
+this install does not provide. Without what a kind needs, the ops API stops at start and names it.
 
 ## 2. Keys
 
