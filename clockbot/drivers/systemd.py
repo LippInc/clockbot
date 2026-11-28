@@ -132,6 +132,8 @@ class _History:
         self.unknown = False                  # first seen with restarts behind it and a start inside the window
         self.restarts: int | None = None
         self.events: collections.deque[float] = collections.deque()
+        self.oom_seen_at: float | None = None  # when a reading showed Result=oom-kill and no start has followed yet
+        self.oom_until = 0.0                   # the latch: oom stays 1 until then
 
 
 class SystemdDriver:
@@ -193,8 +195,6 @@ class SystemdDriver:
             out["running"] = running
         if active is not None:
             out["acting"] = 1 if active in ACTING_STATES else 0
-        if p.get("Result"):
-            out["oom"] = 1 if p["Result"] == "oom-kill" else 0
         cur, limit = _uint(p.get("MemoryCurrent")), _uint(p.get("MemoryMax"))
         unset = (1 << 64) - 1  # systemd's "not set" / "infinity" as a number
         if cur is not None and limit is not None and cur != unset and limit not in (0, unset):
@@ -203,6 +203,9 @@ class SystemdDriver:
         if entered is not None:
             out["last_change_at"] = entered
         last = max((t for t in (entered, exited) if t is not None), default=None)
+        oom = self._oom(unit, p.get("Result") or None, last)
+        if oom is not None:
+            out["oom"] = oom
         starts = self._starts(unit, _uint(p.get("NRestarts")), last, p.get("Result") in START_LIMIT_RESULTS,
                               failed=active == "failed")
         if starts is not None:
@@ -252,6 +255,32 @@ class SystemdDriver:
             if failed and inside and restarts is not None and restarts > 0:
                 return max(len(h.events), restarts)
             return None if h.unknown else len(h.events)
+
+    def _oom(self, unit: str, result: str | None, last: float | None) -> int | None:
+        """`oom` 1 while Result is oom-kill, and for 600 s from the start that followed an oom-kill this driver saw.
+
+        MEASURED on systemd 259: Result stays `oom-kill` while the unit waits in `activating (auto-restart)` and goes back
+        to `success` as soon as the restarted unit is `active`, so a reading alone would show 0 seconds after the kill.
+        The driver remembers the kill (Result seen as oom-kill); the first reading after it that shows a start later than
+        that reading begins the window (`last`, the later of ActiveEnter and InactiveExit; whole seconds). A Result that
+        went back to `success` with no start after it (reset-failed) is no start, so it latches nothing. A kill and the
+        restart that both fall between two readings are not seen (a stated gap). The latch survives the driver's own
+        restart step and is dropped when the unit is not loaded. With no Result and no latch the key is left out."""
+        now = self._clock.now()
+        with self._lock:
+            h = self._history.setdefault(unit, _History())
+            if result == "oom-kill":
+                h.oom_seen_at = now
+                return 1
+            if h.oom_seen_at is not None:
+                if last is not None and last >= h.oom_seen_at - 1:
+                    h.oom_until = last + WINDOW_S      # the start that followed the kill
+                    h.oom_seen_at = None
+                elif result is not None:
+                    h.oom_seen_at = None               # Result reset with no start after it: nothing followed the kill
+            if now < h.oom_until:
+                return 1
+            return 0 if result is not None else None
 
     def _own_restart(self, unit: str) -> None:
         """This driver's restart step ended: systemd has reset (or is resetting) NRestarts, so what is remembered is 0.

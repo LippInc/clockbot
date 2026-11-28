@@ -637,3 +637,101 @@ async def test_a_restart_that_was_killed_or_timed_out_also_resets_the_remembered
     fake.run.add(lambda argv: "NRestarts" in " ".join(argv),
                  state_reply(NRestarts="5", ActiveEnterTimestamp=unix(clock.t - 2), InactiveExitTimestamp=unix(clock.t - 2)))
     assert (await d.state(SVC))["starts_10m"] == 5
+
+
+# ---- round 4: oom survives the automatic restart that follows an OOM kill (z22) ------------------------------------------------
+# MEASURED on systemd 259 (Ubuntu 26.04), a unit with MemoryMax=30M, Restart=on-failure, RestartSec=3 that allocates past
+# the limit: Result=oom-kill while `activating (auto-restart)`, then Result=success, ExecMainStatus=0 as soon as it is
+# `active (running)` again. So Result resets on the start that follows, and the driver latches oom for 600 s.
+OOM = dict(Result="oom-kill", ActiveState="activating", SubState="auto-restart")
+
+
+async def test_known_bad_an_oom_killed_unit_restarted_30_s_ago_reads_oom_1():
+    d, clock = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    d.reply(**OOM)
+    assert (await d.state(SVC))["oom"] == 1                  # killed, waiting for its restart
+    clock.t += 4
+    start = clock.t
+    d.reply(NRestarts="1", Result="success", ActiveEnterTimestamp=unix(start), InactiveExitTimestamp=unix(start))
+    assert (await d.state(SVC))["oom"] == 1                  # Result is already success again: the latch holds it
+    clock.t += 26                                            # the start was 26 s ago
+    assert (await d.state(SVC))["oom"] == 1
+    clock.t = start + 599
+    assert (await d.state(SVC))["oom"] == 1
+    clock.t = start + 601
+    assert (await d.state(SVC))["oom"] == 0                  # 600 s from the start, then it clears
+
+
+async def test_a_second_oom_kill_inside_the_latch_starts_a_new_window():
+    d, clock = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    d.reply(**OOM)
+    await d.state(SVC)
+    clock.t += 4
+    d.reply(Result="success", ActiveEnterTimestamp=unix(clock.t), InactiveExitTimestamp=unix(clock.t))
+    await d.state(SVC)
+    clock.t += 400
+    d.reply(**OOM)
+    assert (await d.state(SVC))["oom"] == 1
+    clock.t += 4
+    second = clock.t
+    d.reply(Result="success", ActiveEnterTimestamp=unix(second), InactiveExitTimestamp=unix(second))
+    await d.state(SVC)
+    clock.t = second + 599
+    assert (await d.state(SVC))["oom"] == 1                  # 600 s from the second start, not from the first
+    clock.t = second + 601
+    assert (await d.state(SVC))["oom"] == 0
+
+
+async def test_oom_with_no_start_after_the_kill_does_not_latch_a_reset_failed_is_not_a_start():
+    d, clock = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    d.reply(Result="oom-kill", ActiveState="failed", SubState="failed")
+    assert (await d.state(SVC))["oom"] == 1
+    clock.t += 5
+    d.reply(Result="success", ActiveState="inactive", SubState="dead")      # reset-failed: no start followed
+    assert (await d.state(SVC))["oom"] == 0
+
+
+async def test_a_unit_that_never_oomed_reads_zero_and_a_missing_result_is_left_out_unless_latched():
+    d, clock = state_driver(Result="success")
+    assert (await d.state(SVC))["oom"] == 0
+    d2, clock2 = state_driver(Result="")
+    assert "oom" not in await d2.state(SVC)
+    d2.reply(**OOM)
+    await d2.state(SVC)
+    clock2.t += 4
+    d2.reply(Result="", ActiveEnterTimestamp=unix(clock2.t), InactiveExitTimestamp=unix(clock2.t))
+    assert (await d2.state(SVC))["oom"] == 1                 # latched: still known, whatever Result says now
+
+
+async def test_the_oom_latch_is_kept_per_unit_and_dropped_when_the_unit_is_not_loaded():
+    d, clock = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    d.reply(**OOM)
+    await d.state(SVC)
+    d.reply(Result="success", ActiveState="active", SubState="running")
+    clock.t += 4
+    other = Svc(kind="systemd", unit="other.service")
+    assert (await d.state(other))["oom"] == 0                # another unit never saw an oom-kill: nothing latched for it
+    d3, clock3 = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    d3.reply(**OOM)
+    await d3.state(SVC)
+    d3.reply(LoadState="not-found")
+    with pytest.raises(DriverError):
+        await d3.state(SVC)
+    clock3.t += 4
+    d3.reply(Result="success", ActiveEnterTimestamp=unix(clock3.t), InactiveExitTimestamp=unix(clock3.t))
+    assert (await d3.state(SVC))["oom"] == 0                 # a new unit of the same name carries nothing over
+
+
+async def test_the_own_restart_step_does_not_clear_the_oom_latch():
+    clock = FakeClock(T0)
+    fake = FakeUnit(clock, slow=0)
+    d = driver(fake.run, clock)
+    fake.run.add(lambda argv: "NRestarts" in " ".join(argv), state_reply(**OOM, NRestarts="1"))
+    assert (await d.state(SVC))["oom"] == 1
+    clock.t += 4
+    fake.run.add(lambda argv: "NRestarts" in " ".join(argv),
+                 state_reply(Result="success", ActiveEnterTimestamp=unix(clock.t), InactiveExitTimestamp=unix(clock.t)))
+    s1, _ = d.steps("restart", UNIT, {})
+    await s1.fn(CancelToken())
+    clock.t += 5
+    assert (await d.state(SVC))["oom"] == 1

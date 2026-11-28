@@ -63,9 +63,9 @@ done
 
 WORK=$(mktemp -d /tmp/clockbot-live.XXXXXX) || exit 2
 chmod 755 "$WORK"
-UNITS="crash burst oneshot glob1 glob2"
+UNITS="crash burst oneshot oom glob1 glob2"
 cleanup() {
-    rm -f "$LIVE" "$STAGE"
+    rm -f "$LIVE" "$STAGE" "/run/$PREFIX-oom.count"
     for n in $UNITS; do
         systemctl stop "$PREFIX-$n.service" >/dev/null 2>&1
         systemctl reset-failed "$PREFIX-$n.service" >/dev/null 2>&1
@@ -125,6 +125,33 @@ Type=oneshot
 RemainAfterExit=yes
 ExecStart=/bin/true
 EOF
+cat > "$WORK/oom_unit.py" <<'PYUNIT'
+import os
+import sys
+import time
+
+go, count = sys.argv[1], sys.argv[2]
+while not os.path.exists(go):
+    time.sleep(0.1)
+with open(count, "a") as f:
+    f.write("x")
+if len(open(count).read()) == 1:
+    hog = [bytearray(1 << 20) for _ in range(400)]   # past MemoryMax: the kernel kills it, systemd restarts it
+time.sleep(100000)
+PYUNIT
+# waits for a go file the ops user makes, then allocates past its limit on the first start only (a count file in /run),
+# then sleeps: an OOM kill and an automatic restart, seen by the ops run from the first reading
+mkunit oom <<EOF
+[Unit]
+Description=live probe: killed for memory once, then restarted by systemd
+StartLimitIntervalSec=0
+[Service]
+ExecStart=/usr/bin/python3 $WORK/oom_unit.py $WORK/logs-own/oom.go /run/$PREFIX-oom.count
+MemoryMax=30M
+MemorySwapMax=0
+Restart=on-failure
+RestartSec=3
+EOF
 for n in glob1 glob2; do
     mkunit "$n" <<EOF
 [Unit]
@@ -135,7 +162,7 @@ EOF
 done
 systemctl daemon-reload
 systemctl mask "$PREFIX-masked.service" >/dev/null 2>&1
-systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" \
+systemctl start "$PREFIX-crash.service" "$PREFIX-burst.service" "$PREFIX-oneshot.service" "$PREFIX-oom.service" \
     "$PREFIX-glob1.service" "$PREFIX-glob2.service" >/dev/null 2>&1 || true
 
 # ---- folders for the check and the compress runs --------------------------------------------------------------------------

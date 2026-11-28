@@ -145,6 +145,20 @@ if role == "ops":
             report(False, f"{label} of a masked unit raises", "it returned")
         except DriverError as exc:
             report("not loaded" in str(exc) or "LoadState" in str(exc), f"{label} of a masked unit raises and names it", str(exc))
+    # an OOM kill, then systemd's automatic restart: Result goes back to success, oom must stay 1 (latched)
+    oomu = f"{PREFIX}-oom.service"
+    watcher = SystemdDriver(run=default_run)
+    open(os.path.join(work, "logs-own", "oom.go"), "w").close()      # the unit allocates now
+    seen_kill = wait_for(lambda: run(watcher.state(svc(oomu))).get("oom") == 1 and prop(oomu, "Result") == "oom-kill", 20)
+    report(seen_kill, "an OOM-killed unit reads oom 1 while it waits for its restart", f"Result {prop(oomu, 'Result')}")
+    back = wait_for(lambda: prop(oomu, "ActiveState") == "active" and prop(oomu, "Result") == "success", 20)
+    after = run(watcher.state(svc(oomu)))
+    report(back and prop(oomu, "NRestarts") == "1" and after.get("oom") == 1,
+           "after the automatic restart (systemd's own Result is success again) it still reads oom 1",
+           f"Result {prop(oomu, 'Result')}, NRestarts {prop(oomu, 'NRestarts')}, driver said {after}")
+    os.unlink(os.path.join(work, "logs-own", "oom.go"))
+    report(run(SystemdDriver(run=default_run).state(svc(oomu))).get("oom") == 0,
+           "a fresh driver that never saw the kill reads oom 0 (the stated gap: it cannot know)")
     one = state_of(oneshot)
     report(one.get("running") == 1, "a oneshot unit with RemainAfterExit reads running 1 from ActiveState", f"driver said {one}")
 
