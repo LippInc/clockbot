@@ -338,10 +338,14 @@ def _scan_folder(path: str) -> dict:
     except OSError as exc:
         out["error"] = out["error"] or type(exc).__name__
         return out
+    # A name the secret rule calls secret-shaped (a long hex run, a key prefix) is never shown, whatever `safe_name`
+    # makes of it: the file is counted with the rest, with no name.
+    hidden = [r for r in rows if secretshape.secret_rule(r[0]) is not None]
+    rows = [r for r in rows if secretshape.secret_rule(r[0]) is None]
     rows.sort(key=lambda r: (-r[1], r[0]))
     out["files"] = [{"name": safe_name(n), "bytes": b, "rotated": n in rotated} for n, b in rows[:FOLDER_FILES_SHOWN]]
-    out["more_files"] = max(len(rows) - FOLDER_FILES_SHOWN, 0)
-    out["more_bytes"] = sum(b for _, b in rows[FOLDER_FILES_SHOWN:])
+    out["more_files"] = max(len(rows) - FOLDER_FILES_SHOWN, 0) + len(hidden)
+    out["more_bytes"] = sum(b for _, b in rows[FOLDER_FILES_SHOWN:]) + sum(b for _, b in hidden)
     return out
 
 

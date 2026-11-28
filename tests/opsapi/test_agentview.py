@@ -666,6 +666,23 @@ async def test_folder_listing_is_trusted_sorted_and_names_are_filtered(tmp_path)
     assert f["reading"] == f"disk.{p.actions['trim'].folder}.used_ratio" and "leakfolder" not in r.text
 
 
+async def test_a_secret_shaped_file_name_is_never_shown_but_is_counted(tmp_path):
+    """`safe_name` shows a name made of a 32+ character hex run (cut at 40 characters); `secret_rule` calls it
+    secret-shaped. Known-bad: the listing names it."""
+    d = tmp_path / "logs"
+    d.mkdir()
+    hexname = "app-" + "a1b2c3d4" * 4 + "-" + "e5f6a7b8" * 3 + ".log"
+    skname = "sk-" + "ABCDEFabcdef0123456789xyz" + ".log"
+    for name, size in ((hexname, 900), (skname, 800), ("app.log", 100), ("app.log.1", 50)):
+        (d / name).write_bytes(b"x" * size)
+    async with client_for(make_app(folder_profile(tmp_path, d))) as c:
+        r = await c.get("/v1/folders", headers=KEY)
+    f = r.json()["folders"][0]
+    assert "a1b2c3d4a1b2" not in r.text and "ABCDEF" not in r.text and hexname[:20] not in r.text
+    assert [x["name"] for x in f["files"]] == ["app.log", "app.log.1"]
+    assert f["more_files"] == 2 and f["more_bytes"] == 900 + 800
+
+
 async def test_folder_listing_counts_the_rest_and_survives_a_missing_folder(tmp_path):
     d = tmp_path / "many"
     d.mkdir()
