@@ -86,9 +86,17 @@ alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
 """
 
 
+def disk_form(path: Path) -> str:
+    """The path as a disk reading names it: absolute and starting with `/`, the only form the loader
+    accepts. On Windows the drive letter is dropped (`/Users/x` is the same folder on the current
+    drive), so the real `shutil.disk_usage` still stats an existing folder."""
+    text = Path(path).as_posix()
+    return text[2:] if len(text) > 2 and text[1] == ":" else text
+
+
 def write_master(tmp_path: Path, *, disk_path: Path | None = None, extra_readings: str = "") -> Path:
     f = tmp_path / "clockbot.yaml"
-    disk = (disk_path if disk_path is not None else tmp_path).as_posix()
+    disk = disk_form(disk_path if disk_path is not None else tmp_path)
     f.write_text(MASTER_YAML.replace("@DISK@", disk).replace("@EXTRA@", extra_readings), encoding="utf-8")
     return f
 
@@ -629,7 +637,7 @@ async def test_host_disk_reading_reads_trusted(tmp_path, monkeypatch):
     Catches: disk trust wrong, or a ratio outside 0..1."""
     async with source(tmp_path, monkeypatch) as src:
         await src.poll_once(NOW)
-        v = src.read(f"disk.{tmp_path.as_posix()}.used_ratio")
+        v = src.read(f"disk.{disk_form(tmp_path)}.used_ratio")
         ratio = assert_ok(v)
         assert 0 <= ratio <= 1, ratio
         assert v.trust == "TRUSTED"
@@ -738,18 +746,18 @@ async def test_missing_disk_path_reads_not_checked(tmp_path, monkeypatch):
     Catches: an OSError from disk_usage crashing poll_once, or a ratio from a missing path."""
     async with source(tmp_path, monkeypatch, disk_path=tmp_path / "gone") as src:
         await src.poll_once(NOW)
-        assert_not_checked(src.read(f"disk.{(tmp_path / 'gone').as_posix()}.used_ratio"))
+        assert_not_checked(src.read(f"disk.{disk_form(tmp_path / 'gone')}.used_ratio"))
 
 
 async def test_undeclared_disk_path_reads_not_checked(tmp_path, monkeypatch):
     """A path not named in any when/impact line reads not_checked even though the name is disk-shaped;
     the declared path in the same file reads ok.
     Catches: stat-ing any path someone names (an undeclared path probe / arbitrary-path read)."""
-    other = (tmp_path / "elsewhere").as_posix()
+    other = disk_form(tmp_path / "elsewhere")
     async with source(tmp_path, monkeypatch) as src:
         await src.poll_once(NOW)
         assert_not_checked(src.read(f"disk.{other}.used_ratio"), why_word="declar")
-        declared = src.read(f"disk.{tmp_path.as_posix()}.used_ratio")
+        declared = src.read(f"disk.{disk_form(tmp_path)}.used_ratio")
         assert declared.state == "ok", declared.state
 
 
@@ -783,7 +791,7 @@ async def test_every_source_dead_poll_survives_and_reads_not_checked(tmp_path, m
         for name in ("web.latency_s", "web.errors", "web.error_lines", "web.last_error",
                      "web.running", "web.status_page"):
             assert_not_checked(src.read(name), why_word=None)
-        assert src.read(f"disk.{tmp_path.as_posix()}.used_ratio").state == "ok"
+        assert src.read(f"disk.{disk_form(tmp_path)}.used_ratio").state == "ok"
 
 
 # ---------------------------------------------------------------------------------------------

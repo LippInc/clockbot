@@ -21,9 +21,11 @@ from typing import Protocol
 
 from pydantic_core import SchemaError, SchemaValidator, ValidationError, core_schema
 
+from .runtime import SourceBusy, run_sync
 from .value import Value, not_checked, ok
 
 LOG_WINDOW_S = 60.0
+LOG_READ_TIMEOUT_S = 2.0  # `alines`: one deadline for the file read, on the readings pool
 REGEX_BUDGET_S = 0.05
 LINE_CAP_CHARS = 2000
 TEXT_LINES = 5
@@ -85,6 +87,10 @@ class LogSourceMissing(Exception):
     """The service has no `file:` log path, or the file cannot be stated or opened."""
 
 
+class LogBusy(SourceBusy):
+    """The log file's previous read is still running (a hung mount); no new one was started."""
+
+
 class LogIncomplete(Exception):
     """Lines inside the requested window were not seen: the tail started too late, a read
     skipped bytes, or the line cap dropped the oldest. The caller must answer not_checked."""
@@ -97,11 +103,15 @@ class FileLogTail:
     The first call only records the file's size and the time the tail started watching — it reads
     nothing, and `lines` raises `LogIncomplete` while the requested window reaches back before
     that start: counting lines the tail never saw would invent a number. From then on every call
-    reads exactly what was appended since the last one, each line stamped with its read time; a
-    line is dropped only once its read time falls out of the keep window. Any skip — a read that
-    had to start past the offset (over the 1 MiB read cap), or a trim that dropped a line inside
-    the cap of 10,000 — is remembered, and `lines` raises `LogIncomplete` while that skip time is
-    still inside the window. A shrunk file (truncation or rotation) is reread from the start. A
+    reads exactly what was appended since the last one (only whole lines: a line still being
+    written waits for its newline), each line stamped with its read time; a line is dropped only
+    once its read time falls out of the keep window. Any skip — a read that had to start past the
+    offset (over the 1 MiB read cap, and the bytes are not read at all), or a trim that dropped a
+    line inside the cap of 10,000 — is remembered, and `lines` raises `LogIncomplete` while that
+    skip time is still inside the window. The clock stepping back restarts the warm-up: stamps
+    from the old clock mean nothing against the new one. A shrunk file (truncation or rotation) is
+    reread from its start, but only the last 1 MiB of it: a shrunk file still over the cap is
+    never read whole, the skip is recorded and `lines` raises `LogIncomplete` for the window. A
     service without a `file:` path, or a file that cannot be stated or opened, raises
     `LogSourceMissing`. The caller (`_log_value`) turns every raise into a not_checked value
     naming the exception, so silence never reads as "no errors".
@@ -118,6 +128,7 @@ class FileLogTail:
         self._started: dict[str, float] = {}   # when the tail began watching each file
         self._lost_at: dict[str, float] = {}   # when lines were last skipped inside the window
         self._recent: dict[str, deque[tuple[float, str]]] = {}
+        self._last_now: dict[str, float] = {}  # the clock at each file's previous call
 
     @classmethod
     def from_profile(cls, profile, clock=time.time) -> "FileLogTail":
@@ -132,6 +143,13 @@ class FileLogTail:
         now = self.clock()
         if service not in self.paths:
             raise LogSourceMissing(f"{service} has no file log")
+        if now < self._last_now.get(service, now):
+            # The clock stepped back: every stamp kept so far belongs to a clock that no longer
+            # applies (lines would count as "in the window" from the future). Watch afresh.
+            self._recent.pop(service, None)
+            self._lost_at.pop(service, None)
+            self._started[service] = now
+        self._last_now[service] = now
         self._read_new(service, now)
         # Trim after the read, so a burst read this call is capped this call: the drop is
         # recorded in `_lost_at` now, not on some later call that may never come.
@@ -141,6 +159,16 @@ class FileLogTail:
         if self._lost_at.get(service, -1.0) >= since:
             raise LogIncomplete("lines inside the window were skipped")
         return [line for at, line in self._recent[service] if at >= since]
+
+    async def alines(self, service: str, since: float) -> list[str]:
+        """`lines`, run on the readings pool under `LOG_READ_TIMEOUT_S` so a slow or hung disk
+        never stalls the event loop. While a read of this file is still running a new call raises
+        `LogBusy`, and past the deadline `TimeoutError`; the caller turns either into not_checked."""
+        try:
+            return await run_sync(("log", id(self), service), self.lines, service, since,
+                                  timeout_s=LOG_READ_TIMEOUT_S)
+        except SourceBusy:
+            raise LogBusy(service) from None
 
     def _trim(self, service: str, now: float) -> None:
         recent = self._recent.setdefault(service, deque())
@@ -167,15 +195,24 @@ class FileLogTail:
         if size == offset:
             return
         read_from = max(offset, size - self.READ_MAX_BYTES)
-        if read_from > offset:
+        skipped = read_from > offset
+        if skipped:
             self._lost_at[service] = now  # bytes were skipped; a window covering them is a guess
         try:
             with open(path, "rb") as f:
                 f.seek(read_from)
-                data = f.read()
+                data = f.read(size - read_from)  # never past the size the offset will record
         except OSError as exc:
             raise LogSourceMissing(type(exc).__name__) from None
-        self._offsets[service] = size
+        # Whole lines only: bytes after the last newline are a line still being written, left for
+        # the next call. A full read with no newline at all is one line longer than the cap, which
+        # can never finish inside a read: take it and say the window is not whole.
+        cut = data.rfind(b"\n") + 1
+        if cut == 0 and len(data) >= self.READ_MAX_BYTES:
+            cut = len(data)
+            self._lost_at[service] = now
+        self._offsets[service] = read_from + cut
+        data = data[:cut]
         recent = self._recent.setdefault(service, deque())
         for line in data.decode("utf-8", "replace").splitlines():
             recent.append((now, line))

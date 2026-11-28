@@ -1,34 +1,52 @@
 """Health probes (contract section 5): one probe per service `health` URL, plus declared
 `probe` and `http_body` readings.
 
-http(s): one GET with a 3 s total deadline — httpx's own timeout is per read and never fires
-while a body trickles in — redirects never followed; `up` 1 for status 200-399 else 0.
-`latency_s` is a number only for a working probe: a timeout, a transport error or a bad status
-has no honest latency, so latency reads not_checked ("timeout", the exception name or
-"http <status>"). tcp://host:port: a connect within 3 s reads `up` 1 with the measured latency;
-refused reads 0 with latency not_checked (the exception name); a timeout reads 0 and
-not_checked ("timeout"). An unparseable URL, including a bad port, reads not_checked
+http(s): one GET under one total deadline — httpx's own timeout is per read and never fires
+while a body trickles in — redirects never followed; `up` 1 for status 200-399 else 0. A service's
+`health` has `HEALTH_TIMEOUT_S` (8 s); a declared `probe` reading has its own `timeout_s` (default
+`PROBE_TIMEOUT_S`, 3 s). `latency_s` is a number only for a working probe: a timeout, a transport
+error or a bad status has no honest latency, so latency reads not_checked ("timeout", the exception
+name or "http <status>"). tcp://host:port: a connect within the same deadline reads `up` 1 with the
+measured latency; refused reads 0 with latency not_checked (the exception name); a timeout reads 0
+and not_checked ("timeout"). An unparseable URL, including a bad port, reads not_checked
 ("bad url"). `http_body` keeps at most the first 2,000 characters of a response body and is
 UNTRUSTED: it is app text, never compared against a number.
+
+A failed connect also sets `Value.cause` on `up` and `latency_s`: `dns` (a name that does not
+resolve), `refused`, or `connect` (any other failure to connect). A timeout, an HTTP status, a TLS
+failure and any error after the connection was made leave it None. The `why` strings are unchanged.
+
+A declared `probe` reading may sample (contract z13): `samples` probes (default 1) `gap_s` apart
+(default 1.0), each under `timeout_s` (default 3.0); the reading is `up` 0 when at least `fail_min`
+samples failed (default 1), else 1. The keys are read from the reading object with `getattr`, so a
+reading without them is one sample.
 """
 from __future__ import annotations
 
 import asyncio
 import codecs
+import socket
+import ssl
 import time
 from urllib.parse import urlparse
 
 import httpx
 
-from .value import Value, not_checked, ok
+from .value import OK, Value, not_checked, ok
 
-PROBE_TIMEOUT_S = 3.0
+HEALTH_TIMEOUT_S = 8.0  # a service's `health` probe: one total deadline, inside the 9 s tick
+PROBE_TIMEOUT_S = 3.0   # a declared `probe` reading and `http_body`: the default per-sample deadline
+PROBE_SAMPLES = 1       # the contract's (z13) defaults for a probe reading
+PROBE_GAP_S = 1.0
+PROBE_FAIL_MIN = 1
 BODY_MAX_CHARS = 2000
 BODY_MAX_BYTES = BODY_MAX_CHARS * 4  # bytes to read: a UTF-8 code point is at most 4 bytes
 READ_CAP_BYTES = 64 * 1024  # health probes stop reading after this; the status is what matters
 
 # Swapped in tests for a connect that never finishes (the happy path uses a real loopback socket).
 _open_connection = asyncio.open_connection
+# Swapped in tests so the gap between samples is recorded, not slept.
+_sleep = asyncio.sleep
 
 
 def _split(url: str):
@@ -56,43 +74,81 @@ def _health_kind(url: str) -> tuple[str, str | None, int | None]:
     return "bad", None, None
 
 
-async def _get(url: str, http: httpx.AsyncClient, cap: int) -> tuple[int, bytes]:
+def _connect_cause(exc: BaseException, tcp: bool) -> str | None:
+    """`dns`, `refused` or `connect` when `exc` is a failure to connect, else None. A name that
+    does not resolve is a `socket.gaierror` somewhere down the cause chain (httpx wraps httpcore
+    wraps the OS error, and a group of attempts holds one per address); a refusal is a
+    `ConnectionRefusedError`. Over http only an httpx `ConnectError` is a connect failure (a read
+    error means the connection was made); over tcp any OSError raised while connecting is. A TLS error means the host answered: no cause."""
+    if not (isinstance(exc, OSError) if tcp else isinstance(exc, httpx.ConnectError)):
+        return None
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    todo: list[BaseException] = [exc]
+    while todo:
+        cur = todo.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        chain.append(cur)
+        # A name with two addresses (localhost) is tried on both: anyio raises one OSError from
+        # an ExceptionGroup of the per-address failures, so the group's members are walked too.
+        todo.extend(e for e in (cur.__cause__ or cur.__context__,) if e is not None)
+        if isinstance(cur, BaseExceptionGroup):
+            todo.extend(cur.exceptions)
+    if any(isinstance(e, ssl.SSLError) for e in chain):
+        return None
+    if any(isinstance(e, socket.gaierror) for e in chain):
+        return "dns"
+    if any(isinstance(e, ConnectionRefusedError) for e in chain):
+        return "refused"
+    return "connect"
+
+
+async def _get(url: str, http: httpx.AsyncClient, cap: int,
+               timeout_s: float | None = None) -> tuple[int, bytes]:
     """(status, first `cap` bytes) under one total deadline: httpx's timeout is per read, so a
     trickled body would never time out without the outer wait_for."""
+    limit = PROBE_TIMEOUT_S if timeout_s is None else timeout_s
+
     async def go():
-        async with http.stream("GET", url, timeout=PROBE_TIMEOUT_S, follow_redirects=False) as r:
+        async with http.stream("GET", url, timeout=limit, follow_redirects=False) as r:
             buf = bytearray()
             async for chunk in r.aiter_bytes():
                 buf += chunk
                 if len(buf) >= cap:
                     break
             return r.status_code, bytes(buf[:cap])
-    return await asyncio.wait_for(go(), PROBE_TIMEOUT_S)
+    return await asyncio.wait_for(go(), limit)
 
 
 async def _http(url: str, http: httpx.AsyncClient, now: float,
-                up_name: str, latency_name: str) -> tuple[Value, Value]:
+                up_name: str, latency_name: str, timeout_s: float) -> tuple[Value, Value]:
     started = time.monotonic()
     try:
-        status, _body = await _get(url, http, READ_CAP_BYTES)
+        status, _body = await _get(url, http, READ_CAP_BYTES, timeout_s)
     except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
         return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", "timeout", now)
     except (httpx.HTTPError, OSError) as exc:
-        return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", type(exc).__name__, now)
+        cause = _connect_cause(exc, tcp=False)
+        return (ok(up_name, 0, "probe", now, cause=cause),
+                not_checked(latency_name, "probe", type(exc).__name__, now, cause=cause))
     if not 200 <= status < 400:
         return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", f"http {status}", now)
     return ok(up_name, 1, "probe", now), ok(latency_name, time.monotonic() - started, "probe", now)
 
 
 async def _tcp(host: str, port: int, now: float,
-               up_name: str, latency_name: str) -> tuple[Value, Value]:
+               up_name: str, latency_name: str, timeout_s: float) -> tuple[Value, Value]:
     started = time.monotonic()
     try:
-        _reader, writer = await asyncio.wait_for(_open_connection(host, port), PROBE_TIMEOUT_S)
+        _reader, writer = await asyncio.wait_for(_open_connection(host, port), timeout_s)
     except (asyncio.TimeoutError, TimeoutError):
         return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", "timeout", now)
     except OSError as exc:
-        return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", type(exc).__name__, now)
+        cause = _connect_cause(exc, tcp=True)
+        return (ok(up_name, 0, "probe", now, cause=cause),
+                not_checked(latency_name, "probe", type(exc).__name__, now, cause=cause))
     latency = time.monotonic() - started
     writer.close()
     try:
@@ -103,21 +159,58 @@ async def _tcp(host: str, port: int, now: float,
 
 
 async def probe_health(url: str, http: httpx.AsyncClient, now: float,
-                       up_name: str, latency_name: str) -> tuple[Value, Value]:
-    """The `up` and `latency_s` pair for one health URL."""
+                       up_name: str, latency_name: str,
+                       timeout_s: float | None = None) -> tuple[Value, Value]:
+    """The `up` and `latency_s` pair for one health URL, under `HEALTH_TIMEOUT_S` unless the
+    caller gives its own `timeout_s`."""
+    limit = HEALTH_TIMEOUT_S if timeout_s is None else timeout_s
     kind, host, port = _health_kind(url)
     if kind == "bad":
         return (not_checked(up_name, "probe", "bad url", now),
                 not_checked(latency_name, "probe", "bad url", now))
     if kind == "tcp":
-        return await _tcp(host, port, now, up_name, latency_name)
-    return await _http(url, http, now, up_name, latency_name)
+        return await _tcp(host, port, now, up_name, latency_name, limit)
+    return await _http(url, http, now, up_name, latency_name, limit)
 
 
-async def probe_reading(url: str, http: httpx.AsyncClient, now: float, name: str) -> Value:
-    """One declared `probe:` reading: just the `up` half of a health probe."""
-    up, _latency = await probe_health(url, http, now, name, name)
-    return up
+def _sampling(reading) -> tuple[int, float, int, float]:
+    """(samples, gap_s, fail_min, timeout_s) of a declared probe reading: each from the reading
+    object, with the contract's default when the object has no such key (or holds None)."""
+    def pick(key: str, default):
+        value = getattr(reading, key, None)
+        return default if value is None else value
+
+    return (pick("samples", PROBE_SAMPLES), pick("gap_s", PROBE_GAP_S),
+            pick("fail_min", PROBE_FAIL_MIN), pick("timeout_s", PROBE_TIMEOUT_S))
+
+
+async def probe_reading(url: str, http: httpx.AsyncClient, now: float, name: str,
+                        reading=None) -> Value:
+    """One declared `probe:` reading: the `up` half of a health probe, sampled as the reading
+    asks (contract z13). `up` is 0 once `fail_min` samples have failed and 1 once too few samples
+    are left to fail that many; sampling stops as soon as either is settled. Every sample's value
+    carries the same `now`. A bad URL reads not_checked at once. A down reading's cause is its
+    failed samples' own cause when they all have one (the same one, else `connect`), and None when
+    any of them failed another way."""
+    samples, gap_s, fail_min, timeout_s = _sampling(reading)
+    causes: list[str | None] = []
+    for i in range(samples):
+        if i:
+            await _sleep(gap_s)
+        up, _latency = await probe_health(url, http, now, name, name, timeout_s)
+        if up.state != OK:
+            return up
+        if up.value == 0:
+            causes.append(up.cause)
+        if len(causes) >= fail_min or len(causes) + (samples - i - 1) < fail_min:
+            break
+    if len(causes) < fail_min:
+        return ok(name, 1, "probe", now)
+    if None in causes:
+        cause = None
+    else:
+        cause = causes[0] if len(set(causes)) == 1 else "connect"
+    return ok(name, 0, "probe", now, cause=cause)
 
 
 async def probe_body(url: str, http: httpx.AsyncClient, now: float, name: str) -> Value:

@@ -14,6 +14,7 @@ import socket
 import time
 from collections import namedtuple
 from dataclasses import FrozenInstanceError
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -25,6 +26,7 @@ from clockbot.readings import (
     match_lines, not_checked, ok, probe_body, probe_health, probe_reading, runtime_readings,
 )
 from clockbot.readings.logs import LogIncomplete, LogSourceMissing
+from clockbot.readings import logs as logs_mod
 from clockbot.readings import probe as probe_mod
 
 DU = namedtuple("DU", ["total", "used", "free"])
@@ -46,6 +48,7 @@ class FakeClock:
 DEFAULT_STATE = {
     "running": True, "starts_10m": 0, "oom": False,
     "memory_ratio": 0.4, "last_change_at": 900.0,
+    "acting": False, "asleep": False, "release_at": 800.0,  # P5-5b: the three hold-off keys
 }
 
 
@@ -128,7 +131,7 @@ FULL_EXTRA = """
 prometheus:
   url: "http://prom:9090"
 impact:
-  - reading: "disk.var_log.used_ratio"
+  - reading: "disk./var/log.used_ratio"
     op: ">"
     value: 0.9
     for_s: 300
@@ -186,7 +189,7 @@ class TestProbe:
         assert up.source == "probe" and up.trust == "TRUSTED"
         assert latency.state == OK and latency.why is None
         assert 0 <= latency.value < 3
-        assert seen["timeout"]["connect"] == 3.0 and seen["timeout"]["read"] == 3.0  # the 3 s budget
+        assert seen["timeout"]["connect"] == 8.0 and seen["timeout"]["read"] == 8.0  # P5-5b: the 8 s health budget
 
     @pytest.mark.parametrize("status,expected", [(500, 0), (399, 1), (400, 0), (503, 0)])
     async def test_status_bands(self, status, expected):
@@ -241,14 +244,16 @@ class TestProbe:
         assert up.why == "bad url" and up.value is None
 
     async def test_tcp_open_is_up_1(self):
-        server = await asyncio.start_server(lambda r, w: None, "127.0.0.1", 0)
+        server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)  # p4 round 2 N2: 3.12 wait_closed() waits for every connection
         port = server.sockets[0].getsockname()[1]
         try:
             up, latency = await probe_health(f"tcp://127.0.0.1:{port}", None, 1000.0,
                                              "db.up", "db.latency_s")
         finally:
             server.close()
-            await server.wait_closed()
+            # A hang fails here instead of stalling the run (3.12's wait_closed() waits for every
+            # connection to close).
+            await asyncio.wait_for(server.wait_closed(), 5.0)
         assert up.value == 1 and latency.state == OK and latency.value >= 0
 
     async def test_tcp_refused_is_up_0_and_latency_not_checked(self):
@@ -263,7 +268,7 @@ class TestProbe:
             await asyncio.sleep(5.0)
 
         monkeypatch.setattr(probe_mod, "_open_connection", never)
-        monkeypatch.setattr(probe_mod, "PROBE_TIMEOUT_S", 0.05)
+        monkeypatch.setattr(probe_mod, "HEALTH_TIMEOUT_S", 0.05)  # P5-5b: health has its own deadline
         up, latency = await probe_health("tcp://10.255.255.1:9", None, 1000.0,
                                          "db.up", "db.latency_s")
         assert up.value == 0 and up.state == OK
@@ -304,9 +309,10 @@ class TestProbe:
                              1000.0, "edge.body")
         assert v.state == NOT_CHECKED and v.why == "bad url"
 
-    async def test_trickled_body_times_out_within_3_5_s(self):
+    async def test_trickled_body_times_out_within_3_5_s(self, monkeypatch):
         # Known-bad guard: httpx's per-read timeout never fires while a body trickles in, so the
         # probe needs one total deadline — remove it and this runs past 8 s reading up 1.
+        monkeypatch.setattr(probe_mod, "HEALTH_TIMEOUT_S", 3.0)  # P5-5b: health is 8 s now; keep this test's 3 s
         server, port = await trickle_server()
         http = httpx.AsyncClient()
         try:
@@ -453,14 +459,15 @@ class TestPromql:
 # ---- runtime --------------------------------------------------------------------------------
 
 class TestRuntime:
-    async def test_full_state_reads_five_values(self):
+    async def test_full_state_reads_eight_values(self):
         driver = FakeDriver()
         values = await runtime_readings("web", driver, 1000.0)
         assert [v.name for v in values] == [f"web.{k}" for k in RUNTIME_KEYS]
         assert all(v.state == OK and v.source == "runtime" for v in values)
         by_name = {v.name: v.value for v in values}
         assert by_name == {"web.running": 1, "web.starts_10m": 0, "web.oom": 0,
-                           "web.memory_ratio": 0.4, "web.last_change_at": 900.0}
+                           "web.memory_ratio": 0.4, "web.last_change_at": 900.0,
+                           "web.acting": 0, "web.asleep": 0, "web.release_at": 800.0}
 
     async def test_missing_key_is_not_checked_never_zero(self):
         state = {**DEFAULT_STATE, "oom": None}
@@ -570,7 +577,7 @@ class TestHost:
 
     def test_declared_paths_come_from_impact(self, tmp_path):
         profile = profile_from(tmp_path, full_yaml(tmp_path))
-        assert declared_disk_paths(profile) == ["var_log"]
+        assert declared_disk_paths(profile) == ["/var/log"]
 
 
 # ---- logs -----------------------------------------------------------------------------------
@@ -586,11 +593,15 @@ class TestMatchLines:
         found, why = match_lines("(unclosed", ["ERROR a"])
         assert found == [] and why == "bad regex"
 
-    def test_over_budget_batch_is_stopped(self):
+    def test_over_budget_batch_is_stopped(self, monkeypatch):
         # The mechanism itself: the clock is checked between lines, so a slow regex on a batch
-        # (the spec's "over 50 ms on a 1,000-line batch") stops with a named reason.
-        found, why = match_lines("ERROR", ["ERROR"] * 500, budget_s=0.0)
-        assert why == "regex too slow"
+        # (the spec's "over 50 ms on a 1,000-line batch") stops with a named reason. p4 round 2 N2:
+        # the clock is a counter that steps 10 ms per look, so the test does not depend on the
+        # grain of the OS clock (15.6 ms on Windows with Python 3.12 let 500 matches pass unseen).
+        ticks = iter(i * 0.01 for i in range(10_000))
+        monkeypatch.setattr(logs_mod, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
+        found, why = match_lines("ERROR", ["ERROR"] * 500, budget_s=0.05)
+        assert why == "regex too slow" and 0 < len(found) < 500
 
     def test_log_count_value_is_trusted(self):
         v = log_count_value("web.bad_lines", "ERROR", ["ERROR a", "ok", "ERROR b"], 1000.0)
@@ -906,7 +917,7 @@ class TestSource:
         assert src.read("edge.probe").value == 1
         body = src.read("edge.body")
         assert body.value == "body-here" and body.trust == "UNTRUSTED"
-        disk = src.read("disk.var_log.used_ratio")
+        disk = src.read("disk./var/log.used_ratio")
         assert disk.state == OK and disk.value == pytest.approx(0.42)
         assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").trust == "TRUSTED"
         text = src.read("web.bad_text")
@@ -920,7 +931,7 @@ class TestSource:
         seen_hosts.clear()
         driver.calls.clear()
         for name in ("web.up", "web.latency_s", "db.up", "web.running", "web.errors",
-                     "edge.probe", "edge.body", "disk.var_log.used_ratio",
+                     "edge.probe", "edge.body", "disk./var/log.used_ratio",
                      "web.bad_lines", "web.bad_text"):
             src.read(name)
         assert seen_hosts == [] and driver.calls == []
@@ -938,7 +949,7 @@ class TestSource:
 
     async def test_undeclared_disk_path_reads_not_declared(self, tmp_path, monkeypatch):
         src, _d, _s, _h = make_source(tmp_path, monkeypatch)
-        v = src.read("disk.other_path.used_ratio")
+        v = src.read("disk./other/path.used_ratio")
         assert v.state == NOT_CHECKED and v.why == "not declared"
 
     async def test_compress_logs_folder_is_a_declared_disk_path(self, tmp_path, monkeypatch):
@@ -1167,7 +1178,7 @@ services:
         v = src.read("web.bad_lines")
         assert v.state == NOT_CHECKED and v.value is None
 
-    async def test_burst_over_the_read_cap_reads_not_checked(self, tmp_path, monkeypatch):
+    async def test_burst_under_the_read_cap_counts_every_line(self, tmp_path, monkeypatch):
         # Known-bad guard: 2000 ERROR lines then 2000 INFO land in one burst; today the first
         # read skipped the oldest 64 KB, saw only INFO, and read ok 0 TRUSTED during the storm.
         # The fixed 1 MiB cap carries the whole burst once the warm-up is over.
