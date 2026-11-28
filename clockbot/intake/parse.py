@@ -83,6 +83,8 @@ from html.parser import HTMLParser
 from pathlib import Path
 from zoneinfo import available_timezones
 
+from . import datachecks as _dc
+
 MAX_SEGMENT_CHARS = 4000
 # The most one file gives: a 2 MB file (the most parse_file reads) of text
 # gives about 2,000,000 characters in up to 6,000 segments; one of csv rows
@@ -2662,7 +2664,16 @@ def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     try:
         parsed = json.loads(text, object_pairs_hook=_hook, parse_int=_json_int)
     except json.JSONDecodeError as e:
-        out.warn(f"json does not parse at line {e.lineno} column {e.colno}: {e.msg}")
+        found = _dc.recover_json_records(text)
+        if found:
+            path, recs = found
+            out.warn(f"json does not parse at line {e.lineno} column {e.colno}: {e.msg}; it looks cut off: "
+                     f"{len(recs)} complete records before the break were recovered from {path} and checked; "
+                     f"what follows the break is left out of the checks")
+            meta["recovered_records"] = len(recs)
+            _check_json_records(path, recs, out)
+        else:
+            out.warn(f"json does not parse at line {e.lineno} column {e.colno}: {e.msg}")
         out.add(text, "raw")
         return meta, out.segments
     except RecursionError:
@@ -2693,7 +2704,32 @@ def _parse_json(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     if isinstance(parsed, list) and not isinstance(parsed, _JsonPairs):
         meta["item_count"] = len(parsed)
     _json_walk(parsed, out)
+    for path, recs, _cols in _dc.json_tables(_json_plain(parsed)):
+        _check_json_records(path, [r for _, r in recs], out)
     return meta, out.segments
+
+
+def _json_plain(node, depth: int = 0):
+    """The parsed json as plain dicts and lists (a key given twice keeps its last value), for the value checks."""
+    if depth > 40:
+        return None
+    if isinstance(node, _JsonPairs):
+        return {str(k): _json_plain(v, depth + 1) for k, v in node}
+    if isinstance(node, list):
+        return [_json_plain(v, depth + 1) for v in node]
+    if isinstance(node, _JsonBig):
+        return str(node)
+    return node
+
+
+def _check_json_records(path: str, recs: list, out: _Out) -> None:
+    """The table checks on an array of json objects: each finding names the record's path and field."""
+    records = [(f"{path}[{i}]", r) for i, r in enumerate(recs[:_dc.MAX_RECORDS]) if isinstance(r, dict)]
+    cols: list[str] = []
+    for _, r in records:
+        cols += [str(k) for k, v in r.items() if str(k) not in cols and not isinstance(v, (dict, list))]
+    for message in _dc.check_records(records, cols[:60], json_style=True, check_duplicates=True):
+        out.warn(message)
 
 
 # --- csv -------------------------------------------------------------------
@@ -2754,11 +2790,15 @@ def _check_csv_row(header: list[str], row: list[str], raw_line: str, n: int,
     h0 = header[0].strip().lower() if header else ""
     if row and "id" in h0:
         key = row[0].strip()
+        # A time series repeats each id on every reading: a repeat is a duplicate only on the same time as well.
+        t = next((i for i, h in enumerate(header) if i and _dc.TIME_COLUMN.search(h.strip())), None)
+        when = row[t].strip() if t is not None and t < len(row) else ""
         if key:
-            if key in first_col_seen:
-                out.warn(f"row {n} repeats id {key} (first seen row {first_col_seen[key]})")
+            if (key, when) in first_col_seen:
+                same = f" on the same {header[t].strip()} {when}" if t is not None and when else ""
+                out.warn(f"row {n} repeats id {key}{same} (first seen row {first_col_seen[(key, when)]})")
             else:
-                first_col_seen[key] = n
+                first_col_seen[(key, when)] = n
     for i, h in enumerate(header):
         hl = h.strip().lower()
         if i < len(row) and row[i].strip() and "date" in hl:
@@ -2824,6 +2864,7 @@ def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
     meta: dict = {"delimiter": delim, "header": header, "rows": 0}
     first_col_seen: dict = {}
     col_sums: dict = {}
+    table: list[tuple[int, list[str]]] = []
     n = 0
     last_end = 0  # index in lines of the last line of the last row read
     fallback_from: int | None = None
@@ -2843,6 +2884,8 @@ def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             n += 1
             out.add(_row_segment_text(header, row), f"row {n}")
             _check_csv_row(header, row, raw[0], n, out, first_col_seen, col_sums)
+            if len(table) < _dc.MAX_RECORDS:
+                table.append((n, row))
     except csv.Error as e:
         # A field over the reader's size limit. The rows from here on are
         # still shown, split by line instead of by csv rules.
@@ -2857,8 +2900,24 @@ def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
             row = raw.split(delim)
             out.add(_row_segment_text(header, row), f"row {n}")
             _check_csv_row(header, row, raw, n, out, first_col_seen, col_sums)
+            if len(table) < _dc.MAX_RECORDS:
+                table.append((n, row))
     meta["rows"] = n
+    _check_csv_table(header, table, out)
     return meta, out.segments
+
+
+def _check_csv_table(header: list[str], table: list[tuple[int, list[str]]], out: _Out) -> None:
+    """The checks that need the whole table: values per column, a closing total row, price times quantity."""
+    names = [h.strip() for h in header]
+    records = [(f"row {n}", dict(zip(names, (c.strip() for c in row)))) for n, row in table if len(row) >= len(names)]
+    for message in _dc.check_records(records, names):
+        out.warn(message)
+    named_totals = [i for i, h in enumerate(names) if any(t in h.lower() for t in _TOTAL_HEADERS)]
+    for message in _dc.closing_total(names, table, skip=named_totals):
+        out.warn(message)
+    for message in _dc.line_totals(names, [(f"row {n}", row) for n, row in table]):
+        out.warn(message)
 
 
 # --- ics -------------------------------------------------------------------
@@ -3096,8 +3155,8 @@ def _ics_event(comp: _IcsComp, label: str, out: _Out, tz_names) -> dict:
             out.warn(f"{label} has a {key.upper()} that is not a real date or time: {ev[key]}")
     d1 = _ics_datetime(ev["dtstart"])
     d2 = _ics_datetime(ev["dtend"])
-    if d1 and d2 and d2 < d1:
-        out.warn(f"{label} ends before it starts")
+    if (d1 and d2 and d2 < d1) or (not (d1 and d2) and _dc.raw_order_conflict(ev["dtstart"], ev["dtend"])):
+        out.warn(f"{label} ends before it starts")  # read from the values even when the date in them is not real
     if ev["tzid"]:
         names = tz_names()
         if names and ev["tzid"] not in names:
