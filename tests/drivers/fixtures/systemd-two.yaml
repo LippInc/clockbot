@@ -1,0 +1,11 @@
+version: 1
+app: {name: sample, description: "A sample web unit that Clockbot may restart, and a second unit it only reads."}
+services:
+  web:
+    platform: {kind: systemd, unit: cb-sample-web.service}
+    health: "http://127.0.0.1:18080/"
+    stateless: true
+  journal:
+    platform: {kind: systemd, unit: systemd-journald.service}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
