@@ -21,7 +21,7 @@ from .logs import LOG_WINDOW_S, FileLogTail, log_count_value, log_text_value
 from .promql import PromqlQueries
 from .probe import probe_body, probe_health, probe_reading
 from .ring import POLL_S, RING_KEEP_S, Rings
-from .runtime import runtime_readings
+from .runtime import RUNTIME_KEYS, runtime_readings
 from .value import Value, not_checked
 
 READ_MAX_AGE_S = 30.0
@@ -79,24 +79,42 @@ class ReadingsSource:
                                self.clock() if now is None else now, poll_s=self.poll_s)
 
     async def poll_once(self, now: float | None = None) -> None:
-        """Refresh every reading once and append to the rings."""
+        """Refresh every reading once and append to the rings. The sources poll concurrently —
+        one coroutine per service, declared reading and disk path — so slow sources overlap
+        instead of adding up. Appends keep the profile's fixed order (services, declared
+        readings, disk paths) and every value carries the poll's start time `now`."""
         now = self.clock() if now is None else now
-        for sid, svc in self.profile.services.items():
-            for value in await self._poll_service(sid, svc, now):
-                self.rings.append(value)
-        for rid, reading in self.profile.readings.items():
+
+        async def service_values(sid: str, svc) -> list[Value]:
             try:
-                value = await self._declared_value(rid, reading, now)
+                return list(await self._poll_service(sid, svc, now))
             except Exception as exc:  # one broken source never stops the poll
-                value = not_checked(rid, reading.kind, type(exc).__name__, now)
-            self.rings.append(value)
-        for path in self.disk_paths:
+                names = [f"{sid}.up", f"{sid}.latency_s",
+                         *(f"{sid}.{k}" for k in RUNTIME_KEYS)]
+                return [not_checked(n, "runtime", type(exc).__name__, now) for n in names]
+
+        async def declared_value(rid: str, reading) -> list[Value]:
             try:
-                value = await asyncio.wait_for(asyncio.to_thread(disk_reading, path, now),
-                                               DISK_TIMEOUT_S)
+                return [await self._declared_value(rid, reading, now)]
+            except Exception as exc:
+                return [not_checked(rid, reading.kind, type(exc).__name__, now)]
+
+        async def disk_value(path: str) -> list[Value]:
+            try:
+                return [await asyncio.wait_for(asyncio.to_thread(disk_reading, path, now),
+                                               DISK_TIMEOUT_S)]
             except Exception as exc:  # a broken disk stat is one reading, not a dead poll
-                value = not_checked(disk_reading_name(path), "host", type(exc).__name__, now)
-            self.rings.append(value)
+                return [not_checked(disk_reading_name(path), "host", type(exc).__name__, now)]
+
+        coros = [service_values(sid, svc) for sid, svc in self.profile.services.items()]
+        coros += [declared_value(rid, reading) for rid, reading in self.profile.readings.items()]
+        coros += [disk_value(path) for path in self.disk_paths]
+        results = await asyncio.gather(*coros, return_exceptions=True)
+        for batch in results:
+            if isinstance(batch, BaseException):
+                raise batch  # cancellation (or a wrapper bug) must not be swallowed
+            for value in batch:
+                self.rings.append(value)
 
     async def run(self, stop_event) -> None:
         """Poll every `poll_s` seconds until `stop_event` is set. The event's wait doubles as the

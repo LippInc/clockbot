@@ -1083,6 +1083,33 @@ impact:
         v = src.read(f"disk.{src.disk_paths[0]}.used_ratio")
         assert v.state == NOT_CHECKED and v.why == "ValueError" and v.value is None
 
+    async def test_two_slow_sources_do_not_add_up(self, tmp_path, monkeypatch):
+        # fix 11: services poll concurrently — two 2.5 s health answers overlap, not add up.
+        async def slow_handler(request):
+            await asyncio.sleep(2.5)
+            return httpx.Response(200)
+
+        monkeypatch.setattr(shutil, "disk_usage", lambda p: DU(10.0, 4.2, 5.8))
+        yaml_text = f"""version: 1
+app:
+  name: notes
+services:
+  web:
+    platform: {{kind: docker, project: notes, service: web}}
+    health: "http://web:8000/healthz"
+  db:
+    platform: {{kind: docker, project: notes, service: db}}
+    health: "http://db:8000/healthz"
+"""
+        profile = profile_from(tmp_path, yaml_text)
+        src = ReadingsSource(profile, {"docker": FakeDriver()}, http_of(slow_handler),
+                             clock=FakeClock(1000.0))
+        started = time.monotonic()
+        await src.poll_once()
+        took = time.monotonic() - started
+        assert took < 4.0, f"two 2.5 s sources took {took:.1f}s: they add up"
+        assert src.read("web.up").value == 1 and src.read("db.up").value == 1
+
     async def test_service_without_health_reads_no_health_url(self, tmp_path, monkeypatch):
         yaml_text = base_yaml(tmp_path).replace('    health: "http://web:8000/healthz"\n', "")
         src, _d, _s, _h = make_source(tmp_path, monkeypatch, text=yaml_text)
