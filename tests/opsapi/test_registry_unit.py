@@ -68,6 +68,25 @@ runbooks:
 """
 
 
+def _loader_takes_replicas() -> bool:
+    """Loader amendment (o): `check_request` knows the `replicas` param of a scale action (lane/p0-loader)."""
+    from clockbot.profile import check_request
+    a = load_text(PROFILE).actions["scale_api"]
+    return check_request(a, {"replicas": "3"}) == []
+
+
+def load_text(text):
+    import tempfile, pathlib
+    with tempfile.TemporaryDirectory() as d:
+        f = pathlib.Path(d) / "clockbot.yaml"
+        f.write_text(text, encoding="utf-8")
+        return load(f)
+
+
+needs_replicas_param = pytest.mark.skipif(not _loader_takes_replicas(),
+                                          reason="needs loader amendment (o): the scale action's `replicas` param")
+
+
 class Clock:
     def __init__(self):
         self.t = NOW
@@ -139,6 +158,11 @@ class World:
     def set(self, **kw):
         for k, v in kw.items():
             self.readings.values[k.replace("__", ".")] = v
+
+    async def prepare_raw(self, action, params):
+        """The template on params as given (the request check is `check_request`, tested in tests/profile)."""
+        p = await self.registry.prepare(self.registry.get(action), params)
+        return {c.name: c for c in p.checks}, p
 
     async def prepare(self, action, params=None):
         entry = self.registry.get(action)
@@ -378,23 +402,23 @@ async def test_rollback_wants_the_service_healthy_before_the_release_where_sampl
 
 # ---- scale --------------------------------------------------------------------------------------------------
 
-async def test_scale_needs_saturation_and_room_and_asks_the_driver_for_one_more_replica(tmp_path):
+async def test_scale_needs_saturation_and_room_and_asks_the_driver_for_the_requested_count(tmp_path):
     w = world(tmp_path)
     healthy(w)
     w.set(api__memory_ratio=0.9)
     w.k8s.state_map["api"] = {"replicas": 2}
-    checks, p = await w.prepare("scale_api")
+    checks, p = await w.prepare_raw("scale_api", {"replicas": "3"})
     assert set(states(checks).values()) == {MET}
     assert p.step_params == {"replicas": 3, "min_replicas": 1, "max_replicas": 4}
-    w.k8s.state_map["api"] = {"replicas": 4}
-    checks, _ = await w.prepare("scale_api")
-    assert checks["room_to_scale"].state == NOT_MET
+    w.k8s.state_map["api"] = {"replicas": 3}
+    checks, _ = await w.prepare_raw("scale_api", {"replicas": "3"})
+    assert checks["room_to_scale"].state == NOT_MET, "the target is the count it already has"
     w.k8s.state_map["api"] = {}
-    checks, _ = await w.prepare("scale_api")
+    checks, _ = await w.prepare_raw("scale_api", {"replicas": "3"})
     assert checks["room_to_scale"].state == NOT_MET and "not checked" in checks["room_to_scale"].detail
     w.k8s.state_map["api"] = {"replicas": 2}
     w.set(api__memory_ratio=0.5)
-    checks, _ = await w.prepare("scale_api")
+    checks, _ = await w.prepare_raw("scale_api", {"replicas": "3"})
     assert checks["saturation_high"].state == NOT_MET
 
 
@@ -615,18 +639,20 @@ async def test_rollback_runs_in_auto_on_the_driver_of_its_target_and_logs_its_ve
     assert len(r.w.k8s.steps_calls) == 1
 
 
-async def test_scale_in_ask_runs_only_with_an_approval_and_the_driver_gets_the_new_count(tmp_path, monkeypatch):
+@needs_replicas_param
+async def test_scale_in_ask_runs_only_with_an_approval_and_the_driver_gets_the_requested_count(tmp_path, monkeypatch):
     r = app_rig(tmp_path, monkeypatch)
     healthy(r.w)
     r.w.set(api__memory_ratio=0.93)
     r.w.k8s.state_map["api"] = {"replicas": 2}
     await fire(r)
-    assert (await op(r, "scale_api")).json()["reason"] == "approval_required"
+    want = {"replicas": "3"}
+    assert (await op(r, "scale_api", want)).json()["reason"] == "approval_required"
     ask = await r.client.post("/v1/approvals", headers=AGENT, json={
-        "incident_id": "inc-t-1", "op": "scale_api", "params": {}, "question": "q", "pick": "p"})
+        "incident_id": "inc-t-1", "op": "scale_api", "params": want, "question": "q", "pick": "p"})
     aid = ask.json()["id"]
     await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
-    resp = await op(r, "scale_api", key="idem-key-0002", approval_id=aid)
+    resp = await op(r, "scale_api", want, key="idem-key-0002", approval_id=aid)
     assert resp.status_code == 200, resp.text
     assert r.w.k8s.steps_calls == [("scale", "k8s:api", {"replicas": 3, "min_replicas": 1, "max_replicas": 4})]
 

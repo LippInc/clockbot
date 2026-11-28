@@ -359,3 +359,58 @@ async def test_a_rollback_with_its_release_ids_runs_with_them_and_logs_the_relea
     assert k8s.steps_calls[0].params["release_id"] == "rev-42"
     started = [e for e in app.state.log.entries() if e["kind"] == "job_started"][0]
     assert started["plan"]["release_id"] == "rev-42" and started["plan"]["previous_release_id"] == good
+
+
+# ---- item 5 (M4): scale runs the count that was requested (and approved), never now + 1 ------------------------
+from tests.opsapi import test_registry_unit as ru
+from clockbot.opsapi.preconditions import MET, NOT_MET
+
+
+@pytest.mark.parametrize("asked,now", [("4", 2), ("1", 3), ("2", 1)])
+async def test_scale_target_is_the_requested_count_in_the_plan_and_the_steps(tmp_path, asked, now):
+    w = ru.world(tmp_path)
+    ru.healthy(w)
+    w.set(api__memory_ratio=0.9)
+    w.k8s.state_map["api"] = {"replicas": now}
+    checks, p = await w.prepare_raw("scale_api", {"replicas": asked})
+    assert checks["room_to_scale"].state == MET, checks["room_to_scale"].detail
+    assert p.step_params["replicas"] == int(asked) and p.plan == {"service": "api", "from_replicas": now,
+                                                                    "to_replicas": int(asked)}
+
+
+@pytest.mark.parametrize("asked", ["2", "5", "0", "", "three", "2.5"])
+async def test_scale_refuses_the_current_count_a_count_outside_min_max_and_a_count_that_is_not_a_number(tmp_path, asked):
+    w = ru.world(tmp_path)
+    ru.healthy(w)
+    w.set(api__memory_ratio=0.9)
+    w.k8s.state_map["api"] = {"replicas": 2}
+    checks, p = await w.prepare_raw("scale_api", {"replicas": asked})
+    assert checks["room_to_scale"].state == NOT_MET, checks["room_to_scale"].detail
+    if asked == "5":
+        assert "1" in checks["room_to_scale"].detail and "4" in checks["room_to_scale"].detail
+
+
+async def test_scale_with_no_count_asked_is_not_met_not_a_crash(tmp_path):
+    w = ru.world(tmp_path)
+    ru.healthy(w)
+    w.set(api__memory_ratio=0.9)
+    w.k8s.state_map["api"] = {"replicas": 2}
+    checks, _ = await w.prepare_raw("scale_api", {})
+    assert checks["room_to_scale"].state == NOT_MET and "replicas" in checks["room_to_scale"].detail
+
+
+@ru.needs_replicas_param
+async def test_the_approval_for_a_count_runs_that_count_through_the_api(tmp_path, monkeypatch):
+    r = ru.app_rig(tmp_path, monkeypatch)
+    ru.healthy(r.w)
+    r.w.set(api__memory_ratio=0.93)
+    r.w.k8s.state_map["api"] = {"replicas": 2}
+    await ru.fire(r)
+    want = {"replicas": "4"}
+    ask = await r.client.post("/v1/approvals", headers=AGENT, json={
+        "incident_id": "inc-t-1", "op": "scale_api", "params": want, "question": "q", "pick": "p"})
+    aid = ask.json()["id"]
+    await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
+    resp = await ru.op(r, "scale_api", want, key="idem-key-0002", approval_id=aid)
+    assert resp.status_code == 200, resp.text
+    assert r.w.k8s.steps_calls[0][2]["replicas"] == 4

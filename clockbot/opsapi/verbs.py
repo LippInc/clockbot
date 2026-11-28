@@ -246,17 +246,28 @@ async def scale(env: Env, entry, params: dict) -> Prepared:
                         f"{svc} is saturated (memory at or over {config.MEMORY_HIGH_RATIO:.0%})")
     state = await _driver_state(env, svc)
     now = state.get("replicas") if state else None
-    if not isinstance(now, int) or isinstance(now, bool):
-        room = Check("room_to_scale", NOT_MET, "not checked: the replica count is not known", None,
-                     a.max_replicas, "driver")
-        plan: dict = {"service": svc}
-        sp = dict(params)
+    lo, hi = (1 if a.min_replicas is None else a.min_replicas), a.max_replicas
+    asked = params.get("replicas")
+    want = int(asked) if isinstance(asked, str) and asked.isascii() and asked.isdigit() else None
+    plan: dict = {"service": svc}
+    sp = dict(params)
+    if want is None:
+        room = Check("room_to_scale", NOT_MET, "not checked: the request names no replicas count", None, hi, "request")
+    elif not isinstance(now, int) or isinstance(now, bool):
+        room = Check("room_to_scale", NOT_MET, "not checked: the replica count is not known", None, hi, "driver")
+    elif not lo <= want <= hi:
+        room = Check("room_to_scale", NOT_MET, f"{want} replicas is outside the allowed {lo} to {hi}", want, hi,
+                     "request")
+    elif want == now:
+        room = Check("room_to_scale", NOT_MET, f"{svc} already has {now} replicas", now, hi, "driver")
     else:
-        room = Check("room_to_scale", MET if now < a.max_replicas else NOT_MET,
-                     f"{now} replicas now, at most {a.max_replicas}", now, a.max_replicas, "driver")
-        new = min(now + 1, a.max_replicas)
-        plan = {"service": svc, "from_replicas": now, "to_replicas": new}
-        sp = {**params, "replicas": new, "min_replicas": a.min_replicas, "max_replicas": a.max_replicas}
+        room = Check("room_to_scale", MET, f"{now} replicas now, {want} asked, allowed {lo} to {hi}", now, hi,
+                     "driver")
+    if want is not None:
+        plan["to_replicas"] = want
+        sp = {**params, "replicas": want, "min_replicas": lo, "max_replicas": hi}
+        if isinstance(now, int) and not isinstance(now, bool):
+            plan["from_replicas"] = now
     return Prepared([resolved, saturated, room], plan, target, sp)
 
 
