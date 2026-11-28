@@ -6,9 +6,9 @@ never repeats a request value in a reason (a request is the model's text, not th
 """
 from __future__ import annotations
 
-import re
+from pydantic_core import ValidationError
 
-from .schema import Action, Param, echo
+from .schema import Action, Param, echo, rust_rx
 
 
 def value_problem(name: str, spec: Param, value: object, show_value: bool = False) -> str | None:
@@ -23,7 +23,9 @@ def value_problem(name: str, spec: Param, value: object, show_value: bool = Fals
         return f"{what} is not one of its enum values ({', '.join(spec.enum)})"
     if len(value) > (spec.max_len or 0):
         return f"{what} is longer than its max_len {spec.max_len}"
-    if re.fullmatch(spec.regex or "", value) is None:  # fullmatch: a `$` does not let a trailing newline through
+    try:
+        rust_rx(spec.regex).validate_python(value)  # linear time, whole value, no trailing newline
+    except ValidationError:
         return f"{what} does not match its regex {spec.regex}"
     return None
 

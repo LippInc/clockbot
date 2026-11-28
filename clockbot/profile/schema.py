@@ -5,6 +5,7 @@ Rules that need the whole file (an action naming a service, a ceiling word on a 
 """
 from __future__ import annotations
 
+import functools
 import math
 import re
 from dataclasses import dataclass
@@ -13,6 +14,7 @@ from typing import Annotated, Any, Literal, Union
 from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Discriminator, Field, StringConstraints, field_validator, model_validator
+from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from .verbs import VERB_ORDER
 
@@ -357,6 +359,41 @@ _SHELL_META = (";", "$(", "${", "`", "&&", "||", "|", "\n", "\r")
 BUDGET_RE = re.compile(r"^([0-9]{1,3})/(h|day)$")
 
 
+def _engine(pattern: str) -> SchemaValidator:
+    return SchemaValidator(core_schema.str_schema(pattern=pattern, regex_engine="rust-regex"))
+
+
+@functools.lru_cache(maxsize=1024)
+def rust_rx(pattern: str) -> SchemaValidator:
+    r"""A whole-value matcher for an owner's regex, run by the Rust regex engine (linear time: no pattern can make
+    a request value stall the gate). `\A(?:...)\z` is the meaning of `re.fullmatch`: the pattern is one unit, so
+    `^a|b$` does not match `xb`, and `\z` lets no trailing newline through. Compiled once, then cached."""
+    return _engine(r"\A(?:" + pattern + r")\z")
+
+
+def _possessive(pattern: str) -> bool:
+    """An unescaped possessive quantifier (`++`, `*+`, `?+`, `}+`): the Rust engine reads it more loosely than
+    Python does, so the two engines would disagree."""
+    i, in_class = 0, False
+    while i < len(pattern):
+        c = pattern[i]
+        if c == "\\":
+            i += 2
+            continue
+        if in_class:
+            in_class = c != "]"
+        elif c == "[":
+            in_class = True
+            if pattern[i + 1:i + 2] == "^":
+                i += 1
+            if pattern[i + 1:i + 2] == "]":
+                i += 1
+        elif c in "+*?}" and pattern[i + 1:i + 2] == "+":
+            return True
+        i += 1
+    return False
+
+
 def _anchored(pattern: str) -> bool:
     """`^...$` with the final `$` not escaped (`\\$` is a literal dollar; `\\\\$` is a backslash, then the anchor)."""
     if not (pattern.startswith("^") and pattern.endswith("$")):
@@ -388,10 +425,22 @@ class Param(BaseModel):
             return v
         if not _anchored(v):
             raise ValueError("`regex` must be anchored: it starts with ^ and ends with $ (an escaped \\$ does not count)")
+        if _possessive(v):
+            raise ValueError("`regex` holds a possessive quantifier (`++`, `*+`, `?+`, `}+`); the two regex engines "
+                             "read it differently, so write it without")
         try:
-            re.compile(v)
-        except (re.error, RecursionError, OverflowError) as e:
-            raise ValueError("`regex` does not compile: " + str(getattr(e, "msg", None) or type(e).__name__)) from None
+            _engine(v)  # on its own first: an unbalanced `)` must not hide inside the whole-value wrapper
+            rust_rx(v)
+        except SchemaError as e:
+            why = str(e).strip().splitlines()[-1].removeprefix("error: ")[:160]
+            if "look-around" in why:
+                why = "lookaround is not supported"
+            elif "backreference" in why:
+                why = "backreferences are not supported"
+            elif "(?>" in str(e) or "unrecognized flag" in why:
+                why = "atomic groups are not supported"
+            raise ValueError(f"`regex` does not compile with the linear-time engine ({why}); lookaround, "
+                             "backreferences and atomic groups are not available") from None
         return v
 
     @model_validator(mode="after")

@@ -1356,3 +1356,56 @@ def test_a_longer_string_reason_names_every_offending_token(tmp_path):
     reasons = refused(tmp_path, plus(run_line(["/usr/bin/t", "{flag}-{ghost}"], params=FLAG_PARAMS)))
     r = named(reasons, "actions.x.argv.1", "x:", "longer string")
     assert "`{ghost}`" in r.message and "`{flag}`" in r.message
+
+
+# ---- (g) owner regexes are matched by a linear-time engine -----------------------------------------------
+import time as _time
+
+
+def rx_action(tmp_path, regex: str, max_len: int = 200):
+    text = plus(run_line(["/opt/app/tool", "{v}"], params=f"{{v: {{regex: '{regex}', max_len: {max_len}}}}}"))
+    return load(write(tmp_path, text)).actions["x"]
+
+
+@pytest.mark.parametrize("regex", ["^(a+)+$", "^(a|a)+$", "^a*a*a*a*a*a*a*a*$", "^(.*a){12}$",
+                                   "^(\\w+\\s?)+$", "^([a-zA-Z0-9]+\\.?)+$", "^([a-z0-9_.-]+)+@example\\.com$"])
+def test_a_backtracking_regex_cannot_stall_check_request(tmp_path, regex):
+    from clockbot.profile import check_request
+    a = rx_action(tmp_path, regex)
+    for value in ("a" * 199 + "!", "a" * 200, "a b " * 50):
+        t = _time.perf_counter()
+        check_request(a, {"v": value})
+        assert _time.perf_counter() - t < 0.05, (regex, value[:8])
+
+
+def test_the_pattern_is_matched_as_a_whole_not_as_loose_alternatives(tmp_path):
+    from clockbot.profile import check_request
+    a = rx_action(tmp_path, "^a|b$")
+    assert check_request(a, {"v": "a"}) == [] and check_request(a, {"v": "b"}) == []
+    for bad in ("xb", "ax", "ab", "", "a\n"):
+        assert check_request(a, {"v": bad}), bad
+
+
+@pytest.mark.parametrize("regex,why", [
+    ("^(?=a)a$", "lookaround"), ("^(?<=a)b$", "lookaround"), ("^(a)\\1$", "backreference"),
+    ("^(?>a+)$", "atomic"), ("^a++$", "possessive"), ("^a*+$", "possessive"), ("^a?+$", "possessive"),
+    ("^a{2}+$", "possessive"), ("^(?:ab)++$", "possessive"), ("^a)(b$", "compile"), ("^a{1,1000}{1,1000}$", "compile"),
+])
+def test_a_regex_the_engine_cannot_run_the_same_way_fails_the_load(tmp_path, regex, why):
+    reasons = refused(tmp_path, plus(run_line(["/opt/app/tool", "{v}"], params=f"{{v: {{regex: '{regex}', max_len: 20}}}}")))
+    r = [r for r in reasons if r.path == "actions.x.params.v.regex"]
+    assert r and why in r[0].message and r[0].line == 8, [str(x) for x in reasons]
+
+
+@pytest.mark.parametrize("regex", ["^a\\++$", "^[+]+$", "^[a-z]{1,5}\\+?$", "^(on|off)$", "^[0-9]+(\\.[0-9]+)?$",
+                                   "^(?i:abc)$", "^a+?$", "^\\d{1,3}$"])
+def test_ordinary_regexes_still_load(tmp_path, regex):
+    assert rx_action(tmp_path, regex).params["v"].regex
+
+
+def test_a_compiled_regex_is_cached():
+    from clockbot.profile.schema import rust_rx
+    rust_rx("^cache-me$")
+    before = rust_rx.cache_info().hits
+    rust_rx("^cache-me$")
+    assert rust_rx.cache_info().hits == before + 1
