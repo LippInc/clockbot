@@ -7,7 +7,9 @@ file takes effect without a restart, and an unset or empty name fails the page w
 any request); the URL may be `https` anywhere but `http` only to a loopback address, an
 RFC 1918 address or a single-label host name (a container name), checked before any
 request exists; redirects are never followed; each attempt gets a 10 s deadline around
-the whole request (httpx times each phase, not the request), a send retries once after
+the whole request (httpx times each phase, not the request: its read timeout resets per
+read, so a response body dripping one byte every 2 s reads for 40 s unbounced — measured
+2026-11-28), a send retries once after
 429, 5xx, a connect error or a timeout, and never takes over 25 s in total; and no URL,
 query, secret, header value or response body ever appears in a SendResult, an exception
 message or a log line — the sink is named by kind only. These senders log nothing
@@ -30,7 +32,7 @@ import httpx
 from .clean import clean_page, cut_note_line
 from .record import PageRecord, SendResult
 
-ATTEMPT_DEADLINE_S = 10.0  # per attempt, enforced by asyncio.wait_for around the whole request
+ATTEMPT_DEADLINE_S = 10.0  # per attempt, enforced by asyncio.timeout around the whole request
 TOTAL_DEADLINE_S = 25.0    # a send never takes longer than this, the retry delay included
 MAX_ATTEMPTS = 2           # the second only after 429, 5xx, a connect error or a timeout
 RETRY_CAP_S = 5.0          # a Retry-After above this waits this long
@@ -140,7 +142,7 @@ class _Sink:
                     accept: Callable[[int], bool]) -> SendResult:
         """One send loop: at most MAX_ATTEMPTS requests, the second only after 429, 5xx,
         a connect error or a timeout, each attempt under ATTEMPT_DEADLINE_S by
-        asyncio.wait_for and the whole send under TOTAL_DEADLINE_S. Every failure lands
+        asyncio.timeout and the whole send under TOTAL_DEADLINE_S. Every failure lands
         in the closed `why` vocabulary; exception texts are never surfaced, because an
         httpx message can name the URL."""
         started = self._clock()
@@ -160,16 +162,22 @@ class _Sink:
             try:
                 client = self._client()
                 request = client.build_request("POST", url, headers=headers, content=content)
-                response = await asyncio.wait_for(client.send(request),
-                                                  timeout=min(ATTEMPT_DEADLINE_S, budget))
+                # asyncio.timeout, not wait_for: cancelling client.send mid-flight (its
+                # transport runs on anyio cancel scopes) can surface a raw CancelledError
+                # through wait_for, while this CM turns the deadline into TimeoutError.
+                # asyncio.timeout, not wait_for: cancelling client.send mid-flight (its
+                # transport runs on anyio cancel scopes) can surface a raw CancelledError
+                # through wait_for, while this CM turns the deadline into TimeoutError.
+                async with asyncio.timeout(min(ATTEMPT_DEADLINE_S, budget)):
+                    response = await client.send(request)
             except httpx.ConnectError:  # ConnectTimeout subclasses this: a refused or
                 why = "connect failed"  # unhurried handshake is a connect failure
                 continue
             except httpx.TimeoutException:  # httpx's read/write/pool phase timeouts
                 why = "timeout"
                 continue
-            except asyncio.TimeoutError:  # our wait_for: the whole-request deadline
-                why = "timeout"           # (asyncio.TimeoutError is not an httpx error)
+            except TimeoutError:  # our asyncio.timeout: the whole-request deadline
+                why = "timeout"   # (not an httpx error; asyncio.TimeoutError == TimeoutError)
                 continue
             except httpx.TransportError:  # the wire broke mid-request; the vocabulary has
                 why = "connect failed"    # no other name for a dead transport
