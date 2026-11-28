@@ -8,11 +8,13 @@ F4: a rule-out citing an evidence id that does not exist is dropped.
 from clockbot.agent import brain as br
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
+from clockbot.agent.audit import read_events
 from clockbot.opsapi import config as opsconfig
 
+from .fakemodel import Script, api_error, message, propose
 from .fakeops import FakeClock, FakeOps, chk
 from .test_brain import bundle, h
-from .test_live import BOOKS, alert, finish, report_of
+from .test_live import BOOKS, alert, finish, live, report_of
 
 
 def rules_setup(tmp_path, **limits):
@@ -150,3 +152,80 @@ async def test_s3_in_rules_mode_writes_the_line_from_the_collector_s_reading(tmp
     assert ops.ran() == ["restart_service:shop-green"] and r["outcome"] == rep.RESOLVED
     assert "growing at about 1.4 MB/s before it" in r["restart_note"] and ops.pages == []
     assert r["restart_note"] in (tmp_path / iid / "report.md").read_text(encoding="utf-8")
+
+
+# ---- F2: the model unavailable and nothing the rules table can fix: tell a person ------------------------------
+def quiet_world(ops):
+    """A fault no rule matches while customers are fine: every fix of the alert's runbook ruled out on evidence."""
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "not_met", "no deploy in the ledger", "platform ledger")]
+    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "not_met", "payments probe failed 0 of 3",
+                                                        "probe")]
+
+
+def kinds_of(m, iid, t):
+    return [e["data"] for e in read_events(m.incidents[iid].audit.path) if e["type"] == t]
+
+
+async def one_incident(m, ops, fp):
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", fp=fp)])
+    await finish(m)
+    return iid
+
+
+async def test_live_no_action_with_the_model_down_sends_one_fyi_page_in_clockbots_words(tmp_path):
+    clock, ops, m = live(tmp_path, Script())  # every model call gets a 500: down after the retry and the fallback
+    quiet_world(ops)
+    iid = await one_incident(m, ops, "a")
+    assert [u["kind"] for u in kinds_of(m, iid, "model_unavailable")] == ["down"]
+    r = report_of(tmp_path, iid)
+    assert r["outcome"] == rep.NO_ACTION and ops.ran() == []
+    [page] = ops.pages
+    assert page["kind"] == "fyi"
+    need = page["lines"][1]
+    assert need.startswith("What I need from you:") and "look at the alert" in need
+    assert "could not be reached" in need and "no answer" in need  # the kind, in plain words
+    assert "found no fix it can make" in need and "customers are inside the SLO" in need
+    assert r["cause"] == {"fault_class": "false_alarm", "target": "shop"}  # the structured cause unchanged
+
+
+async def test_rules_mode_no_action_still_pages_nobody(tmp_path):
+    clock, ops, m = rules_setup(tmp_path)
+    quiet_world(ops)
+    iid = await one_incident(m, ops, "a")
+    assert report_of(tmp_path, iid)["outcome"] == rep.NO_ACTION and ops.pages == []
+
+
+async def test_live_no_action_the_model_answered_still_pages_nobody(tmp_path):
+    script = Script(brain=[message(propose("NO_ACTION", reason="A loose alert; customers are fine."))])
+    clock, ops, m = live(tmp_path, script)
+    quiet_world(ops)
+    iid = await one_incident(m, ops, "a")
+    assert kinds_of(m, iid, "model_unavailable") == []
+    assert report_of(tmp_path, iid)["outcome"] == rep.NO_ACTION and ops.pages == []
+
+
+async def test_at_most_one_such_page_per_ten_minutes_across_incidents(tmp_path):
+    clock, ops, m = live(tmp_path, Script())
+    quiet_world(ops)
+    first = await one_incident(m, ops, "a")
+    clock.t += 300
+    second = await one_incident(m, ops, "b")
+    assert [p["incident_id"] for p in ops.pages] == [first]
+    [held] = kinds_of(m, second, "page_held_back")
+    assert held["kind"] == "fyi" and held["already_paged"] == first
+    r = report_of(tmp_path, second)
+    assert r["page_kind"] is None and r["already_paged"]["incident_id"] == first and r["outcome"] == rep.NO_ACTION
+    clock.t += incmod.MODEL_DOWN_PAGE_S
+    third = await one_incident(m, ops, "c")
+    assert [p["incident_id"] for p in ops.pages] == [first, third] and ops.pages[1]["kind"] == "fyi"
+
+
+async def test_a_key_problem_still_pages_every_incident_as_before(tmp_path):
+    # auth, quota and refusal paged fyi on every close before this change; the 10-minute limit never holds those back
+    clock, ops, m = live(tmp_path, Script(brain=[api_error(401, "authentication_error", "invalid x-api-key")] * 2))
+    quiet_world(ops)
+    first = await one_incident(m, ops, "a")
+    clock.t += 60
+    second = await one_incident(m, ops, "b")
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(first, "fyi"), (second, "fyi")]
+    assert "key refused" in ops.pages[1]["lines"][1]

@@ -59,6 +59,19 @@ MODEL_PROBLEM = {
 }
 PAGE_ON_MODEL_PROBLEM = ("auth", "quota", "refusal")
 
+# LIVE, the model unavailable and the rules table closing with nothing to fix: a fault no rule matches looks the
+# same to the table as a false alarm, so a person is asked to look (one fyi page; incident.py limits how often).
+MODEL_NOT_REACHED = {
+    "auth": "The model could not be reached (key refused)",
+    "quota": "The model could not be reached (the API account is out of credit or at its spend limit)",
+    "refusal": "The model declined this incident (a refusal)",
+    "down": "The model could not be reached (no answer after one retry and the other model: timeouts or server errors)",
+    "bad_request": "The model could not be reached (the API rejected Clockbot's request)",
+    "bad_response": "The model could not be reached (the API sent a response Clockbot could not read)",
+}
+NEED_LOOK = ("What I need from you: please look at the alert. {model}, so the rules table ran this incident; it found "
+             "no fix it can make and customers are inside the SLO, but a fault it has no rule for looks the same to it.")
+
 # After a verified restart: what a restart does and does not do, in the report's top block. "Growing" is the ops
 # API's own line for a restart's precondition, and the repeat is what the rules table does on one (rules.PRIORITY,
 # NEEDS_EARLIER_RESTART; the ops API's leak_recurred check). Both numbers mirror clockbot/opsapi/config.py.
@@ -137,6 +150,7 @@ class Report:
     model_findings: int = 0          # how many of the findings, at the end of the list, the model wrote
     already_paged: dict = field(default_factory=dict)         # a hand-over not paged again: the incident the human has
     restart_note: str = ""           # after a verified restart: what it does and does not do (top block)
+    model_down_no_fix: bool = False  # LIVE: NO_ACTION by the rules table while the model was unavailable
 
     def page_lines(self) -> list[str]:
         """The page, always inside the page client's PAGE_LINES: at most PAGE_MODEL_FINDINGS model findings, and
@@ -198,7 +212,8 @@ class Report:
                 "not_checked": self.not_checked, "actions": self.actions, "timeline": self.timeline,
                 "seen_before": self.seen_before, "cause": self.cause, "held_back": self.held_back,
                 "other_readings": self.other_readings, "model": self.model, "already_paged": self.already_paged,
-                "restart_note": self.restart_note, "page_lines": self.page_lines()}
+                "restart_note": self.restart_note, "model_down_no_fix": self.model_down_no_fix,
+                "page_lines": self.page_lines()}
 
 
 def _failing(checks: list[dict]) -> list[dict]:
@@ -419,6 +434,11 @@ def build(incident_id: str, events: list[dict]) -> Report:
     elif outcome == HOLDING:
         state_now = f"holding in degraded mode ({fixes}); orders are queued and charged when payments is back"
         need, page_kind = NEED_NOTHING, "fyi"
+    elif outcome == NO_ACTION and problems:
+        kind = str(model.get("unavailable"))
+        state_now = f"no fix found and customers inside the SLO, but the model was not available to look further: {reason}"
+        model_text = MODEL_NOT_REACHED.get(kind, f"The model could not be reached ({kind})")
+        need, page_kind = NEED_LOOK.format(model=model_text), "fyi"
     elif outcome == NO_ACTION:
         state_now = f"nothing to fix: {reason}"
         need, page_kind = NEED_NOTHING, None
@@ -460,6 +480,14 @@ def build(incident_id: str, events: list[dict]) -> Report:
         already_paged = {"incident_id": other, "report": f"../{other}/report.md", "services": hd.get("services") or [],
                          "also": hd.get("also") or []}
         need, page_kind = f"{hd.get('need') or NEED_TURN} {reason}", None
+    model_down_no_fix = outcome == NO_ACTION and bool(problems)
+    if held and model_down_no_fix and held["data"].get("kind") == "fyi":
+        # incident.py's limit: a page saying the model could not be reached went out a few minutes ago
+        hd = held["data"]
+        other = str(hd.get("already_paged"))
+        already_paged = {"incident_id": other, "report": f"../{other}/report.md", "services": hd.get("services") or [],
+                         "also": []}
+        need, page_kind = str(hd.get("need") or NEED_NOTHING), None
     if problems and page_kind is None and not already_paged and model.get("unavailable") in PAGE_ON_MODEL_PROBLEM:
         # Not for a hand-over held back: the first incident's page already carried the model problem (and the
         # report still says it).
@@ -476,7 +504,7 @@ def build(incident_id: str, events: list[dict]) -> Report:
     note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"))
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
-                  model_findings, already_paged, note)
+                  model_findings, already_paged, note, model_down_no_fix)
 
 
 def _summary(ev: dict) -> str:
