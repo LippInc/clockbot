@@ -70,9 +70,13 @@ def test_a_wide_numeric_csv_reads_well_under_the_reader_limit():
 def test_a_wide_json_table_reads_fast_too():
     t0 = time.process_time()
     read_item("wide.json", "wide.json", wide_json(), {})
-    assert time.process_time() - t0 < WELL_UNDER_S
+    took = time.process_time() - t0
+    assert took < WELL_UNDER_S, f"{took:.1f} s of CPU for a 500 x 100 json table"
 
 
+# Each known-bad below plants its fault and runs the guarded test itself, and passes only if that test
+# fails on the message of its bound. (Round 1's re-implemented the bound next to the fake, which proved the
+# fake slow and nothing about the guard.)
 def test_known_bad_a_parse_made_slow_on_purpose_fails_the_csv_bound(monkeypatch):
     from clockbot.intake import parse as parsemod
     real_parse = parsemod.parse_bytes
@@ -83,9 +87,9 @@ def test_known_bad_a_parse_made_slow_on_purpose_fails_the_csv_bound(monkeypatch)
             pass
         return real_parse(name, data)
     monkeypatch.setattr(parsemod, "parse_bytes", slow)
-    t0 = time.process_time()
-    read_item("wide.csv", "wide.csv", wide_csv(500, 100), {})
-    assert time.process_time() - t0 >= WELL_UNDER_S  # the bound above fails this
+    with pytest.raises(AssertionError, match="s of CPU for a 500 x 100 csv") as caught:
+        test_a_wide_numeric_csv_reads_well_under_the_reader_limit()
+    print(f"the csv speed guard failed on the plant: {caught.value}")
 
 
 def test_known_bad_a_parse_made_slow_on_purpose_fails_the_json_bound(monkeypatch):
@@ -98,9 +102,9 @@ def test_known_bad_a_parse_made_slow_on_purpose_fails_the_json_bound(monkeypatch
             pass
         return real_parse(name, data)
     monkeypatch.setattr(parsemod, "parse_bytes", slow)
-    t0 = time.process_time()
-    read_item("wide.json", "wide.json", wide_json(), {})
-    assert time.process_time() - t0 >= WELL_UNDER_S  # the bound above fails this
+    with pytest.raises(AssertionError, match="s of CPU for a 500 x 100 json table") as caught:
+        test_a_wide_json_table_reads_fast_too()
+    print(f"the json speed guard failed on the plant: {caught.value}")
 
 
 # ---- B2 and S2: ordinary text is not claimed authority or a note to an AI ----------------------------------
@@ -321,30 +325,31 @@ def test_the_reviews_ordinary_inputs_stay_clean(name):
         assert [w for w in broken(t) if "another unit" in w or "id column" in w or "add up" in w] == [], name
 
 
-def test_redaction_stays_linear_on_a_long_dotted_run():
+def test_redaction_is_fast_on_a_long_dotted_run():
     from clockbot.intake import textchecks as ts
     # CPU time, not wall time, against a fifth of the reader's own 10 s file limit, the same share the
     # withhold check takes: redact runs in the reader in production, and a busy machine stretches wall
     # time but not this process's CPU. The run is long enough that the measurement is far bigger than
     # the clock's 16 ms steps.
+    # A speed bound at one size, not a growth check: the cost sits in compiled regexes, which no count
+    # of the parser's own steps can see.
     run = "ab_cd.ef-" * 24000
     t0 = time.process_time()
     ts.redact(run)
     took = time.process_time() - t0
-    assert took < READ_TIMEOUT_S * 0.2, took
+    assert took < READ_TIMEOUT_S * 0.2, f"redacting a 216,000 character run cost {took:.1f} s of CPU"
 
 
-def test_known_bad_a_quadratic_redact_fails_the_speed_bound(monkeypatch):
+def test_known_bad_a_redact_made_slow_on_purpose_fails_the_speed_bound(monkeypatch):
     from clockbot.intake import textchecks as ts
     real_redact = ts.redact
 
-    def quadratic(text):  # the fault: redaction cost grows with the square of the text
+    def slow(text):  # the fault: redaction costing 160 loop rounds a character, far too slow to read inside the limit
         total = 0
         for i in range(len(text) * 160):
             total += i * i
         return real_redact(text)
-    monkeypatch.setattr(ts, "redact", quadratic)
-    t0 = time.process_time()
-    ts.redact("ab_cd.ef-" * 24000)
-    took = time.process_time() - t0
-    assert took >= READ_TIMEOUT_S * 0.2, took  # the bound in the test above fails this
+    monkeypatch.setattr(ts, "redact", slow)
+    with pytest.raises(AssertionError, match="s of CPU") as caught:
+        test_redaction_is_fast_on_a_long_dotted_run()
+    print(f"the redact speed guard failed on the plant: {caught.value}")
