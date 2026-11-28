@@ -257,3 +257,15 @@ def test_an_option_value_does_not_hide_cmd_or_pwsh(tmp_path, argv):
 ])
 def test_an_ordinary_runner_line_that_only_names_cmd_still_loads(tmp_path, argv):
     assert load(write(tmp_path, plus(run_line(argv, name="x")))).actions["x"].argv == tuple(argv)
+
+
+# ==== P7: the yaml representer is on the C dumpers too ===========================================================================================
+@pytest.mark.parametrize("dumper", ["Dumper", "SafeDumper", "CDumper", "CSafeDumper"])
+def test_a_runbook_list_dumps_with_every_yaml_dumper(tmp_path, dumper):
+    import yaml
+    cls = getattr(yaml, dumper, None)
+    assert cls is not None or dumper.startswith("C"), dumper  # the C dumpers exist only where PyYAML has libyaml
+    if cls is None:
+        pytest.skip("this PyYAML has no libyaml")
+    p = load(write(tmp_path, plus("runbooks:", "  H: [restart_web]")))
+    assert yaml.load(yaml.dump(p.runbooks, Dumper=cls), Loader=yaml.SafeLoader) == {"H": ["restart_web"]}
