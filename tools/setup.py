@@ -61,7 +61,8 @@ def main(argv: list[str]) -> int:
         from clockbot.setup import check
         return check.main(argv[2:])
     if len(argv) > 2 or (len(argv) == 2 and not _is_env_path(argv[1])):
-        shown = argv[1] if len(argv[1]) <= 60 and argv[1].isprintable() else "(that argument)"
+        bad = argv[2] if len(argv) > 2 and _is_env_path(argv[1]) else argv[1]  # the extra one, not the good .env path
+        shown = bad if len(bad) <= 60 and bad.isprintable() else "(that argument)"
         print(f"setup.py: unknown argument {shown!r}: it is not a command (init, check) and not the path of an .env "
               "file; nothing was written\n" + USAGE, file=sys.stderr)
         return 2

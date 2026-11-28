@@ -57,6 +57,14 @@ def test_an_unknown_argument_exits_non_zero_names_it_and_writes_nothing(tmp_path
     assert list(tmp_path.iterdir()) == []
 
 
+def test_an_extra_argument_after_an_env_path_is_the_one_named_and_nothing_is_written(tmp_path):
+    r = run_tool(tmp_path, "prod.env", "extra")
+    assert r.returncode == 2
+    assert "unknown argument 'extra'" in r.stderr
+    assert "unknown argument 'prod.env'" not in r.stderr
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_check_without_a_file_is_an_error_and_writes_nothing(tmp_path):
     r = run_tool(tmp_path, "check")
     assert r.returncode != 0 and "clockbot.yaml" in (r.stdout + r.stderr)
