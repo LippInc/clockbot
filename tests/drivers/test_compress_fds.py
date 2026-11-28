@@ -437,3 +437,69 @@ def test_compress_without_a_folder_is_refused():
     with pytest.raises(DriverError, match="declared folder"):
         SystemdDriver(run=FakeRun()).steps("compress_logs", UNIT, {})
 
+
+
+# ---- check(): the folder proofs fail on a known-bad ---------------------------------------------------------------------
+def folder_check(folder):
+    return {c.name: c for c in sd._check_folder("web", str(folder))}
+
+
+def test_check_proves_write_access_with_a_real_file_and_leaves_nothing_behind(tmp_path):
+    folder = make(tmp_path, "app.log")
+    got = folder_check(folder)
+    assert got["folder_writable:web"].state == "met" and f"as uid {os.geteuid()}" in got["folder_writable:web"].detail
+    assert got["outside_symlink_refused:web"].state == "met"
+    assert listing(folder) == ["app.log"]                                  # the marker and the probe link are gone
+
+
+def test_check_known_bad_a_folder_this_process_cannot_write_is_not_met(tmp_path, monkeypatch):
+    folder = make(tmp_path, "app.log")
+    real_open = os.open
+
+    def deny(path, flags, *a, **k):                                         # what a read-only folder does, as any user
+        if str(path).startswith(".clockbot-check-") and flags & os.O_CREAT:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real_open(path, flags, *a, **k)
+
+    monkeypatch.setattr(os, "open", deny)
+    got = folder_check(folder)
+    assert got["folder_writable:web"].state == "not_met" and "cannot create a file" in got["folder_writable:web"].detail
+    assert got["outside_symlink_refused:web"].state == "not_checked"
+
+
+def test_check_known_bad_a_compress_that_follows_a_symlink_out_of_the_folder_is_not_met(tmp_path, monkeypatch):
+    folder = make(tmp_path, "app.log")
+    monkeypatch.setattr(sd, "_compress_one", lambda root, ident, name, stop: {"file": name, "bytes_before": 1,
+                                                                              "bytes_after": 1})
+    got = folder_check(folder)
+    assert got["outside_symlink_refused:web"].state == "not_met" and "NOT refused" in got["outside_symlink_refused:web"].detail
+    assert listing(folder) == ["app.log"]                                  # the probe still cleans up after itself
+
+
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root to make a folder it cannot write")
+def test_check_as_another_user_a_root_only_folder_is_not_writable():
+    import shutil
+    import tempfile
+    base = tempfile.mkdtemp(prefix="p6bfix-check-", dir="/tmp")           # reachable by every user
+    try:
+        os.chmod(base, 0o755)
+        folder = os.path.join(base, "rootonly")
+        os.mkdir(folder, 0o755)
+        os.chmod(folder, 0o755)
+        os.chmod(folder, 0o700)
+        pid = os.fork()
+        if pid == 0:                                                         # the ops user, not root
+            code = 2
+            try:
+                os.setgid(65534)
+                os.setuid(65534)
+                got = {c.name: c for c in sd._check_folder("web", folder)}
+                writable = got.get("folder_writable:web")
+                code = 0 if writable is not None and writable.state in ("not_met", "not_checked") else 1
+            finally:
+                os._exit(code)
+        _, status = os.waitpid(pid, 0)
+        assert os.WEXITSTATUS(status) == 0
+        assert {c.name: c.state for c in sd._check_folder("web", folder)}["folder_writable:web"] == "met"   # root can, which proves nothing
+    finally:
+        shutil.rmtree(base, ignore_errors=True)

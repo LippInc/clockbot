@@ -480,3 +480,20 @@ async def test_the_unit_name_in_every_argv_is_the_checked_target():
     for argv, _ in fake.run.calls:
         assert UNIT in argv and not any(a.startswith("-") and a not in ("-n", "--timestamp=unix") and "--property" not in a
                                         for a in argv[1:])
+
+
+async def test_a_failed_unit_with_restarts_behind_it_is_unknown_whatever_result_systemd_names():
+    # systemd 259 says Result=exit-code, not start-limit-hit, for a unit that ran into its start limit
+    d, clock = state_driver(ActiveState="failed", SubState="failed", Result="exit-code", NRestarts="5",
+                            ActiveEnterTimestamp=unix(T0 - 4), InactiveExitTimestamp=unix(T0 - 4),
+                            InactiveExitTimestampMonotonic="900")
+    assert "starts_10m" not in await d.state(SVC)
+    clock.t += 601
+    assert (await d.state(SVC))["starts_10m"] == 0
+
+
+async def test_a_start_limit_hit_with_no_restart_counted_is_unknown_too():
+    d, _ = state_driver(ActiveState="failed", SubState="failed", Result="start-limit-hit", NRestarts="0",
+                        ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 4),
+                        InactiveExitTimestampMonotonic="900")
+    assert "starts_10m" not in await d.state(SVC)

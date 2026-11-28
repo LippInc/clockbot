@@ -129,11 +129,12 @@ if role == "ops":
     again = state_of(crash, fresh=False)
     again = state_of(crash, fresh=False)
     report("starts_10m" not in again, "and it stays out on later readings of that driver", f"driver said {again}")
-    wait_for(lambda: prop(burst, "Result") == "start-limit-hit", 30)
+    wait_for(lambda: prop(burst, "ActiveState") == "failed" and int(prop(burst, "NRestarts") or 0) > 0, 30)
     got = state_of(burst)
-    report(prop(burst, "Result") == "start-limit-hit" and "starts_10m" not in got and got.get("running") == 0,
-           "a unit that hit its start limit leaves starts_10m out on first sight",
-           f"Result {prop(burst, 'Result')}, driver said {got}")
+    report(prop(burst, "ActiveState") == "failed" and "starts_10m" not in got and got.get("running") == 0,
+           "a unit that hit its start limit (failed, restarted before) leaves starts_10m out on first sight",
+           f"ActiveState {prop(burst, 'ActiveState')}, Result {prop(burst, 'Result')}, NRestarts "
+           f"{prop(burst, 'NRestarts')}, driver said {got}")
     for label, call in (("state", lambda: run(driver.state(svc(masked)))), ("resolve", lambda: run(driver.resolve(svc(masked))))):
         try:
             call()
