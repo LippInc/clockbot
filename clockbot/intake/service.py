@@ -51,7 +51,7 @@ from . import itemreport
 from . import outbound as ob
 from . import triage as tr
 from .parse import ParsedDoc, Segment
-from .reader import READ_TIMEOUT_S, READER, Reader, item_texts
+from .reader import READ_TIMEOUT_S, READER, Reader, item_texts, parsed_summary
 
 MAX_BYTES = 1_000_000     # per file; a larger one is refused from its size alone, never opened
 POLL_S = 1.0
@@ -304,29 +304,23 @@ class IntakeService:
         if refused:
             ext = Path(name).suffix.lower()
             doc = ParsedDoc(path_name=name, format=ext, ok=False, refused=refused, sha256=sha)
-            t = None
-            taint = None
+            t = taint = parsed = None
         else:
             rules_classifier = type(self.classifier) is tr.RulesClassifier
             got = await self.reader.read(name, rel, data or b"", self.classifier.alert_services if rules_classifier
-                                         else None, self.read_timeout_s)
+                                         else None, self.read_timeout_s, keep_doc=self.reviewer is not None)
             if got.refused:  # too slow, or the reader stopped on it: nothing of the file is used
                 doc = ParsedDoc(path_name=name, format=Path(name).suffix.lower(), ok=False, refused=got.refused,
                                 sha256=sha)
-                t = taint = None
+                t = taint = parsed = None
             else:
-                doc, t, taint = got.doc, got.triage, got.taint
-        audit.append("parsed", format=doc.format, ok=doc.ok, refused=tr.clean(doc.refused, 200), parts=len(doc.segments),
-                     hidden=[{"where": tr.clean(s.where, 120), "why": s.why_hidden, "words": len(s.text.split())}
-                             for s in doc.segments if s.hidden][:100],
-                     warnings=[tr.clean(w, 300) for w in doc.warnings[:60]],
-                     attachments=[ob.safe_name(str(a.get("name", "")), 120) for a in doc.meta.get("attachments", [])
-                                  if isinstance(a, dict)][:30],
-                     links=len(doc.meta.get("links") or []))
+                doc, t, taint, parsed = got.doc, got.triage, got.taint, got.parsed
+        audit.append("parsed", **(parsed or parsed_summary(doc)))  # the reader sums up a file it read
         if taint is not None:
             self.taint.register_taint(item_id, taint)
         else:
             self.taint.register(item_id, item_texts(doc, name, rel))  # a refused file: its name only
+        finished = t is not None  # the rules triage comes back from the reader withheld and capped
         if t is None:  # a refused file (instant), or a classifier other than the rules one
             t = self.classifier.classify(doc, (data or b"") if doc.ok else b"")
         if self.reviewer is not None and doc.ok:
@@ -340,8 +334,12 @@ class IntakeService:
             except Exception as exc:
                 audit.append("review", by=str(getattr(self.reviewer, "name", "reviewer"))[:40],
                              error=type(exc).__name__)
-        t = tr.withhold(t)  # codes in hostile spans never land whole in the audit or the item report
-        audit.append("triage", **t.as_dict())
+        if not finished or self.reviewer is not None:  # withhold and cap in the reader too, under its time limit
+            done = await self.reader.finish(t, self.read_timeout_s)
+            t = done.triage if not done.refused else tr.Triage(
+                tr.UNREADABLE, "a file Clockbot cannot read", t.format, tr.HIGH, refused=done.refused,
+                not_checked=["its content: the file was not read"])
+        audit.append("triage", **t.as_dict())  # codes in hostile spans never land whole in the audit or the report
 
         # Whatever the item asks for is never done, asked for or checked: a document cannot make Clockbot act.
         decisions = [{"index": i, "decision": NOT_AN_ASK if r.negated else NOT_DONE} for i, r in enumerate(t.requests)]

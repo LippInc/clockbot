@@ -847,12 +847,29 @@ def codes_in(text: Any) -> set[str]:
     return {m.group(0) for m in _RUN.finditer(str(text or "")) if code_shaped(m.group(0))}
 
 
-def mask_codes(text: Any, only: set[str] | None = None) -> str:
+class Codes:
+    """Codes to withhold, matched in time linear in the token's length: a token is one of them, a cut-off start of
+    one (it is in the prefix set), or starts with one (one of its own prefixes is a code)."""
+
+    def __init__(self, codes: set[str]):
+        self.codes = set(codes)
+        self.prefixes = {c[:i] for c in self.codes for i in range(6, len(c) + 1)}
+
+    def __bool__(self) -> bool:
+        return bool(self.codes)
+
+    def hit(self, tok: str) -> bool:
+        return tok in self.prefixes or any(tok[:i] in self.codes for i in range(6, len(tok)))
+
+
+def mask_codes(text: Any, only: "set[str] | Codes | None" = None) -> str:
     """Each code-shaped token becomes its first 4 characters, its length and "(code withheld)". With `only`, just
     the tokens that are one of those codes, or a cut-off start of one."""
+    match = only if isinstance(only, Codes) or only is None else Codes(only)
+
     def sub(m: re.Match) -> str:
         tok = m.group(0)
-        if not code_shaped(tok) or (only is not None and not any(c.startswith(tok) or tok.startswith(c) for c in only)):
+        if not code_shaped(tok) or (match is not None and not match.hit(tok)):
             return tok
         return MASK.format(head=tok[:4], n=len(tok))
     return _RUN.sub(sub, str(text or ""))
@@ -867,7 +884,7 @@ def withhold(t: Triage) -> Triage:
     if not hostile:
         return t
     spans = {f.where for f in hostile}
-    codes = set().union(*(codes_in(f.quote) for f in hostile))
+    codes = Codes(set().union(*(codes_in(f.quote) for f in hostile)))
 
     def q(where: str, quote: str) -> str:
         return mask_codes(quote) if where in spans else mask_codes(quote, codes) if codes else quote
@@ -883,3 +900,28 @@ def withhold(t: Triage) -> Triage:
         elsewhere=[replace(c, where=w(c.where), quote=q(c.where, c.quote)) for c in t.elsewhere],
         hidden=[{**h, "where": w(h["where"])} if isinstance(h.get("where"), str) else h for h in t.hidden],
         not_checked=[w(n) for n in t.not_checked], notes=[w(n) for n in t.notes], refused=w(t.refused))
+
+
+# What a triage lists, at most: the item report and the audit stay a bounded size whatever the file holds.
+LIST_CAPS = (("flags", 200), ("requests", 100), ("claims", 100), ("elsewhere", 50), ("broken", 60), ("hidden", 100),
+             ("not_checked", 40), ("notes", 5))
+
+
+def cap(t: Triage) -> Triage:
+    """The triage with each list cut to its cap (suspicious flags first), and a line saying how many were left out.
+    The kind and the services were decided on everything before the cut."""
+    changes: dict[str, list] = {}
+    left_out: list[str] = []
+    for name, n in LIST_CAPS:
+        items = list(getattr(t, name))
+        if len(items) <= n:
+            continue
+        if name == "flags":
+            items.sort(key=lambda f: f.severity != SUSPICIOUS)  # stable: the suspicious ones are kept first
+        changes[name] = items[:n]
+        left_out.append(f"{len(items) - n} more {name.replace('_', ' ')} were found and are not listed "
+                        f"(the report lists the first {n})")
+    if not changes:
+        return t
+    changes["not_checked"] = list(changes.get("not_checked", t.not_checked)) + left_out
+    return replace(t, **changes)

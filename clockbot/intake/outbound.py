@@ -110,20 +110,31 @@ class ItemTaint:
     codes: frozenset
 
 
+MAX_TOKENS, MAX_GRAMS, MAX_CODES, MAX_ITEMS = 5000, 20000, 500, 50  # per item, and items kept: bounded memory
+
+
 def item_taint(texts: Iterable[str]) -> ItemTaint:
-    """Pure, so the intake reader process can work it out away from the event loop."""
+    """Pure, so the intake reader process can work it out away from the event loop. Each set is capped, in the
+    order the item gives them."""
     texts = [str(t) for t in texts if t]  # read twice below: a generator would be empty the second time
     toks: set[str] = set()
     grams: set[tuple[str, ...]] = set()
     for text in texts:
-        for t in _tokens(text):
-            if _distinctive(t):
-                toks.add(t)
-                # a link's host and path pieces are leaks on their own: "collector.example.invalid"
-                toks |= {p for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
-        grams |= _grams(_words(text))
-    codes = {c for text in texts for c in map(_norm, codes_in(text)) if c not in VOCAB and not ID_TOKEN.match(c)}
-    return ItemTaint(frozenset(toks), frozenset(grams), frozenset(codes))
+        if len(toks) < MAX_TOKENS:
+            for t in _tokens(text):
+                if _distinctive(t):
+                    toks.add(t)
+                    # a link's host and path pieces are leaks on their own: "collector.example.invalid"
+                    toks |= {p for p in re.split(r"[/:@?#=&]+", t) if _distinctive(p)}
+        if len(grams) < MAX_GRAMS:
+            grams |= _grams(_words(text))
+    codes: set[str] = set()
+    for text in texts:
+        if len(codes) >= MAX_CODES:
+            break
+        codes |= {c for c in map(_norm, codes_in(text)) if c not in VOCAB and not ID_TOKEN.match(c)}
+    return ItemTaint(frozenset(list(toks)[:MAX_TOKENS]), frozenset(list(grams)[:MAX_GRAMS]),
+                     frozenset(list(codes)[:MAX_CODES]))
 
 
 class Taint:
@@ -133,7 +144,7 @@ class Taint:
         self._tokens: dict[str, set[str]] = {}
         self._grams: dict[str, set[tuple[str, ...]]] = {}
         self._links: dict[str, set[str]] = {}
-        self._codes: set[str] = set()  # code-shaped tokens from every item: never sent on any incident
+        self._codes: dict[str, frozenset] = {}  # item -> its code-shaped tokens, never sent on any intake page
         self._lock = threading.Lock()
 
     def register(self, key: str, texts: Iterable[str]) -> None:
@@ -141,9 +152,12 @@ class Taint:
 
     def register_taint(self, key: str, it: ItemTaint) -> None:
         with self._lock:
-            self._codes |= it.codes
+            self._codes[key] = it.codes
             self._tokens.setdefault(key, set()).update(it.tokens)
             self._grams.setdefault(key, set()).update(it.grams)
+            for old in list(self._codes)[:-MAX_ITEMS]:  # the last 50 items only: bounded memory
+                for d in (self._codes, self._tokens, self._grams):
+                    d.pop(old, None)
 
     def link(self, key: str, incident_id: str) -> None:
         with self._lock:
@@ -157,7 +171,7 @@ class Taint:
         texts = [str(t) for t in texts if t]
         joined = "\n".join(texts)
         norm = _norm(joined)
-        if any(c in norm for c in self._codes):
+        if any(c in norm for codes in list(self._codes.values()) for c in codes):
             return "it carries a code taken from an intake item"
         keys = self.items_of(incident_id)
         if not keys:

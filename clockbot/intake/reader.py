@@ -27,10 +27,34 @@ CRASHED = "the reader stopped on this file ({why}), so Clockbot did not read it"
 
 @dataclass
 class Result:
-    doc: Any = None             # ParsedDoc
-    triage: Any = None          # Triage, when the rules classifier ran in the reader
-    taint: Any = None           # outbound.ItemTaint
+    doc: Any = None             # ParsedDoc (without its text unless asked for: the agent needs only its summary)
+    triage: Any = None          # Triage, withheld and capped, when the rules classifier ran in the reader
+    taint: Any = None           # outbound.ItemTaint (capped)
+    parsed: Any = None          # the "parsed" audit event's data, bounded
     refused: str = ""           # why the file was not read (too slow, reader crashed)
+
+
+def parsed_summary(doc: Any) -> dict:
+    """The "parsed" audit event: bounded, whatever the file holds."""
+    from . import outbound as ob
+    from . import triage as tr
+    hidden = []
+    for s in doc.segments:
+        if s.hidden:
+            hidden.append({"where": tr.clean(s.where, 120), "why": s.why_hidden, "words": len(s.text.split())})
+            if len(hidden) >= 100:
+                break
+    return {"format": doc.format, "ok": doc.ok, "refused": tr.clean(doc.refused, 200), "parts": len(doc.segments),
+            "hidden": hidden, "warnings": [tr.clean(w, 300) for w in doc.warnings[:60]],
+            "attachments": [ob.safe_name(str(a.get("name", "")), 120) for a in doc.meta.get("attachments", [])[:30]
+                            if isinstance(a, dict)],
+            "links": len(doc.meta.get("links") or [])}
+
+
+def finish_triage(t: Any) -> Any:
+    """Codes in hostile spans withheld, lists capped: linear, and run in the reader."""
+    from . import triage as tr
+    return tr.cap(tr.withhold(t))
 
 
 def item_texts(doc: Any, name: str, rel: str) -> list[str]:
@@ -58,15 +82,22 @@ def item_texts(doc: Any, name: str, rel: str) -> list[str]:
     return out
 
 
-def read_item(name: str, rel: str, data: bytes, alert_services: dict | None) -> Result:
-    """Parse the file, triage it with the rules classifier (when `alert_services` is given), and work out what of
-    it the outbound guard must never let out. Pure: runs in the reader process."""
+def read_item(name: str, rel: str, data: bytes, alert_services: dict | None, keep_doc: bool = False) -> Result:
+    """Parse the file, triage it with the rules classifier (when `alert_services` is given: withheld and capped
+    here too), sum up what was parsed, and work out what of it the outbound guard must never let out. Every step
+    whose cost grows with the file runs here, under the time limit. Pure: runs in the reader process."""
+    from dataclasses import replace
+
     from . import outbound as ob
     from . import triage as tr
     from .parse import parse_bytes
     doc = parse_bytes(name, data)
-    t = tr.RulesClassifier(alert_services).classify(doc, data) if alert_services is not None else None
-    return Result(doc, t, ob.item_taint(item_texts(doc, name, rel)))
+    t = finish_triage(tr.RulesClassifier(alert_services).classify(doc, data)) if alert_services is not None else None
+    light = doc if keep_doc else replace(doc, meta={}, segments=[], warnings=[])
+    return Result(light, t, ob.item_taint(item_texts(doc, name, rel)), parsed_summary(doc))
+
+
+JOBS = {"read": read_item, "finish": lambda t: Result(triage=finish_triage(t))}
 
 
 def _limit_memory() -> None:
@@ -87,7 +118,8 @@ def _serve(conn: Any) -> None:
         except (EOFError, OSError):
             return
         try:
-            conn.send(("ok", read_item(*job)))
+            kind, args = job
+            conn.send(("ok", JOBS[kind](*args)))
         except MemoryError:
             conn.send(("error", "out of memory"))
         except Exception as exc:
@@ -152,8 +184,12 @@ class Reader:
         return value
 
     async def read(self, name: str, rel: str, data: bytes, alert_services: dict | None,
-                   timeout_s: float = READ_TIMEOUT_S) -> Result:
-        return await asyncio.to_thread(self.call, (name, rel, data, alert_services), timeout_s)
+                   timeout_s: float = READ_TIMEOUT_S, keep_doc: bool = False) -> Result:
+        return await asyncio.to_thread(self.call, ("read", (name, rel, data, alert_services, keep_doc)), timeout_s)
+
+    async def finish(self, triage: Any, timeout_s: float = READ_TIMEOUT_S) -> Result:
+        """Withhold and cap a triage made outside the reader (a review added flags, or another classifier)."""
+        return await asyncio.to_thread(self.call, ("finish", (triage,)), timeout_s)
 
 
 READER = Reader()  # one per agent process
