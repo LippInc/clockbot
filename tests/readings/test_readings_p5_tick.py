@@ -1184,7 +1184,7 @@ async def test_l4_a_hung_disk_stat_reads_timeout_and_never_blocks_the_loop(tmp_p
     # reading reads not_checked, `timeout`.
     text = yaml_of({"web": THREE["web"]}, """
 impact:
-  - reading: "disk.var_log.used_ratio"
+  - reading: "disk./var/log.used_ratio"
     op: ">"
     value: 0.9
     for_s: 0
@@ -1219,7 +1219,7 @@ impact:
         stop.set()
         await beat
         release.set()
-    v = src.read("disk.var_log.used_ratio")
+    v = src.read("disk./var/log.used_ratio")
     assert v.state == NOT_CHECKED and v.why == "timeout" and v.value is None
     assert max(gaps) < 0.25, f"the loop stalled {max(gaps):.2f} s on the disk stat"
     assert 0.25 < took < 1.5, f"the tick took {took:.2f} s"
@@ -1312,7 +1312,7 @@ async def test_l8_four_stuck_lookups_and_a_hung_disk_stat_do_not_make_a_healthy_
     monkeypatch.setattr(host_mod, "DISK_TIMEOUT_S", 0.2)
     extra = """
 impact:
-  - reading: "disk.data.used_ratio"
+  - reading: "disk./data.used_ratio"
     op: ">"
     value: 0.9
     for_s: 0
@@ -1327,7 +1327,7 @@ impact:
             for i in range(4):  # a dead mount, tick after tick: each tick used to park one more thread
                 await src.tick(BASE_T + 10.0 * i)
                 reads.append(src.rings.ring("web.up").newest()[1])
-            disk = [v for _at, v in src.rings.ring("disk.data.used_ratio")._samples]
+            disk = [v for _at, v in src.rings.ring("disk./data.used_ratio")._samples]
         assert [v.value for v in reads] == [1, 1, 1, 1], [(v.state, v.value, v.why) for v in reads]
         assert [v.why for v in disk] == ["timeout", "busy", "busy", "busy"]  # one stat in flight
     finally:
