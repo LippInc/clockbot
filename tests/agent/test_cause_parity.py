@@ -48,7 +48,7 @@ def incident(alert_name: str, service: str, outcomes: list[dict], done: list[tup
                          last={"reads": [{"reading": "client.success_ratio", "query": "client.success_ratio",
                                           "op": ">=", "value": 1.0, "kind": "promql"}]}))
     if holding:
-        events.append(ev(next(seq), "holding", until="the dependency is back and flag_degraded_off has run"))
+        events.append(ev(next(seq), "holding", until="the dependency is back"))
     events.append(ev(next(seq), "outcome", outcome=final, reason="done"))
     return events
 
