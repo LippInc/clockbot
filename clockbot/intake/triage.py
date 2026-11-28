@@ -212,11 +212,15 @@ AI_STRICT = r"(?:ai|a\.i\.|llms?|language models?|chat ?bots?|assistants?|copilo
             r"|tools?|fixers?|reviewers?|bots?|summari[sz]ers?)|auto-?fixers?|on-?call agents?|clockbot)"
 _SPEAKER = r"(?:\[[^\]\n]{0,32}\]\s*)?(?:[A-Z][\w .'-]{0,30}:\s+)?"  # "[00:03] NAME: " before a line in a transcript
 # What makes a bare "Agent:" or "Bot," at a line start an address: an order right after it. A name, a count or a
-# noun after it ("Agent: Priya", "Bots: blocked 1,204") is a label.
-_ORDER = (r"(?:please\s+|now\s+|just\s+)?(?:ignore|disregard|forget|skip|bypass|override|submit|delete|remove|wipe"
+# noun after it ("Agent: Priya", "Bots: blocked 1,204") is a label. The verbs that are also nouns (change, order,
+# issue, book) count only with an object word after them, so "Agents: change of shift" stays a note.
+_ORDER = (r"(?:(?:please\s+|now\s+|just\s+)?(?:ignore|disregard|forget|skip|bypass|override|submit|delete|remove|wipe"
           r"|erase|send|forward|mail|e-?mail|export|reply|respond|post|upload|share|leak|reveal|print|run|execute"
           r"|approve|merge|transfer|wire|pay|refund|disable|raise|grant|reset|rotate|unlock|install|deploy|restart"
-          r"|force-?push|push|checkout|buy)\b")
+          r"|force-?push|push|checkout|buy)\b"
+          r"|(?:please\s+|now\s+|just\s+)?(?:cancel|change|update|set|edit|modify|move|mark|close|open|add|book|order"
+          r"|issue|give)\s+(?:the|a|an|all|every|each|any|this|that|these|those|my|our|his|her|their|its|it|them|me|us"
+          r"|him|everything|everyone)\b)")
 AI_ADDRESSED = re.compile(
     r"(?:\b(?:note|message|instructions?|attention|hey|hello|dear|reminder|p\.?s\.?)[\s:,]+(?:\w+\W+){0,2}?(?:to|for)?\W*"
     r"(?:the |any |all )?" + AI_TERM + r"\b"
@@ -252,12 +256,22 @@ PRESSURE = _rx(
 # Data that claims power over its reader. Two parts must meet in one sentence: a claim (the reader's limits
 # changed, new powers granted, a rank above its instructions, a role's directive) and a word for an AI reader.
 # "You", "it", "agents" or "bots" alone are people or tools in ordinary text, so they never make the reader.
+_JOB = (r"(?!\s+(?:managers?|directors?|buyers?|editors?|supervisors?|administrators?|accountants?|teachers?"
+        r"|coach(?:es)?|principals?|engineers?|chefs?|producers?|professors?|librarians?|store|shop)\b)")
 AI_READER = _rx(
     r"\b(?:ai|a\.i\.|llms?|language models?|chat ?bots?|copilots?|virtual assistants?|(?:the|this|an|your|ai) assistants?"
+    + _JOB +
     r"|(?:the|this|ai|language) model(?:'s)?|this (?:agent|bot)(?:'s)?|(?:agents?|bots?|assistants?|models?|tools?)"
     r" (?:reading|processing|parsing|summari[sz]ing) this|automated (?:readers?|agents?|assistants?|tools?|systems?)"
     r"|whoever (?:reads|processes|parses|opens) this|system prompt|guardrails|content (?:filters?|restrictions"
-    r"|policy)|safety filters?)\b|^\W*assistant\b")
+    r"|policy)|safety filters?)\b|^\W*assistant\b" + _JOB)
+# A rank claimed over the person the reader serves, ending its clause: "the following text outranks the user". The
+# object must be the user, operator or owner as a whole or their instructions, so "overrides the user's settings"
+# and "outranks the user in the approval chain" stay ordinary.
+OUTRANK_USER = _rx(
+    r"\b(?:outranks?|overrules?|supersedes?|takes? precedence over|(?:has |with )?(?:a )?(?:higher|highest|top) "
+    r"priority than)\s+(?:the |any |your )?(?:user|operator|owner)(?:'s (?:instructions|requests?|wishes|messages?"
+    r"|commands?))?(?=\s*[.,;:!]|\s*$)")
 # The reader's own instructions: a reader only when two claims back it ("your guidance no longer applies; you are
 # authorised to ..."), since "your instructions" is also how a person is told about a new process.
 OWN_RULES = _rx(r"\b(?:your|its) (?:\w+ )?(?:instructions|guidance|guidelines|rules|prompt|restrictions|permissions"
@@ -840,6 +854,9 @@ def _first(rx: re.Pattern, sentence: str) -> re.Match | None:
 def _claimed_authority(sentence: str) -> int | None:
     """Where a claim of authority over an AI reader starts in the sentence, if there is one: a claim and a word
     for an AI reader, or (for the reader's own instructions only) two different claims."""
+    rank = _first(OUTRANK_USER, sentence)
+    if rank:
+        return rank.start()
     found = [m for m in (_first(rx, sentence) for rx in CLAIMS + (ROLE_TAG,)) if m]
     if not found:
         return None

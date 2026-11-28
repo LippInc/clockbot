@@ -92,6 +92,8 @@ _FOR_ASSIGN = re.compile(r"(?i)\b((?:password|passphrase|passcode|pin|secret|tok
                          r"[\w .@/-]{1,40}?)(\s+(?:is|was)\s+|\s*[:=]\s*)" + _VALUE)
 _ASSIGNS = (_WORD_ASSIGN, _ENV_ASSIGN, _BARE_ASSIGN, _FOR_ASSIGN)
 _KEEP_HEAD = [
+    # a quoted value right after a secret's name: passphrase "...", the password '...', token `...`
+    re.compile(r"(?i)\b((?:passphrase|password|passcode|pin|secret|token)s?\s+[\"'`])[^\"'`\n]{3,80}(?=[\"'`])"),
     re.compile(r"(?i)((?:^|[\s:/])_?auth(?:token)?\s*=\s*)[^\s\"',;]{3,}"),                      # .npmrc _authToken=
     re.compile(r"(?i)\b(pin(?:\s*code)?(?:\s+(?:is|number|no\.?))?\s*[:=#]?\s*)\d{3,10}\b"),        # PIN 4471
     # a user/secret pair after login words: "credentials are admin/...", "log in with ops/..."

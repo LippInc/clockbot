@@ -185,6 +185,12 @@ class Incident:
                 "alerts": [{"alertname": a.get("alertname"), "status": a.get("status")} for a in self.alerts]}
 
 
+def _from_intake(inc: Incident) -> bool:
+    """An incident the intake service opened for an outside file: its alert is the file's claim, labelled
+    source "intake" (clockbot/intake/service.py, _open). Any such alert marks the whole incident."""
+    return any((a.get("labels") or {}).get("source") == "intake" for a in inc.alerts)
+
+
 class Manager:
     def __init__(self, ops: OpsClient, runbooks: dict, runs_dir: Path, clock: Callable[[], float] = time.time,
                  sleep=asyncio.sleep, limits: Limits | None = None, secrets: tuple[str, ...] = (),
@@ -577,12 +583,14 @@ class Manager:
         first. Each closed HANDOVER with its own "your turn" page sent (accepted by the ops API) less than
         repeat_page_s ago, and not every one of its alerts has resolved since. Empty (so it pages) unless every alert
         of this incident is a sibling of one of them (_sibling_of), and only for an incident that ran or tried no op
-        and sent no page before."""
+        and sent no page before. An incident opened by an outside file (_from_intake) never counts, so nothing read
+        from outside can hold back a real alert's page, whatever intake records about its own pages."""
         if self.limits.repeat_page_s <= 0 or inc.done_keys or inc.pages or not inc.alerts:
             return []
         now = self.clock()
         earlier = [o for o in self.incidents.values()
-                   if o is not inc and o.phase == CLOSED and o.outcome == rep.HANDOVER and o.paged_kind == "your_turn"
+                   if o is not inc and not _from_intake(o) and o.phase == CLOSED and o.outcome == rep.HANDOVER
+                   and o.paged_kind == "your_turn"
                    and o.closed_at is not None and now - o.closed_at < self.limits.repeat_page_s
                    and any(a.get("status") != "resolved" for a in o.alerts)]
         earlier.sort(key=lambda o: o.closed_at or 0.0, reverse=True)

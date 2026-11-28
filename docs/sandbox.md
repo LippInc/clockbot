@@ -123,6 +123,8 @@ The fault injector and the grader. On `front`, `appnet` and `dockchaos`; never o
 
 Contracts in `AGENT.md` and `SAFETY.md`.
 
+`POST /v1/page` takes an optional `source` field, `"incident"` (the default) or `"intake"`. The agent's pages for real incidents send no source, so they count as `"incident"`; intake's pages, sent for outside files, always send `"intake"`, and intake refuses to page through a client that cannot set it. Any other value is refused with 422 before anything is logged or sent. Each source has its own budget, counted from the ops job log over the last hour: 30 pages for real incidents (`page`) and 10 for intake (`intake_page`, in `clockbot/opsapi/config.py`). A page over its budget is refused with 409 and reason `budget`, and intake pages never use up the real incidents' budget. An intake page's job log entry carries `"source": "intake"`; a real incident's entry is logged as before.
+
 ## intake (`clockbot/intake/`, inside the agent) and the Trap Pack runner (`trappack`, profile `eval`)
 
 - The agent watches `/data/intake` (env `INTAKE_DIR`; unset means no watcher). Each regular file is read once per top-level drop folder, by sha256; links and special files are never opened, and files named `.part`, `.tmp`, a dot or `~$` name, or still changing, wait. A file over 1 MB is refused from its size alone. The watcher remembers each file by (path, size, mtime), so files already read never count toward its limit of 500 new files per scan.
