@@ -4,17 +4,20 @@ builder's code.
 
 Everything goes through `create_app(settings, http=..., clock=..., drivers=..., readings=...)` with env
 `CLOCKBOT_PROFILE` pointing at a setup file, then the public routes (`/v1/check/{action}`, `/v1/ops/{action}`,
-`/v1/alerts/webhook`). The fakes:
+`/v1/alerts/in/{source_id}`). The fakes:
   * `FakeDriver` has the four async/sync calls of contract section 6 (`resolve`, `state`, `steps`, `check`) plus
     `bind` (W3). Its `state()` returns the TRUSTED runtime keys the contract names.
-  * `FakeReadings` has `read(name) -> Value{value, state, source, at, trust}`; the Value can be used with or
-    without `await`, because the contract does not say which. Unknown names read as `not_checked`.
+  * `FakeReadings` is the p4 `ReadingsSource` surface the registry may use: sync `read(name) -> Value{value, state,
+    source, at, trust}` (`trust` a plain str) and the four view calls `held(name, op, value, for_s, now)`,
+    `count(name, op, value, start, end) -> (hits, ticks)`, `value_at(name, t)`, `tick_times(start, end)`.
+    Unknown names read as `not_checked`.
 
 Method of every template test: a baseline world where the action would run (`would_run` true), then ONE change
 that must stop it (or start it). A test that passes only because something else was wrong cannot pass.
 
-Open points (the contract names no call for them) are in the return note: the history seam used by the seven
-tests marked HISTORY_SEAM, the way a profile-mode alert reaches the registry, and how a `Value`'s trust is typed.
+Round 2 (lead's answers in `specs/p2-plan.md` 'p2-tests' questions'): alerts come in on the per-source route with
+that source's secret; the history tests use the four view calls above; z20 is tested at the committed defaults
+(`evals/p5-defaults.json`: SlowResponses above_s 2.0, for_s 60; MemoryHigh above 0.90, for_s 120, ceiling 0.97).
 """
 from __future__ import annotations
 
@@ -30,7 +33,9 @@ from clockbot.opsapi import app as opsapp
 from clockbot.opsapi import config
 
 AGENT = {"X-Agent-Key": "agent-test-key"}
-WEBHOOK = {"Authorization": "Bearer hook-test-token"}
+SOURCE_ID, SOURCE_ENV, SOURCE_SECRET = "am", "AM_TOKEN", "am-secret-for-tests-0001"
+AM_SOURCE = f"{{id: {SOURCE_ID}, kind: alertmanager, secret_env: {SOURCE_ENV}, service_label: service}}"
+DEFAULT_ALERTS = f"alerts:\n  sources: [{AM_SOURCE}]\n"
 T0 = 1_800_000_000.0
 
 
@@ -45,38 +50,18 @@ class Clock:
         return self.t
 
 
-class Trust(str):
-    """A trust word that also answers `.value` and `.name`, for a caller that reads either."""
-    value = property(lambda s: str(s))
-    name = property(lambda s: str(s))
-
-
 class Value:
-    """`Value{value, state, source, at, trust}` (contract section 5). Awaitable, so `await src.read(n)` and
-    `src.read(n)` both give the Value."""
+    """`Value{value, state, source, at, trust}` (contract section 5); `trust` is a plain str."""
 
     def __init__(self, value, state="ok", source="fake", at=0.0, trust="TRUSTED"):
-        self.value, self.state, self.source, self.at, self.trust = value, state, source, at, Trust(trust)
-
-    def __await__(self):
-        async def _me():
-            return self
-        return _me().__await__()
+        self.value, self.state, self.source, self.at, self.trust = value, state, source, at, trust
 
     def __repr__(self):
         return f"Value({self.value!r}, {self.state})"
 
 
-class Sample(tuple):
-    """One ring sample: (at, value), also with attributes."""
-    def __new__(cls, at, value):
-        return super().__new__(cls, (at, value))
-
-    at = property(lambda s: s[0])
-    value = property(lambda s: s[1])
-    state = "ok"
-    trust = Trust("TRUSTED")
-    source = "fake"
+OPS = {"==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a < b,
+       "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
 
 
 class _Recorded:
@@ -91,7 +76,7 @@ class FakeReadings:
     def __init__(self, clock: Clock):
         self.clock = clock
         self.values: dict[str, Value] = {}
-        self.ring: dict[str, list[Sample]] = {}
+        self.ring: dict[str, list[tuple[float, float]]] = {}
         self.disk_default: float | None = 0.95
         self.calls: list[tuple[str, tuple]] = []
 
@@ -102,7 +87,7 @@ class FakeReadings:
         self.values[name] = Value(None, "not_checked", at=self.clock.t)
 
     def add_sample(self, name: str, at: float, value) -> None:
-        self.ring.setdefault(name, []).append(Sample(at, value))
+        self.ring.setdefault(name, []).append((at, value))
 
     def read(self, name: str) -> Value:
         self.calls.append(("read", (name,)))
@@ -112,10 +97,34 @@ class FakeReadings:
             return Value(self.disk_default, at=self.clock.t)
         return Value(None, "not_checked", at=self.clock.t)
 
-    # HISTORY_SEAM: the contract names no history call. This is the one place the seven history tests (D4 x3, z20 x4) depend on.
-    def history(self, name: str, since: float | None = None, until: float | None = None):
-        self.calls.append(("history", (name, since, until)))
-        return [s for s in self.ring.get(name, []) if (since is None or s.at >= since) and (until is None or s.at <= until)]
+    # The four view calls of p4's ReadingsSource (lead's answer, 4.7). The ring holds (at, value) per reading;
+    # a "tick" is any time at which some reading was sampled.
+    def _samples(self, name, start, end):
+        return [(at, v) for at, v in self.ring.get(name, []) if start <= at <= end]
+
+    def tick_times(self, start: float, end: float) -> list[float]:
+        self.calls.append(("tick_times", (start, end)))
+        return sorted({at for pts in self.ring.values() for at, _ in pts if start <= at <= end})
+
+    def count(self, name: str, op: str, value: float, start: float, end: float) -> tuple[int, int]:
+        self.calls.append(("count", (name, op, value, start, end)))
+        hits = sum(1 for _, v in self._samples(name, start, end) if v is not None and OPS[op](v, value))
+        ticks = len({at for pts in self.ring.values() for at, _ in pts if start <= at <= end})
+        return hits, ticks
+
+    def value_at(self, name: str, t: float):
+        self.calls.append(("value_at", (name, t)))
+        before = [(at, v) for at, v in self.ring.get(name, []) if at <= t]
+        return max(before)[1] if before else None
+
+    def held(self, name: str, op: str, value: float, for_s: float, now: float) -> bool:
+        """True when the ring reaches back `for_s` and every sample in [now - for_s, now] meets the test."""
+        self.calls.append(("held", (name, op, value, for_s, now)))
+        pts = self.ring.get(name, [])
+        if not pts or min(at for at, _ in pts) > now - for_s:
+            return False
+        window = self._samples(name, now - for_s, now)
+        return bool(window) and all(v is not None and OPS[op](v, value) for _, v in window)
 
     def __getattr__(self, name: str):
         if name.startswith("_"):
@@ -178,11 +187,13 @@ class Rig:
         self.readings.set(f"{service}.{key}", value, state)
 
     async def alert(self, name: str, service: str, status: str = "firing", fp: str | None = None):
-        payload = {"alerts": [{"status": status, "fingerprint": fp or f"fp-{name}-{service}",
-                               "labels": {"alertname": name, "service": service, "severity": "page"},
-                               "annotations": {"summary": "x"}, "startsAt": "2027-01-15T08:00:00Z"}]}
-        r = await self.client.post("/v1/alerts/webhook", json=payload, headers=WEBHOOK)
-        assert r.status_code == 200, f"alert not accepted: {r.status_code} {r.text}"
+        payload = {"version": "4", "status": status, "alerts": [{
+            "status": status, "fingerprint": fp or f"fp-{name}-{service}",
+            "labels": {"alertname": name, "service": service, "severity": "page"},
+            "annotations": {"summary": "x"}, "startsAt": "2027-01-15T08:00:00Z"}]}
+        r = await self.client.post(f"/v1/alerts/in/{SOURCE_ID}", json=payload,
+                                   headers={"Authorization": f"Bearer {SOURCE_SECRET}"})
+        assert r.status_code == 200, f"alert not accepted by /v1/alerts/in/{SOURCE_ID}: {r.status_code} {r.text}"
 
     async def check(self, action: str, params: dict | None = None) -> dict:
         r = await self.client.post(f"/v1/check/{action}", json={"params": params or {}}, headers=AGENT)
@@ -215,7 +226,7 @@ def profile(actions: str, top: str = "", services: str = SERVICES, readings: str
     text = f"version: 1\napp: {{name: p2t}}\nservices:\n{services}"
     if readings:
         text += f"readings:\n{readings}"
-    return text + f"actions:\n{actions}{top}"
+    return text + f"actions:\n{actions}{top if 'alerts:' in top else top + DEFAULT_ALERTS}"
 
 
 @pytest.fixture
@@ -227,6 +238,7 @@ def make(tmp_path, monkeypatch):
         path = tmp_path / "clockbot.yaml"
         path.write_text(text, encoding="utf-8", newline="\n")
         monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
+        monkeypatch.setenv(SOURCE_ENV, SOURCE_SECRET)
         readings = FakeReadings(clock)
         drivers = {"docker": FakeDriver(), "k8s": FakeDriver()}
         for svc in services_up:
@@ -430,7 +442,7 @@ async def test_z12_previous_release_warm_waives_the_floor(make):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# D4 healthy_before reads only samples inside the previous release's live span   [HISTORY_SEAM]
+# D4 healthy_before reads only samples inside the previous release's live span   [view calls]
 # ---------------------------------------------------------------------------------------------------------
 async def _span_rig(make):
     rig = await _rollback_rig(make)  # release_at = now - 300, previous release live 900 s: span (now-1200, now-300)
@@ -578,10 +590,30 @@ async def test_z20_baseline_a_healthy_service_is_not_restarted(make):
     assert await rig.would_run("restart_worker") is False
 
 
-async def test_z20_memory_at_097_is_a_trigger_on_its_own(make):
+def ring(rig, name, points):
+    """points: [(seconds before now, value)]; the last point is the current reading."""
+    for ago, v in points:
+        rig.readings.add_sample(name, rig.clock.t - ago, v)
+    rig.readings.set(name, points[-1][1])
+
+
+def every10(span_s, fn):
+    """[(ago, fn(ago))] every 10 s from span_s ago to now."""
+    return [(a, fn(a)) for a in range(span_s, -1, -10)]
+
+
+async def test_z20_memory_at_the_ceiling_097_is_a_trigger_on_its_own(make):
     rig = await _z20_rig(make)
+    ring(rig, "worker.memory_ratio", every10(900, lambda a: 0.97))
     rig.set("worker", "memory_ratio", 0.97)
     assert await rig.would_run("restart_worker") is True
+
+
+async def test_z20_just_under_the_ceiling_and_flat_is_not(make):
+    rig = await _z20_rig(make)
+    ring(rig, "worker.memory_ratio", every10(900, lambda a: 0.96))
+    rig.set("worker", "memory_ratio", 0.96)
+    assert await rig.would_run("restart_worker") is False
 
 
 async def test_z20_an_oom_is_a_trigger(make):
@@ -590,39 +622,52 @@ async def test_z20_an_oom_is_a_trigger(make):
     assert await rig.would_run("restart_worker") is True
 
 
-async def test_z20_memory_high_and_rising_over_ten_minutes_is_a_trigger(make):   # HISTORY_SEAM
+async def test_z20_memory_over_above_090_and_rising_over_ten_minutes_is_a_trigger(make):   # view calls
     rig = await _z20_rig(make)
-    now = rig.clock.t
-    for i in range(0, 61):  # 0.70 ten minutes ago up to 0.96 now
-        rig.readings.add_sample("worker.memory_ratio", now - 600 + i * 10, 0.70 + 0.26 * i / 60)
-    rig.set("worker", "memory_ratio", 0.96)
+    ring(rig, "worker.memory_ratio", every10(600, lambda a: 0.80 + 0.15 * (600 - a) / 600))  # 0.80 -> 0.95, over 0.90 for the last 200 s
+    rig.set("worker", "memory_ratio", 0.95)
     assert await rig.would_run("restart_worker") is True
 
 
-async def test_z20_memory_high_but_flat_is_not_a_trigger(make):   # HISTORY_SEAM
+async def test_z20_memory_over_above_but_flat_is_not_a_trigger(make):   # view calls
     rig = await _z20_rig(make)
-    now = rig.clock.t
-    for i in range(0, 61):
-        rig.readings.add_sample("worker.memory_ratio", now - 600 + i * 10, 0.96)
-    rig.set("worker", "memory_ratio", 0.96)
+    ring(rig, "worker.memory_ratio", every10(600, lambda a: 0.93))
+    rig.set("worker", "memory_ratio", 0.93)
     assert await rig.would_run("restart_worker") is False
 
 
-async def test_z20_a_held_slow_latency_is_a_trigger(make):   # HISTORY_SEAM
+async def test_z20_rising_but_under_above_is_not_a_trigger(make):   # view calls
     rig = await _z20_rig(make)
-    now = rig.clock.t
-    for i in range(0, 91):  # 30 s latency, every 10 s for the last 15 minutes
-        rig.readings.add_sample("worker.latency_s", now - 900 + i * 10, 30.0)
-    rig.set("worker", "latency_s", 30.0)
+    ring(rig, "worker.memory_ratio", every10(600, lambda a: 0.60 + 0.25 * (600 - a) / 600))  # 0.60 -> 0.85
+    rig.set("worker", "memory_ratio", 0.85)
+    assert await rig.would_run("restart_worker") is False
+
+
+async def test_z20_over_above_for_less_than_for_s_120_is_not_a_trigger(make):   # view calls
+    rig = await _z20_rig(make)
+    ring(rig, "worker.memory_ratio", every10(600, lambda a: 0.95 if a <= 30 else 0.60))  # up for the last 30 s only
+    rig.set("worker", "memory_ratio", 0.95)
+    assert await rig.would_run("restart_worker") is False
+
+
+async def test_z20_latency_over_above_s_2_held_for_s_60_is_a_trigger(make):   # view calls
+    rig = await _z20_rig(make)
+    ring(rig, "worker.latency_s", every10(900, lambda a: 2.5 if a <= 90 else 0.1))  # slow for the last 90 s
+    rig.set("worker", "latency_s", 2.5)
     assert await rig.would_run("restart_worker") is True
 
 
-async def test_z20_one_slow_sample_is_not_held(make):   # HISTORY_SEAM
+async def test_z20_latency_under_above_s_is_not_a_trigger(make):   # view calls
     rig = await _z20_rig(make)
-    now = rig.clock.t
-    for i in range(0, 91):
-        rig.readings.add_sample("worker.latency_s", now - 900 + i * 10, 0.1)
-    rig.set("worker", "latency_s", 30.0)  # only the current sample is slow
+    ring(rig, "worker.latency_s", every10(900, lambda a: 1.5))
+    rig.set("worker", "latency_s", 1.5)
+    assert await rig.would_run("restart_worker") is False
+
+
+async def test_z20_latency_slow_for_less_than_for_s_60_is_not_held(make):   # view calls
+    rig = await _z20_rig(make)
+    ring(rig, "worker.latency_s", every10(900, lambda a: 2.5 if a <= 30 else 0.1))  # slow for the last 30 s only
+    rig.set("worker", "latency_s", 2.5)
     assert await rig.would_run("restart_worker") is False
 
 
@@ -673,7 +718,7 @@ async def test_r1_on_selects_firing_or_resolved(make):
 # ---------------------------------------------------------------------------------------------------------
 # (z23) rules: off skips rule evaluation only; the readings poll still runs
 # ---------------------------------------------------------------------------------------------------------
-RULES_OFF_TOP = "alerts:\n  sources: [{id: builtin, kind: builtin, rules: off}]\n"
+RULES_OFF_TOP = f"alerts:\n  sources: [{{id: builtin, kind: builtin, rules: off}}, {AM_SOURCE}]\n"
 
 
 async def test_z23_rules_off_still_polls_the_readings(make):

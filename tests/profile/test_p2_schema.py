@@ -169,7 +169,7 @@ def _svc(sid, extra=""):
 
 def test_g1_members_one_level_loads(tmp_path):
     svcs = (_svc("g1", ", members: [m1, m2]"), _svc("g2", ", members: [m3]"), _svc("m1"), _svc("m2"), _svc("m3"))
-    p = load(write(tmp_path, mk(services=svcs, readings=())))
+    p = load(write(tmp_path, mk(services=svcs, readings=(), restart_web=False)))
     assert list(p.services["g1"].members) == ["m1", "m2"]
 
 
@@ -187,8 +187,8 @@ G1_BAD = {
 def test_g1_members_refusals(tmp_path, case):
     svcs, limit = G1_BAD[case]
     good_svcs = (_svc("g1", ", members: [m1]"), _svc("m1"), _svc("m2"))
-    load(write(tmp_path / "good", mk(services=good_svcs, readings=())))
-    assert_refused(tmp_path / "bad", mk(services=svcs, readings=()), "members", limit, path_prefix="services.")
+    load(write(tmp_path / "good", mk(services=good_svcs, readings=(), restart_web=False)))
+    assert_refused(tmp_path / "bad", mk(services=svcs, readings=(), restart_web=False), "members", limit, path_prefix="services.")
 
 
 # ---------------------------------------------------------------------------------------------------------
@@ -238,6 +238,14 @@ def test_z10_when_forms_that_load(tmp_path):
 def test_z10_a_when_with_no_line_on_the_acted_on_service_is_refused(tmp_path, verb, target):
     tpl = mk(actions=[f'  bounce: {{verb: {verb}, targets: [{target}], when: [{{reading: @V@, op: "==", value: 0}}], mode: watch}}  {MARK}'])
     check_pair(tmp_path, tpl, f"{target}.up", "db.up", "when", target, path_prefix="actions.bounce")
+
+
+@pytest.mark.parametrize("verb,target", [("restart", "web"), ("rollback", "api")])
+def test_z10_an_empty_when_list_is_refused(tmp_path, verb, target):
+    """A `when` list replaces the built-in trigger, so an empty one would leave no trigger at all."""
+    tpl = mk(actions=[f'  bounce: {{verb: {verb}, targets: [{target}], when: @V@, mode: watch}}  {MARK}'])
+    good = '[{reading: ' + target + '.up, op: "==", value: 0}]'
+    check_pair(tmp_path, tpl, good, "[]", "when", ("at least one", "empty", "no line", "trigger"), path_prefix="actions.bounce")
 
 
 @pytest.mark.parametrize("verb,target", [("restart", "web"), ("rollback", "api")])
@@ -406,10 +414,25 @@ def test_z14_already_loads_on_run_action_too(tmp_path):
     assert "runit" in load(write(tmp_path, text)).actions
 
 
-@pytest.mark.parametrize("reserved", ["flag_differs", "runbook_allows", "rotated_files_present", "previous_release_id"])
-def test_z14_code_reserved_check_names_are_refused_on_a_when_line(tmp_path, reserved):
+def reserved_names() -> tuple[str, ...]:
+    """The loader's own list (round 7 exports it from `clockbot.profile`); never a copy kept in the tests."""
+    import clockbot.profile as pkg
+    names = getattr(pkg, "RESERVED_CHECK_NAMES", None)
+    if names is None:
+        pytest.fail("clockbot.profile does not export RESERVED_CHECK_NAMES (the lead's answer 7: test against the exported list)")
+    return tuple(names)
+
+
+def test_z14_the_exported_reserved_list_holds_the_names_the_contract_names():
+    assert {"flag_differs", "runbook_allows", "rotated_files_present", "previous_release_id"} <= set(reserved_names())
+
+
+def test_z14_every_code_reserved_check_name_is_refused_on_a_when_line(tmp_path):
+    names = reserved_names()
+    assert names, "the exported reserved list is empty"
     tpl = mk(actions=['  bounce: {verb: restart, targets: [web], when: [{reading: web.up, op: "==", value: 0, name: @V@}], mode: watch}  ' + MARK])
-    check_pair(tmp_path, tpl, "my_check", reserved, "name", ("reserved", "code"), path_prefix="actions.bounce")
+    for i, reserved in enumerate(names):
+        check_pair(tmp_path / f"n{i}", tpl, "my_check", reserved, "name", ("reserved", "code"), path_prefix="actions.bounce")
 
 
 CONFIRM_BAD = [
