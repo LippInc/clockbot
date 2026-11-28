@@ -9,6 +9,7 @@ readings layer reads as `not_checked`: never a guess, never a default number.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from collections import deque
@@ -30,6 +31,7 @@ STARTS_WINDOW_S = 600             # `starts_10m`
 READ_TIMEOUT_S = 10.0             # one GET: step 2's longest wait (each poll is one GET)
 STATS_TIMEOUT_S = 20.0
 ACTING_STATUSES = ("restarting", "removing", "created")
+FIRST_START_GAP_S = 5             # a container whose first start came this soon after it was created has started once
 
 # What `check` sends to prove the proxy refuses: a container name no declared service can have, and a create.
 # Every declared name is `<project>-<service>-<number>` (`container_name_re`), so a name that does not end in `-<digits>`
@@ -71,6 +73,10 @@ def _platform(service: Any) -> tuple[str, str]:
     return plat.project, plat.service
 
 
+class TotalTimeout(httpx.TimeoutException):
+    """The whole request (connect, send, every read) took longer than its limit."""
+
+
 @dataclass
 class _History:
     cid: str | None = None
@@ -92,13 +98,22 @@ class DockerDriver:
         self._history: dict[tuple[str, str], _History] = {}
 
     # ---- the wire ---------------------------------------------------------------------------------------------
-    async def _request(self, method: str, path: str, params: dict | None = None, timeout: float = READ_TIMEOUT_S) -> httpx.Response:
+    async def _send(self, method: str, path: str, params: dict | None, timeout: float) -> httpx.Response:
+        """One request with `timeout` as a limit on the whole of it: httpx limits each phase, so a peer that dribbles bytes
+        could hold a request far longer than `timeout` without this."""
         try:
-            return await self.http.request(method, self.base_url + path, params=params, timeout=timeout)
+            return await asyncio.wait_for(
+                self.http.request(method, self.base_url + path, params=params, timeout=timeout), timeout)
+        except asyncio.TimeoutError as exc:
+            raise TotalTimeout(f"no complete answer in {timeout:g} s") from exc
+
+    async def _request(self, method: str, path: str, params: dict | None = None, timeout: float | None = None) -> httpx.Response:
+        try:
+            return await self._send(method, path, params, READ_TIMEOUT_S if timeout is None else timeout)
         except httpx.HTTPError as exc:
             raise DriverError(f"docker {method} {path}: {type(exc).__name__}") from exc
 
-    async def _get_json(self, path: str, params: dict | None = None, timeout: float = READ_TIMEOUT_S) -> Any:
+    async def _get_json(self, path: str, params: dict | None = None, timeout: float | None = None) -> Any:
         r = await self._request("GET", path, params, timeout)
         if r.status_code != 200:
             raise DriverError(f"docker GET {path}: status {r.status_code}")
@@ -173,7 +188,8 @@ class DockerDriver:
         count = info.get("RestartCount")
         count = count if isinstance(count, int) and not isinstance(count, bool) else None
         if started is not None or count is not None:
-            starts = self._starts(project, svc, cid, count, started_raw if started is not None else None, started)
+            starts = self._starts(project, svc, cid, count, started_raw if started is not None else None, started,
+                                  parse_docker_time(info.get("Created")))
             if starts is not None:   # None: not known yet (a crash loop that began before the driver looked): not_checked
                 out["starts_10m"] = starts
         if st:
@@ -183,7 +199,8 @@ class DockerDriver:
             out["memory_ratio"] = ratio
         return out
 
-    def _starts(self, project: str, svc: str, cid: str, count: int | None, started_raw: str | None, started: float | None) -> int | None:
+    def _starts(self, project: str, svc: str, cid: str, count: int | None, started_raw: str | None, started: float | None,
+                created: float | None = None) -> int | None:
         """Starts seen in the last 10 minutes, or None when that is not known (never a guess).
 
         One start is counted per restart Docker makes: a RestartCount bump (a policy restart) or, without a bump, a changed
@@ -191,16 +208,28 @@ class DockerDriver:
         changes StartedAt when the back-off ends, so a bump and the StartedAt change after it are one restart: a bump waits
         in `unmatched` for its StartedAt and is not counted again.
 
-        A container seen for the first time (or under a new id) that has restarted before (or whose count is missing) and
-        started inside the window may be in a crash loop the driver did not watch: its count is None until the driver has
-        watched it for the whole window, or until its latest start is older than the window."""
+        At first sight the driver cannot know how many starts lie behind the latest one, so the count is None (not known) when
+        the container may have started more than once before the driver looked: its RestartCount is above 0 or missing, or its
+        latest start is not within FIRST_START_GAP_S of its creation (a restart through the API resets RestartCount to 0, so
+        0 alone proves nothing), or its start time is missing while its RestartCount is not 0. That applies only when the
+        latest start is inside the window or cannot be read. A container that has no start time and RestartCount 0 never
+        started: 0 starts. "Not known" lasts until the driver has watched the service for the whole window, or until the
+        latest start is older than the window; a recreated container does not end it (the old container's unseen starts are
+        still inside the window)."""
         now = self.clock.now()
         h = self._history.setdefault((project, svc), _History())
         inside = started is not None and now - started <= STARTS_WINDOW_S
         if h.cid is None or h.cid != cid:
             # first sight, or a recreated container: its own latest start counts when it lies inside the window
-            h.cid, h.first_seen, h.unmatched = cid, now, 0
-            h.unknown = (count is None or count > 0) and (started is None or inside)
+            h.cid, h.unmatched = cid, 0
+            if started is None:
+                unseen = count is None or count > 0
+            else:
+                once = count == 0 and created is not None and 0 <= started - created <= FIRST_START_GAP_S
+                unseen = inside and not once
+            if unseen and not h.unknown:
+                h.first_seen = now
+            h.unknown = h.unknown or unseen
             if inside:
                 h.events.append(started)
         else:
@@ -257,20 +286,20 @@ class DockerDriver:
     def _restart_steps(self, name: str) -> list[Step]:
         box: dict = {}
         get_call = f"GET /containers/{name}/json"
+        post_call = f"POST /containers/{name}/restart"
 
         async def restart(token: CancelToken) -> dict:
             token.check()
             before = await self._inspect_state(name)
             box["before"] = before.get("StartedAt")
+            token.check()   # a kill that landed during the read never sends the restart
             try:
-                r = await self.http.request("POST", f"{self.base_url}/containers/{name}/restart",
-                                            params={"t": str(RESTART_STOP_S)}, timeout=RESTART_HTTP_TIMEOUT_S)
+                r = await self._send("POST", f"/containers/{name}/restart", {"t": str(RESTART_STOP_S)}, RESTART_HTTP_TIMEOUT_S)
             except httpx.HTTPError as exc:
-                raise StepFailed(f"restart of {name}: {type(exc).__name__}") from exc
+                raise StepFailed(f"restart of {name}: {type(exc).__name__} ({get_call}, {post_call})") from exc
             if r.status_code != 204:
-                raise StepFailed(f"restart of {name} refused: status {r.status_code}")
-            return {"container": name, "previous_started_at": box["before"],
-                    "calls": [get_call, f"POST /containers/{name}/restart"]}
+                raise StepFailed(f"restart of {name} refused: status {r.status_code} ({get_call}, {post_call})")
+            return {"container": name, "previous_started_at": box["before"], "calls": [get_call, post_call]}
 
         async def wait_running(token: CancelToken) -> dict:
             sleep = getattr(token, "sleep", None) or self.clock.sleep   # the token's, so a kill ends the wait at once
@@ -289,25 +318,27 @@ class DockerDriver:
                     return {"container": name, "running_after_s": round(self.clock.now() - t0, 1),
                             "started_at": cur.get("StartedAt"), "calls": [f"{get_call} x{gets}"]}
                 if self.clock.now() - t0 >= RESTART_WAIT_S:
-                    raise StepFailed(f"{name} is not running with a new start time {RESTART_WAIT_S} s after the restart")
+                    raise StepFailed(f"{name} is not running with a new start time {RESTART_WAIT_S} s after the restart "
+                                     f"({get_call} x{gets})")
                 await sleep(RESTART_POLL_S)
 
         return [DriverStep("restart", restart, longest_wait_s=RESTART_HTTP_TIMEOUT_S),
                 DriverStep("wait_running", wait_running, longest_wait_s=READ_TIMEOUT_S)]
 
     async def _inspect_state(self, name: str) -> dict:
+        call = f"GET /containers/{name}/json"
         try:
-            r = await self.http.request("GET", f"{self.base_url}/containers/{name}/json", timeout=READ_TIMEOUT_S)
+            r = await self._send("GET", f"/containers/{name}/json", None, READ_TIMEOUT_S)
         except httpx.HTTPError as exc:
-            raise StepFailed(f"reading {name}: {type(exc).__name__}") from exc
+            raise StepFailed(f"reading {name}: {type(exc).__name__} ({call})") from exc
         if r.status_code != 200:
-            raise StepFailed(f"reading {name}: status {r.status_code}")
+            raise StepFailed(f"reading {name}: status {r.status_code} ({call})")
         try:
             st = r.json().get("State")
         except (ValueError, AttributeError) as exc:
-            raise StepFailed(f"reading {name}: the answer is not a container record") from exc
+            raise StepFailed(f"reading {name}: the answer is not a container record ({call})") from exc
         if not isinstance(st, dict):
-            raise StepFailed(f"reading {name}: the answer has no State")
+            raise StepFailed(f"reading {name}: the answer has no State ({call})")
         return st
 
     # ---- check (read-only probes; the two forbidden calls must be refused) --------------------------------------

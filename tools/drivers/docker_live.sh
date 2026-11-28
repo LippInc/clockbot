@@ -10,7 +10,7 @@
 # for `web` only (and `logs: docker` on `cache`). Then it shows, through the proxy: the declared service restarts; the other declared service gets 403
 # on a restart and does not restart; create, delete and images get 403 and change nothing; `state()` matches
 # `docker inspect` and `docker stats`; `check()` passes; the logs of `cache` read and the logs of `web` and any call by
-# id do not; a fresh driver on the crash-looping container does not report one start; a plain container with a declared
+# id do not; a fresh driver on the crash-looping container, or on one restarted through the API, does not report one start; a plain container with a declared
 # name is named by `check()`; a `docker compose run` container does not break `resolve`. Prints PASS or FAIL per line; exits non-zero on any FAIL.
 # It removes only what it started (the project below and its proxy) and refuses to run if the project name is taken.
 set -u
@@ -238,6 +238,11 @@ async def main():
             report(False, "restart of the declared service works through the proxy", f"{type(exc).__name__}: {exc}")
         st2 = await driver.state(web)
         report(st2.get("starts_10m") == 2, "state starts_10m counts the restart", str(st2))
+        # Docker resets RestartCount to 0 on a restart through the API, so a fresh driver cannot read one start from it
+        report(inspect(web_name)["RestartCount"] == 0, "Docker resets RestartCount to 0 after a restart through the API")
+        fresh_after = await DockerDriver(BASE, http).state(web)
+        report("starts_10m" not in fresh_after and "running" in fresh_after,
+               "a fresh driver on a container restarted through the API leaves starts_10m out", str(fresh_after))
         report(out[0].get("calls") == [f"GET /containers/{web_name}/json", f"POST /containers/{web_name}/restart"]
                and len(out[1].get("calls", [])) == 1 and out[1]["calls"][0].startswith(f"GET /containers/{web_name}/json x"),
                "the step results name their calls", str([o.get("calls") for o in out]))
