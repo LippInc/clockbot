@@ -1135,3 +1135,254 @@ async def test_a_token_cancelled_before_the_spawn_leaves_a_well_formed_cancelled
     assert jr.current is None  # the job is finished, not left "running"
     log = "".join(p.read_text(errors="replace") for p in (tmp_path / "data").rglob("*") if p.is_file())
     assert '"status": "cancelled"' in log and "job_finished" in log
+
+
+# ======================================================================================================================
+# Round D: amendment (z14) `confirm: {reading, op, value, within_s}` on set_switch / run_action
+#   After a call that answered 2xx (or a command that exited 0), the runner polls the reading through the reader it is
+#   given until it reads true or `within_s` passes. The loader's schema does not carry the field yet, so a test builds
+#   the action with `model_copy(update={"confirm": ...})`; the runner reads `action.confirm` (reading, op, value, within_s).
+# ======================================================================================================================
+import types as _types  # noqa: E402
+
+HTTP_BOUND = 1.0  # allowance for a loaded machine on top of a limit
+
+
+def with_confirm(t: ActionTarget, reading: str = "web.up", op: str = "==", value=1, within_s=3) -> ActionTarget:
+    c = _types.SimpleNamespace(reading=reading, op=op, value=value, within_s=within_s)
+    return ActionTarget(t.action_id, t.action.model_copy(update={"confirm": c}))
+
+
+class FakeReader:
+    """A reader the runner is given: `values` is the script (None = cannot read now); the last one repeats."""
+
+    def __init__(self, values, delay: float = 0.0, swallow_cancel: bool = False):
+        self.values, self.delay, self.swallow_cancel = list(values), delay, swallow_cancel
+        self.calls: list[str] = []
+
+    async def __call__(self, reading: str):
+        self.calls.append(reading)
+        end = time.monotonic() + self.delay
+        while time.monotonic() < end:
+            try:
+                await asyncio.sleep(0.02)
+            except asyncio.CancelledError:
+                if not self.swallow_cancel:
+                    raise
+        v = self.values[min(len(self.calls), len(self.values)) - 1]
+        if isinstance(v, BaseException):
+            raise v
+        return v
+
+
+def http_confirm_target(tmp_path, **confirm):
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}, "timeout_s": confirm.pop("timeout_s", 60)})
+    return with_confirm(t, **confirm)
+
+
+def ok_client(calls=None):
+    return client(lambda r: httpx.Response(200, text="done"), calls)
+
+
+async def test_confirm_polls_until_the_reading_is_true_then_the_step_is_ok(tmp_path):
+    reader = FakeReader([0, 0, 1])
+    t = http_confirm_target(tmp_path, reading="web.up", op="==", value=1, within_s=5)
+    res = await run(ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.05), t)
+    assert res["outcome"] == "ok" and res["status"] == 200
+    assert reader.calls == ["web.up"] * 3
+    assert res["confirm"] == {"reading": "web.up", "op": "==", "value": 1, "within_s": 5, "met": True, "polls": 3, "last": 1}
+
+
+async def test_confirm_is_polled_after_a_command_that_exited_zero_too(tmp_path):
+    reader = FakeReader([0, 1])
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "print('flipped')\n")}), within_s=5)
+    res = await run(ActionRunner(reader=reader, confirm_poll_s=0.05), t)
+    assert res["outcome"] == "ok" and res["confirm"]["met"] is True and len(reader.calls) == 2
+
+
+@pytest.mark.parametrize("op, value, reads, expect", [
+    ("==", 1, 1, True), ("==", 1, 0, False), ("!=", 1, 0, True), ("<", 5, 4, True), ("<", 5, 5, False),
+    ("<=", 5, 5, True), (">", 5, 6, True), (">", 5, 5, False), (">=", 5, 5, True), (">=", 5, 4.5, False)])
+async def test_every_comparison_op_is_applied_as_written(tmp_path, op, value, reads, expect):
+    reader = FakeReader([reads])
+    t = http_confirm_target(tmp_path, op=op, value=value, within_s=0.2)
+    runner = ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.05)
+    if expect:
+        assert (await run(runner, t))["confirm"]["met"] is True
+    else:
+        with pytest.raises(ActionFailed):
+            await run(runner, t)
+
+
+# KNOWN-BAD 1: a confirm that is never checked would let the job end "done" while the reading stays false
+async def test_a_reading_that_never_reads_true_fails_the_step_with_the_named_reason(tmp_path):
+    reader = FakeReader([0])
+    t = http_confirm_target(tmp_path, reading="web.up", op="==", value=1, within_s=1)
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.1), t)
+    assert str(e.value) == "act: the call answered 200 but web.up never read == 1 within 1 s"
+    assert 0.9 < time.monotonic() - t0 < 1.0 + HTTP_BOUND  # it did wait out the window, and no longer
+    r = e.value.result
+    assert r["outcome"] == "failed" and r["status"] == 200 and r["confirm"]["met"] is False and r["confirm"]["last"] == 0
+    assert len(reader.calls) >= 5  # polled, not read once
+
+
+async def test_a_command_that_exited_zero_but_whose_reading_never_turns_true_fails_too(tmp_path):
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}), reading="web.up", op=">=", value=2.5, within_s=1)
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(reader=FakeReader([1]), confirm_poll_s=0.1), t)
+    assert str(e.value) == "act: the command exited 0 but web.up never read >= 2.5 within 1 s"
+    assert e.value.result["exit_code"] == 0 and e.value.result["outcome"] == "failed"
+
+
+async def test_the_job_is_failed_not_done_when_the_confirm_never_holds(tmp_path):
+    t = http_confirm_target(tmp_path, within_s=1)
+    (step,) = ActionRunner(http=ok_client(), reader=FakeReader([0]), confirm_poll_s=0.1).steps("run_action", t, {})
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    await jr.start("j1", "act", {}, [step])
+    rec = jr.results["j1"]
+    assert rec["status"] == "failed" and "never read == 1 within 1 s" in rec["error"], rec
+    assert jr.current is None
+
+
+async def test_a_failed_call_is_not_confirmed_the_reader_is_never_asked(tmp_path):
+    reader = FakeReader([1])
+    t = http_confirm_target(tmp_path, within_s=2)
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=client(lambda r: httpx.Response(500)), reader=reader), t)
+    assert "answered 500" in str(e.value) and not reader.calls
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "import sys\nsys.exit(3)\n")}))
+    with pytest.raises(ActionFailed):
+        await run(ActionRunner(reader=reader), t)
+    assert not reader.calls
+
+
+# the poll counts toward the step's limit
+# KNOWN-BAD 2: a confirm poll that outlives the step limit
+async def test_a_confirm_window_longer_than_the_step_limit_ends_at_the_step_limit(tmp_path):
+    reader = FakeReader([0])
+    t = http_confirm_target(tmp_path, within_s=30, timeout_s=1)
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await asyncio.wait_for(run(ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.1), t), 10)
+    took = time.monotonic() - t0
+    assert took < 1.0 + HTTP_BOUND, f"{took:.2f} s: the poll ran past the step's own 1 s limit"
+    assert e.value.result["outcome"] == "timeout" and "timed out after 1 s" in str(e.value) and "web.up" in str(e.value)
+    assert e.value.result["confirm"]["met"] is False
+
+
+async def test_the_command_run_time_is_spent_from_the_same_limit(tmp_path):
+    """A command that takes 1.2 s of a 2 s limit leaves 0.8 s for the poll, not the 30 s the confirm asks for."""
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "import time\ntime.sleep(1.2)\n"), "timeout_s": 2}),
+                     within_s=30)
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await asyncio.wait_for(run(ActionRunner(reader=FakeReader([0]), confirm_poll_s=0.1), t), 10)
+    assert time.monotonic() - t0 < 2.0 + HTTP_BOUND and e.value.result["outcome"] == "timeout"
+
+
+async def test_a_reader_that_hangs_is_cut_at_the_limit_not_waited_for(tmp_path):
+    t = http_confirm_target(tmp_path, within_s=30, timeout_s=1)
+    reader = FakeReader([1], delay=20.0)  # never answers in time
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await asyncio.wait_for(run(ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.1), t), 10)
+    assert time.monotonic() - t0 < 1.0 + HTTP_BOUND and e.value.result["outcome"] == "timeout"
+
+
+# a reader that cannot read, or fails, is "not true yet", never an exception out of the step
+@pytest.mark.parametrize("script", [[None], [RuntimeError("SECRETREADERERR down")], ["one"], [True], [float("nan")]],
+                         ids=["none", "raises", "not-a-number", "bool", "nan"])
+async def test_an_unreadable_reading_is_not_true_and_leaks_nothing(tmp_path, script):
+    t = http_confirm_target(tmp_path, within_s=0.4)
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=ok_client(), reader=FakeReader(script), confirm_poll_s=0.05), t)
+    assert "never read" in str(e.value) and "SECRETREADERERR" not in repr(e.value.result) + str(e.value)
+    assert e.value.result["confirm"]["last"] is None
+
+
+async def test_an_unreadable_poll_between_good_ones_does_not_end_the_wait(tmp_path):
+    reader = FakeReader([None, RuntimeError("blip"), 0, 1])
+    res = await run(ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.05), http_confirm_target(tmp_path, within_s=5))
+    assert res["confirm"]["met"] is True and res["confirm"]["polls"] == 4
+
+
+# a kill during the poll ends cancelled, and within the declared worst case
+async def test_a_kill_during_the_poll_ends_cancelled_through_the_job_runner(tmp_path):
+    reader = FakeReader([0])
+    t = http_confirm_target(tmp_path, within_s=30)
+    (step,) = ActionRunner(http=ok_client(), reader=reader, confirm_poll_s=0.1).steps("run_action", t, {})
+    jr = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    task = jr.start("j1", "act", {}, [step])
+    await wait_for(lambda: len(reader.calls) >= 3)
+    t0 = time.monotonic()
+    await jr.kill()
+    assert task.done() and jr.results["j1"]["status"] == "cancelled" and jr.results["j1"]["steps"] == []
+    n = len(reader.calls)
+    await asyncio.sleep(0.3)
+    assert len(reader.calls) == n, "the poll went on after the kill"
+    assert time.monotonic() - t0 < step.longest_wait_s
+
+
+async def test_a_kill_by_the_token_alone_during_a_reader_that_ignores_cancel_stays_under_longest_wait(tmp_path):
+    reader = FakeReader([0], delay=3.0, swallow_cancel=True)
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}), within_s=30)
+    (step,) = ActionRunner(reader=reader, confirm_poll_s=0.1).steps("run_action", t, {})
+    token = CancelToken()
+    task = asyncio.create_task(step.fn(token))  # nobody cancels the task: the token is the only signal
+    await wait_for(lambda: reader.calls)
+    t0 = time.monotonic()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        await task
+    took = time.monotonic() - t0
+    assert took < step.longest_wait_s and took > 0.9, f"{took:.3f} s against {step.longest_wait_s} s"
+
+
+def test_the_declared_longest_wait_covers_the_poll_phase(tmp_path):
+    from clockbot.actions.run import CONFIRM_STOP_S, HTTP_STOP_S, STOP_WORST_CASE_S
+    plain = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
+    runner = ActionRunner(reader=FakeReader([1]))
+    (a,) = runner.steps("run_action", with_confirm(plain), {})
+    (h,) = runner.steps("run_action", http_confirm_target(tmp_path), {})
+    assert a.longest_wait_s == max(STOP_WORST_CASE_S, CONFIRM_STOP_S) and h.longest_wait_s == max(HTTP_STOP_S, CONFIRM_STOP_S)
+    assert CONFIRM_STOP_S >= HTTP_STOP_S  # a reader read is dropped the same way an HTTP call is
+    (p,) = ActionRunner().steps("run_action", plain, {})
+    assert p.longest_wait_s == STOP_WORST_CASE_S  # no confirm: unchanged
+
+
+# the reader is required, and the reading may name the acted-on service
+def test_an_action_with_a_confirm_and_no_reader_is_refused_before_anything_runs(tmp_path):
+    marker = tmp_path / "ran.txt"
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, f"open({str(marker)!r}, 'w').write('x')\n")}), reading="web.up")
+    with pytest.raises(ActionRefused) as e:
+        ActionRunner().steps("run_action", t, {})
+    assert "act" in str(e.value) and "confirm" in str(e.value) and "reader" in str(e.value)
+    assert not marker.exists()
+    assert ActionRunner(reader=FakeReader([1])).steps("run_action", t, {})  # with a reader it builds
+
+
+def test_a_confirm_with_an_op_the_runner_does_not_know_is_refused_naming_the_action(tmp_path):
+    t = with_confirm(make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}), op="=~")
+    with pytest.raises(ActionRefused) as e:
+        ActionRunner(reader=FakeReader([1])).steps("run_action", t, {})
+    assert "act" in str(e.value) and "confirm" in str(e.value)
+
+
+async def test_a_service_token_in_the_reading_is_the_services_the_request_names(tmp_path):
+    spec = {"verb": "run_action", "targets": ["web", "api"], "mode": "ask", "when": WHEN,
+            "argv": argv_for(tmp_path, "pass\n", "{service}")}
+    path = tmp_path / "clockbot.yaml"
+    path.write_text(BASE + f"  act: {json.dumps(spec)}\n", encoding="utf-8")
+    base = ActionTarget("act", load(path).actions["act"])
+    t = with_confirm(base, reading="{service}.up")
+    reader = FakeReader([1])
+    await run(ActionRunner(reader=reader), t, {"service": "api"})
+    assert reader.calls == ["api.up"]
+
+
+async def test_no_confirm_means_no_reader_call_and_no_confirm_key(tmp_path):
+    reader = FakeReader([1])
+    res = await run(ActionRunner(http=ok_client(), reader=reader), make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}))
+    assert "confirm" not in res and not reader.calls

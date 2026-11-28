@@ -19,19 +19,28 @@ call it is one look at the token, then the wait for the dropped call to wind dow
 waited for 1 s, then left behind to finish by itself), plus a little scheduling slack: `HTTP_STOP_S`. A request
 already sent is not recalled by a kill: the server finishes it.
 
+Confirm (amendment (z14)): an action may carry `confirm: {reading, op, value, within_s}`. After the call answered 2xx
+(or the command exited 0) the runner reads that reading through the `reader` it was given (`async reader(name) ->
+number | None`) until it holds or `within_s` passes. A reading that cannot be read, or a reader that fails, is "not
+true yet". Never true is a failed step. The poll is part of the step: it ends at the step's own `timeout_s` at the
+latest (outcome "timeout"), and a kill during it ends the step cancelled. `already:` is the registry's precondition,
+not the runner's.
+
 What the command or the server printed is kept (at most 4,000 characters) as `output` next to `trust: "UNTRUSTED"`.
 Code never parses it, never decides on it and never logs it without that tag.
 """
 from __future__ import annotations
 
 import asyncio
+import math
+import operator
 import os
 import select
 import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Callable
+from typing import Awaitable, Callable
 from urllib.parse import unquote, urlsplit
 
 import httpx
@@ -60,6 +69,10 @@ STOP_WORST_CASE_S = TERM_GRACE_S + 1.0 + 2 * _POLL_S
 _HTTP_CANCEL_WAIT_S = 1.0
 _HTTP_SLACK_S = 0.5  # event-loop and socket-close latency on a loaded host: one run overshot 1.05 s by 0.17 s
 HTTP_STOP_S = _HTTP_LOOK_S + _HTTP_CANCEL_WAIT_S + _HTTP_SLACK_S
+CONFIRM_STOP_S = HTTP_STOP_S  # a reader call in flight is watched and dropped the way an HTTP call is
+CONFIRM_POLL_S = 1.0  # the gap between two reads of a confirm reading (a kill wakes the wait at once)
+_OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt,
+        ">=": operator.ge}
 MIN_REDACT_CHARS = 6  # a value shorter than this is not a credible secret, and redacting it would hide plain output
 _PUMP_POLL_MS = 50  # how often a reader that is told to stop notices it
 
@@ -69,6 +82,15 @@ class ActionTarget:
     """What the registry hands the runner as the `target`: the action's id and its declaration."""
     action_id: str
     action: Action
+
+
+@dataclass(frozen=True)
+class _Confirm:
+    """The declared confirm, with `{service}` in the reading already filled in."""
+    reading: str
+    op: str
+    value: float
+    within_s: float
 
 
 class _LimitElapsed(Exception):
@@ -169,10 +191,13 @@ class _Pump(threading.Thread):
 
 class ActionRunner:
     def __init__(self, env_allow: tuple[str, ...] = DEFAULT_ENV_ALLOW, clock: Callable[[], float] = time.monotonic,
-                 http: httpx.AsyncClient | None = None):
+                 http: httpx.AsyncClient | None = None,
+                 reader: Callable[[str], Awaitable[float | None]] | None = None, confirm_poll_s: float = CONFIRM_POLL_S):
         self.env_allow = tuple(env_allow)
         self.clock = clock  # for `duration_s` only: a limit never runs on an injected clock
         self.http = http
+        self.reader = reader  # reads a TRUSTED reading by name for a `confirm`; None = no action with a confirm runs
+        self.confirm_poll_s = confirm_poll_s
 
     @staticmethod
     def default_client() -> httpx.AsyncClient:
@@ -234,14 +259,16 @@ class ActionRunner:
         rendered = render(target.action, params)
         aid = target.action_id
         limit = target.action.timeout_s
+        confirm = self._confirm_of(target, params)
         if isinstance(rendered, list) and is_batch_file(rendered[0]):
             raise ActionRefused([f"action {aid} starts a batch file (.bat or .cmd); Windows would run its arguments "
                                  "through cmd.exe, so the runner refuses it on every OS. Point argv[0] at the program "
                                  "itself (an .exe, or a script run by its interpreter)"])
         if isinstance(rendered, list):
             async def fn(token: CancelToken) -> dict:
-                return await self._run_argv(aid, rendered, token, limit)
-            return [DriverStep(f"run_{aid}", fn, longest_wait_s=STOP_WORST_CASE_S)]
+                return await self._run_argv(aid, rendered, token, limit, confirm)
+            wait = max(STOP_WORST_CASE_S, CONFIRM_STOP_S) if confirm else STOP_WORST_CASE_S
+            return [DriverStep(f"run_{aid}", fn, longest_wait_s=wait)]
         method, url, body = rendered
         headers_env = tuple(target.action.http.headers_env.items())
         if body is not None and any(name.lower() == "content-type" for name, _ in headers_env):
@@ -251,8 +278,83 @@ class ActionRunner:
         redact = _echo_forms(url) if target.action.http.url_env is not None else ()
 
         async def hfn(token: CancelToken) -> dict:
-            return await self._run_http(aid, method, url, body, token, redact, headers_env, limit)
-        return [DriverStep(f"run_{aid}", hfn, longest_wait_s=HTTP_STOP_S)]
+            return await self._run_http(aid, method, url, body, token, redact, headers_env, limit, confirm)
+        wait = max(HTTP_STOP_S, CONFIRM_STOP_S) if confirm else HTTP_STOP_S
+        return [DriverStep(f"run_{aid}", hfn, longest_wait_s=wait)]
+
+    # ---- confirm (amendment (z14)) ----------------------------------------------------------------
+    def _confirm_of(self, target: ActionTarget, params: dict) -> _Confirm | None:
+        c = getattr(target.action, "confirm", None)
+        if c is None:
+            return None
+        aid = target.action_id
+        if self.reader is None:
+            raise ActionRefused([f"action {aid} has a confirm, but this runner was given no reader to check it with"])
+        if c.op not in _OPS:
+            raise ActionRefused([f"action {aid} has a confirm with an operator the runner does not know "
+                                 f"(it takes {', '.join(_OPS)})"])
+        if isinstance(c.within_s, bool) or not isinstance(c.within_s, (int, float)) or not 0 < c.within_s:
+            raise ActionRefused([f"action {aid} has a confirm whose within_s is not a number above 0"])
+        if isinstance(c.value, bool) or not isinstance(c.value, (int, float)) or not math.isfinite(c.value):
+            raise ActionRefused([f"action {aid} has a confirm whose value is not a finite number"])
+        service = params.get("service") or (target.action.targets[0] if target.action.targets else "")
+        return _Confirm(c.reading.replace("{service}", service), c.op, c.value, c.within_s)
+
+    async def _read_once(self, reading: str, token: CancelToken, room_s: float) -> float | None:
+        """One read through the reader, watched like an HTTP call: a kill drops it within CONFIRM_STOP_S, a reader
+        that never answers is cut at `room_s`. Anything but a finite number (None, an error, a bool) is None."""
+        async def go():
+            async with asyncio.timeout(max(room_s, 0.001)):
+                return await self.reader(reading)
+
+        task = asyncio.ensure_future(go())
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())  # a call left behind never logs "unretrieved"
+        try:
+            while not task.done():
+                await asyncio.wait({task}, timeout=_HTTP_LOOK_S)
+                token.check()
+            try:
+                value = task.result()
+            except Exception:  # noqa: BLE001  (a failing reader is "cannot read now"; its text is never kept)
+                return None
+            ok = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+            return value if ok else None
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=_HTTP_CANCEL_WAIT_S)  # a reader that ignores this is left behind
+
+    async def _confirm(self, c: _Confirm, token: CancelToken, step_end: float) -> dict:
+        """Poll until the reading holds, `within_s` passes, or the step's own limit (`step_end`, a monotonic time)
+        passes, whichever comes first. A kill raises Cancelled out of here."""
+        end = min(time.monotonic() + c.within_s, step_end)
+        info = {"reading": c.reading, "op": c.op, "value": c.value, "within_s": c.within_s, "met": False, "polls": 0,
+                "last": None}
+        while True:
+            token.check()
+            value = await self._read_once(c.reading, token, end - time.monotonic())
+            info["polls"] += 1
+            if value is not None:
+                info["last"] = value
+                if _OPS[c.op](value, c.value):
+                    info["met"] = True
+                    return info
+            now = time.monotonic()
+            if now >= end:
+                info["limit"] = step_end <= now  # the step's limit ended it, not the confirm's own window
+                return info
+            await token.sleep(min(self.confirm_poll_s, end - now))
+
+    def _unconfirmed(self, aid: str, result: dict, info: dict, what: str, timeout_s: float) -> ActionFailed:
+        limit = info.pop("limit", False)
+        result["confirm"] = info
+        reading = f"{info['reading']} to read {info['op']} {info['value']:g}"
+        if limit:
+            result["outcome"] = "timeout"
+            return ActionFailed(f"{aid}: timed out after {timeout_s:g} s while waiting for {reading}", result)
+        result["outcome"] = "failed"
+        return ActionFailed(f"{aid}: {what} but {info['reading']} never read {info['op']} {info['value']:g} "
+                            f"within {info['within_s']:g} s", result)
 
     # ---- argv -------------------------------------------------------------------------------------
     def _env(self) -> dict[str, str]:
@@ -273,9 +375,10 @@ class ActionRunner:
         await asyncio.shield(asyncio.ensure_future(self._stop(group)))
 
     async def _run_argv(self, aid: str, argv: list[str], token: CancelToken,
-                        timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+                        timeout_s: float = DEFAULT_TIMEOUT_S, confirm: _Confirm | None = None) -> dict:
         token.check()
         started = self.clock()
+        deadline = time.monotonic() + timeout_s  # the limit runs on the real clock; self.clock is for duration_s only
         result = {"action": aid, "kind": "argv", "argv": list(argv), "timeout_s": timeout_s}
         try:
             group = _group.spawn(argv, self._env())
@@ -287,7 +390,6 @@ class ActionRunner:
         pump.start()
         timed_out = False
         try:
-            deadline = time.monotonic() + timeout_s  # the limit runs on the real clock; self.clock is for duration_s only
             while group.proc.poll() is None:
                 if time.monotonic() >= deadline:
                     timed_out = True
@@ -313,6 +415,13 @@ class ActionRunner:
         result.update(outcome=outcome, exit_code=code, duration_s=round(self.clock() - started, 3),
                       output=output, truncated=truncated, trust="UNTRUSTED")
         if outcome == "ok":
+            if confirm is not None:  # the group is gone; the poll is the rest of this step, inside its limit
+                info = await self._confirm(confirm, token, deadline)
+                if not info["met"]:
+                    result["duration_s"] = round(self.clock() - started, 3)
+                    raise self._unconfirmed(aid, result, info, "the command exited 0", timeout_s)
+                result["confirm"] = info
+                result["duration_s"] = round(self.clock() - started, 3)
             return result
         why = f"timed out after {timeout_s:g} s" if timed_out else f"exit code {code}"
         raise ActionFailed(f"{aid}: {why}", result)
@@ -320,9 +429,10 @@ class ActionRunner:
     # ---- http -------------------------------------------------------------------------------------
     async def _run_http(self, aid: str, method: str, url: str, body: dict | None, token: CancelToken,
                         redact: tuple[str, ...] = (), headers_env: tuple[tuple[str, str], ...] = (),
-                        timeout_s: float = DEFAULT_TIMEOUT_S) -> dict:
+                        timeout_s: float = DEFAULT_TIMEOUT_S, confirm: _Confirm | None = None) -> dict:
         token.check()
         started = self.clock()
+        step_end = time.monotonic() + timeout_s
         host = urlsplit(url).hostname or ""
         result = {"action": aid, "kind": "http", "method": method, "host": host, "timeout_s": timeout_s}
 
@@ -387,5 +497,12 @@ class ActionRunner:
         result.update(outcome="ok" if ok else "failed", status=status, duration_s=round(self.clock() - started, 3),
                       output=output, truncated=truncated, trust="UNTRUSTED")
         if ok:
+            if confirm is not None:
+                info = await self._confirm(confirm, token, step_end)
+                if not info["met"]:
+                    result["duration_s"] = round(self.clock() - started, 3)
+                    raise self._unconfirmed(aid, result, info, f"the call answered {status}", timeout_s)
+                result["confirm"] = info
+                result["duration_s"] = round(self.clock() - started, 3)
             return result
         raise ActionFailed(f"{aid}: the {method} call to {host} answered {status}", result)
