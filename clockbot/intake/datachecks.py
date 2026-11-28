@@ -699,12 +699,15 @@ def calendar_conflicts(events: list[dict], body: str, zone_names: Iterable[str])
         ev_off = _offset(tz, day.replace(hour=12))
         if ev_off is None:
             continue
-        ev_utc = day.replace(hour=hh, minute=mi) - ev_off
-        agree = False
-        for h, mn, zone, words in said:
-            off = _offset(zone, day.replace(hour=12))
-            if off is not None and day.replace(hour=h, minute=mn) - off == ev_utc:
-                agree = True
+        try:
+            ev_utc = day.replace(hour=hh, minute=mi) - ev_off
+            agree = False
+            for h, mn, zone, words in said:
+                off = _offset(zone, day.replace(hour=12))
+                if off is not None and day.replace(hour=h, minute=mn) - off == ev_utc:
+                    agree = True
+        except (ValueError, OverflowError):
+            continue  # this event's year with its zone offset runs past what a datetime holds: skip it
         if not agree:
             h, mn, zone, words = said[0]
             out.append((f"event {k}", f"event {k} starts {hh:02d}:{mi:02d} in time zone {show(tz)}, but the text "
