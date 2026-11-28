@@ -2908,9 +2908,13 @@ def _parse_csv(data: bytes, out: _Out) -> tuple[dict, list[Segment]]:
 
 
 def _check_csv_table(header: list[str], table: list[tuple[int, list[str]]], out: _Out) -> None:
-    """The checks that need the whole table: values per column, a closing total row, price times quantity."""
-    names = [h.strip() for h in header]
-    records = [(f"row {n}", dict(zip(names, (c.strip() for c in row)))) for n, row in table if len(row) >= len(names)]
+    """The checks that need the whole table: values per column, a closing total row, price times quantity.
+    Only the first MAX_COLUMNS columns are checked, as in json, so a wide sheet reads as fast as a narrow one."""
+    width = len(header)
+    names = [h.strip() for h in header][:_dc.MAX_COLUMNS]
+    table = [(n, row[:_dc.MAX_COLUMNS]) for n, row in table]
+    records = [(f"row {n}", dict(zip(names, (c.strip() for c in row)))) for n, row in table
+               if len(row) >= len(names) and (width <= len(names) or len(row) == len(names))]
     for message in _dc.check_records(records, names):
         out.warn(message)
     named_totals = [i for i, h in enumerate(names) if any(t in h.lower() for t in _TOTAL_HEADERS)]

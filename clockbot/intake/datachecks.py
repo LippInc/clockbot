@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import re
 import statistics
+from functools import lru_cache
 from itertools import islice
 from datetime import date, datetime, timedelta, timezone
 from html.parser import HTMLParser
@@ -172,8 +173,14 @@ def _empty_ids(records: list[Record], col: str, js: bool) -> list[str]:
     return [f"{_where(label, col, js)} is empty: no value in an id column" for label in empty]
 
 
+@lru_cache(maxsize=4096)
+def _total_label(v: str) -> bool:
+    return bool(TOTAL_LABEL.match(v.strip()))
+
+
 def _is_total_row(r: dict) -> bool:
-    return any(isinstance(v, str) and TOTAL_LABEL.match(v.strip()) for v in r.values())
+    """A closing row: its label ("Total", "Sum") sits in one of its first three cells."""
+    return any(isinstance(v, str) and _total_label(v[:20]) for v in islice(r.values(), 3))
 
 
 def _duplicates(records: list[Record], col: str, time_col: str | None, js: bool) -> list[str]:
