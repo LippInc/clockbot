@@ -1,0 +1,431 @@
+"""The watcher: the join of the built-in rules (map v2 sections 1, 4.1, 4.3-4.5).
+
+`Watcher(profile, readings, intake, jobs, clock)` is the one place the finished pieces meet. Each
+tick (`on_tick(now)`, a tick hook of the readings source) it
+
+1. sweeps the alert book (`intake.sweep(now)`, tick time) before any `accept`, so a new episode
+   right after a silent end gets its log line and forward;
+2. feeds every service's `ServiceTrack` (hold-offs and the start count) from the readings;
+3. feeds the disk forecast from every DiskFillingSoon target's reading;
+4. for every target of `settings.targets(profile)`: builds the tracker's `ctx`, asks the rule for
+   its fire and clear verdicts (`triggers`, `slow_mixed.slow_b`, `forecast`), and hands them to
+   `Tracker.step`; `change` and `reassert` go to `intake.accept`, `reforward` to `intake.reforward`.
+
+Nothing here decides a threshold: every number is the closed table's (`clockbot.profile.rules`),
+every verdict a rule module's, every hold-off the track's. What this module adds is wiring:
+
+* **ServiceDown on a service whose probe is skipped** (free hours, `set_probe_skip`) reads
+  `<svc>.running` instead of `<svc>.up`, and its track ends its hold-off on `running == 1`. A
+  skipped probe reads not_checked, so ServiceDown could never fire on `up`. Skip through
+  `Watcher.set_probe_skip`, which also tells the readings source.
+* **`slow_b` gets the service's ServiceDown `for_s`** from the file (the builtin source's map,
+  then the service's own), else the table's default, whether or not ServiceDown is on for it:
+  trigger B stands down on a down page whether or not anyone is paged for it.
+* **WatcherBlind's own hold-off** is `blocked=True` until a tick has read not blind since
+  Clockbot's start, at most `startup_holdoff_max_s` (120 s) from the first tick. The readings
+  source does not expose the control probe's own answer, so "the control probe has answered once"
+  is read as "one tick read `clockbot.blind` 0" (a blind tick needs the control to fail).
+* **The app-wide CustomerCheckFailing group** (target `app`, no service) has no per-service
+  hold-off. Only Clockbot's own start window applies: from the first tick until every probed
+  service has read good once, at most the longest `start_s` of the file. Its `for_s` absorbs
+  deploy blips.
+* **The DiskFillingSoon sentence** adds "88% used, full in about 2.0 h" (the numbers are the forecast's) only when the forecast's
+  newest sample belongs to this tick's reading (the forecast samples once a minute, so that is
+  the sample of the current minute while the disk reading is live) and N is finite; otherwise the
+  forecast is left out of the sentence. Never "inf", never a forecast from a reading that went away.
+* **`rules: off`** (z23): `attach()` registers no hook, and `on_tick` returns at once if called.
+  The readings poll runs without it.
+
+A Clockbot restart (4.4): `restore(entries, now)` puts the job log's firing builtin alerts back
+(`intake.restore`, never a forward) and withdraws the keys whose target is gone
+(`intake.withdraw`). The tracker is loaded with the file's targets at construction, before any
+restore, so only a key the file no longer declares is withdrawn.
+
+A reload (4.5): `reload(profile, now)` applies the new file. A firing alert whose rule is off is
+withdrawn `rule_off`, one whose target left the file `target_gone`; no resolve is ever sent. The
+readings source computes its disk paths, kit disks, log tails, Prometheus address and ring length
+once at construction, so a reload that changes any of them builds a NEW `ReadingsSource` (same
+drivers, http client, clock, poll period, deadline and control; the probe skips are carried; its
+rings START EMPTY, so every rule reads not_checked until its windows fill again). `reload` returns
+the source the poll must run from now on: the same object when nothing changed. Stopping the old
+`run()`, starting the new one and re-registering any hook other than `on_tick` is the caller's.
+
+`intake` calls (map 4.2), all sync: `sweep(now)`, `accept(alerts, now)` (a list), `restore(alerts,
+now)`, `reforward(alert, now)`, `withdraw(key, why, now)` (a key the book never held is a no-op).
+`jobs.for_service(service, now)` returns records with `.started_at` and `.ended_at` (unix seconds;
+None while running): `JobLedger` is a store that keeps that promise.
+"""
+from __future__ import annotations
+
+import logging
+import math
+import time
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+
+from clockbot.profile.rules import RULES
+from clockbot.readings import ReadingsSource
+from clockbot.readings.host import disk_reading_name
+from clockbot.readings.ring import HELD_NOT_CHECKED, MET, NOT_MET
+from clockbot.readings.value import OK
+from clockbot.watch import slow_mixed, triggers
+from clockbot.watch.forecast import Forecast
+from clockbot.watch.settings import Target, switched_off, targets
+from clockbot.watch.state import Tracker
+from clockbot.watch.track import ServiceTrack
+
+log = logging.getLogger(__name__)
+
+# Every number is the closed table's (evals/p5-defaults.json through the loader's RULES).
+BLIND_STARTUP_HOLDOFF_MAX_S = float(RULES["WatcherBlind"]["fixed"]["startup_holdoff_max_s"])
+RELEASE_HOLDOFF_MAX_S = float(RULES["SlowResponses"]["fixed"]["release_holdoff_max_s"])
+SAMPLE_EVERY_S = float(RULES["DiskFillingSoon"]["fixed"]["sample_every_s"])
+SERVICE_DOWN_FOR_S = RULES["ServiceDown"]["settings"]["for_s"]["default"]
+
+BLIND_READING = "clockbot.blind"
+EDGE_S = 1e-6  # float slack when comparing tick stamps; never a documented number
+JOB_KEEP_S = 3600.0  # a finished job record is kept this long (the track looks back 610 s)
+
+
+def _any(*results: str) -> str:
+    """Three-valued OR: a MET wins, then any not_checked, else NOT_MET."""
+    if MET in results:
+        return MET
+    return HELD_NOT_CHECKED if HELD_NOT_CHECKED in results else NOT_MET
+
+
+def _number_at(view, name: str, t: float) -> float | None:
+    """The tick sample stamped exactly `t` as a number, or None."""
+    v = view.value_at(name, t)
+    if v is None or v.state != OK or abs(v.at - t) >= EDGE_S:
+        return None
+    x = v.value
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+        return None
+    return x
+
+
+# ---- the job store the service track reads ---------------------------------------------------------
+
+@dataclass
+class JobRecord:
+    service: str
+    started_at: float
+    ended_at: float | None = None  # None only while the job runs
+
+
+class JobLedger:
+    """The jobs the service track reads (`for_service(service, now)`): one record per Clockbot job on
+    a service, `started_at` when it began and `ended_at` once it ends. The track caps a record with no
+    `ended_at` at 600 s after its start, so a record must never be left open: `running(...)` closes
+    its record in a `finally`, so a job that fails, is killed, or is cancelled still gets its end."""
+
+    def __init__(self, clock=time.time):
+        self.clock = clock
+        self._records: list[JobRecord] = []
+
+    def begin(self, service: str, now: float | None = None) -> JobRecord:
+        rec = JobRecord(service, self.clock() if now is None else float(now))
+        self._records.append(rec)
+        return rec
+
+    def end(self, rec: JobRecord, now: float | None = None) -> None:
+        if rec.ended_at is None:
+            rec.ended_at = self.clock() if now is None else float(now)
+
+    @contextmanager
+    def running(self, service: str):
+        """`with ledger.running("web"):` around a job on `service`; the record ends whatever happens
+        inside (an exception, a kill, a task cancel)."""
+        rec = self.begin(service)
+        try:
+            yield rec
+        finally:
+            self.end(rec)
+
+    def for_service(self, service: str, now: float) -> list[JobRecord]:
+        cut = now - JOB_KEEP_S
+        self._records = [r for r in self._records if r.ended_at is None or r.ended_at >= cut]
+        return [r for r in self._records if r.service == service]
+
+
+# ---- the watcher ------------------------------------------------------------------------------------
+
+def _builtin(profile):
+    return next((s for s in profile.alerts.sources if s.kind == "builtin"), None)
+
+
+def forecast_phrase(latest, now: float, reading_live: bool) -> str | None:
+    """The forecast part of a DiskFillingSoon sentence, or None when it must be left out: no
+    forecast yet, the disk reading is not live at this tick, the newest sample is not the current
+    minute's (the reading went away), or the hours are not finite (a flat disk reads `inf`)."""
+    if latest is None or not reading_live:
+        return None
+    hours, used, at = latest
+    if not (at <= now + EDGE_S and now - at < SAMPLE_EVERY_S):
+        return None
+    if (isinstance(hours, bool) or not isinstance(hours, (int, float)) or not math.isfinite(hours)
+            or isinstance(used, bool) or not isinstance(used, (int, float)) or not math.isfinite(used)):
+        return None
+    n = f"{hours:.0f}" if hours >= 10 else f"{max(hours, 0.1):.1f}"
+    return f"{used:.0%} used, full in about {n} h"
+
+
+class Watcher:
+    def __init__(self, profile, readings, intake, jobs=None, clock=time.time):
+        self.readings = readings
+        self.intake = intake
+        self.jobs = jobs
+        self.clock = clock
+        self.forecast = Forecast()
+        self.profile = profile
+        self._skip: dict[str, str] = {}
+        self._attached: ReadingsSource | None = None
+        self._first_tick: float | None = None
+        self._saw_clear = False      # a tick read `clockbot.blind` 0 since Clockbot's start
+        self._good: set[str] = set()  # services that read good once since Clockbot's start
+        self._tracks: dict[str, ServiceTrack] = {}
+        self._targets: list[Target] = []
+        self._source_params: tuple[str, float] | None = None
+        self.tracker: Tracker | None = None
+        self._apply(profile, now=None)
+
+    # ---- the file ---------------------------------------------------------------------------
+
+    def _apply(self, profile, now: float | None) -> list[tuple[str, str]]:
+        """Take `profile` as the file: builtin source, targets, tracks, tracker. Returns the keys
+        to withdraw (the caller sends them)."""
+        builtin = _builtin(profile)
+        self._builtin = builtin
+        self._rules_on = builtin is not None and builtin.rules != "off"
+        params = (builtin.id if builtin is not None else "builtin",
+                  float(builtin.resolve_after_s) if builtin is not None else 900.0)
+        withdrawn: list[tuple[str, str]] = []
+        if self.tracker is not None and params != self._source_params:
+            # The source id (the keys' prefix) or its expiry changed: the old tracker's open
+            # alerts are withdrawn and a new tracker takes over.
+            withdrawn += self.tracker.reload([], declared=()).withdrawn
+        if self.tracker is None or params != self._source_params:
+            self.tracker = Tracker(params[0], self._tracks, poll_s=self.readings.poll_s,
+                                   resolve_after_s=params[1])
+        self._source_params = params
+        self._sync_tracks(profile)
+        self.profile = profile
+        new_targets = targets(profile)
+        declared = switched_off(profile)
+        gone = {t.target for t in self._targets if t.rule == "DiskFillingSoon"} - \
+               {t.target for t in new_targets if t.rule == "DiskFillingSoon"}
+        for t in self._targets:
+            if t.rule == "DiskFillingSoon" and t.target in gone:
+                self.forecast.forget(t)
+        withdrawn += self.tracker.reload(new_targets, declared=declared).withdrawn
+        self._targets = new_targets
+        self._down_for = {sid: self._service_down_for_s(profile, builtin, sid) for sid in profile.services}
+        self._max_start_s = float(max((svc.start_s for svc in profile.services.values()), default=0))
+        return withdrawn
+
+    def _sync_tracks(self, profile) -> None:
+        for sid in [s for s in self._tracks if s not in profile.services]:
+            del self._tracks[sid]
+        for sid, svc in profile.services.items():
+            track = self._tracks.get(sid)
+            if track is None:
+                self._tracks[sid] = ServiceTrack(
+                    sid, svc.health is not None and sid not in self._skip, start_s=svc.start_s,
+                    release_holdoff_max_s=RELEASE_HOLDOFF_MAX_S, poll_s=self.readings.poll_s)
+            else:
+                track.start_s = float(svc.start_s)
+        self._good &= set(profile.services)
+        self._skip = {sid: why for sid, why in self._skip.items() if sid in profile.services}
+
+    @staticmethod
+    def _service_down_for_s(profile, builtin, sid: str) -> float:
+        """ServiceDown's `for_s` for one service from the file whether or not the rule is on for it:
+        the table's default, then the builtin source's map, then the service's own."""
+        for_s = SERVICE_DOWN_FOR_S
+        entries = [builtin.rules.get("ServiceDown") if builtin is not None and isinstance(builtin.rules, dict) else None,
+                   profile.services[sid].rules.get("ServiceDown")]
+        for entry in entries:
+            if isinstance(entry, dict) and "for_s" in entry:
+                for_s = entry["for_s"]
+        return for_s
+
+    # ---- the readings source ----------------------------------------------------------------
+
+    def attach(self) -> bool:
+        """Register `on_tick` as a tick hook of the current readings source, once per source, and
+        only while the builtin rules are on (`rules: off` registers nothing, z23). Returns whether
+        the hook is registered."""
+        if not self._rules_on:
+            return False
+        if self._attached is not self.readings:
+            self.readings.add_tick_hook(self.on_tick)
+            self._attached = self.readings
+        return True
+
+    def set_probe_skip(self, skip) -> None:
+        """Tell the readings source which services' probes are not made (free hours), and read
+        their ServiceDown from `running`."""
+        skip = dict(skip)
+        self.readings.set_probe_skip(skip)
+        self._skip = skip
+
+    def _probed(self, sid: str) -> bool:
+        """Does this service have a probe that is made?"""
+        return self.profile.services[sid].health is not None and sid not in self._skip
+
+    # ---- the tick ---------------------------------------------------------------------------
+
+    async def on_tick(self, now: float) -> None:
+        """One tick of every rule. Returns at once with `rules: off`."""
+        if not self._rules_on:
+            return
+        view = self.readings
+        self._note(view, now)
+        try:
+            self.intake.sweep(now)
+        except Exception as exc:
+            log.warning("watcher: the alert sweep raised %s", type(exc).__name__)
+        for sid, track in self._tracks.items():
+            track.has_health = self._probed(sid)
+            try:
+                track.observe(now, view, self.jobs)
+            except Exception as exc:
+                log.warning("watcher: the track of %s raised %s", sid, type(exc).__name__)
+        for t in self._targets:
+            if t.rule == "DiskFillingSoon":
+                try:
+                    self.forecast.observe(t, view, now)
+                except Exception as exc:
+                    log.warning("watcher: the forecast of %s raised %s", t.fingerprint, type(exc).__name__)
+        for t in self._targets:
+            self._tick_target(t, view, now)
+
+    def _note(self, view, now: float) -> None:
+        if self._first_tick is None:
+            self._first_tick = now
+        blind = _number_at(view, BLIND_READING, now)
+        if blind == 0:
+            self._saw_clear = True
+        for sid, svc in self.profile.services.items():
+            name = f"{sid}.up" if self._probed(sid) else f"{sid}.running"
+            if _number_at(view, name, now) == 1:
+                self._good.add(sid)
+
+    def _tick_target(self, t: Target, view, now: float) -> None:
+        try:
+            ctx = self.tracker.context(t, now)
+            fire, clear = self._verdicts(t, view, ctx, now)
+            step = self.tracker.step(t, fire, clear, now, hold_s=None, blocked=self._blocked(t, now))
+        except Exception as exc:
+            log.warning("watcher: %s raised %s", t.fingerprint, type(exc).__name__)
+            return
+        try:
+            for alert in (step.change, step.reassert):
+                if alert is not None:
+                    self.intake.accept([self._worded(alert, t, view, now)], now)
+            if step.reforward is not None:
+                self.intake.reforward(self._worded(step.reforward, t, view, now), now)
+        except Exception as exc:
+            log.warning("watcher: handing %s to the intake raised %s", t.fingerprint, type(exc).__name__)
+
+    def _verdicts(self, t: Target, view, ctx, now: float) -> tuple[str, str]:
+        if t.rule == "DiskFillingSoon":
+            return self.forecast.fire(t, view, ctx, now), self.forecast.clear(t, view, ctx, now)
+        seen = t
+        if t.rule == "ServiceDown" and t.health and t.service in self._skip:
+            seen = replace(t, health=False)  # a skipped probe reads not_checked: watch `running`
+        fire = triggers.fire(seen, view, ctx, now)
+        if t.rule == "SlowResponses":
+            fire = _any(fire, slow_mixed.slow_b(t, view, ctx, now, down_for_s=self._down_for[t.service]))
+        return fire, triggers.clear(seen, view, ctx, now)
+
+    def _blocked(self, t: Target, now: float) -> bool:
+        """The hold-offs the service track cannot know (the tracker asks the track for the rest)."""
+        if t.rule == "WatcherBlind":
+            return (not self._saw_clear and self._first_tick is not None
+                    and now - self._first_tick < BLIND_STARTUP_HOLDOFF_MAX_S)
+        if t.rule == "CustomerCheckFailing" and t.service is None:
+            return not self._start_window_over(now)
+        return False
+
+    def _start_window_over(self, now: float) -> bool:
+        """Clockbot's own start window for the app-wide group: over when every service that can
+        read good has read good once, or the longest `start_s` has passed since the first tick."""
+        need = [sid for sid, svc in self.profile.services.items()
+                if self._probed(sid) or svc.platform.kind != "external"]
+        if need and all(sid in self._good for sid in need):
+            return True
+        return self._first_tick is None or now - self._first_tick >= self._max_start_s
+
+    def _worded(self, alert, t: Target, view, now: float):
+        """The alert with its sentence: a DiskFillingSoon firing record names the forecast when the
+        forecast is current and finite."""
+        if t.rule != "DiskFillingSoon" or alert.status != "firing":
+            return alert
+        path = t.target[len("disk:"):]
+        reading = view.value_at(disk_reading_name(path), now)
+        live = reading is not None and reading.state == OK and abs(reading.at - now) < EDGE_S
+        phrase = forecast_phrase(self.forecast.latest(t), now, live)
+        if phrase is None:
+            return alert
+        summary = alert.annotations.get("summary", f"{t.rule} on {t.target}")
+        return replace(alert, annotations={**alert.annotations, "summary": f"{summary}; {phrase}"})
+
+    # ---- a restart, a reload, a reset -------------------------------------------------------
+
+    def _now(self, now: float | None) -> float:
+        return self.clock() if now is None else now
+
+    def restore(self, entries, now: float | None = None):
+        """A Clockbot restart (4.4): put back the log's firing builtin alerts (no forward), withdraw
+        the ones whose target the file no longer has. Returns the tracker's `Restored`."""
+        now = self._now(now)
+        restored = self.tracker.restore(entries, now)
+        if restored.alerts:
+            self.intake.restore(restored.alerts, now)
+        for key, why in restored.withdrawn:
+            self.intake.withdraw(key, why, now)
+        return restored
+
+    def reload(self, profile, now: float | None = None) -> ReadingsSource:
+        """Apply a new file (4.5). Returns the readings source to run from now on."""
+        now = self._now(now)
+        old = self.readings
+        was_on = self._rules_on
+        for key, why in self._apply(profile, now):
+            self.intake.withdraw(key, why, now)
+        candidate = ReadingsSource(profile, old.drivers, old.http, clock=old.clock, poll_s=old.poll_s,
+                                   deadline_s=old.deadline_s, control=old.control,
+                                   log_tail=None if _is_file_tail(old) else old.log_tail)
+        if _same_inputs(old, candidate):
+            old.profile = profile  # what a tick reads live: services, readings, impact lines
+            old.set_probe_skip(self._skip)  # a removed service's skip goes
+            if self._rules_on and not was_on:
+                self.attach()  # the rules were off and are on now: the hook was never registered
+            return old
+        candidate.set_probe_skip(self._skip)
+        self.readings = candidate
+        if self._attached is old:
+            self._attached = None
+        self.attach()
+        return candidate
+
+    def reset(self) -> None:
+        """The harness reset: the tracker's episodes and the forecast history go."""
+        self.tracker.reset()
+        self.forecast.reset()
+
+
+def _is_file_tail(source) -> bool:
+    from clockbot.readings.logs import FileLogTail
+    return isinstance(source.log_tail, FileLogTail)
+
+
+def _same_inputs(old, new) -> bool:
+    """Is everything a source computes at construction the same? (disk and kit paths, the ring
+    length, the Prometheus address, the files the logs are read from.)"""
+    old_tail, new_tail = getattr(old.log_tail, "paths", None), getattr(new.log_tail, "paths", None)
+    return (set(old.disk_paths) == set(new.disk_paths) and set(old.kit_paths) == set(new.kit_paths)
+            and old.rings.keep_s == new.rings.keep_s and old.promql.url == new.promql.url
+            and old_tail == new_tail)
