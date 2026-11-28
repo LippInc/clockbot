@@ -717,7 +717,11 @@ class RulesClassifier:
                 continue  # the sender's own address is not a finding
             # links are found on the redacted text, with the mark standing as one character without
             # spaces: a secret whose context words sit around it can then never match, and the
-            # userinfo of a credentialed URL is redacted in place, so the host is kept
+            # userinfo of a credentialed URL is redacted in place, so the host is kept. Redaction
+            # only takes secrets away and its mark holds neither a scheme nor an @, so a part whose
+            # original text holds neither a link nor an address cannot grow one: skip that work.
+            if not (URL.search(seg.text) or EMAIL.search(seg.text)):
+                continue
             shown = ts.redact(seg.text, values).replace(ts.REDACTED, _LINK_MARK)
             spans: list[tuple[int, int]] = []
             for rx in (URL, _SHOWN_EMAIL):
