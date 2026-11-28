@@ -300,13 +300,29 @@ def create_app(
             return f"restarted {', '.join(ids)}"
 
         async def opsapi_reset() -> str:
-            r = await rt.http.post(
-                f"{st.opsapi_url}/harness/reset",
-                headers={"X-Harness-Key": st.harness_key},
-                json={"epoch": state["epoch"]},
-            )
-            r.raise_for_status()
-            return "opsapi reset"
+            # Right after the stack starts, the ops API may not take connections yet, or may answer 503 because
+            # the agent has not confirmed the reset (2026-11-28: a shift 25 s after `compose up` went all VOID).
+            # Ask again once a second for up to RESET_WAIT_S; any other answer, or the deadline, fails the step.
+            deadline = clock() + RESET_WAIT_S
+            asked = 0
+            while True:
+                asked += 1
+                try:
+                    r = await rt.http.post(
+                        f"{st.opsapi_url}/harness/reset",
+                        headers={"X-Harness-Key": st.harness_key},
+                        json={"epoch": state["epoch"]},
+                    )
+                except httpx.TransportError as exc:
+                    if clock() >= deadline:
+                        raise RuntimeError(f"ops API unreachable for {RESET_WAIT_S:.0f}s: {exc}") from exc
+                else:
+                    if r.status_code != 503:
+                        r.raise_for_status()
+                        return "opsapi reset" + (f" (asked {asked} times while it started)" if asked > 1 else "")
+                    if clock() >= deadline:
+                        raise RuntimeError(f"ops API answered 503 for {RESET_WAIT_S:.0f}s: {r.text[:200]}")
+                await rt.sleep(1)
 
         async def wait_healthy() -> str:
             deadline = clock() + RESET_WAIT_S

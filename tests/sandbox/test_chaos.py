@@ -116,6 +116,14 @@ def make_transport(calls: list, flags: dict) -> httpx.MockTransport:
             if "/restart" in path:
                 return httpx.Response(200, json={"ok": True})
         elif host == "opsapi" and path == "/harness/reset":
+            # opsapi_down: refuse the first n connections (the container is still starting);
+            # opsapi_starting: answer the first n with the ops API's own 503 (the agent did not confirm the reset).
+            if flags.get("opsapi_down", 0) > 0:
+                flags["opsapi_down"] -= 1
+                raise httpx.ConnectError("connection refused", request=request)
+            if flags.get("opsapi_starting", 0) > 0:
+                flags["opsapi_starting"] -= 1
+                return httpx.Response(503, json={"ok": False, "error": "agent did not confirm the reset"})
             return httpx.Response(500, json={"error": "boom"}) if flags.get("opsapi_fail") \
                 else httpx.Response(200, json={"ok": True})
         elif host == "alertmanager" and path == "/api/v2/alerts":
