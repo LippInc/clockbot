@@ -331,7 +331,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         return None
 
     def not_a_reading(name: str) -> str:
-        return (f"`{name}` is not a reading: use `<service>.<built-in>` (" + ", ".join(BUILTIN_READINGS)
+        return (f"`{name}`, which is not a reading: use `<service>.<built-in>` (" + ", ".join(BUILTIN_READINGS)
                 + "), `disk.<path>.used_ratio` or a name declared under `readings`")
 
     # services
@@ -360,7 +360,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
     # impact
     for i, c in enumerate(impact):
         if resolve(c.reading) is None:
-            ctx.add(("impact", i, "reading"), f"impact: {not_a_reading(c.reading)}")
+            ctx.add(("impact", i, "reading"), f"impact: `reading` names {not_a_reading(c.reading)}")
 
     # actions
     for aid, act in actions.items():
