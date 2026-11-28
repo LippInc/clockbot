@@ -947,7 +947,7 @@ class TestSource:
 
     async def test_undeclared_disk_path_reads_not_declared(self, tmp_path, monkeypatch):
         src, _d, _s, _h = make_source(tmp_path, monkeypatch)
-        v = src.read("disk.other_path.used_ratio")
+        v = src.read("disk./other/path.used_ratio")
         assert v.state == NOT_CHECKED and v.why == "not declared"
 
     async def test_compress_logs_folder_is_a_declared_disk_path(self, tmp_path, monkeypatch):
