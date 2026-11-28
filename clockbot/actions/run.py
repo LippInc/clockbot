@@ -177,9 +177,9 @@ class ActionRunner:
         pump.start()
         timed_out = False
         try:
-            deadline = started + self.timeout_s
+            deadline = time.monotonic() + self.timeout_s  # the limit runs on the real clock; self.clock is for duration_s only
             while group.proc.poll() is None:
-                if self.clock() >= deadline:
+                if time.monotonic() >= deadline:
                     timed_out = True
                     break
                 await token.sleep(_POLL_S)  # raises Cancelled the moment a kill sets the token

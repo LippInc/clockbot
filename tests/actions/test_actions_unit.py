@@ -258,10 +258,14 @@ async def test_step_result_names_action_argv_duration_and_outcome(tmp_path):
     assert res["argv"][0] == PY and isinstance(res["duration_s"], float)
 
 
-async def test_a_clock_is_used_for_the_duration(tmp_path):
-    ticks = iter(range(0, 1000, 5))
-    res = await run(ActionRunner(clock=lambda: float(next(ticks))), make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}))
-    assert res["duration_s"] % 5 == 0
+async def test_a_clock_is_used_for_the_duration_only_never_for_the_timeout(tmp_path):
+    """The fake clock jumps 5 s per call, so the 60 s limit would be "reached" after 12 polls (about 0.25 s). A command
+    that takes 0.6 s must still finish: the limit runs on the real monotonic clock (review M3)."""
+    ticks = iter(range(0, 100000, 5))
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "import time\ntime.sleep(0.6)\n")})
+    res = await run(ActionRunner(clock=lambda: float(next(ticks))), t)
+    assert res["outcome"] == "ok"
+    assert res["duration_s"] % 5 == 0 and res["duration_s"] >= 5  # the duration came from the injected clock
 
 
 def test_steps_refuses_a_verb_the_runner_does_not_carry_or_that_is_not_the_actions(tmp_path):
