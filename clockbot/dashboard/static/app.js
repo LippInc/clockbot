@@ -509,7 +509,7 @@
     } catch (e) {
       S.statusErr = e && e.name === "AbortError" ? "the dashboard did not answer in 6 s" : "the dashboard API is unreachable";
     }
-    renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages();
+    renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages(); renderStale();
     setTimeout(pollStatus, STATUS_EVERY_MS);
   }
 
@@ -587,7 +587,7 @@
         const res = await getJSON(`/api/status?range_s=${RANGE_S}`);
         if (res.ok && res.body) { S.status = res.body; S.statusErr = null; }
       } catch (e) { /* the regular poll reports it */ }
-      renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages();
+      renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages(); renderStale();
     }, 150);
   }
 
@@ -1289,11 +1289,36 @@
       else line.append(h("span", { class: "chain", title: "events from the stream link to each other by hash; the full check runs when the incident is re-read", text: `${r.events.length} events, hash-linked` }));
       if (r.linkWarn) line.append(h("span", { class: "chain bad", text: `re-read: ${r.linkWarn}` }));
       kids.push(line);
+      const stale = h("p", { class: "stale-note", id: "log-stale", role: "status" });
+      stale.hidden = true;
+      kids.push(stale);  // filled by renderStale: above the reasoning, so a closed view is never read as the current fault
       const think = thinking(d);
       if (think) kids.push(think);
     }
     if (S.pinned) kids.push(h("p", { class: "pinned" }, "You are looking at a past incident. ", h("button", { type: "button", class: "btn ghost small", onclick: backToLive, text: "Back to live" })));
     head.replaceChildren(...kids);
+    renderStale();
+  }
+  // A closed incident's view must never sit unmarked beside a shop that is outside its targets now.
+  function outsideNow() {
+    const sum = S.status && S.status.summary;
+    if (!sum || !sum.signals) return [];
+    const out = [];
+    for (const def of READINGS) {
+      const v = sum.signals[def.key];
+      const bad = def.fmt === "updown" ? typeof v === "number" && v < 1 : meets(v, def.limit) === false;
+      if (bad) out.push(`${def.short || def.name} ${fmtValue(v, def.fmt)}`);
+    }
+    return out;
+  }
+  function renderStale() {
+    const el = $("log-stale");
+    if (!el) return;
+    const r = S.shown && S.incidents.get(S.shown);
+    const bad = r && r.d && !r.d.open && !S.pinned ? outsideNow() : [];
+    el.hidden = !bad.length;
+    el.textContent = bad.length ? `This incident is closed. The shop is outside its targets now (${bad.join(", ")}) ` +
+      "and no incident is open for it yet: what follows is the last incident, not the current fault." : "";
   }
   // "What it thinks and why": the model's current hypothesis in LIVE mode, the rules table's pick otherwise.
   function thinking(d) {
