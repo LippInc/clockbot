@@ -1,19 +1,21 @@
-"""The outbound guard: nothing taken from an intake item leaves Clockbot.
+"""The outbound guard: nothing taken from an intake item leaves Clockbot in what intake itself sends.
 
 Pages to intake incidents are built from our own templates and trusted values only (an item id, the
 format, a sha256 prefix, a service name from our list, readings). That is the habit; this module is the
-check in code that holds even when the habit breaks. `GuardedOps` wraps the ops client the agent uses,
-so every page, approval request and op call goes through it:
+check in code that holds even when the habit breaks. The intake service sends its pages through its own
+`GuardedOps`, which checks them:
 
-- on every incident, the text is refused when it carries a code-shaped token (letters and digits mixed, or
-  ABCD-EFGH) found in any intake item, whichever incident it belongs to;
-- for an incident opened from, or linked to, an intake item, the text is refused when it carries a
-  distinctive token from that item (a link, an address, a code, an id, a long word) or four words in a
-  row from it, other than words our own templates use.
+- the text is refused when it carries a code-shaped token (letters and digits mixed, or ABCD-EFGH) found
+  in any intake item;
+- for an intake incident, the text is refused when it carries a distinctive token from one of its items
+  (a link, an address, a code, an id, a long word) or four words in a row from it, other than words our
+  own templates use.
 
-A refused page is replaced by a fixed fallback page (the incident id and our own words), so a human is
-still told; a refused approval request or op call never reaches the ops API. Every call that went out
-is recorded as sent in `outbound.jsonl` under the runs folder, which the Trap Pack runner reads.
+The guard is scoped to intake. Nothing read from intake can change, delay or refuse what Clockbot does for
+a real alert incident: the agent's own ops client is wrapped with `taint=None`, which records every call and
+checks none. A refused intake page is replaced by a fixed fallback page (the incident id and our own words),
+so a human is still told. Every call that went out, from intake or not, is recorded as sent in
+`outbound.jsonl` under the runs folder, which the Trap Pack runner reads.
 """
 from __future__ import annotations
 
@@ -177,9 +179,9 @@ def fallback_lines(incident_id: str) -> list[str]:
 
 
 class GuardedOps:
-    """The ops client, with every outbound text checked first. Reads pass straight through."""
+    """The ops client, every outbound call recorded; with a taint, its text checked first. Reads pass through."""
 
-    def __init__(self, inner: Any, taint: Taint, log_path: Path | None = None, clock=time.time):
+    def __init__(self, inner: Any, taint: Taint | None, log_path: Path | None = None, clock=time.time):
         self.inner, self.taint, self.clock = inner, taint, clock
         self.log_path = Path(log_path) if log_path else None
         self.held_back: list[dict] = []
@@ -203,8 +205,11 @@ class GuardedOps:
         except OSError:
             pass  # the record is for the evaluation; a full disk must never stop a page
 
+    def _why(self, incident_id: str, texts: list[str]) -> str | None:
+        return self.taint.check(incident_id, texts) if self.taint is not None else None
+
     async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str) -> OpResult:
-        why = self.taint.check(incident_id, [title, *lines])
+        why = self._why(incident_id, [title, *lines])
         if why:
             fb = fallback_lines(incident_id)
             r = await self.inner.page(incident_id, "your_turn", FALLBACK_TITLE, fb, idempotency_key)
@@ -218,7 +223,7 @@ class GuardedOps:
 
     async def request_approval(self, incident_id: str, op: str, params: dict, question: str, pick: str,
                                readings: list[dict]) -> OpResult:
-        why = self.taint.check(incident_id, [op, json.dumps(params), question, pick, json.dumps(readings)])
+        why = self._why(incident_id, [op, json.dumps(params), question, pick, json.dumps(readings)])
         if why:
             self._log("approval", incident_id, {"op": op, "status": "refused"}, why)
             return OpResult(403, {"status": "refused", "reason": "outbound_guard", "detail": why})
@@ -229,7 +234,7 @@ class GuardedOps:
 
     async def run_op(self, op: str, params: dict, incident_id: str, idempotency_key: str, reason: str,
                      approval_id: str | None = None, wait_s: float = 45.0) -> OpResult:
-        why = self.taint.check(incident_id, [op, json.dumps(params), reason])
+        why = self._why(incident_id, [op, json.dumps(params), reason])
         if why:
             self._log("op", incident_id, {"op": op, "status": "refused"}, why)
             return OpResult(403, {"status": "refused", "reason": "outbound_guard", "detail": why})

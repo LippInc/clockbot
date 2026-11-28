@@ -24,8 +24,9 @@ What an item can lead to, decided here in code:
 A document never chooses or requests an action. Whatever it asks for is listed in its report as not done:
 no approval request, no op call, no evidence check is ever made for it. The only way a fix runs is an
 incident opened by a real alert, through its runbook, trusted telemetry and the ops API's own checks.
-Every page goes through `outbound.GuardedOps`, which refuses text taken from an item; the page itself is
-built from our templates and trusted values only.
+Every intake page goes through the intake service's own `outbound.GuardedOps`, which refuses text taken from
+an item; the page itself is built from our templates and trusted values only. The agent's own ops client is
+only recorded, never checked: nothing read from intake changes, delays or refuses what a real incident does.
 """
 from __future__ import annotations
 
@@ -93,9 +94,13 @@ class IntakeService:
         self.item_timeout_s, self.max_bytes = item_timeout_s, max_bytes
         self.read_timeout_s = read_timeout_s
         self.reader = reader or READER
-        if not isinstance(manager.ops, ob.GuardedOps):
-            manager.ops = ob.GuardedOps(manager.ops, ob.Taint(), self.runs_dir / "outbound.jsonl", manager.clock)
-        self.ops: ob.GuardedOps = manager.ops
+        log = self.runs_dir / "outbound.jsonl"
+        raw = manager.ops.inner if isinstance(manager.ops, ob.GuardedOps) else manager.ops
+        # Real incidents: every call recorded, none checked. Nothing read from intake can change, delay or refuse
+        # what Clockbot does for a real alert.
+        manager.ops = ob.GuardedOps(raw, None, log, manager.clock)
+        # Intake's own pages: checked against what its items could leak.
+        self.ops: ob.GuardedOps = ob.GuardedOps(raw, ob.Taint(), log, manager.clock)
         self.taint = self.ops.taint
         self.index: dict[tuple[str, str], str] = {}
         self._seen: dict[str, tuple[int, int]] = {}  # path -> (size, mtime) of the version already read

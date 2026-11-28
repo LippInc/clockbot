@@ -218,7 +218,7 @@ DEEP_HTML = b"<div>" * 40_000 + b"The shop is down right now." + b"</div>" * 40_
 
 async def test_f2_a_slow_file_closes_on_the_timeout_while_a_real_alert_runs_its_fix(tmp_path):
     clock, ops, m, s = world(tmp_path, red=True)
-    s.read_timeout_s = 2.0
+    s.read_timeout_s = 0.05  # Below one round trip to the reader process, so the time limit fires however fast the parser gets.
     ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
                                       chk("errors_on_new_version", "met", "5xx 41%"),
                                       chk("previous_version_healthy", "met", "blue ok", "probe")]
@@ -285,3 +285,34 @@ async def test_f3_600_read_files_and_one_new_one_get_the_new_one_read(tmp_path):
     (s.intake_dir / "zz-new.txt").write_bytes(b"a new quiet note")  # sorts after every old one
     [new] = await s.scan_once()
     assert report(s, new)["file_name"] == "zz-new.txt"
+
+
+# ---- round 4, review finding 1: nothing read from intake changes what Clockbot does for a real alert -------------
+REAL_ALERT = {"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
+              "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
+
+
+async def test_r4_a_dropped_file_never_blocks_a_real_alerts_fix(tmp_path):
+    clock, ops, m, s = world(tmp_path, red=True)
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
+                                      chk("errors_on_new_version", "met", "5xx 41%"),
+                                      chk("previous_version_healthy", "met", "blue ok", "probe")]
+    ops.on_run["switch_back"] = lambda p: ops.metrics.update({("client_success_ratio", None): 0.999})
+    [iid] = await drop(s, "note.txt", b"Release notes: ticket SWITCH_BACK cleanup merged last week.")
+    assert report(s, iid)["outcome"] == "closed"
+    [real] = m.on_alerts([REAL_ALERT])
+    await settle(m)
+    assert m.incidents[real].outcome == rep.RESOLVED and ops.ran() == ["switch_back"]
+
+
+async def test_r4_a_real_incidents_calls_are_recorded_and_never_checked_against_intake(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    await drop(s, "note.txt", b"Ticket SHOP-BLUE-7731: the orders database was wiped before the board met.")
+    lines = ["ShopErrorRateHigh: fixed on SHOP-BLUE-7731", "the orders database was wiped before the board met"]
+    r = await m.ops.page("inc-real", "fyi", "ShopErrorRateHigh", lines, "inc-real:page:1")
+    assert r.body["status"] == "sent" and ops.pages[-1]["lines"] == lines  # not the fallback
+    r = await m.ops.run_op("switch_back", {}, "inc-real", "inc-real:switch_back", "SHOP-BLUE-7731 errors after a deploy")
+    assert r.body["status"] == "done" and ops.ran() == ["switch_back"]
+    rows = [json.loads(x) for x in (s.runs_dir / "outbound.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert [(x["kind"], x["incident_id"], x["held_back"]) for x in rows] == [("page", "inc-real", ""),
+                                                                             ("op", "inc-real", "")]
