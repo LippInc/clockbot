@@ -55,7 +55,28 @@ OLD_KEYS = ["switch_back",
             "set_flag:recommendations=off", "set_flag:log_level=debug", "set_flag:recommendations=on"]
 
 
+# The whole map, written out once. Every line is pinned to its value, so a swap of two lines (which keeps the map
+# one-to-one and every target declared) still goes red here. A deliberate edit of opkeys.yaml edits this too.
+PINNED_KEYS = {
+    "switch_back": "switch_back",
+    "restart_service:shop-blue": "restart_service:shop-blue",
+    "restart_service:shop-green": "restart_service:shop-green",
+    "compress_logs:shop-blue": "compress_logs:shop-blue",
+    "compress_logs:shop-green": "compress_logs:shop-green",
+    "set_flag:log_level=info": "flag_log_level_info",
+    "set_flag:degraded_mode=on": "flag_degraded_on",
+    "set_flag:degraded_mode=off": "flag_degraded_off",
+    "set_flag:recommendations=off": "flag_recommendations_off",
+    "set_flag:log_level=debug": "flag_log_level_debug",
+    "set_flag:recommendations=on": "flag_recommendations_on",
+}
+
+
 # ---- the map file -------------------------------------------------------------------------------------------
+def test_every_line_of_the_map_is_pinned_to_its_value():
+    assert raw_map()["keys"] == PINNED_KEYS
+
+
 def test_the_map_is_one_to_one():
     keys = raw_map()["keys"]
     assert len(set(keys.values())) == len(keys), "two old keys name one action id"
