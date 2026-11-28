@@ -16,7 +16,7 @@
 # projects with `down -v`. Exits non-zero on any FAIL.
 #
 # Mode "practice": a read-only pass beside an app that is already running (the owner's own, here the practice app P):
-# project cbip on APP_NETWORK (default p_default), from a COPY of $P_FILE with every action forced to `watch`; it starts
+# project cbip on the network P_NET (default p_default), from a COPY of $P_FILE with every action forced to `watch`; it starts
 # the proxy rule, the proxy and the ops API only (no agent, nothing that could act), and shows the probe reads
 # $P_SERVICE (default victoriametrics) up. It never stops, restarts or edits the app's containers or files.
 #
@@ -49,7 +49,7 @@ dc() { docker compose -p "$PROJECT" -f "$COMPOSE" "$@"; }
 cleanup() {
   say "cleanup: down -v on the projects this run started"
   if [ "$MODE" = "practice" ]; then
-    PROJECT="$CBP_PROJECT" APP_NETWORK="${APP_NETWORK:-x}" CLOCKBOT_FILE="$WORK/p.yaml" dc down -v --remove-orphans >/dev/null 2>&1
+    PROJECT="$CBP_PROJECT" APP_NETWORK="${P_NET:-x}" CLOCKBOT_FILE="$WORK/p.yaml" dc down -v --remove-orphans >/dev/null 2>&1
   else
     PROJECT="$CB_PROJECT" APP_NETWORK="${APP_NETWORK:-x}" CLOCKBOT_FILE="$WORK/clockbot.yaml" dc down -v --remove-orphans >/dev/null 2>&1
     docker compose -p "$APP_PROJECT" -f "$FIXTURE" down -v --remove-orphans >/dev/null 2>&1
@@ -193,12 +193,13 @@ wait_healthy() {  # wait_healthy SERVICE SECONDS
 # ============================================================================================ practice
 if [ "$MODE" = "practice" ]; then
   PROJECT="$CBP_PROJECT"
-  APP_NETWORK="${APP_NETWORK:-p_default}"; export APP_NETWORK
+  P_NET="${P_NET:-p_default}"        # reaches compose through deploy/docker/.env, the way the README says
+  unset APP_NETWORK
   P_FILE="${P_FILE:-/root/p-init/clockbot.yaml}"
   P_SERVICE="${P_SERVICE:-victoriametrics}"
   export CLOCKBOT_FILE="$WORK/p.yaml"
   preflight "$CBP_PROJECT"
-  if [ -z "$(docker network ls -q --filter "name=^${APP_NETWORK}\$")" ]; then fail "the network $APP_NETWORK exists"; exit 1; fi
+  if [ -z "$(docker network ls -q --filter "name=^${P_NET}\$")" ]; then fail "the network $P_NET exists"; exit 1; fi
   cp "$P_FILE" "$WORK/p.yaml.orig" || { fail "a copy of $P_FILE was made"; exit 1; }
   "$PYTHON" - "$WORK/p.yaml.orig" "$WORK/p.yaml" <<'PY'
 import re, sys
@@ -212,13 +213,14 @@ PY
   say "the copy's declared services (names and kinds only)"
   grep -E 'kind:|^  "?[A-Za-z0-9_.-]+"?:\s*$' "$WORK/p.yaml" | head -40
   write_keys
+  echo "APP_NETWORK=$P_NET" >>"$ENVFILE"
   if (cd "$ROOT" && "$PYTHON" tools/setup.py check "$WORK/p.yaml" >"$WORK/check.out" 2>&1); then
     pass "setup.py check accepts the copy"
   else
     fail "setup.py check accepts the copy" "$(head -5 "$WORK/check.out")"
   fi
   # only the rule, the proxy and the ops API: no agent, no egress, nothing that could ever act on the app
-  if dc up -d --build opsapi >"$WORK/up.out" 2>&1; then pass "proxyconf, sockproxy and opsapi started beside the app on $APP_NETWORK"
+  if dc up -d --build opsapi >"$WORK/up.out" 2>&1; then pass "proxyconf, sockproxy and opsapi started beside the app on $P_NET"
   else fail "proxyconf, sockproxy and opsapi started" "$(tail -6 "$WORK/up.out")"; exit 1; fi
   if wait_healthy opsapi 90; then pass "the ops API is healthy"; else fail "the ops API is healthy" "$(dc logs --tail 8 opsapi 2>&1)"; fi
   out="$(reading "$P_SERVICE.up")"; echo "     $out"
@@ -275,7 +277,7 @@ assert auto != text and "stateless: true" in rest
 open(sys.argv[2], "w", encoding="utf-8", newline="\n").write(auto)
 open(sys.argv[3], "w", encoding="utf-8", newline="\n").write(text)
 PY
-chmod 644 "$WORK/clockbot.yaml" "$WORK/clockbot.watch.yaml"
+chmod 644 "$WORK/clockbot.yaml" "$WORK/clockbot.auto.yaml" "$WORK/clockbot.watch.yaml"
 if (cd "$ROOT" && "$PYTHON" tools/setup.py check "$WORK/clockbot.yaml" >"$WORK/check.out" 2>&1) && grep -q "restart_web: auto" "$WORK/check.out"; then
   pass "setup.py check accepts the edited file: web stateless, restart_web auto"
 else
@@ -375,6 +377,13 @@ out="$(proxy_call POST /containers/create)"
 [ "$out" = 403 ] && pass "the proxy answers 403 to create" || fail "the proxy refuses create" "$out"
 out="$(proxy_call GET /containers/${APP_PROJECT}-web-1/json)"
 [ "$out" = 200 ] && pass "control: the proxy answers 200 to a read of the declared nginx container" || fail "control: the proxy reads a declared container" "$out"
+
+say "after a change to the file (the README's step 5)"
+cat "$WORK/clockbot.auto.yaml" >"$WORK/clockbot.yaml"
+if dc up -d --force-recreate proxyconf sockproxy opsapi >"$WORK/recreate.out" 2>&1 && wait_healthy opsapi 90; then pass "up -d --force-recreate proxyconf sockproxy opsapi: the ops API is healthy again"; else fail "force-recreate proxyconf sockproxy opsapi" "$(tail -4 "$WORK/recreate.out")"; fi
+out="$(call opsapi GET /v1/state)"; case "$out" in "200 "*'"restart_web":"auto"'*|"200 "*restart_web*auto*) pass "the ops API now runs the changed file (restart_web auto again)";; *) fail "the ops API runs the changed file" "$out";; esac
+out="$(proxy_call GET /containers/${APP_PROJECT}-web-1/json)"; [ "$out" = 200 ] && pass "the re-rendered proxy rule still reads the declared nginx container" || fail "the re-rendered proxy rule" "$out"
+out="$(proxy_call POST /containers/${APP_PROJECT}-cache-1/restart)"; [ "$out" = 403 ] && pass "and still refuses a restart of redis (403)" || fail "the re-rendered proxy rule refuses redis" "$out"
 
 say "all containers of $CB_PROJECT"
 dc ps -a --format '{{.Service}} {{.State}} {{.Health}}'

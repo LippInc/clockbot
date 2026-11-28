@@ -1,0 +1,81 @@
+# Clockbot beside a Docker Compose app
+
+From an app that is already running under Docker Compose to Clockbot watching it. Run everything from the Clockbot
+folder; `compose.yml` here is the only file you start. Python 3.12 with `pip install -r requirements.txt` is needed for
+`init` and `check` (they read your app and your file); the containers bring their own.
+
+## 1. Draft the setup file
+
+```bash
+python tools/setup.py init --app myapp --out deploy/docker/clockbot.yaml   # --app: the Compose project name
+```
+
+`init` only reads the running containers. Open the file and answer what it could not: write the `description`, say which
+services are `stateless: true` (safe to restart), check the health URLs, pick a `page:` target. Every action starts in
+`watch` (Clockbot looks and pages, changes nothing). Then:
+
+```bash
+python tools/setup.py check deploy/docker/clockbot.yaml     # loads it with the real loader, lists each action's mode
+chmod 644 deploy/docker/clockbot.yaml                       # the containers run as an unprivileged user
+```
+
+Only `docker` and `external` services work in this install (the ops API runs in a container: no `systemd` or `process`
+host services). `k8s` and `vercel` need credentials Compose does not hold; the ops API then stops at start and names
+what it needs.
+
+## 2. Keys
+
+```bash
+python tools/setup.py deploy/docker/.env      # random keys; existing values are kept
+```
+
+Add `ANTHROPIC_API_KEY=...` to that file to let the agent use the model (the agent is the only service that gets it;
+without it Clockbot runs on rules, at no cost). Anything else your setup file names (a page's `url_env`, an alert
+source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`) goes in `deploy/docker/ops.env`, one
+`NAME=value` per line: it reaches the ops API only.
+
+## 3. Name your app's network
+
+```bash
+docker network ls                                       # the app's network, usually <project>_default
+echo APP_NETWORK=myapp_default >> deploy/docker/.env
+```
+
+Without `APP_NETWORK` Compose stops and says so. Only the ops API joins that network (to read your health URLs and
+receive alerts at `http://opsapi:7000/v1/alerts/in/<source id>`); the agent never does.
+
+## 4. Up
+
+```bash
+cd deploy/docker
+docker compose up -d --build
+docker compose ps                  # opsapi, agent and dashboard healthy; proxyconf exited 0 (it renders the proxy rule)
+```
+
+The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes the port; it never binds beyond
+localhost). `docker compose run --rm oncall --help` is the command line. Runs and traces land in `deploy/docker/runs`.
+
+If `proxyconf` fails, the file did not render a proxy rule and nothing else starts: `docker compose logs proxyconf`
+prints the reasons.
+
+## 5. After you change the file
+
+```bash
+python tools/setup.py check deploy/docker/clockbot.yaml
+docker compose up -d --force-recreate proxyconf sockproxy opsapi      # re-renders the proxy rule, reloads the file
+```
+
+## 6. Stop
+
+```bash
+docker compose down        # keeps the audit log (volume opsdata)
+docker compose down -v     # removes it too
+```
+
+## What is isolated
+
+Only `opsapi` is on your network. The Docker socket is mounted read-only into `sockproxy` alone, whose rule is rendered
+from your file (only your declared containers, only the verbs your actions use); `sockproxy` and `opsapi` share one
+internal network. The agent is on an internal network with the ops API and reaches the internet only through `egress`
+(`api.anthropic.com:443`). `tests/install/test_docker_install.py` checks each of these on `compose.yml`;
+`tools/install/docker_live.sh` checks them on a running stack.
