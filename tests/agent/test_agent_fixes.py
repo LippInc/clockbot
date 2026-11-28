@@ -1,20 +1,23 @@
-"""Four agent-side fixes from the reviews, each with a test that fails on the code before its fix.
+"""Agent-side fixes from the reviews, each with a test that fails on the code before its fix.
 
 F1: after a restart, the report says what a restart does and does not do.
 F2: the model unavailable and nothing the rules table can fix: one fyi page, at most one per 10 minutes.
 F3: the "asked again" flag is cleared once the model answers the re-ask.
 F4: a rule-out citing an evidence id that does not exist is dropped.
+F5: the mirror re-ask (a hand-over on a customer reading that has since recovered), pinned by tests that each fail
+    on a planted change of it.
 """
 from clockbot.agent import brain as br
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
 from clockbot.agent.audit import read_events
+from clockbot.agent.opsclient import OpResult
 from clockbot.opsapi import config as opsconfig
 
-from .fakemodel import Script, api_error, message, propose, use
+from .fakemodel import Script, api_error, cite, eid, hyp, message, propose, turn, use, verdict
 from .fakeops import FakeClock, FakeOps, chk
 from .test_brain import bundle, h
-from .test_live import BOOKS, _hand_over_citing, _quiet_rules, alert, finish, live, report_of
+from .test_live import BOOKS, _hand_over_citing, _quiet_rules, alert, finish, live, report_of, s1
 
 
 def rules_setup(tmp_path, **limits):
@@ -306,3 +309,108 @@ async def test_a_sibling_that_joins_after_a_second_hand_over_then_a_failure_goes
     assert [a["alertname"] for a in m.incidents[iid].alerts] == ["ShopErrorRateHigh", "ShopMemoryHigh"]
     assert took_over(m, iid) == ["RULES"]
     assert ops.ran() == ["restart_service:shop-green"]
+
+
+# ---- F5: the mirror re-ask, pinned so each planted mutant of it fails a test ------------------------------------
+async def test_a_bad_reading_reached_only_through_based_on_then_rests_on_is_re_asked(tmp_path):
+    # P1 shape: the proposal cites nothing itself; H2 cites nothing and rests on H1, which cites the 0.95 reading.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    ops.metrics[("client_success_ratio", None)] = 0.95
+
+    def build(body):
+        succ = eid(body, "metrics", "client_success_ratio")
+        ops.metrics[("client_success_ratio", None)] = 1.0
+        return [hyp("H1", "Customer success is below target.", "ONE SOURCE", [cite(succ, "all=0.95")]),
+                hyp("H2", "Customers are being hurt.", "INFERRED", [], rests_on=["H1"]),
+                propose("HANDOVER", reason="Customers hurt; a person should look.", based_on=["H2"])]
+    script.brain += [turn(build), message(propose("NO_ACTION", reason="On the fresh reading customers are fine."))]
+    iid = await one_incident(m, ops, "a")
+    [sig] = mirror_signals(m, iid)
+    assert "client success 0.950" in sig
+    assert report_of(tmp_path, iid)["outcome"] == rep.NO_ACTION and ops.pages == []
+
+
+async def test_a_cited_checkout_p95_outside_the_slo_that_has_recovered_is_re_asked(tmp_path):
+    # P4 shape: success stays at 1.0; only the cited p95 (1.4 s) was outside the SLO, and it is 0.2 s now.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    ops.metrics[("client_checkout_p95_s", None)] = 1.4
+
+    def build(body):
+        p95 = eid(body, "metrics", "client_checkout_p95_s")
+        ops.metrics[("client_checkout_p95_s", None)] = 0.2
+        return [propose("HANDOVER", reason="Checkout is slow; a person should look.", cits=[cite(p95, "all=1.4")])]
+    script.brain += [turn(build), message(propose("NO_ACTION", reason="Checkout is fast again."))]
+    iid = await one_incident(m, ops, "a")
+    [sig] = mirror_signals(m, iid)
+    assert "checkout p95 1.40 s" in sig and "checkout p95 0.20 s" in sig
+
+
+async def test_a_quote_that_does_not_match_still_re_asks_on_the_item_s_own_value(tmp_path):
+    # P3 shape: the cited item exists but the quote is not in it; the value comes from the item, never the quote.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.5 (a quote that is not in the item)"),
+                     message(propose("NO_ACTION", reason="Fine on the fresh reading."))]
+    iid = await one_incident(m, ops, "a")
+    [sig] = mirror_signals(m, iid)
+    assert "client success 0.950" in sig
+
+
+async def test_a_hand_over_while_a_fix_could_not_be_checked_is_not_re_asked(tmp_path):
+    # A check that could not run is "not checked", never "ruled out": the table does not rule every fix out.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    check = ops.check
+
+    async def degraded_check_fails(op, params):
+        if op == "set_flag" and params.get("name") == "degraded_mode":
+            return OpResult(503, {"detail": "ops API busy"})
+        return await check(op, params)
+    ops.check = degraded_check_fails
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95")]
+    iid = await one_incident(m, ops, "a")
+    table = next(d for d in kinds_of(m, iid, "decision") if d.get("source") == "live")
+    assert "not_checked" in [o["state"] for o in table["outcomes"]]
+    assert mirror_signals(m, iid) == [] and not script.overrun
+    assert report_of(tmp_path, iid)["outcome"] == rep.HANDOVER and [p["kind"] for p in ops.pages] == ["your_turn"]
+
+
+async def test_a_hand_over_against_a_met_table_fix_whose_escalated_call_fails_goes_to_the_rules_table(tmp_path):
+    # The escalation here is not the mirror re-ask, so its failure is not a re-ask that got no answer: the rules
+    # table takes over and runs the fix its checks meet.
+    script = Script(brain=[message(propose("HANDOVER", reason="Not sure; a person should look."))])
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    iid = await one_incident(m, ops, "a")
+    assert len(kinds_of(m, iid, "escalation")) == 1 and mirror_signals(m, iid) == []
+    assert took_over(m, iid) == ["RULES"] and ops.ran() == ["switch_back"]
+    assert report_of(tmp_path, iid)["outcome"] == rep.RESOLVED
+
+
+async def test_a_re_ask_answered_with_a_fix_that_ran_then_a_failure_goes_on_to_verify(tmp_path):
+    # The re-ask is answered with a fix that runs; the next model call fails. A fix ran, so the verifier decides:
+    # never the first hand-over.
+    script = Script()
+    clock, ops, m = live(tmp_path, script, holding_max_s=10)
+    _quiet_rules(ops)
+    ops.metrics[("payments_up", None)] = 0
+    calls = iter(range(100))
+    met = [chk("dependency_failing", "met", "payments probe failed 3 of 3", "probe")]
+    not_met = [chk("dependency_failing", "not_met", "payments probe failed 0 of 3", "probe")]
+    ops.check_rules["set_flag:degraded_mode=on"] = lambda: not_met if next(calls) == 0 else met
+
+    def act(body):
+        up = eid(body, "metrics", "payments_up")
+        return [hyp("H1", "Payments is down.", "ONE SOURCE", [cite(up, "all=0")]),
+                propose("ACT", "set_flag:degraded_mode=on", "Payments is down.", ["H1"], [cite(up, "all=0")])]
+    script.brain += [_hand_over_citing(ops, 0.95, "all=0.95"), turn(act)]
+    script.checker += [verdict("yes")]
+    iid = await one_incident(m, ops, "a")
+    assert len(mirror_signals(m, iid)) == 1 and ops.ran() == ["set_flag:degraded_mode=on"]
+    assert took_over(m, iid) == ["RULES"] and kinds_of(m, iid, "verify_result")
