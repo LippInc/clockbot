@@ -439,8 +439,8 @@ class Check(Condition):
     @classmethod
     def _label(cls, v):
         if v in RESERVED_CHECK_NAMES:
-            raise ValueError(f"the check name {echo(v)} is one the code's own checks use; `name` is only a label "
-                             "for this line, so pick another")
+            raise ValueError(f"the check name {echo(v)} is reserved: the code's own checks use it; `name` is only a "
+                             "label for this line, so pick another")
         return v
 
 

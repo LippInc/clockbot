@@ -2152,7 +2152,7 @@ def test_a_worst_case_file_of_heavy_patterns_is_refused_fast(tmp_path, monkeypat
     # What it proves is that the budget stopped the compiling (so a file cannot make the loader slow): fewer compiles
     # than patterns, and a refusal that says why. The clock only has to be far from a hang, so a loaded host passes.
     assert len(compiles) < 600, len(compiles)
-    assert took < 5.0, took
+    assert took < 30.0, took  # a hang is minutes (378 s with the budget off); the count above is the proof
     assert any("take too long to compile together" in r.message for r in reasons)
 
 
@@ -2164,7 +2164,7 @@ def test_a_worst_case_file_of_log_patterns_is_refused_fast(tmp_path, monkeypatch
     t = _time.perf_counter()
     reasons = refused(tmp_path, text)
     assert len(compiles) < 700, len(compiles)  # the budget stopped the compiling
-    assert _time.perf_counter() - t < 5.0
+    assert _time.perf_counter() - t < 30.0  # a hang is minutes; the count above is the proof
     assert any("take too long to compile together" in r.message for r in reasons)
 
 

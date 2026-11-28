@@ -9,8 +9,10 @@ yaml dump of a loaded profile's runbooks writes plain lists; nothing else of yam
 from .load import load
 from .params import check_request
 from .rules import RULES
-from .schema import BUILTIN_READINGS, PARAM_TOKEN_RE, SERVICE_READINGS, log_matcher, Profile, ProfileError, Reason
+from .schema import (
+    BUILTIN_READINGS, PARAM_TOKEN_RE, RESERVED_CHECK_NAMES, SERVICE_READINGS, log_matcher, Profile, ProfileError, Reason,
+)
 from .verbs import VERB_ORDER, VERBS
 
 __all__ = ["load", "Profile", "ProfileError", "Reason", "VERBS", "VERB_ORDER", "BUILTIN_READINGS",
-           "SERVICE_READINGS", "PARAM_TOKEN_RE", "check_request", "log_matcher", "RULES"]
+           "SERVICE_READINGS", "PARAM_TOKEN_RE", "check_request", "log_matcher", "RULES", "RESERVED_CHECK_NAMES"]
