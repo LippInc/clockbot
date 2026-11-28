@@ -1,0 +1,433 @@
+"""Unit tests for running declared actions (part 6c): render, the argv runner and the HTTP runner.
+
+Commands are `sys.executable` plus a small script file, so the same tests run on Windows and on Linux. Every action
+here is loaded through the real loader, so the tests use exactly what the loader lets through.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+from clockbot.actions import ActionFailed, ActionRefused, ActionRunner, ActionTarget, render
+from clockbot.opsapi.jobs import CancelToken, Cancelled, JobRunner
+from clockbot.opsapi.oplog import Lockdown, OpsLog
+from clockbot.profile import load
+
+BASE = """\
+version: 1
+app: {name: notes}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", stateless: true}
+  api: {platform: {kind: docker, project: notes, service: api}, health: "http://api:8000/healthz", stateless: true}
+actions:
+"""
+WHEN = [{"reading": "web.up", "op": "==", "value": 0}]
+PY = sys.executable
+
+
+def make(tmp_path: Path, body: dict, aid: str = "act", verb: str = "run_action") -> ActionTarget:
+    """Load one action through the real loader and return it as the runner's target."""
+    spec = {"verb": verb, "targets": ["web"], "mode": "ask", "when": WHEN, **body}
+    path = tmp_path / "clockbot.yaml"
+    path.write_text(BASE + f"  {aid}: {json.dumps(spec)}\n", encoding="utf-8")
+    return ActionTarget(aid, load(path).actions[aid])
+
+
+def script(tmp_path: Path, name: str, code: str) -> str:
+    p = tmp_path / name
+    p.write_text(code, encoding="utf-8")
+    return str(p)
+
+
+def argv_for(tmp_path: Path, code: str, *rest: str, name: str = "cmd.py") -> list[str]:
+    return [PY, script(tmp_path, name, code), *rest]
+
+
+async def run(runner: ActionRunner, target: ActionTarget, params: dict | None = None, verb: str | None = None) -> dict:
+    (step,) = runner.steps(verb or target.action.verb, target, params or {})
+    return await step.fn(CancelToken())
+
+
+DUMP_ARGV = "import json, sys\nprint(json.dumps(sys.argv[1:]))\n"
+DUMP_ENV = "import json, os\nprint(json.dumps(sorted(os.environ)))\n"
+
+# A command that starts a grandchild (which ignores TERM, so only the final KILL stops it), then waits 60 s.
+HEARTBEAT = """\
+import signal, sys, time
+for s in ("SIGTERM", "SIGBREAK"):
+    if hasattr(signal, s):
+        signal.signal(getattr(signal, s), signal.SIG_IGN)
+while True:
+    with open(sys.argv[1], "a") as f:
+        f.write("x\\n")
+    time.sleep(0.1)
+"""
+PARENT = """\
+import subprocess, sys, time
+subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])
+time.sleep(60)
+"""
+
+
+def tree_target(tmp_path: Path) -> tuple[ActionTarget, Path]:
+    beat = tmp_path / "beat.txt"
+    child = script(tmp_path, "heartbeat.py", HEARTBEAT)
+    argv = argv_for(tmp_path, PARENT, child, str(beat), name="parent.py")
+    return make(tmp_path, {"argv": argv}), beat
+
+
+async def wait_for(cond, seconds: float = 10.0) -> None:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if cond():
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError("condition not met in time")
+
+
+def lines(p: Path) -> int:
+    return len(p.read_text().splitlines()) if p.exists() else 0
+
+
+async def assert_flat(p: Path) -> None:
+    """The heartbeat file stops growing: nobody is writing to it any more."""
+    before = lines(p)
+    await asyncio.sleep(0.6)
+    assert lines(p) == before, "the grandchild is still running"
+
+
+# ---- render ---------------------------------------------------------------------------------------------------
+def test_render_replaces_whole_tokens_only(tmp_path):
+    t = make(tmp_path, {"argv": ["/bin/tool", "--fixed", "{flag}", "plain"],
+                        "params": {"flag": {"regex": "^[a-z{}]{1,20}$", "max_len": 20}}})
+    assert render(t.action, {"flag": "on"}) == ["/bin/tool", "--fixed", "on", "plain"]
+    # a value that looks like another token is not substituted a second time
+    assert render(t.action, {"flag": "{flag}"})[2] == "{flag}"
+
+
+def test_render_never_substitutes_inside_a_longer_string(tmp_path):
+    """The loader refuses `--x={flag}` in a file, so a longer string is built around the loader, as any other
+    code path could: render must still leave it alone."""
+    t = make(tmp_path, {"argv": ["/bin/tool", "{flag}"], "params": {"flag": {"enum": ["on", "off"]}}})
+    longer = t.action.model_copy(update={"argv": ["/bin/tool", "--x={flag}", "{flag}", "a{flag}", "{flag} {flag}"]})
+    assert render(longer, {"flag": "on"}) == ["/bin/tool", "--x={flag}", "on", "a{flag}", "{flag} {flag}"]
+
+
+def test_loader_refuses_a_partial_token_so_render_never_sees_one(tmp_path):
+    from clockbot.profile import ProfileError
+    with pytest.raises(ProfileError) as e:
+        make(tmp_path, {"argv": ["/bin/tool", "--x={flag}"], "params": {"flag": {"enum": ["on"]}}})
+    assert "whole" in str(e.value)
+
+
+def test_render_http_body_replaces_whole_string_values_only(tmp_path):
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/flag",
+                                 "body": {"name": "{name}", "nested": {"list": ["{name}", "keep"]}, "n": 3,
+                                          "fixed": "text"}},
+                        "params": {"name": {"enum": ["beta", "gamma"]}}})
+    method, url, body = render(t.action, {"name": "beta"})
+    assert (method, url) == ("POST", "https://api.example.com/flag")
+    assert body == {"name": "beta", "nested": {"list": ["beta", "keep"]}, "n": 3, "fixed": "text"}
+    longer = t.action.model_copy(update={"http": t.action.http.model_copy(update={"body": {"k": "x{name}", "{name}": 1}})})
+    assert render(longer, {"name": "beta"})[2] == {"k": "x{name}", "{name}": 1}  # not inside a string, not a key
+
+
+def test_off_list_value_is_refused_at_render_without_the_ops_api(tmp_path):
+    marker = tmp_path / "ran.txt"
+    code = f"open({str(marker)!r}, 'w').write('ran')\n"
+    t = make(tmp_path, {"argv": argv_for(tmp_path, code, "{flag}"), "params": {"flag": {"enum": ["on", "off"]}}})
+    for bad in ({"flag": "evil-value"}, {}, {"flag": "on", "extra": "x"}, {"flag": 3}):
+        with pytest.raises(ActionRefused) as e:
+            render(t.action, bad)
+        assert "evil-value" not in str(e.value)
+        with pytest.raises(ActionRefused):
+            ActionRunner().steps("run_action", t, bad)
+    assert not marker.exists()
+    assert render(t.action, {"flag": "on"})[-1] == "on"  # the good input still renders
+
+
+def test_multi_target_service_param_is_checked_and_can_be_a_token(tmp_path):
+    spec = {"verb": "run_action", "targets": ["web", "api"], "mode": "ask", "when": WHEN, "argv": ["/bin/t", "{service}"]}
+    path = tmp_path / "clockbot.yaml"
+    path.write_text(BASE + f"  act: {json.dumps(spec)}\n", encoding="utf-8")
+    a = load(path).actions["act"]
+    assert render(a, {"service": "api"}) == ["/bin/t", "api"]
+    with pytest.raises(ActionRefused):
+        render(a, {"service": "db"})
+    with pytest.raises(ActionRefused):
+        render(a, {})
+
+
+def test_url_env_unset_or_empty_is_refused_naming_only_the_variable(tmp_path, monkeypatch):
+    t = make(tmp_path, {"http": {"method": "POST", "url_env": "HOOK_URL_ENV"}})
+    monkeypatch.delenv("HOOK_URL_ENV", raising=False)
+    with pytest.raises(ActionRefused) as e:
+        render(t.action, {})
+    assert "HOOK_URL_ENV" in str(e.value)
+    monkeypatch.setenv("HOOK_URL_ENV", "")
+    with pytest.raises(ActionRefused):
+        render(t.action, {})
+    secret = "https://hooks.example.com/services/SECRETPATH123"
+    monkeypatch.setenv("HOOK_URL_ENV", secret)
+    assert render(t.action, {})[:2] == ("POST", secret)
+    for bad in ("not a url with SECRETPATH123", "ftp://h.example.com/SECRETPATH123", "https://u:p@h.example.com/SECRETPATH123"):
+        monkeypatch.setenv("HOOK_URL_ENV", bad)
+        with pytest.raises(ActionRefused) as e:
+            render(t.action, {})
+        assert "SECRETPATH123" not in str(e.value) and "HOOK_URL_ENV" in str(e.value)
+
+
+# ---- argv: what the child sees ------------------------------------------------------------------------------------
+async def test_hostile_looking_value_is_one_argv_element_and_never_interpreted(tmp_path, monkeypatch):
+    marker = tmp_path / "injected"
+    value = f"a b; $(touch {marker}) \"q\" 'r' `x` && | > < $HOME %PATH% \\"
+    t = make(tmp_path, {"argv": argv_for(tmp_path, DUMP_ARGV, "{v}"),
+                        "params": {"v": {"regex": "^[ -~]{1,200}$", "max_len": 200}}})
+    res = await run(ActionRunner(), t, {"v": value})
+    assert res["outcome"] == "ok"
+    assert json.loads(res["output"]) == [value]
+    assert not marker.exists()
+    assert res["argv"][-1] == value  # the step result names the rendered argv
+
+
+async def test_child_env_holds_only_the_allow_list(tmp_path, monkeypatch):
+    for k, v in (("ANTHROPIC_API_KEY", "k1"), ("CLOCKBOT_APPROVAL_TOKEN", "k2"), ("FOO_TOKEN", "k3"),
+                 ("PLATFORM_KEY", "k4"), ("LANG", "C"), ("TZ", "UTC")):
+        monkeypatch.setenv(k, v)
+    t = make(tmp_path, {"argv": argv_for(tmp_path, DUMP_ENV)})
+    res = await run(ActionRunner(), t)
+    names = {n.upper() for n in json.loads(res["output"])}
+    assert names <= {"PATH", "LANG", "LC_ALL", "TZ"}, names
+    assert {"PATH", "LANG", "TZ"} <= names
+    # a name added to env_allow by the owner reaches the child; nothing else does
+    res = await run(ActionRunner(env_allow=("PATH", "FOO_TOKEN")), t)
+    assert {n.upper() for n in json.loads(res["output"])} == {"PATH", "FOO_TOKEN"}
+
+
+async def test_child_has_no_stdin_and_starts_at_the_root(tmp_path):
+    code = "import json, os, sys\nprint(json.dumps([sys.stdin.read(), os.getcwd()]))\n"
+    res = await run(ActionRunner(), make(tmp_path, {"argv": argv_for(tmp_path, code)}))
+    stdin, cwd = json.loads(res["output"])
+    assert stdin == ""
+    assert Path(cwd).parent == Path(cwd)  # a filesystem root
+
+
+async def test_non_zero_exit_is_failed_with_the_exit_code(tmp_path):
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "import sys\nprint('boom')\nsys.exit(3)\n")})
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(), t)
+    assert "exit code 3" in str(e.value) and "act" in str(e.value) and "boom" not in str(e.value)
+    r = e.value.result
+    assert (r["outcome"], r["exit_code"], r["action"], r["trust"]) == ("failed", 3, "act", "UNTRUSTED")
+    assert r["output"].strip() == "boom"
+
+
+async def test_a_command_that_cannot_start_is_a_failed_step(tmp_path):
+    t = make(tmp_path, {"argv": [str(tmp_path / "no-such-command"), "x"]})
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(), t)
+    assert "could not start" in str(e.value)
+    assert e.value.result["exit_code"] is None
+
+
+async def test_output_over_4000_chars_is_cut_and_tagged_untrusted(tmp_path):
+    big = make(tmp_path, {"argv": argv_for(tmp_path, "import sys\nsys.stdout.write('x' * 10000)\nsys.stderr.write('E' * 10)\n")})
+    res = await run(ActionRunner(), big)
+    assert len(res["output"]) == 4000 and res["truncated"] is True and res["trust"] == "UNTRUSTED"
+    exact = make(tmp_path, {"argv": argv_for(tmp_path, "import sys\nsys.stdout.write('y' * 4000)\n", name="exact.py")})
+    res = await run(ActionRunner(), exact)
+    assert len(res["output"]) == 4000 and res["truncated"] is False  # the boundary: all of it fits
+
+
+async def test_step_result_names_action_argv_duration_and_outcome(tmp_path):
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "print('hi')\n")}, aid="flip_flag", verb="set_switch")
+    res = await run(ActionRunner(), t, verb="set_switch")
+    assert res["action"] == "flip_flag" and res["outcome"] == "ok" and res["exit_code"] == 0
+    assert res["argv"][0] == PY and isinstance(res["duration_s"], float)
+
+
+async def test_a_clock_is_used_for_the_duration(tmp_path):
+    ticks = iter(range(0, 1000, 5))
+    res = await run(ActionRunner(clock=lambda: float(next(ticks))), make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")}))
+    assert res["duration_s"] % 5 == 0
+
+
+def test_steps_refuses_a_verb_the_runner_does_not_carry_or_that_is_not_the_actions(tmp_path):
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
+    with pytest.raises(ActionRefused):
+        ActionRunner().steps("restart", t, {})
+    with pytest.raises(ActionRefused):
+        ActionRunner().steps("set_switch", t, {})  # the action is a run_action
+
+
+def test_resolve_state_and_check(tmp_path, monkeypatch):
+    runner = ActionRunner()
+    t = make(tmp_path, {"argv": argv_for(tmp_path, "pass\n")})
+    assert runner.resolve(t) == "web" and runner.state(t) == {}
+    (c,) = runner.check(t)
+    assert c.ok
+    gone = make(tmp_path, {"argv": [str(tmp_path / "missing"), "x"]})
+    assert not runner.check(gone)[0].ok
+    notexec = tmp_path / "plain.txt"
+    notexec.write_text("x")
+    if os.name != "nt":  # on Windows every existing file passes os.access
+        assert not runner.check(make(tmp_path, {"argv": [str(notexec)]}))[0].ok
+    h = make(tmp_path, {"http": {"method": "POST", "url_env": "CHK_URL_ENV"}})
+    monkeypatch.delenv("CHK_URL_ENV", raising=False)
+    assert not runner.check(h)[0].ok and "CHK_URL_ENV" in runner.check(h)[0].detail
+    monkeypatch.setenv("CHK_URL_ENV", "https://h.example.com/x")
+    assert runner.check(h)[0].ok
+    assert runner.check(make(tmp_path, {"http": {"method": "GET", "url": "https://h.example.com/x"}}))[0].ok
+
+
+def test_runner_timeout_is_bounded():
+    for bad in (0, -1, 601):
+        with pytest.raises(ValueError):
+            ActionRunner(timeout_s=bad)
+    assert ActionRunner().timeout_s == 60.0
+
+
+async def test_a_cancelled_token_starts_nothing(tmp_path):
+    marker = tmp_path / "ran.txt"
+    t = make(tmp_path, {"argv": argv_for(tmp_path, f"open({str(marker)!r}, 'w').write('x')\n")})
+    token = CancelToken()
+    token.cancel()
+    (step,) = ActionRunner().steps("run_action", t, {})
+    with pytest.raises(Cancelled):
+        await step.fn(token)
+    assert not marker.exists()
+
+
+# ---- argv: kill and timeout end the whole group ---------------------------------------------------------------------
+async def test_kill_mid_run_ends_the_command_and_its_grandchild_within_3_seconds(tmp_path):
+    t, beat = tree_target(tmp_path)
+    runner = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
+    (step,) = ActionRunner().steps("run_action", t, {})
+    task = runner.start("job1", "act", {}, [step])
+    await wait_for(lambda: lines(beat) >= 3)
+    t0 = time.monotonic()
+    await runner.kill()
+    took = time.monotonic() - t0
+    assert task.done() and runner.results["job1"]["status"] == "cancelled"
+    assert took < 3.0, f"the step took {took:.2f} s to end"
+    await assert_flat(beat)
+
+
+async def test_a_kill_by_token_alone_also_ends_the_group(tmp_path):
+    t, beat = tree_target(tmp_path)
+    token = CancelToken()
+    (step,) = ActionRunner().steps("run_action", t, {})
+    task = asyncio.create_task(step.fn(token))
+    await wait_for(lambda: lines(beat) >= 3)
+    t0 = time.monotonic()
+    token.cancel()
+    with pytest.raises(Cancelled):
+        await task
+    assert time.monotonic() - t0 < 3.0
+    await assert_flat(beat)
+
+
+async def test_timeout_ends_the_group_and_fails_the_step(tmp_path):
+    t, beat = tree_target(tmp_path)
+    t0 = time.monotonic()
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(timeout_s=1.0), t)
+    took = time.monotonic() - t0
+    assert took < 1.0 + 3.0, f"{took:.2f} s"
+    assert "timed out after 1 s" in str(e.value) and e.value.result["outcome"] == "timeout"
+    await assert_flat(beat)
+
+
+async def test_a_command_that_exits_ok_but_leaves_a_member_behind_does_not_leave_it_running(tmp_path):
+    beat = tmp_path / "beat.txt"
+    child = script(tmp_path, "heartbeat.py", HEARTBEAT)
+    code = "import subprocess, sys\nsubprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]])\nprint('started')\n"
+    t = make(tmp_path, {"argv": argv_for(tmp_path, code, child, str(beat), name="leaver.py")})
+    res = await run(ActionRunner(), t)
+    assert res["outcome"] == "ok"
+    await assert_flat(beat)
+
+
+# ---- http ---------------------------------------------------------------------------------------------------------
+def client(handler, calls: list | None = None) -> httpx.AsyncClient:
+    def wrapped(req: httpx.Request) -> httpx.Response:
+        if calls is not None:
+            calls.append(req)
+        return handler(req)
+    return httpx.AsyncClient(transport=httpx.MockTransport(wrapped))
+
+
+async def test_http_2xx_is_ok_and_sends_one_json_request(tmp_path):
+    calls: list[httpx.Request] = []
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/hook?key=1", "body": {"flag": "{v}", "n": 1}},
+                        "params": {"v": {"enum": ["on", "off"]}}}, verb="set_switch")
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(204), calls)), t, {"v": "on"}, verb="set_switch")
+    assert len(calls) == 1
+    req = calls[0]
+    assert req.method == "POST" and req.headers["content-type"] == "application/json"
+    assert json.loads(req.content) == {"flag": "on", "n": 1}
+    assert res["outcome"] == "ok" and res["status"] == 204 and res["method"] == "POST"
+    assert res["host"] == "api.example.com" and "key=1" not in repr(res) and "hook" not in repr(res)
+    assert res["action"] == "act" and isinstance(res["duration_s"], float)
+
+
+async def test_http_without_a_body_sends_no_content_type(tmp_path):
+    calls: list[httpx.Request] = []
+    t = make(tmp_path, {"http": {"method": "GET", "url": "https://api.example.com/x"}})
+    await run(ActionRunner(http=client(lambda r: httpx.Response(200, text="fine"), calls)), t)
+    assert "content-type" not in calls[0].headers and calls[0].content == b""
+
+
+async def test_http_500_is_failed_with_the_status(tmp_path):
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}})
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=client(lambda r: httpx.Response(500, text="server says no"))), t)
+    assert "500" in str(e.value) and "server says no" not in str(e.value)
+    assert e.value.result["status"] == 500 and e.value.result["trust"] == "UNTRUSTED"
+    assert e.value.result["output"] == "server says no"
+
+
+async def test_http_redirect_is_not_followed_and_is_a_failure(tmp_path):
+    calls: list[httpx.Request] = []
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x"}})
+    handler = lambda r: httpx.Response(302, headers={"location": "https://elsewhere.example.com/y"})  # noqa: E731
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=client(handler, calls)), t)
+    assert len(calls) == 1 and e.value.result["status"] == 302
+
+
+async def test_http_is_not_retried_and_a_transport_error_is_a_failed_step(tmp_path):
+    calls: list[httpx.Request] = []
+
+    def boom(req):
+        raise httpx.ConnectError("refused SECRETQUERY")
+    t = make(tmp_path, {"http": {"method": "POST", "url": "https://api.example.com/x?q=SECRETQUERY"}})
+    with pytest.raises(ActionFailed) as e:
+        await run(ActionRunner(http=client(boom, calls)), t)
+    assert len(calls) == 1 and "SECRETQUERY" not in str(e.value) and "SECRETQUERY" not in repr(e.value.result)
+
+
+async def test_http_output_is_cut_and_tagged_untrusted(tmp_path):
+    t = make(tmp_path, {"http": {"method": "GET", "url": "https://api.example.com/x"}})
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(200, text="z" * 9000))), t)
+    assert len(res["output"]) == 4000 and res["truncated"] is True and res["trust"] == "UNTRUSTED"
+
+
+async def test_http_url_env_is_read_at_run_time_and_unset_refuses_without_echo(tmp_path, monkeypatch):
+    t = make(tmp_path, {"http": {"method": "POST", "url_env": "RUN_HOOK_ENV"}})
+    monkeypatch.delenv("RUN_HOOK_ENV", raising=False)
+    with pytest.raises(ActionRefused) as e:
+        ActionRunner().steps("run_action", t, {})
+    assert "RUN_HOOK_ENV" in str(e.value)
+    calls: list[httpx.Request] = []
+    monkeypatch.setenv("RUN_HOOK_ENV", "https://hooks.example.com/T0/SECRETPATH?x=1")
+    res = await run(ActionRunner(http=client(lambda r: httpx.Response(200), calls)), t)
+    assert str(calls[0].url) == "https://hooks.example.com/T0/SECRETPATH?x=1"
+    assert res["host"] == "hooks.example.com" and "SECRETPATH" not in repr(res)

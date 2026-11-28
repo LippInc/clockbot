@@ -1,0 +1,236 @@
+"""Carry out a declared action that the ops API has already allowed: `set_switch` and `run_action`.
+
+`ActionRunner.steps(verb, target, params)` is the driver interface of contract section 6, so the registry can
+treat the runner as the driver of these two verbs. A step runs one declared command or one declared HTTP call:
+
+* argv: no shell, no stdin, an environment built only from `env_allow` names, its own process group (Windows: job
+  object), a working folder at the root. On a kill, a timeout or members left behind, the group gets TERM, then
+  KILL after 2 s, and is reaped, so a grandchild stops with its parent. Nothing the command leaves behind in its
+  group survives the step.
+* http: one request, 10 s, no redirects, no retries.
+
+What the command or the server printed is kept (at most 4,000 characters) as `output` next to `trust: "UNTRUSTED"`.
+Code never parses it, never decides on it and never logs it without that tag.
+"""
+from __future__ import annotations
+
+import asyncio
+import os
+import threading
+import time
+from dataclasses import dataclass
+from typing import Callable
+from urllib.parse import urlsplit
+
+import httpx
+
+from clockbot.opsapi.jobs import CancelToken, Step, StepFailed
+from clockbot.profile.schema import Action
+
+from . import _group
+from .render import ActionRefused, render
+
+VERBS = ("set_switch", "run_action")
+DEFAULT_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ")
+OUTPUT_CHARS = 4000
+_READ_CAP = OUTPUT_CHARS * 4  # bytes kept from the pipe; more is read and dropped so the command never blocks on it
+HTTP_TIMEOUT_S = 10.0
+DEFAULT_TIMEOUT_S = 60.0
+TERM_GRACE_S = 2.0
+_POLL_S = 0.02
+
+
+@dataclass(frozen=True)
+class ActionTarget:
+    """What the registry hands the runner as the `target`: the action's id and its declaration."""
+    action_id: str
+    action: Action
+
+
+@dataclass(frozen=True)
+class Check:
+    name: str
+    ok: bool
+    detail: str
+
+
+class ActionFailed(StepFailed):
+    """The command or call ran and did not succeed. The message holds no output; `.result` is the full step
+    result (with the UNTRUSTED output)."""
+
+    def __init__(self, message: str, result: dict):
+        super().__init__(message)
+        self.result = result
+
+
+def _clip(raw: bytes, seen: int) -> tuple[str, bool]:
+    text = raw.decode("utf-8", errors="replace")
+    return text[:OUTPUT_CHARS], seen > len(raw) or len(text) > OUTPUT_CHARS
+
+
+class _Pump(threading.Thread):
+    """Reads the child's pipe to its end, keeping the first bytes only."""
+
+    def __init__(self, stream):
+        super().__init__(daemon=True)
+        self.stream, self.buf, self.seen = stream, bytearray(), 0
+
+    def run(self) -> None:
+        try:
+            while chunk := self.stream.read1(4096):
+                self.seen += len(chunk)
+                room = _READ_CAP - len(self.buf)
+                if room > 0:
+                    self.buf += chunk[:room]
+        except (OSError, ValueError):
+            pass
+
+
+class ActionRunner:
+    def __init__(self, env_allow: tuple[str, ...] = DEFAULT_ENV_ALLOW, clock: Callable[[], float] = time.monotonic,
+                 http: httpx.AsyncClient | None = None, timeout_s: float = DEFAULT_TIMEOUT_S):
+        if not 0 < timeout_s <= 600:
+            raise ValueError("timeout_s must be above 0 and at most 600")
+        self.env_allow = tuple(env_allow)
+        self.clock = clock
+        self.http = http
+        self.timeout_s = float(timeout_s)
+
+    # ---- the driver interface (contract section 6) ------------------------------------------------
+    def resolve(self, target: ActionTarget) -> str:
+        """The action's first target service (the service a request without a `service` param is about)."""
+        if not target.action.targets:
+            raise ActionRefused([f"action {target.action_id} has no target"])
+        return target.action.targets[0]
+
+    def state(self, target: ActionTarget | None = None) -> dict:
+        return {}
+
+    def check(self, target: ActionTarget) -> list[Check]:
+        """Read-only proof that the action can start: argv[0] exists and is executable, or the url_env variable
+        is set. Nothing is run and nothing is called."""
+        a = target.action
+        if a.argv is not None:
+            path = a.argv[0]
+            ok = os.path.isfile(path) and os.access(path, os.X_OK)
+            return [Check("argv0_executable", ok,
+                          f"{path} " + ("exists and is executable" if ok else "is missing or not executable"))]
+        if a.http is not None and a.http.url_env is not None:
+            ok = bool(os.environ.get(a.http.url_env))
+            return [Check("url_env_set", ok,
+                          f"environment variable {a.http.url_env} is " + ("set" if ok else "not set (or empty)"))]
+        if a.http is not None:
+            return [Check("url_fixed", True, "the url is written in the file; nothing to probe")]
+        return [Check("runnable", False, "the action has neither argv nor http")]
+
+    def steps(self, verb: str, target: ActionTarget, params: dict) -> list[Step]:
+        """One step that runs the action. Renders now (and so refuses now) rather than inside the job."""
+        if verb not in VERBS:
+            raise ActionRefused([f"the action runner carries out {' and '.join(VERBS)}, not {verb}"])
+        if target.action.verb != verb:
+            raise ActionRefused([f"action {target.action_id} is a {target.action.verb} action, not {verb}"])
+        rendered = render(target.action, params)
+        aid = target.action_id
+        if isinstance(rendered, list):
+            async def fn(token: CancelToken) -> dict:
+                return await self._run_argv(aid, rendered, token)
+        else:
+            method, url, body = rendered
+
+            async def fn(token: CancelToken) -> dict:
+                return await self._run_http(aid, method, url, body, token)
+        return [Step(f"run_{aid}", fn)]
+
+    # ---- argv -------------------------------------------------------------------------------------
+    def _env(self) -> dict[str, str]:
+        return {k: os.environ[k] for k in self.env_allow if k in os.environ}
+
+    async def _stop(self, group: _group.Group) -> None:
+        """TERM the group, give it 2 s to end, then KILL whatever is left, then reap the leader."""
+        group.terminate()
+        end = time.monotonic() + TERM_GRACE_S
+        while group.alive() and time.monotonic() < end:
+            await asyncio.sleep(_POLL_S)
+        group.kill()
+        end = time.monotonic() + 1.0
+        while group.proc.poll() is None and time.monotonic() < end:
+            await asyncio.sleep(_POLL_S)
+
+    async def _stop_shielded(self, group: _group.Group) -> None:
+        await asyncio.shield(asyncio.ensure_future(self._stop(group)))
+
+    async def _run_argv(self, aid: str, argv: list[str], token: CancelToken) -> dict:
+        token.check()
+        started = self.clock()
+        result = {"action": aid, "kind": "argv", "argv": list(argv)}
+        try:
+            group = _group.spawn(argv, self._env())
+        except OSError as exc:
+            result.update(outcome="failed", exit_code=None, duration_s=round(self.clock() - started, 3),
+                          output="", truncated=False, trust="UNTRUSTED")
+            raise ActionFailed(f"{aid}: could not start the command ({type(exc).__name__})", result) from None
+        pump = _Pump(group.proc.stdout)
+        pump.start()
+        timed_out = False
+        try:
+            deadline = started + self.timeout_s
+            while group.proc.poll() is None:
+                if self.clock() >= deadline:
+                    timed_out = True
+                    break
+                await token.sleep(_POLL_S)  # raises Cancelled the moment a kill sets the token
+            if timed_out or group.alive():  # timed out, or the command left members of its group behind
+                await self._stop_shielded(group)
+            end = time.monotonic() + 1.0
+            while pump.is_alive() and time.monotonic() < end:
+                await asyncio.sleep(_POLL_S)
+        except BaseException:  # a kill (Cancelled, CancelledError) or anything else: the group must not outlive us
+            await self._stop_shielded(group)
+            raise
+        finally:
+            group.close()
+        code = group.proc.returncode
+        output, truncated = _clip(bytes(pump.buf), pump.seen)
+        outcome = "timeout" if timed_out else ("ok" if code == 0 else "failed")
+        result.update(outcome=outcome, exit_code=code, duration_s=round(self.clock() - started, 3),
+                      output=output, truncated=truncated, trust="UNTRUSTED")
+        if outcome == "ok":
+            return result
+        why = f"timed out after {self.timeout_s:g} s" if timed_out else f"exit code {code}"
+        raise ActionFailed(f"{aid}: {why}", result)
+
+    # ---- http -------------------------------------------------------------------------------------
+    async def _run_http(self, aid: str, method: str, url: str, body: dict | None, token: CancelToken) -> dict:
+        token.check()
+        started = self.clock()
+        host = urlsplit(url).hostname or ""
+        result = {"action": aid, "kind": "http", "method": method, "host": host}
+
+        async def call(client: httpx.AsyncClient) -> tuple[int, bytes, int]:
+            kw = {} if body is None else {"json": body}
+            async with client.stream(method, url, timeout=HTTP_TIMEOUT_S, follow_redirects=False, **kw) as r:
+                raw, seen = bytearray(), 0
+                async for chunk in r.aiter_bytes():
+                    seen += len(chunk)
+                    if len(raw) < _READ_CAP:
+                        raw += chunk[:_READ_CAP - len(raw)]
+                return r.status_code, bytes(raw), seen
+
+        try:
+            async with asyncio.timeout(HTTP_TIMEOUT_S):
+                if self.http is not None:
+                    status, raw, seen = await call(self.http)
+                else:
+                    async with httpx.AsyncClient(trust_env=False) as client:
+                        status, raw, seen = await call(client)
+        except (httpx.HTTPError, TimeoutError, OSError) as exc:
+            result.update(outcome="failed", status=None, duration_s=round(self.clock() - started, 3),
+                          output="", truncated=False, trust="UNTRUSTED")
+            raise ActionFailed(f"{aid}: the {method} call to {host} failed ({type(exc).__name__})", result) from None
+        output, truncated = _clip(raw, seen)
+        ok = 200 <= status < 300
+        result.update(outcome="ok" if ok else "failed", status=status, duration_s=round(self.clock() - started, 3),
+                      output=output, truncated=truncated, trust="UNTRUSTED")
+        if ok:
+            return result
+        raise ActionFailed(f"{aid}: the {method} call to {host} answered {status}", result)
