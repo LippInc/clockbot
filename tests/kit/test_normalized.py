@@ -132,19 +132,79 @@ def _write(path, text=None):
     return path
 
 
+def _mount_fields(volume):
+    """The mount fields that matter, whatever Compose version printed them: Compose 2.40 adds
+    `bind.create_host_path: true` to each short-form bind, Compose 5 does not."""
+    return {
+        "type": volume["type"], "source": volume["source"], "target": volume["target"],
+        "read_only": volume.get("read_only"), "propagation": volume.get("bind", {}).get("propagation"),
+    }
+
+
+def _read_only_rslave(source, target):
+    return {"type": "bind", "source": source, "target": target, "read_only": True, "propagation": "rslave"}
+
+
+def _check_the_golden_as_compose_prints_it(found):
+    assert found["name"] == "clockbot-kit"
+    # obi too: it sits behind a profile, so the command names the profile and Compose resolves it
+    assert set(found["services"]) == SERVICES
+    assert [_mount_fields(v) for v in found["services"]["node-exporter"]["volumes"]] == [
+        _read_only_rslave("/", "/host"), _read_only_rslave("/data", "/host/data"),
+    ]
+
+
+def _as_compose_2_40_prints_it(config):
+    config = copy.deepcopy(config)
+    for service in config["services"].values():
+        for volume in service.get("volumes", []):
+            if volume["type"] == "bind":
+                volume["bind"]["create_host_path"] = True
+    return config
+
+
+def test_the_golden_assertions_hold_for_both_shapes_compose_prints_the_mounts():
+    # no docker needed: the same config as Compose 5 prints it and as Compose 2.40.3 prints it
+    shape_5 = {
+        "name": "clockbot-kit",
+        "services": {
+            "prometheus": {"volumes": [{"type": "volume", "source": "kit-tsdb", "target": "/prometheus", "volume": {}}]},
+            "obi": {},
+            "node-exporter": {"volumes": [
+                {"type": "bind", "source": "/", "target": "/host", "read_only": True, "bind": {"propagation": "rslave"}},
+                {"type": "bind", "source": "/data", "target": "/host/data", "read_only": True, "bind": {"propagation": "rslave"}},
+            ]},
+        },
+    }
+    _check_the_golden_as_compose_prints_it(shape_5)
+    shape_240 = _as_compose_2_40_prints_it(shape_5)
+    assert shape_240["services"]["node-exporter"]["volumes"][0]["bind"]["create_host_path"] is True
+    _check_the_golden_as_compose_prints_it(shape_240)
+    # known bad: a read-write mount, a wrong propagation, a missing kit disk each fail the same assertion
+    for mutate in (
+        lambda c: c["services"]["node-exporter"]["volumes"][1].update(read_only=False),
+        lambda c: c["services"]["node-exporter"]["volumes"][0]["bind"].update(propagation="shared"),
+        lambda c: c["services"]["node-exporter"]["volumes"].pop(),
+    ):
+        bad = copy.deepcopy(shape_240)
+        mutate(bad)
+        with pytest.raises(AssertionError):
+            _check_the_golden_as_compose_prints_it(bad)
+
+
 def test_normalized_reads_the_whole_golden_through_docker_compose_config(tmp_path):
     path = _write(tmp_path / "compose.yml")
     found, reason = verify.normalized_with_reason(path)
     if found is None:
         pytest.skip(f"normalized check not run: {reason}")
-    assert found["name"] == "clockbot-kit"
-    # obi too: it sits behind a profile, so the command names the profile and Compose resolves it
-    assert set(found["services"]) == SERVICES
-    assert found["services"]["node-exporter"]["volumes"] == [
-        {"type": "bind", "source": "/", "target": "/host", "read_only": True, "bind": {"propagation": "rslave"}},
-        {"type": "bind", "source": "/data", "target": "/host/data", "read_only": True, "bind": {"propagation": "rslave"}},
-    ]
+    _check_the_golden_as_compose_prints_it(found)
     assert verify.normalized(path) == found
+    # the owner's file and the regenerated one, run through this same Compose, read equal whatever its version
+    regenerated = _write(tmp_path / "regenerated" / "compose.yml")
+    expected, reason = verify.normalized_with_reason(regenerated, project_directory=tmp_path)
+    if expected is None:
+        pytest.skip(f"normalized check not run: {reason}")
+    assert verify.compose_config(found, expected).clean
 
 
 def test_the_regenerated_file_from_another_folder_reads_the_same(tmp_path):
