@@ -65,6 +65,10 @@ _clock: Callable[[], float] = time.time   # tests replace it
 # (`secretshape.secret_rule`) before they are served. The mask and the word split are the ones the drivers use for
 # their log tails, so a line masked there is unchanged here: masking twice gives what masking once gives.
 MASK = "[secret masked]"
+# Served text is cut to MASK_READ times its served length BEFORE masking, then masked, then cut to length: masking a
+# whole 5 MB line ran 3.2 s on the event loop (review LOW-6), and a secret that crosses the final cut is still whole
+# (or at least as long as the served line) when the rule reads it.
+MASK_READ = 2
 _WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
 _PEM_END = re.compile(r"-----END")
 
@@ -195,9 +199,9 @@ def value_dict(v: Any, name: str, trust: str = "TRUSTED") -> dict:
         if isinstance(val, (int, float)) and math.isfinite(val):
             out.update(value=_jsonable_number(val), state="ok")
         elif isinstance(val, str):
-            out.update(value=mask_text(val)[:TEXT_CHARS], state="ok")
+            out.update(value=mask_text(val[:MASK_READ * TEXT_CHARS])[:TEXT_CHARS], state="ok")
         elif isinstance(val, (list, tuple)) and all(isinstance(x, str) for x in val):
-            out.update(value=[x[:500] for x in mask_lines(list(val[:20]))], state="ok")
+            out.update(value=[x[:500] for x in mask_lines([x[:MASK_READ * 500] for x in val[:20]])], state="ok")
         else:
             why = "not a number or text"
     elif why is None:
@@ -470,8 +474,8 @@ def build_router(agent_key: Callable) -> APIRouter:
             lines = await _call(fn, svc, tail)
         except Exception as exc:
             raise HTTPException(503, f"logs_unavailable: {_error_word(exc)}")
-        lines = mask_lines([str(x) for x in (lines if isinstance(lines, (list, tuple)) else [])][-tail:])
-        lines = [x[:LOG_LINE_CHARS] for x in lines]
+        lines = [str(x) for x in (lines if isinstance(lines, (list, tuple)) else [])][-tail:]
+        lines = [x[:LOG_LINE_CHARS] for x in mask_lines([x[:MASK_READ * LOG_LINE_CHARS] for x in lines])]
         return {"service": service, "lines": lines}
 
     @router.get("/v1/probe/{service}", dependencies=keyed)

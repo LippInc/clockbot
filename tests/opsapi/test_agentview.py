@@ -611,6 +611,25 @@ AWS = "AKIA" + "ABCDEFGHIJKLMNOP"
 SECRETS = (SK, GH, AWS)
 
 
+async def test_masking_reads_a_bounded_line_not_the_whole_line(app_p, monkeypatch):
+    """Review LOW-6: a 5 MB line was masked whole on the event loop (3.2 s) before the 2000-character cut. Each line is
+    cut to twice the served length first, masked, then cut, so a secret that crosses the cut is still whole when it is
+    masked. Known-bads: mask before any cut (the recorded input is 5 MB long); cut to the served length before masking
+    (`MASK_READ = 1`: the first 10 characters of the key are served)."""
+    seen: list[int] = []
+    real = agentview.mask_secrets
+    monkeypatch.setattr(agentview, "mask_secrets", lambda line: (seen.append(len(line)), real(line))[1])
+    big = "x" * 5_000_000
+    raw_key = "Q7xLp2Vb9TzKm4Rw8NcYh3Jd6FgSa1Ue5WqZo0Xi"   # 40 characters: secret-shaped only when whole (no prefix)
+    crossing = "w " * 995 + raw_key + " tail"     # the key starts at 1990 and crosses the 2000 cut
+    d = by_id(app_p, FakeDriver({}, logs=[big, crossing], asynchronous=True))
+    async with client_for(make_app(app_p, p_readings(), d)) as c:
+        got = (await c.get("/v1/logs/victoriametrics?tail=5", headers=KEY)).json()["lines"]
+    assert max(seen) <= 2 * agentview.LOG_LINE_CHARS
+    assert all(len(x) <= agentview.LOG_LINE_CHARS for x in got)
+    assert raw_key[:10] not in got[1] and got[1].endswith("[secret masked]"[: 2000 - 1990])
+
+
 async def test_log_lines_come_back_with_secret_shaped_values_masked(app_p):
     """Known-bad: lines served as the driver gave them. A planted `sk-`, `ghp_` and `AKIA` value never comes back."""
     lines = ["starting up", f"key {SK}", f"aws {AWS}", f"Authorization: Bearer {GH}", "token=" + SK + " done"]
