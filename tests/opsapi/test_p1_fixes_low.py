@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from clockbot.opsapi.jobs import Step, StepFailed
+from clockbot.opsapi.jobs import Cancelled, Step, StepFailed
 from clockbot.opsapi.readings import Reader
 from tests.opsapi.test_opsapi import AGENT as L_AGENT, env, fire, op_body  # noqa: F401  (env is a fixture)
 from tests.opsapi.test_profile_ops import (AGENT, AwList, alert, build, entries, healthy, make_profile, run, states,
@@ -83,8 +83,9 @@ async def test_p3c_a_step_started_then_killed_is_logged_killed_not_never_run(rig
 
     async def after(token):
         return {}
-    rig.driver.steps = lambda verb, target, params: AwList([Step("first", _first), Step("boom", slow),
-                                                            Step("after", after)])
+    boom = Step("boom", slow)
+    boom.longest_wait_s = 0.1
+    rig.driver.steps = lambda verb, target, params: AwList([Step("first", _first), boom, Step("after", after)])
     r = await run(rig, "restart_web", wait_s=0)
     jid = r.json()["job_id"]
     await asyncio.wait_for(started.wait(), 2)
@@ -110,7 +111,8 @@ async def test_a_step_that_never_started_is_cancelled_not_killed(rig):
 
 # ---- a kill is confirmed only when the running step has stopped ------------------------------------------------
 class SlowStop(Step):
-    """A step that needs `stop_s` after a cancel before it is really gone (a process group being reaped)."""
+    """A step that needs `stop_s` after the token is cancelled before it is really gone (a process group being
+    reaped). It cannot be interrupted meanwhile: a task cancel does not hurry it."""
 
     def __init__(self, name, stop_s, longest_wait_s):
         self.stop_s = stop_s
@@ -118,12 +120,15 @@ class SlowStop(Step):
         super().__init__(name, self._go)
 
     async def _go(self, token):
-        try:
-            await asyncio.sleep(60)
-        except asyncio.CancelledError:
-            await asyncio.sleep(self.stop_s)
-            raise
-        return {}
+        while not token.cancelled:
+            await asyncio.sleep(0.02)
+        inner = asyncio.ensure_future(asyncio.sleep(self.stop_s))
+        while not inner.done():
+            try:
+                await asyncio.shield(inner)
+            except asyncio.CancelledError:
+                pass
+        raise Cancelled()
 
 
 async def _kill_slow(rig, stop_s, longest_wait_s):
@@ -149,7 +154,7 @@ async def test_a_step_that_takes_3_5_s_to_stop_does_not_read_killed_at_3_s(rig):
 
 async def test_a_step_that_outlasts_its_declared_wait_reads_kill_sent_not_confirmed(rig):
     cancelled, took, r = await _kill_slow(rig, stop_s=2.5, longest_wait_s=0.2)
-    assert 1.1 <= took < 2.0, f"the bound is longest_wait_s + 1 s, kill took {took:.2f} s"
+    assert 1.1 <= took < 2.0, f"longest_wait_s + 1 s, then a short slack for the task cancel; took {took:.2f} s"
     assert cancelled["result"] == "kill sent, not confirmed" and cancelled["confirmed"] is False
     done = [e for e in await entries(r) if e["kind"] == "kill_done"][-1]
     assert done["cancelled"]["result"] == "kill sent, not confirmed"

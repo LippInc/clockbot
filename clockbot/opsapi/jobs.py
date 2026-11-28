@@ -68,8 +68,9 @@ class Step:
 
 
 OUTPUT_CHARS = 4000      # the cap on any text of a step's result that the record keeps
-KILL_WAIT_DEFAULT_S = 2.0  # for a step that declares no longest_wait_s
-KILL_WAIT_SLACK_S = 1.0
+KILL_WAIT_DEFAULT_S = 0.0  # a step that declares no longest_wait_s is taken to stop at once
+KILL_WAIT_SLACK_S = 1.0    # the wait after the declared time, before the task itself is cancelled
+KILL_TASK_SLACK_S = 0.5    # how long a task cancel is given to end the step before the kill reads "not confirmed"
 KILLED_NOTE = "started, not finished; it may have taken effect"
 KILL_CONFIRMED, KILL_NOT_CONFIRMED = "killed", "kill sent, not confirmed"
 
@@ -116,20 +117,23 @@ class JobRunner:
                 if self.lockdown.locked:
                     raise Cancelled()
                 state["running_step"] = step
-                out = await step.fn(token)
+                out = _clip(await step.fn(token) or {})
                 state["running_step"] = None
-                state["steps"].append({"step": step.name, "ok": True, **(out or {})})
+                late = self._late(state)
+                state["steps"].append({**out, "step": step.name, "ok": True, **late})
                 state["pending"].remove(step.name)
-                self.log.append("step_done", job_id=job_id, op=op, step=step.name, detail=out or {})
+                self.log.append("step_done", job_id=job_id, op=op, step=step.name, detail=out, **late)
             state["status"] = "done"
-        except (Cancelled, asyncio.CancelledError):
+        except (Cancelled, asyncio.CancelledError) as exc:
             state["status"] = "cancelled"
             ran = state["running_step"]
             if ran is not None:  # it had started: a kill does not say it never ran
+                # The step's own words win (a driver says what may still happen); a task cancel has none.
+                note = _clip(str(exc)) if isinstance(exc, Cancelled) and str(exc) else KILLED_NOTE
                 killed.append(ran.name)
                 state["pending"].remove(ran.name)
-                state["steps"].append({"step": ran.name, "ok": False, "killed": True})
-                self.log.append("step_killed", job_id=job_id, op=op, step=ran.name, detail=KILLED_NOTE)
+                state["steps"].append({"step": ran.name, "ok": False, "killed": True, "note": note})
+                self.log.append("step_killed", job_id=job_id, op=op, step=ran.name, detail=note)
         except (StepFailed, SourceError, httpx.HTTPError, OSError) as exc:
             state["status"] = "failed"
             state["error"] = str(exc)
@@ -147,7 +151,8 @@ class JobRunner:
             state["running_step"] = None
             self.log.append("job_finished", job_id=job_id, op=op, params=params, status=state["status"],
                             cancelled_steps=list(state["pending"]) if state["status"] == "cancelled" else [],
-                            killed_steps=killed, error=state.get("error"))
+                            killed_steps=killed, error=state.get("error"),
+                            **({"killed_late": True} if state.get("killed_late") else {}))
             if self.current and self.current["job_id"] == job_id:
                 self.current = None
         return state
@@ -160,12 +165,24 @@ class JobRunner:
             return
         result = getattr(exc, "result", None)
         out = _clip(result) if isinstance(result, dict) else {}
-        state["steps"].append({**out, "step": ran.name, "ok": False})
-        self.log.append("step_failed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=out)
+        late = self._late(state)
+        state["steps"].append({**out, "step": ran.name, "ok": False, **late})
+        self.log.append("step_failed", job_id=state["job_id"], op=state["op"], step=ran.name, detail=out, **late)
+
+    @staticmethod
+    def _late(state: dict) -> dict:
+        """A step that ended after its kill had already answered "not confirmed" is recorded as it ended, plus
+        `killed_late` (on the step and on the job)."""
+        if state.get("kill_unconfirmed"):
+            state["killed_late"] = True
+            return {"killed_late": True}
+        return {}
 
     async def kill(self) -> dict | None:
-        """Cancel the running job and wait for its running step to stop, at most that step's `longest_wait_s`
-        plus a second. `result` says "killed" only when the job has stopped; otherwise "kill sent, not confirmed"."""
+        """Stop the running job (contract z18): cancel its token, wait for the running step to stop on its own, at
+        most its `longest_wait_s` plus a second, and only then cancel the task. `result` says "killed" only when
+        the job has stopped; otherwise "kill sent, not confirmed", and a step that finishes later is recorded as it
+        ended with `killed_late`."""
         cur = self.current
         if not cur:
             return None
@@ -176,9 +193,13 @@ class JobRunner:
         wait = getattr(ran, "longest_wait_s", None)
         bound = (KILL_WAIT_DEFAULT_S if wait is None else float(wait)) + KILL_WAIT_SLACK_S
         cur["token"].cancel()
-        cur["task"].cancel()
         await asyncio.wait([cur["task"]], timeout=bound)
+        if not cur["task"].done():
+            cur["task"].cancel()
+            await asyncio.wait([cur["task"]], timeout=KILL_TASK_SLACK_S)
         confirmed = cur["task"].done()
+        if not confirmed:
+            state["kill_unconfirmed"] = True
         return {"job_id": cur["job_id"], "op": state["op"], "cancelled_steps": cancelled, "killed_steps": killed,
                 "confirmed": confirmed, "result": KILL_CONFIRMED if confirmed else KILL_NOT_CONFIRMED}
 
