@@ -188,7 +188,7 @@ def _url_problem(url: str) -> str | None:
     try:
         # brackets are already stripped by urlsplit; Python 3.9+ reads an IPv6 zone
         # (`fe80::1%25eth0`) as a scope id that the network test ignores, so the address
-        # alone is judged (a plant that strips the zone first stays green: it is redundant)
+        # alone is judged (stripping the zone first changes nothing: it would be redundant)
         ip = ipaddress.ip_address(host)
     except ValueError:
         if "%" in host:
