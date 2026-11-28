@@ -1,0 +1,15 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    stateless: true
+    start_s: 600
+  worker:
+    platform: {kind: docker, project: notes, service: worker}
+impact:
+  - {reading: web.up, op: ">=", value: 1}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: {SlowResponses: {above_s: 7.99, for_s: 0}, DiskFillingSoon: {hours: 1, for_s: 600}, DiskFilling: {above: 0.5}}, disks: ["/var/log/notes"]}
