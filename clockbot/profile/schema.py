@@ -25,6 +25,10 @@ import yaml
 from pydantic_core import SchemaError, SchemaValidator, core_schema
 from pydantic_core import ValidationError as PydanticValidationError
 
+from ..secretshape import (  # the secret-shape rule has one home (standard library only); every name stays importable here
+    ECHO_RE, SLACK_HOOK, _CAMEL_WORD, _HEX_BLOB, _KEY_PREFIX, _MAX_RUN, _RUN, _SECRET_VALUES, _camel_name, _long_token,
+    _name_in_words, _name_word, _names_only, _pieces, echo, path_part, secret_rule)
+from .ownertext import owner_text_problem
 from .verbs import VERB_ORDER
 
 ID_RE = r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"          # service, action and source ids; no dot, so a reading splits cleanly
@@ -37,9 +41,12 @@ READING_ID_RE = r"^[A-Za-z][A-Za-z0-9_.-]{0,127}$"
 SERVICE_READINGS: tuple[str, ...] = (
     "up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at",
     "clockbot_restarts_1h",  # restarts Clockbot's own jobs made in the last hour: the ops API's own record, TRUSTED
+    # newest ReplicaSet of any kind, incl. a restartedAt-only one (k8s); the track's rollout hold-off reads it; never used
+    # by the rollback template. The platform's own record, TRUSTED like every built-in.
+    "rollout_at",
 )
 BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
-DISK_READING_RE = re.compile(r"disk\.(/\S*)\.used_ratio")  # use fullmatch; the path is absolute
+DISK_READING_RE = re.compile(r"disk\.((?:[A-Za-z]:[/\\]|/)\S*)\.used_ratio")  # use fullmatch; the path is absolute (`/..` or `C:/..`)
 
 TRUSTED = "TRUSTED"
 UNTRUSTED = "UNTRUSTED"
@@ -73,11 +80,13 @@ PROBE_WORDS: dict[str, str] = {
 PROBE_BUDGET_S = 8.0  # (z32) a declared probe reading, all its samples and gaps in the worst case, must fit one tick's probe budget
 
 # Names the code's own checks use: a `when` line's `name:` is only a label, and may not pass for one of these.
+# `already_in_place` is the new name of the `already:` check (G11); `flag_differs` stays reserved until the registry side has
+# dropped it and the sealed p2 test (lane/p2-tests, test_z14) that still lists it is updated.
 RESERVED_CHECK_NAMES: tuple[str, ...] = (
     "approved", "budget", "day_cap", "runbook_allows", "deploy_in_window", "deploy_still_active",
     "errors_on_new_version", "previous_version_healthy", "previous_release_available", "previous_release_warm",
     "healthy_before", "memory_high", "log_volume_full", "rotated_files_present", "dependency_failing",
-    "dependency_healthy_window", "flag_differs", "leak_recurred", "forbidden_call_refused",
+    "dependency_healthy_window", "already_in_place", "flag_differs", "leak_recurred", "forbidden_call_refused",
     "dependencies_healthy", "docker_target", "failing_now", "name_unique", "page_action", "platform_idle",
     "previous_live_long_enough", "previous_release_id", "room_to_scale", "target_resolves", "trigger",
 )
@@ -95,105 +104,6 @@ def range_message(name: str) -> str:
     if name == "ratio":
         return "`ratio` must be a number from 0 to 1 (0 itself is not allowed)"
     return f"`{name}` must be a whole number from {lo} to {hi}"
-
-
-# ---- secrets, and echoing a user's value -----------------------------------------------------------
-_SECRET_VALUES = [
-    (re.compile(r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
-    (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
-    (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
-    (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
-    (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
-    (re.compile(r"-----BEGIN"), "-----BEGIN"),
-]
-_RUN = re.compile(r"[A-Za-z0-9+_=-]{32,}")
-# A maximal run of standard base64 (with `/` and `+`), as an AWS secret key is; a run that starts with `/` is a path.
-_MAX_RUN = re.compile(r"(?<![/.A-Za-z0-9+_-])[A-Za-z0-9+][A-Za-z0-9+/]{31,}={0,2}")
-_KEY_PREFIX = re.compile(r"([A-Za-z][A-Za-z0-9_.-]{0,31})=(?!=|$)")
-_HEX_BLOB = re.compile(r"(?=.*[0-9])(?=.*[a-fA-F])[0-9a-fA-F]{4,}")
-SLACK_HOOK = "hooks.slack.com/services/"
-
-
-_CAMEL_WORD = re.compile(r"(?:[A-Z]?[a-z]+|[0-9]+)(?:[A-Z][a-z]+|[0-9]+)*")
-
-
-def _camel_name(part: str) -> bool:
-    """A name written in words: CamelCase or lower-case words and digits, joined by `-`, `_` or `.`. A base64 run
-    is not: it breaks the pattern (two capitals in a row, a digit between letters)."""
-    return bool(part) and all(w and _CAMEL_WORD.fullmatch(w) for w in re.split(r"[-_.]", part))
-
-
-def _names_only(run: str) -> bool:
-    """A run of `/`- or `=`-joined names (a cloud resource path, a key=value of words): no `+`, every part a name."""
-    return "+" not in run and all(_camel_name(p) for p in re.split(r"[/=]", run.strip("=")))
-
-
-def _name_word(w: str) -> bool:
-    """A single-case word (or digits) of under 20 characters that is not a hex blob."""
-    return 0 < len(w) < 20 and (w.islower() or w.isupper() or w.isdigit()) and not _HEX_BLOB.fullmatch(w)
-
-
-def _pieces(value: str):
-    """The parts of a value to look at for a long token: a URL's path and query pieces, with a `key=` prefix taken off
-    (a padding `=` inside a base64 run is not a key)."""
-    for piece in re.split(r"[/?&]", value):
-        m = _KEY_PREFIX.match(piece)
-        if m and not (len(m.group(1)) >= 16 and re.search(r"[0-9]", m.group(1))):
-            piece = piece[m.end():]
-        yield piece
-
-
-def _long_token(value: str) -> bool:
-    """A run of 32 or more base64/hex characters anywhere in the value, except a name: 2 or more `_`/`-` joined
-    words that are each a short single-case word."""
-    for m in _MAX_RUN.finditer(value):
-        if (re.search(r"[A-Z]", m.group()) and re.search(r"[a-z]", m.group()) and re.search(r"[0-9]", m.group())
-                and not _names_only(m.group())):
-            return True
-    for piece in _pieces(value):
-        for m in _RUN.finditer(piece):
-            run = m.group()
-            body = run.strip("=")
-            if len(run) < 32:
-                continue
-            if re.fullmatch(r"[0-9a-fA-F]{32,}", body):
-                return True
-            if not (re.search(r"[0-9]", body) and re.search(r"[A-Za-z]", body)):
-                continue
-            if "=" in body and _names_only(body):
-                continue
-            words = re.split(r"[_-]", body)
-            if len(words) > 1 and all(_name_word(w) for w in words):
-                continue
-            return True
-    return False
-
-
-def path_part(part: object) -> str:
-    """A key or index as a reason may show it: as is when id-shaped and not secret-shaped, else `<key>`."""
-    t = str(part)
-    return t if ECHO_RE.fullmatch(t) and secret_rule(t) is None else "<key>"
-ECHO_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
-
-
-def secret_rule(value: str) -> str | None:
-    """Why a value looks like a secret (contract section 8), or None."""
-    for rx, label in _SECRET_VALUES:
-        if rx.search(value):
-            return f"it starts like a `{label}` credential"
-    if SLACK_HOOK in value:
-        return "it is a Slack webhook URL, whose path is the secret"
-    if _long_token(value):
-        return "it holds 32 or more characters of base64 or hex"
-    return None
-
-
-def echo(value: object) -> str:
-    """A user's value as a reason may show it: in backticks when it is id-shaped and not secret-shaped, else
-    the words `this value`."""
-    if isinstance(value, str) and ECHO_RE.fullmatch(value) and secret_rule(value) is None:
-        return f"`{value}`"
-    return "this value"
 
 
 @dataclass(frozen=True)
@@ -361,6 +271,19 @@ class App(BaseModel):
     description: str = Field("", max_length=300)  # owner-written, shown to the model
     hold_s: int = Field(30, **_ge_le("hold_s"))
 
+    @field_validator("description")
+    @classmethod
+    def _description(cls, v):
+        return _owner_text(v, "description")
+
+
+def _owner_text(v: str, what: str) -> str:
+    """Owner text a prompt will show the model (G16): one line, no mark of untrusted text, nothing that reads like an order."""
+    problem = owner_text_problem(v)
+    if problem:
+        raise ValueError(f"`{what}` is text a model reads, and {problem}")
+    return v
+
 
 def rule_words(v):
     """YAML 1.1 reads a bare on/off as a boolean: a rule's `on` or `off` is turned back into the word."""
@@ -382,6 +305,7 @@ class Service(BaseModel):
     rollback_safe: bool = False
     logs: str | None = None
     start_s: int = Field(120, **_ge_le("start_s"))  # seconds a start may take before the service counts as down
+    aka: Seq[str] = Field(default=(), max_length=8)  # other names people use for this service (intake claim matching only)
     rules: Any = Field(default_factory=dict)  # rule name -> off | on | {settings}; the service-level rules (load.py checks them)
 
     @field_validator("rules", mode="before")
@@ -394,6 +318,16 @@ class Service(BaseModel):
     def _rules_map(cls, v):
         if not isinstance(v, dict):
             raise ValueError("`rules` must be a map of rule name to off, on or settings")
+        return v
+
+    @field_validator("aka")
+    @classmethod
+    def _aka(cls, v):
+        for i, word in enumerate(v):
+            if not re.fullmatch(r"[A-Za-z0-9 -]{2,40}", word):
+                raise ValueError(f"`aka` entry {i + 1} must be 2 to 40 characters of letters, digits, space and `-` "
+                                 "(at most 8 entries)")
+            _owner_text(word, "aka")
         return v
 
     @field_validator("health")
@@ -466,6 +400,13 @@ class Reading(BaseModel):
     gap_s: float = Field(1.0, ge=0.1, le=5, allow_inf_nan=False)  # probe only: seconds between samples
     fail_min: int = Field(1, ge=1)  # probe only: failed samples (of `samples`) that make the reading 0
     timeout_s: float = Field(3.0, ge=0.2, le=10, allow_inf_nan=False)  # probe only: seconds per sample
+    label: str | None = Field(None, min_length=1, max_length=60)  # owner text a person (and the model) reads
+    unit: Literal["ratio", "seconds", "count", "bytes", "flag"] | None = None  # load.py fills the default from the id suffix
+
+    @field_validator("label")
+    @classmethod
+    def _label_text(cls, v):
+        return v if v is None else _owner_text(v, "label")
 
     @field_validator("fail_min")
     @classmethod
@@ -874,6 +815,9 @@ class Param(BaseModel):
         return self
 
 
+CAUSES = ("bad_deploy", "disk_fill", "memory_leak", "dependency_down", "dependency_slow", "service_down", "overload", "unknown")
+
+
 class Alias(BaseModel):
     """The sandbox's own bridge: another op name (and fixed params) this switch answers to. Only legal in a sandbox/ file."""
     model_config = _CFG
@@ -907,6 +851,19 @@ class Action(BaseModel):
     timeout_s: int = Field(60, **_ge_le("timeout_s"))  # the action runner's limit for a set_switch or run_action
     params: dict[Id, Param] = Field(default_factory=dict)
     params_one_of: Seq[dict[str, str]] = Field(default=())  # () = any combination of the declared params
+    description: str = Field("", max_length=200)  # owner text the model reads; stored, never parsed
+    cause: Literal[CAUSES] | None = None  # a report label only; the default by verb is the agent's, not the loader's
+    degrades: bool = False  # the app runs reduced while this switch is on (set_switch and run_action only)
+
+    @field_validator("description")
+    @classmethod
+    def _description(cls, v):
+        return _owner_text(v, "description")
+
+    @property
+    def offered(self) -> bool:
+        """False when a declared param is a `regex`: its value has no source the agent may use (contract 6c)."""
+        return not any(p.regex is not None for p in self.params.values())
 
     @field_validator("budget", mode="before")
     @classmethod
@@ -1031,6 +988,9 @@ def norm_disk_path(p: str) -> str:
     no `.` segment. `/var/log/`, `/var//log` and `/var/./log` are one disk, so they are one reading."""
     if p.startswith("/"):  # a POSIX path: repeated slashes and `.` segments collapse too
         return "/" + "/".join(part for part in p.split("/") if part not in ("", "."))
+    drive = re.match(r"[A-Za-z]:[/\\]", p)
+    if drive:  # a drive-letter path is written with `/` (`C:\x` is `C:/x`), collapsed the same way; the root `C:/` is kept
+        return drive.group()[:2] + "/" + "/".join(part for part in re.split(r"[/\\]", p[2:]) if part not in ("", "."))
     stripped = p.rstrip("/")
     if not stripped:
         return "/"
@@ -1266,6 +1226,41 @@ for _dumper in (yaml.SafeDumper, yaml.Dumper, getattr(yaml, "CSafeDumper", None)
     _dumper.add_representer(FrozenList, _represent_frozen)
 
 
+OFFERED_KEY_CAP = 200  # the most keys (an action, or an action and one of its targets) a file may offer the agent
+
+
+def default_unit(reading_id: str) -> str:
+    """The unit a declared reading has when it names none: `_ratio` is a ratio, `_s` is seconds, anything else a count."""
+    if reading_id.endswith("_ratio"):
+        return "ratio"
+    if reading_id.endswith("_s"):
+        return "seconds"
+    return "count"
+
+
+def offered_keys_of(actions: dict[str, Action], runbooks: dict[str, list[str]], runbook_fallback: str = "generated") -> list[str]:
+    """The keys the agent may name to fix something, in file order: `<action id>` for an action with one target (or none),
+    `<action id>:<target>` for each target of an action with two or more. An action is offered when an alert's runbook lists
+    it, or (with `runbook_fallback: generated`) when a generated runbook can hold it (it has a target and a verb in
+    VERB_ORDER); a `page` action and an action with a `regex` param (G12) are never offered."""
+    listed = {a for ids in runbooks.values() for a in ids}
+    out: list[str] = []
+    for aid, a in actions.items():
+        if a.verb == "page" or not a.offered:
+            continue
+        generated = runbook_fallback == "generated" and bool(a.targets) and a.verb in VERB_ORDER
+        if aid not in listed and not generated:
+            continue
+        targets = list(dict.fromkeys(a.targets))
+        out.extend(f"{aid}:{t}" for t in targets) if len(targets) >= 2 else out.append(aid)
+    return out
+
+
+def offered_keys(profile: "Profile") -> list[str]:
+    """`offered_keys_of` for a loaded profile: the one place the agent side counts the keys it will offer."""
+    return offered_keys_of(profile.actions, profile.runbooks, profile.runbook_fallback)
+
+
 class Profile(BaseModel):
     """A loaded, cross-checked setup file. The profile is read-only: its list fields are tuples (the runbook lists
     are read-only lists), and callers never change its dicts (`services`, `actions`, `readings`, `runbooks`) or
@@ -1283,7 +1278,12 @@ class Profile(BaseModel):
     prometheus: Prometheus | None = None
     runbook_fallback: Literal["generated", "none"] = "generated"  # an alert with no runbook of its own: generated, or nothing
     runbook_phases: dict[str, tuple[str, ...]] = Field(default_factory=dict)  # per runbook: any | firing | resolved, entry by entry
+    recovery: dict[str, Seq[Condition]] = Field(default_factory=dict)  # alert name -> readings that must hold before it counts as recovered
     sha256: str
+
+    def offered_keys(self) -> list[str]:
+        """The keys the agent may offer, in file order (see `offered_keys_of`)."""
+        return offered_keys(self)
 
     def mode_table(self) -> dict[str, str]:
         """Action id -> watch | ask | auto."""
