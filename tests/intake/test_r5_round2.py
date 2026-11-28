@@ -344,10 +344,10 @@ def test_known_bad_a_redact_made_slow_on_purpose_fails_the_speed_bound(monkeypat
     from clockbot.intake import textchecks as ts
     real_redact = ts.redact
 
-    def slow(text):  # the fault: redaction costing 160 loop rounds a character, far too slow to read inside the limit
-        total = 0
-        for i in range(len(text) * 160):
-            total += i * i
+    def slow(text):  # the fault: redaction too slow to read inside the limit, as a CPU deadline so any machine feels it
+        end = time.process_time() + READ_TIMEOUT_S * 0.2 + 0.5
+        while time.process_time() < end:
+            pass
         return real_redact(text)
     monkeypatch.setattr(ts, "redact", slow)
     with pytest.raises(AssertionError, match="s of CPU") as caught:

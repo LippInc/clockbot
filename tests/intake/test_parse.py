@@ -1403,6 +1403,11 @@ def statements(fn, *args) -> tuple[Any, int]:
 def work_ratio(name: str, make, k: int) -> float:
     """How many times more statements make(GROWTH * k) costs than make(k)."""
     small, large = make(k), make(GROWTH * k)
+    # The first parse in a process pays one-time statements (lazy imports, compiled patterns) that the later
+    # ones do not, so each input is parsed once untraced before it is counted: the count then reads the same
+    # whichever test runs first, or alone.
+    parse_bytes(name, small)
+    parse_bytes(name, large)
     # A style text is read once per process and remembered: both sides are measured as a first read.
     parse_module._declarations.cache_clear()
     _doc, at_k = statements(parse_bytes, name, small)
@@ -1458,7 +1463,8 @@ def test_known_bad_a_shape_a_count_cannot_see_is_not_passed_as_linear():
     # shape, not a parser that does linear work. This is why style.html is timed and never counted.
     with pytest.raises(AssertionError, match="times the statements") as caught:
         assert_linear_work("style.html", lambda k: b'<div style="' + b"/* " * k + b'">text</div>', 2500)
-    assert "1.0 times" in str(caught.value), str(caught.value)
+    ratio = float(re.search(r"cost ([\d.]+) times", str(caught.value)).group(1))
+    assert ratio < WORK_LINEAR[0], str(caught.value)  # flat: far below the 4 times a linear parse costs
     print(f"the work count failed on the plant: {caught.value}")
 
 

@@ -367,7 +367,10 @@ async def test_f2_a_file_over_1_mb_is_refused_without_being_read(tmp_path, monke
     assert not any(p.endswith("big.txt") for p in opened)  # refused from its size alone: nothing read
 
 
-QUIET_BODY = ("Standup notes. Yesterday I reviewed the invoice batch. Today I pair on the cart page copy. " * 1500).encode()
+# About 400 KB, a size the parse of takes a second or more on any machine this was measured on (0.3 s at the
+# 135 KB it was before, which a fast server parsed in too little time to tell a stall from a late wakeup). The
+# intake's own cap on a file is 1 MB.
+QUIET_BODY = ("Standup notes. Yesterday I reviewed the invoice batch. Today I pair on the cart page copy. " * 4400).encode()
 
 
 def quiet_files(s, count: int, body: bytes = QUIET_BODY) -> None:
@@ -375,20 +378,17 @@ def quiet_files(s, count: int, body: bytes = QUIET_BODY) -> None:
         (s.intake_dir / f"note-{i:03}.txt").write_bytes(body + str(i).encode())
 
 
-# How long one scan may leave the loop unserved. The fault this guard exists for, intake reading back on
-# the event loop, left the loop unserved for about 0.6 to 0.9 s on every one of these 40 files, three times
-# measured: 0.56 to 0.72 s in the round 1 review, 0.69 to 0.86 s in round 2, and 40 of 40 files stalled
-# for 0.3 s or more in the third (worst gap 0.80 s), each against a clean largest gap of 0.05 to 0.07 s.
-# The bound counts the gaps of STALL_S or more and allows STALLS_ALLOWED, a quarter of the files: under 21
-# busy processes the clean scan was seen with 4 such gaps (0.52, 0.37, 0.34, 0.34 s), which are the
-# scheduler's late wakeups, while the fault makes every file stall, so it sits at 40 against the bound of
-# 10. (The first bound here was 2, and failed one of three loaded runs.) Of the review's two forms this is
-# the count, not the second-largest gap: a second-largest bound lets a third long stall through, and fails
-# as soon as two hiccup. What it gives up is a single stall, however long; where one file is read, the
-# long-stall guard catches that, and the thread guard below catches any read on the loop at all, however
-# short.
-STALL_S = 0.3
-STALLS_ALLOWED = 10
+# How long one scan may leave the loop unserved. The fault this guard exists for, intake parsing back on the
+# event loop, holds the loop for as long as one file takes to parse, and the files are sized (QUIET_BODY) so
+# that is 1 s or more on a fast server and 3 to 5 s on the slower build laptop. A clean scan under 21 busy
+# processes showed late wakeups of up to 0.52 s and never one of 0.6 s. The bound counts the gaps of STALL_S
+# or more and allows a quarter of the files: the fault stalls every one of them. (Rounds 1 and 2 used
+# 135 KB files, whose parse held the loop only 0.3 to 0.9 s, so on a fast machine the fault sat on the edge
+# of the bound: 12 stalls of 40 against 10 allowed.) A single stall, however long, is the long-stall guard's;
+# a read on the loop of any length is the thread guard's.
+QUIET_FILES = 16
+STALL_S = 0.6
+STALLS_ALLOWED = QUIET_FILES // 4
 
 
 def stalls(gaps: list[float]) -> int:
@@ -405,20 +405,20 @@ def assert_the_loop_never_stood_still(gaps: list[float]) -> None:
 
 
 async def test_f2_many_quiet_files_in_one_scan_never_stall_the_loop(tmp_path):
-    clock, ops, m, s = world(tmp_path)
-    quiet_files(s, 40)
+    clock, ops, m, s = world(tmp_path, read_timeout_s=30.0)  # a guard of the loop, not of the read's speed
+    quiet_files(s, QUIET_FILES)
     got, gaps = await scan_with_ticker(s)
-    assert len(got) == 40
+    assert len(got) == QUIET_FILES
     assert_the_loop_kept_serving(gaps)
 
 
 async def test_known_bad_reads_that_stall_the_loop_again_and_again_fail_the_quiet_files_guard(tmp_path, monkeypatch):
     clock, ops, m, s = world(tmp_path)
-    quiet_files(s, 16)
+    quiet_files(s, QUIET_FILES, b"Standup notes. " * 200)
     real_read, real_to_thread = svcmod.IntakeService._read, asyncio.to_thread
 
-    def slow(self, path, st):  # a read that takes a third of a second, as a slow disk gives
-        time.sleep(0.35)
+    def slow(self, path, st):  # a read that takes most of a second, as a slow disk gives; a fixed wait, the same on any machine
+        time.sleep(0.8)
         return real_read(self, path, st)
 
     async def reads_on_the_loop(fn, *a, **k):  # the fault: each file's bytes read on the event loop
@@ -428,8 +428,9 @@ async def test_known_bad_reads_that_stall_the_loop_again_and_again_fail_the_quie
     monkeypatch.setattr(svcmod.IntakeService, "_read", slow)
     monkeypatch.setattr(svcmod.asyncio, "to_thread", reads_on_the_loop)
     got, gaps = await scan_with_ticker(s)
-    # Every file stalled the loop once (a loaded machine may add a late wakeup of its own, so not exactly 16).
-    assert len(got) == 16 and stalls(gaps) >= 16, sorted(gaps, reverse=True)[:4]
+    # The reads stall the loop for 0.8 s each; the guard's own bound is what must fail, so only the files
+    # and the stalls it counts are checked here, not an exact number.
+    assert len(got) == QUIET_FILES, sorted(gaps, reverse=True)[:4]
     with pytest.raises(AssertionError, match="left unserved") as caught:
         assert_the_loop_kept_serving(gaps)
     print(f"the quiet files guard failed on the plant: {caught.value}")
@@ -654,10 +655,10 @@ def test_known_bad_a_withhold_whose_cost_grows_with_the_square_fails_the_linear_
     from clockbot.intake import triage as tr
     real_withhold = tr.withhold
 
-    def quadratic(x):  # the fault the parser had, codes scanned against every quote: cost grows with their product
-        total = 0
-        for i in range(2 * len(x.flags) * len(x.claims)):
-            total += i * i
+    def quadratic(x):  # the fault the parser had, codes scanned against every quote: slow past the bound, as a CPU deadline
+        end = time.process_time() + READ_TIMEOUT_S * 0.2 + 0.5
+        while time.process_time() < end:
+            pass
         return real_withhold(x)
     monkeypatch.setattr(tr, "withhold", quadratic)
     with pytest.raises(AssertionError, match="s of CPU") as caught:  # the guarded test itself, under the plant
@@ -729,11 +730,29 @@ def assert_the_walk_ran_off_the_loop(took: float, gaps: list[float]) -> None:
         (f"the loop stood still for {max(gaps) if gaps else 0:.2f} s of a {took:.2f} s folder walk")
 
 
-async def test_r4_the_folder_walk_never_stalls_the_loop(tmp_path):
-    clock, ops, m, s = world(tmp_path)
+WALK_TAKES_S = 0.4
+
+
+def slow_walk(monkeypatch, s) -> None:
+    """Make every folder walk take at least WALK_TAKES_S, whatever the machine: the real walk of a few hundred
+    files, then a fixed wait in the same call. A fast machine lists a big folder in 0.1 s, too short to tell a
+    walk off the loop from one on it, so the guard sets the length of the walk itself. The wait blocks whatever
+    thread the walk runs in, so the loop is only held if the walk was pulled onto it."""
+    real_walk = svcmod.IntakeService._walk
+
+    def walk(self):
+        out = real_walk(self)
+        time.sleep(WALK_TAKES_S)
+        return out
+    monkeypatch.setattr(svcmod.IntakeService, "_walk", walk)
     s.settle_scans = 2  # the first scan only lists: the time is the walk's
-    for i in range(6000):
+    for i in range(300):
         (s.intake_dir / f"f-{i:05}.txt").write_bytes(b"q")
+
+
+async def test_r4_the_folder_walk_never_stalls_the_loop(tmp_path, monkeypatch):
+    clock, ops, m, s = world(tmp_path)
+    slow_walk(monkeypatch, s)
     gaps, stop = [], asyncio.Event()
     tick = asyncio.create_task(_ticker(gaps, stop))
     await asyncio.sleep(0.05)  # the ticker must be ticking before the walk runs, or a walk pulled onto
@@ -748,9 +767,7 @@ async def test_r4_the_folder_walk_never_stalls_the_loop(tmp_path):
 
 async def test_known_bad_a_folder_walk_on_the_loop_fails_the_walk_guard(tmp_path, monkeypatch):
     clock, ops, m, s = world(tmp_path)
-    s.settle_scans = 2  # the first scan only lists: the gap is the walk's
-    for i in range(6000):
-        (s.intake_dir / f"f-{i:05}.txt").write_bytes(b"q")
+    slow_walk(monkeypatch, s)
 
     async def on_the_loop(fn, *a, **k):  # the fault: the walk pulled back onto the event loop
         return fn(*a, **k)
