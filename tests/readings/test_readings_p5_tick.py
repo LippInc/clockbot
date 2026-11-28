@@ -1682,3 +1682,114 @@ def test_a_starved_tick_keeps_its_grid_stamp(tmp_path):
         return stamps
 
     assert vrun(main) == [0.0, 10.0, 20.0, 30.0, 40.0]  # the tick due at 20 started at 21.5
+
+
+# ---- round 4: the ring's extra second, the pools per kind, the late coroutine on cancel ------------
+
+def test_the_rings_late_arrival_tolerance_includes_the_re_anchor_second(tmp_path):
+    # A tick's samples are stamped with its start and stored when its poll ends (here 8.8 s on). A
+    # read-through taken by a wall clock up to REANCHOR_S ahead of the grid is stamped up to
+    # `deadline_s + REANCHOR_S` after them. At 9.5 s that is past the deadline and inside the extra
+    # second: the late tick sample goes into its slot. With only `deadline_s` of tolerance the ring
+    # reads it as a step back and wipes the series, including the read-through's own sample.
+    extra = chr(10) + "readings:" + chr(10) + "  edge.probe:" + chr(10) + '    probe: "http://edge:9000/ready"' + chr(10)
+    profile = profile_of(tmp_path, yaml_of({"web": THREE["web"]}, extra))
+    profile.readings["edge.probe"] = SimpleNamespace(
+        kind="probe", probe="http://edge:9000/ready", samples=5, fail_min=1, gap_s=2.2,
+        timeout_s=3.0)  # 5 samples 2.2 s apart: a poll of 8.8 s when the target is healthy
+    flag = {"fail": False}
+
+    def handler(request):
+        if request.url.host == "edge" and flag["fail"]:
+            return httpx.Response(500)
+        return httpx.Response(200)
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        await src.tick(BASE_T - 10.0)  # the series so far (its poll takes 8.8 s)
+        ticking = asyncio.ensure_future(src.tick(BASE_T))
+        await asyncio.sleep(8.5)
+        flag["fail"] = True  # now a sample settles at once: the read-through is quick
+        await src.refresh(["edge.probe"], BASE_T + 9.5)  # stamped 9.5 s after the tick
+        await ticking
+        return src
+
+    src = vrun(main)
+    ats = [at for at, _ in src.rings.ring("edge.probe")._samples]
+    assert ats == [BASE_T - 10.0, BASE_T, BASE_T + 9.5], ats
+    assert [at for at, _ in src.rings.ring("edge.probe").tick_samples()] == [BASE_T - 10.0, BASE_T]
+
+
+class _PoolNames:
+    """Records the name of the thread each blocking call ran on."""
+
+    def __init__(self):
+        self.seen = {}
+
+
+async def test_each_blocking_call_runs_on_the_pool_of_its_own_kind(tmp_path, monkeypatch):
+    # State, disk and log have a pool each, so dead drivers cannot starve the disk and log
+    # readings (nor the other way round). Known-bad: a log read sent to the disk pool.
+    from clockbot.readings import logs as logs_mod
+    names = _PoolNames()
+    DU = namedtuple("DU", ["total", "used", "free"])
+
+    def stat(path):
+        names.seen["disk"] = threading.current_thread().name
+        return DU(10.0, 4.0, 6.0)
+
+    def lines(self, service, since):
+        names.seen["log"] = threading.current_thread().name
+        return ["ERROR a"]
+
+    class SyncDriver:
+        def state(self, service):
+            names.seen["state"] = threading.current_thread().name
+            return dict(STATE)
+
+    monkeypatch.setattr(shutil, "disk_usage", stat)
+    monkeypatch.setattr(logs_mod.FileLogTail, "lines", lines)
+    log_path = tmp_path / "web.log"
+    log_path.write_text("", encoding="utf-8")
+    nl = chr(10)
+    extra = (nl + "impact:" + nl + '  - reading: "disk./data.used_ratio"' + nl + '    op: ">"' + nl
+             + "    value: 0.9" + nl + "    for_s: 0" + nl + LOG_TEXT)
+    text = yaml_of({"web": THREE["web"]}, extra).replace(
+        f'    health: "{THREE["web"]}"' + nl, f'    health: "{THREE["web"]}"' + nl
+        + f'    logs: "file:{log_path.as_posix()}"' + nl)
+    profile = profile_of(tmp_path, text)
+    src = ReadingsSource(profile, {"docker": SyncDriver()}, http_of(ok_handler), clock=lambda: BASE_T)
+    await src.tick(BASE_T)
+    assert names.seen["state"].startswith("readings-state"), names.seen
+    assert names.seen["disk"].startswith("readings-disk"), names.seen
+    assert names.seen["log"].startswith("readings-log"), names.seen
+
+
+async def test_a_late_coroutine_is_closed_when_the_waiting_call_is_cancelled(recwarn):
+    # A sync `state()` that answers with a coroutine after nobody waits for it any more: closed,
+    # not dropped (a dropped one warns "coroutine ... was never awaited" and is garbage). The
+    # timeout path closes it; so must a cancel (the tick's deadline cancels sources).
+    import inspect
+    from clockbot.readings import runtime as runtime_mod
+    release = threading.Event()
+    box = {}
+
+    async def late():
+        return 1
+
+    def fn():
+        release.wait(20.0)
+        box["coro"] = late()
+        return box["coro"]
+
+    task = asyncio.ensure_future(runtime_mod.run_sync(("state", id(box), "cancel"), fn, timeout_s=30.0))
+    await asyncio.sleep(0.1)  # the call is running on its thread
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    release.set()
+    for _ in range(100):  # the thread answers, the done-callback runs
+        if "coro" in box and inspect.getcoroutinestate(box["coro"]) == inspect.CORO_CLOSED:
+            break
+        await asyncio.sleep(0.02)
+    assert inspect.getcoroutinestate(box["coro"]) == inspect.CORO_CLOSED
