@@ -108,9 +108,9 @@ async def test_f6_a_claim_never_attaches_to_a_closed_incident(tmp_path):
 def page_times(clock, ops):
     sent, orig = [], ops.page
 
-    async def page(*a, **k):
+    async def page(*a, source="incident", **k):  # a wrapper must name the source, or intake pages are refused
         sent.append(clock())
-        return await orig(*a, **k)
+        return await orig(*a, source=source, **k)
     ops.page = page
     return sent
 
