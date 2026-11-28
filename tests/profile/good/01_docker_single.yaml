@@ -1,0 +1,12 @@
+# One service in Docker, one restart action, in watch.
+version: 1
+app: {name: notes, description: "A small notes app with one web service.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", stateless: true, logs: docker}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+  - {reading: web.latency_s, op: "<", value: 1.5}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}

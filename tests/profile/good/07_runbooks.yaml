@@ -1,0 +1,25 @@
+# An alert own runbook (listed order) next to generated runbooks (code verb order).
+version: 1
+app: {name: platformapp, description: "web on Docker, api on Kubernetes, db with no actions.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: plat, service: web}, health: "http://web:8000/healthz", depends_on: [db], stateless: true, logs: docker}
+  api: {platform: {kind: k8s, namespace: plat, deployment: api}, health: "http://api:9000/ready", depends_on: [db], stateless: true, rollback_safe: true}
+  db: {platform: {kind: docker, project: plat, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - {id: am, kind: alertmanager, secret_env: AM_TOKEN, service_label: service}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+  maint_on: {verb: set_switch, targets: [web], http: {method: POST, url_env: MAINT_URL, body: {on: true}}, undo: maint_off, reversible: true, when: [{reading: db.up, op: "==", value: 0}], mode: watch}
+  maint_off: {verb: set_switch, targets: [web], http: {method: POST, url_env: MAINT_URL, body: {on: false}}, when: [{reading: db.up, op: "==", value: 1, for_s: 60}], mode: watch}
+  flush_web: {verb: run_action, targets: [web], argv: [/usr/local/bin/cachectl, flush], when: [{reading: web.up, op: "==", value: 0}], mode: watch}
+  restart_api: {verb: restart, targets: [api], mode: watch, budget: 2/h}
+  scale_api: {verb: scale, targets: [api], max_replicas: 6, mode: watch}
+  rollback_api: {verb: rollback, targets: [api], mode: watch, budget: 1/h}
+  flush_api: {verb: run_action, targets: [api], argv: [/usr/local/bin/cachectl, flush], when: [{reading: api.up, op: "==", value: 0}], mode: watch}
+runbooks:
+  HighErrorRate: [restart_web, maint_on]
+page: {kind: ntfy, url_env: NTFY_URL}
