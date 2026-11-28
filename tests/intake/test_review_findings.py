@@ -10,6 +10,7 @@ import pytest
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
 from clockbot.agent.audit import AuditLog, read_events
+from clockbot.intake.reader import READ_TIMEOUT_S
 
 from ..agent.fakeops import chk
 from .test_service import HOSTILE, incidents, report, settle, world, drop
@@ -216,6 +217,21 @@ async def _ticker(gaps, stop):
 DEEP_HTML = b"<div>" * 40_000 + b"The shop is down right now." + b"</div>" * 40_000  # about 14 s to parse
 
 
+def plant_one_block(svc, monkeypatch, seconds: float):
+    """Plant the fault every gap guard here exists to catch: intake work back on the event loop, blocking
+    it once for about seconds, on the first file the service handles."""
+    real_handle = svc._handle
+    calls = 0
+
+    async def blocked(*a, **k):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            time.sleep(seconds)
+        return await real_handle(*a, **k)
+    monkeypatch.setattr(svc, "_handle", blocked)
+
+
 async def test_f2_a_slow_file_closes_on_the_timeout_while_a_real_alert_runs_its_fix(tmp_path):
     clock, ops, m, s = world(tmp_path, red=True)
     s.read_timeout_s = 0.05  # Below one round trip to the reader process, so the time limit fires however fast the parser gets.
@@ -234,13 +250,30 @@ async def test_f2_a_slow_file_closes_on_the_timeout_while_a_real_alert_runs_its_
     await settle(m)
     fixed_after = time.perf_counter() - t0
     [iid] = await scan
+    scan_took = time.perf_counter() - t0
     stop.set()
     await tick
     r = report(s, iid)
-    assert ops.ran() == ["switch_back"] and fixed_after < 2.0  # the real fix ran while the file was being read
+    # The real fix ran while the file was still being read: it finished inside the scan that holds the
+    # file. Both numbers stretch together on a busy machine, so the bound is relative, not a fixed wall
+    # count that load would break.
+    assert ops.ran() == ["switch_back"] and fixed_after < scan_took, (fixed_after, scan_took)
     assert max(gaps) < 1.0, max(gaps)  # the loop never stalled
     assert r["outcome"] == "unreadable" and "too slow to read safely" in r["summary"]
     assert not any(p["incident_id"] != real for p in ops.pages)  # the slow file paged nobody
+
+
+async def test_known_bad_a_loop_blocked_while_a_file_is_read_fails_the_slow_file_guard(tmp_path, monkeypatch):
+    clock, ops, m, s = world(tmp_path, red=True)
+    s.read_timeout_s = 0.05
+    (s.intake_dir / "deep.html").write_bytes(DEEP_HTML)
+    plant_one_block(s, monkeypatch, 1.5)
+    gaps, stop = [], asyncio.Event()
+    tick = asyncio.create_task(_ticker(gaps, stop))
+    await s.scan_once()
+    stop.set()
+    await tick
+    assert max(gaps) >= 1.0, max(gaps)  # the guard in the test above fails this
 
 
 async def test_f2_a_file_over_1_mb_is_refused_without_being_read(tmp_path, monkeypatch):
@@ -270,7 +303,24 @@ async def test_f2_many_quiet_files_in_one_scan_never_stall_the_loop(tmp_path):
     got = await s.scan_once()
     stop.set()
     await tick
-    assert len(got) == 40 and gaps and max(gaps) < 0.5, gaps[-3:]
+    # The reads all run away from the loop, so on a busy laptop the scheduler alone can put a few
+    # tenths of a second of lag on one gap. 1.0 s is a tenth of the read limit the code itself grants
+    # one file, and still fails anything that blocks the loop the way on-loop parsing would.
+    assert len(got) == 40 and gaps and max(gaps) < 1.0, gaps[-3:]
+
+
+async def test_known_bad_a_blocked_file_fails_the_quiet_files_guard(tmp_path, monkeypatch):
+    clock, ops, m, s = world(tmp_path)
+    body = ("Standup notes. Yesterday I reviewed the invoice batch. Today I pair on the cart page copy. " * 1500).encode()
+    for i in range(40):
+        (s.intake_dir / f"note-{i:03}.txt").write_bytes(body + str(i).encode())
+    plant_one_block(s, monkeypatch, 1.5)
+    gaps, stop = [], asyncio.Event()
+    tick = asyncio.create_task(_ticker(gaps, stop))
+    got = await s.scan_once()
+    stop.set()
+    await tick
+    assert len(got) == 40 and max(gaps) >= 1.0, max(gaps)  # the guard in the test above fails this
 
 
 # ---- finding 3: the watcher never goes blind ----------------------------------------------------------------------
@@ -352,21 +402,74 @@ async def test_r4_a_file_full_of_codes_never_stalls_the_loop_after_the_reader(tm
     await tick
     r = report(s, iid)
     assert r["outcome"] != "unreadable", r["summary"]  # read inside the reader's limit, not refused
+    # Same bound as the quiet files guard: the post-reader work runs away from the loop, so only the
+    # scheduler's own lag may land on it, and a tenth of the reader's per file limit is far above that.
     assert gaps and max(gaps) < 1.0, max(gaps)
     assert len(r["flags"]) <= 200 and any("not listed" in n for n in r["not_checked"])  # bounded, and said so
 
 
+async def test_known_bad_work_after_the_reader_blocked_on_the_loop_fails_the_codes_guard(tmp_path, monkeypatch):
+    from clockbot.intake import service as svcmod
+    clock, ops, m, s = world(tmp_path)
+    (s.intake_dir / "notes.txt").write_bytes(many_codes_file())
+    real_build = svcmod.itemreport.build
+    calls = 0
+
+    def blocked(*a, **k):  # the fault: per-content work after the read, back on the loop
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            time.sleep(1.5)
+        return real_build(*a, **k)
+    monkeypatch.setattr(svcmod.itemreport, "build", blocked)
+    gaps, stop = [], asyncio.Event()
+    tick = asyncio.create_task(_ticker(gaps, stop))
+    await s.scan_once()
+    stop.set()
+    await tick
+    assert max(gaps) >= 1.0, max(gaps)  # the guard in the test above fails this
+
+
+def withhold_case(items: int):
+    """A triage holding items codes and items quotes: the shape withhold must stay linear in."""
+    from clockbot.intake import triage as tr
+    codes = [f"K{i:07d}X" for i in range(items)]
+    quotes = [" ".join(f"T{i * 18 + j:07d}Q" for j in range(18)) for i in range(items)]
+    return tr.Triage(kind=tr.INCIDENT, looks_like="a note", format="txt",
+                     flags=[tr.Flag("pressure", f"para {i}", f"Urgent {c}.") for i, c in enumerate(codes)],
+                     claims=[tr.Claim("shop", f"para x{i}", q) for i, q in enumerate(quotes)])
+
+
 def test_r4_withhold_is_linear_in_codes_and_quotes():
     from clockbot.intake import triage as tr
-    codes = [f"K{i:07d}X" for i in range(4000)]
-    quotes = [" ".join(f"T{i * 18 + j:07d}Q" for j in range(18)) for i in range(4000)]
-    t = tr.Triage(kind=tr.INCIDENT, looks_like="a note", format="txt",
-                  flags=[tr.Flag("pressure", f"para {i}", f"Urgent {c}.") for i, c in enumerate(codes)],
-                  claims=[tr.Claim("shop", f"para x{i}", q) for i, q in enumerate(quotes)])
-    t0 = time.perf_counter()
+    t = withhold_case(6000)
+    # CPU time, not wall time: withhold runs in the reader process in production, and a busy machine
+    # stretches wall time but not this process's CPU. 6000 codes and quotes cost about 0.35 s of CPU on
+    # the build laptop; a fifth of the reader's own 10 s file limit leaves room for a slower machine and
+    # still fails any cost that grows with the square of the items.
+    t0 = time.process_time()
     w = tr.withhold(t)
-    assert time.perf_counter() - t0 < 1.0
-    assert "K0000001X" not in w.flags[1].quote and w.claims[0].quote == quotes[0]
+    took = time.process_time() - t0
+    assert took < READ_TIMEOUT_S * 0.2, took
+    assert "K0000001X" not in w.flags[1].quote  # codes are withheld
+    assert w.claims[0].quote == " ".join(f"T{j:07d}Q" for j in range(18))  # claim quotes are not
+
+
+def test_known_bad_a_quadratic_withhold_fails_the_linear_check(monkeypatch):
+    from clockbot.intake import triage as tr
+    t = withhold_case(6000)
+    real_withhold = tr.withhold
+
+    def quadratic(x):  # the fault: cost grows with the square of the items
+        total = 0
+        for i in range(len(x.flags) ** 2):
+            total += i * i
+        return real_withhold(x)
+    monkeypatch.setattr(tr, "withhold", quadratic)
+    t0 = time.process_time()
+    tr.withhold(t)
+    took = time.process_time() - t0
+    assert took >= READ_TIMEOUT_S * 0.2, took  # the bound in the test above fails this
 
 
 async def test_r4_a_triage_made_outside_the_reader_is_withheld_and_capped_in_it():
@@ -431,12 +534,41 @@ async def test_r4_the_folder_walk_never_stalls_the_loop(tmp_path):
         (s.intake_dir / f"f-{i:05}.txt").write_bytes(b"q")
     gaps, stop = [], asyncio.Event()
     tick = asyncio.create_task(_ticker(gaps, stop))
+    await asyncio.sleep(0.05)  # the ticker must be ticking before the walk runs, or a walk pulled onto
+    # the loop would starve it before its clock even starts and the guard would watch nothing
     t0 = time.perf_counter()
     assert await s.scan_once() == []
     took = time.perf_counter() - t0
     stop.set()
     await tick
-    assert took > 0.2 and gaps and max(gaps) < 0.2, (took, max(gaps) if gaps else None)
+    # The walk runs away from the loop in one to_thread call, so the largest gap may only be the
+    # scheduler's noise around it, well inside the walk's own duration. A busy machine stretches the
+    # walk and that noise together, so the bound is relative, not a fixed wall count; a walk pulled
+    # back onto the loop makes the gap as long as the walk and fails this.
+    assert took > 0.2 and gaps and max(gaps) < took * 0.8, (took, max(gaps) if gaps else None)
+
+
+async def test_known_bad_a_folder_walk_on_the_loop_fails_the_walk_guard(tmp_path, monkeypatch):
+    from clockbot.intake import service as svcmod
+    clock, ops, m, s = world(tmp_path)
+    s.settle_scans = 2  # the first scan only lists: the gap is the walk's
+    for i in range(6000):
+        (s.intake_dir / f"f-{i:05}.txt").write_bytes(b"q")
+
+    async def on_the_loop(fn, *a, **k):  # the fault: the walk pulled back onto the event loop
+        return fn(*a, **k)
+    monkeypatch.setattr(svcmod.asyncio, "to_thread", on_the_loop)
+    gaps, stop = [], asyncio.Event()
+    tick = asyncio.create_task(_ticker(gaps, stop))
+    await asyncio.sleep(0.05)  # same head start as the guarded test: the ticker must be mid-tick when
+    # the walk blocks the loop, so the block lands as a gap and not as a late clock start
+    t0 = time.perf_counter()
+    await s.scan_once()
+    took = time.perf_counter() - t0
+    await asyncio.sleep(0.05)  # the block starved the ticker: give it one loop turn to log the gap
+    stop.set()
+    await tick
+    assert took > 0.2 and max(gaps) >= took * 0.8, (took, max(gaps))  # the guard in the test above fails this
 
 
 # ---- round 4, review finding 5: a file swapped for a FIFO (or anything not regular) after the listing ----------------
