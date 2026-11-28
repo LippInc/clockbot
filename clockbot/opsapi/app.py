@@ -52,6 +52,7 @@ from ..alerts.intake import AlertIntake
 from ..alerts.replay import ReplayGuard
 from ..alerts.views import agent_view
 from ..profile import Profile, ProfileError, Reason, load as load_profile
+from ..readings import ReadingsSource
 from ..runbooks import load_runbooks
 from ..watch import freehours
 from ..watch.watcher import JobLedger, Watcher
@@ -321,13 +322,13 @@ def _service_drivers(profile: Profile, drivers: dict) -> dict:
 SWEEP_S = 15.0           # how often the file's alert book is swept for alerts nobody repeated (rules on or off)
 FREE_HOURS_EVERY_S = 600.0  # the free-hours guard reads the plan facts at start and every 10 minutes (map 4.6)
 FACTS_TIMEOUT_S = 5.0
-WATCH_ATTRS = ("poll_s", "add_tick_hook", "set_probe_skip", "drivers", "http", "clock", "deadline_s", "control")
 
 
 def _watchable(readings: Any) -> bool:
-    """Can the built-in rules run on this readings source? They need the readings package's tick hooks and the
-    constructor inputs `Watcher.reload` rebuilds a source from."""
-    return readings is not None and all(hasattr(readings, a) for a in WATCH_ATTRS)
+    """Can the built-in rules run on this readings source? Only the readings package's own `ReadingsSource` (or a
+    subclass) carries what they need: the tick hooks, the probe skip, and the constructor inputs `Watcher.reload`
+    builds a replacement from. A fake that answers any attribute does not count."""
+    return isinstance(readings, ReadingsSource)
 
 
 def _builtin_source(profile: Profile):
@@ -622,8 +623,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             apply_free_hours()
             watcher.attach()
         else:
-            log.append("watch_not_started", why="the readings source has no tick hooks (poll_s, add_tick_hook, "
-                       "set_probe_skip), so the built-in rules cannot run on it")
+            log.append("watch_not_started", why="the readings source is not the readings package's ReadingsSource (it has no "
+                       "tick hooks), so the built-in rules cannot run on it")
     app.state.watcher, app.state.ledger = watcher, job_ledger
 
     # ---- auth -----------------------------------------------------------------------------

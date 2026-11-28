@@ -830,7 +830,7 @@ async def test_a_reload_that_adds_a_reading_gets_it_polled_and_read_on_the_next_
     await r.tick(3)
     assert not await ready_read(r), "not declared yet: unknown"
     resp = await r.reload(doc(readings=READY))
-    assert resp.status_code == 200, resp.text
+    assert resp.status_code == 200 and "watch_failed" not in resp.json(), resp.text
     assert await ready_read(r)
 
 
@@ -1136,6 +1136,7 @@ async def test_the_rules_stay_well_under_a_second_per_tick_on_the_full_sandbox_p
         clock.t += POLL
         await src.tick(clock.t)
     assert len(seen) == 30
+    print(f"slowest on_tick over 30 ticks: {max(seen):.4f} s, {len(w._targets)} targets")
     assert max(seen) < 0.5, f"the slowest tick took {max(seen):.3f} s"
 
 
@@ -1149,5 +1150,3 @@ async def test_a_watcher_that_cannot_apply_the_new_file_is_named_in_the_answer_a
     resp = await r.reload(doc(readings=READY))
     assert resp.status_code == 200 and resp.json()["watch_failed"] == "RuntimeError", resp.text
     assert [e["error"] for e in r.log_lines("watch_reload_failed")] == ["RuntimeError"]
-    ok = await rig(folder="cfg2", data="data2").reload(doc())
-    assert "watch_failed" not in ok.json()
