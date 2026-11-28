@@ -141,6 +141,12 @@ def _idem(*parts: str) -> str:
     return "".join(ch if ch.isalnum() or ch in "._:-" else "." for ch in raw)[:100]
 
 
+def _only_flag_differs(checks: list[dict]) -> bool:
+    """The one unmet precondition is that the flag already has the value asked for: nothing left to do."""
+    unmet = [x for x in checks if x.get("state") != "met"]
+    return bool(unmet) and all(x.get("name") == "flag_differs" for x in unmet)
+
+
 def _last_op_status(inc: "Incident") -> str | None:
     for e in reversed(read_events(inc.audit.path)):
         if e["type"] == "op_result":
@@ -1097,8 +1103,7 @@ class Manager:
                         continue
                     o = await rules.check_candidate(self.ops, c)
                     if not o.would_run:
-                        unmet = [x for x in o.checks if x.get("state") != "met"]
-                        if unmet and all(x.get("name") == "flag_differs" for x in unmet):
+                        if _only_flag_differs(o.checks):
                             # Someone already set it back (a human, say): nothing left to undo.
                             inc.audit.append("decision", kind=rules.NO_ACTION, reason=f"{c.key}: already in place",
                                              candidate=c.as_dict(), outcomes=[o.as_dict()], impact=None)
@@ -1116,6 +1121,11 @@ class Manager:
                                      detail=r.body.get("detail"), steps=r.body.get("steps"), error=r.body.get("error"),
                                      checks=r.body.get("checks"))
                     if not r.done:
+                        if r.status_code == 409 and _only_flag_differs(r.body.get("checks") or []):
+                            # Set back by someone else between the check and the run: the same as above, one step on.
+                            await self._finish(inc, rep.RESOLVED, f"{rep.op_words(c.op, c.params)} was already done "
+                                                                  f"by someone else; the dependency is back")
+                            return
                         await self._finish(inc, rep.HANDOVER, f"switching degraded mode off did not complete "
                                                               f"({r.body.get('detail') or r.body.get('reason')})")
                         return

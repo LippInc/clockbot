@@ -398,6 +398,44 @@ async def test_holding_closes_when_someone_already_switched_degraded_mode_off(tm
     assert ops.ran() == ["set_flag:degraded_mode=on"]
 
 
+def _hold_then_refused_switch_off(tmp_path, refused_on: list[dict]):
+    clock, ops, m = setup(tmp_path, holding_poll_s=5)
+    a = alert("PaymentsUnreachable", service="payments")
+    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "met", "payments failed", "probe")]
+    ops.live_alerts = {"firing": [], "recently_resolved": [{**a, "status": "resolved"}]}
+    # The check passes (the flag is still on), then the flag changes before the run: the run is refused.
+    ops.check_rules["set_flag:degraded_mode=off"] = [chk("flag_differs", "met", "degraded_mode is on", "platform"),
+                                                     chk("dependency_healthy_window", "met", "payments up", "prometheus+probe")]
+    ops.run_status["set_flag:degraded_mode=off"] = "refused"
+    ops.refusal_checks["set_flag:degraded_mode=off"] = refused_on
+    m.on_alerts([a])
+    return ops, m
+
+
+async def test_holding_closes_when_degraded_mode_is_switched_off_between_the_check_and_the_run(tmp_path):
+    ops, m = _hold_then_refused_switch_off(tmp_path, [
+        chk("flag_differs", "not_met", "degraded_mode is off", "platform"),
+        chk("dependency_healthy_window", "met", "payments up", "prometheus+probe")])
+    await finish(m)
+    assert [e["data"]["outcome"] for e in events(m) if e["type"] == "outcome"] == [rep.HOLDING, rep.RESOLVED]
+    assert [p["kind"] for p in ops.pages if p["kind"] == "your_turn"] == []
+
+
+async def test_a_refused_switch_off_for_any_other_reason_still_hands_over(tmp_path):
+    cases = [[chk("flag_differs", "not_met", "degraded_mode is off", "platform"),
+              chk("dependency_healthy_window", "not_met", "payments down", "prometheus+probe")],
+             [],      # a refusal with an empty check list
+             None]    # a refusal that lists no checks at all
+    for i, refused_on in enumerate(cases):
+        folder = tmp_path / f"case{i}"
+        folder.mkdir()
+        ops, m = _hold_then_refused_switch_off(folder, refused_on or [])
+        if refused_on is None:
+            del ops.refusal_checks["set_flag:degraded_mode=off"]
+        await finish(m)
+        assert [e["data"]["outcome"] for e in events(m) if e["type"] == "outcome"] == [rep.HOLDING, rep.HANDOVER]
+
+
 async def test_noop_mode_collects_evidence_but_never_acts_or_pages(tmp_path):
     # NOOP is the grader's planted do-nothing agent: it must fail every scenario that needs a fix
     clock, ops, m = setup(tmp_path)

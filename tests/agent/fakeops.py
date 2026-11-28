@@ -46,6 +46,7 @@ class FakeOps:
         self.check_rules: dict[str, Callable[[], list[dict]] | list[dict]] = {}
         self.on_run: dict[str, Callable[[dict], Any]] = {}     # op -> effect; may be async
         self.run_status: dict[str, str] = {}                  # op -> forced status (default done)
+        self.refusal_checks: dict[str, list[dict]] = {}       # op -> checks a "refused" run_op lists
         self.lockdown = False
         self.lockdown_at: float | None = None             # when the latch was set (the ops API's "at")
         self.calls: list[tuple] = []
@@ -130,7 +131,10 @@ class FakeOps:
                 await res
         status = self.run_status.get(op_key(op, params), "done")
         if status == "refused":
-            return OpResult(409, {"status": "refused", "reason": "precondition_not_met", "detail": "a precondition is not met"})
+            body = {"status": "refused", "reason": "precondition_not_met", "detail": "a precondition is not met"}
+            if op_key(op, params) in self.refusal_checks:  # the real ops API lists the checks it refused on
+                body["checks"] = self.refusal_checks[op_key(op, params)]
+            return OpResult(409, body)
         return OpResult(200, {"job_id": "job-1", "op": op, "params": params, "status": status, "steps": []})
 
     async def page(self, incident_id, kind, title, lines, idempotency_key):
