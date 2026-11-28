@@ -115,7 +115,7 @@ class ViewOps:
         self.clock = clock or FakeClock()
         self.state_sha = self.view["sha256"]
         self.values: dict[str, Any] = {}        # reading -> number | None (not checked) | callable(t) | full wire dict
-        self.resolved: dict[str, str | None] = {}   # service -> the member its driver resolves to now
+        self.resolved: dict[str, Any] = {}   # service -> the member its driver resolves to now (or callable(t) -> member)
         self.down: set[str] = set()             # source names that raise SourceDown: readings, services, logs:<svc>, ...
         self.probes: dict[str, bool] = {}       # service -> probe ok (default True)
         self.log_lines: dict[str, list[str]] = {}
@@ -200,8 +200,10 @@ class ViewOps:
         self._down("services")
         rows = []
         for sid, s in self.view["services"].items():
+            member = self.resolved.get(sid)
+            member = member(self.clock()) if callable(member) else member
             rows.append({"service": sid, "kind": s["kind"], "state": {}, "probe": {"ok": self.probes.get(sid, True)}
-                         if s["health"] else None, "resolved": self.resolved.get(sid), "error": None})
+                         if s["health"] else None, "resolved": member, "error": None})
         return {"services": rows}
 
     async def logs(self, service, tail=200) -> dict:
