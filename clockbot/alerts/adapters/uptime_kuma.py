@@ -38,7 +38,7 @@ def _is_test_body(raw: bytes) -> bool:
     skips this and fails loudly on the fields instead."""
     try:
         body = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):  # generic.parse then refuses it by name
         return False
     return (isinstance(body, dict) and "heartbeat" in body and "monitor" in body
             and body["heartbeat"] is None and body["monitor"] is None)
