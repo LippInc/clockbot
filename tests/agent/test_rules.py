@@ -1,131 +1,199 @@
+"""Lane A's own rules tests on the app view (part 7), beside the sealed `test_p7_rules.py`.
+
+The legacy tests of this file ran the shop's five runbooks (`clockbot.runbooks`); the sealed tests now hold that ground
+on the view. What stays here is what they leave out:
+  * G7: `cause_for` on the sandbox file's own view (`profile_view(load(sandbox/clockbot.yaml))`, so the file's
+    `cause:` lines count): the owner's cause first, then the verb, a dependency down or slow by what its `up` read.
+  * the ask path: an `ask` action whose evidence is met goes to a human and runs only with the approval's id.
+  * watch mode: the outcome carries the owner's command (`allow_cmd`) and nothing runs.
+  * G2: the ops API's check lines keep `reading` and `source_kind` in the audit's outcomes.
+"""
+import asyncio
+from pathlib import Path
+
+import pytest
+
+from clockbot.agent import incident as incmod
+from clockbot.agent import report as rep
 from clockbot.agent import rules
-from clockbot.runbooks import load_runbooks
+from clockbot.agent.appview import AppView
+from clockbot.agent.audit import read_events
 
-from .fakeops import FakeClock, FakeOps, chk
+from .fakeops import ProfileOps, ViewClock
+from .p7kit import alert, chk, view_dict
 
-BOOKS = load_runbooks()
-
-
-def alert(name, fp="fp1", status="firing", **labels):
-    return {"alertname": name, "fingerprint": fp, "status": status, "labels": {"alertname": name, **labels},
-            "starts_at": "2027-01-15T08:00:00Z"}
+REPO = Path(__file__).resolve().parents[2]
+ALLOW = "python tools/setup.py allow switch_back ask"
 
 
-def disk_with(*colors):
-    return {"used_ratio": 0.9, "folders": {f"shop-{c}": [{"name": "app.log"}, {"name": "app.log.1"}] for c in colors}
-            | {f"shop-{c}": [{"name": "app.log"}] for c in ("blue", "green") if c not in colors}}
+@pytest.fixture(scope="module")
+def file_view() -> AppView:
+    from clockbot.opsapi.agentview import profile_view
+    from clockbot.profile import load
+    return AppView(profile_view(load(REPO / "sandbox" / "clockbot.yaml")))
 
 
-def test_error_rate_candidates_in_runbook_order():
-    cs = rules.candidates([alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert [c.key for c in cs] == ["switch_back", "set_flag:degraded_mode=on"]
+# ---- G7: the structured cause -----------------------------------------------------------------------------------
+CAUSES = [
+    # (alert, its service, fixes done, outcome, impact, values read at decision, want)
+    ("ShopErrorRateHigh", "shop", ["switch_back"], "RESOLVED", None, {}, ("bad_deploy", "shop")),
+    ("ShopLogVolumeFull", "shop", ["flag_log_level_info", "compress_logs:shop-blue"], "RESOLVED", None, {},
+     ("disk_fill", "shop")),                      # the file's `cause: disk_fill` on the switch
+    ("ShopLogVolumeFull", "shop", ["compress_logs:shop-blue"], "RESOLVED", None, {}, ("disk_fill", "shop")),  # verb
+    ("ShopMemoryHigh", "shop", ["restart_service:shop-green"], "RESOLVED", None, {}, ("memory_leak", "shop")),
+    ("ShopMemoryHigh", "shop", ["flag_recommendations_off"], "RESOLVED", None, {}, ("memory_leak", "shop")),
+    ("PaymentsUnreachable", "payments", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 0},
+     ("dependency_down", "payments")),
+    ("ShopLatencyHigh", "shop", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 1},
+     ("dependency_slow", "payments")),
+    # the alert's name does not decide: what payments.up read does
+    ("ShopLatencyHigh", "shop", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 0},
+     ("dependency_down", "payments")),
+    ("PaymentsUnreachable", "payments", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 1},
+     ("dependency_slow", "payments")),
+    ("ShopErrorRateHigh", "shop", [], "NO_ACTION", "none", {}, ("false_alarm", "shop")),
+    ("ShopErrorRateHigh", "shop", [], "NO_ACTION", "unknown", {}, ("unknown", "unknown")),  # never a guess
+    ("ShopErrorRateHigh", "shop", [], "HANDED_OVER", "impact", {}, ("unknown", "unknown")),
+]
 
 
-def test_log_volume_sets_log_level_before_compressing_and_only_folders_with_rotated_files():
-    cs = rules.candidates([alert("ShopLogVolumeFull")], BOOKS, "green", disk_with("green"), set())
-    assert [c.key for c in cs] == ["set_flag:log_level=info", "compress_logs:shop-green"]
-    both = rules.candidates([alert("ShopLogVolumeFull")], BOOKS, "blue", disk_with("green", "blue"), set())
-    assert [c.key for c in both][1:] == ["compress_logs:shop-blue", "compress_logs:shop-green"]  # active first
+@pytest.mark.parametrize("name,svc,fixes,outcome,impact,values,want", CAUSES)
+def test_g7_cause_on_the_sandbox_file(file_view, name, svc, fixes, outcome, impact, values, want):
+    got = rules.cause_for([name], fixes, outcome, impact, view=file_view, alerts=[alert(name, svc)], values=values)
+    assert (got["fault_class"], got["target"]) == want
 
 
-def test_memory_restart_targets_the_alerting_color_and_skips_recurrence_after_our_own_restart():
-    cs = rules.candidates([alert("ShopMemoryHigh", color="blue")], BOOKS, "green", None, set())
-    assert [c.key for c in cs] == ["set_flag:recommendations=off", "restart_service:shop-blue", "restart_service:shop-green"]
-    after = rules.candidates([alert("ShopMemoryHigh", color="blue")], BOOKS, "green", None, {"restart_service:shop-blue"})
-    assert "set_flag:recommendations=off" not in [c.key for c in after]
-    assert "restart_service:shop-blue" not in [c.key for c in after]
+def test_g7_cause_reads_the_report_context_when_the_caller_passes_no_view(file_view):
+    token = rules.REPORT_CONTEXT.set({"view": file_view, "alerts": [alert("PaymentsUnreachable", "payments")],
+                                      "values": {"payments.up": 0}})
+    try:
+        got = rules.cause_for(["PaymentsUnreachable"], ["flag_degraded_on"], "HOLDING")
+    finally:
+        rules.REPORT_CONTEXT.reset(token)
+    assert got == {"fault_class": "dependency_down", "target": "payments"}
+    # no view and no context: no fix can be read, so the cause is unknown, never the old shop table's guess
+    assert rules.cause_for(["ShopErrorRateHigh"], ["switch_back"], "RESOLVED")["fault_class"] == "unknown"
 
 
-def test_resolved_alerts_give_no_candidates_and_storms_do_not_repeat_keys():
-    assert rules.candidates([alert("ShopErrorRateHigh", status="resolved")], BOOKS, "green", None, set()) == []
-    storm = [alert("ShopErrorRateHigh", "a"), alert("PaymentsUnreachable", "b")]
-    keys = [c.key for c in rules.candidates(storm, BOOKS, "green", None, set())]
-    assert keys.count("set_flag:degraded_mode=on") == 1
+def test_known_bad_the_view_fixture_without_the_files_cause_lines_reads_the_switch_as_unknown(file_view):
+    # the owner's `cause:` is what makes lowering the log level a disk fill: drop it and the verb cannot say
+    bare = AppView({**file_view.data, "actions": {**file_view.actions, "flag_log_level_info": {
+        **file_view.actions["flag_log_level_info"], "cause": None}}})
+    got = rules.cause_for(["ShopLogVolumeFull"], ["flag_log_level_info"], "RESOLVED", view=bare,
+                          alerts=[alert("ShopLogVolumeFull", "shop")])
+    assert got["fault_class"] == "unknown"
 
 
-async def test_acts_on_the_first_candidate_the_ops_api_would_run():
-    ops = FakeOps(FakeClock())
-    ops.check_rules["switch_back"] = [chk("deploy_in_window", "not_met", "no deploy in the ledger", "platform ledger")]
-    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "met", "payments failed 3 of 3", "probe")]
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.kind == rules.ACT and d.candidate.key == "set_flag:degraded_mode=on"
-    assert [o.state for o in d.outcomes] == ["not_met", "met"]
+# ---- ask and watch: the mode the ops API reports -------------------------------------------------------------------
+class ModeOps(ProfileOps):
+    """The ops stand-in answering `needs_approval` for an ask action, as the ops API's /v1/check does."""
+
+    async def check(self, op, params):
+        r = await super().check(op, params)
+        if self.view["actions"].get(op, {}).get("mode") == "ask":
+            r.body["needs_approval"] = True
+        return r
 
 
-async def test_no_fix_and_customers_fine_is_nothing_to_fix():
-    ops = FakeOps(FakeClock())
-    ops.metrics[("client_success_ratio", None)] = 1.0
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.kind == rules.NO_ACTION and d.impact.state == "none"
+def with_mode(mode: str) -> dict:
+    d = view_dict("sandbox")
+    d["actions"]["switch_back"]["mode"] = mode
+    return d
 
 
-async def test_known_bad_no_impact_data_is_never_nothing_to_fix():
-    ops = FakeOps(FakeClock())
-    ops.metrics[("client_success_ratio", None)] = None
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.kind == rules.HANDOVER and d.impact.state == "unknown"
-    ops.metrics[("client_success_ratio", None)] = float("nan")
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.kind == rules.HANDOVER
-    ops.down.add("metrics")
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.kind == rules.HANDOVER and d.impact.errors
+def deploy_ops(mode: str) -> ModeOps:
+    ops = ModeOps(with_mode(mode), ViewClock())
+    ops.resolved["shop"] = "shop-green"
+    ops.set(**{"shop-green.up": 1, "shop-blue.up": 1, "payments.up": 1, "client.success_ratio": 0.6})  # customers hit
+    ops.check_rules["switch_back"] = [chk("trigger", "met", "shop.error_ratio_5xx is 0.4", reading="shop.error_ratio_5xx",
+                                          source_kind="promql", value=0.4)]
+    return ops
 
 
-async def test_customers_affected_and_no_fix_is_a_handover():
-    ops = FakeOps(FakeClock())
-    ops.metrics[("client_success_ratio", None)] = 0.7
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.kind == rules.HANDOVER
+async def test_an_ask_action_whose_evidence_is_met_is_an_act_that_needs_approval():
+    ops = deploy_ops("ask")
+    view = AppView(ops.view)
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], view, {"shop": "shop-green"}, set())
+    assert d.kind == rules.ACT and d.candidate.key == "switch_back"
+    assert d.outcomes[-1].needs_approval and d.outcomes[-1].as_dict()["needs_approval"] is True
+    assert "allow_cmd" not in d.outcomes[-1].as_dict()
 
 
-async def test_unknown_alert_and_lockdown_hand_over():
-    ops = FakeOps(FakeClock())
-    d = await rules.decide(ops, [alert("DiskOnFire")], BOOKS, "green", None, set())
-    assert d.kind == rules.HANDOVER and "no runbook" in d.reason
-    ops.lockdown = True
-    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met")]
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.kind == rules.HANDOVER and "locked" in d.reason
+def manager(tmp_path, ops):
+    lim = incmod.Limits(settle_s=1, handover_settle_s=0, repeat_page_s=0)
+    return incmod.Manager(ops, AppView(ops.view), tmp_path, clock=ops.clock, sleep=ops.clock.sleep, limits=lim)
 
 
-async def test_a_check_that_could_not_look_is_not_checked_never_not_met():
-    ops = FakeOps(FakeClock())
-    ops.check_rules["switch_back"] = [chk("errors_on_new_version", "not_checked", "5xx share unknown (no data)")]
-    ops.metrics[("client_success_ratio", None)] = 1.0
-    ops.metrics[("client_checkout_p95_s", None)] = 0.1
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.outcomes[0].state == rules.NOT_CHECKED
+async def finish(m, timeout=10.0):
+    await asyncio.wait_for(asyncio.gather(*[i.task for i in m.incidents.values() if i.task],
+                                          return_exceptions=True), timeout)
 
 
-async def test_after_a_fix_no_more_fixes_leaves_it_to_the_verifier():
-    ops = FakeOps(FakeClock())
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, {"switch_back"}, acted=True)
-    assert d.kind == rules.NO_ACTION and "verifier" in d.reason
-    assert not [c for c in ops.calls if c[0] == "metric"]  # impact is the verifier's job then
+def evs(m):
+    return read_events(next(iter(m.incidents.values())).audit.path)
 
 
-def test_cause_labels_are_a_closed_set_and_never_guess():
-    assert rules.cause_for(["ShopErrorRateHigh"], ["switch_back"], "RESOLVED") == {"fault_class": "bad_deploy", "target": "shop"}
-    assert rules.cause_for(["ShopLogVolumeFull"], ["set_flag:log_level=info", "compress_logs:shop-green"], "RESOLVED")["fault_class"] == "disk_fill"
-    assert rules.cause_for(["ShopMemoryHigh"], ["restart_service:shop-blue"], "RESOLVED")["fault_class"] == "memory_leak"
-    assert rules.cause_for(["PaymentsUnreachable", "ShopErrorRateHigh"], ["set_flag:degraded_mode=on"], "HOLDING") == {
-        "fault_class": "dependency_down", "target": "payments"}
-    assert rules.cause_for(["ShopLatencyHigh"], ["set_flag:degraded_mode=on"], "HOLDING")["fault_class"] == "dependency_slow"
-    assert rules.cause_for(["ShopErrorRateHigh"], [], "NO_ACTION", "none")["fault_class"] == "false_alarm"
-    assert rules.cause_for(["ShopErrorRateHigh"], [], "NO_ACTION", "unknown")["fault_class"] == "unknown"
-    assert rules.cause_for(["ShopErrorRateHigh"], [], "HANDOVER", "impact")["fault_class"] == "unknown"
-    for args in ((["X"], ["switch_back"], "RESOLVED"), (["X"], [], "HANDOVER")):
-        assert rules.cause_for(*args)["fault_class"] in rules.FAULT_CLASSES
+async def test_rules_mode_asks_a_human_for_an_ask_action_and_runs_it_only_with_the_approval(tmp_path):
+    ops = deploy_ops("ask")
+    ops.approval_answer = "approved"
+    m = manager(tmp_path, ops)
+    m.on_alerts([alert("ShopErrorRateHigh", "shop")])
+    await finish(m)
+    [aid] = list(ops.approvals)
+    assert ops.approvals[aid]["op"] == "switch_back"
+    assert ops.ran() == ["switch_back"] and ops.run_approvals == [aid]
+    types = [e["type"] for e in evs(m)]
+    assert types.index("approval_requested") < types.index("approval_decided") < types.index("op_result")
 
 
-async def test_a_limit_or_lockdown_is_gated_not_ruled_out():
-    ops = FakeOps(FakeClock())
-    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met"), chk("budget", "not_met", "2 of 2", "ops job log")]
-    ops.metrics[("client_success_ratio", None)] = 0.5
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
-    d = await rules.decide(ops, [alert("ShopErrorRateHigh")], BOOKS, "green", None, set())
-    assert d.outcomes[0].state == rules.GATED and d.kind == rules.HANDOVER
+async def test_known_bad_an_ask_action_nobody_approves_never_runs(tmp_path):
+    ops = deploy_ops("ask")  # approval_answer None: denied at the deadline
+    m = manager(tmp_path, ops)
+    m.on_alerts([alert("ShopErrorRateHigh", "shop")])
+    await finish(m, 30.0)
+    assert ops.ran() == [] and len(ops.approvals) == 1
+    assert [e["data"]["outcome"] for e in evs(m) if e["type"] == "outcome"][-1] == rep.HANDOVER
+
+
+async def test_a_watch_action_that_would_fix_it_carries_the_owners_allow_command(tmp_path):
+    ops = deploy_ops("watch")
+    view = AppView(ops.view)
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], view, {"shop": "shop-green"}, set())
+    assert d.kind == rules.HANDOVER and d.outcomes[0].state == rules.GATED and not d.outcomes[0].would_run
+    row = d.outcomes[0].as_dict()
+    assert row["mode"] == "watch" and row["allow_cmd"] == ALLOW
+    assert ALLOW in d.reason and "watch mode" in d.reason
+    m = manager(tmp_path, deploy_ops("watch"))
+    m.on_alerts([alert("ShopErrorRateHigh", "shop")])
+    await finish(m)
+    assert m.ops.ran() == []
+    rows = [r for e in evs(m) if e["type"] == "decision" for r in e["data"].get("outcomes") or []]
+    assert any(r.get("allow_cmd") == ALLOW for r in rows)
+
+
+async def test_known_bad_an_auto_action_never_carries_an_allow_command():
+    ops = deploy_ops("auto")
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], AppView(ops.view), {"shop": "shop-green"}, set())
+    assert d.kind == rules.ACT and "allow_cmd" not in d.outcomes[0].as_dict() and not d.outcomes[0].needs_approval
+
+
+# ---- G2: check lines reach the audit as the ops API gave them --------------------------------------------------------
+async def test_check_lines_keep_their_reading_and_source_kind():
+    ops = deploy_ops("auto")
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], AppView(ops.view), {"shop": "shop-green"}, set())
+    [trigger] = [c for c in d.as_dict()["outcomes"][0]["checks"] if c["name"] == "trigger"]
+    assert trigger["reading"] == "shop.error_ratio_5xx" and trigger["source_kind"] == "promql"
+
+
+# ---- the impact shape lane C reads ---------------------------------------------------------------------------------
+async def test_the_impact_is_state_lines_and_errors():
+    ops = ProfileOps("sandbox", ViewClock())  # every impact line holding
+    view = AppView(ops.view)
+    imp = await rules.read_impact(ops, view)
+    got = imp.as_dict()
+    assert got["state"] == "none" and got["errors"] == []
+    assert [(ln["reading"], ln["op"], ln["value"]) for ln in got["lines"]] == [
+        (ln["reading"], ln["op"], ln["value"]) for ln in view.impact_lines]
+    assert all(ln["ok"] is True and isinstance(ln["actual"], float) for ln in got["lines"])
+    ops.set(**{view.impact_lines[0]["reading"]: None})  # not checked
+    assert (await rules.read_impact(ops, view)).state == "unknown"

@@ -1,6 +1,6 @@
 """The incident flow on the sandbox's app view (part 7): the real Manager on the profile-mode ops stand-in.
 
-Ported from the legacy suite: the fix keys are the file's action ids (flag_degraded_on, not flag_degraded_on),
+Ported from the legacy suite: the fix keys are the file's action ids (flag_degraded_on, not the old flag key),
 the member shop serves through is what the stand-in's /v1/services says (shop-green here), and the report is lane C's,
 so its wording is checked by lane C's tests, not here.
 """

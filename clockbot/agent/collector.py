@@ -210,15 +210,18 @@ def _size(v: Any) -> int | None:
     return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
 
 
-def _largest_files(files: Any, volume: Any, shown_by_ops_api: bool = False, words: frozenset[str] = frozenset()) -> str:
+def _largest_files(files: Any, volume: Any, shown_by_ops_api: bool = False, words: frozenset[str] = frozenset(),
+                   more: Any = None) -> str:
     """The largest files of one folder with their sizes, then how many more and their total. Names the ops API
     already passed through `safe_name` (its folder listing) are shown as it gave them: filtering them again would
-    withhold a withheld name a second time."""
+    withhold a withheld name a second time. `more` = {"files", "bytes"}: what the ops API counted but did not list."""
+    more = more if isinstance(more, dict) else {}
+    extra_n, extra_b = _size(more.get("files")) or 0, _size(more.get("bytes")) or 0
     def name_of(f: dict) -> str:
         return str(f.get("name"))[:200] if shown_by_ops_api else safe_name(f.get("name"), words)
     rows = [(name_of(f), _size(f.get("bytes"))) for f in (files if isinstance(files, list) else []) if isinstance(f, dict)]
     if not rows:
-        return "no files"
+        return f"no files listed, {extra_n} more files ({extra_b} B)" if extra_n else "no files"
     rows.sort(key=lambda r: (r[1] is None, -(r[1] or 0), r[0]))
     vol = _size(volume)
     shown = []
@@ -229,8 +232,8 @@ def _largest_files(files: Any, volume: Any, shown_by_ops_api: bool = False, word
         share = f" ({round(100 * n / vol)}% of the volume)" if vol and n / vol >= 0.01 else ""
         shown.append(f"{name} {n} B{share}")
     rest = rows[LARGEST_FILES:]
-    if rest:
-        shown.append(f"and {len(rest)} more files ({sum(n or 0 for _, n in rest)} B)")
+    if rest or extra_n:
+        shown.append(f"and {len(rest) + extra_n} more files ({sum(n or 0 for _, n in rest) + extra_b} B)")
     return ", ".join(shown)
 
 
@@ -437,8 +440,13 @@ def render(name: str, data: Any, words: frozenset[str] = frozenset()) -> str:
                    for k, v in folders.items()}
         parts = [f"log volume {_num(data.get('used_ratio'))} used of {data.get('size_bytes')} bytes",
                  f"rotated files (what compress_logs can compress) {json.dumps(rotated, sort_keys=True)}"]
-        parts += [f"largest files in {key(k)}: {_largest_files(folders[k], data.get('size_bytes'), by_ops, words)}"
-                  for k in sorted(folders, key=str)]
+        more = data.get("more") if isinstance(data.get("more"), dict) else {}
+        errors = data.get("errors") if isinstance(data.get("errors"), dict) else {}
+        for k in sorted(folders, key=str):
+            listing = _largest_files(folders[k], data.get("size_bytes"), by_ops, words, more.get(k))
+            if errors.get(k):
+                listing += f" (the listing stopped: {str(errors[k])[:60]})"
+            parts.append(f"largest files in {key(k)}: {listing}")
         return "; ".join(parts)
     if name == "oplog":
         es = [e for e in data.get("entries", []) if e.get("kind") in ("job_started", "job_finished", "refused")]

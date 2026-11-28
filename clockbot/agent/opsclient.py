@@ -100,21 +100,31 @@ class OpsClient:
 
     async def disk(self) -> dict:
         """The folder listing in the shape the collector reads: {size_bytes, used_ratio, folders: {service: [{name,
-        bytes, rotated}]}, safe_names: True}. The names were already passed through the collector's `safe_name` by
-        the ops API (`safe_names`), so they are never filtered twice. The volume numbers are the fullest folder's."""
+        bytes, rotated}]}, more: {service: {files, bytes}}, errors: {service: error}, safe_names: True}. The names
+        were already passed through the collector's `safe_name` by the ops API (`safe_names`), so they are never
+        filtered twice. The volume numbers are the fullest folder's."""
         raw = await self.folders()
         entries = [e for e in (raw.get("folders") or []) if isinstance(e, dict)] if isinstance(raw, dict) else []
         if not entries:
             raise SourceDown("disk", "the ops API lists no folder")
         folders: dict[str, list] = {}
+        more: dict[str, dict] = {}
+        errors: dict[str, str] = {}
         for e in entries:
             files = [f for f in (e.get("files") or []) if isinstance(f, dict)]
             for owner in (e.get("services") or [e.get("reading") or "folder"]):
-                folders.setdefault(str(owner), []).extend(files)
+                owner = str(owner)
+                folders.setdefault(owner, []).extend(files)
+                m = more.setdefault(owner, {"files": 0, "bytes": 0})
+                for k, src in (("files", "more_files"), ("bytes", "more_bytes")):
+                    n = e.get(src)
+                    m[k] += n if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
+                if e.get("error"):
+                    errors[owner] = str(e["error"])[:80]
         read = [e for e in entries if isinstance(e.get("used_ratio"), (int, float))]
         top = max(read, key=lambda e: e["used_ratio"]) if read else entries[0]
         return {"size_bytes": top.get("size_bytes"), "used_ratio": top.get("used_ratio"), "folders": folders,
-                "safe_names": True}
+                "more": more, "errors": errors, "safe_names": True}
 
     # ---- reads: the legacy routes (lane B's brain still calls them until it moves to the view) -------------
     async def metric(self, name: str, color: str | None = None, range_s: int = 0) -> dict:
