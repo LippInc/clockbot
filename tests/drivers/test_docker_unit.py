@@ -82,14 +82,14 @@ class FakeDocker:
         self._ids += 1        # never reused: a recreated container has a new id
         return self._ids
 
-    def add(self, name: str, project="notes", service="web", running=True, memory=0, started_ago=3600.0, oneoff=False, created_before_start=1.0, **state) -> dict:
+    def add(self, name: str, project="notes", service="web", running=True, memory=0, started_ago=3600.0, oneoff=False, created_before_start=1.0, image="sha256:aaa111", **state) -> dict:
         labels = {} if project is None else {"com.docker.compose.project": project, "com.docker.compose.service": service,
                                              "com.docker.compose.oneoff": "True" if oneoff else "False"}
         c = {
             "id": ("%064x" % self._next_id()), "project": project, "service": service, "labels": labels,
             "state": {"Status": "running" if running else "exited", "Running": running, "Restarting": False, "OOMKilled": False,
                       "StartedAt": iso(self.clock.t - started_ago), **state},
-            "restart_count": 0, "memory": memory, "created": iso(self.clock.t - started_ago - created_before_start),
+            "restart_count": 0, "image": image, "memory": memory, "created": iso(self.clock.t - started_ago - created_before_start),
             "stats": {"memory_stats": {"usage": 100 * MB, "limit": memory or 16 * 1024 * MB, "stats": {"inactive_file": 40 * MB}}},
         }
         self.containers[name] = c
@@ -128,7 +128,7 @@ class FakeDocker:
             return httpx.Response(200, json=out)
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "GET" and parts[2] == "json":
             c = self._settle(parts[1])
-            body = {"Id": c["id"], "Created": c["created"], "State": c["state"], "HostConfig": {"Memory": c["memory"]},
+            body = {"Id": c["id"], "Image": c["image"], "Created": c["created"], "State": c["state"], "HostConfig": {"Memory": c["memory"]},
                     "Config": {"Env": [f"DB_PASSWORD={CANARY}"], "Labels": {"note": CANARY}}}
             if c["restart_count"] is not None:
                 body["RestartCount"] = c["restart_count"]
@@ -1292,7 +1292,7 @@ def test_restart_without_health_is_two_steps_and_with_health_three(env):
     assert [s.name for s in env.driver.steps("restart", "notes-web-1", {})] == ["restart", "wait_running"]
     steps = env.driver.steps("restart", "notes-web-1", {}, health="http://127.0.0.1:9/healthz")
     assert [s.name for s in steps] == ["restart", "wait_running", "wait_healthy"]
-    assert [s.longest_wait_s for s in steps] == [40.0, 10.0, 5.0], "the health request's own 5 s limit is the longest single request"
+    assert [s.longest_wait_s for s in steps] == [40.0, 10.0, 8.0], "the health request's own 8 s limit (the readings' health deadline) is the longest single request"
 
 
 async def test_wait_healthy_waits_through_a_503_until_the_service_answers_200(env):
@@ -1536,3 +1536,108 @@ async def test_a_second_oom_kill_extends_the_latch_from_its_own_start(env):
     c["state"].update(Running=True, Status="running", OOMKilled=False, StartedAt=iso(env.clock.t - 1))
     env.clock.t += 590                                                         # 595 s after the second start, 995 after the first
     assert (await env.driver.state(env.web))["oom"] == 1
+
+
+# ======================================================================================================================
+# Round 6: a redeploy is a release (release_at from the image id); wait_healthy probes with the readings' 8 s deadline
+# ======================================================================================================================
+async def test_a_recreate_with_a_new_image_id_reads_a_release(env):
+    env.docker.add("notes-web-1", started_ago=3600, image="sha256:aaa111")
+    assert "release_at" not in await env.driver.state(env.web), "a first sight is not a release"
+    env.clock.t += 30
+    env.docker.containers.clear()
+    env.docker.add("notes-web-1", started_ago=2, created_before_start=1, image="sha256:bbb222")
+    s = await env.driver.state(env.web)
+    assert s["release_at"] == int(env.clock.t - 3), "the new container's creation time: when the new image became current"
+    env.clock.t += 400
+    assert (await env.driver.state(env.web))["release_at"] == int(T0 + 30 - 3), "it stays the time of that release"
+
+
+async def test_a_plain_restart_with_the_same_image_id_is_not_a_release(env):
+    c = env.docker.add("notes-web-1", started_ago=3600)
+    await env.driver.state(env.web)
+    env.clock.t += 30
+    await run_steps(env.driver.steps("restart", "notes-web-1", {}))
+    c["state"]["StartedAt"] = iso(env.clock.t - 1)
+    assert "release_at" not in await env.driver.state(env.web)
+
+
+async def test_a_recreate_with_the_same_image_id_is_not_a_release(env):
+    env.docker.add("notes-web-1", started_ago=3600, image="sha256:aaa111")
+    await env.driver.state(env.web)
+    env.clock.t += 30
+    env.docker.containers.clear()
+    env.docker.add("notes-web-1", started_ago=2, image="sha256:aaa111")
+    assert "release_at" not in await env.driver.state(env.web)
+
+
+async def test_a_missing_image_id_is_never_a_release_and_the_last_known_id_is_kept(env):
+    env.docker.add("notes-web-1", started_ago=3600, image="sha256:aaa111")
+    await env.driver.state(env.web)
+    env.docker.containers.clear()
+    env.docker.add("notes-web-1", started_ago=2, image=None)
+    assert "release_at" not in await env.driver.state(env.web), "no image id: nothing to compare, not a release"
+    env.docker.containers.clear()
+    env.docker.add("notes-web-1", started_ago=2, image="sha256:aaa111")
+    assert "release_at" not in await env.driver.state(env.web), "the same image as the last one known"
+    env.docker.containers.clear()
+    env.docker.add("notes-web-1", started_ago=2, image="sha256:ccc333")
+    assert "release_at" in await env.driver.state(env.web), "a different id from the last known one is a release"
+
+
+async def test_two_releases_report_the_latest(env):
+    env.docker.add("notes-web-1", started_ago=3600, image="sha256:aaa111")
+    await env.driver.state(env.web)
+    for img in ("sha256:bbb222", "sha256:ccc333"):
+        env.clock.t += 100
+        env.docker.containers.clear()
+        env.docker.add("notes-web-1", started_ago=1, created_before_start=1, image=img)
+        s = await env.driver.state(env.web)
+    assert s["release_at"] == int(env.clock.t - 2)
+
+
+def test_the_health_probe_limit_is_the_readings_8_s_deadline():
+    assert docker_mod.HEALTH_REQUEST_TIMEOUT_S == 8.0
+
+
+async def test_a_page_that_answers_in_6_seconds_passes_wait_healthy(env):
+    env.docker.add("notes-web-1")
+    orig = env.docker.handler
+    timeouts = []
+
+    async def slow_page(request):
+        if request.url.host != "127.0.0.1":
+            return orig(request)
+        timeouts.append(request.extensions["timeout"]["read"])
+        assert timeouts[0] >= 6, f"the probe was given {timeouts[0]} s: a 6 s page is cut off"
+        await asyncio.sleep(6)
+        return httpx.Response(200)
+
+    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(slow_page))
+    steps = env.driver.steps("restart", "notes-web-1", {}, health="http://127.0.0.1:9/healthz")
+    await steps[0].fn(CancelToken())
+    await steps[1].fn(CancelToken())
+    out = await steps[2].fn(CancelToken())
+    assert out["how"] == "health answered 200" and timeouts == [8.0]
+
+
+async def test_a_probe_gets_the_smaller_of_8_s_and_the_time_left(env, monkeypatch):
+    monkeypatch.setattr(docker_mod, "HEALTHY_WAIT_S", 10)
+    env.docker.add("notes-web-1")
+    orig = env.docker.handler
+    timeouts = []
+
+    async def page(request):
+        if request.url.host != "127.0.0.1":
+            return orig(request)
+        timeouts.append(request.extensions["timeout"]["read"])
+        env.clock.t += 7.5
+        return httpx.Response(503)
+
+    env.driver.http = httpx.AsyncClient(transport=httpx.MockTransport(page))
+    steps = env.driver.steps("restart", "notes-web-1", {}, health="http://127.0.0.1:9/healthz")
+    await steps[0].fn(CancelToken())
+    await steps[1].fn(CancelToken())
+    with pytest.raises(StepFailed, match="10 s after the restart"):
+        await steps[2].fn(CancelToken())
+    assert timeouts == [8.0, 1.5], "7.5 s used, one 1 s pause: 1.5 s left, not 8"

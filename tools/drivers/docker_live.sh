@@ -247,7 +247,7 @@ async def main():
         report(out[0].get("calls") == [f"GET /containers/{web_name}/json", f"POST /containers/{web_name}/restart"]
                and len(out[1].get("calls", [])) == 1 and out[1]["calls"][0].startswith(f"GET /containers/{web_name}/json x"),
                "the step results name their calls", str([o.get("calls") for o in out]))
-        report([s.longest_wait_s for s in steps] == [40.0, 10.0, 5.0], "the steps name their longest waits")
+        report([s.longest_wait_s for s in steps] == [40.0, 10.0, 8.0], "the steps name their longest waits")
         report([s.name for s in steps] == ["restart", "wait_running", "wait_healthy"] and out[2].get("limit_s") == 60
                and out[2].get("how", "").startswith("health answered 2"), "wait_healthy probed the declared health address", str(out[2]))
 

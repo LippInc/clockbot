@@ -29,7 +29,7 @@ RESTART_HTTP_TIMEOUT_S = 40.0     # the one request on the wire while Docker sto
 RESTART_WAIT_S = 60               # how long step 2 waits for the container to run again
 RESTART_POLL_S = 1.0              # step 2 checks kill at least this often
 HEALTHY_WAIT_S = 60               # step 3 (only with a declared `health`): how long the service has to answer healthy
-HEALTH_REQUEST_TIMEOUT_S = 5.0    # one health probe: step 3's longest single request
+HEALTH_REQUEST_TIMEOUT_S = 8.0    # one health probe: the readings' own health deadline, so a restart step and the alert agree on a slow page; step 3's longest single request
 STARTS_WINDOW_S = 600             # `starts_10m`
 READ_TIMEOUT_S = 10.0             # one GET: step 2's longest wait (each poll is one GET)
 STATS_TIMEOUT_S = 4.0             # one-shot stats: inside the readings package's 5 s state() deadline
@@ -86,6 +86,8 @@ class _History:
     oom_pending: bool = False         # an OOMKilled exit was seen and the start that follows it has not been
     oom_started_raw: str | None = None
     oom_until: float = 0.0            # `oom` stays 1 until then (z22): 600 s from the start that followed an OOMKilled exit
+    image: str | None = None          # the image id of the container last seen (never the tag)
+    release_at: float | None = None   # when a container with a different image id first replaced the last one seen
     first_seen: float = 0.0           # when the driver first saw this container id
     unknown: bool = False             # first seen with restarts behind it and a start inside the window: the count is not known yet
     events: deque = field(default_factory=deque)
@@ -186,6 +188,9 @@ class DockerDriver:
         started_raw = st.get("StartedAt")
         started = parse_docker_time(started_raw)
         self._key_of[name] = (project, svc)
+        release_at = self._release(project, svc, cid, info, started)
+        if release_at is not None:
+            out["release_at"] = int(release_at)
         oom = self._oom(project, svc, st, started_raw, started)
         if oom is not None:
             out["oom"] = oom
@@ -203,6 +208,20 @@ class DockerDriver:
         if ratio is not None:
             out["memory_ratio"] = ratio
         return out
+
+    def _release(self, project: str, svc: str, cid: str, info: dict, started: float | None) -> float | None:
+        """A redeploy is a release: a container with a different image id (inspect `.Image`, never the tag) replacing the one
+        last seen. `release_at` is when the new container was created (its start when that is unreadable), and stays so. A
+        first sight, a plain restart and a recreate with the same image id are not releases; a missing image id changes
+        nothing and is never one. A driver that was not running when the redeploy happened cannot know."""
+        h = self._history.setdefault((project, svc), _History())
+        image = info.get("Image")
+        image = image if isinstance(image, str) and image else None
+        if image is not None:
+            if h.image is not None and image != h.image:
+                h.release_at = parse_docker_time(info.get("Created")) or started or self.clock.now()
+            h.image = image
+        return h.release_at
 
     def _oom(self, project: str, svc: str, st: dict, started_raw: Any, started: float | None) -> int | None:
         """`oom` is 1 while Docker says OOMKilled and stays 1 for 600 s from the start that followed that exit (z22: a
