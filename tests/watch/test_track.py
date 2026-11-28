@@ -786,7 +786,7 @@ def test_step_back_threshold_follows_poll_s_20():
     f = Feed(started_at=T0 - 100.0, poll_s=20.0)
     steady(f, T0 - 20.0)
     crash(f, T0, T0 - 1.0)
-    f.tick(T0 - 10.0, up=0)  # 10 s back, less than one 20 s poll: jitter, no restart
+    f.tick(T0 - 15.0, up=0)  # 15 s back: over a fixed 10 s poll, under one 20 s poll: jitter
     assert f.t.blocks("ServiceDown", T0 + 115.0) is True  # the original hold-off, to T0 + 120
 
 
@@ -920,3 +920,51 @@ def test_rollout_at_moving_backwards_is_no_rollout():
     f.tick(T0, up=1, acting=0, rollout_at=T0 - 800.0)  # the newest ReplicaSet was deleted
     assert f.blocks("SlowResponses") is False
     assert f.blocks("ServiceDown") is False
+
+
+# === Fix round 2: the re-review's four LOWs, and the crash-loop guard ========================
+def test_ahead_of_clock_margin_follows_poll_s_20():
+    f = Feed(started_at=T0 - 100.0, poll_s=20.0)
+    steady(f, T0 - 20.0)
+    f.tick(T0, up=0, last_change_at=T0 + 35.0)  # dated 35 s ahead of our clock
+    f.tick(T0 + 20.0, up=0, last_change_at=T0 + 30.0)  # falls to 10 s ahead: within one 20 s poll
+    assert f.starts(T0 + 100.0) == 0  # a falling value (a pod went away), not a start
+
+
+def test_r5_seam_needs_a_release_holdoff_not_any_holdoff():
+    f = Feed(started_at=T0 - 100.0)
+    steady(f, T0 - 20.0)
+    f.tick(T0 - 10.0, up=0)
+    crash(f, T0, T0 - 1.0)  # an unexplained start arms a start hold-off, no release anywhere
+    crash(f, T0 + 30.0, T0 + 29.0)  # a second crash inside it is still a crash start
+    assert f.starts(T0 + 31.0) == 2
+
+
+def test_small_backward_jitter_does_not_move_the_step_back_reference():
+    f = Feed(started_at=T0 - 100.0)  # poll_s 10
+    steady(f, T0 - 20.0)
+    crash(f, T0, T0 - 1.0)  # SD armed at T0, until T0 + 120
+    f.tick(T0 - 8.0, up=0)  # 8 s back: jitter
+    assert f.t.blocks("ServiceDown", T0 + 115.0) is True
+    f.tick(T0 - 16.0, up=0)  # 16 s below the latest tick seen: a step back, the track restarts
+    assert f.t.blocks("ServiceDown", T0 + 115.0) is False  # the fresh hold-off ended at T0 + 104
+
+
+@pytest.mark.parametrize("marker", ["release_at", "rollout_at"])
+def test_a_crash_loop_inside_a_release_or_rollout_holdoff_is_not_hidden(marker):
+    """acting stays 1 after a bad deploy, so the hold-off runs to its 600 s cap and the track
+    takes the new version's starts as the release's own: the tracker's count stays 0. The loop
+    still shows through the driver's own `starts_10m` reading (what CrashLooping reads), which
+    the track passes on untouched, and no hold-off blocks CrashLooping or holds ServiceDown on
+    after start_s."""
+    f = Feed(started_at=T0 - 100.0)
+    _baseline_rollout(f)
+    f.tick(T0, up=0, acting=1, **{marker: T0 - 1.0})  # the release or rollout begins
+    for n in range(1, 15):
+        t = T0 + 20.0 * n
+        f.tick(t - 10.0, up=0, acting=1, starts_10m=n - 1)  # down, flapping
+        f.tick(t, up=0, acting=1, starts_10m=n, last_change_at=t - 1.0)  # a new start every 20 s
+        assert f.t.blocks("CrashLooping", t) is False  # no hold-off exists for CrashLooping
+    assert f.t.blocks("ServiceDown", T0 + 300.0) is False  # held only start_s, not while acting
+    assert f.starts(T0 + 300.0) == 0  # the exempt starts stay out of the tracker's count
+    assert f.view.read("web.starts_10m").value == 14  # the driver's count is passed on untouched
