@@ -15,7 +15,7 @@ from clockbot.opsapi.preconditions import NOT_CHECKED, NOT_MET
 
 from .test_systemd_review_fixes import unix
 from .test_systemd_round5 import NL, QUIET, entry, journal_driver
-from .test_systemd_unit import SVC, T0
+from .test_systemd_unit import SVC, T0, UNIT
 
 
 # ---- N5-L1: a child killed for memory while the unit goes on (OOMPolicy=continue) -----------------------------------
@@ -53,10 +53,10 @@ async def test_a_second_kill_inside_the_window_starts_a_new_window():
 
 async def test_oomkills_that_stays_the_same_or_falls_after_a_restart_latches_nothing_new():
     d, clock = journal_driver((0, "", ""), OOMKills="1", **QUIET)
-    await d.state(SVC)                                       # first sight, old start: the kill is not recent
+    await d.state(SVC)                                       # first sight, old start: not known (N6-L2), nothing latched
     clock.t += 5
-    assert (await d.state(SVC))["oom"] == 0                  # still 1: nothing new
-    d.reply(OOMKills="0")                                    # the unit was restarted by hand: the counter went back
+    assert "oom" not in await d.state(SVC)                   # still 1: nothing new, still not known
+    d.reply(OOMKills="0")                                    # the unit was started again: the counter went back
     clock.t += 5
     assert (await d.state(SVC))["oom"] == 0
 
@@ -195,3 +195,76 @@ def test_nothing_but_grant_systemctl_calls_the_two_steps():
             if re.search(r"\b_?(check_systemctl_file|resolved_systemctl)\b", line) and not line.lstrip().startswith(("#", '"""', "def ")):
                 hits.append((f.name, line.strip()))
     assert sorted(hits) == [("sudoers.py", "_check_systemctl_file(path)"), ("sudoers.py", "return _resolved_systemctl(path)")], hits
+
+
+# ---- N6-L1: a restart and a new kill, both between two readings ------------------------------------------------------------
+async def test_known_bad_a_hand_restart_and_a_new_child_kill_between_two_readings_read_oom_1():
+    started = T0 - 30
+    d, clock = journal_driver((0, "", ""), OOMKills="1", Result="success", NRestarts="0",
+                              ActiveEnterTimestamp=unix(started), InactiveExitTimestamp=unix(started))
+    assert (await d.state(SVC))["oom"] == 1                  # a kill since that start: latched
+    clock.t += 700                                           # the latch is over
+    assert (await d.state(SVC))["oom"] == 0
+    clock.t += 5
+    # by hand: restarted (OOMKills back to 0), and a child killed again (back to 1), all between two readings
+    d.reply(OOMKills="1", ActiveEnterTimestamp=unix(clock.t - 2), InactiveExitTimestamp=unix(clock.t - 2))
+    assert (await d.state(SVC))["oom"] == 1                  # a newer start: compare against 0, not the remembered 1
+
+
+async def test_a_newer_start_with_oomkills_0_or_a_same_start_with_the_same_count_latches_nothing():
+    d, clock = journal_driver((0, "", ""), OOMKills="0", **QUIET)
+    await d.state(SVC)
+    clock.t += 5
+    d.reply(OOMKills="0", ActiveEnterTimestamp=unix(clock.t - 1), InactiveExitTimestamp=unix(clock.t - 1))
+    assert (await d.state(SVC))["oom"] == 0
+    d.reply(OOMKills="2", ActiveEnterTimestamp=unix(clock.t - 1), InactiveExitTimestamp=unix(clock.t - 1))
+    assert (await d.state(SVC))["oom"] == 1                  # same start, the count rose: a kill
+    clock.t += 700
+    assert (await d.state(SVC))["oom"] == 0                  # same start, same count: nothing new
+
+
+# ---- N6-L2: first sight of a unit with kills behind it and an old start: not known ----------------------------------------
+async def test_known_bad_first_sight_with_oomkills_and_a_start_older_than_the_window_is_not_a_guess_of_0():
+    d, clock = journal_driver((0, "", ""), OOMKills="1", **QUIET)         # started an hour ago, one child killed since
+    got = await d.state(SVC)
+    assert "oom" not in got                                  # the kill could have been 5 minutes ago: not 0
+    assert d.why_left_out(UNIT) == {"oom": "oomkills_before_first_reading"}
+    clock.t += 599
+    assert "oom" not in await d.state(SVC)
+    clock.t += 2                                             # 600 s on, any kill from before the first reading is out of the window
+    assert (await d.state(SVC))["oom"] == 0
+    assert d.why_left_out(UNIT) == {}
+
+
+async def test_the_unknown_ends_early_at_a_restart_and_a_rise_in_it_reads_1():
+    d, clock = journal_driver((0, "", ""), OOMKills="1", **QUIET)
+    assert "oom" not in await d.state(SVC)
+    clock.t += 5
+    d.reply(OOMKills="2")                                    # a kill after the first reading: seen
+    assert (await d.state(SVC))["oom"] == 1
+    d2, clock2 = journal_driver((0, "", ""), OOMKills="1", **QUIET)
+    assert "oom" not in await d2.state(SVC)
+    clock2.t += 5
+    d2.reply(OOMKills="0", ActiveEnterTimestamp=unix(clock2.t - 1), InactiveExitTimestamp=unix(clock2.t - 1))
+    assert (await d2.state(SVC))["oom"] == 0                 # restarted with no kill since: known, 0
+    assert d2.why_left_out(UNIT) == {}
+
+
+async def test_first_sight_with_oomkills_0_and_an_old_start_is_a_known_0():
+    d, clock = journal_driver((0, "", ""), OOMKills="0", **QUIET)
+    assert (await d.state(SVC))["oom"] == 0
+    assert d.why_left_out(UNIT) == {}
+
+
+# ---- N6-L3: a reading without OOMKills changes nothing ---------------------------------------------------------------------
+async def test_known_bad_a_missing_oomkills_does_not_forget_the_count():
+    d, clock = journal_driver((0, "", ""), OOMKills="1", Result="success", NRestarts="0",
+                              ActiveEnterTimestamp=unix(T0 - 30), InactiveExitTimestamp=unix(T0 - 30))
+    assert (await d.state(SVC))["oom"] == 1                  # latched at first sight (a start inside the window)
+    clock.t += 700
+    d.reply(OOMKills="")                                     # a reading without the property
+    assert (await d.state(SVC))["oom"] == 0
+    d.reply(OOMKills="1")                                    # the same count again: no rise, nothing new, nothing unknown
+    clock.t += 5
+    assert (await d.state(SVC))["oom"] == 0
+    assert d.why_left_out(UNIT) == {}

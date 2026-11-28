@@ -177,10 +177,26 @@ import sys
 import time
 
 go = sys.argv[1]
-while not os.path.exists(go):
-    time.sleep(0.1)
-subprocess.Popen([sys.executable, "-c", "import time; x = [bytearray(1 << 20) for _ in range(400)]; time.sleep(100)"])
-time.sleep(100000)
+
+
+def wait(suffix):
+    while not os.path.exists(go + suffix):
+        time.sleep(0.1)
+
+
+def hog():
+    subprocess.Popen([sys.executable, "-c", "import time; x = [bytearray(1 << 20) for _ in range(400)]; time.sleep(100)"])
+
+
+if os.path.exists(go + ".bounced"):      # the second life, after the unit exited and systemd started it again
+    wait(".again")
+    hog()
+    time.sleep(100000)
+wait("")
+hog()
+wait(".bounce")                          # then end the first life: systemd starts the unit again (OOMKills back to 0)
+open(go + ".bounced", "w").close()
+sys.exit(0)
 PYUNIT
 mkunit oomc <<EOF
 [Unit]
@@ -190,6 +206,7 @@ ExecStart=/usr/bin/python3 $WORK/oomc_unit.py $WORK/go/oomc.go
 MemoryMax=30M
 MemorySwapMax=0
 OOMPolicy=continue
+Restart=always
 EOF
 for n in glob1 glob2; do
     mkunit "$n" <<EOF

@@ -177,7 +177,17 @@ if role == "ops":
                                   f"why {quiet.why_left_out(fastu)}")
     # OOMPolicy=continue: a child killed for memory, no restart, Result stays success: OOMKills is the only sign
     contu = f"{PREFIX}-oomc.service"
-    cont = SystemdDriver(run=default_run)
+    class Skew:
+        """The system clock, moved on by `skew` seconds: stands in for waiting out the 600 s window."""
+        skew = 0.0
+
+        def now(self):
+            return time.time() + self.skew
+
+        async def sleep(self, seconds):
+            await asyncio.sleep(seconds)
+    skew = Skew()
+    cont = SystemdDriver(run=default_run, clock=skew)
     report(run(cont.state(svc(contu))).get("oom") == 0 and prop(contu, "OOMKills") == "0",
            "OOMPolicy=continue unit before any kill: oom 0, OOMKills 0")
     open(os.path.join(work, "go", "oomc.go"), "w").close()
@@ -190,6 +200,27 @@ if role == "ops":
                             f"NRestarts {prop(contu, 'NRestarts')}, driver said {got}")
     report(run(SystemdDriver(run=default_run).state(svc(contu))).get("oom") == 1,
            "a fresh driver that never saw the kill reads oom 1 too (a start inside the window and OOMKills above 0)")
+    # N6-L2: a fresh driver whose clock puts the start more than 600 s back, with OOMKills above 0: not a guess of 0
+    late = Skew()
+    late.skew = 700.0
+    old = SystemdDriver(run=default_run, clock=late)
+    got = run(old.state(svc(contu)))
+    report("oom" not in got and old.why_left_out(contu) == {"oom": "oomkills_before_first_reading"},
+           "a fresh driver that first sees OOMKills 1 on a unit started more than 600 s ago leaves oom out "
+           "(oomkills_before_first_reading), not a guessed 0", f"driver said {got}, why {old.why_left_out(contu)}")
+    # N6-L1: the watching driver's latch is over; then the unit exits and is started again (OOMKills back to 0) and a child
+    # is killed again (back to 1), all between two of its readings: it must read 1, not "1 is the same as before"
+    skew.skew = 700.0
+    report(run(cont.state(svc(contu))).get("oom") == 0, "700 s on, the watching driver's latch is over: oom 0")
+    open(os.path.join(work, "go", "oomc.go.bounce"), "w").close()
+    wait_for(lambda: prop(contu, "NRestarts") == "1" and prop(contu, "ActiveState") == "active", 20)
+    report(prop(contu, "OOMKills") == "0", "the unit started again: OOMKills is back to 0", f"OOMKills {prop(contu, 'OOMKills')}")
+    open(os.path.join(work, "go", "oomc.go.again"), "w").close()
+    wait_for(lambda: prop(contu, "OOMKills") == "1", 20)
+    got = run(cont.state(svc(contu)))
+    report(prop(contu, "OOMKills") == "1" and got.get("oom") == 1,
+           "a restart and a new child kill between two readings (OOMKills 1 again): oom reads 1",
+           f"OOMKills {prop(contu, 'OOMKills')}, NRestarts {prop(contu, 'NRestarts')}, driver said {got}")
     one = state_of(oneshot)
     report(one.get("running") == 1, "a oneshot unit with RemainAfterExit reads running 1 from ActiveState", f"driver said {one}")
 

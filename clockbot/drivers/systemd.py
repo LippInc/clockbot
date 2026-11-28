@@ -144,6 +144,8 @@ class _History:
         self.oom_unknown_until = 0.0           # NRestarts rose, no Result seen, journal unreadable: oom not known until then
         self.last_read_at: float | None = None  # the clock time of the last reading of this unit
         self.oom_kills: int | None = None      # OOMKills at the last reading that had it (OOMPolicy=continue: no restart)
+        self.oom_kills_start: float | None = None  # the unit's start time at that same reading
+        self.oomkills_unknown_until = 0.0      # first sight: kills behind an old start, so whether one is recent is not known
 
 
 class SystemdDriver:
@@ -322,7 +324,12 @@ class SystemdDriver:
         `success`, NRestarts 0 and no UNIT_RESULT journal entry, and only `OOMKills` (1) shows it. So a rise of that count
         latches like the journal path does (the kill is not dated better than "since the last reading"); the first reading
         of a unit with OOMKills above 0 and a start inside the window latches too (a kill since that start). The counter
-        falling (the unit was started again) latches nothing; a property systemd does not give changes nothing.
+        falling (the unit was started again) latches nothing; a property systemd does not give changes nothing. The count
+        is remembered with the start time of the same reading: a newer start means the counter began again, so the count is
+        compared with 0 (a restart and a new kill between two readings still read 1). A first reading of a unit with
+        OOMKills above 0 and a start older than the window cannot say when the kill was, so `oom` is left out (why
+        `oomkills_before_first_reading`) for 600 s, by when any kill from before that reading is out of the window; a restart
+        seen earlier ends it.
 
         MEASURED on systemd 259: Result stays `oom-kill` while the unit waits in `activating (auto-restart)` and goes back
         to `success` as soon as the restarted unit is `active`, so a reading alone would show 0 seconds after the kill.
@@ -344,11 +351,22 @@ class SystemdDriver:
                     for t in found or []:
                         h.oom_until = max(h.oom_until, t + WINDOW_S)
             if kills is not None:
-                rose = kills > h.oom_kills if h.oom_kills is not None else (
-                    kills > 0 and last is not None and now - last <= WINDOW_S)
-                if rose:
-                    h.oom_until = max(h.oom_until, now + WINDOW_S)
-                h.oom_kills = kills
+                if h.oom_kills is None:
+                    if kills > 0:
+                        if last is not None and now - last <= WINDOW_S:
+                            h.oom_until = max(h.oom_until, now + WINDOW_S)      # a kill since a start inside the window
+                        else:
+                            h.oomkills_unknown_until = now + WINDOW_S           # a kill at any time since an older start
+                else:
+                    # a newer start (or a count that fell) means the counter began again: whatever it shows now was killed
+                    # since then, so compare with 0, not with the count remembered from before the restart
+                    restarted = kills < h.oom_kills or (
+                        last is not None and h.oom_kills_start is not None and last > h.oom_kills_start)
+                    if kills > (0 if restarted else h.oom_kills):
+                        h.oom_until = max(h.oom_until, now + WINDOW_S)
+                    if restarted:
+                        h.oomkills_unknown_until = 0.0
+                h.oom_kills, h.oom_kills_start = kills, last
             if result == "oom-kill":
                 h.oom_seen_at = now
                 return self._oom_reason(unit, None, 1)
@@ -362,6 +380,8 @@ class SystemdDriver:
                 return self._oom_reason(unit, None, 1)
             if now < h.oom_unknown_until:
                 return self._oom_reason(unit, "journal_unreadable", None)
+            if now < h.oomkills_unknown_until:
+                return self._oom_reason(unit, "oomkills_before_first_reading", None)
             return self._oom_reason(unit, None, 0 if result is not None else None)
 
     def _oom_reason(self, unit: str, why: str | None, value: int | None) -> int | None:
@@ -373,7 +393,8 @@ class SystemdDriver:
 
     def why_left_out(self, unit: str) -> dict[str, str]:
         """Why the last `state()` of this unit left a key out, where it is not just "systemd did not say": `oom` is
-        `journal_unreadable` for 600 s after a restart when the ops user cannot read the journal."""
+        `journal_unreadable` for 600 s after a restart when the ops user cannot read the journal, and
+        `oomkills_before_first_reading` for 600 s after a first reading of a unit with kills behind an old start."""
         with self._lock:
             return dict(self._left_out.get(unit, {}))
 

@@ -35,6 +35,10 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   entry of that kind). Only the unit's `OOMKills` counter shows it, so a rise in it between two readings holds `oom` at 1 for
   600 s from the reading that saw it (no journal access needed). A fresh driver that sees `OOMKills` above 0 on a unit that
   started inside the window reads 1 too.
+- The count is remembered with the unit's start time: after a newer start it is compared with 0, so a restart and a new
+  kill between two readings still read 1. A first reading of a unit with `OOMKills` above 0 and a start older than 600 s
+  cannot say when the kill was: `oom` is left out (`not_checked`, why `oomkills_before_first_reading`) for 600 s, or until a
+  restart is seen, instead of reading a guessed 0.
 
 ## What a restart reports
 
