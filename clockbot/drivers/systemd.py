@@ -203,12 +203,14 @@ class SystemdDriver:
         if entered is not None:
             out["last_change_at"] = entered
         last = max((t for t in (entered, exited) if t is not None), default=None)
-        starts = self._starts(unit, _uint(p.get("NRestarts")), last, p.get("Result") in START_LIMIT_RESULTS)
+        starts = self._starts(unit, _uint(p.get("NRestarts")), last, p.get("Result") in START_LIMIT_RESULTS,
+                              failed=active == "failed")
         if starts is not None:
             out["starts_10m"] = starts
         return out
 
-    def _starts(self, unit: str, restarts: int | None, last: float | None, limit_hit: bool) -> int | None:
+    def _starts(self, unit: str, restarts: int | None, last: float | None, limit_hit: bool,
+                failed: bool = False) -> int | None:
         """Restarts the platform made after an exit in the last 10 minutes (NRestarts rising), or None when that is not
         known (never a guess). A start Clockbot or an operator made (`systemctl restart`, a deploy) never counts: systemd
         does not raise NRestarts for it (VERIFIED on systemd 259: a restart by hand leaves it at 0 or resets it to 0,
@@ -222,7 +224,14 @@ class SystemdDriver:
         A unit seen for the first time with NRestarts 0 has made no restart: 0. With NRestarts above 0 (or missing, or
         a start limit hit) and a last start inside the window it may be in a crash loop this driver did not watch: its
         count is None until the driver has watched it for the whole window, or until its last start is older than the
-        window. A unit that hit its start limit never grows NRestarts again, so it stays unknown by the same rule."""
+        window. A unit that hit its start limit never grows NRestarts again, so it stays unknown by the same rule.
+
+        A reading with no count keeps the last count. A unit in `failed` state with restarts behind it and a last start
+        inside the window has given up after a crash loop whose restarts are all recent (the counter starts at 0 when the
+        unit is started afresh): it reads max(ring count, NRestarts), also on first sight. That covers a reset the
+        driver could not see (last read 5, a deploy reset it, the new release looped 5 times into its start limit: 5 is
+        not lower than 5). Erring high only blocks a restart, it never lets one through. The driver's own restart step
+        sets the remembered count to 0 when it ends (`_own_restart`), because systemd resets it then."""
         now = self._clock.now()
         inside = last is not None and now - last <= WINDOW_S
         with self._lock:
@@ -234,12 +243,23 @@ class SystemdDriver:
                 new = restarts - h.restarts if restarts > h.restarts else restarts if restarts < h.restarts else 0
                 if new:
                     h.events.extend([now] * new)
-            h.restarts = restarts
+            if restarts is not None:
+                h.restarts = restarts            # a reading with no count keeps the last one
             while h.events and h.events[0] < now - WINDOW_S:
                 h.events.popleft()
             if h.unknown and (now - h.first_seen >= WINDOW_S or (last is not None and not inside)):
                 h.unknown = False
+            if failed and inside and restarts is not None and restarts > 0:
+                return max(len(h.events), restarts)
             return None if h.unknown else len(h.events)
+
+    def _own_restart(self, unit: str) -> None:
+        """This driver's restart step ended: systemd has reset (or is resetting) NRestarts, so what is remembered is 0.
+        Crash restarts after Clockbot's own restart then count from 0. A unit this driver never read has nothing to set."""
+        with self._lock:
+            h = self._history.get(unit)
+            if h is not None and h.seen:
+                h.restarts = 0
 
     # ---- steps --------------------------------------------------------------------------------
     def steps(self, verb: str, target: str, params: Mapping[str, str] | None = None,
@@ -316,15 +336,19 @@ class SystemdDriver:
                 task = asyncio.current_task()
                 if task is not None:
                     task.uncancel()              # the next step's token check ends the job; this result is kept
+                self._own_restart(unit)
                 return dict(sent)
             if reply is _KILLED:
+                self._own_restart(unit)
                 return dict(sent)
             rc, out, err = reply
             if rc == RC_TIMEOUT:
+                self._own_restart(unit)
                 raise StepFailed(f"`systemctl restart {unit}` did not return within {RESTART_TIMEOUT_S:g} s; "
                                  f"systemd may still be restarting it")
             if rc != 0:
                 raise StepFailed(f"`sudo systemctl restart {unit}` refused or failed (rc {rc}): {_short(err or out)}")
+            self._own_restart(unit)
             return {"unit": unit, "limit_s": RESTART_TIMEOUT_S}
 
         async def wait_serves(token: CancelToken) -> dict:

@@ -64,14 +64,14 @@ async def test_first_sight_with_an_old_last_start_is_zero_even_after_restarts():
     assert (await d.state(SVC))["starts_10m"] == 0
 
 
-async def test_first_sight_of_a_unit_that_hit_its_start_limit_leaves_starts_out_and_it_returns_after_ten_minutes():
+async def test_first_sight_of_a_unit_that_hit_its_start_limit_reads_its_restarts_and_drops_to_zero_when_they_are_old():
+    # (z24) a failed unit with restarts and a start inside the window has given up: max(ring, NRestarts), not left out
     d, clock = state_driver(ActiveState="failed", SubState="failed", Result="start-limit-hit", NRestarts="5",
-                            ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 20),
-                            InactiveExitTimestampMonotonic="900")
-    assert "starts_10m" not in await d.state(SVC)       # NRestarts never grows again on a failed unit
+                            ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 20))
+    assert (await d.state(SVC))["starts_10m"] == 5
     clock.t += 300
-    assert "starts_10m" not in await d.state(SVC)
-    clock.t += 301                                       # ten minutes watched, nothing started since
+    assert (await d.state(SVC))["starts_10m"] == 5
+    clock.t += 301                                       # its last start is now older than the window
     assert (await d.state(SVC))["starts_10m"] == 0
 
 
@@ -151,7 +151,7 @@ async def test_a_unit_that_is_no_longer_loaded_forgets_what_the_driver_saw_of_it
     with pytest.raises(DriverError):
         await d.state(SVC)
     clock.t += 5
-    d.reply(NRestarts="5", ActiveState="failed", SubState="failed", ActiveEnterTimestamp=unix(clock.t - 3),
+    d.reply(NRestarts="5", ActiveState="activating", SubState="auto-restart", ActiveEnterTimestamp=unix(clock.t - 3),
             InactiveExitTimestamp=unix(clock.t - 3))     # the unit is back, new and looping: first sight again
     assert "starts_10m" not in await d.state(SVC)
 
@@ -517,12 +517,11 @@ async def test_the_unit_name_in_every_argv_is_the_checked_target():
                                         for a in argv[1:])
 
 
-async def test_a_failed_unit_with_restarts_behind_it_is_unknown_whatever_result_systemd_names():
+async def test_a_failed_unit_with_restarts_reads_them_whatever_result_systemd_names():
     # systemd 259 says Result=exit-code, not start-limit-hit, for a unit that ran into its start limit
     d, clock = state_driver(ActiveState="failed", SubState="failed", Result="exit-code", NRestarts="5",
-                            ActiveEnterTimestamp=unix(T0 - 4), InactiveExitTimestamp=unix(T0 - 4),
-                            InactiveExitTimestampMonotonic="900")
-    assert "starts_10m" not in await d.state(SVC)
+                            ActiveEnterTimestamp=unix(T0 - 4), InactiveExitTimestamp=unix(T0 - 4))
+    assert (await d.state(SVC))["starts_10m"] == 5
     clock.t += 601
     assert (await d.state(SVC))["starts_10m"] == 0
 
@@ -548,3 +547,93 @@ async def test_a_task_cancel_that_is_not_a_kill_is_passed_on_by_restart_step_one
     with pytest.raises(asyncio.CancelledError):
         await asyncio.wait_for(task, 2)
     gate.set()
+
+
+# ---- N2-M1 (z24): a reset the counter hides ------------------------------------------------------------------------------------
+async def test_known_bad_last_read_5_a_deploy_reset_it_and_the_new_release_looped_5_times_reads_5():
+    # VERIFIED on systemd 259: a unit with StartLimitBurst=5 ends `failed`, `Result=exit-code`, NRestarts=5
+    d, clock = state_driver(NRestarts="5", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    assert (await d.state(SVC))["starts_10m"] == 0
+    clock.t += 10
+    d.reply(NRestarts="5", ActiveState="failed", SubState="failed", Result="exit-code",
+            ActiveEnterTimestamp=unix(clock.t - 3), InactiveExitTimestamp=unix(clock.t - 3))
+    assert (await d.state(SVC))["starts_10m"] == 5
+    clock.t += 120
+    assert (await d.state(SVC))["starts_10m"] == 5          # still inside the window: still 5, not 1 and not 0
+
+
+async def test_a_fresh_driver_on_a_failed_unit_with_recent_restarts_does_not_leave_the_key_out():
+    d, _ = state_driver(NRestarts="5", ActiveState="failed", SubState="failed", Result="exit-code",
+                        ActiveEnterTimestamp=unix(T0 - 3), InactiveExitTimestamp=unix(T0 - 3))
+    assert (await d.state(SVC))["starts_10m"] == 5
+
+
+async def test_a_failed_unit_whose_last_start_is_old_is_not_counted_and_one_with_no_restarts_reads_zero():
+    d, _ = state_driver(NRestarts="5", ActiveState="failed", SubState="failed", Result="exit-code",
+                        ActiveEnterTimestamp=unix(T0 - 900), InactiveExitTimestamp=unix(T0 - 900))
+    assert (await d.state(SVC))["starts_10m"] == 0
+    d2, _ = state_driver(NRestarts="0", ActiveState="failed", SubState="failed", Result="exit-code",
+                         ActiveEnterTimestamp=unix(T0 - 3), InactiveExitTimestamp=unix(T0 - 3))
+    assert (await d2.state(SVC))["starts_10m"] == 0         # failed on its first start: the platform restarted nothing
+
+
+async def test_failed_state_reads_the_larger_of_the_ring_and_nrestarts():
+    d, clock = state_driver(NRestarts="0", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    await d.state(SVC)
+    for n in (1, 2, 3, 4, 5, 6, 7):                          # watched, so the ring holds 7
+        clock.t += 5
+        d.reply(NRestarts=str(n), ActiveEnterTimestamp=unix(clock.t - 1), InactiveExitTimestamp=unix(clock.t - 1))
+        await d.state(SVC)
+    clock.t += 5
+    d.reply(NRestarts="4", ActiveState="failed", SubState="failed", Result="exit-code",
+            ActiveEnterTimestamp=unix(clock.t - 1), InactiveExitTimestamp=unix(clock.t - 1))   # reset, then 4 more
+    assert (await d.state(SVC))["starts_10m"] == 11         # ring 7 + 4 new: the ring is larger than NRestarts here
+
+
+async def test_a_reading_with_no_count_keeps_the_last_count():
+    d, clock = state_driver(NRestarts="5", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600))
+    await d.state(SVC)
+    clock.t += 5
+    d.reply(NRestarts="")                                    # systemctl printed no count this time
+    assert (await d.state(SVC))["starts_10m"] == 0
+    clock.t += 5
+    d.reply(NRestarts="7", ActiveEnterTimestamp=unix(clock.t - 1), InactiveExitTimestamp=unix(clock.t - 1))
+    assert (await d.state(SVC))["starts_10m"] == 2           # 7 - 5, not 7 (the 5 was kept through the empty reading)
+
+
+async def test_the_drivers_own_restart_sets_the_remembered_count_to_zero_so_a_loop_after_it_counts_from_zero():
+    clock = FakeClock(T0)
+    fake = FakeUnit(clock, slow=0)
+    d = driver(fake.run, clock)
+    fake.run.add(lambda argv: "NRestarts" in " ".join(argv),
+                 state_reply(NRestarts="5", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600)))
+    assert (await d.state(SVC))["starts_10m"] == 0           # remembered: 5
+    s1, _ = d.steps("restart", UNIT, {})
+    await s1.fn(CancelToken())                               # systemd resets NRestarts to 0 now
+    clock.t += 10
+    fake.run.add(lambda argv: "NRestarts" in " ".join(argv),
+                 state_reply(NRestarts="5", ActiveState="activating", SubState="auto-restart",
+                             ActiveEnterTimestamp=unix(clock.t - 2), InactiveExitTimestamp=unix(clock.t - 2)))
+    assert (await d.state(SVC))["starts_10m"] == 5           # 5 new ones after Clockbot's restart: not "5 is not above 5"
+
+
+async def test_a_restart_that_was_killed_or_timed_out_also_resets_the_remembered_count(monkeypatch):
+    monkeypatch.setattr(sd, "POLL_S", 0.05)
+    clock = FakeClock(T0)
+    gate = threading.Event()
+    fake = FakeUnit(clock, restart=lambda argv: (gate.wait(10), (0, "", ""))[1])
+    d = driver(fake.run, clock)
+    fake.run.add(lambda argv: "NRestarts" in " ".join(argv),
+                 state_reply(NRestarts="5", ActiveEnterTimestamp=unix(T0 - 3600), InactiveExitTimestamp=unix(T0 - 3600)))
+    await d.state(SVC)
+    s1, _ = d.steps("restart", UNIT, {})
+    token = CancelToken()
+    task = asyncio.ensure_future(s1.fn(token))
+    await asyncio.sleep(0.2)
+    token.cancel()
+    await asyncio.wait_for(task, 2)
+    gate.set()
+    clock.t += 10
+    fake.run.add(lambda argv: "NRestarts" in " ".join(argv),
+                 state_reply(NRestarts="5", ActiveEnterTimestamp=unix(clock.t - 2), InactiveExitTimestamp=unix(clock.t - 2)))
+    assert (await d.state(SVC))["starts_10m"] == 5

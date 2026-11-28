@@ -37,17 +37,27 @@ def check_grant_line(line: str) -> None:
 
 
 def check_systemctl_file(path: str) -> None:
-    """For a path the human passed to the generator: it must exist, and the file (and what a symlink leads to) must be
-    owned by root and not writable by group or others, because sudo will run it as root."""
+    """For a systemctl path a human gave (the generator's `--systemctl`; the coming `grant` command must call this same
+    check before it writes anything): sudo will run that file as root, so nobody else may be able to replace it. The file
+    (the name given, and what a symlink leads to) and every folder from `/` down to it must be owned by root and not
+    writable by group or others: a root-owned copy inside a folder another user owns could be swapped by that user."""
     check_command_path(path, "systemctl path", "systemctl")
-    for label, st_fn in (("it", os.lstat), ("what it leads to", os.stat)):
-        try:
-            st = st_fn(path)
-        except OSError:
-            raise DriverError(f"systemctl path {path!r} refused: it does not exist on this host ({label} cannot be read)") from None
+    try:
+        real = os.path.realpath(path)
+        checked = [("it", os.lstat(path)), ("what it leads to", os.stat(path))]
+    except OSError:
+        raise DriverError(f"systemctl path {path!r} refused: it does not exist on this host") from None
+    folder = os.path.dirname(real)
+    while True:
+        checked.append((f"the folder {folder}", os.stat(folder)))
+        if folder == os.path.dirname(folder):
+            break
+        folder = os.path.dirname(folder)
+    for label, st in checked:
         if st.st_uid != 0 or st.st_mode & 0o022:
             raise DriverError(f"systemctl path {path!r} refused: {label} must be owned by root and not writable by group "
-                              f"or others (sudo runs it as root)")
+                              f"or others (sudo runs the file as root, and whoever can replace it or a folder above it "
+                              f"could run their own file as root)")
 
 
 def restart_units(profile) -> list[str]:

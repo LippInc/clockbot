@@ -245,21 +245,73 @@ def test_cli_refuses_a_systemctl_path_that_is_a_wildcard_or_another_program_or_m
 linux_root = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root: ownership checks")
 
 
+def _root_home_dir():
+    """A scratch folder whose every parent is root-owned and closed to others (under /root), unlike /tmp (sticky, 1777)."""
+    import tempfile
+    return tempfile.mkdtemp(prefix="p6b-sd-", dir=os.path.expanduser("~"))
+
+
 @linux_root
-def test_cli_refuses_a_systemctl_file_others_can_write_or_that_root_does_not_own(tmp_path):
+def test_cli_refuses_a_systemctl_file_others_can_write_or_that_root_does_not_own():
+    import shutil as sh
+    base = _root_home_dir()
+    try:
+        os.chmod(base, 0o755)
+        f = Path(base) / "systemctl"
+        f.write_text("#!/bin/sh" + chr(10))
+        os.chmod(f, 0o755)
+        ok = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+        assert ok.returncode == 0 and f"NOPASSWD: {f} restart cb-sample-web.service" in ok.stdout, ok.stderr
+        os.chmod(f, 0o775)
+        bad = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+        assert bad.returncode == 2 and "not writable by group or others" in bad.stderr and bad.stdout == ""
+        os.chmod(f, 0o755)
+        os.chown(f, 1234, 0)
+        bad = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+        assert bad.returncode == 2 and "owned by root" in bad.stderr
+    finally:
+        sh.rmtree(base, ignore_errors=True)
+
+
+@linux_root
+@pytest.mark.parametrize("what", ["folder owned by another user", "folder writable by group", "folder writable by others",
+                                  "a folder higher up writable by others"])
+def test_known_bad_a_root_owned_systemctl_in_a_folder_someone_else_can_change_is_refused(what):
+    import shutil as sh
+    base = _root_home_dir()
+    try:
+        os.chmod(base, 0o755)
+        inner = Path(base) / "outer" / "inner"
+        inner.mkdir(parents=True)
+        f = inner / "systemctl"
+        f.write_text("#!/bin/sh" + chr(10))
+        os.chmod(f, 0o755)
+        for d in (Path(base) / "outer", inner):
+            os.chmod(d, 0o755)
+        good = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+        assert good.returncode == 0, good.stderr                          # the same file passes when every folder is closed
+        victim = {"folder owned by another user": inner, "folder writable by group": inner,
+                  "folder writable by others": inner, "a folder higher up writable by others": Path(base) / "outer"}[what]
+        if what == "folder owned by another user":
+            os.chown(victim, 994, 0)
+        elif what == "folder writable by group":
+            os.chmod(victim, 0o775)
+        else:
+            os.chmod(victim, 0o757)
+        bad = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
+        assert bad.returncode == 2 and "folder" in bad.stderr and "owned by root" in bad.stderr and bad.stdout == "", bad.stderr
+    finally:
+        sh.rmtree(base, ignore_errors=True)
+
+
+@linux_root
+def test_the_check_is_a_function_the_grant_command_can_call(tmp_path):
     f = tmp_path / "systemctl"
     f.write_text("#!/bin/sh" + chr(10))
-    os.chmod(tmp_path, 0o755)
     os.chmod(f, 0o755)
-    ok = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
-    assert ok.returncode == 0 and f"NOPASSWD: {f} restart cb-sample-web.service" in ok.stdout, ok.stderr
-    os.chmod(f, 0o775)
-    bad = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
-    assert bad.returncode == 2 and "not writable by group or others" in bad.stderr and bad.stdout == ""
-    os.chmod(f, 0o755)
-    os.chown(f, 1234, 0)
-    bad = run_cli(str(FIXTURE), "--user", "cbops", "--systemctl", str(f))
-    assert bad.returncode == 2 and "owned by root" in bad.stderr
+    with pytest.raises(DriverError, match="folder"):
+        sudoers.check_systemctl_file(str(f))          # tmp_path sits under a sticky, world-writable /tmp
+    assert "grant" in sudoers.check_systemctl_file.__doc__
 
 
 @linux_root

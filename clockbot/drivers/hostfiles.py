@@ -52,14 +52,37 @@ def _swallow(fut: asyncio.Future) -> None:
         fut.exception()
 
 
+def verdict(st: os.stat_result, gz_present: bool) -> tuple[str, str] | None:
+    """The one rule for a rotated file compress will not touch: None when it would be compressed, else (`refused` or
+    `skipped`, why). `compress_one` and `rotated_files` both use it, so what the template counts is what the job does."""
+    if stat.S_ISLNK(st.st_mode):
+        return "refused", "is a symlink"
+    if not stat.S_ISREG(st.st_mode):
+        return "refused", "is not a regular file"
+    if st.st_nlink > 1:
+        return "refused", _other_names(st)
+    if gz_present:
+        return "skipped", "a .gz copy already exists"
+    return None
+
+
 def rotated_files(folder: str, include_links: bool = False) -> list[str]:
-    """Names of the files in `folder` that match the rotation pattern, sorted. Regular files only, unless
-    `include_links` (the compress steps list a symlink too, so it is refused by name). A folder that is not a directory
-    raises DriverError."""
+    """Names of the files in `folder` that compress would really touch: they match the rotation pattern and pass
+    `verdict` (a regular file with one name, with no `.gz` beside it). A hard-linked file, a file whose `.gz` exists and a
+    symlink are left out, so `rotated_files_present` is not true for a folder where the job would do nothing. With
+    `include_links` a symlink is listed too. A folder that is not a directory raises DriverError."""
     try:
         with os.scandir(os.path.realpath(folder)) as it:
-            return sorted(e.name for e in it if ROTATED_RE.fullmatch(e.name)
-                          and (e.is_file(follow_symlinks=False) or (include_links and e.is_symlink())))
+            entries = list(it)
+        names = {e.name for e in entries}
+        out = []
+        for e in entries:
+            if not ROTATED_RE.fullmatch(e.name):
+                continue
+            st = e.stat(follow_symlinks=False)
+            if include_links and stat.S_ISLNK(st.st_mode) or verdict(st, e.name + ".gz" in names) is None:
+                out.append(e.name)
+        return sorted(out)
     except OSError:
         raise DriverError(f"the folder {folder!r} is not a directory this process can list") from None
 
@@ -250,14 +273,9 @@ def _compress_in(dfd: int, name: str, stop) -> dict:
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
     except FileNotFoundError:
         return {"file": name, "skipped": "the file is gone"}
-    if stat.S_ISLNK(st.st_mode):
-        return _refused(name, "is a symlink")
-    if not stat.S_ISREG(st.st_mode):
-        return _refused(name, "is not a regular file")
-    if st.st_nlink > 1:
-        return _refused(name, _other_names(st))
-    if _present(dfd, gz):
-        return {"file": name, "skipped": "a .gz copy already exists"}
+    why = verdict(st, _present(dfd, gz))
+    if why is not None:
+        return {"file": name, why[0]: why[1]}
     try:
         src = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK, dir_fd=dfd)
     except FileNotFoundError:
@@ -288,7 +306,7 @@ def _compress_in(dfd: int, name: str, stop) -> dict:
             raise StepFailed(f"{name}: {exc.strerror} (errno {exc.errno}); original kept") from None
         finally:
             os.close(tmp_fd)
-            _unlink_quiet(dfd, tmp)      # a name, never followed: whatever sits there goes, a published copy stays
+            _unlink_quiet(dfd, tmp)      # removes the temp NAME (never followed); a published `.gz` is another name and stays
     finally:
         os.close(src)
 
@@ -375,11 +393,11 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
         cur = None
     now_src = os.fstat(src)
     if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
-        return {"file": name, "refused": CHANGED, "copy_kept": gz}
+        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)"}
     try:
         os.unlink(name, dir_fd=dfd)    # the one thing this driver deletes
     except FileNotFoundError:
-        return {"file": name, "refused": CHANGED, "copy_kept": gz}
+        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)"}
     return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
 
 

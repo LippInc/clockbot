@@ -131,10 +131,14 @@ if role == "ops":
     report("starts_10m" not in again, "and it stays out on later readings of that driver", f"driver said {again}")
     wait_for(lambda: prop(burst, "ActiveState") == "failed" and int(prop(burst, "NRestarts") or 0) > 0, 30)
     got = state_of(burst)
-    report(prop(burst, "ActiveState") == "failed" and "starts_10m" not in got and got.get("running") == 0,
-           "a unit that hit its start limit (failed, restarted before) leaves starts_10m out on first sight",
-           f"ActiveState {prop(burst, 'ActiveState')}, Result {prop(burst, 'Result')}, NRestarts "
-           f"{prop(burst, 'NRestarts')}, driver said {got}")
+    nr = int(prop(burst, "NRestarts") or 0)
+    report(prop(burst, "ActiveState") == "failed" and nr > 0 and got.get("starts_10m") == nr and got.get("running") == 0,
+           "a unit that gave up (failed, restarted before) reads its NRestarts as starts_10m on first sight, not 1 and not left out",
+           f"ActiveState {prop(burst, 'ActiveState')}, Result {prop(burst, 'Result')}, NRestarts {nr}, driver said {got}")
+    watched = SystemdDriver(run=default_run)
+    run(watched.state(svc(burst)))
+    again = run(watched.state(svc(burst)))
+    report(again.get("starts_10m") == nr, "and the same reading on a later read of that driver", f"driver said {again}")
     for label, call in (("state", lambda: run(driver.state(svc(masked)))), ("resolve", lambda: run(driver.resolve(svc(masked))))):
         try:
             call()
