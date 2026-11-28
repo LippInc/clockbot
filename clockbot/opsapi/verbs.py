@@ -8,8 +8,8 @@ with the reason "not checked", never MET. A driver supplies steps and readings; 
 Keys a driver's `state(service)` may carry (all optional; a missing key reads as "not known"):
   acting            true while the platform is changing the service itself (restart policy mid-restart,
                     rollout in progress)
-  last_change_kind  what the service's most recent change was: "deploy" for a new release
-  previous_release  {live_s, reachable, version, healthy?}: the release a rollback would go back to
+  release_at, previous_release_live_s, previous_release_pinned, previous_release_available,
+  previous_release_id   the release readings a rollback is judged on (contract section 6)
   replicas          the current replica count
   rotated_files     how many rotated log files sit in the action's folder
 """
@@ -156,61 +156,66 @@ async def restart(env: Env, entry, params: dict) -> Prepared:
 
 
 # ---- rollback ------------------------------------------------------------------------------------------
-def _pinned(version: object) -> bool:
-    return isinstance(version, str) and bool(version.strip()) and version.strip().lower() != "latest" \
-        and not version.strip().lower().endswith(":latest")
+def _key(state: dict | None, name: str):
+    """A release key of driver.state(), or None when the driver left it out (so that check reads not checked)."""
+    v = state.get(name) if state else None
+    return None if isinstance(v, bool) or not isinstance(v, (int, float)) else v
+
+
+def _flag(name: str, v, say_yes: str, say_no: str) -> Check:
+    if v is None:
+        return Check(name, NOT_MET, f"not checked: the driver did not report {name}", None, 1, "driver")
+    return Check(name, MET if v == 1 else NOT_MET, say_yes if v == 1 else say_no, v, 1, "driver")
 
 
 async def rollback(env: Env, entry, params: dict) -> Prepared:
+    """Release keys of `driver.state()` (contract section 6): `release_at`, `previous_release_live_s`,
+    `previous_release_pinned` (1/0), `previous_release_available` (1/0), and `previous_release_id` (the
+    release the steps are checked against). A key the driver left out reads NOT_MET "not checked"."""
     svc = entry.service_of(params)
     target, resolved = await _resolve(env, svc)
     state = await _driver_state(env, svc)
-    changed = await env.reader.get(f"{svc}.last_change_at")
     up = await env.reader.get(f"{svc}.up")
     checks = [resolved]
-    if not changed.usable:
-        checks.append(Check("deploy_in_window", NOT_MET, f"{changed.name}: {changed.why}", None,
+    at = _key(state, "release_at")
+    if at is None:
+        checks.append(Check("deploy_in_window", NOT_MET, "not checked: the driver did not report release_at", None,
                             config.DEPLOY_WINDOW_S, "driver"))
     else:
-        age = env.clock() - changed.value
+        age = env.clock() - at
         checks.append(Check("deploy_in_window", MET if 0 <= age <= config.DEPLOY_WINDOW_S else NOT_MET,
-                            f"the last change to {svc} was {age:.0f} s ago", round(age, 1),
+                            f"the current release of {svc} went live {age:.0f} s ago", round(age, 1),
                             config.DEPLOY_WINDOW_S, "driver"))
-    if state is None:
-        checks.append(Check("deploy_still_current", NOT_MET,
-                            "not checked: the driver could not report the service's state", source="driver"))
-        checks.append(Check("previous_release", NOT_MET, "not checked: no release history", source="driver"))
+    live = _key(state, "previous_release_live_s")
+    if live is None:
+        checks.append(Check("previous_live_long_enough", NOT_MET,
+                            "not checked: the driver did not report previous_release_live_s", None,
+                            ROLLBACK_PREVIOUS_LIVE_S, "driver"))
     else:
-        kind = state.get("last_change_kind")
-        checks.append(Check("deploy_still_current", MET if kind == "deploy" else NOT_MET,
-                            f"the service's latest change is {'a deploy' if kind == 'deploy' else repr(kind)}",
-                            kind, "deploy", "driver"))
-        prev = state.get("previous_release")
-        prev = prev if isinstance(prev, dict) else {}
-        live = prev.get("live_s")
-        checks.append(Check("previous_live_long_enough",
-                            MET if isinstance(live, (int, float)) and live >= ROLLBACK_PREVIOUS_LIVE_S else NOT_MET,
-                            "the previous release was live " + (f"{live:g} s" if isinstance(live, (int, float))
-                                                                else "for a time that is not known"),
-                            live, ROLLBACK_PREVIOUS_LIVE_S, "driver"))
-        checks.append(Check("previous_reachable", MET if prev.get("reachable") is True else NOT_MET,
-                            "the previous release can be reached on this plan" if prev.get("reachable") is True
-                            else "the previous release is not known to be reachable on this plan",
-                            prev.get("reachable"), True, "driver"))
-        checks.append(Check("version_pinned", MET if _pinned(prev.get("version")) else NOT_MET,
-                            "the previous release is a pinned version" if _pinned(prev.get("version"))
-                            else "the previous release is not a pinned version (or not known)", None,
-                            source="driver"))
-        if "healthy" in prev:
-            checks.append(Check("healthy_before", MET if prev["healthy"] is True else NOT_MET,
-                                "the service was healthy before the deploy" if prev["healthy"] is True
-                                else "the service was not healthy before the deploy", prev["healthy"], True,
-                                "driver"))
+        checks.append(Check("previous_live_long_enough", MET if live >= ROLLBACK_PREVIOUS_LIVE_S else NOT_MET,
+                            f"the previous release was live {live:g} s", live, ROLLBACK_PREVIOUS_LIVE_S, "driver"))
+    checks.append(_flag("previous_release_pinned", _key(state, "previous_release_pinned"),
+                        "the previous release is an immutable version", "the previous release is a moving tag"))
+    checks.append(_flag("previous_release_available", _key(state, "previous_release_available"),
+                        "the platform can still go back to it on this plan",
+                        "the platform cannot go back to it on this plan"))
     checks.append(Check("failing_now", MET if up.usable and up.value == 0 else NOT_MET,
                         f"{svc} is down" if up.usable and up.value == 0
                         else (f"{up.name}: {up.why}" if not up.usable else f"{svc} is up"),
                         up.value, 0, "readings"))
-    return Prepared(checks, {"service": svc}, target, dict(params))
+    # Healthy before the release, where this process has samples from before it (history only reaches back as far
+    # as the ops API has been reading); with none there is nothing to compare, which is not a block.
+    before = [v for t, v in env.reader.history.get(f"{svc}.up", ()) if at is not None and t < at]
+    if before:
+        ok = all(v == 1 for v in before)
+        checks.append(Check("healthy_before", MET if ok else NOT_MET,
+                            f"{svc} was up in every sample before the release" if ok
+                            else f"{svc} was not up before the release", None, 1, "readings"))
+    sp = dict(params)
+    prev = state.get("previous_release_id") if state else None
+    if isinstance(prev, str):
+        sp["previous_release_id"] = prev
+    return Prepared(checks, {"service": svc}, target, sp)
 
 
 # ---- scale ---------------------------------------------------------------------------------------------

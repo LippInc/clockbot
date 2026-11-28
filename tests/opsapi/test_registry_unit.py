@@ -148,6 +148,7 @@ class World:
 
 
 def world(tmp_path, text=PROFILE) -> World:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     path = tmp_path / "clockbot.yaml"
     path.write_text(text, encoding="utf-8")
     profile = load(path)
@@ -293,54 +294,86 @@ async def test_a_driver_that_cannot_report_its_state_or_resolve_blocks_the_run(t
 
 # ---- rollback -----------------------------------------------------------------------------------------------
 
-def rollback_world(w: World, **prev):
+def rollback_world(w: World, **state):
     healthy(w)
-    w.set(api__up=0, api__last_change_at=NOW - 300)
-    w.k8s.state_map["api"] = {"last_change_kind": "deploy",
-                              "previous_release": {"live_s": 3600, "reachable": True, "version": "v41",
-                                                   "healthy": True, **prev}}
+    w.set(api__up=0)
+    w.k8s.state_map["api"] = {"release_at": NOW - 300, "previous_release_live_s": 3600, "previous_release_pinned": 1,
+                              "previous_release_available": 1, "previous_release_id": "rel-41", **state}
 
 
-async def test_rollback_reads_met_in_a_good_world(tmp_path):
+async def test_rollback_reads_met_in_a_good_world_and_hands_the_checked_release_to_the_steps(tmp_path):
     w = world(tmp_path)
     rollback_world(w)
-    checks, _ = await w.prepare("rollback_api")
+    checks, p = await w.prepare("rollback_api")
     assert set(states(checks).values()) == {MET}, states(checks)
+    assert p.step_params == {"previous_release_id": "rel-41"}
 
 
 @pytest.mark.parametrize("what,change,blocked", [
-    ("old deploy", {"last": NOW - 5000}, "deploy_in_window"),
-    ("deploy in the future", {"last": NOW + 600}, "deploy_in_window"),
-    ("a later change", {"kind": "restart"}, "deploy_still_current"),
-    ("short-lived previous", {"prev": {"live_s": 599}}, "previous_live_long_enough"),
-    ("unreachable", {"prev": {"reachable": False}}, "previous_reachable"),
-    ("latest tag", {"prev": {"version": "app:latest"}}, "version_pinned"),
-    ("bare latest", {"prev": {"version": "latest"}}, "version_pinned"),
-    ("not healthy before", {"prev": {"healthy": False}}, "healthy_before"),
-    ("not failing now", {"up": 1}, "failing_now"),
+    ("old deploy", {"release_at": NOW - 5000}, "deploy_in_window"),
+    ("short-lived previous", {"previous_release_live_s": 599}, "previous_live_long_enough"),
+    ("moving tag", {"previous_release_pinned": 0}, "previous_release_pinned"),
+    ("not available on this plan", {"previous_release_available": 0}, "previous_release_available"),
 ])
 async def test_rollback_known_bad_each_block_alone_reads_not_met(tmp_path, what, change, blocked):
     w = world(tmp_path)
-    rollback_world(w, **change.get("prev", {}))
-    if "last" in change:
-        w.set(api__last_change_at=change["last"])
-    if "kind" in change:
-        w.k8s.state_map["api"]["last_change_kind"] = change["kind"]
-    if "up" in change:
-        w.set(api__up=change["up"])
+    rollback_world(w, **change)
     checks, _ = await w.prepare("rollback_api")
     assert [n for n, c in checks.items() if c.state != MET] == [blocked], what
 
 
-async def test_rollback_with_no_release_history_is_not_met(tmp_path):
+async def test_rollback_a_release_time_in_the_future_is_not_in_the_window(tmp_path):
+    w = world(tmp_path)
+    rollback_world(w, release_at=NOW + 600)
+    checks, _ = await w.prepare("rollback_api")
+    assert checks["deploy_in_window"].state == NOT_MET
+
+
+async def test_rollback_not_failing_now_is_not_met(tmp_path):
     w = world(tmp_path)
     rollback_world(w)
-    w.k8s.state_map["api"] = {"last_change_kind": "deploy"}
+    w.set(api__up=1)
     checks, _ = await w.prepare("rollback_api")
-    assert checks["previous_live_long_enough"].state == NOT_MET and checks["version_pinned"].state == NOT_MET
-    w.readings.dead.add("api.last_change_at")
+    assert [n for n, c in checks.items() if c.state != MET] == ["failing_now"]
+
+
+@pytest.mark.parametrize("key,blocked", [("release_at", "deploy_in_window"),
+                                         ("previous_release_live_s", "previous_live_long_enough"),
+                                         ("previous_release_pinned", "previous_release_pinned"),
+                                         ("previous_release_available", "previous_release_available")])
+async def test_rollback_a_key_the_driver_left_out_reads_not_checked_never_met(tmp_path, key, blocked):
+    w = world(tmp_path)
+    rollback_world(w)
+    del w.k8s.state_map["api"][key]
     checks, _ = await w.prepare("rollback_api")
-    assert checks["deploy_in_window"].state == NOT_MET and "not checked" in checks["deploy_in_window"].detail
+    assert [n for n, c in checks.items() if c.state != MET] == [blocked]
+    assert checks[blocked].state == NOT_MET and "not checked" in checks[blocked].detail
+    w.k8s.state_raises = True  # no state at all
+    checks, _ = await w.prepare("rollback_api")
+    assert all(checks[n].state == NOT_MET for n in ("deploy_in_window", "previous_live_long_enough",
+                                                      "previous_release_pinned", "previous_release_available"))
+
+
+async def test_rollback_wants_the_service_healthy_before_the_release_where_samples_reach_back(tmp_path):
+    w = world(tmp_path)
+    rollback_world(w, release_at=NOW + 10)  # the release went live 10 s after the first sample below
+    w.set(api__up=0)
+    await w.prepare("rollback_api")  # first sample (down) at NOW: before the release
+    w.clock.t += 20
+    checks, _ = await w.prepare("rollback_api")
+    assert checks["healthy_before"].state == NOT_MET
+    w2 = world(tmp_path / "b")
+    rollback_world(w2, release_at=NOW + 10)
+    w2.set(api__up=1)
+    await w2.prepare("rollback_api")
+    w2.set(api__up=0)
+    w2.clock.t += 20
+    checks, _ = await w2.prepare("rollback_api")
+    assert checks["healthy_before"].state == MET
+    w3 = world(tmp_path / "c")
+    rollback_world(w3)
+    checks, _ = await w3.prepare("rollback_api")
+    assert "healthy_before" not in checks, "no samples from before the release: nothing to compare"
 
 
 # ---- scale --------------------------------------------------------------------------------------------------
@@ -574,7 +607,7 @@ async def test_rollback_runs_in_auto_on_the_driver_of_its_target_and_logs_its_ve
     await fire(r)
     resp = await op(r, "rollback_api")
     assert resp.status_code == 200 and resp.json()["status"] == "done", resp.text
-    assert r.w.k8s.steps_calls == [("rollback", "k8s:api", {})]
+    assert r.w.k8s.steps_calls == [("rollback", "k8s:api", {"previous_release_id": "rel-41"})]
     start = [e for e in (await r.client.get("/v1/oplog")).json()["entries"] if e["kind"] == "job_started"][0]
     assert start["op"] == "rollback_api" and start["verb"] == "rollback" and start["mode"] == "auto"
     again = await op(r, "rollback_api", key="idem-key-0002")  # the budget is 1/h
