@@ -12,7 +12,8 @@
 #   front    the dashboard's published port (127.0.0.1 only).
 #   egressnet the egress proxy's way out; the agent has no route but through it, and it allows api.anthropic.com:443.
 #
-# The Docker socket is mounted into the socket proxy only, read-only. The proxy's rule is rendered from YOUR setup file
+# The Docker socket is mounted into the socket proxy only (read-only, which does not stop a POST: the rule is the
+# boundary). The proxy's rule is rendered from YOUR setup file
 # by `proxyconf` each time the stack starts (clockbot.drivers.dockguard): only the declared containers, only the
 # declared verbs. If the file does not render, nothing else starts.
 #
@@ -64,6 +65,11 @@ services:
     image: tecnativa/docker-socket-proxy:v0.4.1
     restart: unless-stopped
     entrypoint: ["haproxy", "-f", "/rules/rendered.cfg"]
+    # The haproxy rule is the only boundary on the socket (a read-only mount does not stop a POST through it), so
+    # the proxy itself runs with nothing more: read-only root, no capability, no privilege gain.
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
     volumes:
       - {type: bind, source: "${DOCKER_SOCKET:-/var/run/docker.sock}", target: /var/run/docker.sock, read_only: true,
          bind: {create_host_path: false}}

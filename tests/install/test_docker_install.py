@@ -17,6 +17,7 @@ must be caught (the same approach as tests/test_compose_isolation.py, which guar
 11 (MED-2) opsnet and dockops are internal and the host holds no address on them (inhibit_ipv4), so no container on
   them reaches a host process through the bridge's gateway address.
 12 (LOW-1) the install builds the Dockerfile's `product` target, which holds neither sandbox/ nor harness/.
+14 (LOW-7) every service, sockproxy too, has a read-only root, drops all capabilities and sets no-new-privileges.
 13 (LOW-5) single-file bind mounts (the setup file, the socket) use the long syntax with bind.create_host_path false.
 """
 from __future__ import annotations
@@ -182,10 +183,12 @@ def install_problems(compose) -> list[str]:
             out.append(f"{n} sets network_mode {s['network_mode']}")
         if s.get("privileged"):
             out.append(f"{n} is privileged")
-        if n != "sockproxy" and "ALL" not in (s.get("cap_drop") or []):
+        if "ALL" not in (s.get("cap_drop") or []):
             out.append(f"{n} does not drop all capabilities")
-        if n != "sockproxy" and not s.get("read_only"):
+        if not s.get("read_only"):
             out.append(f"{n} root filesystem is writable")
+        if "no-new-privileges:true" not in (s.get("security_opt") or []):
+            out.append(f"{n} does not set no-new-privileges")
 
     # 2: the socket
     for n, s in services.items():
@@ -384,6 +387,9 @@ def test_planted_breaks_are_caught():
         "sockproxy also on opsnet": lambda c: s(c)["sockproxy"]["networks"].append("opsnet"),
         "agent on dockops": lambda c: s(c)["agent"]["networks"].append("dockops"),
         "dockops not internal": lambda c: c["networks"]["dockops"].pop("internal"),
+        "sockproxy keeps caps": lambda c: s(c)["sockproxy"].pop("cap_drop"),
+        "sockproxy writable": lambda c: s(c)["sockproxy"].pop("read_only"),
+        "sockproxy may gain privileges": lambda c: s(c)["sockproxy"].pop("security_opt"),
         "sockproxy publishes": lambda c: s(c)["sockproxy"].update({"ports": ["127.0.0.1:2375:2375"]}),
         # 3
         "the sandbox's catch-all rule": lambda c: s(c)["sockproxy"].update({"volumes": [

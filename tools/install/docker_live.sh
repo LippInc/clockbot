@@ -346,6 +346,8 @@ done
 [ "$socks" = " sockproxy" ] && pass "the Docker socket is mounted into sockproxy only" || fail "the Docker socket is mounted into sockproxy only" "$socks"
 rw="$(docker inspect "$(dc ps -q sockproxy)" --format '{{range .Mounts}}{{if eq .Destination "/var/run/docker.sock"}}{{.RW}}{{end}}{{end}}')"
 [ "$rw" = "false" ] && pass "the socket is read-only in sockproxy" || fail "the socket is read-only in sockproxy" "RW=$rw"
+hard="$(docker inspect "$(dc ps -q sockproxy)" --format '{{.HostConfig.ReadonlyRootfs}} {{.HostConfig.CapDrop}} {{.HostConfig.SecurityOpt}}')"
+[ "$hard" = "true [ALL] [no-new-privileges:true]" ] && pass "sockproxy runs with a read-only root, no capability, no-new-privileges ($hard)"   || fail "sockproxy is hardened (read-only root, cap_drop ALL, no-new-privileges)" "$hard"
 if reach agent "http://opsapi:7000/health"; then pass "control: the agent reaches the ops API"; else fail "control: the agent reaches the ops API"; fi
 if reach agent "http://web:80/"; then fail "the agent cannot reach nginx (web:80)" "it connected"; else pass "the agent cannot reach nginx (web:80)"; fi
 if reach agent "http://sockproxy:2375/_ping"; then fail "the agent cannot reach the proxy" "it connected"; else pass "the agent cannot reach the proxy"; fi

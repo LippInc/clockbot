@@ -75,8 +75,9 @@ docker compose down -v     # removes it too
 
 ## What is isolated
 
-Only `opsapi` is on your network. The Docker socket is mounted read-only into `sockproxy` alone, whose rule is rendered
-from your file (only your declared containers, only the verbs your actions use); `sockproxy` and `opsapi` share one
-internal network. The agent is on an internal network with the ops API and reaches the internet only through `egress`
+Only `opsapi` is on your network. The Docker socket is mounted into `sockproxy` alone. The mount is read-only, but that
+does not stop a request through the socket from changing a container: the proxy's rule is the only boundary. The rule is
+rendered from your file (only your declared containers, only the verbs your actions use), and the proxy itself runs
+with a read-only root, no capability and no privilege gain. `sockproxy` and `opsapi` share one internal network. The agent is on an internal network with the ops API and reaches the internet only through `egress`
 (`api.anthropic.com:443`). `tests/install/test_docker_install.py` checks each of these on `compose.yml`;
 `tools/install/docker_live.sh` checks them on a running stack.
