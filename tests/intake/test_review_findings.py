@@ -304,6 +304,7 @@ class Scene:
 
     def __init__(self, fixed_after, gaps, excused, iid, real, ops, m, s) -> None:
         self.fixed_after, self.gaps, self.excused = fixed_after, gaps, excused
+        self.first_excused = excused  # set by slow_file_run to what the FIRST run excused, whichever run is returned
         self.iid, self.real, self.ops, self.m, self.s = iid, real, ops, m, s
 
 
@@ -372,6 +373,7 @@ async def slow_file_run(tmp_path, plant=None) -> Scene:
     """The scene in a fresh world, once; and once more, with nothing excused, only if the first run had a
     gap excused as starvation. The second run is the one that counts then: a starved machine can pass the
     guard that way once, never twice, and a fault, which stalls every run, fails either way."""
+    first_excused = 0
     for attempt, excuse in (("first", True), ("second", False)):
         (tmp_path / attempt).mkdir(parents=True)
         clock, ops, m, s = world(tmp_path / attempt, red=True)
@@ -380,8 +382,11 @@ async def slow_file_run(tmp_path, plant=None) -> Scene:
             plant(s)
         scene = await slow_file_scene(s, m, ops, excuse)
         if not scene.excused:
+            scene.first_excused = first_excused
             return scene
+        first_excused = scene.excused
         print(f"the slow file scene lost {scene.excused} gap(s) of {LONG_STALL_S} s or more to a starved process, running it once more")
+    scene.first_excused = first_excused
     return scene
 
 
@@ -431,7 +436,9 @@ def plant_block(block):
 @pytest.mark.parametrize("block", [sleep_for(1.5), hog_for(1.5)], ids=["a sleep on the loop", "a hog on the loop"])
 async def test_known_bad_a_loop_blocked_while_a_file_is_read_fails_the_slow_file_guard(tmp_path, block):
     sc = await slow_file_run(tmp_path, plant_block(block))
-    assert sc.excused == 0  # a blocked loop is this process's own stall: nothing is excused
+    # A blocked loop is this process's own stall: nothing is excused on the first run. (The returned run's own
+    # count is 0 whichever way it went, the second run excusing nothing, so the first run's is what is read.)
+    assert sc.first_excused == 0
     assert sc.ops.ran() == ["switch_back"]  # the fix did run: only the loop stall is at fault
     with pytest.raises(AssertionError, match="stood still") as caught:
         assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
@@ -449,10 +456,10 @@ async def test_known_bad_a_starved_process_is_excused_once_and_never_twice(tmp_p
             first_only.append(1)
             plant_block(pause_dog_for(1.5))(svc)
     sc = await slow_file_run(tmp_path / "once", starve_once)
-    assert first_only and sc.excused == 0
+    assert first_only and sc.first_excused == 1  # the stall was excused on the first run, and the second was clean
     assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
     sc = await slow_file_run(tmp_path / "twice", plant_block(pause_dog_for(1.5)))
-    assert sc.excused == 0 and max(sc.gaps) >= 1.4
+    assert sc.first_excused == 1 and sc.excused == 0 and max(sc.gaps) >= 1.4
     with pytest.raises(AssertionError, match="stood still") as caught:
         assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
     print(f"the slow file guard failed on a stall that came twice: {caught.value}")
@@ -478,7 +485,7 @@ async def test_known_bad_a_real_stall_with_a_short_watchdog_hole_is_not_excused(
             first_only.append(1)
             plant_block(sleep_with_a_short_hole(1.5, 0.3))(svc)
     sc = await slow_file_run(tmp_path, once)
-    assert first_only
+    assert first_only and sc.first_excused == 0, "the first run excused a stall the watchdog saw most of"
     with pytest.raises(AssertionError, match="stood still") as caught:
         assert_the_real_fix_was_not_held_up(sc.fixed_after, sc.gaps)
     print(f"the slow file guard failed on a real stall with a short hole: {caught.value}")
