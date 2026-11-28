@@ -530,8 +530,8 @@ async def test_a_lone_surrogate_in_a_command_never_escapes_the_step(tmp_path):
         res = await ActionRunner()._run_argv("act", [PY, "-c", "pass", "a\ud800b"], CancelToken())
         assert res["outcome"] == "ok" and sys.platform == "win32"
     except ActionFailed as e:
-        assert "UnicodeEncodeError" in str(e.value) and "a\ud800b" not in str(e.value) and "ud800" not in str(e.value)
-        assert e.value.result["exit_code"] is None
+        assert "UnicodeEncodeError" in str(e) and "a\ud800b" not in str(e) and "ud800" not in str(e)
+        assert e.result["exit_code"] is None
 
 
 async def test_a_lone_surrogate_in_an_http_body_is_a_failed_step_naming_the_type_only(tmp_path):
