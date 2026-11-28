@@ -566,10 +566,12 @@ def test_z16_a_value_over_the_files_limit_is_written_as_the_limit_and_the_summar
         in "\n".join(said)
 
 
-def test_z16_no_alertmanager_config_found_leaves_the_key_out(tmp_path):
+def test_z16_n3_a_config_that_cannot_be_read_still_gets_the_4h_default_written_out(tmp_path):
     code, text, said, *_ = monitored(tmp_path, files={})            # the mounted file cannot be read
-    assert "resolve_after_s" not in text
-    assert "resolve_after_s is left out: the Alertmanager config could not be read" in "\n".join(said)
+    assert "resolve_after_s: 15300" in am_line(text) and text.count("resolve_after_s") == 1
+    out = "\n".join(said)
+    assert "resolve_after_s is 15300: the Alertmanager config could not be read on this host" in out
+    assert "15300 = Alertmanager's own default of 4 h + 900 s" in out and "raise it if your repeat_interval" in out
 
 
 def test_z16_a_config_without_any_repeat_interval_counts_alertmanagers_4h_default(tmp_path):
@@ -579,12 +581,12 @@ def test_z16_a_config_without_any_repeat_interval_counts_alertmanagers_4h_defaul
     assert "the top route sets no repeat_interval, so Alertmanager's own 14400 s (4 h) counts" in "\n".join(said)
 
 
-def test_z16_an_alertmanager_with_no_bind_mounted_config_leaves_the_key_out(tmp_path):
+def test_z16_n3_an_alertmanager_with_no_bind_mounted_config_gets_the_default_written_out(tmp_path):
     cs = load_fixture("monitored")
     for c in cs:
         c["Mounts"] = []
     code, text, said, *_ = run_init(tmp_path, cs, files={AM_PATH: AM_TEXT})
-    assert "resolve_after_s" not in text and "not a bind mount init can see" in "\n".join(said)
+    assert "resolve_after_s: 15300" in am_line(text) and "not a bind mount init can see" in "\n".join(said)
 
 
 def test_z16_an_app_without_alertmanager_has_no_resolve_after_s(tmp_path):
@@ -602,7 +604,7 @@ def test_z16_a_config_found_through_a_mounted_folder_and_a_config_file_flag(tmp_
     am["Mounts"][0]["Type"] = "volume"                                # a named volume is not a host file
     (tmp_path / "b").mkdir()
     code, text, *_ = run_init(tmp_path / "b", cs, files={"/srv/am-conf/sub/am.yml": "route:\n  repeat_interval: 2h\n"})
-    assert "resolve_after_s" not in text
+    assert "resolve_after_s: 15300" in am_line(text)
 
 
 @pytest.mark.parametrize("text,expect", [
@@ -1032,9 +1034,9 @@ def test_m5_a_top_route_that_sets_its_own_interval_means_no_default_is_counted(t
     assert "resolve_after_s: 4500" in am_line(text)             # the largest written value, 1h + 900 s
 
 
-def test_m5_a_flow_style_route_is_not_read_and_the_key_is_left_out(tmp_path):
+def test_m5_a_flow_style_route_is_not_read_and_the_default_is_written_out(tmp_path):
     code, text, said, *_ = monitored(tmp_path, files={AM_PATH: 'route: {receiver: x, repeat_interval: 12h}\n'})
-    assert "resolve_after_s" not in text and "no block-style `route:`" in "\n".join(said)
+    assert "resolve_after_s: 15300" in am_line(text) and "no block-style `route:`" in "\n".join(said)
 
 
 # ---- M6, L13, L14: the printed steps -----------------------------------------------------------------
@@ -1148,3 +1150,44 @@ def test_l11_the_no_app_message_says_plain_docker_run_is_not_supported(tmp_path)
     code, text, said, *_ = run_init(tmp_path, [mk("loose-1", None, project=None)])
     assert code == 2 and "containers started with plain `docker run` are not supported yet" in said[0]
     assert "no Compose app found; init for systemd comes later, or name the app with --app" in said[0]
+
+
+# =====================================================================================================
+# Fix round 2 (re-review N1-N3)
+# =====================================================================================================
+def test_n1_the_stateless_item_names_the_file_ids_not_the_compose_names(tmp_path):
+    cs = [mk("a-1", "1web"), mk("a-2", "api.v2"), mk("a-3", "plain")]
+    code, text, said, *_ = run_init(tmp_path, cs)
+    item = next(ln for ln in said if "services.<name>.stateless" in ln)
+    assert "for s_1web, api_v2, plain:" in item
+    assert "1web" not in item.replace("s_1web", "") and "api.v2" not in item
+
+
+@pytest.mark.parametrize("name", ["a..b", "x-.y", "9", "1.2", "a.-b", "a.b-"])
+def test_n2_a_name_that_is_not_a_usable_host_gets_no_health_url_and_the_summary_says_why(tmp_path, name):
+    from clockbot.profile import load
+    assert I._is_name(name)
+    f = Fetch({"http://127.0.0.1:8080/health": 200})
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name, exposed=[8000], published={8000: 8080}),
+                                                mk("a-2", "web")], f)
+    assert code == 0 and f.calls == []
+    assert f"http://{name}" not in text and not [ln for ln in uncommented(text) if "health:" in ln]
+    assert "is not a usable host name on the network" in "\n".join(said)
+    p = load(tmp_path / "clockbot.yaml")
+    assert all(sv.health is None for sv in p.services.values())
+
+
+@pytest.mark.parametrize("name", ["my_web", "api.v2", "web-1", "a", "9a", "x.1"])
+def test_n2_ordinary_names_still_get_a_health_url(tmp_path, name):
+    f = Fetch({"http://127.0.0.1:8080/health": 200})
+    code, text, *_ = run_init(tmp_path, [mk("a-1", name, exposed=[8000], published={8000: 8080})], f)
+    assert code == 0 and f'health: "http://{name}:8000/health"' in text
+
+
+def test_n2_prometheus_under_an_unusable_name_gets_no_url_block(tmp_path):
+    from clockbot.profile import load
+    cs = [mk("a-1", "9", image="prom/prometheus:v2", exposed=[9090]), mk("a-2", "web")]
+    code, text, *_ = run_init(tmp_path, cs)
+    assert code == 0 and "http://9:9090" not in text
+    assert "not a usable host name, so no prometheus: block is written" in text
+    assert load(tmp_path / "clockbot.yaml").prometheus is None

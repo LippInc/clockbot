@@ -175,12 +175,23 @@ class Found:
     prometheus: Optional[Svc] = None
     extra_prometheus: list = field(default_factory=list)
     am_used_default: bool = False
+    am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
 
 
 def _is_id(v) -> bool:
     return isinstance(v, str) and ID_RE.fullmatch(v) is not None
+
+
+_HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
+
+
+def usable_host(name: str) -> bool:
+    """Can this Compose service name be the host in a URL? Every dot-separated label starts and ends with a letter
+    or digit (letters, digits, `_` and `-` between), and the name is not all digits (`9` reads as an address)."""
+    labels = name.split(".")
+    return all(_HOST_LABEL.fullmatch(lb) for lb in labels) and not all(lb.isdigit() for lb in labels)
 
 
 def _is_name(v) -> bool:
@@ -448,6 +459,10 @@ def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: f
     if svc.kind == "database":
         svc.health_note = "a database or cache does not answer HTTP; init did not poke it"
         return True
+    if not usable_host(svc.name):
+        svc.health_note = ("its name is not a usable host name on the network (letters, digits, `_` and `-` "
+                           "between dots, not all digits), so init wrote no health URL for it")
+        return True
     if not svc.running:
         svc.health_note = "it is not running now, so init could not ask it"
         return True
@@ -644,6 +659,9 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
     for s, sid, _env in found.alert_tools:
         if s.kind == "alertmanager" and sid == "am":     # the first Alertmanager's config sets the expiry
             found.repeat_interval_s, found.am_note, found.am_used_default = read_alertmanager_interval(s, read_file)
+            if found.repeat_interval_s is None:
+                found.repeat_interval_s = AM_DEFAULT_REPEAT_S      # z16: Alertmanager's own 4 h, + 900 s later
+                found.am_guessed = True
     for s in services.values():
         if s.kind == "database":
             continue
@@ -719,8 +737,9 @@ def render(found: Found) -> str:
         else:
             why = s.health_note or "no health URL found"
             port = str(s.exposed[0]) if s.exposed else "<port>"
+            host = s.name if usable_host(s.name) else "<a usable host name>"
             add(f"    # No health URL found ({why}). To add one, write a line  health: \"<the URL the ops API "
-                f"would use on the app's network>\"  here, for example \"http://{s.name}:{port}/<your path>\".")
+                f"would use on the app's network>\"  here, for example \"http://{host}:{port}/<your path>\".")
         if s.depends_on:
             add("    depends_on: [" + ", ".join(q(fid[d]) for d in s.depends_on) + "]")
         if s.kind == "database":
@@ -741,7 +760,10 @@ def render(found: Found) -> str:
     if found.prometheus is not None:
         p = found.prometheus
         port = _container_port(p)
-        if port is not None:
+        if port is not None and not usable_host(p.name):
+            add(f"# Prometheus found as service {p.name}, but that is not a usable host name, so no prometheus: block "
+                "is written. To use it, write one with  url: \"http://<a usable host name>:<its port>\"  here.")
+        elif port is not None:
             add("prometheus:")
             add(f"  url: {q(f'http://{p.name}:{port}')}")
             for x in found.extra_prometheus:
@@ -872,7 +894,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
     L.append(f"  {n}. app.description: write what the app is for (shown to the model, 300 characters at most)")
     if found.restartable:
         n += 1
-        L.append(f"  {n}. services.<name>.stateless, for {', '.join(s.name for s in found.restartable)}: only you can "
+        L.append(f"  {n}. services.<name>.stateless, for {', '.join(s.fid for s in found.restartable)}: only you can "
                  "say a service is safe to restart without losing data; until then its restart action stops at ask")
     for s in found.services.values():
         if not s.health_url:
@@ -887,13 +909,15 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
             secs, clamp = resolve_after(found)
             if secs is not None and clamp:
                 L.append(f"     resolve_after_s is {secs} ({clamp})")
-            elif secs is not None and found.am_used_default:
+            elif found.am_guessed:
+                L.append(f"     resolve_after_s is {secs}: {found.am_note}; {secs} = Alertmanager's own default of 4 h "
+                         f"+ {RESOLVE_PAD_S} s, written out so it does not depend on the loader's default; raise it "
+                         "if your repeat_interval is longer")
+            elif found.am_used_default:
                 L.append(f"     resolve_after_s is {secs}: the top route sets no repeat_interval, so Alertmanager's "
                          f"own {AM_DEFAULT_REPEAT_S} s (4 h) counts, + {RESOLVE_PAD_S} s")
-            elif secs is not None:
-                L.append(f"     resolve_after_s is {secs} (its largest repeat_interval + {RESOLVE_PAD_S} s)")
             else:
-                L.append(f"     resolve_after_s is left out: {found.am_note or 'no repeat_interval found'}")
+                L.append(f"     resolve_after_s is {secs} (its largest repeat_interval + {RESOLVE_PAD_S} s)")
     n += 1
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
              "(the comment above it shows the two options)")
