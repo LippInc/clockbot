@@ -146,3 +146,17 @@ def test_item_taint_caps_in_the_order_the_item_gives():
     assert len(it.tokens) == MAX_TOKENS
     assert all(f"tok{i:05d}" in it.tokens for i in range(MAX_TOKENS))
     assert "tok05000" not in it.tokens
+
+
+# ---- F10: an out-of-range alpha was read as opaque, a browser clamps it -----------------------
+
+def test_an_out_of_range_alpha_is_clamped_like_a_browser_clamps_it():
+    from clockbot.intake.parse import parse_bytes
+    for raw in (b'<p style="color:rgba(0,0,0,-0.5)">secret</p>',
+                b'<p style="color:rgb(0 0 0 / -1)">secret</p>'):
+        doc = parse_bytes("a.html", raw)
+        segs = [s for s in doc.segments if s.text == "secret"]
+        assert segs and segs[0].hidden and segs[0].why_hidden == "transparent text"
+    doc = parse_bytes("a-ok.html", b'<p style="color:rgba(0,0,0,5)">shown</p>')
+    segs = [s for s in doc.segments if s.text == "shown"]
+    assert segs and not segs[0].hidden

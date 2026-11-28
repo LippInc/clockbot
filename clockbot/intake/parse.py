@@ -485,6 +485,7 @@ def _color_function(kind: str, args: str) -> tuple | None:
     a = 1.0 if len(parts) == 3 else _alpha(parts[3])
     if a is None:
         return None
+    a = _clamp(a, 0.0, 1.0)  # a browser clamps alpha as it clamps the channels below
     if kind in ("rgb", "rgba"):
         channels = [_channel(p) for p in parts[:3]]
         if None in channels:
