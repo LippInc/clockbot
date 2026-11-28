@@ -128,3 +128,19 @@ def test_free_hours_on_another_source_says_where_it_goes(tmp_path):
 def test_the_free_hours_boolean_hint_comes_only_with_a_boolean(tmp_path, value, fits):
     m = named(refused(tmp_path, builtin_file(f", free_hours: {value}")), "alerts.sources.0.free_hours", "`accept`").message
     assert ("YAML boolean" in m) is (value in ("yes", "true")), m
+
+
+# ==== P5-1 review LOW-4: a disk path is stored without its trailing slash ============================================================
+def test_a_disk_path_is_stored_normalized_so_one_disk_is_one_reading(tmp_path):
+    p = load(write(tmp_path, builtin_file(', disks: ["/var/log/", "/data//", "/", "//x///", {path: /opt/, from: kit}]')))
+    assert [d.path for d in p.alerts.sources[0].disks] == ["/var/log", "/data", "/", "//x", "/opt"]
+
+
+def test_a_slash_variant_of_a_disk_path_is_a_duplicate(tmp_path):
+    named(refused(tmp_path, builtin_file(', disks: ["/var/log", "/var/log/"]')), "alerts.sources.0.disks.1", "`/var/log`", "twice")
+    named(refused(tmp_path, builtin_file(', disks: ["/", "//"]')), "alerts.sources.0.disks.1", "`/`", "twice")
+
+
+def test_a_windows_disk_root_keeps_its_slash(tmp_path):
+    d = load(write(tmp_path, builtin_file(', disks: ["C:/", "D:/logs/"]'))).alerts.sources[0].disks
+    assert [x.path for x in d] == ["C:/", "D:/logs"]

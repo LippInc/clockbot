@@ -1000,6 +1000,15 @@ class _Secured(_Source):
     secret_env: str  # the NAME of the env var holding the secret; the name's shape is checked in load.py
 
 
+def norm_disk_path(p: str) -> str:
+    """A disk path without its trailing slashes (the root and a drive root keep one): `/var/log/` and `/var/log` are
+    one disk, so they are one reading."""
+    stripped = p.rstrip("/")
+    if not stripped:
+        return "/"
+    return stripped if is_abs_path(stripped) else stripped + "/"
+
+
 class Disk(BaseModel):
     """A disk the DiskFilling rules watch: a path on the host Clockbot runs on, or `from: kit` (read from the kit's
     node_exporter through the file's `prometheus` block)."""
@@ -1010,7 +1019,7 @@ class Disk(BaseModel):
     @field_validator("path")
     @classmethod
     def _path(cls, v):
-        return _abs_path_without_dot_dot(v, "a disk path")
+        return norm_disk_path(_abs_path_without_dot_dot(v, "a disk path"))
 
 
 def _disk_item(v):

@@ -20,7 +20,7 @@ from .schema import (
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
     UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule, path_part,
-    PARAM_TOKEN_RE, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
+    PARAM_TOKEN_RE, norm_disk_path, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
 )
 from .rules import RULES, RULE_LIST, RULE_NAMES, setting_problem
 from .verbs import (
@@ -969,9 +969,9 @@ def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: di
             for j, d in enumerate(disks):
                 path = d if isinstance(d, str) else d.get("path") if isinstance(d, dict) else None
                 if isinstance(path, str):
-                    key = path.rstrip("/") or "/"
+                    key = norm_disk_path(path)
                     if key in seen:
-                        ctx.add(base + ("disks", j), f"alerts: disks lists {_shown_path(path)} twice; a path is listed "
+                        ctx.add(base + ("disks", j), f"alerts: disks lists {_shown_path(key)} twice; a path is listed "
                                                       f"once (disks are unique by path; the first is entry {seen[key] + 1})")
                     else:
                         seen[key] = j
