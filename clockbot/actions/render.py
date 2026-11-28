@@ -18,6 +18,14 @@ from clockbot.profile.schema import Action
 _TOKEN = re.compile(r"\{([A-Za-z][A-Za-z0-9_-]{0,63})\}")
 
 
+def is_batch_file(path: str) -> bool:
+    """True for a name that ends in `.bat` or `.cmd` once Windows' own stripping of trailing dots and spaces is
+    done (`TOOL.BAT`, `x.cmd.`, `x.cmd ` all name a batch file). On Windows a batch file is run through
+    `cmd.exe /c`, which parses the joined command line with its own rules (`&`, `|` and `>` are live), so no
+    request value may follow one. The rule is the same on every OS so a file written on Linux works on Windows."""
+    return path.rstrip(". ").lower().endswith((".bat", ".cmd"))
+
+
 class ActionRefused(ValueError):
     """The action may not run as asked. `.reasons` names each limit that was broken; a reason never holds a
     request value or an environment value."""

@@ -28,7 +28,7 @@ from clockbot.opsapi.jobs import CancelToken, Step, StepFailed
 from clockbot.profile.schema import Action
 
 from . import _group
-from .render import ActionRefused, render
+from .render import ActionRefused, is_batch_file, render
 
 VERBS = ("set_switch", "run_action")
 DEFAULT_ENV_ALLOW = ("PATH", "LANG", "LC_ALL", "TZ")
@@ -131,6 +131,10 @@ class ActionRunner:
             raise ActionRefused([f"action {target.action_id} is a {target.action.verb} action, not {verb}"])
         rendered = render(target.action, params)
         aid = target.action_id
+        if isinstance(rendered, list) and is_batch_file(rendered[0]):
+            raise ActionRefused([f"action {aid} starts a batch file (.bat or .cmd); Windows would run its arguments "
+                                 "through cmd.exe, so the runner refuses it on every OS. Point argv[0] at the program "
+                                 "itself (an .exe, or a script run by its interpreter)"])
         if isinstance(rendered, list):
             async def fn(token: CancelToken) -> dict:
                 return await self._run_argv(aid, rendered, token)

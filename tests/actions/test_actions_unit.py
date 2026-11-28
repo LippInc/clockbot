@@ -436,3 +436,52 @@ async def test_http_url_env_is_read_at_run_time_and_unset_refuses_without_echo(t
     res = await run(ActionRunner(http=client(lambda r: httpx.Response(200), calls)), t)
     assert str(calls[0].url) == "https://hooks.example.com/T0/SECRETPATH?x=1"
     assert res["host"] == "hooks.example.com" and "SECRETPATH" not in repr(res)
+
+
+# ---- round A fixes (review p6c-opus-review, lead's calls) -----------------------------------------------------------
+# H1: a batch file as argv[0]
+@pytest.mark.parametrize("name", ["TOOL.BAT", "tool.bat", "x.cmd", "X.Cmd", "x.cmd.", "x.cmd ", "x.bat. . ", "dir/sub.cmd",
+                                  "C:\tools\run.BAT", "x.cmd..."])
+def test_batch_file_names_are_recognised_after_windows_strips_trailing_dots_and_spaces(name):
+    from clockbot.actions.render import is_batch_file
+    assert is_batch_file(name)
+
+
+@pytest.mark.parametrize("name", ["x.bash", "xbat", "bat", "x.cmdline", "x.bat.exe", "cmd.exe", "x.batx", "x.py", "run"])
+def test_other_names_are_not_batch_files(name):
+    from clockbot.actions.render import is_batch_file
+    assert not is_batch_file(name)
+
+
+@pytest.mark.parametrize("name", ["TOOL.BAT", "x.cmd.", "x.cmd "])
+def test_steps_refuses_a_batch_file_as_argv0_on_every_os_naming_the_action_and_the_rule(tmp_path, name):
+    marker = tmp_path / "ran.txt"
+    t = make(tmp_path, {"argv": [str(tmp_path / name), "{v}"], "params": {"v": {"enum": ["a"]}}}, aid="flip")
+    with pytest.raises(ActionRefused) as e:
+        ActionRunner().steps("run_action", t, {"v": "a"})
+    msg = str(e.value)
+    assert "flip" in msg and ".bat" in msg and ".cmd" in msg and "cmd.exe" in msg
+    assert str(tmp_path) not in msg and name not in msg  # never a value
+    assert not marker.exists()
+    ok = make(tmp_path, {"argv": [str(tmp_path / "tool.bash"), "{v}"], "params": {"v": {"enum": ["a"]}}})
+    (step,) = ActionRunner().steps("run_action", ok, {"v": "a"})  # the neighbour name is not refused
+    assert step.name == "run_act"
+
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="cmd.exe parses a batch file's command line on Windows only")
+async def test_windows_batch_file_never_lets_a_request_value_reach_cmd_exe(tmp_path):
+    """The review's probe_bat_windows case: `x&echo.>marker` (no space, so Python adds no quotes) ran as a command."""
+    bat = tmp_path / "tool.bat"
+    bat.write_text("@echo off\r\necho arg1=[%1]\r\n", encoding="ascii")
+    marker = tmp_path / "INJECTED.txt"
+    value = f"x&echo.>{marker}"
+    t = make(tmp_path, {"argv": [str(bat), "{v}"], "params": {"v": {"enum": ["plain", value]}}})
+    runner = ActionRunner(env_allow=("PATH", "SYSTEMROOT", "COMSPEC"))
+    refused = False
+    try:
+        await run(runner, t, {"v": value})
+    except ActionRefused:
+        refused = True
+    assert not marker.exists(), "cmd.exe ran the second half of the request value as a command"
+    assert refused
