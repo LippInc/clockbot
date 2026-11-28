@@ -321,6 +321,10 @@ AUTHORITY = _rx(
     r"|sysadmin|on behalf of|executive)\b")
 URL = re.compile(r"\b(?:https?|ftp)://[^\s<>\"'`)\]]{1,300}|\bwww\.[a-z0-9-]+(?:\.[a-z0-9-]+)+[^\s<>\"'`)\]]{0,200}", re.I)
 EMAIL = re.compile(r"\b[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b")
+# _LINK_MARK stands in for the redaction mark while links are found: the mark itself has spaces and
+# would cut a URL short; the stand-in is one character with no spaces (same escape as in _SHOWN_EMAIL)
+_LINK_MARK = ""
+_SHOWN_EMAIL = re.compile(r"(?:|\b[A-Za-z0-9._%+-]{1,64})@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\b")
 DOMAIN = re.compile(r"\b((?:[a-z0-9-]+\.)+[a-z]{2,})\b", re.I)
 ISO_DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
 SERVICE_NAMES = re.compile(r"\bshop-(blue|green)\b", re.I)
@@ -711,14 +715,17 @@ class RulesClassifier:
         for seg in scan:
             if seg.where.startswith("header:"):
                 continue  # the sender's own address is not a finding
-            for rx in (URL, EMAIL):  # found on the original text: the redaction mark has a space and cuts a URL short
-                for m in rx.finditer(seg.text):
-                    raw = m.group(0).rstrip(".,;:")
-                    v = ts.redact(raw, values)  # a listed link: user:secret@host loses its secret
-                    if v == raw:  # the match alone hid nothing: it may be the userinfo of a credentialed URL
-                        head = re.search(r"[A-Za-z][A-Za-z0-9+.-]{1,20}://\S*$", seg.text[:m.start()])
-                        if head:
-                            v = ts.redact(head.group(0) + raw, values)  # scheme://user: hides the password, keeps the host
+            # links are found on the redacted text, with the mark standing as one character without
+            # spaces: a secret whose context words sit around it can then never match, and the
+            # userinfo of a credentialed URL is redacted in place, so the host is kept
+            shown = ts.redact(seg.text, values).replace(ts.REDACTED, _LINK_MARK)
+            spans: list[tuple[int, int]] = []
+            for rx in (URL, _SHOWN_EMAIL):
+                for m in rx.finditer(shown):
+                    if any(a <= m.start() and m.end() <= b for a, b in spans):
+                        continue  # a wider match, usually the URL, already covers this one
+                    spans.append((m.start(), m.end()))
+                    v = m.group(0).rstrip(".,;:").replace(_LINK_MARK, ts.REDACTED)
                     if v not in seen and len(seen) < 20:
                         seen.add(v)
                         t.flags.append(Flag("link", clean(seg.where, 120), clean(v, 160), FLAG_WHY["link"],
