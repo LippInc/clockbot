@@ -268,3 +268,109 @@ def test_haproxy_accepts_the_rendered_file(cfg, tmp_path):
     f.write_text(cfg, encoding="utf-8")
     res = subprocess.run(["haproxy", "-c", "-f", str(f)], capture_output=True, text=True)
     assert res.returncode == 0, res.stdout + res.stderr
+
+
+# ---- docker logs: only for a service that declares `logs: docker`, by name, never by id ------------------------------------------
+LOGS_PROFILE = """\
+version: 1
+app: {name: notes}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, stateless: true, logs: docker}
+  worker: {platform: {kind: docker, project: notes, service: worker}, stateless: true, logs: systemd}
+  db: {platform: {kind: docker, project: notes, service: db}, stateful: true}
+  cache: {platform: {kind: docker, project: notes, service: cache}, logs: none}
+  host_job: {platform: {kind: systemd, unit: notes-job.service}, logs: docker}
+actions:
+  restart_worker: {verb: restart, targets: [worker], mode: watch}
+"""
+
+
+@pytest.fixture(scope="module")
+def logs_cfg(tmp_path_factory) -> str:
+    p = tmp_path_factory.mktemp("guardlogs") / "clockbot.yaml"
+    p.write_text(LOGS_PROFILE, encoding="utf-8")
+    return render_proxy_config(load(p))
+
+
+LOGS_ALLOWED = [
+    ("GET", "/containers/notes-web-1/logs"),
+    ("GET", "/containers/notes-web-1/logs?stdout=1&stderr=1&tail=200&since=1800000000&timestamps=1"),
+    ("GET", "/v1.43/containers/notes-web-2/logs?tail=50"),
+]
+
+LOGS_DENIED = [
+    # a docker service that does not declare `logs: docker` (systemd, none, or no `logs` at all)
+    ("GET", "/containers/notes-worker-1/logs"),
+    ("GET", "/containers/notes-db-1/logs"),
+    ("GET", "/containers/notes-cache-1/logs?tail=10"),
+    # an undeclared name, another project, a declared name with a suffix or a prefix, a systemd service that says `docker`
+    ("GET", "/containers/other-web-1/logs"),
+    ("GET", "/containers/notes-web-1x/logs"),
+    ("GET", "/containers/xnotes-web-1/logs"),
+    ("GET", "/containers/notes-job-1/logs"),
+    ("GET", "/containers/notes-host_job-1/logs"),
+    # the id of the container, whole or short, instead of its name
+    ("GET", "/containers/3f4e5d6c7b8a/logs"),
+    ("GET", "/containers/" + "3f4e5d6c7b8a" * 5 + "abcd/logs"),
+    # other verbs and neighbouring endpoints of the declared one
+    ("POST", "/containers/notes-web-1/logs"),
+    ("DELETE", "/containers/notes-web-1/logs"),
+    ("GET", "/containers/notes-web-1/logs/"),
+    ("GET", "/containers/notes-web-1/logsx"),
+    ("GET", "/containers/notes-web-1/attach/ws"),
+    ("GET", "/containers/notes-web-1/top"),
+    ("POST", "/containers/notes-web-1/restart"),       # logs do not grant a restart
+    # encoded and odd paths
+    ("GET", "/containers/notes-web-1/logs%0a"),
+    ("GET", "/containers/notes-web-1%2F..%2Fnotes-db-1/logs"),
+    ("GET", "/containers/other/../notes-db-1/logs"),
+    ("GET", "/containers/notes-web-1/logs/../../notes-db-1/logs"),
+    ("GET", "/containers/notes-web-1/logs%3Fx"),
+]
+
+
+@pytest.mark.parametrize("method,path", LOGS_ALLOWED, ids=[f"{m} {p}" for m, p in LOGS_ALLOWED])
+def test_logs_of_a_service_that_declares_logs_docker_are_allowed_by_name(logs_cfg, method, path):
+    assert allowed(logs_cfg, method, path), f"{method} {path} should reach Docker"
+
+
+@pytest.mark.parametrize("method,path", LOGS_DENIED, ids=[f"{m} {p}"[:80] for m, p in LOGS_DENIED])
+def test_every_other_logs_call_reaches_the_final_deny(logs_cfg, method, path):
+    assert not allowed(logs_cfg, method, path), f"{method} {path} must be refused by the proxy"
+    assert not allowed(logs_cfg, method, path, decoder=unquote_plus)
+
+
+def test_a_service_without_logs_docker_gets_no_logs_line(cfg, logs_cfg):
+    assert "/logs" not in cfg, "the base profile declares no `logs: docker`: its rule has no logs line"
+    lines = [ln for ln in logs_cfg.splitlines() if "/logs" in ln]
+    assert len(lines) == 1 and "notes-web-[0-9]+/logs" in lines[0] and lines[0].lstrip().startswith("http-request allow if METH_GET")
+    assert not any(w in lines[0] for w in ("worker", "db", "cache", "job"))
+
+
+def test_declaring_logs_docker_adds_no_restart_and_the_rest_of_the_rule_is_the_same(logs_cfg):
+    posts = [ln for ln in logs_cfg.splitlines() if "METH_POST" in ln]
+    assert len(posts) == 1 and "notes-worker-[0-9]+/restart" in posts[0]
+
+
+def test_the_checker_catches_a_logs_rule_for_every_docker_service(tmp_path):
+    """Known-bad: a generator that writes the logs line for every docker service, not only the declared one."""
+    p = tmp_path / "clockbot.yaml"
+    p.write_text(LOGS_PROFILE, encoding="utf-8")
+    good = render_proxy_config(load(p))
+    bad = good.replace("notes-web-[0-9]+/logs", "notes-[a-z]+-[0-9]+/logs")
+    assert bad != good
+    assert allowed(bad, "GET", "/containers/notes-db-1/logs") and not allowed(good, "GET", "/containers/notes-db-1/logs")
+
+
+# ---- L44: the checker's own undeclared name is never allowed, whatever the profile declares ----------------------------------------
+def test_the_probe_name_of_check_is_refused_by_a_rule_that_declares_the_nearest_names(tmp_path):
+    from clockbot.drivers.docker import UNDECLARED_NAME
+    p = tmp_path / "clockbot.yaml"
+    p.write_text("version: 1\napp: {name: x}\nservices:\n"
+                 "  a: {platform: {kind: docker, project: clockbot, service: probe-undeclared}, stateless: true}\n"
+                 "  b: {platform: {kind: docker, project: clockbot-probe, service: undeclared}, stateless: true}\n"
+                 "actions:\n  ra: {verb: restart, targets: [a], mode: watch}\n  rb: {verb: restart, targets: [b], mode: watch}\n",
+                 encoding="utf-8")
+    rule = render_proxy_config(load(p))
+    assert allowed(rule, "POST", "/containers/clockbot-probe-undeclared-0/restart"), "the neighbouring declared name is allowed"
+    assert not allowed(rule, "POST", f"/containers/{UNDECLARED_NAME}/restart"), "the probe name is not"

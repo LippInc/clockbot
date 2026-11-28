@@ -4,6 +4,7 @@
 
   GET  /containers/json                          any query (the driver finds containers by label)
   GET  /containers/<name>/json and /stats        every declared docker service
+  GET  /containers/<name>/logs                   only a service that declares `logs: docker`, by name (any query)
   POST /containers/<name>/restart                only a service some `restart` action targets
 
 where `<name>` is `^<project>-<service>-[0-9]+$` (Compose's default container name) of that one service.
@@ -66,17 +67,18 @@ def name_pattern(project: str, service: str) -> str:
     return f"{ere_literal(project)}-{ere_literal(service)}-[0-9]+"
 
 
-def _docker_services(profile) -> list[tuple[str, str, bool]]:
-    """(project, service, restartable) for every distinct declared docker service, in file order."""
+def _docker_services(profile) -> list[tuple[str, str, bool, bool]]:
+    """(project, service, restartable, logs_docker) for every distinct declared docker service, in file order."""
     restart_targets = {t for a in profile.actions.values() if a.verb == "restart" for t in a.targets}
-    seen: dict[tuple[str, str], bool] = {}
+    seen: dict[tuple[str, str], tuple[bool, bool]] = {}
     for sid, svc in profile.services.items():
         plat = svc.platform
         if getattr(plat, "kind", None) != "docker":
             continue
         key = (plat.project, plat.service)
-        seen[key] = seen.get(key, False) or sid in restart_targets
-    return [(p, s, r) for (p, s), r in seen.items()]
+        was_restart, was_logs = seen.get(key, (False, False))
+        seen[key] = (was_restart or sid in restart_targets, was_logs or getattr(svc, "logs", None) == "docker")
+    return [(p, s, r, lg) for (p, s), (r, lg) in seen.items()]
 
 
 # First rule: a path with anything but visible ASCII once decoded (a control character, a space, a byte over 127) is
@@ -87,9 +89,11 @@ DENY_ODD_PATH = "    http-request deny if { path,url_dec -m reg [^!-~] }"
 def allow_rules(profile) -> list[str]:
     rules = [DENY_ODD_PATH,
              f"    http-request allow if METH_GET {{ path,url_dec -m reg ^{VERSION_PREFIX}/containers/json$ }}"]
-    for project, service, restartable in _docker_services(profile):
+    for project, service, restartable, logs_docker in _docker_services(profile):
         pat = name_pattern(project, service)
         rules.append(f"    http-request allow if METH_GET {{ path,url_dec -m reg ^{VERSION_PREFIX}/containers/{pat}/(json|stats)$ }}")
+        if logs_docker:
+            rules.append(f"    http-request allow if METH_GET {{ path,url_dec -m reg ^{VERSION_PREFIX}/containers/{pat}/logs$ }}")
         if restartable:
             rules.append(f"    http-request allow if METH_POST {{ path,url_dec -m reg ^{VERSION_PREFIX}/containers/{pat}/restart$ }}")
     return rules
