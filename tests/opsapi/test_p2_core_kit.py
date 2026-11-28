@@ -66,7 +66,9 @@ class Src47:
         self.set(name, None, "not_checked")
 
     def series(self, name: str, points) -> None:
-        """Tick samples at `now - ago` for each (ago, value); the last one is the current value."""
+        """Tick samples at `now - ago` for each (ago, value), in place of the reading's earlier samples; the last one
+        is the current value."""
+        self.samples[name] = []
         for ago, v in points:
             at = self.clock.t - ago
             self.samples.setdefault(name, []).append((at, self._value(name, v, "ok", "TRUSTED", at), True))
