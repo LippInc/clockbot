@@ -615,7 +615,9 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         given = act.model_fields_set
         present = given | dropped  # a field that failed schema was written, so it is not also "missing"
         for f in sorted(given - set(COMMON_FIELDS) - set(verb.allowed)):
-            ctx.add(("actions", aid, f), f"{aid}: field `{f}` is not allowed on verb {verb.name}")
+            takers = [v.name for v in VERBS.values() if f in v.allowed or f in v.required]
+            ctx.add(("actions", aid, f), f"{aid}: field `{f}` is not allowed on verb {verb.name}"
+                    + (f" (it is for {', '.join(takers)})" if takers else " (no verb takes it)"))
         for f in verb.required:
             if f not in present:
                 ctx.add(("actions", aid), f"{aid}: verb {verb.name} needs `{f}`" + (
@@ -651,13 +653,13 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if verb.needs_when and not act.when and "when" not in dropped:
             ctx.add(("actions", aid, "when"), f"{aid}: verb {verb.name} needs at least one `when` check on a TRUSTED reading")
         kinds_seen: list[str] = []
-        reads_target = False
+        read_targets: set[str] = set()  # the targets some `when` line reads (restart and rollback)
         for i, c in enumerate(act.when):
             where = ("actions", aid, "when", i, "reading")
             acts_on_one = verb.name in SERVICE_TOKEN_VERBS
             if acts_on_one and c.reading.startswith(SERVICE_TOKEN + "."):
                 # `{service}.<rest>` means `<target>.<rest>` for every target this action acts on
-                reads_target = True
+                read_targets.update(act.targets)
                 rest = c.reading[len(SERVICE_TOKEN) + 1:]
                 shown = SERVICE_TOKEN + "." + echo(rest).strip("`")
                 for t in dict.fromkeys(act.targets):
@@ -676,7 +678,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                     kinds_seen.append(res[1])
                 continue
             if acts_on_one and c.reading.partition(".")[0] in act.targets:
-                reads_target = True
+                read_targets.add(c.reading.partition(".")[0])
             res = resolve(c.reading)
             if res is None:
                 ctx.add(where, f"{aid}: `when` reads {not_a_reading(c.reading)}")
@@ -692,12 +694,19 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         if kinds_seen and all(k == "log_count" for k in kinds_seen):
             ctx.add(("actions", aid, "when"),
                     f"{aid}: a log count is never the only input of a `when`; add a probe, runtime or promql reading")
-        if (verb.name in SERVICE_TOKEN_VERBS and act.when and act.targets and not reads_target
+        if (verb.name in SERVICE_TOKEN_VERBS and act.targets and "when" in given and not act.when
                 and "when" not in dropped and "targets" not in dropped):
             ctx.add(("actions", aid, "when"),
-                    f"{aid}: a `when` on {verb.name} must read the service it acts on: write one line as "
-                    "`{service}.<reading>` (the target this run acts on), `<target>.<reading>`, or a reading you "
-                    "declared whose id starts with the target and a dot")
+                    f"{aid}: `when` is empty, and a `when` list replaces the built-in trigger, so no trigger would be left; "
+                    f"write at least one line reading {_names(act.targets)} (`{{service}}.<reading>`), or leave `when` out "
+                    "to keep the built-in trigger")
+        elif verb.name in SERVICE_TOKEN_VERBS and act.when and act.targets and "when" not in dropped and "targets" not in dropped:
+            missing = [t for t in dict.fromkeys(act.targets) if t not in read_targets]
+            if missing:
+                ctx.add(("actions", aid, "when"),
+                        f"{aid}: a `when` on {verb.name} must read the service it acts on, and no line reads "
+                        f"{_names(missing)}: write one line as `{{service}}.<reading>` (the target this run acts on), "
+                        "`<target>.<reading>` for each target, or a reading you declared whose id starts with the target and a dot")
 
         # `already` and `confirm` read declared TRUSTED readings; confirm must fit the action's own step limit
         for block in ("already", "confirm"):
@@ -890,6 +899,11 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
 
 
 # ---- amendment (x): the rules table -----------------------------------------------------------------
+def _names(ids) -> str:
+    """Service ids, for a reason: `web`, or `web`, `db`."""
+    return ", ".join(echo(i) for i in dict.fromkeys(ids))
+
+
 def _shown_path(p: Any) -> str:
     """A disk path is the owner's own text; show it when it is plain, else leave it out."""
     return f"`{p}`" if isinstance(p, str) and re.fullmatch(r"[A-Za-z0-9_./:\\-]{1,200}", p) else "that path"

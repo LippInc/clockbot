@@ -162,3 +162,59 @@ def test_rule_settings_raises_a_key_error_naming_an_unknown_service(tmp_path):
 def test_the_rule_settings_docstring_leaves_the_target_filter_to_the_watch_side():
     from clockbot.profile import Profile
     assert "does not say whether" in Profile.rule_settings.__doc__ and "settings.targets" in Profile.rule_settings.__doc__
+
+
+# ==== rounds 5-6 review P1 and P4, and `when: []`: a restart or rollback `when` must read EACH target ==========================================
+from tests.profile.test_loader_round5 import R5, p5, rb  # noqa: E402
+
+TWO = R5.replace("actions:\n", "actions:\n", 1)  # web (k8s, health) and db (docker, health): both can restart
+
+
+def two_target(when: str, verb: str = "restart") -> str:
+    return TWO + f"  r: {{verb: {verb}, targets: [web, db], mode: watch, when: {when}}}\n"
+
+
+def test_a_when_that_reads_only_one_of_several_targets_is_refused_naming_the_other(tmp_path):
+    r = named(refused(tmp_path, two_target('[{reading: web.up, op: "==", value: 0}]')), "actions.r.when", "r:", "`db`",
+              "must read the service it acts on")
+    assert "`web`" not in r.message.split("no line reads")[1].split(":")[0]  # only the missing target is named there
+    named(refused(tmp_path, two_target('[{reading: db.up, op: "==", value: 0}]', "rollback")), "actions.r.when", "`web`")
+
+
+@pytest.mark.parametrize("when", [
+    '[{reading: web.up, op: "==", value: 0}, {reading: db.up, op: "==", value: 0}]',
+    '[{reading: "{service}.up", op: "==", value: 0}]',
+    '[{reading: web.latency_s, op: ">", value: 3}, {reading: "{service}.up", op: "==", value: 0}]',
+])
+def test_a_when_that_reads_every_target_loads(tmp_path, when):
+    assert load(write(tmp_path, two_target(when))).actions["r"].targets == ("web", "db")
+
+
+def test_a_declared_reading_prefixed_by_the_target_counts_for_that_target(tmp_path):
+    text = TWO.replace("actions:\n", "readings:\n  db.warm: {probe: 'http://db/h'}\nactions:\n") + (
+        '  r: {verb: restart, targets: [web, db], mode: watch, when: [{reading: web.up, op: "==", value: 0}, {reading: db.warm, op: "==", value: 0}]}\n')
+    assert load(write(tmp_path, text))
+    only = text.replace(', {reading: db.warm, op: "==", value: 0}', "")
+    named(refused(tmp_path, only), "actions.r.when", "`db`")
+
+
+def test_the_single_target_reason_names_the_service(tmp_path):
+    named(refused(tmp_path, p5(rb("r", '[{reading: db.up, op: "==", value: 0}]'))), "actions.r.when", "r:", "`web`", "{service}")
+
+
+@pytest.mark.parametrize("verb", ["restart", "rollback"])
+def test_an_empty_when_is_refused_with_the_way_out(tmp_path, verb):
+    r = named(refused(tmp_path, p5(rb("r", "[]", verb))), "actions.r.when", "r:", "empty", "replaces the built-in trigger",
+              "at least one line", "leave `when` out", "`web`")
+    assert r.line == 8
+    assert load(write(tmp_path, p5(f"  r: {{verb: {verb}, targets: [web], mode: watch}}")))  # left out: the built-in trigger stays
+
+
+def test_the_not_allowed_reason_lists_the_verbs_that_take_the_field(tmp_path):
+    from tests.profile.test_loader_round5 import R5 as _R
+    named(refused(tmp_path, p5(rb("r", '[{reading: web.up, op: "==", value: 0}]', "restart",
+                                  extra=', already: {reading: web.up, op: "==", value: 1}'))),
+          "actions.r.already", "not allowed on verb restart", "set_switch", "run_action")
+    r = named(refused(tmp_path, p5(rb("r", '[{reading: web.up, op: "==", value: 0}]', "restart", extra=", min_previous_live_s: 120"))),
+              "actions.r.min_previous_live_s", "rollback")
+    assert "set_switch" not in r.message
