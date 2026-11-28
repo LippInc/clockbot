@@ -2,9 +2,12 @@
 # Keys come from .env (python tools/setup.py writes them). Only two ports are published, both on localhost.
 name: clockbot
 
+# One image for every Python service. Only shop-blue builds it (no profile, so a plain `up` always
+# does); the rest never pull it. With `build: .` on each, Compose 2.40 builds them all at once and
+# all but one fail with "image already exists" (tests/test_compose_build.py).
 x-py: &py
-  build: .
   image: clockbot-py:dev
+  pull_policy: never
   restart: unless-stopped
   read_only: true
   tmpfs: [/tmp]
@@ -21,6 +24,7 @@ services:
   # ---- the demo shop and its world (appnet, internal) ----
   shop-blue:
     <<: *py
+    build: .
     command: ["python", "-m", "sandbox.shop"]
     environment: {SHOP_COLOR: blue, SHOP_VERSION: v1}
     volumes: ["shoplogs:/var/log/shop", "faults:/faults:ro"]
