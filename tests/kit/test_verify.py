@@ -179,7 +179,7 @@ def test_an_anchor_is_refused_as_indirection_naming_it():
 def test_a_merge_key_is_refused_as_indirection_naming_it():
     (finding,) = refusal(changed(good(), "  prometheus:\n", "  prometheus:\n    <<: *x\n"))
     assert finding.rule == "yaml_indirection"
-    assert "merge key (<<)" in finding.detail, finding.detail
+    assert 'a "<<" scalar, the merge key' in finding.detail, finding.detail
 
 
 def test_an_alias_is_refused_as_indirection_even_undefined():
