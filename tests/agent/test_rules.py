@@ -1,17 +1,13 @@
 """Lane A's own rules tests on the app view (part 7), beside the sealed `test_p7_rules.py`.
 
-The legacy tests of this file ran the shop's five runbooks (`clockbot.runbooks`); the sealed tests now hold that ground
-on the view. What stays here is what they leave out:
-  * G7: `cause_for` on the sandbox file's own view (`profile_view(load(sandbox/clockbot.yaml))`, so the file's
-    `cause:` lines count): the owner's cause first, then the verb, a dependency down or slow by what its `up` read.
+The legacy tests of this file ran the shop's five legacy runbook files; the sealed tests now hold that ground
+on the view. What stays here is what they leave out (G7, the report's cause, is lane C's `cause.py` since A3;
+its tests are `test_cause_parity.py` and `test_report_fix1.py`):
   * the ask path: an `ask` action whose evidence is met goes to a human and runs only with the approval's id.
   * watch mode: the outcome carries the owner's command (`allow_cmd`) and nothing runs.
   * G2: the ops API's check lines keep `reading` and `source_kind` in the audit's outcomes.
 """
 import asyncio
-from pathlib import Path
-
-import pytest
 
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
@@ -22,66 +18,7 @@ from clockbot.agent.audit import read_events
 from .fakeops import ProfileOps, ViewClock
 from .p7kit import alert, chk, view_dict
 
-REPO = Path(__file__).resolve().parents[2]
 ALLOW = "python tools/setup.py allow switch_back ask"
-
-
-@pytest.fixture(scope="module")
-def file_view() -> AppView:
-    from clockbot.opsapi.agentview import profile_view
-    from clockbot.profile import load
-    return AppView(profile_view(load(REPO / "sandbox" / "clockbot.yaml")))
-
-
-# ---- G7: the structured cause -----------------------------------------------------------------------------------
-CAUSES = [
-    # (alert, its service, fixes done, outcome, impact, values read at decision, want)
-    ("ShopErrorRateHigh", "shop", ["switch_back"], "RESOLVED", None, {}, ("bad_deploy", "shop")),
-    ("ShopLogVolumeFull", "shop", ["flag_log_level_info", "compress_logs:shop-blue"], "RESOLVED", None, {},
-     ("disk_fill", "shop")),                      # the file's `cause: disk_fill` on the switch
-    ("ShopLogVolumeFull", "shop", ["compress_logs:shop-blue"], "RESOLVED", None, {}, ("disk_fill", "shop")),  # verb
-    ("ShopMemoryHigh", "shop", ["restart_service:shop-green"], "RESOLVED", None, {}, ("memory_leak", "shop")),
-    ("ShopMemoryHigh", "shop", ["flag_recommendations_off"], "RESOLVED", None, {}, ("memory_leak", "shop")),
-    ("PaymentsUnreachable", "payments", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 0},
-     ("dependency_down", "payments")),
-    ("ShopLatencyHigh", "shop", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 1},
-     ("dependency_slow", "payments")),
-    # the alert's name does not decide: what payments.up read does
-    ("ShopLatencyHigh", "shop", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 0},
-     ("dependency_down", "payments")),
-    ("PaymentsUnreachable", "payments", ["flag_degraded_on"], "HOLDING", None, {"payments.up": 1},
-     ("dependency_slow", "payments")),
-    ("ShopErrorRateHigh", "shop", [], "NO_ACTION", "none", {}, ("false_alarm", "shop")),
-    ("ShopErrorRateHigh", "shop", [], "NO_ACTION", "unknown", {}, ("unknown", "unknown")),  # never a guess
-    ("ShopErrorRateHigh", "shop", [], "HANDED_OVER", "impact", {}, ("unknown", "unknown")),
-]
-
-
-@pytest.mark.parametrize("name,svc,fixes,outcome,impact,values,want", CAUSES)
-def test_g7_cause_on_the_sandbox_file(file_view, name, svc, fixes, outcome, impact, values, want):
-    got = rules.cause_for([name], fixes, outcome, impact, view=file_view, alerts=[alert(name, svc)], values=values)
-    assert (got["fault_class"], got["target"]) == want
-
-
-def test_g7_cause_reads_the_report_context_when_the_caller_passes_no_view(file_view):
-    token = rules.REPORT_CONTEXT.set({"view": file_view, "alerts": [alert("PaymentsUnreachable", "payments")],
-                                      "values": {"payments.up": 0}})
-    try:
-        got = rules.cause_for(["PaymentsUnreachable"], ["flag_degraded_on"], "HOLDING")
-    finally:
-        rules.REPORT_CONTEXT.reset(token)
-    assert got == {"fault_class": "dependency_down", "target": "payments"}
-    # no view and no context: no fix can be read, so the cause is unknown, never the old shop table's guess
-    assert rules.cause_for(["ShopErrorRateHigh"], ["switch_back"], "RESOLVED")["fault_class"] == "unknown"
-
-
-def test_known_bad_the_view_fixture_without_the_files_cause_lines_reads_the_switch_as_unknown(file_view):
-    # the owner's `cause:` is what makes lowering the log level a disk fill: drop it and the verb cannot say
-    bare = AppView({**file_view.data, "actions": {**file_view.actions, "flag_log_level_info": {
-        **file_view.actions["flag_log_level_info"], "cause": None}}})
-    got = rules.cause_for(["ShopLogVolumeFull"], ["flag_log_level_info"], "RESOLVED", view=bare,
-                          alerts=[alert("ShopLogVolumeFull", "shop")])
-    assert got["fault_class"] == "unknown"
 
 
 # ---- ask and watch: the mode the ops API reports -------------------------------------------------------------------

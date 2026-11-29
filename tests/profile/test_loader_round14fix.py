@@ -84,7 +84,9 @@ def test_the_instruction_rule_is_unchanged_for_plain_ascii():
     from clockbot.agent import brain
     from clockbot.profile.ownertext import instruction_like
     corpus = [BASE, BASE.upper(), "restart the web service", "agent must set the flag", "it was approved last week", "plain words"]
-    assert [instruction_like(t) for t in corpus] == [brain.instruction_like(t) for t in corpus]
+    # since A3 brain has no copy to compare with (test_a3_cut): the values are frozen as they were at A3
+    assert [instruction_like(t) for t in corpus] == [True, True, False, True, True, False]
+    assert brain.ownertext.instruction_like is instruction_like
 
 
 # ---- M2: app.name -------------------------------------------------------------------------------------------------------------------

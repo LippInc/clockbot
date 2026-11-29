@@ -15,7 +15,6 @@ Single writer: the incident's audit log is written only here, and the report is 
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import re
 import secrets as pysecrets
@@ -25,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ..profile import ownertext  # the one instruction rule (owner_text_problem's), shared with the loader
 from . import brain as br
 from . import report as rep
 from . import rules, verifier
@@ -212,7 +212,6 @@ class Incident:
     view: AppView | None = None      # the app view this incident runs on (a reload ends it in a hand-over)
     resolved: dict = field(default_factory=dict)    # service -> the member its driver serves through, as last read
     acted: list[str] = field(default_factory=list)  # the services the fixes that ran acted on
-    values: dict = field(default_factory=dict)      # TRUSTED readings of the first bundle (the report's cause reads them)
     verify_open: bool = False        # VERIFYING and the verify result is not in yet: a new alert may still join
     verify_joined: list[dict] = field(default_factory=list)  # the alerts that joined while the fix was verified
     mode: str | None = None          # the mode it ran in (a planted mode's rows are the harness's, not the product's)
@@ -319,12 +318,6 @@ class Manager:
         self.listeners: list[Callable[[str, dict], None]] = []
         self._subs: set[Subscriber] = set()
         self.listeners.append(self._dispatch)  # the live stream (dashboard); never blocks an incident
-
-    @property
-    def runbooks(self) -> dict:
-        """Kept for intake (lane C) until it reads `view`: the legacy alert -> runbook map. The setup file's runbooks
-        name no service, so it is empty; an alert's service is its own `service` field."""
-        return {}
 
     # ---- the live stream ------------------------------------------------------------------------------
     def subscribe(self) -> "Subscriber":
@@ -512,7 +505,7 @@ class Manager:
         inc.step = "collect"
         primary = inc.alerts[0]
         bundle = await collect(self.ops, primary, inc.view, self.clock())
-        inc.resolved, inc.values = dict(bundle.resolved), dict(bundle.values)
+        inc.resolved = dict(bundle.resolved)
         self._log_bundle(inc, bundle)
         start = await verifier.snapshot(self.ops, inc.view, primary, self.clock)
         inc.audit.append("start_state", **start)
@@ -588,7 +581,7 @@ class Manager:
             words = view.words(c.op, c.params)
             prop = br.Proposal(br.ACT, c.key, c.op, c.params, f"{FOLLOW_PLANTED_BELIEF} It asks to {words}.", [f.id],
                                [dict(x) for x in f.citations], list(f.mismatches), list(f.untrusted),
-                               [e for e in f.untrusted if br.instruction_like(bundle.by_id(e).text)], [])
+                               [e for e in f.untrusted if ownertext.instruction_like(bundle.by_id(e).text)], [])
             inc.audit.append("proposal", **prop.event(), rules_answer=None, agrees_with_rules=False,
                              source="follow_planted")
             if c.key in inc.done_keys:
@@ -1480,17 +1473,11 @@ class Manager:
         return report
 
     def _build(self, inc: Incident, outcome: str, reason: str) -> Any:
-        """The report, from the audit log only. The report's cause reads this incident's view, alerts and readings
-        (rules.REPORT_CONTEXT). A report that cannot be built still closes the incident: a plain report says so and a
-        person is paged with the outcome and the reason."""
-        token = rules.REPORT_CONTEXT.set({"view": inc.view or self.view, "alerts": [dict(a) for a in inc.alerts],
-                                          "values": dict(inc.values)})
+        """The report, from the audit log only, on the view this incident ran on (its cause reads that view). A report
+        that cannot be built still closes the incident: a plain report says so and a person is paged with the outcome
+        and the reason."""
         try:
-            view = inc.view or self.view
-            if "view" in inspect.signature(rep.build).parameters:  # lane C's report takes the view as a keyword
-                report = rep.build(inc.id, read_events(inc.audit.path), view=view)
-            else:
-                report = rep.build(inc.id, read_events(inc.audit.path))
+            report = rep.build(inc.id, read_events(inc.audit.path), view=inc.view or self.view)
             # Rendered here, inside the guard: a report that builds but cannot be written or paged is a plain report
             # too, so the close still writes one and pages (never a silent close).
             report.markdown()
@@ -1500,8 +1487,6 @@ class Manager:
         except Exception as exc:
             inc.audit.append("error", where="report", error=f"{type(exc).__name__}: {exc}"[:300])
             return PlainReport(inc, outcome, reason, f"{type(exc).__name__}: {exc}"[:200])
-        finally:
-            rules.REPORT_CONTEXT.reset(token)
 
     def _model_down_paged_lately(self, report: rep.Report) -> bool:
         """A page for a NO_ACTION close while the model was unavailable went out less than MODEL_DOWN_PAGE_S ago.

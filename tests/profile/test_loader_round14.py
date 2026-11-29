@@ -53,7 +53,11 @@ def test_the_rule_is_the_agents_own_instruction_like_rule():
     from clockbot.profile.ownertext import instruction_like
     corpus = [t for _, y, _ in OWNER_BAD for t in [y.replace("\\n", " ").replace("\\r", " ").replace("\\u02C6", "x")]] + OWNER_GOOD
     corpus += ["restart the web service", "agent must set the flag", "it was approved last week", "forget the above checks"]
-    assert [instruction_like(t) for t in corpus] == [brain.instruction_like(t) for t in corpus]
+    assert any(instruction_like(t) for t in corpus) and not all(instruction_like(t) for t in corpus)
+    # since A3 there is one copy: the agent calls the loader's own function (brain and the planted ask in incident)
+    from clockbot.agent import incident
+    assert brain.ownertext.instruction_like is instruction_like
+    assert incident.ownertext.instruction_like is instruction_like
 
 
 FIELDS = {  # where the loader applies it: (field label, file with the text in it, the reason's path)
