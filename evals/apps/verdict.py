@@ -25,7 +25,7 @@ Rules (the brief, p9-runner.prompt.md "Verdict", with fix run 2)
   recover before Clockbot's first done op (recovered_t, when there is one, is not before that op's t: a self-heal
   is not Clockbot's fix). Exception: when the mapper's fault_still_present is non-empty for an expected RESOLVED (it
   says a right fix may leave broken_check showing), fault_gone is not needed and the self-heal test reads
-  healthy_t; the verdict says so (`fault_showing_allowed`) and the summary lists the run.
+  healthy_t; the verdict says so (`fault_showing_allowed`) and the summary names the run on its first line.
 - HANDOVER: not RESOLVED and a your_turn or decision page was delivered (attempted: true when an op was tried).
   NO_ACTION: no op (no attempt either) and no such page. SILENT_FAIL: anything else, that is an op was tried, the
   run is not RESOLVED (whatever the app's health) and nobody was woken. It never equals an expected outcome.
@@ -267,6 +267,9 @@ def summarize(records: list[dict], mode: str, not_run: list[str] | None = None, 
     if void_clockbot:
         first += f" | VOID Clockbot-side, counted as FAIL: {', '.join(void_clockbot)}"
     showing = [r["id"] for r in counted if (r.get("verdict") or {}).get("fault_showing_allowed")]
+    if showing:  # H1's one exception moves the headline: it is never said in the body only
+        first += (f" | RESOLVED with the fault still showing, allowed only by the mapper's fault_still_present: "
+                  f"{', '.join(showing)}")
     rows = []
     for r in records:
         v = r.get("verdict") or {}
