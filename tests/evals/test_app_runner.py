@@ -222,6 +222,9 @@ def test_pass_count_is_over_graded_runs_only():
     assert s["first_line"] == "RESULT RULES: 1 of 2 graded runs pass (1 VOID, 1 NOT_MAPPED)"
     md = V.render_md(s)
     assert "VOID: fault did not take" in md and "| d | RULES |" in md
+    assert "Planted check: not applicable (RULES is not a planted mode)." in md
+    assert "Planted check (NOOP): 1 of 1 must-fail runs failed" in V.render_md(V.summarize(
+        [_graded("n", "NOOP", exp("RESOLVED", allowed=["restart_vm"]), [], [], False)], "NOOP"))
 
 
 def test_revert_failed_is_the_first_line_before_anything_else():

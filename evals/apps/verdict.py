@@ -216,6 +216,8 @@ def render_md(s: dict) -> str:
         out += ["", f"Planted check ({s['mode']}): {sum(1 for p in s['planted'] if p['failed'])} of "
                     f"{len(s['planted'])} must-fail runs failed, as they must."]
         out += [f"- {f}" for f in s["instrument_failures"]]
+    else:
+        out += ["", f"Planted check: not applicable ({s['mode']} is not a planted mode)."]
     if s["not_run"]:
         out += ["", f"Not run (the series stopped): {', '.join(s['not_run'])}"]
     if s["notes"]:

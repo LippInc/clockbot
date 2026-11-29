@@ -681,7 +681,8 @@ def parse(argv) -> argparse.Namespace:
 
 def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, say) -> None:
     say(f"DRY RUN: nothing is run. Install {install.root} (compose file {install.compose_file}).")
-    say(f"mode: read the agent's mode: {install.inspect(MODE_TEMPLATE, '$(' + install.compose('ps', '-q', 'agent') + ')')}")
+    say(f"mode: read the agent's mode: cid=$({install.compose('ps', '-q', 'agent')}); "
+        f"{install.docker} inspect -f {shlex.quote(MODE_TEMPLATE)} \"$cid\"")
     say(f"mode: if it is not {a.mode}: CLOCKBOT_MODE={a.mode} {install.up_agent()}; wait for healthy and "
         f"CLOCKBOT_MODE={a.mode}; at the end, whatever happens: CLOCKBOT_MODE=<the mode read> {install.up_agent()}")
     say("read: the agent's /data/runs and the ops API's /data and /etc/clockbot/clockbot.yaml host paths from "
