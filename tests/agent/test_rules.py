@@ -1,6 +1,6 @@
 """Lane A's own rules tests on the app view (part 7), beside the sealed `test_p7_rules.py`.
 
-The legacy tests of this file ran the shop's five runbooks (`clockbot.runbooks`); the sealed tests now hold that ground
+The legacy tests of this file ran the shop's five legacy runbook files; the sealed tests now hold that ground
 on the view. What stays here is what they leave out (G7, the report's cause, is lane C's `cause.py` since A3;
 its tests are `test_cause_parity.py` and `test_report_fix1.py`):
   * the ask path: an `ask` action whose evidence is met goes to a human and runs only with the approval's id.
