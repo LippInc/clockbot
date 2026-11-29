@@ -299,3 +299,27 @@ def test_l4_every_holdout_trace_reaches_done_with_one_duration(scen):
         assert not d["botCauseText"]
     else:
         assert (d["botCauseText"] or "").startswith("Clockbot's stated cause: ") and len(d["botCauseText"]) > 30
+
+
+# ---- H4 / L6: the bar's twelve blocks must have a width (a flex row of width:100% cells collapses to slivers) ---------
+def _css_rule(css, selector):
+    i = css.index(selector + " {")
+    return css[i:css.index("}", i) + 1]
+
+
+def test_h4_the_bar_clock_is_a_grid_so_its_twelve_blocks_get_width():
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    bar = _css_rule(css, "body.relay .bar")
+    assert "display:grid" in bar and "grid-template-columns:minmax(0,1fr) auto" in bar, bar
+    cells = _css_rule(css, "body.relay .bar .cells")
+    assert "display:grid" in cells and "grid-template-columns:repeat(12,1fr)" in cells, cells
+    block = _css_rule(css, "body.relay .cells i")
+    assert "width:100%" not in block and "flex:1" not in block, block
+    assert "body.relay .cells i.is-now {" in css  # the current block beats, like the mockup's
+
+
+def test_l6_the_dead_grader_word_rules_are_gone_and_the_foot_is_readable():
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    assert ".vc-word.w-pass" not in css and ".vc-word.w-fail" not in css and ".vc-word.w-unk" not in css
+    foot = _css_rule(css, "body.relay .vc-foot")
+    assert "font-size:12px" in foot and "font-family:inherit" in foot, foot

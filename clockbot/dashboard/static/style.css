@@ -819,9 +819,11 @@ body.relay .receipt .kv-row { display:flex; gap:10px; margin:3px 0; }
 body.relay .receipt dt { min-width:110px; color:var(--r-ink-3); font-size:12px; }
 body.relay .receipt dd { margin:0; color:var(--r-ink); font-size:12px; }
 body.relay .bot-clock { margin:2px 0 10px; }
-body.relay .bar { display:flex; gap:4px; align-items:flex-end; }
-body.relay .bar .cells { display:flex; gap:4px; }
-body.relay .cells i { width:100%; flex:1; height:30px; border-radius:4px; background:rgba(51,84,255,var(--o,.16)); border:1px solid var(--r-line); }
+body.relay .bar { display:grid; grid-template-columns:minmax(0,1fr) auto; column-gap:18px; align-items:center; }
+body.relay .bar .cells { display:grid; grid-template-columns:repeat(12,1fr); gap:4px; }
+body.relay .cells i { height:30px; border-radius:4px; background:rgba(51,84,255,var(--o,.16)); border:1px solid var(--r-line); }
+body.relay .cells i.is-now { border-color:var(--blue); box-shadow:0 0 14px rgba(51,84,255,.55); animation:relay-beat 1.3s ease-in-out infinite; }
+@keyframes relay-beat { 50% { opacity:.55; } }
 body.relay .cells i.is-ok { background:var(--paper-green); border-color:var(--paper-green); }
 body.relay .bar-t { margin:6px 0 0; font-family:var(--mono, ui-monospace, monospace); font-size:40px; line-height:1; color:var(--r-ink); }
 body.relay .bar-l { display:flex; justify-content:space-between; margin:4px 0 0; font-size:11px; color:var(--r-ink-3); }
@@ -838,9 +840,7 @@ body.relay .grd-legend dd { display:inline; margin:0; font-size:12px; color:var(
 body.relay .w-pass { color:var(--paper-green); }
 body.relay .w-fail { color:#e5484d; }
 body.relay .w-unk { color:#d7a411; }
-body.relay .leg.grd.is-hot .vc-word.w-pass, body.relay .leg.grd.is-hot .g-word.w-pass { color:var(--paper-green); }
-body.relay .leg.grd.is-hot .vc-word.w-fail, body.relay .leg.grd.is-hot .g-word.w-fail { color:#c62a2f; }
-body.relay .leg.grd.is-hot .vc-word.w-unk, body.relay .leg.grd.is-hot .g-word.w-unk { color:#a97c07; }
+body.relay .vc-foot { font-family:inherit; font-size:12px; line-height:1.5; }
 body.relay .backstage { max-width:1060px; margin:0 auto 30px; padding:0 18px; }
 body.relay .backstage-t { font-size:13px; letter-spacing:.12em; text-transform:uppercase; color:var(--r-ink-3); margin:0 0 8px; }
 body.relay .tiles { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
