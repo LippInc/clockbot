@@ -12,6 +12,7 @@ import os
 import re
 import secrets
 import shlex
+import stat
 import sys
 from pathlib import Path
 
@@ -40,15 +41,25 @@ _POSIX = os.name == "posix"      # the file mode means something here; on Window
 _chmod = os.chmod                # a seam: tests record the call, so the mode-setting runs on Windows too
 
 
-def make_private(path: Path, posix: bool | None = None, chmod=None) -> None:
+def _mode_of(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def make_private(path: Path, posix: bool | None = None, chmod=None, mode_of=None) -> None:
     """The install's .env holds the agent key, the approval token and the Anthropic key: owner read/write only (0600).
-    Says one line, and goes on, when the mode could not be set."""
+    Says one line, and goes on, when the mode could not be set or did not stay (a file system that ignores chmod)."""
     if _POSIX if posix is None else posix:
         try:
             (chmod or _chmod)(path, 0o600)
         except OSError as e:     # e.g. a file owned by another user, or a mount that refuses chmod: say so, finish the run
             print(f"setup.py: could not set mode 0600 on {path} ({e.strerror or e}); the file keeps the mode it has. "
                   "Check it with ls -l: it holds your keys.", file=sys.stderr)
+            return
+        mode = (mode_of or _mode_of)(path)
+        if mode & 0o077:         # chmod said yes and the file is still readable by group or others (WSL's /mnt/c does this)
+            print(f"setup.py: {path} has mode {mode:04o} after chmod 0600, so other users can read it and it holds your keys. "
+                  "This file system does not keep the mode: move the install off that drive, or accept that other users "
+                  "can read it.", file=sys.stderr)
 
 
 def set_dir_mode(path: Path, bits: int, posix: bool | None = None, chmod=None) -> None:
