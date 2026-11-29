@@ -714,3 +714,52 @@ def test_dry_run_prints_each_step_and_runs_nothing(tmp_path, capsys):
     for cmd in (one["inject"], one["broken_check"], one["healthy_check"], one["revert"]):
         assert cmd in out
     assert "CLOCKBOT_MODE=NOOP" in out and "f2: NOT_MAPPED" in out
+
+
+# ---- the cool-down ------------------------------------------------------------------------------------------------
+def _alert_line(w: World, ts: float, status: str = "resolved") -> None:
+    with (w.opsdata / "opslog" / "e-test.jsonl").open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"ts": ts, "kind": "alert", "alertname": "ServiceDown", "status": status,
+                            "fingerprint": "fp0"}) + "\n")
+
+
+def test_the_cool_down_counts_from_the_last_alert_line_of_an_earlier_series(tmp_path):
+    w = World(tmp_path)
+    _alert_line(w, T_START - 100)  # the previous invocation's fault resolved 100 s ago
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-081500-cdcd", ops=(("restart_vm", "done", True),))
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    argv = ["--rows", str(rp), "--outcomes", str(op_), "--install", str(w.install), "--out", str(tmp_path / "out"),
+            "--mode", "RULES"]  # the default cool-down, 960 s
+    assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep) == 0
+    assert record(w)["t0"] >= T_START - 100 + 960
+
+
+def test_the_cool_down_between_runs_counts_from_the_revert(tmp_path):
+    w = World(tmp_path)
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"},
+                                                       "f2": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    argv = ["--rows", str(rp), "--outcomes", str(op_), "--install", str(w.install), "--out", str(tmp_path / "out"),
+            "--mode", "RULES", "--max-s", "20", "--cooldown", "300"]
+    assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep) == 0
+    a, b = record(w, "f1"), record(w, "f2")
+    assert b["t0"] - (a["t0"] + a["window"]["to"] - a["window"]["from"]) >= 300
+
+
+def test_alerts_that_never_go_quiet_void_the_run_without_an_inject(tmp_path):
+    w = World(tmp_path)
+    real_sleep = w.sleep
+
+    def flapping(s):
+        real_sleep(s)
+        _alert_line(w, w.now, "firing" if int(w.now) % 2 else "resolved")
+    w.sleep = flapping
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    _alert_line(w, T_START)
+    argv = ["--rows", str(rp), "--outcomes", str(op_), "--install", str(w.install), "--out", str(tmp_path / "out"),
+            "--mode", "RULES", "--cooldown", "120"]
+    assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep) == 0
+    r = summary(w)["rows"][0]
+    assert r["status"] == "VOID" and r["void"].startswith("VOID: not healthy before inject") and "alert" in r["void"]
+    assert not (tmp_path / "f1.injected").exists()
