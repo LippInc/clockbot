@@ -134,10 +134,13 @@ def edit_mode(text: str, action_id: str, new_mode: str) -> Edit:
 
 # ---- the loader's check on a text --------------------------------------------------------------------
 def load_text(data: bytes, name: str):
-    """(profile, None) or (None, reasons): the loader reads a path, so the bytes go to a temp file of the same name."""
+    """(profile, None) or (None, reasons): the loader reads a path, so the bytes go to a temp file of the same name
+    inside a folder of the same name as the real one (the loader's sandbox rule looks at that folder's name)."""
     from clockbot.profile import ProfileError, load
     with tempfile.TemporaryDirectory(prefix="clockbot-allow-") as d:
-        p = Path(d) / name
+        real = Path(name)
+        p = Path(d) / real.parent.name / real.name
+        p.parent.mkdir(exist_ok=True)
         p.write_bytes(data)
         try:
             return load(p), None
@@ -252,7 +255,7 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
         say(f"allow: cannot read {shown}: {e.strerror or type(e).__name__}. Nothing was changed. "
             "(--file <path> names the setup file.)")
         return 2
-    profile, reasons = load_text(data, path.name)
+    profile, reasons = load_text(data, str(path.resolve()))
     if profile is None:
         say(f"allow: {shown} does not load as it is, so nothing was changed. The loader says:")
         for r in reasons:
@@ -274,7 +277,7 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
         say(f"allow: {e}. Nothing was changed.")
         return 2
     new_data = (b"\xef\xbb\xbf" if bom else b"") + edit.text.encode("utf-8")
-    new_profile, reasons = load_text(new_data, path.name)
+    new_profile, reasons = load_text(new_data, str(path.resolve()))
     if new_profile is None:
         say(f"allow: the loader refuses {aid} at {mode}, so nothing was written. Its reasons:")
         for r in reasons:
