@@ -236,7 +236,8 @@ def write_env(path: Path, install: bool, project: str | None = None) -> int:
         mode = "LIVE" if values.get("ANTHROPIC_API_KEY") else "RULES"
         lines.append(f"CLOCKBOT_MODE={mode}")
         added.append(f"CLOCKBOT_MODE={mode}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    write_private(path, "\n".join(lines) + "\n")          # the same keys and the Anthropic key: owner only, like the install's file
+    make_private(path)                                   # also a file `cp .env.example .env` left at the umask's mode
     print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
     # The containers run as uid 10001 and write into these bind-mounted folders. On a Linux host Docker would
     # create a missing one owned by root, and the agent could not write its audit log, so make them here,

@@ -106,6 +106,43 @@ def test_l4_the_readmes_say_to_run_it_as_the_user_who_runs_docker_compose():
         assert "as the user who runs `docker compose`" in text, name
 
 
+def test_l8_the_sandbox_env_is_made_private_the_same_way(tmp_path, monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(tool, "_POSIX", True, raising=False)
+    monkeypatch.setattr(tool, "_chmod", rec, raising=False)
+    p = tmp_path / ".env"
+    assert tool.main(["setup.py", str(p)]) == 0                         # no --install, no install compose.yml beside it: the sandbox writer
+    assert (".env", 0o600) in rec.calls, rec.calls
+
+
+def test_l8_a_sandbox_rerun_that_changes_nothing_still_tightens_the_file(tmp_path, monkeypatch):
+    p = tmp_path / ".env"
+    assert tool.main(["setup.py", str(p)]) == 0
+    rec = Recorder()
+    monkeypatch.setattr(tool, "_POSIX", True, raising=False)
+    monkeypatch.setattr(tool, "_chmod", rec, raising=False)
+    assert tool.main(["setup.py", str(p)]) == 0
+    assert (".env", 0o600) in rec.calls, rec.calls
+
+
+def test_l8_on_windows_the_sandbox_writer_calls_nothing_new(tmp_path, monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(tool, "_POSIX", False, raising=False)
+    monkeypatch.setattr(tool, "_chmod", rec, raising=False)
+    assert tool.main(["setup.py", str(tmp_path / ".env")]) == 0
+    assert rec.calls == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="file mode bits are meaningful on POSIX only; Windows ignores 0600")
+def test_l8_posix_sandbox_env_is_0600_new_and_tightened(tmp_path):
+    p = tmp_path / ".env"
+    assert tool.main(["setup.py", str(p)]) == 0
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    p.chmod(0o644)
+    assert tool.main(["setup.py", str(p)]) == 0
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+
+
 def test_f8_the_readmes_say_the_env_file_is_0600_on_linux_and_macos():
     for name in ("README.md", "deploy/docker/README.md"):
         text = (REPO / name).read_text(encoding="utf-8").replace(chr(10), " ")
