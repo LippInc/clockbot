@@ -477,8 +477,8 @@ def test_another_project_name_says_to_start_the_kit_only_with_the_printed_comman
 def readme_kit_section() -> str:
     text = (REPO / "README.md").read_text(encoding="utf-8")
     start = text.index("### No monitoring yet? Add the kit")
-    end = text.find("\n## ", start)
-    return text[start:end if end != -1 else None]
+    ends = [i for i in (text.find(marker, start + 5) for marker in ("\n## ", "\n### ", "\n\nAlerts come from")) if i != -1]
+    return text[start:min(ends)]
 
 
 def safety_kit_section() -> str:
