@@ -141,7 +141,7 @@ class Limits:
 
 def _ts(iso: Any) -> float | None:
     """An alert time as unix seconds: RFC 3339 text, or unix seconds already (a number). Anything else, a
-    non-finite number or a time before 1970 reads None."""
+    non-finite number or a time at or before 1970 (unix 0 or less) reads None."""
     if isinstance(iso, bool):
         return None
     if isinstance(iso, (int, float)):
