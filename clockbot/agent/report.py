@@ -399,6 +399,33 @@ def _budget_words(budget: str | None) -> str:
     return f"{m.group(1)} per {BUDGET_WORDS[m.group(2)]} ({budget})" if m else "its limit"
 
 
+# G8: a start Clockbot ran on its own is always told to a person, because Docker and systemd cannot say who stopped a
+# service: if the stop was deliberate, this is how the owner finds out the start undid it.
+START_FYI = ("{service} had crashed ({record}); Clockbot started it and it is healthy. "
+             "If you stopped it on purpose, stop it again.")
+
+
+def start_fyi(events: list[dict], view=None) -> list[str]:
+    """One sentence for each `start` that ran to the end on its own (mode auto) in this incident: what crashed, in the
+    platform's own words (the `crashed` check the ops API judged it on), once per service. [] when none ran."""
+    out: list[str] = []
+    for ev in events:
+        d = ev["data"] if ev["type"] == "op_result" else None
+        if not d or d.get("status") != "done":
+            continue
+        act = _action(view, d.get("op", ""))
+        if act.get("verb") != "start" or act.get("mode") != "auto":
+            continue
+        service = (d.get("params") or {}).get("service") or (act.get("targets") or [None])[0] or "the service"
+        crash = next((c for c in d.get("checks") or [] if isinstance(c, dict) and c.get("name") == "crashed"), {})
+        detail = str(crash.get("detail") or "")
+        m = re.fullmatch(r".{1,80} crashed \((.{1,80})\)", detail)
+        text = START_FYI.format(service=service, record=m.group(1) if m else "the platform's exit record")
+        if text not in out:
+            out.append(text)
+    return out
+
+
 def restart_note(events: list[dict], done: list[dict], verified: bool, view=None, alerts=()) -> str:
     """The code's line after a verified restart: a leak's words only when the restarted service's memory reading
     rose across the samples the bundle holds from before the restart."""
@@ -675,6 +702,7 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
 
     holding = (by_type.get("holding") or [None])[-1]
     until = strip_clock_times(str((holding or {}).get("data", {}).get("until") or "")) if holding else ""
+    started = start_fyi(events, view) if outcome == RESOLVED else []
     if outcome == RESOLVED:
         if still_on:
             ids = ", ".join(dict.fromkeys(a["op"] for a in still_on))
@@ -687,6 +715,8 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
         else:
             state_now = f"fixed ({fixes}); {_recovered_words(view, alert_rows, impact_ok)}"
             need, page_kind = NEED_NOTHING, None
+        if started:
+            need, page_kind = f"{NEED_NOTHING} {' '.join(started)}", "fyi"
     elif outcome == HOLDING:
         ids = ", ".join(dict.fromkeys(a["op"] for a in held))
         state_now = (f"holding with {ids} on ({fixes}){with_undo(held)}" if held else f"holding ({fixes})") \

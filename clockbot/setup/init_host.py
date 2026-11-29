@@ -871,6 +871,7 @@ def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Op
                                  f"service id) looks like a secret to the setup file ({why})")
             continue
         found.restartable.append(s)
+    D.plan_starts(found, found.services, found.skipped, "unit")
     return d
 
 
@@ -916,7 +917,8 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
     q = D.q
     add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.")
     add("# init only read. A line starting with # is something it could not read: you decide it.")
-    add("# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).")
+    add("# Restart and log actions are written in watch mode (Clockbot looks and pages; it changes nothing). A start action runs on its own,")
+    add("# but only after a crash or OOM kill; a clean stop pages you.")
     add("version: 1")
     add("app:")
     if d.app_guessed:
@@ -1013,17 +1015,21 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
                       "service"))
         else:
             add(D.off(f"    - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}"))
-    if found.restartable:
+    if found.restartable or found.startable:
         add("actions:")
         for s in found.restartable:
             add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
+        for ln in D.start_lines(found):
+            add(ln)
     elif logs:
         add(D.actions_off_header(len(logs), D.HOST_WRITE_FIRST))
     else:
+        for ln in D.start_lines(found):
+            add(ln.lstrip())
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for ln in D.compress_lines(logs, bool(found.restartable), D.HOST_WRITE_FIRST):
+    for ln in D.compress_lines(logs, bool(found.restartable or found.startable), D.HOST_WRITE_FIRST):
         add(ln)
     for ln in D.page_block("host"):                          # the same page block as the Docker drafts', host form
         add(ln)

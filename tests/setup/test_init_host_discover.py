@@ -500,8 +500,11 @@ def test_the_full_host_draft_names_exactly_the_expected_services_and_lines(tmp_p
     assert {k for k, s in prof.services.items() if s.stateless} == set()
     assert {s.logs for s in prof.services.values()} == {"systemd"}
     assert tuple(prof.services["billing-worker"].depends_on) == ("notes-web", "acme-api_1")
-    assert prof.mode_table() == {"restart_acme-api_1": "watch", "restart_billing-worker": "watch",
-                                 "restart_nginx": "watch", "restart_notes-web": "watch", "restart_wiki_main": "watch"}
+    assert {k: v for k, v in prof.mode_table().items() if not k.startswith("start_")} == {
+        "restart_acme-api_1": "watch", "restart_billing-worker": "watch", "restart_nginx": "watch",
+        "restart_notes-web": "watch", "restart_wiki_main": "watch"}
+    assert {k: v for k, v in prof.mode_table().items() if k.startswith("start_")} == {      # every unit, the database too
+        f"start_{u}": "auto" for u in prof.services}
     assert prof.prometheus.url == "http://127.0.0.1:9090"
     assert [(c.reading, c.op, c.value) for c in prof.impact] == [("acme-api_1.up", "==", 1), ("nginx.up", "==", 1),
                                                                  ("notes-web.up", "==", 1), ("wiki_main.up", "==", 1)]

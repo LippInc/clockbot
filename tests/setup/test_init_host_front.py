@@ -141,7 +141,7 @@ def test_no_health_and_a_log_folder_and_no_flag_write_one_commented_impact_heade
     prof = load(p)
     assert any(c.reading == "front_door" for c in prof.impact)
     assert any(c.reading == "disk./var/log/mariadb.used_ratio" for c in prof.impact)
-    assert "compress_mariadb" in prof.actions and "front_door" in prof.readings
+    assert "compress_mariadb-galera" in prof.actions and "front_door" in prof.readings
 
 
 def test_the_host_summary_counts_the_lines_of_the_block_it_names(tmp_path):

@@ -6,8 +6,9 @@ STANDARD LIBRARY ONLY: the host may have a bare Python 3.10+ without Clockbot's 
 runs anything inside a container. It copies identifiers only (project, service and image names, port numbers,
 each matching `^[A-Za-z0-9_.-]{1,63}$`); a label value, an env value, a command line or any other text an image
 author wrote never reaches the file or the summary. It never writes the words only a human may write
-(`stateless`, `rollback_safe`, `reversible`, `undo`) and never writes `mode: ask` or `mode: auto`: whatever it
-cannot read from the app stays a commented-out line that names what the human must decide.
+(`stateless`, `rollback_safe`, `reversible`, `undo`) and never writes `mode: ask` or `mode: auto` on a restart or
+a log action: whatever it cannot read from the app stays a commented-out line that names what the human must decide.
+The one `mode: auto` it writes is each service's `start` action, which runs only after a crash (see `start_lines`).
 
 Three injectable seams keep it testable without Docker or a network:
     run(argv) -> (exit_code, stdout)                          runs one command, no shell
@@ -84,6 +85,13 @@ TOOL_IMAGES = {
     "grafana": "grafana", "grafana-oss": "grafana",
     "uptime-kuma": "uptime_kuma",
 }
+# A clustered or replicated store (G10): starting one member on its own can split or corrupt the cluster, so it gets no
+# `start` action. A word of the image's repository path or of the service's name counts; the words under CLUSTER_QUALIFIERS
+# count only on a service already read as a database (`redis-cluster`, `mongo-replica-1`, `redis-sentinel`).
+CLUSTER_WORDS = frozenset({"patroni", "galera", "cockroach", "cockroachdb", "cassandra", "scylla", "scylladb", "etcd",
+                           "consul", "zookeeper"})
+CLUSTER_QUALIFIERS = frozenset({"sentinel", "cluster", "replica", "replicas", "replicaset", "replset"})
+START_NOTE = ("starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead")
 TOOL_DEFAULT_PORT = {"prometheus": 9090, "alertmanager": 9093, "grafana": 3000, "uptime_kuma": 3001}
 ALERTMANAGER_DEFAULT_CONFIG = "/etc/alertmanager/alertmanager.yml"
 
@@ -239,6 +247,8 @@ class Found:
     am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
+    startable: list = field(default_factory=list)     # services that get a start action (every service but a clustered store)
+    clustered: list = field(default_factory=list)     # services read as a clustered or replicated store: no start action
     memory: list = field(default_factory=list)        # one line per service: its memory ratio now (read_memory)
     front: Optional["Front"] = None                   # the owner's --front-door and what asking it gave
 
@@ -333,6 +343,14 @@ def classify(raw: str, exposed: list) -> Optional[str]:
     if set(words) & DATABASE_WORDS or set(exposed) & set(DATABASE_PORTS):
         return "database"
     return None
+
+
+def is_clustered(name: str, image_raw: str, kind: Optional[str]) -> bool:
+    """G10: the image's repository words or the service name carry a cluster word (patroni, galera, cockroach, cassandra,
+    etcd, consul, zookeeper ...), or a database's carry a qualifier (sentinel, cluster, replica ...)."""
+    words = set(_repo_words(image_raw)) if image_raw else set()
+    words |= {w for w in re.split(r"[/_.\-]+", name.lower()) if w}
+    return bool(words & CLUSTER_WORDS) or (kind == "database" and bool(words & CLUSTER_QUALIFIERS))
 
 
 def preferred_store_port(s) -> Optional[int]:
@@ -1333,7 +1351,45 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                            f"service id) looks like a secret to the setup file ({why})")
             continue
         found.restartable.append(s)
+    plan_starts(found, services, skipped, "service")
     return found
+
+
+def plan_starts(found: Found, services: dict, skipped: list, noun: str) -> None:
+    """Which services get a `start` action: every one (a database too) except a clustered or replicated store, an id that
+    would be too long and an id that looks like a secret. Fills `found.startable` and `found.clustered`, and adds a line to
+    `skipped` for each service left out. `noun` is "service" (Docker) or "unit" (host)."""
+    for s in services.values():
+        if is_clustered(s.name, s.image_raw, s.kind):
+            found.clustered.append(s)
+            skipped.append(f"{noun} `{s.name}`: no start action: it looks like a clustered or replicated store, and "
+                           "starting one member on its own can split the cluster")
+            continue
+        if len(f"start_{s.fid}") > ACTION_ID_MAX:
+            skipped.append(f"{noun} {s.name}: no start action: skipped: its action id would be over "
+                           f"{ACTION_ID_MAX} characters")
+            continue
+        why = secret_rule(f"start_{s.fid}")
+        if why:
+            skipped.append(f"{noun} `{s.name}`: no start action: skipped: its action id (start_ plus the "
+                           f"service id) looks like a secret to the setup file ({why})")
+            continue
+        found.startable.append(s)
+
+
+def start_lines(found: Found) -> list:
+    """Each service's `start` action (a database too) and, for a clustered store, the note that it has none. A start runs
+    on its own, but only after the platform's own record says the service crashed (an OOM kill, a crash exit code); a clean
+    stop (yours, a backup's, a restore's) pages instead. One try an hour."""
+    out = []
+    if found.startable:
+        out.append(f"  # Each start_<service> action below: {START_NOTE}.")   # one note for all: a big app's draft must stay under the loader's size limit
+    for s in found.startable:
+        out.append(f"  {q('start_' + s.fid)}: {{verb: \"start\", targets: [{q(s.fid)}], mode: \"auto\", budget: \"1/h\"}}")
+    for s in found.clustered:
+        out.append(f"  # no start action for {s.fid}: it looks like a clustered or replicated store, and starting one member on "
+                   "its own can split the cluster; a person decides")
+    return out
 
 
 # ---- the draft ---------------------------------------------------------------------------------------
@@ -1375,7 +1431,8 @@ def render(found: Found, install: str = "docker") -> str:
     fid = {s.name: s.fid for s in found.services.values()}
     add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.")
     add("# init only read. A line starting with # is something it could not read: you decide it.")
-    add("# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).")
+    add("# Restart and log actions are written in watch mode (Clockbot looks and pages; it changes nothing). A start action runs on its own,")
+    add("# but only after a crash or OOM kill; a clean stop pages you.")
     add("version: 1")
     add("app:")
     add(f"  name: {q(found.project)}")
@@ -1498,17 +1555,21 @@ def render(found: Found, install: str = "docker") -> str:
                     "service"))
         else:
             add(off(f"    - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}"))
-    if found.restartable:
+    if found.restartable or found.startable:
         add("actions:")
         for s in found.restartable:
             add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
+        for ln in start_lines(found):
+            add(ln)
     elif logs:
         add(actions_off_header(len(logs), mount))
     else:
+        for ln in start_lines(found):
+            add(ln.lstrip())
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for ln in compress_lines(logs, bool(found.restartable), mount):
+    for ln in compress_lines(logs, bool(found.restartable or found.startable), mount):
         add(ln)
     L += page_block(install)
     return "\n".join(L) + "\n"

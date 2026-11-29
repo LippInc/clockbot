@@ -26,6 +26,12 @@ REPO = HERE.parents[1]
 
 
 # ---- fakes ------------------------------------------------------------------------------------------
+def restart_part(d):
+    """A draft's actions without the start ones (`start_<service>`, mode auto, tested in test_start_drafts.py): what every test
+    below the start verb was written about, the restart and log actions, stays as it was."""
+    return {k: v for k, v in d.items() if not k.startswith("start_")}
+
+
 def load_fixture(name: str) -> list:
     return json.loads((FIX / f"{name}.inspect.json").read_text(encoding="utf-8"))
 
@@ -137,7 +143,9 @@ def test_web_db_cache_app_loads_and_every_mode_is_watch(tmp_path):
     text, _ = notes_draft(tmp_path)
     p = load(tmp_path / "clockbot.yaml")
     assert set(p.services) == {"web", "db", "cache"}
-    assert p.mode_table() == {"restart_web": "watch"}
+    assert restart_part(p.mode_table()) == {"restart_web": "watch"}
+    assert {k: v for k, v in p.mode_table().items() if k.startswith("start_")} == {
+        "start_web": "auto", "start_db": "auto", "start_cache": "auto"}
     web = p.services["web"]
     assert web.health == "http://web:8000/healthz"
     assert tuple(web.depends_on) == ()                     # db and cache have no health line, so no depends_on
@@ -156,9 +164,9 @@ def test_monitoring_app_loads_and_every_mode_is_watch(tmp_path):
     assert code == 0
     p = load(tmp_path / "clockbot.yaml")
     assert set(p.services) == {"api", "db", "prometheus", "alertmanager", "grafana", "status-page"}
-    assert set(p.mode_table()) == {"restart_api", "restart_prometheus", "restart_alertmanager", "restart_grafana",
-                                   "restart_status-page"}
-    assert set(p.mode_table().values()) == {"watch"}
+    assert set(restart_part(p.mode_table())) == {"restart_api", "restart_prometheus", "restart_alertmanager",
+                                                 "restart_grafana", "restart_status-page"}
+    assert set(restart_part(p.mode_table()).values()) == {"watch"}
     assert p.prometheus.url == "http://prometheus:9090"
     assert p.services["api"].health == "http://api:9000/health"
     assert [s.kind for s in p.alerts.sources] == ["builtin"]      # the tools' sources stay commented out
@@ -173,7 +181,7 @@ def test_app_without_published_ports_loads_and_every_mode_is_watch(tmp_path):
     p = load(tmp_path / "clockbot.yaml")
     assert set(p.services) == {"api", "worker"}
     assert tuple(p.services["worker"].depends_on) == ()     # api has no health line (nothing is published)
-    assert p.mode_table() == {"restart_api": "watch", "restart_worker": "watch"}
+    assert restart_part(p.mode_table()) == {"restart_api": "watch", "restart_worker": "watch"}
     assert all(s.health is None for s in p.services.values())
     assert list(p.impact) == []
     assert re.search(r'^\s*# No health URL found \(no published port, so init could not ask it\)', text, re.M)
@@ -462,9 +470,12 @@ def all_drafts(tmp_path):
 def test_known_bad_the_draft_never_writes_a_word_only_a_human_may_write(tmp_path):
     for name, (text, said) in all_drafts(tmp_path).items():
         assert not [ln for ln in uncommented(text) if "stateless" in ln], name
+        auto = [ln for ln in text.splitlines() if 'mode: "auto"' in ln]
+        assert auto and all('{verb: "start"' in ln for ln in auto), name          # the one auto a draft writes: a start
+        no_start = chr(10).join(ln for ln in text.splitlines() if '"start_' not in ln)
         for word in FORBIDDEN_ANYWHERE:
-            assert word not in text, (name, word)
-            assert word not in said, (name, word)
+            assert word not in no_start, (name, word)
+            assert word not in said or word == "mode: auto", (name, word)
         assert "mode: \"watch\"" in text
         n_actions = len(re.findall(r'^  "restart_', text, re.M))
         assert text.count("#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == n_actions
@@ -491,8 +502,9 @@ def test_known_bad_a_database_gets_stateful_and_no_restart_action(tmp_path, imag
     assert code == 0
     p = load(tmp_path / "clockbot.yaml")
     assert p.services["store"].stateful is True
-    assert set(p.actions) == {"restart_web"}
+    assert set(restart_part(p.actions)) == {"restart_web"}
     assert "restart_store" not in text
+    assert ("start_store" in p.actions) == (image not in ("cassandra", "etcd", "zookeeper"))   # a clustered store gets none
     assert all("5432" not in u for u, _t in f.calls)                  # a database is not sent an HTTP request
     assert "Clockbot will only watch it" in text and "watched only" in "\n".join(said)
 
@@ -512,8 +524,12 @@ def test_a_service_that_is_not_a_database_gets_a_restart_action(tmp_path):
 def test_a_draft_with_no_restartable_service_is_valid(tmp_path):
     from clockbot.profile import load
     code, text, *_ = run_init(tmp_path, [mk("a-1", "db", image="postgres:16")])
-    assert code == 0 and "actions: {}" in text
-    assert load(tmp_path / "clockbot.yaml").actions == {}
+    assert code == 0 and "actions: {}" not in text
+    assert set(load(tmp_path / "clockbot.yaml").actions) == {"start_db"}          # a database gets a start and no restart
+    (tmp_path / "c").mkdir()
+    code, text, *_ = run_init(tmp_path / "c", [mk("a-1", "db", image="cockroachdb/cockroach:v23")])
+    assert code == 0 and "actions: {}" in text                                    # a clustered store: no action at all
+    assert load(tmp_path / "c" / "clockbot.yaml").actions == {}
 
 
 def test_a_service_whose_action_id_would_be_too_long_gets_no_action_and_says_so(tmp_path):
@@ -522,7 +538,8 @@ def test_a_service_whose_action_id_would_be_too_long_gets_no_action_and_says_so(
     code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
     assert code == 0 and f"restart_{name}" not in text and "action id would be over 64 characters" in "\n".join(said)
     p = load(tmp_path / "clockbot.yaml")
-    assert set(p.actions) == {"restart_web"} and name in p.services
+    assert set(p.actions) == {"restart_web", "start_web"} and name in p.services
+    assert f"start_{name}" not in text and "no start action: skipped: its action id would be over 64" in chr(10).join(said)
 
 
 # ---- Prometheus, Alertmanager, Grafana, Uptime Kuma ---------------------------------------------------
@@ -919,7 +936,7 @@ def test_the_stateless_line_uncommented_is_a_valid_word_that_lifts_nothing_else(
     assert edited != text
     (tmp_path / "e.yaml").write_text(edited, encoding="utf-8")
     p = load(tmp_path / "e.yaml")
-    assert p.services["web"].stateless is True and set(p.mode_table().values()) == {"watch"}
+    assert p.services["web"].stateless is True and set(restart_part(p.mode_table()).values()) == {"watch"}
 
 
 @pytest.mark.parametrize("option,kind", [('page: {kind: "ntfy", url_env: "NTFY_URL"}', "ntfy"),
@@ -954,7 +971,7 @@ def test_m3_database_images_are_recognised_by_the_words_in_their_name_alone(tmp_
     code, text, said, *_ = run_init(tmp_path, cs, f)
     assert code == 0 and f.calls == []                                 # no HTTP request to a database
     p = load(tmp_path / "clockbot.yaml")
-    assert p.services["store"].stateful is True and set(p.actions) == {"restart_web"}
+    assert p.services["store"].stateful is True and set(restart_part(p.actions)) == {"restart_web"}
 
 
 @pytest.mark.parametrize("port", [5432, 3306, 1433, 27017, 6379, 11211, 5672, 9092, 9200, 9042, 2379, 2181, 26257,
@@ -1143,7 +1160,7 @@ def test_l1_a_dotted_or_digit_first_service_is_kept_under_a_derived_id(tmp_path)
     assert p.services["api_v2_2"].platform.service == "api.v2"
     assert p.services["api_v2_2"].health == "http://api.v2:8000/health"
     assert p.services["s_1web"].depends_on == ("api_v2_2",)        # api_v2 has no health line: not written
-    assert set(p.actions) == {"restart_api_v2", "restart_api_v2_2", "restart_s_1web"}
+    assert set(restart_part(p.actions)) == {"restart_api_v2", "restart_api_v2_2", "restart_s_1web"}
     assert [c.reading for c in p.impact] == ["api_v2_2.up"]
     out = "\n".join(said)
     assert "service api.v2 is written as api_v2_2" in out and "service 1web is written as s_1web" in out
@@ -1322,7 +1339,8 @@ def test_round_trip_every_fixture_app_loads_with_the_real_loader(tmp_path):
         code, text, said, *_ = run_init(d, cs, f, files)
         assert code == 0, (label, said)
         p = load(d / "clockbot.yaml")                       # raises ProfileError with every reason on a bad file
-        assert set(p.mode_table().values()) <= {"watch"}, label
+        assert {a.mode for a in p.actions.values() if a.verb != "start"} <= {"watch"}, label
+        assert {a.mode for a in p.actions.values() if a.verb == "start"} <= {"auto"}, label
 
 
 CORPUS = [
@@ -1474,7 +1492,7 @@ def test_r5_a_realistic_six_service_app_drafts_all_six_services_and_loads(tmp_pa
     assert code == 0, said
     p = load(tmp_path / "clockbot.yaml")
     assert set(p.services) == set(svcs)
-    assert set(p.actions) == {"restart_" + s for s in svcs if s != "postgres"}
+    assert set(restart_part(p.actions)) == {"restart_" + s for s in svcs if s != "postgres"}
 
 
 # ---- refusal messages: a reason that is true, the name when it is safe to show, and how to fix it ---------------

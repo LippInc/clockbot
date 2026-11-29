@@ -1,0 +1,132 @@
+"""The drafts (`init` for Docker and for a host) write one `start` action per service, databases included, in mode auto, and
+none for a clustered or replicated store (G10). Restart actions are unchanged: still watch, never auto.
+
+The start action runs on its own only after a crash (the ops API's checks, tested in tests/opsapi/test_start_verb*.py), which
+is why the draft may write `mode: "auto"` for it and for nothing else.
+"""
+from __future__ import annotations
+
+import re
+
+import pytest
+
+from clockbot.profile import load
+from clockbot.setup import init_docker as I
+from tests.setup import test_init_host_fix1 as HF
+from tests.setup.test_init_docker import Fetch, load_fixture, mk, notes_draft, run_init, uncommented
+
+NOTE = "starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead"
+
+
+def start_lines(text: str) -> list[str]:
+    return [ln for ln in text.splitlines() if re.match(r'^  "start_', ln)]
+
+
+def auto_lines(text: str) -> list[str]:
+    return [ln for ln in uncommented(text) if 'mode: "auto"' in ln or "mode: auto" in ln]
+
+
+def check_modes(text: str) -> None:
+    """The rule the draft keeps: `auto` on a start line and nowhere else (never on a restart or a log action)."""
+    for ln in text.splitlines():
+        if 'verb: "restart"' in ln or 'verb: "compress_logs"' in ln:
+            assert "auto" not in ln.replace("auto-", ""), ln
+    assert all('{verb: "start"' in ln for ln in auto_lines(text)), auto_lines(text)
+
+
+# ---- Docker ----------------------------------------------------------------------------------------------------------
+def test_every_service_gets_one_start_action_a_database_too(tmp_path):
+    text, _ = notes_draft(tmp_path)                                    # web, db, cache
+    p = load(tmp_path / "clockbot.yaml")
+    assert sorted(start_lines(text)) == sorted([
+        f'  "start_{s}": {{verb: "start", targets: ["{s}"], mode: "auto", budget: "1/h"}}' for s in ("web", "db", "cache")])
+    for s in ("web", "db", "cache"):
+        a = p.actions[f"start_{s}"]
+        assert (a.verb, tuple(a.targets), a.mode, a.budget) == ("start", (s,), "auto", "1/h")
+    assert p.services["db"].stateful and p.services["cache"].stateful          # the narrow database rule applies to them
+    assert NOTE in text
+    check_modes(text)
+
+
+def test_restart_actions_are_unchanged_watch_and_only_for_the_non_databases(tmp_path):
+    text, _ = notes_draft(tmp_path)
+    assert '  "restart_web": {verb: "restart", targets: ["web"], mode: "watch", budget: "2/h"}' in text
+    assert '"restart_db"' not in text and '"restart_cache"' not in text
+    check_modes(text)
+
+
+@pytest.mark.parametrize("image,service", [
+    ("patroni/patroni:3", "pg"), ("bitnami/mariadb-galera:11", "db"), ("cockroachdb/cockroach:v23", "crdb"),
+    ("cassandra:5", "cass"), ("quay.io/coreos/etcd:v3.5", "etcd"), ("hashicorp/consul:1.18", "kv"),
+    ("zookeeper:3.9", "zk"), ("bitnami/redis-sentinel:7", "sentinel"), ("bitnami/redis-cluster:7", "rc"),
+    ("mongo:7", "mongo-replica-1"), ("scylladb/scylla", "scylla"),
+    ("acme/app:1", "patroni-proxy")])                                  # the service's own name counts too
+def test_known_bad_a_clustered_store_gets_no_start_action_and_a_note(tmp_path, image, service):
+    cs = [mk("a-1", service, image=image, exposed=[5432], published={5432: 5432}), mk("a-2", "web")]
+    code, text, said, *_ = run_init(tmp_path, cs, Fetch())
+    assert code == 0
+    p = load(tmp_path / "clockbot.yaml")
+    assert f"start_{service}" not in p.actions and "start_web" in p.actions
+    assert f"# no start action for {service}" in text or "start action" in "\n".join(said)
+    assert any(f"`{service}`: no start action" in line and "clustered or replicated" in line for line in said)
+    check_modes(text)
+
+
+@pytest.mark.parametrize("image", ["postgres:16", "redis:7", "mysql:8", "mongo:7", "memcached", "rabbitmq:3", "bitnami/postgresql:16",
+                                   "valkey/valkey:8", "clickhouse/clickhouse-server"])
+def test_a_plain_single_node_database_gets_a_start_action(tmp_path, image):
+    cs = [mk("a-1", "store", image=image, exposed=[5432], published={5432: 5432}), mk("a-2", "web")]
+    code, text, *_ = run_init(tmp_path, cs, Fetch())
+    assert code == 0 and '"start_store": {verb: "start", targets: ["store"], mode: "auto", budget: "1/h"}' in text
+    assert load(tmp_path / "clockbot.yaml").actions["start_store"].mode == "auto"
+
+
+def test_a_draft_that_is_all_clustered_stores_has_no_actions_and_says_why(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "crdb", image="cockroachdb/cockroach:v23")], Fetch())
+    assert code == 0 and "actions: {}" in text and "# no start action for crdb" in text
+    assert load(tmp_path / "clockbot.yaml").actions == {}
+
+
+def test_an_exporter_is_not_a_clustered_store_by_its_image_words(tmp_path):
+    cs = [mk("a-1", "exp", image="oliver006/redis_exporter:v1", exposed=[9121], published={9121: 9121})]
+    code, text, *_ = run_init(tmp_path, cs, Fetch())
+    assert code == 0 and "start_exp" in text
+
+
+def test_the_monitoring_tools_get_a_start_action_too(tmp_path):
+    from tests.setup.test_init_docker import AM_PATH, AM_TEXT
+    code, text, *_ = run_init(tmp_path, load_fixture("monitored"), Fetch({"http://127.0.0.1:9000/health": 200}), {AM_PATH: AM_TEXT})
+    p = load(tmp_path / "clockbot.yaml")
+    assert {a for a in p.actions if a.startswith("start_")} == {f"start_{s}" for s in p.services}
+    check_modes(text)
+
+
+def test_known_bad_the_mode_check_fails_a_restart_line_in_auto():
+    text = '  "restart_web": {verb: "restart", targets: ["web"], mode: "auto", budget: "2/h"}\n'
+    with pytest.raises(AssertionError):
+        check_modes(text)
+    with pytest.raises(AssertionError):
+        check_modes('  "x": {verb: "compress_logs", targets: ["web"], folder: "/a", ratio: 0.8, mode: "auto"}\n')
+
+
+def test_is_clustered_unit():
+    assert I.is_clustered("mariadb-galera.service", "", None) and not I.is_clustered("mariadb.service", "", "database")
+    assert I.is_clustered("rc", "bitnami/redis-cluster", "database") and not I.is_clustered("cluster-admin-ui", "acme/ui", None)
+
+
+# ---- host ------------------------------------------------------------------------------------------------------------
+def test_the_host_draft_writes_a_start_for_every_unit_and_none_for_a_clustered_one(tmp_path):
+    text = HF.build("live-shaped")
+    lines = start_lines(text)
+    assert lines and all('mode: "auto", budget: "1/h"' in ln for ln in lines)
+    prof = HF.write_load(tmp_path, "live", text)
+    assert {a for a in prof.actions if a.startswith("start_")} == {f"start_{s}" for s in prof.services}
+    assert prof.services["mysql"].stateful and "start_mysql" in prof.actions
+    assert NOTE in text
+    check_modes(text)
+
+
+def test_the_host_draft_of_a_galera_unit_has_no_start_action(tmp_path):
+    text = HF.build("db-only-no-impact-no-actions")
+    assert start_lines(text) == [] and "start_mariadb-galera" not in text
+    check_modes(text)
