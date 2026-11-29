@@ -1089,8 +1089,6 @@ def test_the_p_rows_follow_the_row_format():
 # =================================================================================================================
 import signal  # noqa: E402
 
-from clockbot.agent import audit as _audit  # noqa: E402,F401  (the product's writer, as above)
-
 
 def _resolved_world(w, row, iid, *, ops=(("restart_vm", "done", True),), opened=30, closed=60, fix_at=None,
                     also=(), **kw):
@@ -1275,7 +1273,7 @@ def test_m9_observation_waits_for_every_incident_opened_after_the_inject(tmp_pat
     rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
     run(w, rp, op_)
     rec = record(w)
-    assert len(rec["incidents"]) == 2 and rec["observed_s"] >= 120
+    assert len(rec["incidents"]) == 2 and rec["observed_s"] >= 120 + RG.HOLD_S  # the hold counts from B's close
     assert [o["op"] for o in rec["ops"]] == ["restart_vm"] and rec["verdict"]["pass"] is True
 
 
@@ -1462,3 +1460,16 @@ def test_l2_summary_json_carries_the_instruments_sha256(tmp_path):
     sha = summary(w)["instrument_sha256"]
     for name, mod in (("evals/apps/verdict.py", RG.verdict), ("evals/apps/run_graded.py", RG)):
         assert sha[name] == hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()
+
+
+def test_h2_a_restore_sh_left_by_a_killed_run_stops_the_next_run_and_is_kept(tmp_path):
+    # a run killed with -9 left an undone revert in RESTORE.sh: a new run into the same --out must not overwrite it
+    w = World(tmp_path)
+    (tmp_path / "out").mkdir()
+    left = "#!/bin/sh\n# the revert of f0\nrm -f /nowhere/f0.broken\n"
+    (tmp_path / "out" / "RESTORE.sh").write_text(left, encoding="utf-8")
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 4
+    assert not (tmp_path / "f1.injected").exists() and w.mode_history == []
+    assert summary(w)["first_line"].startswith("RESTORE.sh NOT RUN")
+    assert (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8") == left
