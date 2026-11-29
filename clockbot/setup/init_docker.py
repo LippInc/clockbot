@@ -1625,7 +1625,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
     if note:
         L.append(note)
     L += next_steps(found, out_path, install)
-    L += unwatched.init_lines(found, found.front)   # the Not watched list ends the summary
+    L += unwatched.init_lines(found, found.front, docker=True)   # the Not watched list ends the summary
     return L
 
 
@@ -1774,6 +1774,7 @@ def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "", fro
           "  5. impact, alerts and page: add them when you want them (see the host section of the README)",
           "  6. " + front_decision(front, False), ""]
     L += next_steps(None, out_path, "host")
+    L += unwatched.init_lines(None, front)          # the Not watched list ends this summary too
     return L
 
 

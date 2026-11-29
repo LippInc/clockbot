@@ -271,9 +271,8 @@ class _P2:
 def test_profile_data_names_the_readings_the_impact_and_recovery_lines_read(tmp_path):
     from clockbot.profile import load
     p = tmp_path / "clockbot.yaml"
-    p.write_text(FULL_YAML, encoding="utf-8")
-    assert set(unwatched.profile_data(load(str(p)))["impact_reads"]) == \
-        {"front_door", "web.log_errors", "web.data_writes"}
+    p.write_text(FULL_LOADABLE_YAML, encoding="utf-8")
+    assert set(unwatched.profile_data(load(str(p)))["impact_reads"]) == {"front_door", "web.log_errors"}
     assert unwatched.profile_data(_P())["impact_reads"] == {"front_door"}   # a recovery line counts as a read
 
 
@@ -307,6 +306,20 @@ services:
 page: {kind: "file", path: "/data/pages-sent.jsonl"}
 actions:
   restart_web: {verb: restart, targets: [web], mode: watch}
+"""
+
+# the same file without the writable reading: loads on this branch too (FULL_YAML needs detect-write's fields)
+FULL_LOADABLE_YAML = """version: 1
+app: {name: notes-web}
+services:
+  web: {platform: {kind: docker, project: notes-web, service: web}, health: "http://web:8000/healthz", logs: docker}
+page: {kind: "ntfy", url_env: "NTFY_URL"}
+readings:
+  front_door: {probe: "http://web:8000/", follow: true, samples: 2, fail_min: 2, label: "the front door"}
+  web.log_errors: {log_count: " ERROR ", label: "error lines in the web log"}
+impact:
+  - {reading: front_door, op: "==", value: 1}
+  - {reading: web.log_errors, op: "<", value: 20, for_s: 300}
 """
 
 FULL_YAML = """version: 1

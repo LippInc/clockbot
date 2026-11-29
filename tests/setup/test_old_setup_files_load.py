@@ -32,7 +32,8 @@ def test_the_file_loads_and_the_not_watched_list_computes_over_it(p):
 
 def test_this_test_names_no_private_paths():
     # the file is public text: it must not look around the user's home folder or name where private material lives
+    # (the needles are built by joining, so this test never matches its own source)
     text = Path(__file__).read_text(encoding="utf-8")
-    assert "Path.home()" not in text
-    for needle in ("graded", "planning", "the lead"):
+    assert "Path." + "home()" not in text
+    for needle in ("gra" + "ded", "plan" + "ning", "the " + "lead"):
         assert needle not in text, needle

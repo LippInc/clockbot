@@ -21,8 +21,11 @@ readings:
     fail_min: 2
     label: "the front door"
 impact:
-  - {reading: front_door, op: "==", value: 1}
+  - {reading: front_door, op: "==", value: 1, for_s: 120}
 ```
+
+`for_s` gives the line room to be wrong before it pages: while services are still starting, the front door can fail
+for a while (check warns when an impact line waits less than the services' start time).
 
 ## A page that reads the database
 
@@ -42,11 +45,27 @@ impact:
   - {reading: data_page, op: "==", value: 1, for_s: 120}
 ```
 
+## A health page for each service
+
+The list's per-service line ("only whether it runs, not whether it answers") means the service has no `health:` URL.
+Write one under the service, indented like the service's other lines:
+
+    health: "http://web:8000/healthz"
+
+`init` writes an impact line for every service that has a health URL; add it too. `<service>.up` is built in: it is 1
+while the service's health URL answers.
+
+```yaml
+impact:
+  - {reading: web.up, op: "==", value: 1}
+```
+
 ## Error lines in the app's own log
 
 A health page can be fine while the app is writing errors into its own log. A `log_count` reading counts the log
-lines that contain a piece of text. The reading's id prefix names the service (`web.log_errors` reads the log of the
-service named `web`), and the service needs a `logs:` line (`docker`, `systemd` or `file:<absolute path>`):
+lines of the last minute (60 seconds) that contain a piece of text. The reading's id prefix names the service
+(`web.log_errors` reads the log of the service named `web`), and the service needs a `logs:` line (`docker`,
+`systemd` or `file:<absolute path>`):
 
 ```yaml
 readings:
@@ -54,15 +73,18 @@ readings:
     log_count: " ERROR "
     label: "error lines in the web log"
 impact:
-  - {reading: web.log_errors, op: ">", value: 20, for_s: 300}
+  - {reading: web.log_errors, op: "<", value: 20, for_s: 300}
 ```
 
-How to pick the number: count the lines of a normal hour first (Docker:
-`docker logs <container> --since 1h | grep -c " ERROR "`; systemd:
-`journalctl -u <unit> --since -1h | grep -c " ERROR "`), set `value:` above it, and give the line a `for_s` so the
-condition must hold for a while before it pages: a one-off burst should not.
+How to pick the number: count the busiest normal minute, a few times (Docker:
+`docker logs <container> --since 1m | grep -c " ERROR "`; systemd:
+`journalctl -u <unit> --since -1m | grep -c " ERROR "`), or divide one normal hour's count by 60 and add headroom,
+and set `value:` above it.
 
-This check is not on by default: during setup there is no traffic, so there is nothing to measure a normal hour
+The impact line means: customers are fine while the minute's count stays below `value:`. The line must keep failing
+for `for_s` before it pages, so a short burst does not page on its own.
+
+This check is not on by default: during setup there is no traffic, so there is nothing to measure a normal minute
 from; and just after a fix the lines an outage left behind are still in the log, so a default number would page
 either too soon or never.
 
@@ -77,22 +99,25 @@ readings:
     log_count: '" 5[0-9][0-9] '
     label: "5xx lines in the access log"
 impact:
-  - {reading: front.fivexx, op: ">", value: 5, for_s: 120}
+  - {reading: front.fivexx, op: "<", value: 5, for_s: 120}
 ```
 
 The pattern matches the status field of the common combined log format (`"GET / HTTP/1.1" 502 15 ...`); check it
-against your own log format.
+against your own log format. Pick `value:` the same way as above: count the 5xx lines of a normal minute and set it
+above that.
 
 ## Whether the app can still write its data folders (host installs)
 
 A full disk or a changed folder owner stops writes while every health page still answers. A `writable` reading
-writes a canary file into the folder as the service's user:
+writes a canary file into the folder as the service's user; the impact line is what turns the reading into a page:
 
 ```yaml
 readings:
   web.data_writes:
     writable: "/srv/notes-web/data"
     user: "www-data"
+impact:
+  - {reading: web.data_writes, op: "==", value: 1}
 ```
 
 ## Pages to a phone
