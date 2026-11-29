@@ -1557,6 +1557,13 @@ class Manager:
             inc.phase, inc.step = CLOSED, "closed"
             inc.closed_at = self.clock()
         self._save_row(inc)
+        if close and inc.held_behind:
+            resolved_upstreams = {
+                oid for oid in inc.held_behind
+                if (o := self.incidents.get(oid)) is None or not any(x.get("status") != "resolved" for x in o.alerts)
+            }
+            if resolved_upstreams:
+                self._schedule_held_reopen(resolved_upstreams)
         return report
 
     def _build(self, inc: Incident, outcome: str, reason: str) -> Any:

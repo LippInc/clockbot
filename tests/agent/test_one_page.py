@@ -751,3 +751,38 @@ async def test_known_bad_when_alerts_read_always_fails_leaves_audit_line_and_hel
     failed = of_type(evs(tmp_path, held_inc), "reopen_failed")
     assert len(failed) >= 2 and all("alerts endpoint down" in d["error"] for d in failed)
     assert verify(tmp_path / held_inc / "audit.jsonl", [x for x in ops.anchors if x["incident_id"] == held_inc]).ok
+
+
+async def test_upstream_resolve_during_anchor_still_reopens_held_alert(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+    }
+    clock, ops, m, ik = _wire_intake(services, tmp_path)
+    t0 = clock.t
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0)], clock.t)
+    await finish(m)
+    db_inc = ops.pages[0]["incident_id"]
+
+    real_anchor = m._anchor
+    in_anchor, release_anchor = asyncio.Event(), asyncio.Event()
+
+    async def controlled_anchor(inc):
+        if inc.id != db_inc and inc.held_behind:
+            in_anchor.set()
+            await release_anchor.wait()
+        return await real_anchor(inc)
+    m._anchor = controlled_anchor
+
+    clock.t += 50
+    web_firing = _am_alert("ServiceDown", "fp-web", "web", clock.t)
+    ik.accept([web_firing], clock.t)
+    await asyncio.wait_for(in_anchor.wait(), 10)
+    assert m.incidents[next(iid for iid in m.incidents if iid != db_inc)].phase != incmod.CLOSED
+
+    clock.t += 20
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), web_firing], clock.t)
+    release_anchor.set()
+    await finish(m)
+    assert len(ops.pages) == 2 and ops.pages[1]["kind"] == "your_turn" and "web" in ops.pages[1]["title"]
