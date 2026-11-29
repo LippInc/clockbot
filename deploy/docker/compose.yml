@@ -21,8 +21,9 @@
 #
 # Files (all relative to this folder; set CLOCKBOT_FILE to use another path). The single-file mounts say
 # create_host_path: false, so a missing file stops the start instead of leaving a root-owned directory in its place.
-#   clockbot.yaml  your setup file (python tools/setup.py init --out deploy/docker/clockbot.yaml). Read-only into
-#                  opsapi and proxyconf; the agent reads it through GET /v1/profile, never from disk.
+#   clockbot.yaml  your setup file (python tools/setup.py init --app <project> writes deploy/docker/clockbot.yaml,
+#                  init's default). Read-only into opsapi and proxyconf; the agent reads it through GET /v1/profile,
+#                  never from disk.
 #   .env           keys (python tools/setup.py deploy/docker/.env). Compose reads it for the ${...} below.
 #   ops.env        optional: extra variables for the ops API only, the ones your setup file names (a page's url_env,
 #                  an alert source's secret_env, VERCEL_TOKEN, RENDER_API_KEY, ...). Never reaches the agent.
