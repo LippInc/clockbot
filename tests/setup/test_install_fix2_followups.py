@@ -26,14 +26,14 @@ def test_fa_the_next_line_keeps_a_path_with_a_space_as_one_word(tmp_path, monkey
     assert tool.main(["setup.py", str(p), "--install"]) == 0
     line = next_line(capsys.readouterr().out)
     target = line.split(" >> ", 1)[1].split("      (", 1)[0]        # what follows `>>`, up to the note in brackets
-    assert shlex.split(target) == [str(p)], line
+    assert shlex.split(target) == [p.as_posix()], line
 
 
 def test_fa_the_next_line_for_a_plain_path_is_unchanged(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(tool, "_POSIX", False, raising=False)               # the Windows form: a backslash path is not quoted
+    monkeypatch.setattr(tool, "_POSIX", False, raising=False)               # the Windows form: a forward-slash path is not quoted
     p = tmp_path / ".env"
     assert tool.main(["setup.py", str(p), "--install"]) == 0
-    assert f" >> {p}      (docker network ls lists the networks)" in next_line(capsys.readouterr().out)
+    assert f" >> {p.as_posix()}      (docker network ls lists the networks)" in next_line(capsys.readouterr().out)
 
 
 def test_fa_the_next_line_for_a_windows_path_with_a_space_is_double_quoted(tmp_path, monkeypatch, capsys):
@@ -42,4 +42,4 @@ def test_fa_the_next_line_for_a_windows_path_with_a_space_is_double_quoted(tmp_p
     folder.mkdir()
     p = folder / ".env"
     assert tool.main(["setup.py", str(p), "--install"]) == 0
-    assert f' >> "{p}"      (' in next_line(capsys.readouterr().out)
+    assert f' >> "{p.as_posix()}"      (' in next_line(capsys.readouterr().out)

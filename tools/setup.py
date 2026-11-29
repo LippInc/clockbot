@@ -11,10 +11,15 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import shlex
 import stat
 import sys
 from pathlib import Path
+
+_REPO_ROOT = str(Path(__file__).resolve().parent.parent)
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from clockbot.setup.shellword import QUOTE_NOTE, powershell_expands, shell_word
 
 BIND_DIRS = ["runs", "eval-results", "intake", "tests/trap-pack"]  # bind mounts the containers write to (docker-compose.yml)
 
@@ -84,28 +89,14 @@ def write_private(path: Path, text: str) -> None:
 
 
 PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")        # what Compose accepts as a project name
-_SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
-_SAFE_WORD_WINDOWS = re.compile(r"[A-Za-z0-9_@%+=:,./\\-]+")     # a backslash is a path separator there, an escape on POSIX
 
 
 def _shell_word(text: str) -> str:
-    """`text` as one word of a shell line (a path with a space stays one word); unchanged when nothing needs quoting."""
-    if (_SAFE_WORD if _POSIX else _SAFE_WORD_WINDOWS).fullmatch(text):
-        return text
-    if _POSIX:
-        return shlex.quote(text)
-    if _powershell_expands(text):
-        return "'" + text.replace("'", "''") + "'"
-    return '"' + text + '"'
+    return shell_word(text, posix=_POSIX)
 
 
 def _powershell_expands(text: str) -> bool:
-    """On Windows, inside double quotes PowerShell expands `$name` and reads a backtick as an escape; cmd.exe does neither."""
-    return not _POSIX and ("$" in text or "`" in text)
-
-
-QUOTE_NOTE = ("  (The path is in single quotes because PowerShell would read a $ or a backtick in it inside double quotes. "
-              "In cmd.exe, use double quotes instead.)")
+    return powershell_expands(text, posix=_POSIX)
 
 
 def _compose_file(path: Path) -> str:
@@ -263,8 +254,9 @@ def write_install_env(path: Path, project: str | None = None) -> int:
         set_dir_mode(d, bits)
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
-        print(f"Next: echo APP_NETWORK=<your app's network> >> {_shell_word(str(path))}      (docker network ls lists the networks)")
-        if _powershell_expands(str(path)):
+        shown = path.as_posix()
+        print(f"Next: echo APP_NETWORK=<your app's network> >> {_shell_word(shown)}      (docker network ls lists the networks)")
+        if _powershell_expands(shown):
             print(QUOTE_NOTE)
     if values["ANTHROPIC_API_KEY"].strip("\"' "):          # the key is in the file: say what the file now sets, and how to apply it
         # the key is never printed: only that it is there, and the mode the file now says

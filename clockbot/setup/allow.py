@@ -17,6 +17,8 @@ import tempfile
 from pathlib import Path
 from typing import Callable, NamedTuple, Optional
 
+from clockbot.setup.shellword import QUOTE_NOTE, powershell_expands, shell_word
+
 MODES = ("watch", "ask", "auto")
 
 # What each verb does, in words an owner reads. The verb list is closed (clockbot/profile/verbs.py).
@@ -219,9 +221,12 @@ def reload_step(path: Path, project: Optional[str] = None) -> list:
     if is_docker_install(path):
         shown = (path.parent / "compose.yml").as_posix()
         named = f" -p {project}" if project else ""
-        return [f"To make the running ops API take it, run:   docker compose -f {shown}{named} {COMPOSE_STEP}",
-                "(from the Clockbot folder; that re-renders the proxy rule from the file and reloads it, as step 5 of "
-                "deploy/docker/README.md says)"]
+        lines = [f"To make the running ops API take it, run:   docker compose -f {shell_word(shown)}{named} {COMPOSE_STEP}"]
+        if powershell_expands(shown):
+            lines.append(QUOTE_NOTE)
+        lines.append("(from the Clockbot folder; that re-renders the proxy rule from the file and reloads it, as step 5 of "
+                     "deploy/docker/README.md says)")
+        return lines
     return ["To make the running ops API take it, either POST /v1/reload with your approval token, for example",
             '    curl -X POST -H "X-Approval-Token: <your CLOCKBOT_APPROVAL_TOKEN>" http://<ops API host>:7000/v1/reload',
             "  (it answers busy while a job is running: run it again), or restart the ops API."]
