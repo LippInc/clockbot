@@ -143,8 +143,7 @@ def reading_line(name: str, answer: dict | None) -> tuple[str, Any]:
     if v is None:
         why = a.get("why") or ("not a number" if a.get("state") == "ok" else "no answer")
         return f"{name} not checked ({str(why)[:120]})", None
-    basis = a.get("basis")
-    return f"{name} {_num(v)}" + (f" ({basis[:120]})" if isinstance(basis, str) and basis else ""), v
+    return f"{name} {_num(v)}{_basis_words(a)}", v
 
 
 def add_alert(b: Bundle, alert: dict) -> list[Evidence]:
@@ -461,3 +460,10 @@ def render(name: str, data: Any, words: frozenset[str] = frozenset()) -> str:
         gone = [row(a) for a in (data or {}).get("recently_resolved", []) if isinstance(a, dict)]
         return f"firing: {', '.join(firing) or 'none'}; recently resolved: {', '.join(gone) or 'none'}"
     return json.dumps(data)[:500]
+
+
+def _basis_words(answer: dict) -> str:
+    """` (<basis>)` when the answer says what the number is a fraction of ("of the host's memory: the service has no
+    memory limit"), else an empty string."""
+    basis = answer.get("basis")
+    return f" ({basis[:120]})" if isinstance(basis, str) and basis else ""

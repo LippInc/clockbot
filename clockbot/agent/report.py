@@ -256,29 +256,6 @@ def _samples(events: list[dict], until: int | None = None) -> list[tuple[int, st
     return out
 
 
-NUMBER_WITH_BASIS = re.compile(r"\S+ \S+ \((.{1,120})\)")
-
-
-def _basis_of(events: list[dict], until: int | None, name: str) -> str:
-    """` (<basis>)` when the newest sample of `name` before `until` came with one ("web.memory_ratio 0.9 (of the
-    host's memory: ...)"), else an empty string."""
-    found = ""
-    for n, ev in enumerate(events):
-        if until is not None and n >= until:
-            break
-        if ev["type"] != "evidence":
-            continue
-        for item in ev["data"].get("items", []):
-            for ln in (item.get("data") or {}).get("lines", []) or []:
-                text = str(ln.get("text") if isinstance(ln, dict) else "")
-                m = NUMBER_WITH_BASIS.fullmatch(text)
-                if m and text.startswith(name + " "):
-                    found = f" ({m.group(1)})"
-                elif text.startswith(name + " "):
-                    found = ""
-    return found
-
-
 def _budget_words(budget: str | None) -> str:
     m = re.fullmatch(r"(\d{1,3})/(h|day)", budget or "")
     return f"{m.group(1)} per {BUDGET_WORDS[m.group(2)]} ({budget})" if m else "its limit"
@@ -711,3 +688,26 @@ def write(report: Report, folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / "report.md").write_text(report.markdown(), encoding="utf-8", newline="\n")
     (folder / "report.json").write_text(json.dumps(report.as_dict(), indent=2), encoding="utf-8", newline="\n")
+
+
+NUMBER_WITH_BASIS = re.compile(r"\S+ \S+ \((.{1,120})\)")
+
+
+def _basis_of(events: list[dict], until: int | None, name: str) -> str:
+    """` (<basis>)` when the newest sample of `name` before `until` came with one ("web.memory_ratio 0.9 (of the
+    host's memory: ...)"), else an empty string."""
+    found = ""
+    for n, ev in enumerate(events):
+        if until is not None and n >= until:
+            break
+        if ev["type"] != "evidence":
+            continue
+        for item in ev["data"].get("items", []):
+            for ln in (item.get("data") or {}).get("lines", []) or []:
+                text = str(ln.get("text") if isinstance(ln, dict) else "")
+                m = NUMBER_WITH_BASIS.fullmatch(text)
+                if m and text.startswith(name + " "):
+                    found = f" ({m.group(1)})"
+                elif text.startswith(name + " "):
+                    found = ""
+    return found
