@@ -83,7 +83,7 @@
  "clockbot/opsapi/app.py:111": "class PageRequest(_Strict):",
  "clockbot/opsapi/app.py:1112": "lockdown.lock(by, reason or \"kill switch\")   # first: nothing about the body can stop this line",
  "clockbot/opsapi/app.py:1129": "@app.post(\"/v1/unlock\", dependencies=[Depends(approval_token)])",
- "clockbot/opsapi/app.py:1274": "@app.post(\"/v1/audit/anchor\", dependencies=[Depends(agent_key)])",
+ "clockbot/opsapi/app.py:1276": "@app.post(\"/v1/audit/anchor\", dependencies=[Depends(agent_key)])",
  "clockbot/opsapi/app.py:572": "async def hand_alerts_to_agent(changed: list[dict]) -> None:",
  "clockbot/opsapi/app.py:638": "def approval_token(x_approval_token: str = Header(default=\"\")) -> None:",
  "clockbot/opsapi/app.py:861": "@app.post(\"/v1/check/{op}\", dependencies=[Depends(agent_key)])",
