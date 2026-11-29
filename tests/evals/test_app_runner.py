@@ -1587,3 +1587,439 @@ def test_f3_1_the_dry_run_says_where_the_rows_run(tmp_path, capsys):
     assert run(w, rp, op_, "--app-dir", str(app), "--dry-run") == 0
     assert f"every row command runs with /bin/sh in {app.resolve()} (--app-dir)" in capsys.readouterr().out
     assert w.calls == []
+
+
+# ---- fix 3, F3-2: the host install (systemd, deploy/host/) ---------------------------------------------------------
+# A fake systemd beside fake files: `systemctl show / daemon-reload / restart`, the agent's /proc/<pid>/environ and its
+# /health answer from HostWorld; every other command (the rows, the sha256 child) runs for real. A systemctl line the
+# fake does not know fails the test.
+class HostWorld(World):
+    def __init__(self, tmp: Path, mode: str | None = None, env_file_mode: str | None = None):
+        super().__init__(tmp)
+        root = tmp / "host"
+        self.runs = root / "var" / "lib" / "clockbot-agent" / "runs"
+        self.opsdata = root / "var" / "lib" / "clockbot-ops"
+        for d in (self.runs, self.opsdata / "opslog"):
+            d.mkdir(parents=True, exist_ok=True)
+        etc = root / "etc" / "clockbot"
+        etc.mkdir(parents=True)
+        self.setup = etc / "clockbot.yaml"
+        self.setup.write_bytes((self.dd / "clockbot.yaml").read_bytes())
+        self.ports_env = etc / "ports.env"
+        self.ports_env.write_bytes(b"# Written by install.sh. Not secret.\nCLOCKBOT_OPS_PORT=735\nCLOCKBOT_AGENT_PORT=7100\n")
+        self.agent_env = etc / "agent.env"
+        body = b"AGENT_KEY=fake-agent-key\nANTHROPIC_API_KEY=\nHTTPS_PROXY=http://127.0.0.1:3128\n"
+        if env_file_mode:  # an agent.env with its own CLOCKBOT_MODE: an EnvironmentFile= line wins over Environment=
+            body += f"CLOCKBOT_MODE={env_file_mode}\n".encode()
+        self.agent_env.write_bytes(body)
+        self.env_bytes = {self.agent_env: self.agent_env.read_bytes(), self.ports_env: self.ports_env.read_bytes()}
+        self.dropin_root = root / "run" / "systemd" / "system"
+        self.dropin_root.mkdir(parents=True)
+        self.dropin_dir = self.dropin_root / "clockbot-agent.service.d"
+        self.default_mode = mode or "RULES"  # resolve_mode with no CLOCKBOT_MODE and no model key
+        self.env_file_mode = env_file_mode
+        self.loaded: str | None = None  # the drop-in's CLOCKBOT_MODE as of the last daemon-reload
+        self.env_mode: str | None = env_file_mode  # the running process's CLOCKBOT_MODE (None: not set)
+        self.mode = env_file_mode or self.default_mode
+        self.pid, self.active, self.health_ok = 4100, "active", True
+        self.need_reload, self.restart_rc = "no", 0
+        self.sc_calls: list[str] = []
+        self.on_restart: list = []  # one callable (or None) per restart, in order
+        self.health_mode_override: str | None = None
+
+    def run(self, cmd: str, timeout: float, env: dict | None = None, cwd: str | None = None):
+        if cmd.startswith("systemctl "):
+            return self.systemctl(cmd)
+        if "/proc/" in cmd and "environ" in cmd:
+            return self.environ(cmd)
+        if "127.0.0.1:" in cmd and "/health" in cmd:
+            self.calls.append(cmd)
+            body = {"ok": True, "mode": self.health_mode_override or self.mode}
+            ok = self.active == "active" and self.health_ok
+            return self._res(cmd, json.dumps(body) + "\n" if ok else "", 0 if ok else 1)
+        assert "docker" not in cmd, cmd  # the host kind never talks to docker
+        return super().run(cmd, timeout, env, cwd)
+
+    @staticmethod
+    def _res(cmd: str, out: str = "", rc: int = 0) -> "RG.CmdResult":
+        return RG.CmdResult(cmd=cmd, rc=rc, stdout=out, stderr="" if rc == 0 else "fake failure", timed_out=False,
+                            secs=0.0)
+
+    def environ(self, cmd: str):
+        self.calls.append(cmd)
+        assert "AGENT_KEY" not in cmd and "ANTHROPIC" not in cmd  # the names asked for are the non-secret ones
+        if f"/proc/{self.pid}/environ" not in cmd or self.active != "active":
+            return self._res(cmd, rc=1)
+        lines = ["CLOCKBOT_AGENT_PORT=7100", f"RUNS_DIR={self.runs.as_posix()}"]
+        if self.env_mode is not None:
+            lines.insert(0, f"CLOCKBOT_MODE={self.env_mode}")
+        return self._res(cmd, "\n".join(lines) + "\n")
+
+    def systemctl(self, cmd: str):
+        self.calls.append(cmd)
+        self.sc_calls.append(cmd)
+        args = RG.shlex.split(cmd)[1:]
+        if args[0] == "show":
+            unit, props = args[1], [args[i + 1] for i, x in enumerate(args) if x == "-p"]
+            return self._res(cmd, "".join(f"{line}\n" for p in props for line in self.prop(unit, p)))
+        if args == ["daemon-reload"]:
+            self.loaded = None
+            for f in (sorted(self.dropin_dir.glob("*.conf")) if self.dropin_dir.is_dir() else []):
+                for line in f.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("Environment=CLOCKBOT_MODE="):
+                        self.loaded = line.split("=", 2)[2]
+            return self._res(cmd)
+        if args == ["restart", "clockbot-agent.service"]:
+            hook = self.on_restart.pop(0) if self.on_restart else None
+            if hook:
+                hook()
+            if self.restart_rc:
+                return self._res(cmd, rc=self.restart_rc)
+            self.pid += 1
+            # EnvironmentFile= wins over Environment= (systemd.exec): agent.env's own CLOCKBOT_MODE beats the drop-in
+            self.env_mode = self.env_file_mode or self.loaded
+            self.mode = self.env_mode or self.default_mode
+            self.mode_history.append(self.mode)
+            return self._res(cmd)
+        raise AssertionError(f"the runner sent a systemctl command the fake does not know: {cmd}")
+
+    def prop(self, unit: str, p: str) -> list[str]:
+        agent = unit == "clockbot-agent.service"
+        assert agent or unit == "clockbot-opsapi.service", unit
+        if p == "ActiveState":
+            return [f"ActiveState={self.active}"]
+        if p == "MainPID":
+            return [f"MainPID={self.pid if self.active == 'active' else 0}"]
+        if p == "NeedDaemonReload":
+            return [f"NeedDaemonReload={self.need_reload}"]
+        if p == "EnvironmentFiles":
+            return [f"EnvironmentFiles={self.ports_env.as_posix()} (ignore_errors=no)",
+                    f"EnvironmentFiles={self.agent_env.as_posix()} (ignore_errors=no)"]
+        if p == "StateDirectory":
+            return ["StateDirectory=clockbot-agent clockbot-agent/runs" if agent else "StateDirectory=clockbot-ops"]
+        if p == "Environment":
+            if agent:
+                return [f"Environment=RUNS_DIR={self.runs.as_posix()} RUNBOOK_DIR=/opt/clockbot/app/runbooks "
+                        "NO_PROXY=127.0.0.1,localhost PYTHONPATH=/opt/clockbot/app"]
+            return [f"Environment=CLOCKBOT_PROFILE={self.setup.as_posix()} CLOCKBOT_HOST_DRIVERS=1 "
+                    f"DATA_DIR={self.opsdata.as_posix()} PYTHONPATH=/opt/clockbot/app"]
+        raise AssertionError(f"the fake has no property {p}")
+
+    def as_found(self) -> None:
+        """The host exactly as it was found: every EnvironmentFile byte for byte, no drop-in folder left."""
+        for f, b in self.env_bytes.items():
+            assert f.read_bytes() == b, f
+        assert not self.dropin_dir.exists(), sorted(p.name for p in self.dropin_dir.iterdir())
+
+
+@pytest.fixture
+def hw(tmp_path, monkeypatch):
+    w = HostWorld(tmp_path)
+    monkeypatch.setattr(RG, "HOST_DROPIN_ROOT", str(w.dropin_root))
+    return w
+
+
+def run_host(w: HostWorld, rows_path: Path, outcomes_path: Path, *extra: str, judge=None) -> int:
+    argv = ["--rows", str(rows_path), "--outcomes", str(outcomes_path), "--install-kind", "host",
+            "--out", str(w.tmp / "out"), "--cooldown", "0", *extra]
+    if "--mode" not in extra:
+        argv += ["--mode", "RULES"]
+    return RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep, **({"judge": judge} if judge else {}))
+
+
+def _dropin(w: HostWorld) -> Path:
+    return w.dropin_dir / RG.HostInstall.DROPIN_NAME
+
+
+def test_f3_2_host_a_graded_run_reads_the_units_folders_and_sets_the_mode_back_byte_for_byte(hw):
+    w = hw
+    row = flag_row(w)
+    seen = {}
+    fixes_at(w, row, "inc-20270115-080030-h0st", ops=(), outcome="NO_ACTION", mode="NOOP")
+    first = w.on_inject[row["inject"]]
+
+    def go(t0):
+        seen["dropin"] = _dropin(w).read_text(encoding="utf-8")
+        seen["restore"] = (w.tmp / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+        first(t0)
+    w.on_inject[row["inject"]] = go
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 0
+    assert w.mode_history == ["NOOP", "RULES"] and w.mode == "RULES" and w.env_mode is None
+    assert "[Service]\nEnvironment=CLOCKBOT_MODE=NOOP\n" in seen["dropin"]
+    w.as_found()
+    # RESTORE.sh, while the mode was changed, held the same undo: the drop-in out, reload, restart
+    assert (f"rm -f {RG.shlex.quote(_dropin(w).as_posix())} && "
+            f"{{ rmdir {RG.shlex.quote(w.dropin_dir.as_posix())} 2>/dev/null || true; }} && systemctl daemon-reload "
+            f"&& systemctl restart clockbot-agent.service") in seen["restore"]
+    assert "nothing to restore" in (w.tmp / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+    rec = record(w)
+    assert rec["status"] == "GRADED" and rec["verdict"]["pass"] is True and rec["incidents"][0]["chain_ok"] is True
+    assert rec["incidents"][0]["folder"].startswith(str(w.runs))
+    notes = summary(w)["notes"]
+    assert any(f"runs folder: {w.runs}" in n and "RUNS_DIR of clockbot-agent.service" in n for n in notes)
+    assert not any("docker" in c for c in w.calls)
+
+
+def test_f3_2_host_the_ops_log_is_read_from_the_ops_units_data_dir(hw):
+    w = hw
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-h0op", ops=(("restart_vm", "done", True),))
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_) == 0
+    rec = record(w)
+    assert rec["ops_source"] == "opslog" and [o["op"] for o in rec["ops"]] == ["restart_vm"]
+    assert rec["verdict"]["pass"] is True
+
+
+def test_f3_2_host_an_owners_own_drop_in_folder_is_left_as_it_was(hw):
+    w = hw
+    w.dropin_dir.mkdir()
+    mine = w.dropin_dir / "10-owner.conf"
+    mine.write_bytes(b"[Service]\nNice=5\n")
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "LIVE") == 0
+    assert sorted(p.name for p in w.dropin_dir.iterdir()) == ["10-owner.conf"]
+    assert mine.read_bytes() == b"[Service]\nNice=5\n" and w.mode == "RULES"
+
+
+def test_f3_2_host_the_current_mode_changes_nothing(hw):
+    w = hw
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "RULES") == 0
+    assert w.mode_history == [] and not any("restart" in c or "daemon-reload" in c for c in w.sc_calls)
+    w.as_found()
+
+
+def test_f3_2_host_a_read_back_that_differs_refuses_the_run_and_sets_back(tmp_path, monkeypatch):
+    # agent.env names its own CLOCKBOT_MODE: it wins over the drop-in, so the agent comes back in RULES, not NOOP
+    w = HostWorld(tmp_path, env_file_mode="RULES")
+    monkeypatch.setattr(RG, "HOST_DROPIN_ROOT", str(w.dropin_root))
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    first = first_md_line(w)
+    assert first.startswith("MODE NOT SET: NOOP") and "CLOCKBOT_MODE='RULES', not 'NOOP'" in first
+    assert not (tmp_path / "f1.injected").exists()
+    assert summary(w)["rows"][0]["status"] == "NOT_RUN"
+    w.as_found()
+
+
+def test_f3_2_host_a_health_mode_that_differs_refuses_the_run(hw):
+    w = hw
+    w.on_restart = [lambda: setattr(w, "health_mode_override", "RULES"),
+                    lambda: setattr(w, "health_mode_override", None)]
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    assert "its /health says mode 'RULES', not NOOP" in first_md_line(w)
+    assert not (w.tmp / "f1.injected").exists()
+    w.as_found()
+
+
+def test_f3_2_host_an_unreadable_mode_never_starts(hw):
+    w = hw
+    w.env_mode = "LIVE"  # the process says LIVE, its /health RULES: the mode it runs is not known
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    assert first_md_line(w).startswith("MODE UNKNOWN") and w.mode_history == []
+    assert not (w.tmp / "f1.injected").exists()
+
+
+@pytest.mark.parametrize("name", RG.STOP_SIGNALS)
+def test_f3_2_host_each_stop_signal_mid_run_reverts_and_restores_the_agent(hw, name):
+    w = hw
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    w.on_inject[one["inject"]] = lambda t0: w.at(t0 + 40, lambda: _fire(name))
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "ALWAYS_PAGE") == RG.EXIT_INTERRUPTED
+    assert (w.tmp / "f1.reverted").exists() and not (w.tmp / "f2.injected").exists()
+    assert w.mode_history == ["ALWAYS_PAGE", "RULES"] and w.env_mode is None
+    w.as_found()
+    assert summary(w)["first_line"].startswith(f"INTERRUPTED: {name} during f1")
+    assert "nothing to restore" in (w.tmp / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+
+
+def test_f3_2_host_ctrl_c_mid_run_restores_the_agent(hw):
+    w = hw
+    w.interrupt_at = T_START + 40
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "ALWAYS_ASK") == RG.EXIT_INTERRUPTED
+    assert w.mode_history == ["ALWAYS_ASK", "RULES"]
+    w.as_found()
+
+
+def test_f3_2_host_a_signal_during_the_mode_set_still_sets_back(hw):
+    w = hw
+    w.on_restart = [lambda: _fire("SIGTERM")]  # mid set_mode: the restart that sets NOOP
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == RG.EXIT_INTERRUPTED
+    assert not (w.tmp / "f1.injected").exists() and w.mode == "RULES"
+    w.as_found()
+
+
+def test_f3_2_host_a_second_signal_during_the_set_back_is_deferred_and_the_set_back_finishes(hw):
+    w = hw
+    one = flag_row(w)
+    w.on_inject[one["inject"]] = lambda t0: w.at(t0 + 40, lambda: _fire("SIGTERM"))
+    w.on_restart = [None, lambda: _fire("SIGINT")]  # the second restart is the set-back
+    rp, op_ = write_inputs(w, {"f1": one}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "ALWAYS_PAGE") == RG.EXIT_INTERRUPTED
+    assert w.mode_history == ["ALWAYS_PAGE", "RULES"]
+    w.as_found()
+
+
+def test_f3_2_host_an_error_out_of_the_series_still_restores_the_agent(hw):
+    w = hw
+    row = flag_row(w)
+    real_run = w.run
+
+    def boom(cmd, timeout, env=None, cwd=None):
+        if cmd == row["healthy_check"]:
+            raise RuntimeError("a runner bug in the pre-check")
+        return real_run(cmd, timeout, env, cwd)
+    w.run = boom
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    with pytest.raises(RuntimeError):
+        run_host(w, rp, op_, "--mode", "NOOP")
+    assert w.mode_history == ["NOOP", "RULES"]
+    w.as_found()
+
+
+def test_f3_2_host_a_runner_error_in_a_run_is_void_and_the_agent_is_restored(hw):
+    w = hw
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-h0e1", ops=(("restart_vm", "done", True),), mode="LIVE")
+
+    def broken_judge(*a, **k):
+        raise ValueError("a verdict bug")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "LIVE", judge=broken_judge) == 0
+    assert record(w)["void_reason"].startswith("VOID: runner error")
+    assert w.mode_history == ["LIVE", "RULES"]
+    w.as_found()
+
+
+def test_f3_2_host_an_env_file_changed_during_the_series_is_mode_not_restored(hw):
+    w = hw
+    w.on_restart = [None, lambda: w.agent_env.write_bytes(w.agent_env.read_bytes() + b"# edited\n")]
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    first = first_md_line(w)
+    assert first.startswith("MODE NOT RESTORED: RULES") and "agent.env" in first
+
+
+def test_f3_2_host_a_failed_set_back_is_mode_not_restored_and_restore_sh_keeps_the_undo(hw):
+    w = hw
+    w.on_restart = [None, lambda: setattr(w, "restart_rc", 1)]
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    assert first_md_line(w).startswith("MODE NOT RESTORED: RULES")
+    left = (w.tmp / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+    assert "systemctl restart clockbot-agent.service" in left and "nothing to restore" not in left
+
+
+@pytest.mark.parametrize("gone", ["runs", "opslog", "setup"])
+def test_f3_2_host_a_missing_state_folder_or_setup_file_is_exit_4_with_the_reason(hw, gone):
+    w = hw
+    target = {"runs": w.runs, "opslog": w.opsdata / "opslog", "setup": w.setup}[gone]
+    if target.is_dir():
+        target.rmdir()
+    else:
+        target.unlink()
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    first = first_md_line(w)
+    assert first.startswith("INSTALL NOT READ: ") and target.as_posix() in first.replace("\\", "/")
+    assert "is not there" in first
+    assert w.mode_history == [] and not (w.tmp / "f1.injected").exists()
+    w.as_found()
+
+
+def test_f3_2_host_a_unit_without_runs_dir_is_exit_4_never_a_guessed_path(hw, monkeypatch):
+    w = hw
+    real = w.prop
+    monkeypatch.setattr(w, "prop", lambda unit, p: ["Environment=PYTHONPATH=/opt/clockbot/app"]
+                        if (unit, p) == ("clockbot-agent.service", "Environment") else real(unit, p))
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_) == 4
+    assert first_md_line(w) == "INSTALL NOT READ: clockbot-agent.service sets no RUNS_DIR (systemctl show -p Environment)"
+
+
+def test_f3_2_host_a_unit_not_reloaded_or_a_drop_in_left_behind_is_refused(hw):
+    w = hw
+    w.need_reload = "yes"
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    assert "NeedDaemonReload=yes" in first_md_line(w) and w.mode_history == []
+    assert not any("daemon-reload" in c for c in w.sc_calls)
+    w.need_reload = "no"
+    w.dropin_dir.mkdir()
+    _dropin(w).write_bytes(b"[Service]\nEnvironment=CLOCKBOT_MODE=NOOP\n")
+    assert run_host(w, rp, op_, "--mode", "NOOP") == 4
+    assert "is already there" in first_md_line(w) and w.mode_history == []
+    assert _dropin(w).read_bytes() == b"[Service]\nEnvironment=CLOCKBOT_MODE=NOOP\n"
+
+
+@pytest.mark.parametrize("extra", [("--project", "p1"), ("--install", "somewhere")])
+def test_f3_2_host_with_a_compose_flag_is_exit_2(hw, extra, capsys):
+    w = hw
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, *extra) == 2
+    assert w.calls == [] and f"{extra[0]} is for --install-kind docker" in capsys.readouterr().err
+
+
+def test_f3_2_compose_kind_without_install_is_exit_2(tmp_path, capsys):
+    w = World(tmp_path)
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    argv = ["--rows", str(rp), "--outcomes", str(op_), "--out", str(tmp_path / "out"), "--mode", "RULES"]
+    assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep) == 2
+    assert w.calls == [] and "--install: needed with --install-kind docker" in capsys.readouterr().err
+
+
+def test_f3_2_host_dry_run_prints_every_step_and_runs_nothing(hw, capsys):
+    w = hw
+    one = flag_row(w)
+    rp, op_ = write_inputs(w, {"f1": one}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "NOOP", "--dry-run", "--app-dir", str(w.tmp)) == 0
+    out = capsys.readouterr().out
+    assert w.calls == [] and not (w.tmp / "out").exists() and not w.dropin_dir.exists()
+    for cmd in (one["inject"], one["broken_check"], one["healthy_check"], one["revert"]):
+        assert cmd in out
+    for words in ("Install: host (systemd)", "RUNS_DIR", "DATA_DIR", "CLOCKBOT_PROFILE", "/proc/<MainPID>/environ",
+                  "Environment=CLOCKBOT_MODE=NOOP", "systemctl daemon-reload", "systemctl restart clockbot-agent.service",
+                  f"in {w.tmp.resolve()} (--app-dir)", "the agent unit is healthy"):
+        assert words in out, words
+    assert "docker" not in out
+
+
+def test_f3_2_the_environ_child_prints_only_the_names_it_is_given(tmp_path):
+    # the real child on a fake environ file: the agent's keys never reach the runner
+    import hashlib
+    f = tmp_path / "environ"
+    f.write_bytes(b"AGENT_KEY=s3cret\0CLOCKBOT_MODE=NOOP\0ANTHROPIC_API_KEY=sk-x\0RUNS_DIR=/var/lib/clockbot-agent/runs\0")
+    r = RG.Shell().run(RG._py(RG._ENVIRON_CODE, f.as_posix(), *RG.ENV_NAMES), 30)
+    assert r.ok and r.stdout.splitlines() == ["CLOCKBOT_MODE=NOOP", "RUNS_DIR=/var/lib/clockbot-agent/runs"]
+    hi = RG.HostInstall(RG.Shell(), lambda: 0.0, lambda s: None, lambda m: None)
+    assert hi.sha256s([f.as_posix()]) == {f.as_posix(): hashlib.sha256(f.read_bytes()).hexdigest()}
+
+
+def test_f3_2_host_an_agent_whose_health_stops_answering_voids_the_next_run_clockbot_side(hw):
+    w = hw
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    w.on_inject[one["inject"]] = lambda t0: setattr(w, "health_ok", False)
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    run_host(w, rp, op_, "--max-s", "20")
+    r2 = [r for r in summary(w)["rows"] if r["id"] == "f2"][0]
+    assert r2["status"] == "VOID" and "the agent unit is active, but its /health does not answer ok" in r2["void"]
+    assert r2["void_side"] == "clockbot" and not (w.tmp / "f2.injected").exists()
+
+
+def test_f3_2_host_a_drop_in_folder_not_as_found_after_the_set_back_is_mode_not_restored(hw):
+    w = hw
+    w.dropin_dir.mkdir()
+    (w.dropin_dir / "10-owner.conf").write_bytes(b"[Service]\nNice=5\n")
+    w.on_restart = [None, lambda: (w.dropin_dir / "10-owner.conf").unlink()]
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    assert run_host(w, rp, op_, "--mode", "LIVE") == 4
+    first = first_md_line(w)
+    assert first.startswith("MODE NOT RESTORED: RULES") and "is not as it was found" in first
+    assert "10-owner.conf" in first

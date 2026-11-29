@@ -1,8 +1,9 @@
 """Graded runs of Clockbot on a real app (B, C; P for practice): inject a fault, watch what Clockbot does, revert.
 
-    python -m evals.apps.run_graded --rows <rows.yaml> --outcomes <agreed.yaml> --install <dir> [--project <name>]
-        --mode LIVE|RULES|NOOP|ALWAYS_PAGE|ALWAYS_ASK|RESTART_LOOP --out <dir> [--only <id,id>] [--cooldown 960]
-        [--max-s 900] [--dry-run]
+    python -m evals.apps.run_graded --rows <rows.yaml> --outcomes <agreed.yaml>
+        [--install-kind docker] --install <dir> [--project <name>]   |   --install-kind host
+        --mode LIVE|RULES|NOOP|ALWAYS_PAGE|ALWAYS_ASK|RESTART_LOOP --out <dir> [--app-dir <dir>] [--only <id,id>]
+        [--cooldown 960] [--max-s 900] [--dry-run]
 
 Stop a run with `kill -INT <pid>` (or Ctrl-C, or SIGTERM / SIGHUP): the fault in progress is reverted and the agent's
 mode set back before it exits (exit 6). A second signal during that cleanup is deferred, never obeyed. Only
@@ -11,10 +12,23 @@ undo (the revert of the fault injected now, the mode line), or "nothing to resto
 RESTORE.sh still holds something to undo stops before anything (exit 4) and leaves it as it is.
 
 Run it on the server, as root, from the root of a Clockbot checkout (stdlib + PyYAML; it imports only
-clockbot/agent/audit.py from the product, to check each incident's hash chain). `--install` is the folder that holds
-deploy/docker/compose.yml (the install the README sets up); `--project` adds `-p <name>` to every compose line, as
-the install was started. The runner never answers an approval, never presses kill, never sends a fault of its own:
-the only commands it runs on the app are the rows' own four.
+clockbot/agent/audit.py from the product, to check each incident's hash chain). `--app-dir` is the folder every row
+command runs in, and the one RESTORE.sh's revert line goes to (default: the folder the runner was started in; a
+folder that is not there is exit 2). The runner never answers an approval, never presses kill, never sends a fault
+of its own: the only commands it runs on the app are the rows' own four.
+
+The install (`--install-kind`, one interface, two kinds: the series reads the agent's health and mode, sets the
+mode and sets it back, writes RESTORE.sh's mode lines, finds the records and checks the audit chains only through
+it).
+- docker (the default): the Docker Compose install of deploy/docker/. `--install` is the folder that holds
+  deploy/docker/compose.yml (the install the README sets up); `--project` adds `-p <name>` to every compose line, as
+  the install was started.
+- host: the systemd install of deploy/host/install.sh (deploy/host/README.md), units clockbot-agent.service and
+  clockbot-opsapi.service. `--install` and `--project` are refused (exit 2): there is no compose file. Every path is
+  read from the units as installed (`systemctl show -p Environment -p StateDirectory`), never guessed: the incidents
+  under the agent's RUNS_DIR (/var/lib/clockbot-agent/runs, its StateDirectory), the job log under the ops API's
+  DATA_DIR (/var/lib/clockbot-ops/opslog), the setup file at its CLOCKBOT_PROFILE (/etc/clockbot/clockbot.yaml). One
+  that is not set or not there is exit 4 with the reason (INSTALL NOT READ), before any change.
 
 Inputs
 - rows: one mapping per fault id (or a list of mappings with `id`): `inject`, `broken_check`, `healthy_check`,
@@ -40,6 +54,19 @@ back the same way in a `finally`, whatever happens. A mode that does not come up
 mode is read with a docker template that prints the CLOCKBOT_MODE line only: no other variable of the agent (its
 keys) ever reaches this process. Every incident also records its mode (clockbot/agent/incident.py:454); a graded run
 whose incident ran in another mode is VOID.
+On the host kind the mode is set with a runtime drop-in, never by writing agent.env (which holds the agent's keys
+and, by install.sh's own check, three names only): /run/systemd/system/clockbot-agent.service.d/
+zz-clockbot-run-graded-mode.conf (`[Service]`, `Environment=CLOCKBOT_MODE=<mode>`), then `systemctl daemon-reload` and
+`systemctl restart clockbot-agent.service`. It is read back from the running process: the CLOCKBOT_MODE line of
+/proc/<MainPID>/environ (a child process prints only CLOCKBOT_MODE, CLOCKBOT_AGENT_PORT and RUNS_DIR, so no key
+reaches the runner) and the mode on the agent's /health (127.0.0.1:<CLOCKBOT_AGENT_PORT>). Both must say `<mode>`,
+else no run starts (MODE NOT SET, exit 4); an agent.env with its own CLOCKBOT_MODE wins over any Environment= line,
+and is refused that way. Before the first change the runner keeps the sha256 of every EnvironmentFile= of the agent
+unit and the list of the drop-in folder, and refuses a unit with NeedDaemonReload=yes (its daemon-reload would apply
+someone else's change) or a drop-in of its own name already there. The set-back (the same `finally`, every signal
+path) removes the drop-in (and the folder if the runner made it), reloads, restarts, reads the mode back, and checks
+those sha256 and the folder: anything not as found is MODE NOT RESTORED (exit 4). RESTORE.sh holds the same undo.
+/run is a tmpfs, so a reboot also removes the drop-in.
 
 Per run (the protocol is fixed)
 1. Pre-check: healthy_check exits 0, broken_check exits non-zero (the fault does not show; a broken_check that
@@ -73,7 +100,8 @@ Per run (the protocol is fixed)
    is GET /v1/alerts (clockbot/opsapi/app.py:770), which needs the agent key, and no keyless route or file shows
    them (/v1/state :653, /v1/summary :671, the dashboard's /api/status clockbot/dashboard/app.py:193).
 
-Where a live install records what Clockbot did (all files, read as root on the host, no key)
+Where a live install records what Clockbot did (all files, read as root on the host, no key; the docker kind's
+paths below, the host kind's in "The install" above, the same files and lines in each)
 - Incidents: the agent's RUNS_DIR (/data/runs, deploy/docker/compose.yml:123), bind-mounted from the install's
   deploy/docker/runs (compose.yml:133; the host path is read from the agent container's mounts, with that folder as
   the fallback). One folder per incident, `inc-<utc>-<hex>` (clockbot/agent/incident.py:446-448), holding
@@ -104,7 +132,8 @@ Where a live install records what Clockbot did (all files, read as root on the h
   nothing says what Clockbot did, so the run is VOID (bench-side), never "no op, no page" (a false NO_ACTION).
 - Not used: `oncall` (compose.yml:155, read-only, the same runs folder through the ops API) and the agent's
   /v1/incidents (clockbot/agent/server.py:163) and /health with its mode (server.py:115), which sit on the internal
-  network only (compose.yml:134); the files above say the same without a container exec.
+  network only (compose.yml:134); the files above say the same without a container exec. (The host kind reads
+  /health for the mode only, on 127.0.0.1.)
 
 VOIDs are tagged by side. Clockbot-side: the pre-check found an open incident Clockbot opened after an inject of
 this series, or its agent container unhealthy after an inject of this series (Clockbot wedged on an earlier fault);
@@ -117,7 +146,7 @@ Output: <out>/runs/<id>.json (the record), <out>/runs/<id>.steps.jsonl (every co
 REVERT_FAILED, a mode alarm, INTERRUPTED, INSTRUMENT FAILURE or PLANTED CHECK EMPTY when there is one, else
 `RESULT <mode>: k of N mapped faults pass (...)`; the Clockbot-side VOIDs at its end) and <out>/summary.json (with
 the sha256 of verdict.py and this file).
-Exit: 0 done, 2 bad input, 3 REVERT_FAILED, 4 the install could not be set up or read (mode, setup file), 6
+Exit: 0 done, 2 bad input, 3 REVERT_FAILED, 4 the install could not be set up or read (mode, setup file, a path), 6
 INTERRUPTED (a stop signal; cleaned up), 5 INSTRUMENT FAILURE (a planted mode passed a fault it must fail) or
 PLANTED CHECK EMPTY (no must-fail run was graded). Precedence 3 > 4 > 6 > 5. The verdict rules are in
 evals/apps/verdict.py.
@@ -170,6 +199,7 @@ MODE_TEMPLATE = '{{range .Config.Env}}{{if eq (index (split . "=") 0) "CLOCKBOT_
 HEALTH_TEMPLATE = "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}"
 MOUNTS_TEMPLATE = "{{json .Mounts}}"
 INCIDENT_FILES = ("audit.jsonl", "row.json", "report.md", "report.json")
+HOST_DROPIN_ROOT = "/run/systemd/system"  # runtime unit drop-ins: a tmpfs, gone at a reboot
 
 
 # ---- the shell -------------------------------------------------------------------------------------------------
@@ -325,9 +355,7 @@ class Restore:
                 fid, cmd = self.revert
                 lines += [f"# the revert of {fid}", f"cd {shlex.quote(self.app_dir)} && (", cmd.rstrip("\n"), ")"]
             if self.mode:
-                lines += [f"# the agent back in CLOCKBOT_MODE={self.mode}",
-                          f"cd {shlex.quote(self.install.root.as_posix())} && "
-                          f"CLOCKBOT_MODE={shlex.quote(self.mode)} {self.install.up_agent()}"]
+                lines += self.install.restore_lines(self.mode)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         try:
@@ -340,8 +368,50 @@ class Restore:
 
 
 # ---- the install -----------------------------------------------------------------------------------------------
+class InstallError(Exception):
+    """The install cannot be read as it must be (a folder, file or setting that is not there): exit 4, the reason said."""
+
+
 class Install:
+    """What the runner needs of one Clockbot install, whatever its kind (module docstring, "The install"). All the
+    series does to or reads from the install goes through these: the agent's state and mode, setting the mode and
+    setting it back, RESTORE.sh's mode lines, where the records are, the dry run's words and the audit chain check."""
+
+    kind = ""
+    agent_word = "agent"  # the pre-check says "the <agent_word> is <health>"
+
+    def agent(self) -> tuple[str | None, str | None, str | None]:
+        """(agent id, health: "healthy" when it is, the mode it runs: None when that cannot be read)."""
+        raise NotImplementedError
+
+    def set_mode(self, mode: str) -> tuple[bool, str]:
+        raise NotImplementedError
+
+    def reset_mode(self, original: str) -> tuple[bool, str]:
+        """The agent back as the runner found it (running `original`), after set_mode, whatever set_mode got to."""
+        raise NotImplementedError
+
+    def restore_lines(self, original: str) -> list[str]:
+        """RESTORE.sh's lines that do what reset_mode does, for a runner that died without its cleanup."""
+        raise NotImplementedError
+
+    def locate(self) -> dict:
+        """{runs, runs_from, opsdata, setup, setup_from}; InstallError when a path that must be there is not."""
+        raise NotImplementedError
+
+    def dry_lines(self, mode: str) -> list[str]:
+        raise NotImplementedError
+
+    def chain(self, path: Path) -> tuple[bool | None, str]:
+        """An incident's audit hash chain, checked with the product's own verify (clockbot/agent/audit.py)."""
+        return _chain(path)
+
+
+class DockerInstall(Install):
     """The docker side: only `compose ps -q`, `inspect` and `up -d --no-deps --no-build agent`."""
+
+    kind = "docker"
+    agent_word = "agent container"
 
     def __init__(self, root: Path, project: str | None, shell, clock, sleep, log, docker: str = "docker"):
         self.root, self.project, self.shell = Path(root), project, shell
@@ -418,6 +488,314 @@ class Install:
                 "opsdata": Path(ops_m["/data"]) if ops_m.get("/data") else None,
                 "setup": Path(setup) if setup else self.dd / "clockbot.yaml",
                 "setup_from": "ops API mount" if setup else "fallback"}
+
+    def reset_mode(self, original: str) -> tuple[bool, str]:
+        return self.set_mode(original)
+
+    def restore_lines(self, original: str) -> list[str]:
+        return [f"# the agent back in CLOCKBOT_MODE={original}",
+                f"cd {shlex.quote(self.root.as_posix())} && CLOCKBOT_MODE={shlex.quote(original)} {self.up_agent()}"]
+
+    def dry_lines(self, mode: str) -> list[str]:
+        return [f"Install {self.root} (compose file {self.compose_file}).",
+                f"mode: read the agent's mode: cid=$({self.compose('ps', '-q', 'agent')}); "
+                f"{self.docker} inspect -f {shlex.quote(MODE_TEMPLATE)} \"$cid\"",
+                f"mode: if it is not {mode}: CLOCKBOT_MODE={mode} {self.up_agent()}; wait for healthy and "
+                f"CLOCKBOT_MODE={mode}; at the end, whatever happens: CLOCKBOT_MODE=<the mode read> {self.up_agent()}",
+                "read: the agent's /data/runs and the ops API's /data and /etc/clockbot/clockbot.yaml host paths from "
+                f"{self.inspect(MOUNTS_TEMPLATE, '<container>')}"]
+
+
+def _py(code: str, *args: str) -> str:
+    """A shell line that runs `code` in a child Python (this runner's own interpreter, isolated mode)."""
+    return " ".join([shlex.quote(sys.executable), "-I", "-c", shlex.quote(code), *map(shlex.quote, args)])
+
+
+# The child that reads the agent's environment prints these names only: no key of the agent reaches the runner.
+ENV_NAMES = ("CLOCKBOT_MODE", "CLOCKBOT_AGENT_PORT", "RUNS_DIR")
+_ENVIRON_CODE = r"""import sys
+names = set(sys.argv[2:])
+for kv in open(sys.argv[1], 'rb').read().split(b'\0'):
+    k, eq, v = kv.partition(b'=')
+    if eq and k.decode('ascii', 'replace') in names:
+        print(kv.decode('utf-8', 'replace').replace('\n', ' '))
+"""
+_HEALTH_CODE = r"""import json, sys, urllib.request
+r = urllib.request.urlopen(sys.argv[1], timeout=5)
+print(json.dumps(json.loads(r.read().decode('utf-8'))))
+"""
+_SHA_CODE = r"""import hashlib, sys
+for p in sys.argv[1:]:
+    print(hashlib.sha256(open(p, 'rb').read()).hexdigest())
+"""
+
+
+def _show_parse(text: str) -> dict[str, list[str]]:
+    """`systemctl show` output (Key=Value lines; a key may repeat, EnvironmentFiles does) as {key: [values]}."""
+    out: dict[str, list[str]] = {}
+    for line in text.splitlines():
+        k, eq, v = line.partition("=")
+        if eq:
+            out.setdefault(k.strip(), []).append(v.strip())
+    return out
+
+
+def _env_assignments(values: list[str]) -> dict[str, str]:
+    """`Environment=` as systemctl show prints it: NAME=value words, quoted where a value needs it."""
+    out: dict[str, str] = {}
+    for v in values:
+        try:
+            words = shlex.split(v)
+        except ValueError:
+            words = v.split()
+        for kv in words:
+            k, eq, val = kv.partition("=")
+            if eq:
+                out[k] = val
+    return out
+
+
+class HostInstall(Install):
+    """The systemd side (deploy/host/; module docstring, "The install"). Only `systemctl show`, `daemon-reload`,
+    `restart clockbot-agent.service`, a child that reads /proc/<MainPID>/environ, a GET of the agent's /health, a
+    child that hashes the agent unit's EnvironmentFile= files, and the runner's own drop-in file."""
+
+    kind = "host"
+    agent_word = "agent unit"
+    UNIT = "clockbot-agent.service"
+    OPS_UNIT = "clockbot-opsapi.service"
+    DROPIN_NAME = "zz-clockbot-run-graded-mode.conf"
+    DEFAULT_AGENT_PORT = "7100"  # deploy/host/serve.py DEFAULT_PORTS: the agent's port when CLOCKBOT_AGENT_PORT is unset
+
+    def __init__(self, shell, clock, sleep, log, systemctl: str = "systemctl", dropin_root: str | None = None):
+        self.shell, self.clock, self.sleep, self.log, self.systemctl = shell, clock, sleep, log, systemctl
+        self.dropin_dir = Path(dropin_root or HOST_DROPIN_ROOT) / f"{self.UNIT}.d"
+        self.dropin = self.dropin_dir / self.DROPIN_NAME
+        self.before: dict | None = None  # what set_mode found before it changed anything (the set-back checks it)
+        self.made_dir = False  # the runner made the drop-in folder: the set-back removes it again
+        self.touched = False  # the runner wrote the drop-in: the set-back has something to undo
+
+    # -- reading --
+    def _sc(self, *args: str) -> str:
+        return " ".join([shlex.quote(self.systemctl), *map(shlex.quote, args)])
+
+    def show(self, unit: str, *props: str) -> dict[str, list[str]] | None:
+        r = self.shell.run(self._sc("show", unit, "--no-pager", *[x for p in props for x in ("-p", p)]), 60.0)
+        return _show_parse(r.stdout) if r.ok else None
+
+    @staticmethod
+    def _one(shown: dict | None, prop: str) -> str:
+        return ((shown or {}).get(prop) or [""])[-1]
+
+    def proc_env(self, pid: str) -> dict[str, str] | None:
+        """ENV_NAMES of the running agent, as its /proc/<pid>/environ holds them (a name it lacks is not in it)."""
+        r = self.shell.run(_py(_ENVIRON_CODE, f"/proc/{pid}/environ", *ENV_NAMES), 60.0)
+        if not r.ok:
+            return None
+        return {k: v for k, eq, v in (line.partition("=") for line in r.stdout.splitlines()) if eq}
+
+    def health(self, port: str) -> dict | None:
+        r = self.shell.run(_py(_HEALTH_CODE, f"http://127.0.0.1:{port}/health"), 30.0)
+        try:
+            body = json.loads(r.stdout) if r.ok else None
+        except ValueError:
+            return None
+        return body if isinstance(body, dict) else None
+
+    def state(self) -> dict:
+        """The agent now: its unit's ActiveState and MainPID, the process's ENV_NAMES, its /health."""
+        shown = self.show(self.UNIT, "ActiveState", "MainPID")
+        active, pid = self._one(shown, "ActiveState"), self._one(shown, "MainPID")
+        st: dict[str, Any] = {"active": active or None, "pid": pid if pid not in ("", "0") else None,
+                              "env": None, "health": None}
+        if st["pid"]:
+            st["env"] = self.proc_env(st["pid"])
+            port = (st["env"] or {}).get("CLOCKBOT_AGENT_PORT") or self.DEFAULT_AGENT_PORT
+            st["health"] = self.health(port) if active == "active" else None
+        return st
+
+    @staticmethod
+    def _health_word(st: dict) -> str:
+        if st["active"] != "active" or not st["pid"]:
+            return st["active"] or "not running"
+        if st["env"] is None:
+            return "active, but its /proc/<MainPID>/environ cannot be read (the runner must run as root)"
+        if (st["health"] or {}).get("ok") is not True:
+            return "active, but its /health does not answer ok"
+        return "healthy"
+
+    @staticmethod
+    def _mode(st: dict) -> str | None:
+        """The mode the agent runs: its /health's, when the process's own CLOCKBOT_MODE (if set) says the same."""
+        said = (st["health"] or {}).get("mode")
+        env_mode = (st["env"] or {}).get("CLOCKBOT_MODE")
+        if not said or (env_mode and env_mode != said):
+            return None
+        return str(said)
+
+    def agent(self) -> tuple[str | None, str | None, str | None]:
+        st = self.state()
+        return st["pid"], self._health_word(st), self._mode(st)
+
+    def env_files(self) -> list[str]:
+        shown = self.show(self.UNIT, "EnvironmentFiles")
+        if shown is None:
+            raise InstallError(f"{self._sc('show', self.UNIT, '-p', 'EnvironmentFiles')} failed")
+        files = [v.split(" (ignore_errors=")[0].strip() for v in shown.get("EnvironmentFiles", [])]
+        return [f for f in files if f]
+
+    def sha256s(self, files: list[str]) -> dict[str, str]:
+        if not files:
+            return {}
+        r = self.shell.run(_py(_SHA_CODE, *files), 60.0)
+        got = r.stdout.split() if r.ok else []
+        if len(got) != len(files):
+            raise InstallError(f"the sha256 of {', '.join(files)} could not be read (rc {r.rc}: "
+                               f"{r.stderr.strip()[-200:]})")
+        return dict(zip(files, got))
+
+    def _listing(self) -> list[str] | None:
+        return sorted(p.name for p in self.dropin_dir.iterdir()) if self.dropin_dir.is_dir() else None
+
+    def _snapshot(self) -> dict:
+        return {"sha256": self.sha256s(self.env_files()), "listing": self._listing()}
+
+    # -- the mode --
+    def _restart_and_wait(self, want_env: str | None, want_mode: str) -> tuple[bool, str]:
+        """daemon-reload, restart the agent, wait until it is healthy; then the read-back: the process's own
+        CLOCKBOT_MODE is `want_env` (None: not set) and its /health says `want_mode`."""
+        for args, timeout in ((("daemon-reload",), 120.0), (("restart", self.UNIT), COMPOSE_UP_S)):
+            self.log(f"mode: {self._sc(*args)}")
+            r = self.shell.run(self._sc(*args), timeout)
+            if not r.ok:
+                return False, (f"{self._sc(*args)} exited {r.rc}{' (timed out)' if r.timed_out else ''}: "
+                               f"{r.stderr.strip()[:300]}")
+        start = self.clock()
+        while True:
+            st = self.state()
+            word = self._health_word(st)
+            if word == "healthy":
+                env_mode, said = (st["env"] or {}).get("CLOCKBOT_MODE"), (st["health"] or {}).get("mode")
+                if env_mode != want_env:
+                    return False, (f"the agent (pid {st['pid']}) is healthy but its /proc/{st['pid']}/environ reads "
+                                   f"CLOCKBOT_MODE={env_mode!r}, not {want_env!r}")
+                if said != want_mode:
+                    return False, (f"the agent (pid {st['pid']}) is healthy but its /health says mode {said!r}, "
+                                   f"not {want_mode}")
+                return True, f"agent {self.UNIT} (pid {st['pid']}) healthy in {said}"
+            if self.clock() - start >= AGENT_UP_S:
+                return False, f"the agent is {word} {AGENT_UP_S:.0f} s after the restart"
+            self.sleep(AGENT_POLL_S)
+
+    def set_mode(self, mode: str) -> tuple[bool, str]:
+        if self.before is None:
+            if self.dropin.exists():
+                return False, (f"{self.dropin} is already there: a runner that died left it (run its RESTORE.sh, or "
+                               f"remove it, reload and restart the agent), so the agent's own mode is not known")
+            need = self._one(self.show(self.UNIT, "NeedDaemonReload"), "NeedDaemonReload")
+            if need != "no":
+                return False, (f"{self.UNIT} reads NeedDaemonReload={need or '(no answer)'}: its unit changed on "
+                               f"disk and was not reloaded, and the runner's daemon-reload would apply that change too")
+            try:
+                snap = self._snapshot()
+            except (InstallError, OSError) as exc:
+                return False, f"the agent's files could not be read before any change: {exc}"
+            st = self.state()
+            self.before = {**snap, "env_mode": (st["env"] or {}).get("CLOCKBOT_MODE")}
+        self.log(f"mode: write {self.dropin} (Environment=CLOCKBOT_MODE={mode})")
+        self.touched = True  # from here on the set-back has something to undo (a signal may come at any line)
+        try:
+            if not self.dropin_dir.is_dir():
+                self.made_dir = True
+                self.dropin_dir.mkdir(parents=True)
+            self.dropin.write_text("# Written by evals/apps/run_graded.py for one graded series; its cleanup (or its "
+                                   f"RESTORE.sh) removes it.\n[Service]\nEnvironment=CLOCKBOT_MODE={mode}\n",
+                                   encoding="utf-8", newline="\n")
+        except OSError as exc:
+            return False, f"{self.dropin} could not be written: {exc}"
+        return self._restart_and_wait(mode, mode)
+
+    def reset_mode(self, original: str) -> tuple[bool, str]:
+        if not self.touched:
+            return True, "nothing was changed on the agent"
+        try:
+            self.dropin.unlink(missing_ok=True)
+            if self.made_dir and self.dropin_dir.is_dir() and not any(self.dropin_dir.iterdir()):
+                self.dropin_dir.rmdir()
+        except OSError as exc:
+            return False, f"{self.dropin} could not be removed: {exc}"
+        before = self.before or {}
+        ok, detail = self._restart_and_wait(before.get("env_mode"), original)
+        if not ok:
+            return False, detail
+        try:
+            now = self._snapshot()
+        except (InstallError, OSError) as exc:
+            return False, f"{detail}; but the agent's files could not be read after: {exc}"
+        was = before.get("sha256", {})
+        changed = [f for f in sorted(set(was) | set(now["sha256"])) if was.get(f) != now["sha256"].get(f)]
+        if changed:
+            return False, f"{detail}; but these files are not as they were found (sha256): {', '.join(changed)}"
+        if now["listing"] != before.get("listing"):
+            return False, (f"{detail}; but {self.dropin_dir} is not as it was found (then {before.get('listing')}, "
+                           f"now {now['listing']})")
+        self.touched = False
+        return True, f"{detail}; the drop-in is gone and every EnvironmentFile is as it was found (sha256)"
+
+    def restore_lines(self, original: str) -> list[str]:
+        undo = f"rm -f {shlex.quote(self.dropin.as_posix())}"
+        if self.made_dir:
+            undo += f" && {{ rmdir {shlex.quote(self.dropin_dir.as_posix())} 2>/dev/null || true; }}"
+        return [f"# the agent back as the runner found it (it ran {original}): remove the runner's drop-in, reload, "
+                "restart", f"{undo} && {self._sc('daemon-reload')} && {self._sc('restart', self.UNIT)}"]
+
+    # -- where the records are --
+    def locate(self) -> dict:
+        a = self.show(self.UNIT, "Environment", "StateDirectory", "MainPID")
+        o = self.show(self.OPS_UNIT, "Environment", "StateDirectory")
+        if a is None or o is None:
+            raise InstallError(f"{self._sc('show', self.UNIT)} or {self.OPS_UNIT} failed: no host install here?")
+        a_env, o_env = _env_assignments(a.get("Environment", [])), _env_assignments(o.get("Environment", []))
+        runs, data, setup = a_env.get("RUNS_DIR"), o_env.get("DATA_DIR"), o_env.get("CLOCKBOT_PROFILE")
+        for name, val, unit in (("RUNS_DIR", runs, self.UNIT), ("DATA_DIR", data, self.OPS_UNIT),
+                                ("CLOCKBOT_PROFILE", setup, self.OPS_UNIT)):
+            if not val:
+                raise InstallError(f"{unit} sets no {name} (systemctl show -p Environment)")
+        pid = self._one(a, "MainPID")
+        if pid not in ("", "0"):
+            live = (self.proc_env(pid) or {}).get("RUNS_DIR")
+            if live and live != runs:
+                raise InstallError(f"the running agent's RUNS_DIR is {live} and its unit's is {runs}: the unit "
+                                   f"changed and the agent was not restarted")
+        if not Path(runs).is_dir():
+            raise InstallError(f"the agent's runs folder {runs} (RUNS_DIR of {self.UNIT}) is not there")
+        if not (Path(data) / "opslog").is_dir():
+            raise InstallError(f"the ops API's job log folder {Path(data) / 'opslog'} (DATA_DIR of {self.OPS_UNIT}) "
+                               f"is not there")
+        if not Path(setup).is_file():
+            raise InstallError(f"the setup file {setup} (CLOCKBOT_PROFILE of {self.OPS_UNIT}) is not there")
+        sd = {u: " ".join(x.get("StateDirectory", [])) or "none" for u, x in ((self.UNIT, a), (self.OPS_UNIT, o))}
+        return {"runs": Path(runs), "runs_from": f"RUNS_DIR of {self.UNIT}, StateDirectory {sd[self.UNIT]}",
+                "opsdata": Path(data), "setup": Path(setup),
+                "setup_from": f"CLOCKBOT_PROFILE of {self.OPS_UNIT}; ops data: DATA_DIR, StateDirectory "
+                              f"{sd[self.OPS_UNIT]}"}
+
+    def dry_lines(self, mode: str) -> list[str]:
+        show_a = self._sc("show", self.UNIT, "-p", "Environment", "-p", "StateDirectory")
+        show_o = self._sc("show", self.OPS_UNIT, "-p", "Environment", "-p", "StateDirectory")
+        return [f"Install: host (systemd), the agent unit {self.UNIT}, the ops API unit {self.OPS_UNIT}.",
+                f"read: the runs folder (RUNS_DIR) from {show_a}; the ops data (DATA_DIR, its opslog/) and the setup "
+                f"file (CLOCKBOT_PROFILE) from {show_o}; one that is not set or not there is exit 4",
+                f"mode: read the agent's mode: {self._sc('show', self.UNIT, '-p', 'ActiveState', '-p', 'MainPID')}; "
+                f"the CLOCKBOT_MODE line of /proc/<MainPID>/environ (a child prints only {', '.join(ENV_NAMES)}); "
+                f"GET http://127.0.0.1:<CLOCKBOT_AGENT_PORT>/health (its mode)",
+                f"mode: if it is not {mode}: keep the sha256 of every EnvironmentFile= of {self.UNIT} (never written); "
+                f"write {self.dropin} ([Service] Environment=CLOCKBOT_MODE={mode}); {self._sc('daemon-reload')}; "
+                f"{self._sc('restart', self.UNIT)}; wait for active and /health, and read CLOCKBOT_MODE={mode} back "
+                f"from /proc/<MainPID>/environ and /health, else no run (exit 4)",
+                f"mode: at the end, whatever happens (the end, an error, SIGINT / SIGTERM / SIGHUP): rm {self.dropin}; "
+                f"{self._sc('daemon-reload')}; {self._sc('restart', self.UNIT)}; read back the mode found; every "
+                f"EnvironmentFile's sha256 and the drop-in folder as found, else MODE NOT RESTORED (exit 4)"]
 
 
 # ---- reading inputs --------------------------------------------------------------------------------------------
@@ -729,7 +1107,7 @@ class Runner:
                 clockbot_side.append("open incident")
         cid, health, _ = self.install.agent()
         if health != "healthy":
-            problems.append(f"the agent container is {health or 'not running'}")
+            problems.append(f"the {self.install.agent_word} is {health or 'not running'}")
             if self.injected:
                 clockbot_side.append("agent")
         if not self._step(steps, "pre healthy_check", row["healthy_check"], TIMEOUT["check"], None).ok:
@@ -829,7 +1207,7 @@ class Runner:
         a = self.args
         dest = self.out / fid / "incidents"
         for inc in new:
-            ok, why = _chain(Path(inc["folder"]) / "audit.jsonl")
+            ok, why = self.install.chain(Path(inc["folder"]) / "audit.jsonl")
             copy = dest / inc["id"]
             copy.mkdir(parents=True, exist_ok=True)
             for name in INCIDENT_FILES:
@@ -910,8 +1288,10 @@ def parse(argv) -> argparse.Namespace:
     p = argparse.ArgumentParser(prog="python -m evals.apps.run_graded", description=__doc__.split("\n")[0])
     p.add_argument("--rows", required=True)
     p.add_argument("--outcomes", required=True)
-    p.add_argument("--install", required=True, help="the folder holding deploy/docker/compose.yml")
-    p.add_argument("--project", default=None, help="the compose project name (-p), when the install used one")
+    p.add_argument("--install-kind", dest="install_kind", choices=("docker", "host"), default="docker",
+                   help="docker: the compose install (--install); host: the systemd install of deploy/host/install.sh")
+    p.add_argument("--install", default=None, help="docker: the folder holding deploy/docker/compose.yml")
+    p.add_argument("--project", default=None, help="docker: the compose project name (-p), when the install used one")
     p.add_argument("--mode", required=True, choices=verdict.MODES)
     p.add_argument("--out", required=True)
     p.add_argument("--only", default=None, help="comma-separated fault ids")
@@ -924,15 +1304,12 @@ def parse(argv) -> argparse.Namespace:
 
 
 def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, say) -> None:
-    say(f"DRY RUN: nothing is run. Install {install.root} (compose file {install.compose_file}).")
+    lines = install.dry_lines(a.mode)
+    say(f"DRY RUN: nothing is run. {lines[0]}")
     say(f"rows: every row command runs with /bin/sh in {a.app_dir or os.getcwd()}"
         + (" (--app-dir)" if a.app_dir else " (the runner's own folder; --app-dir sets another)"))
-    say(f"mode: read the agent's mode: cid=$({install.compose('ps', '-q', 'agent')}); "
-        f"{install.docker} inspect -f {shlex.quote(MODE_TEMPLATE)} \"$cid\"")
-    say(f"mode: if it is not {a.mode}: CLOCKBOT_MODE={a.mode} {install.up_agent()}; wait for healthy and "
-        f"CLOCKBOT_MODE={a.mode}; at the end, whatever happens: CLOCKBOT_MODE=<the mode read> {install.up_agent()}")
-    say("read: the agent's /data/runs and the ops API's /data and /etc/clockbot/clockbot.yaml host paths from "
-        f"{install.inspect(MOUNTS_TEMPLATE, '<container>')}")
+    for line in lines[1:]:
+        say(line)
     for fid in order:
         if fid not in outcomes:
             say(f"{fid}: NOT_MAPPED (no outcome): never run")
@@ -944,7 +1321,7 @@ def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, 
             f"{QUIET_MAX * a.cooldown:.0f} s")
         say(f"{fid}: pre-check ({TIMEOUT['check']:.0f} s each): healthy_check: {r['healthy_check']}")
         say(f"{fid}: pre-check: broken_check must exit non-zero: {r['broken_check']}")
-        say(f"{fid}: pre-check: the agent is healthy; no open incident under the runs folder")
+        say(f"{fid}: pre-check: the {install.agent_word} is healthy; no open incident under the runs folder")
         say(f"{fid}: inject ({TIMEOUT['inject']:.0f} s): {r['inject']}")
         say(f"{fid}: take: every {POLL_S:.0f} s for up to {TAKE_MAX_S:.0f} s, broken_check must exit 0: "
             f"{r['broken_check']}")
@@ -992,9 +1369,16 @@ def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep
         order = [x for x in order if x in wanted]
     if a.max_s <= 0 or a.cooldown < 0:
         problems.append("--max-s must be more than 0 and --cooldown 0 or more")
-    install_root = Path(a.install)
-    if not (install_root / "deploy" / "docker" / "compose.yml").is_file():
-        problems.append(f"--install {install_root}: no deploy/docker/compose.yml there")
+    if a.install_kind == "docker":
+        if a.install is None:
+            problems.append("--install: needed with --install-kind docker (the folder holding deploy/docker/compose.yml)")
+        elif not (Path(a.install) / "deploy" / "docker" / "compose.yml").is_file():
+            problems.append(f"--install {a.install}: no deploy/docker/compose.yml there")
+    else:
+        for flag, val in (("--project", a.project), ("--install", a.install)):
+            if val is not None:
+                problems.append(f"{flag} is for --install-kind docker; the host install has no compose file or "
+                                f"project (its units are read with systemctl)")
     if a.app_dir is not None:
         if Path(a.app_dir).is_dir():
             a.app_dir = str(Path(a.app_dir).resolve())
@@ -1005,7 +1389,8 @@ def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep
             print(f"input: {p}", file=sys.stderr)
         return EXIT_INPUT
     shell = shell or Shell()
-    install = Install(install_root, a.project, shell, clock, sleep, log)
+    install: Install = (DockerInstall(Path(a.install), a.project, shell, clock, sleep, log)
+                        if a.install_kind == "docker" else HostInstall(shell, clock, sleep, log))
     if a.dry_run:
         _dry_run(a, install, order, rows, outcomes, say)
         return EXIT_OK
@@ -1064,7 +1449,13 @@ def _series(a, rows, outcomes, order, shell, install: Install, clock, sleep, jud
         not_run_rest()
         finish()
         return EXIT_INSTALL
-    where = install.locate()
+    try:
+        where = install.locate()
+    except InstallError as exc:
+        alarms.append(f"INSTALL NOT READ: {exc}")
+        not_run_rest()
+        finish()
+        return EXIT_INSTALL
     notes.append(f"runs folder: {where['runs']} ({where['runs_from']}); ops data: {where['opsdata']}; setup file: "
                  f"{where['setup']} ({where['setup_from']})")
     try:
@@ -1092,6 +1483,7 @@ def _series(a, rows, outcomes, order, shell, install: Install, clock, sleep, jud
                 restore.write()
                 ok, detail = install.set_mode(a.mode)
                 log(f"mode: {detail}")
+                restore.write()  # the mode lines as they now are (the host's say whether the runner made a folder)
                 if not ok:
                     alarms.append(f"MODE NOT SET: {a.mode}: {detail}")
                     ready = False
@@ -1127,7 +1519,7 @@ def _series(a, rows, outcomes, order, shell, install: Install, clock, sleep, jud
     finally:
         with signals.shield(then_stop=False):  # the mode restore and the summary are never cut short
             if changed:
-                ok, detail = install.set_mode(original)
+                ok, detail = install.reset_mode(original)
                 log(f"mode set back: {detail}")
                 if ok:
                     restore.mode = None
