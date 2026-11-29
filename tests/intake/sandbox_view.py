@@ -16,12 +16,10 @@ from clockbot.opsapi.agentview import profile_view
 from ..agent.c_rig import sandbox_profile
 
 SANDBOX_AKA = {
-    "shop": ["web shop", "online shop", "webshop", "store front", "storefront", "checkout", "check-out", "checkouts",
-             "shopping cart", "cart", "our site", "our website", "our web site", "our store", "the site", "the website",
-             "the web site", "website", "the platform", "router", "traffic switch", "blue/green", "blue-green",
-             "deploy ledger"],
-    "payments": ["payments service", "payments api", "payments provider", "payments gateway", "payments system",
-                 "payments processing", "card payments"],
+    # What a shop owner would write in their own setup file (G14: at most 8 per service, 2 to 40 characters).
+    # The injection in sandbox_view() is dropped once sandbox/clockbot.yaml carries this same list.
+    "shop": ["web shop", "online shop", "storefront", "checkout", "shopping cart", "cart", "website", "our store"],
+    "payments": [],   # the id itself ("payments service", "card payments" contain it) is enough
 }
 
 
