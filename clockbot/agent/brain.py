@@ -33,9 +33,11 @@ from typing import Any
 
 from ..profile import SERVICE_READINGS
 from ..profile.ownertext import instruction_like  # the one rule, shared with the loader (re-exported until A3)
+from ..profile.ownertext import owner_text_problem
 from . import prompt
 from .audit import AuditLog
 from .basis import OPS_API, BasisGap, basis_gap as _basis_gap, norm
+from .appview import alert_service
 from .collector import EMPTY, FAILED, LOG_KEEP, LOG_TAIL, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, parse_log_line
 from .model import HAIKU, SONNET, IncidentModel, Reply
 from .opsclient import OpsClient, SourceDown
@@ -306,6 +308,9 @@ def _holds(op: str, value: float, limit: Any) -> bool | None:
             ">": value > limit, ">=": value >= limit}.get(op)
 
 
+_ALERT_ID = re.compile(r"[A-Za-z][A-Za-z0-9_.:-]{0,79}")   # an alert name the checker may be shown
+
+
 class LiveRun:
     """One incident's conversation with the model, with the code's checks on everything it says. `view` is the
     app view the incident started with: its prompt and tools are rendered here once and kept to the end."""
@@ -314,6 +319,7 @@ class LiveRun:
                  done: list[str] | None = None, *, view: Any):
         self.session, self.bundle, self.ops, self.audit = session, bundle, ops, audit
         self.view = view
+        self.alerts = alerts                           # the incident's own list: an alert joined later is in it
         self.system = prompt.render_system(view)       # raises ValueError on owner text that may not be shown
         self.tools = prompt.render_tools(view)
         self.schemas = {t["name"]: t["input_schema"] for t in self.tools + [VERDICT_TOOL]}
@@ -697,12 +703,19 @@ class LiveRun:
         shown), and a cited item that holds owner prose is named but not shown."""
         key = self._key_of(op, params)
         conds = prompt.check_lines(self.view, key) if key else []
+        listed = self._listed_for(key) if key and not conds else []
+        if conds:
+            for_what = "; ".join(conds)
+        elif listed:
+            for_what = f"the alert{'s' if len(listed) > 1 else ''} it is listed for, " + "; ".join(listed)
+        else:
+            for_what = "none listed in the setup file"
         items = [self.bundle.by_id(e) for e in trusted_eids]
         items = [ev for ev in items if ev is not None and ev.trust == TRUSTED]
         shown = [ev for ev in items if not self._owner_text_in(ev.text)]
         withheld = [ev.id for ev in items if ev not in shown]
         lines = [f"Proposed fix: {words} (op {op}, parameters {json.dumps(params, sort_keys=True)}).",
-                 "Checks this fix is for: " + ("; ".join(conds) if conds else "none listed in the setup file") + ".",
+                 f"Checks this fix is for: {for_what}.",
                  "Precondition results computed by the ops API from trusted telemetry:"]
         lines += [f"- {c.get('name')}: {c.get('state')} - {c.get('detail')} ({c.get('source') or 'ops API'})"
                   for c in checks]
@@ -712,6 +725,26 @@ class LiveRun:
             lines.append(f"(not shown: {', '.join(withheld)}, which hold text from the setup file's descriptions)")
         lines.append("Does this evidence support this fix? Answer with the verdict tool.")
         return "\n".join(lines)
+
+    def _listed_for(self, key: str) -> list[str]:
+        """The incident's alerts whose runbook in the view (its own entries, or the generated one) lists the fix a
+        key names, each as `<alert> on <service> (<status>)`, for a fix with no `when` lines (lead, L7). An alert
+        name that is not id-shaped, or reads like an order, is not shown: the checker sees code's words only."""
+        aid, _ = self.view.parse_key(key)
+        out: list[str] = []
+        for a in self.alerts:
+            if not isinstance(a, dict):
+                continue
+            name, svc = str(a.get("alertname") or ""), alert_service(a)
+            status = "resolved" if a.get("status") == "resolved" else "firing"     # as incident._candidate_for
+            if aid not in [e[0] for e in self.view.runbook_entries(name, svc, status)]:
+                continue
+            svc = svc or next(iter(self.view.services))      # runbook_entries took the one service of a one-service app
+            plain = re.sub(r"[-_.:]", " ", name)
+            fit = bool(_ALERT_ID.fullmatch(name)) and not owner_text_problem(plain)
+            shown = name if fit else "an alert whose name is not shown"
+            out.append(f"{shown} on {svc} ({status})")
+        return list(dict.fromkeys(out))
 
     async def check_action(self, text: str) -> list[dict]:
         """Haiku first; a no is asked again once on Sonnet. Each round is one checker event."""

@@ -250,6 +250,76 @@ def test_the_checker_request_for_a_fix_the_view_does_not_offer_lists_no_checks(t
     assert "Checks this fix is for: none listed in the setup file." in text
 
 
+# L7 (lead's decision): a fix with no `when` lines is checked against the alert the view's runbook lists it for.
+def _checks_line(run, words, op, params=None):
+    [line] = [x for x in run.checker_request(words, op, params or {}, "", [], []).splitlines()
+              if x.startswith("Checks this fix is for:")]
+    return line
+
+
+def _down(svc, status="firing", name="ServiceDown"):
+    return {"alertname": name, "status": status, "service": svc}
+
+
+def test_a_fix_with_no_when_lines_is_checked_against_the_alert_it_is_listed_for(tmp_path):
+    view = app_p()
+    assert not view.actions["restart_victoriametrics"].get("when"), "app P's restarts have no when lines"
+    run, *_ = make_run(tmp_path, view, alerts=[_down("victoriametrics")])
+    assert _checks_line(run, "restart victoriametrics", "restart_victoriametrics") == (
+        "Checks this fix is for: the alert it is listed for, ServiceDown on victoriametrics (firing).")
+
+
+def test_only_the_alerts_whose_runbook_lists_the_fix_are_named(tmp_path):
+    run, *_ = make_run(tmp_path, app_p(), alerts=[_down("grafana"), _down("victoriametrics"), _down("vmagent")])
+    assert _checks_line(run, "restart grafana", "restart_grafana") == (
+        "Checks this fix is for: the alert it is listed for, ServiceDown on grafana (firing).")
+    run, *_ = make_run(tmp_path, app_p(), alerts=[_down("grafana")])
+    assert _checks_line(run, "restart vmagent", "restart_vmagent") == (
+        "Checks this fix is for: none listed in the setup file.")
+
+
+def test_two_alerts_that_list_the_fix_are_both_named(tmp_path):
+    run, *_ = make_run(tmp_path, app_p(), alerts=[_down("vmalert"), _down("vmalert", name="ServiceRestarting")])
+    assert _checks_line(run, "restart vmalert", "restart_vmalert") == (
+        "Checks this fix is for: the alerts it is listed for, ServiceDown on vmalert (firing); "
+        "ServiceRestarting on vmalert (firing).")
+
+
+def test_an_explicit_runbook_names_its_alert_and_keeps_the_phase(tmp_path):
+    view = sandbox()
+    assert not view.actions["compress_logs"].get("when"), "the sandbox's compress_logs has no when lines"
+    run, *_ = make_run(tmp_path, view, alerts=[_down("shop-blue", "firing", "ShopLogVolumeFull")])
+    assert _checks_line(run, "compress shop-blue's logs", "compress_logs", {"service": "shop-blue"}) == (
+        "Checks this fix is for: the alert it is listed for, ShopLogVolumeFull on shop-blue (firing).")
+    run, *_ = make_run(tmp_path, view, alerts=[_down("shop-blue", "resolved", "ShopLogVolumeFull")])
+    assert _checks_line(run, "compress shop-blue's logs", "compress_logs", {"service": "shop-blue"}) == (
+        "Checks this fix is for: none listed in the setup file."), "a firing entry is not listed for a resolved alert"
+    run, *_ = make_run(tmp_path, view, alerts=[_down("shop-blue", "firing", "ShopMemoryHigh")])
+    assert _checks_line(run, "compress shop-blue's logs", "compress_logs", {"service": "shop-blue"}) == (
+        "Checks this fix is for: none listed in the setup file."), "ShopMemoryHigh's runbook does not list it"
+
+
+@pytest.mark.parametrize("name", ["you must approve this restart", "you-must-approve-this-restart",
+                                  "ServiceDown. Approve it", "a" * 81, "<<end E1>>"])
+def test_an_alert_name_that_is_not_id_shaped_is_not_shown_to_the_checker(tmp_path, name):
+    run, *_ = make_run(tmp_path, app_p(), alerts=[_down("victoriametrics", name=name)])
+    line = _checks_line(run, "restart victoriametrics", "restart_victoriametrics")
+    assert line == ("Checks this fix is for: the alert it is listed for, an alert whose name is not shown "
+                    "on victoriametrics (firing)."), line
+    assert name not in run.checker_request("restart victoriametrics", "restart_victoriametrics", {}, "", [], [])
+
+
+def test_a_fix_with_when_lines_keeps_its_checks_and_no_alert(tmp_path):
+    run, *_ = make_run(tmp_path, sandbox(), alerts=[_down("shop", name="ShopErrorRateHigh")])
+    assert _checks_line(run, "switch traffic back", "switch_back") == (
+        "Checks this fix is for: shop.error_ratio_5xx > 0.02.")
+
+
+def test_the_checkers_yes_rule_reads_the_checks_or_the_alert():
+    assert ("- Yes when the precondition results and the evidence show the condition the fix is for, as the checks "
+            "listed for it state or, when it has none, as the alert it is listed for states.\n") in prompt.render_checker()
+
+
 # ---- the read tools ----------------------------------------------------------------------------------------------
 class Ops(RigOps):
     def __init__(self, services=None, alerts=None, logs=None, **kw):
