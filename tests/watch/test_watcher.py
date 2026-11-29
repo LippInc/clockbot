@@ -18,6 +18,7 @@ by hand in the comments.
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import re
 import socket
 from collections import namedtuple
@@ -1448,8 +1449,35 @@ def test_a_reload_that_changes_only_resolve_after_s_keeps_the_open_alert_and_its
     assert rig.intake.kinds("withdraw") == []
     assert rig.intake.changes() == [("ServiceDown", "firing")]
     assert rig.watcher.tracker is rig.tracker_before
-    assert rig.watcher.tracker._resolve_after_s == 1800.0
     assert len({c.payload.id for c in rig.intake.kinds("accept")}) == 1
+    # (That the new expiry is the one the tracker uses is the next test: a read-back of a field proves nothing.)
+
+
+def test_the_new_expiry_of_an_expiry_only_reload_is_the_one_the_tracker_uses(tmp_path, monkeypatch):
+    # L-2. web is down 40-100 (ServiceDown fires at 60), then every probe answers dns: the app is blind, so the fire
+    # test reads not_checked, nothing re-asserts the alert and nothing clears it. The episode then ends silently
+    # `resolve_after_s` after its last assert (about 100): near 1000 with 900. Without a reload ServiceDown is gone at
+    # 1300 (the control). A reload at 120 moves the expiry 900 -> 1800 in place: it is still held at 1300.
+    base = doc(TWO)
+    new = write(tmp_path, base.replace("kind: builtin, rules: on", "kind: builtin, resolve_after_s: 1800, rules: on"),
+                "new.yaml")
+    health = lambda sid, t: "dns" if t >= 100 else ("down" if sid == "web" and t >= 40 else "ok")
+
+    def run(reload_at):
+        seen = {}
+
+        def reload(rig):
+            rig.watcher.reload(new, rig.clock())
+
+        def look(rig):
+            seen["firing"] = [a.name for a in rig.watcher.tracker.firing()]
+
+        play(tmp_path, monkeypatch, base, health=health, duration=1400,
+             events=([(reload_at, reload)] if reload_at else []) + [(1300, look)])
+        return seen["firing"]
+
+    assert "ServiceDown" not in run(None)  # the control: with 900 the episode has ended silently by 1300
+    assert "ServiceDown" in run(120)
 
 
 # ---- MED-3: the app-wide group is held while a Clockbot job's hold-off is active -----------------------------------
@@ -1671,3 +1699,269 @@ def test_a_rebuilt_source_with_a_different_ring_length_starts_empty(tmp_path, mo
     assert rig.new.rings.keep_s != rig.old.rings.keep_s
     web = [at for at, _ in rig.new.rings.ring("web.running").tick_samples()]
     assert min(web) >= BASE_T + 65
+
+
+# ======================================================================================================
+# Follow-up to the fix run (the Opus re-review, L-1 and L-2). Each test below was written red first: it failed on
+# 558c5b0.
+# ======================================================================================================
+# ---- L-1: the app group is held only for a start a Clockbot job explains -------------------------------------------
+class OldReach(Watcher):
+    """Known-bad: the job hold of 558c5b0. Any Slow/Customer hold-off on a service with a job record in reach."""
+
+    def _job_holds(self, sid, now):
+        track = self._tracks.get(sid)
+        if track is None or not track.blocks("CustomerCheckFailing", now):
+            return False
+        reach = track.start_s + track_mod.JOB_TAIL_S + self.readings.poll_s
+        return any(rec.started_at <= now + 1e-6 and (rec.ended_at is None or now - rec.ended_at <= reach)
+                   for rec in self.jobs.for_service(sid, now))
+
+
+def web_asleep_from_100(sid, t):
+    return good_state(sid, t, asleep=(sid == "web" and t >= 100))
+
+
+def open_job_from_150(rig):
+    rig.jobs.begin("web", BASE_T + 150)  # a job on web that never ends (a record left open)
+
+
+def failing_200_to_500(path, t):
+    return 0.95 if 200 <= t < 500 else 0.5
+
+
+def app_pages(rig):
+    """(status, tick) of every change of the app-wide group."""
+    return [(c.payload.status, tick_of(c)) for c in rig.intake.change_calls("CustomerCheckFailing")]
+
+
+def test_l1_web_asleep_and_a_job_that_never_ends_do_not_hold_a_failure_we_did_not_cause(tmp_path, monkeypatch):
+    # The reviewer's probe. web is asleep from 100 (no cap of its own) and a job begun on web at 150 is never ended.
+    # The disk impact line fails 200-500: nothing Clockbot did. web's last start is an hour old: no job explains it,
+    # so the app group is not held, and for_s 60 is served at 260.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=web_asleep_from_100, disk=failing_200_to_500, duration=700,
+               jobs=lambda clock: JobLedger(clock), events=[(140, open_job_from_150)])
+    assert app_pages(rig)[0] == ("firing", 260.0)
+
+
+def test_known_bad_the_old_reach_never_pages_the_asleep_and_open_job_probe(tmp_path, monkeypatch):
+    rig = play(tmp_path, monkeypatch, app_doc(), state=web_asleep_from_100, disk=failing_200_to_500, duration=700,
+               jobs=lambda clock: JobLedger(clock), events=[(140, open_job_from_150)], watcher_cls=OldReach)
+    assert app_pages(rig) == []  # the review's finding: the group never pages
+
+
+def compress_job_150_to_250(rig):  # a log-compress job on web: no restart
+    r = rig.jobs.begin("web", BASE_T + 150)
+    rig.jobs.end(r, BASE_T + 250)
+
+
+def outside_restart_at_300(sid, t):
+    return good_state(sid, t, last_change_at=BASE_T + 300 if sid == "web" and t >= 300 else BASE_T - 3600.0)
+
+
+def violated_from_280(path, t):
+    return 0.95 if t >= 280 else 0.5
+
+
+def test_l1_a_start_after_the_jobs_window_is_not_ours_and_does_not_hold_the_group(tmp_path, monkeypatch):
+    # The job runs 150-250: it explains a start from 149 to 260. Someone else restarts web at 300 (the tick at 300 sees
+    # it and arms web's hold-off to 420). The line fails from 280: for_s 60 is served at 340, and nothing of ours holds
+    # the group, so it pages at 340.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=outside_restart_at_300, disk=violated_from_280, duration=500,
+               jobs=lambda clock: JobLedger(clock), events=[(140, compress_job_150_to_250)])
+    assert app_pages(rig) == [("firing", 340.0)]
+
+
+def test_known_bad_the_old_reach_holds_the_group_for_a_start_the_job_did_not_make(tmp_path, monkeypatch):
+    # The old rule: the job ended at 250 and its reach (start_s 120 + 10 + poll 10) runs to 390: held to 390, page at 400.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=outside_restart_at_300, disk=violated_from_280, duration=500,
+               jobs=lambda clock: JobLedger(clock), events=[(140, compress_job_150_to_250)], watcher_cls=OldReach)
+    assert app_pages(rig) == [("firing", 400.0)]
+
+
+def release_at_205(sid, t):
+    return good_state(sid, t, release_at=BASE_T + 205 if sid == "web" and t >= 205 else BASE_T - 100.0)
+
+
+def test_l1_a_release_by_someone_else_does_not_hold_the_group_under_an_open_job(tmp_path, monkeypatch):
+    # A release of web (release_at moves at 205; the tick at 210 arms the release hold-off to 330) while a job record
+    # sits open on web. No start of web is ours: the line failing from 200 pages at 260.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=release_at_205, disk=violated_from_200, duration=400,
+               jobs=lambda clock: JobLedger(clock), events=[(140, open_job_from_150)])
+    assert app_pages(rig) == [("firing", 260.0)]
+
+
+def test_known_bad_the_old_reach_holds_the_group_for_a_release_under_an_open_job(tmp_path, monkeypatch):
+    rig = play(tmp_path, monkeypatch, app_doc(), state=release_at_205, disk=violated_from_200, duration=400,
+               jobs=lambda clock: JobLedger(clock), events=[(140, open_job_from_150)], watcher_cls=OldReach)
+    assert app_pages(rig) == [("firing", 330.0)]  # held while the release hold-off was up (210-320)
+
+
+def restart_then_asleep(sid, t):
+    # our job restarts web at 205 (the tick at 210 sees it); web is put to sleep at 300
+    return good_state(sid, t, last_change_at=BASE_T + 205 if sid == "web" and t >= 205 else BASE_T - 3600.0,
+                      asleep=(sid == "web" and t >= 300))
+
+
+def open_restart_job(rig):
+    rig.jobs.begin("web", BASE_T + 199)  # the restart job's record is never ended
+
+
+def test_l1_the_hold_ends_when_the_start_is_no_longer_young_though_web_is_still_held_by_asleep(tmp_path, monkeypatch):
+    # The start at 205 is ours (job from 199, open). It holds the group while it is younger than start_s (120): ticks
+    # 210-320. From 330 it is 125 s old: web is still held (asleep has no end) but not by a start of ours, so the line
+    # failing since 200 pages at 330.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=restart_then_asleep, disk=violated_from_200, duration=420,
+               jobs=lambda clock: JobLedger(clock), events=[(150, open_restart_job)])
+    assert app_pages(rig) == [("firing", 330.0)]
+
+
+def test_known_bad_the_old_reach_holds_an_old_start_under_asleep_to_the_cap(tmp_path, monkeypatch):
+    # Held from 210; the cap is 600 s from there: 810.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=restart_then_asleep, disk=violated_from_200, duration=900,
+               jobs=lambda clock: JobLedger(clock), events=[(150, open_restart_job)], watcher_cls=OldReach)
+    assert app_pages(rig) == [("firing", 810.0)]
+
+
+def job_199_to_206(rig):
+    r = rig.jobs.begin("web", BASE_T + 199)
+    rig.jobs.end(r, BASE_T + 206)
+
+
+def start_at(change_at):
+    def state(sid, t):
+        return good_state(sid, t, last_change_at=BASE_T + change_at if sid == "web" and t >= change_at
+                          else BASE_T - 3600.0)
+    return state
+
+
+@pytest.mark.parametrize("change_at", [198, 216])
+def test_l1_the_job_window_takes_the_one_second_head_and_the_ten_second_tail(tmp_path, monkeypatch, change_at):
+    # The job runs 199-206. The platform stamps whole seconds, so a start may read 1 s before the job (198), and the
+    # window runs to the job's end + 10 s (216). Both are still our start: the line failing 200-290 is not paged.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=start_at(change_at), disk=failing_200_to_290, duration=420,
+               jobs=lambda clock: JobLedger(clock), events=[(150, job_199_to_206)])
+    assert rig.intake.quiet(), rig.intake.changes()
+
+
+@pytest.mark.parametrize("change_at", [197, 217])
+def test_l1_a_start_outside_the_window_is_not_ours(tmp_path, monkeypatch, change_at):
+    # One second past each edge: 197 is 2 s before the job, 217 is 11 s after its end. Not ours: paged at 260.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=start_at(change_at), disk=failing_200_to_290, duration=420,
+               jobs=lambda clock: JobLedger(clock), events=[(150, job_199_to_206)])
+    assert app_pages(rig)[0] == ("firing", 260.0)
+
+
+def outside_restart_at_800(sid, t):
+    return good_state(sid, t, last_change_at=BASE_T + 800 if sid == "web" and t >= 800 else BASE_T - 3600.0)
+
+
+def violated_from_780(path, t):
+    return 0.95 if t >= 780 else 0.5
+
+
+def test_l1_an_open_job_record_explains_starts_for_600_s_only(tmp_path, monkeypatch):
+    # A record begun at 150 and never ended covers a start up to 150 + 600 + 10 = 760 (the track's own cap). Someone
+    # else restarts web at 800 (the tick at 800 arms its hold-off to 920): not ours. The line fails from 780 and
+    # pages at 840.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=outside_restart_at_800, disk=violated_from_780, duration=1000,
+               jobs=lambda clock: JobLedger(clock), events=[(140, open_job_from_150)])
+    assert app_pages(rig) == [("firing", 840.0)]
+
+
+def test_known_bad_the_old_reach_holds_for_an_open_record_whatever_its_age(tmp_path, monkeypatch):
+    rig = play(tmp_path, monkeypatch, app_doc(), state=outside_restart_at_800, disk=violated_from_780, duration=1000,
+               jobs=lambda clock: JobLedger(clock), events=[(140, open_job_from_150)], watcher_cls=OldReach)
+    assert app_pages(rig) == [("firing", 920.0)]
+
+
+class UntrustedChange(ReadingsSource):
+    """A source whose `web.last_change_at` reads UNTRUSTED (no real source does; the track ignores such a read)."""
+
+    def read(self, name):
+        v = super().read(name)
+        return dataclasses.replace(v, trust="UNTRUSTED") if name == "web.last_change_at" else v
+
+
+def test_l1_a_start_read_that_is_not_proven_does_not_hold_the_group(tmp_path, monkeypatch):
+    # The R4 job and restart, but web's last_change_at reads UNTRUSTED: the track ignores it (no hold-off arms) and
+    # so does the watcher. The line failing 200-290 pages at 260.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=job_restart_state, disk=failing_200_to_290, duration=420,
+               jobs=lambda clock: JobLedger(clock), events=[(150, one_job)], source_cls=UntrustedChange)
+    assert app_pages(rig)[0] == ("firing", 260.0)
+
+
+# ---- fix run 2 (the Opus review of 09c2236): M-1 and L-1 --------------------------------------------------------------
+def flaky_driver(at, until):
+    """job_restart_state, except web's driver raises (a DriverError's worth of nothing) for loop times in [at, until)."""
+    def state(sid, t):
+        if sid == "web" and at <= t < until:
+            raise RuntimeError("driver hiccup")
+        return job_restart_state(sid, t)
+    return state
+
+
+def test_m1_one_failed_driver_read_during_our_own_restart_job_does_not_release_the_group(tmp_path, monkeypatch):
+    # R4 (our restart job 199-206, web boots 200-290, the disk line fails 200-290: quiet), plus web's driver failing on
+    # the one tick at 280: last_change_at reads not_checked there. The start at 205 is still ours and still young (75 s),
+    # so the group stays held and the page the review found at 280 does not come.
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=flaky_driver(280, 285),
+               disk=failing_200_to_290, duration=420, jobs=lambda clock: JobLedger(clock), events=[(150, one_job)])
+    assert app_pages(rig) == [], app_pages(rig)
+
+
+def test_m1_the_kept_start_does_not_outlive_start_s(tmp_path, monkeypatch):
+    # The same failed read, but it lasts from 280 to the end of the run: the kept start (205) is 125 s old at 330, so
+    # the hold ends there and the line failing since 200 pages at 330, not never.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=flaky_driver(280, 10_000), disk=violated_from_200, duration=420,
+               jobs=lambda clock: JobLedger(clock), events=[(150, one_job)])
+    assert app_pages(rig) == [("firing", 330.0)]
+
+
+def test_l1_a_clock_step_back_after_our_restart_does_not_hold_the_group_past_the_cap(tmp_path, monkeypatch):
+    # R4's job and restart, the disk line failing from 200 to the end, and the wall clock stepping back 700 s at loop
+    # 300. The track restarts and holds nothing the old era's start (205, "young" against the stepped clock) could
+    # hold: the group is not held for it and pages as the restarted track allows, at loop 360 (review: 900 without
+    # the track's hold-off in the condition).
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=job_restart_state,
+               disk=lambda p, t: 0.95 if t >= 200 else 0.5, duration=1200, jobs=lambda clock: JobLedger(clock),
+               events=[(150, one_job)], offset=lambda t: -700.0 if t >= 300 else 0.0)
+    first = rig.intake.change_calls("CustomerCheckFailing", "firing")[0]
+    assert first.t == 360.0, first.t
+
+
+# ---- fix run 3: a read of last_change_at that raises must not end the tick ---------------------------------------------
+class RaisingChangeRead(ReadingsSource):
+    """web.last_change_at raises from loop time 280 on (every other reading answers)."""
+
+    def read(self, name):
+        if name == "web.last_change_at" and self.clock() >= BASE_T + 280:
+            raise RuntimeError("secret text of the read error")
+        return super().read(name)
+
+
+def worker_down_from_300(sid, t):
+    return "down" if sid == "worker" and t >= 300 else web_boots_200_to_290(sid, t)
+
+
+def test_a_last_change_read_that_raises_does_not_end_the_tick_and_keeps_the_kept_start(tmp_path, monkeypatch, caplog):
+    # web's last_change_at read raises from 280 on. The tick still observes worker's track after web's, still evaluates
+    # every target (worker's ServiceDown fires), the group is still held by the start kept from 210 (205, 75 s old at
+    # 280) until it is 120 s old, and pages at 330; the log names the error's class, never its text.
+    observed = []
+    real = track_mod.ServiceTrack.observe
+
+    def observe(self, now, view, jobs):
+        observed.append((self.service, now - BASE_T))
+        return real(self, now, view, jobs)
+
+    monkeypatch.setattr(track_mod.ServiceTrack, "observe", observe)
+    with caplog.at_level("WARNING", logger="clockbot.watch.watcher"):
+        rig = play(tmp_path, monkeypatch, app_doc(), health=worker_down_from_300, state=job_restart_state,
+                   disk=violated_from_200, duration=420, jobs=lambda clock: JobLedger(clock),
+                   events=[(150, one_job)], source_cls=RaisingChangeRead)
+    assert ("worker", 400.0) in observed and ("worker", 330.0) in observed  # the track after web's still runs
+    assert ("ServiceDown", "firing") in rig.intake.changes()  # a target rule still runs on a tick where the read raised
+    assert app_pages(rig) == [("firing", 330.0)]
+    assert any("last_change_at of web raised RuntimeError" in r.getMessage() for r in caplog.records)
+    assert not any("secret text" in r.getMessage() for r in caplog.records)

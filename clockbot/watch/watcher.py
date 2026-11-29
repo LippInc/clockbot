@@ -28,12 +28,18 @@ every verdict a rule module's, every hold-off the track's. What this module adds
 * **The app-wide CustomerCheckFailing group** (target `app`, no service) has no per-service
   hold-off of its own (a service's boot or a deploy by someone else does not hold it). Two things
   hold it. (1) Clockbot's own start window: from the first tick until every probed service has read
-  good once, at most the longest `start_s` of the file. (2) Clockbot's own jobs: while the hold-off
-  a Clockbot job armed on any service is active (the job record is in the `JobLedger` and the
-  service's Slow/Customer hold-off is up) the group is held the same way, at most
-  `release_holdoff_max_s` (600 s) from the first tick of an unbroken stretch of such hold-offs. The
-  incident is already open and the job will verify or hand over: a second page during our own fix
-  is noise. A line that still fails when the hold ends fires as normal.
+  good once, at most the longest `start_s` of the file. (2) Clockbot's own jobs: while a start our job
+  explains holds a service the group is held the same way, at most `release_holdoff_max_s` (600 s)
+  from the first tick of an unbroken stretch of such starts. A start is "ours" when the service's
+  proven `last_change_at` lies inside a job window of the `JobLedger`, `[started_at - JOB_HEAD_S,
+  (ended_at, or now capped at started_at + 600 s while the job runs) + JOB_TAIL_S]` (the track's own
+  cover, map 1.5), and is younger than the service's `start_s` (D3: the track armed a hold-off for
+  it), while the track's own hold-off is up. The newest proven start is kept per service, so a tick
+  whose driver read failed holds as the tick before. Asleep (no cap), a release or a start by someone
+  else, watch-start, and a job record that was merely begun on the service do not hold the group. The incident is already open and the job will
+  verify or hand over: a second page during our own fix is noise. A line that still fails when the
+  hold ends fires as normal. (A job that is not a restart, overlapping a restart by someone else
+  inside its window, cannot be told from ours: the cap bounds it.)
 * **The DiskFillingSoon sentence** adds "88% used, full in about 2.0 h" (the numbers are the forecast's) only when the forecast's
   newest sample belongs to this tick's reading (the forecast samples once a minute, so that is
   the sample of the current minute while the disk reading is live) and N is finite; otherwise the
@@ -76,6 +82,7 @@ from dataclasses import dataclass, replace
 
 from clockbot.alerts.book import DEFAULT_RESOLVE_AFTER_S
 from clockbot.profile.rules import RULES
+from clockbot.profile.schema import TRUSTED
 from clockbot.readings import ReadingsSource
 from clockbot.readings.host import disk_reading_name
 from clockbot.readings.ring import HELD_NOT_CHECKED, MET, NOT_MET
@@ -105,6 +112,17 @@ def _any(*results: str) -> str:
     if MET in results:
         return MET
     return HELD_NOT_CHECKED if HELD_NOT_CHECKED in results else NOT_MET
+
+
+def _proven_number(value) -> float | None:
+    """The number of a proven reading (state ok, trust TRUSTED, a finite number), else None: what the
+    service track reads its events from."""
+    if value is None or value.state != OK or value.trust != TRUSTED:
+        return None
+    x = value.value
+    if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+        return None
+    return float(x)
 
 
 def _number_at(view, name: str, t: float) -> float | None:
@@ -205,6 +223,7 @@ class Watcher:
         self._job_hold_since: float | None = None  # the first tick of the current stretch of job hold-offs
         self._app_job_hold = False   # this tick: a Clockbot job's hold-off holds the app-wide group
         self._saw_clear = False      # a tick read `clockbot.blind` 0 since Clockbot's start
+        self._last_change: dict[str, float] = {}  # each service's newest proven `last_change_at` (a failed read keeps it)
         self._good: set[str] = set()  # services that read good once since Clockbot's start
         self._tracks: dict[str, ServiceTrack] = {}
         self._targets: list[Target] = []
@@ -234,8 +253,7 @@ class Watcher:
                                    resolve_after_s=resolve_after_s)
         else:
             # Same source, same keys, same open alerts: the new expiry applies from the next tick.
-            # (The Tracker has no setter, and state.py is another packet's file.)
-            self.tracker._resolve_after_s = resolve_after_s
+            self.tracker.set_resolve_after_s(resolve_after_s)
         self._source_id = source_id
         self._sync_tracks(profile)
         self.profile = profile
@@ -264,6 +282,7 @@ class Watcher:
             else:
                 track.start_s = float(svc.start_s)
         self._good &= set(profile.services)
+        self._last_change = {sid: v for sid, v in self._last_change.items() if sid in profile.services}
         self._skip = {sid: why for sid, why in self._skip.items() if sid in profile.services}
 
     @staticmethod
@@ -320,6 +339,12 @@ class Watcher:
                 track.observe(now, view, self.jobs)
             except Exception as exc:
                 log.warning("watcher: the track of %s raised %s", sid, type(exc).__name__)
+            try:
+                seen = _proven_number(view.read(f"{sid}.last_change_at"))
+                if seen is not None:  # one failed driver read must not forget the start our job made
+                    self._last_change[sid] = seen
+            except Exception as exc:  # the kept start stays; the rest of the tick runs
+                log.warning("watcher: the last_change_at of %s raised %s", sid, type(exc).__name__)
         try:  # after the tracks: this tick's start is already armed
             self._app_job_hold = self._job_hold(now)
         except Exception as exc:
@@ -390,15 +415,25 @@ class Watcher:
         return False
 
     def _job_holds(self, sid: str, now: float) -> bool:
-        """Is a hold-off that a Clockbot job armed on this service active? A job of the service is in
-        the ledger (begun, and running or ended no longer ago than the hold-off and the job tail
-        reach) and the service's Slow/Customer hold-off is up: what a job start arms (map 1.4, D3)."""
+        """Is a start that a Clockbot job explains holding this service? The track's Slow/Customer
+        hold-off is up (after a wall-clock step back the track restarts and holds nothing, so nothing
+        of ours holds either), and the service's newest proven `last_change_at` (kept from the ticks
+        that read it, so one failed driver read does not forget the start) lies in a job window of
+        the ledger (map 1.5: job start - JOB_HEAD_S to job end + JOB_TAIL_S; a job with no end counts
+        600 s from its start) and is younger than `start_s`, the start the track arms its hold-off
+        for (D3). Asleep, a release or a start by someone else, watch-start and a job record with no
+        start of the service in its window are not ours."""
         track = self._tracks.get(sid)
         if track is None or not track.blocks("CustomerCheckFailing", now):
+            return False  # the track holds nothing (after a clock step back it restarted): nothing of ours holds
+        change = self._last_change.get(sid)
+        if change is None or not now - change < track.start_s:
             return False
-        reach = track.start_s + track_mod.JOB_TAIL_S + self.readings.poll_s
-        return any(rec.started_at <= now + EDGE_S and (rec.ended_at is None or now - rec.ended_at <= reach)
-                   for rec in self.jobs.for_service(sid, now))
+        for rec in self.jobs.for_service(sid, now):
+            ended = rec.ended_at if rec.ended_at is not None else min(now, rec.started_at + track_mod.JOB_OPEN_CAP_S)
+            if rec.started_at - track_mod.JOB_HEAD_S <= change <= ended + track_mod.JOB_TAIL_S:
+                return True
+        return False
 
     def _job_hold(self, now: float) -> bool:
         """Is the app-wide group held by Clockbot's own job at this tick? Any service's job hold-off

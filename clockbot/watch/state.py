@@ -156,6 +156,12 @@ class Tracker:
         self._resolve_after_s = resolve_after_s
         self._states: dict[str, _State] = {}
 
+    def set_resolve_after_s(self, resolve_after_s: float) -> None:
+        """Move the source's expiry (z16) in place. Every open alert, its id and its last assert stay;
+        the new number is the one the next `step` compares against (a reload of the file that changed
+        only `resolve_after_s`)."""
+        self._resolve_after_s = resolve_after_s
+
     # ---- the tick ----------------------------------------------------------------------------
 
     def context(self, target, now: float) -> Context:
