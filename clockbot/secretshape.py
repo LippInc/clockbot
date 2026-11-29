@@ -241,11 +241,13 @@ def _mask_pairs(line: str) -> str:
 
 
 _MYSQL = re.compile(r"\b(?:mysql(?:dump|admin|check|import|show)?|mariadb(?:-[a-z]+)?)\b")
-# `-p<value>` with the value attached; `-p` alone asks for the password, `-P 3306` is the port (capital P). A double-quoted value
-# runs to the next `"` and may hold `'`, a single-quoted one to the next `'` and may hold `"`; either must end at whitespace or the
-# end of the line. Anything else (an unquoted value, `-pab'cd`, `-p'ab'cd`, an unterminated quote) runs to the next whitespace,
-# quotes included, so no part of it is left showing.
-_MYSQL_P = re.compile(r"""(?<=\s)-p(?:"(?P<dq>[^"]*)"(?=\s|$)|'(?P<sq>[^']*)'(?=\s|$)|(?P<v>\S+))""")
+# `-p<value>` with the value attached; `-p` alone asks for the password, `-P 3306` is the port (capital P). A quoted value always
+# runs to its OWN closing quote (it may hold spaces and the other kind of quote): `-p"x y"`, `-p'x y'`, and the form a structured
+# log prints, `-p\"x y\"`. Non-space characters glued right after the closing quote (`-p"x y",`, `-p'x y';`) are masked with it,
+# quotes included. Anything else (an unquoted value, `-pab'cd`, an unterminated quote) runs to the next whitespace.
+_MYSQL_P = re.compile(r"""(?<=\s)-p(?:\\"(?P<edq>.*?)\\"(?P<etail>\S*)|"(?P<dq>[^"]*)"(?P<dtail>\S*)"""
+                      r"""|'(?P<sq>[^']*)'(?P<stail>\S*)|(?P<v>\S+))""")
+_MYSQL_QUOTED = (("edq", "etail"), ("dq", "dtail"), ("sq", "stail"))
 
 
 def _mask_mysql(line: str) -> str:
@@ -255,9 +257,15 @@ def _mask_mysql(line: str) -> str:
         return line
     spans: list[tuple[int, int]] = []
     for m in _MYSQL_P.finditer(line, cmd.end()):
-        g = next(name for name in ("dq", "sq", "v") if m.group(name) is not None)
-        if m.end(g) > m.start(g) and not line.startswith(MASK, m.start(g)):      # `-p""` is an empty password: nothing to hide
-            spans.append((m.start(g), m.end(g)))
+        quoted = next(((body, tail) for body, tail in _MYSQL_QUOTED if m.group(body) is not None), None)
+        if quoted is None:
+            start, end = m.start("v"), m.end("v")                  # unquoted, or an unterminated quote: the whole token
+        elif m.group(quoted[1]):
+            start, end = m.start() + 2, m.end(quoted[1])           # characters glued after the closing quote: the whole token
+        else:
+            start, end = m.start(quoted[0]), m.end(quoted[0])      # between the quotes (`-p""` is empty: nothing to hide)
+        if end > start and not line.startswith(MASK, start):
+            spans.append((start, end))
     return _mask_spans(line, spans)
 
 
