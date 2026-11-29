@@ -325,9 +325,9 @@ if [ "$new_venv" = 1 ]; then
         if [ "$UPGRADE" = 1 ] && [ ! -e "$OPT/venv.old" ]; then mv "$OPT/venv" "$OPT/venv.old"; else rm -rf -- "${OPT:?}/venv"; fi
     fi
     mv "$OPT/venv.new" "$OPT/venv"
-    # a venv names the folder it was built in: point its scripts (pip and the like) and pyvenv.cfg at the new name
-    { grep -Ils -- "$OPT/venv.new" "$OPT"/venv/bin/* "$OPT/venv/pyvenv.cfg" || true; } | while IFS= read -r f; do
-        sed -i "s#$OPT/venv\.new#$OPT/venv#g" "$f"
+    # a venv names the folder it was built in: point its scripts (pip, activate) and pyvenv.cfg at the new name
+    { grep -Ils -- 'venv\.new' "$OPT"/venv/bin/* "$OPT/venv/pyvenv.cfg" || true; } | while IFS= read -r f; do
+        sed -i -e "s#$OPT/venv\.new#$OPT/venv#g" -e 's#(venv\.new) #(venv) #g' "$f"
     done
 fi
 chmod -R go+rX "$OPT/venv"

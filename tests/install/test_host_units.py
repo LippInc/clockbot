@@ -1347,6 +1347,7 @@ if [ "${1:-} ${2:-}" = "-m venv" ]; then
   cp "$SELF" "$3/bin/python"
   printf '#!%s\n# console script\n' "$3/bin/python" > "$3/bin/pip"
   printf 'home = /usr/bin\ncommand = python -m venv %s\n' "$3" > "$3/pyvenv.cfg"
+  printf 'export VIRTUAL_ENV=%s\nVIRTUAL_ENV_PROMPT="(venv.new) "\n' "$3" > "$3/bin/activate"
   chmod 755 "$3/bin/python" "$3/bin/pip"
   exit 0
 fi
