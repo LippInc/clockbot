@@ -843,6 +843,34 @@ async def test_unusable_model_output_hands_the_incident_to_the_rules_table(tmp_p
     assert report_of(tmp_path, iid)["model"]["unavailable"] == "bad_output"
 
 
+async def test_unusable_model_output_then_a_rules_fix_that_does_not_verify_never_calls_the_model_again(tmp_path):
+    script = Script(brain=[message(text("Thinking."), stop="end_turn")] * 3)  # repair, escalation, then BrainStop
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.on_run["switch_back"] = lambda p: ops.set(**{"client.success_ratio": 0.5})  # customers still hurt after it
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m, timeout=30)
+    evs = events_of(tmp_path, iid)
+    took_over(evs, "bad_output")
+    assert ops.ran() == ["switch_back"] and outcomes(evs) == [rep.HANDOVER]
+    assert len(script.requests) == 3 and script.overrun == []   # no diagnosis call after the model stopped
+
+
+async def test_the_day_cap_then_a_rules_fix_that_does_not_verify_never_calls_the_model_again(tmp_path):
+    DaySpend(tmp_path / "model_spend.json").add(ViewClock()(), 1.9995)  # an earlier process spent this today
+    script = Script(brain=[])
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.on_run["switch_back"] = lambda p: ops.set(**{"client.success_ratio": 0.5})
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m, timeout=30)
+    evs = events_of(tmp_path, iid)
+    took_over(evs, "day spend")
+    assert ops.ran() == ["switch_back"] and outcomes(evs) == [rep.HANDOVER]
+    assert script.requests == [] and of_type(evs, "model_call") == []
+    assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["day spend"]   # the cap was met once, not again after the fix
+
+
 async def test_a_model_cap_hit_after_a_fix_was_made_keeps_the_verifier_in_charge(tmp_path):
     # one fix ran, then the step cap hit: no hand-over to the rules table, the verifier decides (as before)
     script = Script(brain=[s1_turn(), turn(reader)] * 12, checker=[verdict("yes")])
