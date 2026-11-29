@@ -1,8 +1,9 @@
 """Capture today's sandbox constants: the app-specific values a setup file must one day reproduce.
 
 Imports the modules that hold them, reads every module-level name the module's own source writes
-in UPPER_CASE, and writes tests/golden/sandbox_today.json next to this file. The parsed runbooks
-(clockbot.runbooks over the repo's runbooks/ folder) are captured too, as plain dicts.
+in UPPER_CASE, and writes tests/golden/sandbox_today.json next to this file. The frozen record also holds the parsed
+runbooks of the old runbook loader (clockbot.runbooks over the repo's runbooks/ folder); part 2's legacy lane deleted
+both, so this script no longer captures them and its `--check` names the record's `runbooks` key as missing.
 
 What counts, and how:
 - A name counts when the module's source assigns it at module level; a name only imported from
@@ -35,7 +36,6 @@ import importlib
 import json
 import re
 import sys
-from dataclasses import asdict
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -50,7 +50,6 @@ MODULES = (
     "clockbot.opsapi.config",
     "clockbot.opsapi.telemetry",
     "clockbot.opsapi.preconditions",
-    "clockbot.runbooks",
 )
 
 UPPER = re.compile(r"[A-Z][A-Z0-9_]*\Z")
@@ -127,7 +126,7 @@ def _normalize(value):
 
 
 def capture() -> dict:
-    """Today's constants of the MODULES, plus the parsed runbooks, as plain JSON data."""
+    """Today's constants of the MODULES, as plain JSON data."""
     modules: dict[str, dict] = {}
     for module_name in MODULES:
         mod = importlib.import_module(module_name)
@@ -139,15 +138,7 @@ def capture() -> dict:
                 if ok:
                     got[attr] = v
         modules[module_name] = got
-    from clockbot.runbooks import load_runbooks
-
-    runbooks = {}
-    for alert, rb in sorted(load_runbooks(REPO / "runbooks").items()):
-        ok, v = _normalize(asdict(rb))
-        if not ok:  # a runbook must always be plain data; stop rather than save a partial fixture
-            raise ValueError(f"runbook {alert} holds a value that is not plain data")
-        runbooks[alert] = v
-    return {"modules": modules, "runbooks": runbooks}
+    return {"modules": modules}
 
 
 def write(path: Path = OUT) -> Path:

@@ -12,7 +12,6 @@ from clockbot.drivers import dockerlogs, logshape
 from clockbot.drivers.base import DriverError
 from clockbot.drivers.docker import DockerDriver
 from clockbot.drivers.dockerlogs import Keeper, LogStreamError, LogStreamParser, demux_docker_logs
-from clockbot.opsapi import telemetry
 from clockbot.profile import load
 
 from .test_docker_unit import PROFILE, _write
@@ -178,8 +177,8 @@ def _legacy_demux(raw: bytes) -> list[str]:
 
 
 def test_the_legacy_demux_lives_in_one_home_and_answers_as_it_did():
+    # (telemetry.py's re-export for the built-in table's log route went with that table: part 2's legacy lane)
     import random
-    assert telemetry.demux_docker_logs is dockerlogs.demux_docker_logs
     rnd = random.Random(7)
     samples = [b"", b"plain\ntext\n", frame(1, b"a\nb\n") + frame(2, b"c\n"), frame(1, b"a\nb\n")[:-2], frame(1, b"x\ry\n"),
                frame(1, b"a\n")[:5], b"\x01\x00\x00\x00\x00\x00\x00\xff" + b"zz"]

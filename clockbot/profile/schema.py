@@ -834,13 +834,6 @@ class Param(BaseModel):
 CAUSES = ("bad_deploy", "disk_fill", "memory_leak", "dependency_down", "dependency_slow", "service_down", "overload", "unknown")
 
 
-class Alias(BaseModel):
-    """The sandbox's own bridge: another op name (and fixed params) this switch answers to. Only legal in a sandbox/ file."""
-    model_config = _CFG
-    op: Id
-    params: dict[Id, str] = Field(default_factory=dict, max_length=8)
-
-
 class Action(BaseModel):
     """One action: a closed verb, bound to services by `targets`, with a mode. Per-verb field rules and
     ceilings are checked in load.py against the verb table."""
@@ -854,7 +847,10 @@ class Action(BaseModel):
     min_previous_live_s: int = Field(600, **_ge_le("min_previous_live_s"))  # rollback: the previous release's live time
     already: Already | None = None
     confirm: Confirm | None = None
-    alias: Alias | None = None
+    # The A1 alias (the sandbox's bridge to the built-in table's op names) is gone with that table: the loader refuses
+    # an `alias` line in any file (load.py, ALIAS_GONE). The field stays, always None, only because the sealed
+    # tests/sandbox/test_p7_sandbox_file.py reads `a.alias is None`; it can go when that test is re-sealed.
+    alias: None = None
     undo: Id | None = None
     reversible: bool = False
     irreversible: bool = False

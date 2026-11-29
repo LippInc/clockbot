@@ -1,9 +1,10 @@
 """The launcher for `CLOCKBOT_PROFILE=<path>`: the ops API on an owner's own setup file, drivers built from env only.
 
-`python -m clockbot.opsapi` calls `build(os.environ)` when CLOCKBOT_PROFILE names a file. It loads the file, builds one
-driver per platform kind the file declares that can be built from this container's environment, builds the readings
-package's `ReadingsSource` on them, and hands both to `create_app(drivers=..., readings=...)`, the calls
-`sandbox/demo/opsapi.py` makes for the sandbox (the sandbox's `demo` kind is refused here).
+`python -m clockbot.opsapi` calls `main(os.environ)`; CLOCKBOT_PROFILE unset or `legacy` is refused with one line naming
+the setup file it needs, exit code 2 (`app.NO_PROFILE`). `build` loads the file, builds one driver per platform kind
+the file declares that can be built from this container's environment, builds the readings package's
+`ReadingsSource` on them, and hands both to `create_app(drivers=..., readings=...)`, the calls `sandbox/demo/opsapi.py`
+makes for the sandbox (the sandbox's `demo` kind is refused here).
 
 Platform kinds (the list is `clockbot.profile.verbs.PLATFORM_KINDS`):
 
@@ -34,7 +35,7 @@ from typing import Any
 import httpx
 
 from clockbot.opsapi import folders
-from clockbot.opsapi.app import create_app
+from clockbot.opsapi.app import create_app, profile_path
 from clockbot.opsapi.registry import PLATFORM_VERBS
 from clockbot.profile import Profile, ProfileError, Reason, load
 from clockbot.readings import ReadingsSource, log_tail_for, mounts
@@ -179,12 +180,10 @@ def build(env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = 
           view: mounts.ContainerView | None = None):
     """The app this launcher serves: the file named by env CLOCKBOT_PROFILE, its drivers, its readings source.
     `view` is the container's mounts (default: this process's /proc/self/mountinfo)."""
-    path = env.get("CLOCKBOT_PROFILE", "").strip()
-    if path in ("", "legacy"):
-        raise ProfileError([Reason("", None, "launch.build needs CLOCKBOT_PROFILE=<path to the setup file>")])
+    path = profile_path(env.get("CLOCKBOT_PROFILE"))   # unset or `legacy`: one line naming the file, exit 2
     if create is create_app and os.environ.get("CLOCKBOT_PROFILE", "").strip() != path:
-        # create_app reads CLOCKBOT_PROFILE from the process environment; a different `env` would start legacy mode
-        # with drivers it ignores.
+        # create_app reads CLOCKBOT_PROFILE from the process environment; a different `env` would load another file
+        # than the one these drivers were built for.
         raise ProfileError([Reason("", None, "CLOCKBOT_PROFILE must be set in the process environment")])
     profile = load(path)
     folder_reasons = _check_folders(profile, env, path, view)

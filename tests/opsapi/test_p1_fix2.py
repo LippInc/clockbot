@@ -1,6 +1,7 @@
 """Fix round 2 for the ops API core (lane p1-fix, after the Opus re-review): an approval follows what it acts on
-(z17), legacy alerts never expire and a file's source sets the expiry (z16), the kill order and a step's own
-cancel text (z18), and four small ones. Each test was shown red on the code before its fix."""
+(z17), a file's source sets the alert expiry (z16), the kill order and a step's own cancel text (z18), and four
+small ones. Each test was shown red on the code before its fix. (Part 2's legacy lane removed the built-in table's
+halves: its alerts that never expired and its lone-surrogate request.)"""
 from __future__ import annotations
 
 import asyncio
@@ -10,14 +11,13 @@ import time
 import httpx
 import pytest
 
-from clockbot.opsapi import app as opsapp, config
 from clockbot.opsapi import registry as reg
 from clockbot.opsapi.jobs import Cancelled, Step, StepFailed
 from clockbot.opsapi.readings import Reader, Value
 from clockbot.profile import load
 from tests.opsapi import test_registry_unit as ru
 from tests.opsapi.test_p1_fixes import NOTE_BODY_EXTRA
-from tests.opsapi.test_profile_ops import (AGENT, TOKEN, WEBHOOK, AwList, alert, approved, build, entries, healthy,
+from tests.opsapi.test_profile_ops import (AGENT, TOKEN, AwList, alert, approved, build, entries, healthy,
                                             make_profile, run, web_failing)
 
 
@@ -118,29 +118,7 @@ async def test_the_declaration_hash_covers_the_target_service_and_the_undo_actio
     assert changed["restart_api"] == base["restart_api"]
 
 
-# ---- (z16) alert expiry: legacy never, a file by its source ----------------------------------------------------
-async def _legacy_app(tmp_path, monkeypatch):
-    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    t = {"now": 1_800_000_000.0}
-    s = config.Settings(data_dir=tmp_path / "d", log_root=tmp_path / "l", platform_key="pk", project="clockbot",
-                        agent_key="agent-test-key", approval_token="approve-test-token", harness_key="h",
-                        webhook_token="hook-test-token")
-    app = opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))),
-                            clock=lambda: t["now"])
-    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://o")
-    await c.post("/v1/alerts/webhook", json={"alerts": [{"status": "firing", "fingerprint": "fp1",
-                 "labels": {"alertname": "ShopMemoryHigh", "service": "shop"}}]}, headers=WEBHOOK)
-    return c, t
-
-
-@pytest.mark.parametrize("minutes", [16, 120, 24 * 60])
-async def test_f4_a_legacy_alert_is_still_firing_whatever_its_age(tmp_path, monkeypatch, minutes):
-    c, t = await _legacy_app(tmp_path, monkeypatch)
-    t["now"] += minutes * 60
-    firing = (await c.get("/v1/alerts", headers=AGENT)).json()["firing"]
-    assert [a["fingerprint"] for a in firing] == ["fp1"], f"a legacy alert vanished after {minutes} min"
-
-
+# ---- (z16) alert expiry: a file's alert by its source ---------------------------------------------------------
 def _with_expiry(seconds: int | None) -> str:
     src = "{id: am, kind: alertmanager, secret_env: AM_TOKEN, service_label: service}"
     assert src in make_profile()
@@ -397,19 +375,6 @@ async def test_a_lone_surrogate_is_bad_params_and_never_a_500(tmp_path, monkeypa
     ok = await body_rig.client.post("/v1/check/note_it", content=rb'{"params": {"msg": "caf\u00e9 \ud83d\ude00"}}',
                                     headers=hdr)
     assert ok.status_code == 200, "a well-formed pair (an emoji) is not a lone surrogate"
-
-
-async def test_a_lone_surrogate_in_a_legacy_request_is_refused_not_a_500(env):  # noqa: F811
-    app, client, world, clock, s = env
-    hdr = {**AGENT, "Content-Type": "application/json"}
-    for url in ("/v1/check/set_flag", "/v1/ops/set_flag"):
-        body = ('{"params": {"name": "log_level", "value": "\\ud800"}, "incident_id": "inc-s-1", '
-                '"idempotency_key": "idem-sur-0002"}')
-        r = await client.post(url, content=body.encode(), headers=hdr)
-        assert r.status_code == 422, (url, r.status_code)
-
-
-from tests.opsapi.test_opsapi import env  # noqa: E402,F401  (a fixture)
 
 
 # ---- LOW 5: a release id up to 253 characters (a k8s name) --------------------------------------------------------------

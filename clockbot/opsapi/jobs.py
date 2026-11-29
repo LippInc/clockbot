@@ -8,18 +8,13 @@ the container restart (stop timeout plus start), stated in SAFETY.md.
 from __future__ import annotations
 
 import asyncio
-import gzip
-import os
-import zlib
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Awaitable, Callable
 
 import httpx
 
-from . import config
 from .oplog import Lockdown, OpsLog
-from .telemetry import SourceError, Telemetry, rotated_files
+from .telemetry import SourceError
 
 
 class Cancelled(Exception):
@@ -269,129 +264,3 @@ class JobRunner:
             out["result"] = state["status"]
             out["note"] = KILL_TOO_LATE_NOTE
         return out
-
-
-# ---- the steps of each op ---------------------------------------------------------------------
-
-def _platform_headers(tel: Telemetry) -> dict:
-    return {"X-Platform-Key": tel.s.platform_key}
-
-
-def switch_back_steps(tel: Telemetry, plan: dict, idem: str) -> list[Step]:
-    svc, color = plan["to_service"], plan["to_color"]
-
-    def probe_step(i: int) -> Step:
-        async def fn(token: CancelToken) -> dict:
-            if i > 1:
-                await token.sleep(config.SWITCH_PROBE_GAP_S)
-            p = await tel.probe(svc)
-            if not p.ok:
-                raise StepFailed(f"{svc} failed health probe {i} of {config.SWITCH_PROBES}")
-            return {"probe": p.as_dict()}
-        return Step(f"probe_previous_{i}", fn)
-
-    async def flip(token: CancelToken) -> dict:
-        token.check()
-        r = await tel.http.post(f"{tel.s.platform_url}/switch-back", headers=_platform_headers(tel),
-                                json={"to_color": color, "idempotency_key": idem}, timeout=5.0)
-        if r.status_code != 200:
-            raise StepFailed(f"platform refused the switch: {r.status_code} {r.text[:200]}")
-        return {"ledger": r.json()}
-
-    async def confirm(token: CancelToken) -> dict:
-        active = await tel.active()
-        if active.get("color") != color:
-            raise StepFailed(f"active color is {active.get('color')} after the switch")
-        return {"active": active}
-
-    return [probe_step(i) for i in range(1, config.SWITCH_PROBES + 1)] + [Step("flip", flip), Step("confirm", confirm)]
-
-
-def restart_steps(tel: Telemetry, service: str) -> list[Step]:
-    box: dict = {}
-
-    async def find(token: CancelToken) -> dict:
-        c = await tel.container(service)
-        box["id"] = c["id"]
-        return {"container": c}
-
-    async def restart(token: CancelToken) -> dict:
-        token.check()
-        await tel.restart(box["id"])
-        return {}
-
-    async def wait_healthy(token: CancelToken) -> dict:
-        for i in range(config.RESTART_HEALTH_WAIT_S):
-            p = await tel.probe(service)
-            if p.ok:
-                return {"healthy_after_s": i, "probe": p.as_dict()}
-            await token.sleep(1.0)
-        raise StepFailed(f"{service} not healthy {config.RESTART_HEALTH_WAIT_S} s after the restart")
-
-    return [Step("find_container", find), Step("restart", restart), Step("wait_healthy", wait_healthy)]
-
-
-def _gzip_one(src: Path) -> dict:
-    dst = src.with_name(src.name + ".gz")
-    if dst.exists():
-        return {"file": src.name, "skipped": "compressed copy exists"}
-    tmp = src.with_name(src.name + ".gz.tmp")
-    before = src.stat().st_size
-    crc = 0
-    try:
-        with src.open("rb") as fin, gzip.open(tmp, "wb", compresslevel=6) as fout:
-            while chunk := fin.read(256 * 1024):
-                crc = zlib.crc32(chunk, crc)
-                fout.write(chunk)
-        check = 0
-        with gzip.open(tmp, "rb") as fchk:
-            while chunk := fchk.read(256 * 1024):
-                check = zlib.crc32(chunk, check)
-        if check != crc:
-            raise StepFailed(f"{src.name}: compressed copy does not match")
-        os.replace(tmp, dst)
-        src.unlink()
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    return {"file": src.name, "bytes_before": before, "bytes_after": dst.stat().st_size}
-
-
-def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
-    folder = Path(plan["folder"])
-    allowed = {p.name for p in rotated_files(folder)} & set(plan["files"])
-
-    async def compress(token: CancelToken) -> dict:
-        done = []
-        for p in rotated_files(folder):  # re-listed: only files still present and still allowlisted
-            if p.name not in allowed:
-                continue
-            token.check()
-            done.append(await asyncio.to_thread(_gzip_one, p))
-        freed = sum(d.get("bytes_before", 0) - d.get("bytes_after", 0) for d in done)
-        return {"files": done, "bytes_freed": freed}
-
-    async def measure(token: CancelToken) -> dict:
-        d = tel.disk()
-        return {"used_ratio_after": d["used_ratio"]}
-
-    return [Step("compress", compress), Step("measure", measure)]
-
-
-def set_flag_steps(tel: Telemetry, name: str, value: str, idem: str, reason: str) -> list[Step]:
-    async def put(token: CancelToken) -> dict:
-        token.check()
-        r = await tel.http.put(f"{tel.s.platform_url}/flags/{name}", headers=_platform_headers(tel),
-                               json={"value": value, "reason": reason[:200], "idempotency_key": idem}, timeout=5.0)
-        if r.status_code != 200:
-            raise StepFailed(f"platform refused the flag: {r.status_code} {r.text[:200]}")
-        return {"ledger": r.json()}
-
-    async def confirm(token: CancelToken) -> dict:
-        flags = await tel.flags()
-        if flags.get(name) != value:
-            raise StepFailed(f"{name} is {flags.get(name)} after the change")
-        return {"flags": flags}
-
-    return [Step("set", put), Step("confirm", confirm)]
-

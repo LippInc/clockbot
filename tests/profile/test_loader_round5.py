@@ -345,35 +345,21 @@ def test_a_bad_runbook_fallback_names_the_choices(tmp_path, value):
     named(refused(tmp_path, GOOD + f"runbook_fallback: {value}\n"), "runbook_fallback", "generated", "none")
 
 
-# ---- 10. A1 alias is sandbox-only ---------------------------------------------------------------------------------------------------
+# ---- 10. The A1 alias is gone (part 2's legacy lane): refused in any folder, a sandbox one included ----------------------------------
 ALIAS = ', alias: {op: set_flag, params: {name: level, value: info}}'
 
 
-def test_alias_loads_in_a_sandbox_folder_and_is_refused_elsewhere(tmp_path):
+@pytest.mark.parametrize("folder", ["sandbox", "elsewhere"])
+def test_an_alias_is_refused_in_any_folder_naming_the_line(tmp_path, folder):
+    from clockbot.profile.load import ALIAS_GONE
+    (tmp_path / folder).mkdir()
+    named(refused(tmp_path / folder, plus(sw5(ALIAS))), "actions.m.alias", "m:", ALIAS_GONE, line=8)
+
+
+def test_an_alias_on_any_verb_is_refused_the_same_way(tmp_path):
+    from clockbot.profile.load import ALIAS_GONE
     (tmp_path / "sandbox").mkdir()
-    text = plus(sw5(ALIAS))
-    a = load(write(tmp_path / "sandbox", text)).actions["m"]
-    assert a.alias.op == "set_flag" and dict(a.alias.params) == {"name": "level", "value": "info"}
-    r = refused(tmp_path, text)
-    named(r, "actions.m.alias", "m:", "alias", "sandbox/", line=8)
-    shutil.rmtree(tmp_path / "sandbox")
-
-
-def test_alias_is_for_set_switch_only_and_needs_an_id_shaped_op(tmp_path):
-    (tmp_path / "sandbox").mkdir()
-    named(refused(tmp_path / "sandbox", plus(run_line(["/opt/app/t"], extra=ALIAS))), "actions.x.alias", "not allowed on verb run_action")
-    bad = plus(sw5(', alias: {op: "not an id", params: {}}'))
-    assert any(r.path == "actions.m.alias.op" for r in refused(tmp_path / "sandbox", bad))
-
-
-def test_two_actions_may_not_share_one_alias_and_the_op_is_not_an_action_id(tmp_path):
-    (tmp_path / "sandbox").mkdir()
-    dup = plus(sw5(ALIAS), sw5(ALIAS, name="n"))
-    named(refused(tmp_path / "sandbox", dup), "actions.n.alias", "n:", "same alias", "`m`")
-    same_op = plus(sw5(", alias: {op: n, params: {a: b}}"), sw5("", name="n"))
-    named(refused(tmp_path / "sandbox", same_op), "actions.m.alias", "m:", "`n`", "action id")
-    both = plus(sw5(ALIAS), sw5(', alias: {op: set_flag, params: {name: level, value: debug}}', name="n"))
-    assert load(write(tmp_path / "sandbox", both)).actions["n"].alias.params["value"] == "debug"
+    named(refused(tmp_path / "sandbox", plus(run_line(["/opt/app/t"], extra=ALIAS))), "actions.x.alias", ALIAS_GONE)
 
 
 # ---- 11. z11 compress_logs folder: one path or a map ---------------------------------------------------------------------------
@@ -481,7 +467,7 @@ def test_depending_on_an_external_service_without_a_health_probe_is_refused(tmp_
 
 
 # ---- 13. the draft sandbox file, every GAP line un-commented -------------------------------------------------------------------------
-DRAFT = Path(__file__).parent / "fixtures" / "sandbox" / "clockbot.yaml"  # the folder is called sandbox on purpose: `demo` and `alias` need it
+DRAFT = Path(__file__).parent / "fixtures" / "sandbox" / "clockbot.yaml"  # the folder is called sandbox on purpose: `demo` needs it
 L1_LINE = '      - {reading: shop.clockbot_restarts_1h, op: ">=", value: 1}   # GAP-L1: preconditions.py:222-226 (leak_recurred)\n'
 
 
@@ -514,7 +500,7 @@ def test_the_draft_sandbox_file_loads_without_the_l1_line(draft_without_l1):
     pr = p.readings["payments.probe_1s"]
     assert (pr.samples, pr.gap_s, pr.fail_min, pr.timeout_s) == (3, 0.3, 2, 1)
     f = p.actions["flag_degraded_on"]
-    assert f.alias.op == "set_flag" and dict(f.alias.params) == {"name": "degraded_mode", "value": "on"}
+    assert f.alias is None  # the draft's alias lines went with the ops API's built-in table (part 2's legacy lane)
     assert f.http.body["idempotency_key"] == "{idempotency_key}" and f.timeout_s == 5
     assert dict(f.http.headers_env) == {"X-Platform-Key": "PLATFORM_KEY"} and f.already.value == 1  # headers_env and timeout_s load since round 4
     assert p.runbook_entries("ShopLatencyHigh", "shop") == [("flag_degraded_on", "firing"), ("flag_degraded_off", "resolved")]
@@ -523,14 +509,14 @@ def test_the_draft_sandbox_file_loads_without_the_l1_line(draft_without_l1):
     assert [s.resolve_after_s for s in p.alerts.sources] == [900, 15300]
 
 
-def test_the_draft_sandbox_file_outside_a_sandbox_folder_is_refused_for_demo_and_alias(draft_without_l1, tmp_path):
+def test_the_draft_sandbox_file_outside_a_sandbox_folder_is_refused_for_demo(draft_without_l1, tmp_path):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     shutil.copy(draft_without_l1, elsewhere / "clockbot.yaml")
     with pytest.raises(ProfileError) as e:
         load(elsewhere / "clockbot.yaml")
     paths = {r.path for r in e.value.reasons}
-    assert "services.shop.platform.kind" in paths and "actions.flag_log_level_info.alias" in paths
+    assert "services.shop.platform.kind" in paths and not any(".alias" in p for p in paths)  # no alias left in it
     assert not any(p.startswith("services.shop-blue") for p in paths)  # the colours are docker, not demo
 
 

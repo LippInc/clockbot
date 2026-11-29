@@ -457,15 +457,6 @@ def test_the_process_exits_non_zero_with_one_reason_per_line_and_never_falls_bac
     assert BROKEN_SECRET not in p.stdout + p.stderr
 
 
-@pytest.mark.parametrize("value", ["legacy", None])
-async def test_legacy_or_unset_keeps_todays_op_table(tmp_path, monkeypatch, value):
-    r = build(tmp_path, monkeypatch, env_value=value, unset=value is None)
-    bad = await r.client.post("/v1/ops/switch_back", json=body({"to_color": "green"}), headers=AGENT)
-    assert bad.status_code == 422 and bad.json()["reason"] == "bad_params"  # a legacy op, validated as before
-    gone = await r.client.post("/v1/ops/restart_web", json=body(), headers=AGENT)
-    assert gone.status_code == 404 and gone.json()["reason"] == "unknown_op"  # an id only the test file has
-
-
 # ---- the action registry, /v1/check, params ---------------------------------------------------------------
 
 @pytest.mark.parametrize("action", sorted(MODES))

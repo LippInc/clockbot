@@ -260,7 +260,6 @@ def make(tmp_path, monkeypatch):
         path = d / "clockbot.yaml"
         path.write_text(text, encoding="utf-8", newline="\n")
         monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
-        monkeypatch.delenv("CLOCKBOT_PROFILE_SHADOW", raising=False)
         monkeypatch.setenv("P2C_AM_TOKEN", AM_SECRET)
         for k, v in (env_extra or {}).items():
             monkeypatch.setenv(k, v)

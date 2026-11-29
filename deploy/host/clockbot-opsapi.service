@@ -13,7 +13,6 @@ Environment=CLOCKBOT_PROFILE=/etc/clockbot/clockbot.yaml
 # builds the systemd and process drivers, which a container cannot (clockbot/opsapi/launch.py)
 Environment=CLOCKBOT_HOST_DRIVERS=1
 Environment=DATA_DIR=/var/lib/clockbot-ops
-Environment=RUNBOOK_DIR=/opt/clockbot/app/runbooks
 Environment=PYTHONPATH=/opt/clockbot/app
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1

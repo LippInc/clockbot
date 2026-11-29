@@ -1,5 +1,5 @@
 # One image for every Python service in the stack; compose picks the module to run.
-# Two targets. `product` is Clockbot alone (clockbot/, runbooks/): the Compose install (deploy/docker/compose.yml)
+# Two targets. `product` is Clockbot alone (clockbot/): the Compose install (deploy/docker/compose.yml)
 # and the sandbox's agent run it. `sandbox`, the last stage and so what a plain `build: .` builds, adds the demo
 # world and the grader (sandbox/, harness/) for the sandbox's other services; they are never in the product image.
 FROM python:3.12-slim AS product
@@ -19,7 +19,6 @@ RUN useradd --uid 10001 --create-home app \
  && chown -R app:app /data
 
 COPY clockbot ./clockbot
-COPY runbooks ./runbooks
 
 USER app
 

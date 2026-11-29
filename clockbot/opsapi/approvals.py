@@ -37,7 +37,7 @@ class Approvals:
 
     def create(self, incident_id: str, op: str, params: dict, question: str, pick: str, readings: list,
                declaration: str | None = None) -> dict:
-        """`declaration` is the sha256 of the action's declaration in force (None in legacy mode, where an
+        """`declaration` is the sha256 of the action's declaration in force (the app always passes it; with None the
         approval is bound to the op and its params only)."""
         aid = f"ap-{secrets.token_hex(4)}"
         now = self.clock()
@@ -106,7 +106,7 @@ class Approvals:
     def usable(self, aid: str, op: str, params: dict, declaration: str | None = None) -> tuple[bool, str]:
         """Whether `consume` would succeed right now. Changes nothing: a run that the evidence refuses must
         leave the approval unused. It holds for `APPROVAL_USE_S` after the human decided, and only while the
-        action's declaration (`declaration`, a hash; None in legacy mode) is the one it was asked under."""
+        action's declaration (`declaration`, a hash) is the one it was asked under."""
         a = self.get(aid)
         if not a:
             return False, "no such approval"

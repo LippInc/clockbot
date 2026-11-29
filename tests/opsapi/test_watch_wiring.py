@@ -127,7 +127,6 @@ class Rig:
         self.path = d / "clockbot.yaml"
         self.path.write_text(text, encoding="utf-8", newline="\n")
         monkeypatch.setenv("CLOCKBOT_PROFILE", str(self.path))
-        monkeypatch.delenv("CLOCKBOT_PROFILE_SHADOW", raising=False)
         monkeypatch.setenv("P2C_AM_TOKEN", AM_SECRET)
         self.drv = (RenderDrv if kind == "render" else WorldDrv)()
         self.drivers = {kind: self.drv}
@@ -533,8 +532,7 @@ def test_only_the_intake_calls_the_file_books_ingest():
         calls = ingest_calls(p.read_text(encoding="utf-8"))
         if calls:
             seen[p.relative_to(REPO).as_posix()] = sorted(calls)
-    assert seen == {"clockbot/alerts/intake.py": ["self.book", "self.book"],
-                    "clockbot/opsapi/app.py": ["alerts"]}, "app.py's only ingest is the legacy book's (dict payloads)"
+    assert seen == {"clockbot/alerts/intake.py": ["self.book", "self.book"]}, "the built-in table's book is gone too"
 
 
 def test_known_bad_a_second_path_to_the_book_is_seen_by_the_scan():
@@ -574,26 +572,21 @@ async def test_known_bad_a_view_without_the_service_fields_is_refused_by_the_che
     fails(assert_service_fields, r.forwarded[0])
 
 
-async def test_v1_alerts_holds_every_key_the_legacy_record_had(rig, tmp_path, monkeypatch):
-    from tests.opsapi.test_p2_core_start import _legacy_app
-    legacy = _legacy_app(tmp_path, monkeypatch)
-    lc = httpx.AsyncClient(transport=httpx.ASGITransport(app=legacy), base_url="http://legacy")
-    body = {"alerts": [{"status": "firing", "fingerprint": "f1", "labels": {"alertname": "Down", "service": "web"},
-                        "annotations": {"summary": "x"}, "startsAt": "2027-01-15T08:00:00Z"}]}
-    got = await lc.post("/v1/alerts/webhook", json=body, headers={"Authorization": "Bearer hook-test-token"})
-    assert got.status_code == 200
-    legacy_record = (await lc.get("/v1/alerts", headers=AGENT)).json()["firing"][0]
+# The keys of the built-in table's alert record (its `/v1/alerts`), taken from it before part 2's legacy lane removed
+# it: the agent still reads every one of them.
+LEGACY_RECORD_KEYS = {"fingerprint", "alertname", "labels", "status", "starts_at", "ends_at", "annotations",
+                      "first_seen", "last_seen", "resolved_seen"}
+
+
+async def test_v1_alerts_holds_every_key_the_legacy_record_had(rig):
     r = rig()
     await kill_web(r)
     record = (await r.alerts())["firing"][0]
-    assert set(legacy_record) <= set(record), f"missing legacy keys: {sorted(set(legacy_record) - set(record))}"
-    assert set(record) - set(legacy_record) == {"source", "id", "severity", "service", "key"}
-    assert set(legacy_record) == {"fingerprint", "alertname", "labels", "status", "starts_at", "ends_at",
-                                  "annotations", "first_seen", "last_seen", "resolved_seen"}, "the legacy snapshot"
-    for k in ("starts_at",):
-        assert isinstance(record[k], str) and record[k].endswith("Z") and isinstance(legacy_record[k], str)
+    assert LEGACY_RECORD_KEYS <= set(record), f"missing legacy keys: {sorted(LEGACY_RECORD_KEYS - set(record))}"
+    assert set(record) - LEGACY_RECORD_KEYS == {"source", "id", "severity", "service", "key"}
+    assert isinstance(record["starts_at"], str) and record["starts_at"].endswith("Z")
     assert isinstance(record["first_seen"], float) and isinstance(record["last_seen"], float)
-    assert record["resolved_seen"] is None and legacy_record["resolved_seen"] is None
+    assert record["resolved_seen"] is None
     assert set((await r.alerts())) == {"firing", "recently_resolved"}
 
 
@@ -642,35 +635,6 @@ async def test_a_log_that_refuses_the_line_leaves_the_book_without_the_alert_and
     with pytest.raises(OSError):
         await r.am_alert(fp="fp-x")
     assert r.book().firing(r.clock.t) == [] and r.agent_calls == []
-
-
-# ======================================================================================================
-# 5. Legacy mode is unchanged and never expires an alert (z16)
-# ======================================================================================================
-async def legacy_stays_firing(tmp_path, monkeypatch, plant=False):
-    from tests.opsapi.test_p2_core_start import _legacy_app
-    clock = Clock(T0)
-    app = _legacy_app(tmp_path, monkeypatch, clock=clock)
-    lc = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://legacy")
-    body = {"alerts": [{"status": "firing", "fingerprint": "f1", "labels": {"alertname": "Down", "service": "web"},
-                        "startsAt": "2027-01-15T08:00:00Z"}]}
-    assert (await lc.post("/v1/alerts/webhook", json=body, headers={"Authorization": "Bearer hook-test-token"})).status_code == 200
-    if plant:
-        app.state.alerts.expire_after_s = 900.0   # the plant: legacy given the file mode's expiry
-    clock.t += 3 * 86400
-    firing = (await lc.get("/v1/alerts", headers=AGENT)).json()["firing"]
-    assert [a["fingerprint"] for a in firing] == ["f1"]
-    return app
-
-
-async def test_legacy_never_expires_an_alert_and_has_no_watcher(tmp_path, monkeypatch):
-    app = await legacy_stays_firing(tmp_path, monkeypatch)
-    assert app.state.watcher is None and app.state.alerts.expire_after_s is None
-
-
-async def test_known_bad_a_legacy_book_that_expires_loses_the_alert(tmp_path, monkeypatch):
-    with pytest.raises(AssertionError):
-        await legacy_stays_firing(tmp_path, monkeypatch, plant=True)
 
 
 # ======================================================================================================
