@@ -43,9 +43,9 @@ class Chaos:
             return httpx.Response(200, json=rec) if rec else httpx.Response(404, json={"error": "run not found"})
         return httpx.Response(404)
 
-    def press(self, run_id=RID, template="bad-deploy", at=T0):
+    def press(self, run_id=RID, template="bad-deploy", at=T0, seed=None):
         self.active = run_id
-        self.records[run_id] = {"run_id": run_id, "template": template, "seed": None, "injected_at": at,
+        self.records[run_id] = {"run_id": run_id, "template": template, "seed": seed, "injected_at": at,
                                 "state": "active", "params": {}}
 
 
@@ -352,7 +352,7 @@ def test_end_to_end_the_graders_own_code_grades_a_false_alarm_on_a_faked_world(t
         if host == "chaos" and path == "/status":
             return httpx.Response(200, json={"active_run": state["active"]})
         if host == "chaos" and path == f"/truth/{RID}":
-            return httpx.Response(200, json={"run_id": RID, "template": "false-alarm", "seed": 7, "injected_at": t0})
+            return httpx.Response(200, json={"run_id": RID, "template": "false-alarm", "seed": None, "injected_at": t0})
         if host == "platform" and path == "/active":
             return httpx.Response(200, json={"color": "blue"})
         if host == "platform" and path == "/flags":
@@ -549,3 +549,43 @@ def test_lateness_is_measured_after_the_truth_read_not_before_it(tmp_path, monke
     (c,) = rig.cards_now()
     assert seen_at_observe == [] and c["word"] == "UNKNOWN", (seen_at_observe, c["word"], c["line"])
     assert "too late" in c["line"] and "9 s after the fault" in c["line"]
+
+
+def _eval_record(rig, **over):
+    v = {**FIXED, "run_id": RID, "template": "bad-deploy", "seed": 11, **over}
+    rig.graded.mkdir(parents=True, exist_ok=True)
+    (rig.graded / f"{RID}.json").write_text(json.dumps(v), encoding="utf-8")
+
+
+def test_while_make_evals_own_record_is_due_the_card_says_running_not_its_own_verdict(tmp_path, monkeypatch):
+    """L6: a break make eval drove (it posts an int seed) is graded by both; once the card is done and make eval's
+    record has not landed, the card says RUNNING, then shows make eval's verdict when it lands."""
+    rig = Rig(tmp_path, monkeypatch)
+    rig.at(T0 - 2).svc.step()
+    rig.svc.probe_step()
+    rig.chaos.press(at=T0, seed=11)
+    rig.at(T0 + 1).svc.step()                 # the card's check ends at once (fake observe)
+    (c,) = rig.at(T0 + 5).cards_now()
+    assert c["word"] == "RUNNING" and "make eval" in c["line"], (c["word"], c["line"])
+    assert not any(w in c["line"] for w in ("PASS", "FAIL", "recovered"))
+    _eval_record(rig, success=False, outcome="FAILED", outcome_reason="unhealthy after close: client_success_ratio")
+    (c,) = rig.at(T0 + 6).cards_now()
+    assert c["word"] == "FAIL" and c["source"] == "make eval"
+
+
+def test_the_wait_for_make_eval_ends_and_the_cards_own_verdict_shows_when_its_record_never_lands(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    rig.at(T0 - 2).svc.step()
+    rig.svc.probe_step()
+    rig.chaos.press(at=T0, seed=11)
+    rig.at(T0 + 1).svc.step()
+    assert rig.at(T0 + 5).cards_now()[0]["word"] == "RUNNING"
+    (c,) = rig.at(T0 + 1 + cs.EVAL_GRACE_S + 1).cards_now()
+    assert c["word"] == "PASS" and c["source"] == "card"   # make eval died or never graded it: the card stands alone
+
+
+def test_a_press_with_no_seed_is_not_held_for_a_make_eval_record(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    press_and_watch(rig)  # the dashboard's Break it posts no body: seed None, no make eval behind it
+    (c,) = rig.at(T0 + 5).cards_now()
+    assert c["word"] == "PASS" and c["source"] == "card"

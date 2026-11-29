@@ -17,7 +17,7 @@ It never resets, breaks or changes anything, and the agent's view is the same wi
 A break is checked only when the card saw it within LATE_S of the fault going in (its own before-picture of the world
 must come before the agent can act) and a clean pre-probe lies within CLEAN_WINDOW_S before the break; a reset or
 another break before the check ends leaves it unknown. When `make eval` graded the same run (eval-results/<run_id>.json),
-the card shows that record. The card's own records go to EVAL_DIR (eval-results/cards/ in compose), never to the folder
+the card shows that record, and shows RUNNING for a break `make eval` drove until that record lands (EVAL_GRACE_S). The card's own records go to EVAL_DIR (eval-results/cards/ in compose), never to the folder
 the scoreboard reads: the service refuses to start if they are the same folder.
 
 Routes, all GET: /health; /card (the newest cards, and whether the next break will be checked); /verdict/<run_id>
@@ -43,6 +43,7 @@ from fastapi.responses import JSONResponse
 from . import run as grader
 from .card import card as card_of
 from .card import running as running_card
+from .card import waiting_for_eval
 from .demo import run_cost
 from .scoreboard import grader_hash
 from .world import World
@@ -57,6 +58,10 @@ LATE_S = 8.0
 # A break's own injection steps take a few seconds, and a pre-probe that runs during them sees the fault going in:
 # the clean reading that counts is the last one inside this window before the break.
 CLEAN_WINDOW_S = 20.0
+# `make eval` writes its record the moment its own observation ends, which is within seconds of the card's. A break it
+# drove (it posts an int seed; the dashboard's Break it posts none) shows RUNNING until the record lands, for at most this
+# long after the card's own check ended, so a dead eval run never leaves a card waiting for ever.
+EVAL_GRACE_S = 60.0
 MAX_CHECKS = 4           # checks at once; one more break is said as not checked, never queued silently
 KEEP = 10                # cards served
 KEEP_DONE = 50           # finished runs kept in memory (all are on disk)
@@ -151,7 +156,8 @@ class CardService:
         for v in found:
             self.runs[v["run_id"]] = {"rec": {"run_id": v["run_id"], "template": v.get("template"), "seed": v.get("seed"),
                                               "injected_at": _injected_at(v)},
-                                      "phase": "done", "verdict": v, "world": None, "interrupted_at": None}
+                                      "phase": "done", "verdict": v, "world": None, "interrupted_at": None,
+                                      "done_at": None}
         self._trim()
 
     def start(self) -> None:
@@ -254,7 +260,7 @@ class CardService:
             w = self.world()
             with self.lock:
                 self.runs[run_id] = {"rec": rec, "phase": "checking", "verdict": None, "world": w,
-                                     "interrupted_at": None}
+                                     "interrupted_at": None, "done_at": None}
             self.spawn(lambda: self._check(run_id))
 
     def _check(self, run_id: str) -> None:
@@ -279,7 +285,7 @@ class CardService:
                 v = {"run_id": run_id, "template": rec.get("template"), "outcome": "HARNESS_ERROR", "success": None,
                      "graded": False, "outcome_reason": "the card service failed while it checked this break"}
             with self.lock:
-                r["verdict"], r["phase"] = v, "done"
+                r["verdict"], r["phase"], r["done_at"] = v, "done", self.clock()
             self._trim()
 
     def _save(self, v: dict) -> bool:
@@ -317,7 +323,8 @@ class CardService:
 
     def _done(self, rec: dict, v: dict) -> None:
         with self.lock:
-            self.runs[rec["run_id"]] = {"rec": rec, "phase": "done", "verdict": v, "world": None, "interrupted_at": None}
+            self.runs[rec["run_id"]] = {"rec": rec, "phase": "done", "verdict": v, "world": None, "interrupted_at": None,
+                                        "done_at": self.clock()}
         self._trim()
 
     def _trim(self) -> None:
@@ -354,7 +361,16 @@ class CardService:
             return None, ""
         return (v, "card") if isinstance(v, dict) and v.get("run_id") == run_id else (None, "")
 
-    def _finished(self, run_id: str, r: dict) -> dict:
+    def _eval_due(self, run_id: str, r: dict, now: float) -> bool:
+        """Did `make eval` drive this break, and is its record still within its grace to land?"""
+        seed, done_at = r["rec"].get("seed"), r.get("done_at")
+        return (isinstance(seed, int) and not isinstance(seed, bool) and done_at is not None
+                and now - done_at < EVAL_GRACE_S and self.graded(run_id) is None)
+
+    def _finished(self, run_id: str, r: dict, now: float) -> dict:
+        if self._eval_due(run_id, r, now):
+            return waiting_for_eval(run_id=run_id, template=r["rec"].get("template"), seed=r["rec"].get("seed"),
+                                    injected_at=r["rec"].get("injected_at"), incident_id=None)
         v, source = self.verdict(run_id)
         v = v or r["verdict"]
         key = (run_id, source)
@@ -401,7 +417,7 @@ class CardService:
         now = self.clock()
         with self.lock:
             runs = sorted(self.runs.items(), key=lambda kv: float(kv[1]["rec"].get("injected_at") or 0), reverse=True)
-        cards = [self._running(rid, r, now) if r["phase"] == "checking" else self._finished(rid, r)
+        cards = [self._running(rid, r, now) if r["phase"] == "checking" else self._finished(rid, r, now)
                  for rid, r in runs[:KEEP]]
         return {"cards": cards, "ready": self.ready(now), "grader_hash": grader_hash(), "now": now,
                 "hold_s": self.truth.get("hold_s"), "time_cap_s": self.truth.get("time_cap_s")}
