@@ -100,6 +100,12 @@ def test_l3_make_private_names_the_file_and_the_mode(tmp_path, capsys):
     assert str(f) in captured.out + captured.err and "0600" in captured.out + captured.err
 
 
+def test_l4_the_readmes_say_to_run_it_as_the_user_who_runs_docker_compose():
+    for name in ("README.md", "deploy/docker/README.md"):
+        text = (REPO / name).read_text(encoding="utf-8").replace(chr(10), " ")
+        assert "as the user who runs `docker compose`" in text, name
+
+
 def test_f8_the_readmes_say_the_env_file_is_0600_on_linux_and_macos():
     for name in ("README.md", "deploy/docker/README.md"):
         text = (REPO / name).read_text(encoding="utf-8").replace(chr(10), " ")
