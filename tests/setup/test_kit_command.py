@@ -471,3 +471,61 @@ def test_another_project_name_says_to_start_the_kit_only_with_the_printed_comman
     assert code == 0 and "start the kit only with the printed command" in out and "clockbot-kit" in out.split("start the kit only")[1][:200]
     code, out = run([tmp_path / "kit"])
     assert code == 0 and "start the kit only with the printed command" not in out
+
+
+# ---- fix run 1: the README section and SAFETY say what the review found missing (MED-3, MED-5, LOW-2, 4, 5, 6, 8, 10) --
+def readme_kit_section() -> str:
+    text = (REPO / "README.md").read_text(encoding="utf-8")
+    start = text.index("### No monitoring yet? Add the kit")
+    end = text.find("\n## ", start)
+    return text[start:end if end != -1 else None]
+
+
+def safety_kit_section() -> str:
+    text = (REPO / "SAFETY.md").read_text(encoding="utf-8")
+    start = text.index("### The optional monitoring kit")
+    return text[start:text.index("\n### ", start + 5)]
+
+
+def test_readme_says_to_carry_the_join_file_into_every_later_install_command():
+    assert ("From now on, add `-f deploy/docker/kit/clockbot-join.yml` to every `docker compose -f deploy/docker/compose.yml ...` "
+            "command, the one `allow` prints included; without it the ops API leaves the kit's network and the kit readings "
+            "read not_checked.") in readme_kit_section()
+
+
+def test_readme_states_what_the_kit_needs_before_the_command(): # LOW-4
+    s = readme_kit_section()
+    assert "the Docker install only" in s and "already be up" in s
+    assert "pip install -r requirements.txt" in s
+    assert "the port your app listens on inside its container" in s and "not the host port" in s
+
+
+def test_readme_does_not_promise_a_default_and_names_docker_desktop_and_a_changed_choice():
+    s = readme_kit_section()
+    assert "by default" not in s                                    # LOW-6: the root disk is read once the lines are added
+    assert "once you add the printed lines" in s
+    assert "On Docker Desktop (macOS, Windows) `/` is the Docker VM's disk, not your laptop's" in s   # LOW-8
+    assert "delete the generated files and run it again to write the new ones" in s                   # LOW-5
+    assert "replace the `builtin` line" in s                                                          # MED-4
+
+
+def test_readme_says_what_node_exporter_can_read():             # MED-5
+    s = readme_kit_section()
+    assert "Clockbot reads only the machine's memory, load and disks from it" in s
+    assert "not your app's insides" not in s
+
+
+def test_safety_says_what_node_exporter_can_read_and_what_bounds_the_ebpf_tier():
+    s = safety_kit_section()
+    assert ("node_exporter mounts the host's whole root read-only and shares the host's process list, so it can read any file "
+            "and any process's command line that any user may read; it exports only metrics, and as user 65534 with no "
+            "capability it cannot open the Docker socket or write.") in s                                  # MED-5
+    assert "the eBPF tier is bounded by the red line above, not by this: it can read the ops API's memory directly" in s  # LOW-10
+
+
+def test_safety_cites_the_tests_that_hold_the_six_capabilities():  # LOW-2
+    s = safety_kit_section()
+    for cite in ("tests/kit/test_verify.py", "tests/kit/test_lookalikes.py"):
+        assert cite in s and (REPO / cite).is_file(), cite
+    assert '"obi capability"' in (REPO / "tests/kit/test_verify.py").read_text(encoding="utf-8")
+    assert "cap_sysadmin_obi" in (REPO / "tests/kit/test_lookalikes.py").read_text(encoding="utf-8")
