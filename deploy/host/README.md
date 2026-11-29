@@ -45,6 +45,10 @@ Every action starts in `watch` (Clockbot looks and pages, changes nothing). `pla
 watches something that only listens on a local port. Only the units a `restart` action targets get a sudo line.
 If the app also runs in Docker Compose, `python3 tools/setup.py init --app <project>` can draft a file from the running
 containers (it needs Docker and Clockbot's Python packages); a host-only app has no use for it.
+To watch the address your customers use, write a `front_door` reading by hand, or let `init --install host --front-door
+https://your.site/` write it (it works with no Docker too): a probe with `follow: true` that follows up to 5 redirects to the
+same host name and is up only on a 2xx, plus the impact line `- {reading: front_door, op: "==", value: 1}`. A service's
+own `health` URL does not follow redirects and is not a customer check.
 
 You do not need to check the file by hand first: step 2 loads it with the real loader, prints every reason and stops
 before it changes anything, and you can run step 2 again as often as you like. To check a file on its own, after a first
