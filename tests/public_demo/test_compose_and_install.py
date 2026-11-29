@@ -314,14 +314,13 @@ def _bash_path(p: Path) -> str:
     return s
 
 
-@needs_bash
-def test_install_sh_key_never_appears_in_any_command_line_and_is_idempotent(tmp_path):
+def _make_install_harness(tmp_path: Path):
     fake_val = "sk-" + "demo-test-never-in-argv-987654321"
     key_file = tmp_path / "anthropic.key"
     key_file.write_text(fake_val + "\n", encoding="utf-8", newline="\n")
 
     fake_bin = tmp_path / "bin"
-    fake_bin.mkdir()
+    fake_bin.mkdir(exist_ok=True)
     argv_log = tmp_path / "argv.log"
 
     def make_stub(name: str, body: str = "") -> None:
@@ -339,6 +338,27 @@ def test_install_sh_key_never_appears_in_any_command_line_and_is_idempotent(tmp_
     make_stub("systemctl", 'exit 0')
     make_stub("chmod", 'exit 0')
     make_stub("python3", f'exec {_bash_path(Path(sys.executable))!r} "$@"')
+    return fake_val, key_file, fake_bin, argv_log
+
+
+def _run_install(install_script: Path, fake_bin: Path, env: dict, *args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        [
+            BASH, "-c",
+            f'export PATH={_bash_path(fake_bin)!r}:"$PATH"; exec bash {_bash_path(install_script)!r} "$@"',
+            "bash", *args,
+        ],
+        env=env,
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+
+@needs_bash
+def test_install_sh_key_never_appears_in_any_command_line_and_is_idempotent(tmp_path):
+    fake_val, key_file, fake_bin, argv_log = _make_install_harness(tmp_path)
 
     dest = tmp_path / "opt" / "clockbot-demo"
     env = {
@@ -349,17 +369,7 @@ def test_install_sh_key_never_appears_in_any_command_line_and_is_idempotent(tmp_
 
     agent_keys = []
     for run_no in (1, 2):
-        r = subprocess.run(
-            [
-                BASH, "-c",
-                f'export PATH={_bash_path(fake_bin)!r}:"$PATH"; exec bash {_bash_path(INSTALL)!r} "$@"',
-                "bash", "demo.example.com", _bash_path(key_file),
-            ],
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=180,
-        )
+        r = _run_install(INSTALL, fake_bin, env, "demo.example.com", _bash_path(key_file))
         assert r.returncode == 0, f"run {run_no} failed:\nSTDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
         assert "https://demo.example.com/" in r.stdout
         assert fake_val not in r.stdout and fake_val not in r.stderr
@@ -380,9 +390,105 @@ def test_install_sh_key_never_appears_in_any_command_line_and_is_idempotent(tmp_
     assert "AGENT_KEY=" in env_text
 
 
+@needs_bash
+def test_l2_install_sh_refuses_bad_dest_and_non_empty_clone_target(tmp_path):
+    _, key_file, fake_bin, _ = _make_install_harness(tmp_path)
+    for bad_dir in ("relative/dir", "/", "/etc", "/usr", "/var", "/opt", "/tmp"):
+        env = {**os.environ, "CLOCKBOT_DEMO_DIR": bad_dir}
+        r = _run_install(INSTALL, fake_bin, env, "demo.example.com", _bash_path(key_file), cwd=tmp_path)
+        assert r.returncode != 0, f"accepted bad CLOCKBOT_DEMO_DIR={bad_dir!r}"
+
+    non_empty = tmp_path / "existing-data"
+    non_empty.mkdir()
+    keep = non_empty / "keep.txt"
+    keep.write_text("do not delete", encoding="utf-8")
+    env = {
+        **os.environ,
+        "CLOCKBOT_DEMO_DIR": _bash_path(non_empty),
+        "CLOCKBOT_REPO_URL": "https://example.invalid/repo.git",
+    }
+    r = _run_install(INSTALL, fake_bin, env, "demo.example.com", _bash_path(key_file))
+    assert r.returncode != 0
+    assert keep.read_text(encoding="utf-8") == "do not delete"
+
+
+def _init_mini_repo(repo_dir: Path) -> None:
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    (repo_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8", newline="\n")
+    (repo_dir / "tools").mkdir()
+    shutil.copy2(REPO / "tools" / "setup.py", repo_dir / "tools" / "setup.py")
+    (repo_dir / "deploy" / "public-demo").mkdir(parents=True)
+    (repo_dir / "deploy" / "public-demo" / "compose.public.yml").write_text("services: {}\n", encoding="utf-8", newline="\n")
+    shutil.copy2(INSTALL, repo_dir / "deploy" / "public-demo" / "install.sh")
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v1"], cwd=repo_dir, check=True, capture_output=True)
+
+
+@needs_bash
+def test_l3_l4_install_sh_copy_refuses_git_ref_skips_untracked_and_clone_updates(tmp_path):
+    _, key_file, fake_bin, _ = _make_install_harness(tmp_path)
+    src_repo = tmp_path / "src_repo"
+    _init_mini_repo(src_repo)
+    (src_repo / "untracked-secret.txt").write_text("secret", encoding="utf-8")
+
+    # L3 copy mode: passing a git-ref must fail explicitly.
+    copy_dest = tmp_path / "copy-dest"
+    env_copy = {**os.environ, "CLOCKBOT_DEMO_DIR": _bash_path(copy_dest)}
+    r_ref = _run_install(
+        src_repo / "deploy" / "public-demo" / "install.sh",
+        fake_bin, env_copy, "demo.example.com", _bash_path(key_file), "main",
+    )
+    assert r_ref.returncode != 0
+
+    # L4 copy mode: copies tracked files, never untracked files.
+    r_copy = _run_install(
+        src_repo / "deploy" / "public-demo" / "install.sh",
+        fake_bin, env_copy, "demo.example.com", _bash_path(key_file),
+    )
+    assert r_copy.returncode == 0, r_copy.stderr
+    assert (copy_dest / "docker-compose.yml").is_file()
+    assert not (copy_dest / "untracked-secret.txt").exists()
+
+    # L3 clone mode: re-run updates to new commits on origin and checks out explicit git-ref.
+    clone_dest = tmp_path / "clone-dest"
+    env_clone = {
+        **os.environ,
+        "CLOCKBOT_DEMO_DIR": _bash_path(clone_dest),
+        "CLOCKBOT_REPO_URL": _bash_path(src_repo),
+    }
+    r1 = _run_install(INSTALL, fake_bin, env_clone, "demo.example.com", _bash_path(key_file))
+    assert r1.returncode == 0, r1.stderr
+
+    (src_repo / "VERSION").write_text("v2\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "VERSION"], cwd=src_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v2"], cwd=src_repo, check=True, capture_output=True)
+    subprocess.run(["git", "tag", "rel-v2"], cwd=src_repo, check=True, capture_output=True)
+
+    r2 = _run_install(INSTALL, fake_bin, env_clone, "demo.example.com", _bash_path(key_file))
+    assert r2.returncode == 0, r2.stderr
+    assert (clone_dest / "VERSION").read_text(encoding="utf-8") == "v2\n"
+
+    (src_repo / "VERSION").write_text("v3\n", encoding="utf-8", newline="\n")
+    subprocess.run(["git", "add", "VERSION"], cwd=src_repo, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "v3"], cwd=src_repo, check=True, capture_output=True)
+
+    r3 = _run_install(INSTALL, fake_bin, env_clone, "demo.example.com", _bash_path(key_file), "rel-v2")
+    assert r3.returncode == 0, r3.stderr
+    assert (clone_dest / "VERSION").read_text(encoding="utf-8") == "v2\n"
+
+
 def test_public_demo_readme_mentions_cost_and_stops():
     text = README.read_text(encoding="utf-8")
     assert "README.md" in text
     assert "150" in text
     assert "$0.004" in text or "$0.003" in text
     assert "compose.public.yml down" in text
+    # L1: $0.60/day is the median rate; $2.00/day code cap is the ceiling.
+    assert "clockbot/agent/model.py:99" in text
+    assert "Worst-case daily cost" not in text
+    assert "median" in text.lower() and "$0.60" in text and "$2.00" in text
+    # L10: IPv4-only hostname guidance for Docker userland proxy IPv6 rate-limit sharing.
+    assert "IPv4-only" in text and "IPv6" in text and "userland proxy" in text

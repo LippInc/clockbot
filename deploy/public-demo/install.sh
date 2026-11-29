@@ -17,6 +17,20 @@ DEMO_HOST="$1"
 KEY_FILE="$2"
 GIT_REF="${3:-}"
 DEST="${CLOCKBOT_DEMO_DIR:-/opt/clockbot-demo}"
+while [ "${#DEST}" -gt 1 ] && [ "${DEST%/}" != "$DEST" ]; do
+    DEST="${DEST%/}"
+done
+case "$DEST" in
+    /*) ;;
+    *) die "CLOCKBOT_DEMO_DIR must be an absolute path, got: $DEST" ;;
+esac
+case "$DEST" in
+    */../*|*/..|../*|*/.|*/./*) die "CLOCKBOT_DEMO_DIR cannot contain . or .. segments: $DEST" ;;
+esac
+case "$DEST" in
+    /|/bin|/bin/*|/boot|/boot/*|/dev|/dev/*|/etc|/etc/*|/home|/lib|/lib/*|/lib32|/lib32/*|/lib64|/lib64/*|/libx32|/libx32/*|/media|/mnt|/opt|/proc|/proc/*|/root|/run|/run/*|/sbin|/sbin/*|/srv|/sys|/sys/*|/tmp|/usr|/usr/bin|/usr/bin/*|/usr/lib|/usr/lib/*|/usr/local|/usr/sbin|/usr/sbin/*|/var|/var/lib|/var/log)
+        die "CLOCKBOT_DEMO_DIR cannot be / or a system directory: $DEST" ;;
+esac
 
 [ -n "$DEMO_HOST" ] || die "DEMO_HOST cannot be empty"
 case "$DEMO_HOST" in
@@ -69,30 +83,42 @@ fi
 # ---- 2. Put the repository at /opt/clockbot-demo ----
 if [ -n "${CLOCKBOT_REPO_URL:-}" ]; then
     if [ ! -d "$DEST/.git" ]; then
+        if [ -e "$DEST" ]; then
+            [ -d "$DEST" ] || die "$DEST exists and is not a directory"
+            if [ -n "$(ls -A "$DEST" 2>/dev/null)" ]; then
+                die "$DEST already exists and is not empty (no .git); move or empty it first"
+            fi
+        fi
         say "cloning repository into $DEST"
-        rm -rf "$DEST"
         git clone "$CLOCKBOT_REPO_URL" "$DEST"
     else
         say "updating repository in $DEST"
         git -C "$DEST" fetch --all --prune
     fi
     if [ -n "$GIT_REF" ]; then
-        git -C "$DEST" checkout --force "$GIT_REF"
+        if git -C "$DEST" show-ref --verify --quiet "refs/remotes/origin/$GIT_REF"; then
+            git -C "$DEST" checkout --force -B "$GIT_REF" "origin/$GIT_REF"
+        else
+            git -C "$DEST" checkout --force "$GIT_REF"
+        fi
+    else
+        cur_branch="$(git -C "$DEST" symbolic-ref --short HEAD 2>/dev/null || true)"
+        if [ -n "$cur_branch" ] && git -C "$DEST" show-ref --verify --quiet "refs/remotes/origin/$cur_branch"; then
+            git -C "$DEST" merge --ff-only "origin/$cur_branch"
+        fi
     fi
 elif [ -f "$REPO_SRC/docker-compose.yml" ] && [ -f "$REPO_SRC/tools/setup.py" ]; then
+    [ -z "$GIT_REF" ] || die "git-ref ($GIT_REF) is not supported in copy mode; set CLOCKBOT_REPO_URL to use a git ref"
     dest_real="$DEST"
     if [ -d "$DEST" ]; then
         dest_real="$(cd "$DEST" && pwd)"
     fi
     if [ "$dest_real" != "$REPO_SRC" ]; then
-        say "copying repository to $DEST"
+        git -C "$REPO_SRC" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+            || die "copy mode requires a git checkout at $REPO_SRC (or set CLOCKBOT_REPO_URL)"
+        say "copying tracked repository files to $DEST"
         mkdir -p "$DEST"
-        (cd "$REPO_SRC" && tar --exclude='.git' --exclude='.venv' --exclude='.pytest_cache' --exclude='__pycache__' --exclude='*.pyc' \
-            --exclude='.env' --exclude='runs' --exclude='eval-results' -cf - .) \
-            | tar --no-same-owner -xf - -C "$DEST"
-    fi
-    if [ -n "$GIT_REF" ] && [ -d "$DEST/.git" ]; then
-        git -C "$DEST" checkout --force "$GIT_REF"
+        git -C "$REPO_SRC" archive --format=tar HEAD | tar --no-same-owner -xf - -C "$DEST"
     fi
 else
     die "not running inside a Clockbot checkout and CLOCKBOT_REPO_URL is unset"
