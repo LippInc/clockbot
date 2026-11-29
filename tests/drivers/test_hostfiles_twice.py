@@ -322,7 +322,7 @@ async def test_the_count_and_the_job_list_the_same_files_for_refused_shapes(tmp_
 
 def test_the_verdict_has_no_gz_refusal_any_more(tmp_path):
     f = tmp_path / "x.log.1"
-    f.write_bytes(b"x")
+    f.write_bytes(b"x" * 100)
     st = os.lstat(f)
     assert hf.verdict(st) is None
     assert hf.verdict(st, tmp_present=True)[0] == "skipped"

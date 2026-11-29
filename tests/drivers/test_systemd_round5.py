@@ -260,7 +260,7 @@ def test_a_rotated_file_with_a_leftover_gz_tmp_is_not_counted_and_check_names_it
     folder = tmp_path / "logs"
     folder.mkdir()
     for n in ("a.log.1", "b.log.2"):
-        (folder / n).write_bytes(b"x" * 40)
+        (folder / n).write_bytes(b"x" * 100)
     (folder / "a.log.1.gz.tmp").write_bytes(b"half")
     assert hf.rotated_files(str(folder)) == ["b.log.2"]
     assert hf.verdict(os.lstat(folder / "a.log.1"), tmp_present=True)[0] == "skipped"

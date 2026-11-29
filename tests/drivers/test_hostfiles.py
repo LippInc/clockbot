@@ -347,12 +347,13 @@ async def test_run_as_root_the_gz_keeps_the_owner_of_the_original(tmp_path):
     assert (st.st_uid, st.st_gid) == (12345, 23456)
 
 
-async def test_an_empty_log_and_a_log_of_exactly_one_chunk(tmp_path):
-    folder = make(tmp_path, "app.log", "a.log.1", "b.log.2", size=0)
+async def test_an_empty_log_is_left_alone_and_a_log_of_exactly_one_chunk_is_compressed(tmp_path):
+    folder = make(tmp_path, "app.log", "a.log.1", "b.log.2", size=0)       # fix run 5: under 64 bytes is skipped (verdict)
     (folder / "b.log.2").write_bytes(b"z" * hf.CHUNK)
+    assert hf.rotated_files(str(folder)) == ["b.log.2"]
     out = [await s.fn(CancelToken()) for s in steps_of(folder)]
-    assert [o["bytes_before"] for o in out] == [0, hf.CHUNK]
-    assert gzip.decompress((folder / "a.log.1.gz").read_bytes()) == b""
+    assert [o["bytes_before"] for o in out] == [hf.CHUNK]
+    assert not (folder / "a.log.1.gz").exists() and (folder / "a.log.1").read_bytes() == b""
     assert gzip.decompress((folder / "b.log.2.gz").read_bytes()) == b"z" * hf.CHUNK
 
 
@@ -391,7 +392,7 @@ async def test_compress_refuses_a_real_symlink_out_of_the_folder(tmp_path):
     secret = tmp_path / "secret.txt"
     secret.write_text("do not touch")
     os.symlink(secret, folder / "app.log.1")
-    (folder / "app.log.2").write_text("fine")
+    (folder / "app.log.2").write_text("fine " * 20)
     out = [await s.fn(CancelToken()) for s in steps_of(folder)]
     assert out[0] == {"file": "app.log.1", "refused": "is a symlink"} and "bytes_after" in out[1]
     assert secret.read_text() == "do not touch" and not (tmp_path / "secret.txt.gz").exists()
@@ -518,7 +519,7 @@ def test_check_as_another_user_a_root_only_folder_is_not_writable():
 
 # ---- rotated_files: the count the compress template reads (z11) -------------------------------------------------------------
 def test_rotated_files_lists_what_matches_the_rotation_pattern_and_nothing_else(tmp_path):
-    folder = make(tmp_path, "app.log", "app.log.1", "app.log.10", "syslog.3", "x.log.12", size=50)
+    folder = make(tmp_path, "app.log", "app.log.1", "app.log.10", "syslog.3", "x.log.12", size=100)
     for n in ("old.log.1.gz", "app.log.1.gz.tmp", "keep.0", "notes.txt"):
         (folder / n).write_text("x")
     (folder / "subdir.1").mkdir()
@@ -528,7 +529,7 @@ def test_rotated_files_lists_what_matches_the_rotation_pattern_and_nothing_else(
 
 
 def test_rotated_files_counts_regular_files_only_unless_asked_for_links(tmp_path):
-    folder = make(tmp_path, "app.log.1", size=50)
+    folder = make(tmp_path, "app.log.1", size=100)
     if hasattr(os, "symlink"):
         try:
             os.symlink(tmp_path / "elsewhere", folder / "app.log.2")
@@ -544,7 +545,7 @@ def test_rotated_files_of_a_missing_folder_is_a_named_error(tmp_path):
 
 
 def test_rotated_files_is_the_helper_the_driver_steps_are_built_from(tmp_path):
-    folder = make(tmp_path, "app.log", "app.log.1", "app.log.2", size=50)
+    folder = make(tmp_path, "app.log", "app.log.1", "app.log.2", size=100)
     assert [s.name for s in steps_of(folder)] == [f"compress:{n}" for n in hf.rotated_files(str(folder))]
     assert steps_of is not hf.compress_steps and hf.compress_steps(str(folder))[0].name == "compress:app.log.1"
 
@@ -575,20 +576,20 @@ async def test_setuid_and_setgid_bits_are_not_copied_onto_the_gz(tmp_path):
 
 # ---- N2-L2: the count is what compress would really touch ---------------------------------------------------------------------------
 def test_known_bad_a_folder_of_only_hard_linked_rotated_files_reads_not_present(tmp_path):
-    folder = make(tmp_path, "app.log", "app.log.3", "app.log.4", size=50)
+    folder = make(tmp_path, "app.log", "app.log.3", "app.log.4", size=100)
     for n in ("app.log.3", "app.log.4"):
         os.link(folder / n, tmp_path / f"other-{n}")
     assert hf.rotated_files(str(folder)) == []
 
 
 def test_a_rotated_file_with_its_gz_already_there_is_counted_because_the_job_acts_on_it(tmp_path):
-    folder = make(tmp_path, "app.log", "app.log.5", "app.log.6", size=50)
+    folder = make(tmp_path, "app.log", "app.log.5", "app.log.6", size=100)
     (folder / "app.log.5.gz").write_bytes(b"x")
     assert hf.rotated_files(str(folder)) == ["app.log.5", "app.log.6"]
 
 
 async def test_the_count_and_the_job_agree_on_a_mixed_folder(tmp_path):
-    folder = make(tmp_path, "app.log", "a.log.1", "b.log.2", "c.log.3", "d.log.4", size=50)
+    folder = make(tmp_path, "app.log", "a.log.1", "b.log.2", "c.log.3", "d.log.4", size=100)
     os.link(folder / "b.log.2", tmp_path / "elsewhere")                    # two names: refused
     (folder / "c.log.3.gz").write_bytes(b"x")                              # an earlier copy exists: a new name is used
     counted = hf.rotated_files(str(folder))
@@ -601,7 +602,7 @@ async def test_the_count_and_the_job_agree_on_a_mixed_folder(tmp_path):
 
 def test_the_verdict_is_one_rule_for_both(tmp_path):
     f = tmp_path / "x.log.1"
-    f.write_bytes(b"x")
+    f.write_bytes(b"x" * 100)
     st = os.lstat(f)
     assert hf.verdict(st) is None
     assert hf.verdict(st, tmp_present=True)[0] == "skipped"
