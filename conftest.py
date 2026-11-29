@@ -6,3 +6,16 @@ exit 0). Importing the plugin here makes such a run stop at collection with an e
 """
 
 import pytest_asyncio  # noqa: F401  (the import is the check)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.fixture(autouse=True)
+def _no_container_view_left_behind():
+    """The container install's mount view is process-wide (`clockbot.readings.mounts`): `launch.build` always sets it
+    in a container install, so a test that starts the launcher must not leave it for the next test."""
+    from clockbot.readings import mounts
+    mounts.activate(None)
+    yield
+    mounts.activate(None)
