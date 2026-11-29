@@ -129,6 +129,20 @@ class AlertBook:
                 expired.append(e["alert"])
         return expired
 
+    def due(self, now: float) -> list[Alert]:
+        """The firing alerts `expire(now)` would flip, without changing anything: the intake writes each one's
+        `alert_expired` line before it has the book expire that key (log first, then keep)."""
+        return [e["alert"] for e in self._by_key.values()
+                if e["status"] == "firing" and now - e["last_firing"] > self._deadline(e)]
+
+    def expire_key(self, key: str) -> Alert | None:
+        """Flip one firing alert to expired; returns it, or None when the book holds no firing record of that key."""
+        e = self._by_key.get(key)
+        if e is None or e["status"] != "firing":
+            return None
+        e["status"] = "expired"
+        return e["alert"]
+
     def clear(self) -> None:
         """Forget every alert (the harness reset does this between epochs)."""
         self._by_key.clear()

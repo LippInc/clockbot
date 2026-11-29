@@ -1150,3 +1150,51 @@ async def test_a_watcher_that_cannot_apply_the_new_file_is_named_in_the_answer_a
     resp = await r.reload(doc(readings=READY))
     assert resp.status_code == 200 and resp.json()["watch_failed"] == "RuntimeError", resp.text
     assert [e["error"] for e in r.log_lines("watch_reload_failed")] == ["RuntimeError"]
+
+
+# ======================================================================================================
+# 12. Fix run 1 (the P5-7 review): the sweep logs first, a reload drops a gone source's alerts, the tracker follows
+#     an expiry-only reload, `late` marks the late resolve only, and a huge number never reaches a 500
+# ======================================================================================================
+async def test_a_log_that_refuses_alert_expired_once_leaves_no_expired_alert_without_its_line_so_a_restart_restores_nothing(rig):
+    """L-3: the sweep writes `alert_expired` before it expires the key, so a refused line is retried by the next
+    sweep; with the book first, the alert was expired for good with no line and a restart brought it back firing."""
+    text = doc(builtin_extra=", resolve_after_s: 120")
+    r1 = rig(text)
+    await kill_web(r1)
+    r1.clock.t += 200                      # nobody re-asserts: due to expire
+    log, real, refused = r1.app.state.log, r1.app.state.log.append, []
+
+    def refuse_once(kind, **fields):
+        if kind == "alert_expired" and not refused:
+            refused.append(kind)
+            raise OSError("the disk is full")
+        return real(kind, **fields)
+    log.append = refuse_once
+    with pytest.raises(OSError):
+        r1.app.state.intake.sweep(r1.clock.t)
+    assert refused and not r1.log_lines("alert_expired")
+    assert r1.app.state.intake.book.status("builtin:builtin/ServiceDown/web") == "firing", "no line: not expired yet"
+    assert [a.name for a in r1.app.state.intake.sweep(r1.clock.t)] == ["ServiceDown"], "the next sweep retries"
+    log.append = real
+    assert len(r1.log_lines("alert_expired")) == 1
+    r2 = rig(text, clock=Clock(r1.clock.t + 5.0))      # a restart on the same data folder
+    assert r2.log_lines("alert_restored") == [], "the alert came back firing after a restart"
+    assert await r2.gate() == "not_met"
+
+
+def test_sweep_writes_each_alert_expired_line_before_it_expires_that_key():
+    ik, book, log, sent = intake_of(resolve_after={"builtin": 60})
+    a, b = mk(fp="a"), mk(fp="b")
+    ik.accept([a, b], 0.0)
+    seen: list[tuple[str, str | None]] = []
+    real = log.append
+
+    def spy(kind, **fields):
+        if kind == "alert_expired":
+            seen.append((fields["key"], book.entry(fields["key"])["status"]))   # the book at the moment of the line
+        return real(kind, **fields)
+    log.append = spy
+    assert [x.key for x in ik.sweep(100.0)] == [a.key, b.key]
+    assert seen == [(a.key, "firing"), (b.key, "firing")]
+    assert book.status(a.key) == "expired" and book.status(b.key) == "expired"

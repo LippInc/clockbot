@@ -89,9 +89,11 @@ class AlertIntake:
 
     def sweep(self, now: float) -> list[Alert]:
         """Expire the firing alerts nobody repeated; each is logged once."""
-        expired = self.book.expire(now)
-        for a in expired:
-            self.log.append("alert_expired", **self._fields(a))
+        expired: list[Alert] = []
+        for a in self.book.due(now):  # the line first, then the book keeps it (as `withdraw` does): a refused
+            self.log.append("alert_expired", **self._fields(a))  # line leaves the key firing for the next sweep
+            if self.book.expire_key(a.key) is not None:
+                expired.append(a)
         return expired
 
     # ---- inside -----------------------------------------------------------------------------
