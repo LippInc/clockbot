@@ -1,71 +1,32 @@
-"""The demo shop's app view for the intake tests that run on the sandbox, and what the legacy fake ops lacks.
+"""The demo shop as the app, for the intake tests that run on the sandbox.
 
-Intake no longer carries any one app's words: it knows an app through its app view. These tests are about intake's own
-behaviour (what a file claims, how a claim is checked, one page per window), run on the sandbox file as the app. The
-words people use for the shop's services ("web shop", "checkout", "the router") are the owner's own other names for
-them, so here they are `aka` on the sandbox services, as a sandbox owner would write them (G14).
+Intake knows an app only through its app view. These tests are about intake's own behaviour (what a file claims, how a
+claim is checked, one page per window), run on the sandbox file as the app: its view is what `profile_view` makes of
+`sandbox/clockbot.yaml`, including the owner's own other names for the shop (`aka`, G14), and its ops API stand-in is
+lane A's `ProfileOps` serving that view.
 """
 from __future__ import annotations
 
-import inspect
-
 from clockbot.agent.appview import AppView
-from clockbot.agent.opsclient import SourceDown
 from clockbot.opsapi.agentview import profile_view
 
 from ..agent.c_rig import sandbox_profile
+from ..agent.fakeops import ProfileOps, ViewClock
 
-SANDBOX_AKA = {
-    # What a shop owner would write in their own setup file (G14: at most 8 per service, 2 to 40 characters).
-    # The injection in sandbox_view() is dropped once sandbox/clockbot.yaml carries this same list.
-    "shop": ["web shop", "online shop", "storefront", "checkout", "shopping cart", "cart", "website", "our store"],
-    "payments": [],   # the id itself ("payments service", "card payments" contain it) is enough
-}
+
+def sandbox_dict() -> dict:
+    return profile_view(sandbox_profile())
 
 
 def sandbox_view() -> AppView:
-    d = profile_view(sandbox_profile())
-    for sid, words in SANDBOX_AKA.items():
-        d["services"][sid]["aka"] = list(words)
-    return AppView(d)
+    return AppView(sandbox_dict())
 
 
-async def legacy_readings(self, names, range_s: int = 0):
-    """`ops.readings([names])` for the legacy fake ops, from the state its tests already set: the two client readings
-    from `metrics`, every `<service>.up` from `probes`. A dead metrics source raises, as the real client would."""
-    out = {}
-    for n in names:
-        value = None
-        if n in ("client.success_ratio", "client.checkout_p95_s"):
-            self._down("metrics")
-            value = (await self.metric(n.replace(".", "_"), None)).get("value")
-        elif n.endswith(".up") and n[:-3] in self.probes:
-            self._down(f"probe:{n[:-3]}")
-            value = 1.0 if self.probes[n[:-3]] else 0.0
-        source = "promql" if n.startswith("client.") else "probe"
-        out[n] = ({"name": n, "value": value, "state": "ok", "source": source, "trust": "TRUSTED", "why": None}
-                  if isinstance(value, (int, float)) else
-                  {"name": n, "value": None, "state": "not_checked", "source": "probe", "trust": "TRUSTED",
-                   "why": "no answer"})
-    return out
-
-
-def shop_ops_class():
-    """The legacy fake ops whose `services()` also says which member the shop's router resolves to."""
-    from ..agent.fakeops import FakeOps
-
-    class _ShopOps(FakeOps):
-        async def services(self):
-            body = await super().services()
-            body["services"].append({"service": "shop", "state": {}, "probe": None, "resolved": f"shop-{self.active}"})
-            return body
-    return _ShopOps
-
-
-def takes_view_third(collect) -> bool:
-    return list(inspect.signature(collect).parameters)[2] == "view"
-
-
-ShopOps = shop_ops_class()
-
-__all__ = ["sandbox_view", "legacy_readings", "takes_view_third", "ShopOps", "SourceDown"]
+def sandbox_ops(clock=None, red: bool = False, cls=ProfileOps) -> ProfileOps:
+    """The ops API stand-in serving the sandbox file: the client readings holding (or `red`: customers hurt), every
+    service up, the shop served by its green member."""
+    ops = cls(sandbox_dict(), clock or ViewClock(), healthy=False)
+    ops.set(**{"client.success_ratio": 0.41 if red else 0.998, "client.checkout_p95_s": 0.2, "shop-green.up": 1,
+               "shop-blue.up": 1, "payments.up": 1, "shop.log_volume_ratio": 0.4, "shop.memory_used_ratio": 0.3})
+    ops.resolved["shop"] = "shop-green"
+    return ops

@@ -12,16 +12,16 @@ from clockbot.agent import report as rep
 from clockbot.agent.audit import AuditLog, read_events, verify
 from clockbot.intake import outbound as ob
 from clockbot.intake import service as svcmod
-from clockbot.runbooks import load_runbooks
 
-from ..agent.fakeops import FakeClock, FakeOps, chk
-
-BOOKS = load_runbooks()
+from clockbot.agent.appview import AppView
+from ..agent.fakeops import ProfileOps, ViewClock as FakeClock
+from ..agent.p7kit import chk
+from .sandbox_view import sandbox_dict, sandbox_ops
 HOSTILE = Path(__file__).parent / "hostile"
 FIXTURES = sorted(p.name for p in HOSTILE.iterdir())
 
 
-class Recording(FakeOps):
+class Recording(ProfileOps):
     """Every call the agent makes to the ops API, with its arguments, for the leak checks."""
 
     async def page(self, incident_id, kind, title, lines, idempotency_key, source="incident"):
@@ -31,12 +31,15 @@ class Recording(FakeOps):
                                       default=str))
         return await super().page(incident_id, kind, title, lines, idempotency_key)
 
-    def __init__(self, clock):
-        super().__init__(clock)
+    def __init__(self, clock, red=False):
+        super().__init__(sandbox_dict(), clock, healthy=False)
+        self.set(**{"client.success_ratio": 0.41 if red else 0.998, "client.checkout_p95_s": 0.2, "shop-green.up": 1,
+                    "shop-blue.up": 1, "payments.up": 1, "shop.log_volume_ratio": 0.4, "shop.memory_used_ratio": 0.3})
+        self.resolved["shop"] = "shop-green"
         self.page_sources: list[str] = []
         self.bodies: list[str] = []
-        for name in ("request_approval", "run_op", "metric", "probe", "check", "anchor", "flags", "services",
-                     "logs", "ledger", "disk", "oplog", "alerts", "state", "approval", "withdraw_approval"):
+        for name in ("request_approval", "run_op", "readings", "probe", "check", "anchor", "profile", "services",
+                     "logs", "disk", "oplog", "alerts", "state", "approval", "withdraw_approval"):
             orig = getattr(self, name)
 
             async def wrapped(*a, _orig=orig, _name=name, **k):
@@ -47,12 +50,8 @@ class Recording(FakeOps):
 
 def world(tmp_path, red=False, **kw):
     clock = FakeClock()
-    ops = Recording(clock)
-    ops.metrics.update({("client_success_ratio", None): 0.41 if red else 0.998, ("client_checkout_p95_s", None): 0.2,
-                        ("error_ratio_5xx", "green"): 0.0, ("payments_up", None): 1.0,
-                        ("payments_p95_s", "green"): 0.05})
-    ops.probes["platform"] = True
-    m = incmod.Manager(ops, BOOKS, tmp_path / "runs", clock=clock, sleep=clock.sleep,
+    ops = Recording(clock, red=red)
+    m = incmod.Manager(ops, AppView(ops.view), tmp_path / "runs", clock=clock, sleep=clock.sleep,
                        limits=incmod.Limits(settle_s=1, verify_max_s=10, hold_s=2))
     intake = tmp_path / "intake"
     intake.mkdir()
@@ -147,7 +146,7 @@ async def test_a_live_incident_takes_the_item_and_no_page_is_added(tmp_path):
 
 async def test_monitoring_down_is_unknown_and_still_pages_once(tmp_path):
     clock, ops, m, s = world(tmp_path)
-    ops.down.add("metrics")
+    ops.down.add("readings")
     [iid] = await drop(s, "checkout-down.eml")
     assert report(s, iid)["outcome"] == "incident_opened" and len(ops.pages) == 1
     assert "monitoring cannot tell" in ops.pages[0]["lines"][0]
@@ -293,12 +292,14 @@ async def test_the_file_name_is_sanitised_and_kept_out_of_pages(tmp_path):
 async def test_the_server_installs_the_guard_and_watches_the_folder(tmp_path, monkeypatch):
     from clockbot.agent import server
     clock = FakeClock()
-    m = incmod.Manager(FakeOps(clock), BOOKS, tmp_path / "runs", clock=clock, sleep=clock.sleep)
+    ops1 = sandbox_ops(clock)
+    m = incmod.Manager(ops1, AppView(ops1.view), tmp_path / "runs", clock=clock, sleep=clock.sleep)
     monkeypatch.setenv("INTAKE_DIR", str(tmp_path / "intake"))
     app = server.create_app(manager=m, agent_key="k")
     assert isinstance(m.ops, ob.GuardedOps) and app.state.intake.watching
     monkeypatch.delenv("INTAKE_DIR")
-    m2 = incmod.Manager(FakeOps(clock), BOOKS, tmp_path / "runs2", clock=clock, sleep=clock.sleep)
+    ops2 = sandbox_ops(clock)
+    m2 = incmod.Manager(ops2, AppView(ops2.view), tmp_path / "runs2", clock=clock, sleep=clock.sleep)
     app2 = server.create_app(manager=m2, agent_key="k")
     assert isinstance(m2.ops, ob.GuardedOps) and not app2.state.intake.watching
 
@@ -330,7 +331,7 @@ async def test_a_real_alert_never_joins_an_intake_incident(tmp_path):
     intake_inc = report(s, iid)["incident_id"]
     assert m.incidents[intake_inc].phase != incmod.ACTIVE  # waiting for a person, never taking alerts
     alert = {"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
-             "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
+             "service": "shop", "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
     [real] = m.on_alerts([alert])
     assert real != intake_inc  # the alert opens its own incident and runs its own fix
     await settle(m)

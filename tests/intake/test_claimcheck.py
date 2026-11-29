@@ -2,15 +2,14 @@
 which readings a service has comes from its app view (tests/intake/sandbox_view.py), not from a table in intake."""
 from clockbot.intake import claimcheck as cc
 
-from ..agent.fakeops import FakeClock
-from .sandbox_view import ShopOps, sandbox_view
+from .sandbox_view import sandbox_ops, sandbox_view
 
 VIEW = sandbox_view()
 
 
 def healthy_ops():
-    ops = ShopOps(FakeClock())
-    ops.metrics.update({("client_success_ratio", None): 0.998, ("client_checkout_p95_s", None): 0.21})
+    ops = sandbox_ops()
+    ops.set(**{"client.success_ratio": 0.998, "client.checkout_p95_s": 0.21})
     return ops
 
 
@@ -25,7 +24,7 @@ async def test_a_healthy_shop_reads_healthy_on_every_trusted_source():
 
 async def test_one_failing_reading_makes_it_red_with_value_and_threshold():
     ops = healthy_ops()
-    ops.metrics[("client_success_ratio", None)] = 0.41
+    ops.set(**{"client.success_ratio": 0.41})
     c = await cc.check_service(ops, "shop", VIEW)
     assert c.verdict == cc.RED
     bad = [r for r in c.readings if r.state == cc.FAIL]
@@ -34,10 +33,10 @@ async def test_one_failing_reading_makes_it_red_with_value_and_threshold():
 
 async def test_no_data_or_a_dead_source_is_unknown_never_healthy():
     ops = healthy_ops()
-    ops.metrics[("client_success_ratio", None)] = None
+    ops.set(**{"client.success_ratio": None})
     assert (await cc.check_service(ops, "shop", VIEW)).verdict == cc.UNKNOWN
     ops = healthy_ops()
-    ops.down.add("metrics")
+    ops.down.add("readings")
     c = await cc.check_service(ops, "shop", VIEW)
     assert c.verdict == cc.UNKNOWN and any(r.error for r in c.readings)
 
@@ -57,7 +56,7 @@ async def test_payments_and_clockbot_have_their_own_readings():
     ops = healthy_ops()
     for svc in ("payments", "clockbot"):
         assert (await cc.check_service(ops, svc, VIEW)).verdict == cc.HEALTHY, svc
-    ops.probes["payments"] = False
+    ops.set(**{"payments.up": 0})
     assert (await cc.check_service(ops, "payments", VIEW)).verdict == cc.RED
 
 

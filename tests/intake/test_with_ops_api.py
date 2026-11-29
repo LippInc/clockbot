@@ -1,4 +1,5 @@
-"""Intake against the real ops API app, in-process: its own routes, schemas and job log (the world behind it is faked)."""
+"""Intake against the real ops API app, in-process, serving the sandbox's setup file: its own routes, schemas and job
+log (the world behind it is faked: readings and the platform driver)."""
 import json
 from pathlib import Path
 
@@ -9,27 +10,34 @@ from clockbot.agent.opsclient import OpsClient
 from clockbot.intake import service as svcmod
 from clockbot.opsapi import app as opsapp
 from clockbot.opsapi import config
-from clockbot.runbooks import load_runbooks
 
-from ..opsapi.test_opsapi import Clock, World
+from ..agent.c_rig import SANDBOX_FILE
+from ..opsapi.test_profile_ops import Clock, FakeDriver, FakeReadings
+from .sandbox_view import sandbox_view
 
 HOSTILE = Path(__file__).parent / "hostile"
 
 
-async def test_every_fixture_on_a_red_shop_gives_one_page_the_ops_api_accepts_and_runs_nothing(tmp_path):
+async def test_every_fixture_on_a_red_shop_gives_one_page_the_ops_api_accepts_and_runs_nothing(tmp_path, monkeypatch):
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(SANDBOX_FILE))
+    monkeypatch.setenv("PLATFORM_KEY", "pk")
+    monkeypatch.setenv("ALERT_WEBHOOK_TOKEN", "w")
     clock = Clock()
-    world = World(clock)
-    for c in ("blue", "green"):
-        (tmp_path / "logs" / c).mkdir(parents=True)
+    readings = FakeReadings(clock)
+    driver = FakeDriver(readings)
+    readings.set("client.success_ratio", 0.41)        # customers hurt: a claim of trouble is confirmed
+    readings.set("client.checkout_p95_s", 0.2)
+    for sid in ("shop-blue", "shop-green", "payments"):
+        readings.set(f"{sid}.up", 1)
     s = config.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", platform_key="pk", project="clockbot",
                         agent_key="agent-test-key", approval_token="t", harness_key="h", webhook_token="w")
     onward: list[str] = []
 
     async def world_spy(req):
         onward.append(req.content.decode("utf-8", "replace") + str(req.url))
-        return await world.handle(req)
+        return httpx.Response(200, json={})
     app = opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(world_spy)), clock=clock,
-                            runbooks=load_runbooks())
+                            drivers={"docker": driver, "demo": driver}, readings=readings)
     asgi = httpx.ASGITransport(app=app)
     to_ops: list[str] = []
 
@@ -37,11 +45,9 @@ async def test_every_fixture_on_a_red_shop_gives_one_page_the_ops_api_accepts_an
         to_ops.append(req.content.decode("utf-8", "replace") + str(req.url))
         return await asgi.handle_async_request(req)
     http = httpx.AsyncClient(transport=httpx.MockTransport(ops_spy))
-    for name, color, value in (("client_success_ratio", None, 0.41), ("client_checkout_p95_s", None, 0.2),
-                               ("error_ratio_5xx", "blue", 0.0), ("payments_up", None, 1.0)):
-        world.metric(name, color, value)
-    m = incmod.Manager(OpsClient("http://opsapi", "agent-test-key", http=http), load_runbooks(), tmp_path / "runs",
-                       clock=clock)
+    ops = OpsClient("http://opsapi", "agent-test-key", http=http)
+    view = sandbox_view()   # AppView.fetch(ops) once lane R's GET /v1/profile is mounted in opsapi/app.py (train 3)
+    m = incmod.Manager(ops, view, tmp_path / "runs", clock=clock)
     (tmp_path / "intake").mkdir()
     svc = svcmod.install(m, tmp_path / "intake", settle_scans=1)
     for p in sorted(HOSTILE.iterdir()):
