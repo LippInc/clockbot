@@ -54,7 +54,6 @@ HTTP_TIMEOUT_S = 15.0
 STARTS_WINDOW_S = 600
 MEMORY_WINDOW_S = 600
 FREE_IDLE_SLEEP_S = 900     # free services sleep after 15 idle minutes (https://render.com/docs/free.md)
-INSTANCE_RECOVERY_S = 60    # instances seen at least 60 s after a failure event clear it in memory
 LIST_PAGE = 100
 LIST_PAGES_MAX = 5
 
@@ -136,7 +135,6 @@ class RenderDriver:
         self._clock = clock if clock is not None else SystemClock()
         self._declared: set[str] = set()              # service ids this driver resolved from the declared file value
         self._ids: dict[str, str] = {}                # declared value -> resolved id
-        self._last_instances_at: dict[str, float] = {}  # sid -> last tick `now` when instances != []
 
     # ---- http ------------------------------------------------------------------------------------
 
@@ -667,8 +665,6 @@ class RenderDriver:
                 instances = await self._instances(sid)
             except DriverError:
                 instances = None
-            if instances:
-                self._last_instances_at[sid] = now
         need_long_events = (
             not suspended
             and is_free
@@ -709,15 +705,8 @@ class RenderDriver:
                 newest_server = self._newest_server_event(events, live_at)
                 if newest_server is not None:
                     if newest_server["type"] in FAILURE_EVENTS:
-                        fail_at = _ts(newest_server.get("timestamp"))
-                        seen_at = self._last_instances_at.get(sid)
-                        cleared = fail_at is not None and seen_at is not None and seen_at - fail_at >= INSTANCE_RECOVERY_S
-                        if cleared:
-                            if now - live_at >= FREE_IDLE_SLEEP_S:
-                                out["asleep"] = 1
-                        else:
-                            out["asleep"] = 0
-                            out["running"] = 0
+                        out["asleep"] = 0
+                        out["running"] = 0
                     elif now - live_at >= FREE_IDLE_SLEEP_S:
                         out["asleep"] = 1
                 elif not events_truncated and now - live_at >= FREE_IDLE_SLEEP_S:
