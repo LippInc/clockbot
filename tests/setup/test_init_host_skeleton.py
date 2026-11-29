@@ -57,7 +57,28 @@ def run_host(tmp_path, containers, *extra, fetch=None):
 def test_host_install_with_no_compose_app_gets_the_skeleton(tmp_path):
     code, text, said, *_ = run_host(tmp_path, [])
     assert code == 0 and text and "filled in by hand" in "\n".join(said)
-    assert "no Compose app" not in "\n".join(said).lower().replace("compose app to read", "")
+    out = "\n".join(said)
+    assert "there is no Docker Compose app on this machine" in out        # the short, plain reason
+    for long_text in ("comes later", "not supported yet", "name the app with --app", "no Compose app found"):
+        assert long_text not in out, long_text                            # the Docker install's refusal is not for a host
+
+
+def test_the_host_reason_for_a_docker_that_cannot_run_is_short_and_plain(tmp_path):
+    said: list = []
+    out = tmp_path / "clockbot.yaml"
+    assert I.main(["--install", "host", "--out", str(out)], run=lambda argv: (1, ""), fetch=T.Fetch(),
+                  read_file=lambda p: None, say=said.append) == 0
+    text = "\n".join(said)
+    assert "`docker ps` could not run (exit 1)" in text
+    assert "is Docker installed" not in text and "comes later" not in text
+
+
+def test_the_docker_installs_refusals_keep_their_full_text(tmp_path):
+    code, text, said, *_ = T.run_init(tmp_path, [])
+    assert code == 2 and "no Compose app found; init for systemd comes later, or name the app with --app" in said[0]
+    said2: list = []
+    r = I.main(["--out", str(tmp_path / "x.yaml")], run=lambda argv: (1, ""), say=said2.append)
+    assert r == 2 and "could not run `docker ps` (exit 1); is Docker installed" in said2[-1]
 
 
 def test_host_install_when_docker_ps_fails_gets_the_skeleton_with_the_reason(tmp_path):
