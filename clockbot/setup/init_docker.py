@@ -91,7 +91,12 @@ class Refusal(Exception):
 
 class NoApp(Refusal):
     """Docker cannot be asked, or it holds no Compose app to read. A Docker install stops here (exit 2); a host install
-    does not need Docker, so it writes a skeleton instead."""
+    does not need Docker, so it writes a skeleton instead. `str(e)` is the Docker install's full refusal; `short` is the
+    plain reason a host install prints (it must never say "init for systemd comes later")."""
+
+    def __init__(self, message: str, short: str):
+        super().__init__(message)
+        self.short = short
 
 
 # ---- the real seams ----------------------------------------------------------------------------------
@@ -319,7 +324,7 @@ def list_containers(run: Run, app: Optional[str] = None) -> list:
     code, out = run(argv + ["--format", "{{json .}}"])
     if code != 0:
         raise NoApp(f"could not run `docker ps` (exit {code}); is Docker installed, running, and "
-                    "is this user allowed to use it?")
+                    "is this user allowed to use it?", f"`docker ps` could not run (exit {code})")
     return _json_lines(out, "`docker ps`")
 
 
@@ -711,7 +716,8 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                       "lists the projects Docker knows; --app takes the name in its first column" + listing)
     if not projects:
         raise NoApp("no Compose app found; init for systemd comes later, or name the app with --app "
-                    "(containers started with plain `docker run` are not supported yet)" + listing)
+                    "(containers started with plain `docker run` are not supported yet)" + listing,
+                    "there is no Docker Compose app on this machine")
     if app is None:
         if len(projects) > 1:
             raise Refusal("several Compose apps are running; name one with --app <name>:\n"
@@ -1173,7 +1179,7 @@ def render_skeleton() -> str:
 
 
 def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "") -> list:
-    L = [f"init did not read a Docker Compose app ({reason}); a host install does not need one.",
+    L = [f"No Compose app was read: {reason}. A host install does not need one.",
          wrote, ]
     if note:
         L.append(note)
@@ -1214,7 +1220,7 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         except NoApp as e:
             if args.install != "host":
                 raise
-            skeleton_reason = str(e)            # a host install needs no Docker: write the skeleton, say why
+            skeleton_reason = e.short            # a host install needs no Docker: write the skeleton, say why
             text = render_skeleton()
     except Refusal as e:
         say(f"init: {e}")
