@@ -1192,7 +1192,11 @@ def test_m6_the_cool_down_follows_a_fault_that_did_not_take(tmp_path):
             "--mode", "RULES", "--max-s", "20", "--cooldown", "300"]
     assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep) == 0
     a, b = record(w, "f1"), record(w, "f2")
-    assert a["void_reason"] == "VOID: fault did not take" and b["t0"] - a["reverted_at"] >= 300
+    # measured from the revert step's own time in the steps log, not only from the record field the runner writes
+    steps = [json.loads(x) for x in (tmp_path / "out" / "runs" / "f1.steps.jsonl").read_text().splitlines()]
+    revert_at = [s["at"] for s in steps if s["step"] == "revert"][0]
+    assert a["void_reason"] == "VOID: fault did not take" and a["reverted_at"] >= revert_at
+    assert b["t0"] - a["reverted_at"] >= 300 and b["t0"] - revert_at >= 300
 
 
 def test_m7_a_transient_recovery_is_not_healthy_before_revert(tmp_path):
@@ -1277,8 +1281,10 @@ def test_m9_observation_waits_for_every_incident_opened_after_the_inject(tmp_pat
 
     def go(t0):
         w.incident("inc-20270115-080030-m9aa", t0 + 30, t0 + 40, ops=(), outcome="NO_ACTION")  # a quick first close
-        w.incident("inc-20270115-080045-m9bb", t0 + 45, t0 + 120, ops=(("restart_vm", "done", True),),
-                   fix=lambda: flag.unlink(missing_ok=True))
+        # the second incident's folder appears only when it opens (the fake's writer makes the folder at once), so A
+        # is seen closed alone first and the hold has to start over when B comes
+        w.at(t0 + 44, lambda: w.incident("inc-20270115-080045-m9bb", t0 + 45, t0 + 120,
+                                         ops=(("restart_vm", "done", True),), fix=lambda: flag.unlink(missing_ok=True)))
     w.on_inject[row["inject"]] = go
     rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
     run(w, rp, op_)
