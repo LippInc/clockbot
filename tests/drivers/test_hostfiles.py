@@ -120,8 +120,8 @@ async def test_a_log_that_changed_during_the_compress_is_refused_and_nothing_is_
         assert log.read_bytes() == b"someone else's log" and "elsewhere" in survivors
     else:
         assert log.exists() and "other-name" in survivors
-    assert "app.log.1.gz" in survivors                                     # its copy is kept, never half-deleted
-    assert gzip.decompress((folder / "app.log.1.gz").read_bytes()).startswith(b"app.log.1")
+    assert "app.log.1.gz" not in survivors                                 # the original still exists, so our copy is removed (fix run 4)
+    assert not [n for n in survivors if n.endswith(".gz") or n.endswith(".tmp")]
 
 
 # ---- L1: a .gz is never overwritten ---------------------------------------------------------------------------
@@ -609,7 +609,7 @@ def test_the_verdict_is_one_rule_for_both(tmp_path):
     assert hf.verdict(os.lstat(f))[0] == "refused" and "st_nlink 2" in hf.verdict(os.lstat(f))[1]
 
 
-async def test_a_changed_log_result_says_the_original_is_kept_and_so_is_the_copy(tmp_path, monkeypatch):
+async def test_a_changed_log_result_says_the_original_is_kept_and_our_copy_is_removed(tmp_path, monkeypatch):
     folder = make(tmp_path, "app.log", "app.log.1")
     real = hf._fsync_dir
 
@@ -619,4 +619,5 @@ async def test_a_changed_log_result_says_the_original_is_kept_and_so_is_the_copy
 
     monkeypatch.setattr(hf, "_fsync_dir", rotate)
     out = await run_one(folder)
-    assert out["refused"] == CHANGED and "kept" in out["copy_kept"] and "original" in out["copy_kept"]
+    assert out["refused"] == CHANGED and "copy_kept" not in out              # the original is kept (as app.log.2); our copy is removed
+    assert (folder / "app.log.2").exists() and not (folder / "app.log.1.gz").exists()

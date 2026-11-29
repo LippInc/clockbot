@@ -121,17 +121,16 @@ async def test_the_disk_reading_lists_a_kept_log_with_its_size_and_never_as_rota
 
 @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="the legacy compress calls the driver: Linux only")
 async def test_bytes_freed_does_not_count_a_kept_copy_as_freed(tmp_path, monkeypatch):
-    from tests.ct_helpers import rollover
     d = folder_of(tmp_path, ["app.log", "app.log.1", "app.log.2"])
     real_rename, hit = os.rename, []
 
-    def rotate_then_rename(src, dst, *a, **k):          # the app rotates while app.log.1 is being taken away
+    def delete_then_rename(src, dst, *a, **k):          # the app prunes (deletes) app.log.1 while it is being taken away
         if src == "app.log.1" and not hit:
             hit.append(1)
-            rollover(d)
+            os.unlink(d / "app.log.1")
         return real_rename(src, dst, *a, **k)
 
-    monkeypatch.setattr(os, "rename", rotate_then_rename)
+    monkeypatch.setattr(os, "rename", delete_then_rename)
     steps = jobs.compress_steps(None, {"folder": str(d), "files": ["app.log.1", "app.log.2"]})
     res = await steps[0].fn(CancelToken())
     monkeypatch.setattr(os, "rename", real_rename)
