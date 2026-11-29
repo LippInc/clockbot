@@ -1578,7 +1578,8 @@ async def test_asleep_zero_when_free_instances_empty_and_failure_event_in_window
         assert st["asleep"] == 0
 
 
-async def test_asleep_one_when_failure_event_is_outside_the_ten_minute_window():
+async def test_asleep_one_when_failure_before_the_live_deploy_is_ignored():
+    """A failure event before the live deploy's finishedAt (11:50) is ignored; empty instances read asleep: 1."""
     fake = FakeRender()
     fake.instances = []
     _quiet_events(fake)
