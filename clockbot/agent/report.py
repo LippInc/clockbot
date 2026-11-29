@@ -308,6 +308,34 @@ def _impact_finding(imp: dict) -> tuple[str | None, str | None]:
     return None, "impact: " + ("; ".join(imp.get("errors") or []) or "its readings gave no data")
 
 
+ALREADY_NAMES = ("already_in_place", "flag_differs")  # the checks that say "the switch is already back"
+
+
+def _only_already(checks) -> bool:
+    unmet = [c for c in checks or [] if isinstance(c, dict) and c.get("state") != "met"]
+    return all(c.get("name") in ALREADY_NAMES for c in unmet)
+
+
+def _undone_by_others(events: list[dict]) -> set[str]:
+    """Undo ops somebody else already did: after the first fix ran, a decision outcome that fails only on its
+    already-in-place check, or an op_result that is a 409 failing only on it. Nobody's switch is "still on" then."""
+    out: set[str] = set()
+    ran = False
+    for ev in events:
+        d = ev.get("data") or {}
+        if ev["type"] == "op_result":
+            if d.get("status") == "done":
+                ran = True
+            elif ran and d.get("http") == 409 and d.get("op") and _only_already(d.get("checks")):
+                out.add(d["op"])
+        elif ev["type"] == "decision" and ran:
+            for o in d.get("outcomes") or []:
+                bad = [c for c in o.get("checks") or [] if c.get("state") != "met"]
+                if o.get("state") == "not_met" and bad and o.get("op") and _only_already(bad):
+                    out.add(o["op"])
+    return out
+
+
 def _recovered_words(view, alerts: list[dict], impact_ok: bool) -> str:
     if impact_ok:
         return "every impact line holds again"
@@ -488,7 +516,7 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     impact_ok = bool(view is not None and getattr(view, "impact_lines", None) and impacts)
     undo_of = {x: u for x, u in (view.holding_pairs() if view is not None else [])}
     degrading = [a for a in done if _action(view, a["op"]).get("degrades")]
-    undone = {a["op"] for a in done}
+    undone = {a["op"] for a in done} | _undone_by_others(events)
     still_on = [a for a in degrading if _action(view, a["op"]).get("undo") not in undone]
     off_again = [a for a in degrading if _action(view, a["op"]).get("undo") in undone]
     held = [a for a in done if a["op"] in undo_of]
