@@ -12,8 +12,10 @@ Platform kinds (the list is `clockbot.profile.verbs.PLATFORM_KINDS`):
             CLOCKBOT_K8S_CA_FILE). Both must be given: the container is not a pod, so there is no in-cluster default.
   vercel    VercelDriver on VERCEL_TOKEN (optional VERCEL_TEAM_ID).
   external  no driver: the service is watched through its `health` URL only.
-  systemd, process   run on the host (systemctl and sudo, or a TCP port on the host's loopback); a container has
-            neither, so no env var makes them buildable here.
+  systemd   SystemdDriver (systemctl, and sudo for a restart), process   ProcessDriver (a TCP port on the host's loopback).
+            Both run on the host, so they are built only when CLOCKBOT_HOST_DRIVERS=1 (deploy/host/'s ops API unit sets
+            it); in a container (no flag) they are refused as before: a container has neither systemctl nor the host's
+            loopback.
   render, railway, netlify, cloudflare, fly, heroku   no driver exists in Clockbot yet.
 
 A kind that has an action needing its driver (restart, rollback, scale, compress_logs) and cannot be built stops the
@@ -36,8 +38,10 @@ from clockbot.profile import Profile, ProfileError, Reason, load
 from clockbot.readings import ReadingsSource
 
 PORT = 7000
+HOST_FLAG = "CLOCKBOT_HOST_DRIVERS"
 HOST_ONLY = ("{kind} services run on the host (systemctl and sudo, or a port on the host's loopback); this ops API "
-             "runs in a container with neither, so no environment variable makes it buildable here")
+             "is not told it runs on the host, so it cannot build that driver here: a container has neither, and an "
+             "ops API on the host is started by deploy/host/install.sh, which sets CLOCKBOT_HOST_DRIVERS=1")
 NO_DRIVER = "Clockbot has no driver for the {kind} platform yet"
 
 
@@ -69,7 +73,26 @@ def _vercel(env, http, clock):
     return VercelDriver(token=token, team_id=env.get("VERCEL_TEAM_ID", "").strip() or None, http=http, clock=clock), ""
 
 
-BUILDERS: dict[str, Callable[..., tuple[Any, str]]] = {"docker": _docker, "k8s": _k8s, "vercel": _vercel}
+def _on_host(env) -> bool:
+    return str(env.get(HOST_FLAG, "")).strip() == "1"
+
+
+def _systemd(env, http, clock):
+    if not _on_host(env):
+        return None, HOST_ONLY.format(kind="systemd")
+    from clockbot.drivers.systemd import SystemdDriver
+    return SystemdDriver(http=http, clock=clock), ""
+
+
+def _process(env, http, clock):
+    if not _on_host(env):
+        return None, HOST_ONLY.format(kind="process")
+    from clockbot.drivers.process import ProcessDriver
+    return ProcessDriver(clock=clock), ""
+
+
+BUILDERS: dict[str, Callable[..., tuple[Any, str]]] = {"docker": _docker, "k8s": _k8s, "vercel": _vercel,
+                                                       "systemd": _systemd, "process": _process}
 
 
 def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = None,
@@ -109,7 +132,7 @@ def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: htt
                 out[kind] = driver
                 continue
         else:
-            why = HOST_ONLY.format(kind=kind) if kind in ("systemd", "process") else NO_DRIVER.format(kind=kind)
+            why = NO_DRIVER.format(kind=kind)
         if kind in needed:
             acts = ", ".join(needed[kind])
             reasons.append(Reason("actions." + needed[kind][0], None,

@@ -1,0 +1,34 @@
+[Unit]
+Description=Clockbot ops API (holds the keys; the only Clockbot process that may restart a unit)
+After=network.target
+Wants=clockbot-agent.service
+
+[Service]
+Type=simple
+User=clockbot-ops
+Group=clockbot-ops
+EnvironmentFile=/etc/clockbot/ports.env
+EnvironmentFile=/etc/clockbot/ops.env
+Environment=CLOCKBOT_PROFILE=/etc/clockbot/clockbot.yaml
+# builds the systemd and process drivers, which a container cannot (clockbot/opsapi/launch.py)
+Environment=CLOCKBOT_HOST_DRIVERS=1
+Environment=DATA_DIR=/var/lib/clockbot-ops
+Environment=RUNBOOK_DIR=/opt/clockbot/app/runbooks
+Environment=PYTHONPATH=/opt/clockbot/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/clockbot/venv/bin/python /opt/clockbot/bin/serve.py ops
+StateDirectory=clockbot-ops
+Restart=on-failure
+RestartSec=3
+# NoNewPrivileges=yes is NOT set here, on purpose. A restart goes through `sudo -n /usr/bin/systemctl restart <unit>`,
+# and sudo is a setuid program: NoNewPrivileges makes the kernel ignore the setuid bit, so every restart would fail.
+# The sudoers file (one literal line per declared unit, checked at install) is what limits this user instead.
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+# compress_logs writes into a folder the setup file names: allow it with a drop-in, for example
+#   systemctl edit clockbot-opsapi   ->   [Service]  ReadWritePaths=/var/log/myapp
+
+[Install]
+WantedBy=multi-user.target

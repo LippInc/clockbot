@@ -1,0 +1,38 @@
+[Unit]
+Description=Clockbot agent (decides; holds no approval token, no platform key and no setup file)
+After=network.target clockbot-firewall.service clockbot-opsapi.service clockbot-egress.service
+# No rule, no agent. The rule (firewall.nft) is what keeps this user off every port but two.
+Requires=clockbot-firewall.service
+Wants=clockbot-opsapi.service clockbot-egress.service
+
+[Service]
+Type=simple
+User=clockbot-agent
+Group=clockbot-agent
+EnvironmentFile=/etc/clockbot/ports.env
+EnvironmentFile=/etc/clockbot/agent.env
+Environment=RUNS_DIR=/var/lib/clockbot-agent/runs
+Environment=RUNBOOK_DIR=/opt/clockbot/app/runbooks
+Environment=NO_PROXY=127.0.0.1,localhost
+Environment=PYTHONPATH=/opt/clockbot/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/clockbot/venv/bin/python /opt/clockbot/bin/serve.py agent
+StateDirectory=clockbot-agent clockbot-agent/runs
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+# A second wall beside firewall.nft: no address but loopback (the internet is out even if the rule were missing).
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+
+[Install]
+WantedBy=multi-user.target

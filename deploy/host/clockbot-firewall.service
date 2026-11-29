@@ -1,0 +1,15 @@
+[Unit]
+Description=Clockbot firewall: the agent user may connect to the ops API and the egress proxy only
+Documentation=file:///opt/clockbot/app/deploy/host/README.md
+# The agent unit Requires= this one: if the rule cannot be loaded, the agent does not start.
+Before=clockbot-agent.service
+
+[Service]
+# The one unit that runs as root: loading an nftables rule needs it. It runs two fixed commands and holds no secret.
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/clockbot/firewall.nft
+ExecStop=/usr/sbin/nft delete table inet clockbot
+
+[Install]
+WantedBy=multi-user.target

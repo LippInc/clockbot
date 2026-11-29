@@ -1,0 +1,29 @@
+[Unit]
+Description=Clockbot egress proxy (the agent's one way out: CONNECT to api.anthropic.com:443 and nothing else)
+After=network.target
+
+[Service]
+Type=simple
+User=clockbot-egress
+Group=clockbot-egress
+EnvironmentFile=/etc/clockbot/ports.env
+# the exact host:port list the proxy forwards to; a drop-in may change it (comma-separated)
+Environment=EGRESS_ALLOW=api.anthropic.com:443
+Environment=PYTHONPATH=/opt/clockbot/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/clockbot/venv/bin/python /opt/clockbot/bin/serve.py egress
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target
