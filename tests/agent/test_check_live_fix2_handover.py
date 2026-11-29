@@ -99,7 +99,9 @@ def test_d2_1_a_hand_over_with_no_cause_label_but_a_finding_shows_the_top_findin
 def test_d2_1_known_bad_with_no_finding_at_all_the_cause_stays_unknown_and_nothing_is_invented():
     from .test_report import VIEW, base
     r = rep.build("inc-x", base(outcome="HANDOVER"), view=VIEW)
-    assert r.top_finding == "" and "Cause: unknown on unknown" in r.markdown()
+    # train10: cascade-page words an unknown cause "not settled" in the markdown (report.json's cause dict unchanged)
+    assert r.top_finding == "" and "Cause: not settled" in r.markdown().splitlines()
+    assert r.cause == {"fault_class": "unknown", "target": "unknown"} and "top finding" not in r.markdown()
 
 
 def test_d2_1_the_strongest_finding_is_the_top_one_and_a_long_one_is_cut_at_a_word():

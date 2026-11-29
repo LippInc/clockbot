@@ -319,7 +319,7 @@ def test_item4_held_cause_renders_suffix_and_keeps_two_key_cause_in_report_json(
     assert set(data["cause"]) == {"fault_class", "target"}
 
 
-def test_item4_known_bad_fix_ran_or_unknown_has_no_held_suffix():
+def test_item4_known_bad_fix_ran_or_unknown_has_no_held_suffix(tmp_path):
     view = _cause_view()
     # Fix ran and did not verify -> existing suffix stays, no held suffix
     unverified_evs = [
@@ -337,7 +337,8 @@ def test_item4_known_bad_fix_ran_or_unknown_has_no_held_suffix():
     assert "Cause: service_down on web-worker (the fix did not verify)" in r_unv.markdown().splitlines()
     assert "held back, not fixed" not in r_unv.markdown()
 
-    # Gated set_switch with no dependency reading in levels -> UNKNOWN, no held suffix
+    # Gated set_switch with no dependency reading in levels -> UNKNOWN, markdown reads "Cause: not settled",
+    # and report.json keeps {"fault_class": "unknown", "target": "unknown"}
     unknown_evs = [
         {"seq": 0, "ts": 1_800_000_000.0, "type": "incident_opened",
          "data": {"alerts": [{"alertname": "A", "service": "web"}]}},
@@ -351,8 +352,25 @@ def test_item4_known_bad_fix_ran_or_unknown_has_no_held_suffix():
     r_unk = rep.build("inc-k", unknown_evs, view=view)
     assert r_unk.cause == {"fault_class": "unknown", "target": "unknown"}
     assert r_unk.cause_held is False
-    assert "Cause: unknown on unknown" in r_unk.markdown().splitlines()
+    rep.write(r_unk, tmp_path / "inc-k")
+    md_lines = (tmp_path / "inc-k" / "report.md").read_text(encoding="utf-8").splitlines()
+    assert "Cause: not settled" in md_lines
+    assert "unknown on unknown" not in r_unk.markdown()
     assert "held back, not fixed" not in r_unk.markdown()
+    data = json.loads((tmp_path / "inc-k" / "report.json").read_text(encoding="utf-8"))
+    assert data["cause"] == {"fault_class": "unknown", "target": "unknown"}
+    assert set(data["cause"]) == {"fault_class", "target"}
+
+    # Unverified fix whose cause is unknown keeps "(the fix did not verify)" suffix
+    r_unk_unv = rep.build("inc-ku", unknown_evs[:2] + [
+        {"seq": 2, "ts": 1_800_000_002.0, "type": "op_result",
+         "data": {"op": "unknown_op", "params": {}, "status": "done", "words": "unknown op"}},
+        {"seq": 3, "ts": 1_800_000_003.0, "type": "verify_result",
+         "data": {"status": "NOT_RECOVERED", "reason": "still down", "last": {"reads": []}}},
+        {"seq": 4, "ts": 1_800_000_004.0, "type": "outcome", "data": {"outcome": "HANDOVER", "reason": "not recovered"}},
+    ], view=view)
+    assert r_unk_unv.cause == {"fault_class": "unknown", "target": "unknown"}
+    assert "Cause: not settled (the fix did not verify)" in r_unk_unv.markdown().splitlines()
 
 
 

@@ -156,6 +156,20 @@ class AppView:
     def depends_on(self, service: str | None) -> list[str]:
         return list((self.services.get(service or "") or {}).get("depends_on") or [])
 
+    def all_depends_on(self, service: str | None) -> set[str]:
+        """All services `service` depends on directly or through a chain of declared `depends_on`."""
+        if not service:
+            return set()
+        deps: set[str] = set()
+        stack = list(self.depends_on(service))
+        while stack:
+            cur = stack.pop()
+            if cur == service or cur in deps:
+                continue
+            deps.add(cur)
+            stack.extend(self.depends_on(cur))
+        return deps
+
     def parents(self, member: str) -> list[str]:
         """The services that name `member` as one of their members."""
         return [sid for sid, s in self.services.items() if member in (s.get("members") or [])]

@@ -276,7 +276,7 @@ class Report:
         fault, target = self.cause.get("fault_class", "unknown"), self.cause.get("target", "unknown")
         if fault == "unknown" and target == "unknown" and self.top_finding:
             return f"not proven; the top finding: {self.top_finding}"
-        text = f"{fault} on {target}"
+        text = "not settled" if (fault, target) == ("unknown", "unknown") else f"{fault} on {target}"
         if self.cause_unproven:
             return f"{text} (not proven: {self.cause_unproven})"
         return (text + (" (the fix did not verify)" if self.fix_unverified else "")

@@ -464,6 +464,34 @@ def _depends(label) -> list:
     return names
 
 
+def filter_depends_on(raw_deps: dict, has_health) -> dict:
+    """Keep only drafted targets that have a health URL, deduplicated, and never propose a cycle."""
+    drafted = set(raw_deps)
+    healthy = set(has_health)
+    out: dict = {sid: [] for sid in raw_deps}
+
+    def reaches(src: str, goal: str) -> bool:
+        seen, stack = set(), [src]
+        while stack:
+            cur = stack.pop()
+            if cur == goal:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(out.get(cur, ()))
+        return False
+
+    for sid, deps in raw_deps.items():
+        for d in deps:
+            if d == sid or d not in drafted or d not in healthy or d in out[sid]:
+                continue
+            if reaches(d, sid):
+                continue
+            out[sid].append(d)
+    return out
+
+
 def _ports_of(ins: dict):
     exposed, published = set(), []
     for key in (_get(ins, "Config", "ExposedPorts") or {}):
@@ -1292,7 +1320,10 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                      + ", ".join(not_asked))
     for s in services.values():
         s.dropped_deps = [services[d].fid for d in s.depends_on if not services[d].health_url]
-        s.depends_on = [d for d in s.depends_on if services[d].health_url]
+    healthy = {s.name for s in services.values() if s.health_url}
+    acyclic = filter_depends_on({name: s.depends_on for name, s in services.items()}, healthy)
+    for name, s in services.items():
+        s.depends_on = acyclic[name]
     for s in services.values():
         for line in s.path_notes:
             notes.append(f"service {s.name}: {line}")
