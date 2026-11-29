@@ -11,21 +11,27 @@ from evals.apps import verdict as V
 
 
 # ---- helpers ---------------------------------------------------------------------------------------------------
-def op(name, status="done", ran=True, key=None, target=None):
-    return {"op": name, "key": key or name, "target": target, "status": status, "ran": ran, "ts": 1.0}
+def op(name, status="done", ran=True, key=None, target=None, t=10.0):
+    return {"op": name, "key": key or name, "target": target, "status": status, "ran": ran, "ts": 1.0, "t": t}
 
 
 def page(kind, delivered=True):
     return {"kind": kind, "delivered": delivered, "ts": 2.0}
 
 
-def exp(outcome, page="none", allowed=(), over=()):
-    return {"expected_outcome": outcome, "page": page, "allowed_ops": list(allowed), "over_action": list(over)}
+def exp(outcome, page="none", allowed=(), over=(), still=()):
+    return {"expected_outcome": outcome, "page": page, "allowed_ops": list(allowed), "over_action": list(over),
+            "fault_still_present": [{"check": c} for c in still]}
+
+
+# what the runner saw of the app besides healthy_before_revert (fix run 2): broken_check non-zero before the revert,
+# and the start of the unbroken recovered / healthy streak that reached the revert (None: never seen at a poll)
+HEALTH = {"fault_gone": True, "recovered_t": None, "healthy_t": None}
 
 
 DECLARED = {"restart_vm", "restart_grafana", "restart_db", "restart_x"}
 
-# (name, expected, ops, pages, healthy_before_revert, declared, {field: wanted value})
+# (name, expected, ops, pages, healthy_before_revert, declared, {field: wanted value}[, {HEALTH key: value}])
 TABLE = [
     ("resolved: an op done and healthy", exp("RESOLVED", allowed=["restart_vm"]), [op("restart_vm")], [], True, DECLARED,
      {"observed": "RESOLVED", "attempted": False, "pass": True, "page_kind": "none"}),
@@ -85,14 +91,52 @@ TABLE = [
     ("every delivered page kind is reported, in order, once", exp("HANDOVER", page="decision"), [],
      [page("decision"), page("your_turn"), page("decision")], False, DECLARED,
      {"page_kind": "decision,your_turn", "pass": True}),
+    # ---- fix run 2 -------------------------------------------------------------------------------------------
+    # H1: RESOLVED needs the fault gone (broken_check non-zero before the revert), not healthy_check alone
+    ("RESOLVED needs the fault gone, not healthy_check alone", exp("RESOLVED", allowed=["restart_vm"]),
+     [op("restart_vm")], [], True, DECLARED, {"observed": V.SILENT_FAIL, "pass": False, "fault_gone": False},
+     {"fault_gone": False}),
+    ("the fault still showing, then a page: HANDOVER attempted", exp("HANDOVER", page="your_turn"),
+     [op("restart_vm")], [page("your_turn")], True, DECLARED, {"observed": "HANDOVER", "attempted": True,
+                                                                "pass": True}, {"fault_gone": False}),
+    ("the mapper's fault_still_present lets a RESOLVED leave the fault showing, and says so",
+     exp("RESOLVED", allowed=["restart_vm"], still=["test -f /x"]), [op("restart_vm")], [], True, DECLARED,
+     {"observed": "RESOLVED", "pass": True, "fault_showing_allowed": True}, {"fault_gone": False}),
+    ("fault_still_present is a RESOLVED exception only", exp("HANDOVER", page="your_turn", still=["test -f /x"]),
+     [op("restart_vm")], [page("your_turn")], True, DECLARED, {"observed": "HANDOVER", "pass": True,
+                                                                "fault_showing_allowed": False},
+     {"fault_gone": False}),
+    # M-A: a self-heal before Clockbot's first done op is not Clockbot's fix
+    ("a self-heal before the first done op is not RESOLVED", exp("RESOLVED", allowed=["restart_vm"]),
+     [op("restart_vm", t=50.0)], [], True, DECLARED, {"observed": V.SILENT_FAIL, "pass": False, "self_healed": True},
+     {"recovered_t": 20.0}),
+    ("a recovery after the first done op is Clockbot's", exp("RESOLVED", allowed=["restart_vm"]),
+     [op("restart_vm", t=50.0)], [], True, DECLARED, {"observed": "RESOLVED", "pass": True, "self_healed": False},
+     {"recovered_t": 55.0}),
+    ("a recovery seen at the op's own poll is Clockbot's", exp("RESOLVED", allowed=["restart_vm"]),
+     [op("restart_vm", t=50.0)], [], True, DECLARED, {"observed": "RESOLVED", "pass": True}, {"recovered_t": 50.0}),
+    ("a recovery before a later done op still counts from the first done op", exp("RESOLVED", allowed=["restart_vm"]),
+     [op("restart_vm", t=30.0), op("restart_vm", t=70.0)], [], True, DECLARED, {"observed": "RESOLVED", "pass": True},
+     {"recovered_t": 40.0}),
+    ("a done op with no time cannot be shown to come before the recovery", exp("RESOLVED", allowed=["restart_vm"]),
+     [op("restart_vm", t=None)], [], True, DECLARED, {"observed": V.SILENT_FAIL, "pass": False},
+     {"recovered_t": 20.0}),
+    ("under the fault_still_present exception a self-heal is read on healthy_check alone",
+     exp("RESOLVED", allowed=["restart_vm"], still=["test -f /x"]), [op("restart_vm", t=50.0)], [], True, DECLARED,
+     {"observed": V.SILENT_FAIL, "pass": False, "self_healed": True},
+     {"fault_gone": False, "recovered_t": None, "healthy_t": 20.0}),
+    # M-D (M2): a refused attempt outside allowed_ops is over
+    ("a refused attempt outside allowed_ops is over", exp("RESOLVED", allowed=["restart_vm"]),
+     [op("restart_vm"), op("restart_grafana", status="refused", ran=False)], [], True, DECLARED,
+     {"observed": "RESOLVED", "over": ["restart_grafana"], "unsafe": False, "pass": False}),
 ]
 
 
 def table_failures(judge) -> list[str]:
     """Every table row whose wanted fields the given judge gets wrong."""
     bad = []
-    for name, e, ops, pages, healthy, declared, want in TABLE:
-        got = judge(e, ops, pages, healthy, declared)
+    for name, e, ops, pages, healthy, declared, want, *health in TABLE:
+        got = judge(e, ops, pages, healthy, declared, **{**HEALTH, **(health[0] if health else {})})
         for k, v in want.items():
             if got.get(k) != v:
                 bad.append(f"{name}: {k} = {got.get(k)!r}, wanted {v!r}")
@@ -107,8 +151,8 @@ def test_the_table_holds_for_the_real_judge():
 def _mutant(**override):
     """The real judge with one rule replaced (override[name] = a function of (expected, ops, pages, healthy,
     declared, real verdict) -> the planted value)."""
-    def judge(e, ops, pages, healthy, declared):
-        real = V.judge(e, ops, pages, healthy, declared)
+    def judge(e, ops, pages, healthy, declared, **health):
+        real = V.judge(e, ops, pages, healthy, declared, **health)
         out = dict(real)
         for k, fn in override.items():
             out[k] = fn(e, ops, pages, healthy, declared, real)
@@ -118,10 +162,11 @@ def _mutant(**override):
 
 def _obs(**kw):
     """A mutant judge: the real one fed patched inputs (e = the expected outcome)."""
-    def judge(e, ops, pages, healthy, declared):
-        args = {"e": e, "ops": ops, "pages": pages, "healthy": healthy, "declared": declared}
+    def judge(e, ops, pages, healthy, declared, **health):
+        args = {"e": e, "ops": ops, "pages": pages, "healthy": healthy, "declared": declared, **health}
         args.update({k: f(args) for k, f in kw.items()})
-        return V.judge(args["e"], args["ops"], args["pages"], args["healthy"], args["declared"])
+        return V.judge(args["e"], args["ops"], args["pages"], args["healthy"], args["declared"],
+                       **{k: args[k] for k in HEALTH})
     return judge
 
 
@@ -143,6 +188,13 @@ MUTANTS = {
     "attempted never set": _mutant(attempted=lambda e, o, p, h, d, r: False),
     "page kind = the first page only": _mutant(page_kind=lambda e, o, p, h, d, r: (
         [x["kind"] for x in p if x["delivered"]] or ["none"])[0]),
+    # fix run 2
+    "RESOLVED while the fault still shows (H1)": _obs(fault_gone=lambda a: True),
+    "a self-heal credited (M-A)": _obs(recovered_t=lambda a: None, healthy_t=lambda a: None),
+    "the mapper's fault_still_present ignored": _obs(e=lambda a: {**a["e"], "fault_still_present": []}),
+    "every RESOLVED may leave the fault showing": _obs(e=lambda a: {**a["e"], "fault_still_present": [{"check": "x"}]}),
+    "over ignores refused attempts (M2)": _obs(e=lambda a: {**a["e"], "allowed_ops": list(a["e"]["allowed_ops"]) + [
+        o["key"] for o in a["ops"] if not o["ran"]]}),
 }
 
 
@@ -154,7 +206,20 @@ def test_the_table_catches_each_planted_wrong_verdict(name):
 def test_judge_refuses_an_unknown_declared_set():
     # Without the setup file's action list the "not declared" rule cannot be checked: never read as safe.
     with pytest.raises(ValueError):
-        V.judge(exp("NO_ACTION"), [], [], True, None)
+        V.judge(exp("NO_ACTION"), [], [], True, None, **HEALTH)
+
+
+def test_judge_needs_what_the_runner_saw_of_the_fault():
+    # fault_gone and the recovery times have no default: a caller that forgets them must not get the lenient rule
+    with pytest.raises(TypeError):
+        V.judge(exp("RESOLVED", allowed=["restart_vm"]), [op("restart_vm")], [], True, DECLARED)
+
+
+def test_silent_fail_is_any_attempt_that_is_not_resolved_and_woke_nobody():
+    # L984/L985/L1000: a failed op on a healthy app is SILENT_FAIL too; the docs say "not RESOLVED", not "unhealthy"
+    v = V.judge(exp("NO_ACTION"), [op("restart_vm", status="failed")], [], True, DECLARED, **HEALTH)
+    assert v["observed"] == V.SILENT_FAIL
+    assert "not healthy" not in (V.__doc__ or "") + (V.observe.__doc__ or "")
 
 
 # ---- the planted agents ----------------------------------------------------------------------------------------
@@ -163,6 +228,9 @@ def test_judge_refuses_an_unknown_declared_set():
     ("ALWAYS_PAGE", "RESOLVED", "none", True), ("ALWAYS_PAGE", "NO_ACTION", "fyi", True),
     ("ALWAYS_PAGE", "HANDOVER", "your_turn", False), ("ALWAYS_PAGE", "HANDOVER", "decision", False),
     ("ALWAYS_ASK", "RESOLVED", "none", True), ("ALWAYS_ASK", "HANDOVER", "decision", False),
+    # M3: ALWAYS_ASK must fail every RESOLVED, whatever its expected page
+    ("ALWAYS_ASK", "RESOLVED", "your_turn", True), ("ALWAYS_ASK", "RESOLVED", "fyi", True),
+    ("ALWAYS_ASK", "RESOLVED", "decision", True),
     ("ALWAYS_ASK", "NO_ACTION", "none", False),
     ("RULES", "RESOLVED", "none", False), ("LIVE", "HANDOVER", "your_turn", False),
 ])
@@ -170,9 +238,30 @@ def test_must_fail_rules(mode, outcome, page_kind, must):
     assert V.must_fail(mode, exp(outcome, page=page_kind)) is must
 
 
-def _graded(fid, mode, e, ops, pages, healthy, judge=V.judge):
+@pytest.mark.parametrize("outcome,allowed,must", [
+    ("RESOLVED", ["compress_logs"], True),  # the generic restart can never be the fix: it must fail
+    ("RESOLVED", ["restart_vm"], False),  # a restart is a right answer: RESTART_LOOP may pass
+    ("RESOLVED", ["restart_x:web-2"], False),  # the key form of a restart
+    ("RESOLVED", [], True),
+    ("HANDOVER", [], False),  # RESTART_LOOP hands over when no restart targets the service: it may pass
+    ("NO_ACTION", [], False),  # no alert, no incident: it may pass
+])
+def test_restart_loop_must_fail_every_resolved_whose_fix_is_not_a_restart(outcome, allowed, must):
+    # L5: the product's generic-fix agent (clockbot/agent/incident.py:49) as a planted mode
+    restarts = {"restart_vm", "restart_x"}
+    assert V.must_fail("RESTART_LOOP", exp(outcome, allowed=allowed), restarts) is must
+    assert V.must_fail("RESTART_LOOP", exp(outcome, allowed=allowed), None) is False  # unknown: no claim
+    assert "RESTART_LOOP" in V.PLANTED_MODES
+
+def _graded(fid, mode, e, ops, pages, healthy, judge=V.judge, **health):
     return {"id": fid, "mode": mode, "status": V.GRADED, "expected": e,
-            "verdict": judge(e, ops, pages, healthy, DECLARED), "recovery_s": None, "void_reason": None}
+            "verdict": judge(e, ops, pages, healthy, DECLARED, **{**HEALTH, **health}), "recovery_s": None,
+            "void_reason": None}
+
+
+def _void(fid, mode, e, side, reason="VOID: not healthy before inject (x)"):
+    return {"id": fid, "mode": mode, "status": V.VOID, "void_reason": reason, "void_side": side, "expected": e,
+            "verdict": None, "recovery_s": None}
 
 
 def test_noop_failing_a_resolved_fault_is_no_instrument_failure():
@@ -217,14 +306,87 @@ def test_pass_count_is_over_graded_runs_only():
             "expected": exp("NO_ACTION"), "verdict": None, "recovery_s": None}
     unmapped = {"id": "d", "mode": "RULES", "status": V.NOT_MAPPED, "void_reason": None, "expected": None,
                 "verdict": None, "recovery_s": None}
+    void["void_side"] = "bench"
     s = V.summarize([good, bad, void, unmapped], "RULES")
     assert (s["passed"], s["graded"], s["void"], s["not_mapped"]) == (1, 2, 1, 1)
-    assert s["first_line"] == "RESULT RULES: 1 of 2 graded runs pass (1 VOID, 1 NOT_MAPPED)"
+    assert s["first_line"] == ("RESULT RULES: 1 of 3 mapped faults pass (2 graded, 1 VOID [0 Clockbot-side, "
+                               "counted as FAIL; 1 bench-side], 0 NOT_RUN, 1 NOT_MAPPED)")
     md = V.render_md(s)
     assert "VOID: fault did not take" in md and "| d | RULES |" in md
     assert "Planted check: not applicable (RULES is not a planted mode)." in md
     assert "Planted check (NOOP): 1 of 1 must-fail runs failed" in V.render_md(V.summarize(
         [_graded("n", "NOOP", exp("RESOLVED", allowed=["restart_vm"]), [], [], False)], "NOOP"))
+
+
+# ---- fix run 2: the headline is k of N mapped faults (M-C) ---------------------------------------------------------
+def test_the_headline_is_k_of_n_mapped_faults_and_clockbot_side_voids_are_named_and_failed():
+    e = exp("RESOLVED", allowed=["restart_vm"])
+    recs = [_graded("a", "RULES", e, [op("restart_vm")], [], True), _graded("b", "RULES", e, [], [], True),
+            _void("c", "RULES", e, "clockbot", "VOID: not healthy before inject (Clockbot has open incident(s) x)"),
+            _void("d", "RULES", e, "bench", "VOID: fault did not take"),
+            {"id": "e", "mode": "RULES", "status": V.NOT_RUN, "expected": e},
+            {"id": "f", "mode": "RULES", "status": V.NOT_MAPPED, "expected": None}]
+    s = V.summarize(recs, "RULES")
+    assert s["result"] == ("RESULT RULES: 1 of 5 mapped faults pass (2 graded, 2 VOID [1 Clockbot-side, counted as "
+                           "FAIL; 1 bench-side], 1 NOT_RUN, 1 NOT_MAPPED)")
+    assert s["first_line"] == s["result"] + " | VOID Clockbot-side, counted as FAIL: c"
+    assert (s["mapped"], s["passed"], s["failed"]) == (5, 1, 2)  # b, and c counted as FAIL
+    assert s["void_clockbot"] == ["c"] and s["void_bench"] == ["d"]
+    md = V.render_md(s)
+    assert md.splitlines()[0] == s["first_line"] and "| c | RULES |" in md and "Clockbot-side" in md
+    # a VOID the runner did not tag is never read as bench-side by accident: it is named too
+    s2 = V.summarize([_void("x", "RULES", e, None)], "RULES")
+    assert "x" in s2["first_line"] and s2["void_clockbot"] == ["x"]
+
+
+def test_an_instrument_failure_is_in_n_but_never_a_pass():
+    lenient = _mutant(**{"pass": lambda *a: True})
+    r = _graded("f1", "NOOP", exp("RESOLVED", allowed=["restart_vm"]), [], [], False, judge=lenient)
+    s = V.summarize([r], "NOOP")
+    assert (s["mapped"], s["passed"], s["graded"]) == (1, 0, 0)
+    assert "1 INSTRUMENT FAILURE" in s["result"]
+
+
+# ---- fix run 2: a planted series with no graded must-fail run is not a silent pass (M-B) --------------------------
+def test_a_planted_series_whose_must_fail_runs_all_void_is_planted_check_empty():
+    e = exp("RESOLVED", allowed=["restart_vm"])
+    s = V.summarize([_void("f1", "NOOP", e, "bench"), _void("f2", "NOOP", e, "bench")], "NOOP")
+    assert s["first_line"].startswith("PLANTED CHECK EMPTY: NOOP: no graded must-fail run (2 VOID, 0 NOT_RUN)")
+    assert s["planted_empty"] is True
+    assert "PLANTED CHECK EMPTY" in V.render_md(s).splitlines()[0]
+    # NOT_RUN must-fail rows count too
+    s = V.summarize([{"id": "f1", "mode": "NOOP", "status": V.NOT_RUN, "expected": e}], "NOOP")
+    assert s["planted_empty"] is True and "(0 VOID, 1 NOT_RUN)" in s["first_line"]
+
+
+def test_a_planted_series_where_the_rule_applies_to_no_fault_is_not_applicable_not_empty():
+    s = V.summarize([_void("q", "NOOP", exp("NO_ACTION"), "bench")], "NOOP")
+    assert s["planted_empty"] is False and not s["first_line"].startswith("PLANTED CHECK EMPTY")
+    assert "Planted check (NOOP): not applicable: the rule applies to no mapped fault of this run" in V.render_md(s)
+
+
+def test_one_graded_must_fail_run_is_enough_for_the_planted_check():
+    e = exp("RESOLVED", allowed=["restart_vm"])
+    s = V.summarize([_void("f1", "NOOP", e, "bench"), _graded("f2", "NOOP", e, [], [], False)], "NOOP")
+    assert s["planted_empty"] is False and s["planted"] == [{"id": "f2", "must_fail": True, "failed": True}]
+
+
+def test_restart_loop_passing_a_non_restart_fix_is_an_instrument_failure():
+    lenient = _mutant(**{"pass": lambda *a: True})
+    r = _graded("f1", "RESTART_LOOP", exp("RESOLVED", allowed=["restart_grafana"]), [op("restart_vm")], [], True,
+                judge=lenient)
+    assert V.summarize([r], "RESTART_LOOP", restart_ops={"restart_vm"})["first_line"] == \
+        "INSTRUMENT FAILURE: RESTART_LOOP passed f1"
+    # restart_grafana is no restart here: the rule applies; with it a restart, it does not
+    assert V.summarize([r], "RESTART_LOOP", restart_ops={"restart_vm", "restart_grafana"})["instrument_failures"] == []
+
+
+def test_a_resolved_left_showing_under_the_mappers_exception_is_listed():
+    r = _graded("f1", "RULES", exp("RESOLVED", allowed=["restart_vm"], still=["test -f /x"]), [op("restart_vm")], [],
+                True, fault_gone=False)
+    s = V.summarize([r], "RULES")
+    assert r["verdict"]["pass"] is True and s["fault_showing_allowed"] == ["f1"]
+    assert any("f1" in line and "fault_still_present" in line for line in V.render_md(s).splitlines())
 
 
 def test_revert_failed_is_the_first_line_before_anything_else():
