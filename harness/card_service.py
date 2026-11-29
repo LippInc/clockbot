@@ -55,9 +55,14 @@ PROBE_EVERY_S = 3.0      # one pre-probe pass this often while no fault is activ
 # The earliest alert comes about 10 s after a fault goes in (5 s scrapes, `for: 5s`..`10s` in sandbox/config/alerts.yml),
 # so a before-picture taken within 8 s of the break comes before the agent can act on it.
 LATE_S = 8.0
-# A break's own injection steps take a few seconds, and a pre-probe that runs during them sees the fault going in:
-# the clean reading that counts is the last one inside this window before the break.
+# The reading that counts is the newest one inside this window before the break (leaving out a dirty one that
+# INJECTION_SETTLE_S, below, says may be the fault itself): it must be clean.
 CLEAN_WINDOW_S = 20.0
+# Chaos applies a break's steps (flags, deploy, toxics) and only then stamps `injected_at`, so a pre-probe pass that
+# ends within this long of the stamp may have read the fault going in. Such a pass cannot say the stack was dirty before
+# the break, so a dirty one is skipped. 2 s is a judgement, not a measured figure: a pass is a handful of GETs and takes
+# well under a second, so it covers a pass that read the last step as it landed, plus the time chaos takes to stamp.
+INJECTION_SETTLE_S = 2.0
 # `make eval` writes its record the moment its own observation ends, which is within seconds of the card's. A break it
 # drove (it posts an int seed; the dashboard's Break it posts none) shows RUNNING until the record lands, for at most this
 # long after the card's own check ended, so a dead eval run never leaves a card waiting for ever.
@@ -126,7 +131,7 @@ class CardService:
         self.probe_world = probe_world or World()
         self.lock = threading.Lock()
         self.runs: dict[str, dict] = {}
-        self.probes: list[tuple[float, list[str]]] = []  # (when the pass started, its problems), newest last
+        self.probes: list[tuple[float, list[str], float]] = []  # (pass started, its problems, pass ended), newest last
         self.chaos: dict = {"ok": None, "active_run": None, "error": "not read yet"}
         self._cards: dict[tuple, dict] = {}
         self._reload()
@@ -182,7 +187,8 @@ class CardService:
                 try:
                     self.probe_step()
                 except Exception as exc:
-                    self.probes = (self.probes + [(self.clock(), [f"probe error {type(exc).__name__}"])])[-40:]
+                    now = self.clock()
+                    self.probes = (self.probes + [(now, [f"probe error {type(exc).__name__}"], now)])[-40:]
                 time.sleep(PROBE_EVERY_S)
         self.spawn(watch)
         self.spawn(probe)
@@ -219,22 +225,21 @@ class CardService:
         now = self.clock()
         # one pass: with a deadline already behind it, pre_probe reads once and never waits
         problems = list(self.pre_probe(self.probe_world, wait_s=-1.0))
-        self.probes = (self.probes + [(now, problems)])[-40:]
+        self.probes = (self.probes + [(now, problems, self.clock())])[-40:]
 
     def _not_clean(self, t0: float) -> list[str]:
-        """Empty only when the NEWEST reading within CLEAN_WINDOW_S before the break is clean; else what was
-        wrong. A newer dirty reading always wins over an older clean one, so a break is never graded on a
-        stack the card's own ready line would call not armed."""
-        before = [(ts, p) for ts, p in self.probes if ts <= t0]
-        window = [(ts, p) for ts, p in before if ts >= t0 - CLEAN_WINDOW_S]
+        """Empty only when the NEWEST trusted reading within CLEAN_WINDOW_S before the break is clean; else what was
+        wrong. A newer dirty reading wins over an older clean one, so a break is never graded on a stack the card's
+        own ready line would call not armed, except a dirty pass that ended within INJECTION_SETTLE_S of the break:
+        it may have read the fault going in, so it is skipped (and counts only when no other reading exists)."""
+        before = [(ts, p, end) for ts, p, end in self.probes if ts <= t0]
+        trusted = [(ts, p, end) for ts, p, end in before if not p or end <= t0 - INJECTION_SETTLE_S] or before
+        window = [(ts, p) for ts, p, end in trusted if ts >= t0 - CLEAN_WINDOW_S]
         if window:
-            ts, problems = window[-1]
-            if not problems:
-                return []
-            return problems
+            return window[-1][1]
         if not before:
             return ["the card had not read the stack before the break"]
-        ts, problems = before[-1]
+        ts, problems, _ = trusted[-1]
         if not problems:
             return [f"the last clean reading was {t0 - ts:.0f} s before the break, more than {CLEAN_WINDOW_S:.0f} s"]
         return problems
@@ -411,7 +416,7 @@ class CardService:
             return {"armed": False, "why": "the last fault is still active; make reset clears it"}
         if not self.probes:
             return {"armed": False, "why": "the grader has not read the stack yet"}
-        ts, problems = self.probes[-1]
+        ts, problems, _ = self.probes[-1]
         if problems:
             return {"armed": False, "why": "the stack is not clean yet (" + "; ".join(problems) + "); wait for it to "
                                           "settle after start-up, or make reset"}

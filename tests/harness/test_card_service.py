@@ -613,3 +613,73 @@ def test_a_start_reads_only_the_newest_cards_it_will_keep_not_every_card_on_disk
     card_reads = [n for n in reads if n.startswith("r-")]
     assert len(card_reads) == cs.KEEP_DONE and "notes.json" not in reads
     assert sorted(svc.runs) == sorted(ids)[-cs.KEEP_DONE:]  # the newest ones are the ones kept
+
+
+# ---- fix 2: the settle time ------------------------------------------------------------------------------------
+def _slow_probe(rig, lasting_s, problems):
+    def probe(w, wait_s):
+        rig.now[0] += lasting_s
+        return list(problems)
+    rig.svc.pre_probe = probe
+
+
+def test_a_pass_that_ended_as_the_fault_went_in_does_not_void_a_press_the_pass_before_it_cleared(tmp_path, monkeypatch):
+    """LOW: chaos sets flags, deploys and toxics before it stamps injected_at, so a pass that read the world
+    mid-injection sees the fault going in. A pass that ended within INJECTION_SETTLE_S of the break cannot say the
+    stack was dirty before it."""
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    rig.at(T0 - 3.5).svc.step()
+    rig.svc.probe_step()                              # clean, 3.5 s before the break
+    rig.problems[:] = ["router is not on blue"]       # the next pass read the deploy going in
+    rig.at(T0 - 0.3).svc.probe_step()
+    rig.chaos.press(at=T0)
+    rig.at(T0 + 1).svc.step()
+    (c,) = rig.cards_now()
+    assert c["word"] != "UNKNOWN", (c["word"], c["line"])
+    assert len(rig.deferred) == 1                     # it is being checked
+
+
+def test_the_settle_rule_measures_where_a_pass_ended_not_where_it_began(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    rig.at(T0 - 8).svc.step()
+    rig.svc.probe_step()                              # clean
+    _slow_probe(rig, 2.5, ["router is not on blue"])
+    rig.at(T0 - 3.4).svc.probe_step()                 # began 3.4 s before the break, ended 0.9 s before it
+    rig.chaos.press(at=T0)
+    rig.at(T0 + 1).svc.step()
+    assert rig.cards_now()[0]["word"] != "UNKNOWN"
+
+
+def test_a_dirty_pass_that_ended_before_the_settle_time_still_voids_the_press(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    rig.at(T0 - 8).svc.step()
+    rig.svc.probe_step()                              # clean
+    rig.problems[:] = ["router is not on blue"]
+    rig.at(T0 - cs.INJECTION_SETTLE_S - 0.5).svc.probe_step()   # dirty, and over before any injection could be on
+    rig.chaos.press(at=T0)
+    rig.at(T0 + 1).svc.step()
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and "router is not on blue" in c["line"]
+
+
+def test_a_late_dirty_pass_does_not_hide_an_older_dirty_one(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    rig.problems[:] = ["3 alerts are pending or firing"]
+    rig.at(T0 - 5).svc.step()
+    rig.svc.probe_step()                              # dirty for real, 5 s before the break
+    rig.at(T0 - 0.4).svc.probe_step()                 # dirty again, inside the settle time
+    rig.chaos.press(at=T0)
+    rig.at(T0 + 1).svc.step()
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and "3 alerts are pending or firing" in c["line"]
+    assert rig.observed == [] and not rig.deferred
+
+
+def test_a_lone_dirty_pass_inside_the_settle_time_is_still_reported_not_ignored(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True, problems=["router is not on blue"])
+    rig.at(T0 - 0.5).svc.step()
+    rig.svc.probe_step()
+    rig.chaos.press(at=T0)
+    rig.at(T0 + 1).svc.step()
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and "router is not on blue" in c["line"]
