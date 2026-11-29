@@ -163,7 +163,9 @@ DOCKER_ONLY = ["docker compose", "docker network", "APP_NETWORK", "deploy/docker
 def test_a_host_install_gets_a_pointer_to_the_readme_host_section_and_nothing_docker_only(tmp_path):
     text, said, out = notes(tmp_path, "--install", "host")
     assert 'the "Install on a host (systemd)" section of README.md' in out
-    assert f"python tools/setup.py check {tmp_path / 'clockbot.yaml'}" in out
+    # fix run 3: a command that works before install (a venv), not a bare `python`
+    assert (f"python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && "
+            f".venv/bin/python tools/setup.py check {tmp_path / 'clockbot.yaml'}") in out
     for word in DOCKER_ONLY:
         assert word not in out, (word, out)
     assert "ops API must join" not in text
