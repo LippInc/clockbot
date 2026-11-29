@@ -263,7 +263,8 @@ def test_owner_text_that_passed_the_loader_lands_only_in_the_app_block(tmp_path)
     nl = chr(10)
     edits = [
         (re.search(r'(?m)^  description: ".*"$', text).group(0), f'  description: "{MARK} app words"'),
-        (f"  switch_back:{nl}    verb: rollback{nl}", f'  switch_back:{nl}    verb: rollback{nl}    description: "{MARK} rollback words"{nl}'),
+        (re.search(r'(?m)^  switch_back:\n    verb: rollback\n    description: ".*"[^\n]*\n', text).group(0),
+         f'  switch_back:{nl}    verb: rollback{nl}    description: "{MARK} rollback words"{nl}'),
         (f"  shop.error_ratio_5xx:{nl}", f'  shop.error_ratio_5xx:{nl}    label: "{MARK} error label"{nl}'),
         (f"  payments:{nl}    platform: {{kind: external}}", f"  payments:{nl}    aka: [card processor]{nl}    platform: {{kind: external}}"),
     ]
