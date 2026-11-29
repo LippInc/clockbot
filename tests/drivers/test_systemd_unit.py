@@ -22,8 +22,11 @@ T0 = 1_700_000_000.0
 SYSTEMCTL, SUDO = "/usr/bin/systemctl", "/usr/bin/sudo"
 
 
+CGROUP = "/system.slice/cb-sample-web.service"
+
+
 def driver(run, clock=None):
-    return SystemdDriver(run=run, clock=clock or FakeClock(T0))
+    return SystemdDriver(run=run, clock=clock or FakeClock(T0), inactive_file=lambda cgroup: 0)
 
 
 def is_state(argv) -> bool:
@@ -35,7 +38,7 @@ def state_reply(**over):
     """What `systemctl show` says for a healthy unit; the start-attempt stamps follow ActiveEnterTimestamp unless given."""
     props = dict(LoadState="loaded", ActiveState="active", SubState="running", Type="simple", RemainAfterExit="no",
                  NRestarts="0", Result="success", MemoryCurrent="104857600", MemoryMax="209715200",
-                 ActiveEnterTimestamp=f"@{int(T0) - 3600}")
+                 ControlGroup=CGROUP, ActiveEnterTimestamp=f"@{int(T0) - 3600}")
     props.update(over)
     enter = props["ActiveEnterTimestamp"]
     props.setdefault("InactiveExitTimestamp", enter)
@@ -111,9 +114,10 @@ async def test_state_oom():
 GIB = 1 << 30
 
 
-def driver_with_host_memory(run, total=GIB):
-    """A driver whose host's MemTotal (bytes) is `total`, or None for a host whose meminfo cannot be read."""
-    return SystemdDriver(run=run, clock=FakeClock(T0), meminfo=lambda: total)
+def driver_with_host_memory(run, total=GIB, inactive=0):
+    """A driver whose host's MemTotal (bytes) is `total`, or None for a host whose meminfo cannot be read, and whose
+    cgroup's `inactive_file` is `inactive` bytes, or None for a memory.stat that cannot be read."""
+    return SystemdDriver(run=run, clock=FakeClock(T0), meminfo=lambda: total, inactive_file=lambda cgroup: inactive)
 
 
 @pytest.mark.parametrize("limit", ["infinity", "18446744073709551615"])
@@ -145,6 +149,74 @@ async def test_state_memory_ratio_left_out_when_memory_max_says_nothing_usable(l
 async def test_state_memory_ratio_left_out_without_a_reading(cur):
     got = await driver(state_run(MemoryCurrent=cur)).state(SVC)
     assert "memory_ratio" not in got and "MemoryCurrent" in got["memory_ratio_why"]
+
+
+CACHE = int(13.6 * GIB)
+
+
+@pytest.mark.parametrize("limit", ["infinity", "18446744073709551615"])
+async def test_state_memory_ratio_leaves_page_cache_out_for_a_unit_with_no_limit(limit):
+    """A 16 GiB host, a unit with 1 GiB of its own memory and 13.6 GiB of page cache reads about 0.0625, not 0.9125."""
+    run = state_run(MemoryMax=limit, MemoryCurrent=str(GIB + CACHE))
+    got = await driver_with_host_memory(run, total=16 * GIB, inactive=CACHE).state(SVC)
+    assert got["memory_ratio"] == pytest.approx(0.0625, abs=1e-6) and got["memory_ratio_of"] == "host"
+
+
+async def test_state_memory_ratio_leaves_page_cache_out_for_a_unit_with_a_limit():
+    run = state_run(MemoryMax=str(2 * GIB), MemoryCurrent=str(GIB + CACHE))
+    got = await driver_with_host_memory(run, total=16 * GIB, inactive=CACHE).state(SVC)
+    assert got["memory_ratio"] == pytest.approx(0.5) and "memory_ratio_of" not in got
+
+
+@pytest.mark.parametrize("limit", ["infinity", str(2 * GIB)])
+async def test_state_memory_ratio_is_zero_when_the_cache_is_more_than_what_the_unit_counts(limit):
+    run = state_run(MemoryMax=limit, MemoryCurrent=str(GIB))
+    got = await driver_with_host_memory(run, total=16 * GIB, inactive=GIB + 4096).state(SVC)
+    assert got["memory_ratio"] == 0.0
+
+
+@pytest.mark.parametrize("limit", ["infinity", str(2 * GIB)])
+async def test_state_memory_ratio_stays_out_with_a_reason_when_memory_stat_cannot_be_read(limit):
+    """Not the raw MemoryCurrent: that number counts page cache."""
+    run = state_run(MemoryMax=limit, MemoryCurrent=str(GIB + CACHE))
+    got = await driver_with_host_memory(run, total=16 * GIB, inactive=None).state(SVC)
+    assert "memory_ratio" not in got and "memory_ratio_of" not in got
+    assert "memory.stat" in got["memory_ratio_why"] and CGROUP in got["memory_ratio_why"]
+    assert "page cache" in got["memory_ratio_why"]
+
+
+async def test_state_asks_for_the_control_group_and_reads_memory_stat_of_that_group():
+    asked = []
+    run = state_run()
+    d = SystemdDriver(run=run, clock=FakeClock(T0), inactive_file=lambda cgroup: asked.append(cgroup) or 0)
+    await d.state(SVC)
+    assert "ControlGroup" in run.calls[0][0][-1] and asked == [CGROUP]
+
+
+async def test_state_without_a_control_group_says_why_the_memory_ratio_is_out():
+    run = state_run(ControlGroup="")
+    got = await SystemdDriver(run=run, clock=FakeClock(T0)).state(SVC)
+    assert "memory_ratio" not in got and "ControlGroup" in got["memory_ratio_why"]
+
+
+def test_read_inactive_file_reads_the_line_of_memory_stat(tmp_path):
+    group = tmp_path / "system.slice" / "a.service"
+    group.mkdir(parents=True)
+    (group / "memory.stat").write_text("anon 1048576\nfile 9000\ninactive_anon 7\ninactive_file 4096\nactive_file 5\n")
+    assert sd.read_inactive_file("/system.slice/a.service", root=str(tmp_path)) == 4096
+
+
+@pytest.mark.parametrize("cgroup", [None, "", "system.slice/a.service", "/system.slice/../../etc", "/a b", "/a;b",
+                                    "/system.slice/missing.service"])
+def test_read_inactive_file_is_none_for_a_group_it_cannot_read(tmp_path, cgroup):
+    (tmp_path / "memory.stat").write_text("inactive_file 1\n")
+    assert sd.read_inactive_file(cgroup, root=str(tmp_path)) is None
+
+
+def test_read_inactive_file_is_none_when_memory_stat_has_no_such_line(tmp_path):
+    (tmp_path / "a.service").mkdir()
+    (tmp_path / "a.service" / "memory.stat").write_text("anon 1\nfile 2\n")
+    assert sd.read_inactive_file("/a.service", root=str(tmp_path)) is None
 
 
 async def test_state_leaves_out_what_it_cannot_read():

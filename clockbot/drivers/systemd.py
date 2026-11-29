@@ -59,7 +59,7 @@ OLD_SYSTEMD = ("`systemctl show --timestamp=unix` needs systemd 248 or newer; th
 OLD_SYSTEMD_TEXTS = ("timestamp", "unrecognized option", "unknown option", "invalid value: unix")
 
 STATE_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,NRestarts,Result,MemoryCurrent,MemoryMax,"
-               "ActiveEnterTimestamp,InactiveExitTimestamp,InactiveExitTimestampMonotonic,OOMKills")
+               "ActiveEnterTimestamp,InactiveExitTimestamp,InactiveExitTimestampMonotonic,OOMKills,ControlGroup")
 EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic"
 START_LIMIT_RESULTS = ("start-limit-hit",)
 JOURNAL_LINES = 50            # most oom-kill entries one journal question brings back
@@ -72,6 +72,8 @@ JOURNAL_DENIED = ("insufficient permissions", "not seeing messages from other us
 FORBIDDEN_UNITS = ("ssh.service", "sshd.service")
 UINT64_MAX = (1 << 64) - 1    # systemd's "not set" / "infinity" as a number
 MEMINFO = "/proc/meminfo"
+CGROUP_ROOT = "/sys/fs/cgroup"          # cgroup v2: one tree, `memory.stat` in each group's folder
+CGROUP_RE = re.compile(r"/[A-Za-z0-9@._:\\/-]*")      # systemd writes a `-` in a unit name as `\x2d`
 
 
 def host_mem_total() -> int | None:
@@ -82,6 +84,23 @@ def host_mem_total() -> int | None:
                 m = re.fullmatch(r"MemTotal:\s+([0-9]+) kB\s*", line)
                 if m:
                     return int(m.group(1)) * 1024
+    except (OSError, UnicodeDecodeError):
+        return None
+    return None
+
+
+def read_inactive_file(cgroup: str | None, root: str = CGROUP_ROOT) -> int | None:
+    """`inactive_file` in bytes from the cgroup's `memory.stat` (cgroup v2), or None when it cannot be read: no group
+    name, a name that is not a plain path, no such file (cgroup v1, or the unit is gone), or no such line."""
+    if (not cgroup or not CGROUP_RE.fullmatch(cgroup)
+            or any(part in (".", "..") for part in cgroup.split("/"))):
+        return None
+    try:
+        with open(f"{root}{cgroup}/memory.stat", encoding="ascii") as f:
+            for line in f:
+                m = re.fullmatch(r"inactive_file ([0-9]+)\s*", line)
+                if m:
+                    return int(m.group(1))
     except (OSError, UnicodeDecodeError):
         return None
     return None
@@ -172,9 +191,11 @@ class _History:
 
 class SystemdDriver:
     def __init__(self, *, run: Run | None = None, http: httpx.AsyncClient | None = None, clock=None,
-                 systemctl: str = SYSTEMCTL, sudo: str = SUDO, journalctl: str = JOURNALCTL, meminfo=None):
+                 systemctl: str = SYSTEMCTL, sudo: str = SUDO, journalctl: str = JOURNALCTL, meminfo=None,
+                 inactive_file=None):
         self._run = run or default_run
         self._meminfo = meminfo or host_mem_total
+        self._inactive_file = inactive_file or read_inactive_file
         self._http = http
         self._clock = clock or SystemClock()
         self._systemctl = check_command_path(systemctl, "systemctl path", "systemctl")
@@ -293,7 +314,8 @@ class SystemdDriver:
             out["running"] = running
         if active is not None:
             out["acting"] = 1 if active in ACTING_STATES else 0
-        out.update(await asyncio.to_thread(self._memory, p.get("MemoryCurrent"), p.get("MemoryMax")))
+        out.update(await asyncio.to_thread(self._memory, p.get("MemoryCurrent"), p.get("MemoryMax"),
+                                         p.get("ControlGroup")))
         entered, exited = _unix(p.get("ActiveEnterTimestamp")), _unix(p.get("InactiveExitTimestamp"))
         if entered is not None:
             out["last_change_at"] = entered
@@ -311,25 +333,37 @@ class SystemdDriver:
             out["starts_10m"] = starts
         return out
 
-    def _memory(self, current: str | None, max_: str | None) -> dict:
-        """`memory_ratio`: MemoryCurrent over MemoryMax, the unit's own limit. A unit with no limit (MemoryMax=infinity)
-        is read against the host's MemTotal, and the answer says so (`memory_ratio_of: "host"`); a unit with a limit
-        carries no such key. With no honest number, `memory_ratio` is left out and `memory_ratio_why` says why."""
+    def _memory(self, current: str | None, max_: str | None, cgroup: str | None = None) -> dict:
+        """`memory_ratio`: the unit's memory over MemoryMax, its own limit. The memory is MemoryCurrent less the cgroup's
+        `inactive_file` (page cache the kernel gives back when it needs the room; the Docker driver leaves it out too).
+        A unit with no limit (MemoryMax=infinity) is read against the host's MemTotal, and the answer says so
+        (`memory_ratio_of: "host"`); a unit with a limit carries no such key. With no honest number (every path that
+        leaves it out), `memory_ratio` is left out and `memory_ratio_why` says why."""
         if current is None or max_ is None:
             return {}                          # `systemctl show` did not say: the reading says only that it is not reported
         cur, limit = _uint(current), _uint(max_)
         if cur is None or cur == UINT64_MAX:
             return {"memory_ratio_why": f"MemoryCurrent is {current!r}: systemd does not count this unit's memory "
                                         f"(memory accounting is off for it)"}
-        if max_ == "infinity" or limit == UINT64_MAX:
+        host = max_ == "infinity" or limit == UINT64_MAX
+        if host:
             total = self._meminfo()
             if total is None or total <= 0:
                 return {"memory_ratio_why": "MemoryMax is infinity (no limit) and the host's MemTotal cannot be read, "
                                             "so there is nothing to divide by"}
-            return {"memory_ratio": round(cur / total, 6), "memory_ratio_of": "host"}
-        if limit is None or limit == 0:
+            divisor = total
+        elif limit is None or limit == 0:
             return {"memory_ratio_why": f"MemoryMax is {max_!r}: not a limit to divide by"}
-        return {"memory_ratio": cur / limit}
+        else:
+            divisor = limit
+        inactive = self._inactive_file(cgroup)
+        if inactive is None:
+            return {"memory_ratio_why": f"memory.stat of the cgroup {cgroup or '(ControlGroup not reported)'} cannot be "
+                                        f"read (cgroup v2 only), and MemoryCurrent counts page cache"}
+        used = max(cur - inactive, 0)
+        if host:
+            return {"memory_ratio": round(used / divisor, 6), "memory_ratio_of": "host"}
+        return {"memory_ratio": used / divisor}
 
     def _starts(self, unit: str, restarts: int | None, last: float | None, limit_hit: bool,
                 failed: bool = False) -> int | None:
