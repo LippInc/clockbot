@@ -855,6 +855,10 @@ body.relay .tile[open] summary { margin-bottom:8px; }
   body.relay[data-page="done"] .leg.you { order:3; }
   body.relay .tiles { grid-template-columns:1fr; }
   body.relay .bar-t { font-size:32px; }
+  /* the log is not a box with its own scroll on a phone: the page scrolls, so the first row is never half cut under the
+     card above it (the 420px box and the fade mask at its top edge cut the first label) */
+  body.relay #log { max-height:none; }
+  body.relay #timeline { max-height:none; overflow:visible; -webkit-mask-image:none; mask-image:none; }
 }
 @media (prefers-reduced-motion: reduce) { body.relay .cells i.is-now { animation:none; } }
 body.relay .cust { margin:10px 0 0; padding-top:10px; border-top:1px solid var(--r-line); }

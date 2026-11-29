@@ -448,6 +448,8 @@ function snapshot() {
     botCauseText: txt(".bot-cause"),
     botRevealText: txt(".bot-reveal"),
     botRevealHidden: elHidden(".bot-reveal"),
+    ruledOutText: txt(".think-why.dim"),
+    ruledOutUntrusted: root.querySelectorAll(".think-why.dim .untrusted-text").map((e) => e.textContent),
     breakDisabled: (() => { const b = root.querySelector("#break button.brk"); return b ? !!b.disabled : null; })(),
     surpriseBtn: (() => { const b = root.querySelector("#surprise-btn"); return b ? { hidden: !!b.hidden, disabled: !!b.disabled } : null; })(),
     custText: txt(".cust"),

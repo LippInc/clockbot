@@ -11,7 +11,7 @@ import json
 import time
 
 from .test_public_demo import _run_dashboard_dom
-from .test_relay_dom import (break_resp, card, cards_payload, config, detail, events_for, make_world, mk_iid, pass_card, report_for,
+from .test_relay_dom import (ev, break_resp, card, cards_payload, config, detail, events_for, make_world, mk_iid, pass_card, report_for,
                              row_active, row_closed, run, running_card)
 
 HIDDEN = "a hidden fault"
@@ -203,3 +203,85 @@ def test_n7_a_restored_reveal_with_no_break_time_is_not_shown_on_another_visitor
     print("\nN7 PAGE", s["bodyPage"], "REVEAL", repr(s["botRevealText"]), s["botRevealHidden"])
     assert s["bodyPage"] == "done"
     assert s["botRevealHidden"] is True, s["botRevealText"]
+
+
+# ---- P1 (fix 3, lead's browser pass): at phone width the incident log does not scroll inside its own box -----------------
+def _css_blocks(css: str, header: str) -> list[str]:
+    """The bodies of every `@media ... {` block whose header (spaces removed) is `header`, braces matched."""
+    out = []
+    for m in __import__("re").finditer(r"@media\s*([^{]*)\{", css):
+        if m.group(1).replace(" ", "") != header:
+            continue
+        depth, i = 1, m.end()
+        while depth and i < len(css):
+            depth += {"{": 1, "}": -1}.get(css[i], 0)
+            i += 1
+        out.append(css[m.end():i - 1])
+    return out
+
+
+def _decls(block: str, selector: str) -> dict:
+    import re
+    props: dict = {}
+    for m in re.finditer(r"(?<![\w#.\-])" + re.escape(selector) + r"\s*\{([^}]*)\}", block):
+        for d in m.group(1).split(";"):
+            if ":" in d:
+                k, v = d.split(":", 1)
+                props[k.strip()] = v.strip()
+    return props
+
+
+def test_p1_the_css_block_reader_fails_a_planted_block_without_the_rule():
+    # known-bad first: the reader must say "not there" for a block that does not set it, and "there" for one that does
+    assert _decls("body.relay #timeline { max-height:420px; }", "body.relay #timeline").get("max-height") == "420px"
+    assert _decls("body.relay .x { max-height:none; }", "body.relay #timeline") == {}
+    assert _css_blocks("@media (max-width:100px) { a { b:c } }", "(max-width:759px)") == []
+
+
+def test_p1_below_760px_the_incident_log_list_does_not_scroll_inside_itself():
+    from .test_public_demo import STATIC
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    blocks = [b for b in _css_blocks(css, "(max-width:759px)") if "body.relay" in b]
+    assert blocks, "no relay phone block"
+    tl = {}
+    lg = {}
+    for b in blocks:
+        tl.update(_decls(b, "body.relay #timeline"))
+        lg.update(_decls(b, "body.relay #log"))
+    assert tl.get("max-height") == "none", tl
+    assert tl.get("overflow") == "visible" or tl.get("overflow-y") == "visible", tl
+    assert lg.get("max-height") == "none", lg
+    # the top-edge fade mask also cut the first row's label; the page scrolls, not the list
+    assert tl.get("mask-image") == "none" and tl.get("-webkit-mask-image") == "none", tl
+    # desktop and tablet keep the inner scroll
+    assert _decls(css.split("@media (max-width:759px)")[0], "body.relay #timeline").get("max-height") == "420px"
+
+
+# ---- P2 (fix 3, lead's browser pass): the ruled-out sentences are joined like sentences, not "routing.; Payments" ---------
+def _hypo(seq, onset, hid, label_, text, conf=0.5):
+    return ev(seq, "hypothesis", onset + seq, {"id": hid, "label": label_, "text": text, "confidence": conf, "citations": []})
+
+
+def test_p2_ruled_out_sentences_that_end_in_a_stop_are_joined_by_a_space_not_a_semicolon():
+    onset = time.time() - 30
+    iid_ = mk_iid(onset, "9501")
+    evs = events_for(onset, 0, mode="LIVE", recovered=False)
+    evs += [_hypo(5, onset, "H1", "LIKELY", "The disk is filling because debug logging is on.", 0.8),
+            _hypo(6, onset, "H2", "RULED OUT", "A bad deploy is ruled out: the deploy log shows no change.", 0.1),
+            _hypo(7, onset, "H3", "RULED OUT", "Payments routing is fine: the probe answers", 0.1),
+            _hypo(8, onset, "H4", "RULED OUT", "Is the cache cold? No!", 0.1),
+            _hypo(9, onset, "H5", "RULED OUT", "A DNS fault is ruled out", 0.1)]
+    w = make_world(incidents=[row_active(iid_, mode="LIVE")], details={iid_: detail(iid_, evs)},
+                   chaos_status={"active_run": "r-fixture-0001"})
+    t = _run_dashboard_dom(config(), world=w, script=[{"wait": 6}, {"snap": "a"}])["a"]
+    got = t["ruledOutText"] or ""
+    print("P2 RULED OUT", repr(got))
+    assert got.startswith("Ruled out: "), got
+    # a sentence that ends in . ! or ? gets a space after it; one that does not gets "; "
+    assert "no change. Payments" in got and "answers; Is the cache cold? No! A DNS" in got, got
+    assert ".;" not in got and "!;" not in got and "?;" not in got, got
+    # the model's text stays in its own untrusted-text spans, one per sentence, with no joiner inside them
+    assert t["ruledOutUntrusted"] == ["A bad deploy is ruled out: the deploy log shows no change.",
+                                      "Payments routing is fine: the probe answers",
+                                      "Is the cache cold? No!", "A DNS fault is ruled out"], t["ruledOutUntrusted"]
+

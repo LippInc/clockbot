@@ -1356,7 +1356,11 @@
         h("p", { class: "think-text untrusted-text", text: clip(x.text || "", 400) }),
         cites.length ? h("p", { class: "think-why" }, `Why: ${cites.length} citation${cites.length > 1 ? "s" : ""}`, missing ? h("b", { class: "warn-text", text: `, ${missing} not found in the evidence` }) : ", every quote found in the evidence") : h("p", { class: "think-why warn-text", text: "No citations." }));
       const ruled = hy.others.filter((e) => String((e.data || {}).label || "").toUpperCase() === "RULED OUT");
-      if (ruled.length) box.append(h("p", { class: "think-why dim" }, "Ruled out: ", ...ruled.map((e, i) => [i ? "; " : "", h("span", { class: "untrusted-text", text: clip((e.data || {}).text, 120) })])));
+      if (ruled.length) {
+        // the sentences end in a full stop already: a space after one that does, "; " after one that does not
+        const said = ruled.map((e) => clip((e.data || {}).text, 120));
+        box.append(h("p", { class: "think-why dim" }, "Ruled out: ", ...said.map((t, i) => [i ? (/[.!?]$/.test(said[i - 1]) ? " " : "; ") : "", h("span", { class: "untrusted-text", text: t })])));
+      }
       const pr = d.proposal && d.proposal.data;
       const ck = d.checker && d.checker.data;
       if (pr || ck) box.append(h("p", { class: "think-why" },
