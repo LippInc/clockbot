@@ -624,7 +624,14 @@ class RenderDriver:
 
     async def state(self, service: Any) -> dict:
         """TRUSTED runtime readings. `service` is the profile Service. A key the platform did not report is left
-        out (not_checked)."""
+        out (not_checked).
+
+        Free-service `asleep` limit: a crash that writes no server event at all reads `asleep: 1`, because
+        Render shows sleep only as empty instances. A failure event since the live deploy keeps `asleep: 0`
+        and `running: 0` unless a newer `server_available`/`server_restarted` event exists or this driver saw
+        non-empty instances at least 60 s after it with no newer failure; on a fresh start without that
+        in-memory sighting, the failure rule stands (`asleep: 0, running: 0`).
+        """
         sid = await self._declared_id(service)
         now = self._clock.now()
         svc = await self._service(sid)
