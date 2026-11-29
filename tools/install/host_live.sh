@@ -571,7 +571,7 @@ sleep 1
 r="$(runuser -u "$CB_AGENT_USER" -- "$SYS_PY" "$WORK/unixcli.py" /run/hostlive-app.sock 2>&1)"
 case "$r" in connected*) echo "RED   known-bad shown: without the restriction the agent user connects to an app's 0666 unix socket ($r)" ;; *) fail "control: the agent user reaches the unix socket without the restriction" "$r" ;; esac
 fam="$(systemctl show clockbot-agent.service -p RestrictAddressFamilies --value)"
-r="$(systemd-run --quiet --wait --pipe -p User="$CB_AGENT_USER" -p RestrictAddressFamilies="$fam" -p PrivateTmp=yes "$SYS_PY" "$WORK/unixcli.py" /run/hostlive-app.sock 2>&1)"
+r="$(systemd-run --quiet --wait --pipe -p User="$CB_AGENT_USER" -p RestrictAddressFamilies="$fam" "$SYS_PY" "$WORK/unixcli.py" /run/hostlive-app.sock 2>&1)"
 case "$r" in "refused 97"*) pass "with the agent unit's RestrictAddressFamilies ($fam) a connect to the app's unix socket fails (EAFNOSUPPORT, errno 97)" ;; *) fail "the agent unit's RestrictAddressFamilies refuses a unix socket" "$r" ;; esac
 r="$(systemd-run --quiet --wait --pipe -p User="$CB_AGENT_USER" -p RestrictAddressFamilies="$fam" "$SYS_PY" "$WORK/conn.py" 127.0.0.1 "$OPS_PORT" 2>&1)"
 if [ "$r" = connected ]; then pass "and under the same restriction the ops API port still connects"; else fail "under the restriction the ops API port connects" "$r"; fi
