@@ -142,7 +142,8 @@ def test_low2_an_unverified_fix_marks_the_markdown_cause_line_and_leaves_the_cau
 
 
 def test_low2_known_bad_a_verified_fix_or_no_fix_has_no_such_note():
-    for r in (_roll_back("RECOVERED", "RESOLVED"), rep.build("inc-x", base(outcome="HANDOVER"), view=VIEW)):
+    for r in (_roll_back("RECOVERED", "RESOLVED"), _roll_back("RECOVERED", "HANDOVER"),
+              rep.build("inc-x", base(outcome="HANDOVER"), view=VIEW)):
         assert "did not verify" not in r.markdown()
 
 
