@@ -173,6 +173,7 @@ def write_install_env(path: Path, project: str | None = None) -> int:
     values = read_env(path)
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     added = []
+    mode_changed = False
     for key in INSTALL_GENERATED:
         if key not in values:
             lines.append(f"{key}={secrets.token_urlsafe(24)}")
@@ -192,6 +193,7 @@ def write_install_env(path: Path, project: str | None = None) -> int:
         if was != mode:
             lines[at] = f"CLOCKBOT_MODE={mode}"
             added.append(f"CLOCKBOT_MODE {was} -> {mode} (follows ANTHROPIC_API_KEY)")
+            mode_changed = True
     if added or not path.exists():
         write_private(path, "\n".join(lines) + "\n")
     make_private(path)                                   # also an existing 0644 file from an earlier run
@@ -210,6 +212,9 @@ def write_install_env(path: Path, project: str | None = None) -> int:
     else:
         print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
               "CLOCKBOT_MODE then follows it.")
+        if mode_changed:                                      # the key left the file: a running agent still holds it and runs LIVE
+            print(f"CLOCKBOT_MODE is now {mode} in {path}. A running agent keeps its old mode until you apply the file with:")
+            print(f"  {apply_line(path, project)}")
     return 0
 
 

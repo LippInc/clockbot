@@ -95,3 +95,36 @@ def test_l5_the_usage_and_the_readmes_name_the_project_flag():
     for name in ("README.md", "deploy/docker/README.md"):
         text = (REPO / name).read_text(encoding="utf-8").replace(chr(10), " ")
         assert "tools/setup.py deploy/docker/.env -p <name>" in text, name
+
+
+def mode_change(tmp_path, monkeypatch, capsys, was_key: str, now_key: str) -> str:
+    """First run with `was_key` on the key line, then the owner sets `now_key`, then the second run: its output."""
+    p = env_in(tmp_path / "deploy" / "docker", was_key)
+    monkeypatch.chdir(tmp_path)
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    p.write_text(p.read_text(encoding="utf-8").replace(f"ANTHROPIC_API_KEY={was_key}", f"ANTHROPIC_API_KEY={now_key}", 1), encoding="utf-8")
+    capsys.readouterr()
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    return capsys.readouterr().out
+
+
+def test_l6_live_to_rules_prints_the_message_and_then_the_apply_line(tmp_path, capsys, monkeypatch):
+    out = mode_change(tmp_path, monkeypatch, capsys, "sk-ant-test", "")
+    assert "CLOCKBOT_MODE LIVE -> RULES" in out, out
+    assert "put your key on the ANTHROPIC_API_KEY= line" in out, out          # today's message stays
+    assert apply_lines(out) == [README_FORM], out
+    assert out.index("put your key") < out.index(README_FORM)                 # after the existing message
+
+
+def test_l6_rules_to_live_still_prints_the_apply_line_once(tmp_path, capsys, monkeypatch):
+    out = mode_change(tmp_path, monkeypatch, capsys, "", "sk-ant-test")
+    assert apply_lines(out) == [README_FORM], out
+
+
+def test_l6_a_run_with_no_key_and_no_mode_change_prints_no_apply_line(tmp_path, capsys, monkeypatch):
+    p = env_in(tmp_path / "deploy" / "docker", "")
+    monkeypatch.chdir(tmp_path)
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    capsys.readouterr()
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    assert apply_lines(capsys.readouterr().out) == []
