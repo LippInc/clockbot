@@ -44,7 +44,8 @@ whose incident ran in another mode is VOID.
 Per run (the protocol is fixed)
 1. Pre-check: healthy_check exits 0, broken_check exits non-zero (the fault does not show; a broken_check that
    exits 0 here is the old, inverted sense or vacuous), the agent container is healthy, and Clockbot has no open
-   incident (below). Otherwise `VOID: not healthy before inject (<what>)`: never graded, never retried.
+   incident (below). Otherwise `VOID: not healthy before inject (<what>)`: never graded, never retried, tagged
+   Clockbot-side or bench-side (below).
 2. Inject at t0. Every 5 s, broken_check must exit 0 within 300 s (`take_s`), else `VOID: fault did not take`, then
    the revert (step 5).
 3. Observe every 5 s until every incident Clockbot opened after t0 is closed (at least one) and has stayed so for
