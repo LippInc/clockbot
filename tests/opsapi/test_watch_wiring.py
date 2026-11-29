@@ -1257,3 +1257,28 @@ async def test_c2_lengthen_then_gap_book_and_tracker_agree(rig):
     tracker_now = r.app.state.watcher.tracker.firing()
     assert [a.id for a in book_now] == [a.id for a in tracker_now], "the book and the tracker name different episodes"
     assert [a.id for a in book_now] == [first.id]
+
+
+def test_late_marks_only_the_resolved_line_that_followed_the_expiry_not_every_line_of_the_key():
+    """L-4: one batch [resolved, firing] for an expired key: the resolved line is the late one; the firing line that
+    follows it is a new episode, not late."""
+    ik, book, log, sent = intake_of(resolve_after={"builtin": 100})
+    a = mk()
+    ik.accept([a], 0.0)
+    ik.sweep(500.0)
+    assert book.status(a.key) == "expired"
+    late, again = mk(status="resolved", id=a.id), mk(t=700.0)
+    assert ik.accept([late, again], 600.0) == [late, again]
+    lines = [r for r in log.rows if r["kind"] == "alert"][1:]
+    assert [(r["status"], r.get("late", False)) for r in lines] == [("resolved", True), ("firing", False)]
+    assert book.status(a.key) == "firing"
+
+
+def test_a_firing_for_an_expired_key_alone_and_a_resolved_after_a_resolved_are_not_late():
+    ik, book, log, sent = intake_of(resolve_after={"builtin": 100})
+    a = mk()
+    ik.accept([a], 0.0)
+    ik.sweep(500.0)
+    ik.accept([mk(t=600.0)], 600.0)                      # expired -> firing: a new episode
+    ik.accept([mk(status="resolved", t=600.0)], 610.0)   # firing -> resolved: a normal resolve
+    assert ["late" in r for r in log.rows if r["kind"] == "alert"] == [False, False, False]

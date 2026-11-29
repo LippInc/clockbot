@@ -56,9 +56,14 @@ class AlertIntake:
         """Keep what the sender sent. Returns the alerts that changed the book (a first sighting counts)."""
         alerts = list(alerts)
         changed = self.book.would_change(alerts)
-        late = {a.key for a in changed if a.status == "resolved" and self.book.status(a.key) == "expired"}
-        for a in changed:  # the line first: a log that refuses it stops the alert from reaching the book
-            self.log.append("alert", **self._fields(a), **({"late": True} if a.key in late else {}))
+        before: dict[str, str | None] = {}  # the status each key held just before its change, in the order of `changed`
+        late: list[bool] = []               # a late resolve: a `resolved` that comes right after an `expired`
+        for a in changed:
+            held = before[a.key] if a.key in before else self.book.status(a.key)
+            late.append(a.status == "resolved" and held == "expired")
+            before[a.key] = a.status
+        for a, is_late in zip(changed, late):  # the line first: a log that refuses it stops the alert from reaching the book
+            self.log.append("alert", **self._fields(a), **({"late": True} if is_late else {}))
         self.book.ingest(alerts, now)
         self._tell(changed)
         return changed
