@@ -139,11 +139,11 @@ _WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
 # `password=hunter2` is an ordinary string there; in a log line the value after `password=` is a secret whatever it looks like.
 _HEADER = re.compile(r"""\b(?P<name>proxy-authorization|authorization|set-cookie|cookie|x-api-key|x-auth-token|private-token)"""
                      r"""(?P<mid>\\?["']?\s*:\s*\\?["']?)""", re.I)
-# an Authorization value: an optional `[` (Go prints a header map as `Authorization:[Bearer tok]`), one scheme word (a known one in
-# any case, or any capitalised one such as `ApiKey`) and the credential; with no scheme word, just the one word
-# The scheme word is a known one (any case), `AWS4-HMAC-SHA256`, or a capitalised word of letters only (no digits: `ApiKey`) that is
-# followed by a credential that is not itself `key=value`; so `Authorization: Sk3cr3tValue user=bob` is a bare credential (masked
-# whole) and `user=bob` stays.
+# An Authorization value: an optional `[` (Go prints a header map as `Authorization:[Bearer tok]`), then an optional scheme word,
+# then the credential. The scheme word is a known one (any case: bearer, basic, digest, negotiate, ntlm, token), `AWS4-HMAC-SHA256`
+# by name, or a capitalised word of letters and hyphens only (no digits: `ApiKey`) that is followed by a credential which is not
+# itself `key=value`. Anything else is no scheme word and the one word is the credential: `Authorization: Sk3cr3tValue user=bob`
+# masks `Sk3cr3tValue` (it has digits) and keeps `user=bob`, as `Secretvalue user=bob` does (a `key=value` follows).
 _AUTH_VALUE = re.compile(r"""\[?(?:(?i:bearer|basic|digest|negotiate|ntlm|token)\s+|AWS4-HMAC-SHA256\s+"""
                          r"""|[A-Z][A-Za-z-]*\s+(?![^\s=]+=[^\s=]))?[^\s"',;\\\]]+""")
 # a Cookie or Set-Cookie value: name=value pairs and what follows them after a `;` (`Path=/`, `HttpOnly`); text that is not
@@ -241,8 +241,11 @@ def _mask_pairs(line: str) -> str:
 
 
 _MYSQL = re.compile(r"\b(?:mysql(?:dump|admin|check|import|show)?|mariadb(?:-[a-z]+)?)\b")
-# `-p<value>` with the value attached (a quoted one too); `-p` alone asks for the password, `-P 3306` is the port (capital P)
-_MYSQL_P = re.compile(r"""(?<=\s)-p(?:(?P<q>["'])(?P<qv>[^"']+)(?P=q)|(?P<v>[^\s"']+))""")
+# `-p<value>` with the value attached; `-p` alone asks for the password, `-P 3306` is the port (capital P). A double-quoted value
+# runs to the next `"` and may hold `'`, a single-quoted one to the next `'` and may hold `"`; either must end at whitespace or the
+# end of the line. Anything else (an unquoted value, `-pab'cd`, `-p'ab'cd`, an unterminated quote) runs to the next whitespace,
+# quotes included, so no part of it is left showing.
+_MYSQL_P = re.compile(r"""(?<=\s)-p(?:"(?P<dq>[^"]*)"(?=\s|$)|'(?P<sq>[^']*)'(?=\s|$)|(?P<v>\S+))""")
 
 
 def _mask_mysql(line: str) -> str:
@@ -252,8 +255,8 @@ def _mask_mysql(line: str) -> str:
         return line
     spans: list[tuple[int, int]] = []
     for m in _MYSQL_P.finditer(line, cmd.end()):
-        g = "qv" if m.group("qv") is not None else "v"
-        if not line.startswith(MASK, m.start(g)):
+        g = next(name for name in ("dq", "sq", "v") if m.group(name) is not None)
+        if m.end(g) > m.start(g) and not line.startswith(MASK, m.start(g)):      # `-p""` is an empty password: nothing to hide
             spans.append((m.start(g), m.end(g)))
     return _mask_spans(line, spans)
 
