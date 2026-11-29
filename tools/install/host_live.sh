@@ -227,7 +227,7 @@ if [ -e "$ETC" ]; then
     mv "$ETC" "$ASIDE"
 fi
 # a clone of Clockbot inside /opt/clockbot (the owner's, with their own files)
-mkdir /opt/clockbot-hostlive-clone && mkdir "$OPT" && cp -r "$REPO/clockbot" "$REPO/runbooks" "$REPO/requirements.txt" "$OPT/" && mkdir -p "$OPT/deploy" && cp -r "$HOSTDIR" "$OPT/deploy/host"
+mkdir /opt/clockbot-hostlive-clone && mkdir "$OPT" && cp -r "$REPO/clockbot" "$REPO/requirements.txt" "$OPT/" && mkdir -p "$OPT/deploy" && cp -r "$HOSTDIR" "$OPT/deploy/host"
 rmdir /opt/clockbot-hostlive-clone
 echo "my notes" >"$OPT/NOTES.local"; cp "$WORK/clockbot.yaml" "$OPT/clockbot.yaml"
 if bash "$OPT/deploy/host/install.sh" "$OPT/clockbot.yaml" >"$WORK/refuse2.out" 2>&1; then red_missed "install from a clone inside $OPT"
@@ -403,9 +403,9 @@ case "$v" in
     "404 "*|"405 "*) echo "NOTE  GET /v1/profile is not in this build (lane p7-R, not merged here): it answers ${v%% *}; the agent cannot read the file from disk either" ;;
     *) fail "the agent reads GET /v1/profile" "$(echo "$v" | cut -c1-120)" ;;
 esac
-v="$(as_agent GET /v1/flags)"
-case "$v" in "200 "*|"503 "*) pass "control: the ops API accepts the agent's key (${v%% *})" ;; *) fail "control: the ops API accepts the agent's key" "$(echo "$v" | cut -c1-120)" ;; esac
-v="$("$SYS_PY" "$WORK/call.py" "$CB_AGENT_USER" - X X X GET "http://127.0.0.1:$OPS_PORT/v1/flags")"
+v="$(as_agent GET /v1/alerts)"
+case "$v" in "200 "*) pass "control: the ops API accepts the agent's key (${v%% *})" ;; *) fail "control: the ops API accepts the agent's key" "$(echo "$v" | cut -c1-120)" ;; esac
+v="$("$SYS_PY" "$WORK/call.py" "$CB_AGENT_USER" - X X X GET "http://127.0.0.1:$OPS_PORT/v1/alerts")"
 case "$v" in "401 "*) pass "control: without the key the same route answers 401" ;; *) fail "control: without the key the route answers 401" "$(echo "$v" | cut -c1-120)" ;; esac
 
 # ---- property 5: hardening ----------------------------------------------------------------------------------------------------------
