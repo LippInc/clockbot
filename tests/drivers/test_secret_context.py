@@ -174,3 +174,62 @@ def test_the_loader_still_refuses_a_token_shaped_value(tmp_path, token):
     path.write_text(path.read_text(encoding="utf-8").replace("kind: docker,", f"kind: docker, note: {token},"), encoding="utf-8")
     with pytest.raises(ProfileError):
         load(path)
+
+
+# ---- fix run 2, LOW-1: one unquoted status word after a secret-looking key is the log's own word, not the secret ----------------
+@pytest.mark.parametrize("line", [
+    "token: expired", "token: expired, retrying in 5s", "auth=failed user=alice", "auth: failed for alice", "secret: not found",
+    "error: secret: not found", "session: started for user 42", "session: stopped", "password=missing", "token=invalid",
+    "ERROR authorization: denied for user bob", "api_key: required", "password: null", "token=none", "secret=unset", "sid: new",
+    "auth=ok", "token: refused", "token: revoked", "session=empty",
+])
+def test_one_status_word_after_a_secret_looking_key_reads_as_written(line):
+    assert shaped(line) == line
+
+
+@pytest.mark.parametrize("line,out", [
+    ("token: abc123def456", f"token: {M}"),
+    ("token: abc123def456 retrying", f"token: {M} retrying"),
+    ("token=expired1 user=bob", f"token={M} user=bob"),
+    ("password=hunter2", f"password={M}"),
+    ("secret: Expired", f"secret: {M}"),                                  # a status word is lower-case; this may be a value
+    ("token: expired.", f"token: {M}"),                                   # not a bare word any more
+    ("password: 'expired'", f"password: '{M}'"),                          # quoted: a value
+    ('{"token":"expired"}', '{"token":"' + M + '"}'),
+    ('password="failed"', 'password="' + M + '"'),
+])
+def test_a_real_value_after_the_key_is_still_masked(line, out):
+    assert shaped(line) == out
+
+
+def test_a_cookie_named_in_prose_masks_only_its_name_value_pairs_and_the_line_after_it_survives():
+    line = "WARN invalid cookie: signature mismatch, ERROR count 3"
+    assert shaped(line) == line
+    assert "ERROR count 3" in shaped("WARN bad Cookie: sid=abc123; theme=dark ERROR count 3")
+    assert "abc123" not in shaped("WARN bad Cookie: sid=abc123; theme=dark ERROR count 3")
+
+
+# ---- fix run 2, LOW-2: Authorization with any one scheme word, a Go-style bracket, `=`; PGPASSWORD -------------------------------
+@pytest.mark.parametrize("line,leak", [
+    ("map[Accept:[*/*] Authorization:[Bearer opaque123tok]]", "opaque123tok"),
+    ("Authorization=Bearer opaque123tok", "opaque123tok"),
+    ("Authorization: ApiKey opaque123tok", "opaque123tok"),
+    ("authorization: bearer opaque123tok", "opaque123tok"),
+    ("Authorization: AWS4-HMAC-SHA256 opaque123tok", "opaque123tok"),
+    ("Authorization:Bearer opaque123tok", "opaque123tok"),
+    ('{"Authorization":"ApiKey opaque123tok"}', "opaque123tok"),
+    ("PGPASSWORD=hunter2 psql -h db", "hunter2"),
+    ("MYSQLPASSWORD=hunter2", "hunter2"),
+    ("export PGPASSWD=hunter2", "hunter2"),
+])
+def test_the_forms_the_second_review_found_under_masked_are_masked(line, leak):
+    out = shaped(line)
+    assert leak not in out and M in out
+
+
+def test_the_context_around_the_masked_authorization_stays():
+    out = shaped("map[Accept:[*/*] Authorization:[Bearer opaque123tok]]")
+    assert out.startswith("map[Accept:[*/*] Authorization:") and out.endswith("]]")
+    assert shaped("Authorization: Bearer opaque123tok user=bob") == f"Authorization: {M} user=bob"
+    assert shaped("authorization: abc123 user=bob") == f"authorization: {M} user=bob"       # one lower-case word: just the value
+    assert shaped("PGPASSWORD=hunter2 psql -h db") == f"PGPASSWORD={M} psql -h db"
