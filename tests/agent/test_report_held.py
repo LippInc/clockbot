@@ -185,3 +185,93 @@ async def test_item2_not_met_with_no_checks_at_all_says_no_check_result(tmp_path
     assert "did not pass its preconditions" in out["reason"]
     assert "()" not in out["reason"] and "no check result from the ops API" in out["reason"]
 
+
+# ---- Item 3: Cause from a held fix -------------------------------------------------------------------------
+def _cause_view() -> AppView:
+    services = {
+        "web": svc(health=True, depends_on=["api"]),
+        "web-worker": svc(health=True),
+        "api": svc(kind="external", health=True),
+    }
+    actions = {
+        "restart_web_worker": act("restart", ["web-worker"], mode="watch"),
+        "rollback_web": act("rollback", ["web"], mode="watch"),
+        "compress_web": act("compress_logs", ["web-worker"], mode="watch"),
+        "scale_web": act("scale", ["web"], mode="watch"),
+        "switch_degraded": act("set_switch", ["web"], mode="watch", degrades=True,
+                              when=[{"reading": "api.up", "op": "==", "value": 0}]),
+        "labelled_fix": {**act("set_switch", ["web"], mode="watch"), "cause": "config_drift"},
+    }
+    return AppView(mini(services, actions, runbooks={"ServiceDown": [["restart_web_worker", "firing"]]}, name="web"))
+
+
+def test_item3_cause_from_gated_owner_label():
+    from clockbot.agent.cause import cause_for
+    view = _cause_view()
+    decisions = [{"outcomes": [{"op": "labelled_fix", "params": {}, "state": "gated",
+                                "checks": [chk("trigger", "met", "ok", reading="web.up")]}]}]
+    got = cause_for(view, [{"alertname": "A", "service": "web"}], [], "HANDOVER", "impact", decisions, {})
+    assert got == {"fault_class": "config_drift", "target": "web"}
+    assert set(got) == {"fault_class", "target"}
+
+
+def test_item3_cause_from_gated_restart_service_down_and_memory_leak():
+    from clockbot.agent.cause import cause_for
+    view = _cause_view()
+    down_dec = [{"outcomes": [{"op": "restart_web_worker", "params": {}, "state": "gated",
+                               "checks": [chk("trigger", "met", "down", reading="web-worker.up")]}]}]
+    got_down = cause_for(view, [{"alertname": "ServiceDown", "service": "web-worker"}], [], "HANDOVER", "impact",
+                         down_dec, {})
+    assert got_down == {"fault_class": "service_down", "target": "web-worker"}
+    assert set(got_down) == {"fault_class", "target"}
+
+    mem_dec = [{"outcomes": [{"op": "restart_web_worker", "params": {}, "state": "gated",
+                              "checks": [chk("trigger", "met", "high", reading="web-worker.memory_high")]}]}]
+    got_mem = cause_for(view, [{"alertname": "HighMem", "service": "web-worker"}], [], "HANDOVER", "impact",
+                        mem_dec, {})
+    assert got_mem == {"fault_class": "memory_leak", "target": "web-worker"}
+    assert set(got_mem) == {"fault_class", "target"}
+
+
+def test_item3_cause_from_gated_verb_cause_map():
+    from clockbot.agent.cause import cause_for
+    view = _cause_view()
+    for op, svc_name, want_fc in [
+        ("rollback_web", "web", "bad_deploy"),
+        ("compress_web", "web-worker", "disk_fill"),
+        ("scale_web", "web", "overload"),
+    ]:
+        decisions = [{"outcomes": [{"op": op, "params": {}, "state": "gated",
+                                    "checks": [chk("trigger", "met", "ok")]}]}]
+        got = cause_for(view, [{"alertname": "A", "service": svc_name}], [], "HANDOVER", "impact", decisions, {})
+        assert got == {"fault_class": want_fc, "target": svc_name}
+        assert set(got) == {"fault_class", "target"}
+
+
+def test_item3_cause_from_gated_set_switch_dependency():
+    from clockbot.agent.cause import cause_for
+    view = _cause_view()
+    decisions = [{"outcomes": [{"op": "switch_degraded", "params": {}, "state": "gated",
+                                "checks": [chk("dep", "met", "api probe", reading="api.up")]}]}]
+    down = cause_for(view, [{"alertname": "A", "service": "web"}], [], "HANDOVER", "impact",
+                     decisions, {"api.up": 0.0})
+    assert down == {"fault_class": "dependency_down", "target": "api"}
+    assert set(down) == {"fault_class", "target"}
+
+    slow = cause_for(view, [{"alertname": "A", "service": "web"}], [], "HANDOVER", "impact",
+                     decisions, {"api.up": 1.0})
+    assert slow == {"fault_class": "dependency_slow", "target": "api"}
+    assert set(slow) == {"fault_class", "target"}
+
+
+def test_item3_not_met_and_not_checked_stay_unknown():
+    from clockbot.agent.cause import UNKNOWN, cause_for
+    view = _cause_view()
+    for state in ("not_met", "not_checked"):
+        decisions = [{"outcomes": [{"op": "restart_web_worker", "params": {}, "state": state,
+                                    "checks": [chk("trigger", state, "x", reading="web-worker.up")]}]}]
+        got = cause_for(view, [{"alertname": "ServiceDown", "service": "web-worker"}], [], "HANDOVER", "impact",
+                        decisions, {})
+        assert got == UNKNOWN
+
+
