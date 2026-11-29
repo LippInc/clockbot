@@ -241,6 +241,6 @@ def test_the_allow_command_suggests_auto_only_for_a_verb_whose_ceiling_is_auto()
     for verb, word in (("compress_logs", "auto"), ("restart", "ask"), (None, "ask")):
         o = rules.CheckOutcome(cand, False, [{"name": "evidence", "state": "met"}], mode="watch", verb=verb)
         assert o.as_dict()["allow_cmd"] == f"python tools/setup.py allow compress_web {word}"
-        assert f"allow compress_web {word}" in rules._held_why(o)
-    assert "on its own" in rules._held_why(rules.CheckOutcome(cand, False, mode="watch", verb="compress_logs"))
-    assert "after a yes" in rules._held_why(rules.CheckOutcome(cand, False, mode="watch", verb="restart"))
+        assert f"allow compress_web {word}" in rules.held_why(o)
+    assert "on its own" in rules.held_why(rules.CheckOutcome(cand, False, mode="watch", verb="compress_logs"))
+    assert "after a yes" in rules.held_why(rules.CheckOutcome(cand, False, mode="watch", verb="restart"))
