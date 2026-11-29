@@ -21,7 +21,7 @@ from ..agent.opsclient import SourceDown
 RED, HEALTHY, UNKNOWN = "RED", "HEALTHY", "UNKNOWN"
 PASS, FAIL, NODATA = "pass", "fail", "unknown"
 STATE_WORDS = {PASS: "ok", FAIL: "failing", NODATA: "no data"}
-OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq}
+OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq, "!=": operator.ne}
 
 # What a person is told for a service. The app's services are shown by their id; Clockbot's own has words.
 SERVICE_WORDS = {"clockbot": "Clockbot's own services (ops API and monitoring)"}

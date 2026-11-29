@@ -505,6 +505,14 @@ def _phrases(sid: str, aka=()) -> list[str]:
 _WORD_L, _WORD_R = r"(?<![\w-])(?:", r")(?![\w-])"
 
 
+def _stem(word: str) -> str:
+    """A word without its ending ("alerting" -> "alert"), for the check that no service id holds it."""
+    for end in ("ing", "ers", "er", "s"):
+        if word.endswith(end) and len(word) - len(end) >= 4:
+            return word[:-len(end)]
+    return word
+
+
 def _alternation(words) -> str:
     return "|".join(re.escape(w) for w in sorted(set(words), key=lambda w: (-len(w), w)))
 
@@ -542,13 +550,18 @@ class RulesClassifier:
         self.known = known if known is not None else known_of(view)
         services = self.known.get("services") or {}
         declared = {p for ph in services.values() for p in ph}
-        self.ours: list[tuple[str, re.Pattern]] = [(sid, _rx(_WORD_L + _alternation(ph) + _WORD_R))
-                                                   for sid, ph in services.items() if ph]
         name = str(self.known.get("app") or "")
+        # An app named like one of its own services: "the website" is that service's too.
+        self.ours: list[tuple[str, re.Pattern]] = [
+            (sid, _rx(_WORD_L + _alternation(list(ph) + (list(APP_WORDS) if sid == name else [])) + _WORD_R))
+            for sid, ph in services.items() if ph]
         if name and name not in services:
             words = list(APP_WORDS) + ([name.lower()] if len(name) >= OUR_APP_MIN else [])
             self.ours.append((name, _rx(_WORD_L + _alternation(words) + _WORD_R)))
-        mine = [w for w in CLOCKBOT_WORDS if w not in declared]
+        # A word that one of the app's own services answers to is that service's, not Clockbot's: "alerting" on an
+        # app whose service is its alerting component. The stem ("alert" of "alerting") is looked for in the ids.
+        ids = [sid.lower() for sid in services]
+        mine = [w for w in CLOCKBOT_WORDS if w not in declared and not any(_stem(w) in i for i in ids)]
         self.ours.append((CLOCKBOT, _rx(_WORD_L + _alternation(mine) + _WORD_R)))
         self.verbs = list(VERBS)
         phrases = self.known.get("switches") or []
@@ -654,7 +667,10 @@ class RulesClassifier:
         # claims: one of our services and a problem word in the same sentence
         if OUTAGE.search(sentence):
             live = (not NOT_LIVE.search(sentence)) or bool(LIVE.search(sentence))
-            ours = [name for name, rx in self.ours if rx.search(sentence)]
+            if sentence.lstrip().startswith(">"):
+                live = False  # a quoted reply line: somebody else's words from an earlier message
+            bare = URL.sub(" ", sentence)  # a host or a path in a link is someone's address, not our service
+            ours = [name for name, rx in self.ours if rx.search(bare)]
             for name in ours:
                 t.claims.append(Claim(name, where, _quote(sentence), live))
             if not ours:
@@ -741,19 +757,22 @@ class RulesClassifier:
                     t.broken.append(Broken(f"{loc}.{key}", f"alerts[{i}] {key} {clean(v, 60)!r} is not a real time"))
             if isinstance(name, str) and name in (self.known.get("alerts") or []):
                 svc = self._alert_service(a)
-                t.claims.append(Claim(svc, loc, clean(f"alert {name} {status}", 120),
-                                      live=(status == "firing" or top_status == "firing")))
+                live = status == "firing" or top_status == "firing"
+                if svc is None:  # it names a service this app does not declare: a problem elsewhere, never a claim on ours
+                    t.elsewhere.append(Claim(clean(str(a.get("service")), 60), loc, clean(f"alert {name} {status}", 120), live))
+                else:
+                    t.claims.append(Claim(svc, loc, clean(f"alert {name} {status}", 120), live=live))
             elif isinstance(name, str) and name.strip():
                 t.elsewhere.append(Claim("an alert Clockbot does not ship", loc, clean(name, 80), status == "firing"))
 
-    def _alert_service(self, alert: dict) -> str:
+    def _alert_service(self, alert: dict) -> str | None:
         """Which of our services an outside alert payload is about: the alert's own top-level `service` when that
-        is a service the app declares (labels are never read for it), else the app's only service, else the app as
-        a whole."""
+        is a service the app declares (labels are never read for it); None when it names one the app does not
+        declare; when it names none, the app's only service, else the app as a whole."""
         services = self.known.get("services") or {}
         named = alert.get("service")
-        if isinstance(named, str) and named in services:
-            return named
+        if isinstance(named, str) and named.strip():
+            return named if named in services else None
         if len(services) == 1:
             return next(iter(services))
         return str(self.known.get("app") or CLOCKBOT)
