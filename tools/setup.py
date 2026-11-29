@@ -139,8 +139,15 @@ def write_install_env(path: Path) -> int:
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
         print(f"Next: echo APP_NETWORK=<your app's network> >> {path}      (docker network ls lists the networks)")
-    print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
-          "CLOCKBOT_MODE then follows it.")
+    if values["ANTHROPIC_API_KEY"].strip("\"' "):
+        # the key is never printed: only that it is there, and the mode the file now says
+        mode_line = next((ln for ln in lines if not ln.lstrip().startswith("#")
+                          and ln.partition("=")[0].strip() == "CLOCKBOT_MODE" and "=" in ln), f"CLOCKBOT_MODE={mode}")
+        now = mode_line.partition("=")[2].strip().strip("\"'")
+        print(f"ANTHROPIC_API_KEY is set and CLOCKBOT_MODE is {now}.")
+    else:
+        print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
+              "CLOCKBOT_MODE then follows it.")
     return 0
 
 

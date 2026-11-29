@@ -1083,6 +1083,26 @@ def test_n3_a_port_that_is_taken_is_refused_naming_the_process(tmp_path):
     assert r.returncode == 0
 
 
+@needs_bash
+def test_a_taken_port_prints_the_whole_rerun_line_with_the_variable_after_sudo():
+    """A stranger typed `CLOCKBOT_DASHBOARD_PORT=8090 sudo bash ...` (sudo drops it): the refusal shows the working form."""
+    ss_taken = ("ss() { echo 'LISTEN 0 4096 0.0.0.0:8080 0.0.0.0:* users:((\"docker-proxy\",pid=77,fd=4))'; }; "
+                "systemctl() { return 3; }; ")
+    r = sh(ss_taken + 'cb_port_problem 8080 dashboard CLOCKBOT_DASHBOARD_PORT "bash deploy/host/install.sh clockbot.yaml"')
+    assert r.returncode != 0
+    assert "sudo CLOCKBOT_DASHBOARD_PORT=<a free port> bash deploy/host/install.sh clockbot.yaml" in r.stdout, r.stdout
+    assert "docker-proxy" in r.stdout and "8080" in r.stdout
+    # no rerun text given (any other caller): the old words still name the variable
+    r = sh(ss_taken + "cb_port_problem 8080 dashboard CLOCKBOT_DASHBOARD_PORT")
+    assert r.returncode != 0 and "CLOCKBOT_DASHBOARD_PORT=<a free port>" in r.stdout
+
+
+def test_install_hands_its_own_command_line_to_the_port_check():
+    text = INSTALL.read_text(encoding="utf-8")
+    assert re.search(r'cb_port_problem "\$port" "\$svc" "\$var" "\$RERUN"', text), "the refusal needs the command to show"
+    assert re.search(r'^RERUN="bash deploy/host/install\.sh \$\(printf %q "\$1"\)"', text, re.M)
+
+
 def test_n3_install_checks_the_ports_with_that_function_before_the_first_change():
     text = INSTALL.read_text(encoding="utf-8")
     assert "cb_port_problem" in text and text.index("cb_port_problem") < text.index("apt-get install")
