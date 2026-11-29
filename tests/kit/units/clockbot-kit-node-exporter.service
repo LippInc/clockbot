@@ -1,0 +1,23 @@
+# Clockbot monitoring kit, host install (clockbot.kit.units; written by tools/kit_install.py).
+# node_exporter, the kit's host numbers (memory, disks): loopback only, no capabilities, not root. clockbot check verifies this unit.
+# ProtectHome is read-only, not yes: with yes a separate /home mount would be hidden and its disk would read wrong.
+[Unit]
+Description=Clockbot kit: node_exporter (host memory and disks, read-only)
+After=network.target
+
+[Service]
+Type=simple
+User=clockbot-kit
+Group=clockbot-kit
+ExecStart=/opt/clockbot-kit/node_exporter-1.13.1/node_exporter --web.listen-address=127.0.0.1:9100
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+PrivateTmp=yes
+CapabilityBoundingSet=
+MemoryMax=128M
+
+[Install]
+WantedBy=multi-user.target

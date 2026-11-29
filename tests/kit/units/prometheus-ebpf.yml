@@ -1,0 +1,17 @@
+# Clockbot kit Prometheus for the host install (clockbot.kit.units, from the same generator as the Docker kit's file).
+# The kit's services listen on loopback, so the scrape targets are 127.0.0.1. tools/kit_install.py writes this file.
+global:
+  scrape_interval: 15s  # 15 s gives four samples a minute, so a 1-minute rate has data (our own choice).
+scrape_configs:
+  - job_name: prometheus
+    static_configs:
+      - targets:
+          - 127.0.0.1:9090
+  - job_name: node-exporter
+    static_configs:
+      - targets:
+          - 127.0.0.1:9100
+  - job_name: obi
+    static_configs:
+      - targets:
+          - 127.0.0.1:9400

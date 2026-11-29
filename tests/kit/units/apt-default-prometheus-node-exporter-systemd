@@ -1,0 +1,5 @@
+# For /etc/default/prometheus-node-exporter. Clockbot never writes that file. ADD these flags inside the quotes of the ARGS
+# line there, and keep every flag you already have:
+#   --web.listen-address=127.0.0.1:9100 --collector.systemd
+# It makes node_exporter listen on loopback only, so a reader on another host can no longer reach it.
+# Then: sudo systemctl restart prometheus-node-exporter
