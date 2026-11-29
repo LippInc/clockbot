@@ -7,6 +7,9 @@
 - GET /v1/incidents, /v1/incidents/{id}: what the dashboard and the CLI read.
 - GET /v1/stream: every audit event as it is written (server-sent events), for the dashboard's live view.
 
+At start the agent reads the app view from the ops API (`GET /v1/profile`), retrying while the ops API comes up. If it
+cannot, the start stops and says why: there is no fallback to built-in knowledge of any app.
+
 Every write route needs the agent key (only the ops API holds it besides the agent).
 """
 from __future__ import annotations
@@ -20,15 +23,44 @@ from pathlib import Path
 from fastapi import Body, Depends, FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
 
+import httpx
+
 from ..intake.service import install as install_intake
-from ..runbooks import load_runbooks
-from .audit import read_events, verify
-from .incident import LIVE, Limits, Manager, resolve_mode
+from .appview import AppView, ViewError
+from .audit import verify
+from .incident import LIVE, MODES, Limits, Manager, resolve_mode
 from .model import Caps, ModelGateway
-from .opsclient import OpsClient
+from .opsclient import OpsClient, SourceDown
 
 
 STREAM_PING_S = 15.0
+VIEW_TRIES, VIEW_WAIT_S = 30, 2.0  # about a minute for the ops API to come up before the start stops
+
+
+def fetch_view(base_url: str, key: str, tries: int | None = None, wait_s: float | None = None) -> AppView:
+    """The app view, read before the agent serves anything. An ops API that does not answer is asked again (VIEW_TRIES
+    times, VIEW_WAIT_S apart); a view it answers that this agent cannot use stops the start at once (asking again
+    gives the same answer)."""
+    tries = VIEW_TRIES if tries is None else tries
+    wait_s = VIEW_WAIT_S if wait_s is None else wait_s
+    async def go() -> AppView:
+        last = ""
+        async with httpx.AsyncClient() as http:
+            ops = OpsClient(base_url, key, http=http)
+            for n in range(max(1, tries)):
+                try:
+                    return await AppView.fetch(ops)
+                except SourceDown as exc:
+                    last = exc.detail
+                if n + 1 < tries:
+                    await asyncio.sleep(wait_s)
+        raise RuntimeError(f"Clockbot cannot start: the app view (GET {base_url}/v1/profile) did not answer after "
+                           f"{tries} tries ({last}). The ops API must run in profile mode with a setup file; "
+                           f"check that it is up and that AGENT_KEY matches.")
+    try:
+        return asyncio.run(go())
+    except ViewError as exc:
+        raise RuntimeError(f"Clockbot cannot start: {exc}") from None
 
 
 def _sse(event: str, data: dict) -> str:
@@ -39,18 +71,26 @@ def _same(a: str, b: str) -> bool:
     return bool(b) and hmac.compare_digest(a.encode(), b.encode())
 
 
-def create_app(manager: Manager | None = None, agent_key: str | None = None) -> FastAPI:
+def create_app(manager: Manager | None = None, agent_key: str | None = None, view: AppView | None = None) -> FastAPI:
+    """The agent's app. With no `manager`, one is built from the environment; `view` is the app view to start on
+    (read from the ops API when not given)."""
     key = agent_key if agent_key is not None else os.environ.get("AGENT_KEY", "")
     if manager is None:
         runs = Path(os.environ.get("RUNS_DIR", "/data/runs"))
-        ops = OpsClient(os.environ.get("OPS_URL", "http://opsapi:7000"), key)
-        books = load_runbooks(os.environ.get("RUNBOOK_DIR") or None)
+        base = os.environ.get("OPS_URL", "http://opsapi:7000")
         api_key = os.environ.get("ANTHROPIC_API_KEY", "")
         mode = resolve_mode(os.environ)  # an unknown mode stops the start, never falls back
         caps = Caps.from_env(os.environ)  # a cap typed wrong stops the start
+        limits = Limits.from_env(os.environ)
+        if mode not in MODES:
+            raise ValueError(f"unknown CLOCKBOT_MODE {mode!r}; this build has {', '.join(MODES)}")
+        if mode == LIVE and not api_key:
+            raise ValueError("CLOCKBOT_MODE=LIVE needs a model client (set ANTHROPIC_API_KEY)")
         model = ModelGateway.from_key(api_key, runs, caps=caps) if mode == LIVE and api_key else None
-        manager = Manager(ops, books, runs, limits=Limits.from_env(os.environ), secrets=tuple(v for v in (key, api_key) if v),
-                          mode=mode, model=model)  # LIVE without a key stops the start too
+        view = view if view is not None else fetch_view(base, key)
+        ops = OpsClient(base, key)
+        manager = Manager(ops, view, runs, limits=limits, secrets=tuple(v for v in (key, api_key) if v),
+                          mode=mode, model=model)
     app = FastAPI(title="Clockbot agent", docs_url=None, redoc_url=None, openapi_url=None)
     app.state.manager = manager
     # The outbound guard goes on the ops client; the intake folder is watched when INTAKE_DIR is set.

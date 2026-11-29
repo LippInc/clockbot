@@ -167,3 +167,44 @@ class FakeOps:
 
     def ran(self) -> list[str]:
         return [c[1] for c in self.calls if c[0] == "run_op"]
+
+
+# ---- profile mode (part 7) ------------------------------------------------------------------------------------
+# The ops API as a profile-mode agent sees it: the app view, readings by name, services with the member each one
+# serves through, logs only where the file declares them, checks and ops by action id. It is lane TA's sealed
+# `ViewOps` (tests/agent/p7kit.py), so the builder's tests and the sealed tests run on one stand-in. The legacy
+# `FakeOps` above stays until lanes B and C move their tests to the view.
+from .p7kit import FakeClock as ViewClock, ViewOps, view_dict  # noqa: E402
+
+
+class ProfileOps(ViewOps):
+    """`ViewOps` with the impact readings of the view holding (every impact line met), unless `healthy=False`."""
+
+    def __init__(self, view: dict | str = "sandbox", clock: Any = None, healthy: bool = True):
+        data = view_dict(view) if isinstance(view, str) else view
+        super().__init__(data, clock or ViewClock())
+        if healthy:
+            for line in data["impact"]:
+                v = line["value"]
+                op = line["op"]
+                self.values[line["reading"]] = v if op in ("==", ">=", "<=") else (v * 0.2 if op in ("<",) else v + 1)
+        self.approval_answer: str | None = None   # None = nobody answers (denied at the deadline)
+        self.withdrawn: list[tuple[str, str]] = []
+        self.refusal_checks: dict[str, list[dict]] = {}  # key -> the checks a refused run lists
+
+    async def run_op(self, op, params, incident_id, idempotency_key, reason, approval_id=None, wait_s=45.0):
+        r = await super().run_op(op, params, incident_id, idempotency_key, reason, approval_id, wait_s)
+        key = self.key(op, params)
+        if r.body.get("status") == "refused" and key in self.refusal_checks:
+            r.body["checks"] = self.refusal_checks[key]
+        return r
+
+    async def withdraw_approval(self, aid, incident_id):
+        self.withdrawn.append((aid, incident_id))
+        return OpResult(200, {"status": "withdrawn"})
+
+    async def approval(self, aid):
+        a = self.approvals[aid]
+        if a["status"] == "pending" and self.approval_answer:
+            a.update(status=self.approval_answer, decided_by="on-call")
+        return await super().approval(aid)
