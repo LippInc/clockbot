@@ -1,6 +1,7 @@
 """Install polish F5: a README claim that was false on this tree.
 
-F5: the Limits bullet said pointing Clockbot at another app "is not built" and named the demo shop.
+F5: the Limits bullet said pointing Clockbot at another app "is not built" and named the demo shop. The bullet that
+landed is part 2's legacy lane's (train 7, lead's conflict rule): another app is a setup file, not a code change.
 """
 from __future__ import annotations
 
@@ -21,14 +22,14 @@ def limits_section() -> str:
 def test_f5_limits_no_longer_says_another_app_is_not_built():
     s = limits_section()
     assert "is not built" not in s, "the Limits section still says another app is not built"
-    assert "docs/real-stack.md" not in s, "docs/real-stack.md opens with 'Not built': the Limits section must not point at it"
+    page = (REPO / "docs" / "real-stack.md").read_text(encoding="utf-8")
+    assert "docs/real-stack.md" not in s or "Not built" not in page, (
+        "the Limits section points at docs/real-stack.md, and that page still says 'Not built'")
 
 
-def test_f5_limits_says_what_was_run():
+def test_f5_limits_says_another_app_is_a_setup_file_not_code():
     s = limits_section().replace(chr(10), " ")
-    assert "setup file" in s and "three real open-source apps" in s
-    assert "two under Docker Compose, one under systemd" in s
-    assert "init" in s and "hand-written" in s
+    assert "Another app is a setup file, not a code change" in s
 
 
 KEPT_BULLETS = (
