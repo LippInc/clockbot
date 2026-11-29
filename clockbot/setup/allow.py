@@ -110,24 +110,26 @@ def edit_mode(text: str, action_id: str, new_mode: str) -> Edit:
         return Edit(text[:a] + new + text[b:], old, new)
     # no `mode:` line: the action is in the default, watch; add one
     nl = "\r\n" if "\r\n" in text else "\n"
-    if body.flow_style:
-        end = body.end_mark.index - 1                    # the closing }
-        if text[end] != "}":
-            raise CannotEdit(f"line {line}: `{action_id}` is written in a way this cannot add a `mode:` to")
-        last = end
-        while last > body.start_mark.index and text[last - 1].isspace():
-            last -= 1
-        add = f" mode: {new_mode}" if text[last - 1] == "," else f", mode: {new_mode}"
-        return Edit(text[:last] + add + text[last:], "", add)
     pairs = body.value
+    if body.flow_style:
+        at = pairs[-1][1].end_mark.index                 # just after the last value: a comment before the } stays after it
+        add = f", mode: {new_mode}"
+        return Edit(text[:at] + add + text[at:], "", add)
     indent = " " * pairs[0][0].start_mark.column
-    at = pairs[-1][1].end_mark.index                     # just after the last value
-    if pairs[-1][1].end_mark.column != 0:                # inside a line: go to the line's end, comment and all
+    # The line that ends the last value is the line of its last scalar (a flow list or mapping ends at its own bracket).
+    # The end mark of a block list or mapping is the NEXT token, after any comments, so it is not used.
+    node = pairs[-1][1]
+    while not isinstance(node, yaml.ScalarNode) and not node.flow_style and node.value:
+        last = node.value[-1]
+        node = last[1] if isinstance(node, yaml.MappingNode) else last
+    at = node.end_mark.index
+    if node.end_mark.column != 0:                        # inside a line: go to the line's end, comment and all
         nxt = text.find("\n", at)
-        at = len(text) if nxt == -1 else nxt + 1
         if nxt == -1:
             text = text + nl
             at = len(text)
+        else:
+            at = nxt + 1
     add = f"{indent}mode: {new_mode}{nl}"
     return Edit(text[:at] + add + text[at:], "", add)
 
@@ -276,6 +278,16 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
     except CannotEdit as e:
         say(f"allow: {e}. Nothing was changed.")
         return 2
+    added = edit.old == ""                               # a `mode:` line was added, not a word replaced
+    cannot_add = (f"allow cannot add a mode: line to {_short(aid)} safely; add `mode: {mode}` by hand. "
+                  "Nothing was changed.")
+    if added:
+        import yaml
+        try:
+            yaml.safe_load(edit.text)
+        except yaml.YAMLError:
+            say("allow: " + cannot_add)
+            return 2
     new_data = (b"\xef\xbb\xbf" if bom else b"") + edit.text.encode("utf-8")
     new_profile, reasons = load_text(new_data, str(path.resolve()))
     if new_profile is None:
@@ -285,6 +297,9 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
         return 1
     problem = (None if new_profile.actions[aid].mode == mode else f"the edited file reads {aid} as "
                f"{new_profile.actions[aid].mode}") or _same_but(profile, new_profile, aid, mode)
+    if problem and added:
+        say("allow: " + cannot_add)
+        return 2
     if problem:
         say(f"allow: {problem}, so nothing was written (this is a bug in allow; edit `mode:` by hand).")
         return 1
