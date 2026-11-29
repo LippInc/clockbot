@@ -12,11 +12,15 @@ _SECRET_VALUES = [
     (re.compile(r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
     (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
     (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
-    (re.compile(r"(?<![A-Za-z0-9])gh[usr]_[A-Za-z0-9]{4,}"), "ghs_"),
-    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{4,}"), "github_pat_"),
-    (re.compile(r"(?<![A-Za-z0-9_.-])glpat-[A-Za-z0-9_-]{4,}"), "glpat-"),
-    (re.compile(r"(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{4,}"), "sk_live_"),
-    (re.compile(r"(?<![A-Za-z0-9])xox[bapsr]-[A-Za-z0-9-]{4,}"), "xox"),
+    # The older prefixes above refuse any 4 characters after them. The prefixes below were added later and are short words
+    # an owner's own names can start with (`ghs_labels`, `sk_test_runner`, `xoxs-bridge`): they refuse only a body as long as
+    # a real token's (GitHub's `ghs_` + 36, GitLab's `glpat-` + 20, Stripe's `sk_live_` + 24 or more).
+    (re.compile(r"(?<![A-Za-z0-9])gh[usr]_[A-Za-z0-9]{30,}"), "ghs_"),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{20,}"), "github_pat_"),
+    (re.compile(r"(?<![A-Za-z0-9_.-])glpat-[A-Za-z0-9_-]{20,}"), "glpat-"),
+    (re.compile(r"(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{16,}"), "sk_live_"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[sr]-[A-Za-z0-9-]{20,}"), "xox"),
     (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}"), "AIza"),
     (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
     (re.compile(r"-----BEGIN"), "-----BEGIN"),
