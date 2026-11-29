@@ -125,6 +125,26 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
         raise DriverError(f"the folder {folder!r} is not a directory this process can list") from None
 
 
+def all_tiny_reason(folder: str, svc: str) -> str | None:
+    """Why `rotated_files` came back empty, when the reason is size: every file in `folder` that matches the rotation
+    pattern is a regular file under `TINY_BYTES`, so the words say that compressing them would free no space. None when
+    the folder has no such file, or any rotated-name entry is something else (a link, a bigger file): the caller keeps
+    its own words for those. It reads the folder again, so call it only after `rotated_files` found nothing."""
+    try:
+        with os.scandir(os.path.realpath(folder)) as it:
+            sizes = []
+            for e in it:
+                if not ROTATED_RE.fullmatch(e.name):
+                    continue
+                st = e.stat(follow_symlinks=False)
+                sizes.append(stat.S_ISREG(st.st_mode) and st.st_size < TINY_BYTES)
+    except OSError:
+        return None
+    if not sizes or not all(sizes):
+        return None
+    return f"the rotated files in {svc}'s folder are all under {TINY_BYTES} bytes: compressing them would free no space"
+
+
 def _judge_opened(dfd: int, folder: str) -> None:
     """In the container install (a mount view is active), judge the folder this descriptor really is, not the path it
     was reached by: a symlink swapped in after the start's check must never send compress into `/data` or `/tmp`."""
