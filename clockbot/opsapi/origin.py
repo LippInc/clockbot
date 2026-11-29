@@ -12,7 +12,7 @@ How a request is told apart, with no pinned subnet (an owner's networks could co
   connected route for that address (/proc/net/route) gives the ops network's subnet. Every address the name gives
   must be one this container can bind to: Docker's DNS answers a name with whichever container holds it on the
   network asked, so an app container named or aliased like the setting would otherwise take the trust (the agent and
-  the dashboard would then get 403 while /health stays green). Any other address stops the start, naming the clash.
+  the dashboard would then get 403 while /health still answers 200). Any other address stops the start, naming the clash.
 - A request is from the ops network when the address it was accepted on (ASGI `scope["server"]`) is that address
   AND the peer (`scope["client"]`) is inside that subnet. The second half matters: Linux accepts a packet for any
   of its own addresses on any interface, so an app container that routes the ops-network address through the ops
