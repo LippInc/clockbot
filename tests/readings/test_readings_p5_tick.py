@@ -1079,6 +1079,54 @@ def test_set_probe_skip_covers_declared_probe_and_http_body_on_skipped_host(tmp_
     assert got["other_probe"].value == 1
 
 
+def test_set_probe_skip_matches_trailing_dot_host_and_effective_port(tmp_path):
+    extra = (
+        "\nreadings:\n"
+        "  dot_probe:\n"
+        '    probe: "https://web.onrender.com./ready"\n'
+        "  port_443:\n"
+        '    http_body: "https://web.onrender.com:443/status"\n'
+        "  other_port:\n"
+        '    probe: "https://web.onrender.com:8443/ready"\n'
+        "  http_port:\n"
+        '    probe: "http://web.onrender.com/ready"\n'
+    )
+    profile = profile_of(
+        tmp_path,
+        yaml_of(
+            {
+                "web": "https://web.onrender.com/healthz",
+                "web2": "https://web.onrender.com:8443/healthz",
+            },
+            extra,
+        ),
+    )
+    calls: list[tuple[str, int | None, str]] = []
+
+    def handler(request):
+        calls.append((request.url.host, request.url.port, request.url.path))
+        return httpx.Response(200, text="ok")
+
+    async def main(loop):
+        src = make_source(profile, handler, loop=loop)
+        src.set_probe_skip({"web": "free_hours"})
+        await src.tick(BASE_T)
+        return src
+
+    src = vrun(main)
+    for rid in ("dot_probe", "port_443"):
+        v = sample_at(src, rid)
+        assert v.state == NOT_CHECKED and v.why == "free_hours" and v.value is None, (rid, v)
+    assert sample_at(src, "other_port").value == 1
+    assert sample_at(src, "http_port").value == 1
+    assert sample_at(src, "web2.up").value == 1
+    assert set(calls) == {
+        ("web.onrender.com", 8443, "/healthz"),
+        ("web.onrender.com", 8443, "/ready"),
+        ("web.onrender.com", None, "/ready"),
+    }
+
+
 # ---- z13 through the source -----------------------------------------------------------------
 
 def test_a_declared_probe_with_samples_3_fail_min_2_makes_three_requests(tmp_path, monkeypatch):

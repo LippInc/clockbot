@@ -117,6 +117,23 @@ def _consume(task: asyncio.Task) -> None:
         task.exception()
 
 
+def _host_port(url: str) -> tuple[str, int | None] | None:
+    """(host with one trailing dot stripped, effective port) or None when the URL has no host."""
+    u, host, port = _split(url)
+    if u is None or not host:
+        return None
+    host = host.removesuffix(".")
+    if not host:
+        return None
+    if port is None:
+        scheme = (u.scheme or "").lower()
+        if scheme == "https":
+            port = 443
+        elif scheme == "http":
+            port = 80
+    return host, port
+
+
 class ReadingsSource:
     def __init__(self, profile, drivers, http, clock=time.time, poll_s=POLL_S,
                  deadline_s=TICK_DEADLINE_S, control=None, log_tail=None):
@@ -500,15 +517,13 @@ class ReadingsSource:
     def _skip_why_for_url(self, url: str | None) -> str | None:
         if not url or not self._probe_skip:
             return None
-        _u, host, _port = _split(url)
-        if not host:
+        target = _host_port(url)
+        if target is None:
             return None
         for sid, why in self._probe_skip.items():
             svc = self.profile.services.get(sid)
-            if svc is not None and svc.health:
-                _su, svc_host, _sp = _split(svc.health)
-                if svc_host == host:
-                    return why
+            if svc is not None and svc.health and _host_port(svc.health) == target:
+                return why
         return None
 
     async def _declared_value(self, rid: str, reading, now: float) -> Value:
