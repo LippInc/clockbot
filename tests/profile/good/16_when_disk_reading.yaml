@@ -1,0 +1,13 @@
+# A when check on the trusted host disk reading disk./data.used_ratio (contract section 8,
+# readings; amendment 12:50 (a) covers the builtin host readings).
+version: 1
+app: {name: disks, description: "Clears caches when the data disk fills.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: disks, service: web}, health: "http://web:8000/healthz", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+  free_disk: {verb: run_action, targets: [web], argv: [/usr/local/bin/cachectl, drop], when: [{reading: "disk./data.used_ratio", op: ">", value: 0.9}], mode: watch, budget: 1/h}
+page: {kind: ntfy, url_env: NTFY_URL}

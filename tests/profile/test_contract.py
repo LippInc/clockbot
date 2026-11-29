@@ -190,6 +190,39 @@ GOOD = {
         hold_s=0,
         runbooks=[("Any", "web", [{"quick_fix"}, {"restart_web"}])],
     ),
+    # Round 2 (action params, readings, amendment 12:50); param/request behaviour of 12..14
+    # is asserted in test_contract_params.py.
+    "12_two_targets_service_param": dict(
+        services={"web", "api"},
+        modes={"recycle": "watch"},
+        runbooks=[("Any", "web", ["recycle"]), ("Any", "api", ["recycle"]), ("Any", None, [])],
+    ),
+    "13_regex_param": dict(
+        services={"web"},
+        modes={"tag_run": "watch"},
+        runbooks=[("Any", "web", ["tag_run"])],
+    ),
+    "14_params_one_of": dict(
+        services={"web", "db"},
+        modes={"set_flag": "watch"},
+        runbooks=[("Any", "web", ["set_flag"]), ("Any", "db", [])],
+    ),
+    "15_log_readings_prefix": dict(
+        services={"web", "api"},
+        modes={"restart_web": "watch", "drain": "watch"},
+        readings={"web.error_lines", "api.slow_lines"},
+        runbooks=[("Any", "web", [{"drain"}, {"restart_web"}]), ("Any", "api", [])],
+    ),
+    "16_when_disk_reading": dict(
+        services={"web"},
+        modes={"restart_web": "watch", "free_disk": "watch"},
+        runbooks=[("Any", "web", [{"free_disk"}, {"restart_web"}])],
+    ),
+    "17_alert_kinds_defaults": dict(
+        services={"web"},
+        modes={"restart_web": "watch"},
+        runbooks=[("Any", "web", ["restart_web"])],
+    ),
 }
 
 

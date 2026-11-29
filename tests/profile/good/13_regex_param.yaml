@@ -1,0 +1,13 @@
+# A regex param: anchored, compiling, max_len inside 1..200, used as a whole {tag} token.
+# The pattern also matches strings longer than max_len, so a too-long request fails on the
+# length alone (that case lives in test_contract_params.py).
+version: 1
+app: {name: tagger, description: "Tags a run before it starts.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: tagger, service: web}, health: "http://web:8000/healthz", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  tag_run: {verb: run_action, targets: [web], argv: ["/usr/local/bin/tagrun", "{tag}"], params: {tag: {regex: "^[a-z][a-z0-9-]*$", max_len: 20}}, when: [{reading: web.up, op: "==", value: 0}], mode: watch, budget: 4/h}
+page: {kind: ntfy, url_env: NTFY_URL}

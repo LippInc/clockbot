@@ -1,0 +1,13 @@
+# params_one_of with four exact pairs: every entry's values pass the params' own enums, and a
+# combination that is not listed is refused (contract section 8, action params).
+version: 1
+app: {name: flags, description: "Two switches, four exact settings.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: flags, service: web}, health: "http://web:8000/healthz", stateless: true}
+  db: {platform: {kind: docker, project: flags, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  set_flag: {verb: set_switch, targets: [web], http: {method: POST, url_env: FLAG_URL, body: {flag: "{flag}", state: "{state}"}}, params: {flag: {enum: [cache, theme]}, state: {enum: [on, off, dark, light]}}, params_one_of: [{flag: cache, state: on}, {flag: cache, state: off}, {flag: theme, state: dark}, {flag: theme, state: light}], when: [{reading: db.up, op: "==", value: 1}], mode: watch}
+page: {kind: ntfy, url_env: NTFY_URL}
