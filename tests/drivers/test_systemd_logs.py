@@ -14,6 +14,7 @@ from .fakes import JOURNAL_DENIED_REPLY, FakeClock, FakeRun, Svc
 UNIT = "cb-sample-web.service"
 SVC = Svc(kind="systemd", unit=UNIT)
 JOURNALCTL = "/usr/bin/journalctl"
+FIELDS = "--output-fields=MESSAGE,__REALTIME_TIMESTAMP"
 TOKEN = "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6"
 
 
@@ -33,7 +34,7 @@ def driver(*entries, rc=0, err=""):
 async def test_the_command_is_one_argv_with_the_declared_unit_and_the_documented_flags():
     d, run = driver(entry(1_700_000_000_000_000, "started"))
     assert await d.logs(SVC, 20) == ["2023-11-14T22:13:20.000000Z started"]
-    assert run.calls[0][0] == [JOURNALCTL, "-u", UNIT, "-n", "20", "--no-pager", "-o", "json"]
+    assert run.calls[0][0] == [JOURNALCTL, "-u", UNIT, "-n", "20", "--no-pager", "-o", "json", "--all", FIELDS]
     assert isinstance(run.calls[0][0], list) and all(isinstance(a, str) for a in run.calls[0][0])
     assert "--since" not in " ".join(run.calls[0][0])
 
@@ -73,7 +74,7 @@ async def test_the_tail_is_capped_at_500(asked, sent):
 async def test_a_window_adds_since_as_an_at_second_and_reports_a_cut():
     d, run = driver(*[entry(1_700_000_000_000_000 + i, f"l{i}") for i in range(12)])
     lines, cut = await d.logs_window(SVC, tail=11, max_lines=10, since=1_699_999_990.7)
-    assert run.calls[0][0] == [JOURNALCTL, "-u", UNIT, "-n", "11", "--no-pager", "-o", "json", "--since=@1699999990"]
+    assert run.calls[0][0] == [JOURNALCTL, "-u", UNIT, "-n", "11", "--no-pager", "-o", "json", "--all", FIELDS, "--since=@1699999990"]
     assert cut is True and len(lines) == 10 and lines[-1].endswith("l11")
     d, _ = driver(entry(1_700_000_000_000_000, "only"))
     assert (await d.logs_window(SVC, tail=11, max_lines=10, since=1.0))[1] is False
@@ -153,3 +154,41 @@ async def test_a_unit_named_anywhere_but_the_setup_file_is_never_used():
     await d.logs(forged, 5)
     assert run.calls[0][0][run.calls[0][0].index("-u") + 1] == UNIT
     assert not any("evil" in a for a in run.calls[0][0])
+
+
+# ---- fix run 1, MED-2: a message over 4096 bytes is null without --all; null is a cut, never a silent drop ---------------------
+async def test_the_command_asks_for_all_fields_of_long_messages_and_only_the_two_it_reads():
+    d, run = driver(entry(1_700_000_000_000_000, "x"))
+    await d.logs(SVC, 5)
+    argv = run.calls[0][0]
+    assert "--all" in argv and FIELDS in argv
+
+
+@pytest.mark.parametrize("message", [None, 5, [1, 2, 999], {"a": 1}])
+async def test_a_message_that_is_null_or_not_text_is_a_cut_not_a_dropped_line(message):
+    d, _ = driver(entry(1_700_000_000_000_000, "first"), entry(1_700_000_000_000_001, message), entry(1_700_000_000_000_002, "last"))
+    lines, cut = await d.logs_window(SVC, tail=11, max_lines=10)
+    assert cut is True and [x.split(" ", 1)[1] for x in lines] == ["first", "last"]
+
+
+async def test_an_entry_with_no_message_at_all_is_a_cut_too():
+    d, _ = driver(entry(1_700_000_000_000_000, "first"), json.dumps({"__REALTIME_TIMESTAMP": "1700000000000001"}))
+    assert (await d.logs_window(SVC, tail=11, max_lines=10))[1] is True
+
+
+async def test_an_entry_that_is_not_json_is_a_cut_too():
+    d, _ = driver(entry(1_700_000_000_000_000, "first"), "garbage")
+    assert (await d.logs_window(SVC, tail=11, max_lines=10))[1] is True
+
+
+async def test_a_clean_journal_is_not_a_cut():
+    d, _ = driver(entry(1_700_000_000_000_000, "a"), entry(1_700_000_000_000_001, "b"))
+    assert (await d.logs_window(SVC, tail=11, max_lines=10))[1] is False
+
+
+async def test_the_tail_turns_a_null_message_into_log_incomplete():
+    import time
+    from clockbot.readings.logs import DriverLogTail, LogIncomplete
+    d, _ = driver(entry(int(time.time() * 1e6), None))
+    with pytest.raises(LogIncomplete):
+        await DriverLogTail({"job": (d, SVC)}).lines("job", time.time() - 60)
