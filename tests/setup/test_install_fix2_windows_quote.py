@@ -71,4 +71,4 @@ def test_fd_the_next_line_gets_the_same_treatment(tmp_path, capsys, windows):
     assert tool.main(["setup.py", str(p), "--install"]) == 0
     lines = capsys.readouterr().out.splitlines()
     at = next(i for i, ln in enumerate(lines) if ln.startswith("Next: echo APP_NETWORK="))
-    assert f">> '{p}'" in lines[at] and "cmd.exe" in lines[at + 1], lines[at:at + 2]
+    assert f">> '{p.as_posix()}'" in lines[at] and "cmd.exe" in lines[at + 1], lines[at:at + 2]

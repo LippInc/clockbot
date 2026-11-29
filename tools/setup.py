@@ -244,8 +244,9 @@ def write_install_env(path: Path, project: str | None = None) -> int:
         set_dir_mode(d, bits)
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
-        print(f"Next: echo APP_NETWORK=<your app's network> >> {_shell_word(str(path))}      (docker network ls lists the networks)")
-        if _powershell_expands(str(path)):
+        shown = path.as_posix()
+        print(f"Next: echo APP_NETWORK=<your app's network> >> {_shell_word(shown)}      (docker network ls lists the networks)")
+        if _powershell_expands(shown):
             print(QUOTE_NOTE)
     if values["ANTHROPIC_API_KEY"].strip("\"' "):          # the key is in the file: say what the file now sets, and how to apply it
         now = lines[at].partition("=")[2].strip() if at is not None else mode

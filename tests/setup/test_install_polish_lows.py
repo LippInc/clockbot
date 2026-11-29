@@ -86,3 +86,22 @@ def test_low2_reload_step_leaves_plain_path_unquoted(tmp_path, monkeypatch):
     cmd = lines[0].split("run:   ", 1)[1]
     assert cmd == "docker compose -f deploy/docker/compose.yml -p cbp up -d --force-recreate proxyconf sockproxy opsapi"
     assert sw.QUOTE_NOTE not in lines
+
+
+def test_low3_next_line_on_windows_has_no_backslash(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("setup_tool_low3", REPO / "tools" / "setup.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    monkeypatch.setattr(tool, "_POSIX", False, raising=False)
+
+    folder = tmp_path / "deploy" / "docker"
+    folder.mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    rel = Path("deploy") / "docker" / ".env"
+    assert tool.main(["setup.py", str(rel), "--install"]) == 0
+    out = capsys.readouterr().out
+    (line,) = [ln for ln in out.splitlines() if ln.startswith("Next: echo APP_NETWORK=")]
+    target = line.split(" >> ", 1)[1].split("      (", 1)[0]
+    assert "\\" not in target, line
+    assert target == "deploy/docker/.env", line
