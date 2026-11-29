@@ -5,7 +5,9 @@ draft, `check` feeds it the loaded file. The planted cases here are the known-ba
 be listed as "nobody is paged", `/healthz` and `/` must NOT warn as login pages, junk URLs must never raise, and a
 writable reading by kind or by field must clear the data-folders item. Each of those failed the first version of the
 check that listed or warned too much (shown RED before the module existed, and re-shown by the planted inputs once
-it did).
+it did). Fix run 1 adds known-bads of its own: a declared reading that no impact line reads must stay listed, a
+missing page line must list the paging item, `/api/health` must not warn while `/users/sign_in` must, the Docker
+list must not offer the host-only writable reading, and `init_lines` must take the draft's writable state.
 """
 from __future__ import annotations
 
@@ -20,18 +22,19 @@ REPO = Path(__file__).resolve().parents[2]
 DOC = "docs/watch-more.md"
 
 # plain data: a file with nothing declared (all six items must fire), and a file with everything (none must)
-NONE_DATA = {"readings": {}, "impact_lines": 0, "page_kind": "file", "services": {"web": None}}
+NONE_DATA = {"readings": {}, "impact_lines": 0, "impact_reads": (), "page_kind": "file", "services": {"web": None}}
 FULL_DATA = {"readings": {"front_door": {"kind": "probe"},
                           "web.log_errors": {"kind": "log_count"},
                           "web.data_writes": {"kind": "writable", "writable": "/srv/notes-web/data"}},
-             "impact_lines": 2, "page_kind": "ntfy", "services": {"web": "http://web:8000/healthz"}}
+             "impact_lines": 2, "impact_reads": ("front_door", "web.log_errors", "web.data_writes"),
+             "page_kind": "ntfy", "services": {"web": "http://web:8000/healthz"}}
 
 
 def items(lines):
     return [ln for ln in lines if ln.startswith("- ")]
 
 
-# ---- the module itself is standard library only ---------------------------------------------------------------------
+# ---- the module itself is standard library only ----------------------------------------------------------------------
 def test_the_module_imports_only_the_standard_library():
     import sys
     roots = {n.split(".")[0] for n in T._import_names(REPO / "clockbot" / "setup" / "unwatched.py")}
@@ -70,13 +73,57 @@ def test_an_ntfy_or_webhook_page_is_not_listed_as_unpaged():
 
 def test_a_writable_reading_counts_by_kind_or_by_field():
     for readings in ({"w.data": {"kind": "writable"}}, {"w.data": {"kind": "probe", "writable": "/srv/data"}}):
-        body = "\n".join(unwatched.unwatched_lines({**NONE_DATA, "readings": readings}))
+        data = {**NONE_DATA, "readings": readings, "impact_reads": ("w.data",)}
+        body = "\n".join(unwatched.unwatched_lines(data))
         assert "write its data folders" not in body, readings
 
 
 def test_an_empty_services_map_lists_five_no_service_item():
     data = {**NONE_DATA, "services": {}}
     assert len(items(unwatched.unwatched_lines(data))) == 5
+
+
+# ---- fix run 1 (MED-3): a declared reading that nothing reads stays listed -------------------------------------------
+def test_a_declared_reading_no_impact_line_reads_stays_listed():
+    # a reading no impact line names never fires CustomerCheckFailing, so declaring it alone watches nothing
+    readings = {"front_door": {"kind": "probe"}, "web.log_errors": {"kind": "log_count"}}
+    data = {**NONE_DATA, "readings": readings, "impact_lines": 2}
+    body = "\n".join(unwatched.unwatched_lines(data))
+    assert "the address your customers use" in body
+    assert "error lines in the app's own log" in body
+
+
+def test_an_impact_line_that_reads_the_reading_clears_the_item():
+    readings = {"front_door": {"kind": "probe"}, "web.log_errors": {"kind": "log_count"}}
+    data = {**NONE_DATA, "readings": readings, "impact_lines": 2,
+            "impact_reads": ("front_door", "web.log_errors")}
+    body = "\n".join(unwatched.unwatched_lines(data))
+    assert "the address your customers use" not in body
+    assert "error lines in the app's own log" not in body
+
+
+def test_a_writable_reading_also_needs_an_impact_line_that_reads_it():
+    readings = {"web.data_writes": {"kind": "writable", "writable": "/srv/data"}}
+    data = {**NONE_DATA, "readings": readings}
+    assert "write its data folders" in "\n".join(unwatched.unwatched_lines(data))
+    data = {**NONE_DATA, "readings": readings, "impact_reads": ("web.data_writes",)}
+    assert "write its data folders" not in "\n".join(unwatched.unwatched_lines(data))
+
+
+# ---- fix run 1 (LOW-1): a missing page line is the worst case ---------------------------------------------------------
+def test_a_missing_page_line_lists_the_paging_item():
+    body = "\n".join(unwatched.unwatched_lines({**NONE_DATA, "page_kind": None}))
+    assert "nobody is paged on a phone" in body
+    assert "no page line" in body
+
+
+# ---- fix run 1 (LOW-5): the Docker list must not offer the host-only writable reading --------------------------------
+def test_on_docker_the_data_folders_item_names_the_docker_route():
+    body = "\n".join(unwatched.unwatched_lines({**NONE_DATA, "docker": True}))
+    assert "host-only" in body and "disk space" in body, body
+    assert "(host installs)" not in body
+    body = "\n".join(unwatched.unwatched_lines(NONE_DATA))
+    assert "(host installs)" in body
 
 
 # ---- the health-page warning ----------------------------------------------------------------------------------------
@@ -87,16 +134,48 @@ def test_a_login_health_page_warns_in_the_briefs_words():
 
 
 @pytest.mark.parametrize("url", ["http://web:8000/healthz", "http://web:8000/", "http://web:8000",
-                                 "tcp://db:6379", None, "http://Web:8000/Status"])
+                                 "tcp://db:6379", None, "http://Web:8000/Status",
+                                 "http://web:8000/api/health", "http://web:8000/loginhealth",
+                                 "http://web:8000/wp-admin/health"])
 def test_plain_health_pages_do_not_warn(url):
     assert unwatched.health_warnings({"web": url}) == []
 
 
-@pytest.mark.parametrize("url", ["http://web:8000/login/", "http://web:8000/Admin/", "http://web:8000/api/ping",
-                                 "http://web:8000/users/sign-in", "http://web:8000/wp-login.php"])
+@pytest.mark.parametrize("url", ["http://web:8000/login/", "http://web:8000/Admin/", "http://web:8000/wp-login.php",
+                                 "http://web:8000/users/sign-in", "http://web:8000/users/sign_in",
+                                 "http://web:8000/session/new", "http://web:8000/log_in"])
 def test_login_admin_and_api_health_pages_warn(url):
     out = unwatched.health_warnings({"web": url})
     assert len(out) == 1 and "may answer while its database is down" in out[0], out
+
+
+WARN_TABLE = [
+    # the review's table (LOW-2): a purpose-built health endpoint never warns, a login or admin path always does
+    ("http://web:8000/healthz", False), ("http://web:8000/health", False), ("http://web:8000/", False),
+    ("http://web:8000", False), ("http://web:8000/status", False), ("http://web:8000/ping", False),
+    ("http://web:8000/readyz", False), ("http://web:8000/livez", False), ("http://web:8000/-/healthy", False),
+    ("http://web:8000/metrics", False), ("http://web:8000/api/health", False),
+    ("http://web:8000/api/v1/health", False), ("http://web:8000/api/healthz", False),
+    ("http://web:8000/api/status", False), ("http://web:8000/api/ping", False),
+    ("http://web:8000/api/v4/system/ping", False), ("http://web:8000/loginhealth", False),
+    ("http://web:8000/admin-health", False), ("http://web:8000/administrator/health", False),
+    ("http://web:8000/status/admin", False), ("http://web:8000/wp-admin/health", False),
+    ("http://web:8000/login", True), ("http://web:8000/login/", True), ("http://web:8000/signin", True),
+    ("http://web:8000/admin", True), ("http://web:8000/Admin/", True), ("http://web:8000/wp-admin/", True),
+    ("http://web:8000/user/login", True), ("http://web:8000/api/", True), ("http://web:8000/api/posts", True),
+    ("http://web:8000/wp-login.php", True), ("http://web:8000/accounts/login/", True),
+    ("http://web:8000/auth/login", True), ("http://web:8000/users/sign_in", True),
+    ("http://web:8000/users/sign-in", True), ("http://web:8000/log_in", True),
+    ("http://web:8000/session/new", True),
+]
+
+
+@pytest.mark.parametrize("url, warn", WARN_TABLE,
+                         ids=[u.split(":8000", 1)[1] or "/" for u, _ in WARN_TABLE])
+def test_the_reviewers_warning_table(url, warn):
+    # /loginhealth and /admin-health are neither (substring matches warned on them); boundaries fix that
+    out = unwatched.health_warnings({"web": url})
+    assert bool(out) == warn, (url, out)
 
 
 def test_a_junk_url_never_raises_and_never_refuses():
@@ -134,9 +213,90 @@ def test_a_draft_with_a_front_door_drops_the_front_door_item():
 
 
 def test_the_docker_summary_warns_on_a_loginish_health_page():
-    found = Found({"web": S("web", "http://web:8000/wp-admin/health")})
+    found = Found({"web": S("web", "http://web:8000/wp-admin/")})
     body = "\n".join(unwatched.init_lines(found))
-    assert "web's health page /wp-admin/health may answer while its database is down" in body
+    assert "web's health page /wp-admin/ may answer while its database is down" in body
+
+
+# ---- fix run 1 (MED-2): init_lines takes the draft's writable state --------------------------------------------------
+def test_init_lines_takes_writable_on_and_drops_the_data_folders_item():
+    found = Found({"web": S("web")})
+    assert "write its data folders" in "\n".join(unwatched.init_lines(found))
+    body = "\n".join(unwatched.init_lines(found, writable_on=("web.data_writes",)))
+    assert "write its data folders" not in body, body
+
+
+def test_init_lines_writable_on_true_drops_it_too():
+    found = Found({"web": S("web")})
+    body = "\n".join(unwatched.init_lines(found, front=None, writable_on=True))
+    assert "write its data folders" not in body, body
+
+
+# ---- fix run 1 (MED-3): the plain data names what the impact and recovery lines read ---------------------------------
+class _R:
+    kind = "probe"
+    writable = None
+
+
+class _Ln:
+    def __init__(self, reading):
+        self.reading = reading
+
+
+class _Plat:
+    def __init__(self, kind):
+        self.kind = kind
+
+
+class _Svc:
+    def __init__(self, kind, health=None):
+        self.platform, self.health = _Plat(kind), health
+
+
+class _P:
+    readings = {"front_door": _R()}
+    impact = ()
+    recovery = {"ServiceDown": [_Ln("front_door")]}
+    page = None
+    services = {}
+
+
+class _P2:
+    readings, impact, recovery, page = {}, (), {}, None
+
+    def __init__(self, services):
+        self.services = services
+
+
+def test_profile_data_names_the_readings_the_impact_and_recovery_lines_read(tmp_path):
+    from clockbot.profile import load
+    p = tmp_path / "clockbot.yaml"
+    p.write_text(FULL_YAML, encoding="utf-8")
+    assert set(unwatched.profile_data(load(str(p)))["impact_reads"]) == \
+        {"front_door", "web.log_errors", "web.data_writes"}
+    assert unwatched.profile_data(_P())["impact_reads"] == {"front_door"}   # a recovery line counts as a read
+
+
+def test_profile_data_says_whether_the_app_is_docker():
+    assert unwatched.profile_data(_P2({"web": _Svc("docker", "http://web:8000/healthz")}))["docker"] is True
+    assert unwatched.profile_data(_P2({"web": _Svc("systemd")}))["docker"] is False
+
+
+# ---- fix run 1 (LOW-6): the skeleton summary prints the list too ------------------------------------------------------
+def test_the_skeleton_summary_prints_the_not_watched_list():
+    from clockbot.setup.init_docker import skeleton_summary
+    lines = skeleton_summary("no Compose app is running here", "clockbot.yaml", "wrote clockbot.yaml")
+    assert "Not watched" in "\n".join(lines)
+    assert items(lines), lines[-8:]
+
+
+def test_the_skeleton_summary_with_a_front_door_keeps_the_front_door_off_the_list():
+    from clockbot.setup.init_docker import Front, skeleton_summary
+    front = Front("https://site.example/", True, "answered 200", "")
+    lines = skeleton_summary("no Compose app is running here", "clockbot.yaml", "wrote clockbot.yaml", front=front)
+    body = "\n".join(lines)
+    assert "Not watched" in body
+    assert "the address your customers use" not in body
 
 
 # ---- the check (loaded file) side -----------------------------------------------------------------------------------
@@ -161,6 +321,7 @@ readings:
 impact:
   - {reading: front_door, op: "==", value: 1}
   - {reading: web.log_errors, op: ">", value: 20, for_s: 300}
+  - {reading: web.data_writes, op: "==", value: 1}
 """
 
 

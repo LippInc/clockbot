@@ -3,7 +3,9 @@
 The doc is written for owners who copy a block into their setup file, so the harness pastes each fenced yaml block
 into a minimal valid file and loads it with the real loader. The writable block is skipped until detect-write's
 reading is on this branch, and the last test plants a broken snippet to show the harness itself goes RED when a
-snippet is wrong (shown RED during the build by temporarily breaking a snippet in the doc, then fixed).
+snippet is wrong (shown RED during the build by temporarily breaking a snippet in the doc, then fixed). Fix run 1
+adds the meaning checks: an error-count impact line must hold at 0 errors (an inverted line pages a healthy app),
+the number recipe must count a minute not an hour, and the writable block must carry the impact line that reads it.
 """
 from __future__ import annotations
 
@@ -65,3 +67,54 @@ def test_known_bad_a_broken_snippet_goes_red(tmp_path):
     p.write_text(WRAPPER + 'readings:\n  front_door:\n    probe: "not a url at all"\n', encoding="utf-8")
     with pytest.raises(ProfileError):
         load(str(p))
+
+
+# ---- fix run 1: the snippets must mean what they say -----------------------------------------------------------------
+OPS = {"==": lambda a, b: a == b, "!=": lambda a, b: a != b, "<": lambda a, b: a < b,
+       "<=": lambda a, b: a <= b, ">": lambda a, b: a > b, ">=": lambda a, b: a >= b}
+
+
+def _load_block(block, tmp_path):
+    from clockbot.profile import load
+    p = tmp_path / "clockbot.yaml"
+    p.write_text(WRAPPER + block, encoding="utf-8")
+    return load(str(p))
+
+
+@pytest.mark.parametrize("block", BLOCKS, ids=[f"zero-{i + 1}" for i in range(len(BLOCKS))])
+def test_every_error_count_line_holds_at_zero_errors(block, tmp_path):
+    # HIGH-1 known-bad: an impact line means "customers are fine while this holds", so a log_count line must hold at
+    # 0 error lines (a healthy log). An inverted `>` does not hold at 0 and pages a healthy app after for_s.
+    from clockbot.profile.schema import Reading
+    if re.search(r"^\s+writable:", block, re.MULTILINE) and not {"writable", "user"} <= set(Reading.model_fields):
+        pytest.skip("the writable reading is not on this branch yet (detect-write adds it)")
+    profile = _load_block(block, tmp_path)
+    for ln in profile.impact or ():
+        r = profile.readings.get(ln.reading)
+        if r is not None and getattr(r, "kind", None) == "log_count":
+            assert OPS[ln.op](0, ln.value), f"{ln.reading} {ln.op} {ln.value} fails at 0 error lines"
+
+
+def test_the_recipe_counts_a_normal_minute_and_says_paging_needs_the_line_to_keep_failing():
+    # MED-1: log_count counts the last 60 s only (LOG_WINDOW_S), so the recipe must count a minute, not an hour
+    text = MD.read_text(encoding="utf-8") if MD.is_file() else ""
+    assert "last minute" in text, "the recipe must say the reading counts the last minute"
+    assert "keep failing" in text, "the doc must say the line must keep failing for for_s before it pages"
+
+
+def test_the_writable_block_carries_the_impact_line_that_reads_it():
+    # MED-3: a writable reading nothing reads never fires CustomerCheckFailing, so the copied block must include it
+    text = MD.read_text(encoding="utf-8") if MD.is_file() else ""
+    writable_blocks = [b for b in _blocks(text) if "writable:" in b]
+    assert writable_blocks, "no writable block in the doc"
+    for b in writable_blocks:
+        assert "impact:" in b, "the writable block has no impact line"
+        assert "reading: web.data_writes" in b, "the impact line does not read the writable reading"
+
+
+def test_the_doc_shows_how_to_add_a_health_url():
+    # LOW-4: the list's per-service item says "write a health: URL for it"; the doc must show how
+    text = MD.read_text(encoding="utf-8") if MD.is_file() else ""
+    assert re.search(r"^## .*(health page|health URL)", text, re.MULTILINE), "no health section"
+    assert 'health: "http://web:8000/healthz"' in text, "no health: line example"
+    assert any("reading: web.up" in b for b in _blocks(text)), "no impact line for the service's health page"

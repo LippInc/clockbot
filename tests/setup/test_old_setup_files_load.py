@@ -1,25 +1,24 @@
-"""Old setup files must load unchanged (detect-common rule, every detection lane writes this test).
+"""Older setup files you keep outside the repo must load unchanged (detect-common rule, every detection lane writes
+this test).
 
-The two graded files the lead holds and the sandbox's own file load with the loader exactly as before, and the Not
-watched list computes over each of them without crashing. The graded paths exist on the lead's machine only, so the
-test skips (never fails) when a file is not there.
+Set CLOCKBOT_OLD_SETUP_FILES to an os.pathsep-separated list of file paths and the test loads each of them with the
+loader exactly as before and computes the Not watched list over it. The test skips a file that is not there (never
+fails on it). The repo's own sandbox file always loads.
 """
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
 
 REPO = Path(__file__).resolve().parents[2]
-# the two graded files live on the lead's machine only, inside a private planning folder whose name stays out of this
-# repo; the test finds them by shape (a folder holding a B/ and a C/ clockbot.yaml) and skips when they are not there
-_GRADED = [p for p in Path.home().glob("Dev/*/*/build/graded")
-           if (p / "B" / "clockbot.yaml").is_file() and (p / "C" / "clockbot.yaml").is_file()]
-GRADED = _GRADED[0] if _GRADED else Path("/") / "nonexistent"
-FILES = [GRADED / "B" / "clockbot.yaml", GRADED / "C" / "clockbot.yaml", REPO / "sandbox" / "clockbot.yaml"]
+OLD = [Path(part) for part in os.environ.get("CLOCKBOT_OLD_SETUP_FILES", "").split(os.pathsep) if part.strip()]
+FILES = OLD + [REPO / "sandbox" / "clockbot.yaml"]
+_IDS = [f"old-{i + 1}" for i in range(len(OLD))] + ["sandbox"]
 
 
-@pytest.mark.parametrize("p", FILES, ids=["graded-B", "graded-C", "sandbox"])
+@pytest.mark.parametrize("p", FILES, ids=_IDS)
 def test_the_file_loads_and_the_not_watched_list_computes_over_it(p):
     if not p.is_file():
         pytest.skip(f"{p} is not on this machine")
@@ -29,3 +28,11 @@ def test_the_file_loads_and_the_not_watched_list_computes_over_it(p):
     assert profile.services
     body = "\n".join(unwatched.check_lines(profile))
     assert isinstance(body, str) and body
+
+
+def test_this_test_names_no_private_paths():
+    # the file is public text: it must not look around the user's home folder or name where private material lives
+    text = Path(__file__).read_text(encoding="utf-8")
+    assert "Path.home()" not in text
+    for needle in ("graded", "planning", "the lead"):
+        assert needle not in text, needle
