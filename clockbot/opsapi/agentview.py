@@ -40,7 +40,7 @@ from fastapi.responses import JSONResponse
 
 from .. import secretshape
 from ..profile import VERB_ORDER
-from ..profile.schema import DISK_READING_RE, SERVICE_READINGS
+from ..profile.schema import DISK_READING_RE, SERVICE_READINGS, default_unit
 from ..readings.host import declared_disk_paths, disk_reading_name
 
 DRIVER_TIMEOUT_S = 5.0        # one driver call (state, resolve, logs)
@@ -171,13 +171,7 @@ def _unit(name: str, reading: Any = None) -> str:
     tail = name.rsplit(".", 1)[-1]
     if tail in ("up", "running", "oom"):
         return "flag"
-    if tail.endswith("_ratio"):
-        return "ratio"
-    if tail.endswith("_s"):
-        return "seconds"
-    if tail.endswith("_bytes"):
-        return "bytes"
-    return "count"
+    return default_unit(name)   # the suffix rule (`_ratio`, `_s`, `_bytes`, else a count) has one home: the loader
 
 
 def _jsonable_number(v: Any) -> Any:
