@@ -853,3 +853,49 @@ async def test_restart_reopens_held_alert_when_upstream_resolved_while_agent_was
     await m3.recover()
     await finish(m3)
     assert len(ops.pages) == 2
+
+
+async def test_partial_upstream_resolve_keeps_remaining_upstream_in_held_behind(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "api": svc(health=True, depends_on=["cache"]),
+        "db": svc(kind="external", health=True),
+        "cache": svc(kind="external", health=True),
+    }
+    clock, ops, m, ik = _wire_intake(services, tmp_path)
+    t0 = clock.t
+    db_firing = _am_alert("ServiceDown", "fp-db", "db", t0)
+    ik.accept([db_firing], clock.t)
+    await finish(m)
+    db_inc = ops.pages[0]["incident_id"]
+
+    clock.t += 20
+    t_cache = clock.t
+    cache_firing = _am_alert("ServiceDown", "fp-cache", "cache", t_cache)
+    ik.accept([cache_firing], clock.t)
+    await finish(m)
+    cache_inc = ops.pages[1]["incident_id"]
+
+    clock.t += 30
+    web_firing = _am_alert("ServiceDown", "fp-web", "web", clock.t)
+    api_firing = _am_alert("ServiceDown", "fp-api", "api", clock.t)
+    ik.accept([web_firing, api_firing], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 2
+    held_inc = next(iid for iid in m.incidents if iid not in (db_inc, cache_inc))
+    assert set(m.incidents[held_inc].held_behind) == {db_inc, cache_inc}
+
+    # db resolves first: web pages, api stays held behind cache
+    clock.t += 40
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), cache_firing, web_firing, api_firing], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 3 and "web" in ops.pages[2]["title"]
+    assert m.incidents[held_inc].held_behind == [cache_inc]
+
+    # later cache resolves while api still fires: api must page
+    clock.t += 40
+    ik.accept([_am_alert("ServiceDown", "fp-cache", "cache", t_cache, status="resolved"), web_firing, api_firing], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 4 and "api" in ops.pages[3]["title"]
+    assert m.incidents[held_inc].held_behind == []

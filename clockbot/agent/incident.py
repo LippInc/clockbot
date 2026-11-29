@@ -408,6 +408,25 @@ class Manager:
             self._schedule_held_reopen(resolved_incs)
         return touched
 
+    def _partition_held(self, held: Incident) -> tuple[list[dict], list[str]]:
+        """For a closed held incident, return (uncovered_alerts, upstream_ids_still_covering_a_held_alert)."""
+        uncovered: list[dict] = []
+        still_covering: set[str] = set()
+        for a in held.alerts:
+            if a.get("status") == "resolved" or a.get("fingerprint") in held.reopened_fps:
+                continue
+            covering = [
+                oid for oid in held.held_behind
+                if (o := self.incidents.get(oid)) is not None
+                and any(x.get("status") != "resolved" for x in o.alerts)
+                and self._sibling_of(a, o)
+            ]
+            if covering:
+                still_covering.update(covering)
+            else:
+                uncovered.append(dict(a))
+        return uncovered, [oid for oid in held.held_behind if oid in still_covering]
+
     def _schedule_held_reopen(self, resolved_incs: set[str]) -> None:
         """When an earlier incident resolves, any closed incident whose page was held behind it may have
         still-firing alerts that AlertIntake will not forward again on status-unchanged repeats; re-open
@@ -415,16 +434,7 @@ class Manager:
         for w in list(self.incidents.values()):
             if w.phase != CLOSED or not w.held_behind or not (set(w.held_behind) & resolved_incs):
                 continue
-            uncovered = []
-            for a in w.alerts:
-                if a.get("status") == "resolved":
-                    continue
-                still_held = any(
-                    o is not None and any(x.get("status") != "resolved" for x in o.alerts) and self._sibling_of(a, o)
-                    for o in (self.incidents.get(oid) for oid in w.held_behind)
-                )
-                if not still_held:
-                    uncovered.append(dict(a))
+            uncovered, _ = self._partition_held(w)
             if uncovered:
                 t = asyncio.get_running_loop().create_task(self._reopen_if_firing(w, uncovered, self.generation))
                 self._reopen_tasks.add(t)
@@ -449,7 +459,6 @@ class Manager:
             return
         if self.generation != gen:
             return
-        held.held_behind = []
         self._open_firing_alerts(held, alerts, live)
 
     def _open_firing_alerts(self, held: Incident, alerts: list[dict], live: dict | None) -> None:
@@ -459,16 +468,16 @@ class Manager:
         released: list[str] = []
         for a in alerts:
             fp = a.get("fingerprint")
-            if not fp:
+            if not fp or fp in held.reopened_fps:
                 continue
-            if fp not in held.reopened_fps:
-                released.append(fp)
-                held.reopened_fps.add(fp)
+            released.append(fp)
+            held.reopened_fps.add(fp)
             if fp not in firing:
                 continue
             if any(i.phase != CLOSED and fp in i.fingerprints() for i in self.incidents.values()):
                 continue
             to_open.append(dict(firing[fp]))
+        _, held.held_behind = self._partition_held(held)
         if released:
             _append_if_it_can(held, "held_released", fingerprints=released)
         if to_open:
@@ -1776,16 +1785,8 @@ class Manager:
                 if not resolved_upstreams:
                     continue
                 if live is not None:
-                    uncovered = [
-                        dict(a) for a in w.alerts
-                        if a.get("status") != "resolved" and a.get("fingerprint") not in w.reopened_fps
-                        and not any(
-                            o is not None and any(x.get("status") != "resolved" for x in o.alerts) and self._sibling_of(a, o)
-                            for o in (self.incidents.get(oid) for oid in w.held_behind)
-                        )
-                    ]
+                    uncovered, _ = self._partition_held(w)
                     if uncovered:
-                        w.held_behind = []
                         self._open_firing_alerts(w, uncovered, live)
                 else:
                     self._schedule_held_reopen(resolved_upstreams)
