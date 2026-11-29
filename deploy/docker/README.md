@@ -129,7 +129,7 @@ docker compose -f deploy/docker/compose.yml exec opsapi python -m clockbot.pages
 
 A page goes out through the ops egress proxy (`opsegress`, below). A send takes at most 25 seconds: 10 per try, and one
 second try only after a 429, a 5xx, a connection error or a timeout. A host the proxy does not list is refused and not
-tried again. When the sink does not take a page, the page stays in the dashboard with the reason, the job log's
+tried again. When the sink does not take a page, the page stays in the dashboard (its card says "Not delivered via <sink>" and gives the reason), the job log's
 `job_finished` line says `failed`, and the ops API answers `send_failed`: the agent then does not count that page as
 one a person has seen, so the next hand-over for the same fault is paged again (each page counts against the hourly
 page budget, sent or not).

@@ -1442,12 +1442,26 @@
 
   // ---- pages ----------------------------------------------------------------------------------------------
   let pagesKey = null;
+  // The one short line a page card says about its delivery: { text, bad }. A record from before sinks existed has no
+  // `delivery`: it was shown here and nowhere else, so it reads as local only. A failed send says why (the sender's own
+  // fixed reason, which never carries a URL or a key) and is drawn as a warning: nobody outside was reached.
+  function pageDelivery(p) {
+    const d = p && typeof p.delivery === "object" && p.delivery ? p.delivery : {};
+    const sink = typeof d.sink === "string" && d.sink ? d.sink.replace(/[^a-z]/g, "") : "";
+    switch (d.status) {
+      case "sent": return { text: sink ? `Sent via ${sink}.` : "Sent.", bad: false };
+      case "sending": return { text: sink ? `Sending via ${sink}...` : "Sending...", bad: false };
+      case "failed": return { text: `Not delivered${sink ? ` via ${sink}` : ""}: ${str(d.why) || "no reason given"}`, bad: true };
+      default: return { text: "Local only: no page sink in the setup file, so this card is the whole page.", bad: false };
+    }
+  }
+
   function renderPages() {
     const box = $("pages");
     const st = S.status;
     const errs = (st && st.errors) || {};
     const pages = (st && Array.isArray(st.pages)) ? st.pages : [];
-    const key = errs.pages ? `err:${errs.pages}` : S.statusErr ? "down" : pages.map((p) => `${p.incident_id}:${p.ts}:${p.kind}`).join("|");
+    const key = errs.pages ? `err:${errs.pages}` : S.statusErr ? "down" : pages.map((p) => `${p.incident_id}:${p.ts}:${p.kind}:${pageDelivery(p).text}`).join("|");
     if (key === pagesKey) return;
     pagesKey = key;
     if (errs.pages) { box.replaceChildren(h("p", { class: "none warn-text", text: `Pages unreadable: the ops API did not answer (${errs.pages}).` })); return; }
@@ -1463,6 +1477,7 @@
           ? h("button", { type: "button", class: "linkish", onclick: () => openIncident(p.incident_id), text: p.title || p.incident_id })
           : h("span", { text: p.title || str(p.incident_id) })),
         first.map((l) => h("p", { class: "pg-line", text: l })),
+        h("p", { class: `pg-delivery${pageDelivery(p).bad ? " warn-text" : ""}`, text: pageDelivery(p).text }),
         rest.length ? h("details", { class: "raw" }, h("summary", { text: `The whole page (${lines.length} lines)` }), rest.map((l) => h("p", { class: "pg-line", text: l })),
           h("p", { class: "pg-sig", text: [p.signed, p.sink].filter(Boolean).join(" · ") })) : null);
     }));
