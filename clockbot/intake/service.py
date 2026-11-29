@@ -111,6 +111,7 @@ class IntakeService:
         self._pending: dict[str, tuple[int, int, int]] = {}
         self._open_by_service: dict[str, _Open] = {}  # service -> its open intake incident
         self._last_page: float | None = None           # the last intake page, for the cap
+        self._unusable_paged: set[str] = set()         # setup-file shas already paged as unusable
         self._opening: dict[str, incmod.Incident] = {}  # item id -> the incident it is opening, until the item closes
         self.wall = time.time  # the heartbeat is read by another process: wall time, not the manager's clock
         self._load_index()
@@ -353,7 +354,24 @@ class IntakeService:
                   for n in ("up", "running")]
         return [w for w in words if w]
 
-    async def _refresh_view(self, audit: AuditLog) -> None:
+    async def _page_unusable(self, item_id: str, sha: str, reason: str) -> None:
+        """An fyi page, once per unusable setup-file sha, on the intake page budget (one per window; held, never lost,
+        until the window allows). Intake keeps its last usable view but reads no item while the file stays unusable."""
+        if sha in self._unusable_paged or not self._may_page():
+            return
+        self._last_page = self.manager.clock()
+        lines = [f"Clockbot intake: the setup file was reloaded (sha {sha[:12]}) and Clockbot cannot use it ({reason}).",
+                 "What I need from you: nothing urgent. Put a usable setup file back; until then intake reads no outside "
+                 "item, and each item's report says why.", rep.SIGNATURE]
+        try:
+            r = await self.ops.page(item_id, "fyi", "Clockbot: the reloaded setup file cannot be used", lines,
+                                    f"view:{sha[:16]}")
+            if str(r.body.get("status")) in ("sent", "sent_fallback"):
+                self._unusable_paged.add(sha)
+        except Exception:
+            pass  # the page is a courtesy; the item still ends as an error with the reason in its report
+
+    async def _refresh_view(self, audit: AuditLog, item_id: str = "") -> None:
         """A setup-file reload since the last item: read the file again, as the incident flow does at its next
         incident, and rebuild what was made from the old one (the classifier's words, the page vocabulary). A file
         that cannot be used is an error in this item (a hand-over naming the reload), never the old picture."""
@@ -371,6 +389,7 @@ class IntakeService:
             audit.append("profile_reloaded", was=self.view.sha256, now=sha, usable=False)
             audit.append("error", where="view", error=f"the setup file was reloaded and cannot be used by Clockbot "
                                                       f"({type(exc).__name__}); nothing was read against the old file")
+            await self._page_unusable(item_id, sha, type(exc).__name__)
             raise RuntimeError("reloaded setup file not usable") from exc
         audit.append("profile_reloaded", was=self.view.sha256, now=fresh.sha256, usable=True)
         self.view = fresh
@@ -380,7 +399,7 @@ class IntakeService:
 
     async def _handle(self, item_id: str, audit: AuditLog, name: str, rel: str, data: bytes | None, sha: str,
                       refused: str) -> None:
-        await self._refresh_view(audit)
+        await self._refresh_view(audit, item_id)
         if refused:
             ext = Path(name).suffix.lower()
             doc = ParsedDoc(path_name=name, format=ext, ok=False, refused=refused, sha256=sha)

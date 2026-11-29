@@ -464,3 +464,34 @@ async def test_a_reloaded_file_that_cannot_be_used_hands_over_naming_the_reload(
     events = read_events(s.runs_dir / iid / "audit.jsonl")
     reload_ev = [e for e in events if e["type"] == "profile_reloaded"]
     assert reload_ev and reload_ev[0]["data"]["usable"] is False
+
+
+async def test_an_unusable_reload_pages_once_per_sha_through_the_intake_page_budget(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    bad = _reloaded(ops)
+    bad["actions"]["restart_ghost"] = {**next(iter(bad["actions"].values())), "targets": ["ghost"]}
+    ops.reload(bad)
+    for i in range(3):                                   # three items on the same unusable file: one page
+        await drop(s, f"c{i}.txt", f"The shop is down right now. ({i})".encode())
+    assert [(p["kind"], p["incident_id"].startswith("item-")) for p in ops.pages] == [("fyi", True)]
+    text = " ".join(ops.pages[0]["lines"])
+    assert "setup file" in text and "cannot use" in text and "ViewError" in text and rep.SIGNATURE in text
+    assert ops.ran() == [] and s._last_page is not None            # it counted against the intake page window
+    # a different unusable file within the window is held (one intake page per 10 minutes), and goes out after it
+    worse = _reloaded(ops)
+    worse["sha256"] = "f" * 64
+    worse["actions"]["restart_ghost"] = {**next(iter(worse["actions"].values())), "targets": ["ghost"]}
+    ops.reload(worse)
+    await drop(s, "d0.txt", b"The shop is down right now. (d0)")
+    assert len(ops.pages) == 1
+    clock.t += 601
+    await drop(s, "d1.txt", b"The shop is down right now. (d1)")
+    assert len(ops.pages) == 2 and "f" * 12 in " ".join(ops.pages[1]["lines"])
+
+
+async def test_known_bad_a_usable_reload_and_no_reload_page_nobody_about_the_file(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    await drop(s, "a.txt", b"The shop is down right now. (a)")
+    _reloaded(ops, payments=["card vault"])
+    await drop(s, "b.txt", b"The shop is down right now. (b)")
+    assert [p for p in ops.pages if p["kind"] == "fyi"] == []
