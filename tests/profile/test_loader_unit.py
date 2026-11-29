@@ -87,8 +87,8 @@ def test_sha256_is_of_the_file_bytes(tmp_path):
 
 
 def test_exports_match_the_contract():
-    assert VERB_ORDER == ("rollback", "set_switch", "run_action", "restart", "scale", "compress_logs")
-    assert set(VERBS) == {"restart", "rollback", "scale", "set_switch", "compress_logs", "run_action", "page"}
+    assert VERB_ORDER == ("rollback", "set_switch", "run_action", "start", "restart", "scale", "compress_logs")
+    assert set(VERBS) == {"restart", "start", "rollback", "scale", "set_switch", "compress_logs", "run_action", "page"}
     import clockbot.profile as pkg
     seven = ("up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at")
     eight = seven + ("clockbot_restarts_1h",)  # L1: the ops API's own job record
@@ -554,7 +554,7 @@ actions:
     p = load(write(tmp_path, text))
     assert p.runbook_for("X", "api") == ["rb", "sw", "ra", "r2", "r1", "s"]
     assert p.runbook_for("X", "other") == ["r1", "only_other", "c"]
-    assert [v for v in VERB_ORDER] == ["rollback", "set_switch", "run_action", "restart", "scale", "compress_logs"]
+    assert [v for v in VERB_ORDER] == ["rollback", "set_switch", "run_action", "start", "restart", "scale", "compress_logs"]
 
 
 def test_mode_table_is_a_copy_in_file_order():

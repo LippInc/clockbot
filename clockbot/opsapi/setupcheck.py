@@ -63,7 +63,7 @@ OUT_OF_TIME_FIX = (f"run the check again: one check is bounded at {CHECK_BUDGET_
                    "command's wait, and this item was not reached; if it keeps happening, the slow item above is the one "
                    "to look at")
 FREE_HOURS_LIMIT = 750      # a free plan's instance-hours a month (the free-hours guard's own rule)
-PLATFORM_VERBS = ("restart", "rollback", "scale", "compress_logs")   # the verbs a platform driver proves (registry.py)
+PLATFORM_VERBS = ("restart", "start", "rollback", "scale", "compress_logs")   # the verbs a platform driver proves (registry.py)
 DECLARED_VERBS = ("set_switch", "run_action")                        # the action runner's
 HOLDS_PLATFORM_KEY = ("k8s", "vercel", "render", "railway", "netlify", "cloudflare", "fly", "heroku")
 

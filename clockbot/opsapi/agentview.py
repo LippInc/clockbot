@@ -145,7 +145,9 @@ def profile_view(profile: Any) -> dict:
         "recovery": {alert: [_cond(c) for c in conds] for alert, conds in profile.recovery.items()},
     }
     out["readings"] = {rid: _reading_view(rid, r) for rid, r in profile.readings.items()}
-    out["verb_order"] = list(VERB_ORDER)
+    # `start` is in the closed order only for a file that has a start action: a file without one shows the agent the order it always did
+    used = {a.verb for a in profile.actions.values()}
+    out["verb_order"] = [v for v in VERB_ORDER if v != "start" or v in used]
     return out
 
 

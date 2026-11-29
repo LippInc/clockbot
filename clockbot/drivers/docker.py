@@ -33,6 +33,8 @@ RESTART_POLL_S = 1.0              # step 2 checks kill at least this often
 HEALTHY_WAIT_S = 60               # step 3 (only with a declared `health`): how long the service has to answer healthy
 HEALTH_REQUEST_TIMEOUT_S = 8.0    # one health probe: the readings' own health deadline, so a restart step and the alert agree on a slow page; step 3's longest single request
 STARTS_WINDOW_S = 600             # `starts_10m`
+START_HTTP_TIMEOUT_S = 30.0       # `POST .../start`: Docker starts the container and answers; step 1 of a start
+START_VERIFY_S = 60               # a start: the container runs and (with a declared `health`) answers healthy within this, in all
 READ_TIMEOUT_S = 10.0             # one GET: step 2's longest wait (each poll is one GET)
 STATS_TIMEOUT_S = 4.0             # one-shot stats: inside the readings package's 5 s state() deadline
 ACTING_STATUSES = ("restarting", "removing", "created")
@@ -122,6 +124,7 @@ class _History:
     release_at: float | None = None   # when a container with a different image id first replaced the last one seen
     first_seen: float = 0.0           # when the driver first saw this container id
     unknown: bool = False             # first seen with restarts behind it and a start inside the window: the count is not known yet
+    seen_running: bool = False        # a running container of this service was seen since this driver started (the `start` verb's G3)
     events: deque = field(default_factory=deque)
 
 
@@ -201,6 +204,8 @@ class DockerDriver:
         in the list query and the name is checked against Compose's `<project>-<service>-<n>`, so a container of another
         project or service never gets here."""
         project, svc = _platform(service)
+        if verb == "start":
+            return await self._resolve_for_start(project, svc)
         if verb != "restart":
             running = [c for c in await self._containers(project, svc, all_=False) if c[2]]
             if len(running) != 1:
@@ -225,6 +230,50 @@ class DockerDriver:
                               + REFUSED_STATES.get(state, "only a container that is running or exited is restarted"))
         self._key_of[name] = (project, svc)
         return name
+
+    async def _resolve_for_start(self, project: str, svc: str) -> str:
+        """The one container of the declared project and service, in any state (the exit record and the start step say
+        whether it may be started). None or several is an error naming the count, never a guess."""
+        found = await self._containers(project, svc, all_=True)
+        running = [c for c in found if c[2]]
+        if len(running) > 1:
+            raise DriverError(f"{len(running)} running containers match project {project} service {svc} (need exactly 1)")
+        pick = running or found
+        if not pick:
+            raise DriverError(f"0 containers match project {project} service {svc} (need exactly 1 to start)")
+        if len(pick) != 1:
+            raise DriverError(f"{len(pick)} containers (none of them running) match project {project} service {svc} "
+                              f"(need exactly 1 to start)")
+        self._key_of[pick[0][0]] = (project, svc)
+        return pick[0][0]
+
+    async def start_record(self, service: Any) -> dict:
+        """What Docker's own record says about the service's last exit: `{source, running, status, exit_code, oom_killed,
+        finished_at, seen_running}`. Read only when a `start` is checked, never on the per-tick `state()` path (one
+        inspect). `seen_running` is this driver's own memory of a running container since it started (`state()` notes it).
+        A running service answers `running: True` and nothing else; a container that cannot be read, or none or several
+        of them, raises `DriverError`. The ops API judges the record (`opsapi/crash.py`); this only reads it."""
+        project, svc = _platform(service)
+        h = self._history.get((project, svc))
+        seen = bool(h and h.seen_running)
+        found = await self._containers(project, svc, all_=True)
+        if any(c[2] for c in found):
+            return {"source": "docker", "running": True, "seen_running": seen}
+        if len(found) != 1:
+            raise DriverError(f"{len(found)} containers match project {project} service {svc} (need exactly 1 to read its exit)")
+        name = found[0][0]
+        info = await self._get_json(f"/containers/{name}/json")
+        why = label_mismatch(info, name, (project, svc)) if isinstance(info, dict) else "the answer is not a container record"
+        if why:
+            raise DriverError(why)
+        st = info.get("State") if isinstance(info.get("State"), dict) else {}
+        code = st.get("ExitCode")
+        return {"source": "docker", "seen_running": seen,
+                "running": st.get("Running") is True or st.get("Restarting") is True,
+                "status": str(st.get("Status", "")).lower(),
+                "exit_code": code if isinstance(code, int) and not isinstance(code, bool) else None,
+                "oom_killed": st.get("OOMKilled") if isinstance(st.get("OOMKilled"), bool) else None,
+                "finished_at": parse_docker_time(st.get("FinishedAt"))}
 
     # ---- logs (read-only; UNTRUSTED text) ---------------------------------------------------------------------
     async def logs(self, service: Any, tail: int = 200) -> list[str]:
@@ -302,6 +351,8 @@ class DockerDriver:
             return {}
         st = info.get("State") if isinstance(info.get("State"), dict) else {}
         out: dict = {}
+        if st.get("Running") is True:
+            self._history.setdefault((project, svc), _History()).seen_running = True   # memory only: the `start` verb's G3
         if isinstance(st.get("Running"), bool):
             out["running"] = int(st["Running"])
         started_raw = st.get("StartedAt")
@@ -440,8 +491,12 @@ class DockerDriver:
                 "the docker driver does not compress logs: the ops API compresses the action's folder itself, so the folder "
                 "must be mounted into the ops API container writable (see deploy/docker/README.md, \"Disks and log folders\"); "
                 "a container's own log files in Docker's storage are never touched")
+        if verb == "start":
+            if health is not None:
+                self._health_target(health)
+            return self._start_steps(target, health, (params or {}).get("expect_finished_at"))
         if verb != "restart":
-            raise DriverRefused(f"the docker driver does not do the verb {verb!r}; it does restart only")
+            raise DriverRefused(f"the docker driver does not do the verb {verb!r}; it does restart and start only")
         if health is not None:
             self._health_target(health)
         return self._restart_steps(target, health)
@@ -550,6 +605,92 @@ class DockerDriver:
             out.append(DriverStep("wait_healthy", wait_healthy, longest_wait_s=HEALTH_REQUEST_TIMEOUT_S))
         return out
 
+    def _start_steps(self, name: str, health: str | None, expect_finished_at: float | None) -> list[Step]:
+        """A start: `POST /containers/<name>/start`, then wait until it runs and (with a declared `health`) answers healthy,
+        the two together inside START_VERIFY_S. It never stops anything: the container is read just before the call and a
+        running one (or one whose exit record is no longer the one the ops API judged) gets no call; Docker itself answers 304
+        to a start of a running container, and that is a failure of the step, never a restart."""
+        box: dict = {}
+        get_call = f"GET /containers/{name}/json"
+        post_call = f"POST /containers/{name}/start"
+
+        async def start(token: CancelToken) -> dict:
+            token.check()
+            declared = self._key_of.get(name)
+            if declared is None:
+                raise StepFailed(f"resolve first: {name} was not found by this driver as the declared service's container "
+                                 f"(`resolve` or `state` records which declared service it belongs to), so its labels cannot "
+                                 f"be checked and no start is sent")
+            info = await self._inspect(name)
+            why = label_mismatch(info, name, declared)
+            if why:
+                raise StepFailed(f"{why} ({get_call})")
+            before = info["State"]
+            status = str(before.get("Status", "")).lower()
+            if before.get("Running") is True or before.get("Restarting") is True or status in ("running", "restarting"):
+                raise StepFailed(f"{name} is running again, so no start was sent ({get_call})")
+            if before.get("Paused") is True or status in ("paused", "dead", "removing"):
+                shown = "paused" if before.get("Paused") is True else status
+                raise StepFailed(f"{name} is {shown}, so it is not started: {REFUSED_STATES[shown]} ({get_call})")
+            if expect_finished_at is not None and parse_docker_time(before.get("FinishedAt")) != expect_finished_at:
+                raise StepFailed(f"{name} stopped again after the exit that was checked, so it is not started: the new stop "
+                                 f"is not known to be a crash ({get_call})")
+            box["before"] = before.get("StartedAt")
+            token.check()   # a kill that landed during the read never sends the start
+            try:
+                r = await self._send("POST", f"/containers/{name}/start", None, START_HTTP_TIMEOUT_S)
+            except httpx.HTTPError as exc:
+                raise StepFailed(f"start of {name}: {type(exc).__name__} ({get_call}, {post_call})") from exc
+            if r.status_code == 304:
+                raise StepFailed(f"{name} was already started when the call arrived; Docker changed nothing ({get_call}, {post_call})")
+            if r.status_code != 204:
+                raise StepFailed(f"start of {name} refused: status {r.status_code} ({get_call}, {post_call})")
+            box["t0"] = self.clock.now()
+            return {"container": name, "previous_started_at": box["before"], "calls": [get_call, post_call]}
+
+        async def wait_running(token: CancelToken) -> dict:
+            sleep = getattr(token, "sleep", None) or self.clock.sleep
+            t0 = box.get("t0", self.clock.now())
+            gets = 0
+            while True:
+                token.check()
+                gets += 1
+                try:
+                    cur = await self._inspect_state(name)
+                except StepFailed:
+                    if self.clock.now() - t0 >= START_VERIFY_S:
+                        raise
+                    cur = {}
+                if cur.get("Running") is True and not cur.get("Restarting") and cur.get("StartedAt") != box.get("before"):
+                    return {"container": name, "running_after_s": round(self.clock.now() - t0, 1),
+                            "started_at": cur.get("StartedAt"), "calls": [f"{get_call} x{gets}"]}
+                if self.clock.now() - t0 >= START_VERIFY_S:
+                    raise StepFailed(f"{name} is not running with a new start time {START_VERIFY_S} s after the start "
+                                     f"({get_call} x{gets})")
+                await sleep(RESTART_POLL_S)
+
+        async def wait_healthy(token: CancelToken) -> dict:
+            sleep = getattr(token, "sleep", None) or self.clock.sleep
+            t0 = box.get("t0", self.clock.now())
+            how = "no probe was made"
+            while True:
+                token.check()
+                left = START_VERIFY_S - (self.clock.now() - t0)   # the one 60 s limit covers the wait to run and this one
+                if left <= 0:
+                    raise StepFailed(f"{name} does not answer healthy {START_VERIFY_S} s after the start ({how})")
+                ok, how = await self._healthy(health, left)
+                token.check()
+                now = self.clock.now()
+                if ok:
+                    return {"container": name, "healthy_after_s": round(now - t0, 1), "limit_s": START_VERIFY_S, "how": how}
+                await sleep(max(0.0, min(RESTART_POLL_S, START_VERIFY_S - (now - t0))))
+
+        out = [DriverStep("start", start, longest_wait_s=START_HTTP_TIMEOUT_S),
+               DriverStep("wait_running", wait_running, longest_wait_s=READ_TIMEOUT_S)]
+        if health is not None:
+            out.append(DriverStep("wait_healthy", wait_healthy, longest_wait_s=HEALTH_REQUEST_TIMEOUT_S))
+        return out
+
     def _restarted(self, name: str) -> None:
         """Clockbot's own restart reset Docker's RestartCount: remember 0, so the crash restarts after it count from 0."""
         key = self._key_of.get(name)
@@ -597,7 +738,8 @@ class DockerDriver:
                 checks.append(Check(f"target_resolves:{t}", MET, f"{t} is container {name}", name, source="docker"))
                 checks.append(await self._probe_read(t, name))
             checks.append(self._name_unique(t, services[t], listing))
-        checks.append(await self._probe_refused("undeclared_restart_refused", "POST", f"/containers/{UNDECLARED_NAME}/restart"))
+        probe = "start" if getattr(action, "verb", None) == "start" else "restart"
+        checks.append(await self._probe_refused(f"undeclared_{probe}_refused", "POST", f"/containers/{UNDECLARED_NAME}/{probe}"))
         checks.append(await self._probe_refused("create_refused", "POST", "/containers/create"))
         return checks
 

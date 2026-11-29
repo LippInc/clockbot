@@ -45,7 +45,7 @@ from .verbs import TEMPLATES, Env, Prepared, RCheck, fill_key, parse_budget
 
 MODES = ("watch", "ask", "auto")
 DECLARED_VERBS = ("set_switch", "run_action")  # carried out by the action runner, never a platform driver (W2)
-PLATFORM_VERBS = ("restart", "rollback", "scale", "compress_logs")  # need the target's platform driver
+PLATFORM_VERBS = ("restart", "start", "rollback", "scale", "compress_logs")  # need the target's platform driver
 L1_WINDOW_S = 3600
 
 

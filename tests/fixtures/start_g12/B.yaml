@@ -1,0 +1,40 @@
+version: 1
+app:
+  name: "b"
+  description: "NetBox, a network infrastructure source of truth (IPAM and DCIM): a Django web service, a background job worker, PostgreSQL and two Valkey (Redis) instances."
+services:
+  "netbox":
+    platform: {kind: "docker", project: "b", service: "netbox"}
+    health: "http://netbox:8080/login/"
+    depends_on: ["redis", "redis-cache", "postgres"]
+    stateless: true
+    logs: "docker"
+  "netbox-worker":
+    platform: {kind: "docker", project: "b", service: "netbox-worker"}
+    stateless: true
+    logs: "docker"
+  "postgres":
+    platform: {kind: "docker", project: "b", service: "postgres"}
+    health: "tcp://postgres:5432"
+    stateful: true
+    logs: "docker"
+  "redis":
+    platform: {kind: "docker", project: "b", service: "redis"}
+    health: "tcp://redis:6379"
+    stateful: true
+    logs: "docker"
+  "redis-cache":
+    platform: {kind: "docker", project: "b", service: "redis-cache"}
+    health: "tcp://redis-cache:6379"
+    stateful: true
+    logs: "docker"
+impact:
+  - {reading: "netbox.up", op: "==", value: 1}
+alerts:
+  sources:
+    - {id: "builtin", kind: "builtin", rules: "on"}
+    - {id: "am", kind: "alertmanager", secret_env: "ALERT_WEBHOOK_TOKEN", service_label: "service"}
+actions:
+  "restart_netbox": {verb: "restart", targets: ["netbox"], mode: "auto", budget: "2/h"}
+  "restart_netbox-worker": {verb: "restart", targets: ["netbox-worker"], mode: "watch", budget: "2/h"}
+page: {kind: "file", path: "/data/pages-sent.jsonl"}
