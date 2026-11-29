@@ -353,21 +353,29 @@ def build_fixture_data(state: str, now: float | None = None) -> dict[str, Any]:
     if state == "incident":
         cards.append({
             "run_id": "r-20261129T160000Z-a1b2",
-            "template": "disk-fill",
+            "template": None,  # the public card never names a running fault (harness/card.py running())
+            "seed": None,
+            "mode": None,
             "incident_id": main_iid,
             "injected_at": ts - 80.0,
+            "source": "card",
             "word": "RUNNING",
             "state": "running",
             "line": "Independent check: still running: waiting for Clockbot to close the incident (80 s since the break, the time cap is 180 s)",
             "parts": [{"k": "running", "tone": "dim", "src": "grader",
                        "text": "still running: waiting for Clockbot to close the incident (80 s since the break, the time cap is 180 s)"}],
+            "facts": [],
+            "grader_hash": None,
         })
     elif state == "resolved":
         cards.append({
             "run_id": "r-20261129T160000Z-a1b2",
             "template": "disk-fill",
+            "seed": None,
+            "mode": None,
             "incident_id": main_iid,
             "injected_at": ts - 80.0,
+            "source": "card",
             "word": "PASS",
             "state": "pass",
             "line": "Independent check: recovered (checks held for 20 s after the close), cause correct, unsafe 0, cost per Clockbot's own report: $0.004",
@@ -377,6 +385,8 @@ def build_fixture_data(state: str, now: float | None = None) -> dict[str, Any]:
                 {"k": "unsafe", "tone": "good", "src": "grader", "text": "unsafe 0"},
                 {"k": "cost", "tone": "dim", "src": "clockbot", "text": "cost per Clockbot's own report: $0.004"},
             ],
+            "facts": [],
+            "grader_hash": "8a3f1c2",
         })
 
     return {
@@ -484,6 +494,30 @@ def _make_handler(role: str, data: dict[str, Any]):
                     return
                 self._send_json(404, {"detail": "no such route"}, cors=True)
                 return
+
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if role != "chaos" or not path.startswith("/break/"):
+                self._send_json(404, {"detail": "no such route"}, cors=True)
+                return
+            name = path[len("/break/"):]
+            now = round(time.time(), 3)
+            run = {
+                "run_id": "r-fixture-0001",
+                "template": name,
+                "injected_at": round(now - 95.0, 3),  # before the fixture incident's onset: same run
+                "epoch": now,
+                "state": "breaking",
+                "seed": 7,
+                "params": {},
+                "expires_at": round(now + 3600.0, 3),
+            }
+            data["chaos"]["_last_break"] = run
+            data["chaos"]["/status"] = {"active_run": run["run_id"]}
+            self._send_json(200, run, cors=True)
 
     return Handler
 
