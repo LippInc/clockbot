@@ -19,10 +19,10 @@ from tests.opsapi.test_p2_core_kit import AGENT, REPO, Clock, Drv, Src47, named
 BASE = {'shop-blue': '30954d0ddf74c939', 'shop-green': '65473e85cd24ca3b', 'platform': '41b3da3e3757b26e',
         'payments': 'c1e29f46a3c798d6', 'toxiproxy': '9c7f0d89e784e3e5', 'traffic': 'edbaccee989a6d9a',
         'prometheus': 'b6364ba0fc02b97d', 'alertmanager': '52c25e7ad1c0da29', 'chaos': '135d32cde2fb13d8',
-        'sockproxy-chaos': 'f5fba8199f56999f', 'sockproxy-ops': 'd8fefd5cd5d48855', 'agent': '3a460fc42a3eaf0b',
+        'sockproxy-chaos': 'f5fba8199f56999f', 'sockproxy-ops': 'd8fefd5cd5d48855', 'agent': '3ec260ac7c89207a',
         'dashboard': 'a5e4b67aae372fa2', 'oncall': 'cbc2d5d1a248b5f8', 'egress': 'cf768e07d1bb9711',
         'grader': '27df7a4628a5a666', 'trappack': '12228393d7f1020a'}
-BASE_TOP = '9e2c1001d0ec42cc'
+BASE_TOP = '6279d9671b1642bb'
 BASE_OPSAPI_REST = 'cef534ecdfd33b20'
 MOUNT = "./sandbox/clockbot.yaml:/sandbox/clockbot.yaml:ro"
 
