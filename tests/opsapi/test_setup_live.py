@@ -283,6 +283,30 @@ async def test_a_second_live_check_inside_the_gap_is_refused(rig):
     assert (await rig.client.post("/v1/setup/check", headers=TOKEN)).status_code == 200
 
 
+async def test_a_second_live_check_while_one_is_running_gets_busy(rig):
+    """LOW-2: a check can run long past CHECK_GAP_S (items run one after another at up to ITEM_TIMEOUT_S each), so
+    the gap guard alone does not keep two checks off each other; the busy flag does."""
+    held, inside = asyncio.Event(), asyncio.Event()
+    real_check = rig.driver.check
+    seen = {"n": 0}
+
+    async def slow_check(action, services):
+        seen["n"] += 1
+        inside.set()                        # the route is in: last_check is stamped, the check is held below
+        if seen["n"] == 1:
+            await held.wait()               # only the first run's first item is held: a red second check completes
+        return await real_check(action, services)
+    rig.driver.check = slow_check
+    first = asyncio.ensure_future(rig.client.post("/v1/setup/check", headers=TOKEN))
+    await asyncio.wait_for(inside.wait(), 2)
+    rig.clock.t += setupcheck.CHECK_GAP_S * 2   # past the gap: only the busy flag can refuse the second
+    second = await rig.client.post("/v1/setup/check", headers=TOKEN)
+    assert second.status_code == 429 and second.json()["reason"] == "busy", second.text
+    assert "Retry-After" in second.headers
+    held.set()
+    assert (await first).status_code == 200
+
+
 async def test_legacy_mode_says_no_setup_file(tmp_path, monkeypatch):
     rig = build(tmp_path, monkeypatch, legacy=True)
     r = await rig.client.post("/v1/setup/check", headers=TOKEN)
