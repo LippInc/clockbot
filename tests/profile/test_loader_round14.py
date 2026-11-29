@@ -217,7 +217,7 @@ def test_the_default_unit_comes_from_the_id_suffix(tmp_path, rid, unit):
     assert load(write(tmp_path, GOOD + probe(rid))).readings[rid].unit == unit
 
 
-@pytest.mark.parametrize("unit", ["ratio", "seconds", "count", "bytes", "flag"])
+@pytest.mark.parametrize("unit", ["ratio", "seconds", "count", "bytes", "flag", "per_second"])
 def test_each_unit_loads_and_wins_over_the_suffix(tmp_path, unit):
     assert load(write(tmp_path, GOOD + probe("queue_s", f", unit: {unit}"))).readings["queue_s"].unit == unit
 
@@ -225,7 +225,7 @@ def test_each_unit_loads_and_wins_over_the_suffix(tmp_path, unit):
 @pytest.mark.parametrize("unit", ["percent", "ms", "Ratio", "''", "3"])
 def test_another_unit_is_refused_naming_the_list(tmp_path, unit):
     r = named(refused(tmp_path, GOOD + probe("queue", f", unit: {unit}")), "readings.queue.unit")
-    assert all(w in r.message for w in ("ratio", "seconds", "count", "bytes", "flag")), r.message
+    assert all(w in r.message for w in ("ratio", "seconds", "count", "bytes", "flag", "per_second")), r.message
 
 
 def test_a_label_of_60_characters_loads_and_61_does_not(tmp_path):

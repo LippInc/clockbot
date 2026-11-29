@@ -12,12 +12,13 @@ Platform kinds (the list is `clockbot.profile.verbs.PLATFORM_KINDS`):
   k8s       K8sDriver on CLOCKBOT_K8S_API; its service account token is read from CLOCKBOT_K8S_TOKEN_FILE (optional
             CLOCKBOT_K8S_CA_FILE). Both must be given: the container is not a pod, so there is no in-cluster default.
   vercel    VercelDriver on VERCEL_TOKEN (optional VERCEL_TEAM_ID).
+  render    RenderDriver on RENDER_API_KEY (an API key from Account Settings > API Keys in the Render dashboard).
   external  no driver: the service is watched through its `health` URL only.
   systemd   SystemdDriver (systemctl, and sudo for a restart), process   ProcessDriver (a TCP port on the host's loopback).
             Both run on the host, so they are built only when CLOCKBOT_HOST_DRIVERS=1 (deploy/host/'s ops API unit sets
             it); in a container (no flag) they are refused as before: a container has neither systemctl nor the host's
             loopback.
-  render, railway, netlify, cloudflare, fly, heroku   no driver exists in Clockbot yet.
+  railway, netlify, cloudflare, fly, heroku   no driver exists in Clockbot yet.
 
 A kind that has an action needing its driver (restart, rollback, scale, compress_logs) and cannot be built stops the
 start: every reason is printed, one per line, exit code 2, naming the kind and what it needs. A kind that no such
@@ -74,6 +75,15 @@ def _vercel(env, http, clock):
     return VercelDriver(token=token, team_id=env.get("VERCEL_TEAM_ID", "").strip() or None, http=http, clock=clock), ""
 
 
+def _render(env, http, clock):
+    key = env.get("RENDER_API_KEY", "").strip()
+    if not key:
+        return None, ("set RENDER_API_KEY to an API key made in the Render dashboard "
+                      "(dashboard.render.com, Account Settings > API Keys)")
+    from clockbot.drivers.render import RenderDriver
+    return RenderDriver(api_key=key, http=http, clock=clock), ""
+
+
 def _on_host(env) -> bool:
     return str(env.get(HOST_FLAG, "")).strip() == "1"
 
@@ -93,7 +103,7 @@ def _process(env, http, clock):
 
 
 BUILDERS: dict[str, Callable[..., tuple[Any, str]]] = {"docker": _docker, "k8s": _k8s, "vercel": _vercel,
-                                                       "systemd": _systemd, "process": _process}
+                                                       "render": _render, "systemd": _systemd, "process": _process}
 
 
 def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = None,

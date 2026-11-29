@@ -156,7 +156,7 @@ def _unit(name: str, reading: Any = None) -> str:
     tail = name.rsplit(".", 1)[-1]
     if tail in ("up", "running", "oom"):
         return "flag"
-    return default_unit(name)   # the suffix rule (`_ratio`, `_s`, `_bytes`, else a count) has one home: the loader
+    return default_unit(name)   # the suffix rule (`_ratio`, `_bytes`, `_per_s`, `_s`, `_seconds`, else a count) has one home: the loader
 
 
 def _jsonable_number(v: Any) -> Any:

@@ -14,6 +14,7 @@ CB_TIMER=clockbot-firewall-watch.timer
 # every unit file install.sh puts in /etc/systemd/system
 CB_UNITS="$CB_SERVICES clockbot-firewall-watch.service $CB_TIMER"
 CB_MARKER=.made-by-clockbot-install
+CB_JOURNAL_GROUP=systemd-journal
 CB_CHANGED=0                      # set to 1 by cb_put and the writers below when they change something
 
 # cb_chown FILE OWNER GROUP: only when running as root. CB_NO_CHOWN=1 skips it (the tests run as root on a machine
@@ -125,6 +126,24 @@ cb_remove_made() {
     rmdir "$dir"
 }
 
+# cb_journal_access USER: put USER in the group that may read the system journal, when the host has that group and USER is not
+# in it yet (a second run changes nothing and says nothing). Install asks for the ops user only: it is the one that runs
+# `journalctl` for the services the setup file lists. Sets CB_CHANGED=1 when it adds, so the ops API restarts and picks up the
+# group. A host without the group is not an error: `logs: systemd` then reads nothing, and the line says so.
+cb_journal_access() {
+    local u=$1
+    if ! getent group "$CB_JOURNAL_GROUP" >/dev/null 2>&1; then
+        echo "install: this host has no group $CB_JOURNAL_GROUP, so \`logs: systemd\` will read nothing (the setup check journal_readable says not_checked); everything else goes on"
+        return 0
+    fi
+    if id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$CB_JOURNAL_GROUP"; then
+        return 0
+    fi
+    echo "install: adding $u to the group $CB_JOURNAL_GROUP: it reads the journal for the services your setup file lists (lines are masked and capped before the agent sees them); the agent user gets no journal access"
+    usermod -aG "$CB_JOURNAL_GROUP" "$u" || { echo "install: could not add $u to $CB_JOURNAL_GROUP" >&2; return 1; }
+    CB_CHANGED=1
+}
+
 # cb_user_problems: one line per Clockbot user name that is already taken by something install.sh did not make (a user with
 # another account comment, or a group of that name with no such user); exit 1 when there is any.
 cb_user_problems() {
@@ -147,7 +166,7 @@ cb_user_problems() {
 # Both are root:root 0600: systemd reads an EnvironmentFile= as root and hands the values to the unit, so no service user
 # needs to read, or could rewrite, its own file.
 
-# cb_write_ops_env FILE: the ops API's secrets file. Keeps every line it has (the owner's VERCEL_TOKEN and the like) and
+# cb_write_ops_env FILE: the ops API's secrets file. Keeps every line it has (the owner's VERCEL_TOKEN, RENDER_API_KEY and the like) and
 # adds only the keys that are missing. 0600 root:root.
 cb_write_ops_env() {
     local f=$1 name made=0
@@ -222,11 +241,13 @@ cb_agent_env_problems() {
 
 # cb_write_ports_env FILE: the addresses of the four services. Non-secret, 0644. A value already in the file is kept; an
 # environment variable (CLOCKBOT_OPS_PORT, CLOCKBOT_AGENT_PORT, CLOCKBOT_EGRESS_PORT, CLOCKBOT_DASHBOARD_PORT) replaces it.
-# The ops API's port must be below 1024: only its unit holds CAP_NET_BIND_SERVICE, so while that service is down no other
-# local user can bind the port and answer the agent in its place.
+# The ops API's port must be below 600, and below the kernel's net.ipv4.ip_unprivileged_port_start (install checks that too):
+# only its unit holds CAP_NET_BIND_SERVICE, so while that service is down no other local user can bind the port and answer the
+# agent in its place. Below 600 because Linux RPC/NFS daemons take reserved ports from 600 (libtirpc's bindresvport) and
+# 665 (the kernel sunrpc client's min_resvport) up to 1023, and one of them may hold the port at boot before the ops API starts.
 cb_write_ports_env() {
     local f=$1 tmp ops agent egress dash
-    ops=${CLOCKBOT_OPS_PORT:-$(cb_getval "$f" CLOCKBOT_OPS_PORT)};             ops=${ops:-735}
+    ops=${CLOCKBOT_OPS_PORT:-$(cb_getval "$f" CLOCKBOT_OPS_PORT)};             ops=${ops:-470}
     agent=${CLOCKBOT_AGENT_PORT:-$(cb_getval "$f" CLOCKBOT_AGENT_PORT)};       agent=${agent:-7100}
     egress=${CLOCKBOT_EGRESS_PORT:-$(cb_getval "$f" CLOCKBOT_EGRESS_PORT)};    egress=${egress:-3128}
     dash=${CLOCKBOT_DASHBOARD_PORT:-$(cb_getval "$f" CLOCKBOT_DASHBOARD_PORT)}; dash=${dash:-8080}
@@ -235,8 +256,8 @@ cb_write_ports_env() {
         case "$p" in ''|*[!0-9]*) echo "cb_write_ports_env: '$p' is not a port number" >&2; return 1 ;; esac
         if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then echo "cb_write_ports_env: $p is not a port number" >&2; return 1; fi
     done
-    if [ "$ops" -ge 1024 ]; then
-        echo "cb_write_ports_env: the ops API port must be below 1024 (got $ops): only a port that needs CAP_NET_BIND_SERVICE keeps another local user from binding it while the service is down" >&2
+    if [ "$ops" -ge 600 ]; then
+        echo "cb_write_ports_env: the ops API port must be below 600 (got $ops): a port that needs CAP_NET_BIND_SERVICE keeps another local user from binding it while the service is down, and the range from 600 up is where RPC/NFS daemons take reserved ports at boot" >&2
         return 1
     fi
     tmp="$f.new.$$"
@@ -341,4 +362,35 @@ cb_leftovers() {
         done
     fi
     [ "$n" -eq 0 ]
+}
+
+# cb_unprivileged_port_problem PORT: the ops port is protected only while the kernel does not let ordinary users bind it, that
+# is while net.ipv4.ip_unprivileged_port_start is above PORT. Prints a reason and exits 1 when it is at or below PORT, or
+# cannot be read. CB_SYSCTL (default sysctl) and CB_UNPRIV_PROC (default the /proc file) let the tests stub the read.
+cb_unprivileged_port_problem() {
+    local port=$1 start="" proc="${CB_UNPRIV_PROC:-/proc/sys/net/ipv4/ip_unprivileged_port_start}"
+    start="$("${CB_SYSCTL:-sysctl}" -n net.ipv4.ip_unprivileged_port_start 2>/dev/null)" || start=""
+    [ -n "$start" ] || start="$(cat "$proc" 2>/dev/null)" || start=""
+    case "$start" in ''|*[!0-9]*)
+        echo "cannot read net.ipv4.ip_unprivileged_port_start, so I cannot tell whether an ordinary user may bind the ops API port $port; the port's protection depends on it"
+        return 1 ;;
+    esac
+    if [ "$start" -le "$port" ]; then
+        echo "net.ipv4.ip_unprivileged_port_start is $start, at or below the ops API port $port: any local user could bind $port while the ops API is down and receive the agent's key. Raise it (sysctl -w net.ipv4.ip_unprivileged_port_start=1024, and in /etc/sysctl.d) or leave it at the kernel default of 1024, then run this again"
+        return 1
+    fi
+}
+
+# cb_port_problem PORT SERVICE VAR: PORT is already bound by something that is not this install's own running unit
+# clockbot-SERVICE.service. Prints a reason that names the process when ss can say which (needs root), and the variable that
+# moves the port; exit 1 when it is taken.
+cb_port_problem() {
+    local port=$1 svc=$2 var=$3 line who=""
+    line="$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n 1)"
+    [ -n "$line" ] || return 0
+    if systemctl is-active --quiet "clockbot-$svc.service" 2>/dev/null; then return 0; fi
+    who="$(printf '%s\n' "$line" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p')"
+    if [ -n "$who" ]; then who=" by $who"; else who=" by something ss could not name"; fi
+    echo "port $port ($svc) is already in use$who; stop it, or run this again with $var=<a free port>"
+    return 1
 }

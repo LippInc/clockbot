@@ -22,6 +22,10 @@ from .inject import Runtime, Settings, resolve_params
 RUN_ID_RE = re.compile(r"^r-\d{8}T\d{6}Z-[0-9a-f]{4}$")
 SHOP_HEALTH = ["http://shop-blue:8000/health/live", "http://shop-green:8000/health/live"]
 RESET_WAIT_S = 60.0
+# A shop restart (stop with t=2, then start) through the socket proxy can take longer than httpx's default 5 s on a
+# busy Docker host: on 2026-11-29 the first resets after an agent recreate failed restart_shops with an empty error
+# (an httpx ReadTimeout has no message). Two restarts + two RESET_WAIT_S waits must stay under the harness's 180 s.
+RESTART_TIMEOUT_S = 20.0
 SHOP_SERVICES = ["shop-blue", "shop-green"]
 
 
@@ -242,9 +246,10 @@ def create_app(
                 detail = await fn()
                 steps.append({"step": name, "ok": True, "detail": detail or ""})
             except Exception as exc:
-                steps.append({"step": name, "ok": False, "error": str(exc)})
+                msg = str(exc) or type(exc).__name__  # never an empty error (httpx timeouts carry no message)
+                steps.append({"step": name, "ok": False, "error": msg})
                 if failed is None:
-                    failed, error = name, str(exc)
+                    failed, error = name, msg
 
         new_epoch = {"value": state["epoch"]}
 
@@ -294,7 +299,8 @@ def create_app(
                     raise RuntimeError(f"{len(items)} containers for {svc} in project {project!r}")
                 for item in items:
                     cid = item["Id"]
-                    rr = await rt.http.post(f"{st.docker_url}/containers/{cid}/restart", params={"t": 2})
+                    rr = await rt.http.post(f"{st.docker_url}/containers/{cid}/restart", params={"t": 2},
+                                            timeout=RESTART_TIMEOUT_S)
                     rr.raise_for_status()
                     ids.append(cid)
             return f"restarted {', '.join(ids)}"

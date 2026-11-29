@@ -7,13 +7,15 @@
 #   0  checks          nothing is changed until all of these pass: Clockbot's folder and your setup file are not inside
 #                      /opt/clockbot or /etc/clockbot (uninstall deletes what install made there); neither folder exists
 #                      without install.sh's marker (it never adopts a folder that is not its own); none of the four
-#                      user names is taken by something else; none of the four ports is in use by something else
+#                      user names is taken by something else; none of the four ports is in use by something else (the ops port
+#                      also needs net.ipv4.ip_unprivileged_port_start above it)
 #   1  packages        python3 (3.12 or newer) with venv, sudo (visudo), nftables: installed with apt when missing
 #   2  /opt/clockbot   a copy of clockbot/ (app/), a venv with requirements.txt (venv/), scripts (bin/)
 #   3  the setup file  loaded with the real loader; a file that does not load stops the install here
 #   4  sudoers         rendered by `python -m clockbot.drivers.sudoers`, shape-checked, `visudo -cf` checked, all on a file
 #                      sudo ignores; a failure stops the install before any user, key or unit is made
-#   5  users           clockbot-ops, clockbot-agent, clockbot-egress, clockbot-dash: system users, no shell, no password
+#   5  users           clockbot-ops, clockbot-agent, clockbot-egress, clockbot-dash: system users, no shell, no password;
+#                      clockbot-ops (only) joins the group systemd-journal when the host has it, to read the journal for `logs: systemd`
 #   6  /etc/clockbot   ops.env and agent.env (root:root 0600), ports.env, firewall.nft, clockbot.yaml (0640 root:clockbot-ops),
 #                      the sudoers file, the units; then start
 #   7  checks          the files' modes, the agent's file, `sudo -n -l` as the agent, each service's /health
@@ -22,7 +24,7 @@
 # Running it again changes nothing that is already right: keys, ports and the owner's own lines in ops.env are kept, a file
 # whose content is unchanged is not rewritten, and a service is restarted only when something it reads changed.
 # Variables: CLOCKBOT_PYTHON (default python3), CLOCKBOT_OPS_PORT / _AGENT_PORT / _EGRESS_PORT / _DASHBOARD_PORT
-# (defaults 735 7100 3128 8080; kept from the last run when not given; the ops port must be below 1024).
+# (defaults 470 7100 3128 8080; kept from the last run when not given; the ops port must be below 600).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -47,7 +49,7 @@ die() { echo "install: $*" >&2; exit 1; }
 SETUP_SRC="$(cd "$(dirname "$1")" 2>/dev/null && pwd)/$(basename "$1")"
 [ -f "$SETUP_SRC" ] || die "$1 is not a file (write one by hand: see deploy/host/README.md step 1)"
 [ -d /run/systemd/system ] || die "this host is not running systemd (no /run/systemd/system)"
-for need in cp tar sha256sum useradd stat ss realpath runuser mktemp; do
+for need in cp tar sha256sum useradd usermod getent stat ss realpath runuser mktemp; do
     command -v "$need" >/dev/null 2>&1 || die "$need is missing"
 done
 [ -f "$REPO/clockbot/__init__.py" ] && [ -f "$REPO/requirements.txt" ] || die "$REPO is not a Clockbot checkout"
@@ -75,12 +77,10 @@ OPS_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_OPS_PORT)"
 AGENT_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_AGENT_PORT)"
 EGRESS_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_EGRESS_PORT)"
 DASH_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_DASHBOARD_PORT)"
-for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT" \
-            "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
+out="$(cb_unprivileged_port_problem "$OPS_PORT")" || die "$out"
+for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT"             "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
     IFS=: read -r svc port var <<< "$spec"
-    if ss -ltnH "sport = :$port" 2>/dev/null | grep -q . && ! systemctl is-active --quiet "clockbot-$svc.service"; then
-        die "port $port ($svc) is already in use by something else; run this again with $var=<a free port>"
-    fi
+    out="$(cb_port_problem "$port" "$svc" "$var")" || die "$out"
 done
 
 # ---- 1 packages ------------------------------------------------------------------------------------------------------------------
@@ -170,6 +170,8 @@ for u in "$CB_OPS_USER" "$CB_AGENT_USER" "$CB_EGRESS_USER" "$CB_DASH_USER"; do
     fi
     passwd -l "$u" >/dev/null 2>&1 || true
 done
+# the ops user reads the journal for the services the setup file lists (`logs: systemd`); the agent user does not
+cb_journal_access "$CB_OPS_USER" || die "could not give $CB_OPS_USER read access to the journal"
 
 # ---- 6 /etc/clockbot, sudoers, units, start --------------------------------------------------------------------------------------------
 install -d -m 0755 -o root -g root "$ETC"

@@ -556,7 +556,7 @@
    "trust": "TRUSTED",
    "service": "shop",
    "label": null,
-   "unit": "seconds"
+   "unit": "per_second"
   }
  },
  "verb_order": [

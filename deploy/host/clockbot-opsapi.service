@@ -18,7 +18,7 @@ Environment=PYTHONPATH=/opt/clockbot/app
 Environment=PYTHONDONTWRITEBYTECODE=1
 Environment=PYTHONUNBUFFERED=1
 ExecStart=/opt/clockbot/venv/bin/python /opt/clockbot/bin/serve.py ops
-# The ops port is below 1024 (see ports.env), so only a process with this capability can bind it: while this service is
+# The ops port is below 600 and the kernel's unprivileged-port start (see ports.env, install checks both), so only a process with this capability can bind it: while this service is
 # down or restarting, no other local user can put a listener there and receive the agent's key. This unit only; the
 # others hold no capability.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
