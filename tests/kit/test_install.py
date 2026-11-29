@@ -701,3 +701,119 @@ def test_apt_says_so_when_the_distro_default_file_is_not_there(world, tmp_path, 
 def test_apt_tells_the_owner_to_check_the_config_before_restarting(world, tmp_path, capsys):
     _, out, _ = run(["--apt"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
     assert "promtool check config /etc/prometheus/prometheus.yml" in out
+
+
+# ---- fix run 1, LOW-1: an existing binary is kept only when its hash matches the pin ---------------------------------
+
+PROM_BIN = "opt/clockbot-kit/prometheus-9.1.0/prometheus"
+
+
+def test_a_sidecar_records_the_binary_hash_and_the_pin_it_came_from(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    binary = (root / PROM_BIN).read_bytes()
+    pin_sha = world.pins["prometheus"].files["amd64"][1]
+    assert (root / (PROM_BIN + ".sha256")).read_text(encoding="utf-8") == f"{hashlib.sha256(binary).hexdigest()}  {pin_sha}\n"
+
+
+def test_a_tampered_binary_is_downloaded_again_not_kept(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    good = (root / PROM_BIN).read_bytes()
+    (root / PROM_BIN).write_bytes(b"#!tampered\n")
+    world.calls.clear()
+    code, out, err = run(["--write"], world.env(), root, capsys)
+    assert code == 0, err
+    assert (root / PROM_BIN).read_bytes() == good and world.pins["prometheus"].url("amd64") in world.calls
+    assert "does not match" in out
+
+
+def test_a_binary_with_no_sidecar_is_downloaded_again(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    (root / (PROM_BIN + ".sha256")).unlink()
+    world.calls.clear()
+    assert run(["--write"], world.env(), root, capsys)[0] == 0
+    assert world.pins["prometheus"].url("amd64") in world.calls
+
+
+def test_a_binary_staged_for_another_architecture_is_replaced_not_kept(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    assert b"amd64" in (root / PROM_BIN).read_bytes()
+    assert run(["--write", "--arch", "arm64"], world.env(), root, capsys)[0] == 0
+    assert b"arm64" in (root / PROM_BIN).read_bytes()
+
+
+def test_the_dry_run_says_whether_a_present_binary_matches_the_pin(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    _, out, _ = run([], world.env(fetch=forbid_network), root, capsys)
+    assert "hash matches the pin, kept" in out
+    (root / PROM_BIN).write_bytes(b"x")
+    _, out, _ = run([], world.env(fetch=forbid_network), root, capsys)
+    assert "does not match the pin" in out and "downloaded again" in out
+
+
+# ---- fix run 1, LOW-2: the binary is streamed through a staging folder, not held whole in memory -------------------
+
+@pytest.mark.parametrize("chunk", [3, 1 << 20])
+def test_the_binary_is_copied_in_chunks_and_the_staging_folder_is_removed(world, tmp_path, capsys, monkeypatch, chunk):
+    import tempfile
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    monkeypatch.setattr(kit_install, "COPY_CHUNK", chunk)
+    root = tmp_path / "root"
+    assert run(["--write"], world.env(), root, capsys)[0] == 0
+    data = (root / PROM_BIN).read_bytes()
+    assert data.startswith(b"#!fake prometheus amd64")
+    assert (root / (PROM_BIN + ".sha256")).read_text(encoding="utf-8").startswith(hashlib.sha256(data).hexdigest())
+    assert list(scratch.iterdir()) == [], "the staging folder was not removed"
+
+
+def test_the_staging_folder_is_removed_when_a_later_download_is_refused(world, tmp_path, capsys, monkeypatch):
+    import tempfile
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(scratch))
+    world.files[world.pins["node_exporter"].url("amd64")] += b"x"
+    root = tmp_path / "root"
+    assert run(["--write"], world.env(), root, capsys)[0] == 2
+    assert list(scratch.iterdir()) == [] and tree(root) == []
+
+
+# ---- fix run 1, LOW-7: help for a stranger when something goes wrong ----------------------------------------------
+
+def test_next_steps_create_the_group_too_and_show_how_to_confirm_it_works(world, tmp_path, capsys):
+    _, out, _ = run(["--write", "--ebpf", "--ports", "80"], world.env(), tmp_path / "root", capsys)
+    assert "useradd --system --user-group --no-create-home" in out
+    assert "curl -s http://127.0.0.1:9090/-/ready" in out
+    assert "systemctl status clockbot-kit-prometheus.service clockbot-kit-node-exporter.service clockbot-kit-obi.service" in out
+    assert "python tools/setup.py check" in out
+
+
+def test_next_steps_show_how_to_remove_the_kit(world, tmp_path, capsys):
+    _, out, _ = run(["--write"], world.env(), tmp_path / "root", capsys)
+    assert "systemctl disable --now clockbot-kit-prometheus.service clockbot-kit-node-exporter.service" in out
+    assert "rm /etc/systemd/system/clockbot-kit-prometheus.service" in out
+    assert "rm -r /opt/clockbot-kit /etc/clockbot-kit /var/lib/clockbot-kit" in out
+    assert "userdel clockbot-kit" in out
+
+
+@pytest.mark.parametrize("busy, extra", [(9090, []), (9100, []), (9400, ["--ebpf", "--ports", "80"])])
+def test_a_port_the_kit_needs_that_is_already_in_use_is_a_warning_with_a_way_out(world, tmp_path, capsys, busy, extra):
+    code, out, _ = run(extra, world.env(fetch=forbid_network, port_in_use=lambda port: port == busy), tmp_path / "root", capsys)
+    assert code == 0
+    assert f"port {busy} is already in use" in out and "point clockbot.yaml at your own" in out
+
+
+def test_a_free_port_is_not_mentioned(world, tmp_path, capsys):
+    _, out, _ = run(["--ebpf", "--ports", "80"], world.env(fetch=forbid_network, port_in_use=lambda port: False), tmp_path / "root", capsys)
+    assert "already in use" not in out
+
+
+def test_port_9400_is_not_checked_without_the_ebpf_tier(world, tmp_path, capsys):
+    seen = []
+    run([], world.env(fetch=forbid_network, port_in_use=lambda port: seen.append(port) or False), tmp_path / "root", capsys)
+    assert sorted(seen) == [9090, 9100]
