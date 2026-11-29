@@ -88,8 +88,8 @@ class TestHungSyncDrivers:
                 batches = await asyncio.gather(
                     *(runtime_readings(f"svc{i}", d, 1000.0) for i, d in enumerate(drivers)))
                 assert all(v.state == NOT_CHECKED for batch in batches for v in batch)
-            up, latency = await probe_health(f"http://localhost:{port}/h", http, 1000.0,
-                                             "w.up", "w.latency_s", timeout_s=2.0)
+            up, latency, _tls = await probe_health(f"http://localhost:{port}/h", http, 1000.0,
+                                                   "w.up", "w.latency_s", timeout_s=2.0)
             grown = threading.active_count() - before
         finally:
             release.set()
@@ -336,7 +336,7 @@ async def test_a_health_probe_stops_reading_after_64_kb():
     """A 10 MB body: only the status matters. Known-bad: no `break` at the cap (reads it all)."""
     stream = CountingStream(10_000)
     http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, stream=stream)))
-    up, latency = await probe_health("http://web:8000/h", http, 1000.0, "w.up", "w.latency_s")
+    up, latency, _tls = await probe_health("http://web:8000/h", http, 1000.0, "w.up", "w.latency_s")
     assert up.value == 1 and latency.state == OK
     assert stream.pulled * stream.size <= probe_mod.READ_CAP_BYTES + stream.size, stream.pulled
 
