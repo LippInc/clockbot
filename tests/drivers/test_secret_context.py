@@ -300,3 +300,28 @@ def test_p_alone_the_port_and_other_programs_options_stay(line):
 ])
 def test_an_authorization_scheme_word_has_no_digits_and_is_followed_by_a_credential(line, out):
     assert shaped(line) == out
+
+
+# ---- fix run 4: a quoted mysql password may hold the other quote; an unquoted one runs to the next whitespace -------------------------------
+@pytest.mark.parametrize("line,out", [
+    ('mysql -p"it\'s" shop', f'mysql -p"{M}" shop'),
+    ("mysql -p'ab\"cd' shop", f"mysql -p'{M}' shop"),
+    ("mysql -pab'cd shop", f"mysql -p{M} shop"),
+    ('mysql -pab"cd shop', f"mysql -p{M} shop"),
+    ("mysql -p'ab'cd shop", f"mysql -p{M} shop"),
+    ('mysql -p"unterminated shop', f'mysql -p{M} shop'),
+    ("mysqldump -u root -p'it\"s a \"pass' shop", f"mysqldump -u root -p'{M}' shop"),
+    ('mysql -u root -p"two words" -h db', f'mysql -u root -p"{M}" -h db'),
+])
+def test_a_mysql_password_with_a_quote_in_it_is_masked_whole(line, out):
+    assert shaped(line) == out
+
+
+@pytest.mark.parametrize("line", ['mysql -p"" shop', "mysql -p'' -h db", "mysql -p shop", "mysql -h db -P 3306"])
+def test_an_empty_quoted_password_and_the_prompt_stay(line):
+    assert shaped(line) == line
+
+
+def test_the_mysql_mask_is_idempotent_for_quoted_values():
+    once = shaped("mysql -p\"it's\" shop")
+    assert logshape.shape_lines([S + once])[0][len(S):] == once
