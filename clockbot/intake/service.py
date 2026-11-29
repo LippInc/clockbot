@@ -355,8 +355,9 @@ class IntakeService:
         return [w for w in words if w]
 
     async def _page_unusable(self, item_id: str, sha: str, reason: str) -> None:
-        """An fyi page, once per unusable setup-file sha, on the intake page budget (one per window; held, never lost,
-        until the window allows). Intake keeps its last usable view but reads no item while the file stays unusable."""
+        """An fyi page, once per unusable setup-file sha, on the intake page budget (one per window). A page the
+        window holds back is tried again at the first item after the window: with no item nothing is read, so
+        nothing is paged. Intake keeps its last usable view but reads no item while the file stays unusable."""
         if sha in self._unusable_paged or not self._may_page():
             return
         self._last_page = self.manager.clock()
