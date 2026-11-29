@@ -36,11 +36,29 @@ def compose():
     return yaml.safe_load((REPO / "docker-compose.yml").read_text(encoding="utf-8"))
 
 
-def test_compose_runs_the_launcher_with_clockbot_profile_defaulting_to_legacy(compose):
+def test_compose_runs_the_launcher_with_clockbot_profile_defaulting_to_the_sandbox_file(compose):
+    # train5: part 7's agent starts only on a profile-mode ops API, so a plain `docker compose up` must load the file;
+    # legacy stays reachable as CLOCKBOT_PROFILE=legacy until part 2's legacy lane removes it
     o = compose["services"]["opsapi"]
     assert o["command"] == ["python", "-m", "sandbox.demo.opsapi"]
-    assert o["environment"]["CLOCKBOT_PROFILE"] == "${CLOCKBOT_PROFILE:-legacy}"
+    assert o["environment"]["CLOCKBOT_PROFILE"] == "${CLOCKBOT_PROFILE:-/sandbox/clockbot.yaml}"
     assert MOUNT in o["volumes"]
+
+
+def test_the_compose_default_names_a_file_in_the_tree_that_the_loader_loads(compose):
+    from clockbot.profile import load
+
+    o = compose["services"]["opsapi"]
+    value = o["environment"]["CLOCKBOT_PROFILE"]
+    assert value.startswith("${CLOCKBOT_PROFILE:-") and value.endswith("}"), value
+    default = value[len("${CLOCKBOT_PROFILE:-"):-1]
+    assert default not in ("", "legacy"), f"the compose default is {default!r}, not a setup file"
+    mounts = {v.split(":")[1]: v.split(":")[0] for v in o["volumes"] if v.startswith("./")}
+    assert default in mounts, f"{default} is not mounted into the opsapi container"
+    host = REPO / mounts[default]
+    assert host.is_file(), f"{mounts[default]} is not in the tree"
+    profile = load(host)
+    assert profile.services, "the default setup file loads with services"
 
 
 def test_compose_passes_clockbot_profile_shadow_through_empty_by_default(compose):

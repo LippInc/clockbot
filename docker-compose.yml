@@ -128,8 +128,8 @@ services:
     command: ["python", "-m", "sandbox.demo.opsapi"]  # the launcher: the sandbox's own drivers reach the ops API (W3)
     init: true  # a reaper for grandchildren a killed job leaves behind
     environment:
-      CLOCKBOT_PROFILE: "${CLOCKBOT_PROFILE:-legacy}"  # legacy = today's built-in table; /sandbox/clockbot.yaml = the file
-      CLOCKBOT_PROFILE_SHADOW: "${CLOCKBOT_PROFILE_SHADOW:-}"  # a setup file to shadow legacy with (unset = off)
+      CLOCKBOT_PROFILE: "${CLOCKBOT_PROFILE:-/sandbox/clockbot.yaml}"  # default = the sandbox setup file; CLOCKBOT_PROFILE=legacy = the old built-in table
+      CLOCKBOT_PROFILE_SHADOW: "${CLOCKBOT_PROFILE_SHADOW:-}"  # a setup file to shadow legacy with (needs CLOCKBOT_PROFILE=legacy; unset = off)
       PLATFORM_KEY: "${CLOCKBOT_PLATFORM_KEY:?run python tools/setup.py}"
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"
       APPROVAL_TOKEN: "${CLOCKBOT_APPROVAL_TOKEN:-}"
