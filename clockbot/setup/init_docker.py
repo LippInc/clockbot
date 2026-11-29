@@ -930,12 +930,42 @@ def render(found: Found, install: str = "docker") -> str:
                 "budget: \"2/h\"}")
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    add("# To be paged on your phone or in Slack, replace the page line below with one of these two lines")
-    add("# (the env var holds your ntfy topic URL, or the Slack webhook URL):")
-    add("#   {kind: \"ntfy\", url_env: \"NTFY_URL\"}")
-    add("#   {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}")
-    add("page: {kind: \"file\", path: \"/data/pages-sent.jsonl\"}")
+    L += page_block(install)
     return "\n".join(L) + "\n"
+
+
+# Where the ops API keeps its data, per install: the file page goes next to its own record of every page.
+PAGE_FILE = {"docker": "/data/pages-sent.jsonl", "host": "/var/lib/clockbot-ops/pages-sent.jsonl"}
+
+
+def page_block(install: str = "docker") -> list:
+    """The `page:` line (a file page) and, above it, what to write instead for ntfy, Slack or a webhook: the line, the
+    env var and where its value goes, how to apply it and the one-line test (clockbot.pages.testpage)."""
+    if install == "host":
+        where = "/etc/clockbot/ops.env (as root)"
+        apply = "sudo bash deploy/host/install.sh <this file>"
+        test = ("sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.pages.testpage "
+                "--env-file /etc/clockbot/ports.env --env-file /etc/clockbot/ops.env")
+    else:
+        where = DOCKER_DIR + "/ops.env"
+        apply = f"docker compose -f {DOCKER_COMPOSE} up -d --force-recreate opsegressconf opsegress opsapi"
+        test = f"docker compose -f {DOCKER_COMPOSE} exec opsapi python -m clockbot.pages.testpage"
+    return [
+        "# Where a page goes. Every page is in the dashboard; the page line says where a copy goes too. The line below",
+        "# appends each page to a file next to the ops API's own record. To be paged on your phone, in Slack or by your",
+        f"# own service, replace it with one of these and put the value in {where}, one NAME=value per line:",
+        '#   {kind: "ntfy", url_env: "NTFY_URL"}',
+        "#       NTFY_URL=https://ntfy.sh/<a long random topic>   (your server's topic URL if you run ntfy; ?auth=<token> rides along)",
+        '#   {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}',
+        "#       SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...   (a Slack incoming webhook; the URL is the secret)",
+        '#   {kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}',
+        "#       PAGE_WEBHOOK_URL=https://...   PAGE_WEBHOOK_SECRET=<32 or more random characters>   (JSON, signed with",
+        "#       X-Clockbot-Signature: sha256=<HMAC-SHA256 of '<X-Clockbot-Timestamp>.<body>'>; leave secret_env out to send unsigned)",
+        "# https anywhere; plain http only to a private address or name. Then apply it and send one test page:",
+        f"#   {apply}",
+        f"#   {test}",
+        f'page: {{kind: "file", path: "{PAGE_FILE.get(install, PAGE_FILE["docker"])}"}}',
+    ]
 
 
 # ---- the summary the owner reads ---------------------------------------------------------------------
@@ -1062,8 +1092,8 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
             else:
                 L.append(f"     resolve_after_s is {secs} (its largest repeat_interval + {RESOLVE_PAD_S} s)")
     n += 1
-    L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
-             "(the comment above it shows the two options)")
+    L.append(f"  {n}. page: a file page is written; to be paged on your phone, in Slack or by a webhook, replace that "
+             "line (the comment above it gives each line, the env var to set and the one-line test page)")
     L.append("")
     L += network_lines(found, install)
     L += snippets(found, install)
@@ -1174,6 +1204,7 @@ def render_skeleton() -> str:
         "actions:",
         f'  # Restart `{SKELETON_APP}`: starts in watch. Rename it together with the service above.',
         f'  "restart_{SKELETON_APP}": {{verb: "restart", targets: ["{SKELETON_APP}"], mode: "watch", budget: "2/h"}}',
+        *page_block("host"),
         "",
     ])
 
@@ -1192,7 +1223,9 @@ def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "") -> 
           "  3. health (a commented line): the address Clockbot asks; without it the service is not probed",
           "  4. stateless: only you can say a service is safe to restart without losing data; until then its restart "
           "action stops at ask",
-          "  5. impact, alerts and page: add them when you want them (see the host section of the README)", ""]
+          "  5. impact and alerts: add them when you want them (see the host section of the README)",
+          "  6. page: a file page is written; to be paged on your phone, in Slack or by a webhook, replace that line "
+          "(the comment above it gives each line, the env var to set and the one-line test page)", ""]
     L += next_steps(None, out_path, "host")
     return L
 
