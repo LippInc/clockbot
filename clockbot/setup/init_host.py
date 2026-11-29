@@ -1743,4 +1743,5 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
     if note:
         L.append(note)
     L += D.next_steps(found, out_path, "host")
+    L += D.unwatched.init_lines(d.found, front)     # the Not watched list ends the summary
     return L

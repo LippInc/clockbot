@@ -445,7 +445,12 @@ Next steps (Docker install: the commands of deploy/docker/README.md, in order; r
   3. python tools/setup.py deploy/docker/.env      (random keys; existing values are kept)
   4. echo APP_NETWORK=demo_default >> deploy/docker/.env
   5. docker compose -f deploy/docker/compose.yml up -d --build
-       docker compose -f deploy/docker/compose.yml ps      (opsapi, agent and dashboard healthy; proxyconf exited 0)"""
+       docker compose -f deploy/docker/compose.yml ps      (opsapi, agent and dashboard healthy; proxyconf exited 0)
+
+Not watched (what the file's default lines do not see; how to add each: docs/watch-more.md):
+- whether the app can still write its data folders: a full disk or a changed owner stops writes while every health page still answers; a writable reading is host-only (on Docker, watch the disk space of the volume that holds the folder instead)
+- error lines in the app's own log: the count jumps when something breaks inside the app; add a log_count reading
+- nobody is paged on a phone: the file has no page line, or pages go only to a local file; switch to an ntfy or Slack page line"""
 
 EXPECTED_DOCKER_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.
 # init only read. A line starting with # is something it could not read: you decide it.
@@ -531,7 +536,13 @@ You decide these (each is a commented line, or an empty value, in the file):
 
 Wrote <tmp>/clockbot.yaml.
 Next (host install): follow deploy/host/README.md. Check the file first; this works before Clockbot is installed (run it from the Clockbot folder; it needs python3 with venv):
-  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python tools/setup.py check <tmp>/clockbot.yaml"""
+  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python tools/setup.py check <tmp>/clockbot.yaml
+
+Not watched (what the file's default lines do not see; how to add each: docs/watch-more.md):
+- whether the app can still write its data folders: a full disk or a changed owner stops writes while every health page still answers; add a writable reading (host installs)
+- error lines in the app's own log: the count jumps when something breaks inside the app; add a log_count reading
+- nobody is paged on a phone: the file has no page line, or pages go only to a local file; switch to an ntfy or Slack page line
+- nginx: only whether it runs, not whether it answers; write a health: URL for it"""
 
 EXPECTED_HOST_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.
 # init only read. A line starting with # is something it could not read: you decide it.

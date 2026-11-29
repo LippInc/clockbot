@@ -1,9 +1,10 @@
 """`python tools/setup.py check [file]`: prove a setup file loads, then say what it switches on.
 
 It runs the same check as `python -m clockbot.profile` (the loader's own summary, the loader's own reasons) and adds
-two lists the summary leaves out: which of Clockbot's built-in alert rules cover each service, and each action's mode
-and why it is there. Unlike `init`, this runs in Clockbot's own Python environment (it needs the loader, which needs
-pydantic and PyYAML). It reads one file and writes nothing.
+three things the summary leaves out: which of Clockbot's built-in alert rules cover each service, each action's mode
+and why it is there, and what the file's own lines do not watch (a warning per health page that can answer while the
+database is down, then the Not watched list). Unlike `init`, this runs in Clockbot's own Python environment (it needs
+the loader, which needs pydantic and PyYAML). It reads one file and writes nothing.
 
 `check --live` and `check --test-alert <service>` ask the running Clockbot instead (`clockbot/setup/live.py`): the file
 loading is only the first proof; those two prove the containers, health URLs, readings, keys and the page path.
@@ -12,6 +13,8 @@ from __future__ import annotations
 
 import sys
 from typing import Callable
+
+from clockbot.setup import unwatched    # standard library only: the health-page warning and the Not watched list
 
 DEFAULT_FILE = "clockbot.yaml"
 DOCKER_FILE = "deploy/docker/clockbot.yaml"          # where the Docker install's compose.yml reads it
@@ -232,6 +235,8 @@ def main(argv: list, say: Callable[[str], None] = print, now: float | None = Non
     if more:
         say("")
     for line in more:
+        say(line)
+    for line in unwatched.check_lines(profile):    # the health-page warnings, then the Not watched list
         say(line)
     say("")
     say("This proves the file loads. To prove it against the running Clockbot (containers, health URLs, readings, keys): "

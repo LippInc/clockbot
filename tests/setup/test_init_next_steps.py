@@ -48,7 +48,9 @@ def test_the_docker_steps_are_the_readmes_commands_in_the_readmes_order(tmp_path
              "docker compose -f deploy/docker/compose.yml ps"]
     at = [index_of(said, c) for c in order]
     assert at == sorted(at) and len(set(at)) == len(at), at
-    assert said[-1].lstrip().startswith("docker compose -f deploy/docker/compose.yml ps")
+    assert said[at[-1]].lstrip().startswith("docker compose -f deploy/docker/compose.yml ps")
+    # detect-notice: the Not watched list ends init's summary, after the steps
+    assert said[-1].startswith(("- ", "Nothing on the usual list is unwatched."))
 
 
 def test_a_file_written_elsewhere_gets_a_plain_copy_step_before_the_check_as_the_readme_has_it(tmp_path):

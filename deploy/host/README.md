@@ -276,3 +276,5 @@ agent's user, so anything else you run as that user is limited too.
 
 `tests/install/test_host_units.py` checks each of these in the files; `tools/install/host_live.sh` checks them on a running
 host (the WSL2 test bed of `tools/hostbed/`).
+
+The draft `setup.py init` writes watches one health page per service and pages to a local file; what it does not see, and how to add each: [docs/watch-more.md](../../docs/watch-more.md).
