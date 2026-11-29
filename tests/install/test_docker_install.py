@@ -308,14 +308,23 @@ def install_problems(compose) -> list[str]:
         if alias in services:
             out.append(f"the trusted alias {alias} is also a service name (it resolves on every network)")
 
-    # 5: the setup file
+    # 5: the setup file, and no service mounts .env writable
     holders = {n for n, s in services.items() if any(_is_file_mount(v) for v in _mounts(s))}
     if holders != FILE_HOLDERS:
         out.append(f"the setup file is mounted into {sorted(holders)}, expected {sorted(FILE_HOLDERS)}")
     for n in holders:
-        for v in _mounts(services[n]):
-            if _is_file_mount(v) and not v.endswith(":ro"):
+        for raw_v in services[n].get("volumes") or []:
+            v = _mount_text(raw_v)
+            if _is_file_mount(v) and (not v.endswith(":ro") or (isinstance(raw_v, dict) and raw_v.get("read_only") is not True)):
                 out.append(f"{n} mounts the setup file read-write")
+    for n, s in services.items():
+        for raw_v in s.get("volumes") or []:
+            v = _mount_text(raw_v)
+            src_name = Path(_source(v)).name
+            if (src_name == ".env" or src_name.endswith(".env")) and (
+                not v.endswith(":ro") or (isinstance(raw_v, dict) and raw_v.get("read_only") is not True)
+            ):
+                out.append(f"{n} mounts {src_name} writable")
 
     # 13 (LOW-5): a missing single file stops the start; it never becomes a root-owned directory on the host
     for n, s in services.items():
@@ -443,8 +452,12 @@ def test_planted_breaks_are_caught():
         "setup file into dashboard": lambda c: s(c)["dashboard"].update(
             {"volumes": ["./clockbot.yaml:/etc/clockbot/clockbot.yaml:ro"]}),
         "setup file writable in opsapi": lambda c: _vol_edit(s(c)["opsapi"], "clockbot.yaml", _rw),
+        "setup file without read_only in proxyconf": lambda c: _vol_edit(
+            s(c)["proxyconf"], "clockbot.yaml", lambda v: {k: x for k, x in v.items() if k != "read_only"}),
         "setup file missing from proxyconf": lambda c: s(c)["proxyconf"].update(
             {"volumes": [v for v in s(c)["proxyconf"]["volumes"] if "clockbot.yaml" not in _mount_text(v)]}),
+        ".env mounted writable in opsapi": lambda c: s(c)["opsapi"]["volumes"].append("./.env:/app/.env"),
+        "ops.env mounted writable in opsapi": lambda c: s(c)["opsapi"]["volumes"].append("./ops.env:/app/ops.env"),
         # 13
         "setup file in short syntax": lambda c: _vol_edit(s(c)["opsapi"], "clockbot.yaml",
                                                           lambda v: "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"),
@@ -546,3 +559,28 @@ def test_resolved_config_keeps_the_same_shape():
     assert set(sv["agent"]["networks"]) == {"opsnet"}
     assert not any("sandbox" in str(v) for v in sv.values())
     assert re.fullmatch(r"[a-z0-9_-]+", doc["name"])
+
+
+def test_u3_setup_file_mounts_are_read_only_and_env_is_never_mounted_writable():
+    """U3: every mount of the setup file in deploy/docker/compose.yml is read_only: true, and no service mounts .env writable."""
+    raw = COMPOSE.read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw)
+    assert install_problems(doc) == []
+    setup_mounts = [
+        (name, v)
+        for name, svc in doc["services"].items()
+        for v in (svc.get("volumes") or [])
+        if _is_file_mount(_mount_text(v))
+    ]
+    assert len(setup_mounts) == 2
+    for name, v in setup_mounts:
+        assert isinstance(v, dict) and v.get("read_only") is True, (name, v)
+
+    # Known-bad compose text: one setup mount without read_only: true, and one writable .env mount
+    bad_no_ro = yaml.safe_load(raw.replace("read_only: true,\n         bind: {create_host_path: false}",
+                                           "bind: {create_host_path: false}", 1))
+    assert any("read-write" in p for p in install_problems(bad_no_ro))
+
+    bad_env = copy.deepcopy(doc)
+    bad_env["services"]["opsapi"]["volumes"].append("./.env:/app/.env")
+    assert any(".env" in p and "writable" in p for p in install_problems(bad_env))
