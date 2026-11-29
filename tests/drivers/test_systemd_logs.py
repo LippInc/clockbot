@@ -192,3 +192,9 @@ async def test_the_tail_turns_a_null_message_into_log_incomplete():
     d, _ = driver(entry(int(time.time() * 1e6), None))
     with pytest.raises(LogIncomplete):
         await DriverLogTail({"job": (d, SVC)}).lines("job", time.time() - 60)
+
+
+async def test_logs_never_answers_an_empty_list_for_a_journal_whose_entries_had_no_text():
+    d, _ = driver(entry(1_700_000_000_000_000, None))
+    with pytest.raises(DriverError, match="no entry of it had a text message"):
+        await d.logs(SVC, 5)
