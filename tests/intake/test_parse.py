@@ -1,5 +1,6 @@
 """Tests for the intake parsers."""
 
+import gc
 import os
 import random
 import re
@@ -1229,21 +1230,31 @@ HANG_SECONDS = 120.0
 
 def cpu_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc, bool]:
     """CPU seconds of one parse of data, its doc, and whether the reading can be trusted: the batch
-    reached CPU_TARGET inside the repeat cap."""
-    wall0 = time.perf_counter()
-    start = time.process_time()
-    cpu, parses = 0.0, 0
-    while True:
-        for _ in range(parses or 1):
-            doc = parse_bytes(name, data)
-        parses = parses * 2 or 1
-        cpu = time.process_time() - start
-        # Checked after every round, on the wall clock: a parse that waits instead of working never grows
-        # the CPU reading, so only this can end the repeats.
-        assert time.perf_counter() - wall0 < HANG_SECONDS, f"{name} took {time.perf_counter() - wall0:.1f}s"
-        if cpu >= CPU_TARGET or parses >= REPEATS_MAX:
-            break
-    return cpu / parses, doc, cpu >= CPU_TARGET
+    reached CPU_TARGET inside the repeat cap. The garbage collector is collected once before the batch
+    and off during it (as `timeit` does), and put back as it was in a `finally`: in a whole-suite run the
+    process holds every earlier test's objects, and the collector's passes would cost CPU in proportion
+    to that heap, not to the parse (the larger parse allocates more, so it pays more passes)."""
+    gc.collect()
+    was_on = gc.isenabled()
+    gc.disable()
+    try:
+        wall0 = time.perf_counter()
+        start = time.process_time()
+        cpu, parses = 0.0, 0
+        while True:
+            for _ in range(parses or 1):
+                doc = parse_bytes(name, data)
+            parses = parses * 2 or 1
+            cpu = time.process_time() - start
+            # Checked after every round, on the wall clock: a parse that waits instead of working never grows
+            # the CPU reading, so only this can end the repeats.
+            assert time.perf_counter() - wall0 < HANG_SECONDS, f"{name} took {time.perf_counter() - wall0:.1f}s"
+            if cpu >= CPU_TARGET or parses >= REPEATS_MAX:
+                break
+        return cpu / parses, doc, cpu >= CPU_TARGET
+    finally:
+        if was_on:
+            gc.enable()
 
 
 def growth(name: str, make, k: int) -> tuple[float, ParsedDoc]:
@@ -1320,6 +1331,67 @@ def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monk
     monkeypatch.setattr(sys.modules[__name__], "parse_bytes", burning(lambda n: 600 * n))
     assert_linear("linear.txt", make, 1000)
     _secs, _doc, timed = cpu_seconds("linear.txt", make(GROWTH * 1000))
+    assert timed, "the linear control is too quick to time, so its ratio was never checked"
+
+
+def test_r2_10_the_growth_check_times_with_the_collector_off_and_puts_it_back(monkeypatch):
+    seen = []
+
+    def parse(name, data):
+        seen.append(gc.isenabled())
+        return ParsedDoc(path_name=name, format="txt", ok=True)
+
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", parse)
+    monkeypatch.setattr(sys.modules[__name__], "REPEATS_MAX", 3)
+    was = gc.isenabled()
+    try:
+        gc.enable()
+        cpu_seconds("on.txt", b"x")
+        assert seen and not any(seen), "the parse ran with the collector on"
+        assert gc.isenabled(), "the collector was on before the batch and is off after it"
+        gc.disable()
+        cpu_seconds("off.txt", b"x")
+        assert not gc.isenabled(), "the collector was off before the batch and must stay off"
+        # an exception inside the batch (the hang guard, or a parse that raises) puts it back too
+        gc.enable()
+        monkeypatch.setattr(sys.modules[__name__], "parse_bytes", lambda name, data: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            cpu_seconds("boom.txt", b"x")
+        assert gc.isenabled()
+        monkeypatch.setattr(sys.modules[__name__], "parse_bytes", parse)
+        monkeypatch.setattr(sys.modules[__name__], "HANG_SECONDS", -1.0)
+        with pytest.raises(AssertionError, match="took"):
+            cpu_seconds("hang.txt", b"x")
+        assert gc.isenabled()
+    finally:
+        gc.enable() if was else gc.disable()
+
+
+def test_r2_10_the_growth_check_fails_a_quadratic_cost_inside_c_calls_with_the_collector_off(monkeypatch):
+    """A parse whose extra cost is quadratic inside C calls: `items.insert(0, x)` once per input byte-group moves every
+    item already in the list, a loop a statement count sees as linear (one statement per tag). The CPU check must
+    still fail it with the collector off; the same loop with `append` is the linear control."""
+    def planted(insert_at_front):
+        def parse(name, data):
+            items: list = []
+            for i in range(len(data) // 4):
+                if insert_at_front:
+                    items.insert(0, i)
+                else:
+                    items.append(i)
+            return ParsedDoc(path_name=name, format="txt", ok=True)
+        return parse
+
+    def make(k):
+        return b"x" * k
+
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", planted(True))
+    with pytest.raises(AssertionError, match="times as long") as caught:
+        assert_linear("front.txt", make, 40_000)
+    print(f"the growth check failed on the plant: {caught.value}")
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", planted(False))
+    assert_linear("append.txt", make, 40_000)
+    _secs, _doc, timed = cpu_seconds("append.txt", make(GROWTH * 40_000))
     assert timed, "the linear control is too quick to time, so its ratio was never checked"
 
 
