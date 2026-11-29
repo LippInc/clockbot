@@ -65,6 +65,7 @@ from .telemetry import QUERIES, SourceError, Telemetry
 from .verbs import RCheck
 
 from .agentview import build_router
+from .setupcheck import build_router as build_setup_router
 
 
 class _Strict(BaseModel):
@@ -640,6 +641,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     def harness_key(x_harness_key: str = Header(default="")) -> None:
         if not _same(x_harness_key, s.harness_key):
             raise HTTPException(401, "harness key required")
+
+    app.include_router(build_setup_router(approval_token))  # check --live and --test-alert, a human's key (setupcheck.py)
 
     def refuse(op: str, reason: str, detail: str, status: int, **extra) -> JSONResponse:
         log.append("refused", op=op, reason=reason, detail=detail, **extra)

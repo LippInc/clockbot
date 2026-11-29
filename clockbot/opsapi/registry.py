@@ -35,6 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..alerts.book import AlertBook as FileAlertBook
+from ..alerts.testalert import is_test
 from ..profile import Profile, ProfileError, Reason, check_request
 from ..profile.schema import IDEMPOTENCY_TOKEN, TRUSTED, Action, Alertmanager
 from . import config
@@ -191,13 +192,23 @@ class Registry:
             t = self.env.clock() if now is None else now
             # An alert of a source the loaded file no longer lists (a reload removed it) releases nothing: its
             # recently resolved alerts stay in the book for ALERT_RECENT_S, and the file is the only authority.
+            # The setup test alert (`check --test-alert`) is never real: it releases nothing (`testalert.is_test`).
             listed = {src.id for src in self.profile.alerts.sources}
-            return ([(a.name, a.service, "firing") for a in alerts.firing(t) if a.source in listed]
+            return ([(a.name, a.service, "firing") for a in alerts.firing(t) if a.source in listed and not is_test(a)]
                     + [(a.name, a.service, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)
-                       if a.source in listed])
+                       if a.source in listed and not is_test(a)])
         return ([(a["alertname"], self.alert_service(a), "firing") for a in alerts.firing()]
                 + [(a["alertname"], self.alert_service(a), "resolved")
                    for a in alerts.recently_resolved(config.ALERT_RECENT_S)])
+
+    def _test_alerts(self, alerts, now: float | None) -> list[str]:
+        """`<name> on <service>` of each setup test alert the book holds as firing or recently resolved: the gate names
+        them in its detail, so an owner reads why the test released nothing."""
+        if not isinstance(alerts, FileAlertBook):
+            return []
+        t = self.env.clock() if now is None else now
+        held = alerts.firing(t) + alerts.recently_resolved(config.ALERT_RECENT_S, t)
+        return sorted({f"{a.name} on {a.service}" for a in held if is_test(a)})
 
     def releases(self, action_id: str, alert_name: str, service: str | None, phase: str, run_on: str) -> bool:
         """Whether an alert (name, service, phase) releases this action acting on `run_on` (G1, R1, F2)."""
@@ -224,6 +235,8 @@ class Registry:
             seen.add(f"{name}{tag}" + (f" on {at}" if at else " (no service)"))
             if self.releases(entry.id, name, at, phase, svc):
                 allowed_by.add(name)
+        for name in self._test_alerts(alerts, now):
+            seen.add(f"{name} (a setup test alert: it releases nothing)")
         if allowed_by:
             names = sorted(allowed_by)
             return RCheck("runbook_allows", MET, f"the setup file lists {entry.id} for {', '.join(names)} on {svc}",
