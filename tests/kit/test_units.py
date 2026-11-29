@@ -476,3 +476,17 @@ def test_a_version_that_cannot_be_read_is_a_loud_refusal(text):
 
 def test_the_minimums_are_the_oldest_in_a_supported_ubuntu_lts():
     assert units.MIN_VERSIONS == {"prometheus": (2, 31), "node_exporter": (1, 3, 1)}
+
+
+# ---- fix run 1, MED-4 and LOW-7: the apt text adds flags and never cuts an owner's history ----------------------
+
+def test_the_apt_text_never_suggests_a_retention_flag_so_it_cannot_shorten_history():
+    for name, text in units.apt_files(systemd_collector=True).items():
+        assert "--storage.tsdb.retention" not in text, name
+        assert "ARGS=" not in text, f"{name}: a whole ARGS line would replace the owner's flags"
+
+
+def test_the_apt_text_says_add_keep_and_what_a_shorter_retention_does():
+    prom = units.apt_files()["etc-default-prometheus"]
+    assert "ADD this flag" in prom and "keep every flag you already have" in prom
+    assert "never set a shorter one" in prom and "deletes older data" in prom and "loopback" in prom

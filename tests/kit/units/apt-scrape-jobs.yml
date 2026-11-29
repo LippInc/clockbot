@@ -1,5 +1,6 @@
 # Clockbot kit scrape jobs for a distro Prometheus. Clockbot never writes /etc/prometheus/prometheus.yml: add these
-# under scrape_configs: yourself. If your file already scrapes 127.0.0.1:9100, the job below is not needed.
+# under scrape_configs: yourself, indented to match the entries already there. A distro default file may already scrape
+# localhost:9100 (check your scrape_configs); if yours does, the job below is not needed.
 # scrape_interval is on the job, so your own global setting stays as it is: 15 s gives four samples a minute, so a
 # 1-minute rate has data (our own choice).
 - job_name: node-exporter

@@ -1,3 +1,7 @@
-# For /etc/default/prometheus. Clockbot never writes that file: replace its ARGS line with this one, then
-# sudo systemctl restart prometheus. Loopback only; two days or 1 GB of history, whichever is hit first.
-ARGS="--web.listen-address=127.0.0.1:9090 --storage.tsdb.retention.time=2d --storage.tsdb.retention.size=1GB"
+# For /etc/default/prometheus. Clockbot never writes that file. ADD this flag inside the quotes of the ARGS line there,
+# and keep every flag you already have:
+#   --web.listen-address=127.0.0.1:9090
+# It makes Prometheus listen on loopback only, so a reader on another host (Grafana, say) can no longer reach it.
+# The kit needs at least 2 days of history, and Prometheus keeps 15 days by default. Keep your own retention flags and
+# never set a shorter one: a shorter value deletes older data at the next retention run.
+# Then: promtool check config /etc/prometheus/prometheus.yml && sudo systemctl restart prometheus

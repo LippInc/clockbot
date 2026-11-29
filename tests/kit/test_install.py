@@ -637,3 +637,28 @@ def test_root_running_a_tree_only_root_can_write_gets_no_warning(world, tmp_path
 def test_a_user_who_is_not_root_gets_no_warning(world, tmp_path, capsys):
     code, _, err = run(["--write"], world.env(is_root=False, stat=lambda path: _stat(1000, 0o40777)), tmp_path / "root", capsys)
     assert code == 0 and "warning" not in err.lower()
+
+
+# ---- fix run 1, MED-4: the apt path shows the owner's current ARGS, read-only, next to the flags to add ----------
+
+def test_apt_shows_the_current_args_lines_read_only_and_never_a_shorter_retention(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    seed_distro_files(root)
+    (root / "etc/default/prometheus").write_bytes(b'ARGS="--web.external-url=https://x.example --storage.tsdb.retention.time=30d"\n')
+    before = distro_snapshot(root)
+    code, out, err = run(["--apt"], world.env(fetch=forbid_network), root, capsys)
+    assert code == 0, err
+    assert "Your current ARGS in /etc/default/prometheus" in out
+    assert "--storage.tsdb.retention.time=30d" in out and "--web.external-url=https://x.example" in out
+    assert "--storage.tsdb.retention.time=2d" not in out and "retention.size=1GB" not in out
+    assert distro_snapshot(root) == before
+
+
+def test_apt_says_so_when_the_distro_default_file_is_not_there(world, tmp_path, capsys):
+    code, out, _ = run(["--apt"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert code == 0 and "no /etc/default/prometheus found" in out
+
+
+def test_apt_tells_the_owner_to_check_the_config_before_restarting(world, tmp_path, capsys):
+    _, out, _ = run(["--apt"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert "promtool check config /etc/prometheus/prometheus.yml" in out
