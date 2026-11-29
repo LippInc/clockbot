@@ -25,9 +25,12 @@ label, then `docker inspect` of those, and `docker stats --no-stream` for the me
 limit); it starts nothing, stops nothing and changes no state, though its health search asks up to 7 paths per port and the app may log them. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
-pick a `page:` target (see [Pages](#pages) below). Every action starts in `watch` (Clockbot looks and pages, changes nothing).
+pick a `page:` target (see [Pages](#pages) below). Every restart starts in `watch` (Clockbot looks and pages, changes nothing). A log compression line is
+drafted `auto` (it needs no word and keeps the content), but stays commented out until you allow writes to its folder.
 
-To find a service's health URL, `init` asks each published port for `/health`, `/healthz`, `/livez`, `/readyz`,
+To find a service's health URL, `init` asks each published port (or, for a service that publishes none, its container port at its
+address on the app's network, when `init` can reach that network from this host; the file still gets the service name) for the path
+its own Docker healthcheck uses, if it has one, and `/health`, `/healthz`, `/livez`, `/readyz`,
 `/actuator/health`, `/status` and `/`. The first that answers 2xx is taken; if none does, a path that redirected to the same
 host (`/` answering 302 to `/login/`, which answers 200) is followed once and its target is taken. A 401 or 403 is never
 taken as health (Clockbot reads it as down), and a redirect to another host is not followed; the notes `init` prints name
@@ -53,7 +56,7 @@ Two keys `init` cannot answer for you:
 - `impact:` (top level, beside `services:`) is what "customers are fine" means: lines like
   `- {reading: "web.up", op: "==", value: 1}`, each with an optional `for_s`. The built-in alert CustomerCheckFailing fires
   when a line stops holding, and the agent reads the lines to tell whether customers are affected; with none, or a reading
-  it cannot take, impact is unknown, never fine. `init` writes one `<service>.up == 1` line for every service with a health URL.
+  it cannot take, impact is unknown, never fine. `init` writes one `<service>.up == 1` line for every service with a health URL, except a monitoring tool (Prometheus, Alertmanager, Grafana, Uptime Kuma): customers do not use it, so its line is written commented (delete the `#` if they do), unless the app is nothing but monitoring tools.
 - `start_s` goes inside a service's block (`web: {..., start_s: 200}`): the seconds it may take to boot (0 to 600, default
   120). After a start Clockbot sees (its own restart, a deploy, its own start) the health-probe alert for that service waits
   for the first good probe or `start_s`, and slow-response and customer-check alerts wait `start_s`. Set it above the
@@ -220,8 +223,8 @@ setfacl -m u:10001:r /srv/myapp/logs/app.log.*    # the rotated files that are a
 
 Then `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`. `compress_logs` gzips rotated files
 (`app.log.1`, never the live one) in that folder only, keeps the content, and works even when the app's container is
-stopped. The action `init` drafts is in `watch`, and stays there until you `allow` it (section 5); one you write with
-`mode: auto` runs on its own. A folder on a memory filesystem (tmpfs, including a host tmpfs you bind) is not read as a
+stopped. The `compress_logs` line `init` drafts is `mode: auto`, commented out until you allow writes to the folder; delete
+its `#` and it runs on its own. A folder on a memory filesystem (tmpfs, including a host tmpfs you bind) is not read as a
 disk and the start refuses it. Only mount what you want Clockbot to read or compress: a folder you do not mount is
 never touched.
 

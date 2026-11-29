@@ -121,7 +121,7 @@ def test_the_log_folder_lines_sit_inside_the_real_impact_and_actions_blocks_when
     j = next(n for n, ln in enumerate(lines) if ln.startswith("#  \"compress_"))
     assert lines[j - 1].startswith("  \"restart_") and lines[j].startswith("#  \"compress_notes-web\": {verb: \"compress_logs\"")
     on = write_load(tmp_path, "on", turn_on(text, [i, j]))
-    assert on.mode_table()["compress_notes-web"] == "watch"
+    assert on.mode_table()["compress_notes-web"] == "auto"
 
 
 def test_the_stateless_line_is_the_real_line_with_a_hash_before_its_first_character(tmp_path):

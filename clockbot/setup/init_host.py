@@ -2000,7 +2000,8 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
     q = D.q
     add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.")
     add("# init only read. A line starting with # is something it could not read: you decide it.")
-    add("# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).")
+    add("# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is")
+    add("# written auto but stays commented until you allow writes to its folder.")
     add("version: 1")
     add("app:")
     if d.app_guessed:
@@ -2062,8 +2063,8 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
     extra_imp = extra_impact_lines(d, for_s=for_s, has_impact=has_impact)
     if has_impact:                    # a real `impact:` list: safe disk lines are ON, others commented inside it
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
-        for s in withhealth:
-            add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
+        for line in D.up_impact_lines(withhealth):
+            add(line)
         if front is not None:
             add("  - " + D.front_impact(for_s))
         for line in disk_on:

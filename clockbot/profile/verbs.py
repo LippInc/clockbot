@@ -76,6 +76,13 @@ VERBS: dict[str, Verb] = {
     "page": Verb("page", None, ceiling=CEILING_AUTO, needs_targets=False),
 }
 
+def allow_word(verb: str | None) -> str:
+    """The mode `setup.py allow` suggests for a watch action of this verb: `auto` when the verb's own ceiling is auto
+    (it needs no word, e.g. compress_logs), else `ask`. An unknown verb gets `ask`."""
+    v = VERBS.get(verb) if isinstance(verb, str) else None
+    return "auto" if v is not None and v.ceiling == CEILING_AUTO else "ask"
+
+
 # The order a generated runbook is tried in: stop the cause before cleaning up after it.
 # `page` is not in the order: it is what happens when none of these is met.
 VERB_ORDER: tuple[str, ...] = (

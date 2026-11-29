@@ -455,7 +455,8 @@ Not watched (what the file's default lines do not see; how to add each: docs/wat
 
 EXPECTED_DOCKER_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.
 # init only read. A line starting with # is something it could not read: you decide it.
-# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).
+# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is
+# written auto but stays commented until you allow writes to its folder.
 version: 1
 app:
   name: "demo"
@@ -547,7 +548,8 @@ Not watched (what the file's default lines do not see; how to add each: docs/wat
 
 EXPECTED_HOST_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.
 # init only read. A line starting with # is something it could not read: you decide it.
-# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).
+# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is
+# written auto but stays commented until you allow writes to its folder.
 version: 1
 app:
   name: "notes"   # <- init's guess from the unit names; change it to your app's name
@@ -581,7 +583,7 @@ actions:
   "restart_nginx": {verb: "restart", targets: ["nginx"], mode: "watch", budget: "2/h"}
   # restart stops at ask until service notes-web says stateless: true (the commented line above)
   "restart_notes-web": {verb: "restart", targets: ["notes-web"], mode: "watch", budget: "2/h"}
-#  "compress_notes-web": {verb: "compress_logs", targets: ["notes-web"], folder: "/var/log/notes-web", ratio: 0.85, mode: "watch", budget: "2/h"}   # <- log folder /var/log/notes-web; it stays in watch until you allow it; to trim its rotated logs, first let the ops API write there (`sudo systemctl edit clockbot-opsapi`, add `[Service]` and `ReadWritePaths=/var/log/notes-web`, then `sudo systemctl restart clockbot-opsapi`), then delete the first character of this line (the #)
+#  "compress_notes-web": {verb: "compress_logs", targets: ["notes-web"], folder: "/var/log/notes-web", ratio: 0.85, mode: "auto", budget: "2/h"}   # <- log folder /var/log/notes-web; once you allow writes to this folder, delete the first character of this line (the #) and Clockbot compresses rotated logs on its own. To allow writes: first let the ops API write there (`sudo systemctl edit clockbot-opsapi`, add `[Service]` and `ReadWritePaths=/var/log/notes-web`, then `sudo systemctl restart clockbot-opsapi`)
 # Where a page goes. Every page is in the dashboard; the page line says where a copy goes too. The page line at the
 # end of this block appends each page to a file next to the ops API's own record. To be paged on your phone, in Slack
 # or by your own service, switch on one of the three lines below it and put its value in /etc/clockbot/ops.env (as root),

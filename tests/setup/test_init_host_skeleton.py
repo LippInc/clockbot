@@ -96,8 +96,9 @@ def test_the_skeleton_is_all_placeholders_every_action_in_watch_and_nothing_to_g
     assert {a.mode for a in prof.actions.values()} == {"watch"}
     assert all(s.platform.kind == "systemd" for s in prof.services.values())
     assert "<- " in text and "myapp" in text                       # placeholders say what to replace
-    for word in ("mode: \"ask\"", "mode: \"auto\"", "stateless: true\n", "rollback_safe"):
+    for word in ("mode: \"ask\"", "stateless: true\n", "rollback_safe"):
         assert word not in text.replace("#    stateless: true", ""), word
+    assert not T.auto_failures(text)                               # no restart line is auto; a compress line only commented
     assert not [ln for ln in text.splitlines() if "health:" in ln and not ln.lstrip().startswith("#")]
 
 
