@@ -2,18 +2,20 @@ import pytest
 
 from clockbot.agent import server
 
+from .test_incident import VIEW
+
 
 def test_server_reads_clockbot_mode(monkeypatch, tmp_path):
     monkeypatch.setenv("RUNS_DIR", str(tmp_path))
     monkeypatch.setenv("CLOCKBOT_MODE", "NOOP")
-    app = server.create_app(agent_key="k")
+    app = server.create_app(agent_key="k", view=VIEW)
     assert app.state.manager.mode == "NOOP"
 
 
 def test_server_defaults_to_rules(monkeypatch, tmp_path):
     monkeypatch.setenv("RUNS_DIR", str(tmp_path))
     monkeypatch.delenv("CLOCKBOT_MODE", raising=False)
-    assert server.create_app(agent_key="k").state.manager.mode == "RULES"
+    assert server.create_app(agent_key="k", view=VIEW).state.manager.mode == "RULES"
 
 
 def test_server_refuses_a_mode_it_does_not_have(monkeypatch, tmp_path):
@@ -21,7 +23,7 @@ def test_server_refuses_a_mode_it_does_not_have(monkeypatch, tmp_path):
     monkeypatch.setenv("RUNS_DIR", str(tmp_path))
     monkeypatch.setenv("CLOCKBOT_MODE", "LIVE")
     with pytest.raises(ValueError):
-        server.create_app(agent_key="k")
+        server.create_app(agent_key="k", view=VIEW)
 
 
 # ---- the live stream -------------------------------------------------------------------------------
@@ -76,3 +78,40 @@ async def test_the_stream_says_hello_then_tells_a_dropped_reader_to_resync(tmp_p
     assert json.loads(blocks[0].split("data: ", 1)[1])["mode"] == "RULES"
     assert blocks[-1].startswith("event: resync")
     assert sub not in m._subs  # unsubscribed when the stream ended
+
+
+# ---- part 7: the agent starts on the app view, read from the ops API -------------------------------------------
+def test_with_no_view_the_start_reads_the_ops_api_and_stops_naming_why_when_it_cannot(monkeypatch, tmp_path):
+    monkeypatch.setenv("RUNS_DIR", str(tmp_path))
+    monkeypatch.delenv("CLOCKBOT_MODE", raising=False)
+    monkeypatch.setenv("OPS_URL", "http://127.0.0.1:9")          # nothing listens there
+    monkeypatch.setattr(server, "VIEW_TRIES", 2)
+    monkeypatch.setattr(server, "VIEW_WAIT_S", 0.0)
+    with pytest.raises(RuntimeError, match=r"/v1/profile.*2 tries"):
+        server.create_app(agent_key="k")
+
+
+def test_a_view_the_agent_cannot_use_stops_the_start_at_once(monkeypatch):
+    import httpx
+
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json={"sha256": "x"})          # a view with nothing in it
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handler)))
+    with pytest.raises(RuntimeError, match="not usable"):
+        server.fetch_view("http://opsapi", "k", tries=5, wait_s=0.0)
+    assert calls == ["/v1/profile"]                                 # asked once: asking again gives the same answer
+
+
+def test_the_start_takes_the_view_the_ops_api_answers(monkeypatch):
+    import httpx
+
+    def handler(request):
+        assert request.headers["X-Agent-Key"] == "k"
+        return httpx.Response(200, json=VIEW.data)
+    real = httpx.AsyncClient
+    monkeypatch.setattr(server.httpx, "AsyncClient", lambda: real(transport=httpx.MockTransport(handler)))
+    assert server.fetch_view("http://opsapi", "k", tries=1).sha256 == VIEW.sha256
