@@ -537,7 +537,7 @@ SHIM
 else
     echo "NOTE  ip netns is not available here: the flush and drop probes were skipped (they never run in the host's own namespace)"
 fi
-if nft list table inet clockbot >/dev/null 2>&1 && nft list chain inet clockbot agent_out | grep -Eq 'skuid "?clockbot-agent"? reject'; then
+if nft list table inet clockbot >/dev/null 2>&1 && nft list chain inet clockbot agent_out | grep -Eq "skuid ($(id -u clockbot-agent)|\"?clockbot-agent\"?) reject"; then
     pass "the host's own rule (inet clockbot) was never touched by those probes and is still in force"
 else fail "the host's own rule is still in force"; fi
 TARGETS=""

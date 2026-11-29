@@ -964,3 +964,25 @@ def test_l10_both_secret_files_are_root_owned_0600():
 def test_the_new_units_are_in_the_install_and_uninstall_lists():
     assert WATCH_SERVICE in LIB.read_text(encoding="utf-8") and WATCH_TIMER in LIB.read_text(encoding="utf-8")
     assert "firewall-watch.sh" in INSTALL.read_text(encoding="utf-8")
+
+
+@posix_only
+def test_m1_the_watch_reads_the_number_nft_prints_for_the_agent_user(tmp_path):
+    """The live run showed nft lists `meta skuid 994 reject`, not the name: the watch must know the user's number."""
+    nft = tmp_path / "nft"
+    nft.write_text("#!/usr/bin/env bash\necho '\t\tmeta skuid 994 reject'\n", newline="\n")
+    sc = tmp_path / "systemctl"
+    sc.write_text("#!/usr/bin/env bash\necho \"systemctl $*\" >> \"$CB_LOG\"\nexit 0\n", newline="\n")
+    idshim = tmp_path / "id"
+    idshim.write_text('#!/usr/bin/env bash\n[ "$1 $2" = "-u clockbot-agent" ] && { echo 994; exit 0; }\nexec /usr/bin/id "$@"\n', newline="\n")
+    for f in (nft, sc, idshim):
+        f.chmod(0o755)
+    log = tmp_path / "log"
+    log.write_text("")
+    env = {**os.environ, "CB_NFT": nft.as_posix(), "CB_SYSTEMCTL": sc.as_posix(), "CB_LOG": log.as_posix(),
+           "PATH": tmp_path.as_posix() + os.pathsep + os.environ["PATH"]}
+    r = subprocess.run([BASH, WATCH.as_posix()], capture_output=True, text=True, env=env, timeout=30)
+    assert r.returncode == 0 and "restart" not in log.read_text() and "stop" not in log.read_text(), r.stderr
+    nft.write_text("#!/usr/bin/env bash\necho '\t\tmeta skuid 995 reject'\n", newline="\n")   # someone else's number: not in force
+    r = subprocess.run([BASH, WATCH.as_posix()], capture_output=True, text=True, env=env, timeout=30)
+    assert "restart clockbot-firewall.service" in log.read_text()

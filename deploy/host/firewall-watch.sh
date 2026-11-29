@@ -9,8 +9,10 @@ SYSTEMCTL="${CB_SYSTEMCTL:-/usr/bin/systemctl}"
 # nothing to watch while the firewall unit itself is not up (the agent cannot be running then: it requires that unit)
 "$SYSTEMCTL" is-active --quiet clockbot-firewall.service || exit 0
 
-in_force() {   # the table is there and still ends in the agent's reject rule
-    "$NFT" list chain inet clockbot agent_out 2>/dev/null | grep -Eq 'skuid "?clockbot-agent"? reject'
+in_force() {   # the table is there and still ends in the agent's reject rule (nft lists the user as its number)
+    local uid pat='skuid "?clockbot-agent"? reject'
+    uid="$(id -u clockbot-agent 2>/dev/null)" && pat="skuid (\"?clockbot-agent\"?|$uid) reject"
+    "$NFT" list chain inet clockbot agent_out 2>/dev/null | grep -Eq "$pat"
 }
 in_force && exit 0
 
