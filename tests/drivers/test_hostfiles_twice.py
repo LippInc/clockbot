@@ -204,7 +204,7 @@ async def test_a_new_name_that_appears_while_compressing_is_never_overwritten(tm
 async def test_a_leftover_gz_tmp_beside_an_existing_gz_still_fails_loudly(tmp_path):
     d = folder_of(tmp_path, {"app.log.1": NEW, "app.log.1.gz": gzip.compress(OLD), "app.log.1.gz.tmp": b"someone's"})
     out = await run_one(d)
-    assert "leftover" in out["failed"] and "remove it by hand" in out["failed"]
+    assert "is in the way" in out["failed"] and "another compress job may be running" in out["failed"]
     assert (d / "app.log.1.gz.tmp").read_bytes() == b"someone's" and (d / "app.log.1").read_bytes() == NEW
     assert listing(d) == ["app.log.1", "app.log.1.gz", "app.log.1.gz.tmp"]
 
