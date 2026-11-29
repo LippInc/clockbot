@@ -9,7 +9,10 @@ route answers 403 "this route answers only on Clockbot's own network". On the op
 How a request is told apart, with no pinned subnet (an owner's networks could collide with one):
 - At start the ops API resolves CLOCKBOT_OPS_TRUSTED_ALIAS, a network-scoped alias that exists only on the ops
   network (compose: `aliases: [opsapi-ops]` under `opsnet`). That gives its own address there; the kernel's
-  connected route for that address (/proc/net/route) gives the ops network's subnet.
+  connected route for that address (/proc/net/route) gives the ops network's subnet. Every address the name gives
+  must be one this container can bind to: Docker's DNS answers a name with whichever container holds it on the
+  network asked, so an app container named or aliased like the setting would otherwise take the trust (the agent and
+  the dashboard would then get 403 while /health stays green). Any other address stops the start, naming the clash.
 - A request is from the ops network when the address it was accepted on (ASGI `scope["server"]`) is that address
   AND the peer (`scope["client"]`) is inside that subnet. The second half matters: Linux accepts a packet for any
   of its own addresses on any interface, so an app container that routes the ops-network address through the ops
@@ -83,12 +86,27 @@ def _resolve_v4(name: str) -> list[ipaddress.IPv4Address]:
     return sorted({ipaddress.IPv4Address(i[4][0]) for i in infos})
 
 
+def _is_local(ip) -> bool:
+    """True when this container holds `ip`: a bind to it works (a UDP socket on port 0, closed at once; needs no
+    capability). An address that sits in a connected subnet but belongs to another container fails the bind."""
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        s.bind((str(ip), 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
 def trusted_networks(aliases: Iterable[str], resolve: Callable[[str], list] | None = None,
                      routes: Callable[[], str] | None = None, tries: int = 5,
-                     sleep: Callable[[float], None] | None = None) -> list[Net]:
+                     sleep: Callable[[float], None] | None = None,
+                     local: Callable[[object], bool] | None = None) -> list[Net]:
     """Each alias's addresses with the connected subnet each sits in. SystemExit naming the setting when an alias
-    does not resolve or an address has no connected route."""
+    does not resolve, an address has no connected route, or an address is not this container's own."""
     resolve, routes, sleep = resolve or _resolve_v4, routes or _read_routes, sleep or time.sleep
+    local = local or _is_local
     out: list[Net] = []
     for alias in aliases:
         ips: list = []
@@ -112,6 +130,10 @@ def trusted_networks(aliases: Iterable[str], resolve: Callable[[str], list] | No
             if not hits:
                 raise SystemExit(f"{ENV}={alias}: {ip} is not an address of this container (no connected route); "
                                  f"the alias must name the ops API itself on Clockbot's own network")
+            if not local(ip):
+                raise SystemExit(f"{ENV}={alias}: {ip} belongs to another container, not the ops API (a bind to it "
+                                 f"fails). Something on that network also holds the name {alias}: rename it, or set "
+                                 f"{ENV} to a name only the ops API holds on Clockbot's own network")
             out.append((ip, hits[0]))
     return out
 

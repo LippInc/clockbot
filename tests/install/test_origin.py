@@ -45,6 +45,7 @@ def guarded(tmp_path, monkeypatch, alias="opsapi-ops"):
     monkeypatch.setenv(origin.ENV, alias)
     monkeypatch.setattr(origin, "_resolve_v4", resolve_ok)
     monkeypatch.setattr(origin, "_read_routes", lambda: ROUTES)
+    monkeypatch.setattr(origin, "_is_local", lambda ip: True, raising=False)   # OPS_IP is this container's here
     s = config.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", agent_key="agent-test-key",
                         approval_token="approve-test-token", harness_key="h", webhook_token=HOOK_TOKEN, project="p")
     return create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503))))
@@ -130,7 +131,7 @@ def test_a_name_that_does_not_resolve_stops_the_start_naming_the_setting(tmp_pat
 
 def test_connected_networks_reads_proc_net_route():
     assert [str(n) for n in origin.connected_networks(ROUTES)] == ["172.30.4.0/24", "172.21.0.0/16"]
-    got = origin.trusted_networks(["opsapi-ops"], resolve=resolve_ok, routes=lambda: ROUTES)
+    got = origin.trusted_networks(["opsapi-ops"], resolve=resolve_ok, routes=lambda: ROUTES, local=lambda ip: True)
     assert [(str(i), str(n)) for i, n in got] == [(OPS_IP, OPS_NET)]
 
 
@@ -155,3 +156,38 @@ async def test_a_websocket_from_the_app_network_is_closed():
     sent.clear()
     await g({"type": "http", "path": "/v1/state", "server": None, "client": None}, None, send)
     assert sent[0]["status"] == 403 and json.loads(sent[1]["body"])["detail"].startswith("this route answers only")
+
+
+# LOW-A (I-docker re-review): Docker's DNS answers the alias with whichever container holds that name on the network
+# asked, so an app-side container named or aliased opsapi-ops would take the trust. That fails closed, but the agent and
+# the dashboard get 403 on every keyed route while /health stays green. Only an address this container can bind to is
+# its own; anything else stops the start, naming the clash.
+NET_TEST1 = "eth2\t000200C0\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"   # 192.0.2.0/24 (TEST-NET-1)
+
+
+def test_a_name_held_by_another_container_stops_the_start_naming_the_clash():
+    # 192.0.2.77 sits in a connected route here, but TEST-NET-1 is never this host's address: the real bind check says no
+    with pytest.raises(SystemExit) as e:
+        origin.trusted_networks(["opsapi-ops"], resolve=lambda n: [origin.ipaddress.IPv4Address("192.0.2.77")],
+                                routes=lambda: ROUTES + NET_TEST1, sleep=lambda s: None)
+    msg = str(e.value)
+    assert "CLOCKBOT_OPS_TRUSTED_ALIAS=opsapi-ops" in msg and "192.0.2.77" in msg and "another container" in msg
+
+
+def test_one_foreign_address_among_the_answers_also_stops_the_start():
+    both = [origin.ipaddress.IPv4Address(OPS_IP), origin.ipaddress.IPv4Address(APP_PEER)]
+    with pytest.raises(SystemExit) as e:
+        origin.trusted_networks(["opsapi-ops"], resolve=lambda n: both, routes=lambda: ROUTES, sleep=lambda s: None,
+                                local=lambda ip: str(ip) == OPS_IP)
+    assert APP_PEER in str(e.value) and "another container" in str(e.value)
+
+
+def test_an_address_this_container_holds_is_kept():
+    out = origin.trusted_networks(["opsapi-ops"], resolve=resolve_ok, routes=lambda: ROUTES, sleep=lambda s: None,
+                                  local=lambda ip: str(ip) == OPS_IP)
+    assert out == [(origin.ipaddress.IPv4Address(OPS_IP), origin.ipaddress.IPv4Network(OPS_NET))]
+
+
+def test_is_local_is_true_only_for_an_address_this_host_holds():
+    assert origin._is_local(origin.ipaddress.IPv4Address("127.0.0.1"))
+    assert not origin._is_local(origin.ipaddress.IPv4Address("192.0.2.77"))
