@@ -399,12 +399,13 @@ async def collect(ops: OpsClient, alert: dict, view: AppView | None, now: float,
             b.add(name, name, TRUSTED, OK, got, render(name, got))
 
     alertname = alert.get("alertname", "?")
-    if view is not None:
-        entries, text = runbook_text(view, alertname, service)
-        if entries:
-            b.add("runbook", alertname, TRUSTED, OK, [list(e) for e in entries],
-                  f"runbook {alertname}" + (f" on {service}" if service else "") + f": {text}")
-            return b
+    if view is None:
+        return b  # no view, no runbook read: the bundle claims nothing about one
+    entries, text = runbook_text(view, alertname, service)
+    if entries:
+        b.add("runbook", alertname, TRUSTED, OK, [list(e) for e in entries],
+              f"runbook {alertname}" + (f" on {service}" if service else "") + f": {text}")
+        return b
     where = f" on {service}" if service else " (it names no service)"
     b.add("runbook", alertname, TRUSTED, EMPTY, None, f"no action is bound to {alertname}{where}")
     return b

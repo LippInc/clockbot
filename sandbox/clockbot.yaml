@@ -118,7 +118,7 @@ readings:
   shop.memory_growth_bytes_per_s:
     promql: 'max(deriv(shop_memory_rss_bytes[2m]) * on(color) group_left() (platform_active_color == 1))'        # telemetry.py:51
 
-impact:                                        # clockbot/agent/rules.py:26-27 (SLO); the agent's "customers are fine" (part 7)
+impact:                                        # the agent's "customers are fine": every line must hold (rules.read_impact, verifier); was the SLO pair
   - {reading: client.success_ratio, op: ">=", value: 0.99}
   - {reading: client.checkout_p95_s, op: "<", value: 1.0}
 

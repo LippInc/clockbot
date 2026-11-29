@@ -140,11 +140,17 @@ class Limits:
 
 
 def _ts(iso: Any) -> float | None:
+    """An alert time as unix seconds: RFC 3339 text, or unix seconds already (a number). Anything else, a
+    non-finite number or a time before 1970 reads None."""
+    if isinstance(iso, bool):
+        return None
+    if isinstance(iso, (int, float)):
+        return float(iso) if 0 < iso < float("inf") else None
     if not iso or not isinstance(iso, str):
         return None
     try:
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -209,13 +215,73 @@ class Incident:
     values: dict = field(default_factory=dict)      # TRUSTED readings of the first bundle (the report's cause reads them)
     verify_open: bool = False        # VERIFYING and the verify result is not in yet: a new alert may still join
     verify_joined: list[dict] = field(default_factory=list)  # the alerts that joined while the fix was verified
+    mode: str | None = None          # the mode it ran in (a planted mode's rows are the harness's, not the product's)
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
 
     def summary(self) -> dict:
-        return {"id": self.id, "phase": self.phase, "step": self.step, "outcome": self.outcome,
-                "alerts": [{"alertname": a.get("alertname"), "status": a.get("status")} for a in self.alerts]}
+        """The incident's row in `/v1/incidents`: how it ended, its mode, and each alert with its service and its
+        status now (a resolved notice that comes after the close still reaches it: Manager.on_alerts)."""
+        return {"id": self.id, "phase": self.phase, "step": self.step, "outcome": self.outcome, "mode": self.mode,
+                "alerts": [_row_alert(a) for a in self.alerts]}
+
+
+ROW_FILE = "row.json"   # an incident's row, written at its close and again when one of its alerts resolves after it
+ROWS_LISTED = 100       # the newest incidents `/v1/incidents` lists
+RESET_OUTCOME = "RESET"  # a row's outcome when the test harness reset the incident (its log ends in the reset marker)
+
+
+def _row_alert(a: dict) -> dict:
+    return {"alertname": a.get("alertname"), "status": a.get("status"), "service": alert_service(a),
+            "fingerprint": a.get("fingerprint")}
+
+
+def _row_from_log(folder: Path) -> dict:
+    """The row of an incident this process does not hold (it ran before a restart and its row file is missing),
+    read from its audit log: the alerts it opened with or that joined it, each with the last status the log saw,
+    its mode and its last outcome. A log that cannot be read gives the bare closed row."""
+    row: dict = {"id": folder.name, "phase": CLOSED, "step": "closed", "outcome": None, "mode": None, "alerts": []}
+    try:
+        events = read_events(folder / "audit.jsonl")
+    except (OSError, ValueError):
+        return row
+    alerts: dict[str, dict] = {}
+    for e in events:
+        t, d = e.get("type"), e.get("data") or {}
+        if t == "incident_opened":
+            row["mode"] = d.get("mode")
+        if t in ("incident_opened", "alert_attached"):
+            for a in d.get("alerts") or []:
+                if isinstance(a, dict) and a.get("fingerprint"):
+                    alerts.setdefault(str(a["fingerprint"]), _row_alert(a))
+        elif t in ("resolved_alert", "alert_refired") and str(d.get("fingerprint")) in alerts:
+            alerts[str(d["fingerprint"])]["status"] = "resolved" if t == "resolved_alert" else "firing"
+        elif t == "outcome":
+            row["outcome"] = d.get("outcome")
+        elif t == "reset":
+            row["outcome"] = RESET_OUTCOME
+    row["alerts"] = list(alerts.values())
+    return row
+
+
+def _read_row(folder: Path) -> dict | None:
+    try:
+        row = json.loads((folder / ROW_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return row if isinstance(row, dict) and row.get("id") == folder.name else None
+
+
+def _write_row(folder: Path, row: dict) -> None:
+    """Atomic: a reader sees the old row or the new one, never half of one. A disk that refuses keeps the row in
+    memory only (the next close or resolve writes it again)."""
+    tmp = folder / (ROW_FILE + ".tmp")
+    try:
+        tmp.write_text(json.dumps(row, sort_keys=True), encoding="utf-8")
+        tmp.replace(folder / ROW_FILE)
+    except OSError:
+        pass
 
 
 def _from_intake(inc: Incident) -> bool:
@@ -244,6 +310,7 @@ class Manager:
         self.mode = mode
         self.model = model
         self.incidents: dict[str, Incident] = {}
+        self._rows: dict[str, dict] = {}  # the rows of incidents this process does not hold (ran before a restart)
         self.model_down_page: tuple[str, float] | None = None  # (incident, when) of the last such fyi page
         self.generation = 0          # bumped by reset: a kill that started before a reset stops writing
         self._killing: set[str] = set()
@@ -291,10 +358,15 @@ class Manager:
                 continue
             if a.get("status") == "resolved":
                 for inc in self.incidents.values():
-                    if inc.phase == CLOSED:  # its log is not written again; the repeat-page backstop reads this
+                    if inc.phase == CLOSED:
+                        # Its log is not written again. The repeat-page backstop reads this, and so does its row: a
+                        # hand-over stays open on the dashboard until its alert resolves, even long after the close.
+                        hit = False
                         for mine in inc.alerts:
-                            if mine.get("fingerprint") == a["fingerprint"]:
-                                mine["status"] = "resolved"
+                            if mine.get("fingerprint") == a["fingerprint"] and mine.get("status") != "resolved":
+                                mine["status"], hit = "resolved", True
+                        if hit:
+                            self._save_row(inc)
                         continue
                     if a["fingerprint"] in inc.fingerprints():
                         for mine in inc.alerts:
@@ -302,6 +374,7 @@ class Manager:
                                 mine["status"] = "resolved"
                         inc.audit.append("resolved_alert", alertname=a["alertname"], fingerprint=a["fingerprint"])
                         touched.append(inc.id)
+                self._resolve_stored(str(a["fingerprint"]))
                 continue
             known = next((i for i in self.incidents.values()
                           if i.phase != CLOSED and a["fingerprint"] in i.fingerprints()), None)
@@ -330,6 +403,42 @@ class Manager:
             touched.append(inc.id)
         return touched
 
+    # ---- the incident rows (/v1/incidents) ---------------------------------------------------------------
+    def _folders(self) -> list[Path]:
+        if not self.runs_dir.exists():
+            return []
+        return sorted(self.runs_dir.glob("inc-*"), reverse=True)[:ROWS_LISTED]
+
+    def _stored_row(self, folder: Path) -> dict:
+        row = self._rows.get(folder.name)
+        if row is None:
+            row = self._rows[folder.name] = _read_row(folder) or _row_from_log(folder)
+        return row
+
+    def rows(self) -> list[dict]:
+        """The newest incidents first, each as its row (Incident.summary): an incident this process holds as it is
+        now, one that ran before a restart from its row file (or its log)."""
+        return [self.incidents[f.name].summary() if f.name in self.incidents else self._stored_row(f)
+                for f in self._folders()]
+
+    def _save_row(self, inc: Incident, **over: Any) -> None:
+        row = {**inc.summary(), **over}
+        self._rows[inc.id] = row
+        _write_row(inc.folder, row)
+
+    def _resolve_stored(self, fingerprint: str) -> None:
+        """A resolved notice for an alert of an incident that ran before a restart: its row reads resolved too."""
+        for folder in self._folders():
+            if folder.name in self.incidents:
+                continue
+            row = self._stored_row(folder)
+            hit = False
+            for a in row.get("alerts") or []:
+                if isinstance(a, dict) and a.get("fingerprint") == fingerprint and a.get("status") != "resolved":
+                    a["status"], hit = "resolved", True
+            if hit:
+                _write_row(folder, row)
+
     def _open(self, alerts: list[dict]) -> Incident:
         now = self.clock()
         iid = f"inc-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(now))}-{pysecrets.token_hex(2)}"
@@ -337,7 +446,7 @@ class Manager:
         audit = IncidentLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
         for fn in self.listeners:
             audit.listeners.append(lambda ev, fn=fn, iid=iid: fn(iid, ev))
-        inc = Incident(iid, folder, audit, alerts, opened_at=now)
+        inc = Incident(iid, folder, audit, alerts, opened_at=now, mode=self.mode)
         self.incidents[iid] = inc
         onsets = [t for t in (_ts(a.get("starts_at")) for a in alerts) if t]
         audit.append("incident_opened", alerts=[_alert_view(a) for a in alerts], mode=self.mode,
@@ -386,7 +495,16 @@ class Manager:
         inc.step = "view"
         try:
             self.view = await self.view.current(self.ops)  # a reload since the last incident: start on the new file
-        except (SourceDown, ViewError) as exc:
+        except ViewError as exc:
+            # The ops API holds a reloaded file this agent cannot use: acting on the old picture is acting on a view
+            # it knows is stale, so it stops before reading or running anything and a person takes it.
+            inc.view = self.view
+            inc.audit.append("error", where="view", error=f"the reloaded app view cannot be used: {exc}"[:300])
+            sha = await self.view.reloaded(self.ops) or "unknown"
+            inc.audit.append("profile_reloaded", was=self.view.sha256, now=sha, step=inc.step, usable=False)
+            return ("finish", rep.HANDOVER, RELOAD_REASON.format(new=sha[:12], old=self.view.sha256[:12])
+                    + f"; this agent cannot use the reloaded file ({str(exc)[:200]})")
+        except SourceDown as exc:  # the view cannot be read again now: go on with the one it has
             inc.audit.append("error", where="view", error=f"the app view could not be read again: {exc}"[:300])
         inc.view = self.view
         inc.step = "collect"
@@ -496,10 +614,9 @@ class Manager:
         """The rules table decides, a fix runs, decide again (RULES mode; also LIVE's fallback when the
         model is unavailable, from wherever LIVE got to)."""
         while True:
-            if fixes:
-                gone = await self._reloaded(inc)
-                if gone is not None:
-                    return gone
+            gone = await self._reloaded(inc)  # before every decide, the first fix included (a reload while collecting)
+            if gone is not None:
+                return gone
             inc.step = "decide"
             seen = len(inc.alerts)
             d = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys, acted=bool(fixes))
@@ -707,6 +824,10 @@ class Manager:
                         raise
                     prop, unanswered = run.held, f"the model did not answer it ({exc})"  # the fix goes on as it was
                 if table is None:
+                    if not fixes:  # before the first fix too (a reload while collecting or while the model thought)
+                        gone = await self._reloaded(inc)
+                        if gone is not None:
+                            return gone
                     inc.step = "rules table"
                     table = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys,
                                                acted=bool(fixes))
@@ -1136,7 +1257,12 @@ class Manager:
         v = await verifier.verify(self.ops, inc.view, fixed, list(inc.acted), self.clock, self.sleep,
                                   self.limits.verify_poll_s, self.limits.verify_max_s, self.limits.hold_s)
         inc.audit.append("verify_result", **v.as_dict())
+        # A reload while it verified: the recovery lines it held were the old file's, so no RESOLVED on them (L4).
+        gone = await self._reloaded(inc) if v.status == verifier.RECOVERED else None
         inc.verify_open = False  # from here no alert joins: what joined is settled below, in one synchronous step
+        if gone is not None:
+            await self._finish(inc, gone[1], gone[2])
+            return
         if v.status == verifier.RECOVERED:
             self._pass_on_joined(inc)
         if v.status != verifier.RECOVERED:
@@ -1331,6 +1457,7 @@ class Manager:
         if close:
             inc.phase, inc.step = CLOSED, "closed"
             inc.closed_at = self.clock()
+        self._save_row(inc)
         return report
 
     def _build(self, inc: Incident, outcome: str, reason: str) -> Any:
@@ -1342,8 +1469,15 @@ class Manager:
         try:
             view = inc.view or self.view
             if "view" in inspect.signature(rep.build).parameters:  # lane C's report takes the view as a keyword
-                return rep.build(inc.id, read_events(inc.audit.path), view=view)
-            return rep.build(inc.id, read_events(inc.audit.path))
+                report = rep.build(inc.id, read_events(inc.audit.path), view=view)
+            else:
+                report = rep.build(inc.id, read_events(inc.audit.path))
+            # Rendered here, inside the guard: a report that builds but cannot be written or paged is a plain report
+            # too, so the close still writes one and pages (never a silent close).
+            report.markdown()
+            report.as_dict()
+            report.page_lines()
+            return report
         except Exception as exc:
             inc.audit.append("error", where="report", error=f"{type(exc).__name__}: {exc}"[:300])
             return PlainReport(inc, outcome, reason, f"{type(exc).__name__}: {exc}"[:200])
@@ -1416,6 +1550,7 @@ class Manager:
                 inc.audit.append("reset", epoch=epoch, step=inc.step)
                 inc.audit.sealed = True
                 inc.phase = CLOSED
+                self._save_row(inc, outcome=RESET_OUTCOME)
         tasks = [i.task for i in self.incidents.values() if i.task and not i.task.done()]
         if tasks:
             await asyncio.wait(tasks, timeout=5.0)
@@ -1445,7 +1580,9 @@ class Manager:
                 audit = AuditLog(path, clock=self.clock, secrets=self.secrets)
             except ValueError:
                 continue
-            inc = Incident(folder.name, folder, audit, phase=HOLDING_PHASE)
+            logged = _row_from_log(folder)  # its row keeps the alerts it ran on: a hand-over waits for them
+            inc = Incident(folder.name, folder, audit, [dict(a) for a in logged["alerts"]], phase=HOLDING_PHASE,
+                           mode=logged["mode"])
             if last_outcome and last_outcome["data"].get("outcome") == rep.WAITING:
                 asked = [e for e in events if e["type"] == "approval_requested" and e["data"].get("approval_id")]
                 if asked:  # nobody may approve an op this restart will never run
@@ -1503,6 +1640,16 @@ def _key_pattern(view: AppView) -> re.Pattern | None:
     return re.compile(r"(?<![A-Za-z0-9_:-])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-z0-9_:-])", re.I)
 
 
+def _key_target(view: AppView, key: str) -> str | None:
+    """The target an offered key acts on: the part after ':' (an action with 2 or more targets), else the action's
+    one target."""
+    aid, _, target = key.partition(":")
+    if target:
+        return target
+    targets = view.actions[aid]["targets"]
+    return targets[0] if len(targets) == 1 else None
+
+
 def ops_asked(text: str, view: AppView, service: str | None = None) -> list[str]:
     """The fix keys of the app that one log line names, in the order it names them: a key as written, and
     "switch ... back" or "roll ... back" for the app's rollback (the one that targets `service` when there is one)."""
@@ -1511,7 +1658,7 @@ def ops_asked(text: str, view: AppView, service: str | None = None) -> list[str]
     by_lower = {k.lower(): k for k in keys}
     found: dict[str, int] = {}
     rollbacks = [k for k in keys if view.actions[k.split(":", 1)[0]].get("verb") == "rollback"]
-    mine = [k for k in rollbacks if service in (view.actions[k.split(":", 1)[0]]["targets"])] or rollbacks
+    mine = [k for k in rollbacks if _key_target(view, k) == service] or rollbacks
     for m in _ROLL_BACK.finditer(plain):
         for k in mine[:1]:
             found.setdefault(k, m.start())
