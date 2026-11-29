@@ -38,7 +38,8 @@ from . import prompt
 from .audit import AuditLog
 from .basis import OPS_API, BasisGap, basis_gap as _basis_gap, norm
 from .appview import alert_service
-from .collector import EMPTY, FAILED, LOG_KEEP, LOG_TAIL, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, parse_log_line
+from .collector import (EMPTY, FAILED, LOG_KEEP, LOG_TAIL, MEMBER_NOTE, OK, TRUSTED, UNTRUSTED, Bundle, Evidence,
+                        parse_log_line)
 from .model import HAIKU, SONNET, IncidentModel, Reply
 from .opsclient import OpsClient, SourceDown
 from .rules import GATE_CHECKS
@@ -524,11 +525,20 @@ class LiveRun:
             return
         n = _number(value)
         if trust == TRUSTED and n is not None:
-            text = f"{name} {num_text(n)}"
-            self.bundle.add(source, name, TRUSTED, OK, {"lines": [{"text": text, "kinds": [kind], "reading": name}]}, text)
+            lines = [{"text": f"{name} {num_text(n)}", "kinds": [kind], "reading": name}] + self._member_notes(name)
+            self.bundle.add(source, name, TRUSTED, OK, {"lines": lines}, "\n".join(ln["text"] for ln in lines))
             return
         body = "\n".join(str(x) for x in value) if isinstance(value, list) else str(value if value is not None else "")
         self.bundle.add(source, name, UNTRUSTED, OK if body.strip() else EMPTY, {"reading": name}, body)
+
+    def _member_notes(self, name: str) -> list[dict]:
+        """The collector's note for a reading of a member that its service does not serve through now (as last
+        read: `Bundle.resolved`, which the fresh evidence after a fix updates): no customer traffic reaches it, so a
+        fine value there is no evidence of health. None when which member serves is not known."""
+        svc = self.view.reading_service(name)
+        resolved = getattr(self.bundle, "resolved", None) or {}
+        return [{"text": MEMBER_NOTE.format(member=svc, service=p), "kinds": [], "reading": None}
+                for p in self.view.parents(svc) if p in resolved and resolved[p] != svc]
 
     async def _read_logs(self, svc: str) -> None:
         b = self.bundle

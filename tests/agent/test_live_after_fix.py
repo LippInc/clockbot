@@ -13,15 +13,16 @@ DECLINE = "Traffic is on blue now; payments' failing probe is not causing custom
 
 
 def two_faults(ops, degraded_met=True):
-    """switch_back is met first; once it ran, degraded mode on is the table's next met fix (payments is slow)."""
+    """switch_back is met first; once it ran, degraded mode on is the table's next met fix (payments is slow): its
+    when lines hold (degraded mode off, payments' 1 s probe failing) and the ops API's check says met."""
     s1(ops)
     ops.probes["payments"] = False
+    ops.set(**{"shop.flag_degraded_mode_on": 0, "payments.probe_1s": 0 if degraded_met else 1})
     state = "met" if degraded_met else "not_met"
-    ops.check_rules["set_flag:degraded_mode=on"] = [
+    ops.check_rules["flag_degraded_on"] = [
         chk("flag_differs", "met", "degraded_mode is off", "platform"),
         chk("dependency_failing", state, f"payments probe failed {3 if degraded_met else 0} of 3", "probe")]
-    ops.check_rules["set_flag:degraded_mode=off"] = [chk("dependency_healthy_window", "met", "payments up",
-                                                         "prometheus+probe")]
+    ops.check_rules["flag_degraded_off"] = [chk("dependency_healthy_window", "met", "payments up", "prometheus+probe")]
     return [alert("ShopErrorRateHigh"), alert("ShopLatencyHigh", fp="fp2")]
 
 
@@ -38,17 +39,17 @@ async def run(tmp_path, brain, checker, degraded_met=True, answer=None):
 async def test_a_declined_met_table_fix_after_a_first_fix_escalates_and_runs_when_the_model_agrees(tmp_path):
     brain = [s1_turn(),
              message(propose("NO_ACTION", reason=DECLINE)),
-             message(propose("ACT", "set_flag:degraded_mode=on", "Payments is slow; queue the checkouts.")),
-             message(propose("ACT", "set_flag:degraded_mode=on", "Payments is slow; queue the checkouts.")),  # sent back
+             message(propose("ACT", "flag_degraded_on", "Payments is slow; queue the checkouts.")),
+             message(propose("ACT", "flag_degraded_on", "Payments is slow; queue the checkouts.")),  # sent back
              message(propose("NO_ACTION", reason="Both fixes are in."))]
     script, ops, iid, evs = await run(tmp_path, brain, [verdict("yes"), verdict("yes")])
     assert not script.overrun and script.brain == []
-    assert ops.ran() == ["switch_back", "set_flag:degraded_mode=on"]
+    assert ops.ran() == ["switch_back", "flag_degraded_on"]
     [esc] = of_type(evs, "escalation")
     assert any(TABLE_SIGNAL in s for s in esc["signals"])
     props = of_type(evs, "proposal")
-    assert [p["rules_answer"] for p in props[:3]] == ["switch_back", "set_flag:degraded_mode=on",
-                                                     "set_flag:degraded_mode=on"]
+    assert [p["rules_answer"] for p in props[:3]] == ["switch_back", "flag_degraded_on",
+                                                     "flag_degraded_on"]
     assert props[1]["agrees_with_rules"] is False and props[2]["agrees_with_rules"] is True
     assert ops.approvals == {}  # agreement acts: nothing to ask
     assert rep.RESOLVED not in outcomes(evs)  # degraded mode is on: the incident holds, it is not closed resolved
@@ -63,7 +64,7 @@ async def test_a_model_that_still_declines_after_the_escalation_gets_the_existin
     assert ops.ran() == ["switch_back"]  # nothing more runs unasked
     assert len(of_type(evs, "escalation")) == 1
     [a] = ops.approvals.values()
-    assert (a["op"], a["params"]) == ("set_flag", {"name": "degraded_mode", "value": "on"})
+    assert (a["op"], a["params"]) == ("flag_degraded_on", {})
     [req] = of_type(evs, "approval_requested")
     named = json.dumps(req["readings"])
     assert "rules table" in named and "Still nothing more to do." in named
@@ -75,7 +76,7 @@ async def test_an_approved_question_after_a_first_fix_runs_the_table_fix_with_th
              message(propose("NO_ACTION", reason=DECLINE)),
              message(propose("HANDOVER", reason="I would rather a human decided."))]
     script, ops, iid, evs = await run(tmp_path, brain, [verdict("yes")], answer="approved")
-    assert ops.ran() == ["switch_back", "set_flag:degraded_mode=on"]
+    assert ops.ran() == ["switch_back", "flag_degraded_on"]
     [aid] = ops.approvals
     assert ops.run_approvals == [None, aid]
 
@@ -89,7 +90,7 @@ async def test_the_one_escalation_is_not_spent_twice_when_it_was_used_before_the
     assert ops.ran() == ["switch_back"]
     assert len(of_type(evs, "escalation")) == 1
     [a] = ops.approvals.values()
-    assert a["params"] == {"name": "degraded_mode", "value": "on"}
+    assert (a["op"], a["params"]) == ("flag_degraded_on", {})
 
 
 async def test_no_met_table_fix_after_the_first_fix_verifies_as_before(tmp_path):
