@@ -261,8 +261,11 @@ class ViewOps:
             checks = [chk("runbook_allows", "met", "listed", "setup file")] + list(rule() if callable(rule) else rule)
         mode = self.view["actions"][op]["mode"]
         met = bool(checks) and all(c["state"] == "met" for c in checks) and not self.lockdown and mode != "watch"
-        return OpResult(200, {"op": op, "params": params, "would_run": met, "lockdown": self.lockdown,
-                              "checks": checks, "plan": {}, "mode": mode})
+        body = {"op": op, "params": params, "would_run": met, "lockdown": self.lockdown,
+                "checks": checks, "plan": {}, "mode": mode}
+        if mode == "ask":
+            body["needs_approval"] = True   # the real ops API sets this for an ask action (app.py)
+        return OpResult(200, body)
 
     async def run_op(self, op, params, incident_id, idempotency_key, reason, approval_id=None, wait_s=45.0):
         key = self.key(op, params)
@@ -278,8 +281,9 @@ class ViewOps:
             return OpResult(409, {"status": "refused", "reason": "precondition_not_met", "detail": "refused"})
         return OpResult(200, {"job_id": "job-1", "op": op, "params": params, "status": status, "steps": []})
 
-    async def page(self, incident_id, kind, title, lines, idempotency_key):
-        self.pages.append({"incident_id": incident_id, "kind": kind, "title": title, "lines": lines})
+    async def page(self, incident_id, kind, title, lines, idempotency_key, source=None):
+        self.pages.append({"incident_id": incident_id, "kind": kind, "title": title, "lines": lines,
+                           "source": source})
         return OpResult(200, {"status": "sent"})
 
     async def anchor(self, incident_id, seq, digest):

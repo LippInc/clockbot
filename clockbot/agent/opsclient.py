@@ -22,6 +22,9 @@ class SourceDown(Exception):
         self.source, self.detail = source, detail
 
 
+OP_WAIT_S = 45.0   # how long one op call waits for its job to end; a job still running then comes back as `running`
+
+
 @dataclass
 class OpResult:
     status_code: int
@@ -149,7 +152,7 @@ class OpsClient:
         return await self.post(f"/v1/check/{op}", {"params": params}, timeout=30.0)
 
     async def run_op(self, op: str, params: dict, incident_id: str, idempotency_key: str, reason: str,
-                     approval_id: str | None = None, wait_s: float = 45.0) -> OpResult:
+                     approval_id: str | None = None, wait_s: float = OP_WAIT_S) -> OpResult:
         body = {"params": params, "incident_id": incident_id, "idempotency_key": idempotency_key,
                 "reason": reason[:300], "wait_s": wait_s}
         if approval_id:
@@ -165,10 +168,13 @@ class OpsClient:
     async def job(self, job_id: str) -> dict:
         return await self.get(f"/v1/jobs/{job_id}", "jobs")
 
-    async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str) -> OpResult:
-        return await self.post("/v1/page", {"incident_id": incident_id, "kind": kind, "title": title[:200],
-                                            "lines": [ln[:500] for ln in lines[:80]],
-                                            "idempotency_key": idempotency_key})
+    async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str,
+                   source: str | None = None) -> OpResult:
+        body = {"incident_id": incident_id, "kind": kind, "title": title[:200],
+                "lines": [ln[:500] for ln in lines[:80]], "idempotency_key": idempotency_key}
+        if source is not None:
+            body["source"] = source
+        return await self.post("/v1/page", body)
 
     async def request_approval(self, incident_id: str, op: str, params: dict, question: str, pick: str,
                                readings: list[dict]) -> OpResult:

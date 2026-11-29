@@ -116,6 +116,51 @@ Alerts come from Clockbot's own checks (on by default: a service that stops answ
 
 Pages: every page is in the dashboard; the file's `page:` line sends a copy to ntfy (`{kind: ntfy, url_env: NTFY_URL}`, the topic URL in `NTFY_URL`), Slack (`{kind: slack, url_env: SLACK_WEBHOOK_URL}`, an incoming webhook URL), your own service (`{kind: webhook, url_env: PAGE_WEBHOOK_URL, secret_env: PAGE_WEBHOOK_SECRET}`, signed JSON) or a file (`init` writes a file page and these lines above it). The URL and secret go where the ops API alone reads them (`deploy/docker/ops.env`, or `/etc/clockbot/ops.env` on a host), and a page leaves only through the ops API's own egress proxy, whose host list is rendered from your file; the agent cannot reach it. `python -m clockbot.pages.testpage`, run where the ops API runs, sends one test page and prints what the sink did (the exact command for each install is in its [Pages](deploy/docker/README.md#pages) section). A send that fails stays in the dashboard, and its card says "Not delivered via <sink>" with the reason. A page's title and lines are masked before they are stored or sent: anything shaped like a key, a token or a `password=` value, and the ops API's own secrets by value. So the dashboard card and the sent copy are the same masked text (a sink may cut a long page shorter and says so; every line is first cut to 1,000 characters). What it does not cover is listed in [SAFETY.md](SAFETY.md).
 
+### First incident, two ways
+
+**A test alert.** `python tools/setup.py check --test-alert web` (Docker install: `docker compose -f deploy/docker/compose.yml run --rm oncall check --test-alert web`) sends one marked test alert for that service through Clockbot's own alert path. The agent opens an incident, reads your app and decides once with the rules table; it never runs a fix and never calls the model. It writes a real report (`runs/<incident>/report.md`; Docker install: `deploy/docker/runs/`; host install: `/var/lib/clockbot-agent/runs/`) and sends one page. On a healthy app the headline reads `TEST: ClockbotTestAlert on web`, `NO_ACTION`.
+
+**A real alert from a `generic` source.** Add this to your setup file (if it already has an `alerts:` section, add only the `mycheck` source to it; `web` is a service id of your file and the token is the install's own `ALERT_WEBHOOK_TOKEN`), then recreate the ops API (Docker: `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`; host: `sudo bash deploy/host/install.sh clockbot.yaml`):
+
+```yaml
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - id: mycheck
+      kind: generic
+      secret_env: ALERT_WEBHOOK_TOKEN
+      auth: bearer
+      fields: {name: name, status: status, service: service, fingerprint: id}
+      firing_values: ["down"]
+      resolved_values: ["up"]
+```
+
+Send this body to `/v1/alerts/in/mycheck`:
+
+```json
+{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}
+```
+
+On the host the command is:
+
+```bash
+curl -s -X POST http://127.0.0.1:470/v1/alerts/in/mycheck -H "Authorization: Bearer $(sudo grep '^ALERT_WEBHOOK_TOKEN=' /etc/clockbot/ops.env | cut -d= -f2)" -H 'Content-Type: application/json' -d '{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}'
+```
+
+In the Docker install the ops API is not published on the host, so the command runs on your app's network (it needs `curlimages/curl` pulled once):
+
+```bash
+docker run --rm --network "$(grep '^APP_NETWORK=' deploy/docker/.env | cut -d= -f2)" curlimages/curl:8.10.1 -s -X POST http://opsapi:7000/v1/alerts/in/mycheck -H "Authorization: Bearer $(grep '^ALERT_WEBHOOK_TOKEN=' deploy/docker/.env | cut -d= -f2)" -H 'Content-Type: application/json' -d '{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}'
+```
+
+It answers `{"received": 1, "changed": 1}`. Send the body again with `"status": "up"` and the alert resolves.
+
+Before you trust it, prove the setup against the running Clockbot, in this order. In the Docker install run steps 2 and 3 as `docker compose -f deploy/docker/compose.yml run --rm oncall check --live` (and `... oncall check --test-alert <service>`), since only Clockbot's own network reaches the ops API; on a host install run them as written. Both ask for the approval token at a hidden prompt (`--token-stdin` reads it from stdin).
+
+1. `python tools/setup.py check <file>`: the file loads. Good: the summary, each service's alert rules and each action's mode, exit 0.
+2. `python tools/setup.py check --live`: the running ops API proves, once and read-only, what the file names: each container or unit found by its driver, the credential's one forbidden call refused, each health probe answered from where Clockbot runs, each reading's first value, each alert source's secret set, the page target set up. It changes nothing and runs no fix. Good: the first line says `0 problem` and it exits 0; each `not checked` line says why. A `PROBLEM` line gives the driver's own reason and ends `-> change:` with the one thing to change (a container name that matches no running container, a health URL that says `localhost`, a secret variable that is not set).
+3. `python tools/setup.py check --test-alert <service>`: one test alert for that service goes through Clockbot's own alert path. The agent opens an incident, reads your app, decides once with the rules table, writes a real report and sends one page; the command follows it and prints the report's headline. Good on a healthy app: `NO_ACTION`, the title `TEST: ClockbotTestAlert on <service>`, a state that says nothing to fix and nothing was run, `page: fyi, sent`, and the page in the dashboard's on-call inbox. The whole report is in `runs/<incident>/report.md` (Docker install: `deploy/docker/runs/`). A test alert can never release a fix: the ops API's gate reads it as no alert, and the agent only reads and reports on it, in any mode.
+
 Every fix starts in `watch`: Clockbot says what it would do and does nothing. On a Docker Compose install, `python tools/setup.py allow <action> ask` shows what will change, asks `[y/N]`, checks the new file with the real loader and only then writes it; on a host install, change the action's `mode:` in your file and run `sudo bash deploy/host/install.sh clockbot.yaml` again. With `ask` Clockbot proposes that fix and waits for your yes. `auto` lets it run the fix itself, and is refused unless the file also says the service is safe for it (for example `stateless: true` for a restart).
 
 Other platforms: the setup file can also name Kubernetes (`k8s`, a service account token mounted into the ops API) and Vercel (`VERCEL_TOKEN`) services; each driver has been run by its own test script against a real kind cluster and a real Vercel project. Render (`RENDER_API_KEY`) is built the same way; its driver was run against Render's API by its own script. Railway, Netlify, Cloudflare, Fly and Heroku can be named, read through their health URL, and have no driver.
@@ -146,9 +191,9 @@ Each file goes through intake as untrusted input. Clockbot decides whether it is
 
 ## Where each part of the job is
 
-- **Autonomy.** The loop plans, acts one step at a time, verifies recovery and closes the incident: one incident from first alert to report in [`clockbot/agent/incident.py:454`](clockbot/agent/incident.py), the model's rounds at [`clockbot/agent/incident.py:799`](clockbot/agent/incident.py), the recovery check and hold window at [`clockbot/agent/incident.py:1244`](clockbot/agent/incident.py). Traces with zero human input: every graded holdout run, indexed in [`traces/INDEX.md`](traces/INDEX.md).
+- **Autonomy.** The loop plans, acts one step at a time, verifies recovery and closes the incident: one incident from first alert to report in [`clockbot/agent/incident.py:472`](clockbot/agent/incident.py), the model's rounds at [`clockbot/agent/incident.py:873`](clockbot/agent/incident.py), the recovery check and hold window at [`clockbot/agent/incident.py:1319`](clockbot/agent/incident.py). Traces with zero human input: every graded holdout run, indexed in [`traces/INDEX.md`](traces/INDEX.md).
 - **Usefulness.** The triage and first-fix minutes of each page, and the pages that never needed a human: the scenario table above.
-- **Reliability.** Model API errors, timeouts, rate limits, malformed output, refusals, missing telemetry, alert storms and hostile text each have a coded response: API errors, timeouts, rate limits and refusals in [`clockbot/agent/model.py:1`](clockbot/agent/model.py) (one retry, then the other model; auth, quota or a refusal hands the incident to the rules table at [`clockbot/agent/incident.py:871`](clockbot/agent/incident.py)); malformed output gets one repair turn, then a hand-over ([`clockbot/agent/brain.py:382`](clockbot/agent/brain.py)); a missing reading is never read as healthy ([`clockbot/agent/rules.py:115`](clockbot/agent/rules.py)); an alert storm is one incident ([`clockbot/agent/incident.py:348`](clockbot/agent/incident.py)); hostile text goes through intake (below). The model-side failures are unit-tested with a fake API ([`tests/agent/test_model.py`](tests/agent/test_model.py), [`tests/agent/test_live.py`](tests/agent/test_live.py)), not injected end to end; the scenario results are in [`evals/RESULTS.md`](evals/RESULTS.md).
+- **Reliability.** Model API errors, timeouts, rate limits, malformed output, refusals, missing telemetry, alert storms and hostile text each have a coded response: API errors, timeouts, rate limits and refusals in [`clockbot/agent/model.py:1`](clockbot/agent/model.py) (one retry, then the other model; auth, quota or a refusal hands the incident to the rules table at [`clockbot/agent/incident.py:945`](clockbot/agent/incident.py)); malformed output gets one repair turn, then a hand-over ([`clockbot/agent/brain.py:382`](clockbot/agent/brain.py)); a missing reading is never read as healthy ([`clockbot/agent/rules.py:115`](clockbot/agent/rules.py)); an alert storm is one incident ([`clockbot/agent/incident.py:363`](clockbot/agent/incident.py)); hostile text goes through intake (below). The model-side failures are unit-tested with a fake API ([`tests/agent/test_model.py`](tests/agent/test_model.py), [`tests/agent/test_live.py`](tests/agent/test_live.py)), not injected end to end; the scenario results are in [`evals/RESULTS.md`](evals/RESULTS.md).
 - **Engineering.** The agent has no shell, no Docker socket and no free HTTP access. Its only hands are a small ops API with a fixed list of operations: [`AGENT.md`](AGENT.md).
 - **Demo.** [TBD: video link], recorded from live runs.
 - **Safety bonus.** Each of guardrails, live monitoring, kill switch and audit trail, with the code that enforces it and a command to try it: [`SAFETY.md`](SAFETY.md).

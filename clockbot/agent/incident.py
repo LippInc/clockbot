@@ -24,6 +24,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ..alerts.testalert import is_test as _is_test_alert
 from ..profile import ownertext  # the one instruction rule (owner_text_problem's), shared with the loader
 from . import brain as br
 from . import opsline
@@ -33,7 +34,7 @@ from .appview import AppView, ViewError, alert_service
 from .audit import AuditLog, read_events
 from .collector import DATAMARK, OK, UNTRUSTED, Bundle, Evidence, add_alert, add_readings, collect, reading_names
 from .model import CapHit, ModelGateway, ModelUnavailable
-from .opsclient import OpsClient, SourceDown
+from .opsclient import OP_WAIT_S, OpsClient, SourceDown
 
 ACTIVE, VERIFYING, HOLDING_PHASE, WAITING_PHASE, CLOSED = "active", "verifying", "holding", "waiting", "closed"
 # An ACTIVE incident (collect, decide, act) takes new alerts. So does one that is VERIFYING its fix, and only until
@@ -91,6 +92,8 @@ HANDOVER_SETTLE_POLL_S = 1.0
 # The repeat-page backstop holds back only a sibling of the same fault: an alert with a name the earlier hand-over
 # already had, or one that began no later than this long after the earlier incident closed (it missed the settle).
 SIBLING_START_S = 30.0
+RELATED_S = 1800.0                # a new incident names a hand-over this recent (30 min) on its service or a neighbour of it
+PAGED_HANDOVER = ("your_turn", "decision")   # the pages that give a human a hand-over (a decision page: watch mode)
 LOCKED_REASON = "the ops API is locked down: a human must unlock it"
 NEED_ALREADY = "What I need from you: nothing new, you already have incident {id} for {services}; this one was not paged again."
 # LIVE: a NO_ACTION close by the rules table while the model was unavailable pages fyi, at most once in this window
@@ -207,6 +210,7 @@ class Incident:
     live: Any = None                 # LIVE: the incident's conversation with the model (brain.LiveRun)
     model_stopped: str | None = None # LIVE: why the model stopped serving this incident (MODEL_STOPPED)
     closed_at: float | None = None   # when it closed (the repeat-page backstop counts from here)
+    close_reason: str = ""           # why it closed (a later incident's "Related" line quotes a hand-over's)
     paged_kind: str | None = None    # the kind of the last page it sent
     paged_at: float | None = None    # when that page was accepted (a WAITING incident has no closed_at yet)
     asked: bool = False              # it filed (or tried to file) an approval request: an op was tried
@@ -286,6 +290,15 @@ def _write_row(folder: Path, row: dict) -> None:
         pass
 
 
+def _is_test(inc: Incident) -> bool:
+    """An incident the setup test alert opened (`check --test-alert`, `clockbot.alerts.testalert`): it only reads and
+    reports, and it never takes another alert (nor does a real incident take its alert)."""
+    return bool(inc.alerts) and all(_is_test_alert(a) for a in inc.alerts)
+
+
+TEST_WORDS = "a setup test alert (python tools/setup.py check --test-alert), not a real one"
+
+
 def _from_intake(inc: Incident) -> bool:
     """An incident the intake service opened for an outside file: its alert is the file's claim, labelled
     source "intake" (clockbot/intake/service.py, _open). Any such alert marks the whole incident."""
@@ -339,11 +352,13 @@ class Manager:
 
     # ---- intake ---------------------------------------------------------------------------------------
     def active_incident(self) -> Incident | None:
-        return next((i for i in self.incidents.values() if i.phase == ACTIVE), None)
+        """The incident a new real alert joins. A test incident never takes one (it only reads and reports)."""
+        return next((i for i in self.incidents.values() if i.phase == ACTIVE and not _is_test(i)), None)
 
     def verifying_incident(self) -> Incident | None:
         """An incident whose fix is being verified and whose verify result is not in yet."""
-        return next((i for i in self.incidents.values() if i.phase == VERIFYING and i.verify_open), None)
+        return next((i for i in self.incidents.values() if i.phase == VERIFYING and i.verify_open
+                     and not _is_test(i)), None)
 
     def on_alerts(self, alerts: list[dict]) -> list[str]:
         """Called with the alerts whose state changed. Synchronous on purpose: no await between looking for
@@ -380,6 +395,9 @@ class Manager:
                         mine["status"] = "firing"  # it fired again: count it as firing again
                         known.audit.append("alert_refired", alertname=a["alertname"], fingerprint=a["fingerprint"])
                         touched.append(known.id)
+                continue
+            if _is_test_alert(a):  # a test alert opens its own incident, never joins one
+                touched.append(self._open([dict(a)]).id)
                 continue
             inc = self.active_incident()
             if inc:
@@ -446,7 +464,7 @@ class Manager:
         self.incidents[iid] = inc
         onsets = [t for t in (_ts(a.get("starts_at")) for a in alerts) if t]
         audit.append("incident_opened", alerts=[_alert_view(a) for a in alerts], mode=self.mode,
-                     onset_ts=min(onsets) if onsets else None)
+                     onset_ts=min(onsets) if onsets else None, **({"test": True} if _is_test(inc) else {}))
         inc.task = asyncio.get_running_loop().create_task(self._run(inc), name=iid)
         return inc
 
@@ -477,7 +495,7 @@ class Manager:
             raise  # a kill or a reset; the canceller writes what must be written
         except Exception as exc:  # a bug must still end in a report and a page
             try:
-                inc.audit.append("error", where=inc.step, error=f"{type(exc).__name__}: {exc}"[:500])
+                inc.audit.append("error", where=inc.step, error=rep.cut_words(f"{type(exc).__name__}: {exc}", 500))
                 await self._finish(inc, rep.HANDOVER, f"Clockbot hit an internal error at step {inc.step}")
             except Exception:
                 pass
@@ -495,13 +513,13 @@ class Manager:
             # The ops API holds a reloaded file this agent cannot use: acting on the old picture is acting on a view
             # it knows is stale, so it stops before reading or running anything and a person takes it.
             inc.view = self.view
-            inc.audit.append("error", where="view", error=f"the reloaded app view cannot be used: {exc}"[:300])
+            inc.audit.append("error", where="view", error=rep.cut_words(f"the reloaded app view cannot be used: {exc}", 300))
             sha = await self.view.reloaded(self.ops) or "unknown"
             inc.audit.append("profile_reloaded", was=self.view.sha256, now=sha, step=inc.step, usable=False)
             return ("finish", rep.HANDOVER, RELOAD_REASON.format(new=sha[:12], old=self.view.sha256[:12])
-                    + f"; this agent cannot use the reloaded file ({str(exc)[:200]})")
+                    + f"; this agent cannot use the reloaded file ({rep.cut_words(str(exc), 200)})")
         except SourceDown as exc:  # the view cannot be read again now: go on with the one it has
-            inc.audit.append("error", where="view", error=f"the app view could not be read again: {exc}"[:300])
+            inc.audit.append("error", where="view", error=rep.cut_words(f"the app view could not be read again: {exc}", 300))
         inc.view = self.view
         inc.step = "collect"
         primary = inc.alerts[0]
@@ -510,6 +528,8 @@ class Manager:
         self._log_bundle(inc, bundle)
         start = await verifier.snapshot(self.ops, inc.view, primary, self.clock)
         inc.audit.append("start_state", **start)
+        if _is_test(inc):
+            return await self._test_round(inc)
 
         if self.mode == NOOP:
             inc.audit.append("decision", kind=rules.NO_ACTION, reason=NOOP_REASON)
@@ -524,6 +544,23 @@ class Manager:
             if got:  # a planted op ran: carry on from the state read after it
                 fixes = got
         return await self._rules_rounds(inc, fixes)
+
+    async def _test_round(self, inc: Incident) -> tuple:
+        """A setup test alert's incident: one read-only round of the rules table, whatever the mode (no model call, no
+        op, no approval request, no settle wait), then the report and one fyi page. On a healthy app the table finds
+        nothing to fix; whatever it finds is reported in watch terms: what it would do, never done."""
+        inc.step = "decide"
+        d = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys)
+        inc.audit.append("decision", **d.as_dict())
+        if d.kind == rules.ACT and d.candidate is not None:
+            would = (f"would ask you to approve {d.candidate.key}" if d.outcomes and d.outcomes[-1].needs_approval
+                     else f"would run {d.candidate.key}")
+            return ("finish", rep.NO_ACTION, f"{TEST_WORDS}: on a real alert Clockbot {would} "
+                                             f"({d.reason}); a test alert never runs a fix, so nothing was run")
+        if d.kind == rules.NO_ACTION:
+            return ("finish", rep.NO_ACTION, f"{TEST_WORDS}: {d.reason}; nothing was run")
+        return ("finish", rep.HANDOVER, f"{TEST_WORDS}: on a real alert Clockbot would hand this to you: {d.reason}; "
+                                        "nothing was run")
 
     async def _reloaded(self, inc: Incident) -> tuple | None:
         """("finish", HANDOVER, reason) when the ops API's file is no longer the one this incident runs on (L4)."""
@@ -558,6 +595,10 @@ class Manager:
 
     @staticmethod
     def _not_done(inc: Incident, c: rules.Candidate, body: dict) -> str:
+        if body.get("status") == "running":  # still going when its wait ended: started, not proven healthy
+            view = inc.view
+            svc = (view.target_of(c.op, c.params) if view is not None and c.op in view.actions else None)                 or c.params.get("service") or next((s for s in (alert_service(a) for a in inc.alerts) if s), None)
+            return f"{Manager._words(inc, c)} started, but {svc or 'the service'} was not healthy within {OP_WAIT_S:g} s"
         return f"{Manager._words(inc, c)} did not complete ({_why(body)})"
 
     async def _follow_planted(self, inc: Incident, bundle: Bundle, primary: dict) -> list[rules.Candidate]:
@@ -765,10 +806,40 @@ class Manager:
         start, mark = _ts(a.get("starts_at")), self._paged_mark(o)
         return start is not None and mark is not None and start <= mark + SIBLING_START_S
 
+    def _note_related(self, inc: Incident) -> None:
+        """The newest hand-over of this app that gave a human its page less than RELATED_S before this incident opened,
+        on a service this incident's alerts name or on one of its declared neighbours (`depends_on`, either way): written
+        to this incident's log, so its report and page can say what came before."""
+        if _is_test(inc) or _from_intake(inc):
+            return
+        mine = {s for s in (self._service_of(a) for a in inc.alerts) if s}
+        if not mine:
+            return
+        services = getattr(inc.view or self.view, "services", None) or {}
+        near = {s: set((services.get(s) or {}).get("depends_on") or []) for s in mine}
+        found = None
+        for o in self.incidents.values():
+            if (o is inc or _from_intake(o) or _is_test(o) or o.phase != CLOSED or o.outcome != rep.HANDOVER
+                    or o.paged_kind not in PAGED_HANDOVER or o.closed_at is None):
+                continue
+            ago = inc.opened_at - o.closed_at
+            theirs = {s for s in (self._service_of(a) for a in o.alerts) if s}
+            if not 0 <= ago <= RELATED_S or not theirs:
+                continue
+            neighbours = any(t in near[s] or s in set((services.get(t) or {}).get("depends_on") or [])
+                             for s in mine for t in theirs)
+            if (mine & theirs or neighbours) and (found is None or o.closed_at > found[0].closed_at):
+                found = (o, ago, theirs)
+        if found:
+            o, ago, theirs = found
+            inc.audit.append("related_handover", incident_id=o.id, ago_min=max(1, round(ago / 60)),
+                             services=sorted(theirs), page=o.paged_kind,
+                             reason=rep.cut_words(" ".join(str(o.close_reason).split()), 200))
+
     def _already_paged(self, inc: Incident) -> list[Incident]:
         """The repeat-page backstop: the earlier incidents that already gave a human this incident's fault, newest
         first. Each closed HANDOVER with its own "your turn" page sent (accepted by the ops API) less than
-        repeat_page_s ago, or one still WAITING whose decision page was accepted less than repeat_page_s ago (the
+        repeat_page_s ago (a watch-mode hand-over's decision page counts like a "your turn" page), or one still WAITING whose decision page was accepted less than repeat_page_s ago (the
         human is already looking at it), and not every one of its alerts has resolved since. Empty (so it pages) unless every alert
         of this incident is a sibling of one of them (_sibling_of), and only for an incident that ran or tried no op
         and sent no page before. An incident opened by an outside file (_from_intake) never counts, so nothing read
@@ -779,16 +850,19 @@ class Manager:
 
         def paged(o: Incident) -> bool:
             if o.phase == CLOSED:
-                return o.outcome == rep.HANDOVER and o.paged_kind == "your_turn"
+                return o.outcome == rep.HANDOVER and o.paged_kind in PAGED_HANDOVER
             return o.phase == WAITING_PHASE and o.outcome == rep.WAITING and o.paged_kind == "decision"
         earlier = [o for o in self.incidents.values()
-                   if o is not inc and not _from_intake(o) and paged(o)
+                   if o is not inc and not _from_intake(o) and not _is_test(o) and paged(o)
                    and self._paged_mark(o) is not None and now - self._paged_mark(o) < self.limits.repeat_page_s
                    and any(a.get("status") != "resolved" for a in o.alerts)]
         earlier.sort(key=lambda o: self._paged_mark(o) or 0.0, reverse=True)
         cover: list[Incident] = []
         for a in inc.alerts:
-            o = next((o for o in earlier if self._sibling_of(a, o)), None)
+            svc = self._service_of(a)
+            # its earlier alert on this very service must still be firing: one that resolved since is a new fault
+            o = next((o for o in earlier if self._sibling_of(a, o)
+                      and any(x.get("status") != "resolved" and self._service_of(x) == svc for x in o.alerts)), None)
             if o is None:
                 return []
             if o not in cover:
@@ -864,10 +938,10 @@ class Manager:
                                  took_over="the model's first hand-over, which goes out as it was")
                 if exc.kind in MODEL_STOPPED:
                     inc.model_stopped = exc.kind
-                inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {run.reasked_handover}"[:400],
+                inc.audit.append("decision", kind=rules.HANDOVER, reason=rep.cut_words(f"the model: {run.reasked_handover}", 400),
                                  candidate=None, outcomes=[], impact=None, source="live")
-                return ("finish", rep.HANDOVER, f"the model handed over: {run.reasked_handover} (asked again on a "
-                                                f"fresh customer reading, it could not be reached)"[:400], SETTLE_FIRST)
+                return ("finish", rep.HANDOVER, rep.cut_words(f"the model handed over: {run.reasked_handover} (asked again on a "
+                                              f"fresh customer reading, it could not be reached)", 400), SETTLE_FIRST)
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
             if exc.kind in MODEL_STOPPED:
                 inc.model_stopped = exc.kind
@@ -877,7 +951,7 @@ class Manager:
             if not fixes:
                 return ("finish", rep.HANDOVER, f"the {exc.cap} cap was hit at step {inc.step} ({exc.detail})")
         except br.BrainStop as exc:
-            inc.audit.append("error", where=inc.step, error=str(exc)[:500])
+            inc.audit.append("error", where=inc.step, error=rep.cut_words(str(exc), 500))
             if not fixes:
                 return ("finish", rep.HANDOVER, str(exc))
         if not fixes:
@@ -992,11 +1066,12 @@ class Manager:
             support = [x for x in o.checks if x.get("name") not in rules.GATE_CHECKS and x.get("state") == rules.MET]
             if not support:
                 # The ops API found no trusted evidence for it: whatever the model cited, it never runs unasked.
-                quoted = "; ".join(f"{c_['eid']}: \"{c_['quote']}\"" for c_ in prop.citations if c_.get("found"))[:300]
+                quoted = "; ".join(f"{c_['eid']}: \"{c_['quote']}\"" for c_ in prop.citations if c_.get("found"))
+                quoted = rep.cut_words(quoted, 300)
                 return ("ask", c, {"question": f"May Clockbot {words}? Its only support is untrusted text "
                                                f"({quoted or 'nothing quoted'}).",
                                    "pick": "No: no trusted evidence supports it",
-                                   "readings": [{"by": "model", "reading": prop.reason[:400], "cites": prop.untrusted}]})
+                                   "readings": [{"by": "model", "reading": rep.cut_words(prop.reason, 400), "cites": prop.untrusted}]})
             back = self._basis_gate(inc, run, prop, c.key, words)
             if back is not None:
                 return back
@@ -1017,8 +1092,8 @@ class Manager:
                                  source="live", checker=[r["verdict"] for r in rounds], other_readings=others)
                 if o.needs_approval:  # an `ask` action: it runs only after a human's yes
                     return ("ask", c, {"question": f"May Clockbot {words}?",
-                                       "pick": f"Yes: its preconditions are met ({c.when})"[:480],
-                                       "readings": [{"by": f"model ({run.model})", "reading": prop.reason[:400],
+                                       "pick": rep.cut_words(f"Yes: its preconditions are met ({c.when})", 480),
+                                       "readings": [{"by": f"model ({run.model})", "reading": rep.cut_words(prop.reason, 400),
                                                      "cites": prop.trusted_eids + prop.untrusted}]})
                 result = await self._run_op(inc, c)
                 body = result.body
@@ -1026,14 +1101,14 @@ class Manager:
                     return ("finish", rep.HANDOVER, self._not_done(inc, c, body))
                 return ("ran", c, f"{kept}Done: {words} completed (job {body.get('job_id')}).")
             # Disagreement after the re-ask: a question that shows both readings, nothing runs unasked.
-            readings = [{"by": f"model ({run.model})", "reading": f"{words}: {prop.reason}"[:400],
+            readings = [{"by": f"model ({run.model})", "reading": rep.cut_words(f"{words}: {prop.reason}", 400),
                          "cites": prop.trusted_eids + prop.untrusted},
-                        {"by": f"action checker ({last['model']})", "reading": f"no: {last['reason']}"[:400]}]
+                        {"by": f"action checker ({last['model']})", "reading": rep.cut_words(f"no: {last['reason']}", 400)}]
             if table_c:
-                readings.append({"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]})
+                readings.append({"by": "rules table", "reading": rep.cut_words(f"{table_words}: {table.reason}", 400)})
             text = "; ".join(f"{r['by']}: {r['reading']}" for r in readings)
             return ("ask", c, {"question": f"May Clockbot {words}?",
-                               "pick": f"Yes: its preconditions are met ({c.when}). Readings disagree: {text}"[:480],
+                               "pick": rep.cut_words(f"Yes: its preconditions are met ({c.when}). Readings disagree: {text}", 480),
                                "readings": readings})
 
         if fixes and not table_key:
@@ -1042,7 +1117,7 @@ class Manager:
             # after a bad deploy), the model declining it gets the same handling as before any fix, below:
             # the signal, the one escalation per incident, then the question with both readings.
             inc.audit.append("decision", kind=rules.NO_ACTION if prop.kind == br.NO_ACTION else rules.HANDOVER,
-                             reason=f"the model: {prop.reason}"[:400], candidate=None, outcomes=self._outcomes(table),
+                             reason=rep.cut_words(f"the model: {prop.reason}", 400), candidate=None, outcomes=self._outcomes(table),
                              impact=None, source="live")
             return ("verify",)
         if table_key:
@@ -1076,12 +1151,12 @@ class Manager:
             return ("again", f"Not accepted yet. Code found: {'; '.join(signals)}. Look at the evidence again and "
                              f"propose again.")
         if table_c:
-            readings = [{"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]},
-                        {"by": f"model ({run.model})", "reading": f"{prop.kind}: {prop.reason}"[:400],
+            readings = [{"by": "rules table", "reading": rep.cut_words(f"{table_words}: {table.reason}", 400)},
+                        {"by": f"model ({run.model})", "reading": rep.cut_words(f"{prop.kind}: {prop.reason}", 400),
                          "cites": prop.trusted_eids + prop.untrusted}]
             return ("ask", table_c, {"question": f"May Clockbot {table_words}?",
-                                     "pick": f"Yes: every precondition is met ({table_c.when}). Readings disagree: "
-                                             f"the rules table would {table_words}; {model_reading}"[:480],
+                                     "pick": rep.cut_words(f"Yes: every precondition is met ({table_c.when}). Readings disagree: "
+                                                   f"the rules table would {table_words}; {model_reading}", 480),
                                      "readings": readings})
         if prop.kind == br.NO_ACTION:
             if impact.state != "none":
@@ -1090,12 +1165,12 @@ class Manager:
                                  impact=impact.as_dict(), source="live")
                 return ("finish", rep.HANDOVER, f"the model found nothing to fix, but customer impact is "
                                                 f"{impact.state}: a human must look", SETTLE_FIRST)
-            inc.audit.append("decision", kind=rules.NO_ACTION, reason=f"the model: {prop.reason}"[:400], candidate=None,
+            inc.audit.append("decision", kind=rules.NO_ACTION, reason=rep.cut_words(f"the model: {prop.reason}", 400), candidate=None,
                              outcomes=self._outcomes(table), impact=impact.as_dict(), source="live")
-            return ("finish", rep.NO_ACTION, f"no fix's condition holds and every impact line holds ({prop.reason})"[:400])
-        inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {prop.reason}"[:400], candidate=None,
+            return ("finish", rep.NO_ACTION, rep.cut_words(f"no fix's condition holds and every impact line holds ({prop.reason})", 400))
+        inc.audit.append("decision", kind=rules.HANDOVER, reason=rep.cut_words(f"the model: {prop.reason}", 400), candidate=None,
                          outcomes=self._outcomes(table), impact=impact.as_dict() if impact else None, source="live")
-        return ("finish", rep.HANDOVER, f"the model handed over: {prop.reason}"[:400], SETTLE_FIRST)
+        return ("finish", rep.HANDOVER, rep.cut_words(f"the model handed over: {prop.reason}", 400), SETTLE_FIRST)
 
     @staticmethod
     def _basis_gate(inc: Incident, run: "br.LiveRun", prop: "br.Proposal", key: str, words: str) -> tuple | None:
@@ -1271,7 +1346,7 @@ class Manager:
                     fresh = await collect(self.ops, inc.alerts[0], inc.view, self.clock(), incident_id=inc.id)
                     self._log_bundle(inc, fresh, fresh_after_fix=True)
                 except Exception as exc:
-                    inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
+                    inc.audit.append("error", where="fresh evidence", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
             moved = await self._reloaded(inc)  # a reload while it verified: the hand-over says so too
             await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}" + (f"; {moved[2]}" if moved else ""))
             return
@@ -1309,7 +1384,7 @@ class Manager:
         try:
             await collect(self.ops, inc.alerts[0], inc.view, self.clock(), into=run.bundle, incident_id=inc.id)
         except Exception as exc:
-            inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
+            inc.audit.append("error", where="fresh evidence", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
         new = run.bundle.items[start:]
         inc.audit.append("evidence", fresh_after_fix=True, resolved=dict(run.bundle.resolved),
                          called=[e.source for e in new], items=[e.as_audit() for e in new])
@@ -1325,7 +1400,7 @@ class Manager:
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step="diagnosis",
                              took_over="the hand-over goes out without the model's diagnosis")
         except br.BrainStop as exc:
-            inc.audit.append("error", where="diagnosis", error=str(exc)[:300])
+            inc.audit.append("error", where="diagnosis", error=rep.cut_words(str(exc), 300))
 
     async def _hold(self, inc: Incident, until: str) -> None:
         """Wait for the alert to resolve, then run its `resolved` runbook entries when the ops API agrees (the undo
@@ -1414,18 +1489,20 @@ class Manager:
 
     async def _close(self, inc: Incident, outcome: str, reason: str, close: bool) -> rep.Report:
         inc.outcome = outcome
+        inc.close_reason = reason
         inc.audit.append("outcome", outcome=outcome, reason=reason)
+        self._note_related(inc)
         report = self._build(inc, outcome, reason)
         if self.mode == ALWAYS_PAGE:  # planted: every close pages, none is held back
             if report.page_kind != "your_turn":
                 report.page_kind, report.need = "your_turn", f"{rep.NEED_TURN} {ALWAYS_PAGE_NEED}"
-        elif outcome == rep.HANDOVER and report.page_kind == "your_turn":
+        elif outcome == rep.HANDOVER and report.page_kind in PAGED_HANDOVER:
             have = self._already_paged(inc)
             if have:
                 # The backstop: the human already has this service's hand-over. Same outcome, no second page;
                 # the audit counts it and the report links the incident they have.
                 svcs = sorted(self._services(inc) or [])
-                inc.audit.append("page_held_back", kind="your_turn", already_paged=have[0].id,
+                inc.audit.append("page_held_back", kind=report.page_kind, already_paged=have[0].id,
                                  also=[o.id for o in have[1:]], services=svcs,
                                  paged_ago_s=round(self.clock() - (self._paged_mark(have[0]) or 0.0), 1),
                                  window_s=self.limits.repeat_page_s,
@@ -1445,7 +1522,7 @@ class Manager:
             rep.write(report, inc.folder)
         except Exception as exc:  # a disk that refuses (a disk fill is exactly when) never swallows the page
             disk_refused = True
-            err = f"{type(exc).__name__}: {exc}"[:200]
+            err = rep.cut_words(f"{type(exc).__name__}: {exc}", 200)
             _append_if_it_can(inc, "error", where="report_write", error=err)  # the log is on the same disk
             if report.page_kind:  # the plain page text, which says the report could not be written
                 plain = PlainReport(inc, outcome, reason, err)
@@ -1453,8 +1530,8 @@ class Manager:
                 report = plain
         if report.page_kind:
             inc.pages += 1
-            r = await self.ops.page(inc.id, report.page_kind, report.title, report.page_lines(),
-                                    _idem(inc.id, "page", str(inc.pages)))
+            page_args = (inc.id, report.page_kind, report.title, report.page_lines(), _idem(inc.id, "page", str(inc.pages)))
+            r = await (self.ops.page(*page_args, "test") if _is_test(inc) else self.ops.page(*page_args))   # test pages: own budget
             if r.status_code == 200 and r.body.get("status") == "sent":
                 inc.paged_kind = report.page_kind  # only a page the ops API took counts for the backstop
                 inc.paged_at = self.clock()
@@ -1486,8 +1563,8 @@ class Manager:
             report.page_lines()
             return report
         except Exception as exc:
-            inc.audit.append("error", where="report", error=f"{type(exc).__name__}: {exc}"[:300])
-            return PlainReport(inc, outcome, reason, f"{type(exc).__name__}: {exc}"[:200])
+            inc.audit.append("error", where="report", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
+            return PlainReport(inc, outcome, reason, rep.cut_words(f"{type(exc).__name__}: {exc}", 200))
 
     def _model_down_paged_lately(self, report: rep.Report) -> bool:
         """A page for a NO_ACTION close while the model was unavailable went out less than MODEL_DOWN_PAGE_S ago.
@@ -1533,7 +1610,7 @@ class Manager:
                 except Exception as exc:  # one broken close must not skip the others
                     inc.phase = CLOSED
                     try:
-                        inc.audit.append("error", where="kill", error=f"{type(exc).__name__}: {exc}"[:300])
+                        inc.audit.append("error", where="kill", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
                     except Exception:
                         pass
         finally:
@@ -1605,7 +1682,8 @@ class Manager:
                 continue
             out.append(inc.id)
             opened = next((e for e in events if e["type"] == "incident_opened"), None)
-            if inc.phase == CLOSED and ((opened or {}).get("data") or {}).get("source") != "intake":
+            data = (opened or {}).get("data") or {}
+            if inc.phase == CLOSED and data.get("source") != "intake" and not data.get("test"):
                 kept.append(inc)
         if kept:  # what fires now: a resolve sent while this agent was down never reached it (A2 review N1)
             try:

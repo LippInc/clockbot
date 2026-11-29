@@ -4,6 +4,9 @@ It runs the same check as `python -m clockbot.profile` (the loader's own summary
 two lists the summary leaves out: which of Clockbot's built-in alert rules cover each service, and each action's mode
 and why it is there. Unlike `init`, this runs in Clockbot's own Python environment (it needs the loader, which needs
 pydantic and PyYAML). It reads one file and writes nothing.
+
+`check --live` and `check --test-alert <service>` ask the running Clockbot instead (`clockbot/setup/live.py`): the file
+loading is only the first proof; those two prove the containers, health URLs, readings, keys and the page path.
 """
 from __future__ import annotations
 
@@ -27,9 +30,14 @@ def default_file() -> str:
     return DEFAULT_FILE
 
 
+LIVE_FLAGS = ("--live", "--test-alert")
+
+
 def usage() -> str:
     return (f"usage: python tools/setup.py check [file]   (default ./{DEFAULT_FILE}; run it in Clockbot's Python "
-            "environment)")
+            "environment)\n"
+            "       python tools/setup.py check --live [--token-stdin]               the running Clockbot proves the setup\n"
+            "       python tools/setup.py check --test-alert <service> [--token-stdin]  one marked test alert, end to end")
 
 
 def impact_warnings(p) -> list:
@@ -128,7 +136,52 @@ def action_lines(p) -> list:
     return out
 
 
-def main(argv: list, say: Callable[[str], None] = print) -> int:
+FREE_PLAN_HOURS = {"render": 750}      # a free plan's instance-hours a month, per workspace (the free-hours guard's rule)
+
+
+def month_hours(now: float) -> int:
+    import calendar
+    import time
+    t = time.gmtime(now)
+    return calendar.monthrange(t.tm_year, t.tm_mon)[1] * 24
+
+
+def probe_hour_lines(p, now: float) -> list:
+    """The month's probe-hours of each service on a platform whose free plan counts instance-hours: a probe every 10 s
+    keeps a free service awake the whole month, so a workspace's free instance-hours bound how many of its free
+    services can be probed. The file does not say the plan; what the poll probes is the free-hours guard's decision,
+    and `check --live` reports it per service."""
+    out = []
+    hours = month_hours(now)
+    for kind, limit in FREE_PLAN_HOURS.items():
+        probed = [sid for sid, s in p.services.items() if s.platform.kind == kind and s.health]
+        if not probed:
+            continue
+        out.append(f"probe-hours this month ({hours} h in it): {', '.join(probed)} on {kind}. A {kind.capitalize()} "
+                   f"service on the free plan is probed only inside its free hours, once Clockbot can read its plan "
+                   f"(`check --live` says so per service); a service whose plan cannot be read is not probed; to probe it, "
+                   f"add `free_hours: accept` to the builtin alert source (it covers every free-plan service in the file). "
+                   f"If all of these are on the free plan and probed, keeping them awake "
+                   f"would use {len(probed) * hours} h of the {limit} free instance-hours a workspace has a month"
+                   + (" (more than the free hours)" if len(probed) * hours > limit else "") + ".")
+    return out
+
+
+def disk_lines(p) -> list:
+    """A `/` disk read on the machine the ops API runs on: in the Docker install that is not the host's `/`."""
+    from clockbot.readings.host import declared_disk_paths
+    if "/" not in declared_disk_paths(p):
+        return []
+    return ["disk./.used_ratio: in the Docker install the ops API reads / inside its own container, which is the disk "
+            "that holds Docker's data-root (`docker info --format '{{.DockerRootDir}}'`, /var/lib/docker by default), "
+            "not necessarily the host's /. On a host install it is the host's /. To read the host's / from the Docker "
+            "install, give the builtin source `disks: [{path: /, from: kit}]` (node_exporter through Prometheus)."]
+
+
+def main(argv: list, say: Callable[[str], None] = print, now: float | None = None) -> int:
+    if any(a in LIVE_FLAGS or a.startswith(tuple(f + "=" for f in LIVE_FLAGS)) for a in argv):
+        from clockbot.setup import live
+        return live.main(argv)
     if len(argv) > 1 or (argv and argv[0] in ("-h", "--help")):
         say(usage())
         return 0 if argv and argv[0] in ("-h", "--help") else 2
@@ -157,4 +210,14 @@ def main(argv: list, say: Callable[[str], None] = print) -> int:
     say("")
     for line in action_lines(profile):
         say(line)
+    import time
+    more = probe_hour_lines(profile, time.time() if now is None else now) + disk_lines(profile)
+    if more:
+        say("")
+    for line in more:
+        say(line)
+    say("")
+    say("This proves the file loads. To prove it against the running Clockbot (containers, health URLs, readings, keys): "
+        "`python tools/setup.py check --live` (Docker install: `docker compose -f deploy/docker/compose.yml run --rm "
+        "oncall check --live`).")
     return 0

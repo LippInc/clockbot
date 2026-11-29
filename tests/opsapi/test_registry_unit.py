@@ -566,6 +566,28 @@ async def test_the_gate_needs_an_alert_on_the_service_whose_runbook_lists_the_ac
     assert gate(book3).state == NOT_MET, "resolved long ago does not"
 
 
+async def test_a_listed_source_carrying_the_test_source_id_still_releases_nothing(tmp_path):
+    """LOW-1: the `not is_test` filter in `_gate_alerts` only does work when the file's listed set holds the test
+    source's id (reachable only by copying a declared source: the loader refuses the dotted id). Without the filter
+    this test is red: the test alert releases restart_api."""
+    from clockbot.alerts import testalert
+    from clockbot.alerts.book import AlertBook as FileAlertBook
+    w = world(tmp_path)
+    twin = w.profile.alerts.sources[0].model_copy(update={"id": testalert.TEST_SOURCE})  # skips ID_RE validation
+    # the profile is frozen; the registry holds this same object, so set the attribute under its guard:
+    object.__setattr__(w.profile, "alerts", w.profile.alerts.model_copy(
+        update={"sources": list(w.profile.alerts.sources) + [twin]}))
+    assert testalert.TEST_SOURCE in {s.id for s in w.profile.alerts.sources}
+    t = w.clock.t
+    book = FileAlertBook()
+    book.ingest([testalert.make("api", t)], t)
+    got = w.registry._gate_alerts(book, t)
+    assert got == [], f"the mark wins over a listed source: {got}"
+    gate = w.registry.gate(w.registry.get("restart_api"), {}, book)
+    assert gate.state == NOT_MET, gate
+    assert "a setup test alert: it releases nothing" in gate.detail, gate.detail
+
+
 def test_budget_counts_this_actions_own_attempts_in_its_window(tmp_path):
     w = world(tmp_path)
     entry = w.registry.get("rollback_api")  # 1/h

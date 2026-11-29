@@ -278,6 +278,7 @@ def test_a_folder_with_no_leftover_has_a_met_leftover_check(tmp_path):
 
 # ---- N3-L2: the real path goes into the grant line, a link in a folder someone else owns is refused ---------------------
 linux_root = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root: ownership checks")
+needs_systemctl = pytest.mark.skipif(not os.path.exists("/usr/bin/systemctl"), reason="no /usr/bin/systemctl on this host (a slim container)")
 
 
 def _scratch():
@@ -286,6 +287,7 @@ def _scratch():
 
 
 @linux_root
+@needs_systemctl
 def test_known_bad_a_path_through_a_symlink_in_a_folder_the_ops_user_owns_is_refused():
     import shutil
     base = _scratch()
@@ -308,6 +310,7 @@ def test_known_bad_a_path_through_a_symlink_in_a_folder_the_ops_user_owns_is_ref
 
 
 @linux_root
+@needs_systemctl
 def test_the_grant_line_carries_the_real_path_not_the_path_that_was_given():
     import shutil
     import subprocess

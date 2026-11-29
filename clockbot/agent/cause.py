@@ -29,10 +29,10 @@ def _service_of(reading: str, view) -> str | None:
 
 
 def _met_readings(decisions: list[dict], op: str, params: dict) -> list[str]:
-    """The readings the checks of this fix read, from the last decision that judged it met."""
+    """The readings the checks of this fix read, from the last decision that judged it met (or held it by a gate)."""
     for d in reversed(decisions):
         for o in d.get("outcomes", []):
-            if o.get("op") == op and (o.get("params") or {}) == (params or {}) and o.get("state") == "met":
+            if o.get("op") == op and (o.get("params") or {}) == (params or {})                     and o.get("state") in ("met", "gated"):  # gated: watch mode or a limit held a fix whose evidence held
                 return [str(c["reading"]) for c in o.get("checks", []) if c.get("reading") and c.get("state") == "met"]
     return []
 

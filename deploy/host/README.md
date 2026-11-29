@@ -67,7 +67,40 @@ again after you edit the file: it changes only what changed. To move a port:
 proxy 3128, ops egress proxy 3129 (`CLOCKBOT_OPS_EGRESS_PORT`), dashboard 8080; all on 127.0.0.1; the ops API port must
 stay below 600, see below).
 
-### 3. Look
+### 3. First incident, two ways
+
+**A test alert.** `python3 tools/setup.py check --test-alert web` sends one marked test alert for that service through Clockbot's own alert path (it asks for the approval token: `APPROVAL_TOKEN` in `/etc/clockbot/ops.env`). The agent opens an incident, reads your app and decides once with the rules table; it never runs a fix and never calls the model. It writes a real report (`/var/lib/clockbot-agent/runs/<incident>/report.md`) and sends one page. On a healthy app the headline reads `TEST: ClockbotTestAlert on web`, `NO_ACTION`.
+
+**A real alert from a `generic` source.** Add this to your setup file (if it already has an `alerts:` section, add only the `mycheck` source to it; `web` is a service id of your file and the token is the install's own `ALERT_WEBHOOK_TOKEN`), then run `sudo bash deploy/host/install.sh clockbot.yaml` again:
+
+```yaml
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - id: mycheck
+      kind: generic
+      secret_env: ALERT_WEBHOOK_TOKEN
+      auth: bearer
+      fields: {name: name, status: status, service: service, fingerprint: id}
+      firing_values: ["down"]
+      resolved_values: ["up"]
+```
+
+Send this body to `/v1/alerts/in/mycheck`:
+
+```json
+{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}
+```
+
+On this machine the ops API is on 127.0.0.1:470, so one command reaches it:
+
+```bash
+curl -s -X POST http://127.0.0.1:470/v1/alerts/in/mycheck -H "Authorization: Bearer $(sudo grep '^ALERT_WEBHOOK_TOKEN=' /etc/clockbot/ops.env | cut -d= -f2)" -H 'Content-Type: application/json' -d '{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}'
+```
+
+It answers `{"received": 1, "changed": 1}`. Send the body again with `"status": "up"` and the alert resolves.
+
+### 4. Look
 
 ```bash
 systemctl status clockbot-opsapi clockbot-agent clockbot-egress clockbot-opsegress clockbot-dashboard clockbot-firewall
@@ -90,7 +123,7 @@ sudo env PYTHONPATH=/opt/clockbot/app RUNS_DIR=/var/lib/clockbot-agent/runs OPS_
 
 `oncall`'s other commands (`status`, `kill`, `unlock`, `approve`, `deny`) have not been tried against a host install.
 
-### 4. Give the agent a model (optional) and let an action run
+### 5. Give the agent a model (optional) and let an action run
 
 Without a model key Clockbot runs on rules, at no cost. To use the model, put your key on the `ANTHROPIC_API_KEY=` line
 of `/etc/clockbot/agent.env` (as root), then `sudo systemctl restart clockbot-agent`. To let an action run, change its
@@ -124,7 +157,7 @@ An alert source on this machine posts to `http://127.0.0.1:470/v1/alerts/in/<sou
 `Authorization: Bearer <ALERT_WEBHOOK_TOKEN>` (the token is in `/etc/clockbot/ops.env`; the ops API listens on
 127.0.0.1 only).
 
-### 5. Remove
+### 6. Remove
 
 ```bash
 sudo bash deploy/host/uninstall.sh              # keeps the audit log in /var/lib/clockbot-ops

@@ -65,6 +65,7 @@ from .readings import Reader, settle
 from .verbs import RCheck
 
 from .agentview import build_router
+from . import setupcheck
 
 
 class _Strict(BaseModel):
@@ -90,7 +91,7 @@ class PageRequest(_Strict):
     title: str = Field(max_length=200)
     lines: list[str] = Field(max_length=80)
     idempotency_key: str = Field(pattern=r"^[A-Za-z0-9._:-]{8,100}$")
-    source: Literal["incident", "intake"] = "incident"  # intake pages have their own budget
+    source: Literal["incident", "intake", "test"] = "incident"  # intake and test pages have their own budgets
 
 
 class ApprovalRequest(_Strict):
@@ -605,6 +606,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         if not _same(x_harness_key, s.harness_key):
             raise HTTPException(401, "harness key required")
 
+    setupcheck.install(app, approval_token)  # check --live and --test-alert, behind a human's key (setupcheck.py)
+
     def refuse(op: str, reason: str, detail: str, status: int, **extra) -> JSONResponse:
         log.append("refused", op=op, reason=reason, detail=detail, **extra)
         return JSONResponse({"status": "refused", "op": op, "reason": reason, "detail": detail, **extra}, status)
@@ -797,7 +800,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
 
     def page_budget(source: str) -> tuple[int, int]:
         """(pages used, limit) for one source in its budget window."""
-        budget = "intake_page" if source == "intake" else "page"
+        budget = {"intake": "intake_page", "test": "test_page"}.get(source, "page")
         limit, window = s.budgets.get(budget, config.BUDGETS[budget])
         return pages_sent(source, window), limit
 
@@ -813,7 +816,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         sent are the same masked text (`pagemask`: the senders' cleaning, the ops API's own secrets by value, then the shapes)."""
         title, lines = pagemask.mask_page(
             title, lines, pagemask.known_secrets(s, cur["profile"], cur["secrets"]))
-        params = {"kind": kind, "source": "intake"} if source == "intake" else {"kind": kind}
+        params = {"kind": kind} if source == "incident" else {"kind": kind, "source": source}
         entry = log.append("job_started", op="page", job_id=f"page-{secrets.token_hex(4)}",
                            incident_id=incident_id, params=params, idempotency_key=key)
         record = {"ts": entry["ts"], "incident_id": incident_id, "kind": kind, "title": title,
@@ -866,7 +869,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             return await asyncio.shield(sending[req.idempotency_key])
         used, limit = page_budget(req.source)
         if used >= limit:
-            words = "intake pages" if req.source == "intake" else "pages"
+            words = {"intake": "intake pages", "test": "test pages"}.get(req.source, "pages")
             return refuse("page", "budget", f"{used} {words} in the last hour", 409, incident_id=req.incident_id)
         started = begin_page(req.incident_id, req.kind, req.title, req.lines, req.idempotency_key, req.source)
         key = req.idempotency_key

@@ -483,8 +483,9 @@ class IntakeService:
         return await self._open(item_id, doc, checks, verdict, service, asked)
 
     def _open_real(self, service: str) -> incmod.Incident | None:
-        """The newest open incident a real alert opened on this service, if any."""
-        mine = [i for i in self.manager.incidents.values() if i.phase != incmod.CLOSED
+        """The newest open incident a real alert opened on this service, if any (a setup test alert's incident is not
+        one: it takes no outside claim, and no claim is attached to it unpaged)."""
+        mine = [i for i in self.manager.incidents.values() if i.phase != incmod.CLOSED and not incmod._is_test(i)
                 and not any(a.get("alertname") == INTAKE_ALERT for a in i.alerts)
                 and any(a.get("service") == service for a in i.alerts)]   # the alert's own top-level `service`
         return max(mine, key=lambda i: i.id) if mine else None

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .cause import UNKNOWN as UNKNOWN_CAUSE
 from .cause import cause_for
 
 RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTION", "HANDOVER", "KILLED"
@@ -32,6 +33,10 @@ BASIS_LINE = "the model did not record the finding this fix rests on"
 NEED_NOTHING = "What I need from you: nothing, this is for your information."
 NEED_TURN = "What I need from you: your turn."
 NEED_DECISION = "What I need from you: a decision."
+# The setup test alert's incident (`check --test-alert`): one fyi page whatever it found, its title marked.
+TEST_TITLE = "TEST: "
+NEED_TEST = ("What I need from you: nothing, this was a setup test alert and Clockbot ran nothing. This page is how a "
+             "real incident's page reaches you.")
 
 # The checks that are gates, not evidence about the fault: they never count toward a strength label.
 GATE_CHECKS = ("runbook_allows", "budget", "day_cap", "approved")
@@ -84,6 +89,111 @@ BUDGET_WORDS = {"h": "hour", "day": "day"}
 
 def strip_clock_times(text: str) -> str:
     return " ".join(CLOCK_TIME.sub("", text or "").split())
+
+
+def cut_words(text: str, limit: int = 400) -> str:
+    """Human text cut to at most `limit` characters at the last word boundary, with `…` where it was cut. Text that
+    already fits is returned as it is; one word longer than the limit is cut at the limit."""
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    room = max(limit - 1, 0)
+    head = text[:room]
+    if not text[room:room + 1].isspace():          # the cut falls inside a word: back up to the space before it
+        spaces = [m.start() for m in re.finditer(r"\s", head)]
+        if spaces and spaces[-1] > 0:
+            head = head[:spaces[-1]]
+    return head.rstrip() + "…"
+
+
+# What the model wrote as its own way out ("if it fails, hand over to check ..."): found in its reason, never invented.
+FALLBACK = re.compile(r"\b(?:if (?:it|that|this|the \w+) (?:fails?|did not|does not|doesn't|didn't|is not|isn't|cannot|can't)"
+                      r"|if not|failing that|otherwise|fall ?back)\b", re.I)
+SENTENCE = re.compile(r"[^.!?]+(?:[.!?]+(?=\s|$)|$)")
+LEAD_MAX, FALLBACK_MAX, FINDING_MAX = 300, 240, 160
+FINDING_RANK = {CONFIRMED: 0, ONE_SOURCE: 1, UNVERIFIED: 2, INFERRED: 3}
+
+
+def _lead_and_fallback(reason: str) -> tuple[str, str]:
+    """The first sentence of the model's reason, and the part of it that says what to do if the fix does not work."""
+    text = strip_clock_times(reason)
+    spans = [(m.start(), m.end()) for m in SENTENCE.finditer(text) if m.group().strip()]
+    if not spans:
+        return "", ""
+    lead_end = spans[0][1]
+    hit = FALLBACK.search(text)
+    fallback = ""
+    if hit:
+        end = next((e for b, e in spans if b <= hit.start() < e), len(text))
+        fallback = text[hit.start():end].strip()
+        fallback = fallback[:1].upper() + fallback[1:]
+        if hit.start() < lead_end:                       # the fallback sits inside the first sentence
+            lead_end = hit.start()
+    lead = text[spans[0][0]:lead_end].strip().rstrip(",;:")
+    lead = lead if lead.endswith((".", "!", "?")) or not lead else lead + "."
+    return cut_words(lead, LEAD_MAX), cut_words(fallback, FALLBACK_MAX)
+
+
+def _model_lead(by_type: dict, outcome: str, refused: list, fix_unverified: bool) -> list[str]:
+    """A fix the model chose did not complete or did not verify and the incident hands over: the model's reason for it,
+    and its own fallback if it wrote one. App text the reason rests on is marked the way findings are."""
+    if outcome != HANDOVER or refused:
+        return []
+    results = [ev["data"] for ev in by_type.get("op_result", [])]
+    for ev in reversed(by_type.get("proposal", [])):
+        p = ev["data"]
+        if p.get("kind") != "ACT" or not p.get("op") or p.get("source") == "follow_planted":
+            continue
+        mine = [r for r in results if r.get("op") == p["op"] and (r.get("params") or {}) == (p.get("params") or {})]
+        if not mine or (mine[-1].get("status") == "done" and not fix_unverified):
+            continue
+        lead, fallback = _lead_and_fallback(str(p.get("reason") or ""))
+        out = []
+        if lead:
+            bad = [str(e) for e in p.get("untrusted_on_path") or []]
+            out.append(f"The model's reason for the fix: {lead}" + (f" (part untrusted: {', '.join(bad)})" if bad else ""))
+        if fallback:
+            out.append(f"The model's own fallback: {fallback}")
+        return out
+    return []
+
+
+def _top_finding(findings: list[str], model_findings: int) -> str:
+    """The strongest finding, a model's before a code-written one (those say what a fix needs, not what happened)."""
+    mine = findings[len(findings) - model_findings:] if model_findings else []
+    pool = [f for f in mine or findings if not f.startswith("[") or "recovery check" not in f]
+    if not pool:
+        return ""
+
+    def rank(line: str) -> int:
+        label = line[1:].split("]", 1)[0].split(",", 1)[0] if line.startswith("[") else ""
+        return FINDING_RANK.get(label, 4)
+    best = sorted(pool, key=rank)[0]
+    return cut_words(best, FINDING_MAX)
+
+
+
+def _would_have_run(by_type: dict, refused: list[dict]) -> tuple[list[dict], bool]:
+    """The fixes whose cause label a hand-over with no finished fix may borrow, and whether one was tried: the ones that
+    started without finishing, else the ones watch mode held, else the model's last proposal, else the rules table's."""
+    tried = [{"op": d["op"], "params": d.get("params") or {}} for ev in by_type.get("op_result", [])
+             for d in [ev["data"]] if d.get("op") and d.get("status") not in ("done", "refused")]
+    if tried:
+        return tried, True
+    held = [{"op": d["op"], "params": d.get("params") or {}} for ev in by_type.get("op_result", [])
+            for d in [ev["data"]] if d.get("op") and d.get("status") == "refused" and d.get("reason") == "mode_watch"]
+    held += [{"op": o["op"], "params": o.get("params") or {}} for ev in by_type.get("decision", [])
+             for o in ev["data"].get("outcomes", []) if o.get("mode") == "watch" and o.get("state") == "gated"]
+    if held:
+        return held[:1], False
+    for ev in reversed(by_type.get("proposal", [])):
+        if ev["data"].get("kind") == "ACT" and ev["data"].get("op"):
+            return [{"op": ev["data"]["op"], "params": ev["data"].get("params") or {}}], False
+    for ev in reversed(by_type.get("decision", [])):
+        c = ev["data"].get("candidate")
+        if isinstance(c, dict) and c.get("op"):
+            return [{"op": c["op"], "params": c.get("params") or {}}], False
+    return [], False
 
 
 def _action(view, op: str) -> dict:
@@ -156,6 +266,27 @@ class Report:
     restart_note: str = ""           # after a verified restart: what it does and does not do (top block)
     model_down_no_fix: bool = False  # LIVE: NO_ACTION by the rules table while the model was unavailable
     fix_unverified: bool = False     # a fix ran, the check did not see it recover, and the incident was handed over
+    lead_lines: list[str] = field(default_factory=list)   # a failed fix's hand-over: what the model knew (its reason, its fallback)
+    cause_unproven: str = ""         # the cause label is the fix's, which did not run or did not finish: why it is not proven
+    top_finding: str = ""            # no cause label at all: the strongest finding, shown on the Cause line
+    related: dict = field(default_factory=dict)   # an earlier hand-over on the same service or a neighbour of it
+
+    def cause_line(self) -> str:
+        fault, target = self.cause.get("fault_class", "unknown"), self.cause.get("target", "unknown")
+        if fault == "unknown" and target == "unknown" and self.top_finding:
+            return f"not proven; the top finding: {self.top_finding}"
+        text = f"{fault} on {target}"
+        if self.cause_unproven:
+            return f"{text} (not proven: {self.cause_unproven})"
+        return text + (" (the fix did not verify)" if self.fix_unverified else "")
+
+    def related_line(self, link: bool = False) -> str:
+        r = self.related
+        if not r:
+            return ""
+        who = f"[{r['incident_id']}]({r['report']})" if link else r["incident_id"]
+        return (f"Related: incident {who} handed over {r['ago_min']} min ago for "
+                f"{', '.join(r.get('services') or []) or 'this app'}: {r.get('reason') or 'no reason recorded'}")
 
     def page_lines(self) -> list[str]:
         """The page, always inside the page client's PAGE_LINES: at most PAGE_MODEL_FINDINGS model findings, and
@@ -167,7 +298,8 @@ class Report:
                     ["Held back by a limit:", self.held_back, len(self.held_back)],
                     ["Other reading:", self.other_readings, len(self.other_readings)],
                     ["Not checked:", self.not_checked, len(self.not_checked)]]
-        fixed = 3 + bool(self.restart_note) + (1 + len(self.model_lines) if self.model_lines else 0)
+        top = self.lead_lines + ([self.related_line()] if self.related else [])
+        fixed = 3 + len(top) + bool(self.restart_note) + (1 + len(self.model_lines) if self.model_lines else 0)
 
         def size(sec: list) -> int:
             return 1 + sec[2] + (sec[2] < len(sec[1])) if sec[1] else 0
@@ -178,7 +310,7 @@ class Report:
             sec = next(x for x in sections if x[0] == head)
             if sec[1]:
                 sec[2] = max(1, min(sec[2], size(sec) - 2 - over))  # heading and the "more" line stay
-        lines = [f"{self.title}: {self.state_now}", self.need] + ([self.restart_note] if self.restart_note else [])
+        lines = [f"{self.title}: {self.state_now}", self.need, *top] + ([self.restart_note] if self.restart_note else [])
         for head, items, shown in sections:
             if items:
                 lines += [head] + [f"- {x}" for x in items[:shown]]
@@ -192,14 +324,17 @@ class Report:
     def markdown(self) -> str:
         out = [f"# Incident {self.incident_id}: {self.outcome}", "", f"**{self.title}: {self.state_now}**", "",
                self.need, ""]
+        if self.lead_lines:
+            out += [*self.lead_lines, ""]
+        if self.related:
+            out += [self.related_line(link=True), ""]
         if self.restart_note:
             out += [self.restart_note, ""]
         if self.already_paged:
             a = self.already_paged
             out += [f"Not paged again: you already have incident [{a['incident_id']}]({a['report']}) for "
                     f"{', '.join(a.get('services') or []) or 'this service'}.", ""]
-        out += [f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}"
-                + (" (the fix did not verify)" if self.fix_unverified else ""), ""]
+        out += [f"Cause: {self.cause_line()}", ""]
         if self.times:
             out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
         for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out), ("Held back by a limit", self.held_back),
@@ -216,7 +351,8 @@ class Report:
                 "state_now": self.state_now, "need": self.need, "page_kind": self.page_kind, "alerts": self.alerts,
                 "times": self.times, "findings": self.findings, "ruled_out": self.ruled_out,
                 "not_checked": self.not_checked, "actions": self.actions, "timeline": self.timeline,
-                "seen_before": self.seen_before, "cause": self.cause, "held_back": self.held_back,
+                "seen_before": self.seen_before, "cause": self.cause, "cause_line": self.cause_line(),
+                "lead_lines": self.lead_lines, "related": self.related, "held_back": self.held_back,
                 "other_readings": self.other_readings, "model": self.model, "already_paged": self.already_paged,
                 "restart_note": self.restart_note, "model_down_no_fix": self.model_down_no_fix,
                 "page_lines": self.page_lines()}
@@ -602,7 +738,7 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     # to the incident the human already has for this service.
     already_paged: dict = {}
     held_page = (by_type.get("page_held_back") or [None])[-1]
-    if held_page and outcome == HANDOVER and page_kind == "your_turn":
+    if held_page and outcome == HANDOVER and page_kind in ("your_turn", "decision"):
         hd = held_page["data"]
         other = str(hd.get("already_paged"))
         already_paged = {"incident_id": other, "report": f"../{other}/report.md", "services": hd.get("services") or [],
@@ -620,6 +756,8 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
         # Not for a hand-over held back: the first incident's page already carried the model problem (and the
         # report still says it).
         page_kind = "fyi"  # the fix may be clean, but a human must hear that the model could not serve
+    if opened and opened["data"].get("test"):
+        title, page_kind, need, already_paged = TEST_TITLE + title, "fyi", NEED_TEST, {}
     timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev, view) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
@@ -632,11 +770,32 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
                       impacts[-1]["state"] if impacts else None,
                       [ev["data"] for ev in by_type.get("decision", [])], levels)
     note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"), view, alert_rows)
+    fix_unverified = bool(done and outcome == HANDOVER and verify_ev and verify_ev["data"].get("status") != "RECOVERED")
+    unproven, top = "", ""
+    if cause == UNKNOWN_CAUSE and not done and outcome in (HANDOVER, WAITING):
+        # No fix finished, so the cause has no label from one. Give it the label the fix would have had if it had run
+        # (the one tried, the one watch mode held, the model's proposal, the rules table's pick), marked not proven.
+        would, tried = _would_have_run(by_type, refused)
+        if would:
+            label = cause_for(view, alert_rows, would, outcome, None, [ev["data"] for ev in by_type.get("decision", [])],
+                              levels)
+            if label != UNKNOWN_CAUSE:
+                cause, unproven = label, "the fix did not complete" if tried else "no fix ran"
+        if cause == UNKNOWN_CAUSE and findings:
+            where = next((r["service"] for r in alert_rows if r["service"]), "")
+            top = _top_finding(findings, model_findings)
+            top = f"{top} ({where})" if top and where else top
+    lead = _model_lead(by_type, outcome, refused, fix_unverified)
+    related = {}
+    rel = (by_type.get("related_handover") or [None])[-1]
+    if rel and not (opened and opened["data"].get("test")):
+        d = rel["data"]
+        related = {"incident_id": str(d.get("incident_id")), "report": f"../{d.get('incident_id')}/report.md",
+                   "ago_min": d.get("ago_min"), "services": d.get("services") or [], "reason": d.get("reason") or ""}
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
-                  model_findings, already_paged, note, model_down_no_fix,
-                  fix_unverified=bool(done and outcome == HANDOVER and verify_ev
-                                      and verify_ev["data"].get("status") != "RECOVERED"))
+                  model_findings, already_paged, note, model_down_no_fix, fix_unverified=fix_unverified,
+                  lead_lines=lead, cause_unproven=unproven, top_finding=top, related=related)
 
 
 def _summary(ev: dict, view=None) -> str:

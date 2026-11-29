@@ -194,6 +194,7 @@ class Found:
     am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
+    memory: list = field(default_factory=list)        # one line per service: its memory ratio now (read_memory)
 
 
 def _is_id(v) -> bool:
@@ -344,6 +345,55 @@ def inspect_containers(run: Run, ids: list) -> list:
             raise Refusal("`docker inspect` did not print a JSON list; init cannot read it")
         out_all.extend(d for d in data if isinstance(d, dict))
     return out_all
+
+
+MEM_PERC_RE = re.compile(r"([0-9]{1,3}(?:\.[0-9]{1,4})?)%")
+
+
+def _mib(n: int) -> str:
+    return f"{n / 1048576:.0f} MiB" if n < 10 * 1073741824 else f"{n / 1073741824:.1f} GiB"
+
+
+def read_memory(run: Run, found: "Found") -> list:
+    """Each service's memory ratio now, the way the Docker driver reads `memory_ratio`: memory in use (page cache left
+    out, as `docker stats` shows it) over the container's own limit. A container with no limit gives no ratio (Docker
+    would show the host's memory), so MemoryHigh cannot fire for it. One read-only `docker stats --no-stream` for the
+    running containers that have a limit; a stats call that fails leaves the ratio unread, never a guess."""
+    limits: dict = {}                       # container id -> (service, limit bytes)
+    lines: list = []
+    for s in found.services.values():
+        limited = []
+        for ins in s.inspect:
+            lim = _get(ins, "HostConfig", "Memory")
+            cid = ins.get("Id")
+            running = _get(ins, "State", "Running") is True
+            if running and isinstance(lim, int) and lim > 0 and isinstance(cid, str) and CONTAINER_ID_RE.fullmatch(cid):
+                limited.append((cid, lim))
+        if not s.running:
+            lines.append((s, "not running: memory not read"))
+        elif not limited:
+            lines.append((s, "no memory limit set, so Clockbot reads no memory_ratio for it and MemoryHigh cannot fire "
+                             "(give it mem_limit, or deploy.resources.limits.memory, in its compose file)"))
+        else:
+            for cid, lim in limited:
+                limits[cid] = (s, lim)
+    perc: dict = {}
+    if limits:
+        code, out = run(["docker", "stats", "--no-stream", "--format", "{{.ID}} {{.MemPerc}}", *[c[:12] for c in limits]])
+        for line in (out.splitlines() if code == 0 else []):
+            parts = line.split()
+            m = MEM_PERC_RE.fullmatch(parts[1]) if len(parts) == 2 else None
+            if m and CONTAINER_ID_RE.fullmatch(parts[0]):
+                perc[parts[0][:12]] = float(m.group(1)) / 100
+    by_svc: dict = {}
+    for cid, (s, lim) in limits.items():
+        by_svc.setdefault(s.name, (s, []))[1].append((perc.get(cid[:12]), lim))
+    for s, rows in by_svc.values():
+        words = [f"{r:.2f} of its {_mib(lim)} limit" if r is not None else f"not read (docker stats gave no answer; "
+                 f"limit {_mib(lim)})" for r, lim in rows]
+        lines.append((s, "memory_ratio now " + "; ".join(words)))
+    order = list(found.services)
+    return [f"  {s.name}: {text}" for s, text in sorted(lines, key=lambda x: order.index(x[0].name))]
 
 
 def _get(d, *keys):
@@ -1111,6 +1161,9 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         if s.restart_policy:
             bits.append(f"restart policy {s.restart_policy}")
         L.append(f"  {s.name}: " + "; ".join(bits))
+    if found.memory:
+        L.append("Memory now (memory_ratio as Clockbot reads it; MemoryHigh fires at 0.90 and rising, or 0.97):")
+        L += found.memory
     if found.notes:
         L.append("Notes:")
         L += [f"  {x}" for x in found.notes]
@@ -1326,6 +1379,7 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
     try:
         try:
             found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
+            found.memory = read_memory(run, found)
             text = render(found, args.install)
         except NoApp as e:
             if args.install != "host":
