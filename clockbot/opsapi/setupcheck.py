@@ -56,6 +56,8 @@ TEST_GAP_S = 60.0           # the least time between two test alerts
 ITEM_TIMEOUT_S = 20.0       # one driver check, or the readings read-through
 CHECK_BUDGET_S = 100.0      # the whole check's bound: at least 10 s under the CLI's wait (setup/live.py CHECK_TIMEOUT_S)
 RAN_OUT = "the check ran out of time"                    # why an item that was not reached has no answer
+CHECK_TIMED_OUT = "the driver's check did not answer within"   # the row of one check that ran past ITEM_TIMEOUT_S
+CHECK_FAILED = "the driver's check failed: "                    # the row of one check that raised
 OUT_OF_TIME = f"not checked: {RAN_OUT}"                  # what its row says
 OUT_OF_TIME_FIX = (f"run the check again: one check is bounded at {CHECK_BUDGET_S:g} s so the answer comes inside the "
                    "command's wait, and this item was not reached; if it keeps happening, the slow item above is the one "
@@ -217,11 +219,11 @@ async def _driver_rows(label: str, kind: str, fn, action, profile) -> list[Row]:
     except RanOutOfTime:
         return [Row(f"{label}: {kind} check", NOT_CHECKED, OUT_OF_TIME, OUT_OF_TIME_FIX, src)]
     except asyncio.TimeoutError:
-        return [Row(f"{label}: {kind} check", NOT_CHECKED, f"the driver's check did not answer within {ITEM_TIMEOUT_S:g} s",
+        return [Row(f"{label}: {kind} check", NOT_CHECKED, f"{CHECK_TIMED_OUT} {ITEM_TIMEOUT_S:g} s",
                     "the platform did not answer in time; run the check again, and if it stays slow look at the "
                     "platform's own status", src)]
     except Exception as exc:  # noqa: BLE001  (one driver's failure is one row, never a 500)
-        return [Row(f"{label}: {kind} check", NOT_CHECKED, f"the driver's check failed: {_why(exc)}", FALLBACK_FIX, src)]
+        return [Row(f"{label}: {kind} check", NOT_CHECKED, f"{CHECK_FAILED}{_why(exc)}", FALLBACK_FIX, src)]
     rows = []
     for c in checks or []:
         name, detail = str(getattr(c, "name", "?")), str(getattr(c, "detail", "") or "")
@@ -282,7 +284,10 @@ async def driver_rows(profile, drivers: dict, runner) -> list[Row]:
     out, seen = [], set()
     for r in rows:
         name = r.item.split(": ", 1)[-1]
-        key = (name, r.state, r.detail) if ":" not in name and r.detail != OUT_OF_TIME else (r.item, r.state, r.detail)
+        # Only a driver's own probe rows, asked once per action, are the same row word for word. A check that timed
+        # out, raised or was not reached is that action's own row: folding it would hide which service went unchecked.
+        own = r.detail == OUT_OF_TIME or r.detail.startswith((CHECK_TIMED_OUT, CHECK_FAILED))
+        key = (name, r.state, r.detail) if ":" not in name and not own else (r.item, r.state, r.detail)
         if key in seen:
             continue
         seen.add(key)

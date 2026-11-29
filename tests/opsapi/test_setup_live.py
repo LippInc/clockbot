@@ -380,6 +380,49 @@ async def test_a_check_that_runs_out_of_time_answers_in_time_and_names_what_it_d
     assert again["restart_web: target_resolves:web"]["state"] == "ok", "the bound is per check, not for good"
 
 
+async def test_every_action_whose_check_hits_the_item_limit_gets_its_own_row(tmp_path, monkeypatch):
+    """LOW-A: several actions' driver checks each ran past ITEM_TIMEOUT_S while the check still had time left; the rows
+    read the same `<kind> check` words and were folded into one, so the owner never learned which other services were
+    not checked. Each is shown under its own name."""
+    import time as _time
+    svcs = [f"s{i}" for i in range(8)]
+    text = ("version: 1\napp: {name: demoapp}\nservices:\n"
+            + "".join(f"  {s}: {{platform: {{kind: docker, project: demoapp, service: {s}}}, "
+                      f"health: \"http://{s}:80/h\", stateless: true}}\n" for s in svcs)
+            + "impact:\n  - {reading: s0.up, op: \"==\", value: 1}\n"
+            + "alerts:\n  sources:\n    - {id: builtin, kind: builtin, rules: \"off\"}\n"
+            + "actions:\n" + "".join(f"  restart_{s}: {{verb: restart, targets: [{s}], mode: auto, budget: 2/h}}\n"
+                                     for s in svcs[:6])
+            + "page: {kind: file, path: \"PAGES\"}\n")
+    rig = build(tmp_path, monkeypatch, text=text)
+    monkeypatch.setattr(setupcheck, "_clock", _time.monotonic)
+    monkeypatch.setattr(setupcheck, "CHECK_BUDGET_S", 20.0)
+    monkeypatch.setattr(setupcheck, "ITEM_TIMEOUT_S", 0.2)
+
+    async def hangs(action, services):
+        await asyncio.sleep(5.0)
+    rig.driver.check = hangs
+    r = await rig.client.post("/v1/setup/check", headers=TOKEN)
+    assert r.status_code == 200, r.text
+    rows = rows_of(r.json())
+    items = [f"restart_{s}: docker check" for s in svcs[:6]] + [f"{s}: docker check" for s in svcs[6:]]
+    for item in items:
+        assert item in rows, (item, sorted(rows))
+        assert "did not answer within 0.2 s" in rows[item]["detail"], rows[item]
+
+
+async def test_every_action_whose_check_raises_gets_its_own_row(tmp_path, monkeypatch):
+    """LOW-A, the same fold for the `check failed` rows: two actions and a watched service, each its own row."""
+    rig = build(tmp_path, monkeypatch)
+
+    async def breaks(action, services):
+        raise RuntimeError("daemon went away")
+    rig.driver.check = breaks
+    rows = rows_of((await rig.client.post("/v1/setup/check", headers=TOKEN)).json())
+    failed = [i for i, row in rows.items() if "the driver's check failed: " in row["detail"]]
+    assert "restart_web: docker check" in failed and "db: docker check" in failed, (failed, sorted(rows))
+
+
 async def test_legacy_mode_says_no_setup_file(tmp_path, monkeypatch):
     rig = build(tmp_path, monkeypatch, legacy=True)
     r = await rig.client.post("/v1/setup/check", headers=TOKEN)
