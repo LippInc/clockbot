@@ -526,7 +526,9 @@ def test_the_summary_says_why_each_unit_was_written_and_counts_each_skip_reason(
     assert "neither a datastore nor a web front (2): ssh.service, cron.service" in out
     assert "transient unit: no unit file of its own (1): run-u77.service" in out
     assert "Skipped (5 unit(s)):" in out
-    assert out.rstrip().endswith(f".venv/bin/python tools/setup.py check {tmp_path / 'clockbot.yaml'}")
+    assert f".venv/bin/python tools/setup.py check {tmp_path / 'clockbot.yaml'}" in out
+    # detect-notice: the Not watched list ends init's summary, after the steps
+    assert said[-1].startswith(("- ", "Nothing on the usual list is unwatched."))
     assert "follow deploy/host/README.md" in out
 
 
