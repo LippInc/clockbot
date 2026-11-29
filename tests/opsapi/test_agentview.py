@@ -776,6 +776,28 @@ async def test_folder_listing_leaves_symlinks_out(tmp_path):
     assert [x["bytes"] for x in f["files"]] == [3]
 
 
+async def test_a_folder_the_container_cannot_see_is_not_listed_or_measured(tmp_path):
+    """The Docker install: a folder the owner did not mount is the container's own disk, not the host's, so it gets
+    no size, no ratio and no file names. Known-bad: with no view the same folder lists and measures."""
+    import posixpath
+    from clockbot.readings import mounts
+    d = tmp_path / "logs"
+    d.mkdir()
+    (d / "app.log.1").write_bytes(b"x" * 50)
+    p = folder_profile(tmp_path, d)
+    try:
+        async with client_for(make_app(p)) as c:
+            seen = (await c.get("/v1/folders", headers=KEY)).json()["folders"][0]
+        mounts.activate(mounts.ContainerView([], realpath=posixpath.normpath))
+        async with client_for(make_app(p)) as c:
+            f = (await c.get("/v1/folders", headers=KEY)).json()["folders"][0]
+    finally:
+        mounts.activate(None)
+    assert seen["size_bytes"] and seen["files"]
+    assert f["size_bytes"] is None and f["used_ratio"] is None and f["files"] == []
+    assert f["error"] == "not a mounted folder"
+
+
 async def test_folders_on_both_apps(sandbox, app_p):
     async with client_for(make_app(sandbox)) as c:
         fs = (await c.get("/v1/folders", headers=KEY)).json()["folders"]

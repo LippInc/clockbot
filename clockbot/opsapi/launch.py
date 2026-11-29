@@ -35,7 +35,8 @@ import httpx
 from clockbot.opsapi.app import create_app
 from clockbot.opsapi.registry import PLATFORM_VERBS
 from clockbot.profile import Profile, ProfileError, Reason, load
-from clockbot.readings import ReadingsSource, log_tail_for
+from clockbot.readings import ReadingsSource, log_tail_for, mounts
+from clockbot.readings.host import _compress_folders, declared_disk_paths
 
 PORT = 7000
 HOST_FLAG = "CLOCKBOT_HOST_DRIVERS"
@@ -144,9 +145,68 @@ def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: htt
     return out
 
 
+def _folder_reason(where: str, path: str, writable: bool, verdict: mounts.Verdict) -> Reason:
+    line = mounts.compose_line(path, writable)
+    ro_note = ", read_only: true" if not writable else ""
+    if verdict.code == "relative":
+        return Reason(where, None, f"{path} must be an absolute path (the same path inside the ops API container as on "
+                                   f"the host); see {mounts.DOCS}")
+    if verdict.code == "not_writable":
+        return Reason(where, None, f"{path} is mounted into the ops API container but is {verdict.why}; compress_logs "
+                                   f"writes there. See {mounts.DOCS}")
+    if verdict.code == "read_only":
+        return Reason(where, None, f"{path} is on a read-only mount, and compress_logs needs the folder writable: make "
+                                   f"its volumes line under `opsapi:` in deploy/docker/compose.yml writable (no "
+                                   f"read_only), as {line} ; see {mounts.DOCS}")
+    what = ("compress_logs needs it writable" if writable else
+            "a disk reading is read-only" + ro_note.replace(", ", " (", 1) + ")")
+    return Reason(where, None, f"{path} is not a folder the ops API container can see (it would read the container's "
+                               f"own disk, not yours); {what}. Add under `opsapi:` `volumes:` in "
+                               f"deploy/docker/compose.yml: {line} ; see {mounts.DOCS}")
+
+
+def _check_folders(profile: Profile, env: Mapping[str, str], path: str,
+                   view: mounts.ContainerView | None) -> list[Reason]:
+    """The container install only (ops API not on the host): every declared disk path and compress_logs folder must be
+    inside a mount the owner added to this container, a compress folder on a writable one. Sets the view the readings
+    ask afterwards (`mounts.activate`). The host install reads its own disks: no view, no reasons."""
+    if _on_host(env):
+        mounts.activate(None)
+        return []
+    needs: dict[str, tuple[str, bool]] = {}
+    for aid, action in profile.actions.items():
+        for folder in _compress_folders(action):
+            needs[folder] = (f"actions.{aid}.folder", True)
+    for disk in declared_disk_paths(profile):
+        needs.setdefault(disk, (f"disk.{disk}.used_ratio", False))
+    if not needs:
+        mounts.activate(None)
+        return []
+    unreadable = ""
+    if view is None:
+        try:
+            view = mounts.load_view(own=mounts.own_mounts(env, path))
+        except OSError as exc:
+            view, unreadable = mounts.ContainerView([]), f"{type(exc).__name__}: {exc}"
+    mounts.activate(view)
+    reasons: list[Reason] = []
+    for folder, (where, writable) in needs.items():
+        if unreadable:
+            reasons.append(Reason(where, None, f"cannot check that this container sees {folder}: "
+                                               f"{mounts.MOUNTINFO} is unreadable ({unreadable}); if this ops API runs "
+                                               f"on the host, not in a container, it is started with {HOST_FLAG}=1"))
+            continue
+        verdict = view.verdict(folder, writable)
+        if not verdict.ok:
+            reasons.append(_folder_reason(where, folder, writable, verdict))
+    return reasons
+
+
 def build(env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = None, clock: Any = None,
-          create: Any = create_app, say: Callable[[str], None] | None = None):
-    """The app this launcher serves: the file named by env CLOCKBOT_PROFILE, its drivers, its readings source."""
+          create: Any = create_app, say: Callable[[str], None] | None = None,
+          view: mounts.ContainerView | None = None):
+    """The app this launcher serves: the file named by env CLOCKBOT_PROFILE, its drivers, its readings source.
+    `view` is the container's mounts (default: this process's /proc/self/mountinfo)."""
     path = env.get("CLOCKBOT_PROFILE", "").strip()
     if path in ("", "legacy"):
         raise ProfileError([Reason("", None, "launch.build needs CLOCKBOT_PROFILE=<path to the setup file>")])
@@ -155,7 +215,13 @@ def build(env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = 
         # with drivers it ignores.
         raise ProfileError([Reason("", None, "CLOCKBOT_PROFILE must be set in the process environment")])
     profile = load(path)
-    drivers = drivers_for(profile, env, http=http, clock=clock, say=say)
+    folder_reasons = _check_folders(profile, env, path, view)
+    try:
+        drivers = drivers_for(profile, env, http=http, clock=clock, say=say)
+    except ProfileError as exc:
+        raise ProfileError(exc.reasons + folder_reasons) from None
+    if folder_reasons:
+        raise ProfileError(folder_reasons)
     readings = ReadingsSource(profile, drivers, http if http is not None else httpx.AsyncClient(),
                               log_tail=log_tail_for(profile, drivers))
     return create(drivers=drivers, readings=readings)

@@ -20,6 +20,7 @@ from collections.abc import Mapping
 
 from clockbot.profile.schema import DISK_READING_RE
 
+from . import mounts
 from .runtime import SourceBusy, run_sync
 from .value import Value, not_checked, ok
 
@@ -97,6 +98,9 @@ def disk_reading_name(path: str) -> str:
 
 def disk_reading(path: str, now: float) -> Value:
     name = disk_reading_name(path)
+    unseen = mounts.refusal(path)   # in the Docker install: a path the owner did not mount is the container's own disk
+    if unseen is not None:
+        return not_checked(name, "host", unseen, now)
     try:
         usage = shutil.disk_usage(path)
     except FileNotFoundError:
