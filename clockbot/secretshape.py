@@ -139,8 +139,12 @@ _WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
 # `password=hunter2` is an ordinary string there; in a log line the value after `password=` is a secret whatever it looks like.
 _HEADER = re.compile(r"""\b(?P<name>proxy-authorization|authorization|set-cookie|cookie|x-api-key|x-auth-token|private-token)"""
                      r"""(?P<mid>\\?["']?\s*:\s*\\?["']?)""", re.I)
-_AUTH_VALUE = re.compile(r"""(?:(?:bearer|basic|digest|negotiate|ntlm|token)\s+)?[^\s"',;\\]+""", re.I)
-_COOKIE_VALUE = re.compile(r"""[^"'\\\r\n]+""")
+# an Authorization value: an optional `[` (Go prints a header map as `Authorization:[Bearer tok]`), one scheme word (a known one in
+# any case, or any capitalised one such as `ApiKey`) and the credential; with no scheme word, just the one word
+_AUTH_VALUE = re.compile(r"""\[?(?:(?:(?i:bearer|basic|digest|negotiate|ntlm|token)|[A-Z][A-Za-z0-9-]*)\s+)?[^\s"',;\\\]]+""")
+# a Cookie or Set-Cookie value: name=value pairs and what follows them after a `;` (`Path=/`, `HttpOnly`); text that is not
+# a pair (`invalid cookie: signature mismatch, ERROR count 3`) is not a cookie value and is left alone
+_COOKIE_VALUE = re.compile(r"""[^\s"'\\;=]+=[^\s"'\\;]*(?:;\s*[^\s"'\\;]+)*""")
 _HEADER_VALUE = re.compile(r"""[^\s"',;\\]+""")
 _USERINFO = re.compile(r"""(?P<pre>\b[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"'<>]*:)(?P<pw>[^\s/"'<>]+)(?=@)""")
 _KEY_SEP = re.compile(r"""(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z][A-Za-z0-9_.-]*)\\?["']?(?:\s*=|\s*:\s*)""")
@@ -153,9 +157,19 @@ _LAST_WORDS = frozenset({"password", "passwd", "pwd", "secret", "token", "apikey
 _LAST_PAIRS = frozenset({("api", "key"), ("access", "key"), ("private", "key"), ("secret", "key")})
 
 
+# one unquoted lower-case word that a log says about the secret rather than the secret itself: `token: expired`, `auth=failed`,
+# `secret: not found`. A quoted value, or any other word, is still masked.
+_STATUS_WORDS = frozenset({"expired", "invalid", "missing", "failed", "failure", "ok", "started", "stopped", "not", "none", "null",
+                           "nil", "true", "false", "set", "unset", "required", "denied", "refused", "revoked", "new", "empty",
+                           "unknown", "valid", "rejected", "absent", "disabled", "enabled", "mismatch"})
+
+
 def _secret_key(key: str) -> bool:
     words = [w.lower() for w in _KEY_WORDS.findall(key)]
-    return bool(words) and (words[-1] in _LAST_WORDS or tuple(words[-2:]) in _LAST_PAIRS)
+    if not words:
+        return False
+    last = words[-1]
+    return last in _LAST_WORDS or tuple(words[-2:]) in _LAST_PAIRS or last.endswith(("password", "passwd"))   # PGPASSWORD
 
 
 def _mask_spans(line: str, spans: list[tuple[int, int]]) -> str:
@@ -176,7 +190,7 @@ def _mask_headers(line: str) -> str:
         name = m.group("name").lower()
         rx = _AUTH_VALUE if name.endswith("authorization") else _COOKIE_VALUE if name.endswith("cookie") else _HEADER_VALUE
         v = rx.match(line, m.end())
-        if v and v.end() > v.start():
+        if v and v.end() > v.start() and v.group() not in _STATUS_WORDS:
             spans.append((v.start(), v.end()))
     return _mask_spans(line, spans)
 
@@ -200,7 +214,9 @@ def _value_span(line: str, pos: int, bare: re.Pattern = _BARE_VALUE) -> tuple[in
             end -= 1
         return (start, end) if end > start and not line.startswith(MASK, start) else None
     m = bare.match(line, pos)
-    return (m.start(), m.end()) if m and not line.startswith(MASK, m.start()) else None
+    if not m or line.startswith(MASK, m.start()) or m.group() in _STATUS_WORDS:
+        return None
+    return (m.start(), m.end())
 
 
 def _mask_pairs(line: str) -> str:
@@ -209,7 +225,11 @@ def _mask_pairs(line: str) -> str:
     for m in _KEY_SEP.finditer(line):
         if (spans and m.start() < spans[-1][1]) or not _secret_key(m.group("key")):
             continue
-        v = _value_span(line, m.end(), _BARE_COLON_VALUE if ":" in m.group()[len(m.group("key")):] else _BARE_VALUE)
+        if _KEY_WORDS.findall(m.group("key"))[-1].lower() == "authorization":
+            bare = _AUTH_VALUE
+        else:
+            bare = _BARE_COLON_VALUE if ":" in m.group()[len(m.group("key")):] else _BARE_VALUE
+        v = _value_span(line, m.end(), bare)
         if v is not None:
             spans.append(v)
     return _mask_spans(line, spans)
