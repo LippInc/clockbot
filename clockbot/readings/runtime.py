@@ -26,6 +26,7 @@ from .value import Value, not_checked, ok
 RUNTIME_KEYS = ("running", "starts_10m", "oom", "memory_ratio", "last_change_at",
                 "acting", "asleep", "release_at", "rollout_at")
 STATE_TIMEOUT_S = 5.0
+HOST_BASIS = "of the host's memory: the service has no memory limit"   # the Value's `basis` of a no-limit memory_ratio
 
 # The readings package's own threads for blocking calls (a sync driver's `state()`, a disk stat, a
 # log file read). They never go through the loop's default executor: that one also resolves host
@@ -113,7 +114,8 @@ async def runtime_readings(service: str, driver, now: float, svc=None) -> list[V
         elif isinstance(raw, bool):
             out.append(ok(name, int(raw), "runtime", now))
         elif isinstance(raw, (int, float)):
-            out.append(ok(name, raw, "runtime", now) if math.isfinite(raw)
+            basis = HOST_BASIS if key == "memory_ratio" and state.get("memory_ratio_of") == "host" else None
+            out.append(ok(name, raw, "runtime", now, basis=basis) if math.isfinite(raw)
                        else not_checked(name, "runtime", "non-finite", now))
         else:
             out.append(not_checked(name, "runtime", "wrong type", now))

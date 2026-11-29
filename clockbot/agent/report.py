@@ -73,7 +73,7 @@ QUIET_NO_IMPACT = "no reading it could take is outside its limit"
 # only when the restarted service's own memory reading rose across the samples the bundle holds before the restart.
 RESTART_NOTE_FLAT = "A restart clears what the process held; if it fails again, the cause is still there."
 RESTART_NOTE_LEAK = (
-    "A restart frees memory; it does not fix a leak. {service}.memory_ratio went from {first} to {last} before it, so it is "
+    "A restart frees memory; it does not fix a leak. {service}.memory_ratio{basis} went from {first} to {last} before it, so it is "
     "likely to climb again. The action's own budget is {budget}, so Clockbot may restart it again within that and no "
     "more.{next} The leak needs an owner.")
 MEMORY_RISE = 0.05          # a rise of this much (a ratio, 0 to 1) between the first and the last sample is "rising"
@@ -256,6 +256,29 @@ def _samples(events: list[dict], until: int | None = None) -> list[tuple[int, st
     return out
 
 
+NUMBER_WITH_BASIS = re.compile(r"\S+ \S+ \((.{1,120})\)")
+
+
+def _basis_of(events: list[dict], until: int | None, name: str) -> str:
+    """` (<basis>)` when the newest sample of `name` before `until` came with one ("web.memory_ratio 0.9 (of the
+    host's memory: ...)"), else an empty string."""
+    found = ""
+    for n, ev in enumerate(events):
+        if until is not None and n >= until:
+            break
+        if ev["type"] != "evidence":
+            continue
+        for item in ev["data"].get("items", []):
+            for ln in (item.get("data") or {}).get("lines", []) or []:
+                text = str(ln.get("text") if isinstance(ln, dict) else "")
+                m = NUMBER_WITH_BASIS.fullmatch(text)
+                if m and text.startswith(name + " "):
+                    found = f" ({m.group(1)})"
+                elif text.startswith(name + " "):
+                    found = ""
+    return found
+
+
 def _budget_words(budget: str | None) -> str:
     m = re.fullmatch(r"(\d{1,3})/(h|day)", budget or "")
     return f"{m.group(1)} per {BUDGET_WORDS[m.group(2)]} ({budget})" if m else "its limit"
@@ -286,7 +309,7 @@ def restart_note(events: list[dict], done: list[dict], verified: bool, view=None
         if a["op"] in ids and ids.index(a["op"]) + 1 < len(ids):
             later = f" The next step in the runbook for {alert['alertname']} is {ids[ids.index(a['op']) + 1]}."
             break
-    return RESTART_NOTE_LEAK.format(service=service, first=f"{seen[0]:.0%}", last=f"{seen[-1]:.0%}",
+    return RESTART_NOTE_LEAK.format(service=service, basis=_basis_of(events, cut, f"{service}.memory_ratio"), first=f"{seen[0]:.0%}", last=f"{seen[-1]:.0%}",
                                     budget=_budget_words(act.get("budget")), next=later)
 
 

@@ -143,7 +143,8 @@ def reading_line(name: str, answer: dict | None) -> tuple[str, Any]:
     if v is None:
         why = a.get("why") or ("not a number" if a.get("state") == "ok" else "no answer")
         return f"{name} not checked ({str(why)[:120]})", None
-    return f"{name} {_num(v)}", v
+    basis = a.get("basis")
+    return f"{name} {_num(v)}" + (f" ({basis[:120]})" if isinstance(basis, str) and basis else ""), v
 
 
 def add_alert(b: Bundle, alert: dict) -> list[Evidence]:

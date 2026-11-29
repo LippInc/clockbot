@@ -70,7 +70,9 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   Docker driver reads a container): cache the unit has only read is not counted, so a unit that reads many files does
   not look full. A unit with no `MemoryMax` (it reads `infinity`) is read
   over the host's total memory instead (`MemTotal` in `/proc/meminfo`): the state then carries `memory_ratio_of: host`,
-  and the restart check says "of the host's memory (the service has no memory limit)". Such a ratio is small unless the
+  and the restart check says "of the host's memory (the service has no memory limit)"; the reading itself carries the same
+  words ("of the host's memory: the service has no memory limit"), so the agent and the report show them beside the
+  number. Such a ratio is small unless the
   unit is eating the host, so the memory part of a restart's trigger fires late for it; set a `MemoryMax` on the unit
   if you want it to fire sooner. With no honest number the reading is left out and says why (not_checked, with the reason
   in the report): `MemoryCurrent` or `MemoryMax` not reported, `MemoryCurrent` not set (memory accounting is off for the

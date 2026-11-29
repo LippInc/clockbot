@@ -42,14 +42,17 @@ class Value:
     # an HTTP status or any other error leaves it None. `why` keeps the exception's name; this is
     # the class of failure, for the blind verdict.
     cause: str | None = None
+    # What a number is a fraction of, when the reading's name alone does not say: a `memory_ratio` of a service with
+    # no memory limit is "of the host's memory: the service has no memory limit". None for every other reading.
+    basis: str | None = None
 
 
 def ok(name: str, value, source: str, now: float, trust: str | None = None,
-       cause: str | None = None) -> Value:
+       cause: str | None = None, basis: str | None = None) -> Value:
     """A checked answer; trust comes from the source kind unless it is given."""
     return Value(value=value, state=OK, source=source, at=now, name=name,
                  trust=trust if trust is not None else TRUST_BY_SOURCE.get(source, UNTRUSTED),
-                 cause=cause)
+                 cause=cause, basis=basis)
 
 
 def not_checked(name: str, source: str, why: str, now: float, cause: str | None = None) -> Value:
