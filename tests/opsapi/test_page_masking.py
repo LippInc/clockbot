@@ -9,6 +9,7 @@ every plant found in the receiver's body: sk-ant key, approval token, agent key,
 """
 from __future__ import annotations
 
+import functools
 import json
 import re
 import time
@@ -254,6 +255,38 @@ def test_a_dropped_character_inside_a_secret_is_gone_before_the_rules_read_it(dr
         assert text == f"t approve-\ufffdtest-token" + f"approve-\ufffdtest-token" + f"{HEX40[:20]}\ufffd{HEX40[20:]}"
     else:
         assert (title, lines) == (f"t {MASK}", [MASK, MASK])
+
+
+@functools.cache
+def every_character_clean_page_drops() -> tuple[str, ...]:
+    """Found by asking `clean_page` itself, one code point at a time over the whole of Unicode (a lone surrogate aside): the
+    ones it removes from `a<char>b`. Not a list the masking and the test share, so a character added to the senders'
+    set later is probed without anyone remembering to add it here."""
+    return tuple(chr(c) for c in range(0x110000) if not 0xD800 <= c <= 0xDFFF and clean_page("t", [f"a{chr(c)}b"])[1] == ["ab"])
+
+
+def test_the_probe_over_the_senders_dropped_characters_is_not_empty_and_finds_the_known_ones():
+    """Known-bad guard for the probe below: a probe that finds nothing would pass anything."""
+    dropped = every_character_clean_page_drops()
+    assert len(dropped) > 200, len(dropped)
+    for known in ("\t", "\r", "\x00", "\x1b", "\x7f", "\x9f", "\xad", "\u200b", "\u2028", "\u202e", "\u2064", "\u3164",
+                  "\ufeff", "\U000e0000", "\U000e007f"):
+        assert known in dropped, repr(known)
+    for kept in ("\n", " ", "a", "\u200d", "\u200f", "\U0001f600"):
+        assert kept not in dropped, repr(kept)
+
+
+def test_no_single_character_a_sender_drops_can_rejoin_a_secret_masked_around_it():
+    """Every character `clean_page` drops, planted inside a held secret and inside a 40-hex run, in the title and in a
+    line: nothing of either is left, and `clean_page` then finds nothing more to drop (the stored copy is the sent copy)."""
+    bad = []
+    for ch in every_character_clean_page_drops():
+        title, lines = pagemask.mask_page(f"t approve-{ch}test-token", [f"approve-{ch}test-token", f"{HEX40[:20]}{ch}{HEX40[20:]}"],
+                                          [APPROVAL])
+        text = title + "".join(lines)
+        if APPROVAL in text or HEX40 in text or (title, lines) != (f"t {MASK}", [MASK, MASK]) or clean_page(title, lines) != (title, lines, 0):
+            bad.append(ch)
+    assert not bad, [hex(ord(c)) for c in bad]
 
 
 def test_a_tab_inside_a_key_word_or_a_url_password_cannot_keep_the_value_readable():
