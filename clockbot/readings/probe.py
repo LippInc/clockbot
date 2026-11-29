@@ -325,9 +325,11 @@ async def probe_reading(url: str, http: httpx.AsyncClient, now: float, name: str
     """One declared `probe:` reading: the `up` half of a health probe, sampled as the reading
     asks (contract z13). `up` is 0 once `fail_min` samples have failed and 1 once too few samples
     are left to fail that many; sampling stops as soon as either is settled. Every sample's value
-    carries the same `now`. A bad URL reads not_checked at once. A down reading's cause is its
-    failed samples' own cause when they all have one (the same one, else `connect`), and None when
-    any of them failed another way. With `follow: true` (z33) each sample is the redirect-following
+    carries the same `now`. A bad URL reads not_checked at once. A down reading's cause is None
+    when any failed sample has no cause of its own. Otherwise it is the failed samples' cause when
+    they all agree; when they differ it is `connect` if every one of them is connect-class, else
+    None (a `redirect` or `tls` cause is never mixed into a connect-class one, which the blind
+    check would count). With `follow: true` (z33) each sample is the redirect-following
     customer-path check, and a down reading's `why` names the hops of its last failed sample."""
     samples, gap_s, fail_min, timeout_s = _sampling(reading)
     follow = getattr(reading, "follow", False) is True
