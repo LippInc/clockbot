@@ -490,3 +490,44 @@ def test_the_apt_text_says_add_keep_and_what_a_shorter_retention_does():
     prom = units.apt_files()["etc-default-prometheus"]
     assert "ADD this flag" in prom and "keep every flag you already have" in prom
     assert "never set a shorter one" in prom and "deletes older data" in prom and "loopback" in prom
+
+
+# ---- fix run 1, LOW-3, LOW-4, LOW-5, LOW-8 and the regenerate hint (LOW-9) ---------------------------------------
+
+def test_obi_gets_an_unlimited_memlock_so_it_starts_non_root_on_kernels_before_5_11():
+    for options in (dict(), dict(obi_as_root=True)):
+        assert "LimitMEMLOCK=infinity\n" in units.unit_files(ebpf=True, open_ports=[80], **options)[OBI]
+    assert "CAP_SYS_RESOURCE" not in units.unit_files(ebpf=True, open_ports=[80])[OBI]
+
+
+def test_obi_pins_context_propagation_to_disabled_in_the_unit():
+    text = units.unit_files(ebpf=True, open_ports=[80])[OBI]
+    assert "Environment=OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled\n" in text
+
+
+@pytest.mark.parametrize("value", ["all", "headers", "ip", ""])
+def test_obi_context_propagation_switched_on_is_refused_by_name(value):
+    bad = mutate(golden(OBI), "OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled", f"OTEL_EBPF_BPF_CONTEXT_PROPAGATION={value}")
+    assert "context_propagation" in rules(verify_units.unit(OBI, bad))
+
+
+def test_obi_with_no_context_propagation_line_is_a_difference():
+    bad = mutate(golden(OBI), "Environment=OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled\n", "")
+    assert rules(verify_units.unit(OBI, bad)) == {"differs_from_generated"}
+
+
+def test_a_root_obi_also_gets_the_kernel_protections_and_a_kit_user_obi_does_not():
+    root = units.unit_files(ebpf=True, open_ports=[80], obi_as_root=True)[OBI]
+    kit = units.unit_files(ebpf=True, open_ports=[80])[OBI]
+    for line in ("ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes", "ProtectKernelLogs=yes"):
+        assert line + "\n" in root and line + "\n" not in kit
+
+
+def test_node_exporter_has_a_memory_limit_so_it_cannot_take_memory_from_the_app():
+    assert "MemoryMax=128M\n" in units.unit_files()[NODE]
+
+
+def test_a_difference_says_how_to_regenerate_the_unit():
+    detail = next(f.detail for f in verify_units.unit(PROM, mutate(golden(PROM), "MemoryMax=256M", "MemoryMax=1G")).findings
+                  if f.rule == "differs_from_generated")
+    assert "kit_install.py --write --force" in detail

@@ -17,6 +17,7 @@ ProtectSystem=strict
 ProtectHome=read-only
 PrivateTmp=yes
 CapabilityBoundingSet=
+MemoryMax=128M
 
 [Install]
 WantedBy=multi-user.target
