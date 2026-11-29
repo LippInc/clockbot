@@ -248,8 +248,10 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
         return 2
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
-    from clockbot.setup.check import default_file
+    from clockbot.setup.check import DOCKER_FILE, FALLBACK_NOTE, default_file
     path = Path(file) if file else Path(default_file())
+    if not file and path.as_posix() == DOCKER_FILE:
+        say(FALLBACK_NOTE)                      # every message below must be about a file the owner can identify
     shown = str(path)
     try:
         data = path.read_bytes()

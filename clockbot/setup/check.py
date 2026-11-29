@@ -15,6 +15,9 @@ DOCKER_FILE = "deploy/docker/clockbot.yaml"          # where the Docker install'
 NEEDS_HEALTH = ("ServiceDown", "SlowResponses")      # the probe rules: a service with no `health` has neither
 
 
+FALLBACK_NOTE = f"(no ./{DEFAULT_FILE} here: using {DOCKER_FILE})"
+
+
 def default_file() -> str:
     """The file `check` and `allow` take when none is named: ./clockbot.yaml, else the Docker install's own copy when only
     that one exists (the ops API's `allow` command line names no file)."""
@@ -130,6 +133,8 @@ def main(argv: list, say: Callable[[str], None] = print) -> int:
         say(usage())
         return 0 if argv and argv[0] in ("-h", "--help") else 2
     path = argv[0] if argv else default_file()
+    if not argv and path == DOCKER_FILE:
+        say(FALLBACK_NOTE)                      # the output below must say which file it is about
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="replace")
     from clockbot.profile import ProfileError, load
