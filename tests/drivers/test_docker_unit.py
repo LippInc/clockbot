@@ -93,6 +93,7 @@ class FakeDocker:
         self.containers: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
         self.queries: list[dict] = []
+        self.stats_params: list[dict] = []   # the query of every stats call
         self.leaky = False           # a proxy that wrongly lets the forbidden calls through (Docker then answers itself)
         self.denied_prefix = ()      # paths the proxy refuses with 403
         self.fail_all = False
@@ -159,6 +160,7 @@ class FakeDocker:
             return httpx.Response(200, json=body)
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "GET" and parts[2] == "stats":
             assert request.url.params.get("stream") == "false"
+            self.stats_params.append(dict(request.url.params))
             return httpx.Response(200, json=self.containers[parts[1]]["stats"])
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "POST" and parts[2] == "restart":
             assert request.url.params.get("t") == "10"
@@ -272,6 +274,14 @@ async def test_state_reads_every_key_from_the_container_and_one_shot_stats(env):
     assert s == {"running": 1, "oom": 0, "memory_ratio": round(60 / 512, 4), "last_change_at": int(T0 - 3600),
                  "starts_10m": 0, "acting": False}
     assert ("GET", "/containers/notes-web-1/stats") in env.docker.calls
+
+
+@pytest.mark.parametrize("memory", [0, 512 * MB])
+async def test_the_stats_call_asks_for_one_shot_so_the_daemon_does_not_wait_for_a_cpu_sample(env, memory):
+    """Without it `stats?stream=false` waits 1-2 s for a CPU sample, and every container with no limit now makes that call."""
+    env.docker.add("notes-web-1", memory=memory)
+    await env.driver.state(env.web)
+    assert env.docker.stats_params == [{"stream": "false", "one-shot": "true"}]
 
 
 async def test_memory_ratio_reads_the_old_cgroup_key_and_never_goes_below_zero(env):

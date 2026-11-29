@@ -411,7 +411,7 @@ class DockerDriver:
             return {}                              # a stopped container has no memory reading
         limited = isinstance(set_limit, int) and set_limit > 0
         try:
-            stats = await self._get_json(f"/containers/{name}/stats", {"stream": "false"}, STATS_TIMEOUT_S)
+            stats = await self._get_json(f"/containers/{name}/stats", {"stream": "false", "one-shot": "true"}, STATS_TIMEOUT_S)
         except DriverError:
             return {"memory_ratio_why": "Docker's stats for the container could not be read"}
         ms = stats.get("memory_stats") if isinstance(stats, dict) and isinstance(stats.get("memory_stats"), dict) else {}
