@@ -1,8 +1,10 @@
 """What a LIVE fix rests on: a live finding that cites a reading the fix's own checks read.
 
-The readings a fix's condition rests on are the readings its own `when` lines read in the setup file
-(`view.check_readings(key)`, `{service}` filled with the key's target). There is no per-app table. A citation
-counts for a reading only when its quote is in exactly one line of an evidence item, that line names the reading
+The readings a fix's condition rests on are the readings its own `when` lines read in the setup file, `{service}`
+filled with the key's target (or the action's one target), the same lines THE FIXES block shows. An `already` line
+says the fix is done, not that it is needed, so its reading never counts. There is no per-app table. A citation
+counts for a reading only when its quote is in exactly one line of an evidence item, on whole tokens (a quote that
+cuts a reading's name or a number in half is no quote of it), that line names the reading
 (`data.lines[].reading`, written by the collector, by `read_reading` and, for the ops API's precondition answer,
 from each check's `reading` field), the item is TRUSTED and answered, and the line is not the ops API's own
 header or gate line. Quote matching is the brain's: whitespace and case normalised, never fuzzy.
@@ -12,8 +14,11 @@ runs is still the ops API's own preconditions.
 """
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from typing import Any
+
+from . import prompt
 
 from .collector import OK, TRUSTED, Bundle, Evidence
 
@@ -25,11 +30,18 @@ def norm(s: str) -> str:
 
 
 def condition_readings(view: Any, key: str) -> list[str]:
-    """The reading ids the fix a key names reads in its own checks, in file order."""
-    _, params = view.parse_key(key)
-    svc = (params or {}).get("service")
-    got = [str(r).replace("{service}", str(svc)) if svc else str(r) for r in view.check_readings(key)]
+    """The reading ids the fix a key names reads in its own `when` lines, in file order, `{service}` filled as
+    `prompt.check_lines` fills it."""
+    aid, params = view.parse_key(key)
+    svc = prompt.key_service(view, aid, params)
+    got = [str(c["reading"]).replace("{service}", svc) if svc else str(c["reading"])
+           for c in view.actions[aid].get("when") or []]
     return list(dict.fromkeys(got))
+
+
+def _token_pattern(q: str) -> re.Pattern:
+    """The quote as whole tokens: no word character, and no `<digit>.` or `.<digit>`, right before or after it."""
+    return re.compile(r"(?<!\w)(?<!\d\.)" + re.escape(q) + r"(?!\w)(?!\.\d)")
 
 
 def quoted_line(ev: Evidence, quote: str) -> dict | None:
@@ -38,7 +50,8 @@ def quoted_line(ev: Evidence, quote: str) -> dict | None:
     lines = (ev.data or {}).get("lines") if isinstance(ev.data, dict) else None
     if not q or not isinstance(lines, list):
         return None
-    hits = [ln for ln in lines if isinstance(ln, dict) and q in norm(ln.get("text", ""))]
+    pat = _token_pattern(q)
+    hits = [ln for ln in lines if isinstance(ln, dict) and pat.search(norm(ln.get("text", "")))]
     return hits[0] if len(hits) == 1 else None
 
 

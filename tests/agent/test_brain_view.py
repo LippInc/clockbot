@@ -158,6 +158,76 @@ async def test_a_view_that_cannot_be_rendered_starts_no_run_and_logs_nothing(tmp
     assert not log.exists() or events(tmp_path) == []
 
 
+# ---- the basis: whole tokens, when lines only ---------------------------------------------------------------------
+def _reading_line(b, text, reading, kind="metrics"):
+    return b.add("readings", reading.split(".")[0], TRUSTED, OK,
+                 {"lines": [{"text": text, "kinds": [kind], "reading": reading}]}, text)
+
+
+@pytest.mark.parametrize("line,quote,ok", [
+    ("shop.error_ratio_5xx 0.41", "shop.error_ratio_5xx 0.41", True),
+    ("shop.error_ratio_5xx 0.41", "error_ratio_5xx 0.41", True),
+    ("shop.error_ratio_5xx 0.41", "0.41", True),
+    ("web.memory_ratio 0.41", "memory_ratio 0.41", True),                    # the prompt's own example of a quote
+    ("errors_on_new_version: met - 5xx share 41% (readings, reading shop.error_ratio_5xx)", "5xx share 41%", True),
+    ("shop-blue.memory_high is 1", "shop-blue.memory_high is 1", True),
+    ("shop.error_ratio_5xx 0.41", "shop.error_ratio_5xx 0.4", False),        # another value
+    ("shop.error_ratio_5xx 0.41", "ratio_5xx 0", False),                     # a token cut in half, both ends
+    ("shop.error_ratio_5xx 0.41", "5", False),
+    ("shop.error_ratio_5xx 0.41", "0.4", False),
+    ("shop.error_ratio_5xx 0.41", "ratio_5xx", False),
+    ("shop.error_ratio_5xx 0.41", "shop.error", False),
+    ("shop.error_ratio_5xx 10.41", "0.41", False),
+])
+def test_a_basis_quote_counts_only_on_whole_tokens(line, quote, ok):
+    from clockbot.agent.basis import quoted_line
+    b = Bundle()
+    ev = _reading_line(b, line, "shop.error_ratio_5xx")
+    assert (quoted_line(ev, quote) is not None) is ok
+
+
+def _finding(fid, eid, quote):
+    return {"id": fid, "text": "t", "confidence": 0.5, "label": "ONE SOURCE", "ruled_out": False,
+            "citations": [{"eid": eid, "quote": quote}], "rests_on": []}
+
+
+def _gap(tmp_path, view, b, key, quote):
+    run, *_ = make_run(tmp_path, view, bundle=b)
+    run.findings["F1"] = br.assess(_finding("F1", "E1", quote), b, run.findings)
+    op, params = view.parse_key(key)
+    return run.basis_gap(br.Proposal(br.ACT, key, op, params, "r", ["F1"], [], [], [], [], []))
+
+
+async def test_a_half_token_quote_is_no_basis_for_a_fix(tmp_path):
+    b = Bundle()
+    _reading_line(b, "shop.error_ratio_5xx 0.41", "shop.error_ratio_5xx")
+    assert _gap(tmp_path, sandbox(), b, "switch_back", "shop.error_ratio_5xx 0.41") is None
+    for quote in ("shop.error_ratio_5xx 0.4", "ratio_5xx 0", "5"):
+        g = _gap(tmp_path, sandbox(), b, "switch_back", quote)
+        assert g is not None and g.no_evidence, quote
+
+
+async def test_an_already_reading_alone_is_no_basis_for_a_fix(tmp_path):
+    view = sandbox(lambda x: x["actions"]["flag_degraded_on"].__setitem__(
+        "already", {"reading": "shop.flag_x", "op": "==", "value": 1}))
+    b = Bundle()
+    _reading_line(b, "shop.flag_x 0", "shop.flag_x")
+    g = _gap(tmp_path, view, b, "flag_degraded_on", "shop.flag_x 0")
+    assert g is not None and g.no_evidence and "shop.flag_x" not in g.needs
+
+
+def test_the_condition_readings_are_the_when_lines_with_the_target_filled():
+    from clockbot.agent.basis import condition_readings
+    view = sandbox()
+    assert condition_readings(view, "restart_service:shop-blue") == ["shop-blue.memory_high"]
+    assert condition_readings(view, "flag_degraded_off") == ["shop.flag_degraded_mode_on", "payments.up_min_1m",
+                                                              "payments.probe_1s"]
+    one = app_p(lambda x: x["actions"]["restart_grafana"].__setitem__(
+        "when", [{"reading": "{service}.up", "op": "==", "value": 0, "for_s": 30}]))
+    assert condition_readings(one, "restart_grafana") == ["grafana.up"]
+    assert condition_readings(app_p(), "restart_grafana") == []
+
+
 # ---- the checker's request -----------------------------------------------------------------------------------
 DESC = "Rolls the shop back to the warm release it ran before."
 
