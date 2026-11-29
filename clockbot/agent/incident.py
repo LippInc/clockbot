@@ -1439,11 +1439,13 @@ class Manager:
                              paged_ago_s=round(self.clock() - last_at, 1), window_s=MODEL_DOWN_PAGE_S,
                              need=NEED_MODEL_ALREADY.format(id=last_id))
             report = self._build(inc, outcome, reason)
+        disk_refused = False
         try:
             rep.write(report, inc.folder)
         except Exception as exc:  # a disk that refuses (a disk fill is exactly when) never swallows the page
+            disk_refused = True
             err = f"{type(exc).__name__}: {exc}"[:200]
-            inc.audit.append("error", where="report_write", error=err)
+            _append_if_it_can(inc, "error", where="report_write", error=err)  # the log is on the same disk
             if report.page_kind:  # the plain page text, which says the report could not be written
                 plain = PlainReport(inc, outcome, reason, err)
                 plain.page_kind, plain.need = report.page_kind, report.need
@@ -1457,8 +1459,12 @@ class Manager:
                 inc.paged_at = self.clock()
                 if report.model_down_no_fix:
                     self.model_down_page = (inc.id, inc.paged_at)
-            inc.audit.append("page", kind=report.page_kind, status=r.body.get("status"), http=r.status_code,
-                             lines=len(report.page_lines()))
+            page_event = {"kind": report.page_kind, "status": r.body.get("status"), "http": r.status_code,
+                          "lines": len(report.page_lines())}
+            if disk_refused:  # the page went out; a log the full disk refuses must not make the close fail
+                _append_if_it_can(inc, "page", **page_event)
+            else:
+                inc.audit.append("page", **page_event)
         await self._anchor(inc)  # every outcome, HOLDING included: it is also how the grader sees a close
         if close:
             inc.phase, inc.step = CLOSED, "closed"
@@ -1619,13 +1625,25 @@ class Manager:
         return out
 
 
+def _append_if_it_can(inc: Incident, type_: str, **data: Any) -> None:
+    """An audit event written when the log can take it: after the disk refused the report, the log (same disk) may
+    refuse too, and that must never stop the page or make the close fail."""
+    try:
+        inc.audit.append(type_, **data)
+    except Exception:
+        pass
+
+
 def _handover_unpaged(events: list[dict], outcome: dict) -> bool:
-    """A HANDOVER close with no page after it and none held back: the process stopped between the logged outcome
-    and the page (or the page call failed). A restart hands it over again so the person is paged."""
+    """A HANDOVER close that no page reached and none was held back for: after the logged outcome there is neither a
+    `page` event whose status is "sent" (the ops API took it) nor a `page_held_back`. That covers a process that
+    stopped before the page call, and a page the ops API refused (a budget 409) or failed (an HTTP error, no status):
+    `_close` logs a `page` event for those too. A restart hands it over again so the person is paged."""
     if outcome["data"].get("outcome") != rep.HANDOVER:
         return False
     after = events[next(i for i, e in enumerate(events) if e is outcome) + 1:]
-    return not any(e["type"] in ("page", "page_held_back") for e in after)
+    return not any(e["type"] == "page_held_back"
+                   or (e["type"] == "page" and (e.get("data") or {}).get("status") == "sent") for e in after)
 
 
 def _alert_view(a: dict) -> dict:
