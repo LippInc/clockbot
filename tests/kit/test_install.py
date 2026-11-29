@@ -524,3 +524,30 @@ def test_an_unknown_or_incomplete_argument_is_a_usage_refusal_that_writes_nothin
 def test_help_prints_usage_and_exits_zero(world, capsys):
     assert kit_install.main(["-h"], world.env(fetch=forbid_network)) == 0
     assert "--write" in capsys.readouterr().out
+
+
+# ---- fix run 1, MED-1: folders the installer creates are 0755 whatever the caller's umask --------------------
+
+def test_every_folder_the_installer_creates_is_given_0755_explicitly(world, tmp_path, capsys, monkeypatch):
+    # mkdir's mode is cut by the umask, so only an explicit chmod makes the folders reachable by the service user.
+    # This runs everywhere (it records the calls); the umask test below needs POSIX.
+    chmods: list[tuple[str, int]] = []
+    real = os.chmod
+    monkeypatch.setattr(os, "chmod", lambda path, mode, *a, **k: (chmods.append((str(path), mode)), real(path, mode, *a, **k))[1])
+    root = tmp_path / "root"
+    assert run(["--write"], world.env(), root, capsys)[0] == 0
+    given = {Path(p).relative_to(root).as_posix() for p, mode in chmods if mode == 0o755 and Path(p).is_dir()}
+    for folder in ("opt/clockbot-kit", "opt/clockbot-kit/prometheus-9.1.0", "etc/clockbot-kit", "etc/systemd/system"):
+        assert folder in given, f"{folder} was created without an explicit 0755 (chmods: {sorted(given)})"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="umask and directory modes are POSIX; the test above covers the calls everywhere")
+def test_folders_are_0755_under_umask_077(world, tmp_path, capsys):
+    old = os.umask(0o077)
+    try:
+        root = tmp_path / "root"
+        assert run(["--write"], world.env(), root, capsys)[0] == 0
+    finally:
+        os.umask(old)
+    for folder in ("opt/clockbot-kit", "opt/clockbot-kit/prometheus-9.1.0", "etc/clockbot-kit"):
+        assert (root / folder).stat().st_mode & 0o777 == 0o755, folder
