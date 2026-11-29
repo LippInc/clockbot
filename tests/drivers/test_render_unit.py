@@ -1904,3 +1904,96 @@ async def test_med2_restart_raises_driver_error_on_unreadable_events_body():
     fake2.queue[("GET", f"/services/{SID}/events")] = [httpx.Response(200, text="<html>gateway</html>")]
     with pytest.raises(DriverError, match="not a list"):
         await steps2[1].fn(tok)
+
+
+# ---- fix run 2, MED: single-page events unless free + live + empty + >=900s, stop on server event ---
+
+def _full_non_server_page(prefix: str = "evt-d0p", count: int = 100,
+                          ev_type: str = "deploy_ended", cursor: str | None = "cur") -> list[dict]:
+    return [
+        {"event": {"id": f"{prefix}{i:05d}", "timestamp": "2026-11-28T12:04:00Z",
+                   "serviceId": SID, "type": ev_type, "details": {}},
+         "cursor": "" if cursor == "" else f"{cursor}{i}"}
+        for i in range(count)
+    ]
+
+
+async def test_fix2_med_paid_service_makes_one_events_call():
+    fake = FakeRender()
+    fake.service["serviceDetails"]["plan"] = "starter"
+    fake.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T11:00:00Z"
+    page = _full_non_server_page()
+    fake.dynamic[("GET", f"/services/{SID}/events")] = lambda r: httpx.Response(200, json=page)
+    drv = await resolved(fake)
+    st = await drv.state(SVC)
+    assert fake.paths().count(f"/services/{SID}/events") == 1
+    assert st["asleep"] == 0 and st["running"] == 1
+
+
+async def test_fix2_med_slow_paid_service_keeps_running_under_state_timeout():
+    from clockbot.readings import OK, runtime_readings
+
+    fake = FakeRender()
+    fake.service["serviceDetails"]["plan"] = "starter"
+    fake.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T11:00:00Z"
+    page = _full_non_server_page()
+    fake.dynamic[("GET", f"/services/{SID}/events")] = lambda r: httpx.Response(200, json=page)
+
+    async def slow(request: httpx.Request) -> httpx.Response:
+        await asyncio.sleep(0.6)
+        return fake.handler(request)
+
+    drv = RenderDriver(api_key=KEY, http=httpx.AsyncClient(transport=httpx.MockTransport(slow)), clock=fake.clock)
+    assert await drv.resolve(SVC) == SID
+    vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+    assert vals["web.running"].state == OK and vals["web.running"].value == 1
+    assert fake.paths().count(f"/services/{SID}/events") == 1
+
+
+async def test_fix2_med_full_first_page_with_empty_cursor_keeps_starts_10m():
+    page = _full_non_server_page(count=97, ev_type="deploy_ended", cursor="c")
+    page.extend([
+        {"event": {"id": f"evt-d0start{i:03d}", "timestamp": "2026-11-28T12:04:00Z",
+                   "serviceId": SID, "type": "server_restarted", "details": {}}, "cursor": ""}
+        for i in range(3)
+    ])
+    fake = FakeRender()
+    fake.dynamic[("GET", f"/services/{SID}/events")] = lambda r: httpx.Response(200, json=page)
+    st = await (await resolved(fake)).state(SVC)
+    assert st["starts_10m"] == 3
+    assert st["last_change_at"] == pytest.approx(NOW - 60)
+
+    # Free empty service with an empty cursor on a full first page still reads starts_10m (asleep stays unknown)
+    fake2 = FakeRender()
+    fake2.instances = []
+    fake2.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T11:00:00Z"
+    page_no_server = _full_non_server_page(count=100, ev_type="deploy_ended", cursor="")
+    fake2.dynamic[("GET", f"/services/{SID}/events")] = lambda r: httpx.Response(200, json=page_no_server)
+    st2 = await (await resolved(fake2)).state(SVC)
+    assert st2["starts_10m"] == 0
+    assert "asleep" not in st2
+
+
+async def test_fix2_med_free_empty_service_stops_paging_at_first_server_event_page():
+    fake = FakeRender()
+    fake.instances = []
+    fake.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T11:00:00Z"
+    page1 = _full_non_server_page(prefix="evt-d0p1_", cursor="p1_")
+    page2 = _full_non_server_page(prefix="evt-d0p2_", count=99, cursor="p2_")
+    page2.insert(0, {"event": {"id": "evt-d0p2fail", "timestamp": "2026-11-28T11:20:00Z",
+                               "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "p2_0"})
+    page3 = [{"event": {"id": "evt-d0p3", "timestamp": "2026-11-28T11:05:00Z",
+                        "serviceId": SID, "type": "deploy_ended", "details": {}}, "cursor": "last"}]
+
+    def paged(request: httpx.Request) -> httpx.Response:
+        c = request.url.params.get("cursor")
+        if c is None:
+            return httpx.Response(200, json=page1)
+        if c == "p1_99":
+            return httpx.Response(200, json=page2)
+        return httpx.Response(200, json=page3)
+
+    fake.dynamic[("GET", f"/services/{SID}/events")] = paged
+    st = await (await resolved(fake)).state(SVC)
+    assert fake.paths().count(f"/services/{SID}/events") == 2
+    assert st["asleep"] == 0 and st["running"] == 0
