@@ -77,9 +77,11 @@ impact:
 ```
 
 How to pick the number: count the busiest normal minute, a few times (Docker:
-`docker logs <container> --since 1m | grep -c " ERROR "`; systemd:
+`docker logs <container> --since 1m 2>&1 | grep -c " ERROR "`; systemd:
 `journalctl -u <unit> --since -1m | grep -c " ERROR "`), or divide one normal hour's count by 60 and add headroom,
-and set `value:` above it.
+and set `value:` above it. The `2>&1` matters: the reading counts both output streams, and many apps log their
+errors to stderr, so a count without it comes out too low (the journal keeps both streams, so `journalctl` needs
+no flag).
 
 The impact line means: customers are fine while the minute's count stays below `value:`. The line must keep failing
 for `for_s` before it pages, so a short burst does not page on its own.
@@ -109,7 +111,8 @@ above that.
 ## Whether the app can still write its data folders (host installs)
 
 A full disk or a changed folder owner stops writes while every health page still answers. A `writable` reading
-writes a canary file into the folder as the service's user; the impact line is what turns the reading into a page:
+checks whether the service's user could still write into the folder: the answer is computed from the folder's
+owner, mode, mount and free space, and nothing is written. The impact line is what turns the reading into a page:
 
 ```yaml
 readings:

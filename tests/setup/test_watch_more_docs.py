@@ -132,6 +132,33 @@ def test_the_zero_errors_check_is_not_vacuous(tmp_path):
     assert seen >= 2, f"the doc has {seen} error-count impact lines, expected the log and the 5xx ones"
 
 
+def test_the_docker_logs_recipe_counts_stderr_too():
+    # MED-A (fix run 2): Clockbot reads a container's stdout AND stderr (drivers/docker.py asks for both streams),
+    # so a `docker logs ... | grep -c` recipe must redirect stderr into the pipe (`2>&1`): without it the owner
+    # measures stdout only, sets `value:` from a too-low count, and stderr pushes a healthy app past it.
+    text = MD.read_text(encoding="utf-8") if MD.is_file() else ""
+    recipes = [ln.strip() for ln in text.splitlines() if "docker logs" in ln and "grep -c" in ln]
+    assert recipes, "no docker logs counting recipe in the doc (the guard against a vacuous pass)"
+    for r in recipes:
+        assert "2>&1" in r, f"the recipe counts stdout only: {r}"
+
+
+def test_the_writable_block_says_nothing_is_written():
+    # fix run 2: the writable reading computes its answer from the folder's owner, mode, mount and free space and
+    # never writes anything; the old text claimed it "writes a canary file into the folder", which is false and
+    # against the safety rule (a recipe that writes into a customer's data folder).
+    text = MD.read_text(encoding="utf-8") if MD.is_file() else ""
+    assert "canary" not in text, "the writable section still says the reading writes a canary file"
+    writable_blocks = [b for b in _blocks(text) if "writable:" in b]
+    assert writable_blocks, "no writable block in the doc"
+    for b in writable_blocks:
+        assert not re.search(r"writes? (a|an) [^.`]*\bfile\b", b), b
+    section = text.split("## Whether the app can still write", 1)[-1].split("## ", 1)[0]
+    assert "nothing is written" in section, "the writable section must say nothing is written"
+    for word in ("owner", "mode", "mount", "free space"):
+        assert word in section, word
+
+
 def test_the_front_door_impact_line_carries_for_s(tmp_path):
     # the front-door line gets room to be wrong while services start (check warns when an impact line waits too little)
     blocks = [b for b in BLOCKS if "front_door" in b and "impact:" in b]
