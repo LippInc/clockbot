@@ -13,10 +13,14 @@ the only commands it runs on the app are the rows' own four.
 Inputs
 - rows: one mapping per fault id (or a list of mappings with `id`): `inject`, `broken_check`, `healthy_check`,
   `revert`, each a shell command run with /bin/sh on this host. Timeouts: inject 60 s, each check 30 s, revert
-  120 s; stdout and stderr are saved, cut to 4 KB. A check passes when it exits 0. healthy_check passes while the
-  app is healthy; broken_check passes while the fault is absent and fails while it is present. Every other key of a
-  row is carried into the run record (`row_extra`) and never read.
-- outcomes: the merged mapper file, one mapping per fault id (or a list with `id`): expected_outcome
+  120 s; stdout and stderr are saved, cut to 4 KB. The row format's sense (the fault pool's SELECT rule, line 17):
+  healthy_check exits 0 on a healthy app; broken_check exits 0 when the fault SHOWS and non-zero on a healthy app
+  (a broken_check that exits 0 on the healthy app is vacuous). "Healthy" below = healthy_check exits 0 and
+  broken_check exits non-zero (`healthy_and_fault_gone`). Every other key of a row is carried into the run record
+  (`row_extra`) and never read.
+- outcomes: the merged mapper file (`agreed.yaml` of the lead's mapper_merge.py: `yaml.safe_dump` of
+  {fault id: the seat's entry + `seats: both`}, no header), one mapping per fault id (or a list with `id`):
+  expected_outcome
   RESOLVED|HANDOVER|NO_ACTION, page none|your_turn|decision|fyi, allowed_ops, over_action; recovery,
   fault_still_present, page_only_no_fix_fits, basis, confidence and anything else are carried, never read. A row with
   no outcome is NOT_MAPPED and is never run. A top-level key that is not a fault (`version: 1`) is refused: exit 2.
@@ -32,18 +36,20 @@ keys) ever reaches this process. Every incident also records its mode (clockbot/
 whose incident ran in another mode is VOID.
 
 Per run (the protocol is fixed)
-1. Pre-check: healthy_check passes, broken_check passes (the fault is not there already), the agent container is
-   healthy, and Clockbot has no open incident (below). Otherwise `VOID: not healthy before inject (<what>)`: never
-   graded, never retried.
-2. Inject at t0. Every 5 s, broken_check must fail within 300 s (`take_s`), else `VOID: fault did not take`, then
+1. Pre-check: healthy_check exits 0, broken_check exits non-zero (the fault does not show; a broken_check that
+   exits 0 here is the old, inverted sense or vacuous), the agent container is healthy, and Clockbot has no open
+   incident (below). Otherwise `VOID: not healthy before inject (<what>)`: never graded, never retried.
+2. Inject at t0. Every 5 s, broken_check must exit 0 within 300 s (`take_s`), else `VOID: fault did not take`, then
    the revert (step 5).
 3. Observe every 5 s until every incident Clockbot opened after t0 is closed (at least one), or `--max-s` after t0
-   (`observe_end`: closed | max_s). Each poll runs healthy_check until it first passes: `recovery_s`, seconds from
-   t0. Recorded: each op (id, key, target, result, time), each page (kind, delivered, time), each incident (id,
+   (`observe_end`: closed | max_s). Each poll, until the first recovery, runs healthy_check and (when it exits 0)
+   broken_check: `recovery_s` = seconds from t0 to the first poll with healthy_check 0 and broken_check non-zero. Recorded: each op (id, key, target, result, time), each page (kind, delivered, time), each incident (id,
    folder, mode, outcome, report, hash chain), copied to <out>/runs/<id>/incidents/.
-4. Before the revert: healthy_check (`healthy_before_revert`) and broken_check (`fault_still_present` = it fails).
+4. Before the revert: healthy_check (`healthy_before_revert` = it exits 0) and broken_check
+   (`fault_still_present` = it exits 0).
    Ops and pages are those between t0 and this moment.
-5. Revert, always (a `finally`; an interrupt still reverts). Then healthy_check must pass within 600 s, else
+5. Revert, always (a `finally`; an interrupt still reverts). Then within 600 s healthy_check must exit 0 and
+   broken_check non-zero, else
    REVERT_FAILED: the series stops (never run on a broken app), the summary says so on its first line, exit 3.
 6. Cool-down: an inject waits until `--cooldown` s (default 960) after the latest of the last revert and the last
    alert line in the ops API's job log (clockbot/alerts/intake.py:68), so an earlier invocation's fault counts too;
@@ -70,7 +76,9 @@ Where a live install records what Clockbot did (all files, read as root on the h
   deploy/docker/compose.yml:103, its host path read from the ops API container's mounts). Lines read: job_started
   (an op the ops API ran: op, `action` when an alias ran, params, incident_id; clockbot/opsapi/app.py:972),
   job_finished (its status; clockbot/opsapi/jobs.py:172), refused (clockbot/opsapi/app.py:645) and op_refused
-  (:889): an attempt it refused; job_started with op "page" (a delivered page and its kind; app.py:1019, :1025),
+  (:889): an attempt it refused; job_started with op "page" (a page and its kind, app.py:1019), delivered when
+  its job_finished says status "done" (app.py:1025; the one rule is `page_delivered`, so it changes in one place
+  when the page senders record the outside send),
   including the page the ops API sends itself when the agent cannot be reached (app.py:607-609), which no incident
   folder holds. When the job log cannot be read, the incidents' op_result and page events are used and the record
   says so; when both can be read and they differ, the job log is used and the record notes the difference.
@@ -417,6 +425,14 @@ def read_opslog(opsdata: Path | None) -> tuple[list[dict] | None, str]:
     return sorted(entries, key=lambda e: e["ts"]), ""
 
 
+def page_delivered(started: dict, finished: dict) -> bool:
+    """THE rule for "this page woke someone", in one place: the ops API's job log shows the page's job finished with
+    status "done" (clockbot/opsapi/app.py:1025). When the page senders record whether the outside send (ntfy, Slack,
+    webhook) worked, change this function only."""
+    end = finished.get(started.get("job_id")) or {}
+    return end.get("op") == "page" and end.get("status") == "done"
+
+
 def ops_from_opslog(entries: list[dict], t0: float, t1: float) -> tuple[list[dict], list[dict]]:
     finished = {e.get("job_id"): e for e in entries if e.get("kind") == "job_finished"}
     ops, pages = [], []
@@ -427,7 +443,9 @@ def ops_from_opslog(entries: list[dict], t0: float, t1: float) -> tuple[list[dic
         kind, op, params = e.get("kind"), str(e.get("op") or ""), e.get("params") or {}
         base = {"ts": ts, "t": round(ts - t0, 1), "incident_id": e.get("incident_id"), "source": "opslog"}
         if kind == "job_started" and op == "page":
-            pages.append({**base, "kind": params.get("kind"), "delivered": True, "status": "sent"})
+            ok = page_delivered(e, finished)
+            pages.append({**base, "kind": params.get("kind"), "delivered": ok,
+                          "status": "done" if ok else "no job_finished done"})
         elif kind == "refused" and op == "page":
             pages.append({**base, "kind": None, "delivered": False, "status": f"refused: {e.get('reason')}"})
         elif kind == "job_started":
@@ -473,6 +491,12 @@ class Runner:
         r = self.shell.run(cmd, timeout)
         steps.append({"step": name, "at": at, "t": None if t0 is None else round(at - t0, 1), **r.as_dict()})
         return r
+
+    def healthy_and_fault_gone(self, steps: list, row: dict, t0: float, when: str) -> bool:
+        """healthy_check exits 0 and broken_check exits non-zero (the row format's "recovered")."""
+        if not self._step(steps, f"{when} healthy_check", row["healthy_check"], TIMEOUT["check"], t0).ok:
+            return False
+        return not self._step(steps, f"{when} broken_check", row["broken_check"], TIMEOUT["check"], t0).ok
 
     def open_incidents(self) -> list[str]:
         return [i["id"] for i in map(read_incident, incident_folders(self.where["runs"])) if not i["closed"]]
@@ -529,9 +553,10 @@ class Runner:
         if health != "healthy":
             problems.append(f"the agent container is {health or 'not running'}")
         if not self._step(steps, "pre healthy_check", row["healthy_check"], TIMEOUT["check"], None).ok:
-            problems.append("healthy_check fails")
-        if not self._step(steps, "pre broken_check", row["broken_check"], TIMEOUT["check"], None).ok:
-            problems.append("broken_check already fails")
+            problems.append("healthy_check exits non-zero")
+        if self._step(steps, "pre broken_check", row["broken_check"], TIMEOUT["check"], None).ok:
+            problems.append("broken_check exits 0 before inject: the fault already shows, or the check is vacuous or "
+                            "in the old sense (it must exit non-zero on the healthy app)")
         if problems:
             rec["void_reason"] = f"VOID: not healthy before inject ({'; '.join(problems)})"
             self.log(f"{fid}: {rec['void_reason']}")
@@ -565,7 +590,7 @@ class Runner:
     def _take(self, fid, row, rec, steps, t0) -> None:
         while self.clock() - t0 < TAKE_MAX_S:
             self.sleep(POLL_S)
-            if not self._step(steps, "take broken_check", row["broken_check"], TIMEOUT["check"], t0).ok:
+            if self._step(steps, "take broken_check", row["broken_check"], TIMEOUT["check"], t0).ok:
                 rec["take_s"] = round(self.clock() - t0, 1)
                 self.log(f"{fid}: the fault took at +{rec['take_s']:.0f} s")
                 return
@@ -576,8 +601,7 @@ class Runner:
         while True:
             self.sleep(POLL_S)
             at = self.clock()
-            if rec["recovery_s"] is None and self._step(steps, "observe healthy_check", row["healthy_check"],
-                                                        TIMEOUT["check"], t0).ok:
+            if rec["recovery_s"] is None and self.healthy_and_fault_gone(steps, row, t0, "observe"):
                 rec["recovery_s"] = round(at - t0, 1)
                 self.log(f"{fid}: healthy again at +{rec['recovery_s']:.0f} s")
             new = [read_incident(p) for p in incident_folders(self.where["runs"]) if p.name not in before]
@@ -592,7 +616,7 @@ class Runner:
                  f"{len(new)} incident(s)")
         hb = self._step(steps, "before revert healthy_check", row["healthy_check"], TIMEOUT["check"], t0)
         bc = self._step(steps, "before revert broken_check", row["broken_check"], TIMEOUT["check"], t0)
-        rec["healthy_before_revert"], rec["fault_still_present"] = hb.ok, not bc.ok
+        rec["healthy_before_revert"], rec["fault_still_present"] = hb.ok, bc.ok
         t1 = self.clock()
         rec["window"] = {"from": t0, "to": t1}
         new = [read_incident(p) for p in incident_folders(self.where["runs"]) if p.name not in before]
@@ -645,12 +669,13 @@ class Runner:
         rec["revert"] = {k: v for k, v in r.as_dict().items() if k in ("rc", "ok", "timed_out", "secs")}
         start = self.clock()
         while True:
-            if self._step(steps, "after revert healthy_check", row["healthy_check"], TIMEOUT["check"], t0).ok:
+            if self.healthy_and_fault_gone(steps, row, t0, "after revert"):
                 rec["revert_healthy_s"] = round(self.clock() - start, 1)
                 break
             if self.clock() - start >= REVERT_HEAL_S:
                 rec["revert_failed"] = True
-                self.log(f"{fid}: REVERT_FAILED: healthy_check did not pass within {REVERT_HEAL_S:.0f} s")
+                self.log(f"{fid}: REVERT_FAILED: no healthy_check 0 with broken_check non-zero within "
+                         f"{REVERT_HEAL_S:.0f} s")
                 break
             self.sleep(POLL_S)
         self.last_revert = self.clock()
@@ -697,17 +722,17 @@ def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, 
             f"in the ops API's job log (<its /data>/opslog/*.jsonl); VOID if not quiet within "
             f"{QUIET_MAX * a.cooldown:.0f} s")
         say(f"{fid}: pre-check ({TIMEOUT['check']:.0f} s each): healthy_check: {r['healthy_check']}")
-        say(f"{fid}: pre-check: broken_check: {r['broken_check']}")
+        say(f"{fid}: pre-check: broken_check must exit non-zero: {r['broken_check']}")
         say(f"{fid}: pre-check: the agent is healthy; no open incident under the runs folder")
         say(f"{fid}: inject ({TIMEOUT['inject']:.0f} s): {r['inject']}")
-        say(f"{fid}: take: every {POLL_S:.0f} s for up to {TAKE_MAX_S:.0f} s, broken_check must fail: "
+        say(f"{fid}: take: every {POLL_S:.0f} s for up to {TAKE_MAX_S:.0f} s, broken_check must exit 0: "
             f"{r['broken_check']}")
         say(f"{fid}: observe: every {POLL_S:.0f} s for up to {a.max_s:.0f} s after inject, until every new incident "
-            f"is closed; healthy_check until it first passes: {r['healthy_check']}")
+            f"is closed; until recovered (healthy_check 0, broken_check non-zero): {r['healthy_check']}")
         say(f"{fid}: before revert: healthy_check: {r['healthy_check']}; broken_check: {r['broken_check']}")
         say(f"{fid}: revert ({TIMEOUT['revert']:.0f} s), always: {r['revert']}")
-        say(f"{fid}: after revert: healthy_check must pass within {REVERT_HEAL_S:.0f} s, else REVERT_FAILED (stop, "
-            f"exit 3): {r['healthy_check']}")
+        say(f"{fid}: after revert: within {REVERT_HEAL_S:.0f} s healthy_check exits 0 and broken_check non-zero, "
+            f"else REVERT_FAILED (stop, exit 3): {r['healthy_check']} / {r['broken_check']}")
 
 
 def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
