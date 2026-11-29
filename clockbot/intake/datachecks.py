@@ -113,7 +113,7 @@ def _where(label: str, col: str, json_style: bool) -> str:
 
 def _id_column(columns: list[str]) -> str | None:
     """The table's own id: a column named id (or uuid, guid, key), else the first column when it is id-like.
-    A foreign key further along (order_id in a list of payments) is not the row's id."""
+    A foreign key further along (order_id in a list of invoices) is not the row's id."""
     exact = next((c for c in columns if re.fullmatch(r"id|uuid|guid|key", c.strip(), re.I)), None)
     if exact:
         return exact

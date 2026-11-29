@@ -503,7 +503,7 @@ def _color_function(kind: str, args: str) -> tuple | None:
 
 
 def _color(value: str) -> tuple | None:
-    """Red, green and blue (0 to 255) and alpha (0 to 1) of a css color, or
+    """The three color channels (0 to 255) and alpha (0 to 1) of a css color, or
     None when it is not a color this code understands."""
     v = (value or "").lower()
     if v in _NAMED_COLORS:
@@ -525,7 +525,7 @@ def _color(value: str) -> tuple | None:
 
 
 def _color_rgb(value: str):
-    """Red, green and blue of an opaque color, else None."""
+    """The three color channels of an opaque color, else None."""
     c = _color(value)
     return None if c is None or c[3] == 0 else c[:3]
 

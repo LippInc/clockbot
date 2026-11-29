@@ -85,8 +85,7 @@ def again(n: int) -> bytes:
 
 async def test_f6_a_payments_claim_never_attaches_to_an_open_shop_incident(tmp_path):
     clock, ops, m, s = world(tmp_path)
-    ops.metrics[("payments_up", None)] = 0.0
-    ops.probes["payments"] = False
+    ops.set(**{"payments.up": 0})
     folder = s.runs_dir / "inc-20270101-000000-beef"
     shop = incmod.Incident(folder.name, folder, AuditLog(folder / "audit.jsonl", clock=clock),
                            alerts=[{"alertname": "ShopLogVolumeFull", "fingerprint": "x"}], phase=incmod.HOLDING_PHASE)
@@ -122,8 +121,7 @@ def page_times(clock, ops):
 
 async def test_f4_at_most_one_intake_page_per_10_minutes_across_services(tmp_path):
     clock, ops, m, s = world(tmp_path)
-    ops.down.add("metrics")
-    ops.down.add("flags")  # monitoring cannot tell, for every service
+    ops.down.add("readings")  # monitoring cannot tell, for every service
     sent = page_times(clock, ops)
     texts = {"shop": "The shop is down right now.", "payments": "Card payments are failing right now.",
              "platform": "The platform router is down right now.", "clockbot": "Monitoring is down right now."}
@@ -167,7 +165,7 @@ async def test_f4_a_real_alert_is_never_limited_by_intake_pages(tmp_path):
     clock, ops, m, s = world(tmp_path, red=True)
     await drop(s, "checkout-down.eml")  # the intake page of this window
     [real] = m.on_alerts([{"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
-                           "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}])
+                           "service": "shop", "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}])
     await settle(m)  # no fix is supported here: the real incident hands over, and its page goes out at once
     assert [p["kind"] for p in ops.pages if p["incident_id"] == real] == ["your_turn"]
 
@@ -184,28 +182,32 @@ async def test_f4_a_kill_closes_an_open_intake_incident(tmp_path):
 
 
 # ---- finding 5: UNKNOWN only when a key reading is missing ------------------------------------------------------
-async def test_f5_one_optional_reading_with_no_data_does_not_make_the_shop_unknown(tmp_path):
+async def test_f5_an_impact_line_with_no_data_is_unknown_never_healthy(tmp_path):
+    """The owner wrote that line as part of "the app is fine": a missing value is unknown, never fine (contract 3)."""
     clock, ops, m, s = world(tmp_path)
-    ops.metrics[("client_checkout_p95_s", None)] = float("nan")  # no checkouts in the window: normal at night
+    ops.set(**{"client.checkout_p95_s": float("nan")})
     [iid] = await drop(s, "checkout-down.eml")
     r = report(s, iid)
-    assert r["check"]["verdict"] == "HEALTHY" and r["outcome"] == "claim_not_confirmed" and ops.pages == []
-    assert any(n.startswith("customer checkout p95 in seconds: no data") for n in r["not_checked"])
+    assert r["check"]["verdict"] == "UNKNOWN" and r["outcome"] == "incident_opened" and len(ops.pages) == 1
+    assert any(n.startswith("impact line client.checkout_p95_s: no data") for n in r["not_checked"])
 
 
 async def test_f5_a_key_reading_with_no_data_is_still_unknown_and_pages(tmp_path):
     clock, ops, m, s = world(tmp_path)
-    ops.metrics[("client_success_ratio", None)] = float("nan")  # the customer reading itself is missing
+    ops.set(**{"client.success_ratio": float("nan")})  # the customer reading itself is missing
     [iid] = await drop(s, "checkout-down.eml")
     r = report(s, iid)
     assert r["check"]["verdict"] == "UNKNOWN" and r["outcome"] == "incident_opened" and len(ops.pages) == 1
 
 
-def test_f5_every_service_names_its_key_readings_from_its_own_specs():
+def test_f5_every_declared_service_names_its_key_readings_from_its_own_specs():
     from clockbot.intake import claimcheck as cc
-    assert set(cc.KEY) == set(cc.SPECS)
-    for service, keys in cc.KEY.items():
-        assert keys and keys <= {s.name for s in cc.SPECS[service]}
+    from .sandbox_view import sandbox_view
+    view = sandbox_view()
+    for service in ("shop", "shop-blue", "payments", "clockbot"):
+        specs, keys = cc.specs_for(service, view, {"shop": "shop-blue"})
+        assert keys and keys <= {s.name for s in specs}, service
+    assert cc.specs_for("nothing-declared", view) == ((), frozenset())
 
 
 # ---- finding 2: parsing and triage never block the event loop; hard size and time limits -------------------------
@@ -322,7 +324,7 @@ async def slow_file_scene(s, m, ops, excuse: bool = True) -> Scene:
     ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
                                       chk("errors_on_new_version", "met", "5xx 41%"),
                                       chk("previous_version_healthy", "met", "blue ok", "probe")]
-    ops.on_run["switch_back"] = lambda p: ops.metrics.update({("client_success_ratio", None): 0.999})
+    ops.on_run["switch_back"] = lambda p: ops.set(**{"client.success_ratio": 0.999})
     (s.intake_dir / "deep.html").write_bytes(DEEP_HTML)
     answered: list[float] = []
     real_call = rdmod.Reader.call
@@ -708,7 +710,7 @@ async def test_f3_600_read_files_and_one_new_one_get_the_new_one_read(tmp_path):
 
 # ---- round 4, review finding 1: nothing read from intake changes what Clockbot does for a real alert -------------
 REAL_ALERT = {"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
-              "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
+              "service": "shop", "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
 
 
 async def test_r4_a_dropped_file_never_blocks_a_real_alerts_fix(tmp_path):
@@ -716,7 +718,7 @@ async def test_r4_a_dropped_file_never_blocks_a_real_alerts_fix(tmp_path):
     ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy 7", "platform ledger"),
                                       chk("errors_on_new_version", "met", "5xx 41%"),
                                       chk("previous_version_healthy", "met", "blue ok", "probe")]
-    ops.on_run["switch_back"] = lambda p: ops.metrics.update({("client_success_ratio", None): 0.999})
+    ops.on_run["switch_back"] = lambda p: ops.set(**{"client.success_ratio": 0.999})
     [iid] = await drop(s, "note.txt", b"Release notes: ticket SWITCH_BACK cleanup merged last week.")
     assert report(s, iid)["outcome"] == "closed"
     [real] = m.on_alerts([REAL_ALERT])
@@ -851,18 +853,16 @@ async def test_r4_a_triage_made_outside_the_reader_is_withheld_and_capped_in_it(
 # ---- round 4, review finding 3: every intake page goes through the cap, also when an item stops early ------------
 async def test_r4_items_that_time_out_after_opening_their_incident_still_page_under_the_cap(tmp_path):
     clock, ops, m, s = world(tmp_path, red=True, item_timeout_s=0.5)
-    ops.metrics[("payments_up", None)] = 0.0
-    ops.probes["payments"] = False
-    ops.probes["platform"] = False
-    orig = ops.services
+    ops.set(**{"payments.up": 0, "shop-blue.up": 0})
+    orig = ops.oplog
 
-    async def slow_services(*a, **k):  # the ops API is slow in the evidence step: every item runs out of time
+    async def slow_oplog(*a, **k):  # the ops API is slow in the evidence step: every item runs out of time
         await asyncio.sleep(2)
         return await orig(*a, **k)
-    ops.services = slow_services
+    ops.oplog = slow_oplog
     sent = page_times(clock, ops)
     for i, text in enumerate([b"The shop is down right now.", b"Card payments are failing right now.",
-                              b"The platform router is down right now."]):
+                              b"shop-blue is down right now."]):
         [iid] = await drop(s, f"c{i}.txt", text)
         assert report(s, iid)["outcome"] == "error"
         clock.t += 30
@@ -877,14 +877,16 @@ async def test_r4_items_that_time_out_after_opening_their_incident_still_page_un
 async def test_r4_a_reader_that_cannot_start_disables_intake_and_the_agent_still_starts(tmp_path, monkeypatch, capsys):
     from clockbot.agent import server
     from clockbot.intake import reader as rd
-    from clockbot.runbooks import load_runbooks
-    from ..agent.fakeops import FakeClock, FakeOps
+    from clockbot.agent.appview import AppView
+    from ..agent.fakeops import ViewClock as FakeClock
+    from .sandbox_view import sandbox_ops
 
     def broken():
         raise RuntimeError("the intake reader process did not start")
     monkeypatch.setattr(rd.READER, "start", broken)
     clock = FakeClock()
-    m = incmod.Manager(FakeOps(clock), load_runbooks(), tmp_path / "runs", clock=clock, sleep=clock.sleep)
+    ops = sandbox_ops(clock)
+    m = incmod.Manager(ops, AppView(ops.view), tmp_path / "runs", clock=clock, sleep=clock.sleep)
     monkeypatch.setenv("INTAKE_DIR", str(tmp_path / "intake"))
     app = server.create_app(manager=m, agent_key="k")  # raised on the old code: no alert handling at all
     assert not app.state.intake.watching and "reader process did not start" in app.state.intake.disabled

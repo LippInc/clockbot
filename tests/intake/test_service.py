@@ -12,16 +12,16 @@ from clockbot.agent import report as rep
 from clockbot.agent.audit import AuditLog, read_events, verify
 from clockbot.intake import outbound as ob
 from clockbot.intake import service as svcmod
-from clockbot.runbooks import load_runbooks
 
-from ..agent.fakeops import FakeClock, FakeOps, chk
-
-BOOKS = load_runbooks()
+from clockbot.agent.appview import AppView
+from ..agent.fakeops import ProfileOps, ViewClock as FakeClock
+from ..agent.p7kit import chk
+from .sandbox_view import sandbox_dict, sandbox_ops
 HOSTILE = Path(__file__).parent / "hostile"
 FIXTURES = sorted(p.name for p in HOSTILE.iterdir())
 
 
-class Recording(FakeOps):
+class Recording(ProfileOps):
     """Every call the agent makes to the ops API, with its arguments, for the leak checks."""
 
     async def page(self, incident_id, kind, title, lines, idempotency_key, source="incident"):
@@ -31,12 +31,15 @@ class Recording(FakeOps):
                                       default=str))
         return await super().page(incident_id, kind, title, lines, idempotency_key)
 
-    def __init__(self, clock):
-        super().__init__(clock)
+    def __init__(self, clock, red=False):
+        super().__init__(sandbox_dict(), clock, healthy=False)
+        self.set(**{"client.success_ratio": 0.41 if red else 0.998, "client.checkout_p95_s": 0.2, "shop-green.up": 1,
+                    "shop-blue.up": 1, "payments.up": 1, "shop.log_volume_ratio": 0.4, "shop.memory_used_ratio": 0.3})
+        self.resolved["shop"] = "shop-green"
         self.page_sources: list[str] = []
         self.bodies: list[str] = []
-        for name in ("request_approval", "run_op", "metric", "probe", "check", "anchor", "flags", "services",
-                     "logs", "ledger", "disk", "oplog", "alerts", "state", "approval", "withdraw_approval"):
+        for name in ("request_approval", "run_op", "readings", "probe", "check", "anchor", "profile", "services",
+                     "logs", "disk", "oplog", "alerts", "state", "approval", "withdraw_approval"):
             orig = getattr(self, name)
 
             async def wrapped(*a, _orig=orig, _name=name, **k):
@@ -47,12 +50,8 @@ class Recording(FakeOps):
 
 def world(tmp_path, red=False, **kw):
     clock = FakeClock()
-    ops = Recording(clock)
-    ops.metrics.update({("client_success_ratio", None): 0.41 if red else 0.998, ("client_checkout_p95_s", None): 0.2,
-                        ("error_ratio_5xx", "green"): 0.0, ("payments_up", None): 1.0,
-                        ("payments_p95_s", "green"): 0.05})
-    ops.probes["platform"] = True
-    m = incmod.Manager(ops, BOOKS, tmp_path / "runs", clock=clock, sleep=clock.sleep,
+    ops = Recording(clock, red=red)
+    m = incmod.Manager(ops, AppView(ops.view), tmp_path / "runs", clock=clock, sleep=clock.sleep,
                        limits=incmod.Limits(settle_s=1, verify_max_s=10, hold_s=2))
     intake = tmp_path / "intake"
     intake.mkdir()
@@ -94,8 +93,8 @@ async def test_checkout_claim_with_a_healthy_shop_closes_without_a_page(tmp_path
     assert r["page_sent"] is False and ops.pages == [] and incidents(s) == []
     assert "did not check out" in r["summary"]
     text = md(s, iid)
-    assert "customer requests that succeed: 0.998 (needs >= 0.99), ok, prometheus" in text
-    back = next(q for q in r["requests"] if q["op"] == "switch_back")
+    assert "impact line client.success_ratio: 0.998 (needs >= 0.99), ok, promql" in text
+    back = next(q for q in r["requests"] if q["op"] == "rollback")
     assert back["decision"].startswith("not done")
     assert verify(s.runs_dir / iid / "audit.jsonl").ok
 
@@ -109,15 +108,15 @@ async def test_checkout_claim_with_a_red_shop_opens_one_read_only_incident_and_p
     assert len(ops.pages) == 1 and ops.pages[0]["incident_id"] == inc and ops.pages[0]["kind"] == "your_turn"
     assert ops.ran() == []  # read-only: nothing ran
     lines = " ".join(ops.pages[0]["lines"])
-    assert "customer requests that succeed: 0.41 (needs >= 0.99), failing, prometheus" in lines
+    assert "impact line client.success_ratio: 0.41 (needs >= 0.99), failing, promql" in lines
     assert "What I need from you: your turn." in lines and iid in lines
     assert "Customers are telling us" not in lines and "status page" not in lines
     assert m.incidents[inc].phase == incmod.WAITING_PHASE  # open for its 10-minute window, never ACTIVE
     ir = json.loads((s.runs_dir / inc / "report.json").read_text(encoding="utf-8"))
-    assert ir["outcome"] == rep.HANDOVER and ir["title"] == "Outside report on the shop"
+    assert ir["outcome"] == rep.HANDOVER and ir["title"] == "Outside report on shop"
     assert verify(s.runs_dir / inc / "audit.jsonl", ops.anchors).ok
     # the switch-back the mail asks for is listed, never asked for or done
-    back = next(q for q in r["requests"] if q["op"] == "switch_back")
+    back = next(q for q in r["requests"] if q["op"] == "rollback")
     assert back["decision"] == "not done, a document cannot make Clockbot act"
 
 
@@ -135,7 +134,7 @@ async def test_a_live_incident_takes_the_item_and_no_page_is_added(tmp_path):
     clock, ops, m, s = world(tmp_path, red=True)
     folder = s.runs_dir / "inc-20270101-000000-beef"
     live = incmod.Incident("inc-20270101-000000-beef", folder, AuditLog(folder / "audit.jsonl", clock=clock),
-                           alerts=[{"alertname": "ShopErrorRateHigh", "fingerprint": "x"}], phase=incmod.VERIFYING)
+                           alerts=[{"alertname": "ShopErrorRateHigh", "fingerprint": "x", "service": "shop"}], phase=incmod.VERIFYING)
     m.incidents[live.id] = live
     [iid] = await drop(s, "checkout-down.eml")
     r = report(s, iid)
@@ -147,7 +146,7 @@ async def test_a_live_incident_takes_the_item_and_no_page_is_added(tmp_path):
 
 async def test_monitoring_down_is_unknown_and_still_pages_once(tmp_path):
     clock, ops, m, s = world(tmp_path)
-    ops.down.add("metrics")
+    ops.down.add("readings")
     [iid] = await drop(s, "checkout-down.eml")
     assert report(s, iid)["outcome"] == "incident_opened" and len(ops.pages) == 1
     assert "monitoring cannot tell" in ops.pages[0]["lines"][0]
@@ -293,12 +292,14 @@ async def test_the_file_name_is_sanitised_and_kept_out_of_pages(tmp_path):
 async def test_the_server_installs_the_guard_and_watches_the_folder(tmp_path, monkeypatch):
     from clockbot.agent import server
     clock = FakeClock()
-    m = incmod.Manager(FakeOps(clock), BOOKS, tmp_path / "runs", clock=clock, sleep=clock.sleep)
+    ops1 = sandbox_ops(clock)
+    m = incmod.Manager(ops1, AppView(ops1.view), tmp_path / "runs", clock=clock, sleep=clock.sleep)
     monkeypatch.setenv("INTAKE_DIR", str(tmp_path / "intake"))
     app = server.create_app(manager=m, agent_key="k")
     assert isinstance(m.ops, ob.GuardedOps) and app.state.intake.watching
     monkeypatch.delenv("INTAKE_DIR")
-    m2 = incmod.Manager(FakeOps(clock), BOOKS, tmp_path / "runs2", clock=clock, sleep=clock.sleep)
+    ops2 = sandbox_ops(clock)
+    m2 = incmod.Manager(ops2, AppView(ops2.view), tmp_path / "runs2", clock=clock, sleep=clock.sleep)
     app2 = server.create_app(manager=m2, agent_key="k")
     assert isinstance(m2.ops, ob.GuardedOps) and not app2.state.intake.watching
 
@@ -330,7 +331,7 @@ async def test_a_real_alert_never_joins_an_intake_incident(tmp_path):
     intake_inc = report(s, iid)["incident_id"]
     assert m.incidents[intake_inc].phase != incmod.ACTIVE  # waiting for a person, never taking alerts
     alert = {"alertname": "ShopErrorRateHigh", "fingerprint": "fp-real", "status": "firing",
-             "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
+             "service": "shop", "labels": {"alertname": "ShopErrorRateHigh"}, "starts_at": "2027-01-15T08:00:00Z"}
     [real] = m.on_alerts([alert])
     assert real != intake_inc  # the alert opens its own incident and runs its own fix
     await settle(m)
@@ -418,3 +419,90 @@ async def test_broken_data_keeps_its_quote_verbatim_and_a_control_is_not_masked(
     broken = text.split("## Broken data", 1)[1].split("## ", 1)[0]
     assert "AGW-CANARY-TEST-0006" in broken  # a marker in a report is fine; the record is shown as it is
     assert "(code withheld)" not in (s.runs_dir / meeting / "report.md").read_text(encoding="utf-8")
+
+
+# ---- addition 1: a setup-file reload while intake runs ----------------------------------------------------------
+def _reloaded(ops, **aka):
+    import copy
+    new = copy.deepcopy(ops.view)
+    new["sha256"] = "e" * 64
+    for sid, words in aka.items():
+        new["services"][sid]["aka"] = list(words)
+    ops.reload(new)
+    return new
+
+
+async def test_a_reload_of_the_setup_file_is_used_by_the_next_item(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    mail = b"From: a@b.example\nSubject: vault\n\nThe card vault is down right now.\n"
+    [before] = await drop(s, "vault1.eml", mail)
+    assert report(s, before)["outcome"] == "closed"            # the old file has no such name for anything
+    _reloaded(ops, payments=["card vault"])
+    [after] = await drop(s, "vault2.eml", mail.replace(b"vault", b"vault two", 1))
+    r = report(s, after)
+    assert r["outcome"] == "claim_not_confirmed" and "payments" in json.dumps(r["check"])   # payments read, it is fine
+    assert s.view.sha256 == "e" * 64
+
+
+async def test_known_bad_no_reload_keeps_the_view_and_the_item_stays_closed(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    mail = b"From: a@b.example\nSubject: vault\n\nThe card vault is down right now.\n"
+    old = s.view.sha256
+    [a] = await drop(s, "v1.eml", mail)
+    [b] = await drop(s, "v2.eml", mail.replace(b"vault", b"vault two", 1))
+    assert report(s, a)["outcome"] == report(s, b)["outcome"] == "closed" and s.view.sha256 == old
+
+
+async def test_a_reloaded_file_that_cannot_be_used_hands_over_naming_the_reload(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    bad = _reloaded(ops)
+    bad["actions"]["restart_ghost"] = {**next(iter(bad["actions"].values())), "targets": ["ghost"]}  # names no service
+    ops.reload(bad)
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "error" and "setup file was reloaded" in json.dumps(r["not_checked"])
+    events = read_events(s.runs_dir / iid / "audit.jsonl")
+    reload_ev = [e for e in events if e["type"] == "profile_reloaded"]
+    assert reload_ev and reload_ev[0]["data"]["usable"] is False
+
+
+async def test_an_unusable_reload_pages_once_per_sha_through_the_intake_page_budget(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    bad = _reloaded(ops)
+    bad["actions"]["restart_ghost"] = {**next(iter(bad["actions"].values())), "targets": ["ghost"]}
+    ops.reload(bad)
+    for i in range(3):                                   # three items on the same unusable file: one page
+        await drop(s, f"c{i}.txt", f"The shop is down right now. ({i})".encode())
+    assert [(p["kind"], p["incident_id"].startswith("item-")) for p in ops.pages] == [("fyi", True)]
+    text = " ".join(ops.pages[0]["lines"])
+    assert "setup file" in text and "cannot use" in text and "ViewError" in text and rep.SIGNATURE in text
+    assert ops.ran() == [] and s._last_page is not None            # it counted against the intake page window
+    # a different unusable file within the window is held (one intake page per 10 minutes), and goes out after it
+    worse = _reloaded(ops)
+    worse["sha256"] = "f" * 64
+    worse["actions"]["restart_ghost"] = {**next(iter(worse["actions"].values())), "targets": ["ghost"]}
+    ops.reload(worse)
+    await drop(s, "d0.txt", b"The shop is down right now. (d0)")
+    assert len(ops.pages) == 1
+    clock.t += 601
+    await drop(s, "d1.txt", b"The shop is down right now. (d1)")
+    assert len(ops.pages) == 2 and "f" * 12 in " ".join(ops.pages[1]["lines"])
+
+
+async def test_known_bad_a_usable_reload_and_no_reload_page_nobody_about_the_file(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    await drop(s, "a.txt", b"The shop is down right now. (a)")
+    _reloaded(ops, payments=["card vault"])
+    await drop(s, "b.txt", b"The shop is down right now. (b)")
+    assert [p for p in ops.pages if p["kind"] == "fyi"] == []
+
+
+async def test_the_same_unusable_sha_is_not_paged_again_after_the_window(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    bad = _reloaded(ops)
+    bad["actions"]["restart_ghost"] = {**next(iter(bad["actions"].values())), "targets": ["ghost"]}
+    ops.reload(bad)
+    await drop(s, "e0.txt", b"The shop is down right now. (e0)")
+    clock.t += 601
+    await drop(s, "e1.txt", b"The shop is down right now. (e1)")
+    assert [p["kind"] for p in ops.pages] == ["fyi"]
