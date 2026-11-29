@@ -54,7 +54,8 @@ def page_of(reason: str) -> list[str]:
 def test_the_stop_text_is_short_true_and_reaches_the_page_whole(refused, tried, lead):
     text = jobs.rotated_too_fast_text(refused, tried)
     assert len(text) < 300, len(text)
-    assert f"moved or deleted {refused} of the {tried} files" in text and "frees no space" in text, text
+    assert f"moved or deleted {refused} of the {tried} files" in text and "so the job stopped" in text, text
+    assert "frees no space" not in text, text      # false when some files compressed before the stop
     assert "a person should look at how the app rotates its logs" in text, text
     words = rep.op_words("compress_logs", {"service": "shop-blue"})
     lines = page_of(f"{words} {lead} ({text})")

@@ -335,9 +335,10 @@ ROTATED_TOO_FAST_REFUSALS = 3     # refused files (the app moved or deleted them
 def rotated_too_fast_text(refused: int, tried: int) -> str:
     """Why a compress job stopped, in plain words and short enough (under 300 characters, a page line's cap) to reach the owner
     whole: the agent hands over with "<what it did> did not complete (<this>)" and that line is cut at 300. The one reason: the
-    app moved or deleted `refused` of the `tried` files while they were being compressed, and the job is not freeing space."""
-    return (f"the app moved or deleted {refused} of the {tried} files tried while Clockbot was compressing them; compressing now "
-            f"frees no space, so a person should look at how the app rotates its logs")
+    app moved or deleted `refused` of the `tried` files while they were being compressed. It says no more than that: files
+    compressed before the stop did free space, so "frees no space" would be false."""
+    return (f"the app moved or deleted {refused} of the {tried} files tried while Clockbot was compressing them, so the job "
+            f"stopped; a person should look at how the app rotates its logs")
 
 
 def _host_compress():

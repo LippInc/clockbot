@@ -84,7 +84,7 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   always removed again, also when the app has already deleted the file that was read (its own pruning): a refused file costs
   nothing, the same as not having compressed it, and no copy is kept or counted. The job stops, as a failed job, only when at least 3 files were
   refused AND at least as many as the files that did compress; its error says: the app moved or deleted N of the M files tried while Clockbot was compressing
-  them, compressing now frees no space, so a person should look at how the app rotates its logs (under 300 characters, so the page keeps
+  them, so the job stopped; a person should look at how the app rotates its logs (under 300 characters, so the page keeps
   it whole), and the record keeps which files were compressed. The agent then hands over (it pages) instead of retrying. A rotated name that is not valid UTF-8 is handled as the filesystem sees it (bytes).
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
