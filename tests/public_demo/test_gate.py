@@ -1,8 +1,10 @@
 """Unit tests for the public demo break gate."""
 from __future__ import annotations
 
+import asyncio
 import importlib.util
 import sys
+import time
 from pathlib import Path
 
 import httpx
@@ -58,7 +60,16 @@ class FakeWorld:
                     return httpx.Response(409, json={"error": "a run is already active", "active_run": self.active_run})
                 self.break_seq += 1
                 self.active_run = f"r-{self.break_seq}"
-                return httpx.Response(200, json={"run_id": self.active_run, "template": name, "injected_at": 1000.0})
+                return httpx.Response(200, json={
+                    "run_id": self.active_run,
+                    "template": name,
+                    "injected_at": 1000.0,
+                    "seed": 42,
+                    "params": {"v2_error_rate": 0.5},
+                    "epoch": "e-1",
+                    "expires_at": 1240.0,
+                    "state": "active",
+                })
             if path == "/reset":
                 self.active_run = None
                 return httpx.Response(200, json={"ok": True})
@@ -281,3 +292,152 @@ async def test_h1_grace_resets_only_when_chaos_reports_no_active_run():
     clk.advance(1)
     await app.state.gate.poll_once()
     assert any(call.url.path == "/reset" for call in w.calls)
+
+
+async def test_m3_status_uses_cached_snapshot_and_200_calls_do_not_delay_break():
+    w, clk = FakeWorld(), FakeClock()
+
+    async def slow_handle(req: httpx.Request) -> httpx.Response:
+        if req.url.path in ("/status", "/v1/incidents"):
+            await asyncio.sleep(0.02)
+        return w.handle(req)
+
+    st = gate_app.GateSettings(
+        chaos_url="http://chaos:8090",
+        incidents_url="http://agent:7100/v1/incidents",
+        enable_background_poll=False,
+    )
+    app = gate_app.create_app(
+        settings=st,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(slow_handle)),
+        clock=clk,
+    )
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gate")
+
+    await app.state.gate.poll_once()
+    w.calls.clear()
+
+    # 200 status calls alone make zero upstream calls.
+    pre = await asyncio.gather(*(c.get("/status") for _ in range(200)))
+    assert all(r.status_code == 200 and r.json() == {"active_run": None} for r in pre)
+    assert w.calls == []
+
+    async def do_break():
+        t0 = time.perf_counter()
+        r = await c.post("/break/bad-deploy", headers={"X-Real-IP": "1.2.3.4"})
+        return r, time.perf_counter() - t0
+
+    status_tasks = [asyncio.create_task(c.get("/status")) for _ in range(200)]
+    break_task = asyncio.create_task(do_break())
+    *status_resps, (break_resp, break_elapsed) = await asyncio.gather(*status_tasks, break_task)
+
+    assert break_resp.status_code == 200
+    assert break_elapsed < 0.5, f"break delayed by {break_elapsed:.3f}s"
+    assert all(r.status_code == 200 and r.json()["active_run"] in (None, "r-1") for r in status_resps)
+    # Only the single break call queried upstream (none of the 200 status calls did).
+    assert len([call for call in w.calls if call.url.path == "/status"]) == 1
+    assert len([call for call in w.calls if call.url.path == "/v1/incidents"]) == 1
+
+
+async def test_m3_poll_does_not_hold_lock_through_chaos_reset():
+    w, clk = FakeWorld(), FakeClock()
+    reset_entered = asyncio.Event()
+    release_reset = asyncio.Event()
+
+    async def slow_reset_handle(req: httpx.Request) -> httpx.Response:
+        if req.url.host == "chaos" and req.url.path == "/reset":
+            reset_entered.set()
+            try:
+                await asyncio.wait_for(release_reset.wait(), timeout=2.0)
+            except asyncio.TimeoutError:
+                pass
+        return w.handle(req)
+
+    st = gate_app.GateSettings(
+        chaos_url="http://chaos:8090",
+        incidents_url="http://agent:7100/v1/incidents",
+        enable_background_poll=False,
+        cooldown_s=0.0,
+    )
+    app = gate_app.create_app(
+        settings=st,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(slow_reset_handle)),
+        clock=clk,
+    )
+    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://gate")
+
+    assert (await c.post("/break/bad-deploy", headers={"X-Real-IP": "1.2.3.4"})).status_code == 200
+    w.incidents = [{"id": "inc-1", "phase": "closed", "mode": "RULES"}]
+    poll_task = asyncio.create_task(app.state.gate.poll_once())
+    await asyncio.wait_for(reset_entered.wait(), timeout=2.0)
+
+    t0 = time.perf_counter()
+    r_during = await c.post("/break/disk-fill", headers={"X-Real-IP": "5.6.7.8"})
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.5, f"break blocked for {elapsed:.3f}s during chaos reset"
+    assert r_during.status_code == 409
+
+    release_reset.set()
+    await poll_task
+    assert w.active_run is None
+    assert (await c.post("/break/disk-fill", headers={"X-Real-IP": "5.6.7.8"})).status_code == 200
+
+
+async def test_l7_break_returns_only_run_id_template_injected_at():
+    w, clk = FakeWorld(), FakeClock()
+    _, c = _make_gate(w, clk)
+    r = await c.post("/break/bad-deploy", headers={"X-Real-IP": "1.2.3.4"})
+    assert r.status_code == 200
+    assert r.json() == {"run_id": "r-1", "template": "bad-deploy", "injected_at": 1000.0}
+
+
+async def test_l8_gate_restart_mid_break_does_not_reset_and_persists_counters(tmp_path):
+    w, clk = FakeWorld(), FakeClock()
+    state_file = str(tmp_path / "gate-state.json")
+
+    app1, c1 = _make_gate(w, clk, cooldown_s=0.0, ip_limit=2, daily_limit=3, state_file=state_file)
+    assert (await c1.post("/break/bad-deploy", headers={"X-Real-IP": "10.0.0.1"})).status_code == 200
+    w.incidents = [{"id": "inc-1", "phase": "closed", "mode": "RULES"}]
+    await app1.state.gate.poll_once()
+
+    # Second break is mid-break (alert not fired yet) when the gate restarts.
+    assert (await c1.post("/break/disk-fill", headers={"X-Real-IP": "10.0.0.1"})).status_code == 200
+    assert w.active_run == "r-2"
+    w.calls.clear()
+
+    # Restarted gate with persisted state file: first poll must NOT reset r-2.
+    app2, c2 = _make_gate(w, clk, cooldown_s=0.0, ip_limit=2, daily_limit=3, state_file=state_file)
+    await app2.state.gate.poll_once()
+    assert w.active_run == "r-2"
+    assert not any(call.url.path == "/reset" for call in w.calls)
+    assert "10.0.0.1" not in (tmp_path / "gate-state.json").read_text(encoding="utf-8")
+
+    # Once inc-2 opens and closes, gate resets and per-IP + daily counters remain enforced.
+    w.incidents = [
+        {"id": "inc-1", "phase": "closed", "mode": "RULES"},
+        {"id": "inc-2", "phase": "closed", "mode": "RULES"},
+    ]
+    await app2.state.gate.poll_once()
+    assert w.active_run is None
+
+    # Same IP already has 2 hits -> 429 after restart
+    assert (await c2.post("/break/bad-deploy", headers={"X-Real-IP": "10.0.0.1"})).status_code == 429
+
+    # Different IP takes the 3rd daily slot, then 4th daily slot is blocked across yet another restart
+    assert (await c2.post("/break/bad-deploy", headers={"X-Real-IP": "10.0.0.2"})).status_code == 200
+    w.incidents.append({"id": "inc-3", "phase": "closed", "mode": "RULES"})
+    await app2.state.gate.poll_once()
+
+    app3, c3 = _make_gate(w, clk, cooldown_s=0.0, ip_limit=2, daily_limit=3, state_file=state_file)
+    r_daily = await c3.post("/break/bad-deploy", headers={"X-Real-IP": "10.0.0.3"})
+    assert r_daily.status_code == 429
+    assert r_daily.json()["detail"] == gate_app.DAILY_CAP_MESSAGE
+
+
+async def test_l8_gate_restart_without_state_file_adopts_active_run_without_reset():
+    w, clk = FakeWorld(), FakeClock()
+    w.active_run = "r-mid"
+    app, _ = _make_gate(w, clk, cooldown_s=0.0)
+    await app.state.gate.poll_once()
+    assert w.active_run == "r-mid"
+    assert not any(call.url.path == "/reset" for call in w.calls)

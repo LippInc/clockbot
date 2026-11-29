@@ -106,6 +106,10 @@ class BreakGate:
         self.last_break_at: float | None = None
         self.closed_at: float | None = None
         self.known_ids_at_break: set[str] = set()
+        self.cached_active_run: str | None = None
+        self.has_status_snapshot: bool = False
+        self.resetting: bool = False
+        self._break_seq: int = 0
 
         self.ip_hits: dict[str, list[float]] = {}
         self.daily_day: str = _utc_day(clock())
@@ -164,18 +168,22 @@ class BreakGate:
         active_run = status_json.get("active_run") if isinstance(status_json, dict) else None
         return rows, active_run
 
-    async def _reset_chaos(self) -> None:
+    async def _post_reset(self) -> None:
         r = await self.http.post(
             f"{self.settings.chaos_url}/reset",
             timeout=self.settings.reset_timeout_s,
         )
         r.raise_for_status()
-        self.needs_reset = False
 
-    async def _sync_state(self, now: float, reset_if_needed: bool) -> tuple[str | None, list[dict], str | None]:
-        """Inspect agent incidents + chaos status, update lifecycle flags, and optionally reset when idle.
-        Returns (busy_reason, product_rows, active_run) where busy_reason is None | 'busy' | 'cooldown'."""
-        rows, active_run = await self._read_world()
+    async def _reset_chaos(self) -> None:
+        await self._post_reset()
+        self.needs_reset = False
+        self.cached_active_run = None
+
+    def _apply_world(self, now: float, rows: list[dict], active_run: str | None) -> tuple[str | None, list[dict], str | None]:
+        """Update lifecycle flags from observed incidents + chaos status without holding lock across I/O."""
+        self.cached_active_run = active_run
+        self.has_status_snapshot = True
         open_now = any(_is_open(r) for r in rows)
         current_ids = {str(r["id"]) for r in rows if r.get("id")}
 
@@ -206,22 +214,63 @@ class BreakGate:
             self.closed_at = now
             self.needs_reset = True
 
-        if reset_if_needed and (self.needs_reset or active_run is not None):
-            await self._reset_chaos()
-            active_run = None
-
         if self.closed_at is not None and (now - self.closed_at) < self.settings.cooldown_s:
             return "cooldown", rows, active_run
 
         return None, rows, active_run
 
+    async def _sync_state(self, now: float, reset_if_needed: bool) -> tuple[str | None, list[dict], str | None]:
+        """Inspect agent incidents + chaos status, update lifecycle flags, and optionally reset when idle.
+        Returns (busy_reason, product_rows, active_run) where busy_reason is None | 'busy' | 'cooldown'."""
+        rows, active_run = await self._read_world()
+        state, rows, active_run = self._apply_world(now, rows, active_run)
+
+        if reset_if_needed and state != "busy" and (self.needs_reset or active_run is not None):
+            await self._reset_chaos()
+            active_run = None
+
+        return state, rows, active_run
+
     async def poll_once(self) -> None:
         async with self.lock:
-            with contextlib.suppress(httpx.HTTPError, ValueError):
-                await self._sync_state(self.clock(), reset_if_needed=True)
+            if self.resetting:
+                return
+            seq = self._break_seq
+
+        try:
+            rows, active_run = await self._read_world()
+        except (httpx.HTTPError, ValueError):
+            return
+
+        do_reset = False
+        async with self.lock:
+            if seq != self._break_seq or self.resetting:
+                return
+            state, _, active_run = self._apply_world(self.clock(), rows, active_run)
+            if state != "busy" and (self.needs_reset or active_run is not None):
+                self.resetting = True
+                do_reset = True
+
+        if not do_reset:
+            return
+
+        reset_ok = False
+        try:
+            await self._post_reset()
+            reset_ok = True
+        except httpx.HTTPError:
+            pass
+        finally:
+            async with self.lock:
+                self.resetting = False
+                if reset_ok and seq == self._break_seq:
+                    self.needs_reset = False
+                    self.cached_active_run = None
 
     async def handle_break(self, name: str, ip: str) -> JSONResponse:
         async with self.lock:
+            if self.resetting:
+                return JSONResponse({"detail": "Resetting the sandbox after the last incident. Try again shortly."}, status_code=409)
             now = self.clock()
             self._roll_day(now)
             self._prune_ips(now)
@@ -282,6 +331,10 @@ class BreakGate:
                 self.needs_reset = True
                 self.last_break_at = now
                 self.known_ids_at_break = {str(row["id"]) for row in rows if row.get("id")}
+                self._break_seq += 1
+                if isinstance(body, dict) and body.get("run_id"):
+                    self.cached_active_run = str(body["run_id"])
+                    self.has_status_snapshot = True
             return JSONResponse(body, status_code=r.status_code)
 
 
@@ -330,9 +383,15 @@ def create_app(
 
     @app.get("/status")
     async def status():
+        if gate.has_status_snapshot:
+            return {"active_run": gate.cached_active_run}
         try:
-            async with gate.lock:
-                _, _, active_run = await gate._sync_state(gate.clock(), reset_if_needed=False)
+            r = await gate.http.get(f"{gate.settings.chaos_url}/status", timeout=5.0)
+            r.raise_for_status()
+            data = r.json()
+            active_run = data.get("active_run") if isinstance(data, dict) else None
+            gate.cached_active_run = active_run
+            gate.has_status_snapshot = True
             return {"active_run": active_run}
         except (httpx.HTTPError, ValueError):
             return JSONResponse({"detail": "fault injector is unreachable"}, status_code=503)
