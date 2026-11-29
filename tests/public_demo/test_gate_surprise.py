@@ -129,3 +129,102 @@ async def test_surprises_survive_a_gate_restart(tmp_path):
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["revealed"] is True and body["template"] in PAGE_NAMES, body
+
+
+# ---- fix run 1 (demo-relay review): M6 reveal fan-out, L1 skip-last, L2 lock, L3 limits through /surprise ------------
+async def test_l1_surprise_never_picks_the_same_fault_twice_in_a_row():
+    w, clk = FakeWorld(), FakeClock()
+    _, c = _make_gate(w, clk, **_overrides(ip_limit=1000, daily_limit=1000))
+    picks = []
+    for _ in range(200):
+        w.active_run = None
+        r = await c.post("/surprise", headers={"X-Real-IP": "9.9.9.9"})
+        assert r.status_code == 200, r.text
+        picks.append(_last_chaos_break_path(w).rsplit("/", 1)[1])
+    repeats = [i for i, (a, b) in enumerate(zip(picks, picks[1:])) if a == b]
+    assert not repeats, f"{len(repeats)} back-to-back repeats in {len(picks)} picks"
+    assert set(picks) == set(PAGE_NAMES)  # both still come up
+
+
+async def test_l1_a_refused_surprise_does_not_count_as_the_last_pick():
+    w, clk = FakeWorld(), FakeClock()
+    _, c = _make_gate(w, clk, **_overrides(break_grace_s=999.0))
+    first = await c.post("/surprise", headers={"X-Real-IP": "9.9.9.9"})
+    assert first.status_code == 200
+    last = _last_chaos_break_path(w).rsplit("/", 1)[1]
+    busy = await c.post("/surprise", headers={"X-Real-IP": "8.8.8.8"})
+    assert busy.status_code == 409
+    assert _last_chaos_break_path(w).rsplit("/", 1)[1] == last  # no second break went to chaos
+    assert c._transport.app.state.gate.last_surprise == last
+
+
+async def test_l2_the_fault_list_is_fetched_outside_the_gates_lock():
+    seen = []
+
+    class Watch(FakeWorld):
+        gate = None
+
+        async def handle(self, req):
+            if req.url.host == "chaos" and req.url.path == "/scenarios":
+                seen.append(self.gate.lock.locked())
+            return super().handle(req)
+
+    w, clk = Watch(), FakeClock()
+    app, c = _make_gate(w, clk, **_overrides())
+    w.gate = app.state.gate
+    r = await c.post("/surprise", headers={"X-Real-IP": "9.9.9.9"})
+    assert r.status_code == 200, r.text
+    assert seen and not any(seen), seen  # the public /scenarios fetch never holds up every other press
+
+
+async def test_l3_surprise_shares_the_cooldown_and_the_ip_limit_with_break_and_leaks_no_name():
+    w, clk = FakeWorld(), FakeClock()
+    _, c = _make_gate(w, clk, **_overrides(cooldown_s=60.0, ip_limit=2, ip_window_s=3600.0))
+    ip = {"X-Real-IP": "10.9.9.9"}
+    assert (await c.post("/break/bad-deploy", headers=ip)).status_code == 200
+    clk.advance(10)
+    w.incidents = [{"id": "inc-1", "phase": "active", "mode": "RULES"}]
+    await c._transport.app.state.gate.poll_once()
+    clk.advance(30)
+    w.incidents = [{"id": "inc-1", "phase": "closed", "outcome": "RESOLVED", "mode": "RULES"}]
+    await c._transport.app.state.gate.poll_once()
+    cool = await c.post("/surprise", headers=ip)
+    assert cool.status_code == 409 and "Cooling down" in cool.text, cool.text
+    clk.advance(61)
+    assert (await c.post("/surprise", headers=ip)).status_code == 200
+    clk.advance(10)
+    w.incidents.append({"id": "inc-2", "phase": "closed", "outcome": "RESOLVED", "mode": "RULES"})
+    await c._transport.app.state.gate.poll_once()
+    clk.advance(61)
+    over = await c.post("/surprise", headers=ip)
+    assert over.status_code == 429, over.text
+    for n in PAGE_NAMES:
+        assert n not in over.text
+
+
+async def test_l3_surprise_counts_against_the_daily_limit():
+    w, clk = FakeWorld(), FakeClock()
+    _, c = _make_gate(w, clk, **_overrides(daily_limit=2, ip_limit=100))
+    for i in range(2):
+        w.active_run = None
+        r = await c.post("/surprise", headers={"X-Real-IP": f"7.7.7.{i}"})
+        assert r.status_code == 200, r.text
+    w.active_run = None
+    over = await c.post("/surprise", headers={"X-Real-IP": "7.7.7.9"})
+    assert over.status_code == 429, over.text
+    for n in PAGE_NAMES:
+        assert n not in over.text
+
+
+async def test_m6_a_flood_of_reveal_gets_makes_one_upstream_sync_per_poll_interval():
+    w, clk = FakeWorld(), FakeClock()
+    _, c = _make_gate(w, clk, **_overrides(poll_interval_s=2.0))
+    run_id = (await c.post("/surprise", headers={"X-Real-IP": "9.9.9.9"})).json()["run_id"]
+    before = len(w.calls)
+    for _ in range(25):
+        assert (await c.get(f"/reveal/{run_id}")).status_code == 200
+    first_burst = len(w.calls) - before
+    assert first_burst <= 2, f"{first_burst} upstream calls for 25 public GETs (one sync is 2 reads)"
+    clk.advance(2.5)  # a poll interval later the next GET reads upstream again, so a close is still seen
+    w.incidents = [dict(CLOSED_INCIDENT)]
+    assert (await c.get(f"/reveal/{run_id}")).json()["revealed"] is True

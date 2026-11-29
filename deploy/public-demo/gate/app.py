@@ -107,6 +107,8 @@ class BreakGate:
         self.allowed_scenarios: set[str] | None = None
         self.scenario_titles: dict[str, str] = {}
         self.surprises: dict[str, str] = {}  # run_id -> template, revealed only after the run closes
+        self.last_surprise: str | None = None  # the last fault Surprise me picked: never picked twice in a row
+        self._reveal_synced_at: float = -1e18  # last upstream read done for a public GET /reveal
         self.in_flight: bool = False
         self.saw_open: bool = False
         self.last_seen_open: bool = False
@@ -451,6 +453,8 @@ class BreakGate:
                     run_id = str(body["run_id"])
                     self.cached_active_run = run_id
                     self.has_status_snapshot = True
+                if hide:
+                    self.last_surprise = name
                 if hide and run_id:
                     self.surprises[run_id] = name
                     self._prune_surprises()
@@ -475,19 +479,18 @@ class BreakGate:
         async with self.lock:
             if self.resetting:
                 return JSONResponse({"detail": "Resetting the sandbox after the last incident. Try again shortly."}, status_code=409)
-            now = self.clock()
-            self._roll_day(now)
-            self._prune_ips(now)
 
-            try:
-                await self.fetch_scenarios(refresh=True)
-            except (httpx.HTTPError, ValueError):
-                return JSONResponse({"detail": "fault injector is unreachable"}, status_code=503)
-            names = sorted(self.allowed_scenarios or set())
-            if not names:
-                return JSONResponse({"detail": "no faults to pick from right now"}, status_code=503)
-
-        # decide outside the lock; handle_break re-checks every limit under it
+        # the fault list is read and the pick made outside the lock (GET /scenarios reads it the same way);
+        # handle_break re-checks the reset, every limit and the allowed list under it
+        try:
+            await self.fetch_scenarios(refresh=True)
+        except (httpx.HTTPError, ValueError):
+            return JSONResponse({"detail": "fault injector is unreachable"}, status_code=503)
+        names = sorted(self.allowed_scenarios or set())
+        if not names:
+            return JSONResponse({"detail": "no faults to pick from right now"}, status_code=503)
+        if len(names) > 1 and self.last_surprise in names:
+            names = [n for n in names if n != self.last_surprise]  # never the same fault twice in a row
         name = secrets.choice(names)
         return await self.handle_break(name, ip, hide=True)
 
@@ -497,10 +500,15 @@ class BreakGate:
             name = self.surprises.get(run_id)
             if name is None:
                 return JSONResponse({"detail": "No hidden fault for that run id."}, status_code=404)
-            try:
-                await self._sync_state(self.clock(), reset_if_needed=False)
-            except (httpx.HTTPError, ValueError):
-                pass  # judge from what we already know
+            now = self.clock()
+            if now - self._reveal_synced_at >= self.settings.poll_interval_s:
+                # at most one upstream read per poll interval however many public GETs arrive: this path takes the
+                # global lock and has no rate limit of its own
+                self._reveal_synced_at = now
+                try:
+                    await self._sync_state(now, reset_if_needed=False)
+                except (httpx.HTTPError, ValueError):
+                    pass  # judge from what we already know
             if self.in_flight or self.closed_at is None:
                 return JSONResponse({"revealed": False})
             return JSONResponse({
