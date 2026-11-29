@@ -12,7 +12,7 @@ python tools/setup.py init --app myapp     # --app: the Compose project name; wr
 ```
 
 `init` only reads that project's containers, running or stopped (`docker ps -a` filtered by its Compose project
-label, then `docker inspect` of those); it starts, stops and changes no state, though its health search asks up to 7 paths per port and the app may log them. `--out <path>` writes the draft somewhere else.
+label, then `docker inspect` of those); it starts nothing, stops nothing and changes no state, though its health search asks up to 7 paths per port and the app may log them. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
 pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
@@ -39,7 +39,7 @@ python tools/setup.py deploy/docker/.env      # random keys; existing values are
 It writes the install's five keys (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, `ANTHROPIC_API_KEY`,
 `CLOCKBOT_MODE`) and makes the `runs` and `intake` folders. To let the agent use the model, put your key on the
 `ANTHROPIC_API_KEY=` line and run the same command again: `CLOCKBOT_MODE` follows it (`LIVE` with a key, `RULES`
-without), and prints the line that applies it (step 4). On Linux and macOS the script writes `.env` with mode 0600 (readable by you only, because it holds your keys) and tightens an older file the next time it runs. A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
+without); the script then prints the line that applies it (step 4). On Linux and macOS the script writes `.env` with mode 0600 (readable by you only, because it holds your keys) and tightens an older file the next time it runs. A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
 the only service that gets the key; without it Clockbot runs on rules, at no cost. Anything else your setup file names (a page's `url_env`, an alert
 source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`, a `RENDER_API_KEY`) goes in `deploy/docker/ops.env`, one
 `NAME=value` per line: it reaches the ops API only.

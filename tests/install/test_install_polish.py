@@ -80,6 +80,12 @@ def test_l1_the_second_install_advice_also_names_its_own_dashboard_port():
     assert "CLOCKBOT_DASHBOARD_PORT" in after, "the README's second-install sentence leaves out the dashboard port"
 
 
+def test_l2_the_deploy_readme_wordings_read_one_way_only():
+    text = README.read_text(encoding="utf-8").replace(chr(10), " ")
+    assert "it starts nothing, stops nothing and changes no state" in text, "step 1 can be read as 'it starts, stops'"
+    assert "the script then prints the line that applies it (step 4)" in text, "step 2: CLOCKBOT_MODE must not be the one that prints"
+
+
 @pytest.mark.skipif(shutil.which("docker") is None or sys.platform == "win32",
                     reason="runs `docker compose config`: not run on the Windows machine; the YAML text tests above cover it")
 def test_f6_compose_config_resolves_the_tag():
