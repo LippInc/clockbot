@@ -337,6 +337,9 @@ def test_the_real_asker_reports_a_refused_connection_a_timeout_and_a_tls_failure
     ("http://a.example/", "http://a.example:99999/"), ("http://a.example/", "http://u@a.example/"),
     ("http://a.example/", None), ("http://a.example/", "  "), ("http://a.example/", "/a\r\nb"),
     ("http://a.example/", "ftp://a.example/"), ("http://a.example:81/", "http://a.example:81/x"),
+    ("http://a.example:8080/", "/login/"), ("https://a.example:8443/", "/y"),
+    ("https://a.example:8443/", "https://a.example/"), ("http://a.example:8080/", "http://a.example/"),
+    ("http://[::1]:8080/", "http://[::1]:8080/y"),
 ])
 def test_inits_redirect_rule_is_the_readings_rule(here, loc):
     # init may not import httpx, so its follower is its own code: this table keeps the two from drifting apart
