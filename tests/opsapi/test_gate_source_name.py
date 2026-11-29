@@ -1,8 +1,7 @@
 """P-R5: the `runbook_allows` check names the source that sent the alert (`am`, `builtin`, ...), not always
-"alertmanager". The legacy book (today's Alertmanager-only route) keeps its own name."""
+"alertmanager"."""
 from clockbot.alerts.book import AlertBook as FileAlertBook
 from clockbot.alerts.record import Alert
-from clockbot.opsapi.oplog import AlertBook
 
 from .test_registry_unit import PROFILE, world
 
@@ -40,14 +39,6 @@ def test_with_no_alert_at_all_the_check_names_no_source(tmp_path):
     w = world(tmp_path / "c", TWO_SOURCES)
     none = gate(w, "restart_api", FileAlertBook())
     assert none.state == "not_met" and none.source == "alert book" and "alertmanager" not in none.source
-
-
-def test_known_bad_the_legacy_book_is_alertmanagers_and_keeps_its_name(tmp_path):
-    w = world(tmp_path / "d")
-    book = AlertBook(w.clock)
-    book.ingest({"alerts": [{"status": "firing", "fingerprint": "f1", "labels": {"alertname": "Slow", "app_part": "api"}}]})
-    got = w.registry.gate(w.registry.get("restart_api"), {}, book)
-    assert got.state == "met" and got.source == "alertmanager+setup file"
 
 
 def test_a_setup_test_alert_alone_leaves_the_source_a_word_not_an_empty_name(tmp_path):

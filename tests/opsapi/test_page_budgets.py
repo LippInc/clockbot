@@ -52,7 +52,7 @@ async def test_known_bad_intake_has_a_cap_of_its_own(env):  # noqa: F811
 
 
 async def test_test_pages_have_a_cap_of_their_own_and_never_touch_the_real_budget(env):  # noqa: F811
-    _, client, *_ = env
+    client = env.client
     limit = config.BUDGETS["test_page"][0]
     for n in range(limit):
         assert (await send(client, n, "test", "inc-test-1")).status_code == 200

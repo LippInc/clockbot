@@ -98,7 +98,7 @@ def test_the_ops_api_holds_no_built_in_op_table():
         assert not hasattr(opsapp, name), name
     for name in ("LOG_SERVICES", "FLAG_CHANGES", "MUTATING_OPS"):
         assert not hasattr(config, name), name
-    assert set(config.BUDGETS) == {"page", "intake_page"}
+    assert set(config.BUDGETS) == {"page", "intake_page", "test_page"}  # page budgets only (check-live: test pages)
 
 
 # ---- scopes 3, 4, 7: shadow mode, the alias, the runbook loader -----------------------------------------------

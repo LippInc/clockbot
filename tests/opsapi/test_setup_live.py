@@ -423,12 +423,6 @@ async def test_every_action_whose_check_raises_gets_its_own_row(tmp_path, monkey
     assert "restart_web: docker check" in failed and "db: docker check" in failed, (failed, sorted(rows))
 
 
-async def test_legacy_mode_says_no_setup_file(tmp_path, monkeypatch):
-    rig = build(tmp_path, monkeypatch, legacy=True)
-    r = await rig.client.post("/v1/setup/check", headers=TOKEN)
-    assert r.status_code == 409 and r.json()["reason"] == "no_profile"
-
-
 async def test_the_check_is_in_the_job_log(rig):
     await rig.client.post("/v1/setup/check", headers=TOKEN)
     lines = [e for e in rig.app.state.log.entries() if e["kind"] == "setup_check"]
