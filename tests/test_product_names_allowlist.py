@@ -86,11 +86,19 @@ def test_known_bad_an_entry_duplicated_into_two_lane_files_is_refused(tmp_path):
 
 def test_known_bad_a_count_raised_in_one_file_goes_red(tmp_path):
     folder = _copy_folder(tmp_path)
-    data = _load(folder, "agent-a.json")
-    rel = sorted(data)[0] if sorted(data)[0] != names.EXCLUSIONS_KEY else sorted(data)[1]
+    # Whichever lane file pins a name today: the lanes empty their files one by one, so none is named here.
+    lane_file, data, rel = None, None, None
+    for candidate in sorted(p.name for p in folder.glob("*.json")):
+        loaded = _load(folder, candidate)
+        pinned_rels = [k for k in sorted(loaded) if k != names.EXCLUSIONS_KEY and loaded[k]]
+        if pinned_rels:
+            lane_file, data, rel = candidate, loaded, pinned_rels[0]
+            break
+    if lane_file is None:
+        pytest.fail("no lane allowlist file pins any name, so there is no count to raise: this known-bad needs one")
     name = sorted(data[rel])[0]
     data[rel][name] += 1
-    _save(folder, "agent-a.json", data)
+    _save(folder, lane_file, data)
     pinned, _, exclusions = names.load_allowlist(folder)
     counts, lines, _ = names.scan(names.NAMES, exclusions)
     text = "\n".join(names.compare(counts, lines, pinned))
