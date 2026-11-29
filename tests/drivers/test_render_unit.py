@@ -1450,6 +1450,18 @@ async def test_a_list_row_that_is_not_a_service_stays_unknown():
         await drv.free_plan_facts(SVC)
 
 
+@pytest.mark.parametrize("last_cursor", ["", "c" * 201, 7, None])
+async def test_a_full_page_with_no_usable_next_cursor_leaves_the_count_unknown(last_cursor):
+    fake = FakeRender()
+    rows = [{"service": ws_service(SID if i == 0 else f"srv-d0{i:018d}"), "cursor": f"cur{i}"} for i in range(100)]
+    rows[-1]["cursor"] = last_cursor
+    fake.dynamic[("GET", "/services")] = lambda r: httpx.Response(200, json=rows)
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="could not be paged"):
+        await drv.free_plan_facts(SVC)
+    assert fake.paths().count("/services") == 1                      # it stops, never asks again
+
+
 async def test_a_workspace_that_never_ends_is_refused_not_a_hang():
     fake = FakeRender()
     rows = [{"service": ws_service(f"srv-d0{i:018d}"), "cursor": f"cur{i}"} for i in range(100)]
