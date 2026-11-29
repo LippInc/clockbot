@@ -306,8 +306,8 @@ def _held_why(o: CheckOutcome) -> str:
     if o.mode == "watch":
         return (f"it is in watch mode, so Clockbot only reports it; to let it run after a yes: "
                 f"{ALLOW_CMD.format(action=o.candidate.op)}")
-    return "; ".join(str(c.get("detail") or c.get("name")) for c in o.checks
-                     if c.get("state") != MET) or "a limit holds it back"
+    return "; ".join(f"{c.get('name')}: {c.get('detail')}" if c.get("detail") else str(c.get("name"))
+                     for c in o.checks if c.get("state") != MET) or "a limit holds it back"
 
 
 async def decide(ops: OpsClient, alerts: list[dict], view: AppView, resolved: dict | None, done: set[str],
@@ -339,8 +339,8 @@ async def decide(ops: OpsClient, alerts: list[dict], view: AppView, resolved: di
             return Decision(NO_ACTION, f"{o.candidate.key} ({view.words(o.candidate.op, o.candidate.params)}): its "
                                        f"evidence checks are met, but {_held_why(o)}; no impact line failed "
                                        f"({impact.words()}), so nothing was done", outcomes=outcomes, impact=impact)
-        return Decision(NO_ACTION, "no fix is met and every impact line holds: nothing to fix", outcomes=outcomes,
-                        impact=impact)
+        return Decision(NO_ACTION, f"no fix is met and every impact line holds: nothing to fix ({impact.words()})",
+                        outcomes=outcomes, impact=impact)
     if held:
         o = held[0]
         return Decision(HANDOVER, f"{o.candidate.key} would fix it: its evidence checks are met, but {_held_why(o)}",

@@ -84,3 +84,47 @@ async def test_start_state_is_the_shape_the_report_and_oncall_read_and_never_a_c
     # an alert on a service the view does not hold reads the impact lines and no liveness
     s = await verifier.snapshot(ops, view, alert("Other", "nowhere"), ops.clock)
     assert {x["reading"] for x in s["reads"]} == {ln["reading"] for ln in view.impact_lines}
+
+
+# ---- fix run 1 (review L1): an old answer is no answer -----------------------------------------------------------------
+class AgedOps(ProfileOps):
+    """Every answer of a reading in `ages` is that many seconds old when it is read."""
+
+    def __init__(self, *a, **kw):
+        super().__init__(*a, **kw)
+        self.ages: dict[str, float] = {}
+
+    def _wire(self, name):
+        w = super()._wire(name)
+        if name in self.ages:
+            w["at"] = self.clock() - self.ages[name]
+        return w
+
+
+def aged(age_s, member="shop-green"):
+    ops = AgedOps("sandbox", ViewClock())
+    ops.resolved["shop"] = member
+    ops.set(**{f"{member}.up": 1, "shop.log_volume_ratio": 0.4, "shop.memory_used_ratio": 0.3, "payments.up": 1})
+    ops.ages["client.success_ratio"] = age_s
+    return ops, AppView(ops.view)
+
+
+async def test_l1_a_reading_older_than_the_freshness_limit_is_stale_never_recovery():
+    ops, view = aged(7200)
+    r = await run(ops, view, [alert("ShopLogVolumeFull", "shop")], ["shop"])
+    assert r.status == verifier.UNKNOWN and "client.success_ratio" in r.reason and "stale" in r.reason
+    [x] = [x for x in r.last.reads if x.reading == "client.success_ratio"]
+    assert x.state == verifier.NODATA and x.value is None
+
+
+async def test_l1_the_limit_is_twice_the_poll_or_sixty_seconds_whichever_is_longer():
+    ops, view = aged(59)  # poll 2 s: the limit is the 60 s floor
+    assert (await run(ops, view, [alert("ShopLogVolumeFull", "shop")], ["shop"])).status == verifier.RECOVERED
+    ops, view = aged(61)
+    assert (await run(ops, view, [alert("ShopLogVolumeFull", "shop")], ["shop"])).status == verifier.UNKNOWN
+    ops, view = aged(90)  # poll 50 s: the limit is 100 s
+    assert (await run(ops, view, [alert("ShopLogVolumeFull", "shop")], ["shop"], poll_s=50.0,
+                      max_s=120.0)).status == verifier.RECOVERED
+    ops, view = aged(101)
+    assert (await run(ops, view, [alert("ShopLogVolumeFull", "shop")], ["shop"], poll_s=50.0,
+                      max_s=120.0)).status == verifier.UNKNOWN
