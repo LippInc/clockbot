@@ -32,6 +32,7 @@ SUDOERS=/etc/sudoers.d/clockbot-ops
 UNIT_DIR=/etc/systemd/system
 ASIDE="/etc/clockbot.bed-save.$$"
 SYS_PY=python3
+export COLUMNS=200
 
 # shellcheck source=../../deploy/host/lib.sh
 . "$HOSTDIR/lib.sh"
