@@ -576,3 +576,64 @@ def test_the_default_environment_reads_cgroup_v2_and_btf_from_the_system_root_it
     (sys_root / "sys/kernel/btf").mkdir(parents=True)
     (sys_root / "sys/kernel/btf/vmlinux").write_bytes(b"x")
     assert kit_install.default_env(sys_root).btf_present is True
+
+
+# ---- fix run 1, MED-3: no traceback for a stranger, and a warning when root runs a tree others can write ----------
+
+import shlex
+import subprocess
+import sys
+from types import SimpleNamespace
+
+
+def test_without_the_clockbot_packages_it_prints_the_command_to_use_not_a_traceback():
+    # -I -S: no site-packages, so pydantic and yaml cannot be imported, as with a bare system python3
+    done = subprocess.run([sys.executable, "-I", "-S", str(TOOL), "--ebpf", "--ports", "80"], capture_output=True, text=True)
+    assert done.returncode == 2, (done.stdout, done.stderr)
+    assert "Traceback" not in done.stderr and "ModuleNotFoundError" not in done.stderr
+    assert "sudo" in done.stderr and "kit_install.py" in done.stderr and "--ebpf --ports 80" in done.stderr
+    assert "virtualenv" in done.stderr
+
+
+def test_the_dry_run_ends_with_the_exact_command_to_run_it_for_real(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, out, _ = run(["--ebpf", "--ports", "80,443"], world.env(fetch=forbid_network), root, capsys)
+    expected = "sudo " + " ".join(shlex.quote(part) for part in
+                                  [sys.executable, str(TOOL), "--ebpf", "--ports", "80,443", "--root", str(root), "--write"])
+    assert code == 0 and expected in out
+
+
+def test_the_real_run_does_not_print_the_command_again(world, tmp_path, capsys):
+    _, out, _ = run(["--write"], world.env(), tmp_path / "root", capsys)
+    assert "To do this for real" not in out
+
+
+def _stat(uid, mode):
+    return SimpleNamespace(st_uid=uid, st_mode=mode)
+
+
+def test_root_running_a_tree_others_can_write_gets_a_warning_naming_the_path(world, tmp_path, capsys):
+    tool_folder = Path(kit_install.__file__).resolve().parent
+
+    def stat(path):
+        return _stat(1000, 0o40755) if Path(path) == tool_folder else _stat(0, 0o40755)
+
+    code, _, err = run(["--write"], world.env(is_root=True, stat=stat), tmp_path / "root", capsys)
+    assert code == 0, err
+    assert "warning" in err.lower() and str(tool_folder) in err and "root" in err
+
+
+@pytest.mark.parametrize("uid, mode", [(0, 0o40775), (0, 0o40757), (1000, 0o40755)], ids=["group-writable", "world-writable", "owned by a user"])
+def test_each_way_a_path_can_be_replaced_by_a_non_root_user_is_a_warning(world, tmp_path, capsys, uid, mode):
+    code, _, err = run(["--write"], world.env(is_root=True, stat=lambda path: _stat(uid, mode)), tmp_path / "root", capsys)
+    assert code == 0 and "warning" in err.lower()
+
+
+def test_root_running_a_tree_only_root_can_write_gets_no_warning(world, tmp_path, capsys):
+    code, _, err = run(["--write"], world.env(is_root=True, stat=lambda path: _stat(0, 0o40755)), tmp_path / "root", capsys)
+    assert code == 0 and "warning" not in err.lower()
+
+
+def test_a_user_who_is_not_root_gets_no_warning(world, tmp_path, capsys):
+    code, _, err = run(["--write"], world.env(is_root=False, stat=lambda path: _stat(1000, 0o40777)), tmp_path / "root", capsys)
+    assert code == 0 and "warning" not in err.lower()
