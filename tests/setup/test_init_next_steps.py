@@ -51,11 +51,13 @@ def test_the_docker_steps_are_the_readmes_commands_in_the_readmes_order(tmp_path
     assert said[-1].lstrip().startswith("docker compose -f deploy/docker/compose.yml ps")
 
 
-def test_a_file_written_elsewhere_gets_a_copy_step_before_the_check_and_names_clockbot_file(tmp_path):
+def test_a_file_written_elsewhere_gets_a_plain_copy_step_before_the_check_as_the_readme_has_it(tmp_path):
+    # fix run 1 (LOW-3): no CLOCKBOT_FILE detour; its relative path resolves against deploy/docker, not the repo root
     text, said, out = notes(tmp_path)
     cp = index_of(said, f"cp {tmp_path / 'clockbot.yaml'} deploy/docker/clockbot.yaml")
     assert cp < index_of(said, "python tools/setup.py check deploy/docker/clockbot.yaml")
-    assert "CLOCKBOT_FILE" in said[cp]
+    assert said[cp].strip() == f"cp {tmp_path / 'clockbot.yaml'} deploy/docker/clockbot.yaml"
+    assert "CLOCKBOT_FILE" not in out
 
 
 def test_a_file_written_where_compose_reads_it_gets_no_copy_step(tmp_path, monkeypatch):
