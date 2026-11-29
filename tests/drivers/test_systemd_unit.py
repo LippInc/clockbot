@@ -221,7 +221,18 @@ def test_read_inactive_file_is_none_when_memory_stat_has_no_such_line(tmp_path):
 
 async def test_state_leaves_out_what_it_cannot_read():
     run = FakeRun((is_state, (0, show(LoadState="loaded", ActiveState="active", SubState="running"), "")))
-    assert await driver(run).state(SVC) == {"running": 1, "acting": 0}
+    got = await driver(run).state(SVC)
+    assert {k: v for k, v in got.items() if k != "memory_ratio_why"} == {"running": 1, "acting": 0}
+    assert "MemoryCurrent" in got["memory_ratio_why"]
+
+
+@pytest.mark.parametrize("left_out,named", [("MemoryCurrent", "MemoryCurrent"), ("MemoryMax", "MemoryMax")])
+async def test_state_memory_ratio_stays_out_with_a_reason_when_systemctl_show_does_not_report_a_property(left_out, named):
+    """Every path that leaves memory_ratio out sets memory_ratio_why, also this one (the property is not in the answer)."""
+    props = {k: v for k, v in (line.split("=", 1) for line in state_reply()[1].splitlines()) if k != left_out}
+    got = await driver(FakeRun((is_state, (0, show(**props), "")))).state(SVC)
+    assert "memory_ratio" not in got
+    assert named in got["memory_ratio_why"] and "did not report" in got["memory_ratio_why"]
 
 
 async def test_state_never_parses_a_local_time_string():

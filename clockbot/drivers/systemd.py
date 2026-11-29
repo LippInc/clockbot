@@ -339,8 +339,11 @@ class SystemdDriver:
         A unit with no limit (MemoryMax=infinity) is read against the host's MemTotal, and the answer says so
         (`memory_ratio_of: "host"`); a unit with a limit carries no such key. With no honest number (every path that
         leaves it out), `memory_ratio` is left out and `memory_ratio_why` says why."""
-        if current is None or max_ is None:
-            return {}                          # `systemctl show` did not say: the reading says only that it is not reported
+        if current is None:
+            return {"memory_ratio_why": "`systemctl show` did not report MemoryCurrent, so the unit's memory is not known"}
+        if max_ is None:
+            return {"memory_ratio_why": "`systemctl show` did not report MemoryMax, so there is no limit to divide by "
+                                        "and no way to tell whether there is none"}
         cur, limit = _uint(current), _uint(max_)
         if cur is None or cur == UINT64_MAX:
             return {"memory_ratio_why": f"MemoryCurrent is {current!r}: systemd does not count this unit's memory "
