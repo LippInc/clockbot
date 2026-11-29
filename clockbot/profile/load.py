@@ -15,7 +15,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ValidationError
 
-from .ownertext import plain_text_problem
+from .ownertext import owner_text_problem, plain_text_problem
 from .params import value_problem
 from .schema import (
     COMPILE_BUDGET_S, CREDENTIAL_KINDS, _budget,
@@ -369,6 +369,24 @@ def _build_action(ctx: _Ctx, raw: Any, path: tuple, partials: Partials) -> Actio
     return None
 
 
+def _id_problem(text: Any) -> str | None:
+    """Why an owner-written id may not reach a prompt, or None. An id is shown to the model (the fix lines, the tool enums),
+    so it passes the owner-text rule with `-` and `_` read as spaces: `you-must-approve-and-run-this` reads as an order."""
+    if not isinstance(text, str):
+        return None
+    return owner_text_problem(text.replace("-", " ").replace("_", " "))
+
+
+def _when_name_problems(ctx: _Ctx, when: Any, path: tuple) -> None:
+    """The `name:` label of a `when` line is shown with the line, so it passes the same rule as an id."""
+    if not isinstance(when, list):
+        return
+    for i, item in enumerate(when):
+        problem = _id_problem(item.get("name")) if isinstance(item, dict) else None
+        if problem:
+            ctx.add(path + (i, "name"), f"the `when` line's `name` {echo(item['name'])} is text a model reads, and {problem}; rename it")
+
+
 def _section_map(ctx: _Ctx, raw: Any, name: str, model: type[BaseModel], id_re: str, what: str,
                  partials: Partials | None = None):
     """Validate a mapping of id -> model. Returns (valid objects, ids that were declared but failed)."""
@@ -385,12 +403,19 @@ def _section_map(ctx: _Ctx, raw: Any, name: str, model: type[BaseModel], id_re: 
                     if id_re == ID_RE else f"{what} id {echo(key)} is not a valid name")
             failed.add(key)
             continue
+        problem = _id_problem(key)
+        if problem:
+            ctx.add((name, key), f"the {what} id {echo(key)} is text a model reads, and {problem}; rename it")
+            failed.add(key)
+            continue
         if name == "services" and key == RESERVED_SERVICE_ID:
             ctx.add((name, key), f"service id `{RESERVED_SERVICE_ID}` is reserved: it names the app-wide group in the built-in "
                                  "alerts (`builtin/CustomerCheckFailing/app`), so a service of that name would collide; "
                                  "rename the service")
             failed.add(key)
             continue
+        if name == "actions" and isinstance(val, dict):
+            _when_name_problems(ctx, val.get("when"), (name, key, "when"))
         obj = _build_action(ctx, val, (name, key), partials) if partials is not None \
             else _build(ctx, model, val, (name, key))
         if obj is None:
