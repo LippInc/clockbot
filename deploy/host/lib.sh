@@ -15,12 +15,23 @@ CB_TIMER=clockbot-firewall-watch.timer
 CB_UNITS="$CB_SERVICES clockbot-firewall-watch.service $CB_TIMER"
 CB_MARKER=.made-by-clockbot-install
 CB_JOURNAL_GROUP=systemd-journal
+# what install.sh keeps in /opt/clockbot (cb_write_marker lists these, so uninstall.sh removes them): the live copies, the
+# copies of the old install kept until the new one is proven, and the folders a run builds in
+CB_OPT_NAMES="app venv bin app.old venv.old bin.old etc.old venv.new stage"
 CB_CHANGED=0                      # set to 1 by cb_put and the writers below when they change something
 
-# cb_chown FILE OWNER GROUP: only when running as root. CB_NO_CHOWN=1 skips it (the tests run as root on a machine
-# where the Clockbot users do not exist; install.sh never sets it).
+# cb_test_hooks: the tests' own switch. Only when CB_TEST_HOOKS=1 is set do install.sh and this file read the CB_* variables
+# that move a path or skip a step (CB_OPT, CB_ETC, CB_NO_CHOWN, CB_SYSCTL, ...): a root shell with one of them left set
+# installs exactly where the units run.
+cb_test_hooks() { [ "${CB_TEST_HOOKS:-0}" = 1 ]; }
+
+# cb_chown_off: the tests run as root on a machine where the Clockbot users do not exist; with CB_TEST_HOOKS=1 and
+# CB_NO_CHOWN=1 nothing is chowned.
+cb_chown_off() { cb_test_hooks && [ "${CB_NO_CHOWN:-0}" = 1 ]; }
+
+# cb_chown FILE OWNER GROUP: only when running as root (and not under cb_chown_off).
 cb_chown() {
-    if [ "$(id -u)" -eq 0 ] && [ "${CB_NO_CHOWN:-0}" != 1 ]; then chown "$2:$3" "$1"; fi
+    if [ "$(id -u)" -eq 0 ] && ! cb_chown_off; then chown "$2:$3" "$1"; fi
     return 0
 }
 
@@ -56,8 +67,8 @@ cb_put() {
     ( umask 077; cat "$src" > "$tmp" ) || return 1
     chmod "$mode" "$tmp"
     cb_chown "$tmp" "$owner" "$group"
+    CB_CHANGED=1                    # before the move: a signal between the two lines must still count as a change
     mv -f "$tmp" "$dst"
-    CB_CHANGED=1
 }
 
 # ---- what install.sh made, and what uninstall.sh may remove ----------------------------------------------------------------------
@@ -196,8 +207,8 @@ cb_write_agent_env() {
     if [ -f "$f" ] && cmp -s "$tmp" "$f"; then
         rm -f "$tmp"
     else
-        mv -f "$tmp" "$f"
         CB_CHANGED=1
+        mv -f "$tmp" "$f"
     fi
     chmod 600 "$f"
     cb_chown "$f" root root
@@ -366,10 +377,12 @@ cb_leftovers() {
 
 # cb_unprivileged_port_problem PORT: the ops port is protected only while the kernel does not let ordinary users bind it, that
 # is while net.ipv4.ip_unprivileged_port_start is above PORT. Prints a reason and exits 1 when it is at or below PORT, or
-# cannot be read. CB_SYSCTL (default sysctl) and CB_UNPRIV_PROC (default the /proc file) let the tests stub the read.
+# cannot be read. Under CB_TEST_HOOKS=1, CB_SYSCTL (default sysctl) and CB_UNPRIV_PROC (default the /proc file) let the tests
+# stub the read.
 cb_unprivileged_port_problem() {
-    local port=$1 start="" proc="${CB_UNPRIV_PROC:-/proc/sys/net/ipv4/ip_unprivileged_port_start}"
-    start="$("${CB_SYSCTL:-sysctl}" -n net.ipv4.ip_unprivileged_port_start 2>/dev/null)" || start=""
+    local port=$1 start="" proc=/proc/sys/net/ipv4/ip_unprivileged_port_start sysctl_bin=sysctl
+    if cb_test_hooks; then proc=${CB_UNPRIV_PROC:-$proc}; sysctl_bin=${CB_SYSCTL:-$sysctl_bin}; fi
+    start="$("$sysctl_bin" -n net.ipv4.ip_unprivileged_port_start 2>/dev/null)" || start=""
     [ -n "$start" ] || start="$(cat "$proc" 2>/dev/null)" || start=""
     case "$start" in ''|*[!0-9]*)
         echo "cannot read net.ipv4.ip_unprivileged_port_start, so I cannot tell whether an ordinary user may bind the ops API port $port; the port's protection depends on it"
@@ -395,11 +408,45 @@ cb_port_problem() {
     return 1
 }
 
-# cb_rollback_app OPT: restore $OPT/app.old back to $OPT/app after a failed upgrade.
-# Returns 0 if restored, 1 when no $OPT/app.old exists.
-cb_rollback_app() {
-    local opt=$1
-    [ -d "$opt/app.old" ] || return 1
-    rm -rf -- "$opt/app"
-    mv "$opt/app.old" "$opt/app"
+# ---- the old install, kept until the new one is proven (install.sh step 2 on) ------------------------------------------------------
+# An upgrade keeps everything the old install runs on: $OPT/app.old, venv.old and bin.old (the old folders), and $OPT/etc.old
+# (copies of the old setup file, ports.env, agent.env, firewall.nft, the sudoers file and the unit files, each with its mode
+# and owner). They are removed only after step 7 passes; on any failure install.sh puts all of them back.
+
+# cb_keep_file SRC DIR NAME: DIR/NAME is a copy of SRC (mode and owner kept), or the empty DIR/NAME.absent when SRC does not exist.
+cb_keep_file() {
+    local src=$1 dir=$2 name=$3
+    if [ -e "$src" ]; then cp -p -- "$src" "$dir/$name"; else : > "$dir/$name.absent"; fi
+}
+
+# cb_restore_file DST DIR NAME: put back what cb_keep_file kept: the copy replaces DST (written beside it, then renamed), or DST is
+# removed when it did not exist then. Nothing kept under NAME: DST is left alone.
+cb_restore_file() {
+    local dst=$1 dir=$2 name=$3 tmp
+    if [ -e "$dir/$name" ]; then
+        tmp="$dst.rb.$$"
+        cp -p -- "$dir/$name" "$tmp" && mv -f -- "$tmp" "$dst"
+    elif [ -e "$dir/$name.absent" ]; then
+        rm -f -- "$dst"
+    fi
+}
+
+# cb_recover_old OPT: a run that was killed between moving a folder aside and moving the new one in leaves OPT/NAME.old and
+# no OPT/NAME. Put that folder back, and say so. An OPT/NAME.old next to an OPT/NAME is left as it is: it is the copy to go back to.
+cb_recover_old() {
+    local opt=$1 n
+    for n in app venv bin; do
+        if [ -d "$opt/$n.old" ] && [ ! -e "$opt/$n" ]; then
+            mv -- "$opt/$n.old" "$opt/$n"
+            echo "install: an earlier run stopped half way and left $opt/$n.old and no $opt/$n; put it back as $opt/$n"
+        fi
+    done
+}
+
+# cb_swap_back OPT NAME: OPT/NAME.old replaces OPT/NAME. Exit 1, touching nothing, when there is no OPT/NAME.old.
+cb_swap_back() {
+    local opt=$1 n=$2
+    [ -d "$opt/$n.old" ] || return 1
+    rm -rf -- "${opt:?}/$n"
+    mv -- "$opt/$n.old" "$opt/$n"
 }
