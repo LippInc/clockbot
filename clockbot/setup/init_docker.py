@@ -1118,7 +1118,7 @@ def next_steps(found: Found, out_path: str, install: str) -> list:
     n = 1
     if not here:
         L.append(f"  {n}. Answer the lines above in {out_path}, then put it where compose.yml reads it:")
-        L.append(f"       cp {out_path} {DOCKER_FILE}      (or set CLOCKBOT_FILE in {DOCKER_ENV} to the file's path)")
+        L.append(f"       cp {out_path} {DOCKER_FILE}")
     else:
         L.append(f"  {n}. Answer the lines above in {DOCKER_FILE}.")
     n += 1
