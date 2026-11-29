@@ -21,6 +21,7 @@ TRUST_BY_SOURCE: dict[str, str] = {
     "host": TRUSTED,
     "promql": TRUSTED,
     "log_count": TRUSTED,
+    "writable": TRUSTED,
     "log_text": UNTRUSTED,
     "http_body": UNTRUSTED,
 }
@@ -33,7 +34,7 @@ class Value:
 
     value: float | int | str | list[str] | None
     state: str  # OK | NOT_CHECKED
-    source: str  # probe | runtime | host | promql | log_count | log_text | http_body
+    source: str  # probe | runtime | host | promql | log_count | writable | log_text | http_body
     at: float  # unix seconds of the read
     trust: str  # TRUSTED | UNTRUSTED
     name: str = ""
