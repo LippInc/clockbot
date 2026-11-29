@@ -933,24 +933,56 @@ def _nginx_collect_servers(stmts: list, upstreams: dict, servers: list) -> None:
             _nginx_collect_servers(body, upstreams, servers)
 
 
-def _nginx_proxy_ports(stmts: list, upstreams: dict) -> list:
+def _nginx_proxy_ports(stmts: list, upstreams: dict) -> tuple:
+    """-> (ports, skipped): ports named in proxy_pass targets, and how many targets have no readable port at all (a
+    `$variable`, a unix socket, an upstream defined elsewhere, a broken URL). A hostile target never raises and never
+    falls back to port 80; it is counted in `skipped` instead."""
     ports: list = []
+    skipped = 0
     for head, body in stmts:
         if body is not None:
-            ports.extend(_nginx_proxy_ports(body, upstreams))
+            sub_ports, sub_skipped = _nginx_proxy_ports(body, upstreams)
+            ports.extend(sub_ports)
+            skipped += sub_skipped
         elif head and head[0].lower() == "proxy_pass" and len(head) >= 2:
             target = head[1]
-            u = urlsplit(target) if "://" in target else None
+            u = None
+            if "://" in target:
+                try:
+                    u = urlsplit(target)
+                    _ = u.port                    # raises ValueError for a bad or out-of-range port
+                except ValueError:
+                    skipped += 1
+                    continue
             if u and u.hostname and u.port is None and u.hostname in upstreams:
                 ports.extend(upstreams[u.hostname])
+            elif u and u.hostname and u.port is None:
+                skipped += 1                      # no port and no upstream by that name: no candidate, never port 80
+            elif u and not u.hostname:
+                skipped += 1                      # a URL with no host at all names no front door
             else:
                 p = _extract_port_token(target, default_http=True)
                 if p:
                     ports.append(p)
-    return ports
+    return ports, skipped
 
 
-def parse_nginx_config(text: str, app_ports: dict) -> list:
+def _front_url_for(listens: list, usable: Optional[str]) -> str:
+    """The public address a server block serves: https for a 443 or an `ssl` listen, keeping a non-default port."""
+    host = usable or "127.0.0.1"
+    ports = [p for p, _ssl in listens]
+    if 443 in ports:
+        return f"https://{host}/"
+    ssl_port = next((p for p, ssl in listens if ssl), None)
+    if ssl_port is not None:
+        return f"https://{host}:{ssl_port}/"
+    if 80 in ports:
+        return f"http://{host}/"
+    first = listens[0][0] if listens else 80
+    return f"http://{host}:{first}/"
+
+
+def parse_nginx_config(text: str, app_ports: dict, notes: Optional[list] = None) -> list:
     """-> [(candidate_url, upstream_port)]. Raises ConfigParseError if the file is malformed."""
     tokens = _nginx_tokenize(text)
     if not tokens:
@@ -960,8 +992,9 @@ def parse_nginx_config(text: str, app_ports: dict) -> list:
     servers: list = []
     _nginx_collect_servers(stmts, upstreams, servers)
     out: list = []
+    skipped = 0
     for body in servers:
-        listens: list = []
+        listens: list = []                        # (port, ssl_flag) pairs
         names: list = []
         for head, sub in body:
             if sub is not None or not head:
@@ -970,20 +1003,20 @@ def parse_nginx_config(text: str, app_ports: dict) -> list:
             if kw == "listen" and len(head) >= 2:
                 p = _extract_port_token(head[1])
                 if p:
-                    listens.append(p)
+                    listens.append((p, any(t.lower() == "ssl" for t in head[2:])))
             elif kw == "server_name":
                 names.extend(head[1:])
-        proxy_ports = [p for p in _nginx_proxy_ports(body, upstreams) if p in app_ports]
+        ports, block_skipped = _nginx_proxy_ports(body, upstreams)
+        skipped += block_skipped
+        proxy_ports = [p for p in ports if p in app_ports]
         if not proxy_ports:
             continue
         usable = next((nm for nm in names if _usable_server_name(nm)), None)
-        if usable:
-            url = f"https://{usable}/" if 443 in listens else f"http://{usable}/"
-        else:
-            lp = listens[0] if listens else 80
-            url = f"http://127.0.0.1:{lp}/"
+        url = _front_url_for(listens, usable)
         for up in proxy_ports:
             out.append((url, up))
+    if skipped and notes is not None:
+        notes.append("a proxy_pass target with no readable port gives no front-door candidate from this file")
     return out
 
 
@@ -1048,11 +1081,11 @@ def _caddy_site_url(addr: str) -> Optional[str]:
     if a.startswith(("http://", "https://")):
         try:
             u = urlsplit(a)
+            port = u.port                    # raises ValueError for a bad or out-of-range port
         except ValueError:
             return None
         scheme = u.scheme.lower()
         host = u.hostname or ""
-        port = u.port
         if not host:
             return f"http://127.0.0.1:{port}/" if port else None
         if not _usable_server_name(host):
@@ -1072,6 +1105,8 @@ def _caddy_site_url(addr: str) -> Optional[str]:
             return None
         if not _usable_server_name(host):
             return f"http://127.0.0.1:{p}/"
+        if p == 80:
+            return f"http://{host}/"
         return f"https://{host}/" if p == 443 else f"https://{host}:{p}/"
     if _usable_server_name(a):
         return f"https://{a}/"
@@ -1188,6 +1223,7 @@ def parse_apache_config(text: str, app_ports: dict) -> list:
             ssl_on = True
         elif kw == "proxypass" and len(toks) >= 3 and toks[-1] != "!":
             for t in toks[1:]:
+                t = t.strip("\"'")               # `ProxyPass "/" "http://..."` quotes every token
                 if "://" in t:
                     p = _extract_port_token(t, default_http=True)
                     if p:
@@ -1227,10 +1263,10 @@ def find_front_candidates(app_ports: dict, read_file: Callable, list_dir: Option
         if text is None:
             continue
         try:
-            items = parser(text, app_ports)
-        except ConfigParseError:
+            items = parser(text, app_ports, notes) if parser is parse_nginx_config else parser(text, app_ports)
+        except (ConfigParseError, ValueError):      # last net: a hostile file must never crash init
             if notes is not None:
-                shown = path if not secret_rule(path) else "a web-front config file"
+                shown = D._front_shown(path) if not secret_rule(path) else "a web-front config file"
                 notes.append(f"could not parse {shown}; skipped")
             continue
         for url, port in items:
@@ -1305,17 +1341,30 @@ def probe_host_front_door(d: Draft, read_file: Callable, list_dir: Optional[Call
         if not addr:
             continue
         app_url = f"http://{addr}:{up_port}/"
-        progress(f"checking front-door candidate {cand_url} from {cfg_path} ...")
+        shown_cfg = D._front_shown(cfg_path) if not secret_rule(cfg_path) else "web-front config"
+        progress(f"checking front-door candidate {cand_url} from {shown_cfg} ...")
         cand_res = page_ask(cand_url, D.FRONT_TIMEOUT_S)
+        if not cand_res.ok:                      # a candidate that already failed never asks the app's page
+            rejections.append((cand_url, f"no 2xx: {cand_res.cause}"))
+            continue
+        if D.is_default_page(cand_res.title, cand_res.body):
+            rejections.append((cand_url, "default web-server page"))
+            continue
         if app_url not in app_cache:
             app_cache[app_url] = page_ask(app_url, D.FRONT_TIMEOUT_S)
         app_res = app_cache[app_url]
+        via_redirect = (not app_res.ok and app_res.redirect_to
+                        and D._same_scheme_host(app_res.redirect_to, cand_res.final_url))
         ok, why = D.same_app_pages(cand_res, app_res, svc.fid, app_url)
         if ok:
-            shown_cfg = cfg_path if not secret_rule(cfg_path) else "web-front config"
             d.auto_front = D.Front(cand_url, True, cand_res.result)
-            d.found.front_note = (f"found {cand_url} in {shown_cfg}; it answered {cand_res.status} and shows the "
-                                  f"same app as {svc.fid}'s own page")
+            if via_redirect:                     # same_app_pages accepted through the app's own redirect
+                d.found.front_note = (f"found {cand_url} in {shown_cfg}; it answered {cand_res.status} and "
+                                      f"{svc.fid}'s own page redirects to {app_res.redirect_to}, the address found "
+                                      f"in {shown_cfg}")
+            else:
+                d.found.front_note = (f"found {cand_url} in {shown_cfg}; it answered {cand_res.status} and shows the "
+                                      f"same app as {svc.fid}'s own page")
             d.found.front_outcome = (f"Front door: {d.found.front_note}; written as the reading front_door "
                                      "with an impact line.")
             return
@@ -1637,8 +1686,8 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
         unit, addr, port = d.prom
         L.append(f"Prometheus: unit {unit}" + (f" at http://{addr}:{port}, written as the prometheus: block."
                                                 if port and addr else ", no address known, so no prometheus: block."))
-    L += D.front_summary_lines(found) if (found.front_outcome or found.front_check_note) else D.front_summary(front)
-    L += D.disk_summary_lines(found, "host")
+    L += D.front_summary_lines(found, front)
+    L += D.disk_summary_lines(found, "host", front)
     L.append("")
     L.append("You decide these (each is a commented line, or an empty value, in the file):")
     n = 1
@@ -1677,7 +1726,7 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
     for path, fids, aid in D.log_folders(found):
         n += 1
         ratio = found.disk_ratios.get(path)
-        is_on = has_impact and ratio is not None and ratio < D.DISK_AUTO_ON_MAX_RATIO
+        is_on = D.disk_line_on("host", ratio, has_impact, path)
         L.append(f"  {n}. " + D.host_log_summary(path, f"unit {', '.join(fids)}", disk_on=is_on))
     n += 1
     L.append(f"  {n}. " + D.front_decision(front, has_impact, auto_found=bool(found.front_note and front is not None)))

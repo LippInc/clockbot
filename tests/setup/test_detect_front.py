@@ -97,7 +97,7 @@ OTHER_APP_HTML = (
 )
 SAME_TITLE_DIFF_BODY_HTML = (
     "<!doctype html><html><head><title>Notes Workspace</title></head>"
-    "<body><p>Completely different wrapper chrome footer banner.</p></body></html>"
+    "<body><p>Completely different wrapper chrome footer banner create edit share notes workspace.</p></body></html>"
 )
 
 
@@ -244,14 +244,22 @@ def test_nginx_config_parsing_matches_app_port_and_ignores_other_port():
 
 
 def test_jaccard_boundary_and_docker_service_fallback_candidate(tmp_path, page_server):
-    # Exactly 0.5 Jaccard (2 shared out of 4 union words) is accepted; 0.25 (1 of 4) is rejected
-    app_srv = page_server(lambda _p: (200, {}, "<p>alpha beta gamma</p>"))
-    half_srv = page_server(lambda _p: (200, {}, "<p>alpha beta delta</p>"))
-    low_srv = page_server(lambda _p: (200, {}, "<p>alpha delta epsilon</p>"))
+    # Exactly 0.5 Jaccard (20 shared of a 40-word union) is accepted; 0.2 (8 of a 40-word union) is rejected.
+    # The word rule needs SAME_APP_MIN_WORDS (20) words in the two pages together, so tiny pages cannot use it.
+    shared = [f"w{i}" for i in range(20)]
+    app_html = "<p>" + " ".join(shared + [f"a{i}" for i in range(10)]) + "</p>"
+    half_html = "<p>" + " ".join(shared + [f"c{i}" for i in range(10)]) + "</p>"
+    app_low_html = "<p>" + " ".join(shared[:8] + [f"b{i}" for i in range(12)]) + "</p>"
+    low_html = "<p>" + " ".join(shared[:8] + [f"d{i}" for i in range(20)]) + "</p>"
+    app_srv = page_server(lambda _p: (200, {}, app_html))
+    half_srv = page_server(lambda _p: (200, {}, half_html))
+    low_srv = page_server(lambda _p: (200, {}, low_html))
+    app_low_srv = page_server(lambda _p: (200, {}, app_low_html))
 
     app_res = I.ask_page(app_srv.url(), 3.0)
     assert I.same_app_pages(I.ask_page(half_srv.url(), 3.0), app_res, "web", app_srv.url())[0] is True
-    assert I.same_app_pages(I.ask_page(low_srv.url(), 3.0), app_res, "web", app_srv.url())[0] is False
+    app_low_res = I.ask_page(app_low_srv.url(), 3.0)
+    assert I.same_app_pages(I.ask_page(low_srv.url(), 3.0), app_low_res, "web", app_low_srv.url())[0] is False
 
     # Docker with no web-front container falls back to the health service's published port (still commented on Docker)
     cs = [TD.mk("demo-web-1", "web", image="acme/notes:1", exposed=[8000], published={8000: app_srv.port})]
@@ -506,7 +514,11 @@ def test_front_door_flag_output_unchanged_when_same_app_passes_and_adds_summary_
 
 
 # ---- 6. Host disk lines ON when < 0.8 and readable, else commented; H1 respected -------------------------
-def test_host_disk_below_0_8_is_on_and_0_85_is_commented_with_reading(tmp_path):
+def test_host_disk_below_0_8_is_on_and_0_85_is_commented_with_reading(tmp_path, request):
+    # MED-2 seam: the reachability check is patched ON so this test pins the ratio rule alone.
+    keep_ok = I.disk_path_ok
+    request.addfinalizer(lambda: setattr(I, "disk_path_ok", keep_ok))
+    I.disk_path_ok = lambda _p: True
     host = HD.FakeHost(
         units=[],
         extra=[
@@ -569,6 +581,7 @@ def test_host_disk_below_0_8_is_on_and_0_85_is_commented_with_reading(tmp_path):
     assert code_ch == 0
     assert "disk./srv/demo/logs.used_ratio" in [c.reading for c in load(c_host).impact]
 
+    I.disk_path_ok = keep_ok                # the Docker-install check below runs unpatched
     # Known-bad check: Docker install NEVER turns disk lines ON even when disk_usage < 0.8
     d_out = tmp_path / "docker.yaml"
     code_d = I.main(
@@ -587,6 +600,9 @@ def test_host_disk_below_0_8_is_on_and_0_85_is_commented_with_reading(tmp_path):
 def test_h1_known_bad_no_health_and_no_front_door_never_creates_disk_only_impact_list(tmp_path):
     # Even when disk usage is 0.20 (well below 0.8), with NO health URL and NO front door,
     # H1 forbids creating a real `impact:` list whose only entry is a disk line!
+    # The reachability seam is patched ON so only H1 can keep the list empty.
+    keep_ok = I.disk_path_ok
+    I.disk_path_ok = lambda _p: True
     host = HD.FakeHost(
         units=[],
         extra=[HF.unit("mariadb.service", None, 9201, fragment="/usr/lib/systemd/system/mariadb.service",
@@ -607,6 +623,7 @@ def test_h1_known_bad_no_health_and_no_front_door_never_creates_disk_only_impact
         )
     finally:
         H._euid = keep
+        I.disk_path_ok = keep_ok
 
     assert code == 0
     text = out.read_text(encoding="utf-8")
@@ -636,6 +653,8 @@ def test_accepted_front_door_with_no_health_url_allows_safe_disk_line_under_impa
     out = tmp_path / "clockbot.yaml"
     keep = H._euid
     H._euid = lambda: 0
+    keep_ok = I.disk_path_ok
+    I.disk_path_ok = lambda _p: True
     try:
         code = I.main(
             ["--install", "host", "--out", str(out)],
@@ -649,6 +668,7 @@ def test_accepted_front_door_with_no_health_url_allows_safe_disk_line_under_impa
         )
     finally:
         H._euid = keep
+        I.disk_path_ok = keep_ok
 
     assert code == 0
     p = load(out)

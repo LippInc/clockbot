@@ -24,6 +24,7 @@ import json
 import math
 import os
 import posixpath
+import stat
 import re
 import shutil
 import socket
@@ -36,7 +37,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from clockbot.secretshape import secret_rule     # the loader's own rule, from its one home (standard library only)
 
@@ -101,6 +102,12 @@ DEFAULT_PAGE_MARKERS = (
     "IIS Windows Server",
 )
 SAME_APP_JACCARD_MIN = 0.5
+SAME_APP_MIN_WORDS = 20                      # the word rule needs this many words in the two pages together
+SAME_APP_TITLE_JACCARD_MIN = 0.2             # equal non-generic titles accept from this overlap up
+GENERIC_TITLES = frozenset((
+    "sign in", "sign-in", "log in", "login", "home", "dashboard", "react app", "vite app", "loading",
+    "welcome", "index", "app", "ok", "untitled",
+))
 PAGE_BODY_MAX_BYTES = 64 * 1024
 DEFAULT_PAGE_HEAD_BYTES = 4 * 1024
 MAX_FRONT_CANDIDATES = 3
@@ -809,7 +816,9 @@ def front_door_url(url: str) -> str:
 
 
 def _front_shown(text: str, limit: int = 80) -> str:
-    clean = "".join(c if " " < c < "\x7f" else "?" for c in text)
+    """A config path safe to show in a note or summary line: control characters (below 0x20, and 0x7f) become `?`,
+    everything printable — spaces included — stays readable."""
+    clean = "".join(c if c >= " " and c != "\x7f" else "?" for c in text)
     return clean if len(clean) <= limit else clean[:limit] + "..."
 
 
@@ -932,7 +941,8 @@ def ask_front_door(url: str, timeout_s: float = FRONT_TIMEOUT_S) -> Front:
 
 @dataclass
 class PageResult:
-    """Result of asking a URL and reading up to PAGE_BODY_MAX_BYTES of its body (used for the same-app check)."""
+    """Result of asking a URL and reading up to PAGE_BODY_MAX_BYTES of its body (used for the same-app check).
+    `redirect_to` is set when the page answered with a redirect to another host that was not followed."""
     ok: bool
     status: Optional[int] = None
     final_url: str = ""
@@ -940,6 +950,7 @@ class PageResult:
     body: str = ""
     result: str = ""
     cause: str = ""
+    redirect_to: str = ""
 
 
 class _TextExtractor(HTMLParser):
@@ -996,33 +1007,57 @@ def visible_word_set(body: str) -> set:
 
 
 def is_default_page(title: str, body: str) -> bool:
-    hay_title = title.lower()
-    hay_head = body[:DEFAULT_PAGE_HEAD_BYTES].lower()
+    """True only for the web server's own placeholder: a marker is the page's whole trimmed title, or the start of its
+    first line of visible text. An app page that merely says "How it works!" is not a default page."""
+    title_n = " ".join(title.split()).casefold()
+    first_line = ""
+    for raw in body[:DEFAULT_PAGE_HEAD_BYTES].splitlines():
+        _t, visible = extract_page_info(raw)
+        visible = visible.strip()
+        if visible:
+            first_line = visible.casefold()
+            break
     for marker in DEFAULT_PAGE_MARKERS:
-        m = marker.lower()
-        if m in hay_title or m in hay_head:
+        m = marker.casefold()
+        if title_n == m or first_line.startswith(m):
             return True
     return False
 
 
+def _same_scheme_host(a: str, b: str) -> bool:
+    """True when two URLs share a scheme and a non-empty host (ports may differ)."""
+    try:
+        ua, ub = urlsplit(a), urlsplit(b)
+    except ValueError:
+        return False
+    ha, hb = ua.hostname or "", ub.hostname or ""
+    return bool(ha and hb) and ua.scheme.casefold() == ub.scheme.casefold() and ha.casefold() == hb.casefold()
+
+
 def same_app_pages(cand: PageResult, app: PageResult, service_name: str, app_url: str) -> tuple:
-    """-> (ok, reason_if_not). Both pages must be 2xx, candidate must not be a web server default page,
-    and they must share a non-empty <title> or have visible-word Jaccard >= SAME_APP_JACCARD_MIN."""
+    """-> (ok, reason_if_not). The candidate must be 2xx and not a web server default page. It is the same app as the
+    service's own page when the two pages share enough words (Jaccard >= SAME_APP_JACCARD_MIN over at least
+    SAME_APP_MIN_WORDS words together), or when they carry the same title that is not a generic one and still overlap
+    by SAME_APP_TITLE_JACCARD_MIN — tiny pages of the same app pass, two "Sign in" shells do not. An app page that
+    redirects to exactly the candidate's scheme and host counts as the same app too."""
     if not cand.ok:
         return False, f"no 2xx: {cand.cause}"
     if is_default_page(cand.title, cand.body):
         return False, "default web-server page"
     if not app.ok:
+        if app.redirect_to and _same_scheme_host(app.redirect_to, cand.final_url):
+            return True, ""
         return False, f"{service_name}'s own page ({app_url}) returned no 2xx: {app.cause}"
-    ct = " ".join(cand.title.split())
-    at = " ".join(app.title.split())
-    if ct and at and ct == at:
-        return True, ""
+    ct = " ".join(cand.title.split()).casefold()
+    at = " ".join(app.title.split()).casefold()
     cw = visible_word_set(cand.body)
     aw = visible_word_set(app.body)
-    if cw and aw:
-        jaccard = len(cw & aw) / len(cw | aw)
-        if jaccard >= SAME_APP_JACCARD_MIN:
+    union = len(cw | aw) if cw and aw else 0
+    if union >= SAME_APP_MIN_WORDS and len(cw & aw) / union >= SAME_APP_JACCARD_MIN:
+        return True, ""
+    if ct and at and ct == at and ct not in GENERIC_TITLES:
+        jaccard = len(cw & aw) / union if union else 0.0
+        if jaccard >= SAME_APP_TITLE_JACCARD_MIN:
             return True, ""
     return False, "different app"
 
@@ -1081,7 +1116,12 @@ def _ask_front_page(url: str, deadline: float) -> PageResult:
                                   cause=said(f"{status}: more than {FRONT_MAX_REDIRECTS} redirects are not followed"))
             target, why = front_next_hop(current, location)
             if target is None:
-                return PageResult(False, status=status, final_url=current, cause=said(f"{status} with {why}"))
+                try:                             # remember where the page wanted to go (an absolute URL)
+                    next_url = urljoin(current, (location or "").strip())
+                except ValueError:
+                    next_url = ""
+                return PageResult(False, status=status, final_url=current, cause=said(f"{status} with {why}"),
+                                  redirect_to=next_url)
             tu = urlsplit(target)
             hops.append(f"{status} to " + _front_shown(f"{tu.scheme}://{tu.netloc}{tu.path or '/'}"))
             current = target
@@ -1113,17 +1153,6 @@ def is_web_front_image(raw: str) -> bool:
         return False
     words = set(_repo_words(raw))
     return "exporter" not in words and bool(words & WEB_FRONT_WORDS)
-
-
-def is_local_or_private_url(url: str) -> bool:
-    host = (urlsplit(url).hostname or "").lower()
-    if host in ("localhost", "::1"):
-        return True
-    try:
-        ip = ipaddress.ip_address(host)
-        return ip.is_loopback or ip.is_private
-    except ValueError:
-        return False
 
 
 FRONT_IMPACT = '{reading: front_door, op: "==", value: 1}'          # contract z33, word for word
@@ -1293,6 +1322,36 @@ def measure_host_disks(found: Found, disk_usage: Optional[Callable] = None) -> N
         found.disk_ratios[path] = disk_used_ratio(path, disk_usage)
 
 
+def disk_path_ok(path: str, lstat: Optional[Callable] = None) -> bool:
+    """True when the ops API's user (clockbot-opsapi, a DynamicUser) can reach `path` from / down: no component is a
+    symbolic link, every component is world-executable, and the folder itself is world-readable and executable too
+    (a /var/log/x symlink into a 0700 /var/log/private/x is a no). Deliberately stricter than systemd's own check;
+    a false no only leaves a line commented with a note. `lstat` is injectable for tests (default os.lstat)."""
+    fn = os.lstat if lstat is None else lstat
+    parts = [x for x in posixpath.normpath(path).split("/") if x]
+    chain = ["/"] + ["/" + "/".join(parts[:i + 1]) for i in range(len(parts))]
+    for i, comp in enumerate(chain):
+        try:
+            mode = fn(comp).st_mode
+        except OSError:
+            return False
+        if stat.S_ISLNK(mode):
+            return False
+        if i < len(chain) - 1:
+            if not mode & stat.S_IXOTH:
+                return False
+        elif not (mode & stat.S_IROTH and mode & stat.S_IXOTH):
+            return False
+    return True
+
+
+def disk_line_on(install: str, ratio: Optional[float], has_impact: bool, path: str) -> bool:
+    """A host disk line is drafted ON only when there is already a real impact list (H1), the measured use is below
+    DISK_AUTO_ON_MAX_RATIO, and the ops API's user can reach the folder (disk_path_ok)."""
+    return (install == "host" and has_impact and ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO
+            and disk_path_ok(path))
+
+
 def split_disk_lines(logs: list, where: Callable[[str, list], str], install: str, disk_ratios: dict,
                      has_impact: bool, for_s: Optional[int] = None) -> tuple:
     """-> (on_lines, off_lines). On a host install with an existing real `impact:` list (H1), a readable log folder
@@ -1302,10 +1361,16 @@ def split_disk_lines(logs: list, where: Callable[[str, list], str], install: str
     for path, fids, aid in logs:
         base = disk_impact_lines([(path, fids, aid)], where, not has_impact, for_s=for_s)[0]
         ratio = disk_ratios.get(path) if install == "host" else None
-        if install == "host" and has_impact and ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO:
+        if disk_line_on(install, ratio, has_impact, path):
             on_lines.append(f"{base}; {ratio:.2f} used at setup")
         elif install == "host" and ratio is not None and ratio >= DISK_AUTO_ON_MAX_RATIO:
             note = f"already {ratio:.2f} used at setup: switch it on once there is room"
+            if has_impact:
+                off_lines.append(f"{base}; {note}; to watch its disk use, delete the first character of this line (the #)")
+            else:
+                off_lines.append(base.replace("; to watch its disk use", f"; {note}; to watch its disk use", 1))
+        elif install == "host" and ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO and not disk_path_ok(path):
+            note = "the ops API's user may not reach this folder: check it can, then switch the line on"
             if has_impact:
                 off_lines.append(f"{base}; {note}; to watch its disk use, delete the first character of this line (the #)")
             else:
@@ -1920,7 +1985,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         if install == "host":
             ratio = found.disk_ratios.get(path)
             has_impact = any(s.health_url for s in found.services.values()) or found.front is not None
-            is_on = has_impact and ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO
+            is_on = disk_line_on("host", ratio, has_impact, path)
             L.append(f"  {n}. " + host_log_summary(path, f"service {names}", disk_on=is_on))
         else:
             line = f"- {{type: bind, source: {path}, target: {path}, read_only: true, bind: {{create_host_path: false}}}}"
@@ -1954,17 +2019,21 @@ def front_summary(front: Optional[Front]) -> list:
             "with an impact line."]
 
 
-def front_summary_lines(found: Found) -> list:
-    out = [found.front_outcome] if found.front_outcome else front_summary(found.front)
+def front_summary_lines(found: Found, front: Optional[Front] = None) -> list:
+    """The summary's front-door lines. `front` is the effective front door (an auto-found one the caller passes when
+    `found.front` holds only the --front-door flag value), so a kept flag door is never reported as "none written"."""
+    eff = found.front if front is None else front
+    out = [found.front_outcome] if found.front_outcome else front_summary(eff)
     if found.front_check_note:
         out.append(found.front_check_note)
     return out
 
 
-def disk_summary_lines(found: Found, install: str) -> list:
+def disk_summary_lines(found: Found, install: str, front: Optional[Front] = None) -> list:
     if install != "host":
         return []
-    has_impact = any(s.health_url for s in found.services.values()) or found.front is not None
+    eff = found.front if front is None else front
+    has_impact = any(s.health_url for s in found.services.values()) or eff is not None
     if not has_impact:
         return []
     out: list = []
@@ -2233,7 +2302,7 @@ def probe_docker_front_door(found: Found, install: str, page_ask: Optional[Calla
         if not ok:
             rejections.append((cand_url, why))
             continue
-        if install == "docker" or is_local_or_private_url(cand_url):
+        if install == "docker":
             found.front_note = (
                 f"Front door candidate {cand_url} answered {cand_res.status} and shows the same app as "
                 f"{app_svc.fid}'s own page, but Clockbot runs in its own container and cannot reach that address; "
@@ -2243,11 +2312,16 @@ def probe_docker_front_door(found: Found, install: str, page_ask: Optional[Calla
                 f"Front door: found {cand_url} (answered {cand_res.status}, matches {app_svc.fid}), kept commented "
                 "because Clockbot runs in its own container and cannot reach that address."
             )
-            return
-        found.front = Front(cand_url, True, cand_res.result)
-        found.front_note = (f"found {cand_url} on service {cand_svc.fid}; it answered {cand_res.status} and shows the "
-                            f"same app as {app_svc.fid}'s own page")
-        found.front_outcome = (f"Front door: {found.front_note}; written as the reading front_door with an impact line.")
+        else:                                  # a host install reaches loopback fine; the wording says so, line stays off
+            found.front_note = (
+                f"Front door candidate {cand_url} answered {cand_res.status} and shows the same app as "
+                f"{app_svc.fid}'s own page, but it is a loopback address; check it is the address your customers use, "
+                "then switch it on (or run init again with --front-door <public url>)."
+            )
+            found.front_outcome = (
+                f"Front door: found {cand_url} (answered {cand_res.status}, matches {app_svc.fid}), kept commented: "
+                "it is a loopback address; check it is the address your customers use, then switch it on."
+            )
         return
     if rejections:
         details = "; ".join(f"{u} ({why})" for u, why in rejections)

@@ -1,0 +1,393 @@
+"""Fix run 1 known-bads for lane detect-front, one per review finding (RED on 1f92266 first):
+HIGH-1 a hostile config never crashes init; MED-1 the host --front-door summary; MED-2 a disk line ON only when
+the ops API's user can reach the folder; MED-3 listen port kept, generic titles rejected; LOW-1 control chars in
+config paths; LOW-2 the disk summary line under a front-door-only impact list; LOW-3/6 the docker probe notes;
+LOW-5 "It works!" and the app's redirect; LOW-8 the app page is asked only when the candidate passes.
+"""
+from __future__ import annotations
+
+import os
+import re
+
+from clockbot.profile import load
+from clockbot.setup import init_docker as I
+from clockbot.setup import init_host as H
+from tests.setup import test_init_disks as DK
+from tests.setup import test_init_docker as TD
+from tests.setup import test_init_host_discover as HD
+from tests.setup import test_init_host_fix1 as HF
+from tests.setup import test_init_front_door as F
+from tests.setup.test_detect_front import APP_HTML, NGINX_WELCOME_HTML, page_server
+
+
+def euid0():
+    return lambda: 0
+
+
+def host_run(tmp_path, args, host, *, fetch=None, read_file=None, say=None, list_dir=None, page_ask=None,
+             disk_usage=None, out="clockbot.yaml"):
+    """`init --install host` with root euid and the usual seams."""
+    out_path = tmp_path / out
+    said: list = []
+    keep = H._euid
+    H._euid = euid0()
+    try:
+        code = I.main(["--install", "host", "--out", str(out_path), *args], run=HD.Both(host, ()),
+                      fetch=fetch if fetch is not None else TD.Fetch(host.answers),
+                      read_file=read_file if read_file is not None else host.read_file,
+                      say=say if say is not None else said.append, list_dir=list_dir, page_ask=page_ask,
+                      disk_usage=disk_usage)
+    finally:
+        H._euid = keep
+    return code, out_path, said
+
+
+# ---- HIGH-1: a hostile config never crashes init ------------------------------------------------------------------
+def test_nginx_proxy_pass_with_variable_bad_port_or_broken_ipv6_is_skipped_not_crash():
+    app_ports = {3000: "notes-web"}
+    for bad in ("proxy_pass http://127.0.0.1:$p;",
+                "proxy_pass http://127.0.0.1:99999;",
+                "proxy_pass http://[::1;"):
+        conf = f"server {{ listen 80; server_name app.example.com;\n  location / {{ {bad} }} }}\n"
+        out = H.parse_nginx_config(conf, app_ports)                     # must not raise ValueError
+        assert isinstance(out, list)
+
+
+def test_caddy_bad_port_does_not_crash():
+    out = H.parse_caddy_config("https://example.com:99999 {\n  reverse_proxy 127.0.0.1:3000\n}\n", {3000: "notes-web"})
+    assert isinstance(out, list)
+
+
+def test_one_bad_directive_skips_only_that_directive_and_init_still_writes_the_front(tmp_path):
+    conf = ("server { listen 8080; server_name bad.example.com;\n"
+            "  location / { proxy_pass http://127.0.0.1:$p; } }\n"
+            "server { listen 8081; server_name _;\n"
+            "  location / { proxy_pass http://127.0.0.1:3000; } }\n")
+    host = HD.FakeHost(units=[], extra=[HF.unit("notes-web.service", 3000, 9101, logs="notes-web")])
+    app_srv_port = 3000
+    pages = {"http://127.0.0.1:8081/": (200, APP_HTML), f"http://127.0.0.1:{app_srv_port}/": (200, APP_HTML)}
+
+    def page_ask(url, _t):
+        st, body = pages[url]
+        return I.PageResult(True, st, url, "Notes Workspace", body, result=f"answered {st}")
+
+    code, out_path, said = host_run(tmp_path, [], host,
+                                    read_file=lambda p: conf if p == "/etc/nginx/sites-enabled/s.conf"
+                                    else host.read_file(p),
+                                    list_dir=lambda d: ["s.conf"] if d == "/etc/nginx/sites-enabled" else [],
+                                    page_ask=page_ask)
+    assert code == 0, said
+    assert "front_door" in load(out_path).readings                       # the good block still gave the candidate
+
+
+# ---- MED-1: a failed --front-door same-app check keeps the --front-door summary ------------------------------------
+def test_host_front_door_failed_same_app_summary_names_the_door_not_none_written(tmp_path, page_server):
+    bad_srv = page_server(lambda _p: (200, {"Content-Type": "text/html"}, NGINX_WELCOME_HTML))
+    host = HD.FakeHost()
+    said: list = []
+    out = tmp_path / "clockbot.yaml"
+    keep = H._euid
+    H._euid = euid0()
+    try:
+        code = I.main(["--install", "host", "--unit", "notes-web.service", "--front-door", bad_srv.url(),
+                       "--out", str(out)], run=HD.Both(host, ()), fetch=TD.Fetch(host.answers),
+                      read_file=host.read_file, say=said.append, ask_front=F.AskFront(), page_ask=I.ask_page)
+    finally:
+        H._euid = keep
+    assert code == 0, said
+    txt = "\n".join(said)
+    assert "Front door: none written" not in txt
+    assert f"Front door: {bad_srv.url()} asked once from this machine" in txt
+    assert "failed the same-app test" in txt and "kept because --front-door was given" in txt
+
+
+# ---- MED-2: a host disk line goes ON only when the ops API's user can reach the folder -----------------------------
+def fake_lstat_of(modes):
+    def lstat(p):
+        m = modes.get(p)
+        if m is None:
+            raise OSError(2, "no such file or directory")
+        return os.stat_result((m, 1, 1, 1, 0, 0, 100, 0, 0, 0))
+    return lstat
+
+
+def test_disk_path_ok_walks_every_component_and_refuses_symlinks_and_closed_parts():
+    ok_modes = {"/": 0o40755, "/var": 0o40755, "/var/log": 0o40755, "/var/log/notes": 0o40755}
+    assert I.disk_path_ok("/var/log/notes", lstat=fake_lstat_of(ok_modes)) is True
+    # a symlinked folder (DynamicUser: /var/log/x -> /var/log/private/x)
+    link_modes = {"/": 0o40755, "/var": 0o40755, "/var/log": 0o40755, "/var/log/notes": 0o120755}
+    assert I.disk_path_ok("/var/log/notes", lstat=fake_lstat_of(link_modes)) is False
+    # a component without world-executable bits (/var/log/private is 0700)
+    shut_modes = {"/": 0o40755, "/var": 0o40755, "/var/log/private": 0o40700, "/var/log/private/notes": 0o40755}
+    assert I.disk_path_ok("/var/log/private/notes", lstat=fake_lstat_of(shut_modes)) is False
+    # the folder itself must be world-readable and executable
+    shut_folder = {"/": 0o40755, "/var": 0o40755, "/var/log": 0o40755, "/var/log/notes": 0o40700}
+    assert I.disk_path_ok("/var/log/notes", lstat=fake_lstat_of(shut_folder)) is False
+    # a missing component refuses
+    assert I.disk_path_ok("/var/log/gone", lstat=fake_lstat_of(ok_modes)) is False
+
+
+def test_host_disk_line_stays_commented_with_the_reach_note_when_the_ops_user_cannot_reach_it(tmp_path):
+    host = HD.FakeHost(units=[], extra=[HF.unit("notes-web.service", 3000, 9101, logs="notes-web")])
+    keep = I.disk_path_ok
+    I.disk_path_ok = lambda _p: False
+    try:
+        code, out_path, _said = host_run(tmp_path, [], host, disk_usage=lambda _p: (1000, 200, 800))
+    finally:
+        I.disk_path_ok = keep
+    assert code == 0
+    text = out_path.read_text(encoding="utf-8")
+    assert not any(c.reading.startswith("disk.") for c in load(out_path).impact)     # stays commented
+    assert "the ops API's user may not reach this folder: check it can, then switch the line on" in text
+
+
+def test_host_disk_line_is_still_on_when_the_folder_is_reachable(tmp_path):
+    host = HD.FakeHost(units=[], extra=[HF.unit("notes-web.service", 3000, 9101, logs="notes-web")])
+    keep = I.disk_path_ok
+    I.disk_path_ok = lambda _p: True
+    try:
+        code, out_path, _said = host_run(tmp_path, [], host,
+                                         fetch=TD.Fetch({"http://127.0.0.1:3000/health": 200}),
+                                         disk_usage=lambda _p: (1000, 500, 500))
+    finally:
+        I.disk_path_ok = keep
+    assert code == 0
+    assert "disk./var/log/notes-web.used_ratio" in [c.reading for c in load(out_path).impact]
+
+
+# ---- MED-3: the listen port stays in the candidate URL; portless upstreams give no candidate ------------------------
+def test_nginx_listen_port_is_kept_in_the_candidate_url():
+    app_ports = {3000: "notes-web"}
+
+    def conf(listen, name="app.example.com"):
+        return (f"server {{ listen {listen}; server_name {name};\n"
+                "  location / { proxy_pass http://127.0.0.1:3000; } }\n")
+
+    assert H.parse_nginx_config(conf("8080"), app_ports) == [("http://app.example.com:8080/", 3000)]
+    assert H.parse_nginx_config(conf("8443 ssl"), app_ports) == [("https://app.example.com:8443/", 3000)]
+    assert H.parse_nginx_config(conf("443 ssl"), app_ports) == [("https://app.example.com/", 3000)]
+    assert H.parse_nginx_config(conf("80"), app_ports) == [("http://app.example.com/", 3000)]
+    assert H.parse_nginx_config(conf("8080", name="_"), app_ports) == [("http://127.0.0.1:8080/", 3000)]
+    assert H.parse_nginx_config(conf("8443 ssl", name="_"), app_ports) == [("https://127.0.0.1:8443/", 3000)]
+
+
+def test_nginx_portless_upstream_variable_or_unix_socket_gives_no_candidate_and_one_note():
+    app_ports = {3000: "notes-web"}
+    notes: list = []
+    conf = ("upstream app { server 127.0.0.1:3000; }\n"
+            "server { listen 80; server_name app.example.com;\n"
+            "  location / { proxy_pass http://unix:/run/app.sock; } }\n"
+            "server { listen 8080; server_name app.example.com;\n"
+            "  location / { proxy_pass http://$up; } }\n"
+            "server { listen 8081; server_name app.example.com;\n"
+            "  location / { proxy_pass http://backend; } }\n")
+    assert H.parse_nginx_config(conf, app_ports, notes) == []
+    assert len(notes) == 1 and "proxy_pass" in notes[0]                  # one note for the file, not per directive
+
+
+def test_caddy_site_on_port_80_gives_http_and_apache_quoted_proxypass_is_read():
+    app_ports = {3000: "notes-web"}
+    assert H.parse_caddy_config("example.com:80 {\n  reverse_proxy 127.0.0.1:3000\n}\n", app_ports) == [
+        ("http://example.com/", 3000)]
+    apache = ('<VirtualHost *:80>\n  ServerName app.example.com\n  ProxyPass "/" "http://127.0.0.1:3000/"\n'
+              "</VirtualHost>\n")
+    assert H.parse_apache_config(apache, app_ports) == [("http://app.example.com/", 3000)]
+
+
+# ---- MED-3: the same-app test no longer accepts on a generic title or a tiny page ----------------------------------
+SIGN_IN_HTML = "<html><head><title>Sign in</title></head><body><h1>Sign in</h1><p>password</p></body></html>"
+
+
+def test_two_apps_sharing_a_generic_title_are_rejected(page_server):
+    app_srv = page_server(lambda _p: (200, {}, SIGN_IN_HTML))
+    other_srv = page_server(lambda _p: (200, {}, SIGN_IN_HTML))          # a different app, the same generic page
+    ok, why = I.same_app_pages(I.ask_page(other_srv.url(), 3.0), I.ask_page(app_srv.url(), 3.0), "shop", app_srv.url())
+    assert ok is False and "different app" in why
+
+
+def test_two_react_shells_and_ok_bodies_are_rejected():
+    react = "<html><head><title>React App</title></head><body><div id=\"root\"></div><p>loading</p></body></html>"
+    ok, why = I.same_app_pages(I.PageResult(True, 200, "http://a/", "React App", react),
+                               I.PageResult(True, 200, "http://b/", "React App", react), "shop", "http://b/")
+    assert ok is False and "different app" in why
+    ok2, _ = I.same_app_pages(I.PageResult(True, 200, "http://a/", "OK", '{"status":"ok"}'),
+                              I.PageResult(True, 200, "http://b/", "OK", '{"status":"ok"}'), "shop", "http://b/")
+    assert ok2 is False
+
+
+def test_a_maintenance_page_wearing_the_app_title_is_rejected(page_server):
+    app_srv = page_server(lambda _p: (200, {}, APP_HTML))
+    maint = ("<html><head><title>Notes Workspace</title></head>"
+             "<body><p>We are down for maintenance. Please come back later.</p></body></html>")
+    maint_srv = page_server(lambda _p: (200, {}, maint))
+    ok, why = I.same_app_pages(I.ask_page(maint_srv.url(), 3.0), I.ask_page(app_srv.url(), 3.0), "notes-web",
+                               app_srv.url())
+    assert ok is False and "different app" in why
+
+
+def test_small_pages_are_not_accepted_by_the_word_rule_but_may_be_by_title(page_server):
+    tiny = "<html><head><title>Notes Workspace</title></head><body><p>create edit notes</p></body></html>"
+    app_srv = page_server(lambda _p: (200, {}, tiny))
+    same_srv = page_server(lambda _p: (200, {}, tiny))
+    ok, _ = I.same_app_pages(I.ask_page(same_srv.url(), 3.0), I.ask_page(app_srv.url(), 3.0), "notes-web",
+                             app_srv.url())
+    assert ok is True                       # titles equal and not generic, jaccard 1.0 >= 0.2
+    other = "<html><head><title>Other Space</title></head><body><p>create edit notes</p></body></html>"
+    other_srv = page_server(lambda _p: (200, {}, other))
+    ok2, _ = I.same_app_pages(I.ask_page(other_srv.url(), 3.0), I.ask_page(app_srv.url(), 3.0), "notes-web",
+                              app_srv.url())
+    assert ok2 is False                     # union below 20 words: the word rule alone cannot accept
+
+
+def test_a_real_page_of_20_plus_words_with_half_overlap_is_accepted():
+    body = ("<!doctype html><html><head><title>Notes Workspace</title></head><body>"
+            "<h1>Notes Workspace</h1>"
+            "<p>create edit search share team notes quickly folders tags reminders offline sync</p>"
+            "<p>calendar attachments markdown export import keyboard shortcuts</p>"
+            "</body></html>")
+    ok, _ = I.same_app_pages(I.PageResult(True, 200, "http://a/", "Notes Workspace", body),
+                             I.PageResult(True, 200, "http://b/", "Notes Workspace", body), "notes-web", "http://b/")
+    assert ok is True
+
+
+# ---- LOW-5: "It works!" only as the whole title or the first visible line; the app's own redirect -------------------
+def test_how_it_works_is_not_a_default_page_but_it_works_is():
+    docs = ("<html><head><title>Docs App</title></head>"
+            "<body><h1>How it works!</h1><p>Read the guide to learn how the app works.</p></body></html>")
+    assert I.is_default_page("Docs App", docs) is False
+    assert I.is_default_page("It works!", "<html><body>It works!</body></html>") is True
+    assert I.is_default_page("", "<html><body><h1>It works!</h1></body></html>") is True
+    assert I.is_default_page("", "<html><body><p>It works on my machine</p></body></html>") is False
+
+
+def test_app_page_redirecting_to_the_candidate_host_counts_as_same_app():
+    cand = I.PageResult(True, 200, "https://notes.example.com/", "Notes Workspace", APP_HTML, result="answered 200")
+    app = I.PageResult(False, 302, "http://127.0.0.1:8001/", "", "",
+                       cause="302 with a redirect to another host name (notes.example.com)",
+                       redirect_to="https://notes.example.com/login")
+    ok, _ = I.same_app_pages(cand, app, "notes-web", "http://127.0.0.1:8001/")
+    assert ok is True
+    app_elsewhere = I.PageResult(False, 302, "http://127.0.0.1:8001/", "", "",
+                                 cause="302 with a redirect to another host name (other.example.com)",
+                                 redirect_to="https://other.example.com/login")
+    ok2, why2 = I.same_app_pages(cand, app_elsewhere, "notes-web", "http://127.0.0.1:8001/")
+    assert ok2 is False and "another host name" in why2
+
+
+def test_host_accepts_when_the_app_page_redirects_to_the_candidate_and_notes_it(tmp_path):
+    conf = ("server { listen 8080; server_name _;\n"
+            "  location / { proxy_pass http://127.0.0.1:3000; } }\n")
+    cand_url = "http://127.0.0.1:8080/"
+    host = HD.FakeHost(units=[], extra=[HF.unit("notes-web.service", 3000, 9101, logs="notes-web")])
+
+    def page_ask(url, _t):
+        if url == cand_url:
+            return I.PageResult(True, 200, cand_url, "Notes Workspace", APP_HTML, result="answered 200")
+        return I.PageResult(False, 302, "http://127.0.0.1:3000/", "", "",
+                            cause="302 with a redirect to another host name (app.example.com)",
+                            redirect_to=cand_url)
+
+    code, out_path, _said = host_run(tmp_path, [], host,
+                                     read_file=lambda p: conf if p == "/etc/nginx/sites-enabled/s.conf"
+                                     else host.read_file(p),
+                                     list_dir=lambda d: ["s.conf"] if d == "/etc/nginx/sites-enabled" else [],
+                                     page_ask=page_ask)
+    assert code == 0
+    text = out_path.read_text(encoding="utf-8")
+    assert "front_door" in load(out_path).readings
+    assert (f"redirects to {cand_url}, the address found in /etc/nginx/sites-enabled/s.conf" in text)
+
+
+# ---- LOW-1: control characters in a config path never reach the drafted file ----------------------------------------
+def test_front_shown_replaces_control_characters_and_keeps_spaces():
+    assert I._front_shown("a\nb\x7fc d") == "a?b?c d"
+
+
+def test_a_config_name_with_a_newline_cannot_break_the_draft(tmp_path):
+    conf = ("server { listen 8080; server_name _;\n"
+            "  location / { proxy_pass http://127.0.0.1:3000; } }\n")
+    bad_name = "x.conf\nimpact: []\n#"
+    bad_path = "/etc/nginx/sites-enabled/" + bad_name
+    cand_url = "http://127.0.0.1:8080/"
+    host = HD.FakeHost(units=[], extra=[HF.unit("notes-web.service", 3000, 9101, logs="notes-web")])
+
+    def page_ask(url, _t):
+        return I.PageResult(True, 200, url, "Notes Workspace", APP_HTML, result="answered 200")
+
+    code, out_path, _said = host_run(tmp_path, [], host,
+                                     read_file=lambda p: conf if p == bad_path else host.read_file(p),
+                                     list_dir=lambda d: [bad_name] if d == "/etc/nginx/sites-enabled" else [],
+                                     page_ask=page_ask)
+    assert code == 0
+    prof = load(out_path)                                   # the injected impact: [] line is not there
+    assert "front_door" in prof.readings
+    text = out_path.read_text(encoding="utf-8")
+    assert text.count("impact:") <= text.count("impact_example") + 2     # no second injected header
+
+
+# ---- LOW-2: the disk summary line under a front-door-only impact list ----------------------------------------------
+def test_disk_summary_line_is_shown_when_the_impact_list_comes_from_the_front_door(tmp_path, page_server):
+    app_srv = page_server(lambda _p: (200, {"Content-Type": "text/html"}, APP_HTML))
+    front_srv = page_server(lambda _p: (200, {"Content-Type": "text/html"}, APP_HTML))
+    host = HD.FakeHost(units=[], extra=[
+        HF.unit("notes-web.service", app_srv.port, 9101, logs="notes-web"),
+        HF.unit("nginx.service", None, 9102, fragment="/usr/lib/systemd/system/nginx.service",
+                owner="/lib/systemd/system/nginx.service", exe="/usr/sbin/nginx"),
+    ])
+    conf = (f"server {{ listen {front_srv.port}; server_name _;\n"
+            f"  location / {{ proxy_pass http://127.0.0.1:{app_srv.port}; }} }}\n")
+    keep = I.disk_path_ok
+    I.disk_path_ok = lambda _p: True
+    try:
+        code, _out_path, said = host_run(
+            tmp_path, [], host, fetch=TD.Fetch({}),
+            read_file=lambda p: conf if p == "/etc/nginx/sites-enabled/s.conf" else host.read_file(p),
+            list_dir=lambda d: ["s.conf"] if d == "/etc/nginx/sites-enabled" else [],
+            page_ask=I.ask_page, disk_usage=lambda p: (1000, 300, 700) if p == "/var/log/notes-web" else None)
+    finally:
+        I.disk_path_ok = keep
+    assert code == 0, said
+    assert "Disk /var/log/notes-web: 0.30 used at setup (below 0.8)" in "\n".join(said)
+
+
+# ---- LOW-3 + LOW-6: the docker probe's notes and its dead ON branch ------------------------------------------------
+def test_compose_install_host_loopback_note_says_check_the_address_not_container(tmp_path, page_server):
+    front_srv = page_server(lambda _p: (200, {"Content-Type": "text/html"}, APP_HTML))
+    cs = [TD.mk("demo-web-1", "web", image="acme/notes:1", exposed=[8000], published={8000: front_srv.port})]
+    out = tmp_path / "clockbot.yaml"
+    said: list = []
+    code = I.main(["--install", "host", "--out", str(out)], run=TD.Docker(cs), fetch=I.default_fetch,
+                  read_file=lambda _p: None, say=said.append)
+    assert code == 0, said
+    text = out.read_text(encoding="utf-8")
+    assert "Clockbot runs in its own container" not in text
+    assert "it is a loopback address; check it is the address your customers use, then switch it on" in text
+    assert "Clockbot runs in its own container" not in "\n".join(said)
+    assert "front_door" not in load(out).readings                        # behaviour unchanged: still commented
+    assert f"http://127.0.0.1:{front_srv.port}/" in text
+
+
+def test_the_docker_probe_has_no_local_or_private_helper_left():
+    assert not hasattr(I, "is_local_or_private_url")
+
+
+# ---- LOW-8: a candidate that already failed never asks the app's page ----------------------------------------------
+def test_a_failed_candidate_does_not_ask_the_app_page(tmp_path):
+    conf = ("server { listen 8080; server_name _;\n"
+            "  location / { proxy_pass http://127.0.0.1:3000; } }\n")
+    cand_url = "http://127.0.0.1:8080/"
+    host = HD.FakeHost(units=[], extra=[HF.unit("notes-web.service", 3000, 9101, logs="notes-web")])
+    asked: list = []
+
+    def page_ask(url, _t):
+        asked.append(url)
+        return I.PageResult(False, 502, cand_url, "", "", cause="http 502")
+
+    code, _out_path, said = host_run(tmp_path, [], host,
+                                     read_file=lambda p: conf if p == "/etc/nginx/sites-enabled/s.conf"
+                                     else host.read_file(p),
+                                     list_dir=lambda d: ["s.conf"] if d == "/etc/nginx/sites-enabled" else [],
+                                     page_ask=page_ask)
+    assert code == 0
+    assert asked == [cand_url]                              # the app's own page was never asked
+    assert "no 2xx: http 502" in "\n".join(said)
