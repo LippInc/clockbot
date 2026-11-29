@@ -4,6 +4,7 @@ out of the runbook evidence item, and the Manager exposes the view intake and th
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 from clockbot.agent import collector
@@ -54,10 +55,16 @@ def _brain_names_used(tree: ast.AST) -> set[str]:
             if isinstance(n, ast.Attribute) and isinstance(n.value, ast.Name) and n.value.id == "br"}
 
 
+LEGACY_BRAIN_NAMES = ("ACTIONS", "parse_action", "QUERY_NAMES", "LOG_SERVICES", "PROBE_SERVICES", "READ_SOURCES")
+
+
 def test_the_incident_flow_reads_no_closed_key_list_from_the_brain():
-    used = _brain_names_used(ast.parse(INCIDENT_PY.read_text(encoding="utf-8")))
-    assert not used & {"ACTIONS", "parse_action", "QUERY_NAMES", "LOG_SERVICES", "PROBE_SERVICES", "READ_SOURCES"}, \
-        used
+    """B's marked shim (brain.ACTIONS, parse_action) can go: incident.py names none of the legacy closed lists, not as
+    `br.<name>` and not as a string (a getattr), so its keys come from the view only."""
+    src = INCIDENT_PY.read_text(encoding="utf-8")
+    used = _brain_names_used(ast.parse(src))
+    assert not used & set(LEGACY_BRAIN_NAMES), used
+    assert not re.findall(r"\b(?:" + "|".join(LEGACY_BRAIN_NAMES) + r")\b", src)
 
 
 def test_the_planted_key_pattern_is_the_views_offered_keys():
