@@ -439,3 +439,130 @@ def test_the_windows_are_configurable_from_the_environment():
     for bad in ({"CLOCKBOT_HANDOVER_SETTLE_S": "soon"}, {"CLOCKBOT_REPEAT_PAGE_S": "-1"}):
         with pytest.raises(ValueError):
             incmod.Limits.from_env(bad)
+
+
+# ---- part 3: dependent service cascade ---------------------------------------------------------------------
+def dep_setup(tmp_path, services, actions=None, runbooks=None, **limits):
+    from .p7kit import mini
+    clock = FakeClock()
+    view = mini(services, actions or {}, runbooks=runbooks or {},
+                impact=[{"reading": "client.success_ratio", "op": ">=", "value": 0.99}])
+    ops = ProfileOps(view, clock, healthy=False)
+    ops.values["client.success_ratio"] = 0.5
+    lim = incmod.Limits(**{"settle_s": 1, "handover_settle_s": 0, **limits})
+    m = incmod.Manager(ops, AppView(ops.view), tmp_path, clock=clock, sleep=clock.sleep, limits=lim, mode="RULES")
+    return clock, ops, m
+
+
+async def test_three_incident_cascade_sequence_pages_db_and_worker_decision_and_holds_web(tmp_path):
+    from .p7kit import act, svc
+    services = {
+        "web": svc(health=True, depends_on=["cache", "cache2", "db"]),
+        "web-worker": svc(health=False),
+        "cache": svc(kind="external", health=True),
+        "cache2": svc(kind="external", health=True),
+        "db": svc(kind="external", health=True),
+    }
+    actions = {
+        "restart_web_worker": act("restart", ["web-worker"], mode="watch",
+                                  when=[{"reading": "web-worker.running", "op": "==", "value": 0}]),
+    }
+    clock, ops, m = dep_setup(tmp_path, services, actions, runbooks={"ServiceDown": [["restart_web_worker", "firing"]]})
+    ops.values.update({"web.up": 1.0, "web-worker.running": 1.0, "cache.up": 1.0, "cache2.up": 1.0, "db.up": 0.0})
+    ops.check_rules["restart_web_worker"] = lambda: [
+        chk("trigger", "met" if ops.values.get("web-worker.running") == 0.0 else "not_met", "web-worker state")
+    ]
+
+    clock.t += 30
+    db_id = await handed_over(m, "ServiceDown", "fp-db", service="db")
+    db_mark = m.incidents[db_id].closed_at
+    clock.t = db_mark + 40
+    ops.values["web-worker.running"] = 0.0
+    worker_id = await handed_over(m, "ServiceDown", "fp-worker", service="web-worker")
+    clock.t = db_mark + 100
+    ops.values.update({"web-worker.running": 1.0, "web.up": 0.0})
+    [web_id, _] = m.on_alerts([
+        starting(alert("ServiceDown", "fp-web-down", service="web"), db_mark + 53),
+        starting(alert("CustomerCheckFailing", "fp-web-cust", service="web"), db_mark + 53),
+    ])
+    await finish(m)
+
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(db_id, "your_turn"), (worker_id, "decision")]
+    e = evs(tmp_path, web_id)
+    assert outcomes(e) == [rep.HANDOVER]
+    [held] = of_type(e, "page_held_back")
+    assert held["already_paged"] == db_id and held["kind"] == "your_turn"
+    r = report_of(tmp_path, web_id)
+    assert r["page_kind"] is None and r["already_paged"]["report"] == f"../{db_id}/report.md"
+    assert f"../{db_id}/report.md" in (tmp_path / web_id / "report.md").read_text(encoding="utf-8")
+
+
+async def test_cycle_free_chain_of_three_holds_web_behind_db(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["api"]),
+        "api": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+    }
+    clock, ops, m = dep_setup(tmp_path, services)
+    db_id = await handed_over(m, "ServiceDown", "fp-db", service="db")
+    mark = m.incidents[db_id].closed_at
+    clock.t = mark + 60
+    [web_id] = m.on_alerts([starting(alert("ServiceDown", "fp-web", service="web"), mark + 50)])
+    await finish(m)
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(db_id, "your_turn")]
+    assert of_type(evs(tmp_path, web_id), "page_held_back")[0]["already_paged"] == db_id
+
+
+async def test_dependent_alert_known_bads_still_page(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+        "payments": svc(kind="external", health=True),
+    }
+    # 1. No dependency path to S
+    clock, ops, m = dep_setup(tmp_path / "nopath", services)
+    db_id = await handed_over(m, "ServiceDown", "fp-db", service="db")
+    mark = m.incidents[db_id].closed_at
+    clock.t = mark + 30
+    [pay_id] = m.on_alerts([starting(alert("ServiceDown", "fp-pay", service="payments"), mark + 20)])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [db_id, pay_id]
+
+    # 2. Dependent alert after S's alert resolved
+    clock, ops, m = dep_setup(tmp_path / "resolved", services)
+    db_id = await handed_over(m, "ServiceDown", "fp-db", service="db")
+    mark = m.incidents[db_id].closed_at
+    m.on_alerts([alert("ServiceDown", "fp-db", status="resolved", service="db")])
+    clock.t = mark + 30
+    [web_id] = m.on_alerts([starting(alert("ServiceDown", "fp-web", service="web"), mark + 20)])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [db_id, web_id]
+
+    # 3. Dependent alert 301 s after the paged mark still pages (while 300 s is held)
+    clock, ops, m = dep_setup(tmp_path / "window", services)
+    db_id = await handed_over(m, "ServiceDown", "fp-db", service="db")
+    mark = m.incidents[db_id].closed_at
+    clock.t = mark + 302
+    [late_id] = m.on_alerts([starting(alert("ServiceDown", "fp-web-late", service="web"), mark + 301)])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [db_id, late_id]
+
+    clock, ops, m = dep_setup(tmp_path / "edge", services)
+    db_id = await handed_over(m, "ServiceDown", "fp-db", service="db")
+    mark = m.incidents[db_id].closed_at
+    clock.t = mark + 300
+    [edge_id] = m.on_alerts([starting(alert("ServiceDown", "fp-web-edge", service="web"), mark + 300)])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [db_id]
+    assert of_type(evs(tmp_path / "edge", edge_id), "page_held_back")[0]["already_paged"] == db_id
+
+    # 4. Dependency running the other way: db failing after web handed over still pages for db
+    clock, ops, m = dep_setup(tmp_path / "reverse", services)
+    web_id = await handed_over(m, "ServiceDown", "fp-web", service="web")
+    mark = m.incidents[web_id].closed_at
+    clock.t = mark + 30
+    [db_id] = m.on_alerts([starting(alert("ServiceDown", "fp-db", service="db"), mark + 20)])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [web_id, db_id]

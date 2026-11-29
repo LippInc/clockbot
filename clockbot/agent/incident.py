@@ -90,6 +90,7 @@ HANDOVER_SETTLE_POLL_S = 1.0
 # The repeat-page backstop holds back only a sibling of the same fault: an alert with a name the earlier hand-over
 # already had, or one that began no later than this long after the earlier incident closed (it missed the settle).
 SIBLING_START_S = 30.0
+DEPENDENT_START_S = 300.0
 LOCKED_REASON = "the ops API is locked down: a human must unlock it"
 NEED_ALREADY = "What I need from you: nothing new, you already have incident {id} for {services}; this one was not paged again."
 # LIVE: a NO_ACTION close by the rules table while the model was unavailable pages fyi, at most once in this window
@@ -753,16 +754,25 @@ class Manager:
         return o.closed_at if o.phase == CLOSED else o.paged_at
 
     def _sibling_of(self, a: dict, o: Incident) -> bool:
-        """Is alert `a` a sibling of the fault earlier incident `o` paged for: the same service, and the same
-        alert name as one of o's, or a start no later than SIBLING_START_S after o closed (or, waiting on a
-        decision, after its decision page went out)."""
+        """Is alert `a` a sibling of the fault earlier incident `o` paged for: the same service (and the same
+        alert name as one of o's, or a start no later than SIBLING_START_S after o's paged mark), or a service
+        that depends, directly or through a chain of declared `depends_on`, on a service S of an unresolved alert
+        of `o` with a start no later than DEPENDENT_START_S after o's paged mark."""
         svc = self._service_of(a)
-        if not svc or svc not in (self._services(o) or set()):
+        if not svc:
             return False
-        if a.get("alertname") in {x.get("alertname") for x in o.alerts}:
-            return True
         start, mark = _ts(a.get("starts_at")), self._paged_mark(o)
-        return start is not None and mark is not None and start <= mark + SIBLING_START_S
+        if svc in (self._services(o) or set()):
+            if a.get("alertname") in {x.get("alertname") for x in o.alerts}:
+                return True
+            return start is not None and mark is not None and start <= mark + SIBLING_START_S
+        deps = self.view.all_depends_on(svc)
+        if not deps:
+            return False
+        unresolved = {self._service_of(x) for x in o.alerts if x.get("status") != "resolved"} - {None}
+        if not (deps & unresolved):
+            return False
+        return start is not None and mark is not None and start <= mark + DEPENDENT_START_S
 
     def _already_paged(self, inc: Incident) -> list[Incident]:
         """The repeat-page backstop: the earlier incidents that already gave a human this incident's fault, newest
