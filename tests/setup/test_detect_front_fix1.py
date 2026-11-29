@@ -603,6 +603,13 @@ page: {kind: "file", path: "/var/lib/clockbot-ops/pages-sent.jsonl"}
 """
 
 
+def _a_closed_port() -> int:
+    import socket
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
 def test_whole_host_front_door_output_is_pinned(tmp_path, page_server):
     front = page_server(lambda _p: (200, {"Content-Type": "text/html"}, APP_HTML))
     host = HD.FakeHost(units=[], extra=[
@@ -613,6 +620,14 @@ def test_whole_host_front_door_output_is_pinned(tmp_path, page_server):
     conf = (f"server {{\n  listen {front.port};\n  server_name _;\n"
             f"  location / {{ proxy_pass http://127.0.0.1:3000; }}\n}}\n")
     said: list = []
+    # notes-web's own page (127.0.0.1:3000) must be refused, as the pin says: on a machine where another process
+    # listens on 3000 the real ask got that process's page instead (train10: red on the test server at 5bdac86 too),
+    # so that one ask goes to a port that was just free; _pin_norm writes any 127.0.0.1 port as PORT
+    closed = _a_closed_port()
+
+    def page_ask(url, *a, **k):
+        return I.ask_page(url.replace("127.0.0.1:3000/", f"127.0.0.1:{closed}/", 1), *a, **k)
+
     keep = H._euid
     H._euid = euid0()
     try:
@@ -623,7 +638,7 @@ def test_whole_host_front_door_output_is_pinned(tmp_path, page_server):
                       read_file=lambda p: conf if p == "/etc/nginx/sites-enabled/s.conf" else host.read_file(p),
                       say=said.append,
                       list_dir=lambda d: ["s.conf"] if d == "/etc/nginx/sites-enabled" else [],
-                      page_ask=I.ask_page)
+                      page_ask=page_ask)
     finally:
         H._euid = keep
     assert code == 0
