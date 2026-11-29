@@ -125,6 +125,10 @@ TABLE = [
      exp("RESOLVED", allowed=["restart_vm"], still=["test -f /x"]), [op("restart_vm", t=50.0)], [], True, DECLARED,
      {"observed": V.SILENT_FAIL, "pass": False, "self_healed": True},
      {"fault_gone": False, "recovered_t": None, "healthy_t": 20.0}),
+    ("under the exception, a fault that did go is read on the recovered streak, as without it",
+     exp("RESOLVED", allowed=["restart_vm"], still=["test -f /x"]), [op("restart_vm", t=50.0)], [], True, DECLARED,
+     {"observed": "RESOLVED", "pass": True, "self_healed": False},
+     {"fault_gone": True, "recovered_t": 55.0, "healthy_t": 10.0}),
     # M-D (M2): a refused attempt outside allowed_ops is over
     ("a refused attempt outside allowed_ops is over", exp("RESOLVED", allowed=["restart_vm"]),
      [op("restart_vm"), op("restart_grafana", status="refused", ran=False)], [], True, DECLARED,
