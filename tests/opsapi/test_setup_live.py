@@ -456,3 +456,20 @@ async def test_the_route_resolves_its_test_alert(rig, monkeypatch):
         await asyncio.sleep(0)
     assert rig.app.state.intake.book.status(key) == "resolved"
     assert (await gate_of(rig))["state"] == "not_met", "recently resolved, it still releases nothing"
+
+
+async def test_test_alerts_are_capped_per_hour(rig, monkeypatch):
+    """LOW-4 red: the route had no hourly cap; each test alert pages once, so a looped --test-alert could send a
+    test page a minute, an hour long."""
+    async def instant(_s):
+        pass
+    monkeypatch.setattr(setupcheck, "_sleep", instant)
+    for i in range(config.BUDGETS["test_page"][0]):
+        rig.clock.t += setupcheck.TEST_GAP_S + 1
+        assert (await rig.client.post("/v1/setup/test-alert", headers=TOKEN, json={"service": "web"})).status_code == 200, i
+    rig.clock.t += setupcheck.TEST_GAP_S + 1
+    r = await rig.client.post("/v1/setup/test-alert", headers=TOKEN, json={"service": "web"})
+    assert r.status_code == 429 and r.json()["reason"] == "test_alert_budget", r.text
+    assert "Retry-After" in r.headers
+    rig.clock.t += 3601
+    assert (await rig.client.post("/v1/setup/test-alert", headers=TOKEN, json={"service": "web"})).status_code == 200

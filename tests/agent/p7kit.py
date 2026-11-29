@@ -278,8 +278,9 @@ class ViewOps:
             return OpResult(409, {"status": "refused", "reason": "precondition_not_met", "detail": "refused"})
         return OpResult(200, {"job_id": "job-1", "op": op, "params": params, "status": status, "steps": []})
 
-    async def page(self, incident_id, kind, title, lines, idempotency_key):
-        self.pages.append({"incident_id": incident_id, "kind": kind, "title": title, "lines": lines})
+    async def page(self, incident_id, kind, title, lines, idempotency_key, source=None):
+        self.pages.append({"incident_id": incident_id, "kind": kind, "title": title, "lines": lines,
+                           "source": source})
         return OpResult(200, {"status": "sent"})
 
     async def anchor(self, incident_id, seq, digest):

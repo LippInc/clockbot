@@ -94,6 +94,15 @@ async def test_it_never_asks_for_approval(tmp_path):
     assert len(ops.pages) == 1 and ops.pages[0]["kind"] == "fyi", "a test never pages your_turn or a decision"
 
 
+async def test_a_test_incidents_page_says_it_is_a_test_page(tmp_path):
+    """LOW-4 red: pages went out with no source, so a test page drew on the real incidents' page budget."""
+    _, ops, m = manager(tmp_path)
+    [iid] = m.on_alerts([marked()])
+    await done(m)
+    assert len(ops.pages) == 1 and ops.pages[0]["kind"] == "fyi", ops.pages
+    assert ops.pages[0]["source"] == "test", ops.pages[0]
+
+
 async def test_a_sick_app_is_handed_over_in_words_with_one_fyi_page(tmp_path):
     _, ops, m = manager(tmp_path, healthy=False)
     [iid] = m.on_alerts([marked()])

@@ -51,6 +51,19 @@ async def test_known_bad_intake_has_a_cap_of_its_own(env):  # noqa: F811
     assert (await send(client, 500)).status_code == 200  # a real page right after is not touched
 
 
+async def test_test_pages_have_a_cap_of_their_own_and_never_touch_the_real_budget(env):  # noqa: F811
+    _, client, *_ = env
+    limit = config.BUDGETS["test_page"][0]
+    for n in range(limit):
+        assert (await send(client, n, "test", "inc-test-1")).status_code == 200
+    r = await send(client, limit, "test", "inc-test-1")
+    assert r.status_code == 409 and "test pages" in r.json()["detail"]
+    for n in range(100, 130):
+        assert (await send(client, n)).status_code == 200, n   # all 30 real pages still go out
+    assert (await send(client, 130)).status_code == 409        # and the 31st real is refused, as before
+    assert (await send(client, 140, "test", "inc-test-1")).status_code == 409
+
+
 async def test_real_pages_do_not_use_up_intake_budget_and_the_window_rolls(env):  # noqa: F811
     app, client, world, clock, s = env
     for n in range(30):

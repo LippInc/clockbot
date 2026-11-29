@@ -38,6 +38,7 @@ BUDGETS: dict[str, tuple[int, int]] = {
     "set_flag": (8, 3600),
     "page": (30, 3600),          # pages for real incidents; intake pages never count here
     "intake_page": (10, 3600),   # pages sent for outside files (intake sends at most one per 10 minutes)
+    "test_page": (5, 3600),      # pages the setup test alert sends (the route caps test alerts at this too)
 }
 DAY_MUTATION_CAP = 24
 

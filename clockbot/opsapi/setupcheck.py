@@ -45,6 +45,7 @@ from ..drivers.base import DriverError
 from ..profile.schema import DISK_READING_RE
 from ..readings.host import declared_disk_paths, disk_reading_name
 from ..watch import freehours
+from . import config
 
 OK, PROBLEM, NOT_CHECKED, ACCEPTED = "ok", "problem", "not_checked", "accepted"
 CHECK_GAP_S = 30.0          # the least time between two live checks
@@ -559,13 +560,24 @@ def install(app, token: Callable) -> None:
         if running:
             return JSONResponse({"reason": "test_running", "detail": "a test alert is still firing; one at a time",
                                  "key": running[0].key}, 409)
+        # LOW-4: each test alert pages once, so the route caps test alerts at the test pages' own budget —
+        # a looped --test-alert can never starve the real incidents' page budget (config's `page`).
+        log = getattr(st, "log", None)
+        limit, window = config.BUDGETS["test_page"]
+        stamps = [e["ts"] for e in log.entries(now - window) if e["kind"] == "test_alert_sent"] \
+            if log is not None else []
+        if len(stamps) >= limit:
+            wait = window - (now - min(stamps))
+            return JSONResponse({"reason": "test_alert_budget",
+                                 "detail": f"{len(stamps)} test alerts in the last hour; at most {limit} an hour "
+                                           "(a test page never draws on the real incidents' page budget)"},
+                                429, headers={"Retry-After": str(max(1, int(wait + 0.999)))})
         late = too_soon(state["last_test"], TEST_GAP_S, "test alert")
         if late is not None:
             return late
         state["last_test"] = _clock()
         alert = testalert.make(service, now)
         intake.accept([alert], now)
-        log = getattr(st, "log", None)
         if log is not None:
             log.append("test_alert_sent", key=alert.key, service=service)
 

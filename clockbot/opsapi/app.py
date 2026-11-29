@@ -114,7 +114,7 @@ class PageRequest(_Strict):
     title: str = Field(max_length=200)
     lines: list[str] = Field(max_length=80)
     idempotency_key: str = Field(pattern=r"^[A-Za-z0-9._:-]{8,100}$")
-    source: Literal["incident", "intake"] = "incident"  # intake pages have their own budget
+    source: Literal["incident", "intake", "test"] = "incident"  # intake and test pages have their own budgets
 
 
 class ApprovalRequest(_Strict):
@@ -1012,13 +1012,13 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
 
     def page_budget(source: str) -> tuple[int, int]:
         """(pages used, limit) for one source in its budget window."""
-        budget = "intake_page" if source == "intake" else "page"
+        budget = {"intake": "intake_page", "test": "test_page"}.get(source, "page")
         limit, window = s.budgets.get(budget, config.BUDGETS[budget])
         return pages_sent(source, window), limit
 
     def write_page(incident_id: str, kind: str, title: str, lines: list[str], key: str, source: str) -> dict:
         """The one page sink: the job log entries and the page record. The caller checks the budget."""
-        params = {"kind": kind, "source": "intake"} if source == "intake" else {"kind": kind}
+        params = {"kind": kind} if source == "incident" else {"kind": kind, "source": source}
         entry = log.append("job_started", op="page", job_id=f"page-{secrets.token_hex(4)}",
                            incident_id=incident_id, params=params, idempotency_key=key)
         record = {"ts": entry["ts"], "incident_id": incident_id, "kind": kind, "title": title,
@@ -1034,7 +1034,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             return idem[req.idempotency_key]
         used, limit = page_budget(req.source)
         if used >= limit:
-            words = "intake pages" if req.source == "intake" else "pages"
+            words = {"intake": "intake pages", "test": "test pages"}.get(req.source, "pages")
             return refuse("page", "budget", f"{used} {words} in the last hour", 409, incident_id=req.incident_id)
         record = write_page(req.incident_id, req.kind, req.title, req.lines, req.idempotency_key, req.source)
         idem[req.idempotency_key] = {"status": "sent", "page": record}

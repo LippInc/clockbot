@@ -137,9 +137,9 @@ class FakeOps:
             return OpResult(409, body)
         return OpResult(200, {"job_id": "job-1", "op": op, "params": params, "status": status, "steps": []})
 
-    async def page(self, incident_id, kind, title, lines, idempotency_key):
+    async def page(self, incident_id, kind, title, lines, idempotency_key, source=None):
         self.pages.append({"incident_id": incident_id, "kind": kind, "title": title, "lines": lines,
-                           "key": idempotency_key})
+                           "key": idempotency_key, "source": source})
         return OpResult(200, {"status": "sent"})
 
     async def anchor(self, incident_id, seq, digest):

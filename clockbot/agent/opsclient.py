@@ -176,10 +176,13 @@ class OpsClient:
     async def job(self, job_id: str) -> dict:
         return await self.get(f"/v1/jobs/{job_id}", "jobs")
 
-    async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str) -> OpResult:
-        return await self.post("/v1/page", {"incident_id": incident_id, "kind": kind, "title": title[:200],
-                                            "lines": [ln[:500] for ln in lines[:80]],
-                                            "idempotency_key": idempotency_key})
+    async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str,
+                   source: str | None = None) -> OpResult:
+        body = {"incident_id": incident_id, "kind": kind, "title": title[:200],
+                "lines": [ln[:500] for ln in lines[:80]], "idempotency_key": idempotency_key}
+        if source is not None:
+            body["source"] = source
+        return await self.post("/v1/page", body)
 
     async def request_approval(self, incident_id: str, op: str, params: dict, question: str, pick: str,
                                readings: list[dict]) -> OpResult:
