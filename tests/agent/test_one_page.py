@@ -718,7 +718,7 @@ async def test_reopen_retries_when_alerts_read_fails_twice_then_answers(tmp_path
     assert verify(tmp_path / held_inc / "audit.jsonl", [x for x in ops.anchors if x["incident_id"] == held_inc]).ok
 
 
-async def test_known_bad_when_alerts_read_always_fails_leaves_audit_line_and_held_behind_intact(tmp_path):
+async def test_known_bad_when_alerts_read_fails_past_the_backoff_keeps_the_audit_lines_and_still_pages_once_it_answers(tmp_path):
     from clockbot.agent.opsclient import SourceDown
     from .p7kit import svc
     services = {
@@ -737,19 +737,26 @@ async def test_known_bad_when_alerts_read_always_fails_leaves_audit_line_and_hel
     await finish(m)
     held_inc = next(iid for iid in m.incidents if iid != db_inc)
 
-    async def broken_alerts():
-        raise SourceDown("alerts", "alerts endpoint down")
-    ops.alerts = broken_alerts
+    real_alerts = ops.alerts
+    calls = 0
+
+    async def broken_then_back():
+        nonlocal calls
+        calls += 1
+        if calls <= 12:  # well past the five tries of the backoff
+            raise SourceDown("alerts", "alerts endpoint down")
+        return await real_alerts()
+    ops.alerts = broken_then_back
 
     clock.t += 70
     before = clock.t
     ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), web_firing], clock.t)
     await finish(m)
-    assert len(ops.pages) == 1
-    assert clock.t - before < 60.0
-    assert m.incidents[held_inc].held_behind == [db_inc]
+    assert calls == 13 and clock.t - before > 60.0  # it kept going past the backoff
+    assert len(ops.pages) == 2 and ops.pages[1]["kind"] == "your_turn" and "web" in ops.pages[1]["title"]
+    assert m.incidents[held_inc].held_behind == []
     failed = of_type(evs(tmp_path, held_inc), "reopen_failed")
-    assert len(failed) >= 2 and all("alerts endpoint down" in d["error"] for d in failed)
+    assert [d["attempt"] for d in failed] == [1, 10] and all("alerts endpoint down" in d["error"] for d in failed)
     assert verify(tmp_path / held_inc / "audit.jsonl", [x for x in ops.anchors if x["incident_id"] == held_inc]).ok
 
 
