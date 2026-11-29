@@ -1417,6 +1417,36 @@ async def test_a_declared_static_site_is_not_free_hours_and_the_guard_probes_it(
     assert decide(["web"], {"web": facts}, accept=False) == {"web": True}
 
 
+_NO_TYPE = object()
+
+
+@pytest.mark.parametrize("kind", [_NO_TYPE, None, "", 5, "private_service", "background_worker", "cron_job"])
+async def test_an_own_record_without_a_plan_is_unknown_unless_it_reads_as_a_static_site(kind):
+    """Only a record that reads `type: static_site` may name no plan and read `free: False`. A missing,
+    empty, non-text or other-kind type with no plan is unreadable: unknown, never "paid", never probed."""
+    fake = FakeRender()
+    fake.service = ws_service(SID, None)
+    if kind is _NO_TYPE:
+        fake.service.pop("type")
+    else:
+        fake.service["type"] = kind
+    with pytest.raises(DriverError, match="no compute plan"):
+        await fake.driver().free_plan_facts(SVC)
+    assert "/services" not in fake.paths()                           # it stopped at the record, no list read
+
+
+async def test_a_list_row_with_no_type_and_no_plan_makes_the_count_unknown():
+    """A row that names neither a plan nor a type is not known to be a static site: it must not drop out of
+    the count (it could be a free service), so the count is unknown."""
+    row = ws_service("srv-d0bbbbbbbbbbbbbbbbbb", None)
+    row.pop("type")
+    fake = FakeRender()
+    fake.named = [fake.service, row]
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="no compute plan"):
+        await drv.free_plan_facts(SVC)
+
+
 async def test_an_unknown_plan_value_is_unknown():
     fake = FakeRender()
     fake.service = ws_service(SID, "hobby")
@@ -1482,6 +1512,22 @@ async def test_a_workspace_that_never_ends_is_refused_not_a_hang():
     with pytest.raises(DriverError, match="more than 500 services"):
         await drv.free_plan_facts(SVC)
     assert fake.paths().count("/services") <= 6
+
+
+async def test_a_full_last_page_with_the_declared_service_on_it_is_still_unknown():
+    """LIST_PAGES_MAX full pages with no short page: the count may be cut short, so it is unknown even when the
+    declared service is on the list and every row read cleanly (no `seen_self` shortcut at the page limit)."""
+    fake = FakeRender()
+    pages = []
+    for p in range(5):
+        pages.append([{"service": ws_service(SID if (p, i) == (0, 0) else f"srv-d0{p}{i:017d}"),
+                       "cursor": f"cur{p}-{i}"} for i in range(100)])
+    answers = iter(pages)
+    fake.dynamic[("GET", "/services")] = lambda r: httpx.Response(200, json=next(answers))
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="more than 500 services"):
+        await drv.free_plan_facts(SVC)
+    assert fake.paths().count("/services") == 5                      # exactly the five pages, no sixth ask
 
 
 async def test_the_app_reads_unknown_facts_and_logs_one_line_naming_the_service(tmp_path, monkeypatch, caplog):
