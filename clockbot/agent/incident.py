@@ -1257,7 +1257,12 @@ class Manager:
         v = await verifier.verify(self.ops, inc.view, fixed, list(inc.acted), self.clock, self.sleep,
                                   self.limits.verify_poll_s, self.limits.verify_max_s, self.limits.hold_s)
         inc.audit.append("verify_result", **v.as_dict())
+        # A reload while it verified: the recovery lines it held were the old file's, so no RESOLVED on them (L4).
+        gone = await self._reloaded(inc) if v.status == verifier.RECOVERED else None
         inc.verify_open = False  # from here no alert joins: what joined is settled below, in one synchronous step
+        if gone is not None:
+            await self._finish(inc, gone[1], gone[2])
+            return
         if v.status == verifier.RECOVERED:
             self._pass_on_joined(inc)
         if v.status != verifier.RECOVERED:
