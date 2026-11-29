@@ -44,7 +44,12 @@ class Docker:
     def __call__(self, argv):
         self.calls.append(list(argv))
         if argv[:2] == ["docker", "ps"]:
-            return 0, "\n".join(json.dumps(ps_row(c)) for c in self.containers) + "\n"
+            rows = self.containers
+            for i, tok in enumerate(argv):                    # a real `docker ps` honours --filter label=<k>=<v>
+                if tok == "--filter" and argv[i + 1].startswith("label="):
+                    k, _, v = argv[i + 1][len("label="):].partition("=")
+                    rows = [c for c in rows if c["Config"]["Labels"].get(k) == v]
+            return 0, "\n".join(json.dumps(ps_row(c)) for c in rows) + "\n"
         if argv[:2] == ["docker", "inspect"]:
             return 0, json.dumps([c for c in self.containers if c["Id"] in argv[2:] or c["Id"][:12] in argv[2:]])
         return 1, ""
@@ -257,9 +262,49 @@ def test_several_projects_without_app_is_exit_2_listing_them_and_app_picks_one(t
     assert code == 0 and 'name: "beta"' in text and 'project: "beta"' in text and "alpha" not in text
 
 
-def test_an_unknown_app_name_is_exit_2_listing_what_is_running(tmp_path):
-    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project="alpha")], args=["--app", "gamma"])
-    assert code == 2 and text is None and "gamma" in said[0] and "alpha" in said[0]
+def test_an_unknown_app_name_is_exit_2_naming_it_and_where_to_look(tmp_path):
+    # round 7: --app reads only that project's containers, so init cannot list what else is running; it says how to
+    code, text, said, docker, _ = run_init(tmp_path, [mk("a-1", "web", project="alpha")], args=["--app", "gamma"])
+    assert code == 2 and text is None and "gamma" in said[0] and "docker compose ls" in said[0]
+    assert "alpha" not in said[0] and not [c for c in docker.calls if c[1] == "inspect"]
+
+
+# ---- round 7, item 3: --app asks Docker for that project's containers only ---------------------------------
+PROJECT_FILTER = "label=com.docker.compose.project="
+
+
+def two_projects():
+    return [mk("a-1", "web", project="alpha", exposed=[8000]), mk("a-2", "db", project="alpha", image="postgres:16"),
+            mk("b-1", "web", project="beta", exposed=[8000]), mk("loose-1", None, project=None)]
+
+
+def test_r7_app_filters_docker_ps_by_the_compose_project_label(tmp_path):
+    code, text, said, docker, _ = run_init(tmp_path, two_projects(), args=["--app", "beta"])
+    assert code == 0 and 'project: "beta"' in text
+    ps = [c for c in docker.calls if c[1] == "ps"]
+    assert ps == [["docker", "ps", "-a", "--filter", PROJECT_FILTER + "beta", "--format", "{{json .}}"]]
+
+
+def test_r7_app_inspects_only_that_projects_containers(tmp_path):
+    cs = two_projects()
+    code, text, said, docker, _ = run_init(tmp_path, cs, args=["--app", "alpha"])
+    assert code == 0
+    inspected = {i for c in docker.calls if c[1] == "inspect" for i in c[2:]}
+    mine = {c["Id"][:12] for c in cs if c["Config"]["Labels"].get("com.docker.compose.project") == "alpha"}
+    assert inspected == mine and inspected, (inspected, mine)
+
+
+def test_r7_no_app_keeps_the_unfiltered_listing(tmp_path):
+    code, text, said, docker, _ = run_init(tmp_path, [mk("a-1", "web", project="alpha")])
+    assert code == 0
+    assert [c for c in docker.calls if c[1] == "ps"] == [["docker", "ps", "-a", "--format", "{{json .}}"]]
+
+
+@pytest.mark.parametrize("app", ["alpha", "my.app-2", "A_b"])
+def test_r7_the_project_name_is_one_argument_never_shell_text(tmp_path, app):
+    code, text, said, docker, _ = run_init(tmp_path, [mk("a-1", "web", project=app)], args=["--app", app])
+    ps = [c for c in docker.calls if c[1] == "ps"][0]
+    assert ps[ps.index("--filter") + 1] == PROJECT_FILTER + app and ps.count("--filter") == 1
 
 
 @pytest.mark.parametrize("bad", ["a b", "-x", "a;b", "", "x" * 64, "a\n"])
@@ -668,7 +713,7 @@ def test_the_summary_lists_every_line_the_owner_must_decide_and_the_next_command
     assert "looks like a database or cache: watched only, no action" in out
     assert "app.description" in out and "services.<name>.stateless, for web:" in out
     assert "page: a file page is written" in out
-    assert out.rstrip().splitlines()[-1].startswith("Next: python tools/setup.py check")
+    assert "python tools/setup.py check deploy/docker/clockbot.yaml" in out      # round 7: the Docker install's steps
     assert str(tmp_path / "clockbot.yaml") in out
 
 

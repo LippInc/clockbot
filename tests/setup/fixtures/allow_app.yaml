@@ -1,0 +1,51 @@
+# clockbot.yaml for the allow tests: every comment and every odd spacing here must survive an edit.
+version: 1
+app:
+  name: "shop"      # the app's name
+  description: "A small shop."
+services:
+  "web":
+    platform: {kind: "docker", project: "shop", service: "web"}
+    health: "http://web:8000/healthz"
+    stateless: true
+    start_s: 30
+  "api":
+    platform: {kind: "docker", project: "shop", service: "api"}
+    health: "http://api:8001/healthz"
+    stateless: true
+  "worker":
+    platform: {kind: "docker", project: "shop", service: "worker"}
+    stateless: true
+  "cache":
+    platform: {kind: "docker", project: "shop", service: "cache"}
+    stateless: true
+  "jobs":
+    platform: {kind: "docker", project: "shop", service: "jobs"}
+    stateless: true
+  "db":
+    platform: {kind: "docker", project: "shop", service: "db"}
+    stateful: true
+impact:
+  - {reading: "web.up", op: "==", value: 1}
+alerts:
+  sources:
+    - {id: "builtin", kind: "builtin", rules: "on"}
+actions:
+  # the web tier: a flow mapping, double quotes
+  "restart_web": {verb: "restart", targets: ["web"], mode: "watch", budget: "2/h"}   # keep me
+  restart_api:        # a block mapping, a plain word, a trailing comment
+    verb: restart
+    targets: [api]
+    mode:   watch     # the owner's note
+    budget: 2/h
+  restart_worker: {verb: restart, targets: [worker], mode: 'watch'}
+  restart_cache: {verb: restart, targets: [cache], budget: "2/h"}      # no mode line: the default is watch
+  restart_jobs:
+    verb: restart
+    targets: [jobs]
+    budget: 2/h   # last line of the action, no mode
+  # the database is not stateless, so its restart cannot go to auto
+  restart_db: {verb: restart, targets: [db], mode: watch}
+  restart_both: {verb: restart, targets: [web, db], mode: "ask"}
+# trailing comment of the whole file
+page: {kind: "file", path: "/data/pages-sent.jsonl"}

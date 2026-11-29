@@ -159,8 +159,8 @@ def test_init_names_the_compose_network_in_the_file_and_in_a_printed_step(tmp_pa
     out = "\n".join(said)
     assert "# The health URLs below are Compose service names: they resolve only on the app's Compose network " \
            "`notes_default`; the ops API must join it." in text
-    assert "The ops API must join the network `notes_default`" in out
-    assert "docker network connect notes_default" in out
+    assert "The app's services sit on the network `notes_default`; the ops API joins it" in out
+    assert "echo APP_NETWORK=notes_default >> deploy/docker/.env" in out      # round 7: the Docker install's own step
     assert 'health: "http://web:8000/healthz"' in text                 # how the URL is written is unchanged
 
 
@@ -211,7 +211,8 @@ def test_the_stateless_comment_says_what_it_changes_in_one_line(tmp_path):
 # ---- init's last line names the check command ----------------------------------------------------------------
 def test_the_last_line_names_check_and_no_longer_says_it_arrives_later(tmp_path):
     path, text, said = draft(tmp_path)
-    last = said[-1]
-    assert last.startswith("Next: python tools/setup.py check ")
-    assert "later build" not in "\n".join(said) and "python -m clockbot.profile" not in last
-    assert str(path) in last
+    # round 7: the Docker install's steps end the output; the check command is one of them (step 2)
+    check = [ln for ln in said if ln.lstrip().startswith("2. python tools/setup.py check ")]
+    assert len(check) == 1 and "deploy/docker/clockbot.yaml" in check[0]
+    assert "later build" not in "\n".join(said) and "python -m clockbot.profile" not in "\n".join(said)
+    assert str(path) in "\n".join(said)
