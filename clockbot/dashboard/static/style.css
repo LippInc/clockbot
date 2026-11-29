@@ -867,3 +867,6 @@ body.relay #surprise-btn::before { background:rgba(143,162,255,.55); }
 body.relay #surprise-btn .brk-h { color:#c9d4ff; }
 body.relay .bot-cause { color:var(--r-ink-2); }
 body.relay .bot-reveal { font-weight:600; color:var(--r-ink); }
+body.relay .pick-own { margin-top:10px; }
+body.relay .pick-own > summary { cursor:pointer; color:var(--r-ink-2); font-size:13px; font-weight:600; }
+body.relay .pick-own[open] > summary { margin-bottom:10px; }

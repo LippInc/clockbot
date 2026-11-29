@@ -19,7 +19,7 @@ import pytest
 from .test_public_demo import STATIC, _run_dashboard_dom
 
 HONEST = "This is a practice online store we built for the demo. Clockbot is not told which fault was picked: it gets only the store's alarm and readings."
-LINK_TEXT = "How it did on real open-source apps, misses included"
+LINK_TEXT = "How it did on real open-source apps so far, misses included (partial: the series is still running)"
 LINK_HREF = "https://github.com/LippInc/clockbot/blob/main/docs/real-apps.md"
 CHAOS = "http://localhost:8768/"
 CARD = "http://localhost:8769/"
@@ -382,8 +382,8 @@ def test_false_alarm_from_the_real_holdout_trace_closes_as_no_fix_needed():
     assert d["barTime"] == "0:18"
     assert d["custHidden"] is False
     # no reading ever left its limit: the brief's all-held sentence, not per-reading rows
-    assert "The customer-side readings stayed inside their limits during this run." in d["custText"]
-    assert "went outside" not in d["custText"]
+    assert "Every reading Clockbot checked stayed inside its limit at each read." in d["custText"]
+    assert "outside at the first read" not in d["custText"]
 
 
 def test_payments_down_from_the_real_holdout_trace_opens_pages_sent_and_speaks_the_customer_rows():
@@ -395,9 +395,9 @@ def test_payments_down_from_the_real_holdout_trace_opens_pages_sent_and_speaks_t
     assert d["doneLine"] == "Fixed and verified in 1:10, 50 s inside the 2:00 target. LIVE mode."
     assert d["barTime"] == "1:10"
     assert d["pagesOpen"] is True  # the run paged on-call: the delivery lines live in Pages sent
-    assert "client_success_ratio (needs >= 0.99): went outside at 0:04, back inside at 0:50." in d["custText"]
-    assert "active_liveness (needs == 1): stayed inside its limit the whole run." in d["custText"]
-    assert "stayed inside their limits during this run" not in d["custText"]  # one did not: no all-held line
+    assert "client_success_ratio (needs >= 0.99): outside at the first read (0:04), back inside by 0:50." in d["custText"]
+    assert "active_liveness (needs == 1): inside its limit at every read." in d["custText"]
+    assert "Every reading Clockbot checked stayed inside" not in d["custText"]  # one did not: no all-held line
 
 
 def test_a_handover_run_reads_handed_to_a_human_and_a_reading_still_outside_says_so():
@@ -426,7 +426,7 @@ def test_a_handover_run_reads_handed_to_a_human_and_a_reading_still_outside_says
     assert d["doneLine"] == "Handed to a human at 1:41. RULES mode."
     assert "Fixed and verified" not in (d["botText"] or "")
     assert d["pagesOpen"] is True  # the hand-over flow: the page goes to Pages sent
-    assert "went outside at 0:00 and was still outside when the run closed." in d["custText"]
+    assert "outside at the first read (0:00) and still outside when the run closed." in d["custText"]
 
 
 def test_static_guard_phone_done_order_is_grader_then_bot_then_you():

@@ -537,7 +537,7 @@ def test_public_demo_static_banner_and_control_hiding():
 
     # 2. Public demo mode: banner shown, write controls hidden/disabled, no Approve/Deny, Break it shown.
     pub = _run_dashboard_dom({"public_demo": True, "chaos_url": "https://demo.example.com/chaos", "app": "shop", "readings": [], "switches": {}})
-    want_banner = "Public demo: press Break it and watch Clockbot work. The kill switch and approvals are off here; the video shows them."
+    want_banner = "Public demo: press Surprise me and watch Clockbot work. The kill switch and approvals are off here; the video shows them."
     assert pub["isPublicClass"] is True
     assert pub["bannerText"] == want_banner
     assert pub["killboxHidden"] is True
