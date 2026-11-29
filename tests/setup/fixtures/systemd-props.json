@@ -1,0 +1,6 @@
+{
+  "web.service": "Requires=api.service sysinit.target\nBindsTo=cache.service\nAfter=db.service\nWants=extra.service\n",
+  "api.service": "Requires=db.service\nBindsTo=\nWants=web.service\nAfter=network.target\n",
+  "db.service": "Requires=sysinit.target\nBindsTo=\nAfter=local-fs.target\n",
+  "cache.service": "Requires=\nBindsTo=\n"
+}

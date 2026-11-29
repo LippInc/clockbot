@@ -366,6 +366,74 @@ def _depends(label) -> list:
     return names
 
 
+def filter_depends_on(raw_deps: dict, has_health) -> dict:
+    """Keep only drafted targets that have a health URL, deduplicated, and never propose a cycle."""
+    drafted = set(raw_deps)
+    healthy = set(has_health)
+    out: dict = {sid: [] for sid in raw_deps}
+
+    def reaches(src: str, goal: str) -> bool:
+        seen, stack = set(), [src]
+        while stack:
+            cur = stack.pop()
+            if cur == goal:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            stack.extend(out.get(cur, ()))
+        return False
+
+    for sid, deps in raw_deps.items():
+        for d in deps:
+            if d == sid or d not in drafted or d not in healthy or d in out[sid]:
+                continue
+            if reaches(d, sid):
+                continue
+            out[sid].append(d)
+    return out
+
+
+def compose_depends_on(compose_services: dict, has_health) -> dict:
+    """Propose `depends_on` from a Compose `services:` mapping (list form or map form with `condition:`),
+    keeping only drafted services that have a health URL and never proposing a cycle."""
+    raw_deps: dict = {}
+    for sid, svc in compose_services.items():
+        raw = svc.get("depends_on") if isinstance(svc, dict) else None
+        if isinstance(raw, list):
+            raw_deps[sid] = [d for d in raw if isinstance(d, str)]
+        elif isinstance(raw, dict):
+            raw_deps[sid] = [d for d in raw if isinstance(d, str)]
+        else:
+            raw_deps[sid] = []
+    return filter_depends_on(raw_deps, has_health)
+
+
+def systemd_depends_on(units: dict, has_health, run: Run = default_run) -> dict:
+    """Propose `depends_on` from each declared systemd unit's `Requires=` and `BindsTo=` (never `After=` or
+    `Wants=`), keeping only drafted services with a health URL and never proposing a cycle."""
+    by_unit: dict = {}
+    for sid, unit in units.items():
+        if isinstance(unit, str) and unit:
+            by_unit.setdefault(unit, []).append(sid)
+    raw_deps: dict = {sid: [] for sid in units}
+    for sid, unit in units.items():
+        if not isinstance(unit, str) or not unit:
+            continue
+        res = run(["systemctl", "show", unit, "--property=Requires,BindsTo"])
+        rc, out = res[0], res[1]
+        if rc != 0 or not isinstance(out, str):
+            continue
+        for line in out.splitlines():
+            key, sep, val = line.partition("=")
+            if not sep or key.strip() not in ("Requires", "BindsTo"):
+                continue
+            for dep_unit in val.split():
+                for target_sid in by_unit.get(dep_unit, ()):
+                    raw_deps[sid].append(target_sid)
+    return filter_depends_on(raw_deps, has_health)
+
+
 def _ports_of(ins: dict):
     exposed, published = set(), []
     for key in (_get(ins, "Config", "ExposedPorts") or {}):
@@ -798,7 +866,10 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                      + ", ".join(not_asked))
     for s in services.values():
         s.dropped_deps = [services[d].fid for d in s.depends_on if not services[d].health_url]
-        s.depends_on = [d for d in s.depends_on if services[d].health_url]
+    healthy = {s.name for s in services.values() if s.health_url}
+    acyclic = filter_depends_on({name: s.depends_on for name, s in services.items()}, healthy)
+    for name, s in services.items():
+        s.depends_on = acyclic[name]
     stopped = [s.name for s in services.values() if not s.running]
     if stopped:
         notes.append("not running now (kept in the draft, not asked for health): " + ", ".join(stopped))
