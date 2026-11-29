@@ -55,42 +55,40 @@ async def test_a_declined_met_table_fix_after_a_first_fix_escalates_and_runs_whe
     assert rep.RESOLVED not in outcomes(evs)  # degraded mode is on: the incident holds, it is not closed resolved
 
 
-async def test_a_model_that_still_declines_after_the_escalation_gets_the_existing_question(tmp_path):
+async def test_a_model_that_still_declines_after_the_escalation_does_not_stop_the_table_fix_and_is_reported(tmp_path):
     brain = [s1_turn(),
              message(propose("NO_ACTION", reason=DECLINE)),
-             message(propose("NO_ACTION", reason="Still nothing more to do."))]
+             message(propose("NO_ACTION", reason="Still nothing more to do.")),
+             message(propose("NO_ACTION", reason="Both fixes are in."))]
     script, ops, iid, evs = await run(tmp_path, brain, [verdict("yes")])
     assert not script.overrun and script.brain == []
-    assert ops.ran() == ["switch_back"]  # nothing more runs unasked
-    assert len(of_type(evs, "escalation")) == 1
-    [a] = ops.approvals.values()
-    assert (a["op"], a["params"]) == ("flag_degraded_on", {})
-    [req] = of_type(evs, "approval_requested")
-    named = json.dumps(req["readings"])
-    assert "rules table" in named and "Still nothing more to do." in named
-    assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]  # nobody answered: handed over, nothing ran
+    assert ops.ran() == ["switch_back", "flag_degraded_on"]  # the table's fix runs, as RULES runs it
+    assert len(of_type(evs, "escalation")) == 1 and ops.approvals == {}
+    assert of_type(evs, "approval_requested") == []
+    assert [d["other_readings"] for d in of_type(evs, "decision") if d.get("other_readings")] == [
+        ["The model read it differently: Still nothing more to do."]]
+    assert rep.RESOLVED not in outcomes(evs)  # degraded mode is on: the incident holds
 
 
-async def test_an_approved_question_after_a_first_fix_runs_the_table_fix_with_the_approval(tmp_path):
+async def test_a_model_hand_over_against_a_met_table_fix_after_a_first_fix_runs_it_without_a_question(tmp_path):
     brain = [s1_turn(),
              message(propose("NO_ACTION", reason=DECLINE)),
-             message(propose("HANDOVER", reason="I would rather a human decided."))]
+             message(propose("HANDOVER", reason="I would rather a human decided.")),
+             message(propose("NO_ACTION", reason="Both fixes are in."))]
     script, ops, iid, evs = await run(tmp_path, brain, [verdict("yes")], answer="approved")
     assert ops.ran() == ["switch_back", "flag_degraded_on"]
-    [aid] = ops.approvals
-    assert ops.run_approvals == [None, aid]
+    assert ops.approvals == {} and ops.run_approvals == [None, None]
 
 
-async def test_the_one_escalation_is_not_spent_twice_when_it_was_used_before_the_first_fix(tmp_path):
+async def test_the_one_escalation_is_not_spent_twice_and_the_table_fix_then_runs(tmp_path):
     brain = [message(propose("HANDOVER", reason="I am unsure.")),  # against a met switch_back: escalates
              s1_turn(),
-             message(propose("NO_ACTION", reason=DECLINE))]          # after the fix: straight to the question
+             message(propose("NO_ACTION", reason=DECLINE)),          # after the fix: no second re-ask, the table's fix runs
+             message(propose("NO_ACTION", reason="Both fixes are in."))]
     script, ops, iid, evs = await run(tmp_path, brain, [verdict("yes")])
     assert not script.overrun and script.brain == []
-    assert ops.ran() == ["switch_back"]
-    assert len(of_type(evs, "escalation")) == 1
-    [a] = ops.approvals.values()
-    assert (a["op"], a["params"]) == ("flag_degraded_on", {})
+    assert ops.ran() == ["switch_back", "flag_degraded_on"]
+    assert len(of_type(evs, "escalation")) == 1 and ops.approvals == {}
 
 
 async def test_no_met_table_fix_after_the_first_fix_verifies_as_before(tmp_path):

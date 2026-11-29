@@ -60,6 +60,7 @@ KILL_GRACE_POLLS = 10  # x 0.5 s: how long a cancelled op waits for the kill to 
 MODEL_STOPPED = ("auth", "quota", "refusal")  # the model is not asked again in that incident
 WALL_TIME_CAP = "wall time"  # the one cap that still hands over: little time is left for the rules table
 BAD_OUTPUT = "bad_output"    # a model whose output stayed unusable after the repair and the escalation
+MODEL_DISSENT = "The model read it differently:"  # the report's line for a model that declined the table's fix
 
 
 def resolve_mode(env) -> str:
@@ -1300,13 +1301,28 @@ class Manager:
             return ("again", f"Not accepted yet. Code found: {'; '.join(signals)}. Look at the evidence again and "
                              f"propose again.")
         if table_c:
-            readings = [{"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]},
-                        {"by": f"model ({run.model})", "reading": f"{prop.kind}: {prop.reason}"[:400],
-                         "cites": prop.trusted_eids + prop.untrusted}]
-            return ("ask", table_c, {"question": f"May Clockbot {table_words}?",
-                                     "pick": f"Yes: every precondition is met ({table_c.when}). Readings disagree: "
-                                             f"the rules table would {table_words}; {model_reading}"[:480],
-                                     "readings": readings})
+            # The model declined (NO_ACTION or HANDOVER, after the re-ask) a fix whose every precondition the ops API
+            # reads as met: RULES mode would run it, so it runs, and the model's reading is recorded as the dissent.
+            # Only an `ask` action still waits for a human's yes.
+            dissent = f"{MODEL_DISSENT} {prop.reason}"[:400]
+            met = table.outcomes[-1] if table.outcomes else None
+            inc.audit.append("decision", kind=rules.ACT, reason=f"{table_c.key}: the rules table's fix, every "
+                             f"precondition met ({table_c.when}); the model proposed {prop.kind} instead",
+                             candidate=table_c.as_dict(), outcomes=self._outcomes(table), impact=None, source="live",
+                             other_readings=[dissent])
+            if met is not None and met.needs_approval:  # an `ask` action: it runs only after a human's yes
+                readings = [{"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]},
+                            {"by": f"model ({run.model})", "reading": f"{prop.kind}: {prop.reason}"[:400],
+                             "cites": prop.trusted_eids + prop.untrusted}]
+                return ("ask", table_c, {"question": f"May Clockbot {table_words}?",
+                                         "pick": f"Yes: every precondition is met ({table_c.when}). {model_reading}"[:480],
+                                         "readings": readings})
+            result = await self._run_op(inc, table_c)
+            if not _ran(result):
+                return ("finish", rep.HANDOVER, self._not_done(inc, table_c, result.body))
+            return ("ran", table_c, f"{kept}Done: {table_words} completed (job {result.body.get('job_id')}). "
+                                    f"You had proposed {prop.kind}; the rules table's fix, with every precondition "
+                                    f"met, ran anyway.")
         if prop.kind == br.NO_ACTION:
             if impact.state != "none":
                 inc.audit.append("decision", kind=rules.HANDOVER, reason="the model found nothing to fix while "

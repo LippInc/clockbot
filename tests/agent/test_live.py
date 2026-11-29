@@ -542,17 +542,21 @@ async def test_a_disagreement_the_checker_rejects_twice_becomes_a_question_namin
     assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
 
 
-async def test_a_model_that_hands_over_against_a_met_table_fix_asks_with_both_readings(tmp_path):
+async def test_a_model_that_hands_over_against_a_met_table_fix_does_not_stop_it_and_its_reading_is_reported(tmp_path):
     script = Script(brain=[message(propose("HANDOVER", reason="I am unsure.")),
-                           message(propose("HANDOVER", reason="Still unsure."))])
+                           message(propose("HANDOVER", reason="Still unsure.")),
+                           message(propose("NO_ACTION", reason="Traffic is back on blue."))])
     clock, ops, m = live(tmp_path, script)
     s1(ops)
     [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
     await finish(m)
-    assert ops.ran() == []
-    [a] = ops.approvals.values()
-    assert a["op"] == "switch_back"
-    assert "Still unsure." in json.dumps(of_type(events_of(tmp_path, iid), "approval_requested")[0]["readings"])
+    evs = events_of(tmp_path, iid)
+    assert ops.ran() == ["switch_back"] and ops.approvals == {} and not script.overrun
+    assert outcomes(evs) == [rep.RESOLVED] and ops.pages == []            # the verifier decided, as after any fix
+    assert script.of("checker") == []                                      # the table's fix, as RULES runs it
+    assert "The model read it differently: Still unsure." in report_of(tmp_path, iid)["other_readings"]
+    act = [d for d in of_type(evs, "decision") if d["kind"] == "ACT"][0]
+    assert act["other_readings"] == ["The model read it differently: Still unsure."]
 
 
 # ---- nothing to fix ---------------------------------------------------------------------------------------
