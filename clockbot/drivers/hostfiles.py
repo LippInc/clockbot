@@ -4,7 +4,8 @@ One product helper for every caller that compresses a log folder on the host the
 the service the folder belongs to: the systemd driver's steps, and the ops API's compress template. It holds
 
 - `rotated_files(folder)`: the files in a folder that match the rotation pattern (the template's `rotated_files_present`);
-- `compress_steps(folder)`: one job step per rotated file, built on `compress_one`;
+- `compress_steps(folder)`: one job step per rotated file, built on `compress_one`, all counting into one `jobs.CompressTally`
+  (the stop rule of the built-in table's job: 3 refused files and at least as many as worked ends the job as failed);
 - `compress_one(...)`: gzip one file through file descriptors (below);
 - `check_folder(...)`: read-only-ish proofs that this process can write the folder and refuses a symlink out of it.
 
@@ -42,7 +43,7 @@ import threading
 import zlib
 
 from clockbot.opsapi import gzname
-from clockbot.opsapi.jobs import CancelToken, StepFailed
+from clockbot.opsapi.jobs import CancelToken, CompressTally, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 
 from .base import Check, DriverError, DriverRefused, DriverStep
@@ -177,6 +178,14 @@ def compress_steps(folder: str) -> list[DriverStep]:
                        if ROTATED_RE.fullmatch(e.name) and (e.is_symlink() or e.is_file(follow_symlinks=False)))
     finally:
         os.close(dfd)
+    return _file_steps(root, ident, names)
+
+
+def _file_steps(root: str, ident: tuple[int, int], names: list[str]) -> list[DriverStep]:
+    """The steps of one compress job, one per name, all counting into ONE `jobs.CompressTally`: the same stop rule as the built-in
+    table's single job (refusals >= 3 and >= the files that worked), checked after each file. The step that reaches it fails the job
+    with the rule's own text and a record of every file tried, so a job whose every file is refused never ends as plain `done`."""
+    tally = CompressTally()
 
     def one(name: str) -> DriverStep:
         async def fn(token: CancelToken) -> dict:
@@ -186,11 +195,17 @@ def compress_steps(folder: str) -> list[DriverStep]:
                 asyncio.to_thread(compress_one, root, ident, name, lambda: halt.is_set() or token.cancelled))
             fut.add_done_callback(_swallow)
             try:
-                return await asyncio.shield(fut)
+                res = await asyncio.shield(fut)
             except asyncio.CancelledError:
                 halt.set()                    # a kill that cancels the task: the worker puts things back first
                 await asyncio.wait({fut}, timeout=COMPRESS_JOIN_S)
                 raise
+            if "cancelled" not in res:        # a file the kill left as it was is not a file tried
+                tally.add(res)
+                stop = tally.stop()
+                if stop is not None:
+                    raise stop
+            return res
         return DriverStep(f"compress:{name}", fn, longest_wait_s=COMPRESS_WAIT_S)
 
     return [one(n) for n in names]

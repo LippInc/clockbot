@@ -341,6 +341,42 @@ def rotated_too_fast_text(refused: int, tried: int) -> str:
             f"stopped; a person should look at how the app rotates its logs")
 
 
+def compress_acted(res: dict) -> bool:
+    """A compress result that changed something: a file was compressed and its original deleted, or an earlier compress was finished."""
+    return "bytes_before" in res or "finished" in res
+
+
+class CompressTally:
+    """The one count of how a compress job's files ended, for both routes (the built-in table's single job and a setup file's
+    one-step-per-file job share this class, so the stop rule is written once). `add` takes each file's result; `stop` is the
+    failed job that rule asks for, or None. A refused file costs nothing (our copy is removed), so refusals alone free nothing:
+    the job gives up only when they are at least `ROTATED_TOO_FAST_REFUSALS` AND at least as many as the files that did compress.
+    A skipped file counts toward the files tried only."""
+
+    def __init__(self) -> None:
+        self.done: list[dict] = []
+
+    def add(self, res: dict) -> None:
+        self.done.append(res)
+
+    def total(self) -> dict:
+        freed = sum(d["bytes_freed"] if "bytes_freed" in d else d.get("bytes_before", 0) - d.get("bytes_after", 0)
+                    for d in self.done)
+        return {"files": self.done, "bytes_freed": freed}
+
+    def acted(self) -> bool:
+        return any(compress_acted(d) for d in self.done)
+
+    def stop(self) -> StepFailed | None:
+        refused = sum(1 for d in self.done if "refused" in d)
+        worked = sum(1 for d in self.done if compress_acted(d))
+        if refused >= ROTATED_TOO_FAST_REFUSALS and refused >= worked:
+            err = StepFailed(rotated_too_fast_text(refused, len(self.done)))
+            err.result = self.total()         # the record keeps every file tried and which of them compressed (like a kill after some were done)
+            return err
+        return None
+
+
 def _host_compress():
     """The product driver's fd-safe compress (clockbot/drivers/hostfiles.py), imported when a job needs it: that module
     imports this one for `CancelToken` and `StepFailed`, so a top-level import here would be a cycle."""
@@ -381,24 +417,17 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
     allowed = {p.name for p in rotated_files(folder)} & set(plan["files"])
 
     async def compress(token: CancelToken) -> dict:
-        done: list[dict] = []
-
-        def total() -> dict:
-            freed = sum(d["bytes_freed"] if "bytes_freed" in d else d.get("bytes_before", 0) - d.get("bytes_after", 0)
-                        for d in done)
-            return {"files": done, "bytes_freed": freed}
+        tally = CompressTally()
 
         todo = [p for p in rotated_files(folder) if p.name in allowed]   # re-listed: only files still present and allowlisted
         if not todo:
-            return total()
+            return tally.total()
         ident = await asyncio.to_thread(_folder_ident, os.path.realpath(folder))
-        def acted(d: dict) -> bool:
-            return "bytes_before" in d or "finished" in d
 
         def stopped():
             # a kill that changed nothing says so; one that came after a file was done keeps what was done
-            if any(acted(d) for d in done):
-                return Cancelled("kill seen during compress", result=total())
+            if tally.acted():
+                return Cancelled("kill seen during compress", result=tally.total())
             return Cancelled("kill seen during compress: nothing changed")
 
         for p in todo:
@@ -407,16 +436,11 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
             res = await asyncio.to_thread(_gzip_one, p, lambda: token.cancelled, ident)
             if "cancelled" in res:        # the kill was seen inside this file: it was left as it was
                 raise stopped()
-            done.append(res)
-            refused = sum(1 for d in done if "refused" in d)
-            worked = sum(1 for d in done if acted(d))
-            # a refused file costs nothing (our copy is removed), so refusals alone free nothing; the job gives up only when
-            # they are at least three AND at least as many as the files that did compress
-            if refused >= ROTATED_TOO_FAST_REFUSALS and refused >= worked:
-                stop = StepFailed(rotated_too_fast_text(refused, len(done)))
-                stop.result = total()         # the record keeps every file tried and which of them compressed (like a kill after some were done)
+            tally.add(res)
+            stop = tally.stop()
+            if stop is not None:
                 raise stop
-        return total()
+        return tally.total()
 
     async def measure(token: CancelToken) -> dict:
         d = tel.disk()
