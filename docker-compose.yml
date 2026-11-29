@@ -1,5 +1,6 @@
 # The demo stack. The contract for every service, network and volume is docs/sandbox.md.
-# Keys come from .env (python tools/setup.py writes them). Only two ports are published, both on localhost.
+# Keys come from .env (python tools/setup.py writes them). Only three ports are published, all on localhost:
+# the dashboard (8080), the fault injector (8090) and the grader's verdict card (8091).
 name: clockbot
 
 # One image for every Python service. Only shop-blue builds it (no profile, so a plain `up` always
@@ -113,6 +114,28 @@ services:
     depends_on:
       platform: {condition: service_healthy}
 
+  # ---- the verdict card: the grader's own check of every break (never on opsnet: the agent cannot reach it) ----
+  # It watches chaos for each break, grades it with the grader's code (harness/card_service.py, harness/verdict.py) and
+  # serves the card to the browser on localhost, as chaos serves "Break it". No key; it reads the world as the grader
+  # does, sends only GETs, and writes its own records to eval-results/cards/, never where make eval and the scoreboard read.
+  verdict-card:
+    <<: *py
+    command: ["python", "-m", "harness.card_service"]
+    environment:
+      STACK_PROJECT: clockbot
+      CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"
+      CLOCKBOT_INCIDENT_USD: "${CLOCKBOT_INCIDENT_USD:-}"  # the agent's own caps, so the card's over-budget line is the agent's
+      CLOCKBOT_DAY_USD: "${CLOCKBOT_DAY_USD:-}"
+      EVAL_DIR: /data/eval/cards
+      GRADED_DIR: /data/eval
+    volumes: ["shoplogs:/var/log/shop:ro", "./runs:/data/runs:ro", "./eval-results:/data/eval"]
+    networks: [front, appnet, dockchaos]
+    ports: ["127.0.0.1:8091:8091"]
+    depends_on: [chaos, opsapi]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/health', timeout=2)"]
+
   sockproxy-chaos:
     image: tecnativa/docker-socket-proxy:v0.4.1
     restart: unless-stopped
@@ -186,6 +209,7 @@ services:
       OPS_URL: http://opsapi:7000
       AGENT_URL: http://agent:7100
       CHAOS_PUBLIC_URL: http://localhost:8090
+      CARD_PUBLIC_URL: http://localhost:8091  # the browser reads the verdict card there; this service never calls it
     networks: [front, opsnet]
     ports: ["127.0.0.1:8080:8080"]
     depends_on: [opsapi, agent]
