@@ -3,9 +3,9 @@ added later and applied with a reload meets the same refusal as one in the file 
 
 - Container install: every declared disk path and `compress_logs` folder must be a folder the ops API container truly
   sees (`clockbot.readings.mounts`). One reason per path, naming the path and the exact compose line to add.
-- Host install (`CLOCKBOT_HOST_DRIVERS=1`): every `compress_logs` folder must exist, be a folder, and be writable by
-  the ops API process (`os.access(path, os.W_OK)`, which also refuses a read-only path under `ProtectSystem=strict`),
-  and every declared disk path must exist and be reachable (disk use is statvfs, which needs no read permission on the
+- Host install (`CLOCKBOT_HOST_DRIVERS=1`): every `compress_logs` folder must exist, be a folder, and be writable and
+  readable by the ops API process (`os.access(path, os.W_OK)`, which also refuses a read-only path under
+  `ProtectSystem=strict`: access(2) checks the mount's read-only flag; compressing reads the files too), and every declared disk path must exist and be reachable (disk use is statvfs, which needs no read permission on the
   folder itself). One reason per path, naming the path and the drop-in steps.
 """
 from __future__ import annotations
@@ -82,7 +82,8 @@ def _host_access(path: str, mode: int) -> bool:
 
 
 def host_reasons(profile: Profile) -> list[Reason]:
-    """One reason per declared path the ops API process on the host cannot reach or (for `compress_logs`) write."""
+    """One reason per declared path the ops API process on the host cannot reach or (for `compress_logs`) write
+    and read."""
     out: list[Reason] = []
     for folder, (where, writable) in needs(profile).items():
         try:
