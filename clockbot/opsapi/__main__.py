@@ -17,4 +17,4 @@ if __name__ == "__main__":
         for reason in exc.reasons:
             print(reason, file=sys.stderr)
         sys.exit(2)
-    uvicorn.run(app, host="0.0.0.0", port=7000, access_log=False)
+    uvicorn.run(app, host="0.0.0.0", port=7000, access_log=False, proxy_headers=False)   # see launch.main

@@ -187,3 +187,36 @@ def test_process_env_must_agree_with_the_path_when_the_real_app_is_built(mp, tmp
     mp.delenv("CLOCKBOT_PROFILE", raising=False)
     with pytest.raises(ProfileError):
         launch.build({"CLOCKBOT_PROFILE": path, "DOCKER_URL": "http://x:2375"})
+
+
+# LOW-B (I-docker re-review): uvicorn reads FORWARDED_ALLOW_IPS from the environment (ops.env can set it) and, with its
+# proxy headers on, lets an X-Forwarded-For from a trusted peer rewrite the client address the origin guard checks;
+# FORWARDED_ALLOW_IPS=* makes every peer trusted. Both ops API starts turn proxy headers off, so a request from the app
+# network stays refused whatever it claims. Run through uvicorn's own Config.load, which is what wraps the app.
+OPS_IP, OPS_NET_PEER, APP_PEER = "172.30.4.3", "172.30.4.9", "172.21.0.9"
+ROUTES = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+          "eth0\t00041EAC\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n"
+          "eth1\t000015AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
+
+
+@pytest.mark.parametrize("mode", ["legacy", "file"])
+async def test_a_forwarded_header_never_changes_the_address_the_guard_checks(mp, tmp_path, mode):
+    import uvicorn
+    from clockbot.opsapi import origin
+    mp.setenv("FORWARDED_ALLOW_IPS", "*")
+    mp.setenv(origin.ENV, "opsapi-ops")
+    mp.setattr(origin, "_resolve_v4", lambda name: [origin.ipaddress.IPv4Address(OPS_IP)])
+    mp.setattr(origin, "_read_routes", lambda: ROUTES)
+    mp.setattr(origin, "_is_local", lambda ip: True, raising=False)
+    if mode == "legacy":
+        code, seen = run_module(mp, None)
+    else:
+        mp.setenv("DOCKER_URL", "http://sockproxy:2375")
+        code, seen = run_module(mp, write(tmp_path, DOCKER_FILE))
+    assert code == 0
+    cfg = uvicorn.Config(seen["app"], log_config=None, **{k: v for k, v in seen.items() if k != "app"})
+    cfg.load()
+    transport = httpx.ASGITransport(app=cfg.loaded_app, client=(APP_PEER, 40000))
+    async with httpx.AsyncClient(transport=transport, base_url=f"http://{OPS_IP}:7000") as c:
+        r = await c.get("/v1/oplog", headers={"X-Forwarded-For": OPS_NET_PEER})
+    assert r.status_code == 403 and r.json()["detail"] == origin.REASON

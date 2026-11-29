@@ -145,5 +145,7 @@ def main(env: Mapping[str, str] = os.environ) -> int:
             print(reason, file=sys.stderr)
         return 2
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=PORT, access_log=False)
+    # proxy_headers off: uvicorn would otherwise let X-Forwarded-For rewrite the peer address the origin guard checks
+    # whenever FORWARDED_ALLOW_IPS (which ops.env can set) trusts the sender; nothing sits in front of the ops API
+    uvicorn.run(app, host="0.0.0.0", port=PORT, access_log=False, proxy_headers=False)
     return 0
