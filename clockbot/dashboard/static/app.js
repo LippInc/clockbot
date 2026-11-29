@@ -47,6 +47,9 @@
     stream: { es: null, state: "connecting", wait: 1000, timer: null, reason: "" },
     token: "",                  // the approval token: memory only
     scenarios: null, chaosErr: null, chaosRun: null, lastBreak: null, breaking: false,
+    surprise: null,             // {run_id, injected_at}: the gate picked the fault and did not name it
+    revealed: null,             // {template, title}: the gate's answer once the run has closed
+    revealTimer: null,
     cardUrl: null, card: null, cardErr: null, cardAt: 0, cardTimer: null, cardSaid: "",
   };
 
@@ -1633,7 +1636,10 @@
     if (S.scenarios && !msg0.textContent) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
     note.textContent = S.chaosErr && S.scenarios ? "injector unreachable" : S.chaosRun ? `fault running: ${S.chaosRun}` : S.scenarios ? "pick a fault to inject" : "fault injector";
     note.className = `label-note ${S.chaosErr ? "warn-text" : S.chaosRun ? "busy-text" : ""}`;
-    for (const b of $("break-grid").querySelectorAll("button.brk")) b.disabled = S.breaking;
+    const busy = S.breaking || !!S.chaosRun;  // one fault at a time: locked while a run is going
+    for (const b of $("break-grid").querySelectorAll("button.brk")) b.disabled = busy;
+    const spBtn = $("surprise-btn");
+    if (spBtn) spBtn.disabled = busy;
   }
   async function breakIt(name, title) {
     const msg = $("break-msg");
@@ -1670,6 +1676,62 @@
     }
     S.breaking = false; renderBreakState();
   }
+  async function surpriseIt() {
+    const msg = $("break-msg");
+    S.breaking = true; renderBreakState();
+    msg.className = "break-msg";
+    msg.textContent = "Picking a fault and injecting it...";
+    try {
+      // the gate picks the fault itself and answers without naming it; the reveal comes only after the run closes
+      const r = await fetch(`${S.chaosUrl}/surprise`, { method: "POST", credentials: "omit", cache: "no-store" });
+      let body = null;
+      try { body = await r.json(); } catch (e) { body = null; }
+      if (r.ok && body && body.run_id) {
+        S.surprise = {
+          run_id: String(body.run_id),
+          injected_at: typeof body.injected_at === "number" ? body.injected_at : null,
+        };
+        S.revealed = null;
+        S.lastBreak = { run_id: body.run_id, injected_at: body.injected_at, template: "", surprise: true };
+        S.chaosRun = body.run_id;
+        try { sessionStorage.setItem("clockbot.surprise", JSON.stringify({ ...S.surprise })); } catch (e) {}
+        msg.textContent = `A hidden fault went in at ${utc(body.injected_at, true)} (${body.run_id}). Even this page was not told which one. The clock starts when the alarm fires.`;
+        msg.className = "break-msg ok-text";
+        announce("A hidden fault was picked for you and injected.");
+        if (S.cardUrl) pollCardSoon(1200);
+      } else if ((r.status === 409 || r.status === 429) && detailOf(body)) {
+        msg.textContent = detailOf(body);
+        msg.className = "break-msg warn-text";
+      } else {
+        msg.textContent = `The break gate refused: ${detailOf(body) || "status " + r.status}.`;
+        msg.className = "break-msg warn-text";
+      }
+    } catch (e) {
+      msg.textContent = `Can't reach the break gate at ${S.chaosUrl}.`;
+      msg.className = "break-msg warn-text";
+    }
+    S.breaking = false; renderBreakState();
+  }
+  function pollReveal() {
+    clearTimeout(S.revealTimer);
+    const sp = S.surprise;
+    if (!sp || !sp.run_id || S.revealed || !S.chaosUrl) { S.revealTimer = null; return; }
+    S.revealTimer = setTimeout(async () => {
+      S.revealTimer = null;
+      try {
+        const res = await getJSON(`${S.chaosUrl}/reveal/${encodeURIComponent(sp.run_id)}`, { credentials: "omit", timeout: 4000 });
+        if (res.ok && res.body && res.body.revealed === true) {
+          S.revealed = { template: String(res.body.template || ""), title: String(res.body.title || "") };
+          try { sessionStorage.setItem("clockbot.surprise", JSON.stringify({ ...sp, revealed: S.revealed })); } catch (e) {}
+          renderRelay(); renderCard();
+          announce(`The hidden fault was: ${S.revealed.title || S.revealed.template}.`);
+          return;
+        }
+        if (res.status === 404) return;  // not a hidden-fault run, or the gate lost it: stop asking
+      } catch (e) { /* the gate is down; keep trying */ }
+      pollReveal();
+    }, 4000);
+  }
 
   // ---- the independent check ------------------------------------------------------------------------------
   // The one panel on this page that is not Clockbot's claim. The grader's card service (its own container, its own
@@ -1694,6 +1756,10 @@
     const s = (S.scenarios || []).find((x) => x && x.name === name);
     const t = s ? String(s.title || name) : String(name || "a fault");
     return t.indexOf(":") > 0 ? t.slice(0, t.indexOf(":")) : t;
+  }
+  function hiddenName(c) {
+    // while the gate keeps a surprise run's fault hidden, the page does not print the card's name for it
+    return !!(S.surprise && S.surprise.run_id && !S.revealed && c && String(c.run_id) === S.surprise.run_id);
   }
   function cardLine(c) {
     const parts = Array.isArray(c.parts) ? c.parts : [];
@@ -1721,8 +1787,8 @@
     const ready = !S.cardErr && body && body.ready && typeof body.ready === "object" ? body.ready : null;
     const state = c ? String(c.state || "unknown") : "idle";
     // Rebuild only when what is shown changes, so a focused button survives the 3 s poll; a running line updates in place.
-    const key = JSON.stringify([S.cardErr, c && [c.run_id, c.state, c.source, c.incident_id, c.state === "running" ? "" : c.line],
-                                cards.slice(1, 3).map((x) => [x.run_id, x.state]), ready, body && body.grader_hash,
+    const key = JSON.stringify([S.cardErr, c && [c.run_id, c.state, c.source, c.incident_id, c.state === "running" ? "" : c.line, hiddenName(c)],
+                                cards.slice(1, 3).map((x) => [x.run_id, x.state, hiddenName(x)]), ready, body && body.grader_hash,
                                 (S.scenarios || []).length]);  // titles arrive with the injector's scenario list
     panel.className = `panel card st-${state.replace(/[^a-z_]/g, "")}${S.cardErr ? " stale" : ""}`;
     if (key === cardKey) {
@@ -1743,7 +1809,7 @@
     } else {
       kids.push(h("p", { class: "vc-top" },
         h("span", { class: "vc-word", text: String(c.word || "UNKNOWN") }),
-        h("span", { class: "vc-what" }, h("b", { text: faultTitle(c.template) }), cardWhen(c) ? ` · ${cardWhen(c)}` : ""),
+        h("span", { class: "vc-what" }, h("b", { text: hiddenName(c) ? "a hidden fault" : faultTitle(c.template) }), cardWhen(c) ? ` · ${cardWhen(c)}` : ""),
         (c.source === "make eval" || c.source === "make shift") ? h("span", { class: "tag", title: `${c.source} graded this run too: its own record is shown`, text: `${c.source}'s verdict` }) : null));
       kids.push(cardLine(c));
       const acts = [];
@@ -1761,7 +1827,7 @@
     put($("vc-past"), cards.slice(1, 3).map((x) => h("li", null,
       h("button", { type: "button", class: "vc-row", onclick: () => openVerdict(x), title: clip(x.line, 400) },
         h("span", { class: `badge ${CARD_TONE[x.state] || "b-warn"}`, text: String(x.word || "UNKNOWN") }),
-        h("span", { class: "vc-row-t", text: faultTitle(x.template) }),
+        h("span", { class: "vc-row-t", text: hiddenName(x) ? "a hidden fault" : faultTitle(x.template) }),
         h("span", { class: "vc-row-w", text: typeof x.injected_at === "number" ? utc(x.injected_at) : "" })))));
     const hash = body && typeof body.grader_hash === "string" ? body.grader_hash : "?";
     $("vc-foot").textContent = `The word and the checks are written by the grader (harness/verdict.py, ${hash}) from its own reads, not by Clockbot. Italic parts (cost, spend cap) are Clockbot's own report, shown as it wrote it, and never change the word · ${S.cardUrl}`;
@@ -1823,7 +1889,7 @@
   // ---- The relay (demo layout): three legs, one bar clock, the honest line. ----
   // Keyed on chaos_url: it covers the public demo AND the README local demo. Without chaos_url
   // (your own app) the page keeps today's operator layout untouched.
-  const HONEST_LINE = "This is a practice shop we built for the demo. Clockbot is not told which fault was picked: it gets only the shop's alarm and readings.";
+  const HONEST_LINE = "This is a practice online store we built for the demo. Clockbot is not told which fault was picked: it gets only the store's alarm and readings.";
   const REAL_APPS_URL = "https://github.com/LippInc/clockbot/blob/main/docs/real-apps.md";
   const REAL_APPS_TEXT = "How it did on real open-source apps, misses included";
   const CELLS = 12;                    // reuses the dial's TARGET_S (120), BLOCK_S (10) and RAMP above
@@ -1873,8 +1939,28 @@
     if (d.state === "noaction") return `Closed, no fix needed, ${at}.${mode}`;
     if (d.state === "handover") return `Handed to a human ${at}.${mode}`;
     if (d.state === "killed") return `Stopped with the kill switch ${at}.${mode}`;
-    if (d.state === "reset") return `The practice shop was reset ${at}.${mode}`;
+    if (d.state === "reset") return `The practice store was reset ${at}.${mode}`;
     return `Run closed: ${outcomeWord(d) || "done"}.`;
+  }
+  function statedCause(r) {
+    // Clockbot's own words: the reason on its last ACT decision, quoted, never composed
+    let cause = "";
+    for (const e of (r && r.events) || []) {
+      const x = e && e.data;
+      if (e.type === "decision" && x && x.kind === "ACT" && x.reason) cause = String(x.reason);
+    }
+    return cause;
+  }
+  function renderReveal(r) {
+    if (!RELAY.botCause || !RELAY.botReveal) return;
+    const cause = statedCause(r);
+    RELAY.botCause.textContent = cause ? `Clockbot's stated cause: ${cause}.` : "";
+    if (S.surprise && S.surprise.run_id && !S.revealed && !S.revealTimer) pollReveal();
+    if (S.revealed) {
+      const t = S.revealed.title || faultTitle(S.revealed.template || "");
+      RELAY.botReveal.hidden = false;
+      RELAY.botReveal.textContent = `The fault was: ${t}.`;
+    }
   }
   function buildBar(host) {
     const cells = h("div", { class: "cells", role: "img", "aria-label": "Twelve blocks of ten seconds: the 2:00 target" });
@@ -1908,7 +1994,7 @@
     if (st !== "waiting" && st !== "running") { RELAY.receipt.replaceChildren(); return; }
     const lb = S.lastBreak;
     if (lb && typeof lb.injected_at === "number") {
-      const rows = [["You broke it", faultTitle(lb.template || "")], ["Break went in", utc(lb.injected_at, true)]];
+      const rows = [["You broke it", lb.surprise ? "a fault, kept hidden until the run closes" : faultTitle(lb.template || "")], ["Break went in", utc(lb.injected_at, true)]];
       if (d && typeof d.onset === "number" && d.onset >= lb.injected_at) {
         rows.push(["Alarm fired", `${Math.max(0, Math.round(d.onset - lb.injected_at))} s later. The clock starts here.`]);
       } else {
@@ -1926,9 +2012,12 @@
     if (!last || !last.d) { RELAY.lastRun.replaceChildren(); return; }
     if (RELAY.lastRunKey === `${last.id}:${last.d.state}`) return;
     RELAY.lastRunKey = `${last.id}:${last.d.state}`;
+    const hiddenRun = S.surprise && !S.revealed && S.surprise.injected_at !== null &&
+      typeof last.d.onset === "number" && last.d.onset >= S.surprise.injected_at;
     RELAY.lastRun.replaceChildren(
       "Last run: ",
-      h("button", { type: "button", class: "linkish", onclick: () => openIncident(last.id), text: (last.d.alerts || []).join(", ") || last.id }),
+      h("button", { type: "button", class: "linkish", onclick: () => openIncident(last.id),
+                    text: hiddenRun ? "a hidden fault" : (last.d.alerts || []).join(", ") || last.id }),
       ` · ${LAST_WORDS[last.d.state] || last.d.state} · ${ago(nowS() - (last.d.endTs || last.d.onset))}`);
   }
   function renderRelay() {
@@ -1956,12 +2045,13 @@
     if (st === "waiting") {
       const lb = S.lastBreak;
       const waitS = lb && typeof lb.injected_at === "number" ? Math.max(0, Math.round(nowS() - lb.injected_at)) : null;
-      RELAY.botWait.textContent = `Waiting for the shop's alarm. ${waitS === null ? "" : `${waitS} s since the break. `}The clock starts when the alarm fires.`;
+      RELAY.botWait.textContent = `Waiting for the store's alarm. ${waitS === null ? "" : `${waitS} s since the break. `}The clock starts when the alarm fires.`;
     } else if (st === "running") {
       RELAY.botRunTxt.textContent = `${dur(elapsed)} since the alarm. ${d && d.activity ? d.activity : "Working"}.`;
     } else if (st === "done" && d) {
       const doneTxt = RELAY.botDone && RELAY.botDone.querySelector(".bot-done-txt");
       if (doneTxt) doneTxt.textContent = relayDoneLine(r, d);
+      renderReveal(r);
     }
     renderReceipt(st, d);
     renderLastRun(st);
@@ -1980,19 +2070,29 @@
     const legGrd = leg("grd", "3", "A grader checks it");
     RELAY.youTitle = legYou.querySelector(".leg-t");
     RELAY.receipt = h("div", { class: "receipt", "data-show": "waiting running" });
+    // the surprise button exists only where the break gate runs (the public demo); the local demo
+    // talks to the injector directly, which has no /surprise
+    if (S.publicDemo) {
+      RELAY.surpriseBtn = h("button", { type: "button", class: "brk surprise", id: "surprise-btn", onclick: surpriseIt },
+        h("span", { class: "brk-h", text: "Surprise me" }),
+        h("span", { class: "brk-t", text: "one fault, picked for you, kept hidden" }));
+      legYou.append(RELAY.surpriseBtn);
+    }
     legYou.append($("break"), RELAY.receipt,
       h("p", { class: "leg-sub", "data-show": "done", text: "Break something else. One fault runs at a time." }));
     const botClock = h("div", { class: "bot-clock" });
     buildBar(botClock);
-    RELAY.botWait = h("p", { class: "leg-sub bot-wait", "data-show": "waiting", text: "Waiting for the shop's alarm." });
+    RELAY.botWait = h("p", { class: "leg-sub bot-wait", "data-show": "waiting", text: "Waiting for the store's alarm." });
     RELAY.botRunTxt = h("span", { text: "" });
     RELAY.botDone = h("p", { class: "leg-sub bot-done", "data-show": "done" }, h("span", { class: "bot-done-txt", text: "" }));
+    RELAY.botCause = h("p", { class: "leg-sub bot-cause", "data-show": "done", text: "" });
+    RELAY.botReveal = h("p", { class: "leg-sub bot-reveal", "data-show": "done", hidden: true, text: "" });
     RELAY.lastRun = h("p", { class: "last-run leg-sub", "data-show": "arrive" });
     legBot.append(botClock,
-      h("p", { class: "leg-sub", "data-show": "arrive", text: "Target: from the shop's alarm to a verified fix inside 2:00. Below is Clockbot's audit log, live as it writes it." }),
+      h("p", { class: "leg-sub", "data-show": "arrive", text: "Target: from the store's alarm to a verified fix inside 2:00. Below is Clockbot's audit log, live as it writes it." }),
       RELAY.botWait,
       h("p", { class: "leg-sub bot-run", "data-show": "running" }, h("b", { class: "live", text: "live" }), RELAY.botRunTxt),
-      RELAY.botDone, RELAY.lastRun, $("log"));
+      RELAY.botDone, RELAY.botCause, RELAY.botReveal, RELAY.lastRun, $("log"));
     const grdLegend = h("div", { class: "grd-legend", "data-show": "arrive" },
       h("p", { class: "grd-intro", text: "After Clockbot closes the incident, a separate grader reads the app on its own and writes one word:" }),
       h("dl", { class: "words" },
@@ -2008,7 +2108,7 @@
     const backstage = h("section", { class: "backstage", id: "relay-backstage" },
       h("h2", { class: "backstage-t", text: "Behind the scenes" }),
       h("div", { class: "tiles" },
-        tile("shop-tile", "The shop", $("health")),
+        tile("store-tile", "The store", $("health")),
         tile("ap-tile", "Waiting on you", $("approvals")),
         tile("pages-tile", "Pages sent", $("pages")),
         tile("past-tile", "Past incidents", $("past"))));
@@ -2020,6 +2120,18 @@
     document.body.insertBefore(honest, anchor);
     document.body.insertBefore(main, anchor);
     document.body.insertBefore(backstage, anchor);
+    // a hidden fault survives a page reload so its name stays masked until the gate reveals it
+    try {
+      const raw = sessionStorage.getItem("clockbot.surprise");
+      if (raw) {
+        const v = JSON.parse(raw);
+        if (v && typeof v.run_id === "string") {
+          S.surprise = { run_id: v.run_id, injected_at: typeof v.injected_at === "number" ? v.injected_at : null };
+          if (v.revealed && typeof v.revealed === "object" && v.revealed.template) S.revealed = v.revealed;
+          else pollReveal();
+        }
+      }
+    } catch (e) { /* no session storage: the mask just does not survive a reload */ }
     renderRelay();
   }
 

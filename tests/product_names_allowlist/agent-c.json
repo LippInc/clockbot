@@ -1,7 +1,4 @@
 {
- "clockbot/dashboard/static/app.js": {
-  "shop": 7
- },
  "_exclusions": [
   {
    "file": "clockbot/intake/parse.py",

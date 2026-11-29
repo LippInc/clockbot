@@ -91,7 +91,7 @@ def _is_open(row: dict) -> bool:
 
 
 class BreakGate:
-    """State machine enforcing public-demo safety and rate limits (only salted IP hashes are persisted)."""
+    """State machine enforcing public-demo safety and rate limits (persists salted IP hashes and the surprise reveal map only)."""
 
     def __init__(
         self,
@@ -105,6 +105,8 @@ class BreakGate:
         self.lock = asyncio.Lock()
 
         self.allowed_scenarios: set[str] | None = None
+        self.scenario_titles: dict[str, str] = {}
+        self.surprises: dict[str, str] = {}  # run_id -> template, revealed only after the run closes
         self.in_flight: bool = False
         self.saw_open: bool = False
         self.last_seen_open: bool = False
@@ -159,6 +161,14 @@ class BreakGate:
             self.closed_at = float(data["closed_at"])
         if isinstance(data.get("known_ids_at_break"), list):
             self.known_ids_at_break = {str(x) for x in data["known_ids_at_break"]}
+        raw_surprises = data.get("surprises")
+        if isinstance(raw_surprises, dict):
+            self.surprises = {
+                str(k): str(v)
+                for k, v in raw_surprises.items()
+                if isinstance(k, str) and isinstance(v, str)
+            }
+            self._prune_surprises()
         now = self.clock()
         self._roll_day(now)
         self._prune_ips(now)
@@ -178,6 +188,7 @@ class BreakGate:
             "last_break_at": self.last_break_at,
             "closed_at": self.closed_at,
             "known_ids_at_break": sorted(self.known_ids_at_break),
+            "surprises": self.surprises,
         }
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -210,6 +221,10 @@ class BreakGate:
         for ip in stale:
             del self.ip_hits[ip]
 
+    def _prune_surprises(self) -> None:
+        while len(self.surprises) > 200:
+            del self.surprises[next(iter(self.surprises))]
+
     async def fetch_scenarios(self, refresh: bool = False) -> dict:
         r = await self.http.get(f"{self.settings.chaos_url}/scenarios", timeout=5.0)
         r.raise_for_status()
@@ -218,6 +233,11 @@ class BreakGate:
         if not isinstance(items, list):
             raise ValueError("chaos /scenarios returned invalid shape")
         names = {str(item["name"]) for item in items if isinstance(item, dict) and item.get("name")}
+        self.scenario_titles = {
+            str(item["name"]): str(item.get("title") or item["name"])
+            for item in items
+            if isinstance(item, dict) and item.get("name")
+        }
         if refresh or self.allowed_scenarios is None:
             self.allowed_scenarios = names
         return {"scenarios": items}
@@ -358,7 +378,7 @@ class BreakGate:
                     self.cached_active_run = None
                     self._save_state()
 
-    async def handle_break(self, name: str, ip: str) -> JSONResponse:
+    async def handle_break(self, name: str, ip: str, *, hide: bool = False) -> JSONResponse:
         async with self.lock:
             if self.resetting:
                 return JSONResponse({"detail": "Resetting the sandbox after the last incident. Try again shortly."}, status_code=409)
@@ -371,6 +391,8 @@ class BreakGate:
             except (httpx.HTTPError, ValueError):
                 return JSONResponse({"detail": "fault injector is unreachable"}, status_code=503)
             if not allowed:
+                if hide:
+                    return JSONResponse({"detail": "no faults to pick from right now"}, status_code=503)
                 return JSONResponse({"detail": f"unknown scenario {name}"}, status_code=404)
 
             try:
@@ -424,17 +446,68 @@ class BreakGate:
                 self.last_break_at = now
                 self.known_ids_at_break = {str(row["id"]) for row in rows if row.get("id")}
                 self._break_seq += 1
+                run_id = None
                 if isinstance(body, dict) and body.get("run_id"):
-                    self.cached_active_run = str(body["run_id"])
+                    run_id = str(body["run_id"])
+                    self.cached_active_run = run_id
                     self.has_status_snapshot = True
+                if hide and run_id:
+                    self.surprises[run_id] = name
+                    self._prune_surprises()
                 self._save_state()
+                if hide:
+                    # a surprise names its fault only through /reveal, after the run closes
+                    out = {k: body[k] for k in ("run_id", "injected_at") if isinstance(body, dict) and k in body}
+                    return JSONResponse(out, status_code=r.status_code)
                 out = {
                     k: body[k]
                     for k in ("run_id", "template", "injected_at")
                     if isinstance(body, dict) and k in body
                 }
                 return JSONResponse(out, status_code=r.status_code)
+            if hide:
+                # never echo the fault injector's error body for a hidden pick
+                return JSONResponse({"detail": "the fault did not go in; try again"}, status_code=r.status_code)
             return JSONResponse(body, status_code=r.status_code)
+
+    async def handle_surprise(self, ip: str) -> JSONResponse:
+        """Pick a page scenario server-side and break with it; the response never names the fault."""
+        async with self.lock:
+            if self.resetting:
+                return JSONResponse({"detail": "Resetting the sandbox after the last incident. Try again shortly."}, status_code=409)
+            now = self.clock()
+            self._roll_day(now)
+            self._prune_ips(now)
+
+            try:
+                await self.fetch_scenarios(refresh=True)
+            except (httpx.HTTPError, ValueError):
+                return JSONResponse({"detail": "fault injector is unreachable"}, status_code=503)
+            names = sorted(self.allowed_scenarios or set())
+            if not names:
+                return JSONResponse({"detail": "no faults to pick from right now"}, status_code=503)
+
+        # decide outside the lock; handle_break re-checks every limit under it
+        name = secrets.choice(names)
+        return await self.handle_break(name, ip, hide=True)
+
+    async def handle_reveal(self, run_id: str) -> JSONResponse:
+        """Name a surprise run's fault only once the run has closed; never in error bodies."""
+        async with self.lock:
+            name = self.surprises.get(run_id)
+            if name is None:
+                return JSONResponse({"detail": "No hidden fault for that run id."}, status_code=404)
+            try:
+                await self._sync_state(self.clock(), reset_if_needed=False)
+            except (httpx.HTTPError, ValueError):
+                pass  # judge from what we already know
+            if self.in_flight or self.closed_at is None:
+                return JSONResponse({"revealed": False})
+            return JSONResponse({
+                "revealed": True,
+                "template": name,
+                "title": self.scenario_titles.get(name, name),
+            })
 
 
 def create_app(
@@ -498,5 +571,13 @@ def create_app(
     @app.post("/break/{name}")
     async def break_it(name: str, request: Request):
         return await gate.handle_break(name, gate.client_ip(request))
+
+    @app.post("/surprise")
+    async def surprise(request: Request):
+        return await gate.handle_surprise(gate.client_ip(request))
+
+    @app.get("/reveal/{run_id}")
+    async def reveal(run_id: str):
+        return await gate.handle_reveal(run_id)
 
     return app

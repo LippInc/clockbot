@@ -362,6 +362,14 @@ const windowObj = {
         if (world && world.break) return jsonResp(world.break);
         return jsonResp({ detail: "no such route" }, false, 404);
       }
+      if (p === "/surprise" && method === "POST") {
+        if (world && world.surprise) return jsonResp(world.surprise);
+        return jsonResp({ detail: "no such route" }, false, 404);
+      }
+      if (p.startsWith("/reveal/") && method === "GET") {
+        if (world && world.reveal) return jsonResp(world.reveal);
+        return jsonResp({ detail: "no hidden fault" }, false, 404);
+      }
       return jsonResp({ detail: "no such route" }, false, 404);
     }
     if (card && u.startsWith(card + "/")) {
@@ -423,6 +431,13 @@ function snapshot() {
     doneLine: txt(".bot-done-txt"),
     graderWord: txt(".vc-word"),
     graderLine: txt(".vc-line"),
+    cardTitle: txt(".vc-what b"),
+    cardClass: (() => { const c = root.querySelector(".card"); return c ? c.className : null; })(),
+    botCauseText: txt(".bot-cause"),
+    botRevealText: txt(".bot-reveal"),
+    botRevealHidden: elHidden(".bot-reveal"),
+    breakDisabled: (() => { const b = root.querySelector("#break button.brk"); return b ? !!b.disabled : null; })(),
+    surpriseBtn: (() => { const b = root.querySelector("#surprise-btn"); return b ? { hidden: !!b.hidden, disabled: !!b.disabled } : null; })(),
     timelineRows: (() => {
       const tl = root.querySelector("#timeline");
       return tl ? tl.children.filter((c) => c.tagName === "LI").length : 0;

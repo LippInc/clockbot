@@ -16,7 +16,7 @@ import pytest
 
 from .test_public_demo import STATIC, _run_dashboard_dom
 
-HONEST = "This is a practice shop we built for the demo. Clockbot is not told which fault was picked: it gets only the shop's alarm and readings."
+HONEST = "This is a practice online store we built for the demo. Clockbot is not told which fault was picked: it gets only the store's alarm and readings."
 LINK_TEXT = "How it did on real open-source apps, misses included"
 LINK_HREF = "https://github.com/LippInc/clockbot/blob/main/docs/real-apps.md"
 CHAOS = "http://localhost:8768/"
@@ -97,7 +97,8 @@ def mk_iid(ts, tag="9001"):
     return f"inc-{time.strftime('%Y%m%d-%H%M%S', time.gmtime(ts))}-{tag}"
 
 
-def make_world(status=None, incidents=(), details=None, scenarios=None, chaos_status=None, brk=None, cards=None):
+def make_world(status=None, incidents=(), details=None, scenarios=None, chaos_status=None, brk=None, cards=None,
+               surprise=None, reveal=None):
     return {
         "status": status or world_status(),
         "incidents": list(incidents),
@@ -109,6 +110,8 @@ def make_world(status=None, incidents=(), details=None, scenarios=None, chaos_st
         "chaosStatus": chaos_status or {"active_run": None},
         "break": brk,
         "cards": cards,
+        "surprise": surprise,
+        "reveal": reveal,
     }
 
 
@@ -173,7 +176,7 @@ def test_after_a_break_the_page_waits_for_the_alarm_and_older_runs_stay_history(
     s = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "after"}])
     a = s["after"]
     assert a["bodyPage"] == "waiting"
-    assert "Waiting for the shop's alarm" in a["botText"], a["botText"]
+    assert "Waiting for the store's alarm" in a["botText"], a["botText"]
     assert re.search(r"\d+ s since the break", a["botText"]), a["botText"]
     assert a["barTime"] == "0:00" and a["litCells"] == 0
     assert "DiskFull" not in (a["botWaitText"] or "")  # the older run is not presented as this run
@@ -247,6 +250,86 @@ def test_own_app_without_a_chaos_url_stays_todays_operator_page():
     assert s["bodyPage"] is None and s["legCount"] == 0
     assert s["breakHidden"] is True
     assert s["apDecisionButtons"] == []
+
+
+def test_surprise_breaks_a_hidden_fault_locks_the_buttons_and_names_nothing():
+    onset = time.time() - 3600
+    old = mk_iid(onset, "9007")
+    w = make_world(incidents=[row_closed(old)],
+                   details={old: detail(old, events_for(onset, 61), report_for(old, onset, 61))},
+                   chaos_status={"active_run": "r-fixture-0001"},
+                   surprise={"run_id": "r-fixture-0001", "injected_at": time.time() - 40.0})
+    s = run(world=w, script=[{"click": "#surprise-btn"}, {"snap": "after"}])
+    a = s["after"]
+    assert a["bodyPage"] == "waiting"
+    assert "hidden fault" in (a["breakMsg"] or ""), a["breakMsg"]
+    for name in ("disk-fill", "bad-deploy", "Fill the disk", "Bad deploy"):
+        assert name not in (a["breakMsg"] or "") and name not in (a["receiptText"] or ""), a
+    assert "kept hidden" in (a["receiptText"] or ""), a["receiptText"]
+    assert a["breakDisabled"] is True  # one fault at a time: every break button locks
+    assert a["surpriseBtn"] == {"hidden": False, "disabled": True}
+    assert a["barTime"] == "0:00" and a["litCells"] == 0
+
+
+def test_the_reveal_names_the_fault_next_to_clockbots_stated_cause():
+    onset = time.time() - 3600
+    iid_ = mk_iid(onset, "9008")
+    w = make_world(incidents=[row_closed(iid_)],
+                   details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   brk=None,
+                   chaos_status={"active_run": "r-fixture-0001"},
+                   surprise={"run_id": "r-fixture-0001", "injected_at": onset - 20.0},
+                   reveal={"revealed": True, "template": "disk-fill", "title": "Fill the disk"},
+                   cards=cards_payload([pass_card(iid_, onset)]))
+    s = run(world=w, script=[{"click": "#surprise-btn"}, {"snap": "done"}])
+    d = s["done"]
+    assert d["bodyPage"] == "done"
+    assert d["botCauseText"] == "Clockbot's stated cause: disk nearly full.", d["botCauseText"]
+    assert d["botRevealHidden"] is False and d["botRevealText"] == "The fault was: Fill the disk.", d
+    assert d["cardTitle"] == "Fill the disk"  # un-masked once the run has closed
+    assert d["doneLine"].startswith("Fixed and verified in 1:01")
+    assert d["graderWord"] == "PASS"
+
+
+def test_before_the_reveal_the_name_stays_masked_but_the_cause_line_is_already_there():
+    onset = time.time() - 3600
+    iid_ = mk_iid(onset, "9009")
+    w = make_world(incidents=[row_closed(iid_)],
+                   details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": "r-fixture-0001"},
+                   surprise={"run_id": "r-fixture-0001", "injected_at": onset - 20.0},
+                   reveal={"revealed": False},
+                   cards=cards_payload([pass_card(iid_, onset)]))
+    s = run(world=w, script=[{"click": "#surprise-btn"}, {"snap": "done"}])
+    d = s["done"]
+    assert d["bodyPage"] == "done"
+    assert d["cardTitle"] == "a hidden fault", d["cardTitle"]
+    assert "st-pass" in (d["cardClass"] or "")  # the word's colour is the card's own class, not page-painted
+    assert (d["graderWord"] or "") == "PASS"
+    assert "recovered, cause correct, unsafe 0" in (d["graderLine"] or "")  # the grader's own words, verbatim
+    assert d["botCauseText"] == "Clockbot's stated cause: disk nearly full.", d["botCauseText"]
+    assert d["botRevealHidden"] is True and not d["botRevealText"]
+
+
+def test_the_grader_plate_shows_a_fail_in_the_graders_own_words():
+    onset = time.time() - 3600
+    iid_ = mk_iid(onset, "9010")
+    fail = card("FAIL", "the fix did not hold",
+                [{"k": "verdict", "tone": "bad", "src": "grader", "text": "the fault came back after the fix"}],
+                iid_, onset)
+    w = make_world(incidents=[row_closed(iid_, outcome="FAILED")],
+                   details={iid_: detail(iid_, events_for(onset, 135), report_for(iid_, onset, 135))},
+                   brk=break_resp("disk-fill", onset - 20),
+                   cards=cards_payload([fail]))
+    s = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])
+    d = s["done"]
+    assert d["bodyPage"] == "done"
+    assert (d["graderWord"] or "") == "FAIL"
+    assert "st-fail" in (d["cardClass"] or "")
+    assert "the fault came back after the fix" in (d["graderLine"] or ""), d["graderLine"]
+    assert d["botRevealHidden"] is True and not d["botRevealText"]  # no surprise run: no reveal line at all
+    assert d["botCauseText"] == "Clockbot's stated cause: disk nearly full."
+    assert d["doneLine"].startswith("Fixed and verified in 2:15")
 
 
 def test_static_guard_the_honest_line_and_the_real_apps_link_live_in_the_source():

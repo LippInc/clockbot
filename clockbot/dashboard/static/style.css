@@ -854,3 +854,8 @@ body.relay .tile[open] summary { margin-bottom:8px; }
   body.relay .bar-t { font-size:32px; }
 }
 @media (prefers-reduced-motion: reduce) { body.relay .cells i.is-now { animation:none; } }
+body.relay #surprise-btn { border-color:#8fa2ff; background:rgba(143,162,255,.08); }
+body.relay #surprise-btn::before { background:rgba(143,162,255,.55); }
+body.relay #surprise-btn .brk-h { color:#c9d4ff; }
+body.relay .bot-cause { color:var(--r-ink-2); }
+body.relay .bot-reveal { font-weight:600; color:var(--r-ink); }
