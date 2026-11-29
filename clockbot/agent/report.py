@@ -28,6 +28,8 @@ PAGE_CUT_ORDER = ("Findings:", "Ruled out:", "Other reading:", "Held back by a l
 # sent back once; kept when the answer had no fix; carried on, with this line in the report, the second time.
 BASIS_SENT_BACK, BASIS_KEPT, BASIS_CARRIED_ON = "sent back", "kept", "carried on"
 BASIS_LINE = "the model did not record the finding this fix rests on"
+# A fix the ops API was still running after its 45 s answer: the agent waited for the job, then checked the result.
+RAN_LONG_LINE = "{words} was still running after 45 s; Clockbot waited for it and then checked the result."
 
 NEED_NOTHING = "What I need from you: nothing, this is for your information."
 NEED_TURN = "What I need from you: your turn."
@@ -383,10 +385,16 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     # ---- actions and their results ---------------------------------------------------------------------
     actions = []
     refused = []   # watch mode: the ops API's own refusal, with the command that would allow the fix
+    ended = {str(ev["data"].get("job_id")): ev["data"].get("status") for ev in by_type.get("job_result", [])}
+    waited_for: list[str] = []   # fixes still running after the ops API's wait, that the agent then waited for
     for ev in by_type.get("op_result", []):
         d = ev["data"]
         words = d.get("words") if isinstance(d.get("words"), str) and d.get("words") else None
-        actions.append({"op": d.get("op"), "params": d.get("params", {}), "status": d.get("status"),
+        status = d.get("status")
+        if status == "running" and d.get("job_id"):
+            waited_for.append(words or op_words(d.get("op", ""), d.get("params", {}), view))
+            status = ended.get(str(d["job_id"]), status)   # the job's own last word, read in the verify
+        actions.append({"op": d.get("op"), "params": d.get("params", {}), "status": status,
                         "at": clock_time(ev["ts"]), "words": words or op_words(d.get("op", ""), d.get("params", {}), view)})
         if d.get("status") == "refused" and d.get("reason") == "mode_watch" and isinstance(d.get("allow_cmd"), str) \
                 and ALLOW_CMD.fullmatch(d["allow_cmd"]):
@@ -456,6 +464,8 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
         not_checked.append(f"recovery: {verify_ev['data'].get('reason')}")
 
     # ---- recovery finding ------------------------------------------------------------------------------
+    for w in waited_for:
+        findings.append(RAN_LONG_LINE.format(words=w))
     if verify_ev:
         v = verify_ev["data"]
         reads = (v.get("last") or {}).get("reads", [])
@@ -594,8 +604,9 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
         if onset:
             times["alert began"] = clock_time(onset)
     if done:
-        first_fix = next(ev for ev in by_type["op_result"] if ev["data"].get("status") == "done")
-        times["first fix done"] = clock_time(first_fix["ts"])
+        # a fix that was still running when the ops API answered is done when its job says so
+        ends = [ev for ev in by_type["op_result"] if ev["data"].get("status") == "done"] +                [ev for ev in by_type.get("job_result", []) if ev["data"].get("status") == "done"]
+        times["first fix done"] = clock_time(min(ev["ts"] for ev in ends))
     if verify_ev and verify_ev["data"].get("status") == "RECOVERED":
         times["recovered (hold passed)"] = clock_time(verify_ev["ts"])
         if opened and opened["data"].get("onset_ts"):
@@ -628,7 +639,7 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev, view) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
-                                  "approval_decided", "proposal", "escalation", "checker", "model_unavailable",
+                                  "approval_decided", "proposal", "escalation", "checker", "model_unavailable", "job_result",
                                   "handover_settle_end", "page_held_back", "basis_check", "alert_passed_on")]
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     before_fix = next((n for n, ev in enumerate(events) if ev["type"] == "op_result"), None)
@@ -654,6 +665,8 @@ def _summary(ev: dict, view=None) -> str:
         return f": {d.get('words') or op_words(d.get('op', ''), d.get('params', {}), view)} -> {d.get('status')}"
     if t == "verify_result":
         return f": {d.get('status')} - {d.get('reason')}"
+    if t == "job_result":
+        return f": {d.get('words')} -> {d.get('status')}"
     if t == "outcome":
         return f": {d.get('outcome')}"
     if t == "alert_attached" and d.get("phase") == "verifying":

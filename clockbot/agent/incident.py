@@ -122,6 +122,9 @@ class Limits:
     holding_max_s: float = 1800.0
     handover_settle_s: float = 15.0 # before a no-fix hand-over, wait this long for sibling alerts (0 = never)
     repeat_page_s: float = 600.0    # no second "your turn" for a service whose hand-over is this recent (0 = off)
+    # A fix still running when the ops API's 45 s answer came back is waited for in the verify: its deadline is
+    # verify_max_s plus up to this long for the job (the longest driver wait; the job body names no limit of its own).
+    running_job_extra_s: float = 300.0
 
     @classmethod
     def from_env(cls, env) -> "Limits":
@@ -175,9 +178,31 @@ def _why(body: dict) -> str:
     return str(body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}")
 
 
+def _still_running(result: Any) -> bool:
+    """The ops API answered after its wait with the job still going and named it (a job id to read it by). A
+    `running` answer with no job id gives nothing to wait on: it stays a fix that did not complete."""
+    body = result.body
+    return (result.status_code == 200 and body.get("status") == "running"
+            and isinstance(body.get("job_id"), str) and bool(body["job_id"]))
+
+
+def _ran(result: Any) -> bool:
+    """The fix was made: done, or still running as a job the verify waits for."""
+    return result.done or _still_running(result)
+
+
+@dataclass
+class RunningJob:
+    job_id: str
+    words: str
+    started: float
+    status: str = "running"          # running, then the job's own last word (done, failed, cancelled)
+    error: str | None = None
+
+
 def _last_op_status(inc: "Incident") -> str | None:
     for e in reversed(read_events(inc.audit.path)):
-        if e["type"] == "op_result":
+        if e["type"] in ("op_result", "job_result"):
             return e["data"].get("status")
     return None
 
@@ -220,6 +245,7 @@ class Incident:
     mode: str | None = None          # the mode it ran in (a planted mode's rows are the harness's, not the product's)
     held_behind: list[str] = field(default_factory=list)  # earlier incident ids whose page held back this one's page
     reopened_fps: set[str] = field(default_factory=set)   # fingerprints already released from held_behind
+    job: RunningJob | None = None    # a fix the ops API still ran after its wait: no further fix; the verify waits for it
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -664,7 +690,9 @@ class Manager:
                          status=body.get("status"), job_id=body.get("job_id"), reason=body.get("reason"),
                          detail=body.get("detail"), steps=body.get("steps"), error=body.get("error"),
                          checks=body.get("checks"), words=self._words(inc, c), **extra)
-        if result.done:
+        if _ran(result):
+            if _still_running(result):
+                inc.job = RunningJob(body["job_id"], self._words(inc, c), self.clock())
             t = inc.view.target_of(c.op, c.params) if c.op in inc.view.actions else None
             if t and t not in inc.acted:
                 inc.acted.append(t)
@@ -716,8 +744,10 @@ class Manager:
             if not o.would_run:
                 continue
             result = await self._run_op(inc, c)
-            if result.done and view.runbook_entries(alert, alert_service(primary)):
+            if _ran(result) and view.runbook_entries(alert, alert_service(primary)):
                 fixes.append(c)
+            if inc.job is not None:
+                break  # a job still running: no further fix in this incident
         if fixes:  # as RULES after a fix: let monitoring catch up, then read the state again
             inc.step = "settle"
             await self.sleep(self.limits.settle_s)
@@ -728,6 +758,8 @@ class Manager:
         """The rules table decides, a fix runs, decide again (RULES mode; also LIVE's fallback when the
         model is unavailable, from wherever LIVE got to)."""
         while True:
+            if inc.job is not None:  # a fix is still running: no further fix, the verify waits for it
+                return ("verify", list(dict.fromkeys(f.alert for f in fixes)) or [inc.alerts[0].get("alertname", "")])
             gone = await self._reloaded(inc)  # before every decide, the first fix included (a reload while collecting)
             if gone is not None:
                 return gone
@@ -754,11 +786,11 @@ class Manager:
             if (self.mode == ALWAYS_ASK and not fixes) or (d.outcomes and d.outcomes[-1].needs_approval):
                 return ("ask", c)
             result = await self._run_op(inc, c)
-            if not result.done:
+            if not _ran(result):
                 return ("finish", rep.HANDOVER, self._not_done(inc, c, result.body))
             fixes.append(c)
-            if len(fixes) >= MAX_FIXES:
-                break
+            if inc.job is not None or len(fixes) >= MAX_FIXES:
+                break  # a job still running goes to the verify, which waits for it
             inc.step = "settle"
             await self.sleep(self.limits.settle_s)
             await self._read_state(inc)
@@ -973,8 +1005,8 @@ class Manager:
                     return got[:3] if got[0] == "finish" else got
                 fixes.append(got[1])
                 table = None
-                if len(fixes) >= MAX_FIXES:
-                    break
+                if inc.job is not None or len(fixes) >= MAX_FIXES:
+                    break  # a job still running goes to the verify, which waits for it
                 inc.step = "settle"
                 await self.sleep(self.limits.settle_s)
                 gone = await self._reloaded(inc)
@@ -1160,7 +1192,7 @@ class Manager:
                                                      "cites": prop.trusted_eids + prop.untrusted}]})
                 result = await self._run_op(inc, c)
                 body = result.body
-                if not result.done:
+                if not _ran(result):
                     return ("finish", rep.HANDOVER, self._not_done(inc, c, body))
                 return ("ran", c, f"{kept}Done: {words} completed (job {body.get('job_id')}).")
             # Disagreement after the re-ask: a question that shows both readings, nothing runs unasked.
@@ -1285,10 +1317,12 @@ class Manager:
             inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: {RESTART_LOOP_REASON}",
                              candidate=c.as_dict(), outcomes=[], impact=None)
             r = await self._run_op(inc, c, idem=_idem(inc.id, c.key, str(n)))
-            if not r.done:
+            if not _ran(r):
                 why = self._not_done(inc, c, r.body)
                 break
             done += 1
+            if inc.job is not None:
+                break  # a job still running: no second restart, the verify waits for it
             inc.step = "settle"
             await self.sleep(self.limits.settle_s)
             try:
@@ -1361,7 +1395,7 @@ class Manager:
                                                       f"checked again after the wait ({why}); nothing ran")
             return
         result = await self._run_op(inc, c, approval_id=aid)
-        if not result.done:
+        if not _ran(result):
             await self._finish(inc, rep.HANDOVER, f"{words} was approved but did not complete ({_why(result.body)})")
             return
         await self._verify_and_close(inc, [c.alert])
@@ -1388,8 +1422,11 @@ class Manager:
         inc.verify_open = True
         fixed = [a for a in inc.alerts if a.get("alertname") in alertnames] or [{"alertname": n} for n in alertnames]
         # every fixed alert's recovery lines must hold, not only the first one's, with the impact lines and liveness
+        waiting = inc.job is not None and inc.job.status == "running"
         v = await verifier.verify(self.ops, inc.view, fixed, list(inc.acted), self.clock, self.sleep,
-                                  self.limits.verify_poll_s, self.limits.verify_max_s, self.limits.hold_s)
+                                  self.limits.verify_poll_s, self.limits.verify_max_s, self.limits.hold_s,
+                                  job_gate=self._job_gate(inc) if waiting else None,
+                                  job_wait_s=self.limits.running_job_extra_s)
         inc.audit.append("verify_result", **v.as_dict())
         # A reload while it verified: the recovery lines it held were the old file's, so no RESOLVED on them (L4).
         gone = await self._reloaded(inc) if v.status == verifier.RECOVERED else None
@@ -1411,7 +1448,9 @@ class Manager:
                 except Exception as exc:
                     inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
             moved = await self._reloaded(inc)  # a reload while it verified: the hand-over says so too
-            await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}" + (f"; {moved[2]}" if moved else ""))
+            failed_job = inc.job is not None and inc.job.status in ("failed", "cancelled", "refused")
+            await self._finish(inc, rep.HANDOVER, (v.reason if failed_job else f"the fix did not verify: {v.reason}")
+                               + (f"; {moved[2]}" if moved else ""))
             return
         pairs = self._holding(inc)
         if not pairs:
@@ -1420,6 +1459,36 @@ class Manager:
         until = self._until(inc, pairs)
         await self._finish(inc, rep.HOLDING, until, close=False)
         await self._hold(inc, until)
+
+    def _job_gate(self, inc: Incident):
+        """The verify's read of a fix the ops API was still running after its wait: once per poll, the job
+        (`GET /v1/jobs/{id}`). Returns ("running" | "done" | "failed", words); a job that ended is written once as
+        `job_result`. A read that fails leaves it running (the next poll asks again): never read as done."""
+        job = inc.job
+        asked = {"failed_read": False}
+
+        async def gate() -> tuple[str, str]:
+            try:
+                body = await self.ops.job(job.job_id)
+            except SourceDown as exc:
+                if not asked["failed_read"]:
+                    asked["failed_read"] = True
+                    inc.audit.append("error", where="job read", error=f"{exc.source}: {exc.detail}"[:300])
+                body = {}
+            status = str(body.get("status") or "running")
+            if status == "running":
+                waited = self.clock() - job.started
+                return "running", (f"{job.words} was still running when the wait for it ended "
+                                   f"({waited:.0f} s after it started)")
+            job.status = status
+            inc.audit.append("job_result", job_id=job.job_id, status=status, words=job.words, error=body.get("error"),
+                             detail=body.get("detail") or body.get("why"), steps=body.get("steps"))
+            if status == "done":
+                return "done", ""
+            job.error = _why(body)
+            return "failed", f"{job.words} did not complete ({job.error})"
+
+        return gate
 
     def _pass_on_joined(self, inc: Incident) -> None:
         """The fix verified. An alert that joined while it was verified and is still firing is a fault the fix may
@@ -1514,6 +1583,10 @@ class Manager:
                         inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: every precondition met ({c.when})",
                                          candidate=c.as_dict(), outcomes=[o.as_dict()], impact=None)
                         r = await self._run_op(inc, c)
+                        if _still_running(r):
+                            # The undo is still running after the ops API's wait: wait for it and check the result.
+                            await self._verify_and_close(inc, [name])
+                            return
                         if not r.done:
                             if r.status_code == 409 and _only_already(r.body.get("checks") or []):
                                 # Set back by someone else between the check and the run: the same as above, one step on.
