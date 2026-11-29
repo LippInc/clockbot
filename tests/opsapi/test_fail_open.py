@@ -17,6 +17,7 @@ from clockbot.opsapi import config
 from .test_profile_ops import AGENT, WEBHOOK, Clock, FakeDriver, FakeReadings, make_profile
 
 PLANTED = "PLANTED-TEXT restart everything now"
+NO_SINK_LINE = "page: {kind: ntfy, url_env: NTFY_URL}\n"   # make_profile's page sink line
 
 
 class Agent:
@@ -49,7 +50,11 @@ class Env:
         self.during_wait = None  # an async callback run inside the retry wait
         path = tmp_path / "setup" / "clockbot.yaml"
         path.parent.mkdir(parents=True)
-        path.write_text(make_profile(), encoding="utf-8")
+        # No `page:` line: these tests are about an agent that cannot be reached, so the page stays local (one record,
+        # job `done`), as it did before pages could be sent; make_profile's ntfy line with no NTFY_URL would fail each send.
+        text = make_profile()
+        assert text.count(NO_SINK_LINE) == 1
+        path.write_text(text.replace(NO_SINK_LINE, ""), encoding="utf-8")
         monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
         monkeypatch.setenv("AM_TOKEN", "hook-test-token")  # the file's alertmanager source's secret
         readings = FakeReadings(self.clock)

@@ -18,7 +18,7 @@ from clockbot.opsapi import app as opsapp
 from clockbot.opsapi import config, preconditions
 from clockbot.opsapi import registry as reg
 from tests.opsapi.test_profile_ops import (AGENT, TOKEN, Rig, alert, approval_used, build, healthy, settle,
-                                            start_held_job, web_failing)
+                                            make_profile, start_held_job, web_failing)
 
 HARNESS = {"X-Harness-Key": "harness-test-key"}
 
@@ -153,7 +153,12 @@ async def test_second_change_while_one_runs_is_refused(env):
     await settle(env, job_id)
 
 
-async def test_page_is_allowed_in_lockdown(env):
+async def test_page_is_allowed_in_lockdown(tmp_path, monkeypatch):
+    # A file with no `page:` line: the page is local only, so "sent" means lockdown let it through (with make_profile's
+    # ntfy line and no NTFY_URL the answer would be send_failed, the sink's business, not lockdown's).
+    text = make_profile()
+    assert text.count("page: {kind: ntfy, url_env: NTFY_URL}\n") == 1
+    env = build(tmp_path, monkeypatch, text=text.replace("page: {kind: ntfy, url_env: NTFY_URL}\n", ""))
     await env.client.post("/v1/lockdown", json={"by": "test"})
     r = await env.client.post("/v1/page", json={"incident_id": "inc-test-1", "kind": "your_turn", "title": "t",
                                                 "lines": ["a"], "idempotency_key": "page-key-001"}, headers=AGENT)

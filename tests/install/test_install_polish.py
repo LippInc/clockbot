@@ -39,7 +39,8 @@ def image_services(doc) -> dict:
 # ---- F6 -----------------------------------------------------------------------------------------------------------
 def test_f6_every_python_service_takes_its_tag_from_one_variable():
     on_image = image_services(yaml.safe_load(compose_text()))
-    assert set(on_image) == {"proxyconf", "opsapi", "agent", "dashboard", "oncall", "egress"}, sorted(on_image)
+    assert set(on_image) == {"proxyconf", "opsapi", "agent", "dashboard", "oncall", "egress",
+                             "opsegressconf", "opsegress"}, sorted(on_image)
     assert {s["image"] for s in on_image.values()} == {TAGGED}, {n: s["image"] for n, s in on_image.items()}
 
 

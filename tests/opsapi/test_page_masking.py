@@ -77,8 +77,8 @@ async def test_the_sending_record_is_masked_before_the_send_ends(tmp_path, monke
         assert value not in raw, what
 
 
-async def test_an_alert_name_that_holds_a_key_is_masked_in_the_untaken_page(tmp_path):
-    env = Env(tmp_path)
+async def test_an_alert_name_that_holds_a_key_is_masked_in_the_untaken_page(tmp_path, monkeypatch):
+    env = Env(tmp_path, monkeypatch)
     env.agent.default = "connect"
     await env.webhook(alert(f"Down-{PLANT}", "a1b2c3d4e5f6a7b8"), alert(f"Down-{AGENT_KEY}-now", "b1b2c3d4e5f6a7b8"))
     pages = env.pages()
