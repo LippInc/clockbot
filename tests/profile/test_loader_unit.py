@@ -93,7 +93,7 @@ def test_exports_match_the_contract():
     seven = ("up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at")
     eight = seven + ("clockbot_restarts_1h",)  # L1: the ops API's own job record
     nine = eight + ("rollout_at",)  # round 13: the platform's newest-rollout time, read by the track's hold-off
-    ten = nine + ("tls_days",)  # tls-days: whole days until the health URL's certificate expires, from the probe's own handshake
+    ten = nine + ("tls_days",)  # tls-days: days (fractional) until the health URL's certificate expires, from the probe's own handshake
     assert pkg.SERVICE_READINGS == ten
     assert BUILTIN_READINGS == ten + ("disk.<path>.used_ratio",)
     assert callable(pkg.check_request)

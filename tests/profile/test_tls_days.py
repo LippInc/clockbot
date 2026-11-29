@@ -109,3 +109,39 @@ def test_a_near_miss_of_tls_days_is_refused_and_the_refusal_lists_the_real_one(t
     text = plus('  m: {verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{reading: web.tls_dayz, op: ">=", value: 1}]}')
     r = named(refused(tmp_path, text), "actions.m.when.0.reading", "not a reading", "tls_dayz", "tls_days")
     assert "<service>.<built-in>" in r.message
+
+
+def test_an_http_service_that_never_names_tls_days_still_loads(tmp_path):
+    text = GOOD.replace("https://web:8000", "http://web:8000") + 'impact:\n  - {reading: web.up, op: "==", value: 1}\n'
+    p = load(write(tmp_path, text))
+    assert p.services["web"].health == "http://web:8000/healthz" and p.impact[0].reading == "web.up"
+
+
+def test_tls_days_on_an_external_service_with_an_http_health_url_is_refused(tmp_path):
+    text = """\
+version: 1
+app: {name: notes}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "https://web:8000/healthz", stateless: true}
+  pay: {platform: {kind: external}, health: "http://pay.example.com/h"}
+actions:
+  m: {verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{reading: pay.tls_days, op: "<", value: 14}]}
+"""
+    r = named(refused(tmp_path, text), "actions.m.when.0.reading", "pay", "http://", "pay.tls_days", "needs an https health URL")
+    assert "pay's health URL is http://, so pay.tls_days can never be checked" in r.message
+
+
+def test_a_service_token_tls_days_line_over_an_https_and_an_http_target_names_only_the_http_one(tmp_path):
+    text = """\
+version: 1
+app: {name: notes}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "https://web:8000/healthz", stateless: true}
+  api: {platform: {kind: docker, project: notes, service: api}, health: "http://api:9000/healthz", stateless: true}
+actions:
+  r: {verb: restart, targets: [web, api], mode: watch, when: [{reading: "{service}.tls_days", op: "<", value: 14}]}
+"""
+    reasons = refused(tmp_path, text)
+    r = named(reasons, "actions.r.when.0.reading", "api's health URL is http://", "api.tls_days", "needs an https health URL")
+    assert r.message.startswith("r: ")
+    assert not [x for x in reasons if "web.tls_days" in x.message or "web's health URL" in x.message], reasons
