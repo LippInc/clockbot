@@ -10,7 +10,7 @@ from clockbot.agent import prompt
 from clockbot.agent.audit import AuditLog
 from clockbot.agent.collector import OK, TRUSTED, UNTRUSTED, Bundle
 
-from .tb_rig import P_YAML, SANDBOX_YAML, golden, make_view, view_dict
+from .tb_rig import P_YAML, SANDBOX_YAML, make_view, view_dict
 
 
 def bundle():
@@ -157,13 +157,10 @@ def test_every_tool_is_strict_with_every_object_closed_and_every_field_required(
         assert [t["name"] for t in tools] == sorted(t["name"] for t in tools)  # stable for the cache
 
 
-def test_the_legacy_closed_list_stays_the_one_the_old_agent_had_until_a2():
-    """incident.py on the part-7 base builds its planted-ask pattern from brain.ACTIONS at import and parses its
-    rules table's keys with parse_action: both must give exactly what the frozen record holds until lane A2."""
-    from clockbot.agent.rules import op_key
-    assert set(br.ACTIONS) == set(golden("ACTIONS")) and len(br.ACTIONS) == len(golden("ACTIONS"))
-    assert all(op_key(*br.parse_action(a)) == a for a in br.ACTIONS)
-    assert br.parse_action("restart_victoriametrics") == ("restart_victoriametrics", {})
+def test_no_legacy_closed_list_is_left_in_the_brain():
+    """A1's incident flow reads the keys from the view: the brain keeps no closed list of its own."""
+    assert not hasattr(br, "ACTIONS") and not hasattr(br, "parse_action")
+    assert "opsapi" not in open(br.__file__, encoding="utf-8").read()
 
 
 def test_the_validator_refuses_what_the_schema_does_not_allow():

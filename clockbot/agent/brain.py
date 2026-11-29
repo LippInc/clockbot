@@ -74,33 +74,6 @@ def lowest(*labels: str) -> str:
     return min(labels, key=lambda lb: RANK.get(lb, 1))
 
 
-# ---- LEGACY, until lane A2 ------------------------------------------------------------------------------------
-# The legacy incident flow (incident.py on the part-7 base) builds its planted-ask pattern from `brain.ACTIONS`
-# at import and parses its rules table's keys with `parse_action`. Both stay readable until A2 reads the keys
-# from the app view; nothing in this module uses them. ACTIONS is the legacy ops API's own closed list, read from
-# its config (part 2's legacy lane deletes that), never written here.
-def parse_action(key: str) -> tuple[str, dict]:
-    """A legacy key into (op, params): `op`, `op:<service>` or `op:<name>=<value>`."""
-    op, _, rest = str(key).partition(":")
-    if "=" in rest:
-        name, _, value = rest.partition("=")
-        return op, {"name": name, "value": value}
-    return op, ({"service": rest} if rest else {})
-
-
-def _legacy_closed_list() -> tuple[str, ...]:
-    from ..opsapi import config as legacy
-    no_params, *per_service, switch = legacy.MUTATING_OPS    # the legacy list's own shape: see its OP_PARAMS
-    return tuple([no_params] + [f"{op}:{s}" for op in per_service for s in legacy.SHOP_SERVICES]
-                 + [f"{switch}:{n}={v}" for n, v in sorted(legacy.FLAG_CHANGES)])
-
-
-def __getattr__(name: str) -> Any:
-    if name == "ACTIONS":
-        return _legacy_closed_list()
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
 REPAIR_NOTE = ("Your last turn did not end in a usable way ({why}). Record any findings with record_hypothesis, then "
                "end the turn with exactly one propose call.")
 
