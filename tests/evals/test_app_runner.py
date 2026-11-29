@@ -2115,3 +2115,11 @@ def test_low2_the_exception_needs_an_entry_with_a_non_empty_check(still, allowed
     assert V.fault_showing_allowed(e) is allowed
     v = V.judge(e, [op("restart_vm")], [], True, DECLARED, fault_gone=False, recovered_t=None, healthy_t=None)
     assert v["pass"] is allowed  # the fault still shows: a pass only under a real exception
+
+
+# ---- LOW-3: the usage text says nohup, not only the docstring ------------------------------------------------------
+def test_low3_help_says_run_it_under_nohup(capsys):
+    with pytest.raises(SystemExit):
+        RG.parse(["--help"])
+    out = " ".join(capsys.readouterr().out.split())
+    assert "under nohup" in out and "exit 6" in out and "--dry-run first" in out
