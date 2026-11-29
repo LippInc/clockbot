@@ -37,7 +37,7 @@ from tests.test_compose_isolation import AGENT_MUST_NOT_HOLD, _env_names, _env_v
 
 REPO = Path(__file__).resolve().parents[2]
 COMPOSE = REPO / "deploy" / "docker" / "compose.yml"
-IMAGE = "clockbot-install:local"
+IMAGE = "clockbot-install:${CLOCKBOT_IMAGE_TAG:-local}"   # F6: a second install on one host sets its own tag
 
 SERVICES = {"proxyconf", "sockproxy", "opsapi", "agent", "dashboard", "oncall", "egress"}
 APP = "app"

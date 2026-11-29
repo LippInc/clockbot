@@ -63,7 +63,7 @@ docker compose -f deploy/docker/compose.yml ps     # opsapi, agent, dashboard he
 
 The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes the port; it never binds beyond
 localhost). `docker compose -f deploy/docker/compose.yml run --rm oncall --help` is the command line. Runs and traces
-land in `deploy/docker/runs`.
+land in `deploy/docker/runs`. A second install on the same host sets its own `CLOCKBOT_IMAGE_TAG` in its `.env` (and runs under its own `-p <name>`), so its `--build` does not re-tag the first install's image.
 
 If `proxyconf` fails, the file did not render a proxy rule and nothing else starts:
 `docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
