@@ -456,7 +456,7 @@ def auto_failures(text: str) -> list:
     bad = []
     for ln in text.splitlines():
         if AUTO_RE.search(ln.split("   # ", 1)[0]):
-            if not (ln.startswith("#") and 'verb: "compress_logs"' in ln) or "restart" in ln.split("   # ", 1)[0]:
+            if not (ln.startswith("#") and 'verb: "compress_logs"' in ln) or 'verb: "restart"' in ln.split("   # ", 1)[0]:
                 bad.append(ln)
     return bad
 
@@ -468,6 +468,17 @@ def test_known_bad_the_auto_check_fails_a_planted_restart_auto_and_a_live_compre
     assert auto_failures(restart) == [restart] and auto_failures(live) == [live]
     assert auto_failures("#" + restart) == ["#" + restart]                      # even commented, a restart is never auto
     assert auto_failures(ok) == [] and auto_failures("") == []
+
+
+def test_the_auto_check_matches_the_restart_verb_not_the_word_in_a_folder_or_an_id():
+    base = ('#  "{id}": {{verb: "compress_logs", targets: ["{t}"], folder: "{f}", ratio: 0.85, mode: "auto", '
+            'budget: "2/h"}}')
+    for ident, target, folder in (("compress_web", "web", "/var/log/restartd"),
+                                  ("compress_restarter", "restarter", "/var/log/x"),
+                                  ("compress_web", "web", "/var/log/web")):
+        assert auto_failures(base.format(id=ident, t=target, f=folder)) == [], (ident, target, folder)
+    # the verb is still what counts: a commented restart line stays a failure, whatever its folder or target says
+    assert auto_failures('#  "restart_web": {verb: "restart", targets: ["web"], mode: "auto", budget: "2/h"}')
 
 
 def all_drafts(tmp_path):
