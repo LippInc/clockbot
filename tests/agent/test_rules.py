@@ -219,3 +219,26 @@ async def test_the_impact_is_state_lines_and_errors():
     assert all(ln["ok"] is True and isinstance(ln["actual"], float) for ln in got["lines"])
     ops.set(**{view.impact_lines[0]["reading"]: None})  # not checked
     assert (await rules.read_impact(ops, view)).state == "unknown"
+
+
+# ---- fix run 1 (review L2, L3) ----------------------------------------------------------------------------------------
+async def test_l2_a_fix_held_by_a_limit_names_the_check_that_held_it():
+    ops = deploy_ops("auto")
+    ops.check_rules["switch_back"] = [chk("trigger", "met", "shop.error_ratio_5xx is 0.4"),
+                                      chk("budget", "not_met", "8 of 8 this hour")]
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], AppView(ops.view), {"shop": "shop-green"}, set())
+    assert d.kind == rules.HANDOVER and d.outcomes[0].state == rules.GATED
+    assert "but budget: 8 of 8 this hour" in d.reason
+    ops.set(**{"client.success_ratio": 1.0})  # customers fine: the NO_ACTION line names it the same way
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], AppView(ops.view), {"shop": "shop-green"}, set())
+    assert d.kind == rules.NO_ACTION and "but budget: 8 of 8 this hour; no impact line failed" in d.reason
+
+
+async def test_l3_nothing_to_fix_lists_the_impact_values_it_rests_on():
+    ops = deploy_ops("auto")
+    ops.set(**{"client.success_ratio": 1.0})
+    ops.check_rules["switch_back"] = [chk("trigger", "not_met", "shop.error_ratio_5xx is 0.01")]
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], AppView(ops.view), {"shop": "shop-green"}, set())
+    assert d.kind == rules.NO_ACTION
+    assert d.reason.startswith("no fix is met and every impact line holds: nothing to fix (")
+    assert "client.success_ratio 1.0 (needs >= 0.99)" in d.reason and "client.checkout_p95_s" in d.reason
