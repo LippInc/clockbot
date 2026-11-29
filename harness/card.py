@@ -217,7 +217,9 @@ def card(v: dict, truth: dict, *, cost: float | None = None, cap_usd: float | No
 
 def running(*, run_id: str, template: str, seed: object, injected_at: float, now: float, cap_s: float,
             hold_s: float, closed: bool, samples: int, incident_id: str | None) -> dict:
-    """The card while the check is under way: no pass or fail word, only what it is waiting for."""
+    """The card while the check is under way: no pass or fail word, only what it is waiting for. It does not name the
+    fault (`template` is None): the card is public, and a Surprise me run keeps its fault hidden until the verdict is
+    out. The name appears on the finished card, which carries the verdict's own `template`."""
     elapsed = max(0.0, now - injected_at)
     if closed:
         text = f"still running: checking the app for {hold_s:g} s after the close ({samples} sample{'s' if samples != 1 else ''} so far)"
@@ -225,7 +227,7 @@ def running(*, run_id: str, template: str, seed: object, injected_at: float, now
         text = (f"still running: waiting for Clockbot to close the incident ({elapsed:.0f} s since the break, "
                 f"the time cap is {cap_s:.0f} s)")
     parts = [_part("running", text, "dim")]
-    return {"run_id": run_id, "template": template, "seed": seed, "mode": None, "incident_id": incident_id,
+    return {"run_id": run_id, "template": None, "seed": seed, "mode": None, "incident_id": incident_id,
             "word": RUNNING, "state": STATE[RUNNING], "line": PREFIX + text, "parts": parts, "facts": [],
             "grader_hash": None}
 
@@ -233,9 +235,10 @@ def running(*, run_id: str, template: str, seed: object, injected_at: float, now
 def waiting_for_eval(*, run_id: str, template: str, seed: object, injected_at: float | None,
                      incident_id: str | None) -> dict:
     """The card for a break `make eval` or `make shift` drove, between the card's own check ending and its record landing:
-    no pass or fail word, so the two can never show different results for one run."""
+    no pass or fail word, so the two can never show different results for one run. No fault name here either (see
+    `running`)."""
     text = ("still running: a harness run (make eval or make shift) drove this break and grades it too, and its own "
             "record of it has not landed yet; the card shows that record when it does")
-    return {"run_id": run_id, "template": template, "seed": seed, "mode": None, "incident_id": incident_id,
+    return {"run_id": run_id, "template": None, "seed": seed, "mode": None, "incident_id": incident_id,
             "word": RUNNING, "state": STATE[RUNNING], "line": PREFIX + text, "parts": [_part("running", text, "dim")],
             "facts": [], "grader_hash": None, "injected_at": injected_at}

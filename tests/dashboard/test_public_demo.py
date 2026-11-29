@@ -65,7 +65,7 @@ async def test_public_demo_reads_still_work(monkeypatch):
 
 
 def _run_dashboard_dom(config_payload: dict | None, wait_config: bool = False, world: dict | None = None,
-                       script: list | None = None) -> dict:
+                       script: list | None = None, session: dict | None = None) -> dict:
     """Execute static/index.html + static/app.js in Node vm and inspect rendered DOM state.
 
     `world` serves realistic payloads (ops /api/status, /api/incidents list + per-id details, chaos
@@ -380,6 +380,13 @@ const windowObj = {
     return jsonResp({});
   },
 };
+let sessionData = null;  // seeded from mode.session on first use (mode arrives on stdin after this script starts)
+const sess = () => (sessionData = sessionData || new Map(Object.entries((mode && mode.session) || {})));
+windowObj.sessionStorage = {
+  getItem(k) { return sess().has(k) ? sess().get(k) : null; },
+  setItem(k, v) { sess().set(k, String(v)); },
+  removeItem(k) { sess().delete(k); },
+};
 Object.assign(windowObj, { window: windowObj, Date, Math, JSON, Number, String, Array, Object, Set, Map, RegExp, Error, Promise, encodeURIComponent, isFinite });
 
 const js = fs.readFileSync(path.join(staticDir, "app.js"), "utf8");
@@ -452,6 +459,12 @@ function snapshot() {
     youText: legs[0] ? legs[0].textContent : null,
     botText: legs[1] ? legs[1].textContent : null,
     grdText: legs[2] ? legs[2].textContent : null,
+    legendText: txt(".grd-legend"),
+    custHead: txt(".cust-t"),
+    againHidden: elHidden("#relay-again"),
+    pickOwn: (() => { const p = brk && brk.parentNode; return p ? { tag: p.tagName.toLowerCase(), cls: p.className, open: !!p.open,
+      summary: (p.querySelector("summary") || {}).textContent || null } : null; })(),
+    sessionSurprise: sess().has("clockbot.surprise") ? sess().get("clockbot.surprise") : null,
   };
 }
 
@@ -504,7 +517,7 @@ process.stdin.on("data", (d) => { stdinBuf += d; });
 process.stdin.on("end", () => { mode = JSON.parse(stdinBuf); modeResolve(); main(); });
 """
     payload = json.dumps({"configPayload": config_payload, "waitConfig": wait_config,
-                          "world": world, "script": script})
+                          "world": world, "script": script, "session": session})
     r = subprocess.run(
         [node, "-e", harness_js, str(STATIC)],
         input=payload, capture_output=True, text=True, timeout=30,

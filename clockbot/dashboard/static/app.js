@@ -1695,7 +1695,7 @@
         S.lastBreak = { run_id: body.run_id, injected_at: body.injected_at, template: "", surprise: true };
         S.chaosRun = body.run_id;
         try { sessionStorage.setItem("clockbot.surprise", JSON.stringify({ ...S.surprise })); } catch (e) {}
-        msg.textContent = `A hidden fault went in at ${utc(body.injected_at, true)} (${body.run_id}). Even this page was not told which one. The clock starts when the alarm fires.`;
+        msg.textContent = `A hidden fault went in at ${utc(body.injected_at, true)} (${body.run_id}). The clock starts when the alarm fires.`;
         msg.className = "break-msg ok-text";
         announce("A hidden fault was picked for you and injected.");
         if (S.cardUrl) pollCardSoon(1200);
@@ -1757,9 +1757,22 @@
     const t = s ? String(s.title || name) : String(name || "a fault");
     return t.indexOf(":") > 0 ? t.slice(0, t.indexOf(":")) : t;
   }
+  function ownNamedPress(c) {
+    // only the tab whose visitor picked the fault by name may print it while the run is going
+    return !!(c && S.lastBreak && !S.lastBreak.surprise && String(S.lastBreak.run_id) === String(c.run_id));
+  }
   function hiddenName(c) {
-    // while the gate keeps a surprise run's fault hidden, the page does not print the card's name for it
-    return !!(S.surprise && S.surprise.run_id && !S.revealed && c && String(c.run_id) === S.surprise.run_id);
+    // the fault's name is not printed while its run is going, unless this tab picked it by name; a Surprise me run's
+    // name stays hidden until the gate reveals it. The grader's running card carries no name either (harness/card.py).
+    if (!c) return false;
+    if (S.surprise && S.surprise.run_id && !S.revealed && String(c.run_id) === S.surprise.run_id) return true;
+    return c.state === "running" && !ownNamedPress(c);
+  }
+  function cardName(c) {
+    if (!c) return "a fault";
+    if (hiddenName(c)) return S.surprise && String(c.run_id) === S.surprise.run_id ? "a hidden fault" : "a fault (named when the check ends)";
+    if (c.state === "running") return faultTitle(S.lastBreak.template);  // own named press
+    return faultTitle(c.template);
   }
   function cardLine(c) {
     const parts = Array.isArray(c.parts) ? c.parts : [];
@@ -1787,8 +1800,8 @@
     const ready = !S.cardErr && body && body.ready && typeof body.ready === "object" ? body.ready : null;
     const state = c ? String(c.state || "unknown") : "idle";
     // Rebuild only when what is shown changes, so a focused button survives the 3 s poll; a running line updates in place.
-    const key = JSON.stringify([S.cardErr, c && [c.run_id, c.state, c.source, c.incident_id, c.state === "running" ? "" : c.line, hiddenName(c)],
-                                cards.slice(1, 3).map((x) => [x.run_id, x.state, hiddenName(x)]), ready, body && body.grader_hash,
+    const key = JSON.stringify([S.cardErr, c && [c.run_id, c.state, c.source, c.incident_id, c.state === "running" ? "" : c.line, cardName(c)],
+                                cards.slice(1, 3).map((x) => [x.run_id, x.state, cardName(x)]), ready, body && body.grader_hash,
                                 (S.scenarios || []).length]);  // titles arrive with the injector's scenario list
     panel.className = `panel card st-${state.replace(/[^a-z_]/g, "")}${S.cardErr ? " stale" : ""}`;
     if (key === cardKey) {
@@ -1809,7 +1822,7 @@
     } else {
       kids.push(h("p", { class: "vc-top" },
         h("span", { class: "vc-word", text: String(c.word || "UNKNOWN") }),
-        h("span", { class: "vc-what" }, h("b", { text: hiddenName(c) ? "a hidden fault" : faultTitle(c.template) }), cardWhen(c) ? ` · ${cardWhen(c)}` : ""),
+        h("span", { class: "vc-what" }, h("b", { text: cardName(c) }), cardWhen(c) ? ` · ${cardWhen(c)}` : ""),
         (c.source === "make eval" || c.source === "make shift") ? h("span", { class: "tag", title: `${c.source} graded this run too: its own record is shown`, text: `${c.source}'s verdict` }) : null));
       kids.push(cardLine(c));
       const acts = [];
@@ -1827,7 +1840,7 @@
     put($("vc-past"), cards.slice(1, 3).map((x) => h("li", null,
       h("button", { type: "button", class: "vc-row", onclick: () => openVerdict(x), title: clip(x.line, 400) },
         h("span", { class: `badge ${CARD_TONE[x.state] || "b-warn"}`, text: String(x.word || "UNKNOWN") }),
-        h("span", { class: "vc-row-t", text: hiddenName(x) ? "a hidden fault" : faultTitle(x.template) }),
+        h("span", { class: "vc-row-t", text: cardName(x) }),
         h("span", { class: "vc-row-w", text: typeof x.injected_at === "number" ? utc(x.injected_at) : "" })))));
     const hash = body && typeof body.grader_hash === "string" ? body.grader_hash : "?";
     $("vc-foot").textContent = `The word and the checks are written by the grader (harness/verdict.py, ${hash}) from its own reads, not by Clockbot. Italic parts (cost, spend cap) are Clockbot's own report, shown as it wrote it, and never change the word · ${S.cardUrl}`;
@@ -1840,7 +1853,7 @@
   async function openVerdict(c) {
     const dlg = $("vc-dialog");
     const box = $("vcd-body");
-    $("vcd-title").textContent = `Independent check: ${c.word || "UNKNOWN"} · ${faultTitle(c.template)}`;
+    $("vcd-title").textContent = `Independent check: ${c.word || "UNKNOWN"} · ${cardName(c)}`;
     put(box, cardLine(c), h("p", { class: "none", text: "Reading the full verdict from the grader..." }));
     if (!dlg.open) { if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", ""); }
     const rid = encodeURIComponent(String(c.run_id || ""));
