@@ -25,6 +25,9 @@ chmod 644 deploy/docker/clockbot.yaml                       # the containers run
 `check` also warns (the exit code stays 0) when an app-wide impact line waits a shorter `for_s` than the longest
 `start_s` in the file: when Clockbot restarts that service, customers could be paged during a normal boot.
 
+An impact line can hold on a certificate too: `{reading: web.tls_days, op: ">=", value: 14}` pages once the health URL's
+TLS certificate has under two weeks left.
+
 Only `docker` and `external` services work in this install (the ops API runs in a container: no `systemd` or `process`
 host services). `vercel` works with `VERCEL_TOKEN` (and `VERCEL_TEAM_ID` for a team), and `render` with `RENDER_API_KEY` (made in the Render dashboard, Account Settings > API Keys), in `deploy/docker/ops.env`
 (step 2). `k8s` needs `CLOCKBOT_K8S_API` and a token file mounted into the ops API (`CLOCKBOT_K8S_TOKEN_FILE`), which
