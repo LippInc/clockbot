@@ -530,45 +530,34 @@ def test_a_kind_with_no_driver_fails_the_build_naming_the_kind(tmp_path):
     assert "no driver for platform kind `k8s`" in str(ei.value) and "none" in str(ei.value)
 
 
-def test_alert_service_comes_from_the_sources_service_label_and_only_for_declared_ids(tmp_path):
-    w = world(tmp_path)
-    svc = lambda labels: w.registry.alert_service({"labels": labels})
-    assert svc({"app_part": "api"}) == "api" and svc({"app_part": "db"}) == "db"
-    assert svc({"service": "api"}) is None, "the file's label is app_part, not service"
-    assert svc({"app_part": "ghost"}) is None and svc({"app_part": "api; drop"}) is None
-    assert svc({}) is None, "two services and no label: no service, page only"
-    one = (tmp_path / "one.yaml")
-    one.write_text("version: 1\napp: {name: a}\nservices:\n  only: {platform: {kind: docker, project: p, service: s}}\n"
-                   "actions:\n  r: {verb: restart, targets: [only], mode: watch}\n", encoding="utf-8")
-    from clockbot.profile import load as ld
-    p = ld(one)
-    assert reg.alert_service(p, {"labels": {}}) == "only", "an app with one service defaults to it"
-    assert reg.alert_service(p, {"labels": {"service": "ghost"}}) is None, "a named but undeclared service stays none"
+def _am_alert(fp: str, name: str, service: str, status: str = "firing", t: float = 1_800_000_000.0):
+    """One record as the file's alertmanager source `am` (service_label app_part) gives it to the alert book."""
+    from clockbot.alerts.record import Alert, make_id
+    return Alert(id=make_id("am", fp, t), source="am", name=name, status=status, severity="page", fingerprint=fp,
+                 service=service, starts_at=t, ends_at=None, labels={"alertname": name, "app_part": service},
+                 annotations={})
 
 
 async def test_the_gate_needs_an_alert_on_the_service_whose_runbook_lists_the_action(tmp_path):
-    from clockbot.opsapi.oplog import AlertBook
+    # Part 2's legacy lane: on the alert book the app keeps (clockbot.alerts), the only one now.
+    from clockbot.alerts.book import AlertBook
     w = world(tmp_path)
-    book = AlertBook(w.clock)
+    book = AlertBook()
     entry = w.registry.get("restart_api")
 
     def gate(book):
         return w.registry.gate(entry, {}, book)
     assert gate(book).state == NOT_MET
-    book.ingest({"alerts": [{"status": "firing", "fingerprint": "f1", "labels": {"alertname": "Slow",
-                                                                                  "app_part": "api"}}]})
+    book.ingest([_am_alert("f1", "Slow", "api")], w.clock())
     assert gate(book).state == MET
-    book2 = AlertBook(w.clock)  # the same alert, naming db: its runbook lists restart_api, but not for db
-    book2.ingest({"alerts": [{"status": "firing", "fingerprint": "f2", "labels": {"alertname": "Slow",
-                                                                                   "app_part": "db"}}]})
+    book2 = AlertBook()  # the same alert, naming db: its runbook lists restart_api, but not for db
+    book2.ingest([_am_alert("f2", "Slow", "db")], w.clock())
     assert gate(book2).state == MET  # G1: an alert's own runbook covers its dependants, and api depends on db
-    book3 = AlertBook(w.clock)  # a different alert on api: no runbook of its own, so the service's actions
-    book3.ingest({"alerts": [{"status": "firing", "fingerprint": "f3", "labels": {"alertname": "Other",
-                                                                                   "app_part": "api"}}]})
+    book3 = AlertBook()  # a different alert on api: no runbook of its own, so the service's actions
+    book3.ingest([_am_alert("f3", "Other", "api")], w.clock())
     assert gate(book3).state == MET
     assert w.registry.gate(w.registry.get("squeeze"), {}, book3).state == NOT_MET  # squeeze targets db
-    book3.ingest({"alerts": [{"status": "resolved", "fingerprint": "f3", "labels": {"alertname": "Other",
-                                                                                     "app_part": "api"}}]})
+    book3.ingest([_am_alert("f3", "Other", "api", status="resolved")], w.clock())
     assert gate(book3).state == MET, "recently resolved still counts"
     w.clock.t += config.ALERT_RECENT_S + 1
     assert gate(book3).state == NOT_MET, "resolved long ago does not"
@@ -724,17 +713,6 @@ async def test_the_alert_log_names_the_service_the_file_maps_it_to(tmp_path, mon
     await fire(r, name="Other", part="ghost")
     rows = [e for e in (await r.client.get("/v1/oplog")).json()["entries"] if e["kind"] == "alert"]
     assert [(e["alertname"], e["service"]) for e in rows] == [("Slow", "api"), ("Other", None)]
-
-
-async def test_reload_with_no_file_loaded_is_refused_in_legacy_mode(tmp_path, monkeypatch):
-    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    s = config.Settings(data_dir=tmp_path / "run", log_root=tmp_path / "logs", agent_key="agent-test-key",
-                        approval_token="approve-test-token", harness_key="h", webhook_token="hook-test-token")
-    app = opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))))
-    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://ops")
-    r = await c.post("/v1/reload", headers=TOKEN)
-    assert r.status_code == 409 and r.json()["reason"] == "no_profile"
-    assert "profile" not in (await c.get("/v1/state")).json()
 
 
 def test_a_missing_setup_file_stops_the_start_naming_the_file_and_not_its_folder(tmp_path, monkeypatch):

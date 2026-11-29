@@ -58,7 +58,7 @@ VERBS: dict[str, Verb] = {
         "set_switch", None,
         one_of=(("http", "argv"),),
         allowed=("http", "argv", "when", "undo", "reversible", "irreversible", "timeout_s", "params", "params_one_of",
-                 "already", "confirm", "alias", "degrades"),
+                 "already", "confirm", "degrades"),
         ceiling=CEILING_ACTION_WORDS, needs_when=True,
     ),
     "compress_logs": Verb(

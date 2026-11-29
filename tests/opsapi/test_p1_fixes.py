@@ -7,8 +7,6 @@ import asyncio
 import pytest
 
 from clockbot.opsapi import config
-from tests.opsapi.test_opsapi import env, fire, log_kinds, op_body  # noqa: F401  (env is a fixture)
-from tests.opsapi.test_opsapi import AGENT as L_AGENT, TOKEN as L_TOKEN
 from tests.opsapi.test_profile_ops import (AGENT, TOKEN, AwDict, AwList, Step, alert, approved, build, entries,
                                             healthy, make_profile, run, settle, states, web_failing)
 from clockbot.opsapi.jobs import StepFailed
@@ -108,36 +106,6 @@ async def test_lockdown_voids_unused_approvals_too_and_an_used_one_is_left_alone
     assert voided == [unused]
     await rig.client.post("/v1/unlock", json={"by": "t"}, headers=TOKEN)
     assert (await run(rig, "restart_any", {"service": "web"}, approval_id=unused)).json()["reason"] == "approval_invalid"
-
-
-async def test_legacy_mode_an_approval_expires_and_the_kill_voids_it(env):  # noqa: F811
-    app, client, world, clock, s = env
-    await fire(client, "ShopMemoryHigh")
-
-    async def ask_and_approve():
-        r = await client.post("/v1/approvals", json={"incident_id": "inc-test-1", "op": "restart_service",
-                              "params": {"service": "shop-blue"}, "question": "q", "pick": "p"}, headers=L_AGENT)
-        aid = r.json()["id"]
-        await client.post(f"/v1/approvals/{aid}/decide", json={"decision": "approve"}, headers=L_TOKEN)
-        return aid
-
-    async def use(aid, key):
-        return await client.post("/v1/ops/restart_service", json=op_body({"service": "shop-blue"}, key=key,
-                                 approval_id=aid), headers=L_AGENT)
-
-    world.metric("memory_ratio", "blue", 0.1)               # evidence refuses; the approval stays unused
-    aid = await ask_and_approve()
-    assert (await use(aid, "idem-key-lg01")).json()["reason"] == "precondition_not_met"
-    clock.t += config.APPROVAL_USE_S + 1
-    world.metric("memory_ratio", "blue", 0.9)
-    late = await use(aid, "idem-key-lg02")
-    assert late.status_code == 409 and late.json()["detail"] == "approval expired" and world.restarts == []
-    aid2 = await ask_and_approve()
-    await client.post("/v1/kill", json={"by": "t"})
-    await client.post("/v1/unlock", json={"by": "t"}, headers=L_TOKEN)
-    after = await use(aid2, "idem-key-lg03")
-    assert after.status_code == 409 and world.restarts == []
-    assert (await client.get(f"/v1/approvals/{aid2}")).json()["status"] != "approved"
 
 
 # ---- item 2 (M1): a request queued behind a reload is judged by the file in force when it holds the lock -----

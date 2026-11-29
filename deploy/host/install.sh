@@ -9,7 +9,7 @@
 #                      without install.sh's marker (it never adopts a folder that is not its own); none of the four
 #                      user names is taken by something else; none of the four ports is in use by something else
 #   1  packages        python3 (3.12 or newer) with venv, sudo (visudo), nftables: installed with apt when missing
-#   2  /opt/clockbot   a copy of clockbot/ and runbooks/ (app/), a venv with requirements.txt (venv/), scripts (bin/)
+#   2  /opt/clockbot   a copy of clockbot/ (app/), a venv with requirements.txt (venv/), scripts (bin/)
 #   3  the setup file  loaded with the real loader; a file that does not load stops the install here
 #   4  sudoers         rendered by `python -m clockbot.drivers.sudoers`, shape-checked, `visudo -cf` checked, all on a file
 #                      sudo ignores; a failure stops the install before any user, key or unit is made
@@ -109,7 +109,7 @@ tree_hash() {   # tree_hash DIR: a hash of the names and contents of the files u
     (cd "$1" && find . -type f -not -name '*.pyc' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 }
 mkdir -p "$stage/app"
-(cd "$REPO" && tar --exclude='__pycache__' --exclude='*.pyc' -cf - clockbot runbooks requirements.txt) | tar --no-same-owner -xf - -C "$stage/app"
+(cd "$REPO" && tar --exclude='__pycache__' --exclude='*.pyc' -cf - clockbot requirements.txt) | tar --no-same-owner -xf - -C "$stage/app"
 mkdir -p "$stage/app/deploy/host"
 cp "$HERE/README.md" "$stage/app/deploy/host/README.md" 2>/dev/null || true
 install -d -m 0755 -o root -g root "$OPT" "$OPT/bin"

@@ -1,9 +1,9 @@
-"""The agent's read side (`agentview.py`, lane R) on the REAL `create_app` (p2-core), in profile mode.
+"""The agent's read side (`agentview.py`, lane R) on the REAL `create_app` (p2-core).
 
 Lane R tested its router on a fake app (`test_agentview.py`); this is the seam test the merge train owes it: the two on
-one branch. The ops API includes `build_router(agent_key)` in profile mode only, before its own legacy routes, so R's
-routes answer every path both define (`/v1/services`, `/v1/logs/{service}`, `/v1/probe/{service}`), and it keys
-`app.state.drivers` by service id, which is how R reads it.
+one branch. The ops API includes `build_router(agent_key)`, whose routes are the only ones for `/v1/services`,
+`/v1/logs/{service}`, `/v1/probe/{service}` and `/v1/summary` (part 2's legacy lane removed the built-in table's
+versions), and it keys `app.state.drivers` by service id, which is how R reads it.
 
 Two files: `sandbox/clockbot.yaml` and app P's `tests/agent/fixtures/app_p/clockbot.yaml`. Known-bad, shown red when
 written (train 3): the old `try: from .agentview import router ... except ImportError: ... = None` put back (then
@@ -36,35 +36,27 @@ class Rig:
         return await self.client.get(route, headers=AGENT if key else {})
 
 
-def build(tmp_path: Path, monkeypatch, profile: str | None, file: Path | None = None) -> Rig:
-    """The real `create_app`. `profile` is the CLOCKBOT_PROFILE value (None = unset); the file is copied to
-    `tmp_path` so a test can edit it and `/v1/reload`."""
-    monkeypatch.delenv("CLOCKBOT_PROFILE_SHADOW", raising=False)
+def build(tmp_path: Path, monkeypatch, file: Path) -> Rig:
+    """The real `create_app` on a copy of `file` in `tmp_path`, so a test can edit it and `/v1/reload`."""
     monkeypatch.setenv("ALERT_WEBHOOK_TOKEN", "sandbox-am-token-0001")
     monkeypatch.setenv("PLATFORM_KEY", "platform-key-for-tests")
-    path = None
-    if file is not None:
-        path = tmp_path / "sandbox" / "clockbot.yaml" if file == SANDBOX else tmp_path / "clockbot.yaml"
-        path.parent.mkdir(exist_ok=True)   # the sandbox file's demo kind and aliases load only from a folder `sandbox/`
-        shutil.copyfile(file, path)
-        monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
-    elif profile is None:
-        monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    else:
-        monkeypatch.setenv("CLOCKBOT_PROFILE", profile)
+    path = tmp_path / "sandbox" / "clockbot.yaml" if file == SANDBOX else tmp_path / "clockbot.yaml"
+    path.parent.mkdir(exist_ok=True)   # the sandbox file's demo kind loads only from a folder `sandbox/`
+    shutil.copyfile(file, path)
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
     clock = Clock()
     drivers = {"demo": Drv(), "docker": Drv()}
-    s = config.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", agent_key="agent-test-key",
-                        approval_token="approve-test-token", harness_key="h", webhook_token="legacy-token")
+    s = config.Settings(data_dir=tmp_path / "data", agent_key="agent-test-key", approval_token="approve-test-token",
+                        harness_key="h")
     app = opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503))),
-                            clock=clock, drivers=drivers, readings=Src47(clock) if file is not None else None)
+                            clock=clock, drivers=drivers, readings=Src47(clock))
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://opsapi")
     return Rig(app, client, drivers, path)
 
 
 @pytest.fixture(params=sorted(FILES))
 def rig(request, tmp_path, monkeypatch) -> Rig:
-    return build(tmp_path, monkeypatch, None, FILES[request.param])
+    return build(tmp_path, monkeypatch, FILES[request.param])
 
 
 def declared(rig: Rig) -> dict:
@@ -125,16 +117,3 @@ async def test_after_reload_with_a_changed_file_the_agent_view_sees_the_new_file
     assert (await rig.get("/v1/profile")).json()["app"]["name"] == "reloaded-app"
     assert (await rig.get("/v1/summary", key=False)).json()["app"] == "reloaded-app"
     assert {row["service"] for row in (await rig.get("/v1/services")).json()["services"]} == set(declared(rig))
-
-
-@pytest.mark.parametrize("profile", [None, "legacy"])
-async def test_legacy_mode_answers_as_before_and_profile_is_404(tmp_path, monkeypatch, profile):
-    rig = build(tmp_path, monkeypatch, profile)
-    assert not hasattr(rig.app.state, "profile")
-    assert (await rig.get("/v1/profile")).status_code == 404
-    r = await rig.get("/v1/services")
-    assert r.status_code == 200, r.text
-    assert {row["service"] for row in r.json()["services"]} == LEGACY_SHOP
-    assert (await rig.get("/v1/logs/not-a-service")).status_code == 404
-    legacy = await rig.get("/v1/summary", key=False)    # today's summary: a dict of signals, no "app"
-    assert legacy.status_code == 200 and isinstance(legacy.json()["signals"], dict) and "app" not in legacy.json()

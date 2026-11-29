@@ -11,7 +11,8 @@ import pytest
 
 from clockbot.opsapi import app as opsapp, config
 from clockbot.opsapi.jobs import Cancelled, Step, StepFailed
-from tests.opsapi.test_profile_ops import AGENT, AwList, alert, build, entries, run, web_failing
+from tests.opsapi.test_profile_ops import (AGENT, AwList, FakeDriver, FakeReadings, alert, build, entries,
+                                            make_profile, run, web_failing)
 
 
 @pytest.fixture
@@ -196,13 +197,16 @@ async def test_a_step_declaring_nothing_is_waited_one_second_and_a_step_declarin
 async def test_no_url_reaches_the_log_with_root_logging_at_info(tmp_path, monkeypatch, caplog):
     for name in ("httpx", "httpcore"):
         logging.getLogger(name).setLevel(logging.NOTSET)
-    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    s = config.Settings(data_dir=tmp_path / "d", log_root=tmp_path / "l", platform_key="pk", project="clockbot",
-                        agent_key="agent-test-key", approval_token="approve-test-token", harness_key="h",
-                        webhook_token="hook-test-token", agent_url="http://agent-host:7100")
+    path = tmp_path / "setup" / "clockbot.yaml"            # the ops API runs on a setup file (part 2's legacy lane)
+    path.parent.mkdir()
+    path.write_text(make_profile(), encoding="utf-8")
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
+    s = config.Settings(data_dir=tmp_path / "d", agent_key="agent-test-key", approval_token="approve-test-token",
+                        harness_key="h", agent_url="http://agent-host:7100")
     out = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200, json={})))
     caplog.set_level(logging.INFO)
-    app = opsapp.create_app(s, http=out, clock=time.time)
+    readings = FakeReadings(time.time)
+    app = opsapp.create_app(s, http=out, clock=time.time, drivers={"docker": FakeDriver(readings)}, readings=readings)
     c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://o")
     k = await c.post("/v1/kill", json={"by": "t"})          # the ops API sends one request through its shared client
     assert k.status_code == 200

@@ -55,8 +55,8 @@ class Value:
 
 
 class NoReadings:
-    """The default readings source of a process that was given none: every reading is not_checked, so every
-    check that needs one reads NOT_MET. Part 2 (the readings engine) replaces it in production."""
+    """A readings source that reads nothing: every reading is not_checked, so every check that needs one reads
+    NOT_MET (tests use it; the ops API itself refuses to start without a real source, W1)."""
 
     def __init__(self, clock: Callable[[], float]):
         self.clock = clock

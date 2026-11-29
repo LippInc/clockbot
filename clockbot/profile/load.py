@@ -255,6 +255,8 @@ def _scan_secrets(data: Any, ctx: _Ctx) -> None:
 
 # ---- shape -----------------------------------------------------------------------------------------
 _STATUS_LISTS = ("firing_values", "resolved_values", "ignored_values")
+ALIAS_GONE = ("`alias` is gone: an action answers only to its own id (the old op names went with the ops API's "
+              "built-in table); drop the line and use the action id")
 
 
 def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
@@ -316,7 +318,9 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             msg = PROBE_WORDS[field]
         elif field in RANGES:
             msg = range_message(field)
-        elif t == "string_type" and any(x in _STATUS_LISTS + ("enum", "params_one_of", "alias") for x in loc):
+        elif base[:1] == ("actions",) and field == "alias" and len(loc) == 1:
+            msg = ALIAS_GONE
+        elif t == "string_type" and any(x in _STATUS_LISTS + ("enum", "params_one_of") for x in loc):
             msg = ("Input should be a valid string: put quotes around numbers and true/false (YAML reads NO, off "
                    "and 0 as not text), like '0' or 'NO'")
         else:
@@ -677,7 +681,6 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         trusted_lines(f"recovery {path_part(alert)}", ("recovery", alert), lines)
 
     # actions: the valid ones, then the ones that lost fields to a schema failure (what is left is still checked)
-    aliases_seen: dict[tuple, str] = {}
     todo = [(aid, a, frozenset()) for aid, a in actions.items()] + [(aid, a, d) for aid, (a, d) in partials.items()]
     for aid, act, dropped in todo:
         verb = VERBS.get(act.verb)
@@ -687,7 +690,9 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             continue
         given = act.model_fields_set
         present = given | dropped  # a field that failed schema was written, so it is not also "missing"
-        for f in sorted(given - set(COMMON_FIELDS) - set(verb.allowed)):
+        if "alias" in given:  # written as `alias:` with no value (YAML null): refused all the same
+            ctx.add(("actions", aid, "alias"), f"{aid}: {ALIAS_GONE}")
+        for f in sorted(given - set(COMMON_FIELDS) - set(verb.allowed) - {"alias"}):
             takers = [v.name for v in VERBS.values() if f in v.allowed or f in v.required]
             ctx.add(("actions", aid, f), f"{aid}: field `{f}` is not allowed on verb {verb.name}"
                     + (f" (it is for {', '.join(takers)})" if takers else " (no verb takes it)"))
@@ -806,20 +811,6 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         # budget_scope says what a budget counts, so it needs one
         if "budget_scope" in given and act.budget is None and "budget" not in dropped:
             ctx.add(("actions", aid, "budget_scope"), f"{aid}: `budget_scope` needs `budget` (it says what one budget counts)")
-
-        # alias: sandbox only, a name no action has, one action per alias
-        if act.alias is not None and "alias" not in dropped:
-            at = ("actions", aid, "alias")
-            if not in_sandbox:
-                ctx.add(at, f"{aid}: `alias` is only allowed in a file under sandbox/ (it is the sandbox's own bridge to "
-                            "an older op name; a real app does not use it)")
-            if act.alias.op in known_actions:
-                ctx.add(at, f"{aid}: alias op {echo(act.alias.op)} is an action id; an alias op is a name no action has")
-            key = (act.alias.op, tuple(sorted(act.alias.params.items())))
-            if key in aliases_seen:
-                ctx.add(at, f"{aid}: the same alias (op and params) as `{aliases_seen[key]}`; one alias names one action")
-            else:
-                aliases_seen[key] = aid
 
         # folder: with a map, every target has one entry and nothing else is in it
         if isinstance(act.folder, dict) and "folder" not in dropped and "targets" not in dropped:

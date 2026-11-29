@@ -119,7 +119,7 @@ actions:
     targets: [shop]
     mode: auto
     budget: 8/h                                # config.py:38 (shared by the four: GAP-A1)
-    alias: {op: set_flag, params: {name: log_level, value: info}}
+    # (its `alias` line went with the ops API's built-in table: part 2's legacy lane)
     http:
       method: PUT
       url: "http://platform:8081/flags/log_level"            # jobs.py:227
@@ -136,7 +136,7 @@ actions:
     targets: [shop]
     mode: auto
     budget: 8/h
-    alias: {op: set_flag, params: {name: degraded_mode, value: "on"}}
+    # (its `alias` line went with the ops API's built-in table: part 2's legacy lane)
     http:
       method: PUT
       url: "http://platform:8081/flags/degraded_mode"
@@ -154,7 +154,7 @@ actions:
     targets: [shop]
     mode: auto
     budget: 8/h
-    alias: {op: set_flag, params: {name: degraded_mode, value: "off"}}
+    # (its `alias` line went with the ops API's built-in table: part 2's legacy lane)
     http:
       method: PUT
       url: "http://platform:8081/flags/degraded_mode"
@@ -173,7 +173,7 @@ actions:
     targets: [shop]
     mode: auto
     budget: 8/h
-    alias: {op: set_flag, params: {name: recommendations, value: "off"}}
+    # (its `alias` line went with the ops API's built-in table: part 2's legacy lane)
     http:
       method: PUT
       url: "http://platform:8081/flags/recommendations"

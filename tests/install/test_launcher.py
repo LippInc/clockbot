@@ -1,7 +1,8 @@
 """Property 9: the launcher `python -m clockbot.opsapi` uses when CLOCKBOT_PROFILE names a file.
 
-Legacy is unchanged (the same routes as create_app()); a file with a kind that cannot be built stops the start with
-exit 2 naming the kind and what it needs; the sandbox's `demo` kind is refused; a kind nothing acts on is left out
+CLOCKBOT_PROFILE unset, blank or `legacy` stops the start with one line naming the setup file it needs, exit 2 (part 2's
+legacy lane removed the built-in table); a file with a kind that cannot be built stops the start with exit 2 naming
+the kind and what it needs; the sandbox's `demo` kind is refused; a kind nothing acts on is left out
 with a line saying so, never in silence.
 """
 from __future__ import annotations
@@ -13,7 +14,7 @@ import httpx
 import pytest
 
 from clockbot.opsapi import launch
-from clockbot.opsapi.app import create_app
+from clockbot.opsapi.app import NO_PROFILE
 from clockbot.profile import ProfileError, load
 
 HEAD = 'version: 1\napp: {name: notes, description: "notes app"}\n'
@@ -65,14 +66,9 @@ def write(tmp_path, text, name="clockbot.yaml", sub=None):
 
 @pytest.fixture
 def mp(monkeypatch, tmp_path):
-    monkeypatch.delenv("CLOCKBOT_PROFILE_SHADOW", raising=False)
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("AGENT_KEY", "a" * 12)
     return monkeypatch
-
-
-def routes(app):
-    return sorted((r.path, tuple(sorted(getattr(r, "methods", None) or ()))) for r in app.routes)
 
 
 def run_module(monkeypatch, profile):
@@ -94,11 +90,11 @@ def run_module(monkeypatch, profile):
 
 
 @pytest.mark.parametrize("value", [None, "", "legacy"])
-def test_legacy_is_unchanged_and_serves_the_same_routes_as_create_app(mp, value):
+def test_unset_blank_or_legacy_stops_the_start_with_one_line_naming_the_setup_file(mp, value, capsys):
     code, seen = run_module(mp, value)
-    assert code == 0 and seen["host"] == "0.0.0.0" and seen["port"] == 7000
-    assert routes(seen["app"]) == routes(create_app())
-    assert getattr(seen["app"].state, "profile", None) is None      # no file in force
+    err = capsys.readouterr().err
+    assert code == 2 and "app" not in seen, "no app is served"
+    assert [line for line in err.splitlines() if line.strip()] == ["file: " + NO_PROFILE], err
 
 
 def test_a_path_builds_the_file_mode_app_with_its_drivers(mp, tmp_path):
@@ -199,8 +195,7 @@ ROUTES = ("Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU
           "eth1\t000015AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n")
 
 
-@pytest.mark.parametrize("mode", ["legacy", "file"])
-async def test_a_forwarded_header_never_changes_the_address_the_guard_checks(mp, tmp_path, mode):
+async def test_a_forwarded_header_never_changes_the_address_the_guard_checks(mp, tmp_path):
     import uvicorn
     from clockbot.opsapi import origin
     mp.setenv("FORWARDED_ALLOW_IPS", "*")
@@ -208,11 +203,8 @@ async def test_a_forwarded_header_never_changes_the_address_the_guard_checks(mp,
     mp.setattr(origin, "_resolve_v4", lambda name: [origin.ipaddress.IPv4Address(OPS_IP)])
     mp.setattr(origin, "_read_routes", lambda: ROUTES)
     mp.setattr(origin, "_is_local", lambda ip: True, raising=False)
-    if mode == "legacy":
-        code, seen = run_module(mp, None)
-    else:
-        mp.setenv("DOCKER_URL", "http://sockproxy:2375")
-        code, seen = run_module(mp, write(tmp_path, DOCKER_FILE))
+    mp.setenv("DOCKER_URL", "http://sockproxy:2375")
+    code, seen = run_module(mp, write(tmp_path, DOCKER_FILE))
     assert code == 0
     cfg = uvicorn.Config(seen["app"], log_config=None, **{k: v for k, v in seen.items() if k != "app"})
     cfg.load()

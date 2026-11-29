@@ -359,8 +359,9 @@ def test_dockerfile_breaks_are_caught():
     planted = {
         "one stage, as before": "FROM python:3.12-slim\nCOPY clockbot ./clockbot\nCOPY sandbox ./sandbox\n"
                                 "COPY harness ./harness\n",
-        "sandbox in product": real.replace("COPY runbooks ./runbooks", "COPY runbooks ./runbooks\nCOPY sandbox ./sandbox", 1),
-        "truth in product": real.replace("COPY runbooks ./runbooks", "COPY runbooks harness/truth.yaml ./", 1),
+        # (anchored on the clockbot COPY: the runbooks COPY went with the runbook loader, part 2's legacy lane)
+        "sandbox in product": real.replace("COPY clockbot ./clockbot", "COPY clockbot ./clockbot\nCOPY sandbox ./sandbox", 1),
+        "truth in product": real.replace("COPY clockbot ./clockbot", "COPY clockbot harness/truth.yaml ./", 1),
         "the whole tree in product": real.replace("COPY clockbot ./clockbot", "COPY . .", 1),
         "last stage not on product": head + "FROM python:3.12-slim AS sandbox\nCOPY sandbox ./sandbox\nCOPY harness ./harness\n",
         "product is the last stage": head,
