@@ -1604,6 +1604,12 @@
       try {
         const res = await getJSON(`${S.chaosUrl}/status`, { credentials: "omit", timeout: 4000 });
         if (res.ok && res.body) { S.chaosRun = res.body.active_run || null; if (S.chaosErr && S.chaosErr.startsWith("Can't reach")) S.chaosErr = null; }
+        if (S.chaosRun && S.lastBreak && String(S.lastBreak.run_id) !== String(S.chaosRun)) {
+          // the active run is somebody else's: this tab's own break (and its Surprise me reveal) is history, and a later
+          // incident must not be claimed as this tab's own
+          S.lastBreak = null; S.surprise = null; S.revealed = null; clearTimeout(S.revealTimer); S.revealTimer = null;
+          try { sessionStorage.removeItem("clockbot.surprise"); } catch (e) { /* no session storage */ }
+        }
       } catch (e) {
         S.chaosErr = `Can't reach the fault injector at ${S.chaosUrl}.`;
       }
