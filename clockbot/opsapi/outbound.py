@@ -104,7 +104,7 @@ class TunnelBackend(httpcore.AsyncNetworkBackend):
 
 class _TunnelTransport(httpx.AsyncHTTPTransport):
     """httpx's own transport (its request mapping and its exception mapping) on a pool that connects through
-    TunnelBackend. The pool is the transport's `_pool` (httpx 0.29, pinned in requirements.txt);
+    TunnelBackend. The pool is the transport's `_pool` (httpx 0.29 and httpcore 1.0.9, both pinned in requirements.txt);
     tests/opsapi/test_page_delivery.py proves every request crosses the proxy."""
 
     def __init__(self, proxy_host: str, proxy_port: int) -> None:

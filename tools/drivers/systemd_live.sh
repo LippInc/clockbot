@@ -89,7 +89,7 @@ if [ -z "$PY" ]; then
         if [ ! -x "$VENV/bin/python" ]; then
             python3 -m venv "$VENV" || { echo "could not create $VENV (python3-venv missing?)" >&2; exit 2; }
             # shellcheck disable=SC2046
-            "$VENV/bin/pip" install -q $(grep -E '^(httpx|pydantic|PyYAML)==' "$REPO/requirements.txt") \
+            "$VENV/bin/pip" install -q $(grep -E '^(httpx|httpcore|pydantic|PyYAML)==' "$REPO/requirements.txt") \
                 || { echo "pip install failed (no network?): set CLOCKBOT_LIVE_PY instead" >&2; exit 2; }
         fi
         PY=$VENV/bin/python
