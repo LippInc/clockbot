@@ -48,7 +48,7 @@ VERBS: dict[str, Verb] = {
     # service in `auto`, stateful included, because its preconditions (read from the platform's own exit record) are its
     # safety. See `opsapi/verbs.py` (`start`) and the drivers' `start_record`.
     "start": Verb(
-        "start", frozenset({"docker"}),
+        "start", frozenset({"docker", "systemd"}),
         ceiling=CEILING_AUTO,
     ),
     "rollback": Verb(

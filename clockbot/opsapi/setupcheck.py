@@ -138,7 +138,7 @@ def fix_for(name: str, kind: str, state: str, detail: str) -> str:
     if kind == "k8s" and n.endswith(("can_patch", "can_scale", "can_list_replicasets")):
         return ("give the platform key this permission: `python -m clockbot.drivers.k8s_rbac clockbot.yaml` prints the "
                 "Role and bindings to apply")
-    if kind == "systemd" and n.startswith(("restart_allowed", "undeclared_restart_refused", "stop_refused")):
+    if kind == "systemd" and n.startswith(("restart_allowed", "undeclared_restart_refused", "start_allowed", "undeclared_start_refused", "stop_refused")):
         return ("let the ops user control the unit: `python -m clockbot.drivers.sudoers clockbot.yaml --user <the OS "
                 "user that runs the ops API>` prints the grant lines")
     if "refused" in n and kind == "docker":
