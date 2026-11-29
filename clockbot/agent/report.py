@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .cause import cause_for
+from .cause import cause_with_held
 
 RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTION", "HANDOVER", "KILLED"
 WAITING = "WAITING"  # a held op waits for a human's approval; still open, the page asks for the decision
@@ -156,6 +156,7 @@ class Report:
     restart_note: str = ""           # after a verified restart: what it does and does not do (top block)
     model_down_no_fix: bool = False  # LIVE: NO_ACTION by the rules table while the model was unavailable
     fix_unverified: bool = False     # a fix ran, the check did not see it recover, and the incident was handed over
+    cause_held: bool = False         # no fix ran and the cause came from a gated candidate
 
     def page_lines(self) -> list[str]:
         """The page, always inside the page client's PAGE_LINES: at most PAGE_MODEL_FINDINGS model findings, and
@@ -198,8 +199,9 @@ class Report:
             a = self.already_paged
             out += [f"Not paged again: you already have incident [{a['incident_id']}]({a['report']}) for "
                     f"{', '.join(a.get('services') or []) or 'this service'}.", ""]
-        out += [f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}"
-                + (" (the fix did not verify)" if self.fix_unverified else ""), ""]
+        suffix = ((" (the fix did not verify)" if self.fix_unverified else "")
+                  + (" (held back, not fixed)" if self.cause_held else ""))
+        out += [f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}{suffix}", ""]
         if self.times:
             out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
         for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out), ("Held back by a limit", self.held_back),
@@ -628,15 +630,16 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     before_fix = next((n for n, ev in enumerate(events) if ev["type"] == "op_result"), None)
     levels = {name: v for _, name, v in _samples(events, before_fix)}
-    cause = cause_for(view, alert_rows, [{"op": a["op"], "params": a["params"] or {}} for a in done], outcome,
-                      impacts[-1]["state"] if impacts else None,
-                      [ev["data"] for ev in by_type.get("decision", [])], levels)
+    cause, cause_held = cause_with_held(
+        view, alert_rows, [{"op": a["op"], "params": a["params"] or {}} for a in done], outcome,
+        impacts[-1]["state"] if impacts else None, [ev["data"] for ev in by_type.get("decision", [])], levels)
     note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"), view, alert_rows)
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
                   model_findings, already_paged, note, model_down_no_fix,
                   fix_unverified=bool(done and outcome == HANDOVER and verify_ev
-                                      and verify_ev["data"].get("status") != "RECOVERED"))
+                                      and verify_ev["data"].get("status") != "RECOVERED"),
+                  cause_held=cause_held)
 
 
 def _summary(ev: dict, view=None) -> str:

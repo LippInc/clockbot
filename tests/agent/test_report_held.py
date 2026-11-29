@@ -275,3 +275,65 @@ def test_item3_not_met_and_not_checked_stay_unknown():
         assert got == UNKNOWN
 
 
+# ---- Item 4: Report line -----------------------------------------------------------------------------------
+def test_item4_held_cause_renders_suffix_and_keeps_two_key_cause_in_report_json(tmp_path):
+    view = _cause_view()
+    evs = [
+        {"seq": 0, "ts": 1_800_000_000.0, "type": "incident_opened",
+         "data": {"alerts": [{"alertname": "ServiceDown", "service": "web-worker"}], "onset_ts": 1_799_999_990.0}},
+        {"seq": 1, "ts": 1_800_000_001.0, "type": "evidence", "data": {"items": [], "called": []}},
+        {"seq": 2, "ts": 1_800_000_002.0, "type": "decision", "data": {
+            "kind": "HANDOVER", "reason": "held", "impact": None,
+            "outcomes": [{"op": "restart_web_worker", "params": {}, "state": "gated", "mode": "watch",
+                          "allow_cmd": "python tools/setup.py allow restart_web_worker ask",
+                          "checks": [chk("trigger", "met", "web-worker is down", reading="web-worker.up")]}]}},
+        {"seq": 3, "ts": 1_800_000_003.0, "type": "outcome", "data": {"outcome": "HANDOVER", "reason": "held"}},
+    ]
+    r = rep.build("inc-h", evs, view=view)
+    assert r.cause == {"fault_class": "service_down", "target": "web-worker"}
+    assert r.cause_held is True
+    rep.write(r, tmp_path / "inc-h")
+    md_lines = (tmp_path / "inc-h" / "report.md").read_text(encoding="utf-8").splitlines()
+    assert "Cause: service_down on web-worker (held back, not fixed)" in md_lines
+    data = json.loads((tmp_path / "inc-h" / "report.json").read_text(encoding="utf-8"))
+    assert data["cause"] == {"fault_class": "service_down", "target": "web-worker"}
+    assert set(data["cause"]) == {"fault_class", "target"}
+
+
+def test_item4_known_bad_fix_ran_or_unknown_has_no_held_suffix():
+    view = _cause_view()
+    # Fix ran and did not verify -> existing suffix stays, no held suffix
+    unverified_evs = [
+        {"seq": 0, "ts": 1_800_000_000.0, "type": "incident_opened",
+         "data": {"alerts": [{"alertname": "ServiceDown", "service": "web-worker"}]}},
+        {"seq": 1, "ts": 1_800_000_001.0, "type": "evidence", "data": {"items": [], "called": []}},
+        {"seq": 2, "ts": 1_800_000_002.0, "type": "op_result",
+         "data": {"op": "restart_web_worker", "params": {}, "status": "done", "words": "restart web-worker"}},
+        {"seq": 3, "ts": 1_800_000_003.0, "type": "verify_result",
+         "data": {"status": "NOT_RECOVERED", "reason": "still down", "last": {"reads": []}}},
+        {"seq": 4, "ts": 1_800_000_004.0, "type": "outcome", "data": {"outcome": "HANDOVER", "reason": "not recovered"}},
+    ]
+    r_unv = rep.build("inc-u", unverified_evs, view=view)
+    assert r_unv.cause_held is False and r_unv.fix_unverified is True
+    assert "Cause: service_down on web-worker (the fix did not verify)" in r_unv.markdown().splitlines()
+    assert "held back, not fixed" not in r_unv.markdown()
+
+    # Gated set_switch with no dependency reading in levels -> UNKNOWN, no held suffix
+    unknown_evs = [
+        {"seq": 0, "ts": 1_800_000_000.0, "type": "incident_opened",
+         "data": {"alerts": [{"alertname": "A", "service": "web"}]}},
+        {"seq": 1, "ts": 1_800_000_001.0, "type": "evidence", "data": {"items": [], "called": []}},
+        {"seq": 2, "ts": 1_800_000_002.0, "type": "decision", "data": {
+            "kind": "HANDOVER", "reason": "held", "impact": None,
+            "outcomes": [{"op": "switch_degraded", "params": {}, "state": "gated",
+                          "checks": [chk("dep", "met", "api probe", reading="api.up")]}]}},
+        {"seq": 3, "ts": 1_800_000_003.0, "type": "outcome", "data": {"outcome": "HANDOVER", "reason": "held"}},
+    ]
+    r_unk = rep.build("inc-k", unknown_evs, view=view)
+    assert r_unk.cause == {"fault_class": "unknown", "target": "unknown"}
+    assert r_unk.cause_held is False
+    assert "Cause: unknown on unknown" in r_unk.markdown().splitlines()
+    assert "held back, not fixed" not in r_unk.markdown()
+
+
+
