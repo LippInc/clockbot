@@ -169,8 +169,10 @@ async def compress_logs(tel: Telemetry, alerts: AlertBook, params: dict) -> tupl
         checks.append(Check("log_volume_full", MET if ratio > config.LOG_VOLUME_FULL_RATIO else NOT_MET,
                             f"log volume {ratio:.0%} full", round(ratio, 3), config.LOG_VOLUME_FULL_RATIO, "disk"))
     files = rotated_files(folder)
+    from clockbot.drivers.hostfiles import all_tiny_reason    # a cycle if imported at load: hostfiles imports opsapi
+    why = None if files else all_tiny_reason(str(folder), service)    # None, or: they are all under TINY_BYTES
     checks.append(Check("rotated_files_present", MET if files else NOT_MET,
-                        f"{len(files)} rotated files in the {folder.name} folder", len(files), 1, "disk"))
+                        why or f"{len(files)} rotated files in the {folder.name} folder", len(files), 1, "disk"))
     return checks, {"service": service, "folder": str(folder), "files": [p.name for p in files]}
 
 

@@ -84,3 +84,18 @@ async def test_a_tiny_rotated_file_beside_a_big_live_log_still_says_why(make, tm
     rot = named(res, "rotated_files_present")
     assert rot["state"] == "not_met"
     assert rot["detail"] == TINY_WORDS, rot["detail"]
+
+
+async def test_the_built_in_table_pre_check_says_why_when_every_rotated_file_is_tiny(tmp_path):
+    from types import SimpleNamespace
+
+    from clockbot.opsapi import preconditions
+
+    folder = tmp_path / "blue"
+    folder.mkdir()
+    (folder / "app.log.1").write_text("x" * 10, encoding="utf-8")
+    tel = SimpleNamespace(s=SimpleNamespace(log_root=tmp_path), disk=lambda: {"used_ratio": 0.9})
+    checks, _ = await preconditions.compress_logs(tel, None, {"service": "shop-blue"})
+    rot = next(c for c in checks if c.name == "rotated_files_present")
+    assert rot.state == "not_met"
+    assert rot.detail == TINY_WORDS.replace("web's", "shop-blue's"), rot.detail
