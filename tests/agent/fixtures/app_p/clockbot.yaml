@@ -1,0 +1,71 @@
+# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.
+# init only read. A line starting with # is something it could not read: you decide it.
+# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).
+version: 1
+app:
+  name: "p"
+  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.
+  description: ""
+services:
+  "alertmanager":
+    # found: image alertmanager; ports 9093; restart policy always
+    platform: {kind: "docker", project: "p", service: "alertmanager"}
+    health: "http://alertmanager:9093/"
+    # stateless: true   # <- only you can say this; until then restart stops at ask
+    logs: "docker"
+  "grafana":
+    # found: image grafana; ports 3000; restart policy always
+    platform: {kind: "docker", project: "p", service: "grafana"}
+    health: "http://grafana:3000/healthz"
+    depends_on: ["victoriametrics"]
+    # stateless: true   # <- only you can say this; until then restart stops at ask
+    logs: "docker"
+  "victoriametrics":
+    # found: image victoria-metrics; ports 2003, 4242, 8089, 8428; restart policy always
+    platform: {kind: "docker", project: "p", service: "victoriametrics"}
+    health: "http://victoriametrics:8428/health"
+    # stateless: true   # <- only you can say this; until then restart stops at ask
+    logs: "docker"
+  "vmagent":
+    # found: image vmagent; ports 8429; restart policy always
+    platform: {kind: "docker", project: "p", service: "vmagent"}
+    health: "http://vmagent:8429/health"
+    depends_on: ["victoriametrics"]
+    # stateless: true   # <- only you can say this; until then restart stops at ask
+    logs: "docker"
+  "vmalert":
+    # found: image vmalert; ports 8880; restart policy always
+    platform: {kind: "docker", project: "p", service: "vmalert"}
+    health: "http://vmalert:8880/health"
+    depends_on: ["alertmanager", "victoriametrics"]
+    # stateless: true   # <- only you can say this; until then restart stops at ask
+    logs: "docker"
+impact:     # "customers are fine" when these hold; a missing value is unknown, never fine
+  - {reading: "alertmanager.up", op: "==", value: 1}
+  - {reading: "grafana.up", op: "==", value: 1}
+  - {reading: "victoriametrics.up", op: "==", value: 1}
+  - {reading: "vmagent.up", op: "==", value: 1}
+  - {reading: "vmalert.up", op: "==", value: 1}
+alerts:
+  sources:
+    - {id: "builtin", kind: "builtin", rules: "on"}
+    # alertmanager found as service alertmanager. To receive its alerts: remove the first # on the next line, set the env var to a secret you choose, and follow the steps init printed for its settings.
+    # - {id: "am", kind: "alertmanager", secret_env: "CLOCKBOT_AM_TOKEN", service_label: "service", resolve_after_s: 15300}   # <- service_label: the label your alert rules use for the service name
+    # grafana found as service grafana. To receive its alerts: remove the first # on the next line, set the env var to a secret you choose, and follow the steps init printed for its settings.
+    # - {id: "grafana", kind: "grafana", secret_env: "CLOCKBOT_GRAFANA_TOKEN", auth: "bearer"}   # <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to service
+actions:
+  # restart stops at ask until service alertmanager says stateless: true (the commented line above)
+  "restart_alertmanager": {verb: "restart", targets: ["alertmanager"], mode: "watch", budget: "2/h"}
+  # restart stops at ask until service grafana says stateless: true (the commented line above)
+  "restart_grafana": {verb: "restart", targets: ["grafana"], mode: "watch", budget: "2/h"}
+  # restart stops at ask until service victoriametrics says stateless: true (the commented line above)
+  "restart_victoriametrics": {verb: "restart", targets: ["victoriametrics"], mode: "watch", budget: "2/h"}
+  # restart stops at ask until service vmagent says stateless: true (the commented line above)
+  "restart_vmagent": {verb: "restart", targets: ["vmagent"], mode: "watch", budget: "2/h"}
+  # restart stops at ask until service vmalert says stateless: true (the commented line above)
+  "restart_vmalert": {verb: "restart", targets: ["vmalert"], mode: "watch", budget: "2/h"}
+# To be paged on your phone or in Slack, replace the page line below with one of these two lines
+# (the env var holds your ntfy topic URL, or the Slack webhook URL):
+#   {kind: "ntfy", url_env: "NTFY_URL"}
+#   {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}
+page: {kind: "file", path: "/data/pages-sent.jsonl"}
