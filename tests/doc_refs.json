@@ -103,7 +103,7 @@
  "clockbot/opsapi/verbs.py:1": "\"\"\"The verb templates (contract section 1): the code that decides whether an action of each verb may run.",
  "clockbot/opsapi/verbs.py:356": "async def restart(env: Env, entry, params: dict, key: str | None = None) -> Prepared:",
  "clockbot/opsapi/verbs.py:463": "async def rollback(env: Env, entry, params: dict, key: str | None = None) -> Prepared:",
- "clockbot/profile/load.py:853": "elif verb.ceiling == CEILING_SERVICE_WORD:",
- "clockbot/profile/load.py:858": "elif verb.ceiling == CEILING_ACTION_WORDS:",
+ "clockbot/profile/load.py:856": "elif verb.ceiling == CEILING_SERVICE_WORD:",
+ "clockbot/profile/load.py:861": "elif verb.ceiling == CEILING_ACTION_WORDS:",
  "clockbot/profile/verbs.py:41": "VERBS: dict[str, Verb] = {"
 }
