@@ -112,7 +112,7 @@ per line (they reach the ops API only).
 | webhook | `{kind: webhook, url_env: PAGE_WEBHOOK_URL, secret_env: PAGE_WEBHOOK_SECRET}` | `PAGE_WEBHOOK_URL=https://...` and `PAGE_WEBHOOK_SECRET=<32 or more random characters>`; without `secret_env` the page is sent unsigned |
 
 The webhook body is JSON: `version`, `incident_id`, `kind` (`fyi`, `decision` or `your_turn`), `title`, `lines`, `key`,
-`source`, `at`. It is signed the way Clockbot's own `generic` alert source checks a sender: `X-Clockbot-Timestamp: <unix
+`source`, `at`, `signed` (always `Clockbot (an AI agent)`). It is signed the way Clockbot's own `generic` alert source checks a sender: `X-Clockbot-Timestamp: <unix
 seconds>` and `X-Clockbot-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`. A receiver you write checks
 three things, in this order: the signature, with a constant-time compare (`hmac.compare_digest`, never `==`); the
 timestamp, refusing one more than 300 seconds from now; and a repeat, dropping a signature it has already seen (a retry

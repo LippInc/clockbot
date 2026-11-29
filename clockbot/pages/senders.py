@@ -49,7 +49,7 @@ from urllib.parse import parse_qsl, urlsplit, urlunsplit
 import httpx
 
 from .clean import clean_page, cut_note_line
-from .record import PageRecord, SendResult
+from .record import SIGNATURE_LINE, SIGNED, PageRecord, SendResult
 
 ATTEMPT_DEADLINE_S = 10.0  # per attempt, enforced by asyncio.timeout around the whole request
 TOTAL_DEADLINE_S = 25.0    # a send never takes longer than this, the retry delay included
@@ -249,6 +249,13 @@ async def _close(response: httpx.Response) -> None:
         pass
 
 
+def _cut_tail(dropped: int) -> str:
+    """What the text sinks (ntfy, Slack) add after a page that lost lines: the count note, and the signature line. A page
+    the agent wrote ends with its own signature, which is the first thing a line cut takes, so a cut page says who wrote it
+    here (the webhook and file payloads carry `signed` whole)."""
+    return f" {cut_note_line(dropped)}\n{SIGNATURE_LINE}" if dropped else ""
+
+
 def _cut_bytes(text: str, limit: int, marker: str = " (cut)") -> str:
     """Cut `text` to at most `limit` UTF-8 bytes on a character boundary, the marker
     included in the budget."""
@@ -443,7 +450,7 @@ class _FileSink(_Sink):
         if dropped:
             lines = lines + [cut_note_line(dropped)]
         payload = {"at": record.at, "incident_id": record.incident_id, "kind": record.kind,
-                   "title": title, "lines": lines, "key": record.key, "source": record.source}
+                   "title": title, "lines": lines, "key": record.key, "source": record.source, "signed": SIGNED}
         data = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
         flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)  # no CRLF
         try:
@@ -536,7 +543,7 @@ class _NtfySink(_HttpSink):
         if not topic:
             return self._result("failed", self._clock(), 0, why="not a topic url")
         title, lines, dropped = clean_page(record.title, record.lines)
-        note = f" {cut_note_line(dropped)}" if dropped else ""
+        note = _cut_tail(dropped)
         # The byte cut takes the body, never the note: the line-count note ("full page in
         # the dashboard") is the one thing a cut page must still say, so it rides after.
         body = _cut_bytes("\n".join(lines), NTFY_MESSAGE_MAX_BYTES - len(note.encode("utf-8")))
@@ -564,7 +571,7 @@ class _SlackSink(_HttpSink):
         if refused:
             return refused
         title, lines, dropped = clean_page(record.title, record.lines)
-        note = f" {cut_note_line(dropped)}" if dropped else ""
+        note = _cut_tail(dropped)
         message = "\n".join(lines) + note
         text = title + ("\n" if title and message else "") + message
         content = json.dumps({"text": _slack_escape(text)}, ensure_ascii=False).encode("utf-8")
@@ -604,7 +611,7 @@ class _WebhookSink(_HttpSink):
             lines = lines + [cut_note_line(dropped)]
         payload = {"version": 1, "incident_id": record.incident_id, "kind": record.kind,
                    "title": title, "lines": lines, "key": record.key, "source": record.source,
-                   "at": record.at}
+                   "at": record.at, "signed": SIGNED}
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         headers = {"Content-Type": "application/json"}
         if secret is not None:

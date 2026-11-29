@@ -25,10 +25,13 @@ from typing import Mapping
 
 import httpx
 
+from clockbot.pages.record import SIGNATURE_LINE
+
 DEFAULT_OPS = "http://127.0.0.1:7000"
 TITLE = "Clockbot test page"
 LINES = ["A test page, sent by python -m clockbot.pages.testpage. Nothing is wrong.",
-         "If you can read this where you expect pages, the page: line of the setup file works."]
+         "If you can read this where you expect pages, the page: line of the setup file works.",
+         SIGNATURE_LINE]
 
 
 def _env(argv: list[str], env: Mapping[str, str]) -> tuple[dict[str, str] | None, str]:

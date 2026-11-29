@@ -52,6 +52,7 @@ from ..alerts.intake import AlertIntake
 from ..alerts.replay import ReplayGuard
 from ..alerts.views import agent_view
 from ..pages import PageRecord, SendResult, make_sender
+from ..pages.record import SIGNATURE_LINE
 from ..profile import Profile, ProfileError, Reason, load as load_profile
 from ..readings import ReadingsSource
 from ..runbooks import load_runbooks
@@ -216,7 +217,8 @@ def untaken_page(alertname: str, fingerprint: str) -> tuple[str, str, list[str]]
     short = "".join(c for c in fp.lower() if c.isascii() and c.isalnum())[:12] or "unknown"
     title = f"Clockbot did not take alert {name}"
     lines = ["The agent could not be reached, so nothing was done. Look at this alert yourself.",
-             f"Alert {name}, fingerprint {fp}. The ops API tried twice, {config.AGENT_RETRY_WAIT_S:g} s apart."]
+             f"Alert {name}, fingerprint {fp}. The ops API tried twice, {config.AGENT_RETRY_WAIT_S:g} s apart.",
+             SIGNATURE_LINE]
     return f"unrouted-{short}", title, lines
 
 
