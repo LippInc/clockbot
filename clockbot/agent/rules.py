@@ -12,7 +12,6 @@ because "I could not tell" must reach a human.
 """
 from __future__ import annotations
 
-import contextvars
 import json
 from dataclasses import dataclass, field
 from typing import Any
@@ -26,24 +25,6 @@ MET, NOT_MET, NOT_CHECKED, GATED = "met", "not_met", "not_checked", "gated"
 GATE_CHECKS = ("runbook_allows", "budget", "day_cap", "approved")  # limits on acting, not evidence about the fault
 ALLOW_CMD = "python tools/setup.py allow {action} ask"            # how an owner lets a watch action run after a yes
 
-# Lane B's brain imports these two until A3 moves it to the impact lines; nothing in lane A reads them.
-SLO_SUCCESS_MIN = 0.99
-SLO_CHECKOUT_P95_MAX_S = 1.0
-
-FAULT_CLASSES = ("bad_deploy", "disk_fill", "memory_leak", "dependency_down", "dependency_slow", "service_down",
-                 "overload", "false_alarm", "unknown")
-CAUSE_BY_VERB = {"rollback": "bad_deploy", "compress_logs": "disk_fill", "scale": "overload"}
-
-# report.py (lane C) calls cause_for with alert names and fix keys only, until lane C's cause.py replaces it. The
-# incident that builds the report puts its view, its alerts and the readings of its bundle here first.
-REPORT_CONTEXT: contextvars.ContextVar[dict | None] = contextvars.ContextVar("report_context", default=None)
-
-
-def condition_of(key: str) -> None:
-    """Kept for lane B's brain until A3: the per-fix evidence table is gone; a fix's condition is what its own
-    checks read (`AppView.check_readings`)."""
-    return None
-
 
 def op_key(op: str, params: dict) -> str:
     """`<action id>`, or `<action id>:<target>` when the params name the target (an action with two or more)."""
@@ -53,53 +34,6 @@ def op_key(op: str, params: dict) -> str:
 def op_family(key: str) -> str:
     """'restart_x:web-2' -> 'restart_x'."""
     return key.split(":", 1)[0]
-
-
-def _target_of_alerts(alerts: list[dict], names: list[str]) -> str:
-    for a in alerts:
-        if a.get("alertname") in names and alert_service(a):
-            return alert_service(a)
-    return next((alert_service(a) for a in alerts if alert_service(a)), "unknown")
-
-
-def cause_for(alertnames: list[str], fix_keys: list[str], outcome: str, impact_state: str | None = None,
-              view: AppView | None = None, alerts: list[dict] | None = None, values: dict | None = None) -> dict:
-    """The report's structured cause, from the first fix that names one (contract G7). The owner's `cause` wins;
-    else by verb: rollback a bad deploy, compress_logs a disk fill, scale an overload, a restart a memory leak when
-    one of its own lines reads memory, else a service down; a switch or a run that reads a dependency's readings is
-    that dependency down (its `up` read 0) or slow. The target is the alert's service, or that dependency. No fix,
-    nothing to fix and every impact line holding is a false alarm. Anything else is unknown (never a guess)."""
-    ctx = REPORT_CONTEXT.get() or {}
-    view = view or ctx.get("view")
-    alerts = alerts if alerts is not None else ctx.get("alerts") or [{"alertname": n} for n in alertnames]
-    values = values if values is not None else ctx.get("values") or {}
-    target = _target_of_alerts(alerts, alertnames)
-    for key in fix_keys:
-        aid = op_family(key)
-        a = (view.actions.get(aid) if view is not None else None) or {}
-        if not a:
-            continue
-        try:
-            reads = view.check_readings(key)
-        except ViewError:  # a key the view does not offer (any more): its verb still speaks, its readings do not
-            reads = []
-        deps = [view.reading_service(r) for r in reads
-                if any(view.reading_service(r) in view.depends_on(s) for s in view.services)]
-        if a.get("cause") in FAULT_CLASSES:
-            dep = deps[0] if deps and a["cause"].startswith("dependency_") else None
-            return {"fault_class": a["cause"], "target": dep or target}
-        verb = a.get("verb")
-        if verb in CAUSE_BY_VERB:
-            return {"fault_class": CAUSE_BY_VERB[verb], "target": target}
-        if verb == "restart":
-            memory = any("memory" in r.rsplit(".", 1)[-1] for r in reads)
-            return {"fault_class": "memory_leak" if memory else "service_down", "target": target}
-        if verb in ("set_switch", "run_action") and deps:
-            up = values.get(f"{deps[0]}.up")
-            return {"fault_class": "dependency_down" if up == 0 else "dependency_slow", "target": deps[0]}
-    if not fix_keys and outcome == "NO_ACTION" and impact_state == "none":
-        return {"fault_class": "false_alarm", "target": target}
-    return {"fault_class": "unknown", "target": "unknown"}
 
 
 @dataclass

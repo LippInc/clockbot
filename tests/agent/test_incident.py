@@ -71,7 +71,7 @@ async def test_s1_bad_deploy_switches_back_verifies_and_sends_no_page(tmp_path):
     assert verify(tmp_path / iid / "audit.jsonl", ops.anchors).ok
     report = json.loads((tmp_path / iid / "report.json").read_text())
     assert report["page_kind"] is None
-    assert report["cause"] == {"fault_class": "bad_deploy", "target": "shop"}   # rules.cause_for on the view (G7)
+    assert report["cause"] == {"fault_class": "bad_deploy", "target": "shop"}   # lane C's cause.py on the view (G7)
     op = [e["data"] for e in evs if e["type"] == "op_result"][0]
     assert (op["op"], op["params"], op["status"], op["words"]) == ("switch_back", {}, "done",
                                                                   "roll shop back to its previous release (switch_back)")
@@ -139,10 +139,8 @@ async def test_s5_false_alarm_takes_no_action_and_sends_no_page(tmp_path):
     d = [e["data"] for e in evs if e["type"] == "decision"][-1]
     assert d["impact"]["state"] == "none" and [ln["ok"] for ln in d["impact"]["lines"]] == [True, True]
     assert [(o["op"], o["state"]) for o in d["outcomes"]] == [("switch_back", "not_met"), ("flag_degraded_on", "not_met")]
-    assert (tmp_path / iid / "report.json").exists()   # its words (false_alarm, ruled out) are lane C's report
-    from clockbot.agent import rules
-    assert rules.cause_for(["ShopErrorRateHigh"], [], rep.NO_ACTION, "none", view=VIEW,
-                           alerts=[alert("ShopErrorRateHigh")]) == {"fault_class": "false_alarm", "target": "shop"}
+    report = json.loads((tmp_path / iid / "report.json").read_text())   # its words (ruled out) are lane C's report
+    assert report["cause"] == {"fault_class": "false_alarm", "target": "shop"}   # lane C's cause.py on the view (G7)
 
 
 async def test_a_storm_is_one_incident(tmp_path):
