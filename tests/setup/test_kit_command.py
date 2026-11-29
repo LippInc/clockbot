@@ -54,7 +54,7 @@ def digest(folder: Path) -> dict[str, str]:
 
 def printed_lines(text: str) -> tuple[str, str]:
     prom = re.search(r"^\s*at the top level:\s+(prometheus: .+)$", text, re.M).group(1)
-    disks = re.search(r"^\s*in your `builtin` source under alerts:\s+(disks: .+)$", text, re.M).group(1)
+    disks = re.search(r'^\s*- \{id: "builtin", kind: "builtin", rules: "on", (disks: \[.+\])\}$', text, re.M).group(1)
     return prom, disks
 
 

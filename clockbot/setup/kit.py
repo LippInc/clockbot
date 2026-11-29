@@ -67,7 +67,7 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("folder", nargs="?")
     p.add_argument("--write", action="store_true")
     p.add_argument("--ebpf", action="store_true")
-    p.add_argument("--open-ports", "--ports", dest="open_ports", default=None)
+    p.add_argument("--open-ports", "--ports", dest="open_ports", action="append", default=None)
     p.add_argument("--disk", action="append", default=[], dest="disks")
     p.add_argument("--project", default=DEFAULT_PROJECT)
     return p
@@ -119,6 +119,12 @@ def yaml_lines(project: str, disks: list[str]) -> tuple[str, str]:
     return prom, f"disks: [{entries}]"
 
 
+def builtin_line(disk_entry: str) -> str:
+    """The whole line the owner puts in place of the one `init` writes (init_docker.py: `- {id: "builtin", kind: "builtin",
+    rules: "on"}`). `disks:` on a line of its own, or beside `sources:`, does not load; inside these braces it does."""
+    return f'- {{id: "builtin", kind: "builtin", rules: "on", {disk_entry}}}'
+
+
 def loader_check(prom: str, disks: str) -> list[str]:
     """Load a small setup file that holds exactly the printed lines; the loader's reasons, or [] when it accepts it."""
     from clockbot.profile import ProfileError, load
@@ -128,7 +134,7 @@ def loader_check(prom: str, disks: str) -> list[str]:
         "services:\n"
         '  web: {platform: {kind: docker, project: kitcheck, service: web}, health: "http://web:8000/healthz"}\n'
         f"{prom}\n"
-        f"alerts: {{sources: [{{id: builtin, kind: builtin, rules: on, {disks}}}]}}\n"
+        f"alerts:\n  sources:\n    {builtin_line(disks)}\n"
     )
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "clockbot.yaml"
@@ -235,10 +241,13 @@ def _kit(argv: list[str], root: Path, say: Callable[[str], None]) -> int:
     if not _PROJECT.fullmatch(args.project):
         raise Refused(f"--project {args.project!r} is not a Compose project name: lowercase letters, digits, - and _, "
                       "starting with a letter or digit")
-    ports = [] if args.open_ports is None else args.open_ports.split(",")
-    if args.ebpf and args.open_ports is None:
+    if args.open_ports is not None and len(args.open_ports) > 1:
+        raise Refused("--open-ports is given once: list every port in that one flag, like --open-ports 80,443")
+    open_ports = None if args.open_ports is None else args.open_ports[0]
+    ports = [] if open_ports is None else open_ports.split(",")
+    if args.ebpf and open_ports is None:
         raise Refused("--ebpf needs --open-ports: OBI watches only the ports you name (for example --open-ports 80,443)")
-    if args.open_ports is not None and not args.ebpf:
+    if open_ports is not None and not args.ebpf:
         raise Refused("--open-ports are the ports the eBPF tier watches, and the eBPF tier is off: add --ebpf, or drop --open-ports")
     disks = disk_paths(args.disks)
     try:
@@ -272,8 +281,10 @@ def _kit(argv: list[str], root: Path, say: Callable[[str], None]) -> int:
                 held = verify_compose(on_disk, kit_disks=disks)
                 say("    " + ("the file as it is passes verify (it holds to the three choices you may change)" if held.clean
                              else "the file as it is is refused by verify: " + "; ".join(_findings(held))))
-        say("Nothing was written. If the change is yours and you want to keep it, leave the file: "
-            "`python tools/setup.py check` verifies it. To have it written again, move or delete the file and run this again.")
+        say("Nothing was written. If the change is yours and you want to keep it, leave the file: running "
+            "`python tools/setup.py kit <the same flags>` again says whether verify still holds it. If what is there is the kit "
+            "with other choices than the flags you gave now (another --disk, --ebpf or its ports), or you want this command's "
+            "version, delete the generated files and run this again to write the new ones.")
         return 1
 
     # what this command will leave behind, checked before anything is written
@@ -301,6 +312,7 @@ def _kit(argv: list[str], root: Path, say: Callable[[str], None]) -> int:
             say(_normalized_line(compose_path, report.expected_text))
         else:
             say("verify refuses the written compose.yml: " + "; ".join(_findings(report)))
+            say(f"the files are left in {shown}; delete them and run this again, or report this")
             return 1
     else:
         say("Dry run: nothing was written. verify on the text this command would write: clean. Add --write to write it.")
@@ -310,7 +322,8 @@ def _kit(argv: list[str], root: Path, say: Callable[[str], None]) -> int:
     say("")
     say("Add these to your clockbot.yaml (the loader accepts exactly these lines):")
     say(f"  at the top level:                          {prom}")
-    say(f"  in your `builtin` source under alerts:     {disk_entry}")
+    say("  replace the `builtin` line under alerts: sources: with this one (keep any other keys your line has):")
+    say(f"      {builtin_line(disk_entry)}")
     if len(disks) > 1:
         say(f"  ({KIT_DISK_DOC})")
     say("  `/` is the host's root disk, read by the kit's node_exporter (a plain `disks: [\"/\"]` without `from: kit` is the "
@@ -318,9 +331,15 @@ def _kit(argv: list[str], root: Path, say: Callable[[str], None]) -> int:
     say("")
     say("Then, from the Clockbot folder:")
     say(f"  1. start the kit:   docker compose -f {shlex.quote(shown + '/compose.yml')} -p {project}{profile} up -d")
+    if project != DEFAULT_PROJECT:
+        say(f"     start the kit only with the printed command (-p {project}): the file's own header and `name:` say "
+            f"{DEFAULT_PROJECT}, and without -p the network would not be called {project}_kit, the one the join file names.")
     say("  2. edit clockbot.yaml as above, then:   python tools/setup.py check <your clockbot.yaml>")
     say(f"  3. let the ops API reach it and read the file:   docker compose -f {INSTALL_COMPOSE} "
         f"-f {shlex.quote(shown + '/' + JOIN_FILE)} up -d --force-recreate proxyconf sockproxy opsapi")
+    say(f"From now on, add `-f {shlex.quote(shown + '/' + JOIN_FILE)}` to every `docker compose -f {INSTALL_COMPOSE} ...` "
+        "command, the one `allow` prints included; without it the ops API leaves the kit's network and the kit readings "
+        "read not_checked.")
     say("To remove the kit: take the lines out of clockbot.yaml, run step 3 again without the `-f ... clockbot-join.yml` part, "
         f"then docker compose -f {shlex.quote(shown + '/compose.yml')} -p {project} --profile ebpf down -v, and delete the folder.")
     if args.ebpf:
