@@ -3,7 +3,7 @@
 From an app that is already running under Docker Compose to Clockbot watching it. Run every command below from the
 Clockbot folder (the repository's root), in order; `deploy/docker/compose.yml` is the only file you start, and Compose
 reads `deploy/docker/.env` next to it. Python 3.12 with `pip install -r requirements.txt` is needed for
-`init` and `check` (they read your app and your file); the containers bring their own. Docker Compose 2.24 or newer.
+`init`, `check` and `allow` (they read your app and your file); the containers bring their own. Docker Compose 2.24 or newer.
 
 ## 1. Draft the setup file
 
@@ -11,8 +11,8 @@ reads `deploy/docker/.env` next to it. Python 3.12 with `pip install -r requirem
 python tools/setup.py init --app myapp     # --app: the Compose project name; writes deploy/docker/clockbot.yaml
 ```
 
-`init` only reads that project's running containers (`docker ps` filtered by its Compose project label, then
-`docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
+`init` only reads that project's containers, running or stopped (`docker ps -a` filtered by its Compose project
+label, then `docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
 pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
