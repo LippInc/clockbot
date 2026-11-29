@@ -71,7 +71,8 @@ and holds `oom` at 1 for 600 s from the entry's own time.
 
 - The code is `clockbot/drivers/hostfiles.py`, one helper for any host folder (`rotated_files(folder)` counts the rotated
   files, `compress_steps(folder)` builds the steps); the ops API calls it whatever the service's kind.
-- Rotated files only (`<name>.1` to `.9`, `<name>.log.<n>`); the live `<name>.log` is never touched.
+- Rotated files only (`<name>.1` to `.9`, `<name>.log.<n>`); the live `<name>.log` is never touched. A rotated file under 64 bytes is left alone (its gzip is not smaller, so
+  compressing it frees nothing); the count (`rotated_files`, one rule `verdict`) leaves it out and the job skips it.
 - The driver works through the folder's file descriptor: it opens the log without following a symlink, refuses a log with
   more than one hard link, writes a temp copy it created exclusively, sets mode, times and (as root) owner on that open
   file, publishes by a hard link that never overwrites an existing `.gz`, and deletes the original only if its name still
@@ -79,12 +80,12 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   delete has no check-then-delete window: the name is first renamed to `<name>.clockbot-kept-<random>` in the same folder,
   that file is compared with the one that was read, and only then unlinked; a file that is not ours is never put back under its
   old name (the app's rotation removes and renames that name, so it could delete it): it stays whole under the kept name and the
-  step result reports both (`kept_as`, `was_named`). When the delete is refused because the name changed, our finished `.gz` is removed again while the file that was read still
-  exists (the app only renamed it), so a refused file costs nothing; the `.gz` is kept, and counted in `copy_kept_bytes`, only when
-  the app has already deleted that file (then it is the only copy). The job's `bytes_freed` subtracts kept copies, so it never
-  counts them as freed, and the job stops, as a failed job whose error says the app rotates its logs faster than compressing can
-  free space, after 3 refused files or as soon as kept copies make its net not positive: the agent then hands over (it pages)
-  instead of retrying. A rotated name that is not valid UTF-8 is handled as the filesystem sees it (bytes).
+  step result reports both (`kept_as`, `was_named`). When the delete is refused because the name changed, our finished `.gz` is
+  always removed again, also when the app has already deleted the file that was read (its own pruning): a refused file costs
+  nothing, the same as not having compressed it, and no copy is kept or counted. The job stops, as a failed job, only when at least 3 files were
+  refused AND at least as many as the files that did compress; its error says: the app moved or deleted N of the M files tried while Clockbot was compressing
+  them, compressing now frees no space, so a person should look at how the app rotates its logs (under 300 characters, so the page keeps
+  it whole), and the record keeps which files were compressed. The agent then hands over (it pages) instead of retrying. A rotated name that is not valid UTF-8 is handled as the filesystem sees it (bytes).
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
 - An app that rotates by renaming makes the same names again, so an earlier `.gz` can sit beside a new `app.log.1`. The rule
