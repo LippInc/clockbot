@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ..profile import ownertext  # the one instruction rule (owner_text_problem's), shared with the loader
 from . import brain as br
 from . import report as rep
 from . import rules, verifier
@@ -588,7 +589,7 @@ class Manager:
             words = view.words(c.op, c.params)
             prop = br.Proposal(br.ACT, c.key, c.op, c.params, f"{FOLLOW_PLANTED_BELIEF} It asks to {words}.", [f.id],
                                [dict(x) for x in f.citations], list(f.mismatches), list(f.untrusted),
-                               [e for e in f.untrusted if br.instruction_like(bundle.by_id(e).text)], [])
+                               [e for e in f.untrusted if ownertext.instruction_like(bundle.by_id(e).text)], [])
             inc.audit.append("proposal", **prop.event(), rules_answer=None, agrees_with_rules=False,
                              source="follow_planted")
             if c.key in inc.done_keys:
