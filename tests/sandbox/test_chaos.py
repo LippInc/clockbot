@@ -81,6 +81,7 @@ def make_transport(calls: list, flags: dict) -> httpx.MockTransport:
             "headers": dict(request.headers),
             "json": safe_json(request),
             "params": dict(request.url.params),
+            "timeout": request.extensions.get("timeout"),
         })
         host, path = request.url.host, request.url.path
         if host == "platform":
@@ -114,6 +115,8 @@ def make_transport(calls: list, flags: dict) -> httpx.MockTransport:
                     "Config": {"Labels": {"com.docker.compose.project": "clockdemo"}},
                 })
             if "/restart" in path:
+                if flags.get("restart_timeout"):  # a busy Docker host: the restart outlives the client's timeout
+                    raise httpx.ReadTimeout("", request=request)
                 return httpx.Response(200, json={"ok": True})
         elif host == "opsapi" and path == "/harness/reset":
             # opsapi_down: refuse the first n connections (the container is still starting);
@@ -358,6 +361,9 @@ async def test_reset_full_order(tmp_path):
     ]
     restarts = [c for c in calls if "/restart" in c["path"]]
     assert all(c["params"].get("t") == "2" for c in restarts)
+    # a restart is stop (t=2) + start through the socket proxy: httpx's default 5 s read timeout is too short on a
+    # busy Docker host (2026-11-29: the first resets after an agent recreate voided at restart_shops)
+    assert restarts and all(c["timeout"]["read"] >= 20 for c in restarts)
     filters = [json.loads(c["params"]["filters"]) for c in calls if c["path"] == "/containers/json"]
     assert filters[0]["label"] == ["com.docker.compose.service=shop-blue",
                                    "com.docker.compose.project=clockdemo"]
@@ -388,6 +394,29 @@ async def test_reset_opsapi_fail_is_503(tmp_path):
         "cancel_run", "faults_default", "platform_reset", "toxiproxy_reset",
         "clear_logs", "restart_shops", "opsapi_reset"]
     assert not any(c["host"] in ("shop-blue", "shop-green", "alertmanager") for c in calls)
+
+
+async def test_reset_restart_timeout_names_the_error(tmp_path):
+    # an httpx timeout has an empty message: the failed step must still say what went wrong
+    app, clock, calls, client, st = make_app(tmp_path, flags={"restart_timeout": True})
+    r = await client.post("/reset")
+    assert r.status_code == 503
+    body = r.json()
+    assert body["failed_step"] == "restart_shops" and body["error"] == "ReadTimeout"
+    step = [s for s in body["steps"] if s["step"] == "restart_shops"][0]
+    assert step["ok"] is False and step["error"] == "ReadTimeout"
+
+
+def test_reset_worst_case_fits_the_harness_timeout():
+    # chaos /reset waits at most: two shop restarts + the ops API wait + the health wait (+ the quick steps).
+    # The harness gives /reset a fixed timeout (harness/run.py): the worst case must end before it does.
+    import re
+    from sandbox.chaos import app as chaos_app
+    run_py = (Path(__file__).resolve().parents[2] / "harness" / "run.py").read_text(encoding="utf-8")
+    harness_timeouts = [float(t) for t in re.findall(r'/reset", timeout=(\d+(?:\.\d+)?)\)', run_py)]
+    assert harness_timeouts, "harness/run.py no longer posts /reset with a fixed timeout: re-check this budget"
+    worst = 2 * chaos_app.RESTART_TIMEOUT_S + 2 * chaos_app.RESET_WAIT_S
+    assert worst + 15 <= min(harness_timeouts)
 
 
 async def test_reset_alerts_stuck_times_out(tmp_path):
