@@ -24,8 +24,14 @@ def refused(name):
 
 
 def refused_for_what_it_is(name, why="is a symlink"):
-    """A refusal that is about the file itself (a symlink, a second hard link): the app changed nothing, so no `moved`."""
-    return {"file": name, "refused": why}
+    """A refusal that is about the file itself (a symlink, a second hard link): the app changed nothing, so no `moved`; the
+    driver marks it `"kind": "what"` (what the file is), and the stop text does not count it as a file tried."""
+    return {"file": name, "refused": why, "kind": "what"}
+
+
+def skipped_for_what_it_is(name):
+    """A skip that is about the file itself (under the size floor): the driver marks it the same way."""
+    return {"file": name, "skipped": "is under 64 bytes: compressing it would free no space", "kind": "what"}
 
 
 def skipped(name):
@@ -113,11 +119,12 @@ async def test_a_symlink_or_hard_link_refusal_is_recorded_but_never_stops_a_job_
 
 async def test_the_stop_counts_the_files_the_app_changed_not_the_ones_refused_for_what_they_are(tmp_path, monkeypatch):
     # 3 symlinks, then 4 real files: 1 compressed, 3 changed under us. The stop is "3 changed vs 1 done", reached at the last
-    # file; counting the symlinks would have stopped it after the third one, before any real file was tried.
+    # file; counting the symlinks would have stopped it after the third one, before any real file was tried. The text counts the
+    # 4 real files Clockbot tried, not the 3 symlinks it only looked at.
     rs = [refused_for_what_it_is(f"app.log.{k}") for k in (7, 6, 5)] + [worked("app.log.4")] \
         + [refused(f"app.log.{k}") for k in (3, 2, 1)]
     state = await run_profile_job(tmp_path, monkeypatch, rs)
-    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 7), state
+    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 4), state
     assert len(state["steps"]) == 7 and not state["pending"], state
 
 
@@ -138,4 +145,22 @@ def test_the_tally_counts_only_the_marked_refusals():
     assert t.stop() is None                                # 2 changed: not yet
     t.add(refused("m2"))
     err = t.stop()
-    assert err is not None and str(err) == jobs.rotated_too_fast_text(3, 8)
+    assert err is not None and str(err) == jobs.rotated_too_fast_text(3, 3)      # 8 results, 3 of them real files
+
+
+async def test_files_the_driver_refused_or_skipped_for_what_they_are_are_not_files_tried(tmp_path, monkeypatch):
+    rs = [refused_for_what_it_is("app.log.9"), skipped_for_what_it_is("app.log.8"), skipped_for_what_it_is("app.log.7"),
+          worked("app.log.6"), refused("app.log.5"), refused("app.log.4"), refused("app.log.3")]
+    state = await run_profile_job(tmp_path, monkeypatch, rs)
+    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 4), state    # 1 done + 3 changed
+
+
+def test_the_tally_leaves_out_what_the_driver_marked_what():
+    t = CompressTally()
+    for k in range(3):
+        t.add(refused(f"m{k}"))
+    t.add(refused_for_what_it_is("s"))
+    t.add(skipped_for_what_it_is("t"))
+    t.add({"file": "g", "skipped": "the file is gone"})       # a real file that was tried and was gone: counted
+    err = t.stop()
+    assert err is not None and str(err) == jobs.rotated_too_fast_text(3, 4), str(err)

@@ -147,4 +147,4 @@ async def test_profile_route_three_symlinks_and_three_changed_of_four_real_files
         os.symlink(tmp_path / "elsewhere", d / f"app.log.{k}")
     app_moves_the_log_away(monkeypatch, d, only={"app.log.5", "app.log.6", "app.log.7"})
     state = await run_job(tmp_path, hostfiles.compress_steps(str(d)))
-    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 7), state   # 3 changed, 1 done, 7 tried
+    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 4), state   # 3 changed + 1 done = 4 real files tried; the 3 symlinks were refused for what they are, not tried

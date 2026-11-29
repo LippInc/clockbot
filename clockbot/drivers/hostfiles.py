@@ -321,8 +321,13 @@ class _Stop(Exception):
     """The kill was seen inside the worker."""
 
 
+WHAT = "what"      # `"kind": "what"`: the file was refused or skipped for what it is, not for anything that happened to it
+
+
 def _refused(name: str, why: str) -> dict:
-    return {"file": name, "refused": why}
+    """A refusal for what the file is (a symlink, not a regular file, a second hard link): marked `"kind": "what"`, so the job's
+    stop text (`jobs.CompressTally.stop`) does not count it as a file Clockbot tried to compress."""
+    return {"file": name, "refused": why, "kind": WHAT}
 
 
 def _moved(name: str, why: str, **extra) -> dict:
@@ -404,7 +409,7 @@ def _compress_in(dfd: int, name: str, stop) -> dict:
         return {"file": name, "skipped": "the file is gone"}
     why = verdict(st)
     if why is not None:
-        return {"file": name, why[0]: why[1]}
+        return {"file": name, why[0]: why[1], "kind": WHAT}      # `verdict`: what the file is (a symlink, other names, under the floor, ...)
     gz_present = _present(dfd, gz)
     if gz_present and _present(dfd, tmp):
         raise StepFailed(_IN_THE_WAY.format(name=name, tmp=tmp))
@@ -468,7 +473,7 @@ def _compress_beside(dfd: int, name: str, src: int, fst: os.stat_result, stop) -
         if "bytes_after" in out:
             out["copy"] = gz
         return out
-    return {"file": name, "skipped": gzname.NO_FREE_NAME}
+    return {"file": name, "skipped": gzname.NO_FREE_NAME, "kind": WHAT}
 
 
 def _with_temp(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.stat_result, tmp_fd: int, stop) -> dict:
