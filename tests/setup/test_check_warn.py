@@ -116,3 +116,31 @@ def test_init_drafts_never_trip_the_warning(tmp_path):
     assert code == 0
     code, out = run(tmp_path / "clockbot.yaml")
     assert code == 0 and "warning:" not in out, out
+
+
+def test_render_robots_txt_health_url_warns_naming_the_service(tmp_path):
+    doc = ("version: 1\n"
+           "app: {name: app}\n"
+           "services:\n"
+           "  api: {platform: {kind: render, service: srv-d0cjkelq67qs70c2pugg}, "
+           'health: "https://app.onrender.com/robots.txt"}\n'
+           "  ok: {platform: {kind: render, service: srv-d0cjkelq67qs70c2puga}, "
+           'health: "https://ok.onrender.com/healthz"}\n'
+           "  local: {platform: {kind: docker, project: app, service: local}, "
+           'health: "http://local:8000/robots.txt"}\n')
+    p = tmp_path / "render.yaml"
+    p.write_text(doc, encoding="utf-8")
+    code, out = run(p)
+    assert code == 0, out
+    warn_lines = [ln for ln in out.splitlines() if ln.startswith("warning:")]
+    assert len(warn_lines) == 1, out
+    assert "api" in warn_lines[0] and "/robots.txt" in warn_lines[0] and "Render" in warn_lines[0]
+
+
+def test_render_robots_txt_notes_wrapped_and_qualified():
+    readme = Path(__file__).resolve().parents[2] / "deploy" / "docker" / "README.md"
+    robots_lines = [ln for ln in readme.read_text(encoding="utf-8").splitlines() if "/robots.txt" in ln]
+    assert len(robots_lines) == 1
+    assert len(robots_lines[0]) <= 120 and "(step 2)" not in robots_lines[0] and "k8s" not in robots_lines[0]
+    doc = C.render_robots_warnings.__doc__ or ""
+    assert "spun down" in doc and "broken" in doc

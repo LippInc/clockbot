@@ -53,6 +53,7 @@ RETRY_CAP_S = 30.0
 HTTP_TIMEOUT_S = 15.0
 STARTS_WINDOW_S = 600
 MEMORY_WINDOW_S = 600
+FREE_IDLE_SLEEP_S = 900     # free services sleep after 15 idle minutes (https://render.com/docs/free.md)
 LIST_PAGE = 100
 LIST_PAGES_MAX = 5
 
@@ -60,6 +61,8 @@ LIST_PAGES_MAX = 5
 # Source: the `type` enum of GET /services/{serviceId}/events (server_restarted, server_failed,
 # server_hardware_failure).
 START_EVENTS = frozenset({"server_restarted", "server_failed", "server_hardware_failure"})
+FAILURE_EVENTS = frozenset({"server_failed", "server_hardware_failure"})
+SERVER_EVENTS = frozenset({"server_failed", "server_hardware_failure", "server_available", "server_restarted"})
 
 # How many deploys back a rollback can reach. The count runs over the deploys list newest first, every
 # status counted, failed and newer-than-live ones included (the stricter reading; Render does not say how it
@@ -508,17 +511,80 @@ class RenderDriver:
             return PAID_PLAN_ROLLBACK_DEPTH
         return None
 
+    @staticmethod
+    def _parse_events(body: Any) -> tuple[list[dict], bool]:
+        if not isinstance(body, list):
+            raise DriverError("Render's event list answered something that is not a list")
+        out: list[dict] = []
+        unreadable_server = False
+        for row in body:
+            ev = row.get("event") if isinstance(row, dict) else None
+            if not isinstance(ev, dict):
+                continue
+            ev_type = ev.get("type")
+            ev_id = ev.get("id")
+            has_id = isinstance(ev_id, str) and bool(ev_id)
+            if ev_type in SERVER_EVENTS and (not has_id or _ts(ev.get("timestamp")) is None):
+                unreadable_server = True
+            if has_id and isinstance(ev_type, str):
+                out.append(ev)
+        return out, unreadable_server
+
+    async def _events_single(self, sid: str, since: float, cursor: str | None = None,
+                             token: CancelToken | None = None,
+                             budget: tuple[float, int] | None = None) -> tuple[list[dict], bool, list]:
+        params: dict[str, str] = {"startTime": _iso(since), "limit": str(LIST_PAGE)}
+        if cursor is not None:
+            params["cursor"] = cursor
+        resp = await self._call("GET", f"/services/{sid}/events", params=params, token=token, budget=budget)
+        body = self._json(resp)
+        events, unreadable_server = self._parse_events(body)
+        return events, unreadable_server, body
+
+    async def _events_paged(self, sid: str, since: float, token: CancelToken | None = None,
+                            budget: tuple[float, int] | None = None) -> tuple[list[dict], bool, bool]:
+        """Read up to LIST_PAGES_MAX pages of events since `since`, stopping at the first page that holds a
+        server event at or after `since` (events come newest first) or an unreadable server event.
+        Returns (events, truncated, unreadable_server). Raises DriverError on a non-list body."""
+        out: list[dict] = []
+        unreadable_server = False
+        cursor: str | None = None
+        for page in range(LIST_PAGES_MAX):
+            page_events, page_unreadable, body = await self._events_single(sid, since, cursor, token, budget)
+            out.extend(page_events)
+            unreadable_server = unreadable_server or page_unreadable
+            if page_unreadable or any(
+                e["type"] in SERVER_EVENTS and ((t := _ts(e.get("timestamp"))) is None or t >= since)
+                for e in page_events
+            ):
+                return out, False, unreadable_server
+            if len(body) < LIST_PAGE:
+                return out, False, unreadable_server
+            if page + 1 >= LIST_PAGES_MAX:
+                return out, True, unreadable_server
+            last = body[-1].get("cursor") if isinstance(body[-1], dict) else None
+            if not isinstance(last, str) or not last or len(last) > 200:
+                return out, True, unreadable_server
+            cursor = last
+        return out, True, unreadable_server
+
     async def _events(self, sid: str, since: float, token: CancelToken | None = None,
                       budget: tuple[float, int] | None = None) -> list[dict]:
-        resp = await self._call("GET", f"/services/{sid}/events",
-                                params={"startTime": _iso(since), "limit": "100"}, token=token, budget=budget)
-        body = self._json(resp)
-        out = []
-        for row in body if isinstance(body, list) else []:
-            ev = row.get("event") if isinstance(row, dict) else None
-            if isinstance(ev, dict) and isinstance(ev.get("id"), str) and isinstance(ev.get("type"), str):
-                out.append(ev)
-        return out
+        events, _unreadable, _body = await self._events_single(sid, since, token=token, budget=budget)
+        return events
+
+    @staticmethod
+    def _newest_server_event(events: list[dict], since: float) -> dict | None:
+        """Newest server event in SERVER_EVENTS at or after `since` (ties keep the API's newest-first order)."""
+        newest: dict | None = None
+        newest_ts = -math.inf
+        for e in events:
+            if e.get("type") in SERVER_EVENTS:
+                t = _ts(e.get("timestamp"))
+                if t is not None and t >= since and t > newest_ts:
+                    newest_ts = t
+                    newest = e
+        return newest
 
     async def _memory_ratio(self, sid: str, now: float) -> float | None:
         params = {"resource": sid, "startTime": _iso(now - MEMORY_WINDOW_S), "endTime": _iso(now),
@@ -556,29 +622,69 @@ class RenderDriver:
 
     async def state(self, service: Any) -> dict:
         """TRUSTED runtime readings. `service` is the profile Service. A key the platform did not report is left
-        out (not_checked)."""
+        out (not_checked).
+
+        Free-service `asleep` limit: Render shows sleep only as empty instances, so a crash that writes no server
+        event and empties the instance list reads `asleep: 1`. Otherwise the newest server event since the live
+        deploy decides, however old: a failure keeps `asleep: 0` and `running: 0`; a newer `server_available` or
+        `server_restarted` clears it.
+        """
         sid = await self._declared_id(service)
         now = self._clock.now()
         svc = await self._service(sid)
         out: dict = {}
         suspended = svc.get("suspended") == "suspended"
+        deploys_ok = True
         try:
             deploys = self._sorted(await self._deploys(sid))
         except DriverError:
             deploys = []
+            deploys_ok = False
+        live_deploy = next((d for d in deploys if d.get("status") == "live"), None)
+        has_live = live_deploy is not None
+        live_at = self._became_live(live_deploy) if live_deploy is not None else None
         last_change: list[float] = []
         if deploys:
             # serving = not suspended and some deploy is live (a newer deploy that is building or failed does not
             # stop the live one: "your original service instance continues running without interruption")
-            out["running"] = 1 if (not suspended and any(d.get("status") == "live" for d in deploys)) else 0
+            out["running"] = 1 if (not suspended and has_live) else 0
             t = self._changed_at(deploys[0])
             if t is not None:
                 last_change.append(t)
             out.update(self._release_readings(deploys, self._depth(svc)))
         elif suspended:
             out["running"] = 0
+        details = svc.get("serviceDetails")
+        plan = details.get("plan") if isinstance(details, dict) else None
+        is_free = plan == "free"
+        is_paid = (isinstance(plan, str) and plan in PAID_PLANS) or (plan is None and svc.get("type") == "static_site")
+        instances: list[dict] | None = None
+        if not suspended and is_free and deploys_ok and has_live:
+            try:
+                instances = await self._instances(sid)
+            except DriverError:
+                instances = None
+        need_long_events = (
+            not suspended
+            and is_free
+            and deploys_ok
+            and has_live
+            and instances is not None
+            and not instances
+            and live_at is not None
+            and now - live_at >= FREE_IDLE_SLEEP_S
+        )
+        events_ok = False
+        events_truncated = False
+        unreadable_server = False
+        events: list[dict] = []
         try:
-            events = await self._events(sid, now - STARTS_WINDOW_S)
+            if need_long_events:
+                assert live_at is not None
+                events, events_truncated, unreadable_server = await self._events_paged(sid, live_at)
+            else:
+                events, unreadable_server, _body = await self._events_single(sid, now - STARTS_WINDOW_S)
+            events_ok = True
             counted = [e for e in events if e["type"] in START_EVENTS
                        and (_ts(e.get("timestamp")) or 0) >= now - STARTS_WINDOW_S]
             out["starts_10m"] = len(counted)
@@ -589,6 +695,21 @@ class RenderDriver:
                         last_change.append(t)
         except DriverError:
             pass
+        if suspended or is_paid or (deploys_ok and not has_live):
+            out["asleep"] = 0
+        elif is_free and deploys_ok and has_live and instances is not None:
+            if instances:
+                out["asleep"] = 0
+            elif events_ok and not unreadable_server and live_at is not None:
+                newest_server = self._newest_server_event(events, live_at)
+                if newest_server is not None:
+                    if newest_server["type"] in FAILURE_EVENTS:
+                        out["asleep"] = 0
+                        out["running"] = 0
+                    elif now - live_at >= FREE_IDLE_SLEEP_S:
+                        out["asleep"] = 1
+                elif not events_truncated and now - live_at >= FREE_IDLE_SLEEP_S:
+                    out["asleep"] = 1
         if last_change:
             out["last_change_at"] = max(last_change)
         try:
@@ -622,10 +743,14 @@ class RenderDriver:
                          budget: tuple[float, int] | None = None) -> list[dict]:
         resp = await self._call("GET", f"/services/{sid}/instances", token=token, budget=budget)
         body = self._json(resp)
+        if not isinstance(body, list):
+            raise DriverError("Render's instance list answered something that is not a list")
         out = []
-        for row in body if isinstance(body, list) else []:
+        for row in body:
             if isinstance(row, dict) and isinstance(row.get("id"), str) and INSTANCE_ID.match(row["id"]):
                 out.append(row)
+        if body and not out:
+            raise DriverError("Render's instance list had no readable instance")
         return out
 
     def _restart_steps(self, sid: str) -> list[DriverStep]:
