@@ -380,12 +380,22 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
         if not todo:
             return total()
         ident = await asyncio.to_thread(_folder_ident, os.path.realpath(folder))
+        def acted(d: dict) -> bool:
+            return "bytes_before" in d or "finished" in d
+
+        def stopped():
+            # a kill that changed nothing says so; one that came after a file was done keeps what was done
+            if any(acted(d) for d in done):
+                return Cancelled("kill seen during compress", result=total())
+            return Cancelled("kill seen during compress: nothing changed")
+
         for p in todo:
-            token.check()
+            if token.cancelled:
+                raise stopped()
             res = await asyncio.to_thread(_gzip_one, p, lambda: token.cancelled, ident)
+            if "cancelled" in res:        # the kill was seen inside this file: it was left as it was
+                raise stopped()
             done.append(res)
-            if "cancelled" in res:
-                raise Cancelled("kill seen during compress", result=total())
         return total()
 
     async def measure(token: CancelToken) -> dict:

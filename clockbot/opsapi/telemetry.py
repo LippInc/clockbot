@@ -223,8 +223,11 @@ class Telemetry:
                 # compress_logs checks for and compresses. Consumers count this flag, never a name of their own.
                 rotated = {p.name for p in rotated_files(d)}
                 for p in sorted(d.iterdir()):
-                    if p.is_file() and not p.is_symlink():
-                        files.append({"name": p.name, "bytes": p.stat().st_size, "rotated": p.name in rotated})
+                    try:
+                        if p.is_file() and not p.is_symlink():
+                            files.append({"name": p.name, "bytes": p.stat().st_size, "rotated": p.name in rotated})
+                    except FileNotFoundError:
+                        continue          # the app renamed it away while the folder was read
             folders[svc] = files
         return {"size_bytes": size, "used_bytes": used, "used_ratio": (used / size) if size else None,
                 "folders": folders}
@@ -266,6 +269,10 @@ def rotated_files(folder: Path) -> list[Path]:
         m = ROTATED.match(p.name)
         if m and p.is_file() and not p.is_symlink() and p.resolve().parent == folder.resolve():
             no_free = p.name + ".gz" in names and gzname.free_later_name(p.name, names.__contains__) is None
-            if hostfiles.verdict(p.lstat(), p.name + ".gz.tmp" in names, no_free) is None:
+            try:
+                st = p.lstat()
+            except FileNotFoundError:
+                continue                  # the app renamed it away after the listing (it rotates by renaming): not a crash
+            if hostfiles.verdict(st, p.name + ".gz.tmp" in names, no_free) is None:
                 found.append((int(m.group(1)), p))
     return [p for _, p in sorted(found, reverse=True)]

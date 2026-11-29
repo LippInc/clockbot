@@ -12,7 +12,11 @@ Compress works through the folder's file descriptor and the file's own descripto
 swapped (the watched app can write the folder): the folder is opened `O_DIRECTORY|O_NOFOLLOW` and its device and inode
 checked; the log is opened by name with `dir_fd` and `O_NOFOLLOW`; a log with a second hard link is refused; the temp
 copy is made `O_EXCL`; owner (root only), mode and times are set on its descriptor; it is published by a hard link that
-never overwrites; the original is deleted only if its name still leads to the very file that was read. The cancel token
+never overwrites; the original is deleted only if its name still leads to the very file that was read, and that is decided
+on the file itself, not on the name: the name is first renamed to a private `.clockbot-del-<random>` in the same folder
+(atomic), the renamed file is compared with the one that was read, and only then unlinked; a file that is not ours is
+linked back under its old name (a link never overwrites), or, if the old name was taken meanwhile, left under the private
+name and reported by both names. There is no stat-then-unlink window left. The cancel token
 is looked at on every chunk (`CHUNK`, 256 KiB) and once more before the delete. Linux only: on a host without directory
 descriptors `compress_steps` raises DriverRefused and `rotated_files` still lists (it opens nothing for writing).
 
@@ -53,6 +57,9 @@ _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 CHANGED = "the log changed during compress; nothing deleted"
+_IN_THE_WAY = ("{name}: a temporary copy {tmp} is in the way (another compress job may be running; if none is, it is a "
+               "leftover you can remove)")
+DEL_PREFIX = ".clockbot-del-"      # the private name a log is renamed to just before it is deleted
 
 
 def _swallow(fut: asyncio.Future) -> None:
@@ -75,7 +82,7 @@ def verdict(st: os.stat_result, tmp_present: bool = False, no_free_name: bool = 
     if st.st_nlink > 1:
         return "refused", _other_names(st)
     if tmp_present:
-        return "skipped", "a leftover .gz.tmp is in the way; remove it by hand"
+        return "skipped", "a temporary .gz.tmp copy is in the way (another compress job may be running; a leftover is named by the setup check)"
     if no_free_name:
         return "skipped", gzname.NO_FREE_NAME
     return None
@@ -97,7 +104,10 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
         for e in entries:
             if not ROTATED_RE.fullmatch(e.name):
                 continue
-            st = e.stat(follow_symlinks=False)
+            try:
+                st = e.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue                  # the app renamed it away after the listing: not a reason to fail the whole folder
             no_free = e.name + ".gz" in names and gzname.free_later_name(e.name, names.__contains__) is None
             if include_links and stat.S_ISLNK(st.st_mode) or verdict(
                     st, e.name + ".gz.tmp" in names, no_free) is None:
@@ -145,6 +155,7 @@ def compress_steps(folder: str) -> list[DriverStep]:
 # ---- check: the folder -----------------------------------------------------------------------------
 _FD_OPS = (bool(_O_DIRECTORY) and bool(_O_NOFOLLOW) and os.open in os.supports_dir_fd
            and os.link in os.supports_dir_fd and os.stat in os.supports_dir_fd and os.unlink in os.supports_dir_fd
+           and os.rename in os.supports_dir_fd
            and hasattr(os, "fchmod"))
 
 
@@ -160,6 +171,8 @@ _STAMPED_TMP_RE = re.compile(r"^(?P<base>.+)\.[0-9]{8}T[0-9]{6}Z(?:-[2-9])?\.gz\
 def _leftover_of_rotated(n: str) -> bool:
     """A leftover temp of a rotated log: `<rotated>.gz.tmp`, or the temp of a second copy, `<rotated>.<UTC stamp>[-2..-9].gz.tmp`
     (a compress that was killed while writing leaves one; on a small volume it also holds space)."""
+    if n.startswith(DEL_PREFIX):
+        return True                       # a log renamed for its delete that a crash (or a taken old name) left in place
     if n.endswith(".gz.tmp") and ROTATED_RE.fullmatch(n[:-len(".gz.tmp")]):
         return True
     m = _STAMPED_TMP_RE.fullmatch(n)
@@ -186,7 +199,7 @@ def check_folder(sid: str, folder: str | None, source: str = "host") -> list[Che
                             f"could not list {root} to look for leftover .gz.tmp copies: {exc.strerror or exc}"))
     if left is not None:
         checks.append(check("folder_leftovers", NOT_MET if left else MET,
-                            (f"leftover temp copies (the plain ones block their files, all of them hold space) until removed by hand: {', '.join(left[:5])}"
+                            (f"leftover temp copies (a plain <name>.gz.tmp fails its file's step, a stamped one is stepped over, a `.clockbot-del-` name is a rotated log that was renamed for its delete and is still whole: look before removing; all of them hold space): {', '.join(left[:5])}"
                              f"{' ...' if len(left) > 5 else ''}") if left else "no leftover .gz.tmp"))
     if not fd_ops():
         return checks + [check("folder_writable", NOT_CHECKED, "this host has no directory file descriptors, so "
@@ -321,7 +334,7 @@ def _compress_in(dfd: int, name: str, stop) -> dict:
         return {"file": name, why[0]: why[1]}
     gz_present = _present(dfd, gz)
     if gz_present and _present(dfd, tmp):
-        raise StepFailed(f"{name}: a leftover {tmp} is in the way; remove it by hand")
+        raise StepFailed(_IN_THE_WAY.format(name=name, tmp=tmp))
     try:
         src = os.open(name, os.O_RDONLY | _O_NOFOLLOW | _O_CLOEXEC | _O_NONBLOCK, dir_fd=dfd)
     except FileNotFoundError:
@@ -358,7 +371,7 @@ def _compress_to(dfd: int, name: str, gz: str, src: int, fst: os.stat_result, st
     try:
         tmp_fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW | _O_CLOEXEC, 0o600, dir_fd=dfd)
     except FileExistsError:
-        raise StepFailed(f"{name}: a leftover {tmp} is in the way; remove it by hand") from None
+        raise StepFailed(_IN_THE_WAY.format(name=name, tmp=tmp)) from None
     except OSError as exc:
         raise StepFailed(f"{name}: cannot make {tmp} ({exc.strerror}); nothing done") from None
     return _with_temp(dfd, name, gz, tmp, src, fst, tmp_fd, stop)
@@ -426,6 +439,39 @@ def _is_complete_copy(dfd: int, gz: str, src: int, fst: os.stat_result, stop) ->
         os.close(gfd)
 
 
+def _take_away(dfd: int, name: str, ident: tuple[int, int]) -> tuple[bool, dict]:
+    """Delete `name` only if it is the file with `ident` (st_dev, st_ino) and has one name, with no window between the check and
+    the delete: the name is renamed to a private `.clockbot-del-<random>` in the same folder (atomic, whatever the name leads to
+    right now), the renamed file is compared, and only a file that is ours is unlinked. A file that is not ours (the app
+    rotated in the last microseconds, or a second name appeared) is linked back under its old name; a link never overwrites,
+    so if the old name was taken meanwhile the file stays under the private name and the result names both (`kept_as`,
+    `was_named`). Returns (deleted, extra result keys). Nothing is lost and nothing is overwritten on any path."""
+    private = f"{DEL_PREFIX}{secrets.token_hex(6)}"
+    try:
+        os.rename(name, private, src_dir_fd=dfd, dst_dir_fd=dfd)
+    except FileNotFoundError:
+        return False, {}
+    try:
+        st = os.stat(private, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False, {}
+    if (st.st_dev, st.st_ino) == ident and st.st_nlink == 1 and stat.S_ISREG(st.st_mode):
+        try:
+            os.unlink(private, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        return True, {}
+    try:
+        os.link(private, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+    except OSError:                   # the old name is taken (or cannot be made): the file stays, whole, under the private name
+        return False, {"kept_as": private, "was_named": name}
+    try:
+        os.unlink(private, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    return False, {}
+
+
 def _finish_earlier(dfd: int, name: str, src: int, fst: os.stat_result, stop) -> dict:
     """An earlier compress was cut off between its publish and its delete: the copy is whole, so the original goes, by the
     same guard as the delete of a fresh compress (the name still leads to the file that was read)."""
@@ -437,10 +483,9 @@ def _finish_earlier(dfd: int, name: str, src: int, fst: os.stat_result, stop) ->
         cur = None
     if cur is None or (cur.st_dev, cur.st_ino) != (fst.st_dev, fst.st_ino) or cur.st_nlink != 1:
         return {"file": name, "refused": CHANGED}
-    try:
-        os.unlink(name, dir_fd=dfd)
-    except FileNotFoundError:
-        return {"file": name, "refused": CHANGED}
+    deleted, extra = _take_away(dfd, name, (fst.st_dev, fst.st_ino))
+    if not deleted:
+        return {"file": name, "refused": CHANGED, **extra}
     return {"file": name, "finished": gzname.FINISHED, "bytes_freed": fst.st_size}
 
 
@@ -527,10 +572,9 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
     now_src = os.fstat(src)
     if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
         return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)"}
-    try:
-        os.unlink(name, dir_fd=dfd)    # the one thing this driver deletes
-    except FileNotFoundError:
-        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)"}
+    deleted, extra = _take_away(dfd, name, (now_src.st_dev, now_src.st_ino))   # the one thing this driver deletes
+    if not deleted:
+        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)", **extra}
     return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
 
 
