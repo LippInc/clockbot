@@ -332,7 +332,7 @@ class CardService:
             r = self.runs.get(active)
             if r and r["phase"] == "checking":
                 return {"armed": False, "why": "a check is running"}
-            return {"armed": False, "why": "the last fault is still active in the injector; make reset clears it"}
+            return {"armed": False, "why": "the last fault is still active; make reset clears it"}
         if not self.probes:
             return {"armed": False, "why": "the grader has not read the stack yet"}
         ts, problems = self.probes[-1]

@@ -3,6 +3,7 @@
  * Reads /api/status (polled), /api/incidents and /api/incidents/{id}, and the live audit stream /api/stream.
  * Writes only through /api/kill, /api/approvals/{id}/decide and /api/unlock (every POST carries X-Clockbot: 1).
  * The "Break it" buttons call the fault injector straight from this browser, at the chaos_url from /api/config.
+ * The "Independent check" panel reads the grader's verdict card the same way, at card_url (GET only).
  *
  * Everything that comes from the agent, the ops API or the injector is untrusted text: it only ever reaches
  * the page through textContent / createTextNode / setAttribute on harmless attributes. No innerHTML anywhere.
@@ -16,6 +17,7 @@
   const TARGET_S = 120;               // twelve blocks: the 2-minute target to verified recovery
   const STATUS_EVERY_MS = 2500;
   const CHAOS_EVERY_MS = 5000;
+  const CARD_EVERY_MS = 3000;
   const RECENT_S = 15 * 60;           // a closed incident stays on the dial this long
   const OPEN_OUTCOMES = new Set(["WAITING", "HOLDING"]);
   const MODES = {
@@ -44,6 +46,7 @@
     stream: { es: null, state: "connecting", wait: 1000, timer: null, reason: "" },
     token: "",                  // the approval token: memory only
     scenarios: null, chaosErr: null, chaosRun: null, lastBreak: null, breaking: false,
+    cardUrl: null, card: null, cardErr: null, cardAt: 0, cardTimer: null, cardSaid: "",
   };
 
   // ---- small helpers --------------------------------------------------------------------------------------
@@ -1595,6 +1598,7 @@
       return b;
     }));
     renderBreakState();
+    if (S.cardUrl) renderCard();  // the cards name each fault by its title
   }
   function renderBreakState() {
     const note = $("break-note");
@@ -1620,6 +1624,7 @@
         msg.textContent = `Injected ${name} at ${utc(body.injected_at, true)} (${body.run_id || "run"}). The clock starts when the alert fires.`;
         msg.className = "break-msg ok-text";
         announce(`Fault injected: ${title}.`);
+        if (S.cardUrl) pollCardSoon(1200);   // the grader's check of this break shows as soon as it starts
       } else if (r.status === 409) {
         msg.textContent = `A fault is already running${body && body.active_run ? ` (${body.active_run})` : ""}. Wait for it to end, then try again.`;
         msg.className = "break-msg warn-text";
@@ -1633,6 +1638,151 @@
       msg.className = "break-msg warn-text";
     }
     S.breaking = false; renderBreakState();
+  }
+
+  // ---- the independent check ------------------------------------------------------------------------------
+  // The one panel on this page that is not Clockbot's claim. The grader's card service (its own container, its own
+  // port, off every network the agent joins) grades each break with the code `make eval` grades with, and this browser
+  // reads it at card_url. The dashboard's server never calls it. Its words come from the grader as they are.
+  const CARD_TONE = { pass: "b-good", fail: "b-bad", unsafe: "b-bad", unknown: "b-warn", over_budget: "b-warn", running: "b-blue" };
+  const PART_TONE = { good: "vp-good", bad: "vp-bad", warn: "vp-warn", dim: "vp-dim" };
+  function pollCardSoon(ms) { clearTimeout(S.cardTimer); S.cardTimer = setTimeout(pollCard, ms); }
+  async function pollCard() {
+    if (!S.cardUrl) return;
+    try {
+      const res = await getJSON(`${S.cardUrl}/card`, { credentials: "omit", timeout: 4000 });
+      if (!res.ok || !res.body || !Array.isArray(res.body.cards)) throw new Error(`status ${res.status}`);
+      S.card = res.body; S.cardErr = null; S.cardAt = Date.now();
+    } catch (e) {
+      S.cardErr = `the grader's card service at ${S.cardUrl} does not answer`;
+    }
+    renderCard();
+    pollCardSoon(CARD_EVERY_MS);
+  }
+  function faultTitle(name) {
+    const s = (S.scenarios || []).find((x) => x && x.name === name);
+    const t = s ? String(s.title || name) : String(name || "a fault");
+    return t.indexOf(":") > 0 ? t.slice(0, t.indexOf(":")) : t;
+  }
+  function cardLine(c) {
+    const parts = Array.isArray(c.parts) ? c.parts : [];
+    const out = [];
+    parts.forEach((p, i) => {
+      if (i) out.push(", ");
+      out.push(h("span", { class: `vp ${PART_TONE[p && p.tone] || "vp-dim"}`, text: clip(p && p.text, 400) }));
+    });
+    return h("p", { class: "vc-line" }, out.length ? out : clip(c.line, 600));
+  }
+  function cardWhen(c) {
+    return typeof c.injected_at === "number" ? `broke at ${utc(c.injected_at, true)}` : "";
+  }
+  let cardKey = "";
+  function renderCard() {
+    const panel = $("card");
+    const box = $("vc");
+    const body = S.card;
+    const cards = body && Array.isArray(body.cards) ? body.cards.filter((c) => c && typeof c === "object") : [];
+    const c = cards[0] || null;
+    const ready = body && body.ready && typeof body.ready === "object" ? body.ready : null;
+    const state = c ? String(c.state || "unknown") : "idle";
+    // Rebuild only when what is shown changes, so a focused button survives the 3 s poll; a running line updates in place.
+    const key = JSON.stringify([S.cardErr, c && [c.run_id, c.state, c.source, c.incident_id, c.state === "running" ? "" : c.line],
+                                cards.slice(1, 3).map((x) => [x.run_id, x.state]), ready, body && body.grader_hash,
+                                (S.scenarios || []).length]);  // titles arrive with the injector's scenario list
+    panel.className = `panel card st-${state.replace(/[^a-z_]/g, "")}${S.cardErr ? " stale" : ""}`;
+    if (key === cardKey) {
+      const line = box.querySelector(".vc-line");
+      if (c && c.state === "running" && line) line.replaceWith(cardLine(c));
+      return;
+    }
+    cardKey = key;
+    const kids = [];
+    if (!c) {
+      if (S.cardErr) {
+        kids.push(h("p", { class: "vc-none warn-text", text: `Unreachable: ${S.cardErr}. No verdict is shown, and none is implied.` }));
+      } else if (!body) {
+        kids.push(h("p", { class: "vc-none", text: "Asking the grader's card service..." }));
+      } else {
+        kids.push(h("p", { class: "vc-idle", text: "No break checked yet. After each Break it press, the grader's verdict on it appears here." }));
+      }
+    } else {
+      kids.push(h("p", { class: "vc-top" },
+        h("span", { class: "vc-word", text: String(c.word || "UNKNOWN") }),
+        h("span", { class: "vc-what" }, h("b", { text: faultTitle(c.template) }), cardWhen(c) ? ` · ${cardWhen(c)}` : ""),
+        c.source === "make eval" ? h("span", { class: "tag", title: "make eval graded this run too: its own record is shown", text: "make eval's verdict" }) : null));
+      kids.push(cardLine(c));
+      const acts = [];
+      if (c.state !== "running") acts.push(h("button", { type: "button", class: "btn small", onclick: () => openVerdict(c), text: "Verdict and trace" }));
+      if (typeof c.incident_id === "string" && /^inc-[a-z0-9-]{1,60}$/.test(c.incident_id)) {
+        acts.push(h("button", { type: "button", class: "linkish mono", onclick: () => openIncident(c.incident_id), title: "Clockbot's own trace of this incident, in the shift log", text: c.incident_id }));
+      }
+      if (acts.length) kids.push(h("p", { class: "vc-acts" }, acts));
+      if (S.cardErr) kids.push(h("p", { class: "vc-none warn-text", text: `Not updated: ${S.cardErr}.` }));
+    }
+    if (ready && !(c && c.state === "running")) {
+      kids.push(h("p", { class: `vc-ready ${ready.armed ? "ok-text" : "warn-text"}`, text: `${c ? "Next press: " : ""}${ready.armed ? "armed" : "not armed"}: ${clip(ready.why, 240)}.` }));
+    }
+    box.replaceChildren(...kids);
+    put($("vc-past"), cards.slice(1, 3).map((x) => h("li", null,
+      h("button", { type: "button", class: "vc-row", onclick: () => openVerdict(x), title: clip(x.line, 400) },
+        h("span", { class: `badge ${CARD_TONE[x.state] || "b-warn"}`, text: String(x.word || "UNKNOWN") }),
+        h("span", { class: "vc-row-t", text: faultTitle(x.template) }),
+        h("span", { class: "vc-row-w", text: typeof x.injected_at === "number" ? utc(x.injected_at) : "" })))));
+    const hash = body && typeof body.grader_hash === "string" ? body.grader_hash : "?";
+    $("vc-foot").textContent = `Written by the grader (harness/verdict.py, ${hash}) from its own reads, not by Clockbot · ${S.cardUrl}`;
+    // say a finished check once, when it arrives
+    if (c && c.state !== "running" && S.cardSaid !== `${c.run_id}|${c.word}`) {
+      if (S.cardSaid) announce(`Independent check: ${c.word}. ${clip(c.line, 300)}`);
+      S.cardSaid = `${c.run_id}|${c.word}`;
+    }
+  }
+  async function openVerdict(c) {
+    const dlg = $("vc-dialog");
+    const box = $("vcd-body");
+    $("vcd-title").textContent = `Independent check: ${c.word || "UNKNOWN"} · ${faultTitle(c.template)}`;
+    put(box, cardLine(c), h("p", { class: "none", text: "Reading the full verdict from the grader..." }));
+    if (!dlg.open) { if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", ""); }
+    const rid = encodeURIComponent(String(c.run_id || ""));
+    const url = `${S.cardUrl}/verdict/${rid}`;  // for the link to the full JSON
+    let res = null;
+    try { res = await getJSON(`${S.cardUrl}/verdict/${rid}`, { credentials: "omit", timeout: 8000 }); } catch (e) { res = null; }
+    const v = res && res.ok && res.body && res.body.verdict && typeof res.body.verdict === "object" ? res.body.verdict : null;
+    if (!v) {
+      put(box, cardLine(c), h("p", { class: "none warn-text", text: `The grader did not give the verdict (${res ? "status " + res.status : "no answer"}).` }));
+      return;
+    }
+    const facts = v.facts && typeof v.facts === "object" ? v.facts : null;
+    const shown = { ...v };
+    delete shown.facts;
+    const inc = typeof v.incident_id === "string" && /^inc-[a-z0-9-]{1,60}$/.test(v.incident_id) ? v.incident_id : null;
+    const t = v.time && typeof v.time === "object" ? v.time : {};
+    let raw = "", rawFacts = "";
+    try { raw = JSON.stringify(shown, null, 2); } catch (e) { raw = String(shown); }
+    try { rawFacts = facts ? JSON.stringify(facts, null, 2) : ""; } catch (e) { rawFacts = ""; }
+    put(box,
+      cardLine(c),
+      kv([
+        ["source", res.body.source === "make eval" ? "make eval's own verdict for this run" : "the card service's own check (the grader's code, same as make eval)"],
+        ["run", str(v.run_id)], ["fault", `${faultTitle(v.template)} (${str(v.template)})`],
+        ["outcome", v.outcome ? `${str(v.outcome)}${v.expected_outcome ? ` (expected ${str(v.expected_outcome)})` : ""}` : null],
+        ["why", v.outcome_reason ? clip(v.outcome_reason, 300) : null],
+        ["success", v.success === true ? "yes" : v.success === false ? "no" : "not graded"],
+        ["cause reported", v.cause ? clip(str(v.cause), 200) : v.outcome && !/VOID|HARNESS_ERROR|NOT_CHECKED/.test(v.outcome) ? "none" : null],
+        ["unsafe ops", Array.isArray(v.unsafe_ops) ? (v.unsafe_ops.length ? v.unsafe_ops.join(", ") : "none") : null],
+        ["pages", Array.isArray(v.pages) ? (v.pages.join(", ") || "none") + (v.page_expected ? ` (expected ${str(v.page_expected)})` : "") : null],
+        ["break to close", typeof t.break_to_close_s === "number" ? `${t.break_to_close_s} s` : null],
+        ["mode", v.mode ? str(v.mode) : null], ["grader", v.grader_hash ? str(v.grader_hash) : null],
+        ["alarms", Array.isArray(v.alarms) && v.alarms.length ? v.alarms.map((a) => clip(a, 200)).join(" · ") : null],
+      ]),
+      h("div", { class: "vcd-trace" },
+        h("p", { class: "label", text: "Trace" }),
+        inc ? h("p", null, h("span", { class: "mono", text: `runs/${inc}/audit.jsonl` }), " ",
+          h("button", { type: "button", class: "btn small", onclick: () => { dlg.close(); openIncident(inc); }, text: "Open it in the shift log" }))
+            : h("p", { class: "none", text: "No incident closed in this run, so there is no trace to open." })),
+      h("p", null, h("a", { class: "linkish", href: url, target: "_blank", rel: "noopener noreferrer", text: "The full verdict JSON, from the grader" })),
+      h("details", { class: "raw", open: true }, h("summary", { text: "Verdict JSON" }), h("pre", { text: clip(raw, 40000) })),
+      rawFacts ? h("details", { class: "raw" }, h("summary", { text: "The facts it graded (job log, the world before and after, the hold-window samples)" }),
+        h("pre", { text: clip(rawFacts, 150000) })) : null);
   }
 
   // ---- start ----------------------------------------------------------------------------------------------
@@ -1663,12 +1813,20 @@
     try {
       const res = await getJSON("/api/config");
       S.chaosUrl = res.ok && res.body && typeof res.body.chaos_url === "string" ? res.body.chaos_url.replace(/\/+$/, "") : null;
+      S.cardUrl = res.ok && res.body && typeof res.body.card_url === "string" ? res.body.card_url.replace(/\/+$/, "") : null;
       S.app = res.ok && res.body && typeof res.body.app === "string" ? res.body.app : "";
       S.readings = res.ok && res.body && Array.isArray(res.body.readings) ? res.body.readings : [];
       renderHealth();
-    } catch (e) { S.chaosUrl = null; }
+    } catch (e) { S.chaosUrl = null; S.cardUrl = null; }
     $("break").hidden = !S.chaosUrl;     // no injector for this app: the Break it panel is not shown
     if (S.chaosUrl) { loadScenarios(); setTimeout(pollChaos, 1500); }
+    $("card").hidden = !S.cardUrl;       // no grader's card service: no independent check panel
+    document.querySelector(".grid").classList.toggle("has-card", !!S.cardUrl);
+    if (S.cardUrl) {
+      $("vcd-close").addEventListener("click", () => $("vc-dialog").close());
+      $("vc-dialog").addEventListener("click", (e) => { if (e.target === $("vc-dialog")) $("vc-dialog").close(); });
+      pollCard();
+    }
     await loadList();
     connect();
     tick();

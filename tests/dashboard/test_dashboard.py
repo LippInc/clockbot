@@ -66,7 +66,7 @@ def up():
 @pytest.fixture
 def client(up):
     app = create_app(http=httpx.AsyncClient(transport=httpx.MockTransport(up.handle)), ops_url=OPS, agent_url=AGENT,
-                     chaos_url="http://localhost:8090")
+                     chaos_url="http://localhost:8090", card_url="http://localhost:8091")
     return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://dash")
 
 
@@ -105,6 +105,41 @@ async def test_dashboard_never_calls_the_injector(client, up):
     await client.get("/api/incidents")
     await client.post("/api/kill", headers=W)
     assert all(c.url.host in ("opsapi", "agent") for c in up.calls)
+
+
+async def test_config_gives_the_browser_the_card_url_only_when_one_is_set(client, monkeypatch):
+    """The grader's verdict card, like the injector: the browser reads it at the URL a compose file sets
+    (docker-compose.yml, CARD_PUBLIC_URL); with none set the config says null and the page hides the panel."""
+    assert (await client.get("/api/config")).json()["card_url"] == "http://localhost:8091"
+    monkeypatch.delenv("CARD_PUBLIC_URL", raising=False)
+    bare = create_app(http=httpx.AsyncClient(transport=httpx.MockTransport(Upstream().handle)), ops_url=OPS, agent_url=AGENT)
+    assert (await httpx.AsyncClient(transport=httpx.ASGITransport(app=bare), base_url="http://dash").get("/api/config")).json()["card_url"] is None
+    monkeypatch.setenv("CARD_PUBLIC_URL", "http://localhost:9191/")
+    env = create_app(http=httpx.AsyncClient(transport=httpx.MockTransport(Upstream().handle)), ops_url=OPS, agent_url=AGENT)
+    assert (await httpx.AsyncClient(transport=httpx.ASGITransport(app=env), base_url="http://dash").get("/api/config")).json()["card_url"] == "http://localhost:9191"
+
+
+async def test_dashboard_never_calls_the_card_service(client, up):
+    """The card is the grader's voice: the dashboard's server neither reads nor relays it; the browser does."""
+    for path in ("/api/config", "/api/status", "/api/incidents", "/api/incidents/inc-20261127-200000-ab12", "/api/stream"):
+        await client.get(path)
+    await client.post("/api/kill", headers=W)
+    assert up.calls and all(c.url.host in ("opsapi", "agent") for c in up.calls)
+    assert not any(":8091" in str(c.url) for c in up.calls)
+
+
+def test_the_independent_check_panel_is_hidden_until_card_url_is_set_and_reads_get_only():
+    import re
+    from pathlib import Path
+    static = Path(__file__).resolve().parents[2] / "clockbot" / "dashboard" / "static"
+    html = (static / "index.html").read_text(encoding="utf-8")
+    assert re.search(r'<section[^>]*\bid="card"[^>]*\bhidden\b', html), "the card panel must be hidden until card_url is set"
+    js = (static / "app.js").read_text(encoding="utf-8")
+    # every request to the card service: a GET through getJSON, no cookies; never fetch() or post() to it
+    calls = re.findall(r"\b(getJSON|fetch|post)\(`\$\{S\.cardUrl\}[^`]*`([^)]*)\)", js)
+    assert len(calls) == 2, calls  # /card and /verdict/<run_id>
+    assert all(fn == "getJSON" and "method" not in rest and 'credentials: "omit"' in rest for fn, rest in calls), calls
+    assert not re.search(r"\b(fetch|post)\([^;]*cardUrl", js)
 
 
 async def test_incident_list_and_one_incident(client):

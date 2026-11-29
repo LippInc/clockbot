@@ -124,7 +124,7 @@ def test_while_the_check_runs_the_card_says_running_and_the_next_press_is_not_ar
     assert "checking the app for 90 s after the close (4 samples so far)" in rig.cards_now()[0]["line"]
     rig.deferred.pop()()
     assert rig.cards_now()[0]["word"] == "PASS"
-    assert rig.svc.ready(rig.now[0])["why"] == "the last fault is still active in the injector; make reset clears it"
+    assert rig.svc.ready(rig.now[0])["why"] == "the last fault is still active; make reset clears it"
 
 
 def test_a_break_seen_too_late_is_not_checked(rig):

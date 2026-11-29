@@ -12,6 +12,9 @@ It never talks to the fault injector: the page's "Break it" buttons call it from
 localhost, so the injector stays off the ops network. There is no injector unless a compose file sets
 CHAOS_PUBLIC_URL, and then the page shows the panel; without it the config says `chaos_url: null` and the panel
 stays hidden. It holds no agent key, so it cannot run an op, and it reads the app only through the keyless summary.
+
+The same holds for an independent verdict card, when a compose file sets CARD_PUBLIC_URL: the page reads it from the
+browser at that URL (the config says `card_url`), and this process never calls it. Without it the panel stays hidden.
 """
 from __future__ import annotations
 
@@ -140,10 +143,11 @@ def headline(summary: dict | None, rows: list | None) -> dict:
 
 
 def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None, agent_url: str | None = None,
-               chaos_url: str | None = None) -> FastAPI:
+               chaos_url: str | None = None, card_url: str | None = None) -> FastAPI:
     ops = (ops_url or os.environ.get("OPS_URL", "http://opsapi:7000")).rstrip("/")
     agent = (agent_url or os.environ.get("AGENT_URL", "http://agent:7100")).rstrip("/")
     chaos = (chaos_url or os.environ.get("CHAOS_PUBLIC_URL") or "").rstrip("/") or None
+    card = (card_url or os.environ.get("CARD_PUBLIC_URL") or "").rstrip("/") or None
     client = http or httpx.AsyncClient(timeout=httpx.Timeout(5.0))
     app = FastAPI(title="Clockbot dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -187,7 +191,7 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
                     for s in summary.get("signals") or [] if isinstance(s, dict) and isinstance(s.get("name"), str)]
         app_name = summary.get("app") if isinstance(summary.get("app"), str) else None
         sw = summary.get("switches")
-        return {"chaos_url": chaos, "app": app_name, "readings": readings,
+        return {"chaos_url": chaos, "card_url": card, "app": app_name, "readings": readings,
                 "switches": sw if isinstance(sw, dict) else {}}
 
     @app.get("/api/status")
