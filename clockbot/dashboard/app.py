@@ -19,6 +19,7 @@ browser at that URL (the config says `card_url`), and this process never calls i
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 import re
 from pathlib import Path
@@ -31,6 +32,7 @@ from fastapi.staticfiles import StaticFiles
 from ..killwait import kill_timeout
 
 STATIC = Path(__file__).parent / "static"
+MAX_STREAMS = 40
 INCIDENT_ID = re.compile(r"^inc-[a-z0-9-]{1,60}$")
 APPROVAL_ID = re.compile(r"^ap-[0-9a-f]{8}$")
 # Every write route needs this header. A plain cross-site form or image cannot send a custom header, and the
@@ -142,14 +144,54 @@ def headline(summary: dict | None, rows: list | None) -> dict:
     return {"quiet": quiet, "text": "All quiet" if quiet else "Needs a look", "reasons": reasons[:12]}
 
 
+class _StreamGuard:
+    """Wrap the SSE generator so the concurrency slot always releases even if closed before first iteration."""
+
+    def __init__(self, agen, release) -> None:
+        self._agen = agen
+        self._release = release
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        return await self._agen.__anext__()
+
+    async def aclose(self) -> None:
+        try:
+            await self._agen.aclose()
+        finally:
+            self._release()
+
+
 def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None, agent_url: str | None = None,
-               chaos_url: str | None = None, card_url: str | None = None) -> FastAPI:
+               chaos_url: str | None = None, card_url: str | None = None,
+               public_demo: bool | None = None) -> FastAPI:
     ops = (ops_url or os.environ.get("OPS_URL", "http://opsapi:7000")).rstrip("/")
     agent = (agent_url or os.environ.get("AGENT_URL", "http://agent:7100")).rstrip("/")
     chaos = (chaos_url or os.environ.get("CHAOS_PUBLIC_URL") or "").rstrip("/") or None
     card = (card_url or os.environ.get("CARD_PUBLIC_URL") or "").rstrip("/") or None
+    is_public = (os.environ.get("PUBLIC_DEMO", "").strip().lower() in ("1", "true", "yes")) if public_demo is None else bool(public_demo)
+    owns_http = http is None
     client = http or httpx.AsyncClient(timeout=httpx.Timeout(5.0))
-    app = FastAPI(title="Clockbot dashboard", docs_url=None, redoc_url=None, openapi_url=None)
+    stream_client = http or httpx.AsyncClient(
+        timeout=httpx.Timeout(5.0, read=None),
+        limits=httpx.Limits(max_connections=MAX_STREAMS + 10, max_keepalive_connections=20),
+    )
+    stream_sem = asyncio.Semaphore(MAX_STREAMS)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        try:
+            yield
+        finally:
+            if owns_http:
+                await client.aclose()
+                await stream_client.aclose()
+
+    app = FastAPI(title="Clockbot dashboard", docs_url=None, redoc_url=None, openapi_url=None, lifespan=lifespan)
+    app.state.client = client
+    app.state.stream_client = stream_client
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
     async def get(url: str, params: dict | None = None) -> tuple[dict | None, str | None]:
@@ -167,6 +209,10 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
     def need_write_header(request: Request) -> None:
         if request.headers.get(WRITE_HEADER) != "1":
             raise HTTPException(403, "write calls come from the dashboard page only")
+
+    def ensure_not_public() -> None:
+        if is_public:
+            raise HTTPException(403, "public demo: kill switch and approvals are disabled here")
 
     async def relay(r: httpx.Response) -> JSONResponse:
         try:
@@ -191,8 +237,11 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
                     for s in summary.get("signals") or [] if isinstance(s, dict) and isinstance(s.get("name"), str)]
         app_name = summary.get("app") if isinstance(summary.get("app"), str) else None
         sw = summary.get("switches")
-        return {"chaos_url": chaos, "card_url": card, "app": app_name, "readings": readings,
-                "switches": sw if isinstance(sw, dict) else {}}
+        out = {"chaos_url": chaos, "card_url": card, "app": app_name, "readings": readings,
+               "switches": sw if isinstance(sw, dict) else {}}
+        if is_public:
+            out["public_demo"] = True
+        return out
 
     @app.get("/api/status")
     async def status(range_s: int = 0):
@@ -228,23 +277,42 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
 
     @app.get("/api/stream")
     async def stream():
-        async def events():
-            yield "retry: 2000\n\n"
-            try:
-                async with client.stream("GET", f"{agent}/v1/stream", timeout=httpx.Timeout(5.0, read=None)) as r:
-                    if r.status_code != 200:
-                        yield f"event: agent_down\ndata: {{\"reason\": \"status {r.status_code}\"}}\n\n"
-                        return
-                    async for chunk in r.aiter_bytes():  # decoded: our own headers go out, not the agent's
-                        yield chunk
-            except httpx.HTTPError as exc:
-                yield f"event: agent_down\ndata: {{\"reason\": \"{type(exc).__name__}\"}}\n\n"
+        if stream_sem.locked():
+            raise HTTPException(503, "too many live streams open; try again shortly")
+        await stream_sem.acquire()
+        released = False
 
-        return StreamingResponse(events(), media_type="text/event-stream",
-                                 headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        def release() -> None:
+            nonlocal released
+            if not released:
+                released = True
+                stream_sem.release()
+
+        async def events():
+            try:
+                yield "retry: 2000\n\n"
+                try:
+                    async with stream_client.stream("GET", f"{agent}/v1/stream", timeout=httpx.Timeout(5.0, read=None)) as r:
+                        if r.status_code != 200:
+                            yield f"event: agent_down\ndata: {{\"reason\": \"status {r.status_code}\"}}\n\n"
+                            return
+                        async for chunk in r.aiter_bytes():  # decoded: our own headers go out, not the agent's
+                            yield chunk
+                except httpx.HTTPError as exc:
+                    yield f"event: agent_down\ndata: {{\"reason\": \"{type(exc).__name__}\"}}\n\n"
+            finally:
+                release()
+
+        try:
+            return StreamingResponse(_StreamGuard(events(), release), media_type="text/event-stream",
+                                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+        except BaseException:
+            release()
+            raise
 
     @app.post("/api/kill")
     async def kill(request: Request):
+        ensure_not_public()
         need_write_header(request)
         try:
             wait = await kill_wait(client, ops)
@@ -257,6 +325,7 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
     @app.post("/api/approvals/{aid}/decide")
     async def decide(aid: str, request: Request, body: dict = Body(default_factory=dict),
                      x_approval_token: str = Header(default="")):
+        ensure_not_public()
         need_write_header(request)
         if not APPROVAL_ID.match(aid):
             raise HTTPException(404, "unknown approval")
@@ -271,6 +340,7 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
 
     @app.post("/api/unlock")
     async def unlock(request: Request, x_approval_token: str = Header(default="")):
+        ensure_not_public()
         need_write_header(request)
         try:
             r = await client.post(f"{ops}/v1/unlock", json={"by": "dashboard"},

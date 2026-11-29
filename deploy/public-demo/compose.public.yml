@@ -1,0 +1,154 @@
+# Public internet demo override for docker-compose.yml:
+#   docker compose -f docker-compose.yml -f deploy/public-demo/compose.public.yml up -d
+# Adds Caddy (only service publishing 80/443 on 0.0.0.0), break gate, and watchdog;
+# enables PUBLIC_DEMO=1 on the dashboard and json-file log rotation on every service.
+
+x-log-json: &log-json
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  shop-blue:
+    restart: unless-stopped
+    logging: *log-json
+
+  shop-green:
+    restart: unless-stopped
+    logging: *log-json
+
+  platform:
+    restart: unless-stopped
+    logging: *log-json
+
+  payments:
+    restart: unless-stopped
+    logging: *log-json
+
+  toxiproxy:
+    restart: unless-stopped
+    logging: *log-json
+
+  traffic:
+    restart: unless-stopped
+    logging: *log-json
+
+  prometheus:
+    restart: unless-stopped
+    logging: *log-json
+
+  alertmanager:
+    restart: unless-stopped
+    logging: *log-json
+
+  chaos:
+    restart: unless-stopped
+    logging: *log-json
+    environment:
+      FAULT_TTL_S: "240"
+
+  sockproxy-chaos:
+    restart: unless-stopped
+    logging: *log-json
+
+  opsapi:
+    restart: unless-stopped
+    logging: *log-json
+
+  sockproxy-ops:
+    restart: unless-stopped
+    logging: *log-json
+
+  agent:
+    restart: unless-stopped
+    logging: *log-json
+
+  dashboard:
+    restart: unless-stopped
+    logging: *log-json
+    environment:
+      PUBLIC_DEMO: "1"
+      CHAOS_PUBLIC_URL: "https://${DEMO_HOST:?set DEMO_HOST}/chaos"
+
+  egress:
+    restart: unless-stopped
+    logging: *log-json
+
+  oncall:
+    logging: *log-json
+
+  grader:
+    logging: *log-json
+
+  trappack:
+    logging: *log-json
+
+  gate:
+    image: clockbot-py:dev
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    logging: *log-json
+    command: ["python", "-m", "gate"]
+    environment:
+      PYTHONPATH: /app:/app/public_demo
+      CHAOS_URL: http://chaos:8090
+      GATE_INCIDENTS_URL: http://dashboard:8080/api/incidents
+      GATE_STATE_FILE: /data/gate-state.json
+    volumes:
+      - "./deploy/public-demo/gate:/app/public_demo/gate:ro"
+      - "gate_data:/data"
+    networks: [front]
+    depends_on: [chaos, dashboard]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8091/scenarios', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 5s
+
+  watchdog:
+    image: clockbot-py:dev
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: [ALL]
+    logging: *log-json
+    command: ["python", "-m", "gate.watchdog"]
+    environment:
+      PYTHONPATH: /app:/app/public_demo
+      CHAOS_URL: http://chaos:8090
+      STATUS_URL: http://dashboard:8080/api/status
+      INCIDENTS_URL: http://dashboard:8080/api/incidents
+    volumes:
+      - "./deploy/public-demo/gate:/app/public_demo/gate:ro"
+    networks: [front]
+    depends_on: [chaos, dashboard]
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    logging: *log-json
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      DEMO_HOST: "${DEMO_HOST:?set DEMO_HOST}"
+    volumes:
+      - "./deploy/public-demo/Caddyfile:/etc/caddy/Caddyfile:ro"
+      - "caddy_data:/data"
+      - "caddy_config:/config"
+    networks: [front]
+    depends_on: [dashboard, gate]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  caddy_data: {}
+  caddy_config: {}
+  gate_data: {}
