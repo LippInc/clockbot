@@ -1446,7 +1446,15 @@ class Manager:
                              paged_ago_s=round(self.clock() - last_at, 1), window_s=MODEL_DOWN_PAGE_S,
                              need=NEED_MODEL_ALREADY.format(id=last_id))
             report = self._build(inc, outcome, reason)
-        rep.write(report, inc.folder)
+        try:
+            rep.write(report, inc.folder)
+        except Exception as exc:  # a disk that refuses (a disk fill is exactly when) never swallows the page
+            err = f"{type(exc).__name__}: {exc}"[:200]
+            inc.audit.append("error", where="report_write", error=err)
+            if report.page_kind:  # the plain page text, which says the report could not be written
+                plain = PlainReport(inc, outcome, reason, err)
+                plain.page_kind, plain.need = report.page_kind, report.need
+                report = plain
         if report.page_kind:
             inc.pages += 1
             r = await self.ops.page(inc.id, report.page_kind, report.title, report.page_lines(),
@@ -1583,7 +1591,8 @@ class Manager:
             last_outcome = next((e for e in reversed(events) if e["type"] == "outcome"), None)
             if any(e["type"] == "reset" for e in events):
                 continue  # the harness discarded it, even if something was written after the marker
-            if last_outcome and last_outcome["data"].get("outcome") not in (rep.HOLDING, rep.WAITING):
+            unpaged = bool(last_outcome) and _handover_unpaged(events, last_outcome)
+            if last_outcome and last_outcome["data"].get("outcome") not in (rep.HOLDING, rep.WAITING) and not unpaged:
                 continue
             try:
                 audit = AuditLog(path, clock=self.clock, secrets=self.secrets)
@@ -1623,6 +1632,15 @@ class Manager:
         for inc in kept:  # after the loop: the recovery pages themselves are judged as before
             self.incidents.setdefault(inc.id, inc)
         return out
+
+
+def _handover_unpaged(events: list[dict], outcome: dict) -> bool:
+    """A HANDOVER close with no page after it and none held back: the process stopped between the logged outcome
+    and the page (or the page call failed). A restart hands it over again so the person is paged."""
+    if outcome["data"].get("outcome") != rep.HANDOVER:
+        return False
+    after = events[next(i for i, e in enumerate(events) if e is outcome) + 1:]
+    return not any(e["type"] in ("page", "page_held_back") for e in after)
 
 
 def _alert_view(a: dict) -> dict:

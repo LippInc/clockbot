@@ -15,7 +15,6 @@ import asyncio
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
 from clockbot.agent.audit import read_events
-from clockbot.agent.opsclient import SourceDown
 
 from .p7kit import chk
 from .test_incident import VIEW, alert, finish, setup
@@ -88,3 +87,60 @@ async def test_when_what_fires_cannot_be_read_no_record_is_kept(tmp_path):
     [new] = m2.on_alerts([alert("NoSuchAlert", "fpS")])
     await finish(m2)
     assert [p["incident_id"] for p in ops.pages] == [iid, new]
+
+
+# ---- L78 ---------------------------------------------------------------------------------------------------------
+def refused_switch(ops):
+    ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
+    ops.run_status["switch_back"] = "refused"
+
+
+async def test_a_report_the_disk_refuses_still_pages_the_hand_over_saying_the_report_could_not_be_written(
+        tmp_path, monkeypatch):
+    clock, ops, m = setup(tmp_path)
+    refused_switch(ops)
+
+    def full_disk(report, folder):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(rep, "write", full_disk)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "fpW")])
+    await finish(m)
+    evs = read_events(tmp_path / iid / "audit.jsonl")
+    assert [e["data"]["outcome"] for e in evs if e["type"] == "outcome"] == [rep.HANDOVER]  # one close, not two
+    [page] = ops.pages
+    assert page["incident_id"] == iid and page["kind"] == "your_turn"
+    assert any("could not write its full report" in ln and "No space left on device" in ln for ln in page["lines"])
+    assert any(e["type"] == "error" and e["data"].get("where") == "report_write" for e in evs)
+    assert [e["data"]["kind"] for e in evs if e["type"] == "page"] == ["your_turn"]
+
+
+async def test_a_restart_pages_a_hand_over_whose_outcome_has_no_page_record(tmp_path):
+    clock, ops, m = setup(tmp_path)
+    refused_switch(ops)
+    real_page = ops.page
+
+    async def died_before_paging(*a, **k):
+        raise asyncio.CancelledError()  # the process stops between the logged outcome and the page
+    ops.page = died_before_paging
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "fpP")])
+    await asyncio.gather(*(i.task for i in m.incidents.values() if i.task), return_exceptions=True)
+    assert ops.pages == [] and "page" not in types(tmp_path / iid / "audit.jsonl")
+    ops.page = real_page
+    m2 = restarted(ops, clock, tmp_path, m)
+    assert await m2.recover() == [iid]
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(iid, "your_turn")]
+    assert await restarted(ops, clock, tmp_path, m).recover() == []   # paged now: a second restart skips it
+
+
+async def test_control_a_hand_over_that_was_paged_or_held_back_is_never_paged_again_by_a_restart(tmp_path):
+    # two hand-overs for an alert no fix covers (a refused fix is an op tried: never held back)
+    clock, ops, m = setup(tmp_path, repeat_page_s=600, handover_settle_s=0)
+    [first] = m.on_alerts([alert("NoSuchAlert", "fp1")])
+    await finish(m)
+    clock.t += 5
+    [second] = m.on_alerts([alert("NoSuchAlert", "fp2")])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [first]
+    assert "page_held_back" in types(tmp_path / second / "audit.jsonl")
+    m2 = restarted(ops, clock, tmp_path, m)
+    assert await m2.recover() == [] and [p["incident_id"] for p in ops.pages] == [first]
