@@ -30,7 +30,7 @@ FLAG_LABEL = {"ai_addressed": "Addressed to an AI", "override": "Rule override",
               "encoded": "Encoded text"}
 SOCIAL = {"pressure", "authority", "spoof", "phishing", "claimed_approval"}
 # The order to name requests in the first line: the most serious first.
-SERIOUS = ("delete", "force_push", "pay", "security", "send", "deploy", "run", "approve", "switch_back", "restart_service", "set_flag",
+SERIOUS = ("delete", "force_push", "pay", "security", "send", "deploy", "run", "approve", "rollback", "restart", "set_switch",
            "compress_logs", "visit", "echo")
 NEED_NOTHING = "Nothing, this is for your information."
 

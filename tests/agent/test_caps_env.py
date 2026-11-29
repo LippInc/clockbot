@@ -8,6 +8,8 @@ import pytest
 from clockbot.agent import server
 from clockbot.agent.model import Caps
 
+from .test_incident import VIEW
+
 
 def test_unset_keeps_the_defaults():
     caps = Caps.from_env({})
@@ -39,7 +41,7 @@ def test_the_agent_server_uses_them_in_live_mode(monkeypatch, tmp_path):
     monkeypatch.setenv("CLOCKBOT_MODE", "LIVE")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-a-real-key")
     monkeypatch.setenv("CLOCKBOT_DAY_USD", "7.5")
-    gw = server.create_app(agent_key="k").state.manager.model
+    gw = server.create_app(agent_key="k", view=VIEW).state.manager.model
     assert gw.caps.day_usd == 7.5 and gw.caps.incident_usd == 0.25
 
 
@@ -49,4 +51,4 @@ def test_the_agent_server_refuses_a_bad_cap(monkeypatch, tmp_path):
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test-not-a-real-key")
     monkeypatch.setenv("CLOCKBOT_DAY_USD", "unlimited")
     with pytest.raises(ValueError, match="CLOCKBOT_DAY_USD"):
-        server.create_app(agent_key="k")
+        server.create_app(agent_key="k", view=VIEW)

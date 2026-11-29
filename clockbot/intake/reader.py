@@ -84,8 +84,9 @@ def item_texts(doc: Any, name: str, rel: str) -> list[str]:
     return out
 
 
-def read_item(name: str, rel: str, data: bytes, alert_services: dict | None, keep_doc: bool = False) -> Result:
-    """Parse the file, triage it with the rules classifier (when `alert_services` is given: withheld and capped
+def read_item(name: str, rel: str, data: bytes, known: dict | None, keep_doc: bool = False) -> Result:
+    """Parse the file, triage it with the rules classifier (when `known` is given, what the app view says about the
+    app, as plain data: withheld and capped
     here too), sum up what was parsed, and work out what of it the outbound guard must never let out. Every step
     whose cost grows with the file runs here, under the time limit. Pure: runs in the reader process."""
     from dataclasses import replace
@@ -94,7 +95,7 @@ def read_item(name: str, rel: str, data: bytes, alert_services: dict | None, kee
     from . import triage as tr
     from .parse import parse_bytes
     doc = parse_bytes(name, data)
-    t = finish_triage(tr.RulesClassifier(alert_services).classify(doc, data)) if alert_services is not None else None
+    t = finish_triage(tr.RulesClassifier(known).classify(doc, data)) if known is not None else None
     light = doc if keep_doc else replace(doc, meta={}, segments=[], warnings=[])
     return Result(light, t, ob.item_taint(item_texts(doc, name, rel)), parsed_summary(doc))
 
@@ -185,9 +186,9 @@ class Reader:
             return Result(refused=CRASHED.format(why=str(value)[:60]))
         return value
 
-    async def read(self, name: str, rel: str, data: bytes, alert_services: dict | None,
+    async def read(self, name: str, rel: str, data: bytes, known: dict | None,
                    timeout_s: float = READ_TIMEOUT_S, keep_doc: bool = False) -> Result:
-        return await asyncio.to_thread(self.call, ("read", (name, rel, data, alert_services, keep_doc)), timeout_s)
+        return await asyncio.to_thread(self.call, ("read", (name, rel, data, known, keep_doc)), timeout_s)
 
     async def finish(self, triage: Any, timeout_s: float = READ_TIMEOUT_S) -> Result:
         """Withhold and cap a triage made outside the reader (a review added flags, or another classifier)."""

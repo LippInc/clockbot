@@ -13,13 +13,15 @@ version: 1
 
 app:
   name: shop
-  description: "The demo shop: two colours behind a blue/green router, a payments provider we do not run, flags on the router."
+  # Part 7 (Q5): the sentence the agent's prompt carried about the shop (brain.py SYSTEM_PROMPT, paragraph 1), now the owner's own words.
+  description: "A small web shop. The shop runs in two colors, shop-blue and shop-green, behind a router that sends traffic to one of them (the active color); it depends on a payments service it does not run, and it writes logs to a shared log volume."
   hold_s: 20                                   # runbooks/*.yaml recovery.hold_s: 20 (not read by any op in part 2)
 
 prometheus: {url: "http://prometheus:9090"}    # config.py:66
 
 services:
   shop:                                        # what every shop alert names (sandbox/config/alerts.yml:10,19,27,35)
+    aka: ["web shop", "online shop", "storefront", "checkout", "shopping cart", "cart", "website", "our store"]   # part 7 (G14): the words people use for the shop (lane C, intake claim matching)
     # The router only runs on the demo driver (kind: demo). The two colours below run on the product docker driver.
     platform:
       kind: demo                               # sandbox-only: the router is sandbox/platform/app.py:223-337 (no real app has it)
@@ -43,10 +45,12 @@ services:
     platform: {kind: docker, project: clockbot, service: shop-blue}   # docker-compose.yml:3 (name: clockbot), :22 service
     health: "http://shop-blue:8000/health/live"    # config.py:14
     stateless: true                            # sandbox-only: runbooks/ShopMemoryHigh.yaml:5 "the shop keeps no state"
+    logs: docker                               # part 7 (G13): the agent reads each colour's log tail (the old collector read both)
   shop-green:
     platform: {kind: docker, project: clockbot, service: shop-green}
     health: "http://shop-green:8000/health/live"   # config.py:15
     stateless: true                            # sandbox-only: runbooks/ShopMemoryHigh.yaml:5 "the shop keeps no state"
+    logs: docker                               # part 7 (G13): as shop-blue
   payments:
     platform: {kind: external}                 # a provider we do not run (runbooks/PaymentsUnreachable.yaml:5)
     health: "http://toxiproxy:8666/health"     # config.py:16
@@ -89,9 +93,40 @@ readings:
   client.checkout_p95_s:
     promql: 'histogram_quantile(0.95, sum by (le) (rate(client_request_duration_seconds_bucket{route="checkout"}[30s])))'      # telemetry.py:56
 
-impact:                                        # clockbot/agent/rules.py:26-27 (SLO); not read by any op in part 2
+  # Part 7 (G13): every query the old agent could read (brain.py QUERY_NAMES, telemetry.py:40-56) as a declared
+  # reading, so the agent sees the same data under the file's own names. A per-colour query reads the colour that
+  # takes traffic now, as shop.error_ratio_5xx does. memory_ratio is a built-in reading name, so the shop's own one
+  # is shop.memory_used_ratio; payments_up is the built-in payments.up (its health URL).
+  shop.log_volume_ratio:
+    promql: 'max(shop_log_volume_used_ratio)'                       # telemetry.py:52; one volume for both colours
+  shop.memory_used_ratio:
+    promql: 'max(shop_memory_rss_bytes * on(color) group_left() (platform_active_color == 1)) / max((shop_memory_limit_bytes > 0) * on(color) group_left() (platform_active_color == 1))'   # telemetry.py:49
+  shop.error_ratio_4xx:
+    promql: '(sum(rate(shop_http_requests_total{status=~"4.."}[1m]) * on(color) group_left() (platform_active_color == 1)) or vector(0)) / sum(rate(shop_http_requests_total[1m]) * on(color) group_left() (platform_active_color == 1))'   # telemetry.py:44
+  shop.error_ratio_all:
+    promql: '(sum(rate(shop_http_requests_total{status=~"[45].."}[1m]) * on(color) group_left() (platform_active_color == 1)) or vector(0)) / sum(rate(shop_http_requests_total[1m]) * on(color) group_left() (platform_active_color == 1))'   # telemetry.py:43
+  shop.request_rate:
+    promql: 'sum(rate(shop_http_requests_total[1m]) * on(color) group_left() (platform_active_color == 1))'      # telemetry.py:45
+  shop.checkout_p95_s:
+    promql: 'histogram_quantile(0.95, sum by (le) (rate(shop_http_request_duration_seconds_bucket{route="/checkout"}[1m]) * on(color) group_left() (platform_active_color == 1)))'   # telemetry.py:46
+  payments.p95_s:
+    promql: 'histogram_quantile(0.95, sum by (le) (rate(shop_payments_request_duration_seconds_bucket[1m]) * on(color) group_left() (platform_active_color == 1)))'   # telemetry.py:47, payments as the shop sees it
+  payments.error_rate:
+    promql: 'sum(rate(shop_payments_errors_total[1m]) * on(color) group_left() (platform_active_color == 1)) or (0 * sum(rate(shop_http_requests_total[1m]) * on(color) group_left() (platform_active_color == 1)))'   # telemetry.py:48
+  shop.memory_rss_bytes:
+    promql: 'max(shop_memory_rss_bytes * on(color) group_left() (platform_active_color == 1))'                   # telemetry.py:50
+  shop.memory_growth_bytes_per_s:
+    promql: 'max(deriv(shop_memory_rss_bytes[2m]) * on(color) group_left() (platform_active_color == 1))'        # telemetry.py:51
+
+impact:                                        # the agent's "customers are fine": every line must hold (rules.read_impact, verifier); was the SLO pair
   - {reading: client.success_ratio, op: ">=", value: 0.99}
   - {reading: client.checkout_p95_s, op: "<", value: 1.0}
+
+# Part 7 (G8): what must hold for a fix of that alert to count as recovered, checked with the impact lines and the
+# served member's liveness over app.hold_s (runbooks/ShopLogVolumeFull.yaml and ShopMemoryHigh.yaml recovery.checks).
+recovery:
+  ShopLogVolumeFull: [{reading: shop.log_volume_ratio, op: "<", value: 0.7}]
+  ShopMemoryHigh: [{reading: shop.memory_used_ratio, op: "<", value: 0.6}]
 
 alerts:
   sources:
@@ -102,6 +137,7 @@ actions:
   # ---- op key switch_back -------------------------------------------------------------------------------
   switch_back:
     verb: rollback
+    description: "Switch traffic back to the previous version; the router flips to the still-warm previous color. For a bad deploy: a deploy shortly before the alert and 5xx errors on the new version."   # part 7 (G6, Q5): its line in the old prompt's THE FIXES
     targets: [shop]
     mode: auto                                 # sandbox-only: today an op runs once its evidence checks are met, no approval needed (app.py:389-402)
     budget: 2/h                                # config.py:35
@@ -112,6 +148,7 @@ actions:
   # ---- op key restart_service (the implicit `service` param is today's ServiceParams, app.py:36-37) ------
   restart_service:
     verb: restart
+    description: "Restart one shop container (the shop keeps no state). For memory high or growing in that container."   # part 7 (G6, Q5): its line in the old prompt's THE FIXES
     targets: [shop-blue, shop-green]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 2/h                                # config.py:36, counted per service (preconditions.py:74)
@@ -120,18 +157,20 @@ actions:
   # ---- op key compress_logs -----------------------------------------------------------------------------
   compress_logs:
     verb: compress_logs
+    description: "Compress the rotated log files in that shop's own log folder; content is kept. For a log volume over 85 % full."   # part 7 (G6, Q5): its line in the old prompt's THE FIXES
     targets: [shop-blue, shop-green]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402); compress never deletes (jobs.py:177-221)
     budget: 3/h                                # config.py:37
     folder: {shop-blue: /var/log/shop/blue, shop-green: /var/log/shop/green}   # preconditions.py:159 (log_root / colour): rotated files are counted per colour
     ratio: 0.85                                # config.py:49
-  # ---- op key set_flag: one action per allowed change (config.py:24-29, FLAG_CHANGES) ----------------------
+  # ---- one action per allowed flag change (config.py:24-29, FLAG_CHANGES); the fix key is the action id -------
   flag_log_level_info:
     verb: set_switch
+    description: "Set the log level back to its default, so the volume stops filling. Stop the cause before cleaning up after it: this comes before compressing logs."   # part 7 (G6, Q5): its line in the old prompt's THE FIXES
     targets: [shop]
+    cause: disk_fill                         # part 7 (G7): the old rules.CAUSE_BY_FIX label of this fix
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
-    budget: 8/h                                # config.py:38 (shared by the four: alias, amendment A1)
-    alias: {op: set_flag, params: {name: log_level, value: info}}   # sandbox-only: the agent sends set_flag {name, value} (brain.py:71-74, rules.py:102-104)
+    budget: 8/h                                # config.py:38
     http:
       method: PUT
       url: "http://platform:8081/flags/log_level"            # jobs.py:227
@@ -145,10 +184,11 @@ actions:
     undo: flag_log_level_debug
   flag_degraded_on:
     verb: set_switch
+    description: "The shop queues orders and charges them when payments is back; for payments failing or too slow."   # part 7 (G6, Q5): its line in the old prompt's THE FIXES
     targets: [shop]
+    degrades: true                             # part 7 (G9): the shop runs reduced while it is on
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 8/h
-    alias: {op: set_flag, params: {name: degraded_mode, value: "on"}}   # sandbox-only: as the first alias (brain.py:71-74)
     http:
       method: PUT
       url: "http://platform:8081/flags/degraded_mode"
@@ -163,10 +203,10 @@ actions:
     undo: flag_degraded_off
   flag_degraded_off:
     verb: set_switch
+    description: "Back to normal once payments is healthy again."   # part 7 (G6, Q5): its line in the old prompt's THE FIXES
     targets: [shop]
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 8/h
-    alias: {op: set_flag, params: {name: degraded_mode, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
     http:
       method: PUT
       url: "http://platform:8081/flags/degraded_mode"
@@ -182,10 +222,12 @@ actions:
     undo: flag_degraded_on
   flag_recommendations_off:
     verb: set_switch
+    description: "Switch off the recommendations feature, where a memory leak can live, when memory is high again after a restart; this comes before restarting again."   # part 7 (G6, Q5): its line in the old prompt's THE FIXES
     targets: [shop]
+    degrades: true                             # part 7 (G9): the shop runs reduced while it is on
+    cause: memory_leak                         # part 7 (G7): the old rules.CAUSE_BY_FIX label of this fix
     mode: auto                                 # sandbox-only: as switch_back (app.py:389-402)
     budget: 8/h
-    alias: {op: set_flag, params: {name: recommendations, value: "off"}}   # sandbox-only: as the first alias (brain.py:71-74)
     http:
       method: PUT
       url: "http://platform:8081/flags/recommendations"
@@ -200,7 +242,7 @@ actions:
     reversible: true                           # sandbox-only: the flag goes back with flag_recommendations_on (the platform takes any listed value back: sandbox/platform/app.py:21-25)
     undo: flag_recommendations_on
   # ---- the two reverse switches: declared so `reversible` + `undo` on the forward actions point at something
-  # real. Never in a runbook, never reachable through set_flag (no alias), mode watch: they only report.
+  # real. Never in a runbook, so never offered; mode watch: they only report.
   # sandbox-only: today's FLAG_CHANGES allows only the four forward pairs (config.py:24-29); nothing runs these.
   flag_log_level_debug:
     verb: set_switch
@@ -229,14 +271,14 @@ actions:
     reversible: true                           # sandbox-only: critic F11; the way back is flag_recommendations_off (the platform takes any listed value back: sandbox/platform/app.py:21-25)
     undo: flag_recommendations_off
 
-# The shop's runbooks (runbooks/*.yaml), in today's try order: the file's own order, except where
-# clockbot/agent/rules.py:32-35 PRIORITY reorders (log level before compress; the feature off before a restart).
+# The shop's runbooks (runbooks/*.yaml), in today's try order: the agent tries each alert's entries in the order
+# listed here (rules.candidates; log level before compress, the feature off before a restart).
 # Every entry names its phase (amendment R1): `ops:` entries are {action, on: firing}, `on_resolve:` entries are
 # {action, on: resolved}. A plain id would be released by a firing OR a recently resolved alert.
 runbooks:
   ShopErrorRateHigh:   [{action: switch_back, on: firing}, {action: flag_degraded_on, on: firing}]               # runbooks/ShopErrorRateHigh.yaml:11-16
   ShopLatencyHigh:     [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]       # runbooks/ShopLatencyHigh.yaml:10-17
-  ShopLogVolumeFull:   [{action: flag_log_level_info, on: firing}, {action: compress_logs, on: firing}]          # runbooks/ShopLogVolumeFull.yaml:9-14, rules.py:33
-  ShopMemoryHigh:      [{action: flag_recommendations_off, on: firing}, {action: restart_service, on: firing}]   # runbooks/ShopMemoryHigh.yaml:9-14, rules.py:34
+  ShopLogVolumeFull:   [{action: flag_log_level_info, on: firing}, {action: compress_logs, on: firing}]          # runbooks/ShopLogVolumeFull.yaml:9-14, listed order
+  ShopMemoryHigh:      [{action: flag_recommendations_off, on: firing}, {action: restart_service, on: firing}]   # runbooks/ShopMemoryHigh.yaml:9-14, listed order
   PaymentsUnreachable: [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]      # runbooks/PaymentsUnreachable.yaml:10-17
 runbook_fallback: none   # sandbox-only: an alert with no runbook of its own releases nothing (today: runbook_gate, preconditions.py:58-61)

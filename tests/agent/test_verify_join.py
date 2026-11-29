@@ -11,26 +11,20 @@ import json
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
 from clockbot.agent.audit import read_events
-from clockbot.runbooks import load_runbooks
 
-from .fakeops import FakeClock, FakeOps, chk
-
-BOOKS = load_runbooks()
+from .p7kit import chk
+from .test_incident import setup as _setup
 
 
-def alert(name, fp, status="firing", **labels):
-    return {"alertname": name, "fingerprint": fp, "status": status,
-            "labels": {"alertname": name, "service": "shop", **labels},
-            "starts_at": "2027-01-15T08:00:00Z", "annotations": {"summary": "shop trouble"}}
+def alert(name, fp, status="firing", service="shop", **labels):
+    return {"alertname": name, "fingerprint": fp, "status": status, "service": service,
+            "labels": {"alertname": name, "service": service, **labels},
+            "starts_at": "2027-01-15T08:00:00Z", "annotations": {"summary": "trouble"}}
 
 
 def setup(tmp_path, **limits):
-    clock = FakeClock()
-    ops = FakeOps(clock)
-    ops.metrics[("client_success_ratio", None)] = 1.0
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
-    lim = incmod.Limits(**{"settle_s": 1, **limits})
-    m = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=lim)
+    clock, ops, m = _setup(tmp_path, **limits)
+    ops.flag_values = {"degraded_mode": "off"}   # the switch's state, for the check functions below
     return clock, ops, m
 
 
@@ -82,7 +76,7 @@ async def test_an_alert_that_arrives_while_a_fix_is_verified_joins_that_incident
     clock, ops, m = switch_world(tmp_path)
     [a] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
     await verifying(m, a)
-    assert m.on_alerts([alert("ShopMemoryHigh", "b", color="green")]) == [a]
+    assert m.on_alerts([alert("ShopMemoryHigh", "b")]) == [a]
     assert list(m.incidents) == [a]  # no second incident
     attached = of_type(evs(m, a), "alert_attached")
     assert len(attached) == 1 and attached[0]["phase"] == "verifying"
@@ -126,7 +120,7 @@ async def test_a_joined_alert_still_firing_when_the_fix_verifies_is_passed_on_to
     clock, ops, m = switch_world(tmp_path)
     [a] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
     await verifying(m, a)
-    m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    m.on_alerts([alert("ShopMemoryHigh", "b")])
     await drain(m)
     assert len(m.incidents) == 2
     [b] = [i for i in m.incidents if i != a]
@@ -147,7 +141,7 @@ async def test_two_alerts_passed_on_share_one_new_incident(tmp_path):
     clock, ops, m = switch_world(tmp_path)
     [a] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
     await verifying(m, a)
-    m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    m.on_alerts([alert("ShopMemoryHigh", "b")])
     m.on_alerts([alert("ShopLatencyHigh", "c")])
     await drain(m)
     assert len(m.incidents) == 2
@@ -160,7 +154,7 @@ async def test_a_joined_alert_that_fires_again_after_the_pass_on_belongs_to_the_
     clock, ops, m = switch_world(tmp_path)
     [a] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
     await verifying(m, a)
-    m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    m.on_alerts([alert("ShopMemoryHigh", "b")])
     await drain(m)
     [b] = [i for i in m.incidents if i != a]
     assert "b" not in m.incidents[a].fingerprints() and "b" in m.incidents[b].fingerprints()
@@ -169,10 +163,10 @@ async def test_a_joined_alert_that_fires_again_after_the_pass_on_belongs_to_the_
 # ---- not verified: one hand-over carries every alert -----------------------------------------------------------
 async def test_a_fix_that_does_not_verify_hands_over_once_with_every_alert(tmp_path):
     clock, ops, m = switch_world(tmp_path, verify_max_s=30)
-    ops.metrics[("client_success_ratio", None)] = 0.6
+    ops.set(**{"client.success_ratio": 0.6})
     [a] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
     await verifying(m, a)
-    m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    m.on_alerts([alert("ShopMemoryHigh", "b")])
     await drain(m)
     assert list(m.incidents) == [a]
     e = evs(m, a)
@@ -186,10 +180,10 @@ async def test_a_fix_that_does_not_verify_hands_over_once_with_every_alert(tmp_p
 # ---- not for a holding incident ---------------------------------------------------------------------------------
 async def test_an_alert_that_arrives_while_an_incident_holds_opens_its_own_incident(tmp_path):
     clock, ops, m = setup(tmp_path)
-    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "met", "payments probe failed", "probe")]
+    ops.check_rules["flag_degraded_on"] = [chk("dependency_failing", "met", "payments probe failed", "probe")]
     [a] = m.on_alerts([alert("PaymentsUnreachable", "p", service="payments")])
     await until(lambda: m.incidents[a].phase == incmod.HOLDING_PHASE)
-    [b] = m.on_alerts([alert("ShopMemoryHigh", "b", color="green")])
+    [b] = m.on_alerts([alert("ShopMemoryHigh", "b")])
     assert b != a and len(m.incidents) == 2
     assert of_type(evs(m, a), "alert_attached") == [] and of_type(evs(m, b), "incident_opened")
     m.incidents[a].task.cancel()
@@ -206,15 +200,15 @@ def payments_world(tmp_path, join_at=6.0, resolve_at=55.0, recover_at=45.0):
 
     def flag_check():
         if ops.flag_values["degraded_mode"] == "on":  # as the ops API: nothing left to change
-            return [chk("flag_differs", "not_met", "degraded_mode is already on", "platform")]
-        return [chk("flag_differs", "met", "degraded_mode is off", "platform"),
+            return [chk("already_in_place", "not_met", "degraded_mode is already on", "platform")]
+        return [chk("already_in_place", "met", "degraded_mode is off", "platform"),
                 chk("dependency_failing", "met", "payments probe failed 3 of 3", "probe")]
 
     def flag_on(_p):
         ops.flag_values["degraded_mode"] = "on"
         st["t_flag"] = clock.t
-    ops.check_rules["set_flag:degraded_mode=on"] = flag_check
-    ops.on_run["set_flag:degraded_mode=on"] = flag_on
+    ops.check_rules["flag_degraded_on"] = flag_check
+    ops.on_run["flag_degraded_on"] = flag_on
     ops.live_alerts = {"firing": [pay], "recently_resolved": []}
 
     def back():
@@ -222,7 +216,7 @@ def payments_world(tmp_path, join_at=6.0, resolve_at=55.0, recover_at=45.0):
             ops.live_alerts = {"firing": [], "recently_resolved": [{**pay, "status": "resolved"}]}
             return [chk("dependency_healthy_window", "met", "payments up for the last minute", "prometheus+probe")]
         return [chk("dependency_healthy_window", "not_met", "payments down", "prometheus+probe")]
-    ops.check_rules["set_flag:degraded_mode=off"] = back
+    ops.check_rules["flag_degraded_off"] = back
 
     def success(t):
         if st["t_flag"] is None:
@@ -234,7 +228,7 @@ def payments_world(tmp_path, join_at=6.0, resolve_at=55.0, recover_at=45.0):
             st["cleared"] = True
             m.on_alerts([alert("ShopErrorRateHigh", "e", status="resolved")])
         return 0.55 if t - st["t_flag"] < recover_at else 1.0
-    ops.metrics[("client_success_ratio", None)] = success
+    ops.set(**{"client.success_ratio": success})
 
     async def drive():  # the dependency's alert flips inside back(); poll it while holding
         for _ in range(400):
@@ -254,7 +248,7 @@ async def test_payments_down_with_the_error_rate_alert_during_verify_is_one_inci
     assert of_type(e, "alert_attached")[0]["phase"] == "verifying"
     assert outcomes(e) == [rep.HOLDING, rep.RESOLVED]
     assert {p["incident_id"] for p in ops.pages} == {a}
-    assert ops.ran() == ["set_flag:degraded_mode=on", "set_flag:degraded_mode=off"]
+    assert ops.ran() == ["flag_degraded_on", "flag_degraded_off"]
 
 
 async def test_payments_down_with_the_error_rate_alert_still_firing_when_verified_passes_it_on(tmp_path):

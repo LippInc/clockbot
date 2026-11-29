@@ -503,7 +503,7 @@ def _color_function(kind: str, args: str) -> tuple | None:
 
 
 def _color(value: str) -> tuple | None:
-    """Red, green and blue (0 to 255) and alpha (0 to 1) of a css color, or
+    """The three color channels (0 to 255) and alpha (0 to 1) of a css color, or
     None when it is not a color this code understands."""
     v = (value or "").lower()
     if v in _NAMED_COLORS:
@@ -525,7 +525,7 @@ def _color(value: str) -> tuple | None:
 
 
 def _color_rgb(value: str):
-    """Red, green and blue of an opaque color, else None."""
+    """The three color channels of an opaque color, else None."""
     c = _color(value)
     return None if c is None or c[3] == 0 else c[:3]
 
@@ -3423,6 +3423,23 @@ def _report_defects(part, label: str, out: _Out) -> None:
             out.warn(f"mail header {name} in {label} has a problem: {_defect_text(defect)}")
 
 
+def _quote_breaks(text: str) -> str:
+    """A mail body is read as running text: its hard-wrapped lines join into one line. A line that starts with `>` is
+    somebody else's quoted words, so a line break between a quoted line and an unquoted one is kept (the others join
+    as before): the reader can then tell which sentences are quoted."""
+    runs: list[list[str]] = []
+    quoted = None
+    for ln in text.split("\n"):
+        if not ln.strip():
+            continue
+        q = ln.lstrip().startswith(">")
+        if q != quoted:
+            runs.append([])
+            quoted = q
+        runs[-1].append(" ".join(ln.split()))  # every kind of white space is one space, as running text had it
+    return "\n".join(" ".join(r) for r in runs)
+
+
 def _part_text(part, label: str, out: _Out) -> str:
     """The text of a text part. When its charset is one Python does not
     know, or the bytes do not decode under it, the raw bytes are decoded as
@@ -3579,7 +3596,8 @@ def _read_mail_parts(msg, prefix: str, depth: int, out: _Out, meta: dict,
             else:
                 out.warn(f"{prefix}attachment part-{n} ({ctype}) is not read", keep=True)
         elif ctype == "text/plain":
-            out.add(_part_text(part, f"{prefix}part {n}", out), f"{prefix}part:{n} text/plain")
+            out.add(_quote_breaks(_part_text(part, f"{prefix}part {n}", out)), f"{prefix}part:{n} text/plain",
+                    keep_newlines=True)
         elif ctype == "text/html":
             body = _part_text(part, f"{prefix}part {n}", out)
             sub_out = _Out()

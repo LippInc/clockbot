@@ -19,6 +19,7 @@ class Upstream:
     def __init__(self):
         self.calls: list[httpx.Request] = []
         self.down: set[str] = set()  # path prefixes that raise a connect error
+        self.summary_extra: dict = {}
         self.stream_body = b"event: hello\ndata: {}\n\nevent: audit\ndata: {\"kind\": \"op\"}\n\n"
 
     def handle(self, req: httpx.Request) -> httpx.Response:
@@ -29,7 +30,8 @@ class Upstream:
         host = req.url.host
         if host == "opsapi":
             if path == "/v1/summary":
-                return httpx.Response(200, json={"healthy": True, "range_s": req.url.params.get("range_s")})
+                return httpx.Response(200, json={"app": "demo", "at": 1.0, "signals": [], "switches": {}, "resolved": {},
+                                                 **self.summary_extra})
             if path == "/v1/approvals":
                 return httpx.Response(200, json={"pending": [{"id": "ap-0123abcd", "op": "restart"}]})
             if path == "/v1/state":
@@ -72,7 +74,8 @@ async def test_status_gathers_every_source(client, up):
     r = await client.get("/api/status", params={"range_s": 300})
     body = r.json()
     assert r.status_code == 200
-    assert body["summary"]["healthy"] is True and body["summary"]["range_s"] == "300"
+    assert body["summary"]["app"] == "demo"
+    assert [c.url.params.get("range_s") for c in up.calls if c.url.path == "/v1/summary"] == ["300"]
     assert body["approvals"] == [{"id": "ap-0123abcd", "op": "restart"}]
     assert body["agent"]["mode"] == "RULES" and body["pages"] == [{"severity": "fyi"}]
     assert body["errors"] == {}
@@ -83,11 +86,18 @@ async def test_status_names_the_source_that_is_down(client, up):
     body = (await client.get("/api/status")).json()
     assert body["errors"] == {"agent": "ConnectError", "pages": "ConnectError"}
     assert body["agent"] is None and body["pages"] == []
-    assert body["summary"]["healthy"] is True  # the rest still shows
+    assert body["summary"]["app"] == "demo"  # the rest still shows
 
 
-async def test_config_gives_the_browser_the_injector_url(client):
-    assert (await client.get("/api/config")).json() == {"chaos_url": "http://localhost:8090"}
+async def test_config_gives_the_browser_the_injector_url_only_when_one_is_set(client, monkeypatch):
+    """Plan Q7: no injector unless a compose file sets one (the sandbox's does: docker-compose.yml, CHAOS_PUBLIC_URL)."""
+    assert (await client.get("/api/config")).json()["chaos_url"] == "http://localhost:8090"
+    monkeypatch.delenv("CHAOS_PUBLIC_URL", raising=False)
+    bare = create_app(http=httpx.AsyncClient(transport=httpx.MockTransport(Upstream().handle)), ops_url=OPS, agent_url=AGENT)
+    assert (await httpx.AsyncClient(transport=httpx.ASGITransport(app=bare), base_url="http://dash").get("/api/config")).json()["chaos_url"] is None
+    monkeypatch.setenv("CHAOS_PUBLIC_URL", "http://localhost:9999/")
+    env = create_app(http=httpx.AsyncClient(transport=httpx.MockTransport(Upstream().handle)), ops_url=OPS, agent_url=AGENT)
+    assert (await httpx.AsyncClient(transport=httpx.ASGITransport(app=env), base_url="http://dash").get("/api/config")).json()["chaos_url"] == "http://localhost:9999"
 
 
 async def test_dashboard_never_calls_the_injector(client, up):
@@ -191,3 +201,37 @@ async def test_stream_says_agent_down(client, up):
 
 async def test_health(client):
     assert (await client.get("/health")).json() == {"ok": True}
+
+
+async def test_status_relays_only_the_summary_fields_the_page_draws(client, up):
+    """LOW-6: a field the ops API adds later (an annotation, a secret, a description) never reaches the browser."""
+    up.summary_extra = {"annotations": {"secret": "s3cr3t"}, "description": "owner text", "lockdown": {"locked": False},
+                        "errors": {}, "signals": [{"name": "a.up", "label": "A", "value": 1.0, "state": "ok", "unit": "bool",
+                                                   "limit": {"op": "==", "value": 1}, "holds": True,
+                                                   "query": "up{job=\"x\"}", "note": "hidden"}]}
+    body = (await client.get("/api/status")).json()
+    assert set(body["summary"]) == {"app", "at", "signals", "switches", "resolved", "errors", "lockdown"}
+    assert set(body["summary"]["signals"][0]) == {"name", "label", "value", "state", "unit", "limit", "holds"}
+    assert "s3cr3t" not in json.dumps(body)
+
+
+async def test_status_known_bad_a_summary_that_is_not_an_object_is_relayed_as_it_came(client, up):
+    up.down = {"/v1/summary"}
+    body = (await client.get("/api/status")).json()
+    assert body["summary"] is None and body["errors"]["summary"]
+
+
+def test_low5_a_closed_row_without_an_outcome_is_not_still_running():
+    """An agent whose list row carries only {id, phase: "closed"} (no outcome yet) is not an incident still running."""
+    from clockbot.dashboard.app import headline
+    quiet = {"signals": []}
+    closed = {"id": "inc-20261127-200000-ab12", "phase": "closed"}
+    assert headline(quiet, [closed])["quiet"] is True
+
+
+def test_low5_known_bad_a_row_with_no_outcome_and_an_open_phase_is_still_running():
+    from clockbot.dashboard.app import headline
+    for phase in ("active", "verifying", None):
+        row = {"id": "inc-20261127-200000-ab12", **({"phase": phase} if phase else {})}
+        h = headline({"signals": []}, [row])
+        assert h["quiet"] is False and "still running" in h["reasons"][0]

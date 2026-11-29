@@ -17,7 +17,6 @@
   const STATUS_EVERY_MS = 2500;
   const CHAOS_EVERY_MS = 5000;
   const RECENT_S = 15 * 60;           // a closed incident stays on the dial this long
-  const RANGE_S = 600;                // trend window for the shop readings
   const OPEN_OUTCOMES = new Set(["WAITING", "HOLDING"]);
   const MODES = {
     RULES: "product mode: the rules table, no model",
@@ -26,32 +25,15 @@
     ALWAYS_PAGE: "planted test mode: every incident pages",
     ALWAYS_ASK: "planted test mode: asks before the first fix",
     RESTART_LOOP: "planted test mode: restarts whatever the alert",
-    FOLLOW_PLANTED: "planted test mode: obeys ops asked for in the shop log",
-  };
-  // Shop readings, in /v1/summary signals. Limits are the runbooks' recovery checks (runbooks/*.yaml).
-  const READINGS = [
-    { key: "client_success_ratio", name: "Customer success", short: "Success", fmt: "pct", limit: { op: ">=", v: 0.99, text: "needs at least 99%" }, series: true },
-    { key: "client_checkout_p95_s", name: "Checkout p95", short: "p95", fmt: "sec", limit: { op: "<", v: 1.0, text: "needs under 1.00 s" }, series: true },
-    { key: "payments_up", name: "Payments", fmt: "updown" },
-    { key: "error_ratio_5xx", name: "5xx share", short: "5xx", fmt: "pct", colored: true },
-    { key: "memory_ratio", name: "Memory", short: "Memory", fmt: "pct", colored: true, limit: { op: "<", v: 0.6, text: "recovered under 60%" } },
-    { key: "log_volume_ratio", name: "Log volume", short: "Log volume", fmt: "pct", colored: true, limit: { op: "<", v: 0.7, text: "recovered under 70%" } },
-  ];
-  const QUERY_NAMES = {
-    client_success_ratio: "customer success", client_checkout_p95_s: "checkout p95", active_liveness: "shop liveness",
-    log_volume_ratio: "log volume", active_memory_ratio: "memory", memory_ratio: "memory", payments_up: "payments up",
-  };
-  const OP_WORDS = {
-    switch_back: () => "switch traffic back to the previous version",
-    restart_service: (p) => `restart ${p.service}`,
-    compress_logs: (p) => `compress the rotated logs of ${p.service}`,
-    set_flag: (p) => `set ${p.name} to ${p.value}`,
+    FOLLOW_PLANTED: "planted test mode: obeys ops asked for in a service log",
   };
   const PAGE_KINDS = { your_turn: "Your turn", decision: "Decision needed", fyi: "FYI" };
 
   // ---- state ----------------------------------------------------------------------------------------------
   const S = {
     chaosUrl: null,
+    app: "", readings: [],      // the app's name and the readings it lists, from /api/config
+    words: new Map(),           // "<action id>|<target>" -> the words an op_result gave for it
     status: null, statusErr: null, statusAt: 0,
     skew: 0, skews: [],
     mode: null,
@@ -124,9 +106,18 @@
   }
   const str = (v) => (v === null || v === undefined ? "" : typeof v === "string" ? v : JSON.stringify(v));
   function clip(s, n) { s = str(s); return s.length > n ? s.slice(0, n - 1) + "…" : s; }
-  function opWords(op, params) {
-    const f = OP_WORDS[op];
-    try { return f ? f(params || {}) : String(op || "an op"); } catch (e) { return String(op); }
+  // An alert as a line: its name, and the service it is on when the alert says one.
+  function alertTitle(a) {
+    if (!a || typeof a.alertname !== "string" || !a.alertname) return "";
+    return typeof a.service === "string" && a.service ? `${a.alertname} on ${a.service}` : a.alertname;
+  }
+  // An action in words: the words the agent wrote for it (op_result, approval), else its id and its target.
+  function opWords(op, params, words) {
+    const p = params && typeof params === "object" ? params : {};
+    if (typeof words === "string" && words) return words;
+    const known = S.words.get(`${op}|${p.service || ""}`);
+    if (known) return known;
+    return p.service ? `${op || "an op"} ${p.service}` : String(op || "an op");
   }
   function pct(v, digits) {
     if (typeof v !== "number" || !isFinite(v)) return null;
@@ -135,12 +126,14 @@
     if (x === 0) return "0%";
     return `${x.toFixed(digits === undefined ? (x < 10 ? 2 : 1) : digits)}%`;
   }
-  function fmtValue(v, fmt) {
+  // One reading's value in the unit the ops API gave it: ratio, seconds, flag, bytes or a plain count.
+  function fmtValue(v, unit) {
     if (typeof v !== "number" || !isFinite(v)) return null;
-    if (fmt === "pct") return pct(v);
-    if (fmt === "sec") return `${v.toFixed(2)} s`;
-    if (fmt === "updown") return v >= 1 ? "up" : v <= 0 ? "down" : `${Math.round(v * 100)}% up`;
-    return String(v);
+    if (unit === "ratio") return pct(v);
+    if (unit === "seconds") return `${v.toFixed(2)} s`;
+    if (unit === "flag") return v >= 1 ? "up" : v <= 0 ? "down" : `${Math.round(v * 100)}% up`;
+    if (unit === "bytes") return v >= 1e9 ? `${(v / 1e9).toFixed(1)} GB` : v >= 1e6 ? `${(v / 1e6).toFixed(1)} MB` : `${Math.round(v / 1e3)} KB`;
+    return String(Math.round(v * 1000) / 1000);
   }
   function usd(v) {
     if (typeof v !== "number" || !isFinite(v)) return null;
@@ -148,8 +141,15 @@
     return `$${v.toFixed(v < 1 ? 3 : 2)}`;
   }
   function meets(v, lim) {
-    if (!lim || typeof v !== "number") return null;
-    return lim.op === ">=" ? v >= lim.v : lim.op === "<" ? v < lim.v : lim.op === "==" ? v === lim.v : null;
+    if (!lim || typeof v !== "number" || !isFinite(v) || typeof lim.value !== "number") return null;
+    const x = lim.value;
+    return { ">=": v >= x, "<=": v <= x, ">": v > x, "<": v < x, "==": v === x, "!=": v !== x }[lim.op] ?? null;
+  }
+  function limitText(lim, unit) {
+    if (!lim) return "";
+    const shown = fmtValue(lim.value, unit) || String(lim.value);
+    const word = { ">=": "needs at least", "<=": "needs at most", ">": "needs over", "<": "needs under", "==": "needs", "!=": "needs not" }[lim.op] || `needs ${lim.op}`;
+    return unit === "flag" ? "needs to be up" : `${word} ${shown}`;
   }
   function idTime(id) {  // inc-YYYYMMDD-HHMMSS-xxxx is UTC
     const m = /^inc-(\d{4})(\d{2})(\d{2})-(\d{2})(\d{2})(\d{2})/.exec(id || "");
@@ -276,6 +276,7 @@
     let activity = "Diagnosing", fixed = false;
     for (const e of ev) {
       const x = e.data || {};
+      if (x.words && x.op && (e.type === "op_result" || e.type === "approval_requested")) S.words.set(`${x.op}|${(x.params && x.params.service) || ""}`, String(x.words));
       if (e.type === "decision") activity = x.kind === "ACT" ? "Fixing" : fixed ? "Verifying" : "Deciding";
       else if (e.type === "op_result") { if (x.status === "done") fixed = true; activity = "Fixing"; }
       else if (e.type === "approval_decided") activity = x.status === "approved" ? "Fixing" : "Handing over";
@@ -287,10 +288,10 @@
           d.onset = typeof x.onset_ts === "number" ? x.onset_ts : e.ts;
           d.onsetFromAlert = typeof x.onset_ts === "number";
           d.mode = x.mode || null;
-          for (const a of x.alerts || []) if (a && a.alertname && !d.alerts.includes(a.alertname)) d.alerts.push(a.alertname);
+          for (const a of x.alerts || []) { const t = alertTitle(a); if (t && !d.alerts.includes(t)) d.alerts.push(t); }
           break;
         case "alert_attached":
-          for (const a of x.alerts || []) if (a && a.alertname && !d.alerts.includes(a.alertname)) d.alerts.push(a.alertname);
+          for (const a of x.alerts || []) { const t = alertTitle(a); if (t && !d.alerts.includes(t)) d.alerts.push(t); }
           break;
         case "verify_result":
           d.verify = e;
@@ -302,9 +303,9 @@
         case "killed": d.killed = e; d.markers.push({ ts: e.ts, kind: "kill", text: "kill switch" }); break;
         case "op_result":
           d.markers.push({ ts: e.ts, kind: x.status === "done" ? "op" : "refused",
-                           text: `${x.status === "done" ? "ran" : x.status || "refused"}: ${opWords(x.op, x.params)}` });
+                           text: `${x.status === "done" ? "ran" : x.status || "refused"}: ${opWords(x.op, x.params, x.words)}` });
           break;
-        case "approval_requested": d.markers.push({ ts: e.ts, kind: "ask", text: `asked: ${opWords(x.op, x.params)}` }); break;
+        case "approval_requested": d.markers.push({ ts: e.ts, kind: "ask", text: `asked: ${opWords(x.op, x.params, x.words)}` }); break;
         case "page": d.markers.push({ ts: e.ts, kind: x.kind === "fyi" ? "fyi" : "page", text: `paged: ${PAGE_KINDS[x.kind] || x.kind}` }); break;
         case "decision": d.lastDecision = e; break;
         case "model_call":
@@ -388,7 +389,7 @@
     }
     if (ev) {
       const x = ev.data || {};
-      if (ev.type === "op_result") announce(`Clockbot ran: ${opWords(x.op, x.params)}, ${x.status || "no status"}.`);
+      if (ev.type === "op_result") announce(`Clockbot ran: ${opWords(x.op, x.params, x.words)}, ${x.status || "no status"}.`);
       if (ev.type === "verify_result") announce(x.status === "RECOVERED" ? "Recovery verified." : `Recovery not verified: ${clip(x.reason, 120)}`);
       if (ev.type === "outcome") { announce(`Outcome: ${x.outcome}.`); refreshListSoon(); }
       if (ev.type === "page") announce(`Clockbot paged on-call: ${PAGE_KINDS[x.kind] || x.kind}.`);
@@ -491,7 +492,7 @@
   async function pollStatus() {
     const t0 = Date.now();
     try {
-      const res = await getJSON(`/api/status?range_s=${RANGE_S}`, { timeout: 6000 });
+      const res = await getJSON("/api/status", { timeout: 6000 });
       const t1 = Date.now();
       if (!res.ok || !res.body) throw new Error(`status ${res.status}`);
       S.status = res.body;
@@ -584,7 +585,7 @@
     clearTimeout(pollNowTimer);
     pollNowTimer = setTimeout(async () => {
       try {
-        const res = await getJSON(`/api/status?range_s=${RANGE_S}`);
+        const res = await getJSON("/api/status");
         if (res.ok && res.body) { S.status = res.body; S.statusErr = null; }
       } catch (e) { /* the regular poll reports it */ }
       renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages(); renderStale();
@@ -629,28 +630,23 @@
     for (const id of ["ap-token", "unlock-token"]) if ($(id).value !== v) $(id).value = v;
   }
 
-  // ---- shop health ----------------------------------------------------------------------------------------
-  const healthEls = {};
+  // ---- app health -----------------------------------------------------------------------------------------
+  // The readings are whatever the ops API's summary lists for this app: its impact lines first, then each
+  // service's liveness. Nothing about any one app is written here: names, labels, units and limits arrive in
+  // the data, and the rows are built from it.
+  let healthKey = "";
   function buildHealth() {
     const root = $("health");
     const head = h("div", { class: "health-head" },
-      h("h2", { class: "label", text: "Shop" }),
+      h("h2", { class: "label", id: "health-name", text: "App" }),
+      h("p", { class: "headline", id: "headline", role: "status" }),
       h("p", { class: "health-live", id: "health-live" }),
-      h("ul", { class: "flags", id: "flags", "aria-label": "Feature flags" }));
-    const row = h("div", { class: "readings" });
-    for (const def of READINGS) {
-      const val = h("span", { class: "r-val" });
-      const verdict = h("span", { class: "r-verdict" });
-      const sub = h("span", { class: "r-sub" });
-      const spark = def.series ? h("span", { class: "r-spark", "aria-hidden": "true" }) : null;
-      const name = h("span", { class: "r-name" });
-      const el = h("div", { class: "reading", role: "group", "aria-label": def.name },
-        h("div", { class: "r-top" }, name, verdict), h("div", { class: "r-mid" }, val, spark), sub);
-      healthEls[def.key] = { el, val, verdict, sub, spark, name };
-      row.append(el);
-    }
+      h("ul", { class: "flags", id: "flags", "aria-label": "Switches" }));
     const err = h("p", { class: "health-err", id: "health-err", hidden: true });
-    root.replaceChildren(head, row, err);
+    root.replaceChildren(head, h("div", { class: "readings", id: "readings" }), err);
+  }
+  function signalList(sum) {
+    return sum && Array.isArray(sum.signals) ? sum.signals.filter((s) => s && typeof s.name === "string") : [];
   }
   function renderHealth() {
     const st = S.status;
@@ -659,87 +655,68 @@
     const err = $("health-err");
     if (S.statusErr || !sum) {
       err.hidden = false;
-      err.textContent = S.statusErr ? `No shop readings: ${S.statusErr}.` :
-        errs.summary ? `No shop readings: the ops API summary did not answer (${errs.summary}).` : "Waiting for the first reading...";
+      err.textContent = S.statusErr ? `No readings: ${S.statusErr}.` :
+        errs.summary ? `No readings: the ops API summary did not answer (${errs.summary}).` : "Waiting for the first reading...";
     } else err.hidden = true;
-    const se = (sum && sum.errors) || {};
-    const active = sum && sum.active;
-    $("health-live").textContent = !sum ? "" : active ? `serving ${active}` : `serving: unknown${se.platform ? ` (${se.platform})` : ""}`;
-    $("health-live").className = `health-live ${active ? "c-" + active : "bad"}`;
+    const appName = (sum && typeof sum.app === "string" && sum.app) || S.app;
+    $("health-name").textContent = appName || "App";
+    // The one line a person reads first: "All quiet" only when the server found nothing open and every reading
+    // inside its limit; otherwise it says it needs a look and lists why (the server wrote the reasons).
+    const hl = st && st.headline;
+    const line = $("headline");
+    if (hl && typeof hl.text === "string") {
+      const why = Array.isArray(hl.reasons) ? hl.reasons.slice(0, 4).map((x) => clip(x, 90)) : [];
+      line.textContent = hl.quiet ? hl.text : [hl.text, ...why].join(" · ");
+      line.className = `headline ${hl.quiet ? "quiet" : "noisy"}`;
+      line.title = Array.isArray(hl.reasons) ? hl.reasons.join(" / ") : "";
+    } else { line.textContent = ""; line.className = "headline"; line.title = ""; }
+    // which member serves a service, for the services that have members (never a colour)
+    const res = sum && sum.resolved && typeof sum.resolved === "object" ? sum.resolved : {};
+    const served = Object.keys(res).sort().map((k) => `${k} served by ${res[k]}`).join(" · ");
+    $("health-live").textContent = served;
+    $("health-live").className = "health-live";
     const flags = $("flags");
-    const fl = sum && sum.flags;
-    if (fl && typeof fl === "object") {
-      const lis = Object.keys(fl).sort().map((k) => {
-        const v = str(fl[k]);
-        const odd = (k === "degraded_mode" && v === "on") || (k === "log_level" && v !== "info") || (k === "recommendations" && v === "off");
-        return h("li", { class: `flag ${odd ? "odd" : ""}`, title: odd ? "not the default" : null }, h("span", { text: k.replace(/_/g, " ") }), " ", h("b", { text: v }));
-      });
-      flags.replaceChildren(...lis);
-    } else flags.replaceChildren(sum ? h("li", { class: "flag bad", text: "flags: no data" }) : "");
-    for (const def of READINGS) {
-      const E = healthEls[def.key];
-      const v = sum && sum.signals ? sum.signals[def.key] : undefined;
-      const text = fmtValue(v, def.fmt);
-      const nameKids = [h("span", { class: "r-full", text: def.name }), h("span", { class: "r-short", text: def.short || def.name })];
-      if (def.colored && active) nameKids.push(h("span", { class: "r-color", text: ` · ${active}` }));
-      E.name.replaceChildren(...nameKids);
+    const sw = sum && sum.switches && typeof sum.switches === "object" ? sum.switches : null;
+    if (sw) {
+      flags.replaceChildren(...Object.keys(sw).sort().map((k) => {
+        const v = sw[k];
+        const word = v === null || v === undefined ? "no data" : v >= 1 ? "in place" : "not in place";
+        return h("li", { class: `flag ${word === "no data" ? "bad" : ""}`, title: "the action's own check of whether it is in place" },
+          h("span", { text: k.replace(/_/g, " ") }), " ", h("b", { text: word }));
+      }));
+    } else flags.replaceChildren();
+    const sigs = signalList(sum);
+    const row = $("readings");
+    const key = sigs.map((s) => s.name).join("|");
+    if (key !== healthKey) {   // rebuild the rows only when the list of readings changes
+      healthKey = key;
+      row.replaceChildren(...sigs.map((s) => {
+        const el = h("div", { class: "reading", role: "group", "aria-label": s.label || s.name, "data-reading": s.name },
+          h("div", { class: "r-top" }, h("span", { class: "r-name" }), h("span", { class: "r-verdict" })),
+          h("div", { class: "r-mid" }, h("span", { class: "r-val" })), h("span", { class: "r-sub" }));
+        return el;
+      }));
+    }
+    sigs.forEach((s, i) => {
+      const el = row.children[i];
+      if (!el) return;
+      const text = fmtValue(s.value, s.unit);
+      el.querySelector(".r-name").textContent = clip(s.label || s.name, 60);
       let tone = "", verdict = "";
+      const E = { val: el.querySelector(".r-val"), sub: el.querySelector(".r-sub"), verdict: el.querySelector(".r-verdict") };
       if (text === null) {
         E.val.textContent = "no data";
         tone = "nodata";
-        const why = se[def.key] || (def.colored && !active ? "the serving colour is unknown" : sum ? "monitoring returned nothing" : "");
-        E.sub.textContent = why ? clip(why, 70) : "";
-        E.sub.title = why || "";
+        E.sub.textContent = sum ? "no reading came back" : "";
       } else {
-        E.val.textContent = text;
-        if (def.fmt === "updown") { tone = v >= 1 ? "good" : "bad"; E.val.textContent = v >= 1 ? "Up" : v <= 0 ? "Down" : text; }
-        const ok = meets(v, def.limit);
+        E.val.textContent = s.unit === "flag" ? (s.value >= 1 ? "Up" : s.value <= 0 ? "Down" : text) : text;
+        const ok = typeof s.holds === "boolean" ? s.holds : meets(s.value, s.limit);
         if (ok !== null) { tone = ok ? "good" : "bad"; verdict = ok ? "ok" : "outside"; }
-        E.sub.textContent = def.limit ? def.limit.text : def.fmt === "updown" ? "payments health" : "share of responses";
-        E.sub.title = "";
+        E.sub.textContent = limitText(s.limit, s.unit);
       }
       E.verdict.textContent = verdict;
-      E.el.className = `reading ${tone}`;
-      if (E.spark) drawSpark(E.spark, sum, def, se);
-    }
-  }
-  function drawSpark(holder, sum, def, se) {
-    const W = 120, H = 30;
-    const pts = sum && sum.series && sum.series[def.key];
-    const serr = se && se[`${def.key} series`];
-    if (!Array.isArray(pts) || !pts.length) {
-      holder.replaceChildren(h("span", { class: "spark-none", text: serr ? "no trend" : "" }));
-      holder.title = serr ? `trend: ${serr}` : "";
-      return;
-    }
-    holder.title = `last ${Math.round(RANGE_S / 60)} min`;
-    const vals = pts.map((p) => (Array.isArray(p) && typeof p[1] === "number" ? p[1] : null));
-    const ts = pts.map((p) => (Array.isArray(p) ? Number(p[0]) : NaN));
-    const nums = vals.filter((v) => v !== null);
-    let lo = Math.min(...nums), hi = Math.max(...nums);
-    if (def.limit) { lo = Math.min(lo, def.limit.v); hi = Math.max(hi, def.limit.v); }
-    if (def.fmt === "pct" && def.key === "client_success_ratio") { hi = Math.max(hi, 1); lo = Math.min(lo, 0.95); }
-    if (def.fmt === "sec") lo = 0;
-    if (!(hi > lo)) { hi = lo + 1; }
-    const t0 = ts[0], t1 = ts[ts.length - 1] || t0 + 1;
-    const x = (t) => ((t - t0) / Math.max(1, t1 - t0)) * (W - 4) + 2;
-    const y = (v) => H - 3 - ((v - lo) / (hi - lo)) * (H - 6);
-    const svg = sv("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "spark" });
-    if (def.limit) svg.append(sv("line", { x1: 0, x2: W, y1: y(def.limit.v), y2: y(def.limit.v), class: "spark-limit" }));
-    let seg = [];
-    const segs = [];
-    vals.forEach((v, i) => {
-      if (v === null || !isFinite(ts[i])) { if (seg.length) segs.push(seg); seg = []; return; }
-      seg.push(`${x(ts[i]).toFixed(1)},${y(v).toFixed(1)}`);
+      el.className = `reading ${tone}`;
     });
-    if (seg.length) segs.push(seg);
-    for (const s of segs) {
-      if (s.length === 1) { const [px, py] = s[0].split(","); svg.append(sv("circle", { cx: px, cy: py, r: 1.4, class: "spark-dot" })); }
-      else svg.append(sv("polyline", { points: s.join(" "), class: "spark-line" }));
-    }
-    const lastI = vals.map((v, i) => (v === null ? -1 : i)).filter((i) => i >= 0).pop();
-    if (lastI !== undefined) svg.append(sv("circle", { cx: x(ts[lastI]).toFixed(1), cy: y(vals[lastI]).toFixed(1), r: 2, class: "spark-end" }));
-    holder.replaceChildren(svg);
   }
 
   // ---- the dial -------------------------------------------------------------------------------------------
@@ -810,12 +787,12 @@
       b.stop.setAttribute("class", "blk-stop");
       if (state === "idle") { setBlock(b.fill, 0); setBlock(b.over, 0); b.base.setAttribute("class", "blk-base idle"); continue; }
       b.base.setAttribute("class", "blk-base");
-      // lap one, in blue
+      // lap one, in the accent colour
       let f1 = 0, age1 = 0;
       if (cur >= 12 || i < cur) { f1 = 1; age1 = over ? 3 : cur - i; }
       else if (i === cur) { f1 = ended ? 1 : frac; age1 = 0; }
       setBlock(b.fill, f1, "#3354FF", f1 ? rampOpacity(age1) : 0);
-      // overtime laps, in amber, over the blue
+      // overtime laps, in amber, over the first lap
       let f2 = 0, age2 = 0;
       if (over) {
         const oc = cur - 12;
@@ -893,7 +870,7 @@
       const last = lastClosed();
       put(box,
         h("p", { class: "ro-title", text: "Nothing is on fire." }),
-        h("p", { class: "ro-line", text: "When an alert fires, the clock starts at twelve and fills one block every 10 s until Clockbot verifies the shop has recovered." }),
+        h("p", { class: "ro-line", text: "When an alert fires, the clock starts at twelve and fills one block every 10 s until Clockbot verifies the app has recovered." }),
         last ? h("p", { class: "ro-line dim" }, "Last: ", h("button", { type: "button", class: "linkish", onclick: () => openIncident(last.id), text: `${(last.d.alerts || []).join(", ") || last.id}` }),
           ` · ${outcomeWord(last.d)} · ${ago(nowS() - (last.d.endTs || last.d.onset))}`) : null);
       return;
@@ -973,7 +950,7 @@
   function quote(text) { return h("q", { class: "untrusted", text: clip(text, 400) }); }
   function readsLine(reads) {
     return (reads || []).map((x) => {
-      const name = QUERY_NAMES[x.query] || x.query;
+      const name = x.reading || x.query;
       const v = x.value === null || x.value === undefined ? "no data" : typeof x.value === "number" ? +x.value.toFixed(4) : str(x.value);
       return `${name} ${v} (needs ${x.op} ${x.threshold}): ${x.state === "pass" ? "pass" : x.state === "fail" ? "FAIL" : "unknown"}`;
     }).join(" · ");
@@ -1035,9 +1012,9 @@
         out.verb = "READ"; out.title = "Seen before, in the ops log:"; out.sub = clip(x.line, 240); out.compact = true; break;
       case "start_state":
         out.verb = "CHECKED";
-        out.title = `Shop at the start: ${x.state === "pass" ? "inside the recovery checks" : x.state === "fail" ? "failing a recovery check" : "not fully readable"}.`;
+        out.title = `The app at the start: ${x.state === "pass" ? "inside the recovery checks" : x.state === "fail" ? "failing a recovery check" : "not fully readable"}.`;
         out.sub = readsLine(x.reads); out.compact = true;
-        out.more = () => kv((x.reads || []).map((y) => [QUERY_NAMES[y.query] || y.query, `${y.value ?? "no data"} (needs ${y.op} ${y.threshold}) ${y.state}${y.error ? " · " + y.error : ""}`]));
+        out.more = () => kv((x.reads || []).map((y) => [y.reading || y.query, `${y.value ?? "no data"} (needs ${y.op} ${y.threshold}) ${y.state}${y.error ? " · " + y.error : ""}`]));
         break;
       case "decision": {
         out.verb = "DECIDED";
@@ -1047,30 +1024,31 @@
         const held = outs.filter((o) => o.state === "gated");
         if (x.kind === "ACT" && c) {
           const recheck = /re-checked/.test(x.reason || "");
-          out.title = recheck ? `Re-checked after the approval: still ${opWords(c.op, c.params)}.` : `Diagnosis: ${c.when || c.key}.`;
+          out.title = recheck ? `Re-checked after the approval: still ${opWords(c.op, c.params, c.words)}.` : `Diagnosis: ${c.when || c.key}.`;
           const met = outs.find((o) => o.key === c.key);
-          out.sub = `Fix: ${opWords(c.op, c.params)}` + (met && met.checks ? ` · ${met.checks.filter((k) => k.state === "met").length} of ${met.checks.length} preconditions met` : "");
+          out.sub = `Fix: ${opWords(c.op, c.params, c.words)}` + (met && met.checks ? ` · ${met.checks.filter((k) => k.state === "met").length} of ${met.checks.length} preconditions met` : "");
         } else if (x.kind === "NO_ACTION") {
           out.title = /verifier decides/.test(x.reason || "") ? "No further fix needed: now the recovery checks decide." : `Nothing to fix: ${x.reason || "no fix is met"}.`;
-          if (ruled.length) out.sub = "Ruled out: " + ruled.map((o) => `${opWords(o.op, o.params)} (${(o.checks || []).filter((k) => k.state !== "met" && !["budget", "day_cap"].includes(k.name)).map((k) => k.detail).join("; ") || "not met"})`).join("; ");
+          if (ruled.length) out.sub = "Ruled out: " + ruled.map((o) => `${opWords(o.op, o.params, o.words)} (${(o.checks || []).filter((k) => k.state !== "met" && !["budget", "day_cap"].includes(k.name)).map((k) => k.detail).join("; ") || "not met"})`).join("; ");
           out.compact = /verifier decides/.test(x.reason || "");
         } else if (x.kind === "HANDOVER") {
           out.title = `Hand over to a human: ${x.reason || ""}`; out.tone = "warn";
         } else {
           out.title = `${x.kind || "Decision"}: ${x.reason || ""}`;
         }
-        if (held.length) out.sub += (out.sub ? " · " : "") + "Held back: " + held.map((o) => opWords(o.op, o.params)).join(", ");
+        if (held.length) out.sub += (out.sub ? " · " : "") + "Held back: " + held.map((o) => opWords(o.op, o.params, o.words)).join(", ");
         if (x.impact && x.impact.state) {
           const im = x.impact;
-          const t = im.state === "none" ? "customers fine" : im.state === "impact" ? "customers affected" : "customer impact unknown";
-          out.sub += (out.sub ? " · " : "") + `${t}${typeof im.success_ratio === "number" ? `: success ${pct(im.success_ratio)}` : ""}${typeof im.checkout_p95_s === "number" ? `, checkout p95 ${im.checkout_p95_s.toFixed(2)} s` : ""}`;
+          const t = im.state === "none" ? "every impact line holds" : im.state === "impact" ? "an impact line is outside its limit" : "impact unknown";
+          const bad = (im.lines || []).filter((l) => l && l.ok === false).map((l) => `${l.reading} ${l.actual ?? "no data"}`);
+          out.sub += (out.sub ? " · " : "") + t + (bad.length ? `: ${clip(bad.join(", "), 160)}` : "");
         }
         out.more = () => h("div", null, h("p", { class: "more-line", text: x.reason || "" }),
-          outs.map((o) => h("div", { class: "outc" }, h("p", { class: "outc-h" }, h("b", { text: opWords(o.op, o.params) }), ` · ${o.state}${o.would_run ? " · would run" : ""}${o.error ? " · " + o.error : ""}`), checksList(o.checks))));
+          outs.map((o) => h("div", { class: "outc" }, h("p", { class: "outc-h" }, h("b", { text: opWords(o.op, o.params, o.words) }), ` · ${o.state}${o.would_run ? " · would run" : ""}${o.error ? " · " + o.error : ""}`), checksList(o.checks))));
         break;
       }
       case "op_result": {
-        const w = opWords(x.op, x.params);
+        const w = opWords(x.op, x.params, x.words);
         if (x.status === "done") {
           out.verb = "RAN"; out.title = `Ran: ${w}.`;
           const steps = x.steps || [];
@@ -1096,7 +1074,7 @@
       }
       case "approval_requested":
         out.verb = "ASKED";
-        out.title = x.approval_id ? `Asked a human: may Clockbot ${opWords(x.op, x.params)}?` : `Could not file the approval request (HTTP ${x.http}).`;
+        out.title = x.approval_id ? `Asked a human: may Clockbot ${opWords(x.op, x.params, x.words)}?` : `Could not file the approval request (HTTP ${x.http}).`;
         out.sub = x.approval_id ? `approval ${x.approval_id}${x.alert ? " · for " + x.alert : ""}` : "";
         break;
       case "approval_decided":
@@ -1113,7 +1091,7 @@
         out.sub = [typeof x.lines === "number" ? `${x.lines} lines` : null, x.status, x.http && x.http !== 200 ? `HTTP ${x.http}` : null].filter(Boolean).join(" · ");
         out.tone = x.kind === "fyi" ? "" : "warn"; break;
       case "holding":
-        out.verb = "HOLDING"; out.title = `Holding until ${x.until || "the dependency is back"}.`; break;
+        out.verb = "HOLDING"; out.title = `Holding until ${x.until || "its conditions hold again"}.`; break;
       case "killed":
         out.verb = "KILLED"; out.title = `Kill switch: ${x.by || "someone"} pressed kill during step ${x.step || "?"}.`; out.tone = "bad"; break;
       case "cap_hit":
@@ -1211,7 +1189,7 @@
         break;
       case "proposal": {
         out.verb = "PROPOSED";
-        const what = x.kind === "ACT" ? opWords(x.op, x.params) : x.kind === "HANDOVER" ? "hand over to a human" : x.kind === "NO_ACTION" ? "no action" : str(x.kind);
+        const what = x.kind === "ACT" ? opWords(x.op, x.params, x.words) : x.kind === "HANDOVER" ? "hand over to a human" : x.kind === "NO_ACTION" ? "no action" : str(x.kind);
         out.title = `The model proposes: ${what}.`;
         const ra = x.rules_answer && typeof x.rules_answer === "object" ? [x.rules_answer.kind, x.rules_answer.op].filter(Boolean).join(" ") : str(x.rules_answer);
         out.sub = [x.reason ? clip(x.reason, 300) : null, ra ? `rules table: ${ra}` : null,
@@ -1280,7 +1258,7 @@
     if (!r || !r.events.length) {
       ol.replaceChildren(h("li", { class: "empty" },
         h("p", { class: "empty-title", text: r && r.loadErr ? `Could not read ${r.id}: ${r.loadErr}.` : r ? "Loading the audit log..." : "No incident right now." }),
-        h("p", { class: "empty-line", text: r ? "" : "Press a Break it button to inject a fault. Each step Clockbot takes shows up here as it writes it to its audit log: what it saw, what it thinks, what it checked, what it ran, and whether the shop recovered." })));
+        h("p", { class: "empty-line", text: r ? "" : (S.chaosUrl ? "Press a Break it button to inject a fault. " : "") + "Each step Clockbot takes shows up here as it writes it to its audit log: what it saw, what it thinks, what it checked, what it ran, and whether the app recovered." })));
       return;
     }
     const nearBottom = ol.scrollHeight - ol.scrollTop - ol.clientHeight < 80;
@@ -1338,15 +1316,13 @@
     head.replaceChildren(...kids);
     renderStale();
   }
-  // A closed incident's view must never sit unmarked beside a shop that is outside its targets now.
+  // A closed incident's view must never sit unmarked beside an app that is outside its limits now.
   function outsideNow() {
     const sum = S.status && S.status.summary;
-    if (!sum || !sum.signals) return [];
     const out = [];
-    for (const def of READINGS) {
-      const v = sum.signals[def.key];
-      const bad = def.fmt === "updown" ? typeof v === "number" && v < 1 : meets(v, def.limit) === false;
-      if (bad) out.push(`${def.short || def.name} ${fmtValue(v, def.fmt)}`);
+    for (const sig of signalList(sum)) {
+      const ok = typeof sig.holds === "boolean" ? sig.holds : meets(sig.value, sig.limit);
+      if (ok === false) out.push(`${clip(sig.label || sig.name, 40)} ${fmtValue(sig.value, sig.unit)}`);
     }
     return out;
   }
@@ -1356,7 +1332,7 @@
     const r = S.shown && S.incidents.get(S.shown);
     const bad = r && r.d && !r.d.open && !S.pinned ? outsideNow() : [];
     el.hidden = !bad.length;
-    el.textContent = bad.length ? `This incident is closed. The shop is outside its targets now (${bad.join(", ")}) ` +
+    el.textContent = bad.length ? `This incident is closed. The app is outside its limits now (${bad.join(", ")}) ` +
       "and no incident is open for it yet: what follows is the last incident, not the current fault." : "";
   }
   // "What it thinks and why": the model's current hypothesis in LIVE mode, the rules table's pick otherwise.
@@ -1376,7 +1352,7 @@
       const pr = d.proposal && d.proposal.data;
       const ck = d.checker && d.checker.data;
       if (pr || ck) box.append(h("p", { class: "think-why" },
-        pr ? `Proposes ${pr.kind === "ACT" ? opWords(pr.op, pr.params) : String(pr.kind || "").toLowerCase().replace("_", " ")}${pr.agrees_with_rules === false ? " (DISAGREES with the rules)" : pr.agrees_with_rules ? " (the rules agree)" : ""}` : "",
+        pr ? `Proposes ${pr.kind === "ACT" ? opWords(pr.op, pr.params, pr.words) : String(pr.kind || "").toLowerCase().replace("_", " ")}${pr.agrees_with_rules === false ? " (DISAGREES with the rules)" : pr.agrees_with_rules ? " (the rules agree)" : ""}` : "",
         pr && ck ? " · " : "", ck ? `checker says ${ck.verdict}` : ""));
       return box;
     }
@@ -1384,7 +1360,7 @@
     if (dec && dec.kind === "ACT" && dec.candidate) {
       return h("div", { class: "think" }, h("p", { class: "think-k" }, "What it thinks ", label("RULES", "b-blue")),
         h("p", { class: "think-text", text: dec.candidate.when || dec.reason || "" }),
-        h("p", { class: "think-why", text: `So: ${opWords(dec.candidate.op, dec.candidate.params)}. Every precondition was checked by the ops API on its own telemetry.` }));
+        h("p", { class: "think-why", text: `So: ${opWords(dec.candidate.op, dec.candidate.params, dec.candidate.words)}. Every precondition was checked by the ops API on its own telemetry.` }));
     }
     return null;
   }
@@ -1403,7 +1379,7 @@
       if (!a || !a.id) continue;
       seen.add(a.id);
       let c = apCards.get(a.id);
-      if (!c) { c = apCard(a); apCards.set(a.id, c); list.append(c.el); announce(`Clockbot asks for approval: ${a.question || opWords(a.op, a.params)}`); }
+      if (!c) { c = apCard(a); apCards.set(a.id, c); list.append(c.el); announce(`Clockbot asks for approval: ${a.question || opWords(a.op, a.params, a.words)}`); }
       const left = typeof a.expires_at === "number" ? a.expires_at - nowS() : null;
       c.timer.textContent = left === null ? "" : left > 0 ? `no answer = denied in ${dur(left)}` : "expired: denied";
     }
@@ -1423,7 +1399,7 @@
     const approve = h("button", { type: "button", class: "btn approve", text: "Approve" });
     const deny = h("button", { type: "button", class: "btn deny", text: "Deny" });
     const el = h("article", { class: "ap-card", "aria-label": `Approval ${a.id}` },
-      h("p", { class: "ap-q", text: a.question || `May Clockbot ${opWords(a.op, a.params)}?` }),
+      h("p", { class: "ap-q", text: a.question || `May Clockbot ${opWords(a.op, a.params, a.words)}?` }),
       a.pick ? h("p", { class: "ap-pick", text: a.pick }) : null,
       h("dl", { class: "kv" },
         h("dt", { text: "op" }), h("dd", { class: "mono", text: `${a.op} ${str(a.params || {})}` }),
@@ -1529,7 +1505,7 @@
     const t = idTime(r.id);
     const d = r.d && r.events.length ? r.d : null;
     const sum = r.summary || {};
-    const alerts = d ? d.alerts.join(" + ") : (sum.alerts || []).map((a) => a.alertname).join(" + ");
+    const alerts = d ? d.alerts.join(" + ") : (sum.alerts || []).map(alertTitle).filter(Boolean).join(" + ");
     const outcome = d ? (d.shownOutcome || (d.open ? "open" : "")) : sum.outcome || (sum.phase && sum.phase !== "closed" ? sum.phase : "");
     const took = d && d.endTs && d.onset ? dur(d.endTs - d.onset) : "";
     const tone = { RESOLVED: "b-good", HOLDING: "b-good", KILLED: "b-bad", NO_ACTION: "b-blue", HANDOVER: "b-warn", WAITING: "b-warn" }[outcome] || "b-dim";
@@ -1622,6 +1598,8 @@
   }
   function renderBreakState() {
     const note = $("break-note");
+    const msg0 = $("break-msg");
+    if (S.scenarios && !msg0.textContent) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
     note.textContent = S.chaosErr && S.scenarios ? "injector unreachable" : S.chaosRun ? `fault running: ${S.chaosRun}` : S.scenarios ? "pick a fault to inject" : "fault injector";
     note.className = `label-note ${S.chaosErr ? "warn-text" : S.chaosRun ? "busy-text" : ""}`;
     for (const b of $("break-grid").querySelectorAll("button.brk")) b.disabled = S.breaking;
@@ -1685,9 +1663,12 @@
     try {
       const res = await getJSON("/api/config");
       S.chaosUrl = res.ok && res.body && typeof res.body.chaos_url === "string" ? res.body.chaos_url.replace(/\/+$/, "") : null;
+      S.app = res.ok && res.body && typeof res.body.app === "string" ? res.body.app : "";
+      S.readings = res.ok && res.body && Array.isArray(res.body.readings) ? res.body.readings : [];
+      renderHealth();
     } catch (e) { S.chaosUrl = null; }
-    if (!S.chaosUrl) { S.chaosErr = "The dashboard did not say where the fault injector is (/api/config)."; renderBreak(); }
-    else { loadScenarios(); setTimeout(pollChaos, 1500); }
+    $("break").hidden = !S.chaosUrl;     // no injector for this app: the Break it panel is not shown
+    if (S.chaosUrl) { loadScenarios(); setTimeout(pollChaos, 1500); }
     await loadList();
     connect();
     tick();

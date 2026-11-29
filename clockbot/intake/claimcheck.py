@@ -1,10 +1,11 @@
 """Check a claimed incident against live, trusted telemetry before anyone is woken.
 
 An intake item that claims one of our services is broken gets that service's trusted readings first:
-Prometheus, the health probes, the platform's own state, and the alerts our rules fire. Each reading
-carries its value and threshold, like the verifier's. One failing reading makes the service RED. A
-service is UNKNOWN when one of its key readings (`KEY`) could not be taken or came back empty, never
-healthy; so is a service with no readings at all. Any other reading with no data is listed as not
+its liveness reading, and the alerts firing for it. A claim about the app as a whole gets the setup file's
+impact lines. Each reading carries its value and threshold, like the verifier's. Which readings exist for
+a service comes from the app view (the setup file), never from a table here. One failing reading makes the service RED. A
+service is UNKNOWN when one of its key readings could not be taken or came back empty, never
+healthy; so is a service with no readings at all (one the app does not declare). Any other reading with no data is listed as not
 checked and does not change the verdict. Reads only: nothing here changes anything.
 """
 from __future__ import annotations
@@ -20,10 +21,11 @@ from ..agent.opsclient import SourceDown
 RED, HEALTHY, UNKNOWN = "RED", "HEALTHY", "UNKNOWN"
 PASS, FAIL, NODATA = "pass", "fail", "unknown"
 STATE_WORDS = {PASS: "ok", FAIL: "failing", NODATA: "no data"}
-OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq}
+OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge, "==": operator.eq, "!=": operator.ne}
 
-SERVICE_WORDS = {"shop": "the shop", "payments": "payments", "platform": "the platform (router)",
-                 "clockbot": "Clockbot's own services (ops API and monitoring)"}
+# What a person is told for a service. The app's services are shown by their id; Clockbot's own has words.
+SERVICE_WORDS = {"clockbot": "Clockbot's own services (ops API and monitoring)"}
+APP_IMPACT = "an impact line of the app"
 
 
 @dataclass(frozen=True)
@@ -33,35 +35,41 @@ class Spec:
     threshold: float
     source: str
     words: str
+    named: bool = True   # a reading the ops API answers by name; False: asked another way (alerts, the ops API itself)
 
 
-# The readings per service. Thresholds are the alert and recovery lines the runbooks already use.
-SPECS: dict[str, tuple[Spec, ...]] = {
-    "shop": (Spec("client_success_ratio", ">=", 0.99, "prometheus", "customer requests that succeed"),
-             Spec("client_checkout_p95_s", "<", 1.0, "prometheus", "customer checkout p95 in seconds"),
-             Spec("error_ratio_5xx", "<", 0.05, "prometheus", "5xx share on the active version"),
-             Spec("active_liveness", "==", 1, "probe", "active shop liveness probe"),
-             Spec("shop_alerts", "==", 0, "alertmanager", "shop alerts firing")),
-    "payments": (Spec("payments_up", ">=", 1, "prometheus", "payments seen up by monitoring"),
-                 Spec("payments_probe", "==", 1, "probe", "payments health probe"),
-                 Spec("payments_p95_s", "<", 1.0, "prometheus", "shop calls to payments p95 in seconds"),
-                 Spec("payments_alerts", "==", 0, "alertmanager", "payments alerts firing")),
-    "platform": (Spec("platform_active", "==", 1, "platform", "router names an active version"),
-                 Spec("platform_probe", "==", 1, "probe", "platform health probe")),
-    "clockbot": (Spec("ops_api", "==", 1, "ops API", "ops API answers"),
-                 Spec("monitoring", "==", 1, "prometheus", "monitoring answers with data")),
-}
-ALERT_SERVICE = {"shop_alerts": "shop", "payments_alerts": "payments"}
+# Clockbot's own two readings: the ops API answers, and monitoring (the alert list) answers.
+CLOCKBOT_SPECS = (Spec("ops_api", "==", 1, "ops API", "ops API answers", False),
+                  Spec("monitoring", "==", 1, "alerts", "monitoring answers", False))
 
-# The readings a verdict cannot do without: what customers see and whether the service answers at all. Without
-# one of these the service is UNKNOWN. The rest (latencies, alert counts) count when they have data and fail,
-# and are listed as not checked when they have none.
-KEY: dict[str, frozenset[str]] = {
-    "shop": frozenset({"client_success_ratio", "active_liveness"}),
-    "payments": frozenset({"payments_up", "payments_probe"}),
-    "platform": frozenset({"platform_active", "platform_probe"}),
-    "clockbot": frozenset({"ops_api", "monitoring"}),
-}
+
+def specs_for(service: str, view, resolved: dict | None = None) -> tuple[tuple[Spec, ...], frozenset[str]]:
+    """(the readings to take, the key ones) for one claimed service, from the view. A service the app does not
+    declare has none: nothing is asked and the answer is UNKNOWN."""
+    if service == "clockbot":
+        return CLOCKBOT_SPECS, frozenset(s.name for s in CLOCKBOT_SPECS)
+    if view is None:
+        return (), frozenset()
+    services = getattr(view, "services", None) or {}
+    if service in services:
+        specs, key = [], set()
+        live = view.liveness_reading(service, resolved or {})
+        if live:
+            kind = "health probe" if live.endswith(".up") else "runtime"
+            specs.append(Spec(live, "==", 1, kind, f"{service} is alive" if kind == "runtime" else f"{service} answers its health check"))
+            key.add(live)
+        if service == str((getattr(view, "app", None) or {}).get("name") or ""):   # the app and a service share a name
+            lines = getattr(view, "impact_lines", None) or []
+            specs += [Spec(x["reading"], x["op"], x["value"], "readings", f"impact line {x['reading']}") for x in lines]
+            key |= {x["reading"] for x in lines}
+        specs.append(Spec(f"{service} alerts", "==", 0, "alerts", f"alerts firing for {service}", False))
+        return tuple(specs), frozenset(key)
+    app_name = str((getattr(view, "app", None) or {}).get("name") or "")
+    if app_name and service == app_name:
+        lines = getattr(view, "impact_lines", None) or []
+        specs = tuple(Spec(x["reading"], x["op"], x["value"], "readings", f"impact line {x['reading']}") for x in lines)
+        return specs + (Spec("app alerts", "==", 0, "alerts", "alerts firing for the app", False),),             frozenset(s.name for s in specs)
+    return (), frozenset()
 
 
 @dataclass
@@ -87,6 +95,7 @@ class Reading:
 class ServiceCheck:
     service: str
     readings: list[Reading] = field(default_factory=list)
+    key: frozenset = frozenset()   # the readings a verdict cannot do without (liveness, or the impact lines)
 
     @property
     def verdict(self) -> str:
@@ -95,7 +104,7 @@ class ServiceCheck:
         if any(r.state == FAIL for r in self.readings):
             return RED
         have = {r.name for r in self.readings if r.state == PASS}
-        if not KEY.get(self.service) or not KEY[self.service] <= have:
+        if not self.key or not self.key <= have:
             return UNKNOWN  # a key reading is missing: monitoring cannot tell
         return HEALTHY
 
@@ -137,74 +146,65 @@ def overall(checks: list[ServiceCheck]) -> str:
     return HEALTHY
 
 
-async def check_service(ops, service: str, alert_services: dict[str, str] | None = None) -> ServiceCheck:
-    specs = SPECS.get(service, ())
-    if alert_services is None:
+async def check_service(ops, service: str, view=None) -> ServiceCheck:
+    """The claimed service's trusted readings, taken from the view's own list. Reads only."""
+    resolved: dict = {}
+    members = ((getattr(view, "services", None) or {}).get(service) or {}).get("members") if view is not None else None
+    if members:   # the member the service's driver resolves to now stands in for it (never a guessed name)
         try:
-            from ..runbooks import load_runbooks
-            alert_services = {n: rb.service for n, rb in load_runbooks().items()}
-        except Exception:
-            alert_services = {}
-    try:
-        active = ((await ops.flags()).get("active") or {}).get("color")
-        flags_error = ""
-    except SourceDown as exc:
-        active, flags_error = None, exc.detail
-    reads = await asyncio.gather(*(_read(ops, s, active, flags_error, alert_services) for s in specs),
-                                 return_exceptions=True)
+            for row in (await ops.services()).get("services") or []:
+                if isinstance(row, dict) and row.get("service") == service and row.get("resolved"):
+                    resolved[service] = row["resolved"]
+        except SourceDown:
+            pass
+    specs, key = specs_for(service, view, resolved)
+    names = [x.name for x in specs if x.named]
+    answers: dict = {}
+    names_error = ""
+    if names:
+        try:
+            if not hasattr(ops, "readings"):
+                raise SourceDown("readings", "this ops client has no readings route")
+            answers = await ops.readings(names)
+        except SourceDown as exc:
+            names_error = exc.detail
     out = []
-    for spec, got in zip(specs, reads):
-        if isinstance(got, BaseException):
-            value, err = None, f"{type(got).__name__}"
+    for spec in specs:
+        if spec.name in names:
+            ans = answers.get(spec.name) if isinstance(answers, dict) else None
+            value = _number(ans.get("value")) if isinstance(ans, dict) and ans.get("state") == "ok" else None
+            err = names_error or ("" if value is not None else str((ans or {}).get("why") or "no data"))
+            source = str((ans or {}).get("source") or spec.source)
         else:
-            value, err = got
+            value, err = await _read_other(ops, spec, service, view)
+            source = spec.source
         if value is None:
-            out.append(Reading(spec.name, spec.op, spec.threshold, spec.source, spec.words, None, NODATA, err or "no data"))
+            out.append(Reading(spec.name, spec.op, spec.threshold, source, spec.words, None, NODATA, err or "no data"))
         else:
             state = PASS if OPS[spec.op](value, spec.threshold) else FAIL
-            out.append(Reading(spec.name, spec.op, spec.threshold, spec.source, spec.words, value, state))
-    return ServiceCheck(service, out)
+            out.append(Reading(spec.name, spec.op, spec.threshold, source, spec.words, value, state))
+    return ServiceCheck(service, out, key)
 
 
-async def check_services(ops, services: list[str], alert_services: dict[str, str] | None = None) -> list[ServiceCheck]:
-    return list(await asyncio.gather(*(check_service(ops, s, alert_services) for s in services)))
+async def check_services(ops, services: list[str], view=None) -> list[ServiceCheck]:
+    return list(await asyncio.gather(*(check_service(ops, s, view) for s in services)))
 
 
-async def _read(ops, spec: Spec, active: str | None, flags_error: str, alert_services: dict[str, str]):
-    """(value, error). A failed or empty read is (None, why), never a number."""
-    color = active if active in ("blue", "green") else None
+async def _read_other(ops, spec: Spec, service: str, view):
+    """(value, error) for a reading that is not a named reading: Clockbot's own two, and the alerts firing."""
     try:
-        if spec.name in ("client_success_ratio", "client_checkout_p95_s", "payments_up"):
-            return _number((await ops.metric(spec.name)).get("value")), ""
-        if spec.name in ("error_ratio_5xx", "payments_p95_s"):
-            if not color:
-                return None, f"active version unknown ({flags_error or 'no answer'})"
-            return _number((await ops.metric(spec.name, color)).get("value")), ""
-        if spec.name == "active_liveness":
-            if not color:
-                return None, f"active version unknown ({flags_error or 'no answer'})"
-            return (1.0 if (await ops.probe(f"shop-{color}")).get("ok") is True else 0.0), ""
-        if spec.name in ("payments_probe", "platform_probe"):
-            target = spec.name.split("_")[0]
-            return (1.0 if (await ops.probe(target)).get("ok") is True else 0.0), ""
-        if spec.name == "platform_active":
-            if flags_error:
-                return None, flags_error
-            return (1.0 if color else 0.0), ""
-        if spec.name in ALERT_SERVICE:
-            live = await ops.alerts()
-            want = ALERT_SERVICE[spec.name]
-            firing = [a for a in live.get("firing", []) if alert_services.get(str(a.get("alertname"))) == want]
-            return float(len(firing)), ""
         if spec.name == "ops_api":
             try:
                 await ops.state()
                 return 1.0, ""
             except SourceDown as exc:
                 return 0.0, exc.detail  # it was asked and did not answer: that is the reading
+        live = await ops.alerts()
         if spec.name == "monitoring":
-            v = _number((await ops.metric("client_success_ratio")).get("value"))
-            return (1.0 if v is not None else None), "" if v is not None else "monitoring gave no data"
+            return 1.0, ""
+        firing = [a for a in live.get("firing", []) if isinstance(a, dict)]
+        if spec.name != "app alerts":
+            firing = [a for a in firing if a.get("service") == service]   # the alert's own `service` field
+        return float(len(firing)), ""
     except SourceDown as exc:
         return None, exc.detail
-    return None, "no such reading"

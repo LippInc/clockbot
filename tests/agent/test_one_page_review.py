@@ -6,9 +6,9 @@ from clockbot.agent import report as rep
 from clockbot.agent.opsclient import OpResult
 
 from .fakemodel import Script, message, propose
-from .fakeops import chk
-from .test_live import live
-from .test_one_page import alert, arrive, evs, finish, handed_over, of_type, outcomes, setup
+from .p7kit import chk  # noqa: F401
+from .rig import live
+from .test_one_page import HURT, alert, arrive, evs, finish, handed_over, of_type, outcomes, setup
 
 
 # 1. The first incident's your_turn page did not go out (ops API answered 599). A second hand-over on the same
@@ -79,9 +79,8 @@ async def test_kill_during_the_redecision_after_a_join(tmp_path):
 async def test_live_kill_during_the_model_call_after_a_join(tmp_path):
     script = Script(brain=[message(propose("HANDOVER", reason="Slow shop, unknown cause.")),
                            message(propose("HANDOVER", reason="Still unknown."))])
-    clock, ops, m = live(tmp_path, script)
-    ops.metrics[("client_success_ratio", None)] = 0.8
-    ops.metrics[("client_checkout_p95_s", None)] = 1.4
+    clock, ops, m = live(tmp_path, script, handover_settle_s=15, repeat_page_s=600)
+    ops.set(**HURT)
     t0 = clock.t
     [first] = m.on_alerts([alert("ShopLatencyHigh", "a")])
     inc = m.incidents[first]
@@ -162,9 +161,8 @@ async def test_held_back_hand_over_with_a_model_key_problem_sends_no_page(tmp_pa
     from .fakemodel import api_error
     script = Script(brain=[api_error(401, "authentication_error", "invalid x-api-key"),
                            api_error(401, "authentication_error", "invalid x-api-key")])
-    clock, ops, m = live(tmp_path, script)
-    ops.metrics[("client_success_ratio", None)] = 0.8
-    ops.metrics[("client_checkout_p95_s", None)] = 1.4
+    clock, ops, m = live(tmp_path, script, handover_settle_s=15, repeat_page_s=600)
+    ops.set(**HURT)
     a = await handed_over(m, "ShopLatencyHigh", "a")
     clock.t += 120
     b = await handed_over(m, "ShopErrorRateHigh", "b")
