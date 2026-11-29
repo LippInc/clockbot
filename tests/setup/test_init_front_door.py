@@ -373,6 +373,32 @@ def test_a_redirect_with_an_absolute_location_on_the_same_host_is_followed(tmp_p
         assert 'health: "http://web:8080/login/"' in text, loc
 
 
+@pytest.mark.parametrize("loc,hp,cp,expect", [
+    ("http://web/login/", 18080, 80, "/login/"),            # no port in the URL means 80, the container port here
+    ("http://web:80/login/", 18080, 80, "/login/"),
+    ("http://web:9999/login/", 18080, 80, None),
+    ("http://web/login/", 18080, 8080, None),               # 80 is neither of this service's ports
+    ("http://web/login/", 80, 8080, "/login/"),             # ... unless 80 is the host port
+    ("http://127.0.0.1/login/", 80, 8080, "/login/"),       # the asked address with the host port 80
+    ("http://127.0.0.1/login/", 18080, 80, None),           # 80 is the container port: not reachable on the host address
+    ("http://127.0.0.1:80/login/", 18080, 80, None),
+    ("http://127.0.0.1:18080/login/", 18080, 80, "/login/"),
+    ("http://web:18080/login/", 18080, 80, "/login/"),
+    ("https://web/login/", 18080, 80, None),
+    ("http://other/login/", 18080, 80, None),
+])
+def test_an_absolute_location_is_taken_only_with_the_port_its_host_is_reached_on(loc, hp, cp, expect):
+    assert I.same_host_path(loc, I.Svc(name="web"), "127.0.0.1", hp, cp) == expect
+
+
+def test_a_redirect_to_the_service_name_with_no_port_is_followed_when_the_container_port_is_80(tmp_path):
+    fetch = Fetch3({"http://127.0.0.1:18080/": (301, "http://web/login/"), "http://127.0.0.1:18080/login/": 200})
+    containers = [mk("web-1", "web", exposed=(80,), published={80: 18080})]
+    text, said = health_of(tmp_path, containers, fetch)
+    assert load(tmp_path / "clockbot.yaml").services["web"].health == "http://web:80/login/"
+    assert any("/ answered 301 to /login/, which answered 200" in line for line in said), said
+
+
 @pytest.mark.parametrize("loc", [
     "http://other.example/login/", "https://127.0.0.1:18080/login/", "http://127.0.0.1:9999/login/",
     "//other.example/login/", "login/", "/login/../x", "/a%20b", "/" + "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5",

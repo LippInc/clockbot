@@ -547,8 +547,10 @@ LOGIN_CODES = (401, 403)
 def same_host_path(location: str, svc: Svc, ip: str, hp: int, cp: int) -> Optional[str]:
     """The path (no query, no fragment) that a redirect from this service's published port asks for on the SAME host,
     else None. Taken: a path URL (one leading `/`), or an absolute http URL whose host is the address init asked or the
-    service's own name and whose port is the one init asked or the container port. Not taken: another host name, another
-    scheme, another port, and any path that is not plain (letters, digits, `_` `.` `/` `-`, no `..`, nothing that looks
+    service's own name, with the port that host is reached on: the address init asked with the host port it asked, the
+    service's name with its container port (or the host port); no port means 80. Not taken: another host name, another
+    scheme, another port (this host's other port too), and any path that is not plain (letters, digits, `_` `.` `/` `-`,
+    no `..`, nothing that looks
     like a secret): such a path is app text and init copies only what it can name."""
     loc = location.strip()
     if loc.startswith("/") and not loc.startswith("//"):
@@ -561,9 +563,9 @@ def same_host_path(location: str, svc: Svc, ip: str, hp: int, cp: int) -> Option
             return None
         if u.scheme.lower() != "http" or not u.hostname or "@" in u.netloc:
             return None
-        if u.hostname.lower() not in (ip, svc.name.lower()):
-            return None
-        if port not in (hp, cp) and not (port is None and hp == 80):
+        eff = 80 if port is None else port              # an http URL with no port means port 80
+        host = u.hostname.lower()
+        if not ((host == ip and eff == hp) or (host == svc.name.lower() and eff in (cp, hp))):
             return None
         raw = u.path or "/"
     path = urlsplit(raw).path
