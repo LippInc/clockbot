@@ -181,7 +181,7 @@ async def test_all_nine_names_taken_skips_with_a_reason_and_changes_nothing(tmp_
     d = folder_of(tmp_path, files)
     before = {p.name: p.read_bytes() for p in d.iterdir()}
     out = await run_one(d)
-    assert out == {"file": "app.log.1", "skipped": gzname.NO_FREE_NAME}
+    assert out == {"file": "app.log.1", "skipped": gzname.NO_FREE_NAME, "kind": "what"}
     assert {p.name: p.read_bytes() for p in d.iterdir()} == before
 
 
@@ -221,7 +221,7 @@ async def test_a_symlink_source_with_a_gz_is_still_refused(tmp_path):
     (tmp_path / "target").write_bytes(NEW)
     os.symlink(tmp_path / "target", d / "app.log.1")
     out = await run_one(d)
-    assert out == {"file": "app.log.1", "refused": "is a symlink"} and (tmp_path / "target").exists()
+    assert out == {"file": "app.log.1", "refused": "is a symlink", "kind": "what"} and (tmp_path / "target").exists()
 
 
 # ---- never touched ---------------------------------------------------------------------------------------------

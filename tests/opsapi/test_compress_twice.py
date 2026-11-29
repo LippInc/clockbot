@@ -121,7 +121,7 @@ async def test_all_nine_names_taken_skips_with_a_reason_and_changes_nothing(tmp_
     d = folder_of(tmp_path, files)
     before = {p.name: p.read_bytes() for p in d.iterdir()}
     got = jobs._gzip_one(d / "app.log.1")
-    assert got == {"file": "app.log.1", "skipped": gzname.NO_FREE_NAME}
+    assert got == {"file": "app.log.1", "skipped": gzname.NO_FREE_NAME, "kind": "what"}
     assert {p.name: p.read_bytes() for p in d.iterdir()} == before
 
 

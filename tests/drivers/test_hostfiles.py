@@ -179,7 +179,7 @@ async def test_a_symlink_swapped_in_between_the_listing_and_the_open_is_a_named_
 
     monkeypatch.setattr(os, "open", swap)
     out = await run_one(folder)
-    assert out == {"file": "app.log.1", "refused": "is a symlink"}
+    assert out == {"file": "app.log.1", "refused": "is a symlink", "kind": "what"}
     assert target.read_text() == "x" and (folder / "moved").exists()
 
 
@@ -394,7 +394,7 @@ async def test_compress_refuses_a_real_symlink_out_of_the_folder(tmp_path):
     os.symlink(secret, folder / "app.log.1")
     (folder / "app.log.2").write_text("fine " * 20)
     out = [await s.fn(CancelToken()) for s in steps_of(folder)]
-    assert out[0] == {"file": "app.log.1", "refused": "is a symlink"} and "bytes_after" in out[1]
+    assert out[0] == {"file": "app.log.1", "refused": "is a symlink", "kind": "what"} and "bytes_after" in out[1]
     assert secret.read_text() == "do not touch" and not (tmp_path / "secret.txt.gz").exists()
     assert not (folder / "app.log.1.gz").exists()
 
