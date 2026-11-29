@@ -434,6 +434,12 @@ def read_host(run: Callable, read_file: Callable, units: Optional[list] = None, 
     askable = [n for n in names if UNIT_RE.fullmatch(n) and not n.startswith("-")]
     props = show_units(run, askable)
     by_name = dict(zip(askable, props))
+    if units is not None:
+        for n, p in by_name.items():
+            if p.load != "loaded":
+                state = p.load if D.ID_RE.fullmatch(p.load or "") else "unknown"
+                raise D.Refusal(f"--unit {shown_name(n)}: systemd has no loaded unit of that name "
+                                f"(LoadState={state}); `systemctl list-units --type=service --all` lists the names")
     hr = HostRead(units=[], owners=Owners(run))
     for n in names:
         p = by_name.get(n)
@@ -693,3 +699,393 @@ def _log_dirs(names: list):
         if path not in found:
             found.append(path)
     return found, unsafe
+
+
+# ---- health ---------------------------------------------------------------------------------------------
+PROBE_NAME = "unit-probe"       # a host name `probe_health` accepts; it never reaches the file (see rewrite_health_url)
+HOST_PAGE_FILE = "/var/lib/clockbot-ops/pages-sent.jsonl"
+
+
+def rewrite_health_url(url: str, address_by_port: dict) -> str:
+    """`probe_health` writes `http://<name>:<port><path>`. On a host that name is nothing a machine can reach, so the
+    URL is rewritten to the address the port listens on (`http://127.0.0.1:3000/healthz`, `http://[::1]:8001/`).
+    ValueError when the URL is not one `probe_health` wrote or the port has no address: a name never survives."""
+    m = re.fullmatch(r"http://" + re.escape(PROBE_NAME) + r":([0-9]{1,5})(/[A-Za-z0-9_./-]*)", url)
+    if not m:
+        raise ValueError("not a URL the health probe wrote")
+    port = int(m.group(1))
+    addr = address_by_port.get(port)
+    if not addr:
+        raise ValueError(f"no address for port {port}")
+    return f"http://{addr}:{port}{m.group(2)}"
+
+
+def _ask_health(s: D.Svc, info: HostInfo, d: Draft, fetch, clock, deadline, progress) -> bool:
+    """Fill `s.health_url`, `health_elapsed_s` and `health_note`. -> False when the run's probing budget ended."""
+    askable = {p: a for p, a in info.addr.items() if a}
+    if s.kind == "database":
+        s.health_note = "a database or cache does not answer HTTP; init did not poke it"
+        return True
+    if not s.running:
+        s.health_note = "it is not running now, so init could not ask it"
+        return True
+    if not askable:
+        if d.partial:
+            s.health_note = ("init could not match ports to units without root, so it asked nothing: run init with "
+                             "sudo (it only reads)")
+        elif not d.ss_ok:
+            s.health_note = "`ss` could not run, so init did not know its ports"
+        elif info.ports:
+            s.health_note = "it listens only on an address init cannot reach without a scope id, so init did not ask it"
+        else:
+            s.health_note = "no listening TCP port found for it, so init could not ask it"
+        return True
+    probe = D.Svc(name=PROBE_NAME, running=True, kind=s.kind,
+                  published=[(a, p, p) for p, a in sorted(askable.items())])
+    ok = D.probe_health(probe, fetch, clock, deadline, progress)
+    s.health_note = probe.health_note
+    s.health_elapsed_s = probe.health_elapsed_s
+    if probe.health_url:
+        s.health_url = rewrite_health_url(probe.health_url, askable)
+    return ok
+
+
+def _break_cycles(found: D.Found, fid_of: dict) -> None:
+    """A unit file may say two units need each other; the setup file refuses a depends_on cycle. Keep each edge unless
+    it would close a cycle with the edges kept so far (units in file order), and say which one was left out."""
+    kept: dict = {n: [] for n in found.services}
+
+    def reaches(a: str, b: str) -> bool:
+        seen, stack = set(), [a]
+        while stack:
+            n = stack.pop()
+            if n == b:
+                return True
+            if n not in seen:
+                seen.add(n)
+                stack += kept.get(n, [])
+        return False
+
+    for n, s in found.services.items():
+        for dep in s.depends_on:
+            if reaches(dep, n):
+                found.notes.append(f"unit {n} and unit {dep} need each other; depends_on of {fid_of[n]} on "
+                                   f"{fid_of[dep]} is left out (the setup file refuses a cycle)")
+            else:
+                kept[n].append(dep)
+        s.depends_on = kept[n]
+
+
+def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Optional[list] = None,
+                  clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None,
+                  euid="auto") -> Draft:
+    """Read the host and build the draft. `units`: the names given with `--unit` (exactly those). Raises D.Refusal
+    (exit 2) for a named unit that is refused, NoHostApp when a whole-host read finds nothing to write."""
+    run, fetch = seams(run, fetch)
+    if units is not None:
+        checked: list = []
+        for n in units:
+            shown = shown_name(n)
+            if not (isinstance(n, str) and UNIT_RE.fullmatch(n) and not n.startswith("-")):
+                raise D.Refusal(f"--unit {shown}: not a unit name; {UNIT_RULE}")
+            if n.startswith(OWN_PREFIX):
+                raise D.Refusal(f"--unit {shown}: that is one of Clockbot's own units; it is never written to the "
+                                "setup file")
+            if secret_rule(n):
+                raise D.Refusal(f"--unit {shown}: that name looks like a secret to the setup file "
+                                f"({secret_rule(n)}); rename the unit to include it")
+            if n[0] in "@._":
+                raise D.Refusal(f"--unit {shown}: the setup file takes a unit name that starts with a letter or digit")
+            if n not in checked:
+                checked.append(n)
+        units = checked
+    hr = read_host(run, read_file, units, euid=euid)
+    d = choose(hr, named=units is not None)
+    found = d.found
+    deadline = clock() + D.PROBE_BUDGET_S
+    not_asked: list = []
+    for s in found.services.values():
+        if not _ask_health(s, d.info[s.fid], d, fetch, clock, deadline, progress):
+            not_asked.append(s.name)
+    if not_asked:
+        found.notes.append(f"health probing stopped at the {D.PROBE_BUDGET_S} s limit; not asked (or not finished): "
+                           + ", ".join(not_asked))
+    fid_of = {n: s.fid for n, s in found.services.items()}
+    for s in found.services.values():
+        s.dropped_deps = [fid_of[x] for x in s.depends_on if not found.services[x].health_url]
+        s.depends_on = [x for x in s.depends_on if found.services[x].health_url]
+    _break_cycles(found, fid_of)
+    counts: dict = {}
+    for s in found.services.values():
+        if s.kind in ("alertmanager", "grafana", "uptime_kuma"):
+            short = {"alertmanager": "am", "grafana": "grafana", "uptime_kuma": "kuma"}[s.kind]
+            n = counts[s.kind] = counts.get(s.kind, 0) + 1
+            sid = short if n == 1 else f"{short}{n}"
+            found.alert_tools.append((s, sid, f"CLOCKBOT_{sid.upper()}_TOKEN"))
+    for s, sid, _env in found.alert_tools:
+        if s.kind == "alertmanager" and sid == "am":
+            found.repeat_interval_s = D.AM_DEFAULT_REPEAT_S
+            found.am_guessed = True
+            found.am_note = "init does not read an Alertmanager config on a host (its command line is never read)"
+    for s in found.services.values():
+        if s.kind == "database":
+            continue
+        if len(f"restart_{s.fid}") > D.ACTION_ID_MAX:
+            found.skipped.append(f"unit {s.name}: no restart action: skipped: its action id would be over "
+                                 f"{D.ACTION_ID_MAX} characters")
+            continue
+        why = secret_rule(f"restart_{s.fid}")
+        if why:
+            found.skipped.append(f"unit {s.name}: no restart action: skipped: its action id (restart_ plus the "
+                                 f"service id) looks like a secret to the setup file ({why})")
+            continue
+        found.restartable.append(s)
+    return d
+
+
+def shown_name(n) -> str:
+    """A name the owner typed, as a refusal may show it: itself when it is short, printable and not secret-shaped."""
+    if isinstance(n, str) and 0 < len(n) <= 64 and n.isprintable() and not secret_rule(n):
+        return repr(n)
+    return "(that name)"
+
+
+# ---- the draft ------------------------------------------------------------------------------------------
+def _found_line(s: D.Svc, i: HostInfo) -> str:
+    facts = []
+    if i.program:
+        facts.append(f"program {i.program}")
+    if i.ports:
+        facts.append("ports " + ", ".join(str(p) for p in i.ports))
+    if i.restart:
+        facts.append(f"Restart={i.restart}")
+    if i.memory == "infinity":
+        facts.append("no memory limit")
+    elif i.memory:
+        facts.append(f"MemoryMax={i.memory}")
+    if not s.running:
+        facts.append("NOT RUNNING when init looked")
+    return "    # found: " + "; ".join(facts) if facts else ""
+
+
+def render(d: Draft) -> str:
+    found = d.found
+    L: list = []
+    add = L.append
+    restart_ids = {s.name for s in found.restartable}
+    fid = {s.name: s.fid for s in found.services.values()}
+    q = D.q
+    add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.")
+    add("# init only read. A line starting with # is something it could not read: you decide it.")
+    add("# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).")
+    add("version: 1")
+    add("app:")
+    if d.app_guessed:
+        add(f"  name: {q(d.app_name)}   # <- init's guess from the unit names; change it to your app's name")
+    else:
+        add(f"  name: {q(d.app_name)}   # <- the name of your app")
+    add("  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.")
+    add('  description: ""')
+    add("services:")
+    for s in found.services.values():
+        i = d.info[s.fid]
+        add(f"  {q(s.fid)}:")
+        line = _found_line(s, i)
+        if line:
+            add(line)
+        add(f"    platform: {{kind: \"systemd\", unit: {q(s.name)}}}")
+        if s.health_url:
+            add(f"    health: {q(s.health_url)}")
+        elif s.kind == "database":
+            port = D.preferred_store_port(s)
+            addr = i.addr.get(port) if port else None
+            if port and addr:
+                add(f"    # health: {q(f'tcp://{addr}:{port}')}   # <- a database does not answer HTTP; remove the "
+                    "first # if you want it probed")
+            else:
+                add("    # No health URL: a database does not answer HTTP, and init saw no address it listens on. To "
+                    "have it probed, write a line  health: \"tcp://<address>:<port>\"  here.")
+        else:
+            why = s.health_note or "no health URL found"
+            port = str(s.exposed[0]) if s.exposed else "<port>"
+            add(f"    # No health URL found ({why}). To add one, write a line  health: \"http://127.0.0.1:{port}/<your "
+                "path>\"  here (the address the unit listens on).")
+        if s.depends_on:
+            add("    depends_on: [" + ", ".join(q(fid[x]) for x in s.depends_on) + "]")
+        if s.dropped_deps:
+            many = len(s.dropped_deps) > 1
+            names = ", ".join(q(x) for x in s.dropped_deps)
+            tail = ("add it to the depends_on line above." if not many and s.depends_on else
+                    "add them to the depends_on line above." if s.depends_on else
+                    f"write  depends_on: [{names}]  here.")
+            add(f"    # The unit file says this service needs {names}, which {'have' if many else 'has'} no health line "
+                f"yet, so depends_on is not written for {'them' if many else 'it'}. Once {'they have' if many else 'it has'}"
+                f" one, {tail}")
+        if s.kind == "database":
+            add("    # Looks like a database or cache (from its unit name or ports): Clockbot will only watch it. "
+                "Change this if it is wrong.")
+            add("    stateful: true")
+        elif s.name in restart_ids:
+            add("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
+                "stopping at ask; say it only if a restart loses nothing")
+        add('    logs: "systemd"')
+    withhealth = [s for s in found.services.values() if s.health_url]
+    if withhealth:
+        add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
+        for s in withhealth:
+            add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
+    else:
+        add("# impact: no service has a health URL yet. Once one has, add a line like")
+        add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
+    if d.prom is not None:
+        unit, addr, port = d.prom
+        if port is not None and addr:
+            add("prometheus:")
+            add(f"  url: {q(f'http://{addr}:{port}')}   # from the unit {unit}")
+            for x in d.prom_extra:
+                add(f"  # another Prometheus is also running (unit {x}); init used {unit}")
+        else:
+            add(f"# Prometheus found as unit {unit}, but init saw no address it listens on. To use it, write a block  "
+                "prometheus:  with  url: \"http://<address>:<port>\"  here.")
+    add("alerts:")
+    add("  sources:")
+    add('    - {id: "builtin", kind: "builtin", rules: "on"}')
+    secs, _ = D.resolve_after(found)
+    for s, sid, env in found.alert_tools:
+        label = s.kind.replace("_", " ")
+        add(f"    # {label} found as unit {s.name}. To receive its alerts: remove the first # on the next line, "
+            "set the env var to a secret you choose, and follow the steps init printed for its settings.")
+        if s.kind == "alertmanager":
+            extra = f", resolve_after_s: {secs}" if (secs is not None and sid == "am") else ""
+            add(f"    # - {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
+                f"service_label: \"service\"{extra}}}   # <- service_label: the label your alert rules use "
+                "for the service name; resolve_after_s is Alertmanager's own 4 h default + 900 s, NOT read from "
+                "your config: raise it if your repeat_interval is longer")
+        elif s.kind == "grafana":
+            add(f"    # - {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
+                "# <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to service")
+        else:
+            add(f"    # - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}")
+    if found.restartable:
+        add("actions:")
+        for s in found.restartable:
+            add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
+            add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
+                "budget: \"2/h\"}")
+    else:
+        add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
+    for path, fids, aid in D.log_folders(found):
+        add(f"# Log folder {path} (LogsDirectory= of {', '.join(fids)}). The two lines below are off until you remove their # "
+            "(the ops API on the host reads the folder directly, no mount is needed):")
+        add(f"#   under impact:   - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}")
+        add(f"#   under actions:  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], "
+            f"folder: {q(path)}, ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # trims rotated logs; "
+            "stays in watch until you allow it")
+    add("# To be paged on your phone or in Slack, replace the page line below with one of these two lines")
+    add("# (the env var holds your ntfy topic URL, or the Slack webhook URL):")
+    add("#   {kind: \"ntfy\", url_env: \"NTFY_URL\"}")
+    add("#   {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}")
+    add(f"page: {{kind: \"file\", path: {q(HOST_PAGE_FILE)}}}")
+    return "\n".join(L) + "\n"
+
+
+# ---- the summary the owner reads --------------------------------------------------------------------------
+def skipped_lines(d: Draft) -> list:
+    out: list = []
+    total = sum(len(v) for v in d.skip.values())
+    if not total:
+        return out
+    out.append(f"Skipped ({total} unit(s)):")
+    for reason, names in d.skip.items():
+        shown = [n for n in names if n]
+        text = f"  {reason} ({len(names)})"
+        if shown:
+            more = len(names) - min(len(shown), 5)
+            text += ": " + ", ".join(shown[:5]) + (f" and {more} more" if more > 0 else "")
+        else:
+            text += " (names not shown)"
+        out.append(text)
+    return out
+
+
+def summary(d: Draft, out_path: str, wrote: str, note: str = "") -> list:
+    found = d.found
+    kind = "the units you named" if d.named else "the running systemd units"
+    L: list = [f"Read {kind}: {d.n_running} running, {len(found.services)} written to the draft."]
+    for s in found.services.values():
+        i = d.info[s.fid]
+        bits = [i.why]
+        if i.program:
+            bits.append(f"program {i.program}")
+        bits.append("ports " + (", ".join(str(p) for p in i.ports) if i.ports else "none found"))
+        if s.kind == "database":
+            bits.append("looks like a database or cache: watched only, no action")
+        elif s.kind:
+            bits.append(f"looks like {s.kind.replace('_', ' ')}")
+        if s.health_url:
+            took = f" ({s.health_elapsed_s * 1000:.0f} ms)" if s.health_elapsed_s is not None else ""
+            bits.append(f"health {s.health_url}{took}")
+        else:
+            bits.append("health: not found")
+        if s.restart_policy:
+            bits.append(f"Restart={s.restart_policy}")
+        suffix = "" if s.fid == s.name[:-len('.service')] else f" (service {s.fid})"
+        L.append(f"  {s.name}{suffix}: " + "; ".join(bits))
+    if found.notes:
+        L.append("Notes:")
+        L += [f"  {x}" for x in found.notes]
+    if found.skipped:
+        L.append("Skipped (no restart action):")
+        L += [f"  {x}" for x in found.skipped]
+    L += skipped_lines(d)
+    if d.prom is not None:
+        unit, addr, port = d.prom
+        L.append(f"Prometheus: unit {unit}" + (f" at http://{addr}:{port}, written as the prometheus: block."
+                                                if port and addr else ", no address known, so no prometheus: block."))
+    L.append("")
+    L.append("You decide these (each is a commented line, or an empty value, in the file):")
+    n = 1
+    L.append(f"  {n}. app.description: write what the app is for (shown to the model, 300 characters at most)")
+    if d.app_guessed:
+        n += 1
+        L.append(f"  {n}. app.name: {d.app_name} is init's guess from the unit names; write your app's name")
+    if found.restartable:
+        n += 1
+        L.append(f"  {n}. services.<name>.stateless, for {', '.join(s.fid for s in found.restartable)}: only you can "
+                 "say a service is safe to restart without losing data; until then its restart action stops at ask")
+    for s in found.services.values():
+        if s.dropped_deps:
+            n += 1
+            many = len(s.dropped_deps) > 1
+            L.append(f"  {n}. services.{s.fid}.depends_on: its unit file says it needs {', '.join(s.dropped_deps)}, "
+                     f"which {'have' if many else 'has'} no health line, so {'they are' if many else 'it is'} not "
+                     "written (the setup file refuses a dependency that can never be seen healthy); give "
+                     f"{'them' if many else 'it'} a health line, then add {'them' if many else 'it'}")
+    for s in found.services.values():
+        if not s.health_url:
+            n += 1
+            L.append(f"  {n}. services.{s.fid}.health: not found ({s.health_note or 'no health URL found'}); "
+                     "write the address Clockbot should ask")
+    for s, sid, env in found.alert_tools:
+        n += 1
+        L.append(f"  {n}. alerts.sources: {s.kind.replace('_', ' ')} (unit {s.name}) is a commented entry; "
+                 f"remove the # and set {env} to switch it on")
+        if s.kind == "alertmanager" and sid == "am":
+            secs, clamp = D.resolve_after(found)
+            L.append(f"     resolve_after_s is {secs}: {found.am_note}; {secs} = Alertmanager's own default of 4 h "
+                     f"+ {D.RESOLVE_PAD_S} s, written out so it does not depend on the loader's default; raise it "
+                     "if your repeat_interval is longer")
+    for path, fids, aid in D.log_folders(found):
+        n += 1
+        L.append(f"  {n}. log folder {path} (unit {', '.join(fids)}): the ops API on the host reads it directly, no mount "
+                 "is needed; to read its disk use or trim its rotated logs, remove the # from its two lines in the file")
+    n += 1
+    L.append(f"  {n}. page: a file page is written ({HOST_PAGE_FILE}); to be paged on your phone or in Slack, replace "
+             "that line (the comment above it shows the two options)")
+    L.append("")
+    L += D.snippets(found, "host")
+    L.append(wrote)
+    if note:
+        L.append(note)
+    L += D.next_steps(found, out_path, "host")
+    return L

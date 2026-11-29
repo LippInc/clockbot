@@ -213,10 +213,8 @@ class FakeHost:
 
     def __init__(self, units=None, dpkg=True, rpm=False, root=True, ss=True, systemctl=True, drop=(), extra=None):
         data = host_fixture()
-        self.units = [u for u in data["units"] if u["name"] not in drop]
+        self.units = [u for u in data["units"] if u["name"] not in drop and (units is None or u["name"] in units)]
         self.units += list(extra or [])
-        if units is not None:
-            self.units = [u for u in self.units if u["name"] in units]
         self.answers = data["answers"]
         self.dpkg, self.rpm, self.root, self.ss, self.systemctl = dpkg, rpm, root, ss, systemctl
         self.calls: list = []
@@ -417,3 +415,222 @@ def test_not_root_ss_rows_without_users_give_the_sudo_note_and_no_ports():
     assert "postgresql@16-main.service" in d.found.services          # judged by its name when ss cannot see
     assert "nginx.service" in d.found.services
     assert read_all(FakeHost(root=False), euid=0).partial is False   # root and still no process: nothing to say
+
+
+# ---- step 3: health, render and summary -----------------------------------------------------------------------
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+
+from tests.setup import test_init_docker as TD  # noqa: E402
+
+REPO = HERE.parents[1]
+TOOL = REPO / "tools" / "setup.py"
+
+
+def draft(tmp_path, host=None, answers=None, units=None, euid=0, out_name="clockbot.yaml"):
+    """Run discovery, render and summary on a fake host. -> (text, summary lines, Draft, host, fetch); the file is written."""
+    host = host or FakeHost()
+    fetch = TD.Fetch(host.answers if answers is None else answers)
+    d = H.discover_host(host, fetch, host.read_file, units=units, euid=euid)
+    text = H.render(d)
+    path = tmp_path / out_name
+    path.write_text(text, encoding="utf-8", newline="\n")
+    return text, H.summary(d, str(path), f"Wrote {path}."), d, host, fetch
+
+
+def viability(path):
+    """The file loads with the real loader with no problem, every systemd unit it names passes the driver's unit rule
+    (the one the sudoers lines are rendered with), and `tools/setup.py check` exits 0. -> the loaded profile."""
+    from clockbot.drivers.sudoers import restart_units
+    from clockbot.profile import load
+    prof = load(path)                                               # raises ProfileError listing every problem
+    restart_units(prof)                                             # raises DriverError for a unit that breaks the rule
+    for sid, svc in prof.services.items():
+        if svc.platform.kind == "systemd":
+            assert H.UNIT_RE.fullmatch(svc.platform.unit), f"{sid}: {svc.platform.unit} is not a unit name"
+    r = subprocess.run([sys.executable, str(TOOL), "check", str(path)], capture_output=True, text=True, timeout=120,
+                       cwd=str(REPO))
+    assert r.returncode == 0, r.stdout + r.stderr
+    return prof
+
+
+def test_rewrite_health_url_names_the_listening_address_never_the_probe_name():
+    f = H.rewrite_health_url
+    assert f("http://unit-probe:3000/healthz", {3000: "127.0.0.1"}) == "http://127.0.0.1:3000/healthz"
+    assert f("http://unit-probe:8001/", {8001: "[::1]"}) == "http://[::1]:8001/"
+    assert f("http://unit-probe:80/actuator/health", {80: "10.0.0.5", 81: "127.0.0.1"}) == \
+        "http://10.0.0.5:80/actuator/health"
+    for bad in ("http://other:3000/x", "https://unit-probe:3000/x", "http://unit-probe:3000", "http://unit-probe:x/"):
+        with pytest.raises(ValueError):
+            f(bad, {3000: "127.0.0.1"})
+    with pytest.raises(ValueError):
+        f("http://unit-probe:3001/x", {3000: "127.0.0.1"})          # a port with no address: no name survives
+
+
+def test_health_is_asked_at_the_listening_address_in_the_probe_order_and_the_url_names_that_address(tmp_path):
+    text, said, d, host, fetch = draft(tmp_path)
+    urls = [u for u, _t in fetch.calls]
+    assert urls[:7] == [f"http://[::1]:8001{p}" for p in H.D.HEALTH_PATHS]       # IPv6 loopback, in brackets
+    assert "http://127.0.0.1:3000/healthz" in urls and "http://127.0.0.1:2400/health" in urls
+    assert not [u for u in urls if "5432" in u]                                  # a datastore is never asked
+    assert not [u for u in urls if "unit-probe" in u or ":22" in u or ":470" in u or ":9090" in u]
+    for line in ('health: "http://127.0.0.1:3000/healthz"', 'health: "http://[::1]:8001/"',
+                 'health: "http://127.0.0.1:2400/health"', 'health: "http://127.0.0.1:80/"'):
+        assert line in text
+    assert "unit-probe" not in text and "".join(said).count("unit-probe") == 0
+
+
+def test_the_full_host_draft_names_exactly_the_expected_services_and_lines(tmp_path):
+    text, said, d, host, fetch = draft(tmp_path)
+    prof = viability(tmp_path / "clockbot.yaml")
+    assert set(prof.services) == {"acme-api_1", "billing-worker", "nginx", "notes-web", "postgresql_16-main", "wiki_main"}
+    assert {k: (s.platform.kind, s.platform.unit) for k, s in prof.services.items()} == {
+        "acme-api_1": ("systemd", "acme-api@1.service"), "billing-worker": ("systemd", "billing-worker.service"),
+        "nginx": ("systemd", "nginx.service"), "notes-web": ("systemd", "notes-web.service"),
+        "postgresql_16-main": ("systemd", "postgresql@16-main.service"), "wiki_main": ("systemd", "wiki_main.service")}
+    assert {k: s.health for k, s in prof.services.items()} == {
+        "acme-api_1": "http://[::1]:8001/", "billing-worker": None, "nginx": "http://127.0.0.1:80/",
+        "notes-web": "http://127.0.0.1:3000/healthz", "postgresql_16-main": None, "wiki_main": "http://127.0.0.1:2400/health"}
+    assert {k for k, s in prof.services.items() if s.stateful} == {"postgresql_16-main"}
+    assert {k for k, s in prof.services.items() if s.stateless} == set()
+    assert {s.logs for s in prof.services.values()} == {"systemd"}
+    assert tuple(prof.services["billing-worker"].depends_on) == ("notes-web", "acme-api_1")
+    assert prof.mode_table() == {"restart_acme-api_1": "watch", "restart_billing-worker": "watch",
+                                 "restart_nginx": "watch", "restart_notes-web": "watch", "restart_wiki_main": "watch"}
+    assert prof.prometheus.url == "http://127.0.0.1:9090"
+    assert [(c.reading, c.op, c.value) for c in prof.impact] == [("acme-api_1.up", "==", 1), ("nginx.up", "==", 1),
+                                                                 ("notes-web.up", "==", 1), ("wiki_main.up", "==", 1)]
+    assert prof.page.kind == "file" and prof.page.path == "/var/lib/clockbot-ops/pages-sent.jsonl"
+    assert [s.kind for s in prof.alerts.sources] == ["builtin"]
+    for gone in ("ssh", "cron", "clockbot-opsapi", "run-u77", "clockbot-kit"):
+        assert gone not in " ".join(ln for ln in text.splitlines() if not ln.startswith("#") and "url:" not in ln)
+    assert text.splitlines()[0].endswith("from the running systemd units.")
+    assert "Compose" not in text and "network" not in text.lower()
+    assert "# restart stops at ask until service notes-web says stateless: true" in text
+    assert "# stateless: true" in text and "restart_postgresql" not in text
+    assert "# found: program node; ports 3000; Restart=always; no memory limit" in text
+    assert "# found: program python3; Restart=on-failure; MemoryMax=1073741824" in text
+
+
+def test_the_summary_says_why_each_unit_was_written_and_counts_each_skip_reason(tmp_path):
+    text, said, d, host, fetch = draft(tmp_path)
+    out = "\n".join(said)
+    assert "notes-web.service: an app unit" in out and "nginx.service: a web front" in out
+    assert "postgresql@16-main.service (service postgresql_16-main): a datastore" in out
+    assert "Clockbot's own unit (clockbot-*) (2): clockbot-opsapi.service, clockbot-kit-prometheus.service" in out
+    assert "neither a datastore nor a web front (2): ssh.service, cron.service" in out
+    assert "transient unit: no unit file of its own (1): run-u77.service" in out
+    assert "Skipped (5 unit(s)):" in out
+    assert out.rstrip().endswith(f".venv/bin/python tools/setup.py check {tmp_path / 'clockbot.yaml'}")
+    assert "follow deploy/host/README.md" in out
+
+
+def test_a_skip_reason_names_five_units_and_counts_the_rest():
+    extra = [{"name": f"pk{i}.service", "fragment": f"/usr/lib/systemd/system/pk{i}.service",
+              "owner": f"/lib/systemd/system/pk{i}.service", "pid": 8000 + i, "exec": "/usr/bin/x", "restart": "",
+              "memory": "infinity", "listen": []} for i in range(8)]
+    h = FakeHost(extra=extra)
+    d = H.discover_host(h, TD.Fetch(h.answers), h.read_file, euid=0)
+    lines = [ln for ln in H.skipped_lines(d) if "neither a datastore" in ln]
+    assert len(lines) == 1 and "(10): " in lines[0] and "and 5 more" in lines[0]
+    assert lines[0].count(".service") == 5
+
+
+def test_a_one_unit_host_loads_and_checks(tmp_path):
+    h = FakeHost(units=["notes-web.service", "ssh.service"])
+    text, said, d, host, fetch = draft(tmp_path, host=h)
+    prof = viability(tmp_path / "clockbot.yaml")
+    assert list(prof.services) == ["notes-web"] and prof.app.name == "notes"
+    assert "# <- init's guess from the unit names" in text
+
+
+def test_the_app_name_guess_is_the_one_word_every_app_unit_starts_with(tmp_path):
+    h = FakeHost(units=["notes-web.service", "acme-api@1.service"], extra=[
+        {"name": "notes-queue.service", "fragment": "/etc/systemd/system/notes-queue.service", "owner": None,
+         "pid": 9001, "exec": "/usr/bin/q", "restart": "", "memory": "infinity", "listen": []}], drop=("acme-api@1.service",))
+    text, said, d, *_ = draft(tmp_path, host=h)
+    assert d.app_name == "notes" and 'name: "notes"   # <- init\'s guess' in text
+    viability(tmp_path / "clockbot.yaml")
+
+
+def test_planted_bad_a_platform_unit_without_dot_service_fails_the_viability_check(tmp_path):
+    text, *_ = draft(tmp_path)
+    bad = text.replace('unit: "notes-web.service"', 'unit: "notes-web"')
+    assert bad != text
+    (tmp_path / "bad.yaml").write_text(bad, encoding="utf-8")
+    with pytest.raises(Exception) as e:
+        viability(tmp_path / "bad.yaml")
+    assert "notes-web" in str(e.value) and ".service" in str(e.value)
+
+
+def test_planted_bad_kind_systemd_with_the_stem_is_what_the_check_is_for(tmp_path):
+    text, *_ = draft(tmp_path)
+    bad = text.replace('platform: {kind: "systemd", unit: "wiki_main.service"}',
+                       'platform: {kind: "systemd", unit: "wiki_main"}')
+    (tmp_path / "bad.yaml").write_text(bad, encoding="utf-8")
+    with pytest.raises(Exception):
+        viability(tmp_path / "bad.yaml")
+
+
+# ---- secrets ----------------------------------------------------------------------------------------------
+def test_the_exec_start_argv_and_the_environment_reach_nothing_init_writes_prints_or_runs(tmp_path):
+    text, said, d, host, fetch = draft(tmp_path)
+    everything = text + "\n".join(said) + repr(host.calls) + repr(fetch.calls) + repr(d)
+    assert TOKEN not in everything and "server.js" not in everything and "hunter2" not in everything
+    shows = [c for c in host.calls if c[:2] == ["systemctl", "show"]]
+    assert shows and not [c for c in host.calls if "Environment" in " ".join(c)]
+    assert "program node" in text                                # only the program's file name is kept
+
+
+def test_planted_bad_keeping_the_whole_exec_start_puts_the_token_in_the_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(H, "exec_program", lambda value: value)
+    text, said, d, host, fetch = draft(tmp_path)
+    assert TOKEN in text                                        # the check above would be red on this
+
+
+def test_planted_bad_asking_for_environment_is_seen_by_the_check(tmp_path, monkeypatch):
+    monkeypatch.setattr(H, "SHOW_PROPS", H.SHOW_PROPS + ("Environment",))
+    text, said, d, host, fetch = draft(tmp_path)
+    assert [c for c in host.calls if "Environment" in " ".join(c)]
+
+
+# ---- no root: ss shows no process --------------------------------------------------------------------------
+def test_not_root_writes_the_sudo_note_commented_health_lines_and_asks_nothing(tmp_path):
+    text, said, d, host, fetch = draft(tmp_path, host=FakeHost(root=False), euid=1000)
+    assert fetch.calls == []
+    out = "\n".join(said)
+    assert "run init with sudo to match ports to units; it only reads" in out
+    assert not [ln for ln in text.splitlines() if ln.strip().startswith("health:")]
+    assert text.count("# No health URL found (init could not match ports to units without root") >= 3
+    viability(tmp_path / "clockbot.yaml")
+    assert "impact: no service has a health URL yet" in text
+
+
+def test_ss_that_cannot_run_asks_nothing_and_says_so(tmp_path):
+    text, said, d, host, fetch = draft(tmp_path, host=FakeHost(ss=False))
+    assert fetch.calls == []
+    assert any("`ss` could not run (it is not on this machine)" in n for n in d.found.notes)
+    viability(tmp_path / "clockbot.yaml")
+
+
+def test_a_probing_budget_that_runs_out_is_noted_like_the_docker_draft(tmp_path):
+    ticks = iter(range(0, 10_000, 30))
+    h = FakeHost()
+    d = H.discover_host(h, TD.Fetch({}), h.read_file, euid=0, clock=lambda: next(ticks))
+    assert any("health probing stopped at the 60 s limit" in n for n in d.found.notes)
+
+
+def test_a_cycle_in_the_unit_files_leaves_one_edge_out_and_the_file_loads(tmp_path):
+    extra = [{"name": "a-one.service", "fragment": "/etc/systemd/system/a-one.service", "owner": None, "pid": 9101,
+              "exec": "/usr/bin/a", "restart": "", "memory": "infinity", "listen": ["0.0.0.0:7001"],
+              "requires": "a-two.service"},
+             {"name": "a-two.service", "fragment": "/etc/systemd/system/a-two.service", "owner": None, "pid": 9102,
+              "exec": "/usr/bin/b", "restart": "", "memory": "infinity", "listen": ["0.0.0.0:7002"],
+              "requires": "a-one.service"}]
+    h = FakeHost(units=[], extra=extra)
+    answers = {"http://127.0.0.1:7001/": 200, "http://127.0.0.1:7002/": 200}
+    text, said, d, *_ = draft(tmp_path, host=h, answers=answers)
+    prof = viability(tmp_path / "clockbot.yaml")
+    assert tuple(prof.services["a-one"].depends_on) == ("a-two",) and tuple(prof.services["a-two"].depends_on) == ()
+    assert any("need each other" in n for n in d.found.notes)
+    assert d.app_name == "myapp"                                    # "a" is under 3 characters: no guess
