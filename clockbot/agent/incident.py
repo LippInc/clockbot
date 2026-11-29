@@ -1452,8 +1452,15 @@ class Manager:
         try:
             view = inc.view or self.view
             if "view" in inspect.signature(rep.build).parameters:  # lane C's report takes the view as a keyword
-                return rep.build(inc.id, read_events(inc.audit.path), view=view)
-            return rep.build(inc.id, read_events(inc.audit.path))
+                report = rep.build(inc.id, read_events(inc.audit.path), view=view)
+            else:
+                report = rep.build(inc.id, read_events(inc.audit.path))
+            # Rendered here, inside the guard: a report that builds but cannot be written or paged is a plain report
+            # too, so the close still writes one and pages (never a silent close).
+            report.markdown()
+            report.as_dict()
+            report.page_lines()
+            return report
         except Exception as exc:
             inc.audit.append("error", where="report", error=f"{type(exc).__name__}: {exc}"[:300])
             return PlainReport(inc, outcome, reason, f"{type(exc).__name__}: {exc}"[:200])
