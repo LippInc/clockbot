@@ -320,6 +320,107 @@ class RenderDriver:
             return self._ids[declared]
         return await self.resolve(service)
 
+    # ---- plan facts (the free-hours guard) ---------------------------------------------------------
+
+    @staticmethod
+    def _plan(svc: dict) -> str | None:
+        """The compute plan of a service record (`serviceDetails.plan`, the spec's plan enum), or None when the
+        record names none (a static site has no plan field; any other kind without one is the caller's to
+        refuse). A plan that is present but not text is unreadable: DriverError, never read as "no plan"."""
+        details = svc.get("serviceDetails")
+        if not isinstance(details, dict) or "plan" not in details:
+            return None
+        plan = details["plan"]
+        if not isinstance(plan, str):
+            raise DriverError("Render answered a compute plan that is not text; the free-hours count stays unknown")
+        return plan
+
+    async def free_plan_facts(self, service: Any) -> dict:
+        """The free-hours guard's facts for one declared service (`clockbot.opsapi.app` reads them at start and
+        every 10 min): `{free, workspace, free_in_workspace}`. A plan or count that cannot be read — a record
+        without a plan field, a plan outside the spec's enum, a list that cannot be paged — or any API error
+        raises DriverError: the caller treats that as unknown and does not probe the service until the facts
+        read, logging one line naming it. Never answers `free` from a missing read.
+
+        - `free`: the service's own `serviceDetails.plan` is `free` (the spec's plan enum). It means "on the free
+          instance-hours plan": a static site has no compute plan, so it reads `free: False` and is probed like
+          a paid service (the answer is then `{free: False, workspace}`, with no count). Any other record
+          without a plan still raises.
+        - `workspace`: the service record's `ownerId` — the spec's name for the workspace's id.
+        - `free_in_workspace`: free-plan services counted over GET /services?ownerId=... — every service in
+          the workspace, declared or not; the key reaches them all. Static sites name no plan and consume no
+          instance hours, so they are not counted. Preview services are in the list by default (`includePreviews`
+          defaults to true) and are counted like any service: an overcount, the safe direction. A count that
+          cannot be read for certain (a row with no plan that is not a static site, a plan that is not text or
+          outside the enum, a page that is not a list, the declared service missing from its own workspace's
+          list) raises.
+        """
+        sid = await self._declared_id(service)
+        svc = await self._service(sid)
+        owner = svc.get("ownerId")
+        if not isinstance(owner, str) or not owner:
+            raise DriverError(f"Render answered no workspace id for {sid}")
+        plan = self._plan(svc)
+        if plan is None and svc.get("type") == "static_site":
+            # A static site has no compute plan and uses no instance hours: it is not on the free-hours plan.
+            return {"free": False, "workspace": owner}
+        if plan is None:
+            raise DriverError(f"Render answered no compute plan for {sid}; the free-hours count stays unknown")
+        if plan == "free":
+            return {"free": True, "workspace": owner,
+                    "free_in_workspace": await self._free_in_workspace(owner, sid)}
+        if plan not in PAID_PLANS:
+            raise DriverError(f"Render reports a compute plan Clockbot does not know for {sid}; "
+                              f"the free-hours count stays unknown")
+        # A paid service is probed whatever its workspace holds, so its count is never read.
+        return {"free": False, "workspace": owner}
+
+    async def _free_in_workspace(self, owner: str, sid: str) -> int:
+        """Free-plan services in the workspace, counted over the whole list (paginated like `resolve`). A row
+        whose plan sits outside the spec's enum makes the count untrustworthy (a missed free service would let
+        the probe burn the workspace's hours): DriverError, never a guess. The declared service `sid` must be in
+        the list on the free plan; a list that lacks it is not the list its record came from."""
+        count = 0
+        seen_self = False
+        cursor: str | None = None
+        for _page in range(LIST_PAGES_MAX):
+            params: dict = {"ownerId": owner, "limit": str(LIST_PAGE)}
+            if cursor is not None:
+                params["cursor"] = cursor
+            body = self._json(await self._call("GET", "/services", params=params))
+            if not isinstance(body, list):
+                raise DriverError("Render's service list answered something that is not a list; "
+                                  "the free-hours count stays unknown")
+            rows = body
+            for row in rows:
+                other = row.get("service") if isinstance(row, dict) else None
+                if not isinstance(other, dict):
+                    raise DriverError(f"Render's list of workspace {_safe_word(owner)} named a row that is "
+                                      f"not a service; the free-hours count stays unknown")
+                plan = self._plan(other)
+                if plan is None:
+                    if other.get("type") == "static_site":
+                        continue                    # a static site has no compute plan and no instance hours
+                    raise DriverError(f"a service in workspace {_safe_word(owner)} names no compute plan; "
+                                      f"the free-hours count stays unknown")
+                if plan == "free":
+                    count += 1
+                    seen_self = seen_self or other.get("id") == sid
+                elif plan not in PAID_PLANS:
+                    raise DriverError(f"a service in workspace {_safe_word(owner)} reports a compute plan "
+                                      f"Clockbot does not know; the free-hours count stays unknown")
+            if len(rows) < LIST_PAGE:
+                if not seen_self:
+                    raise DriverError(f"{sid} is not in its workspace's service list as a free service; "
+                                      f"the free-hours count stays unknown")
+                return count
+            last = rows[-1].get("cursor") if isinstance(rows[-1], dict) else None
+            if not isinstance(last, str) or not last or len(last) > 200:
+                raise DriverError("Render's service list could not be paged; the free-hours count stays unknown")
+            cursor = last
+        raise DriverError(f"more than {LIST_PAGE * LIST_PAGES_MAX} services in workspace {_safe_word(owner)}; "
+                          f"the free-hours count stays unknown")
+
     # ---- readings --------------------------------------------------------------------------------
 
     async def _deploys(self, sid: str, limit: int = 20, token: CancelToken | None = None,
