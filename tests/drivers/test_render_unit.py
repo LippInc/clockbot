@@ -1658,3 +1658,76 @@ async def test_asleep_blocks_servicedown_on_waking_free_service():
     track.observe(NOW, MapView(), None)
     assert vals["web.asleep"].value == 1
     assert track.blocks("ServiceDown", NOW) is True
+
+
+# ---- crashed free service reads running=0 and fires ServiceDown (lane render-asleep, step 2) --------
+
+async def test_crashed_free_service_reads_running_zero():
+    for kind in ("server_failed", "server_hardware_failure"):
+        fake = FakeRender()
+        fake.instances = []
+        _quiet_events(fake)
+        fake.events.insert(0, {"event": {"id": "evt-d0crash0001", "timestamp": "2026-11-28T12:02:00Z",
+                                         "serviceId": SID, "type": kind, "details": {}}, "cursor": "c"})
+        st = await (await resolved(fake)).state(SVC)
+        assert st["asleep"] == 0
+        assert st["running"] == 0
+
+
+async def test_crashed_free_service_with_skipped_probe_fires_servicedown(tmp_path):
+    from clockbot.profile import load as load_profile
+    from clockbot.readings import ReadingsSource
+    from clockbot.watch.watcher import Watcher
+
+    yaml_path = tmp_path / "clockbot.yaml"
+    yaml_path.write_text(
+        "version: 1\n"
+        "app: {name: notes}\n"
+        "services:\n"
+        f"  web: {{platform: {{kind: render, service: {SID}}}, health: \"https://clockbot-demo-web.onrender.com/healthz\"}}\n"
+        "alerts:\n"
+        "  sources:\n"
+        "    - {id: builtin, kind: builtin, rules: on}\n",
+        encoding="utf-8",
+    )
+    profile = load_profile(yaml_path)
+    fake = FakeRender()
+    _quiet_events(fake)
+    drv = await resolved(fake)
+    now = [NOW]
+
+    class Intake:
+        def __init__(self):
+            self.book: dict[str, str] = {}
+            self.changes: list[tuple[str, str]] = []
+
+        def sweep(self, t): pass
+        def restore(self, alerts, t): pass
+        def reforward(self, alert, t): pass
+        def withdraw(self, key, why, t): self.book.pop(key, None)
+
+        def accept(self, alerts, t):
+            for a in alerts:
+                if self.book.get(a.key) != a.status:
+                    self.changes.append((a.name, a.status))
+                self.book[a.key] = a.status
+
+    http = httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+    src = ReadingsSource(profile, {"render": drv}, http, clock=lambda: now[0], poll_s=10.0)
+    intake = Intake()
+    watcher = Watcher(profile, src, intake, clock=lambda: now[0])
+    watcher.set_probe_skip({"web": "free_hours"})
+    watcher.attach()
+
+    await src.tick(now[0])
+    assert intake.changes == []
+
+    # Service crashes: instance list empties and a server_failed event lands in the 10 min window.
+    fake.instances = []
+    fake.events.insert(0, {"event": {"id": "evt-d0crash0002", "timestamp": "2026-11-28T12:05:05Z",
+                                     "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c"})
+    for step in range(1, 16):
+        now[0] = NOW + step * 10.0
+        fake.clock._now = now[0]
+        await src.tick(now[0])
+    assert ("ServiceDown", "firing") in intake.changes

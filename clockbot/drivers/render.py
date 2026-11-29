@@ -612,7 +612,11 @@ class RenderDriver:
                 if instances:
                     out["asleep"] = 0
                 elif events_ok:
-                    out["asleep"] = 0 if has_failure else 1
+                    if has_failure:
+                        out["asleep"] = 0
+                        out["running"] = 0
+                    else:
+                        out["asleep"] = 1
         if last_change:
             out["last_change_at"] = max(last_change)
         try:
