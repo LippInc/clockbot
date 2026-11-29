@@ -46,6 +46,9 @@ Two keys `init` cannot answer for you:
 `check` also warns (the exit code stays 0) when an app-wide impact line waits a shorter `for_s` than the longest
 `start_s` in the file: when Clockbot restarts that service, customers could be paged during a normal boot.
 
+`web.tls_days` (days left on the health URL's TLS certificate; it needs an `https` health URL) can be used in `when:`
+conditions. Clockbot does not show it on the dashboard or page on it yet.
+
 Only `docker` and `external` services work in this install (the ops API runs in a container: no `systemd` or `process`
 host services). `vercel` works with `VERCEL_TOKEN` (and `VERCEL_TEAM_ID` for a team), and `render` with `RENDER_API_KEY` (made in the Render dashboard, Account Settings > API Keys), in `deploy/docker/ops.env`
 (step 2). `k8s` needs `CLOCKBOT_K8S_API` and a token file mounted into the ops API (`CLOCKBOT_K8S_TOKEN_FILE`), which

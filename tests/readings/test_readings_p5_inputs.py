@@ -95,7 +95,7 @@ class TestHealthDeadline:
         s85, p85 = await slow_server(8.5)
         http = httpx.AsyncClient()
         try:
-            (up6, lat6), (up85, lat85) = await asyncio.gather(
+            (up6, lat6, _tls6), (up85, lat85, _tls85) = await asyncio.gather(
                 probe_health(f"http://127.0.0.1:{p6}/h", http, 1000.0, "a.up", "a.latency_s"),
                 probe_health(f"http://127.0.0.1:{p85}/h", http, 1000.0, "b.up", "b.latency_s"))
         finally:
@@ -132,7 +132,7 @@ class TestHealthDeadline:
         monkeypatch.setattr(probe_mod, "HEALTH_TIMEOUT_S", 0.05)
         monkeypatch.setattr(probe_mod, "PROBE_TIMEOUT_S", 30.0)
         t0 = time.monotonic()
-        up, latency = await probe_health("tcp://10.255.255.1:9", None, 1000.0, "db.up", "db.latency_s")
+        up, latency, _tls = await probe_health("tcp://10.255.255.1:9", None, 1000.0, "db.up", "db.latency_s")
         assert time.monotonic() - t0 < 1.0
         assert up.value == 0 and latency.why == "timeout"
 
@@ -162,19 +162,19 @@ class TestCause:
 
     async def test_connect_error_caused_by_gaierror_is_dns(self):
         """Known-bad: every ConnectError read as `refused`, or no cause at all."""
-        up, latency = await self.probe(connect_error(socket.gaierror(-2, "Name or service not known")))
+        up, latency, _tls = await self.probe(connect_error(socket.gaierror(-2, "Name or service not known")))
         assert up.value == 0 and up.cause == "dns"
         assert latency.cause == "dns" and latency.why == "ConnectError"
 
     async def test_connect_error_caused_by_a_refusal_is_refused(self):
-        up, latency = await self.probe(connect_error(ConnectionRefusedError(111, "refused")))
+        up, latency, _tls = await self.probe(connect_error(ConnectionRefusedError(111, "refused")))
         assert up.cause == "refused" and latency.cause == "refused"
 
     async def test_the_cause_is_found_deeper_in_the_chain(self):
         inner = socket.gaierror(-2, "x")
         middle = OSError("wrapped")
         middle.__cause__ = inner
-        up, _ = await self.probe(connect_error(middle))
+        up, _, _ = await self.probe(connect_error(middle))
         assert up.cause == "dns"
 
     async def test_a_name_with_two_addresses_that_refuses_on_both_is_refused(self):
@@ -185,7 +185,7 @@ class TestCause:
                                             ConnectionRefusedError(111, "refused")])
         outer = OSError("All connection attempts failed")
         outer.__cause__ = group
-        up, latency = await self.probe(connect_error(outer))
+        up, latency, _tls = await self.probe(connect_error(outer))
         assert up.cause == "refused" and latency.cause == "refused"
 
     async def test_a_group_with_a_name_failure_among_the_attempts_is_dns(self):
@@ -193,14 +193,14 @@ class TestCause:
                                             socket.gaierror(-2, "x")])
         outer = OSError("All connection attempts failed")
         outer.__cause__ = group
-        up, _ = await self.probe(connect_error(outer))
+        up, _, _ = await self.probe(connect_error(outer))
         assert up.cause == "dns"
 
     async def test_a_group_of_other_connect_failures_is_connect(self):
         group = ExceptionGroup("attempts", [OSError(101, "unreachable"), OSError(113, "no route")])
         outer = OSError("All connection attempts failed")
         outer.__cause__ = group
-        up, _ = await self.probe(connect_error(outer))
+        up, _, _ = await self.probe(connect_error(outer))
         assert up.cause == "connect"
 
     async def test_a_real_closed_port_on_localhost_is_refused_over_http(self):
@@ -211,21 +211,21 @@ class TestCause:
         port = closed_port()
         http = httpx.AsyncClient()
         try:
-            up, _ = await probe_health(f"http://localhost:{port}/h", http, 1000.0, "w.up", "w.latency_s")
+            up, _, _ = await probe_health(f"http://localhost:{port}/h", http, 1000.0, "w.up", "w.latency_s")
         finally:
             await http.aclose()
         assert up.value == 0 and up.cause == "refused", up
 
     async def test_any_other_connect_error_is_connect(self):
-        up, _ = await self.probe(connect_error(None))
+        up, _, _ = await self.probe(connect_error(None))
         assert up.cause == "connect"
-        up, _ = await self.probe(connect_error(OSError(101, "network unreachable")))
+        up, _, _ = await self.probe(connect_error(OSError(101, "network unreachable")))
         assert up.cause == "connect"
 
     async def test_a_tls_failure_is_not_a_connect_cause(self):
         """The host answered the connect; a bad certificate is not blindness.
         Known-bad: a ConnectError over an ssl error reads `connect`."""
-        up, _ = await self.probe(connect_error(ssl.SSLCertVerificationError("bad cert")))
+        up, _, _ = await self.probe(connect_error(ssl.SSLCertVerificationError("bad cert")))
         assert up.value == 0 and up.cause is None
 
     async def test_timeouts_and_statuses_never_carry_a_cause(self):
@@ -233,26 +233,26 @@ class TestCause:
         def timed_out(request):
             raise httpx.ReadTimeout("t", request=request)
 
-        up, latency = await self.probe(timed_out)
+        up, latency, _tls = await self.probe(timed_out)
         assert up.cause is None and latency.cause is None and latency.why == "timeout"
 
         def connect_timed_out(request):
             raise httpx.ConnectTimeout("t", request=request)
 
-        up, latency = await self.probe(connect_timed_out)
+        up, latency, _tls = await self.probe(connect_timed_out)
         assert up.cause is None and latency.why == "timeout"
-        up, latency = await self.probe(lambda r: httpx.Response(503))
+        up, latency, _tls = await self.probe(lambda r: httpx.Response(503))
         assert up.cause is None and latency.cause is None and latency.why == "http 503"
 
     async def test_a_read_error_after_connecting_has_no_cause(self):
         def broken(request):
             raise httpx.ReadError("reset", request=request)
 
-        up, _ = await self.probe(broken)
+        up, _, _ = await self.probe(broken)
         assert up.cause is None
 
     async def test_a_good_probe_has_no_cause(self):
-        up, latency = await self.probe(lambda r: httpx.Response(200))
+        up, latency, _tls = await self.probe(lambda r: httpx.Response(200))
         assert up.cause is None and latency.cause is None
 
     async def test_a_real_refused_port_through_httpx_is_refused(self):
@@ -260,8 +260,8 @@ class TestCause:
         `__cause__` alone, or on the exception's name."""
         http = httpx.AsyncClient()
         try:
-            up, latency = await probe_health(f"http://127.0.0.1:{closed_port()}/h", http, 1000.0,
-                                             "w.up", "w.latency_s")
+            up, latency, _tls = await probe_health(f"http://127.0.0.1:{closed_port()}/h", http, 1000.0,
+                                                   "w.up", "w.latency_s")
         finally:
             await http.aclose()
         assert up.value == 0 and up.cause == "refused", (up, latency)
@@ -271,15 +271,15 @@ class TestCause:
         """RFC 2606: `.invalid` never resolves. The real chain, not a fake."""
         http = httpx.AsyncClient()
         try:
-            up, latency = await probe_health("http://no-such-host.invalid:8000/h", http, 1000.0,
-                                             "w.up", "w.latency_s")
+            up, latency, _tls = await probe_health("http://no-such-host.invalid:8000/h", http, 1000.0,
+                                                   "w.up", "w.latency_s")
         finally:
             await http.aclose()
         assert up.value == 0 and up.cause == "dns", (up, latency)
 
     async def test_tcp_refused_is_refused_and_the_why_stays_the_exception_name(self):
-        up, latency = await probe_health(f"tcp://127.0.0.1:{closed_port()}", None, 1000.0,
-                                         "db.up", "db.latency_s")
+        up, latency, _tls = await probe_health(f"tcp://127.0.0.1:{closed_port()}", None, 1000.0,
+                                               "db.up", "db.latency_s")
         assert up.cause == "refused" and latency.cause == "refused"
         assert latency.why == "ConnectionRefusedError"
 
@@ -288,14 +288,14 @@ class TestCause:
             raise socket.gaierror(-2, "Name or service not known")
 
         monkeypatch.setattr(probe_mod, "_open_connection", gai)
-        up, latency = await probe_health("tcp://db:5432", None, 1000.0, "db.up", "db.latency_s")
+        up, latency, _tls = await probe_health("tcp://db:5432", None, 1000.0, "db.up", "db.latency_s")
         assert up.cause == "dns" and latency.why == "gaierror"
 
         async def unreachable(host, port):
             raise OSError(101, "Network is unreachable")
 
         monkeypatch.setattr(probe_mod, "_open_connection", unreachable)
-        up, _ = await probe_health("tcp://db:5432", None, 1000.0, "db.up", "db.latency_s")
+        up, _, _ = await probe_health("tcp://db:5432", None, 1000.0, "db.up", "db.latency_s")
         assert up.cause == "connect"
 
     async def test_tcp_timeout_has_no_cause(self, monkeypatch):
@@ -304,11 +304,11 @@ class TestCause:
 
         monkeypatch.setattr(probe_mod, "_open_connection", never)
         monkeypatch.setattr(probe_mod, "HEALTH_TIMEOUT_S", 0.05)
-        up, latency = await probe_health("tcp://10.255.255.1:9", None, 1000.0, "db.up", "db.latency_s")
+        up, latency, _tls = await probe_health("tcp://10.255.255.1:9", None, 1000.0, "db.up", "db.latency_s")
         assert up.cause is None and latency.cause is None and latency.why == "timeout"
 
     async def test_bad_url_has_no_cause(self):
-        up, latency = await probe_health("ftp://x", None, 1000.0, "w.up", "w.latency_s")
+        up, latency, _tls = await probe_health("ftp://x", None, 1000.0, "w.up", "w.latency_s")
         assert up.cause is None and up.why == "bad url"
 
 

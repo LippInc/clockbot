@@ -45,6 +45,9 @@ SERVICE_READINGS: tuple[str, ...] = (
     # newest ReplicaSet of any kind, incl. a restartedAt-only one (k8s); the track's rollout hold-off reads it; never used
     # by the rollback template. The platform's own record, TRUSTED like every built-in.
     "rollout_at",
+    # days (fractional, e.g. 13.4) until the health URL's TLS certificate expires, from the probe's own handshake; no TLS or a
+    # failed handshake reads not_checked, never 0. TRUSTED like every built-in.
+    "tls_days",
 )
 BUILTIN_READINGS: tuple[str, ...] = SERVICE_READINGS + ("disk.<path>.used_ratio",)
 DISK_READING_RE = re.compile(r"disk\.((?:[A-Za-z]:[/\\]|/)\S*)\.used_ratio")  # use fullmatch; the path is absolute (`/..` or `C:/..`)
