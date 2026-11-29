@@ -495,7 +495,16 @@ class Manager:
         inc.step = "view"
         try:
             self.view = await self.view.current(self.ops)  # a reload since the last incident: start on the new file
-        except (SourceDown, ViewError) as exc:
+        except ViewError as exc:
+            # The ops API holds a reloaded file this agent cannot use: acting on the old picture is acting on a view
+            # it knows is stale, so it stops before reading or running anything and a person takes it.
+            inc.view = self.view
+            inc.audit.append("error", where="view", error=f"the reloaded app view cannot be used: {exc}"[:300])
+            sha = await self.view.reloaded(self.ops) or "unknown"
+            inc.audit.append("profile_reloaded", was=self.view.sha256, now=sha, step=inc.step, usable=False)
+            return ("finish", rep.HANDOVER, RELOAD_REASON.format(new=sha[:12], old=self.view.sha256[:12])
+                    + f"; this agent cannot use the reloaded file ({str(exc)[:200]})")
+        except SourceDown as exc:  # the view cannot be read again now: go on with the one it has
             inc.audit.append("error", where="view", error=f"the app view could not be read again: {exc}"[:300])
         inc.view = self.view
         inc.step = "collect"
