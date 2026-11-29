@@ -47,7 +47,7 @@ If the app also runs in Docker Compose, `python3 tools/setup.py init --app <proj
 containers (it needs Docker and Clockbot's Python packages); a host-only app has no use for it.
 To watch the address your customers use, write a `front_door` reading by hand, or let `init --install host --front-door
 https://your.site/` write it (it works with no Docker too): a probe with `follow: true` that follows up to 5 redirects to the
-same host name and is up only on a 2xx, plus the impact line `- {reading: front_door, op: "==", value: 1}`. A service's
+same host name and is up only on a 2xx, plus the impact line `- {reading: front_door, op: "==", value: 1}` (with `for_s` at least the longest `start_s` when the file has two or more services; `init` writes it). A service's
 own `health` URL does not follow redirects and is not a customer check.
 
 You do not need to check the file by hand first: step 2 loads it with the real loader, prints every reason and stops

@@ -105,7 +105,7 @@ def test_a_usable_url_is_asked_once_and_written_with_its_impact_line_and_the_fil
     assert code == 0 and ask.calls == [URL]
     assert ('front_door: {probe: "https://www.example.com/", follow: true, samples: 2, fail_min: 2, '
             'label: "the site as a customer reaches it"}') in text
-    assert '- {reading: front_door, op: "==", value: 1}' in text
+    assert '- {reading: front_door, op: "==", value: 1, for_s: 120}' in text           # two services: for_s as long as start_s
     assert "# the front door, from --front-door. init asked it once from this machine: answered 200 after 1 redirect" in text
     p = load(tmp_path / "clockbot.yaml")
     r = p.readings["front_door"]
@@ -138,7 +138,7 @@ def test_with_no_flag_the_block_is_commented_out_and_the_note_says_only_the_heal
     code, text, said, _ = run(tmp_path, web_db(), WEB_OK, (), ask)
     assert code == 0 and ask.calls == []
     assert "# readings:" in text and '#   front_door: {probe: "https://<your site>/", follow: true, samples: 2, fail_min: 2, ' in text
-    assert '# impact line:   - {reading: front_door, op: "==", value: 1}' in text
+    assert '# impact line:   - {reading: front_door, op: "==", value: 1, for_s: 120}' in text
     assert "only the services' own health URLs" in text
     p = load(tmp_path / "clockbot.yaml")
     assert "front_door" not in p.readings and [c.reading for c in p.impact] == ["web.up"]
@@ -152,11 +152,36 @@ def test_with_a_front_door_and_no_service_health_the_impact_list_is_just_the_fro
     assert [c.reading for c in p.impact] == ["front_door"]
 
 
-def test_the_front_door_line_warns_in_check_when_several_services_and_the_comment_says_how_to_silence_it(tmp_path):
+def test_the_front_door_line_of_a_file_with_several_services_carries_for_s_and_check_does_not_warn(tmp_path):
     from clockbot.setup.check import impact_warnings
     code, text, _s, _ = run(tmp_path, web_db(), WEB_OK, ("--front-door", URL))
-    assert "add  for_s: 120  to the line to silence it" in text
-    assert impact_warnings(load(tmp_path / "clockbot.yaml"))        # (z33)'s line, as written, waits 60 s: check says so
+    assert code == 0 and '- {reading: front_door, op: "==", value: 1, for_s: 120}' in text
+    assert "to silence it" not in text
+    p = load(tmp_path / "clockbot.yaml")
+    assert next(c for c in p.impact if c.reading == "front_door").for_s == 120
+    assert impact_warnings(p) == []
+
+
+def test_for_s_follows_the_longest_start_s_the_file_writes(tmp_path):
+    from clockbot.setup.check import impact_warnings
+    containers = [mk("web-1", "web", exposed=(8000,), published={8000: 18000}, healthcheck={"Test": ["CMD", "true"], "StartPeriod": 300 * 10**9}),
+                  mk("db-1", "db", image="postgres:16", exposed=(5432,))]
+    code, text, _s, _ = run(tmp_path, containers, WEB_OK, ("--front-door", URL))
+    assert code == 0 and "start_s: 300" in text and '- {reading: front_door, op: "==", value: 1, for_s: 300}' in text
+    p = load(tmp_path / "clockbot.yaml")
+    assert p.services["web"].start_s == 300 and impact_warnings(p) == []
+
+
+def test_one_service_keeps_the_front_door_line_without_for_s_and_check_does_not_warn(tmp_path):
+    from clockbot.setup.check import impact_warnings
+    code, text, _s, _ = run(tmp_path, one_web(), WEB_OK, ("--front-door", URL))
+    assert code == 0 and '- {reading: front_door, op: "==", value: 1}' in text and "for_s" not in text
+    assert impact_warnings(load(tmp_path / "clockbot.yaml")) == []
+
+
+def test_the_commented_no_flag_impact_line_of_several_services_carries_for_s_too(tmp_path):
+    code, text, _s, _ = run(tmp_path, web_db(), WEB_OK, ())
+    assert code == 0 and 'value: 1, for_s: 120}' in text
 
 
 def test_the_host_skeleton_takes_the_front_door_too(tmp_path):

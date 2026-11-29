@@ -830,12 +830,27 @@ def ask_front_door(url: str, timeout_s: float = FRONT_TIMEOUT_S) -> Front:
 FRONT_IMPACT = '{reading: front_door, op: "==", value: 1}'          # contract z33, word for word
 
 
+def front_impact(for_s: Optional[int] = None) -> str:
+    """The front door's impact line. With 2 or more services nobody owns it, so it carries `for_s` (the longest
+    `start_s` of the file); with one it belongs to that service and waits for nothing it does not need."""
+    return FRONT_IMPACT if for_s is None else FRONT_IMPACT[:-1] + f", for_s: {for_s}}}"
+
+
+def front_for_s(services: list) -> Optional[int]:
+    """The `for_s` the front door's impact line gets: the longest `start_s` the file will have (a service with none
+    written has the 120 s default) when there are 2 or more services, else None. `check` warns when an impact line that
+    no one service owns waits less than that."""
+    if len(services) < 2:
+        return None
+    return max(start_s_from_healthcheck(s.start_period_s) or START_S_DEFAULT for s in services)
+
+
 def front_probe_line(url: str) -> str:
     return (f"front_door: {{probe: {q(url)}, follow: true, samples: 2, fail_min: 2, "
             f"label: {q(FRONT_LABEL)}}}")
 
 
-def front_readings(front: Optional[Front]) -> list:
+def front_readings(front: Optional[Front], for_s: Optional[int] = None) -> list:
     """The `readings:` block of the front door: written when the owner gave a URL, else the same block commented out
     with the note that only the services' own health URLs are watched."""
     if front is not None:
@@ -848,7 +863,7 @@ def front_readings(front: Optional[Front]) -> list:
             "# the impact line to the `impact:` list above (or run init again with --front-door <url>, which writes all three).",
             "# readings:",
             "#   " + front_probe_line("https://<your site>/"),
-            "# impact line:   - " + FRONT_IMPACT]
+            "# impact line:   - " + front_impact(for_s)]
 
 
 # ---- the Alertmanager config -------------------------------------------------------------------------
@@ -1219,16 +1234,11 @@ def render(found: Found, install: str = "docker") -> str:
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
         if found.front is not None:
-            if len(found.services) > 1:
-                longest = max([start_s_from_healthcheck(s.start_period_s) or START_S_DEFAULT
-                               for s in found.services.values()])
-                add(f"  # `check` will warn that this line waits 60 s (the rule's own) while a service may take start_s "
-                    f"{longest} s to start; add  for_s: {longest}  to the line to silence it")
-            add("  - " + FRONT_IMPACT)
+            add("  - " + front_impact(front_for_s(list(found.services.values()))))
     else:
         add("# impact: no service has a health URL yet. Once one has, add a line like")
         add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
-    for ln in front_readings(found.front):
+    for ln in front_readings(found.front, front_for_s(list(found.services.values()))):
         add(ln)
     if found.prometheus is not None:
         p = found.prometheus
