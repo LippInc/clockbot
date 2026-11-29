@@ -85,7 +85,7 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   always removed again, also when the app has already deleted the file that was read (its own pruning): a refused file costs
   nothing, the same as not having compressed it, and no copy is kept or counted. That removal is renamed-then-compared like the
   delete of the original, so a file another process put at that `.gz` name in that instant is never deleted (it is linked back
-  under its name, or stays whole under a `<name>.gz.clockbot-kept-<hex>` name that the result reports). On both routes (a setup
+  under its name, or stays whole under a `<name>.gz.clockbot-kept-<hex>` name that the result reports as `copy_kept_as` and `copy_was_named`; the app's own file kept by the delete keeps `kept_as` and `was_named`, so when both happen to one file the result carries both pairs). On both routes (a setup
   file's job, one step per file, and the built-in table's single job) the job stops, as a failed job, only when at least 3 files were
   refused because the app changed them (moved, replaced or deleted them while they were compressed) AND at least as many as the files that did compress, counted across the steps of the job (a symlink or a hard-linked file is refused too, and recorded, but the app changed nothing, so it is not counted); its error says: the app moved or deleted N of the M files tried while Clockbot was compressing
   them, so the job stopped; a person should look at how the app rotates its logs (under 300 characters, so the page keeps

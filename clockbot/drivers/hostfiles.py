@@ -664,7 +664,8 @@ def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> dict:
     name leads to right now) to a private name, the renamed file is compared with the one we made, and only ours is unlinked. A
     file another process put at that name in the meantime is not ours: it is linked back under its name (a link never
     overwrites; if the name is taken again it stays whole under the private name) and is never deleted. Returns the extra result
-    keys: empty, or `kept_as` and `was_named` for a file that could not be put back."""
+    keys: empty, or `copy_kept_as` and `copy_was_named` for a file that could not be put back (not `kept_as` and `was_named`:
+    those name the app's own file kept by `_take_away`, and one result can carry both pairs)."""
     private = _private_name(gz)
     try:
         os.rename(gz, private, src_dir_fd=dfd, dst_dir_fd=dfd)
@@ -680,6 +681,6 @@ def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> dict:
     try:
         os.link(private, gz, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
     except OSError:
-        return {"kept_as": private, "was_named": gz}      # the name was taken again (or cannot be linked): it stays whole, named
+        return {"copy_kept_as": private, "copy_was_named": gz}      # the name was taken again (or cannot be linked): it stays whole, named
     _unlink_quiet(dfd, private)
     return {}

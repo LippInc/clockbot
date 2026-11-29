@@ -56,7 +56,7 @@ def test_a_file_put_at_our_copys_name_in_the_gap_is_never_deleted(tmp_path, monk
     assert hit and got["refused"] == hf.CHANGED, (hit, got)
     assert (d / "app.log.1.gz").read_bytes() == OWNER, "the owner's file was deleted or replaced"
     assert sorted(p.name for p in d.iterdir()) == ["app.log.1.gz"], sorted(p.name for p in d.iterdir())
-    assert "kept_as" not in got
+    assert "copy_kept_as" not in got
 
 
 def test_when_the_name_is_taken_again_the_owners_file_stays_whole_under_a_named_private_name(tmp_path, monkeypatch):
@@ -75,10 +75,11 @@ def test_when_the_name_is_taken_again_the_owners_file_stays_whole_under_a_named_
     monkeypatch.setattr(os, "link", link)
     got = one(d)
     assert linked and got["refused"] == hf.CHANGED, got
-    assert got["was_named"] == "app.log.1.gz" and got["kept_as"].startswith("app.log.1.gz.clockbot-kept-"), got
-    assert (d / got["kept_as"]).read_bytes() == OWNER                          # whole, never deleted
+    assert got["copy_was_named"] == "app.log.1.gz" and got["copy_kept_as"].startswith("app.log.1.gz.clockbot-kept-"), got
+    assert (d / got["copy_kept_as"]).read_bytes() == OWNER                          # whole, never deleted
     assert (d / "app.log.1.gz").read_bytes() == b"another file\n"              # never overwritten
-    assert hf._leftover_of_rotated(got["kept_as"])                             # the setup check names it
+    assert hf._leftover_of_rotated(got["copy_kept_as"])                             # the setup check names it
+    assert "kept_as" not in got and "was_named" not in got, got                # those two keys are the app's own file
 
 
 def test_our_own_refused_copy_is_still_removed(tmp_path, monkeypatch):
