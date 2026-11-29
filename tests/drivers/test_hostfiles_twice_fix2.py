@@ -156,6 +156,7 @@ def test_two_real_rollovers_within_microseconds_lose_no_log(tmp_path, monkeypatc
                         seen["n"] += 1
                         if seen["n"] == 2:       # the loop is done (it skipped the missing app.log.1): the link lands now
                             state["link"] = real_link(src, dst, *a, **k)
+                            state["gap"] = True
                     return real_rf(name)
 
                 h.rotation_filename = rf
@@ -173,6 +174,8 @@ def test_two_real_rollovers_within_microseconds_lose_no_log(tmp_path, monkeypatc
     finally:
         h.close()
     assert state["r1"], "rollover 1 never happened"
+    if state["r2"] and mode == "relink-gap":      # only code that links back ever gets here: then the forced step must have run
+        assert state.get("gap") and "link" in state, f"the forced link-back step did not run: {state}"
     for label, body in (("A", A), ("B", B), ("C", C)):
         assert holds(tmp_path, body), (path, mode, label, got, sorted(p.name for p in d.iterdir()))
 
