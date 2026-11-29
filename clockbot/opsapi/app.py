@@ -46,6 +46,7 @@ from ..runbooks import load_runbooks
 from . import config, jobs, preconditions as pre, registry as reg, shadow as shadow_mod
 from .approvals import Approvals
 from .oplog import AlertBook, Lockdown, OpsLog
+from .origin import install as guard_origin
 from .readings import NoReadings, Reader, settle
 from .telemetry import QUERIES, SourceError, Telemetry
 from .verbs import RCheck
@@ -401,6 +402,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                     task.cancel()
 
     app = FastAPI(title="Clockbot ops API", docs_url=None, redoc_url=None, lifespan=lifespan)
+    guard_origin(app)  # CLOCKBOT_OPS_TRUSTED_ALIAS: the app network gets /health and alert intake only (origin.py)
 
     @app.exception_handler(RequestValidationError)
     async def validation_failed(request: Request, exc: RequestValidationError) -> JSONResponse:

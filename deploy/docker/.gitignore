@@ -1,0 +1,10 @@
+# This folder holds an owner's own files: never commit them by accident.
+.env
+.env.*
+ops.env
+clockbot.yaml
+clockbot.yaml.new
+runs/
+intake/
+eval-results/
+tests/
