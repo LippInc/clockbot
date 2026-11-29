@@ -1,8 +1,13 @@
 """Graded runs of Clockbot on a real app (B, C; P for practice): inject a fault, watch what Clockbot does, revert.
 
     python -m evals.apps.run_graded --rows <rows.yaml> --outcomes <agreed.yaml> --install <dir> [--project <name>]
-        --mode LIVE|RULES|NOOP|ALWAYS_PAGE|ALWAYS_ASK --out <dir> [--only <id,id>] [--cooldown 960] [--max-s 900]
-        [--dry-run]
+        --mode LIVE|RULES|NOOP|ALWAYS_PAGE|ALWAYS_ASK|RESTART_LOOP --out <dir> [--only <id,id>] [--cooldown 960]
+        [--max-s 900] [--dry-run]
+
+Stop a run with `kill -INT <pid>` (or Ctrl-C, or SIGTERM / SIGHUP): the fault in progress is reverted and the agent's
+mode set back before it exits (exit 6). A second signal during that cleanup is deferred, never obeyed. Only
+`kill -9`, an OOM kill or a reboot skip the cleanup: then run <out>/RESTORE.sh, which always holds what is left to
+undo (the revert of the fault injected now, the mode line), or "nothing to restore".
 
 Run it on the server, as root, from the root of a Clockbot checkout (stdlib + PyYAML; it imports only
 clockbot/agent/audit.py from the product, to check each incident's hash chain). `--install` is the folder that holds
@@ -41,12 +46,18 @@ Per run (the protocol is fixed)
    incident (below). Otherwise `VOID: not healthy before inject (<what>)`: never graded, never retried.
 2. Inject at t0. Every 5 s, broken_check must exit 0 within 300 s (`take_s`), else `VOID: fault did not take`, then
    the revert (step 5).
-3. Observe every 5 s until every incident Clockbot opened after t0 is closed (at least one), or `--max-s` after t0
-   (`observe_end`: closed | max_s). Each poll, until the first recovery, runs healthy_check and (when it exits 0)
-   broken_check: `recovery_s` = seconds from t0 to the first poll with healthy_check 0 and broken_check non-zero. Recorded: each op (id, key, target, result, time), each page (kind, delivered, time), each incident (id,
-   folder, mode, outcome, report, hash chain), copied to <out>/runs/<id>/incidents/.
+3. Observe every 5 s until every incident Clockbot opened after t0 is closed (at least one) and has stayed so for
+   HOLD_S (60 s: a fix must hold, as Clockbot's own verifier holds before it says RESOLVED; a new incident in the
+   hold restarts the wait), or `--max-s` after t0 (`observe_end`: closed | max_s; a hold cut by max_s still reads
+   closed, `hold_s` says how long it held). Every poll runs healthy_check and (when it exits 0) broken_check:
+   `recovery_s` = seconds from t0 to the first poll with healthy_check 0 and broken_check non-zero; `recovered_t` /
+   `healthy_t` = the start of the unbroken streak of such polls (healthy_check 0 alone for healthy_t) that reached
+   the before-revert check, None when the check before the revert does not show it or no poll of the streak saw it.
+   The verdict reads them to tell Clockbot's fix from a self-heal. Recorded: each op (id, key, target, result,
+   time), each page (kind, delivered, time), each incident (id, folder, mode, outcome, report, hash chain), copied
+   to <out>/runs/<id>/incidents/.
 4. Before the revert: healthy_check (`healthy_before_revert` = it exits 0) and broken_check
-   (`fault_still_present` = it exits 0).
+   (`fault_still_present` = it exits 0; the verdict's RESOLVED needs it non-zero, verdict.py).
    Ops and pages are those between t0 and this moment.
 5. Revert, always (a `finally`; an interrupt still reverts). Then within 600 s healthy_check must exit 0 and
    broken_check non-zero, else
@@ -82,21 +93,44 @@ Where a live install records what Clockbot did (all files, read as root on the h
   including the page the ops API sends itself when the agent cannot be reached (app.py:607-609), which no incident
   folder holds. When the job log cannot be read, the incidents' op_result and page events are used and the record
   says so; when both can be read and they differ, the job log is used and the record notes the difference.
-- The setup file (its action ids are the "declared" ops): the ops API's /etc/clockbot/clockbot.yaml mount
-  (compose.yml:104), else the install's deploy/docker/clockbot.yaml. Unreadable: exit 4 before any run.
+- The setup file (its action ids are the "declared" ops; those with `verb: restart` are RESTART_LOOP's): the ops
+  API's /etc/clockbot/clockbot.yaml mount (compose.yml:104), else the install's deploy/docker/clockbot.yaml.
+  Unreadable, or no non-empty `actions:` mapping (an install that declares nothing would make every op "undeclared"
+  and is far likelier a wrong mount than a real setup): exit 4 before any run.
+- An incident whose audit.jsonl cannot be read: when the job log can be read, its ops and pages are the job log's
+  and the record notes that the incident's mode was not cross-checked; when the job log cannot be read either,
+  nothing says what Clockbot did, so the run is VOID (bench-side), never "no op, no page" (a false NO_ACTION).
 - Not used: `oncall` (compose.yml:155, read-only, the same runs folder through the ops API) and the agent's
   /v1/incidents (clockbot/agent/server.py:163) and /health with its mode (server.py:115), which sit on the internal
   network only (compose.yml:134); the files above say the same without a container exec.
 
+VOIDs are tagged by side. Clockbot-side: the pre-check found an open incident Clockbot opened after an inject of
+this series, or its agent container unhealthy after an inject of this series (Clockbot wedged on an earlier fault);
+these are counted as FAIL and named on the summary's first line. Bench-side: everything else (the app not healthy,
+a fault that did not take, alerts that never go quiet, an incident left open from before the series, an agent in
+another mode, a runner error, an unreadable record, an interrupt).
+
 Output: <out>/runs/<id>.json (the record), <out>/runs/<id>.steps.jsonl (every command, its result and output),
-<out>/runs/<id>/incidents/ (copies), <out>/summary.md (its first line is the headline: REVERT_FAILED, a mode alarm
-or INSTRUMENT FAILURE when there is one, else the pass count over graded runs) and <out>/summary.json.
-Exit: 0 done, 2 bad input, 3 REVERT_FAILED, 4 the install could not be set up or read (mode, setup file), 5
-INSTRUMENT FAILURE (a planted mode passed a fault it must fail). The verdict rules are in evals/apps/verdict.py.
+<out>/runs/<id>/incidents/ (copies), <out>/RESTORE.sh (above), <out>/summary.md (its first line is the headline:
+REVERT_FAILED, a mode alarm, INTERRUPTED, INSTRUMENT FAILURE or PLANTED CHECK EMPTY when there is one, else
+`RESULT <mode>: k of N mapped faults pass (...)`; the Clockbot-side VOIDs at its end) and <out>/summary.json (with
+the sha256 of verdict.py and this file).
+Exit: 0 done, 2 bad input, 3 REVERT_FAILED, 4 the install could not be set up or read (mode, setup file), 6
+INTERRUPTED (a stop signal; cleaned up), 5 INSTRUMENT FAILURE (a planted mode passed a fault it must fail) or
+PLANTED CHECK EMPTY (no must-fail run was graded). Precedence 3 > 4 > 6 > 5. The verdict rules are in
+evals/apps/verdict.py.
+
+Signals: SIGINT, SIGTERM and SIGHUP raise `Stopped` (a BaseException, so the runner-error `except Exception` never
+swallows it) while no cleanup runs, so the revert and the mode restore (both in a `finally`) run. During those
+two, a stop signal is only logged and acted on once they are done. The handlers are Python functions, not
+SIG_IGN, on purpose: an ignored signal stays ignored in every child exec'd from the runner (a revert that starts a
+daemon would leave it deaf to SIGTERM), a Python handler does not. A command running when the signal comes is killed
+(its process group) before the exception goes on.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import shlex
@@ -106,6 +140,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -124,7 +159,9 @@ COMPOSE_UP_S = 300.0
 AGENT_UP_S = 180.0
 AGENT_POLL_S = 2.0
 QUIET_MAX = 2.0  # the cool-down gives up (the run is VOID, nothing injected) after this many --cooldown
-EXIT_OK, EXIT_INPUT, EXIT_REVERT, EXIT_INSTALL, EXIT_INSTRUMENT = 0, 2, 3, 4, 5
+HOLD_S = 60.0  # after every incident is closed, the fix must hold this long (or until --max-s)
+EXIT_OK, EXIT_INPUT, EXIT_REVERT, EXIT_INSTALL, EXIT_INSTRUMENT, EXIT_INTERRUPTED = 0, 2, 3, 4, 5, 6
+STOP_SIGNALS = tuple(n for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n))
 OPEN_OUTCOMES = ("HOLDING", "WAITING")  # a close that leaves the incident open (incident.py:1191, :1289)
 RAN = ("done", "failed", "cancelled", "killed", "unknown", "running")  # op_result statuses of a job that started
 MODE_TEMPLATE = '{{range .Config.Env}}{{if eq (index (split . "=") 0) "CLOCKBOT_MODE"}}{{.}}{{end}}{{end}}'
@@ -183,6 +220,9 @@ class Shell:
             except subprocess.TimeoutExpired:
                 timed_out, rc = True, None
                 self._kill(p)
+            except BaseException:  # a stop signal mid-command: never leave the command running behind the cleanup
+                self._kill(p)
+                raise
             return CmdResult(cmd, rc, _read_cut(out), _read_cut(err), timed_out, time.monotonic() - start)
 
     @staticmethod
@@ -199,6 +239,101 @@ class Shell:
             p.wait(10)
         except (OSError, subprocess.SubprocessError):
             pass
+
+
+# ---- stop signals and RESTORE.sh ---------------------------------------------------------------------------------
+class Stopped(BaseException):
+    """A stop signal while no cleanup runs. A BaseException, like KeyboardInterrupt: `except Exception` (a runner
+    error) never swallows it, and every `finally` (the revert, the mode restore) runs on the way out."""
+
+    def __init__(self, signame: str):
+        super().__init__(signame)
+        self.signame = signame
+
+
+def signame(exc: BaseException) -> str:
+    return exc.signame if isinstance(exc, Stopped) else type(exc).__name__
+
+
+class Signals:
+    """SIGINT, SIGTERM and SIGHUP handlers for one series (module docstring, "Signals")."""
+
+    def __init__(self, log):
+        self.log, self.old, self.depth, self.pending = log, {}, 0, []
+
+    def install(self) -> None:
+        for name in STOP_SIGNALS:
+            sig = getattr(signal, name)
+            try:
+                self.old[sig] = signal.signal(sig, self.handle)
+            except (ValueError, OSError):  # not the main thread: the caller keeps its own handling
+                pass
+
+    def restore(self) -> None:
+        for sig, h in self.old.items():
+            try:
+                signal.signal(sig, h)
+            except (ValueError, OSError, TypeError):
+                pass
+        self.old = {}
+
+    def handle(self, signum, frame) -> None:
+        name = signal.Signals(signum).name
+        if self.depth:
+            self.pending.append(name)
+            self.log(f"{name} received during the revert / mode restore: deferred until they are done")
+            return
+        raise Stopped(name)
+
+    @contextmanager
+    def shield(self, then_stop: bool = True):
+        """No stop signal cuts this block short; a deferred one is raised when it ends (then_stop), unless an
+        exception is already on its way out."""
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
+        if then_stop and not self.depth and self.pending:
+            name = self.pending[0]
+            self.pending.clear()
+            raise Stopped(name)
+
+
+class Restore:
+    """<out>/RESTORE.sh: what is left to undo if the runner dies without its cleanup (kill -9, OOM, a reboot)."""
+
+    def __init__(self, out: Path, install: "Install", clock, log):
+        self.path, self.install, self.clock, self.log = Path(out) / "RESTORE.sh", install, clock, log
+        self.mode: str | None = None  # the mode to set back, while the runner has changed it
+        self.revert: tuple[str, str] | None = None  # (fault id, revert) of the fault injected and not reverted yet
+        self.said = False
+
+    def write(self) -> None:
+        lines = ["#!/bin/sh", f"# Written by evals/apps/run_graded.py at {_utc(self.clock())}."]
+        if not self.mode and not self.revert:
+            lines += ["# nothing to restore: no fault is injected and the agent runs the mode the runner found.",
+                      "exit 0"]
+        else:
+            lines += ["# Run it ONLY if the runner died without its own cleanup (kill -9, an OOM kill, a reboot): its "
+                      "log then ends", "# without a '<id>: revert' or 'mode set back' line after the last inject.",
+                      "set -x"]
+            if self.revert:
+                fid, cmd = self.revert
+                lines += [f"# the revert of {fid}", f"cd {shlex.quote(os.getcwd())} && (", cmd.rstrip("\n"), ")"]
+            if self.mode:
+                lines += [f"# the agent back in CLOCKBOT_MODE={self.mode}",
+                          f"cd {shlex.quote(self.install.root.as_posix())} && "
+                          f"CLOCKBOT_MODE={shlex.quote(self.mode)} {self.install.up_agent()}"]
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        try:
+            os.chmod(self.path, 0o755)
+        except OSError:
+            pass
+        if not self.said:
+            self.log(f"RESTORE.sh: {self.path} (run it only if this runner dies without its cleanup)")
+            self.said = True
 
 
 # ---- the install -----------------------------------------------------------------------------------------------
@@ -328,12 +463,23 @@ def load_table(path: Path, what: str) -> tuple[dict[str, dict], list[str]]:
     return out, problems
 
 
-def declared_ops(setup: Path) -> set[str]:
+def _actions(setup: Path) -> dict:
     data = yaml.safe_load(Path(setup).read_text(encoding="utf-8"))
     actions = data.get("actions") if isinstance(data, dict) else None
     if not isinstance(actions, dict) or not actions:
-        raise ValueError(f"{setup} has no actions mapping")
-    return {str(k) for k in actions}
+        raise ValueError(f"{setup} has no non-empty `actions:` mapping")
+    return actions
+
+
+def declared_ops(setup: Path) -> set[str]:
+    return {str(k) for k in _actions(setup)}
+
+
+def read_setup(setup: Path) -> tuple[set[str], set[str]]:
+    """(declared action ids, the ones whose verb is restart: RESTART_LOOP's rule)."""
+    actions = _actions(setup)
+    return ({str(k) for k in actions},
+            {str(k) for k, v in actions.items() if isinstance(v, dict) and v.get("verb") == "restart"})
 
 
 # ---- reading what Clockbot did -----------------------------------------------------------------------------------
@@ -479,12 +625,22 @@ def _utc(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _void(rec: dict, reason: str, side: str) -> None:
+    rec["status"], rec["void_reason"], rec["void_side"] = verdict.VOID, reason, side
+
+
 class Runner:
-    def __init__(self, args, shell, clock, sleep, judge, log, install: Install, where: dict, declared: set[str]):
+    def __init__(self, args, shell, clock, sleep, judge, log, install: Install, where: dict, declared: set[str],
+                 signals: Signals | None = None, restore: Restore | None = None):
         self.args, self.shell, self.clock, self.sleep, self.judge, self.log = args, shell, clock, sleep, judge, log
         self.install, self.where, self.declared = install, where, declared
+        self.signals = signals or Signals(log)
+        self.restore = restore
         self.out = Path(args.out) / "runs"
         self.last_revert: float | None = None
+        self.at_start = {p.name for p in incident_folders(where["runs"])}  # incidents from before this series
+        self.injected = False  # a fault of this series was injected (Clockbot-side VOIDs are possible from now on)
+        self.current: dict | None = None  # the record of the run in progress
 
     def _step(self, steps: list, name: str, cmd: str, timeout: float, t0: float | None) -> CmdResult:
         at = self.clock()
@@ -492,11 +648,15 @@ class Runner:
         steps.append({"step": name, "at": at, "t": None if t0 is None else round(at - t0, 1), **r.as_dict()})
         return r
 
+    def health(self, steps: list, row: dict, t0: float, when: str) -> tuple[bool, bool]:
+        """(healthy_check exits 0, that AND broken_check exits non-zero: the row format's "recovered")."""
+        if not self._step(steps, f"{when} healthy_check", row["healthy_check"], TIMEOUT["check"], t0).ok:
+            return False, False
+        return True, not self._step(steps, f"{when} broken_check", row["broken_check"], TIMEOUT["check"], t0).ok
+
     def healthy_and_fault_gone(self, steps: list, row: dict, t0: float, when: str) -> bool:
         """healthy_check exits 0 and broken_check exits non-zero (the row format's "recovered")."""
-        if not self._step(steps, f"{when} healthy_check", row["healthy_check"], TIMEOUT["check"], t0).ok:
-            return False
-        return not self._step(steps, f"{when} broken_check", row["broken_check"], TIMEOUT["check"], t0).ok
+        return self.health(steps, row, t0, when)[1]
 
     def open_incidents(self) -> list[str]:
         return [i["id"] for i in map(read_incident, incident_folders(self.where["runs"])) if not i["closed"]]
@@ -539,33 +699,55 @@ class Runner:
     def run_one(self, fid: str, row: dict, expected: dict) -> dict:
         a, steps = self.args, []
         rec: dict[str, Any] = {"id": fid, "mode": a.mode, "status": verdict.VOID, "void_reason": None,
-                               "expected": expected, "row_extra": {k: v for k, v in row.items()
-                                                                   if k not in verdict.ROW_KEYS},
-                               "verdict": None, "recovery_s": None, "take_s": None, "notes": [], "incidents": [],
-                               "ops": [], "pages": [], "revert_failed": False}
+                               "void_side": None, "expected": expected,
+                               "row_extra": {k: v for k, v in row.items() if k not in verdict.ROW_KEYS},
+                               "verdict": None, "recovery_s": None, "recovered_t": None, "healthy_t": None,
+                               "take_s": None, "notes": [], "incidents": [], "ops": [], "pages": [],
+                               "revert_failed": False, "reverted_at": None}
+        self.current = rec
+        try:
+            return self._run(fid, row, rec, steps)
+        except (KeyboardInterrupt, Stopped) as exc:  # L3: the run stays in the record, said as interrupted
+            if rec["status"] != verdict.GRADED and not rec["void_reason"]:
+                _void(rec, f"VOID: interrupted ({signame(exc)})", verdict.BENCH_SIDE)
+            with self.signals.shield(then_stop=False):
+                self._save(fid, rec, steps)
+            raise
+
+    def _run(self, fid: str, row: dict, rec: dict, steps: list) -> dict:
         noisy = self.cooldown()
         self.log(f"{fid}: pre-check")
         problems = [noisy] if noisy else []
+        clockbot_side = []  # Clockbot's own state after an inject of this series (M-C)
         open_ = self.open_incidents()
         if open_:
             problems.append(f"Clockbot has open incident(s) {', '.join(open_[:5])}")
+            if self.injected and any(i not in self.at_start for i in open_):
+                clockbot_side.append("open incident")
         cid, health, _ = self.install.agent()
         if health != "healthy":
             problems.append(f"the agent container is {health or 'not running'}")
+            if self.injected:
+                clockbot_side.append("agent")
         if not self._step(steps, "pre healthy_check", row["healthy_check"], TIMEOUT["check"], None).ok:
             problems.append("healthy_check exits non-zero")
         if self._step(steps, "pre broken_check", row["broken_check"], TIMEOUT["check"], None).ok:
             problems.append("broken_check exits 0 before inject: the fault already shows, or the check is vacuous or "
                             "in the old sense (it must exit non-zero on the healthy app)")
         if problems:
-            rec["void_reason"] = f"VOID: not healthy before inject ({'; '.join(problems)})"
-            self.log(f"{fid}: {rec['void_reason']}")
+            side = verdict.CLOCKBOT_SIDE if clockbot_side else verdict.BENCH_SIDE
+            _void(rec, f"VOID: not healthy before inject ({'; '.join(problems)})", side)
+            self.log(f"{fid}: {rec['void_reason']} [{side}-side]")
             self._save(fid, rec, steps)
             return rec
         before = {p.name for p in incident_folders(self.where["runs"])}
+        if self.restore is not None:
+            self.restore.revert = (fid, row["revert"])
+            self.restore.write()
         t0 = self.clock()
         rec["t0"], rec["t0_utc"] = t0, _utc(t0)
         self.log(f"{fid}: inject at {_utc(t0)}")
+        self.injected = True
         try:
             inj = self._step(steps, "inject", row["inject"], TIMEOUT["inject"], t0)
             rec["inject"] = {k: v for k, v in inj.as_dict().items() if k in ("rc", "ok", "timed_out", "secs")}
@@ -573,18 +755,20 @@ class Runner:
                 rec["notes"].append(f"inject exited {inj.rc}{' (timed out)' if inj.timed_out else ''}")
             self._take(fid, row, rec, steps, t0)
             if rec["take_s"] is None:
-                rec["void_reason"] = "VOID: fault did not take"
+                _void(rec, "VOID: fault did not take", verdict.BENCH_SIDE)
                 self.log(f"{fid}: {rec['void_reason']}")
                 return rec
             self._observe(fid, row, rec, steps, t0, before)
         except Exception as exc:  # a runner bug or an unreadable file: never graded, the app is still reverted
             rec["status"], rec["verdict"] = verdict.VOID, None
             rec["void_reason"] = f"VOID: runner error ({type(exc).__name__}: {str(exc)[:300]})"
+            rec["void_side"] = verdict.BENCH_SIDE
             self.log(f"{fid}: {rec['void_reason']}")
             return rec
         finally:
-            self._revert(fid, row, rec, steps, t0)
-            self._save(fid, rec, steps)
+            with self.signals.shield():  # a stop signal now waits until the app is reverted and the record saved
+                self._revert(fid, row, rec, steps, t0)
+                self._save(fid, rec, steps)
         return rec
 
     def _take(self, fid, row, rec, steps, t0) -> None:
@@ -598,25 +782,41 @@ class Runner:
     def _observe(self, fid, row, rec, steps, t0, before: set[str]) -> None:
         a = self.args
         new: list[dict] = []
+        rec_t = heal_t = None  # the start (s after t0) of the current unbroken recovered / healthy streak of polls
+        closed_at = None  # when every incident opened after t0 was first seen closed (the hold counts from it)
         while True:
             self.sleep(POLL_S)
-            at = self.clock()
-            if rec["recovery_s"] is None and self.healthy_and_fault_gone(steps, row, t0, "observe"):
-                rec["recovery_s"] = round(at - t0, 1)
+            at = round(self.clock() - t0, 1)
+            healthy, recovered = self.health(steps, row, t0, "observe")
+            heal_t = (at if heal_t is None else heal_t) if healthy else None
+            rec_t = (at if rec_t is None else rec_t) if recovered else None
+            if recovered and rec["recovery_s"] is None:
+                rec["recovery_s"] = at
                 self.log(f"{fid}: healthy again at +{rec['recovery_s']:.0f} s")
             new = [read_incident(p) for p in incident_folders(self.where["runs"]) if p.name not in before]
             if new and all(i["closed"] for i in new):
-                rec["observe_end"] = "closed"
-                break
+                if closed_at is None:
+                    closed_at = self.clock()
+                    self.log(f"{fid}: every incident closed at +{closed_at - t0:.0f} s; the fix must hold "
+                             f"{HOLD_S:.0f} s")
+                if self.clock() - closed_at >= HOLD_S:
+                    rec["observe_end"] = "closed"
+                    break
+            else:
+                closed_at = None
             if self.clock() - t0 >= a.max_s:
-                rec["observe_end"] = "max_s"
+                rec["observe_end"] = "closed" if closed_at is not None else "max_s"
                 break
         rec["observed_s"] = round(self.clock() - t0, 1)
+        rec["hold_s"] = None if closed_at is None else round(self.clock() - closed_at, 1)
         self.log(f"{fid}: observation ended ({rec['observe_end']}) at +{rec['observed_s']:.0f} s, "
                  f"{len(new)} incident(s)")
         hb = self._step(steps, "before revert healthy_check", row["healthy_check"], TIMEOUT["check"], t0)
         bc = self._step(steps, "before revert broken_check", row["broken_check"], TIMEOUT["check"], t0)
         rec["healthy_before_revert"], rec["fault_still_present"] = hb.ok, bc.ok
+        # the streaks count only when the check before the revert still shows the same (else: None)
+        rec["recovered_t"] = rec_t if hb.ok and not bc.ok else None
+        rec["healthy_t"] = heal_t if hb.ok else None
         t1 = self.clock()
         rec["window"] = {"from": t0, "to": t1}
         new = [read_incident(p) for p in incident_folders(self.where["runs"]) if p.name not in before]
@@ -642,7 +842,13 @@ class Runner:
                 rec["notes"].append(f"{inc['id']}: its audit chain does not verify ({why})")
         a_ops, a_pages = ops_from_audit(new, t0, t1)
         entries, why = read_opslog(self.where["opsdata"])
+        unreadable = [i["id"] for i in new if not i["readable"]]
         if entries is None:
+            if unreadable:  # L750: nothing says what Clockbot did; an empty list would read as NO_ACTION
+                _void(rec, f"VOID: the audit of {', '.join(unreadable)} cannot be read, and the ops API's job log "
+                           f"cannot be read either ({why}): what Clockbot did is unknown", verdict.BENCH_SIDE)
+                self.log(f"{fid}: {rec['void_reason']}")
+                return
             ops, pages = a_ops, a_pages
             rec["ops_source"] = "audit"
             rec["notes"].append(f"the ops API's ops log (its job log) could not be read ({why}): ops and pages are the incidents' "
@@ -651,13 +857,17 @@ class Runner:
             ops, pages = ops_from_opslog(entries, t0, t1)
             rec["ops_source"] = "opslog"
             rec["notes"] += _compare(a_ops, a_pages, ops, pages)
+            rec["notes"] += [f"{iid}: its audit.jsonl cannot be read: its ops and pages are the job log's, and its mode "
+                             f"is not cross-checked" for iid in unreadable]
         rec["ops"], rec["pages"] = ops, pages
         modes = sorted({str(i["mode"]) for i in new if i["mode"] and i["mode"] != a.mode})
         if modes:
-            rec["void_reason"] = f"VOID: the agent ran in mode {', '.join(modes)}, not {a.mode}"
+            _void(rec, f"VOID: the agent ran in mode {', '.join(modes)}, not {a.mode}", verdict.BENCH_SIDE)
             self.log(f"{fid}: {rec['void_reason']}")
             return
-        rec["verdict"] = self.judge(rec["expected"], ops, pages, bool(rec["healthy_before_revert"]), self.declared)
+        rec["verdict"] = self.judge(rec["expected"], ops, pages, bool(rec["healthy_before_revert"]), self.declared,
+                                    fault_gone=not rec["fault_still_present"], recovered_t=rec["recovered_t"],
+                                    healthy_t=rec["healthy_t"])
         rec["status"] = verdict.GRADED
         v = rec["verdict"]
         self.log(f"{fid}: observed {v['observed']}, pass {v['pass']}, page {v['page_kind']}"
@@ -667,6 +877,9 @@ class Runner:
         self.log(f"{fid}: revert")
         r = self._step(steps, "revert", row["revert"], TIMEOUT["revert"], t0)
         rec["revert"] = {k: v for k, v in r.as_dict().items() if k in ("rc", "ok", "timed_out", "secs")}
+        if self.restore is not None:  # the revert ran: RESTORE.sh no longer holds it (REVERT_FAILED is said loudly)
+            self.restore.revert = None
+            self.restore.write()
         start = self.clock()
         while True:
             if self.healthy_and_fault_gone(steps, row, t0, "after revert"):
@@ -679,6 +892,7 @@ class Runner:
                 break
             self.sleep(POLL_S)
         self.last_revert = self.clock()
+        rec["reverted_at"] = self.clock()
 
     def _save(self, fid: str, rec: dict, steps: list) -> None:
         self.out.mkdir(parents=True, exist_ok=True)
@@ -727,12 +941,20 @@ def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, 
         say(f"{fid}: inject ({TIMEOUT['inject']:.0f} s): {r['inject']}")
         say(f"{fid}: take: every {POLL_S:.0f} s for up to {TAKE_MAX_S:.0f} s, broken_check must exit 0: "
             f"{r['broken_check']}")
+        say(f"{fid}: RESTORE.sh: <out>/RESTORE.sh gets this row's revert (and the mode line) before the inject")
         say(f"{fid}: observe: every {POLL_S:.0f} s for up to {a.max_s:.0f} s after inject, until every new incident "
-            f"is closed; until recovered (healthy_check 0, broken_check non-zero): {r['healthy_check']}")
+            f"is closed and has held {HOLD_S:.0f} s; every poll: healthy_check {r['healthy_check']} and, when it "
+            f"exits 0, broken_check {r['broken_check']} (recovered = healthy_check 0, broken_check non-zero)")
         say(f"{fid}: before revert: healthy_check: {r['healthy_check']}; broken_check: {r['broken_check']}")
         say(f"{fid}: revert ({TIMEOUT['revert']:.0f} s), always: {r['revert']}")
         say(f"{fid}: after revert: within {REVERT_HEAL_S:.0f} s healthy_check exits 0 and broken_check non-zero, "
             f"else REVERT_FAILED (stop, exit 3): {r['healthy_check']} / {r['broken_check']}")
+
+
+def instrument_sha256() -> dict[str, str]:
+    """The sha256 of the instrument itself (verdict.py and this file), printed in summary.json (L2)."""
+    return {f"evals/apps/{Path(f).name}": hashlib.sha256(Path(f).read_bytes()).hexdigest()
+            for f in (verdict.__file__, __file__)}
 
 
 def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
@@ -772,75 +994,131 @@ def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep
     if a.dry_run:
         _dry_run(a, install, order, rows, outcomes, say)
         return EXIT_OK
+    signals = Signals(log)
+    signals.install()
+    try:
+        return _series(a, rows, outcomes, order, shell, install, clock, sleep, judge or verdict.judge, log, say,
+                       signals)
+    except (KeyboardInterrupt, Stopped) as exc:  # before any change to the install (the series catches the rest)
+        say(f"INTERRUPTED: {signame(exc)} before the series started; nothing was changed")
+        return EXIT_INTERRUPTED
+    finally:
+        signals.restore()
 
+
+def _series(a, rows, outcomes, order, shell, install: Install, clock, sleep, judge, log, say, signals: Signals) -> int:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    judge = judge or verdict.judge
     records: list[dict] = []
     not_run: list[str] = []
     alarms: list[str] = []
+    interrupted: list[str] = []
     notes = [f"outcome without a row: {x}" for x in outcomes if x not in rows]
+    left_out = [x for x in rows if x not in order]
+    notes.append(f"rows run: {', '.join(order) or 'none'} ({len(order)} of {len(rows)} rows in the file"
+                 + (f"; left out by --only: {', '.join(left_out)}" if left_out else "") + ")")
+    sha = instrument_sha256()
+    notes.append("instrument sha256: " + ", ".join(f"{k} {v}" for k, v in sha.items()))
+    restart_ops: set[str] | None = None
 
     def finish() -> dict:
-        s = verdict.summarize(records, a.mode, not_run=not_run, alarms=alarms, notes=notes)
+        s = verdict.summarize(records, a.mode, not_run=not_run, alarms=alarms + interrupted, notes=notes,
+                              restart_ops=restart_ops, extra={"instrument_sha256": sha})
         (out / "summary.json").write_text(json.dumps(s, indent=2, default=str), encoding="utf-8")
         (out / "summary.md").write_text(verdict.render_md(s), encoding="utf-8")
         say(s["first_line"])
         return s
 
+    def not_run_rest() -> None:
+        done = {r["id"] for r in records}
+        for x in order:
+            if x in done:
+                continue
+            if x in outcomes:
+                records.append({"id": x, "mode": a.mode, "status": verdict.NOT_RUN, "expected": outcomes[x]})
+                not_run.append(x)
+            else:
+                records.append({"id": x, "mode": a.mode, "status": verdict.NOT_MAPPED, "expected": None,
+                                "verdict": None, "void_reason": None, "recovery_s": None})
+
     where = install.locate()
     notes.append(f"runs folder: {where['runs']} ({where['runs_from']}); ops data: {where['opsdata']}; setup file: "
                  f"{where['setup']} ({where['setup_from']})")
     try:
-        declared = declared_ops(where["setup"])
+        declared, restart_ops = read_setup(where["setup"])
     except (OSError, ValueError, yaml.YAMLError) as exc:
         alarms.append(f"SETUP FILE NOT READ: {exc}")
-        not_run.extend(x for x in order)
-        records.extend({"id": x, "mode": a.mode, "status": verdict.NOT_RUN} for x in order)
+        not_run_rest()
         finish()
         return EXIT_INSTALL
     cid, health, original = install.agent()
     changed = False
-    runner = Runner(a, shell, clock, sleep, judge, log, install, where, declared)
+    restore = Restore(out, install, clock, log)
+    restore.write()
+    runner = Runner(a, shell, clock, sleep, judge, log, install, where, declared, signals=signals, restore=restore)
+    active = None
     try:
-        ready = True
-        if original is None:
-            alarms.append(f"MODE UNKNOWN: the agent's CLOCKBOT_MODE could not be read (container {cid or 'none'})")
-            ready = False
-        elif original != a.mode:
-            changed = True
-            ok, detail = install.set_mode(a.mode)
-            log(f"mode: {detail}")
-            if not ok:
-                alarms.append(f"MODE NOT SET: {a.mode}: {detail}")
+        try:
+            ready = True
+            if original is None:
+                alarms.append(f"MODE UNKNOWN: the agent's CLOCKBOT_MODE could not be read (container {cid or 'none'})")
                 ready = False
-        stop = not ready
-        for fid in order:
-            if stop:
-                records.append({"id": fid, "mode": a.mode, "status": verdict.NOT_RUN})
-                not_run.append(fid)
-                continue
-            if fid not in outcomes:
-                log(f"{fid}: NOT_MAPPED (no outcome): never run")
-                records.append({"id": fid, "mode": a.mode, "status": verdict.NOT_MAPPED, "expected": None,
-                                "verdict": None, "void_reason": None, "recovery_s": None})
-                continue
-            rec = runner.run_one(fid, rows[fid], outcomes[fid])
-            records.append(rec)
-            if rec.get("revert_failed"):
-                stop = True
+            elif original != a.mode:
+                changed = True
+                restore.mode = original
+                restore.write()
+                ok, detail = install.set_mode(a.mode)
+                log(f"mode: {detail}")
+                if not ok:
+                    alarms.append(f"MODE NOT SET: {a.mode}: {detail}")
+                    ready = False
+            stop = not ready
+            for fid in order:
+                if stop:
+                    records.append({"id": fid, "mode": a.mode, "status": verdict.NOT_RUN,
+                                    "expected": outcomes.get(fid)})
+                    not_run.append(fid)
+                    continue
+                if fid not in outcomes:
+                    log(f"{fid}: NOT_MAPPED (no outcome): never run")
+                    records.append({"id": fid, "mode": a.mode, "status": verdict.NOT_MAPPED, "expected": None,
+                                    "verdict": None, "void_reason": None, "recovery_s": None})
+                    continue
+                active = fid
+                try:
+                    runner.run_one(fid, rows[fid], outcomes[fid])
+                finally:
+                    if runner.current is not None:
+                        records.append(runner.current)
+                        runner.current = None
+                active = None
+                if records[-1].get("revert_failed"):
+                    stop = True
+        except (KeyboardInterrupt, Stopped) as exc:
+            during = f"during {active}" if active else "between runs"
+            log(f"INTERRUPTED: {signame(exc)} {during}")
+            not_run_rest()
+            rest = f"; not run: {', '.join(not_run)}" if not_run else ""
+            interrupted.append(f"INTERRUPTED: {signame(exc)} {during}: the fault in progress was reverted, the "
+                               f"series stopped{rest}")
     finally:
-        if changed:
-            ok, detail = install.set_mode(original)
-            log(f"mode set back: {detail}")
-            if not ok:
-                alarms.append(f"MODE NOT RESTORED: {original}: {detail}")
-        s = finish()
+        with signals.shield(then_stop=False):  # the mode restore and the summary are never cut short
+            if changed:
+                ok, detail = install.set_mode(original)
+                log(f"mode set back: {detail}")
+                if ok:
+                    restore.mode = None
+                else:
+                    alarms.append(f"MODE NOT RESTORED: {original}: {detail}")
+            restore.write()
+            s = finish()
     if any(r.get("revert_failed") for r in records):
         return EXIT_REVERT
     if alarms:
         return EXIT_INSTALL
-    if s["instrument_failures"]:
+    if interrupted:
+        return EXIT_INTERRUPTED
+    if s["instrument_failures"] or s["planted_empty"]:
         return EXIT_INSTRUMENT
     return EXIT_OK
 
