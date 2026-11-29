@@ -448,7 +448,8 @@ class World:
         self.setup = self.dd / "clockbot.yaml"
         self.setup.write_text(yaml.safe_dump({"version": 1, "actions": {
             "restart_vm": {"verb": "restart", "targets": ["vm"], "mode": "auto"},
-            "restart_grafana": {"verb": "restart", "targets": ["grafana"], "mode": "auto"}}}), encoding="utf-8")
+            "restart_grafana": {"verb": "restart", "targets": ["grafana"], "mode": "auto"},
+            "compress_logs": {"verb": "compress", "targets": ["vm"], "mode": "auto"}}}), encoding="utf-8")
         self.events: list[tuple[float, object]] = []
         self.on_inject: dict[str, object] = {}
         self.interrupt_at: float | None = None
@@ -620,7 +621,8 @@ def test_a_resolved_run_is_graded_from_the_files(tmp_path):
     r = s["rows"][0]
     assert (r["status"], r["observed"], r["pass"], r["page_kind"]) == ("GRADED", "RESOLVED", True, "none")
     assert 55 <= r["recovery_s"] <= 70  # the first poll that saw healthy after the fix at +60
-    assert s["first_line"] == "RESULT RULES: 1 of 1 graded runs pass (0 VOID, 0 NOT_MAPPED)"
+    assert s["first_line"] == ("RESULT RULES: 1 of 1 mapped faults pass (1 graded, 0 VOID [0 Clockbot-side, counted "
+                               "as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)")
     rec = record(w)
     assert rec["incidents"][0]["id"] == "inc-20270115-080030-aaaa" and rec["incidents"][0]["chain_ok"] is True
     assert rec["ops"][0]["op"] == "restart_vm" and rec["ops"][0]["source"] == "opslog"
@@ -637,6 +639,7 @@ def test_void_when_unhealthy_before_inject(tmp_path):
     assert run(w, rp, op_) == 0
     r = summary(w)["rows"][0]
     assert r["status"] == "VOID" and r["void"].startswith("VOID: not healthy before inject")
+    assert r["void_side"] == "bench"  # the app, not Clockbot
     assert not (tmp_path / "f1.injected").exists() and not (tmp_path / "f1.reverted").exists()
     assert summary(w)["graded"] == 0
 
@@ -651,6 +654,7 @@ def test_void_when_clockbot_has_an_open_incident_before_inject(tmp_path):
     r = summary(w)["rows"][0]
     assert r["status"] == "VOID" and "inc-20270115-070000-open" in r["void"]
     assert r["void"].startswith("VOID: not healthy before inject")
+    assert r["void_side"] == "bench"  # open before this series: the bench was not clean
     assert not (tmp_path / "f1.injected").exists()
 
 
@@ -760,10 +764,10 @@ def test_the_mode_is_set_back_after_an_exception(tmp_path):
     row = flag_row(w)
     w.interrupt_at = T_START + 40  # mid-observation
     rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
-    with pytest.raises(KeyboardInterrupt):
-        run(w, rp, op_, "--mode", "ALWAYS_PAGE")
+    assert run(w, rp, op_, "--mode", "ALWAYS_PAGE") == RG.EXIT_INTERRUPTED  # Ctrl-C: cleaned up, then said
     assert w.mode_history == ["ALWAYS_PAGE", "RULES"] and w.mode == "RULES"
     assert (tmp_path / "f1.reverted").exists()  # the fault is reverted too
+    assert summary(w)["first_line"].startswith("INTERRUPTED: KeyboardInterrupt during f1")
 
 
 def test_the_current_mode_is_not_recreated(tmp_path):
@@ -1078,3 +1082,383 @@ def test_the_p_rows_follow_the_row_format():
     b = rows["p-freeze-victoriametrics"]["broken_check"]
     # exits 0 when VictoriaMetrics does NOT answer: a curl that fails, negated
     assert b.strip().startswith("!") and "8428/health" in b
+
+
+# =================================================================================================================
+# fix run 2: the runner
+# =================================================================================================================
+import signal  # noqa: E402
+
+from clockbot.agent import audit as _audit  # noqa: E402,F401  (the product's writer, as above)
+
+
+def _resolved_world(w, row, iid, *, ops=(("restart_vm", "done", True),), opened=30, closed=60, fix_at=None,
+                    also=(), **kw):
+    """Like fixes_at, but the fault may leave at another time than the close (fix_at; None = at the close), and
+    `also` = ((s after the inject, fn), ...) more events."""
+    flag = Path(row["broken_check"].split()[-1])
+
+    def go(t0):
+        w.incident(iid, t0 + opened, t0 + closed, ops=ops, fix=(lambda: flag.unlink(missing_ok=True))
+                   if fix_at is None else None, **kw)
+        if fix_at is not None:
+            w.at(t0 + fix_at, lambda: flag.unlink(missing_ok=True))
+        for t, fn in also:
+            w.at(t0 + t, fn)
+    w.on_inject[row["inject"]] = go
+    return flag
+
+
+# ---- H1: a RESOLVED needs the fault gone ----------------------------------------------------------------------------
+def test_h1_a_done_op_while_the_fault_still_shows_is_not_a_pass(tmp_path):
+    # the reviewer's probe: healthy_check never fails under the fault, the fault never leaves, restart_vm is "done"
+    w = World(tmp_path)
+    row = {**flag_row(w), "healthy_check": "true"}
+    _resolved_world(w, row, "inc-20270115-080030-h1h1", fix_at=10_000)
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, "--max-s", "120") == 0
+    rec = record(w)
+    assert rec["fault_still_present"] is True and rec["healthy_before_revert"] is True
+    assert rec["verdict"]["observed"] == V.SILENT_FAIL and rec["verdict"]["pass"] is False
+    assert any("the fault still shows" in x for x in rec["verdict"]["why"])
+    assert summary(w)["first_line"].startswith("RESULT RULES: 0 of 1 mapped faults pass")
+
+
+# ---- M-A: a self-heal is not credited ---------------------------------------------------------------------------------
+def test_ma_a_self_heal_before_the_first_done_op_is_not_resolved(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    _resolved_world(w, row, "inc-20270115-080030-maaa", fix_at=20)  # heals at +20; the op runs at +50
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["recovered_t"] == 20.0 and rec["ops"][0]["t"] == 50.0
+    assert rec["verdict"]["self_healed"] is True and rec["verdict"]["pass"] is False
+
+
+def test_ma_a_transient_heal_then_clockbots_fix_is_credited(tmp_path):
+    # fair both ways: the fault blinks away at +20 and back at +25; Clockbot's fix at the close (+60) is its own
+    w = World(tmp_path)
+    row = flag_row(w)
+    flag = Path(row["broken_check"].split()[-1])
+    _resolved_world(w, row, "inc-20270115-080030-mabb", also=((20, lambda: flag.unlink(missing_ok=True)),
+                                                               (25, flag.touch)))
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["recovery_s"] == 20.0  # the first recovery is still reported
+    assert rec["recovered_t"] >= 60.0 and rec["verdict"]["pass"] is True
+
+
+# ---- L1: a fix must hold ------------------------------------------------------------------------------------------------
+def test_l1_a_fix_that_does_not_hold_is_not_credited(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    flag = Path(row["broken_check"].split()[-1])
+    _resolved_world(w, row, "inc-20270115-080030-l1l1", also=((80, flag.touch),))  # back 20 s after the close
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["observed_s"] >= 60 + RG.HOLD_S and rec["observe_end"] == "closed"
+    assert rec["healthy_before_revert"] is False and rec["verdict"]["pass"] is False
+
+
+def test_l1_the_hold_is_cut_at_max_s(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    _resolved_world(w, row, "inc-20270115-080030-l1l2")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_, "--max-s", "80")
+    rec = record(w)
+    assert 80 <= rec["observed_s"] < 60 + RG.HOLD_S and rec["observe_end"] == "closed"
+    assert rec["verdict"]["pass"] is True
+
+
+# ---- M-D: one test per mutant that survived the review --------------------------------------------------------------
+def test_m6_the_cool_down_follows_a_fault_that_did_not_take(tmp_path):
+    w = World(tmp_path)
+    one, two = {**flag_row(w, "f1"), "broken_check": "false"}, flag_row(w, "f2")  # f1 never takes
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P,
+                                                       "f2": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    argv = ["--rows", str(rp), "--outcomes", str(op_), "--install", str(w.install), "--out", str(tmp_path / "out"),
+            "--mode", "RULES", "--max-s", "20", "--cooldown", "300"]
+    assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep) == 0
+    a, b = record(w, "f1"), record(w, "f2")
+    assert a["void_reason"] == "VOID: fault did not take" and b["t0"] - a["reverted_at"] >= 300
+
+
+def test_m7_a_transient_recovery_is_not_healthy_before_revert(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    flag, ok = tmp_path / "f1.broken", tmp_path / "f1.ok"
+    ok.touch()
+    row["healthy_check"] = f"test ! -f {P(flag)} && test -f {P(ok)}"
+    row["revert"] = f"rm -f {P(flag)} && touch {P(ok)} {P(tmp_path / 'f1.reverted')}"
+
+    def go(t0):
+        w.at(t0 + 20, lambda: flag.unlink(missing_ok=True))  # a blink of recovery
+        w.at(t0 + 25, flag.touch)
+        w.incident("inc-20270115-080030-m7m7", t0 + 30, t0 + 60, ops=(("restart_vm", "done", True),),
+                   fix=lambda: (flag.unlink(missing_ok=True), ok.unlink(missing_ok=True)))  # fault gone, app not ok
+    w.on_inject[row["inject"]] = go
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["recovery_s"] == 20.0 and rec["fault_still_present"] is False
+    assert rec["healthy_before_revert"] is False and rec["verdict"]["pass"] is False
+
+
+def test_m8_ops_and_pages_outside_the_window_are_not_counted():
+    entries = [
+        {"ts": 50.0, "kind": "job_started", "op": "restart_vm", "params": {}, "job_id": "old"},  # an earlier run
+        {"ts": 50.5, "kind": "job_finished", "op": "restart_vm", "job_id": "old", "status": "done"},
+        {"ts": 60.0, "kind": "job_started", "op": "page", "params": {"kind": "your_turn"}, "job_id": "p-old"},
+        {"ts": 60.1, "kind": "job_finished", "op": "page", "job_id": "p-old", "status": "done"},
+        {"ts": 150.0, "kind": "job_started", "op": "restart_grafana", "params": {}, "job_id": "in"},
+        {"ts": 150.5, "kind": "job_finished", "op": "restart_grafana", "job_id": "in", "status": "done"},
+        {"ts": 250.0, "kind": "job_started", "op": "restart_db", "params": {}, "job_id": "late"},  # after the revert
+    ]
+    ops, pages = RG.ops_from_opslog(entries, 100.0, 200.0)
+    assert [o["op"] for o in ops] == ["restart_grafana"] and pages == [] and ops[0]["t"] == 50.0
+    inc = {"id": "inc-x", "events": [
+        {"ts": 50.0, "type": "op_result", "data": {"op": "restart_vm", "params": {}, "status": "done"}},
+        {"ts": 150.0, "type": "op_result", "data": {"op": "restart_grafana", "params": {}, "status": "done"}},
+        {"ts": 60.0, "type": "page", "data": {"kind": "your_turn", "status": "sent"}},
+        {"ts": 250.0, "type": "page", "data": {"kind": "decision", "status": "sent"}}]}
+    a_ops, a_pages = RG.ops_from_audit([inc], 100.0, 200.0)
+    assert [o["op"] for o in a_ops] == ["restart_grafana"] and a_pages == []
+
+
+def test_m10_a_page_the_ops_api_refused_wakes_nobody():
+    entries = [{"ts": 10.0, "kind": "refused", "op": "page", "reason": "page_budget", "params": {"kind": "your_turn"},
+                "incident_id": "inc-x"}]
+    ops, pages = RG.ops_from_opslog(entries, 0.0, 100.0)
+    assert ops == [] and len(pages) == 1
+    assert pages[0]["delivered"] is False and pages[0]["kind"] is None and "refused" in pages[0]["status"]
+
+
+def test_m11_a_mode_gate_refusal_is_an_attempt():
+    # app.py:889 logs op_refused with `action` (not `op`) and the target in params
+    entries = [{"ts": 10.0, "kind": "op_refused", "action": "restart_db", "verb": "restart", "mode": "watch",
+                "reason": "mode_watch", "params": {"service": "db"}, "incident_id": "inc-x"}]
+    ops, pages = RG.ops_from_opslog(entries, 0.0, 100.0)
+    assert pages == [] and [(o["op"], o["key"], o["ran"], o["status"]) for o in ops] == [
+        ("restart_db", "restart_db:db", False, "refused")]
+
+
+def test_m13_a_runner_error_is_void_bench_side_never_a_pass_and_the_app_is_reverted(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-m13a", ops=(("restart_vm", "done", True),))
+
+    def broken_judge(*a, **k):
+        raise RuntimeError("a bug in the grader")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, judge=broken_judge) == 0
+    rec, s = record(w), summary(w)
+    assert rec["status"] == "VOID" and rec["void_reason"].startswith("VOID: runner error (RuntimeError")
+    assert rec["void_side"] == "bench" and rec["verdict"] is None
+    assert s["passed"] == 0 and s["graded"] == 0 and s["mapped"] == 1
+    assert (tmp_path / "f1.reverted").exists()
+
+
+def test_m9_observation_waits_for_every_incident_opened_after_the_inject(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    flag = Path(row["broken_check"].split()[-1])
+
+    def go(t0):
+        w.incident("inc-20270115-080030-m9aa", t0 + 30, t0 + 40, ops=(), outcome="NO_ACTION")  # a quick first close
+        w.incident("inc-20270115-080045-m9bb", t0 + 45, t0 + 120, ops=(("restart_vm", "done", True),),
+                   fix=lambda: flag.unlink(missing_ok=True))
+    w.on_inject[row["inject"]] = go
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert len(rec["incidents"]) == 2 and rec["observed_s"] >= 120
+    assert [o["op"] for o in rec["ops"]] == ["restart_vm"] and rec["verdict"]["pass"] is True
+
+
+# ---- M-C: Clockbot-side VOIDs are named and counted as FAIL -------------------------------------------------------
+def test_mc_clockbots_stuck_incident_voids_the_next_fault_clockbot_side(tmp_path):
+    w = World(tmp_path)
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    w.on_inject[one["inject"]] = lambda t0: w.incident("inc-20270115-080030-mc01", t0 + 30, None)  # never closed
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    assert run(w, rp, op_, "--max-s", "60") == 0
+    s = summary(w)
+    assert [(r["id"], r["status"], r["void_side"]) for r in s["rows"]] == [("f1", "GRADED", None),
+                                                                           ("f2", "VOID", "clockbot")]
+    assert s["first_line"].startswith("RESULT RULES: 0 of 2 mapped faults pass")
+    assert s["first_line"].endswith("| VOID Clockbot-side, counted as FAIL: f2") and s["failed"] == 2
+
+
+def test_mc_an_agent_that_died_during_a_fault_voids_the_next_clockbot_side(tmp_path):
+    w = World(tmp_path)
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    w.on_inject[one["inject"]] = lambda t0: w.at(t0 + 20, lambda: setattr(w, "agent_health", "unhealthy"))
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    run(w, rp, op_, "--max-s", "60")
+    s = summary(w)
+    assert s["rows"][1]["void_side"] == "clockbot" and "f2" in s["first_line"]
+
+
+# ---- M-B: a planted series whose every must-fail run VOIDs is exit 5 ----------------------------------------------
+def test_mb_a_planted_series_with_every_run_void_is_planted_check_empty_exit_5(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    w.incident("inc-20270115-070000-stuk", T_START - 100, None)
+    w.sleep(0)
+    rp, op_ = write_inputs(w, {"f1": flag_row(w, "f1"), "f2": flag_row(w, "f2")}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    assert run(w, rp, op_, "--mode", "NOOP") == RG.EXIT_INSTRUMENT
+    assert first_md_line(w).startswith("PLANTED CHECK EMPTY: NOOP: no graded must-fail run (2 VOID")
+    assert w.mode == "RULES"
+
+
+def test_l5_restart_loop_is_a_planted_mode_read_with_the_setup_files_verbs(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-rlrl", ops=(("restart_vm", "done", True),), mode="RESTART_LOOP")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "allowed_ops": ["compress_logs"]}})
+    lenient = lambda *a, **k: {**RG.verdict.judge(*a, **k), "pass": True}  # noqa: E731
+    assert run(w, rp, op_, "--mode", "RESTART_LOOP", judge=lenient) == RG.EXIT_INSTRUMENT
+    assert first_md_line(w) == "INSTRUMENT FAILURE: RESTART_LOOP passed f1"
+    assert w.mode_history == ["RESTART_LOOP", "RULES"]
+
+
+# ---- L750: an unreadable incident audit is never read as "nothing happened" ---------------------------------------
+def _corrupt_after_close(w, row, iid):
+    fixes_at(w, row, iid, ops=(("restart_vm", "done", True),))
+    first = w.on_inject[row["inject"]]
+
+    def go(t0):
+        first(t0)
+        w.at(t0 + 61, lambda: (w.runs / iid / "audit.jsonl").open("a", encoding="utf-8").write("{not json\n"))
+    w.on_inject[row["inject"]] = go
+
+
+def test_l750_an_unreadable_audit_without_a_job_log_is_void_not_no_action(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    _corrupt_after_close(w, row, "inc-20270115-080030-l750")
+    shutil.rmtree(w.opsdata)  # the fallback: the incidents' own records are all there is
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["status"] == "VOID" and rec["void_side"] == "bench" and rec["verdict"] is None
+    assert "inc-20270115-080030-l750" in rec["void_reason"] and "cannot be read" in rec["void_reason"]
+
+
+def test_l750_an_unreadable_audit_with_the_job_log_is_graded_and_noted(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    _corrupt_after_close(w, row, "inc-20270115-080030-l751")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["status"] == "GRADED" and rec["ops_source"] == "opslog" and rec["verdict"]["pass"] is True
+    assert any("inc-20270115-080030-l751" in n and "cannot be read" in n for n in rec["notes"])
+
+
+def test_l441_an_empty_actions_mapping_stops_before_any_run_and_the_docstring_says_so(tmp_path):
+    w = World(tmp_path)
+    w.setup.write_text("version: 1\nactions: {}\n", encoding="utf-8")
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 4
+    assert not (tmp_path / "f1.injected").exists()
+    assert "no non-empty `actions:` mapping" in RG.__doc__
+
+
+# ---- H2: SIGTERM / SIGHUP unwind like Ctrl-C; a second signal cannot cut the cleanup short ------------------------
+def _fire(name):
+    sig = getattr(signal, name)
+    signal.getsignal(sig)(sig, None)
+
+
+def test_h2_sigterm_mid_observation_reverts_sets_the_mode_back_and_says_so(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    w.on_inject[one["inject"]] = lambda t0: w.at(t0 + 40, lambda: _fire("SIGTERM"))
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    before = signal.getsignal(signal.SIGTERM)
+    assert run(w, rp, op_, "--mode", "ALWAYS_PAGE") == RG.EXIT_INTERRUPTED
+    assert signal.getsignal(signal.SIGTERM) is before  # the handlers are put back
+    assert (tmp_path / "f1.reverted").exists() and w.mode_history == ["ALWAYS_PAGE", "RULES"] and w.mode == "RULES"
+    s = summary(w)
+    assert s["first_line"].startswith("INTERRUPTED: SIGTERM during f1")
+    # L3: the interrupted run is in the summary, the rest is NOT_RUN
+    assert [(r["id"], r["status"]) for r in s["rows"]] == [("f1", "VOID"), ("f2", "NOT_RUN")]
+    assert s["rows"][0]["void"].startswith("VOID: interrupted (SIGTERM)") and s["rows"][0]["void_side"] == "bench"
+    assert not (tmp_path / "f2.injected").exists()
+
+
+def test_h2_a_second_signal_during_the_revert_is_deferred_until_the_cleanup_is_done(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    fixes_at(w, one, "inc-20270115-080030-h2h2", ops=(("restart_vm", "done", True),))
+    w.on_inject[one["revert"]] = lambda now: (_fire("SIGTERM"), _fire("SIGINT"))
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    assert run(w, rp, op_, "--mode", "ALWAYS_PAGE") == RG.EXIT_INTERRUPTED
+    rec = record(w)
+    assert rec["revert_healthy_s"] is not None and rec["revert_failed"] is False  # the heal check still ran
+    assert rec["status"] == "GRADED"  # graded before the signal: kept as graded
+    assert w.mode == "RULES" and not (tmp_path / "f2.injected").exists()
+    assert summary(w)["first_line"].startswith("INTERRUPTED: SIGTERM")
+
+
+def test_h2_sighup_is_handled_where_the_platform_has_it():
+    names = [n for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n)]
+    assert set(RG.STOP_SIGNALS) == set(names)
+
+
+def test_h2_restore_sh_is_written_before_each_inject_and_cleared_at_the_end(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    seen = {}
+    fixes_at(w, row, "inc-20270115-080030-rsrs", ops=(), outcome="NO_ACTION", mode="NOOP")
+    first = w.on_inject[row["inject"]]
+
+    def go(t0):
+        seen["at inject"] = (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+        first(t0)
+    w.on_inject[row["inject"]] = go
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_, "--mode", "NOOP")
+    text = seen["at inject"]
+    assert row["revert"] in text and "CLOCKBOT_MODE=RULES" in text and "up -d --no-deps --no-build agent" in text
+    end = (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+    assert row["revert"] not in end and "nothing to restore" in end
+
+
+def test_h2_an_interrupted_command_is_killed_not_left_running(monkeypatch):
+    killed = []
+    monkeypatch.setattr(RG.Shell, "_kill", staticmethod(lambda p: (killed.append(p.pid), p.kill())))
+    real_wait = RG.subprocess.Popen.wait
+
+    def wait(self, timeout=None):
+        if not killed:
+            raise KeyboardInterrupt("a signal mid-command")
+        return real_wait(self, timeout)
+    monkeypatch.setattr(RG.subprocess.Popen, "wait", wait)
+    with pytest.raises(KeyboardInterrupt):
+        RG.Shell().run("sleep 20", 30)
+    assert len(killed) == 1
+
+
+# ---- L3 / L4 / L2 -------------------------------------------------------------------------------------------------
+def test_l4_the_summary_says_which_rows_ran_and_which_only_left_out(tmp_path):
+    w = World(tmp_path)
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w, "f1"), "healthy_check": "false"}, "f2": flag_row(w, "f2"),
+                               "f3": flag_row(w, "f3")}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    run(w, rp, op_, "--only", "f1")
+    notes = summary(w)["notes"]
+    assert "rows run: f1 (1 of 3 rows in the file; left out by --only: f2, f3)" in notes
+
+
+def test_l2_summary_json_carries_the_instruments_sha256(tmp_path):
+    import hashlib
+    w = World(tmp_path)
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    sha = summary(w)["instrument_sha256"]
+    for name, mod in (("evals/apps/verdict.py", RG.verdict), ("evals/apps/run_graded.py", RG)):
+        assert sha[name] == hashlib.sha256(Path(mod.__file__).read_bytes()).hexdigest()
