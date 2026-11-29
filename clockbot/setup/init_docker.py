@@ -1080,7 +1080,7 @@ DOCKER_ENV = DOCKER_DIR + "/.env"
 DOCKER_COMPOSE = DOCKER_DIR + "/compose.yml"
 HOST_CHECK = ("python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && "
               ".venv/bin/python tools/setup.py check")
-HOST_README = 'the "Install on a host (systemd)" section of README.md'
+HOST_README = "deploy/host/README.md"      # the host install's page (its first line is the heading "Install on a host")
 CHECK_NOTE = ("(run it in Clockbot's Python environment: it loads the file with the real loader, then lists each "
               "service's built-in alert rules and each action's mode)")
 
