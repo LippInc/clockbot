@@ -900,8 +900,7 @@ def _found_line(s: D.Svc, i: HostInfo) -> str:
 
 
 def log_where(path: str, fids: list) -> str:
-    return (f"log folder {path} (LogsDirectory= of {', '.join(fids)}); the ops API on the host reads the folder "
-            "directly, no mount is needed")
+    return D.host_log_where(path, f"LogsDirectory= of {', '.join(fids)}")
 
 
 def disk_extra(withhealth: list, front, logs: list) -> tuple:
@@ -1021,10 +1020,10 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
     elif logs:
-        add(D.actions_off_header(len(logs)))
+        add(D.actions_off_header(len(logs), D.HOST_WRITE_FIRST))
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for ln in D.compress_lines(logs, bool(found.restartable)):
+    for ln in D.compress_lines(logs, bool(found.restartable), D.HOST_WRITE_FIRST):
         add(ln)
     for ln in D.page_options():
         add(ln)
@@ -1121,9 +1120,7 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
                      "if your repeat_interval is longer")
     for path, fids, aid in D.log_folders(found):
         n += 1
-        L.append(f"  {n}. log folder {path} (unit {', '.join(fids)}): the ops API on the host reads it directly, no mount "
-                 "is needed; to read its disk use or trim its rotated logs, delete the first character (the #) of "
-                 "its commented lines in the file (the ones under impact: and under actions:)")
+        L.append(f"  {n}. " + D.host_log_summary(path, f"unit {', '.join(fids)}"))
     withhealth = [s for s in found.services.values() if s.health_url]
     n += 1
     L.append(f"  {n}. " + D.front_decision(front, bool(withhealth)))

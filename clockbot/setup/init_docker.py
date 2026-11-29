@@ -979,16 +979,29 @@ def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_l
 
 # ---- the log folders: one disk line under impact:, one compress_logs line under actions: -----------------------
 MOUNT_FIRST = "mount the folder into the ops API first (see \"You decide these\"), then "
+HOST_WRITE_FIRST = ("first let the ops API write there (`sudo systemctl edit clockbot-opsapi`, add `[Service]` and "
+                    "`ReadWritePaths={folder}`, then `sudo systemctl restart clockbot-opsapi`), then ")
+
+
+def host_log_where(path: str, source: str) -> str:
+    return f"log folder {path} ({source}); reading disk use on the host needs nothing"
+
+
+def host_log_summary(path: str, who: str) -> str:
+    return (f"log folder {path} ({who}): reading disk use on the host needs nothing; to trim its rotated logs, "
+            "first let the ops API write there: run `sudo systemctl edit clockbot-opsapi`, add `[Service]` and "
+            f"`ReadWritePaths={path}`, then `sudo systemctl restart clockbot-opsapi` (see deploy/host/README.md). "
+            "Then delete the first character (the #) of its commented lines in the file (the ones under impact: and "
+            "under actions:)")
 
 
 def log_where(install: str) -> Callable[[str, list], str]:
     """What a log folder's disk line says about reaching the folder: the Docker install's ops API needs it mounted, the
-    host install's reads it directly."""
+    host install's reads disk use directly."""
     if install == "docker":
         return lambda path, fids: (f"log folder {path} (a bind mount of {', '.join(fids)}); the folder must be mounted into "
                                    "the ops API first, see \"You decide these\"")
-    return lambda path, fids: (f"log folder {path} (a bind mount of {', '.join(fids)}); the ops API on the host reads the "
-                               "folder directly, no mount is needed")
+    return lambda path, fids: host_log_where(path, f"a bind mount of {', '.join(fids)}")
 
 
 def disk_impact_lines(logs: list, where: Callable[[str, list], str], header_off: bool = False) -> list:
@@ -1008,8 +1021,9 @@ def disk_extra(withhealth: list, front: Optional[Front], logs: list, where: Call
 
 def actions_off_header(n: int, mount: str = "") -> str:
     """No restart action is drafted but a log folder has one: the `actions:` line itself is off, with its n lines."""
+    m = mount.replace("{folder}", "<folder>")
     return off("actions:   # <- to trim the rotated logs of a log folder (no service here may be restarted by a draft, so "
-               f"this block holds only that), {mount}delete the first character (the #, nothing else) of this line and of "
+               f"this block holds only that), {m}delete the first character (the #, nothing else) of this line and of "
                f"the next {n} line(s)")
 
 
@@ -1018,7 +1032,8 @@ def compress_lines(logs: list, restartable: bool, mount: str = "") -> list:
     its own switch-on; when the block's header is off, that header says it for all of them."""
     return [off(f"  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], folder: {q(path)}, "
                 f"ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # <- log folder {path}; it stays in watch until you "
-                "allow it" + (f"; to trim its rotated logs, {mount}delete the first character of this line (the #)"
+                "allow it" + (f"; to trim its rotated logs, {mount.replace('{folder}', path)}"
+                              "delete the first character of this line (the #)"
                               if restartable else ""))
             for path, fids, aid in logs]
 
@@ -1391,7 +1406,7 @@ def render(found: Found, install: str = "docker") -> str:
     withhealth = [s for s in found.services.values() if s.health_url]
     logs = log_folders(found)
     where = log_where(install)
-    mount = MOUNT_FIRST if install == "docker" else ""
+    mount = MOUNT_FIRST if install == "docker" else HOST_WRITE_FIRST
     if withhealth or found.front is not None:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
@@ -1582,9 +1597,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         n += 1
         names = ", ".join(fids)
         if install == "host":
-            L.append(f"  {n}. log folder {path} (service {names}): the ops API on the host reads it directly, no mount "
-                     "is needed; to read its disk use or trim its rotated logs, delete the first character (the #) of its commented "
-                     "lines in the file (the ones under impact: and under actions:)")
+            L.append(f"  {n}. " + host_log_summary(path, f"service {names}"))
         else:
             line = f"- {{type: bind, source: {path}, target: {path}, read_only: true, bind: {{create_host_path: false}}}}"
             L.append(f"  {n}. log folder {path} (service {names}): to read its disk use or trim its rotated logs, first "

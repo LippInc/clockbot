@@ -118,3 +118,32 @@ def test_the_host_install_comment_does_not_say_the_folder_must_be_mounted(tmp_pa
     code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
                                     Fetch({"http://127.0.0.1:8080/": 200}), args=["--force"])
     assert "mounted into the ops API" in next(ln for ln in text.splitlines() if ln.startswith('#  - {reading: "disk.'))
+
+
+def test_host_log_folder_wording_names_the_dropin_for_compress_and_nothing_for_disk_use(tmp_path):
+    from tests.setup import test_init_host_fix1 as HF
+    # 1) Docker --install host
+    code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
+                                    Fetch({"http://127.0.0.1:8080/": 200}), args=["--install", "host"])
+    assert code == 0
+    out = "\n".join(said)
+    assert "no mount is needed" not in text and "no mount is needed" not in out
+    disk_ln = next(ln for ln in text.splitlines() if ln.startswith('#  - {reading: "disk.'))
+    assert "reading disk use on the host needs nothing" in disk_ln
+    comp_ln = next(ln for ln in text.splitlines() if "compress_logs" in ln)
+    for chunk in ("sudo systemctl edit clockbot-opsapi", "[Service]", "ReadWritePaths=/srv/demo/logs",
+                  "sudo systemctl restart clockbot-opsapi"):
+        assert chunk in comp_ln and chunk in out
+    assert "reading disk use on the host needs nothing" in out
+
+    # 2) systemd host draft (restartable + db-only non-restartable)
+    for scenario, path in (("live-shaped", "/var/log/blog-web"), ("db-only-no-impact-no-actions", "/var/log/mariadb")):
+        kw, answers, euid = HF.SCENARIOS[scenario]
+        h = HF.FakeHost(**kw)
+        d = HF.H.discover_host(h, HF.TD.Fetch(h.answers if answers is None else answers), h.read_file, euid=euid)
+        htext = HF.H.render(d)
+        hsaid = "\n".join(HF.H.summary(d, "clockbot.yaml", "Wrote clockbot.yaml."))
+        assert "no mount is needed" not in htext and "no mount is needed" not in hsaid
+        assert "reading disk use on the host needs nothing" in htext and "reading disk use on the host needs nothing" in hsaid
+        assert f"ReadWritePaths={path}" in hsaid
+        assert "sudo systemctl edit clockbot-opsapi" in htext and "sudo systemctl restart clockbot-opsapi" in htext
