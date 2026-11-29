@@ -9,7 +9,7 @@ from clockbot.drivers import logshape
 from clockbot.drivers.base import DriverError
 from clockbot.drivers.systemd import SystemdDriver
 
-from .fakes import JOURNAL_DENIED_REPLY, FakeClock, FakeRun, Svc
+from .fakes import JOURNAL_DENIED_REPLY, FakeClock, FakeRun, Svc, has
 
 UNIT = "cb-sample-web.service"
 SVC = Svc(kind="systemd", unit=UNIT)
@@ -101,9 +101,10 @@ async def test_a_multi_line_message_is_one_line_each_with_the_time():
                                     "2023-11-14T22:13:20.000000Z ValueError"]
 
 
-async def test_a_unit_with_no_entries_is_an_empty_list_when_the_journal_was_readable():
-    d, _ = driver()
-    assert await d.logs(SVC, 5) == []
+async def test_a_loaded_unit_with_no_entries_is_an_empty_list_when_the_journal_was_readable():
+    run = FakeRun((is_journal, (0, "", "")), (has("show", UNIT, "--property=LoadState"), (0, "LoadState=loaded\n", "")))
+    assert await SystemdDriver(run=run, clock=FakeClock()).logs(SVC, 5) == []
+    assert len(run.ran("show")) == 1
 
 
 async def test_a_message_that_says_insufficient_permissions_is_just_a_message():
@@ -198,3 +199,40 @@ async def test_logs_never_answers_an_empty_list_for_a_journal_whose_entries_had_
     d, _ = driver(entry(1_700_000_000_000_000, None))
     with pytest.raises(DriverError, match="no entry of it had a text message"):
         await d.logs(SVC, 5)
+
+
+# ---- fix run 1, LOW-2: an empty answer for a unit that does not exist is an error; a bare template has no logs -----------------
+@pytest.mark.parametrize("load", ["not-found", "masked", "error", "bad-setting"])
+async def test_an_empty_answer_for_a_unit_that_is_not_loaded_is_an_error_not_zero_lines(load):
+    run = FakeRun((is_journal, (0, "", "")), (has("show", UNIT, "--property=LoadState"), (0, f"LoadState={load}\n", "")))
+    with pytest.raises(DriverError, match=f"LoadState is '{load}'"):
+        await SystemdDriver(run=run, clock=FakeClock()).logs(SVC, 5)
+
+
+async def test_an_empty_answer_whose_load_check_fails_is_an_error_too():
+    run = FakeRun((is_journal, (0, "", "")), (has("show"), (1, "", "Failed to connect to bus")))
+    with pytest.raises(DriverError, match="failed"):
+        await SystemdDriver(run=run, clock=FakeClock()).logs(SVC, 5)
+
+
+async def test_the_load_check_is_one_show_and_only_when_the_answer_was_empty():
+    d, run = driver(entry(1_700_000_000_000_000, "x"))
+    await d.logs(SVC, 5)
+    assert run.ran("show") == []
+    run = FakeRun((is_journal, (0, "", "")), (has("show"), (0, "LoadState=loaded\n", "")))
+    await SystemdDriver(run=run, clock=FakeClock()).logs(SVC, 5)
+    assert run.calls[1][0] == ["/usr/bin/systemctl", "show", UNIT, "--property=LoadState"] and len(run.calls) == 2
+
+
+@pytest.mark.parametrize("unit", ["dlrev-tpl@.service", "@.service", "a@.service"])
+async def test_a_bare_template_unit_is_refused_for_logs_before_any_command(unit):
+    d, run = driver()
+    with pytest.raises(DriverError, match="template"):
+        await d.logs(Svc(kind="systemd", unit=unit), 5)
+    assert run.calls == []
+
+
+async def test_an_instance_of_a_template_is_read():
+    d, run = driver(entry(1_700_000_000_000_000, "x"))
+    assert await d.logs(Svc(kind="systemd", unit="dlrev-tpl@one.service"), 5)
+    assert run.calls[0][0][2] == "dlrev-tpl@one.service"
