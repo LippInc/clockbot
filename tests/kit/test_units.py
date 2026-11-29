@@ -531,3 +531,45 @@ def test_a_difference_says_how_to_regenerate_the_unit():
     detail = next(f.detail for f in verify_units.unit(PROM, mutate(golden(PROM), "MemoryMax=256M", "MemoryMax=1G")).findings
                   if f.rule == "differs_from_generated")
     assert "kit_install.py --write --force" in detail
+
+
+# ---- fix run 1, lead call: the loopback flag in the apt text is optional hardening, never a required step ----------
+
+def _loopback_flag_line(lines):
+    return next(i for i, line in enumerate(lines) if line.startswith("#   --web.listen-address="))
+
+
+@pytest.mark.parametrize("name", ["etc-default-prometheus", "etc-default-prometheus-node-exporter"])
+@pytest.mark.parametrize("systemd_collector", [False, True])
+def test_the_apt_loopback_flag_is_one_optional_hardening_line_not_a_required_step(name, systemd_collector):
+    text = units.apt_files(systemd_collector=systemd_collector)[name]
+    lines = text.splitlines()
+    at = _loopback_flag_line(lines)
+    lead = " ".join(lines[max(0, at - 2):at]).lower()
+    assert "optional hardening, only if you want it" in lead, "the flag must be introduced as optional, right above it"
+    after = " ".join(lines[at + 1:]).lower()
+    assert "cuts off remote readers" in after and "another host" in after and "leave it out" in after
+    assert "if you add it" in after, "the restart is conditional on the flag being added"
+    # nothing before the optional line may tell the owner to add the loopback flag
+    assert "loopback" not in " ".join(lines[:max(0, at - 2)]).lower().replace("with loopback", "")
+    assert text.count("--web.listen-address=") == 1
+
+
+def test_the_apt_text_says_the_kit_needs_no_change_to_the_distro_listen_address():
+    for name, kit_asks in (("etc-default-prometheus", "127.0.0.1:9090"), ("etc-default-prometheus-node-exporter", "127.0.0.1:9100")):
+        text = units.apt_files()[name]
+        assert "the kit needs no change to it" in text and kit_asks in text.split("the kit needs no change to it")[1][:200]
+
+
+def test_the_kits_own_scrape_of_localhost_works_whatever_address_the_distro_listens_on():
+    # the code agrees with the text: the scrape job and the printed clockbot.yaml url both name 127.0.0.1, which the
+    # distro default (all interfaces) and loopback both answer; no flag is needed for them
+    jobs = yaml.safe_load(units.apt_files()["scrape-jobs.yml"])
+    assert [t for job in jobs for c in job["static_configs"] for t in c["targets"]] == ["127.0.0.1:9100"]
+    assert units.PROMETHEUS_LISTEN == "127.0.0.1:9090" and units.NODE_EXPORTER_LISTEN == "127.0.0.1:9100"
+
+
+def test_a_required_flag_stays_required_the_systemd_collector_is_asked_for():
+    text = units.apt_files(systemd_collector=True)["etc-default-prometheus-node-exporter"]
+    assert "You asked for the systemd collector, so ADD this flag" in text
+    assert text.index("--collector.systemd") < text.index("Optional hardening")

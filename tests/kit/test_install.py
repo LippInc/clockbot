@@ -817,3 +817,12 @@ def test_port_9400_is_not_checked_without_the_ebpf_tier(world, tmp_path, capsys)
     seen = []
     run([], world.env(fetch=forbid_network, port_in_use=lambda port: seen.append(port) or False), tmp_path / "root", capsys)
     assert sorted(seen) == [9090, 9100]
+
+
+# ---- fix run 1, lead call: the apt dry run does not present the /etc/default changes as required ---------------------
+
+def test_apt_dry_run_calls_the_etc_default_texts_optional_and_restart_does_not_depend_on_them(world, tmp_path, capsys):
+    _, out, _ = run(["--apt"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert "2. Copy the scrape job into your own file" in out
+    assert "the /etc/default texts are optional" in out
+    assert "so the added jobs, and any flag you chose to add, take effect" in out

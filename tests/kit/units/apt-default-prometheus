@@ -1,7 +1,10 @@
-# For /etc/default/prometheus. Clockbot never writes that file. ADD this flag inside the quotes of the ARGS line there,
-# and keep every flag you already have:
-#   --web.listen-address=127.0.0.1:9090
-# It makes Prometheus listen on loopback only, so a reader on another host (Grafana, say) can no longer reach it.
-# The kit needs at least 2 days of history, and Prometheus keeps 15 days by default. Keep your own retention flags and
+# For /etc/default/prometheus. Clockbot never writes that file, and the kit needs no change to it: it reads Prometheus at
+# 127.0.0.1:9090, which works with the distro's default listen address (all interfaces) and with loopback.
+# History: the kit needs at least 2 days of history, and Prometheus keeps 15 days by default. Keep your own retention flags and
 # never set a shorter one: a shorter value deletes older data at the next retention run.
-# Then: promtool check config /etc/prometheus/prometheus.yml && sudo systemctl restart prometheus
+# Optional hardening, only if you want it. ADD this flag inside the quotes of the ARGS line there, and keep every flag you
+# already have:
+#   --web.listen-address=127.0.0.1:9090
+# What it does: Prometheus then listens on loopback only. It cuts off remote readers: a Grafana, or anything on another host,
+# can no longer reach it. If anything on another host reads your Prometheus, leave it out.
+# If you add it: promtool check config /etc/prometheus/prometheus.yml && sudo systemctl restart prometheus
