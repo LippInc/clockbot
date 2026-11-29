@@ -92,16 +92,40 @@ def _shell_word(text: str) -> str:
     """`text` as one word of a shell line (a path with a space stays one word); unchanged when nothing needs quoting."""
     if (_SAFE_WORD if _POSIX else _SAFE_WORD_WINDOWS).fullmatch(text):
         return text
-    return shlex.quote(text) if _POSIX else '"' + text + '"'
+    if _POSIX:
+        return shlex.quote(text)
+    if _powershell_expands(text):
+        return "'" + text.replace("'", "''") + "'"
+    return '"' + text + '"'
+
+
+def _powershell_expands(text: str) -> bool:
+    """On Windows, inside double quotes PowerShell expands `$name` and reads a backtick as an escape; cmd.exe does neither."""
+    return not _POSIX and ("$" in text or "`" in text)
+
+
+QUOTE_NOTE = ("  (The path is in single quotes because PowerShell would read a $ or a backtick in it inside double quotes. "
+              "In cmd.exe, use double quotes instead.)")
+
+
+def _compose_file(path: Path) -> str:
+    """The install's compose.yml as the apply line names it: the README's own relative form from the repo's root."""
+    readme_folder = os.path.normcase(str((Path.cwd() / "deploy" / "docker").resolve()))
+    where = "deploy/docker" if os.path.normcase(str(path.resolve().parent)) == readme_folder else path.parent.as_posix()
+    return where + "/compose.yml"
 
 
 def apply_line(path: Path, project: str | None = None) -> str:
     """The command that applies the install's .env. From the repo's root it is the README's own line; elsewhere it names the
     compose file by its path; `-p <project>` is there when the install runs under its own project name."""
-    readme_folder = os.path.normcase(str((Path.cwd() / "deploy" / "docker").resolve()))
-    where = "deploy/docker" if os.path.normcase(str(path.resolve().parent)) == readme_folder else path.parent.as_posix()
-    line = f"docker compose -f {_shell_word(where + '/compose.yml')}"
+    line = f"docker compose -f {_shell_word(_compose_file(path))}"
     return line + (f" -p {project}" if project else "") + " up -d --build"
+
+
+def print_apply_line(path: Path, project: str | None = None) -> None:
+    print(f"  {apply_line(path, project)}")
+    if _powershell_expands(_compose_file(path)):
+        print(QUOTE_NOTE)
 
 
 def default_path(install: bool) -> Path:
@@ -230,16 +254,18 @@ def write_install_env(path: Path, project: str | None = None) -> int:
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
         print(f"Next: echo APP_NETWORK=<your app's network> >> {_shell_word(str(path))}      (docker network ls lists the networks)")
+        if _powershell_expands(str(path)):
+            print(QUOTE_NOTE)
     if values["ANTHROPIC_API_KEY"].strip("\"' "):          # the key is in the file: say what the file now sets, and how to apply it
         now = lines[at].partition("=")[2].strip() if at is not None else mode
         print(f"CLOCKBOT_MODE is {now} in {path}. A running agent keeps its old mode until you apply the file with:")
-        print(f"  {apply_line(path, project)}")
+        print_apply_line(path, project)
     else:
         print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
               "CLOCKBOT_MODE then follows it.")
         if mode_changed:                                      # the key left the file: a running agent still holds it and runs LIVE
             print(f"CLOCKBOT_MODE is now {mode} in {path}. A running agent keeps its old mode until you apply the file with:")
-            print(f"  {apply_line(path, project)}")
+            print_apply_line(path, project)
     return 0
 
 
