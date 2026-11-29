@@ -21,7 +21,7 @@ python tools/setup.py init --app myapp     # --app: the Compose project name; wr
 ```
 
 `init` only reads that project's containers, running or stopped (`docker ps -a` filtered by its Compose project
-label, then `docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
+label, then `docker inspect` of those); it starts nothing, stops nothing and changes no state, though its health search asks up to 7 paths per port and the app may log them. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
 pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
@@ -60,7 +60,7 @@ python tools/setup.py deploy/docker/.env      # random keys; existing values are
 It writes the install's five keys (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, `ANTHROPIC_API_KEY`,
 `CLOCKBOT_MODE`) and makes the `runs` and `intake` folders. To let the agent use the model, put your key on the
 `ANTHROPIC_API_KEY=` line and run the same command again: `CLOCKBOT_MODE` follows it (`LIVE` with a key, `RULES`
-without). A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
+without); the script then prints the line that applies it (step 4). On Linux and macOS the script writes `.env` with mode 0600 (readable by you only, because it holds your keys) and tightens an older file the next time it runs. Where the file system refuses that mode, the script prints one line naming the file and goes on (it does the same for a folder it cannot set); where a file system ignores chmod without an error (a Windows drive mounted in WSL, some network shares), the script sees that the file is still readable by others and prints one line with its mode and what to do: move the install off that drive, or accept that other users can read it. `ls -l` shows the mode. Run the script as the user who runs `docker compose`: Compose reads that file on your side, so a file written by another user (`sudo`) at mode 0600 is one you cannot read. A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
 the only service that gets the key; without it Clockbot runs on rules, at no cost. Anything else your setup file names (a page's `url_env`, an alert
 source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`, a `RENDER_API_KEY`) goes in `deploy/docker/ops.env`, one
 `NAME=value` per line: it reaches the ops API only. With the key in place and the mode LIVE the command says
@@ -85,7 +85,7 @@ docker compose -f deploy/docker/compose.yml ps     # opsapi, agent, dashboard he
 
 The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes the port; it never binds beyond
 localhost). `docker compose -f deploy/docker/compose.yml run --rm oncall --help` is the command line. Runs and traces
-land in `deploy/docker/runs`.
+land in `deploy/docker/runs`. A change to `deploy/docker/.env` takes effect at the next `docker compose -f deploy/docker/compose.yml up -d --build`, not before (the second run of step 2 prints that line once your key is in the file). A second install on the same host sets its own `CLOCKBOT_IMAGE_TAG` in its `.env` (and runs under its own `-p <name>`), so its `--build` does not re-tag the first install's image; it also sets its own `CLOCKBOT_DASHBOARD_PORT` there (say `8081`), because the first install already holds port 8080. Give the script the same name (`python tools/setup.py deploy/docker/.env -p <name>`) and the apply line it prints carries `-p <name>`; `allow` (step 5) takes the same `-p <name>` for the recreate line it prints.
 
 A container's memory reading (`<service>.memory_ratio`) is its usage over its memory limit. A container with no memory
 limit is read over the host's total memory (what Docker puts in the stats `limit` then), and the restart check says "of the

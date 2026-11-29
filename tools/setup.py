@@ -8,7 +8,11 @@ ANTHROPIC_API_KEY is optional: without it Clockbot runs in RULES mode at no cost
 """
 from __future__ import annotations
 
+import os
+import re
 import secrets
+import shlex
+import stat
 import sys
 from pathlib import Path
 
@@ -31,6 +35,97 @@ INSTALL_DIRS = {"runs": 0o777,    # the agent (uid 10001) writes its traces here
 INSTALL_ENV = Path("deploy") / "docker" / ".env"
 MODE_MARKER = ("# CLOCKBOT_MODE follows ANTHROPIC_API_KEY: tools/setup.py keeps it in step every time it runs. "
                "Delete this line to set CLOCKBOT_MODE yourself.")
+
+
+_POSIX = os.name == "posix"      # the file mode means something here; on Windows nothing new is done
+_chmod = os.chmod                # a seam: tests record the call, so the mode-setting runs on Windows too
+
+
+def _mode_of(path: Path) -> int:
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+def make_private(path: Path, posix: bool | None = None, chmod=None, mode_of=None) -> None:
+    """The install's .env holds the agent key, the approval token and the Anthropic key: owner read/write only (0600).
+    Says one line, and goes on, when the mode could not be set or did not stay (a file system that ignores chmod)."""
+    if _POSIX if posix is None else posix:
+        try:
+            (chmod or _chmod)(path, 0o600)
+        except OSError as e:     # e.g. a file owned by another user, or a mount that refuses chmod: say so, finish the run
+            print(f"setup.py: could not set mode 0600 on {path} ({e.strerror or e}); the file keeps the mode it has. "
+                  "Check it with ls -l: it holds your keys.", file=sys.stderr)
+            return
+        mode = (mode_of or _mode_of)(path)
+        if mode & 0o077:         # chmod said yes and the file is still readable by group or others (WSL's /mnt/c does this)
+            print(f"setup.py: {path} has mode {mode:04o} after chmod 0600, so other users can read it and it holds your keys. "
+                  "This file system does not keep the mode: move the install off that drive, or accept that other users "
+                  "can read it.", file=sys.stderr)
+
+
+def set_dir_mode(path: Path, bits: int, posix: bool | None = None, chmod=None) -> None:
+    """Give a folder the mode the containers need. A mode the file system refuses is one line, and the run goes on."""
+    try:
+        if _POSIX if posix is None else posix:
+            (chmod or _chmod)(path, bits)
+        else:
+            path.chmod(bits)
+    except OSError as e:
+        print(f"setup.py: could not set mode {bits:04o} on {path} ({e.strerror or e}); the folder keeps the mode it has. "
+              "If the containers cannot write there, make it writable for uid 10001 yourself.", file=sys.stderr)
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write `text` to `path`; a new file is created 0600 (never briefly world-readable) where the mode means something."""
+    if _POSIX:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    else:
+        path.write_text(text, encoding="utf-8", newline="\n")
+
+
+PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")        # what Compose accepts as a project name
+_SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+_SAFE_WORD_WINDOWS = re.compile(r"[A-Za-z0-9_@%+=:,./\\-]+")     # a backslash is a path separator there, an escape on POSIX
+
+
+def _shell_word(text: str) -> str:
+    """`text` as one word of a shell line (a path with a space stays one word); unchanged when nothing needs quoting."""
+    if (_SAFE_WORD if _POSIX else _SAFE_WORD_WINDOWS).fullmatch(text):
+        return text
+    if _POSIX:
+        return shlex.quote(text)
+    if _powershell_expands(text):
+        return "'" + text.replace("'", "''") + "'"
+    return '"' + text + '"'
+
+
+def _powershell_expands(text: str) -> bool:
+    """On Windows, inside double quotes PowerShell expands `$name` and reads a backtick as an escape; cmd.exe does neither."""
+    return not _POSIX and ("$" in text or "`" in text)
+
+
+QUOTE_NOTE = ("  (The path is in single quotes because PowerShell would read a $ or a backtick in it inside double quotes. "
+              "In cmd.exe, use double quotes instead.)")
+
+
+def _compose_file(path: Path) -> str:
+    """The install's compose.yml as the apply line names it: the README's own relative form from the repo's root."""
+    readme_folder = os.path.normcase(str((Path.cwd() / "deploy" / "docker").resolve()))
+    where = "deploy/docker" if os.path.normcase(str(path.resolve().parent)) == readme_folder else path.parent.as_posix()
+    return where + "/compose.yml"
+
+
+def apply_line(path: Path, project: str | None = None) -> str:
+    """The command that applies the install's .env. From the repo's root it is the README's own line; elsewhere it names the
+    compose file by its path; `-p <project>` is there when the install runs under its own project name."""
+    line = f"docker compose -f {_shell_word(_compose_file(path))}"
+    return line + (f" -p {project}" if project else "") + " up -d --build"
+
+
+def print_apply_line(path: Path, project: str | None = None) -> None:
+    print(f"  {apply_line(path, project)}")
+    if _powershell_expands(_compose_file(path)):
+        print(QUOTE_NOTE)
 
 
 def default_path(install: bool) -> Path:
@@ -61,10 +156,12 @@ USAGE = """usage: python tools/setup.py                      write the stack's k
        python tools/setup.py <path>.env            the same, into that .env file
        python tools/setup.py <path>.env --install  only the Docker install's keys and folders (no path: deploy/docker/.env);
                                                    also chosen when <path>.env sits beside the install's compose.yml
+       python tools/setup.py <path>.env -p <name>  the same, and the line it prints for applying the file carries
+                                                   `-p <name>` (--project <name>; for an install run under its own name)
        python tools/setup.py init [--app <project>] [--out <path>] [--force]
                                                    read the Docker Compose app running here, draft clockbot.yaml
        python tools/setup.py check [file]          prove a setup file loads, list its alert rules and action modes
-       python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes]
+       python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes] [-p <name>]
                                                    change one action's mode in the setup file, after you say yes
        python tools/setup.py kit [folder] [--write] [--ebpf --open-ports 80,443] [--disk PATH]
                                                    no monitoring yet? write the monitoring kit (a dry run without --write)
@@ -99,6 +196,16 @@ def main(argv: list[str]) -> int:
         return check.main(argv[2:])
     install = "--install" in argv[1:]
     argv = [a for a in argv if a != "--install"]
+    project = None
+    flags = [i for i, a in enumerate(argv) if i > 0 and a in ("-p", "--project")]
+    if flags:
+        value = argv[flags[0] + 1] if flags[0] + 1 < len(argv) else ""
+        if len(flags) > 1 or not PROJECT_NAME.fullmatch(value):
+            print("setup.py: -p/--project needs one Compose project name (lowercase letters, digits, - and _, starting with a "
+                  "letter or digit); nothing was written" + chr(10) + USAGE, file=sys.stderr)
+            return 2
+        project = value
+        argv = argv[:flags[0]] + argv[flags[0] + 2:]
     if len(argv) > 2 or (len(argv) == 2 and not _is_env_path(argv[1])):
         bad = argv[2] if len(argv) > 2 and _is_env_path(argv[1]) else argv[1]  # the extra one, not the good .env path
         shown = bad if len(bad) <= 60 and bad.isprintable() else "(that argument)"
@@ -108,15 +215,21 @@ def main(argv: list[str]) -> int:
     path = Path(argv[1]) if len(argv) > 1 else default_path(install)
     if install and len(argv) == 1:
         path.parent.mkdir(parents=True, exist_ok=True)       # the default path names the install's own folder
-    return write_env(path, install or is_install_folder(path.resolve().parent))
+    install = install or is_install_folder(path.resolve().parent)
+    if project and not install:
+        print("setup.py: -p/--project is for the Docker install's .env only (it names the install's Compose project); "
+              "nothing was written", file=sys.stderr)
+        return 2
+    return write_env(path, install, project)
 
 
-def write_install_env(path: Path) -> int:
+def write_install_env(path: Path, project: str | None = None) -> int:
     """The Docker install's .env: its three generated keys, an empty ANTHROPIC_API_KEY, a CLOCKBOT_MODE that follows the
     key, and the two folders its compose file mounts. An owner's own CLOCKBOT_MODE line is never rewritten."""
     values = read_env(path)
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
     added = []
+    mode_changed = False
     for key in INSTALL_GENERATED:
         if key not in values:
             lines.append(f"{key}={secrets.token_urlsafe(24)}")
@@ -136,31 +249,38 @@ def write_install_env(path: Path) -> int:
         if was != mode:
             lines[at] = f"CLOCKBOT_MODE={mode}"
             added.append(f"CLOCKBOT_MODE {was} -> {mode} (follows ANTHROPIC_API_KEY)")
+            mode_changed = True
     if added or not path.exists():
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        write_private(path, "\n".join(lines) + "\n")
+    make_private(path)                                   # also an existing 0644 file from an earlier run
     print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
     for name, bits in INSTALL_DIRS.items():
         d = path.parent / name
         d.mkdir(parents=True, exist_ok=True)
-        d.chmod(bits)
+        set_dir_mode(d, bits)
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
-        print(f"Next: echo APP_NETWORK=<your app's network> >> {path}      (docker network ls lists the networks)")
-    if values["ANTHROPIC_API_KEY"].strip("\"' "):
+        print(f"Next: echo APP_NETWORK=<your app's network> >> {_shell_word(str(path))}      (docker network ls lists the networks)")
+        if _powershell_expands(str(path)):
+            print(QUOTE_NOTE)
+    if values["ANTHROPIC_API_KEY"].strip("\"' "):          # the key is in the file: say what the file now sets, and how to apply it
         # the key is never printed: only that it is there, and the mode the file now says
-        mode_line = next((ln for ln in lines if not ln.lstrip().startswith("#")
-                          and ln.partition("=")[0].strip() == "CLOCKBOT_MODE" and "=" in ln), f"CLOCKBOT_MODE={mode}")
-        now = mode_line.partition("=")[2].strip().strip("\"'")
-        print(f"ANTHROPIC_API_KEY is set and CLOCKBOT_MODE is {now}.")
+        now = lines[at].partition("=")[2].strip().strip("\"'") if at is not None else mode
+        print(f"ANTHROPIC_API_KEY is set and CLOCKBOT_MODE is {now} in {path}. "
+              "A running agent keeps its old mode until you apply the file with:")
+        print_apply_line(path, project)
     else:
         print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
               "CLOCKBOT_MODE then follows it.")
+        if mode_changed:                                      # the key left the file: a running agent still holds it and runs LIVE
+            print(f"CLOCKBOT_MODE is now {mode} in {path}. A running agent keeps its old mode until you apply the file with:")
+            print_apply_line(path, project)
     return 0
 
 
-def write_env(path: Path, install: bool) -> int:
+def write_env(path: Path, install: bool, project: str | None = None) -> int:
     if install:
-        return write_install_env(path)
+        return write_install_env(path, project)
     values = read_env(path)
     added = []
     lines = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
@@ -176,7 +296,8 @@ def write_env(path: Path, install: bool) -> int:
         mode = "LIVE" if values.get("ANTHROPIC_API_KEY") else "RULES"
         lines.append(f"CLOCKBOT_MODE={mode}")
         added.append(f"CLOCKBOT_MODE={mode}")
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    write_private(path, "\n".join(lines) + "\n")          # the same keys and the Anthropic key: owner only, like the install's file
+    make_private(path)                                   # also a file `cp .env.example .env` left at the umask's mode
     print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
     # The containers run as uid 10001 and write into these bind-mounted folders. On a Linux host Docker would
     # create a missing one owned by root, and the agent could not write its audit log, so make them here,
@@ -184,7 +305,7 @@ def write_env(path: Path, install: bool) -> int:
     for name in BIND_DIRS:
         d = path.parent / name
         d.mkdir(parents=True, exist_ok=True)
-        d.chmod(0o777)
+        set_dir_mode(d, 0o777)
     print(f"{', '.join(BIND_DIRS)}: ready for the containers to write")
     return 0
 
