@@ -188,3 +188,13 @@ def test_low8_known_bad_an_id_the_view_holds_keeps_the_views_words():
     sw = next(a for a in VIEW.actions if VIEW.actions[a].get("verb") == "restart")
     svc = VIEW.actions[sw]["targets"][0]
     assert rep.op_words(sw, {"service": svc}, VIEW) == VIEW.words(sw, {"service": svc})
+
+
+# ---- LOW-10: a bare 409 is not "someone else switched it back" --------------------------------------------------------
+def test_low10_a_409_with_no_unmet_check_is_not_an_undo_by_someone_else():
+    for checks in (None, [], [chk("holding_window", "met", "ok", "ops API")]):
+        data = {"op": "flag_degraded_off", "params": {}, "status": "refused", "http": 409}
+        if checks is not None:
+            data["checks"] = checks
+        r = rep.build("inc-x", _hold_then(("op_result", data)), view=VIEW)
+        assert "running with flag_degraded_on on" in r.state_now, (checks, r.state_now)

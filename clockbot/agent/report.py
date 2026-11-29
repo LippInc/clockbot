@@ -316,7 +316,7 @@ ALREADY_NAMES = ("already_in_place",)  # the loader's check that says "the switc
 
 def _only_already(checks) -> bool:
     unmet = [c for c in checks or [] if isinstance(c, dict) and c.get("state") != "met"]
-    return all(c.get("name") in ALREADY_NAMES for c in unmet)
+    return bool(unmet) and all(c.get("name") in ALREADY_NAMES for c in unmet)
 
 
 def _undone_by_others(events: list[dict]) -> set[str]:

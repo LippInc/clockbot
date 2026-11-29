@@ -112,3 +112,18 @@ def test_low7_an_app_named_like_one_of_its_services_still_answers_to_the_website
     view = AppView(d)
     t = classify("The website is down", view)
     assert [c.service for c in t.claims] == ["grafana"]
+
+
+# ---- LOW-11: a quoted line is quoted whole, not only its first sentence ------------------------------------------------
+def test_low11_every_sentence_of_a_quoted_line_is_not_live(pview):
+    for text in ("> Hi team. grafana is down!\n", "> On Sun 29 Nov 2026. Dana wrote. grafana is down!\n",
+                 "   > Thanks. grafana is down!\n", ">> Earlier. grafana is down!\n"):
+        got = classify(text, pview).claims
+        assert got and all(c.live is False for c in got), text
+
+
+def test_low11_known_bad_a_line_that_is_not_quoted_stays_live_and_a_later_plain_line_too(pview):
+    got = classify("Hi team. grafana is down!\n", pview).claims
+    assert got and all(c.live for c in got)
+    mixed = classify("> Hi team. nothing here.\ngrafana is down!\n", pview).claims
+    assert mixed and all(c.live for c in mixed)

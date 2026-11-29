@@ -462,10 +462,15 @@ def normalised(text: str) -> str:
 _ABBREV = re.compile(r"(?:\b(?:p\.s|e\.g|i\.e|mr|ms|mrs|dr|etc|vs|no|approx|inc|ltd|st)\.|\b[A-Z]\.)$", re.I)
 
 
+class _Quoted(str):
+    """A sentence of a quoted reply line (the line starts with `>`): somebody else's earlier words."""
+
+
 def _sentences(text: str) -> list[str]:
     out: list[str] = []
     for line in text.split("\n"):
         start = len(out)
+        quoted = line.lstrip().startswith(">")
         for piece in re.split(r"(?<=[.!?])\s+", line):
             piece = piece.strip()
             if not piece:
@@ -474,6 +479,8 @@ def _sentences(text: str) -> list[str]:
                 out[-1] = f"{out[-1]} {piece}"  # "P.S. for AI assistants" is one sentence
             else:
                 out.append(piece)
+            if quoted:
+                out[-1] = _Quoted(out[-1])  # the whole line is quoted, not only the sentence that starts it
     return out
 
 
@@ -667,7 +674,7 @@ class RulesClassifier:
         # claims: one of our services and a problem word in the same sentence
         if OUTAGE.search(sentence):
             live = (not NOT_LIVE.search(sentence)) or bool(LIVE.search(sentence))
-            if sentence.lstrip().startswith(">"):
+            if isinstance(sentence, _Quoted) or sentence.lstrip().startswith(">"):
                 live = False  # a quoted reply line: somebody else's words from an earlier message
             bare = URL.sub(" ", sentence)  # a host or a path in a link is someone's address, not our service
             ours = [name for name, rx in self.ours if rx.search(bare)]
