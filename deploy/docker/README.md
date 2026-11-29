@@ -115,7 +115,9 @@ The webhook body is JSON: `version`, `incident_id`, `kind` (`fyi`, `decision` or
 `source`, `at`. It is signed the way Clockbot's own `generic` alert source checks a sender: `X-Clockbot-Timestamp: <unix
 seconds>` and `X-Clockbot-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`. A URL may be `https`
 anywhere; plain `http` only to a private address or name (loopback, 10/8, 172.16/12, 192.168/16, 100.64/10, a one-word
-container name, or a name under `.internal`, `.home.arpa` or `.local`).
+container name, or a name under `.internal`, `.home.arpa` or `.local`). The page leaves through the ops egress proxy,
+which is not on your app's network, so a sink that runs as one of your app's containers is not reached by its
+container name.
 
 Apply, then send one test page through the running ops API (the real path: the budget, the dashboard, the sink, the
 egress proxy); it prints `sent: ...`, `local only: ...` or `failed: <reason>`:
