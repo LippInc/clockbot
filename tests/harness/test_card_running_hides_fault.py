@@ -86,3 +86,26 @@ def test_a_not_graded_card_of_the_run_still_in_flight_does_not_name_the_fault(tm
     rig.at(T0 + 100).svc.step()
     (done,) = rig.cards_now()
     assert done["template"] == FAULT, done
+
+
+def test_the_verdict_route_of_a_not_graded_run_still_in_flight_does_not_name_the_fault(tmp_path, monkeypatch):
+    """F1 (fix 2 review): GET /verdict/{run_id} returned the stored VOID record, `template` included, while the run was
+    still the active one. Same rig as the card test above; the route's body must be nameless until the run ends."""
+    from fastapi.testclient import TestClient
+
+    from harness import card_service as cs
+
+    rig = Rig(tmp_path, monkeypatch, problems=["2 alerts are pending or firing"])
+    rig.at(T0 - 2).svc.step()
+    rig.svc.probe_step()
+    rig.chaos.press(template=FAULT, at=T0)
+    rig.at(T0 + 1).svc.step()
+    client = TestClient(cs.create_app(rig.svc))
+    r = client.get(f"/verdict/{RID}")
+    assert r.status_code == 200, r.text
+    assert r.json()["verdict"].get("graded") is False, "the probe needs a not-graded record to mean anything"
+    assert not leaks(r.json()), r.text
+    rig.chaos.active = None  # the run is over: the verdict names what it graded, as before
+    rig.at(T0 + 100).svc.step()
+    done = client.get(f"/verdict/{RID}")
+    assert done.status_code == 200 and FAULT in json.dumps(done.json()), done.text

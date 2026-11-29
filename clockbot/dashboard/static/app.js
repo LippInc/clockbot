@@ -1860,7 +1860,7 @@
         (c.source === "make eval" || c.source === "make shift") ? h("span", { class: "tag", title: `${c.source} graded this run too: its own record is shown`, text: `${c.source}'s verdict` }) : null));
       kids.push(cardLine(c));
       const acts = [];
-      if (c.state !== "running") acts.push(h("button", { type: "button", class: "btn small", onclick: () => openVerdict(c), text: "Verdict and trace" }));
+      if (c.state !== "running" && !hiddenName(c)) acts.push(h("button", { type: "button", class: "btn small", onclick: () => openVerdict(c), text: "Verdict and trace" }));
       if (typeof c.incident_id === "string" && /^inc-[a-z0-9-]{1,60}$/.test(c.incident_id)) {
         acts.push(h("button", { type: "button", class: "linkish mono", onclick: () => openIncident(c.incident_id), title: "Clockbot's own trace of this incident, in the shift log", text: c.incident_id }));
       }

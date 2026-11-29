@@ -508,6 +508,10 @@ def create_app(service: CardService, cors_origins: str = CORS_ORIGINS) -> FastAP
             r = service.runs.get(run_id)
             raise HTTPException(409 if r and r["phase"] == "checking" else 404,
                                 "the check is still running" if r else "no such run")
+        if v.get("graded") is False and run_id == service.chaos.get("active_run"):
+            # the full record of a not-graded run that is still going carries the fault's name too: nameless, like its
+            # card, until the run is no longer the active one (fix 2 review F1)
+            v = {**v, "template": None}
         return JSONResponse({"source": source, "verdict": v}, headers={"Cache-Control": "no-store"})
 
     return app

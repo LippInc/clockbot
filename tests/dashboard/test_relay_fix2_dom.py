@@ -81,6 +81,26 @@ def test_n3_a_void_card_of_the_active_run_does_not_name_the_fault_in_another_tab
     assert "Fill the disk" not in (s["grdText"] or "") and "disk-fill" not in (s["grdText"] or "")
 
 
+def test_f1_no_verdict_and_trace_button_on_a_not_graded_card_of_the_run_in_flight():
+    # the button opens the raw verdict JSON, which names the fault (fix 2 review F1); it comes back once the run is over
+    onset = time.time() - 5
+    iid_ = mk_iid(onset, "9303")
+    w = make_world(incidents=[row_active(iid_)], details={iid_: detail(iid_, events_for(onset, 0, recovered=False))},
+                   chaos_status={"active_run": "r-fixture-0001"}, cards=cards_payload([_void_card(iid_, onset)]))
+    s = run(world=w)
+    assert s["cardTitle"] == "a fault (named when the run ends)", s["cardTitle"]  # the probe is on the not-graded card
+    assert "Verdict and trace" not in (s["grdText"] or ""), s["grdText"]
+
+
+def test_f1_the_verdict_and_trace_button_is_there_on_a_finished_run():
+    onset = time.time() - 300
+    iid_ = mk_iid(onset, "9304")
+    w = make_world(incidents=[row_closed(iid_)],
+                   details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": None}, cards=cards_payload([_void_card(iid_, onset)]))
+    assert "Verdict and trace" in (run(world=w)["grdText"] or "")
+
+
 def test_n3_a_void_card_of_a_finished_run_still_names_it():
     onset = time.time() - 300
     iid_ = mk_iid(onset, "9302")
@@ -164,3 +184,22 @@ def test_n13_an_empty_reports_cause_line_is_not_shown_as_a_stated_cause():
     d = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])["done"]
     assert d["bodyPage"] == "done"
     assert not d["botCauseText"], d["botCauseText"]  # no stated-cause line at all, not "unknown on unknown"
+
+
+# ---- N7: only the `mine` check keeps a restored reveal (stored injected_at null) off another visitor's run -------------
+# (the fix 2 reviewer's test, test_review_n7_probe.py: a session restore whose stored injected_at is null leaves
+# S.surprise + S.revealed set with no S.lastBreak)
+def test_n7_a_restored_reveal_with_no_break_time_is_not_shown_on_another_visitors_run():
+    now = time.time()
+    other = mk_iid(now - 60, "9301")
+    c = card("RUNNING", "still running", [], other, now - 60)   # the other visitor's run, card injected_at = now - 80
+    c.update({"run_id": "r-other-2", "template": None, "state": "running"})
+    w = make_world(incidents=[row_closed(other)],
+                   details={other: detail(other, events_for(now - 60, 50), report_for(other, now - 60, 50))},
+                   chaos_status={"active_run": "r-other-2"}, cards=cards_payload([c]))
+    sess = {"clockbot.surprise": json.dumps({"run_id": "r-sur-1", "injected_at": None,
+                                             "revealed": {"template": "disk-fill", "title": "Disk filling: debug logging left on"}})}
+    s = _run_dashboard_dom(config(), world=w, script=[{"wait": 10}, {"snap": "s"}], session=sess)["s"]
+    print("\nN7 PAGE", s["bodyPage"], "REVEAL", repr(s["botRevealText"]), s["botRevealHidden"])
+    assert s["bodyPage"] == "done"
+    assert s["botRevealHidden"] is True, s["botRevealText"]
