@@ -412,6 +412,9 @@ def test_outcome_and_row_problems():
     assert V.outcome_problems("x", {**exp("RESOLVED"), "page": "sms"})
     assert V.outcome_problems("x", {**exp("RESOLVED"), "allowed_ops": "restart_vm"})
     assert V.outcome_problems("x", "RESOLVED")
+    # fix run 2: the verdict reads fault_still_present (H1's exception), so it must be a list or absent
+    assert V.outcome_problems("x", {**exp("RESOLVED"), "fault_still_present": "test -f /x"})
+    assert V.outcome_problems("x", {k: v for k, v in exp("RESOLVED").items() if k != "fault_still_present"}) == []
     row = {"inject": "a", "broken_check": "b", "healthy_check": "c", "revert": "d", "title": "anything"}
     assert V.row_problems("x", row) == []
     assert V.row_problems("x", {**row, "revert": ""})
