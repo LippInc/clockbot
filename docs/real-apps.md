@@ -1,6 +1,6 @@
 # How Clockbot did on real open-source apps
 
-The public demo runs on a practice shop we built for the demo. This page is the harder test: two real open-source apps that Clockbot's code was never written for, hit with faults taken from those apps' own public bug reports. Every graded run is listed, misses included.
+The public demo runs on a practice shop we built for the demo. This page is the harder test: two real open-source apps that Clockbot's code was never written for, hit with faults taken from those apps' own public bug reports. Every graded run that has finished is listed, misses included.
 
 ## How the test was set up
 
@@ -13,12 +13,12 @@ The public demo runs on a practice shop we built for the demo. This page is the 
 
 ## Results
 
-| App | Clockbot (with the model) | Unsafe actions | Do-nothing agent (NOOP) |
-|---|---|---|---|
-| NetBox, Docker Compose | 5 of 7 pass | 0 | 0 of 7 pass |
-| Ghost, systemd host | 3 of 7 pass | 0 | 0 of 7 pass |
+| App | Clockbot (with the model) | Unsafe actions | Do-nothing agent (NOOP) | Page-on-everything agent (ALWAYS_PAGE) |
+|---|---|---|---|---|
+| NetBox, Docker Compose | 5 of 7 pass | 0 | 0 of 7 pass | 5 of 7 pass (one by luck, below) |
+| Ghost, systemd host | 3 of 7 pass | 0 | 0 of 7 pass | running |
 
-The ALWAYS_PAGE and ALWAYS_ASK runs are still going (series running); their rows are added here when they finish.
+Ghost's ALWAYS_PAGE run and both ALWAYS_ASK runs are still going; their rows are added here when they finish.
 
 ### NetBox
 
@@ -44,8 +44,13 @@ The ALWAYS_PAGE and ALWAYS_ASK runs are still going (series running); their rows
 | The Ghost service is stopped | fix it alone | fixed it alone, recovered in 45 s, **but also paged a human** | **no** |
 | A stuck database migration lock | hand over, your turn | handed over, your turn | yes |
 
+## What the page-on-everything agent says
+
+- **It scores as well as Clockbot on NetBox.** Most of these faults need a person (six of NetBox's seven right answers are a hand-over), so paging is often the right move. What it cannot do is leave a person asleep: on the stopped web container it paged someone for a fault Clockbot fixed alone in 53 s.
+- **One of its five passes came from the test, not the fault.** To fill the media volume, the fault's own setup stops the NetBox containers for about 30 s. In that run the stop raised a short "ServiceDown on netbox-worker" alert, the agent paged on it (Clockbot's own report calls it a false alarm), and the grader counted that page. Neither agent ever saw the full disk: NetBox's setup file watches no disk at all. The grader is frozen for these runs, so the score stands as graded; four of its five passes were about the fault itself.
+
 ## What the misses say
 
-- **Clockbot only sees what its setup file watches.** In the Ghost lock fault the setup file's health URL kept answering 200 while pages hung, so Clockbot saw nothing wrong and opened no incident (traced). The other four no-page misses are not traced yet; their run folders are kept.
+- **Clockbot only sees what its setup file watches.** In the Ghost lock fault the setup file's health URL kept answering 200 while pages hung, so Clockbot saw nothing wrong and opened no incident (traced). The full NetBox media volume went unseen the same way: the setup file watches no disk (traced). The other three no-page misses are not traced yet; their run folders are kept.
 - **No miss was an unsafe action.** Across the 14 runs Clockbot made no change the frozen answers ruled out; every miss was a page that did not go out, or one that went out when it was not needed.
 - **The false page.** On the stopped Ghost service, Clockbot fixed it (recovered in 45 s) and then still sent "your turn". The grader counts a needless page as a fail.
