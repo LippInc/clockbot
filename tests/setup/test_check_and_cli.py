@@ -123,7 +123,7 @@ def test_check_names_a_service_with_no_health_url_as_not_covered_by_the_probe_ru
 
 def test_check_after_stateless_says_the_action_can_go_up_to_auto(tmp_path):
     path, text, said = draft(tmp_path)
-    path.write_text(text.replace("    # stateless: true   # <-", "    stateless: true   # <-", 1), encoding="utf-8")
+    path.write_text(text.replace("#    stateless: true   # <-", "    stateless: true   # <-", 1), encoding="utf-8")
     r = run_tool(tmp_path, "check", str(path))
     assert "restart_web: watch; web says stateless: true, so it can go up to auto" in r.stdout
 
@@ -195,8 +195,8 @@ def test_init_never_prints_a_network_name_the_setup_file_would_read_as_a_secret(
 
 
 # ---- finding 6: the stateless comment says what it changes -------------------------------------------------
-STATELESS = ("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
-             "stopping at ask; say it only if a restart loses nothing")
+STATELESS = ("#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
+             "stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)")
 
 
 def test_the_stateless_comment_says_what_it_changes_in_one_line(tmp_path):
@@ -204,7 +204,7 @@ def test_the_stateless_comment_says_what_it_changes_in_one_line(tmp_path):
     path, text, said = draft(tmp_path)
     assert text.count(STATELESS) == 1
     assert not [ln for ln in text.splitlines() if "stateless" in ln and not ln.lstrip().startswith("#")]
-    path.write_text(text.replace(STATELESS, STATELESS.replace("    # stateless", "    stateless", 1)), encoding="utf-8")
+    path.write_text(text.replace(STATELESS, STATELESS[1:]), encoding="utf-8")
     assert load(path).services["web"].stateless is True
 
 

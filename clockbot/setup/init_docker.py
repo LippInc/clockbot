@@ -847,9 +847,23 @@ def front_for_s(services: list) -> Optional[int]:
     return max(start_s_from_healthcheck(s.start_period_s) or START_S_DEFAULT for s in services)
 
 
+def off(real_line: str) -> str:
+    """A line init leaves for the owner to switch on: `#` in front of the line exactly as the file needs it, indent
+    included. The one way to switch it on, for every such line init writes (health, stateless, logs, an alert source,
+    the front-door block): delete the first character of the line, the `#`, and nothing else. The indent that is left
+    is the one the loader wants. A note line (`# ` and a word) is never one of these."""
+    return "#" + real_line
+
+
 def front_probe_line(url: str) -> str:
     return (f"front_door: {{probe: {q(url)}, follow: true, samples: 2, fail_min: 2, "
             f"label: {q(FRONT_LABEL)}}}")
+
+
+def front_block(for_s: Optional[int], impact_listed: bool) -> list:
+    """The lines of the commented front-door block, each one `off(...)`: what the note counts and the summary names."""
+    return [off(x) for x in ([] if impact_listed else ["impact:"]) + ["  - " + front_impact(for_s), "readings:",
+                                                                      "  " + front_probe_line("https://<your site>/")]]
 
 
 def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_listed: bool = True) -> list:
@@ -858,20 +872,19 @@ def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_l
 
     The commented block is made to be uncommented by hand. The note's last line names how many lines come directly
     below it; each of them is YAML with one `#` in front (no space after it) and is at the indent the file needs, so
-    deleting that one character from each leaves a file that loads. `impact_listed` says the file already has an
+    deleting that one character from each leaves a file that loads (see `off`). `impact_listed` says the file already has an
     `impact:` list (the impact line then goes under it); when it has none the block starts one with `#impact:`."""
     if front is not None:
         return ["readings:",
                 f"  # the front door, from --front-door. init asked it once from this machine: {front.result}",
                 "  " + front_probe_line(front.url)]
-    block = ([] if impact_listed else ["#impact:"]) + ["#  - " + front_impact(for_s), "#readings:",
-                                                       "#  " + front_probe_line("https://<your site>/")]
+    block = front_block(for_s, impact_listed)
     return ["# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
             "# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.",
             "# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it",
             "# says https://<your site>/ below" + ("" if impact_listed else " (the file has no `impact:` list yet, so the block starts one)")
-            + ". Then delete the `#` that is the first character (that one only) of each of the "
-            f"{len(block)} lines directly below this one.",
+            + f". Then delete the first character (the #, nothing else) of each of the {len(block)} lines directly "
+            "below this one.",
             *block]
 
 
@@ -1202,8 +1215,8 @@ def render(found: Found, install: str = "docker") -> str:
             port = preferred_store_port(s)
             port_text = str(port) if port else "<port>"
             if usable_host(s.name):
-                add(f"    # health: {q(f'tcp://{s.name}:{port_text}')}   # <- a database does not answer HTTP; write a "
-                    "tcp:// address if you want it probed, then remove the first #")
+                add(off(f"    health: {q(f'tcp://{s.name}:{port_text}')}   # <- a database does not answer HTTP; write a "
+                        "tcp:// address if you want it probed, then delete the first character of this line (the #)"))
             else:
                 add("    # No health URL: a database does not answer HTTP, and its name is not a usable host name on "
                     f"the network. To have it probed, write a line  health: \"tcp://<a usable host name>:{port_text}\"  here.")
@@ -1229,8 +1242,9 @@ def render(found: Found, install: str = "docker") -> str:
                 "Change this if it is wrong.")
             add("    stateful: true")
         elif s.name in restart_ids:
-            add("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
-                "stopping at ask; say it only if a restart loses nothing")
+            add(off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
+                    "stopping at ask; say it only if a restart loses nothing, then delete the first character of this "
+                    "line (the #)"))
         add('    logs: "docker"')
         sv = start_s_from_healthcheck(s.start_period_s)
         if sv is not None:
@@ -1269,18 +1283,19 @@ def render(found: Found, install: str = "docker") -> str:
     secs, _ = resolve_after(found)
     for s, sid, env in found.alert_tools:
         label = s.kind.replace("_", " ")
-        add(f"    # {label} found as service {s.name}. To receive its alerts: remove the first # on the next line, "
+        add(f"    # {label} found as service {s.name}. To receive its alerts: delete the first character (the #) of the next line, "
             "set the env var to a secret you choose, and follow the steps init printed for its settings.")
         if s.kind == "alertmanager":
             extra = f", resolve_after_s: {secs}" if (secs is not None and sid == "am") else ""
-            add(f"    # - {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
-                f"service_label: \"service\"{extra}}}   # <- service_label: the label your alert rules use "
-                "for the service name")
+            add(off(f"    - {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
+                    f"service_label: \"service\"{extra}}}   # <- service_label: the label your alert rules use "
+                    "for the service name"))
         elif s.kind == "grafana":
-            add(f"    # - {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
-                "# <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to service")
+            add(off(f"    - {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
+                    "# <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to "
+                    "service"))
         else:
-            add(f"    # - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}")
+            add(off(f"    - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}"))
     if found.restartable:
         add("actions:")
         for s in found.restartable:
@@ -1407,7 +1422,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
     for s, sid, env in found.alert_tools:
         n += 1
         L.append(f"  {n}. alerts.sources: {s.kind.replace('_', ' ')} (service {s.name}) is a commented entry; "
-                 f"remove the # and set {env} to switch it on")
+                 f"delete the first character (the #) of that line and set {env} to switch it on")
         if s.kind == "alertmanager" and sid == "am":
             secs, clamp = resolve_after(found)
             if secs is not None and clamp:
@@ -1422,7 +1437,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
             else:
                 L.append(f"     resolve_after_s is {secs} (its largest repeat_interval + {RESOLVE_PAD_S} s)")
     n += 1
-    L.append(f"  {n}. " + front_decision(found.front))
+    L.append(f"  {n}. " + front_decision(found.front, any(s.health_url for s in found.services.values())))
     n += 1
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
              "(the comment above it shows the two options)")
@@ -1444,10 +1459,11 @@ def front_summary(front: Optional[Front]) -> list:
             "with an impact line."]
 
 
-def front_decision(front: Optional[Front]) -> str:
+def front_decision(front: Optional[Front], impact_listed: bool = True) -> str:
     if front is None:
-        return ("readings.front_door: a commented block; write your site's public URL in it and remove the # (or run init "
-                "again with --front-door <url>) to watch the address customers use")
+        return (f"readings.front_door: a commented block of {len(front_block(None, impact_listed))} lines; write your site's "
+                "public URL in it and delete the first character (the #) of each of those lines (or run init again with "
+                "--front-door <url>) to watch the address customers use")
     if front.ok:
         return "readings.front_door: written from your --front-door; nothing to decide unless the URL is not the public one"
     return (f"readings.front_door.probe: init got no 2xx from {front.url} ({front.cause}); check the URL is the public "
@@ -1548,9 +1564,9 @@ def render_skeleton(front: Optional[Front] = None) -> str:
         f'  "{SKELETON_APP}":',
         f'    platform: {{kind: "systemd", unit: "{SKELETON_APP}.service"}}   # <- the systemd unit that runs it',
         '    # For something that only listens on a local port, use  platform: {kind: "process", port: 9000}  instead.',
-        '    # health: "http://127.0.0.1:8080/healthz"   # <- the address Clockbot asks (or tcp://127.0.0.1:<port>); remove the first # when you know it',
-        "    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing",
-        '    # logs: "systemd"   # <- where its logs are read from',
+        off('    health: "http://127.0.0.1:8080/healthz"   # <- the address Clockbot asks (or tcp://127.0.0.1:<port>); when you know it, delete the first character of this line (the #)'),
+        off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)"),
+        off('    logs: "systemd"   # <- where its logs are read from; to set it, delete the first character of this line (the #)'),
         "actions:",
         f'  # Restart `{SKELETON_APP}`: starts in watch. Rename it together with the service above.',
         f'  "restart_{SKELETON_APP}": {{verb: "restart", targets: ["{SKELETON_APP}"], mode: "watch", budget: "2/h"}}',
@@ -1577,7 +1593,7 @@ def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "", fro
           "  4. stateless: only you can say a service is safe to restart without losing data; until then its restart "
           "action stops at ask",
           "  5. impact, alerts and page: add them when you want them (see the host section of the README)",
-          "  6. " + front_decision(front), ""]
+          "  6. " + front_decision(front, False), ""]
     L += next_steps(None, out_path, "host")
     return L
 
