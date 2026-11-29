@@ -20,7 +20,7 @@ When the caller asks for `tls_days` (the `tls_name=` argument), the same handsha
 certificate answers it too — days (fractional, e.g. 13.4; negative once expired) until its `notAfter` —
 read from the response's network stream, never a second connection. No TLS (an `http://` or
 `tcp://` URL), a stream with no certificate, or an unparseable `notAfter` reads not_checked
-("no tls" or "no certificate"); a timeout or transport failure leaves it not_checked with the
+("no tls", "no certificate" or, when the client does not verify the peer, "certificate not verified"); a timeout or transport failure leaves it not_checked with the
 same why as `latency_s`. A completed handshake answers the days even on a bad status: the
 certificate is the handshake's, not the app's answer.
 
@@ -32,7 +32,6 @@ reading without them is one sample.
 from __future__ import annotations
 
 import asyncio
-import calendar
 import codecs
 import socket
 import ssl
@@ -61,7 +60,8 @@ _sleep = asyncio.sleep
 def _peercert(response) -> dict | None:
     """The peer certificate of the handshake the response came in on, shaped as
     `ssl.SSLSocket.getpeercert()` gives it, or None when this connection has none (a plain
-    `http://` stream has no ssl_object; a test transport has no network stream). Swapped in
+    `http://` stream has no ssl_object; a test transport has no network stream). An empty dict
+    is kept as it is: the peer sent a certificate that this client did not verify. Swapped in
     tests, because the venv has neither cryptography nor trustme to mint a real one."""
     try:
         stream = response.extensions.get("network_stream")
@@ -71,17 +71,21 @@ def _peercert(response) -> dict | None:
         ssl_object = get_extra("ssl_object")
         if ssl_object is None:
             return None
-        return ssl_object.getpeercert() or None
+        return ssl_object.getpeercert()
     except (ValueError, ssl.SSLError):
         return None
 
 
 def _tls_days(name: str, now: float, cert: dict | None) -> Value:
     """Days (fractional, e.g. 13.4; negative once expired) until the certificate's `notAfter`, or
-    not_checked ("no certificate") when the handshake gave none or an unparseable one."""
+    not_checked when the handshake gave none or an unparseable one ("no certificate"), or an
+    empty one because this client did not verify the peer ("certificate not verified"). The
+    text is read with `ssl.cert_time_to_seconds`, which does not follow the process locale."""
+    if cert is not None and not cert:
+        return not_checked(name, "probe", "certificate not verified", now)
     text = (cert or {}).get("notAfter")
     try:
-        epoch = calendar.timegm(time.strptime(text, "%b %d %H:%M:%S %Y %Z")) if text else None
+        epoch = ssl.cert_time_to_seconds(text) if text else None
     except ValueError:
         epoch = None
     if epoch is None:

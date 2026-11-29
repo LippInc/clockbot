@@ -124,6 +124,52 @@ async def test_the_openssl_not_after_shape_with_a_space_padded_day_parses(monkey
     assert tls.state == OK and tls.value == pytest.approx(expected_days, abs=0.01)
 
 
+async def test_a_locale_that_cannot_read_month_names_still_reads_the_days(monkeypatch):
+    # time.strptime("%b") follows the process locale (a German one cannot read "Jul"); the
+    # certificate text is always English, so the parse must not go through it.
+    real_strptime = time.strptime
+
+    def locale_strptime(text, fmt="%a %b %d %H:%M:%S %Y"):
+        if "%b" in fmt or "%B" in fmt:  # a month name is read in the process locale
+            raise ValueError("time data does not match format (a locale with other month names)")
+        return real_strptime(text, fmt)
+    monkeypatch.setattr(time, "strptime", locale_strptime)
+    monkeypatch.setattr(probe_mod, "_peercert", lambda response: cert_expiring_in(14.0))
+    _up, _latency, tls = await probe_tls(None, "https://web:8000/healthz", monkeypatch)
+    assert tls.state == OK and tls.value == pytest.approx(14.0, abs=0.01)
+
+
+async def test_an_unverified_peer_gives_an_empty_dict_and_reads_certificate_not_verified(monkeypatch):
+    # An injected client with verify=False: getpeercert() answers {} although a certificate was sent.
+    monkeypatch.setattr(probe_mod, "_peercert", lambda response: {})
+    _up, _latency, tls = await probe_tls({}, "https://web:8000/healthz", monkeypatch)
+    assert tls.state == NOT_CHECKED and tls.value is None and tls.why == "certificate not verified"
+
+
+def test_the_seam_keeps_an_empty_getpeercert_apart_from_no_ssl_object():
+    class Ssl:
+        def __init__(self, cert):
+            self.cert = cert
+
+        def getpeercert(self):
+            return self.cert
+
+    class Stream:
+        def __init__(self, ssl_object):
+            self.ssl_object = ssl_object
+
+        def get_extra_info(self, key):
+            return self.ssl_object if key == "ssl_object" else None
+
+    class Response:
+        def __init__(self, stream):
+            self.extensions = {"network_stream": stream}
+
+    assert probe_mod._peercert(Response(Stream(Ssl({})))) == {}
+    assert probe_mod._peercert(Response(Stream(None))) is None
+    assert probe_mod._peercert(Response(Stream(Ssl({"notAfter": "x"})))) == {"notAfter": "x"}
+
+
 async def test_an_expired_certificate_reads_negative_days(monkeypatch):
     monkeypatch.setattr(probe_mod, "_peercert", lambda response: cert_expiring_in(-3.0))
     _up, _latency, tls = await probe_tls(None, "https://web:8000/healthz", monkeypatch)
