@@ -350,7 +350,7 @@ done
 echo "     check: $(echo "$out" | cut -c1-240)"
 if [ "$ready" = 1 ]; then pass "with $UNIT wedged and the alert firing, the check says would_run true"; else fail "the check says would_run true" "$out"; fi
 if [ "$(app_code)" != 200 ]; then pass "$UNIT is wedged before the restart (no 200)"; else fail "$UNIT is wedged before the restart" "it answers"; fi
-out="$(as_agent POST /v1/ops/restart_web '{"incident_id":"inc-live-1","idempotency_key":"live-restart-0001","reason":"live check","wait_s":80}')"
+out="$(as_agent POST /v1/ops/restart_web '{"incident_id":"inc-live-1","idempotency_key":"live-restart-0001","reason":"live check","wait_s":60}')"
 echo "     run: $(echo "$out" | cut -c1-240)"
 case "$out" in "200 "*'"status":"done"'*) pass "the restart through the ops API ran (status done)" ;; *) fail "the restart through the ops API ran" "$(echo "$out" | cut -c1-300)" ;; esac
 if wait_app; then

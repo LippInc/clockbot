@@ -194,14 +194,19 @@ out="$(cb_agent_env_problems "$ETC/agent.env" "$ETC/ops.env")" || bad "$out"
 if listing="$(runuser -u "$CB_AGENT_USER" -- sudo -n -l 2>&1 </dev/null)" && echo "$listing" | grep -Eqi 'may run the following|NOPASSWD|\(root\)|\(ALL'; then
     bad "sudo -n -l as $CB_AGENT_USER lists a command"
 fi
-up=0
-for _ in $(seq 1 40); do
-    if "$VENV_PY" -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:$OPS_PORT/health', timeout=2).status == 200 else 1)" 2>/dev/null; then
-        up=1; break
-    fi
-    sleep 0.5
-done
-[ "$up" = 1 ] || bad "the ops API does not answer on 127.0.0.1:$OPS_PORT (journalctl -u clockbot-opsapi -n 30)"
+waits_for_health() {   # waits_for_health PORT: GET /health answers 200 within 60 s
+    local i
+    for i in $(seq 1 120); do
+        if "$VENV_PY" -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:$1/health', timeout=2).status == 200 else 1)" 2>/dev/null; then
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 1
+}
+waits_for_health "$OPS_PORT" || bad "the ops API does not answer on 127.0.0.1:$OPS_PORT (journalctl -u clockbot-opsapi -n 30)"
+waits_for_health "$AGENT_PORT" || bad "the agent does not answer on 127.0.0.1:$AGENT_PORT (journalctl -u clockbot-agent -n 30)"
+waits_for_health "$DASH_PORT" || bad "the dashboard does not answer on 127.0.0.1:$DASH_PORT (journalctl -u clockbot-dashboard -n 30)"
 for u in $CB_UNITS; do
     systemctl is-active --quiet "$u" || bad "$u is not active (journalctl -u ${u%.service} -n 30)"
 done
