@@ -101,3 +101,43 @@ async def test_a_kill_after_a_file_was_compressed_keeps_what_was_done(tmp_path):
         jobs._gzip_one = real
     assert got.value.result and got.value.result["bytes_freed"] > 0 and len(calls) == 1
     assert gzip.decompress((d / f"{calls[0]}.gz").read_bytes()) == A
+
+
+async def test_the_disk_reading_lists_a_kept_log_with_its_size_and_never_as_rotated(tmp_path, monkeypatch):
+    root = tmp_path / "logs"
+    for color in ("blue", "green"):
+        (root / color).mkdir(parents=True)
+    blue = root / "blue"
+    for n in ("app.log", "app.log.1"):
+        (blue / n).write_bytes(A)
+    (blue / "app.log.1.clockbot-kept-0123456789ab").write_bytes(A * 3)
+    monkeypatch.setattr(telemetry, "volume_usage", lambda r: (32 * 1024 * 1024, 30 * 1024 * 1024))
+    tel = telemetry.Telemetry(config.Settings(data_dir=tmp_path / "data", log_root=root), httpx.AsyncClient())
+    files = {x["name"]: x for x in tel.disk()["folders"]["shop-blue"]}
+    kept = files["app.log.1.clockbot-kept-0123456789ab"]
+    assert kept["bytes"] == len(A) * 3 and kept["rotated"] is False
+    assert [p.name for p in telemetry.rotated_files(blue)] == ["app.log.1"]
+
+
+@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="the legacy compress calls the driver: Linux only")
+async def test_bytes_freed_does_not_count_a_kept_copy_as_freed(tmp_path, monkeypatch):
+    from tests.ct_helpers import rollover
+    d = folder_of(tmp_path, ["app.log", "app.log.1", "app.log.2"])
+    real_rename, hit = os.rename, []
+
+    def rotate_then_rename(src, dst, *a, **k):          # the app rotates while app.log.1 is being taken away
+        if src == "app.log.1" and not hit:
+            hit.append(1)
+            rollover(d)
+        return real_rename(src, dst, *a, **k)
+
+    monkeypatch.setattr(os, "rename", rotate_then_rename)
+    steps = jobs.compress_steps(None, {"folder": str(d), "files": ["app.log.1", "app.log.2"]})
+    res = await steps[0].fn(CancelToken())
+    monkeypatch.setattr(os, "rename", real_rename)
+    done = [f for f in res["files"] if "bytes_before" in f]
+    refused = [f for f in res["files"] if "refused" in f]
+    assert hit and len(done) == 1 and len(refused) == 1, res
+    gz_size = (d / "app.log.1.gz").stat().st_size
+    assert refused[0]["copy_kept_bytes"] == gz_size and gz_size > 0
+    assert res["bytes_freed"] == (done[0]["bytes_before"] - done[0]["bytes_after"]) - gz_size   # the kept copy is not "freed"
