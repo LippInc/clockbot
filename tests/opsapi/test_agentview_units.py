@@ -55,9 +55,10 @@ def test_the_sandbox_view_shows_a_rate_as_per_second(tmp_path):
     """sandbox/clockbot.yaml declares no `shop.memory_growth_bytes_per_s` on 352d6cf, so this copy adds it (the query is
     clockbot/opsapi/telemetry.py's own) before `shop.memory_high`; every other reading of the file is read as it is."""
     text = SANDBOX.read_text(encoding="utf-8")
-    anchor = "  shop.memory_high:\n"
-    assert text.count(anchor) == 1
-    text = text.replace(anchor, "  shop.memory_growth_bytes_per_s:\n    promql: 'max(deriv(shop_memory_rss_bytes[2m]))'\n" + anchor)
+    if "  shop.memory_growth_bytes_per_s:\n" not in text:  # train5: part 7's file declares it itself; then read as it is
+        anchor = "  shop.memory_high:\n"
+        assert text.count(anchor) == 1
+        text = text.replace(anchor, "  shop.memory_growth_bytes_per_s:\n    promql: 'max(deriv(shop_memory_rss_bytes[2m]))'\n" + anchor)
     path = tmp_path / "sandbox" / "clockbot.yaml"       # the file's sandbox-only keys need a folder named sandbox
     path.parent.mkdir()
     path.write_text(text, encoding="utf-8", newline="\n")
