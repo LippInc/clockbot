@@ -489,6 +489,17 @@ class TestRuntimeExtras:
             v = by[f"web.{k}"]
             assert v.state == NOT_CHECKED and v.why == "driver does not report it"
 
+    async def test_a_driver_reason_for_a_missing_memory_ratio_is_the_readings_reason(self):
+        state = {k: v for k, v in BASE_STATE.items() if k != "memory_ratio"}
+        values = await runtime_readings("web", StateDriver({**state, "memory_ratio_why": "MemoryMax is '0'"}), 1000.0)
+        v = {x.name: x for x in values}["web.memory_ratio"]
+        assert v.state == NOT_CHECKED and v.value is None and v.why == "driver does not report it: MemoryMax is '0'"
+        by = await self.read({})        # no reason from the driver: the old words
+        assert by["web.memory_ratio"].state == OK
+        state.pop("memory_ratio_why", None)
+        v = {x.name: x for x in await runtime_readings("web", StateDriver(state), 1000.0)}["web.memory_ratio"]
+        assert v.why == "driver does not report it"
+
     async def test_a_non_finite_release_at_is_not_checked(self):
         by = await self.read({"release_at": float("nan")})
         assert by["web.release_at"].why == "non-finite"
