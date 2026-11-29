@@ -329,7 +329,15 @@ def restart_steps(tel: Telemetry, service: str) -> list[Step]:
     return [Step("find_container", find), Step("restart", restart), Step("wait_healthy", wait_healthy)]
 
 
-ROTATED_TOO_FAST_REFUSALS = 3     # refused files (the app renamed them while they were compressed) after which a job gives up
+ROTATED_TOO_FAST_REFUSALS = 3     # refused files (the app moved or deleted them while they were compressed): the least that stops a job
+
+
+def rotated_too_fast_text(refused: int, tried: int) -> str:
+    """Why a compress job stopped, in plain words and short enough (under 300 characters, a page line's cap) to reach the owner
+    whole: the agent hands over with "<what it did> did not complete (<this>)" and that line is cut at 300. The one reason: the
+    app moved or deleted `refused` of the `tried` files while they were being compressed, and the job is not freeing space."""
+    return (f"the app moved or deleted {refused} of the {tried} files tried while Clockbot was compressing them; compressing now "
+            f"frees no space, so a person should look at how the app rotates its logs")
 
 
 def _host_compress():
@@ -377,8 +385,6 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
         def total() -> dict:
             freed = sum(d["bytes_freed"] if "bytes_freed" in d else d.get("bytes_before", 0) - d.get("bytes_after", 0)
                         for d in done)
-            # a copy that was written and kept while its original stayed (the app rotated meanwhile) is space used, not freed
-            freed -= sum(d.get("copy_kept_bytes", 0) for d in done)
             return {"files": done, "bytes_freed": freed}
 
         todo = [p for p in rotated_files(folder) if p.name in allowed]   # re-listed: only files still present and allowlisted
@@ -402,12 +408,13 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
                 raise stopped()
             done.append(res)
             refused = sum(1 for d in done if "refused" in d)
-            kept = sum(d.get("copy_kept_bytes", 0) for d in done)
-            if refused >= ROTATED_TOO_FAST_REFUSALS or (kept > 0 and total()["bytes_freed"] <= 0):
-                raise StepFailed(
-                    f"compress stopped: {refused} of the {len(done)} files tried were refused because the app rotated them "
-                    f"while they were being compressed (net bytes freed {total()['bytes_freed']}). The app rotates its logs "
-                    f"faster than compressing can free space, so trying again now would not help; a person should look")
+            worked = sum(1 for d in done if acted(d))
+            # a refused file costs nothing (our copy is removed), so refusals alone free nothing; the job gives up only when
+            # they are at least three AND at least as many as the files that did compress
+            if refused >= ROTATED_TOO_FAST_REFUSALS and refused >= worked:
+                stop = StepFailed(rotated_too_fast_text(refused, len(done)))
+                stop.result = total()         # the record keeps which files were compressed (like a kill after some were done)
+                raise stop
         return total()
 
     async def measure(token: CancelToken) -> dict:

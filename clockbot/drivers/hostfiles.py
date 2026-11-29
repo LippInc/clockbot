@@ -60,6 +60,7 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 CHANGED = "the log changed during compress; nothing deleted"
 _IN_THE_WAY = ("{name}: a temporary copy {tmp} is in the way (another compress job may be running; if none is, it is a "
                "leftover you can remove)")
+TINY_BYTES = 64     # a rotated file under this is left alone: its gzip is not smaller, so compressing it frees nothing
 KEPT_INFIX = ".clockbot-kept-"     # `<name>.clockbot-kept-<hex>`: what a log is renamed to just before it is deleted, and kept as if it was not ours
 DEL_PREFIX = ".clockbot-del-"      # the same, for a name too long to add the infix to (and what the first version of this fix used)
 
@@ -76,13 +77,17 @@ def verdict(st: os.stat_result, tmp_present: bool = False, no_free_name: bool = 
     template counts is what the job does. A `.gz` beside the file is no reason to leave it (see `gzname`).
     `tmp_present` is for the count only: the job itself finds a leftover temp when it creates its own (exclusive) and
     fails that file loudly, so a person removes it; the count leaves such a file out and `check_folder` names it.
-    `no_free_name` is the case of a `.gz` already there and all nine names for a second copy taken."""
+    `no_free_name` is the case of a `.gz` already there and all nine names for a second copy taken. A file under
+    `TINY_BYTES` is skipped: gzip's own header makes a copy of it larger than it, and an app that rotates very fast
+    makes such files all the time (each compress would add bytes instead of freeing them)."""
     if stat.S_ISLNK(st.st_mode):
         return "refused", "is a symlink"
     if not stat.S_ISREG(st.st_mode):
         return "refused", "is not a regular file"
     if st.st_nlink > 1:
         return "refused", _other_names(st)
+    if st.st_size < TINY_BYTES:
+        return "skipped", f"is under {TINY_BYTES} bytes: compressing it would free no space"
     if tmp_present:
         return "skipped", "a temporary .gz.tmp copy is in the way (another compress job may be running; a leftover is named by the setup check)"
     if no_free_name:
@@ -95,8 +100,8 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
     `verdict` (a regular file with one name). A hard-linked file, a symlink, a file with a leftover `.gz.tmp` and a file
     whose `.gz` exists with all nine second-copy names taken are left out, so `rotated_files_present` is not true for a
     folder where the job would do nothing. A file whose `.gz` exists is counted: the job compresses it again to a new
-    name, or finishes the earlier compress (`gzname`). An empty or tiny rotated file counts too, though compressing it frees
-    little or nothing: "rotated files present" says the job has something to act on, not that it will free much. With
+    name, or finishes the earlier compress (`gzname`). A file under `TINY_BYTES` is left out (compressing it frees nothing),
+    so the count and the job agree. With
     `include_links` a symlink is listed too. A folder that is not a directory raises DriverError."""
     try:
         with os.scandir(os.path.realpath(folder)) as it:
@@ -577,27 +582,20 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
         cur = None
     now_src = os.fstat(src)
     if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
-        return {"file": name, "refused": CHANGED, **_keep_or_drop_copy(dfd, gz, mine, src)}
+        _remove_published(dfd, gz, mine)
+        return {"file": name, "refused": CHANGED}
     deleted, extra = _take_away(dfd, name, (now_src.st_dev, now_src.st_ino))   # the one thing this driver deletes
     if not deleted:
-        return {"file": name, "refused": CHANGED, **_keep_or_drop_copy(dfd, gz, mine, src), **extra}
+        _remove_published(dfd, gz, mine)
+        return {"file": name, "refused": CHANGED, **extra}
     return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
 
 
-def _keep_or_drop_copy(dfd: int, gz: str, mine: os.stat_result, src: int) -> dict:
-    """A publish whose original could not be deleted because the name changed (the app rotated meanwhile). While the file
-    that was read still exists (it was only renamed: `st_nlink >= 1`) our finished copy is removed, so the refused file costs
-    nothing, the same as not having compressed it; repeated jobs under fast rotation would otherwise fill the disk with copies
-    of logs that are still there. Only when the app has already deleted that file (`st_nlink == 0`) is our copy the only one
-    left: it is kept, and `copy_kept_bytes` says how much space it uses (the job's `bytes_freed` subtracts it)."""
-    if os.fstat(src).st_nlink >= 1:
-        _remove_published(dfd, gz, mine)
-        return {}
-    return {"copy_kept": f"{gz} (finished and kept: the original was deleted meanwhile, so this is the only copy)",
-            "copy_kept_bytes": mine.st_size}
-
-
 def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> None:
+    """Remove our published copy `gz` if it is still the file we made. Used for every refusal, also when the app has already
+    deleted the original (its own pruning): the log was the app's to lose, a copy kept of it would be space used for nothing, and
+    repeated jobs under fast rotation would pile such copies up (one rotation at `backupCount` is enough to make one). So a
+    refused file costs nothing, the same as not having compressed it, and no result says "kept"."""
     try:
         cur = os.stat(gz, dir_fd=dfd, follow_symlinks=False)
     except FileNotFoundError:
