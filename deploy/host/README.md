@@ -76,6 +76,13 @@ https://your.site/` write it (it works with no Docker too): a probe with `follow
 same host name and is up only on a 2xx, plus the impact line `- {reading: front_door, op: "==", value: 1}` (with `for_s` at least the longest `start_s` when the file has two or more services; `init` writes it). A service's
 own `health` URL does not follow redirects and is not a customer check.
 
+Without `--front-door`, `init --install host` reads readable NGINX, Caddy and Apache site configs on this machine for up to
+three sites that proxy to one of the app's ports, tests each candidate against that service's own page (2xx, not a default
+web-server page, and same `<title>` or visible-word overlap), and writes the `front_door` reading and impact line on when it
+matches (or keeps the block commented with a note saying what it saw). When the drafted file already has a real `impact:` list
+(from a health URL or an accepted front door), `init` also switches a readable host log folder's `disk.<path>.used_ratio`
+impact line on if its usage at setup is below 0.8; fuller folders stay commented with their measured reading.
+
 You do not need to check the file by hand first: step 2 loads it with the real loader, prints every reason and stops
 before it changes anything, and you can run step 2 again as often as you like. To check a file on its own, after a first
 install, run the installed copy of the loader (no extra packages needed; `tools/setup.py check` and `tools/setup.py allow`
