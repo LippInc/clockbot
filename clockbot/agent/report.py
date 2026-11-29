@@ -28,8 +28,13 @@ PAGE_CUT_ORDER = ("Findings:", "Ruled out:", "Other reading:", "Held back by a l
 # sent back once; kept when the answer had no fix; carried on, with this line in the report, the second time.
 BASIS_SENT_BACK, BASIS_KEPT, BASIS_CARRIED_ON = "sent back", "kept", "carried on"
 BASIS_LINE = "the model did not record the finding this fix rests on"
-# A fix the ops API was still running after its 45 s answer: the agent waited for the job, then checked the result.
+# A fix the ops API was still running after its 45 s answer: the agent waited for the job. Which line is printed
+# depends on what the audit holds: the job's own last word (job_result) was read; the incident was killed during the
+# wait; or the incident closed with the job still running.
 RAN_LONG_LINE = "{words} was still running after 45 s; Clockbot waited for it and then checked the result."
+RAN_LONG_KILLED_LINE = "{words} was still running after 45 s; the incident was killed while Clockbot waited for it."
+RAN_LONG_UNFINISHED_LINE = ("{words} was still running after 45 s; Clockbot waited for it and it had not finished "
+                            "when the incident closed.")
 
 NEED_NOTHING = "What I need from you: nothing, this is for your information."
 NEED_TURN = "What I need from you: your turn."
@@ -400,13 +405,13 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     actions = []
     refused = []   # watch mode: the ops API's own refusal, with the command that would allow the fix
     ended = {str(ev["data"].get("job_id")): ev["data"].get("status") for ev in by_type.get("job_result", [])}
-    waited_for: list[str] = []   # fixes still running after the ops API's wait, that the agent then waited for
+    waited_for: list[tuple[str, str]] = []   # fixes still running after the ops API's wait: (words, job_id)
     for ev in by_type.get("op_result", []):
         d = ev["data"]
         words = d.get("words") if isinstance(d.get("words"), str) and d.get("words") else None
         status = d.get("status")
         if status == "running" and d.get("job_id"):
-            waited_for.append(words or op_words(d.get("op", ""), d.get("params", {}), view))
+            waited_for.append((words or op_words(d.get("op", ""), d.get("params", {}), view), str(d["job_id"])))
             status = ended.get(str(d["job_id"]), status)   # the job's own last word, read in the verify
         actions.append({"op": d.get("op"), "params": d.get("params", {}), "status": status,
                         "at": clock_time(ev["ts"]), "words": words or op_words(d.get("op", ""), d.get("params", {}), view)})
@@ -478,8 +483,9 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
         not_checked.append(f"recovery: {verify_ev['data'].get('reason')}")
 
     # ---- recovery finding ------------------------------------------------------------------------------
-    for w in waited_for:
-        findings.append(RAN_LONG_LINE.format(words=w))
+    for w, job_id in waited_for:
+        line = RAN_LONG_LINE if job_id in ended else RAN_LONG_KILLED_LINE if outcome == KILLED else RAN_LONG_UNFINISHED_LINE
+        findings.append(line.format(words=w))
     if verify_ev:
         v = verify_ev["data"]
         reads = (v.get("last") or {}).get("reads", [])

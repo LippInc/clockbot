@@ -688,6 +688,7 @@ class Manager:
         """Run one fix through the ops API and write its op_result (H1: `op`, `params`, `status`; plus `words`)."""
         inc.step = f"op:{c.key}"
         inc.done_keys.add(c.key)
+        began = self.clock()   # before the call: the ops API holds it up to its 45 s wait, and a job's age counts from here
         result = await self.ops.run_op(c.op, c.params, inc.id, idem or _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}",
                                        **({"approval_id": approval_id} if approval_id else {}))
         body = result.body
@@ -698,7 +699,7 @@ class Manager:
                          checks=body.get("checks"), words=self._words(inc, c), **extra)
         if _ran(result):
             if _still_running(result):
-                inc.job = RunningJob(body["job_id"], self._words(inc, c), self.clock())
+                inc.job = RunningJob(body["job_id"], self._words(inc, c), began)
             t = inc.view.target_of(c.op, c.params) if c.op in inc.view.actions else None
             if t and t not in inc.acted:
                 inc.acted.append(t)

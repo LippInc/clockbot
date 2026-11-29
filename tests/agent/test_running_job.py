@@ -2,11 +2,13 @@
 
 The ops API answers `status: running` with a job id when the job outlives `wait_s`. The agent counts that as a fix
 made, tries no further fix, and the verify reads the job once per poll (`GET /v1/jobs/{id}`): done -> the verify goes
-on as normal; failed -> NOT recovered at once, the hand-over names the job; still running at the stretched deadline
-(`Limits.verify_max_s` + `Limits.running_job_extra_s`; the job body names no limit of its own) -> a hand-over.
+on as normal, its normal window counted from the job's end; failed -> NOT recovered at once, the hand-over names the
+job; still running `Limits.running_job_extra_s` after the verify began (the job body names no limit of its own) -> a
+hand-over. `Limits.verify_max_s` is not part of that wait: it counts from the job's end.
 """
 import asyncio
 import json
+import re
 
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
@@ -38,11 +40,14 @@ class JobOps(ProfileOps):
         self.started: float | None = None
         self.job_reads: list[float] = []
         self.no_job_id = False
+        self.api_wait_s = 0.0   # the time the ops API's own wait takes before it answers `running`
 
     async def run_op(self, op, params, incident_id, idempotency_key, reason, approval_id=None, wait_s=45.0):
+        began = self.clock()
         r = await super().run_op(op, params, incident_id, idempotency_key, reason, approval_id, wait_s)
         if r.body.get("status") == "running":
-            self.started = self.clock()
+            self.started = began
+            self.clock.t += self.api_wait_s
             if self.no_job_id:
                 r.body.pop("job_id")
         return r
@@ -177,6 +182,53 @@ async def test_a_kill_during_the_wait_closes_as_killed_and_runs_no_further_op(tm
     assert [o for o, _ in outcome_of(evs)] == [rep.KILLED]
     assert [e["type"] for e in evs].count("killed") == 1
     assert ops.ran() == ["switch_back"]
+
+
+async def test_a_kill_during_the_job_wait_does_not_claim_the_result_was_checked(tmp_path):
+    clock, ops, m = world(tmp_path, end=None)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    for _ in range(500):
+        await asyncio.sleep(0)
+        if m.incidents[iid].phase == incmod.VERIFYING and ops.job_reads:
+            break
+    assert await m.kill("judge", clock.t) == [iid]
+    evs = evs_of(tmp_path, iid)
+    assert [o for o, _ in outcome_of(evs)] == [rep.KILLED]
+    assert [e for e in evs if e["type"] == "job_result"] == []
+    findings = report_of(tmp_path, iid)["findings"]
+    assert rep.RAN_LONG_LINE.format(words=SWITCH_BACK_WORDS) not in findings
+    assert rep.RAN_LONG_KILLED_LINE.format(words=SWITCH_BACK_WORDS) in findings
+
+
+async def test_a_job_still_running_when_the_wait_ends_does_not_claim_the_result_was_checked(tmp_path):
+    clock, ops, m = world(tmp_path, end=None, verify_max_s=120, running_job_extra_s=300)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = evs_of(tmp_path, iid)
+    assert [o for o, _ in outcome_of(evs)] == [rep.HANDOVER] and [e for e in evs if e["type"] == "job_result"] == []
+    findings = report_of(tmp_path, iid)["findings"]
+    assert rep.RAN_LONG_LINE.format(words=SWITCH_BACK_WORDS) not in findings
+    assert rep.RAN_LONG_UNFINISHED_LINE.format(words=SWITCH_BACK_WORDS) in findings
+
+
+async def test_a_job_that_failed_is_a_result_that_was_checked(tmp_path):
+    clock, ops, m = world(tmp_path, end=(60, "failed", "the rollback timed out"))
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = evs_of(tmp_path, iid)
+    assert [e["data"]["status"] for e in evs if e["type"] == "job_result"] == ["failed"]
+    assert rep.RAN_LONG_LINE.format(words=SWITCH_BACK_WORDS) in report_of(tmp_path, iid)["findings"]
+
+
+async def test_the_age_the_hand_over_states_counts_from_the_start_of_the_run_not_from_the_ops_api_answer(tmp_path):
+    clock, ops, m = world(tmp_path, end=None, verify_max_s=120, running_job_extra_s=300)
+    ops.api_wait_s = 45.0   # the ops API held the call for its 45 s, then answered running
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    [(outcome, reason)] = outcome_of(evs_of(tmp_path, iid))
+    n = float(re.search(r"\((\d+) s after it started\)", reason).group(1))
+    assert outcome == rep.HANDOVER and n >= 345                  # 45 s of the ops API's wait + the 300 s of the job wait
+    assert abs(n - (clock.t - ops.started)) <= 6                 # the figure is the job's real age, not 45 s short
 
 
 # ---- 5: no second fix after a running one -------------------------------------------------------------------------
