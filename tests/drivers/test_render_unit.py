@@ -1997,3 +1997,67 @@ async def test_fix2_med_free_empty_service_stops_paging_at_first_server_event_pa
     st = await (await resolved(fake)).state(SVC)
     assert fake.paths().count(f"/services/{SID}/events") == 2
     assert st["asleep"] == 0 and st["running"] == 0
+
+
+# ---- fix run 2, P3: instances seen >= 60s after failure clear it in memory ----------------------------
+
+async def test_fix2_p3_instances_seen_2min_after_failure_then_empty_reads_asleep_one():
+    fake = FakeRender()
+    _quiet_events(fake)
+    fake.events.insert(0, {"event": {"id": "evt-d0p3fail01", "timestamp": "2026-11-28T12:05:00Z",
+                                     "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c1"})
+    drv = await resolved(fake)
+    fake.clock._now = NOW + 120.0                                       # 2 min later: instances present
+    assert (await drv.state(SVC))["asleep"] == 0
+    fake.clock._now = NOW + 1320.0                                      # 20 min later: scaled to zero
+    fake.instances = []
+    st = await drv.state(SVC)
+    assert st["asleep"] == 1 and st["running"] == 1
+
+
+async def test_fix2_p3_crash_loop_newer_failure_after_instances_stays_crashed():
+    fake = FakeRender()
+    _quiet_events(fake)
+    fake.events.insert(0, {"event": {"id": "evt-d0p3fail01", "timestamp": "2026-11-28T12:05:00Z",
+                                     "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c1"})
+    drv = await resolved(fake)
+    fake.clock._now = NOW + 120.0
+    assert (await drv.state(SVC))["asleep"] == 0
+    fake.events.insert(0, {"event": {"id": "evt-d0p3fail02", "timestamp": "2026-11-28T12:08:00Z",
+                                     "serviceId": SID, "type": "server_hardware_failure", "details": {}}, "cursor": "c2"})
+    fake.clock._now = NOW + 1320.0
+    fake.instances = []
+    st = await drv.state(SVC)
+    assert st["asleep"] == 0 and st["running"] == 0
+
+
+async def test_fix2_p3_instances_seen_only_30s_after_failure_stays_crashed():
+    fake = FakeRender()
+    _quiet_events(fake)
+    fake.events.insert(0, {"event": {"id": "evt-d0p3fail01", "timestamp": "2026-11-28T12:05:00Z",
+                                     "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c1"})
+    drv = await resolved(fake)
+    fake.clock._now = NOW + 30.0                                        # only 30 s after failure: too brief
+    assert (await drv.state(SVC))["asleep"] == 0
+    fake.clock._now = NOW + 1200.0
+    fake.instances = []
+    st = await drv.state(SVC)
+    assert st["asleep"] == 0 and st["running"] == 0
+
+
+async def test_fix2_p3_fresh_driver_with_no_memory_keeps_todays_answer():
+    fake = FakeRender()
+    _quiet_events(fake)
+    fake.events.insert(0, {"event": {"id": "evt-d0p3fail01", "timestamp": "2026-11-28T12:05:00Z",
+                                     "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c1"})
+    drv = await resolved(fake)
+    fake.clock._now = NOW + 120.0
+    await drv.state(SVC)
+    fake.clock._now = NOW + 1320.0
+    fake.instances = []
+    st_warm = await drv.state(SVC)
+    assert st_warm["asleep"] == 1 and st_warm["running"] == 1
+
+    fresh = await resolved(fake)
+    st_fresh = await fresh.state(SVC)
+    assert st_fresh["asleep"] == 0 and st_fresh["running"] == 0
