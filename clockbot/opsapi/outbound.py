@@ -12,8 +12,10 @@ clients, so a proxy that is down or refuses never blinds the readings.
 
 The client has `trust_env` off (no proxy variables, no `.netrc`), follows no redirect and times each phase at 10 s (the
 senders put their own deadline around each whole attempt). The proxy's answer to a CONNECT is read by this module: a
-403 (the host is not on the allow list) is `httpx.ProxyError`, which the senders report as refused and never retry;
-a 502 (the proxy could not reach the host) is a connect error, which they retry once.
+403 (the host is not on the allow list) is `httpx.ProxyError`, which the senders report as refused and never retry.
+Everything else that is not a 200 is a connect error, which they retry once: a 502 (the proxy could not reach the
+host), a proxy that closes the connection or answers something odd (it restarted mid-handshake), a status that is not
+a proxy's.
 """
 from __future__ import annotations
 
@@ -75,18 +77,20 @@ class TunnelBackend(httpcore.AsyncNetworkBackend):
             head = b""
             while b"\r\n\r\n" not in head:
                 if len(head) > HEAD_MAX:
-                    raise httpcore.ProxyError("the egress proxy's answer is too long")
+                    raise httpcore.ConnectError("the egress proxy's answer is too long")
                 chunk = await stream.read(4096, timeout=timeout)
                 if not chunk:
-                    raise httpcore.ProxyError("the egress proxy closed the connection")
+                    raise httpcore.ConnectError("the egress proxy closed the connection")
                 head += chunk
             parts = head.split(b"\r\n", 1)[0].split(b" ", 2)
             code = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
             if code == 200 and head.endswith(b"\r\n\r\n"):
                 return stream  # nothing after the head: the far end has not spoken (the client speaks first)
-            if code == 502:
-                raise httpcore.ConnectError("the egress proxy could not reach the host")
-            raise httpcore.ProxyError(f"the egress proxy refused the tunnel (status {code})")
+            if code == 403:  # the one answer that means "not on the allow list" (clockbot.egress)
+                raise httpcore.ProxyError("the egress proxy refused the tunnel: the host is not on its allow list")
+            # a 502 (it could not reach the host), a restart or a crash mid-handshake, an answer that is not a proxy's:
+            # a failure of the path, not a refusal, so the senders retry it once as a connect failure
+            raise httpcore.ConnectError(f"the egress proxy did not open the tunnel (status {code})")
         except BaseException:
             await stream.aclose()
             raise
