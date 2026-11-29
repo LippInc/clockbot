@@ -335,6 +335,27 @@ async def test_an_accepted_wide_key_reads_accepted_never_ok(tmp_path):
         assert (rows[0].fix == "") == accept
 
 
+async def test_one_services_accept_wide_key_does_not_cover_another_services_line(tmp_path):
+    """LOW-3 red: accept_wide_key was read over every target of the action, so api's true also accepted two's
+    forbidden-call line. The line's own service decides."""
+    from clockbot.profile import load
+
+    async def wide(action, services):
+        return [Check("render.api.forbidden_call_refused", "not_met", "Render keys reach every service", source="render"),
+                Check("render.two.forbidden_call_refused", "not_met", "Render keys reach every service", source="render")]
+    f = tmp_path / "wide_pair.yaml"
+    f.write_text("version: 1\napp: {name: demoapp}\nservices:\n"
+                 "  api: {platform: {kind: render, service: srv-abc123, accept_wide_key: true}}\n"
+                 "  two: {platform: {kind: render, service: srv-def456}}\n", encoding="utf-8")
+    profile = load(f)
+    rows = await setupcheck._driver_rows("api", "render", wide, setupcheck.WatchOnly(("api", "two")), profile)
+    got = {r.item: (r.state, r.fix) for r in rows}
+    assert got == {"api: render.api.forbidden_call_refused": ("accepted", ""),
+                   "api: render.two.forbidden_call_refused":
+                       ("problem", "the key reaches more than this app: make a narrower key (the reason says how), "
+                        "or accept this one line with `accept_wide_key: true` on the service's platform block")}, got
+
+
 def test_probe_hours_fail_above_the_free_hours():
     from types import SimpleNamespace as NS
     services = {"a": NS(health="http://a/h"), "b": NS(health="http://b/h")}

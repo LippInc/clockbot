@@ -153,8 +153,19 @@ async def _call(fn, *args):
     return out
 
 
-def _wide_key_accepted(profile, targets) -> bool:
-    return any(getattr(profile.services[t].platform, "accept_wide_key", False) for t in targets if t in profile.services)
+def _line_service(profile, action, name: str) -> str | None:
+    """The service this driver-check line is about: the check name's own segment (`render.api.forbidden_call_refused`
+    is api's line), else the action's only target; `None` when the name carries no service and the action has several
+    (a bare name like `vercel.forbidden_call_refused` is no one service's line)."""
+    parts = name.split(".")
+    if len(parts) >= 3 and parts[-1] == "forbidden_call_refused" and parts[-2] in profile.services:
+        return parts[-2]
+    return action.targets[0] if len(action.targets) == 1 else None
+
+
+def _wide_key_accepted(profile, service: str | None) -> bool:
+    return (service is not None and service in profile.services
+            and bool(getattr(profile.services[service].platform, "accept_wide_key", False)))
 
 
 async def _driver_rows(label: str, kind: str, fn, action, profile) -> list[Row]:
@@ -172,7 +183,8 @@ async def _driver_rows(label: str, kind: str, fn, action, profile) -> list[Row]:
     for c in checks or []:
         name, detail = str(getattr(c, "name", "?")), str(getattr(c, "detail", "") or "")
         state = _state(getattr(c, "state", NOT_CHECKED))
-        if state == PROBLEM and name.endswith("forbidden_call_refused") and _wide_key_accepted(profile, action.targets):
+        if state == PROBLEM and name.endswith("forbidden_call_refused") \
+                and _wide_key_accepted(profile, _line_service(profile, action, name)):
             state, detail = ACCEPTED, detail + " (accepted in the setup file: accept_wide_key: true)"
         rows.append(Row(f"{label}: {name}", state, detail, fix_for(name, kind, state, detail),
                         str(getattr(c, "source", "") or src)))
