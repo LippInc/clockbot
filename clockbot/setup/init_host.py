@@ -47,7 +47,6 @@ PROC_MAX_PIDS = 2000
 PLAIN_PATH = re.compile(r"/[A-Za-z0-9._@:+-]+(?:/[A-Za-z0-9._@:+-]+)*")
 TRANSIENT_DIRS = ("/run/systemd/transient/",)
 
-Run3 = Callable[[list], tuple]
 
 
 class NoHostApp(Exception):
