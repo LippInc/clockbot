@@ -25,8 +25,9 @@ over before any reading can see it (measured on systemd 259: `Result=success`, `
 asks `journalctl -u <unit> UNIT_RESULT=oom-kill -o json --since @<last reading>` when `NRestarts` rose since the last reading,
 and holds `oom` at 1 for 600 s from the entry's own time.
 
-- The ops user needs read access to the system journal. On most distributions that is the group `systemd-journal`:
-  `usermod -aG systemd-journal <ops user>`. It is read access to the whole journal, which Clockbot does not narrow
+- The ops user needs read access to the system journal. On most distributions that is the group `systemd-journal`.
+  The host install (`deploy/host/install.sh`) adds `clockbot-ops` (and no other user) to it when the host has the group, and says so when it
+  has not; for any other install: `usermod -aG systemd-journal <ops user>`. It is read access to the whole journal, which Clockbot does not narrow
   (it only ever asks the question above). Do not give it to the user the model runs as.
 - The setup check (`journal_readable:<service>`) tells which it is: `met`, or `not_checked` naming the group.
 - Without access, a rise in `NRestarts` leaves `oom` out (`not_checked`, why `journal_unreadable`) for 600 s instead of reading

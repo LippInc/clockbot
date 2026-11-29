@@ -14,6 +14,7 @@ CB_TIMER=clockbot-firewall-watch.timer
 # every unit file install.sh puts in /etc/systemd/system
 CB_UNITS="$CB_SERVICES clockbot-firewall-watch.service $CB_TIMER"
 CB_MARKER=.made-by-clockbot-install
+CB_JOURNAL_GROUP=systemd-journal
 CB_CHANGED=0                      # set to 1 by cb_put and the writers below when they change something
 
 # cb_chown FILE OWNER GROUP: only when running as root. CB_NO_CHOWN=1 skips it (the tests run as root on a machine
@@ -123,6 +124,24 @@ cb_remove_made() {
     fi
     rm -f -- "$dir/$CB_MARKER"
     rmdir "$dir"
+}
+
+# cb_journal_access USER: put USER in the group that may read the system journal, when the host has that group and USER is not
+# in it yet (a second run changes nothing and says nothing). Install asks for the ops user only: it is the one that runs
+# `journalctl` for the services the setup file lists. Sets CB_CHANGED=1 when it adds, so the ops API restarts and picks up the
+# group. A host without the group is not an error: `logs: systemd` then reads nothing, and the line says so.
+cb_journal_access() {
+    local u=$1
+    if ! getent group "$CB_JOURNAL_GROUP" >/dev/null 2>&1; then
+        echo "install: this host has no group $CB_JOURNAL_GROUP, so \`logs: systemd\` will read nothing (the setup check journal_readable says not_checked); everything else goes on"
+        return 0
+    fi
+    if id -nG "$u" 2>/dev/null | tr ' ' '\n' | grep -qx "$CB_JOURNAL_GROUP"; then
+        return 0
+    fi
+    echo "install: adding $u to the group $CB_JOURNAL_GROUP: it reads the journal for the services your setup file lists (lines are masked and capped before the agent sees them); the agent user gets no journal access"
+    usermod -aG "$CB_JOURNAL_GROUP" "$u" || { echo "install: could not add $u to $CB_JOURNAL_GROUP" >&2; return 1; }
+    CB_CHANGED=1
 }
 
 # cb_user_problems: one line per Clockbot user name that is already taken by something install.sh did not make (a user with

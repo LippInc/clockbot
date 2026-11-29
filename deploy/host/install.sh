@@ -14,7 +14,8 @@
 #   3  the setup file  loaded with the real loader; a file that does not load stops the install here
 #   4  sudoers         rendered by `python -m clockbot.drivers.sudoers`, shape-checked, `visudo -cf` checked, all on a file
 #                      sudo ignores; a failure stops the install before any user, key or unit is made
-#   5  users           clockbot-ops, clockbot-agent, clockbot-egress, clockbot-dash: system users, no shell, no password
+#   5  users           clockbot-ops, clockbot-agent, clockbot-egress, clockbot-dash: system users, no shell, no password;
+#                      clockbot-ops (only) joins the group systemd-journal when the host has it, to read the journal for `logs: systemd`
 #   6  /etc/clockbot   ops.env and agent.env (root:root 0600), ports.env, firewall.nft, clockbot.yaml (0640 root:clockbot-ops),
 #                      the sudoers file, the units; then start
 #   7  checks          the files' modes, the agent's file, `sudo -n -l` as the agent, each service's /health
@@ -48,7 +49,7 @@ die() { echo "install: $*" >&2; exit 1; }
 SETUP_SRC="$(cd "$(dirname "$1")" 2>/dev/null && pwd)/$(basename "$1")"
 [ -f "$SETUP_SRC" ] || die "$1 is not a file (write one by hand: see deploy/host/README.md step 1)"
 [ -d /run/systemd/system ] || die "this host is not running systemd (no /run/systemd/system)"
-for need in cp tar sha256sum useradd stat ss realpath runuser mktemp; do
+for need in cp tar sha256sum useradd usermod getent stat ss realpath runuser mktemp; do
     command -v "$need" >/dev/null 2>&1 || die "$need is missing"
 done
 [ -f "$REPO/clockbot/__init__.py" ] && [ -f "$REPO/requirements.txt" ] || die "$REPO is not a Clockbot checkout"
@@ -169,6 +170,8 @@ for u in "$CB_OPS_USER" "$CB_AGENT_USER" "$CB_EGRESS_USER" "$CB_DASH_USER"; do
     fi
     passwd -l "$u" >/dev/null 2>&1 || true
 done
+# the ops user reads the journal for the services the setup file lists (`logs: systemd`); the agent user does not
+cb_journal_access "$CB_OPS_USER" || die "could not give $CB_OPS_USER read access to the journal"
 
 # ---- 6 /etc/clockbot, sudoers, units, start --------------------------------------------------------------------------------------------
 install -d -m 0755 -o root -g root "$ETC"

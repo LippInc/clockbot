@@ -1093,13 +1093,13 @@ def test_n3_install_checks_the_ports_with_that_function_before_the_first_change(
 def journal_problems(install_text: str) -> list[str]:
     """What is wrong with how install.sh gives out journal access: it must be asked for the ops user, once, and for nobody else."""
     out: list[str] = []
-    calls = re.findall(r"^[ \t]*cb_journal_access\b[^\n]*$", install_text, re.M)
+    calls = re.findall(r"^[ \t]*(cb_journal_access[ \t]+\S+)", install_text, re.M)
     if calls != ['cb_journal_access "$CB_OPS_USER"']:
         out.append(f"install.sh must call `cb_journal_access \"$CB_OPS_USER\"` once and nothing else, found {calls}")
     for n in ("AGENT", "EGRESS", "DASH"):
         if re.search(rf"journal[^\n]*CB_{n}_USER|CB_{n}_USER[^\n]*journal|usermod[^\n]*CB_{n}_USER", install_text):
             out.append(f"the {n.lower()} user must get no journal access")
-    if "usermod" in install_text:
+    if re.search(r"^[ \t]*usermod\b", install_text, re.M):
         out.append("usermod belongs in lib.sh's cb_journal_access, not in install.sh")
     return out
 
@@ -1118,7 +1118,7 @@ def _journal_stubs(tmp_path: Path, *, group: bool, member: bool) -> Path:
 
 def _run_journal_access(tmp_path: Path, user: str = "clockbot-ops", **kw):
     bin_ = _journal_stubs(tmp_path, **kw)
-    r = sh('PATH="$1:$PATH"; CB_CHANGED=0; cb_journal_access "$2"; echo "changed=$CB_CHANGED"', bin_.as_posix(), user)
+    r = sh('PATH="$(cygpath -u "$1" 2>/dev/null || echo "$1"):$PATH"; CB_CHANGED=0; cb_journal_access "$2"; echo "changed=$CB_CHANGED"', bin_.as_posix(), user)
     calls = (tmp_path / "calls.log").read_text().splitlines() if (tmp_path / "calls.log").exists() else []
     return r, calls
 

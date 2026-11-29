@@ -95,6 +95,9 @@ touches your app.
 | egress proxy `clockbot-egress` | `clockbot-egress` | nothing | CONNECT to `api.anthropic.com:443` only |
 | dashboard `clockbot-dashboard` | `clockbot-dash` | nothing | loopback only |
 
+- **The journal.** Install adds `clockbot-ops` (and only it) to the group `systemd-journal`, when the host has that group, so
+  `logs: systemd` can read the journal of the services your file lists (lines are masked and capped before the agent sees
+  them); `clockbot-agent` gets no journal access, and a host without the group prints a line saying `logs: systemd` will read nothing.
 - **sudo.** `/etc/sudoers.d/clockbot-ops` holds exactly the lines `python -m clockbot.drivers.sudoers` renders from your
   file: one `clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart <unit>.service` per unit a `restart` action
   targets, no wildcard. Install checks the shape of every line, then `visudo -cf`, before the file is moved into place,
