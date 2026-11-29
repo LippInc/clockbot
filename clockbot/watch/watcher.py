@@ -249,8 +249,7 @@ class Watcher:
                                    resolve_after_s=resolve_after_s)
         else:
             # Same source, same keys, same open alerts: the new expiry applies from the next tick.
-            # (The Tracker has no setter, and state.py is another packet's file.)
-            self.tracker._resolve_after_s = resolve_after_s
+            self.tracker.set_resolve_after_s(resolve_after_s)
         self._source_id = source_id
         self._sync_tracks(profile)
         self.profile = profile

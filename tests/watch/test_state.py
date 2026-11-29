@@ -324,6 +324,30 @@ def test_a_fire_met_after_the_deadline_is_a_new_episode_not_a_revival():
     assert out.change.status == "firing" and out.change.id != first.id
 
 
+def test_set_resolve_after_s_moves_the_expiry_of_an_open_alert_in_place():
+    tg = down()
+    tr = tracker(tg)  # 900 s
+    first = fired(tr, tg, 100.0)
+    tr.set_resolve_after_s(1800.0)
+    out = tr.step(tg, NC, NC, 100.0 + 1000.0)  # 900 would have ended it at 1000.5; 1800 has not
+    assert (out.change, out.reassert) == (None, None) and tr.firing() == [first]
+    tr.step(tg, NC, NC, 100.0 + 1800.0)
+    assert len(tr.firing()) == 1  # exactly the deadline: still firing (the book's `>`)
+    tr.step(tg, NC, NC, 100.0 + 1800.5)
+    assert tr.firing() == []
+
+
+def test_set_resolve_after_s_can_shorten_the_expiry_too():
+    tg = down()
+    tr = tracker(tg)
+    fired(tr, tg, 100.0)
+    tr.set_resolve_after_s(60.0)
+    tr.step(tg, NC, NC, 160.0)
+    assert len(tr.firing()) == 1
+    tr.step(tg, NC, NC, 161.0)
+    assert tr.firing() == []
+
+
 def test_resolve_after_is_the_callers_number():
     tg = down()
     tr = tracker(tg, resolve_after_s=60.0)

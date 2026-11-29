@@ -1449,8 +1449,35 @@ def test_a_reload_that_changes_only_resolve_after_s_keeps_the_open_alert_and_its
     assert rig.intake.kinds("withdraw") == []
     assert rig.intake.changes() == [("ServiceDown", "firing")]
     assert rig.watcher.tracker is rig.tracker_before
-    assert rig.watcher.tracker._resolve_after_s == 1800.0
     assert len({c.payload.id for c in rig.intake.kinds("accept")}) == 1
+    # (That the new expiry is the one the tracker uses is the next test: a read-back of a field proves nothing.)
+
+
+def test_the_new_expiry_of_an_expiry_only_reload_is_the_one_the_tracker_uses(tmp_path, monkeypatch):
+    # L-2. web is down 40-100 (ServiceDown fires at 60), then every probe answers dns: the app is blind, so the fire
+    # test reads not_checked, nothing re-asserts the alert and nothing clears it. The episode then ends silently
+    # `resolve_after_s` after its last assert (about 100): near 1000 with 900. Without a reload ServiceDown is gone at
+    # 1300 (the control). A reload at 120 moves the expiry 900 -> 1800 in place: it is still held at 1300.
+    base = doc(TWO)
+    new = write(tmp_path, base.replace("kind: builtin, rules: on", "kind: builtin, resolve_after_s: 1800, rules: on"),
+                "new.yaml")
+    health = lambda sid, t: "dns" if t >= 100 else ("down" if sid == "web" and t >= 40 else "ok")
+
+    def run(reload_at):
+        seen = {}
+
+        def reload(rig):
+            rig.watcher.reload(new, rig.clock())
+
+        def look(rig):
+            seen["firing"] = [a.name for a in rig.watcher.tracker.firing()]
+
+        play(tmp_path, monkeypatch, base, health=health, duration=1400,
+             events=([(reload_at, reload)] if reload_at else []) + [(1300, look)])
+        return seen["firing"]
+
+    assert "ServiceDown" not in run(None)  # the control: with 900 the episode has ended silently by 1300
+    assert "ServiceDown" in run(120)
 
 
 # ---- MED-3: the app-wide group is held while a Clockbot job's hold-off is active -----------------------------------
