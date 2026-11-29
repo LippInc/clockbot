@@ -10,16 +10,19 @@
 #                      user names is taken by something else; none of the four ports is in use by something else (the ops port
 #                      also needs net.ipv4.ip_unprivileged_port_start above it)
 #   1  packages        python3 (3.12 or newer) with venv, sudo (visudo), nftables: installed with apt when missing
-#   2  /opt/clockbot   a copy of clockbot/ and runbooks/ (app/), a venv with requirements.txt (venv/), scripts (bin/)
-#   3  the setup file  loaded with the real loader; a file that does not load stops the install here
+#   2  /opt/clockbot   stages clockbot/ and runbooks/ (stage/app), checks the setup file with the staged new code
+#                      BEFORE /opt/clockbot/app is touched, then moves the new code in (keeping app.old until step 7
+#                      passes) and updates venv/ and bin/
+#   3  the setup file  loaded with the staged new code's real loader; a file that does not load stops the install here
 #   4  sudoers         rendered by `python -m clockbot.drivers.sudoers`, shape-checked, `visudo -cf` checked, all on a file
 #                      sudo ignores; a failure stops the install before any user, key or unit is made
 #   5  users           clockbot-ops, clockbot-agent, clockbot-egress, clockbot-dash: system users, no shell, no password;
 #                      clockbot-ops (only) joins the group systemd-journal when the host has it, to read the journal for `logs: systemd`
 #   6  /etc/clockbot   ops.env and agent.env (root:root 0600), ports.env, firewall.nft, clockbot.yaml (0640 root:clockbot-ops),
 #                      the sudoers file, the units; then start
-#   7  checks          the files' modes, the agent's file, `sudo -n -l` as the agent, each service's /health
-# Before step 4 the only things changed on the system are apt packages (step 1) and /opt/clockbot (step 2).
+#   7  checks          the files' modes, the agent's file, `sudo -n -l` as the agent, each service's /health; on an
+#                      upgrade, removes app.old on pass or moves app.old back and restarts on failure
+# Before step 4 the only things changed on the system are apt packages (step 1) and (after the setup check passes) /opt/clockbot (step 2).
 #
 # Running it again changes nothing that is already right: keys, ports and the owner's own lines in ops.env are kept, a file
 # whose content is unchanged is not rewritten, and a service is restarted only when something it reads changed.
@@ -32,14 +35,20 @@ REPO="$(cd "$HERE/../.." && pwd)"
 # shellcheck source=lib.sh
 . "$HERE/lib.sh"
 
-OPT=/opt/clockbot
-ETC=/etc/clockbot
-UNIT_DIR=/etc/systemd/system
-SUDOERS_FILE=/etc/sudoers.d/clockbot-ops
-SUDOERS_NEW=/etc/sudoers.d/.clockbot-ops.new     # a name sudo ignores (it has a dot) until the check has passed
+OPT=${CB_OPT:-/opt/clockbot}
+ETC=${CB_ETC:-/etc/clockbot}
+UNIT_DIR=${CB_UNIT_DIR:-/etc/systemd/system}
+SUDOERS_FILE=${CB_SUDOERS_FILE:-/etc/sudoers.d/clockbot-ops}
+SUDOERS_NEW=${CB_SUDOERS_NEW:-/etc/sudoers.d/.clockbot-ops.new}     # a name sudo ignores (it has a dot) until the check has passed
 SETUP_DST=$ETC/clockbot.yaml
 PY=${CLOCKBOT_PYTHON:-python3}
 VENV_PY=$OPT/venv/bin/python
+SYSTEMD_RUN=${CB_SYSTEMD_RUN:-/run/systemd/system}
+SYSTEMCTL_BIN=${CB_SYSTEMCTL_BIN:-/usr/bin/systemctl}
+SUDOERS_DIR=${CB_SUDOERS_DIR:-/etc/sudoers.d}
+HEALTH_TRIES=${CB_HEALTH_TRIES:-120}
+CB_APP_UPGRADED=0
+CB_APP_RESTARTED=0
 
 say() { echo "install: $*"; }
 die() { echo "install: $*" >&2; exit 1; }
@@ -48,7 +57,7 @@ die() { echo "install: $*" >&2; exit 1; }
 [ "$#" -eq 1 ] || die "usage: sudo bash deploy/host/install.sh <path to your setup file (clockbot.yaml)>"
 SETUP_SRC="$(cd "$(dirname "$1")" 2>/dev/null && pwd)/$(basename "$1")"
 [ -f "$SETUP_SRC" ] || die "$1 is not a file (write one by hand: see deploy/host/README.md step 1)"
-[ -d /run/systemd/system ] || die "this host is not running systemd (no /run/systemd/system)"
+[ -d "$SYSTEMD_RUN" ] || die "this host is not running systemd (no /run/systemd/system)"
 for need in cp tar sha256sum useradd usermod getent stat ss realpath runuser mktemp; do
     command -v "$need" >/dev/null 2>&1 || die "$need is missing"
 done
@@ -67,7 +76,19 @@ out="$(cb_check_made_dir "$ETC")" || die "$out"
 out="$(cb_check_made_dir "$OPT")" || die "$out"
 out="$(cb_user_problems)" || die "$out"
 stage="$(mktemp -d /tmp/clockbot-install.XXXXXX)"
-trap 'rm -rf "$stage" "$SUDOERS_NEW"' EXIT
+cleanup() {
+    if [ "$CB_APP_UPGRADED" = 1 ] && [ -d "$OPT/app.old" ]; then
+        if cb_rollback_app "$OPT"; then
+            echo "install: upgrade rolled back to previous $OPT/app" >&2
+            if [ "$CB_APP_RESTARTED" = 1 ]; then
+                systemctl restart $CB_SERVICES || true
+                systemctl restart $CB_TIMER || true
+            fi
+        fi
+    fi
+    rm -rf "$stage" "$SUDOERS_NEW"
+}
+trap cleanup EXIT
 # the ports as they will be, worked out on a copy, and checked before anything is made
 if [ -f "$ETC/ports.env" ]; then cp "$ETC/ports.env" "$stage/ports.env"; fi
 saved_changed=$CB_CHANGED
@@ -102,7 +123,7 @@ if [ -n "$need_pkgs" ]; then
 fi
 "$PY" -c 'import sys; sys.exit(0 if sys.version_info >= (3, 12) else 1)' \
     || die "$PY is older than Python 3.12: install 3.12 and set CLOCKBOT_PYTHON to it"
-[ -x /usr/bin/systemctl ] || die "/usr/bin/systemctl is missing (the sudoers line and the driver name that path)"
+[ -x "$SYSTEMCTL_BIN" ] || die "/usr/bin/systemctl is missing (the sudoers line and the driver name that path)"
 
 # ---- 2 /opt/clockbot ---------------------------------------------------------------------------------------------------------------
 tree_hash() {   # tree_hash DIR: a hash of the names and contents of the files under DIR (not modes, not bytecode)
@@ -112,16 +133,43 @@ mkdir -p "$stage/app"
 (cd "$REPO" && tar --exclude='__pycache__' --exclude='*.pyc' -cf - clockbot runbooks requirements.txt) | tar --no-same-owner -xf - -C "$stage/app"
 mkdir -p "$stage/app/deploy/host"
 cp "$HERE/README.md" "$stage/app/deploy/host/README.md" 2>/dev/null || true
+
+# ---- 3 the setup file (checked with the staged new code BEFORE $OPT/app is touched) ------------------------------------------------
+if [ -x "$VENV_PY" ]; then
+    check_py="$VENV_PY"
+elif "$PY" -c 'import yaml, pydantic' >/dev/null 2>&1; then
+    check_py="$PY"
+else
+    install -d -m 0755 -o root -g root "$OPT" "$OPT/bin"
+    cb_write_marker "$OPT" app venv bin
+    say "making the venv in $OPT/venv"
+    rm -rf "$OPT/venv"
+    "$PY" -m venv "$OPT/venv"
+    say "installing requirements.txt into the venv (needs the network this once)"
+    PIP_DISABLE_PIP_VERSION_CHECK=1 PIP_NO_CACHE_DIR=1 "$OPT/venv/bin/pip" install --quiet -r "$stage/app/requirements.txt"
+    sha256sum "$stage/app/requirements.txt" | cut -d' ' -f1 > "$OPT/venv/.requirements.sha256"
+    chmod -R go+rX "$OPT/venv"
+    CB_CHANGED=1
+    check_py="$VENV_PY"
+fi
+say "loading $SETUP_SRC with the new loader"
+if ! out="$(PYTHONPATH="$stage/app" PYTHONDONTWRITEBYTECODE=1 "$check_py" -m clockbot.profile "$SETUP_SRC" 2>&1)"; then
+    echo "$out" >&2
+    die "the setup file $SETUP_SRC does not load with the new code (reasons above); fix it and run this again. Nothing under $OPT/app was changed."
+fi
+
 install -d -m 0755 -o root -g root "$OPT" "$OPT/bin"
 cb_write_marker "$OPT" app venv bin
 if [ ! -d "$OPT/app" ] || [ "$(tree_hash "$stage/app")" != "$(tree_hash "$OPT/app")" ]; then
     say "copying Clockbot to $OPT/app"
     rm -rf "$OPT/app.old"
-    [ ! -d "$OPT/app" ] || mv "$OPT/app" "$OPT/app.old"
+    if [ -d "$OPT/app" ]; then
+        mv "$OPT/app" "$OPT/app.old"
+        CB_APP_UPGRADED=1
+    fi
     mv "$stage/app" "$OPT/app"
-    chown -R root:root "$OPT/app"
+    if [ "${CB_NO_CHOWN:-0}" != 1 ]; then chown -R root:root "$OPT/app"; fi
     chmod -R u=rwX,go=rX "$OPT/app"
-    rm -rf "$OPT/app.old"
     CB_CHANGED=1
 fi
 cb_put "$HERE/serve.py" "$OPT/bin/serve.py" 644 root root
@@ -146,18 +194,11 @@ run_clockbot() {   # python module of the installed copy, as root, writing no by
     PYTHONPATH="$OPT/app" PYTHONDONTWRITEBYTECODE=1 "$VENV_PY" "$@"
 }
 
-# ---- 3 the setup file --------------------------------------------------------------------------------------------------------------
-say "loading $SETUP_SRC with the real loader"
-if ! out="$(run_clockbot -m clockbot.profile "$SETUP_SRC" 2>&1)"; then
-    echo "$out" >&2
-    die "the setup file does not load (reasons above); fix it and run this again. Nothing was installed except the packages and $OPT."
-fi
-
 # ---- 4 sudoers: render, gate, check; no user, key or unit exists yet -----------------------------------------------------------------
-[ -d /etc/sudoers.d ] || install -d -m 0750 -o root -g root /etc/sudoers.d
-run_clockbot -m clockbot.drivers.sudoers "$SETUP_SRC" --user "$CB_OPS_USER" --systemctl /usr/bin/systemctl > "$SUDOERS_NEW" \
+[ -d "$SUDOERS_DIR" ] || install -d -m 0750 -o root -g root "$SUDOERS_DIR"
+run_clockbot -m clockbot.drivers.sudoers "$SETUP_SRC" --user "$CB_OPS_USER" --systemctl "$SYSTEMCTL_BIN" > "$SUDOERS_NEW" \
     || die "the sudoers lines could not be rendered from $SETUP_SRC (reasons above)"
-chown root:root "$SUDOERS_NEW"
+cb_chown "$SUDOERS_NEW" root root
 chmod 0440 "$SUDOERS_NEW"
 cb_sudoers_check "$SUDOERS_NEW" "$CB_OPS_USER" || die "the sudoers file failed its check; not installed, nothing else changed"
 
@@ -202,13 +243,19 @@ if [ "$CB_CHANGED" = 1 ]; then
     say "starting (restarting what changed)"
     systemctl restart $CB_SERVICES
     systemctl restart $CB_TIMER
+    CB_APP_RESTARTED=1
 else
     systemctl start $CB_SERVICES $CB_TIMER      # a no-op for what already runs
 fi
 
 # ---- 7 checks ------------------------------------------------------------------------------------------------------------------------
 fails=0
-bad() { echo "install: CHECK FAILED: $*" >&2; fails=$((fails + 1)); }
+fail_reasons=""
+bad() {
+    echo "install: CHECK FAILED: $*" >&2
+    fails=$((fails + 1))
+    if [ -z "$fail_reasons" ]; then fail_reasons="$*"; else fail_reasons="$fail_reasons; $*"; fi
+}
 for spec in "$ETC/ops.env 600 root root" "$ETC/agent.env 600 root root" \
             "$SETUP_DST 640 root $CB_OPS_USER" "$SUDOERS_FILE 440 root root"; do
     # shellcheck disable=SC2086
@@ -220,7 +267,7 @@ if listing="$(runuser -u "$CB_AGENT_USER" -- sudo -n -l 2>&1 </dev/null)" && ech
 fi
 waits_for_health() {   # waits_for_health PORT: GET /health answers 200 within 60 s
     local i
-    for i in $(seq 1 120); do
+    for i in $(seq 1 "$HEALTH_TRIES"); do
         if "$VENV_PY" -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:$1/health', timeout=2).status == 200 else 1)" 2>/dev/null; then
             return 0
         fi
@@ -234,5 +281,17 @@ waits_for_health "$DASH_PORT" || bad "the dashboard does not answer on 127.0.0.1
 for u in $CB_SERVICES $CB_TIMER; do
     systemctl is-active --quiet "$u" || bad "$u is not active (journalctl -u ${u%.*} -n 30)"
 done
-[ "$fails" -eq 0 ] || die "$fails check(s) failed"
+if [ "$fails" -ne 0 ]; then
+    if [ "$CB_APP_UPGRADED" = 1 ] && [ -d "$OPT/app.old" ]; then
+        cb_rollback_app "$OPT"
+        CB_APP_UPGRADED=0
+        systemctl restart $CB_SERVICES
+        systemctl restart $CB_TIMER
+        echo "install: upgrade rolled back to previous $OPT/app because step 7 failed ($fail_reasons); services restarted" >&2
+        die "$fails check(s) failed; upgrade rolled back to previous $OPT/app ($fail_reasons)"
+    fi
+    die "$fails check(s) failed"
+fi
+CB_APP_UPGRADED=0
+rm -rf "$OPT/app.old"
 say "done. ops API http://127.0.0.1:$OPS_PORT, dashboard http://127.0.0.1:$DASH_PORT (this machine only)."

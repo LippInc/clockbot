@@ -394,3 +394,12 @@ cb_port_problem() {
     echo "port $port ($svc) is already in use$who; stop it, or run this again with $var=<a free port>"
     return 1
 }
+
+# cb_rollback_app OPT: restore $OPT/app.old back to $OPT/app after a failed upgrade.
+# Returns 0 if restored, 1 when no $OPT/app.old exists.
+cb_rollback_app() {
+    local opt=$1
+    [ -d "$opt/app.old" ] || return 1
+    rm -rf -- "$opt/app"
+    mv "$opt/app.old" "$opt/app"
+}

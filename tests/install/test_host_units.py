@@ -1172,3 +1172,271 @@ def test_hj_readme_and_the_driver_doc_say_the_install_does_it():
     assert "systemd-journal" in README.read_text(encoding="utf-8")
     doc = (REPO / "docs" / "systemd-driver.md").read_text(encoding="utf-8")
     assert "The host install" in doc and "clockbot-ops" in doc
+
+
+# ======================================================================================================================
+# Lane upgrade-path (U1): check setup file with staged code before replacing /opt/clockbot/app, keep app.old until step 7
+# ======================================================================================================================
+def upgrade_order_problems(install_text: str) -> list[str]:
+    """What is wrong with the upgrade order in install.sh: staged load check before mv, app.old kept until step 7 passes."""
+    out: list[str] = []
+    stage_check = re.search(r'PYTHONPATH="\$stage/app"[^\n]*-m clockbot\.profile "\$SETUP_SRC"', install_text)
+    if not stage_check:
+        out.append('install.sh must load "$SETUP_SRC" with PYTHONPATH="$stage/app" before touching $OPT/app')
+        return out
+    try:
+        mv_old = install_text.index('mv "$OPT/app" "$OPT/app.old"')
+        mv_new = install_text.index('mv "$stage/app" "$OPT/app"')
+    except ValueError as exc:
+        out.append(f"missing expected mv line: {exc}")
+        return out
+    if not (stage_check.start() < mv_old < mv_new):
+        out.append("staged setup load check must run before $OPT/app is moved aside or replaced")
+    if 'check_py="$VENV_PY"' not in install_text or 'check_py="$PY"' not in install_text:
+        out.append("staged check must use $VENV_PY when it exists, else $PY")
+    if "# ---- 7 checks" not in install_text:
+        out.append("missing step 7 marker")
+        return out
+    between_mv_and_step7 = install_text[mv_new:install_text.index("# ---- 7 checks")]
+    if 'rm -rf "$OPT/app.old"' in between_mv_and_step7:
+        out.append("$OPT/app.old must be kept until step 7 checks pass (do not delete it in step 2)")
+    step7 = install_text[install_text.index("# ---- 7 checks"):]
+    if "CB_APP_UPGRADED" not in install_text:
+        out.append("install.sh must track whether this run upgraded $OPT/app (CB_APP_UPGRADED)")
+    if ('mv "$OPT/app.old" "$OPT/app"' not in install_text and "cb_rollback_app" not in install_text):
+        out.append("install.sh must restore $OPT/app.old when step 7 fails after an upgrade")
+    if "systemctl restart $CB_SERVICES" not in step7 and "cb_rollback" not in step7:
+        out.append("step 7 rollback must restart $CB_SERVICES after restoring $OPT/app.old")
+    rm_old_in_step7 = re.search(r'rm -rf "\$OPT/app\.old"', step7)
+    if not rm_old_in_step7:
+        out.append("step 7 must delete $OPT/app.old only after checks pass")
+    elif 'fails" -ne 0' in step7 and rm_old_in_step7.start() < step7.index('fails" -ne 0'):
+        out.append("$OPT/app.old deletion must come after the failing-checks branch in step 7")
+    return out
+
+
+def test_u1_install_checks_staged_code_before_replacing_and_keeps_app_old_until_step7():
+    assert upgrade_order_problems(INSTALL.read_text(encoding="utf-8")) == []
+
+
+def test_u1_known_bad_unsafe_upgrade_orders_are_caught():
+    good = INSTALL.read_text(encoding="utf-8")
+    # If the order checks pass on good, verify each planted regression is caught
+    assert upgrade_order_problems(good.replace('PYTHONPATH="$stage/app"', 'PYTHONPATH="$OPT/app"'))
+    assert upgrade_order_problems(good.replace('mv "$stage/app" "$OPT/app"', 'mv "$stage/app" "$OPT/app"\n    rm -rf "$OPT/app.old"'))
+
+
+@needs_bash
+def test_u1_rollback_helper_restores_app_old_and_fails_when_absent(tmp_path):
+    opt = tmp_path / "opt"
+    (opt / "app").mkdir(parents=True)
+    (opt / "app.old").mkdir(parents=True)
+    (opt / "app" / "ver.txt").write_text("v2\n", encoding="utf-8")
+    (opt / "app.old" / "ver.txt").write_text("v1\n", encoding="utf-8")
+    r = sh('cb_rollback_app "$1"', str(opt))
+    assert r.returncode == 0, r.stderr
+    assert (opt / "app" / "ver.txt").read_text(encoding="utf-8") == "v1\n"
+    assert not (opt / "app.old").exists()
+    # When no app.old exists (first install / already rolled back), returns non-zero without touching app
+    r2 = sh('cb_rollback_app "$1"', str(opt))
+    assert r2.returncode != 0
+    assert (opt / "app" / "ver.txt").read_text(encoding="utf-8") == "v1\n"
+
+
+def _make_fake_host(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
+    """Copy the deployable tree into tmp_path/repo and create fake Linux root/systemd shims in tmp_path/bin."""
+    repo = tmp_path / "repo"
+    shutil.copytree(REPO / "clockbot", repo / "clockbot", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
+    shutil.copytree(REPO / "runbooks", repo / "runbooks")
+    shutil.copy2(REPO / "requirements.txt", repo / "requirements.txt")
+    shutil.copytree(HOST, repo / "deploy" / "host")
+
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    log = tmp_path / "systemctl.log"
+    log.write_text("", encoding="utf-8")
+    opt = tmp_path / "opt"
+    etc = tmp_path / "etc"
+    units = tmp_path / "units"
+    sudoers_dir = tmp_path / "sudoers.d"
+    systemd_run = tmp_path / "run-systemd"
+    units.mkdir()
+    sudoers_dir.mkdir()
+    systemd_run.mkdir()
+
+    py_shim = bin_ / "fake-python"
+    py_shim.write_text(
+        f'#!/usr/bin/env bash\n'
+        f'if [ "${{1:-}}" = "-c" ]; then\n'
+        f'  case "${{2:-}}" in\n'
+        f'    *"urllib.request"*)\n'
+        f'      [ "${{CB_TEST_FAIL_HEALTH:-0}}" = 1 ] && exit 1\n'
+        f'      exit 0 ;;\n'
+        f'    *) exit 0 ;;\n'
+        f'  esac\n'
+        f'fi\n'
+        f'if [ "${{1:-}} ${{2:-}}" = "-m venv" ]; then\n'
+        f'  mkdir -p "$3/bin"\n'
+        f'  cp "{py_shim.as_posix()}" "$3/bin/python"\n'
+        f'  printf \'#!/usr/bin/env bash\\nexit 0\\n\' > "$3/bin/pip"\n'
+        f'  chmod 755 "$3/bin/python" "$3/bin/pip"\n'
+        f'  exit 0\n'
+        f'fi\n'
+        f'exec "{Path(sys.executable).as_posix()}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bin_ / "id").write_text(
+        '#!/usr/bin/env bash\n'
+        'if [ "$1" = "-u" ] && [ "$#" -eq 1 ]; then echo 0; exit 0; fi\n'
+        'if [ "$1" = "-nG" ]; then echo "clockbot-ops systemd-journal"; exit 0; fi\n'
+        'exec /usr/bin/id "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bin_ / "install").write_text(
+        '#!/usr/bin/env bash\n'
+        'args=()\n'
+        'while [ "$#" -gt 0 ]; do\n'
+        '  case "$1" in\n'
+        '    -o|-g) shift 2 ;;\n'
+        '    *) args+=("$1"); shift ;;\n'
+        '  esac\n'
+        'done\n'
+        'exec /usr/bin/install "${args[@]}"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    real_stat = shutil.which("stat") or "/usr/bin/stat"
+    (bin_ / "stat").write_text(
+        f'#!/usr/bin/env bash\n'
+        f'if [ "${{1:-}}" = "-c" ] && [ "${{2:-}}" = "%a %U %G" ]; then\n'
+        f'  target="$3"\n'
+        f'  mode="$("{real_stat}" -c "%a" "$target")" || exit 1\n'
+        f'  case "$target" in\n'
+        f'    */clockbot.yaml) echo "$mode root clockbot-ops" ;;\n'
+        f'    *) echo "$mode root root" ;;\n'
+        f'  esac\n'
+        f'  exit 0\n'
+        f'fi\n'
+        f'exec "{real_stat}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bin_ / "systemctl").write_text(
+        f'#!/usr/bin/env bash\n'
+        f'echo "systemctl $*" >> "{log.as_posix()}"\n'
+        f'if [ "${{1:-}}" = "is-active" ]; then exit "${{CB_TEST_ACTIVE:-0}}"; fi\n'
+        f'exit 0\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bin_ / "getent").write_text(
+        '#!/usr/bin/env bash\n'
+        '[ "$1 $2" = "group systemd-journal" ] && { echo "systemd-journal:x:999:"; exit 0; }\n'
+        'exit 2\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    (bin_ / "sysctl").write_text("#!/usr/bin/env bash\necho 1024\n", encoding="utf-8", newline="\n")
+    for noop in ("chown", "passwd", "useradd", "usermod", "ss", "visudo", "runuser"):
+        (bin_ / noop).write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8", newline="\n")
+    for f in bin_.iterdir():
+        f.chmod(0o755)
+
+    env = {
+        **os.environ,
+        "PATH": f"{bin_.as_posix()}:{os.environ['PATH']}",
+        "CLOCKBOT_PYTHON": py_shim.as_posix(),
+        "CB_OPT": opt.as_posix(),
+        "CB_ETC": etc.as_posix(),
+        "CB_UNIT_DIR": units.as_posix(),
+        "CB_SUDOERS_DIR": sudoers_dir.as_posix(),
+        "CB_SUDOERS_FILE": (sudoers_dir / "clockbot-ops").as_posix(),
+        "CB_SUDOERS_NEW": (sudoers_dir / ".clockbot-ops.new").as_posix(),
+        "CB_SYSTEMD_RUN": systemd_run.as_posix(),
+        "CB_SYSTEMCTL_BIN": (bin_ / "systemctl").as_posix(),
+        "CB_NO_CHOWN": "1",
+        "CB_HEALTH_TRIES": "1",
+    }
+    return repo, env, log
+
+
+def _tree_bytes(root: Path) -> dict[str, bytes]:
+    return {
+        p.relative_to(root).as_posix(): p.read_bytes()
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and "__pycache__" not in p.parts
+    }
+
+
+@posix_only
+def test_u1_upgrade_paths_end_to_end(tmp_path):
+    """Exercise install.sh on a fake Linux host: (d) first install, (a) staged refusal, (b) step-7 rollback, (c) clean upgrade."""
+    repo, env, log = _make_fake_host(tmp_path)
+    setup_file = tmp_path / "clockbot.yaml"
+    setup_file.write_text(SETUP, encoding="utf-8", newline="\n")
+    opt = Path(env["CB_OPT"])
+    install_sh = (repo / "deploy" / "host" / "install.sh").as_posix()
+
+    # (d) first install behaves as today
+    r1 = subprocess.run([BASH, install_sh, setup_file.as_posix()], capture_output=True, text=True, env=env, timeout=60)
+    assert r1.returncode == 0, r1.stdout + r1.stderr
+    assert (opt / "app").is_dir() and not (opt / "app.old").exists()
+    v1_tree = _tree_bytes(opt / "app")
+
+    # (a) staged loader refuses the setup file -> exits non-zero naming the file, $OPT/app is byte-identical
+    profile_main = repo / "clockbot" / "profile" / "__main__.py"
+    orig_main = profile_main.read_text(encoding="utf-8")
+    profile_main.write_text(
+        "import sys\nprint(f'{sys.argv[1]} line 1: refused by new loader')\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    r_refuse = subprocess.run([BASH, install_sh, setup_file.as_posix()], capture_output=True, text=True, env=env, timeout=60)
+    assert r_refuse.returncode != 0
+    assert setup_file.as_posix() in r_refuse.stderr and "line 1" in r_refuse.stderr
+    assert _tree_bytes(opt / "app") == v1_tree
+    assert not (opt / "app.old").exists()
+
+    # (b) staged loader accepts, code changes (v2), step 7 fails -> restores v1 tree and restarts services
+    profile_main.write_text(orig_main, encoding="utf-8")
+    (repo / "clockbot" / "_v2_marker.py").write_text("VERSION = 2\n", encoding="utf-8")
+    log.write_text("", encoding="utf-8")
+    r_fail7 = subprocess.run(
+        [BASH, install_sh, setup_file.as_posix()],
+        capture_output=True,
+        text=True,
+        env={**env, "CB_TEST_FAIL_HEALTH": "1"},
+        timeout=60,
+    )
+    assert r_fail7.returncode != 0
+    assert "rolled back" in r_fail7.stderr.lower()
+    assert _tree_bytes(opt / "app") == v1_tree
+    assert not (opt / "app.old").exists()
+    restarts = [ln for ln in log.read_text(encoding="utf-8").splitlines() if ln.startswith("systemctl restart clockbot-firewall")]
+    assert len(restarts) >= 2, f"expected initial restart + rollback restart, got {log.read_text()}"
+
+    # (c) passing upgrade leaves no app.old and installs v2
+    r_ok = subprocess.run([BASH, install_sh, setup_file.as_posix()], capture_output=True, text=True, env=env, timeout=60)
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert (opt / "app" / "clockbot" / "_v2_marker.py").is_file()
+    assert not (opt / "app.old").exists()
+
+
+@posix_only
+def test_u1_first_install_step7_failure_does_not_claim_rollback(tmp_path):
+    """A failing step 7 on a first install (no old copy) behaves as today."""
+    repo, env, _ = _make_fake_host(tmp_path)
+    setup_file = tmp_path / "clockbot.yaml"
+    setup_file.write_text(SETUP, encoding="utf-8", newline="\n")
+    install_sh = (repo / "deploy" / "host" / "install.sh").as_posix()
+    r = subprocess.run(
+        [BASH, install_sh, setup_file.as_posix()],
+        capture_output=True,
+        text=True,
+        env={**env, "CB_TEST_FAIL_HEALTH": "1"},
+        timeout=60,
+    )
+    assert r.returncode != 0
+    assert "rolled back" not in r.stderr.lower()
+    assert not (Path(env["CB_OPT"]) / "app.old").exists()
