@@ -44,8 +44,9 @@ def test_ruled_out_names_value_and_source_and_not_checked_never_prints_as_ruled_
                 [chk("errors_on_new_version", "not_checked", "5xx share unknown (prometheus down)", "readings")]),
     ]), view=VIEW)
     assert r.ruled_out == ["restart shop-blue: ruled out, shop-blue memory at 41% of its limit, growing 0 KB/s (promql)"]
-    assert not any("roll shop back" in x for x in r.ruled_out)
-    assert any(x.startswith("roll shop back to its previous release: could not check") for x in r.not_checked)
+    words = VIEW.words("switch_back", {})   # whatever the setup file (or the fallback) says for that action
+    assert not any(x.startswith(words) for x in r.ruled_out)
+    assert any(x.startswith(f"{words}: could not check") for x in r.not_checked)
 
 
 def test_known_bad_a_source_that_failed_is_listed_and_a_source_never_asked_for_is_not():
