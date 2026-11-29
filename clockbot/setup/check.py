@@ -63,6 +63,23 @@ def impact_warnings(p) -> list:
     return out
 
 
+def render_robots_warnings(p) -> list:
+    """Warnings (never refusals) when a Render service's `health:` path is `/robots.txt`.
+
+    Render answers `GET /robots.txt` itself while a free service sleeps without reaching or waking
+    the service, so a sleeping or broken app reads `up` there."""
+    from urllib.parse import urlsplit
+    out = []
+    for sid, s in p.services.items():
+        if getattr(s.platform, "kind", None) != "render" or not s.health:
+            continue
+        if urlsplit(s.health).path == "/robots.txt":
+            out.append(f"warning: service {sid} is on Render with health path `/robots.txt`; Render answers "
+                       "GET /robots.txt itself while a free service sleeps without reaching the service, so use a "
+                       "real app endpoint instead.")
+    return out
+
+
 def rule_lines(p) -> list:
     from clockbot.profile.rules import RULES, effective_settings
     builtin = next((s for s in p.alerts.sources if s.kind == "builtin"), None)
@@ -147,7 +164,7 @@ def main(argv: list, say: Callable[[str], None] = print) -> int:
         return 1
     say(summary(profile, path))
     say("")
-    warnings = impact_warnings(profile)
+    warnings = impact_warnings(profile) + render_robots_warnings(profile)
     for w in warnings:
         say(w)
     if warnings:

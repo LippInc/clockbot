@@ -27,7 +27,7 @@ chmod 644 deploy/docker/clockbot.yaml                       # the containers run
 
 Only `docker` and `external` services work in this install (the ops API runs in a container: no `systemd` or `process`
 host services). `vercel` works with `VERCEL_TOKEN` (and `VERCEL_TEAM_ID` for a team), and `render` with `RENDER_API_KEY` (made in the Render dashboard, Account Settings > API Keys), in `deploy/docker/ops.env`
-(step 2). `k8s` needs `CLOCKBOT_K8S_API` and a token file mounted into the ops API (`CLOCKBOT_K8S_TOKEN_FILE`), which
+(step 2). Do not use `/robots.txt` as a `render` service's `health:` path: Render answers `GET /robots.txt` itself while a free service sleeps without reaching or waking the service. `k8s` needs `CLOCKBOT_K8S_API` and a token file mounted into the ops API (`CLOCKBOT_K8S_TOKEN_FILE`), which
 this install does not provide. Without what a kind needs, the ops API stops at start and names it.
 
 ## 2. Keys
