@@ -305,8 +305,9 @@ class Signals:
 class Restore:
     """<out>/RESTORE.sh: what is left to undo if the runner dies without its cleanup (kill -9, OOM, a reboot)."""
 
-    def __init__(self, out: Path, install: "Install", clock, log):
+    def __init__(self, out: Path, install: "Install", clock, log, app_dir: str | None = None):
         self.path, self.install, self.clock, self.log = Path(out) / "RESTORE.sh", install, clock, log
+        self.app_dir = app_dir or os.getcwd()  # where the rows' commands run (--app-dir; else the runner's own)
         self.mode: str | None = None  # the mode to set back, while the runner has changed it
         self.revert: tuple[str, str] | None = None  # (fault id, revert) of the fault injected and not reverted yet
         self.said = False
@@ -322,7 +323,7 @@ class Restore:
                       "set -x"]
             if self.revert:
                 fid, cmd = self.revert
-                lines += [f"# the revert of {fid}", f"cd {shlex.quote(os.getcwd())} && (", cmd.rstrip("\n"), ")"]
+                lines += [f"# the revert of {fid}", f"cd {shlex.quote(self.app_dir)} && (", cmd.rstrip("\n"), ")"]
             if self.mode:
                 lines += [f"# the agent back in CLOCKBOT_MODE={self.mode}",
                           f"cd {shlex.quote(self.install.root.as_posix())} && "
@@ -646,7 +647,7 @@ class Runner:
 
     def _step(self, steps: list, name: str, cmd: str, timeout: float, t0: float | None) -> CmdResult:
         at = self.clock()
-        r = self.shell.run(cmd, timeout)
+        r = self.shell.run(cmd, timeout, cwd=self.args.app_dir)  # --app-dir: every row command runs there
         steps.append({"step": name, "at": at, "t": None if t0 is None else round(at - t0, 1), **r.as_dict()})
         return r
 
@@ -916,12 +917,16 @@ def parse(argv) -> argparse.Namespace:
     p.add_argument("--only", default=None, help="comma-separated fault ids")
     p.add_argument("--cooldown", type=float, default=960.0)
     p.add_argument("--max-s", dest="max_s", type=float, default=900.0)
+    p.add_argument("--app-dir", dest="app_dir", default=None,
+                   help="the folder every row command runs in (and RESTORE.sh's cd); default: the runner's own")
     p.add_argument("--dry-run", action="store_true")
     return p.parse_args(argv)
 
 
 def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, say) -> None:
     say(f"DRY RUN: nothing is run. Install {install.root} (compose file {install.compose_file}).")
+    say(f"rows: every row command runs with /bin/sh in {a.app_dir or os.getcwd()}"
+        + (" (--app-dir)" if a.app_dir else " (the runner's own folder; --app-dir sets another)"))
     say(f"mode: read the agent's mode: cid=$({install.compose('ps', '-q', 'agent')}); "
         f"{install.docker} inspect -f {shlex.quote(MODE_TEMPLATE)} \"$cid\"")
     say(f"mode: if it is not {a.mode}: CLOCKBOT_MODE={a.mode} {install.up_agent()}; wait for healthy and "
@@ -990,6 +995,11 @@ def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep
     install_root = Path(a.install)
     if not (install_root / "deploy" / "docker" / "compose.yml").is_file():
         problems.append(f"--install {install_root}: no deploy/docker/compose.yml there")
+    if a.app_dir is not None:
+        if Path(a.app_dir).is_dir():
+            a.app_dir = str(Path(a.app_dir).resolve())
+        else:
+            problems.append(f"--app-dir {a.app_dir}: no such folder")
     if problems:
         for p in problems:
             print(f"input: {p}", file=sys.stderr)
@@ -1066,7 +1076,7 @@ def _series(a, rows, outcomes, order, shell, install: Install, clock, sleep, jud
         return EXIT_INSTALL
     cid, health, original = install.agent()
     changed = False
-    restore = Restore(out, install, clock, log)
+    restore = Restore(out, install, clock, log, a.app_dir)
     restore.write()
     runner = Runner(a, shell, clock, sleep, judge, log, install, where, declared, signals=signals, restore=restore)
     active = None

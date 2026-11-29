@@ -1516,3 +1516,74 @@ def test_h2_a_dead_terminal_never_stops_the_revert_or_the_mode_restore(tmp_path)
     assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep, stdout=out) == 0
     assert (tmp_path / "f1.reverted").exists() and w.mode == "RULES"
     assert record(w)["status"] == "GRADED" and summary(w)["graded"] == 1
+
+
+# ---- fix 3, F3-1: --app-dir (every row command, and RESTORE.sh's cd, run in the app's own folder) ----------------
+def _app_dir_row(w: World) -> tuple[Path, dict]:
+    """A row whose commands only work from its own folder: they name relative files that are there and nowhere else."""
+    app = w.tmp / "the app"  # a space on purpose: the folder is quoted wherever it is written
+    app.mkdir()
+    (app / "app.marker").write_text("x\n", encoding="utf-8")
+    return app, {"inject": "touch broken.flag && touch injected.flag",
+                 "broken_check": "test -f app.marker && test -f broken.flag",
+                 "healthy_check": "test -f app.marker && test ! -f broken.flag",
+                 "revert": "rm -f broken.flag && touch reverted.flag"}
+
+
+def test_f3_1_a_row_that_works_only_from_its_folder_passes_with_app_dir(tmp_path):
+    w = World(tmp_path)
+    app, row = _app_dir_row(w)
+    seen = {}
+
+    def go(t0):
+        seen["restore"] = (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+        w.incident("inc-20270115-080030-f31a", t0 + 30, t0 + 60, ops=(("restart_vm", "done", True),),
+                   fix=lambda: (app / "broken.flag").unlink(missing_ok=True))
+    w.on_inject[row["inject"]] = go
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, "--app-dir", str(app)) == 0
+    r = summary(w)["rows"][0]
+    assert (r["status"], r["observed"], r["pass"]) == ("GRADED", "RESOLVED", True)
+    assert (app / "injected.flag").exists() and (app / "reverted.flag").exists()
+    # RESTORE.sh's revert line goes to the app's folder, quoted
+    assert f"cd {RG.shlex.quote(str(app.resolve()))} && (" in seen["restore"]
+    steps = [json.loads(x) for x in (tmp_path / "out" / "runs" / "f1.steps.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert all(s["ok"] for s in steps if s["step"] in ("pre healthy_check", "inject", "revert"))
+
+
+def test_f3_1_the_same_row_without_app_dir_runs_in_the_runners_folder_and_is_void(tmp_path):
+    w = World(tmp_path)
+    app, row = _app_dir_row(w)
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 0
+    r = summary(w)["rows"][0]
+    assert r["status"] == "VOID" and "healthy_check exits non-zero" in r["void"]
+    assert not (app / "injected.flag").exists()
+
+
+def test_f3_1_without_app_dir_restore_sh_still_holds_the_runners_folder(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    seen = {}
+    w.on_inject[row["inject"]] = lambda t0: seen.setdefault(
+        "restore", (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8"))
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_, "--max-s", "10")
+    assert f"cd {RG.shlex.quote(os.getcwd())} && (" in seen["restore"]
+
+
+def test_f3_1_an_app_dir_that_is_not_there_is_exit_2_before_anything_runs(tmp_path, capsys):
+    w = World(tmp_path)
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, "--app-dir", str(tmp_path / "nowhere")) == 2
+    assert w.calls == [] and not (tmp_path / "out").exists()
+    assert "--app-dir" in capsys.readouterr().err
+
+
+def test_f3_1_the_dry_run_says_where_the_rows_run(tmp_path, capsys):
+    w = World(tmp_path)
+    app, row = _app_dir_row(w)
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, "--app-dir", str(app), "--dry-run") == 0
+    assert f"every row command runs with /bin/sh in {app.resolve()} (--app-dir)" in capsys.readouterr().out
+    assert w.calls == []
