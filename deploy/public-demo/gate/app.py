@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import math
 import os
+import secrets
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Callable
 
 import httpx
@@ -46,6 +50,7 @@ class GateSettings:
     poll_interval_s: float = 2.0
     reset_timeout_s: float = 180.0
     enable_background_poll: bool = True
+    state_file: str | None = None
 
     @classmethod
     def from_env(cls) -> "GateSettings":
@@ -65,6 +70,7 @@ class GateSettings:
             poll_interval_s=float(os.environ.get("GATE_POLL_INTERVAL_S", "2")),
             reset_timeout_s=float(os.environ.get("GATE_RESET_TIMEOUT_S", "180")),
             enable_background_poll=_bool_env("GATE_BACKGROUND_POLL", True),
+            state_file=os.environ.get("GATE_STATE_FILE") or None,
         )
 
 
@@ -85,7 +91,7 @@ def _is_open(row: dict) -> bool:
 
 
 class BreakGate:
-    """In-memory state machine enforcing public-demo safety and rate limits (no IPs ever written to disk)."""
+    """State machine enforcing public-demo safety and rate limits (only salted IP hashes are persisted)."""
 
     def __init__(
         self,
@@ -111,9 +117,75 @@ class BreakGate:
         self.resetting: bool = False
         self._break_seq: int = 0
 
+        self.ip_salt: str = secrets.token_hex(16)
         self.ip_hits: dict[str, list[float]] = {}
         self.daily_day: str = _utc_day(clock())
         self.daily_count: int = 0
+        self._load_state()
+
+    def _ip_key(self, ip: str) -> str:
+        return hashlib.sha256(f"{self.ip_salt}:{ip}".encode("utf-8")).hexdigest()[:24]
+
+    def _load_state(self) -> None:
+        if not self.settings.state_file:
+            return
+        path = Path(self.settings.state_file)
+        if not path.is_file():
+            return
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        if isinstance(data.get("ip_salt"), str) and data["ip_salt"]:
+            self.ip_salt = data["ip_salt"]
+        if isinstance(data.get("daily_day"), str) and isinstance(data.get("daily_count"), int):
+            self.daily_day = data["daily_day"]
+            self.daily_count = max(0, data["daily_count"])
+        raw_hits = data.get("ip_hits")
+        if isinstance(raw_hits, dict):
+            self.ip_hits = {
+                str(k): [float(t) for t in v if isinstance(t, (int, float))]
+                for k, v in raw_hits.items()
+                if isinstance(v, list)
+            }
+        self.in_flight = bool(data.get("in_flight", False))
+        self.saw_open = bool(data.get("saw_open", False))
+        self.needs_reset = bool(data.get("needs_reset", False))
+        if isinstance(data.get("last_break_at"), (int, float)):
+            self.last_break_at = float(data["last_break_at"])
+        if isinstance(data.get("closed_at"), (int, float)):
+            self.closed_at = float(data["closed_at"])
+        if isinstance(data.get("known_ids_at_break"), list):
+            self.known_ids_at_break = {str(x) for x in data["known_ids_at_break"]}
+        now = self.clock()
+        self._roll_day(now)
+        self._prune_ips(now)
+
+    def _save_state(self) -> None:
+        if not self.settings.state_file:
+            return
+        path = Path(self.settings.state_file)
+        payload = {
+            "ip_salt": self.ip_salt,
+            "daily_day": self.daily_day,
+            "daily_count": self.daily_count,
+            "ip_hits": self.ip_hits,
+            "in_flight": self.in_flight,
+            "saw_open": self.saw_open,
+            "needs_reset": self.needs_reset,
+            "last_break_at": self.last_break_at,
+            "closed_at": self.closed_at,
+            "known_ids_at_break": sorted(self.known_ids_at_break),
+        }
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
 
     def client_ip(self, request: Request) -> str:
         raw = request.headers.get(self.settings.client_ip_header, "")
@@ -179,6 +251,7 @@ class BreakGate:
         await self._post_reset()
         self.needs_reset = False
         self.cached_active_run = None
+        self._save_state()
 
     def _apply_world(self, now: float, rows: list[dict], active_run: str | None) -> tuple[str | None, list[dict], str | None]:
         """Update lifecycle flags from observed incidents + chaos status without holding lock across I/O."""
@@ -186,11 +259,14 @@ class BreakGate:
         self.has_status_snapshot = True
         open_now = any(_is_open(r) for r in rows)
         current_ids = {str(r["id"]) for r in rows if r.get("id")}
+        prev_flags = (self.in_flight, self.saw_open, self.needs_reset, self.closed_at)
 
         if open_now:
             if self.in_flight:
                 self.saw_open = True
             self.last_seen_open = True
+            if (self.in_flight, self.saw_open, self.needs_reset, self.closed_at) != prev_flags:
+                self._save_state()
             return "busy", rows, active_run
 
         if self.in_flight:
@@ -213,6 +289,20 @@ class BreakGate:
             self.last_seen_open = False
             self.closed_at = now
             self.needs_reset = True
+        elif not self.needs_reset and active_run is not None:
+            # Gate restarted mid-break before the alert fired: adopt active_run so the first poll does not reset it.
+            self.in_flight = True
+            self.saw_open = False
+            self.needs_reset = True
+            if self.last_break_at is None:
+                self.last_break_at = now
+            if not self.known_ids_at_break:
+                self.known_ids_at_break = current_ids
+            self._save_state()
+            return "busy", rows, active_run
+
+        if (self.in_flight, self.saw_open, self.needs_reset, self.closed_at) != prev_flags:
+            self._save_state()
 
         if self.closed_at is not None and (now - self.closed_at) < self.settings.cooldown_s:
             return "cooldown", rows, active_run
@@ -266,6 +356,7 @@ class BreakGate:
                 if reset_ok and seq == self._break_seq:
                     self.needs_reset = False
                     self.cached_active_run = None
+                    self._save_state()
 
     async def handle_break(self, name: str, ip: str) -> JSONResponse:
         async with self.lock:
@@ -299,7 +390,8 @@ class BreakGate:
             if self.daily_count >= self.settings.daily_limit:
                 return JSONResponse({"detail": DAILY_CAP_MESSAGE}, status_code=429)
 
-            if len(self.ip_hits.get(ip, [])) >= self.settings.ip_limit:
+            ip_key = self._ip_key(ip)
+            if len(self.ip_hits.get(ip_key, [])) >= self.settings.ip_limit:
                 return JSONResponse(
                     {"detail": f"Rate limit reached ({self.settings.ip_limit} breaks per hour). Please wait and try again."},
                     status_code=429,
@@ -324,7 +416,7 @@ class BreakGate:
                 body = {"detail": r.text[:300]}
 
             if 200 <= r.status_code < 300:
-                self.ip_hits.setdefault(ip, []).append(now)
+                self.ip_hits.setdefault(ip_key, []).append(now)
                 self.daily_count += 1
                 self.in_flight = True
                 self.saw_open = False
@@ -335,6 +427,13 @@ class BreakGate:
                 if isinstance(body, dict) and body.get("run_id"):
                     self.cached_active_run = str(body["run_id"])
                     self.has_status_snapshot = True
+                self._save_state()
+                out = {
+                    k: body[k]
+                    for k in ("run_id", "template", "injected_at")
+                    if isinstance(body, dict) and k in body
+                }
+                return JSONResponse(out, status_code=r.status_code)
             return JSONResponse(body, status_code=r.status_code)
 
 
