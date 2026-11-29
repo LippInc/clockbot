@@ -176,11 +176,16 @@ def test_rpm_is_asked_when_dpkg_is_missing_and_both_spellings_are_tried():
         assert [c[0] for c in run.calls].count("dpkg-query") == 1        # a missing tool is asked once, not again
 
 
-def test_rpm_failing_in_another_way_is_not_an_answer():
+def test_rpm_is_decided_by_its_exit_code_and_stdout_whatever_stderr_says():
+    # fix run 1: the words a tool prints depend on the host's language, so they are never read (a database that rpm cannot
+    # open exits with a code other than 1 or prints nothing useful, and then the tool counts as missing)
     run = Calls({"dpkg-query": (127, "", ""), "rpm": (1, "", "error: cannot open Packages database in /var/lib/rpm\n")})
     o = H.Owners(run)
-    assert o.packaged("/etc/systemd/system/a.service") is False         # no tool answered: the path rule
-    assert o.packaged("/lib/systemd/system/a.service") is True
+    assert o.packaged("/etc/systemd/system/a.service") is False         # rpm ran, exit 1, no package name: not owned
+    assert o.packaged("/lib/systemd/system/a.service") is False
+    broken = H.Owners(Calls({"dpkg-query": (127, "", ""), "rpm": (255, "", "error: cannot open Packages database\n")}))
+    assert broken.packaged("/etc/systemd/system/a.service") is False     # exit 255: not an answer, the path rule
+    assert broken.packaged("/lib/systemd/system/a.service") is True
 
 
 def test_no_dpkg_and_no_rpm_uses_the_path_rule():

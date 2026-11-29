@@ -46,6 +46,7 @@ PROC_MAX_PIDS = 2000
 
 PLAIN_PATH = re.compile(r"/[A-Za-z0-9._@:+-]+(?:/[A-Za-z0-9._@:+-]+)*")
 TRANSIENT_DIRS = ("/run/systemd/transient/",)
+GENERATED_DIRS = ("/run/systemd/generator",)           # generator, generator.early, generator.late (a SysV script's unit)
 
 
 
@@ -58,10 +59,13 @@ class NoHostApp(Exception):
 
 
 # ---- the real seams (the same limits as init_docker's, plus stderr and an IPv6 fetch) ----------------------
+C_LOCALE = {"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"}      # every host command speaks English: no text of a tool is read
+
+
 def host_run(argv: list) -> tuple:
     try:
         p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                           timeout=D.RUN_TIMEOUT_S, shell=False)
+                           timeout=D.RUN_TIMEOUT_S, shell=False, env={**os.environ, **C_LOCALE})
     except FileNotFoundError:
         return 127, "", ""
     except subprocess.TimeoutExpired:
@@ -312,7 +316,9 @@ class Owners:
     """Is a unit file from an OS package? `dpkg-query -S`, else `rpm -qf` (each tried on both spellings of the path); with
     neither tool, the path rule: a file under /etc/systemd/system/ is the app's, any other path is a package's.
     A tool that is missing (not found, exit 127, could not start, timed out, or answered with something that is not an
-    answer) is skipped for good; a tool that ran and said "no owner" decides."""
+    answer) is skipped for good; a tool that ran and said "no owner" decides. The words a tool prints are never read (a
+    host may print them in its own language): dpkg answers by exit code and a `<package>: <path>` line on stdout, rpm by
+    exit code and a package name on stdout."""
 
     def __init__(self, run: Callable):
         self.run = run
@@ -342,18 +348,17 @@ class Owners:
     def _tool(self, tool: str, path: str) -> Optional[bool]:
         for p in twins(path):
             if tool == "dpkg":
-                code, out, err = call(self.run, ["dpkg-query", "-S", p])
-                if code == 0 and any(ln.endswith(": " + p) and not ln.startswith("diversion by")
-                                     for ln in out.splitlines()):
+                code, out, _err = call(self.run, ["dpkg-query", "-S", p])
+                if code not in (0, 1):
+                    return None
+                if any(ln.endswith(": " + p) and not ln.startswith("diversion by") for ln in out.splitlines()):
                     return True
-                if code in (0, 1) and (code == 0 or "no path found" in err or not err):
-                    continue
-                return None
-            code, out, err = call(self.run, ["rpm", "-qf", p])
+                continue                                    # exit 0 or 1 and no `<package>: <path>` line: not owned
+            code, out, _err = call(self.run, ["rpm", "-qf", p])
             if code == 0 and out.strip():
                 return True
-            if code == 1 and ("not owned" in err or (not err and not out.strip())):
-                continue
+            if code == 1 and not out.strip():
+                continue                                    # exit 1 and no package name: not owned
             return None
         return False
 
@@ -445,7 +450,7 @@ def read_host(run: Callable, read_file: Callable, units: Optional[list] = None, 
     for n in names:
         p = by_name.get(n)
         if p is None:
-            hr.units.append(HostUnit(name=n, props=UnitProps(id=n)))
+            hr.units.append(HostUnit(name=n, props=UnitProps(id=n), running=False))     # never read: not counted
             continue
         hr.units.append(HostUnit(name=n, props=p, running=p.active in ("active", "reloading")))
     # sockets and the units that own them
@@ -489,6 +494,9 @@ R_NAME = ("its name is not one the setup file takes (letters, digits, `@`, `.`, 
 R_SECRET = "its unit name looks like a secret to the setup file (rename the unit to include it)"
 R_OWN = "Clockbot's own unit (clockbot-*)"
 R_TRANSIENT = "transient unit: no unit file of its own"
+R_NOT_FOUND = "listed as running, but systemd has no unit loaded under that name (not-found)"
+R_GENERATED = "generated from an old init script; name it with --unit if it is yours"
+R_SNAP = "a snap package; name it with --unit if it is yours"
 R_PATH = "its unit file path is not plain text init could use to find its package"
 R_PKG = "from an OS package, and neither a datastore nor a web front"
 R_PKG_QUIET = "a packaged datastore or web front that listens on no TCP port"
@@ -606,7 +614,16 @@ def choose(hr: HostRead, named: bool = False) -> Draft:
         if u.stem.startswith(OWN_PREFIX):
             _skip(skip, R_OWN, name)
             continue
+        if u.stem.startswith("snap."):
+            _skip(skip, R_SNAP, name)
+            continue
+        if u.props.load == "not-found":
+            _skip(skip, R_NOT_FOUND, name)
+            continue
         frag = u.props.fragment
+        if frag.startswith(GENERATED_DIRS):
+            _skip(skip, R_GENERATED, name)
+            continue
         if not frag or frag.startswith(TRANSIENT_DIRS):
             _skip(skip, R_TRANSIENT, name)
             continue
@@ -743,7 +760,8 @@ def _ask_health(s: D.Svc, info: HostInfo, d: Draft, fetch, clock, deadline, prog
         return True
     probe = D.Svc(name=PROBE_NAME, running=True, kind=s.kind,
                   published=[(a, p, p) for p, a in sorted(askable.items())])
-    ok = D.probe_health(probe, fetch, clock, deadline, progress)
+    shown = s.name if UNIT_RE.fullmatch(s.name) and not secret_rule(s.name) else "a unit"
+    ok = D.probe_health(probe, fetch, clock, deadline, lambda m: progress(m.replace(PROBE_NAME, shown, 1)))
     s.health_note = probe.health_note
     s.health_elapsed_s = probe.health_elapsed_s
     if probe.health_url:
