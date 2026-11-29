@@ -213,3 +213,23 @@ def test_the_help_lists_the_flag_and_the_output_says_what_to_do_next(tmp_path):
     r = tool_run(tmp_path, "--install", "keys.env")
     assert "APP_NETWORK" in r.stdout and "ANTHROPIC_API_KEY" in r.stdout and "CLOCKBOT_MODE" in r.stdout
     assert "eval-results" not in r.stdout and "trap-pack" not in r.stdout
+
+
+# ---- fix run 1, LOW-4: the APP_NETWORK hint is printed until the line exists, then never ------------------------------
+def test_low4_the_app_network_hint_is_printed_on_the_first_run_only_until_the_line_is_set(tmp_path, capsys):
+    p = tmp_path / ".env"
+    run(p, "--install")
+    assert "echo APP_NETWORK=" in capsys.readouterr().out
+    p.write_text(p.read_text(encoding="utf-8") + "APP_NETWORK=p_default\n", encoding="utf-8")
+    before = p.read_bytes()
+    env = run(p, "--install")
+    out = capsys.readouterr().out
+    assert "APP_NETWORK" not in out, out
+    assert p.read_bytes() == before and env["APP_NETWORK"] == "p_default"
+    assert (p.read_text(encoding="utf-8").count("APP_NETWORK=") == 1)
+
+
+def test_low4_an_empty_app_network_line_still_counts_as_not_set(tmp_path, capsys):
+    p = tmp_path / ".env"
+    run(p, "--install", text="APP_NETWORK=\n")
+    assert "echo APP_NETWORK=" in capsys.readouterr().out
