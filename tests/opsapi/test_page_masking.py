@@ -13,7 +13,8 @@ import json
 
 import pytest
 
-from clockbot.opsapi import pagemask
+from clockbot.opsapi import outbound, pagemask
+from clockbot.pages import clean_page
 from clockbot.secretshape import MASK
 from tests.pages._receiver import Receiver
 
@@ -116,7 +117,7 @@ def test_a_short_value_is_not_a_secret_and_plain_words_survive():
 
 def test_a_hidden_character_inside_a_known_value_does_not_hide_it():
     secrets = ["signing-secret-7"]
-    title, lines = pagemask.mask_page("t", ["x signing-​secret-7 y", "signing-\x1b[0msecret-7"], secrets)
+    title, lines = pagemask.mask_page("t", ["x signing-\u200bsecret-7 y", "signing-\x1b[0msecret-7"], secrets)
     assert lines == [f"x {MASK} y", MASK]
 
 
@@ -135,3 +136,125 @@ def test_a_line_break_in_the_title_cannot_split_a_key():
 @pytest.mark.parametrize("plain", ["web is down", "restart refused", "db.up 0", "p99 latency 3.2s"])
 def test_ordinary_page_text_is_unchanged(plain):
     assert pagemask.mask_page(plain, [plain], []) == (plain, [plain])
+
+
+# ---- MED-A: the text that is masked is the text that is sent -------------------------------------------------------
+# Known-bad (run on the code before this change, all four sinks): the masker kept a tab (`logshape.clean_line`), so a tab
+# inside a secret hid it from the masking; `clean_page` in every sender then dropped the tab, and the whole secret reached
+# the sink (`AssertionError: the approval token split by a tab reached the sink body`). The senders' cleaning now runs
+# first, inside the masker, and nothing runs after the masking that could join a secret back.
+
+TAB = "\t"
+HEX40 = "0123456789abcdef0123456789abcdef01234567"
+PAGE_LINE = {"webhook": "page: {kind: webhook, url_env: PW_HOOK_URL, secret_env: PW_HOOK_SECRET}",
+             "ntfy": "page: {kind: ntfy, url_env: PW_HOOK_URL}",
+             "slack": "page: {kind: slack, url_env: PW_HOOK_URL}"}
+
+
+def tab_split_title_and_lines() -> tuple[str, list[str]]:
+    """The approval token (a value the ops API holds) and a 40-hex run, each split by a tab, in the title and in a line."""
+    return (f"down approve-{TAB}test-token",
+            [f"tab: approve-{TAB}test-token", f"hex tab: {HEX40[:20]}{TAB}{HEX40[20:]}", "web.up 0"])
+
+
+def sink_copy(kind: str, rx: Receiver, sent_file) -> tuple[str, str]:
+    """(title, the lines joined by \\n) as the sink received them."""
+    raw = sent_file.read_text(encoding="utf-8").splitlines()[0] if kind == "file" else rx.requests[0]["body"].decode()
+    got = json.loads(raw)
+    if kind == "slack":
+        return got["text"].partition("\n")[::2]
+    return got["title"], got["message"] if kind == "ntfy" else "\n".join(got["lines"])
+
+
+@pytest.mark.parametrize("kind", ["webhook", "ntfy", "slack", "file"])
+async def test_a_tab_inside_a_secret_reaches_no_sink_and_the_store_holds_what_the_sink_got(tmp_path, monkeypatch, kind):
+    title, lines = tab_split_title_and_lines()
+    sent_file = tmp_path / "sent.jsonl"
+    with Receiver() as rx:
+        async with Proxy([f"127.0.0.1:{rx.port}"], monkeypatch) as proxy:
+            monkeypatch.setenv(outbound.ENV, proxy.url)
+            wire(monkeypatch, proxy.url, f"http://127.0.0.1:{rx.port}/topic")
+            line = PAGE_LINE.get(kind) or f'page: {{kind: file, path: "{sent_file.as_posix()}"}}'
+            r = build(tmp_path, monkeypatch, text=profile_text(line))
+            resp = await r.client.post("/v1/page", json={**page_body(), "title": title, "lines": lines}, headers=AGENT)
+            shown = (await r.client.get("/v1/pages")).text
+    assert resp.status_code == 200 and resp.json()["status"] == "sent", resp.text
+    sent_title, sent_body = sink_copy(kind, rx, sent_file)
+    stored = (r.settings.data_dir / "pages.jsonl").read_text(encoding="utf-8")
+    for where, text in (("the sink body", sent_title + "\n" + sent_body), ("pages.jsonl", stored), ("/v1/pages", shown),
+                        ("the /v1/page answer", resp.text)):
+        assert APPROVAL not in text, f"the approval token split by a tab reached {where}"
+        assert HEX40 not in text, f"the 40-hex run split by a tab reached {where}"
+    assert MASK in sent_title and MASK in sent_body  # masked, not merely cut
+    rec = page_lines(r)[-1]
+    assert (sent_title, sent_body) == (rec["title"], "\n".join(rec["lines"]))  # the stored copy is the sent copy
+
+
+# Every character `clean_page` drops (a sample of each range of its set) and three escape sequences, then a lone surrogate
+# (the senders replace it with U+FFFD): each planted inside a known secret, in the title and in a line.
+DROPPED_CHARS = ["\t", "\r", "\x00", "\x07", "\x1b", "\x1f", "\x7f", "\x85", "\x9f", "\xad", "\u200b", "\u2028", "\u2029",
+                "\u202a", "\u202e", "\u2060", "\u2064", "\u2066", "\u2069", "\u3164", "\ufeff", "\U000e0000", "\U000e007f", "\x1b[31m", "\x9b31m", "\x1b]0;t\x07"]
+LONE_SURROGATES = ["\ud800", "\udfff"]
+DROPPED = DROPPED_CHARS + LONE_SURROGATES
+
+
+async def test_no_character_a_sender_drops_can_join_a_secret_back_together(tmp_path, monkeypatch):
+    """One page per character through the file sink (the cleaning is one function for every sink). None may reach the sink
+    or the store, and what the sink got is what the store holds.
+
+    Known-bad for a lone surrogate (the code before this change): the model refused one in the title but took one in a line;
+    the masker kept it, `/v1/page` could not encode its answer and `/v1/pages` (the dashboard's inbox) answered 500 for
+    every reader while that record existed (`UnicodeEncodeError: ... surrogates not allowed`). The senders' cleaning, which
+    turns one into U+FFFD, now runs first."""
+    monkeypatch.delenv(outbound.ENV, raising=False)
+    sent_file = tmp_path / "sent.jsonl"
+    r = build(tmp_path, monkeypatch, text=profile_text(f'page: {{kind: file, path: "{sent_file.as_posix()}"}}'))
+    for n, dropped in enumerate(DROPPED_CHARS):
+        body = {**page_body(f"page-key-{n:04d}", f"inc-page-{n}"), "title": f"t approve-{dropped}test-token",
+                "lines": [f"approve-{dropped}test-token", f"{HEX40[:20]}{dropped}{HEX40[20:]}", "web.up 0"]}
+        resp = await r.client.post("/v1/page", json=body, headers=AGENT)
+        assert resp.status_code == 200, f"{dropped!r}: {resp.status_code} {resp.text[:200]}"
+    for n, bad in enumerate(LONE_SURROGATES):  # httpx's json= cannot encode one: on the wire it rides as a JSON escape
+        body = {**page_body(f"page-key-9{n:03d}", f"inc-page-9{n}"), "title": "t", "lines": [f"approve-{bad}test-token"]}
+        resp = await r.client.post("/v1/page", content=json.dumps(body).encode("ascii"),
+                                   headers={**AGENT, "Content-Type": "application/json"})
+        assert resp.status_code == 200, f"{bad!r} in a line: {resp.status_code}"
+        title_bad = {**body, "title": f"t approve-{bad}test-token", "idempotency_key": f"page-key-8{n:03d}"}
+        resp = await r.client.post("/v1/page", content=json.dumps(title_bad).encode("ascii"),
+                                   headers={**AGENT, "Content-Type": "application/json"})
+        assert resp.status_code == 422 and resp.json()["detail"][0]["type"] == "string_unicode", resp.text[:200]
+    inbox = await r.client.get("/v1/pages")
+    assert inbox.status_code == 200, "a page made the inbox unreadable"
+    latest = {p["incident_id"]: p for p in page_lines(r)}
+    sent = [json.loads(x) for x in sent_file.read_text(encoding="utf-8").splitlines()]
+    assert len(sent) == len(DROPPED_CHARS) + len(LONE_SURROGATES) == len(latest)
+    for where, text in (("the file sink", sent_file.read_text(encoding="utf-8")),
+                        ("pages.jsonl", (r.settings.data_dir / "pages.jsonl").read_text(encoding="utf-8")),
+                        ("/v1/pages", inbox.text)):
+        assert APPROVAL not in text and HEX40 not in text, f"a secret split by a dropped character reached {where}"
+    for got in sent:
+        rec = latest[got["incident_id"]]
+        assert (got["title"], got["lines"]) == (rec["title"], rec["lines"])
+    assert [p["lines"][0] for p in (latest[f"inc-page-9{n}"] for n in range(2))] == [f"approve-\ufffdtest-token"] * 2
+
+@pytest.mark.parametrize("dropped", DROPPED)
+def test_a_dropped_character_inside_a_secret_is_gone_before_the_rules_read_it(dropped):
+    """`mask_page` drops what the senders drop before it masks, so the secret is whole when the rules read it; the sender's
+    own cleaning (`clean_page`) then changes nothing, so the stored copy is the sent copy. A lone surrogate is the one
+    character a sender replaces rather than drops (U+FFFD): a secret it splits stays split at the sink, never joined."""
+    title, lines = pagemask.mask_page(f"t approve-{dropped}test-token",
+                                      [f"approve-{dropped}test-token", f"{HEX40[:20]}{dropped}{HEX40[20:]}"], [APPROVAL])
+    text = title + "".join(lines)
+    assert APPROVAL not in text and HEX40 not in text
+    assert clean_page(title, lines) == (title, lines, 0)  # what the masker left is what the sink gets
+    if dropped in LONE_SURROGATES:
+        assert text == f"t approve-\ufffdtest-token" + f"approve-\ufffdtest-token" + f"{HEX40[:20]}\ufffd{HEX40[20:]}"
+    else:
+        assert (title, lines) == (f"t {MASK}", [MASK, MASK])
+
+
+def test_a_tab_inside_a_key_word_or_a_url_password_cannot_keep_the_value_readable():
+    """Known-bad (the code before this change): the masking read `pass<TAB>word=` (no secret key) and `user:pa<TAB>ss@` (no
+    password before the @); the sender then dropped the tab, and the sink read `password=...` and `user:pass@`."""
+    _, lines = pagemask.mask_page("t", [f"pass{TAB}word={PASSWORD}", f"https://user:pa{TAB}ss@host.example/x"], [])
+    assert lines == [f"password={MASK}", f"https://user:{MASK}@host.example/x"]

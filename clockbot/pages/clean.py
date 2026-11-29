@@ -6,6 +6,10 @@ field is capped: one runaway page can flood a phone or a webhook consumer, and a
 that kept a newline could split into a forged header on a sink that uses the header form.
 When content is dropped the page says so (` (cut)`, and for lines the count plus where
 the full page lives), so nobody mistakes a trimmed copy for the whole page.
+
+The character cleaning (`clean_chars`) is also the first step of the ops API's page masking
+(`clockbot.opsapi.pagemask`): what a sink would drop is dropped before the masking runs, so
+no sender can join two halves of a secret back together by dropping a character after it.
 """
 from __future__ import annotations
 
@@ -19,6 +23,16 @@ MESSAGE_MAX = 3500
 
 CUT = " (cut)"
 CUT_NOTE = " (cut: {n} more lines, full page in the dashboard)"
+
+# A terminal escape: CSI (`ESC [` or the one-byte C1 form, parameters, a final byte), OSC (up to BEL or ST), or a
+# two-byte escape. Dropped whole: `CONTROLS` below would take only the ESC and leave the rest of the sequence.
+# `clockbot.drivers.logshape` strips the same sequences from log lines (one home).
+ANSI = re.compile(
+    "\x1b\\[[0-?]*[ -/]*[@-~]"                # CSI
+    "|\x9b[0-?]*[ -/]*[@-~]"                  # CSI, the one-byte C1 form
+    "|\x1b\\][^\x07\x1b\x9c]*(?:\x07|\x1b\\\\|\x9c)"   # OSC, ended by BEL or ST
+    "|\x1b[@-Z\\\\-_]"                        # any other two-byte escape
+)
 
 # Every C0/C1 control except \n — tab (\x09) and \r included: pages ride inside headers
 # and one-line JSON payloads, where only \n is ever wanted (and never in a title).
@@ -40,13 +54,21 @@ CONTROLS = _CONTROLS  # the public name: clockbot.drivers.logshape strips the sa
 _SURROGATES = re.compile("[\ud800-\udfff]")
 
 
-def clean_text(s: str, max_len: int, *, single_line: bool = False) -> str:
-    """Drop control characters (\\n kept unless `single_line`, which titles use), replace
-    lone surrogates with U+FFFD, and cut to `max_len` with ` (cut)`."""
-    text = _CONTROLS.sub("", s)
+def clean_chars(s: str, *, single_line: bool = False) -> str:
+    """`s` without the characters a page may not carry: terminal escapes, every control character but `\\n` (a tab and
+    `\\r` included), the invisible and bidi characters of `CONTROLS`; a line break too when `single_line` (titles). A
+    lone surrogate becomes U+FFFD. Nothing else changes, and the result cleaned again is itself: this is what the ops API
+    runs before it masks a page (`pagemask.mask_page`), so a sender's `clean_page` finds nothing left to drop."""
+    text = ANSI.sub("", s)
+    text = _CONTROLS.sub("", text)
     if single_line:
         text = text.replace("\n", "")
-    text = _SURROGATES.sub("�", text)
+    return _SURROGATES.sub("�", text)
+
+
+def clean_text(s: str, max_len: int, *, single_line: bool = False) -> str:
+    """`clean_chars`, then cut to `max_len` with ` (cut)`."""
+    text = clean_chars(s, single_line=single_line)
     if len(text) > max_len:
         keep = max_len - len(CUT)
         text = (text[:keep] + CUT) if keep > 0 else text[:max_len]

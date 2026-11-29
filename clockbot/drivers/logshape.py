@@ -5,22 +5,14 @@ The secret rule itself lives in `clockbot.secretshape` and is not repeated here.
 """
 from __future__ import annotations
 
-import re
-
 from clockbot import secretshape
-from clockbot.pages.clean import CONTROLS
+from clockbot.pages.clean import ANSI, CONTROLS
 
 TAIL_MAX = 500                    # most lines `logs(service, tail)` ever returns
 LINE_CHARS = 2000                 # one line, after masking (the readings layer cuts at the same length)
 WINDOW_MAX_LINES = 10_000         # the window read for a log reading: same caps as `FileLogTail`
 WINDOW_MAX_BYTES = 1024 * 1024
-# a terminal escape: CSI (`ESC [` or the one-byte C1 form, parameters, a final byte), OSC (up to BEL or ST), or a two-byte escape
-_ANSI = re.compile(
-    "\x1b\\[[0-?]*[ -/]*[@-~]"                # CSI
-    "|\x9b[0-?]*[ -/]*[@-~]"                  # CSI, the one-byte C1 form
-    "|\x1b\\][^\x07\x1b\x9c]*(?:\x07|\x1b\\\\|\x9c)"   # OSC, ended by BEL or ST
-    "|\x1b[@-Z\\\\-_]"                        # any other two-byte escape
-)
+# a terminal escape: CSI, OSC or a two-byte escape (`clockbot.pages.clean.ANSI`, one home)
 _DELIMS = " \t\"'`,;(){}[]<>|"
 
 
@@ -44,10 +36,11 @@ def cap_line(line: str) -> str:
 
 
 def clean_line(line: str) -> str:
-    """`line` without terminal escapes, C0 and C1 controls (a tab stays), bidi overrides and isolates, zero-width and
-    other invisible characters: the set `clockbot.pages.clean` drops from page text. An escape would otherwise sit
-    inside a secret's lookbehind (`ESC[33m` then `sk-...`), and a hidden character inside a token breaks its shape."""
-    return "\t".join(CONTROLS.sub("", part) for part in _ANSI.sub("", line).split("\t"))
+    """`line` without terminal escapes, C0 and C1 controls (a tab stays: a log's fields are tab-separated), bidi overrides
+    and isolates, zero-width and other invisible characters: the set `clockbot.pages.clean` drops from page text, minus
+    the tab (pages drop it too, in `clean_chars`). An escape would otherwise sit inside a secret's lookbehind (`ESC[33m`
+    then `sk-...`), and a hidden character inside a token breaks its shape."""
+    return "\t".join(CONTROLS.sub("", part) for part in ANSI.sub("", line).split("\t"))
 
 
 def shape_lines(lines: list[str]) -> list[str]:

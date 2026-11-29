@@ -1039,8 +1039,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         """The part of a page that can never fail on the network: the `job_started` line (what the budget counts) and
         the local record in pages.jsonl, which the dashboard shows from now on. No await: a caller checks the budget
         and calls this with nothing in between. The caller then awaits `finish_page` with what this returns.
-        The title and lines are masked here, before the record is stored: the dashboard copy and the copy that is sent
-        are the same masked text (`pagemask`: the ops API's own secrets by value, then the credential shapes)."""
+        The title and lines are cleaned and masked here, before the record is stored: the dashboard copy and the copy that is
+        sent are the same masked text (`pagemask`: the senders' cleaning, the ops API's own secrets by value, then the shapes)."""
         title, lines = pagemask.mask_page(
             title, lines, pagemask.known_secrets(s, cur["profile"], cur["secrets"]))
         params = {"kind": kind, "source": "intake"} if source == "intake" else {"kind": kind}

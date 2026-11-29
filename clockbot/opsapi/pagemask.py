@@ -2,13 +2,14 @@
 the secrets the ops API itself holds.
 
 A page's words are the app's: an alert name is free sender text, and the agent copies readings and log lines into a page.
-This text now leaves the machine (ntfy, Slack, a webhook), so a key in it must never ride along. Two steps, in this order:
+This text now leaves the machine (ntfy, Slack, a webhook), so a key in it must never ride along. Three steps, in this order:
 
+0. the text is cleaned the way every sender cleans it (`clockbot.pages.clean.clean_chars`: terminal escapes, every
+   control character but a line break, the tab included, the invisible and bidi characters, a lone surrogate), so the
+   text that is masked is the text that is sent. Nothing runs after the masking that could drop a character and join
+   two halves of a secret back together (a tab inside a token once did exactly that);
 1. every secret the ops API holds is replaced wherever it appears, whatever it looks like (`known_secrets` lists them);
-2. `agentview.mask_lines` (terminal escapes and invisible characters out, then `secretshape.mask_lines`) masks what has the
-   shape of a credential: a key, a header, `password=...`, a private key block.
-
-Text is cleaned first, so a zero-width character cannot split a known value and hide it.
+2. `secretshape.mask_lines` masks what has the shape of a credential: a key, a header, `password=...`, a private key block.
 """
 from __future__ import annotations
 
@@ -19,8 +20,7 @@ from typing import Any
 
 from clockbot import secretshape
 from clockbot.drivers import k8s
-from clockbot.drivers.logshape import clean_line
-from clockbot.opsapi import agentview
+from clockbot.pages.clean import clean_chars
 
 MASK = secretshape.MASK
 # A value shorter than this is not a credible secret, and replacing it would wreck plain text ("1", "on", "8000").
@@ -85,22 +85,23 @@ def known_secrets(settings: Any, profile: Any, source_secrets: Mapping[str, str]
 
 
 def mask_page(title: str, lines: list[str], secrets: list[str]) -> tuple[str, list[str]]:
-    """(title, lines) with every known secret replaced, then the credential shapes masked. The title is one line (a line
-    break in it is dropped, as the senders do) and a line holding line breaks is masked piece by piece, so a private key
-    in one line is still seen as a key. The number of lines does not change."""
-    def hide(text: str) -> str:
-        text = clean_line(text)
+    """(title, lines) cleaned, then with every known secret replaced, then the credential shapes masked. The title is one
+    line (a line break in it is dropped, as the senders do) and a line holding line breaks is masked piece by piece, so a
+    private key in one line is still seen as a key. The number of lines does not change. What comes out is what every sink
+    sends: a sender's `clean_page` finds nothing left to drop in it."""
+    def hide(text: str, single_line: bool = False) -> str:
+        text = clean_chars(text, single_line=single_line)   # the senders' cleaning, first: nothing joins a secret back after this
         for secret in secrets:
             text = text.replace(secret, MASK)
         return text
 
-    pieces: list[str] = [hide(title.replace("\n", ""))]
+    pieces: list[str] = [hide(title, single_line=True)]
     counts: list[int] = []
     for line in lines:
-        parts = [hide(p) for p in line.split("\n")]
+        parts = [hide(p) for p in clean_chars(line).split("\n")]
         counts.append(len(parts))
         pieces += parts
-    masked = agentview.mask_lines(pieces)
+    masked = secretshape.mask_lines(pieces)
     out_lines, i = [], 1
     for n in counts:
         out_lines.append("\n".join(masked[i:i + n]))
