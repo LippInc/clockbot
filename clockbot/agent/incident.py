@@ -1434,6 +1434,8 @@ class Manager:
                                  window_s=self.limits.repeat_page_s,
                                  need=NEED_ALREADY.format(id=have[0].id, services=", ".join(svcs)))
                 report = self._build(inc, outcome, reason)
+                if isinstance(report, PlainReport):  # the rebuild failed: the plain report still holds the page back
+                    report.page_kind, report.need = None, NEED_ALREADY.format(id=have[0].id, services=", ".join(svcs))
         elif report.model_down_no_fix and report.page_kind and self._model_down_paged_lately(report):
             last_id, last_at = self.model_down_page or ("", 0.0)
             inc.audit.append("page_held_back", kind="fyi", already_paged=last_id, also=[],

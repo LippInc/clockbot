@@ -242,3 +242,47 @@ async def test_a2rv_m1_a_reload_during_a_re_ask_before_the_first_fix_is_seen_bef
     assert judged == [1]
     [(outcome, reason)] = outcomes(evs)
     assert outcome == rep.HANDOVER and "reloaded" in reason and NEW_SHA[:12] in reason
+
+
+# ---- A2 review L1: a held-back hand-over whose report cannot be rendered never pages again -----------------------------
+class StandInReport:
+    """A report that reads the log as the real one does for its page: no page once the backstop held it back."""
+    model_down_no_fix = False
+    model: dict = {}
+
+    def __init__(self, iid, events, broken=False):
+        self.title, self.broken = f"NoSuchAlert on shop ({iid})", broken
+        held = any(e["type"] == "page_held_back" for e in events)
+        self.page_kind, self.need = (None, "already paged") if held else ("your_turn", "your turn")
+
+    def markdown(self):
+        if self.broken:
+            raise RuntimeError("markdown cannot render")
+        return "# r"
+
+    def as_dict(self):
+        return {"title": self.title, "page_kind": self.page_kind}
+
+    def page_lines(self):
+        return [self.title]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_a2rv_l1_a_held_back_hand_over_pages_once_even_when_its_rebuilt_report_cannot_render(tmp_path, monkeypatch,
+                                                                                                    broken):
+    first: list[str] = []
+
+    def build(iid, events, view=None):
+        held = any(e["type"] == "page_held_back" for e in events)
+        return StandInReport(iid, events, broken=broken and held and iid not in first)
+    monkeypatch.setattr(rep, "build", build)
+    clock, ops, m = setup(tmp_path, repeat_page_s=600, handover_settle_s=0)
+    [a] = m.on_alerts([alert("NoSuchAlert", "fpA")])
+    first.append(a)
+    await finish(m)
+    clock.t += 5
+    [b] = m.on_alerts([alert("NoSuchAlert", "fpB")])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [a]       # one page for the fault, not two
+    evs_b = [e["type"] for e in events(m, b)]
+    assert "page_held_back" in evs_b and "page" not in evs_b
