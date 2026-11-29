@@ -395,3 +395,33 @@ async def test_same_fingerprint_fires_again_later_as_a_new_fault_pages_once_each
     await m4.recover()
     await finish(m4)
     assert len(ops.pages) == 5
+
+
+async def test_while_the_startup_read_still_fails_a_new_dependent_fault_pages_and_the_held_page_follows(tmp_path):
+    services = {"web": svc(health=True, depends_on=["db"]), "api": svc(health=True, depends_on=["db"]),
+                "db": svc(kind="external", health=True)}
+    clock, ops, m, ik, t0, db, web, db_inc, held = await _held(tmp_path, services)
+    ik.forward = lambda views: None
+    clock.t += 30
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), web], clock.t)  # web still fires
+    real = ops.alerts
+    state = {"down": True}
+
+    async def alerts():
+        if state["down"]:
+            raise SourceDown("alerts", "ops API still starting")
+        return await real()
+    ops.alerts = alerts
+    m2 = _restart(ops, clock, tmp_path, m, ik)
+    await m2.recover()
+    await asyncio.sleep(0)
+    assert m2._reopen_tasks and not m2.incidents  # the held records wait for a read; none is registered meanwhile
+    clock.t += 30
+    api = _am_alert("ServiceDown", "fp-api", "api", clock.t)  # a new real fault; db is fine
+    ik.accept([api], clock.t)
+    [api_inc] = [i for i in m2.incidents]
+    await asyncio.wait_for(m2.incidents[api_inc].task, 10)
+    assert [p["title"] for p in ops.pages[1:]] == ["ServiceDown on api"], [p["title"] for p in ops.pages]
+    state["down"] = False  # the ops API is back: the held web alert (db resolved while down) pages too
+    await finish(m2)
+    assert len(ops.pages) == 3 and "web" in ops.pages[2]["title"], [p["title"] for p in ops.pages]
