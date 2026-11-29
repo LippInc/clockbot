@@ -136,7 +136,46 @@ def action_lines(p) -> list:
     return out
 
 
-def main(argv: list, say: Callable[[str], None] = print) -> int:
+FREE_PLAN_HOURS = {"render": 750}      # a free plan's instance-hours a month, per workspace (the free-hours guard's rule)
+
+
+def month_hours(now: float) -> int:
+    import calendar
+    import time
+    t = time.gmtime(now)
+    return calendar.monthrange(t.tm_year, t.tm_mon)[1] * 24
+
+
+def probe_hour_lines(p, now: float) -> list:
+    """The month's probe-hours of each probed service on a platform whose free plan counts instance-hours. A probe every
+    10 s keeps a free service awake the whole month. The file does not say the plan; `check --live` asks the driver, and
+    fails the line above the free hours."""
+    out = []
+    hours = month_hours(now)
+    for kind, limit in FREE_PLAN_HOURS.items():
+        probed = [sid for sid, s in p.services.items() if s.platform.kind == kind and s.health]
+        if not probed:
+            continue
+        out.append(f"probe-hours this month ({hours} h in it): {', '.join(probed)} on {kind}, probed every 10 s: "
+                   f"{hours} h each. If a service is on the free plan, its workspace has {limit} free instance-hours a "
+                   f"month: {len(probed)} probed free services would use {len(probed) * hours} h"
+                   + (" (more than the free hours)" if len(probed) * hours > limit else "")
+                   + ". The file does not say the plan: `check --live` asks the platform, and fails above the free hours.")
+    return out
+
+
+def disk_lines(p) -> list:
+    """A `/` disk read on the machine the ops API runs on: in the Docker install that is not the host's `/`."""
+    from clockbot.readings.host import declared_disk_paths
+    if "/" not in declared_disk_paths(p):
+        return []
+    return ["disk./.used_ratio: in the Docker install the ops API reads / inside its own container, which is the disk "
+            "that holds Docker's data-root (`docker info --format '{{.DockerRootDir}}'`, /var/lib/docker by default), "
+            "not necessarily the host's /. On a host install it is the host's /. To read the host's / from the Docker "
+            "install, give the builtin source `disks: [{path: /, from: kit}]` (node_exporter through Prometheus)."]
+
+
+def main(argv: list, say: Callable[[str], None] = print, now: float | None = None) -> int:
     if any(a in LIVE_FLAGS or a.startswith(tuple(f + "=" for f in LIVE_FLAGS)) for a in argv):
         from clockbot.setup import live
         return live.main(argv)
@@ -168,4 +207,14 @@ def main(argv: list, say: Callable[[str], None] = print) -> int:
     say("")
     for line in action_lines(profile):
         say(line)
+    import time
+    more = probe_hour_lines(profile, time.time() if now is None else now) + disk_lines(profile)
+    if more:
+        say("")
+    for line in more:
+        say(line)
+    say("")
+    say("This proves the file loads. To prove it against the running Clockbot (containers, health URLs, readings, keys): "
+        "`python tools/setup.py check --live` (Docker install: `docker compose -f deploy/docker/compose.yml run --rm "
+        "oncall check --live`).")
     return 0
