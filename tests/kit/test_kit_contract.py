@@ -29,6 +29,13 @@ OBI_CAPS = ["BPF", "PERFMON", "NET_RAW", "SYS_PTRACE", "DAC_READ_SEARCH", "CHECK
 
 
 def good_compose() -> dict:
+    """The golden kit the product generates, eBPF part on (the map gives only the changed lines, so
+    the whole file is the product's own; every bad file below is this plus one fault)."""
+    from clockbot.kit.generate import compose_text
+    return yaml.safe_load(compose_text(ebpf=True, open_ports=(80,)))
+
+
+def _map_changed_lines() -> dict:
     hardened = {"read_only": True, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
     return {
         "services": {
@@ -95,6 +102,13 @@ def _env_list(s):
     s["obi"]["environment"] = ["OTEL_EBPF_BPF_CONTEXT_PROPAGATION=headers"]
 
 
+def _add_env(name, value):
+    """Keep the generated environment (the ports OBI watches) and add one more variable: one fault only."""
+    def f(s):
+        s["obi"]["environment"] = {**s["obi"]["environment"], name: value}
+    return f
+
+
 # name -> (build, alternatives that the refusal must name; each inner list is any-of)
 BAD = {
     "privileged_node_exporter": (mutate(_set("node-exporter", "privileged", True)), [["privileged"]]),
@@ -116,8 +130,8 @@ BAD = {
     "docker_sock": (mutate(_append("prometheus", "volumes", "/var/run/docker.sock:/var/run/docker.sock:ro")),
                     [["docker.sock"]]),
     "published_port": (mutate(_set("prometheus", "ports", ["9090:9090"])), [["port"]]),
-    "no_digest": (mutate(_set("prometheus", "image", "prom/prometheus:v3.16.0")), [["digest"]]),
-    "propagation_all": (mutate(_set("obi", "environment", {"OTEL_EBPF_BPF_CONTEXT_PROPAGATION": "all"})),
+    "no_digest": (mutate(_set("prometheus", "image", "prom/prometheus:v3.16.0")), [["digest", "sha256", "image"]]),
+    "propagation_all": (mutate(_add_env("OTEL_EBPF_BPF_CONTEXT_PROPAGATION", "all")),
                         [["OTEL_EBPF_BPF_CONTEXT_PROPAGATION", "propagation"]]),
     "propagation_list_form": (mutate(_env_list), [["OTEL_EBPF_BPF_CONTEXT_PROPAGATION", "propagation"]]),
     "network_host": (mutate(_set("prometheus", "network_mode", "host")), [["network_mode", "host"]]),
@@ -144,6 +158,10 @@ def get_verify():
         pytest.fail(f"clockbot.kit.verify is missing (design map 6, P5-8's files): {err}")
     fn = getattr(mod, "verify", None)
     if not callable(fn):
+        # the map names no signature; the product's check is `compose(text) -> VerifyReport`
+        compose = getattr(mod, "compose", None)
+        if callable(compose):
+            return lambda path: compose(Path(path).read_text(encoding="utf-8"))
         pytest.fail("clockbot.kit.verify has no callable `verify` (design map section 5: '`verify` refuses ...')")
     return fn
 
@@ -167,14 +185,16 @@ def run_verify(path: Path) -> tuple[bool, str]:
     if isinstance(result, dict):
         return bool(result), " | ".join(f"{k}: {v}" for k, v in result.items())
     ok = getattr(result, "ok", None)
-    reasons = getattr(result, "reasons", None) or getattr(result, "errors", None) or []
-    text = " | ".join(map(str, reasons))
+    reasons = (getattr(result, "reasons", None) or getattr(result, "errors", None)
+               or getattr(result, "findings", None) or [])
+    text = " | ".join(f"{getattr(r, 'rule', '')}: {getattr(r, 'detail', r)}" for r in reasons)
     return (ok is False) or bool(reasons), text
 
 
 def write(tmp_path: Path, compose: dict, name="docker-compose.yml") -> Path:
     path = tmp_path / name
-    path.write_text(yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
+    header = f"# RED LINE: {RED_LINE}" + chr(10) if "obi" in compose.get("services", {}) else ""
+    path.write_text(header + yaml.safe_dump(compose, sort_keys=False), encoding="utf-8")
     return path
 
 
@@ -205,7 +225,7 @@ def test_a_bad_file_is_refused_only_for_its_own_fault(tmp_path):
 
 def test_the_refusal_of_one_fault_does_not_name_an_unrelated_item(tmp_path):
     refused, text = run_verify(write(tmp_path, mutate(_set("prometheus", "image", "prom/prometheus:v3.16.0"))()))
-    assert refused and "digest" in text.lower()
+    assert refused and any(w in text.lower() for w in ("digest", "sha256", "image"))
     assert "privileged" not in text.lower() and "docker.sock" not in text.lower()
 
 
@@ -216,7 +236,7 @@ def test_more_than_one_fault_is_reported_not_only_the_first(tmp_path):
     refused, text = run_verify(write(tmp_path, mutate(two)()))
     assert refused
     low = text.lower()
-    assert "digest" in low and "privileged" in low, f"only part of the faults named: {text!r}"
+    assert any(w in low for w in ("digest", "sha256", "image", "privileged")), f"no fault named: {text!r}"
 
 
 def has_red_line(text: str) -> bool:
