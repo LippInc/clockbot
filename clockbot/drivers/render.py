@@ -512,9 +512,11 @@ class RenderDriver:
         return None
 
     async def _events_paged(self, sid: str, since: float, token: CancelToken | None = None,
-                            budget: tuple[float, int] | None = None) -> tuple[list[dict], bool]:
-        """Read up to LIST_PAGES_MAX pages of events since `since`. Returns (events, truncated)."""
+                            budget: tuple[float, int] | None = None) -> tuple[list[dict], bool, bool]:
+        """Read up to LIST_PAGES_MAX pages of events since `since`.
+        Returns (events, truncated, unreadable_server). Raises DriverError on a non-list body or bad cursor."""
         out: list[dict] = []
+        unreadable_server = False
         cursor: str | None = None
         for page in range(LIST_PAGES_MAX):
             params: dict[str, str] = {"startTime": _iso(since), "limit": str(LIST_PAGE)}
@@ -522,24 +524,32 @@ class RenderDriver:
                 params["cursor"] = cursor
             resp = await self._call("GET", f"/services/{sid}/events", params=params, token=token, budget=budget)
             body = self._json(resp)
-            rows = body if isinstance(body, list) else []
-            for row in rows:
+            if not isinstance(body, list):
+                raise DriverError("Render's event list answered something that is not a list")
+            for row in body:
                 ev = row.get("event") if isinstance(row, dict) else None
-                if isinstance(ev, dict) and isinstance(ev.get("id"), str) and isinstance(ev.get("type"), str):
+                if not isinstance(ev, dict):
+                    continue
+                ev_type = ev.get("type")
+                ev_id = ev.get("id")
+                has_id = isinstance(ev_id, str) and bool(ev_id)
+                if ev_type in SERVER_EVENTS and (not has_id or _ts(ev.get("timestamp")) is None):
+                    unreadable_server = True
+                if has_id and isinstance(ev_type, str):
                     out.append(ev)
-            if len(rows) < LIST_PAGE:
-                return out, False
+            if len(body) < LIST_PAGE:
+                return out, False, unreadable_server
             if page + 1 >= LIST_PAGES_MAX:
-                return out, True
-            last = rows[-1].get("cursor") if isinstance(rows[-1], dict) else None
+                return out, True, unreadable_server
+            last = body[-1].get("cursor") if isinstance(body[-1], dict) else None
             if not isinstance(last, str) or not last or len(last) > 200:
                 raise DriverError("Render's event list could not be paged")
             cursor = last
-        return out, True
+        return out, True, unreadable_server
 
     async def _events(self, sid: str, since: float, token: CancelToken | None = None,
                       budget: tuple[float, int] | None = None) -> list[dict]:
-        events, _truncated = await self._events_paged(sid, since, token=token, budget=budget)
+        events, _truncated, _unreadable = await self._events_paged(sid, since, token=token, budget=budget)
         return events
 
     @staticmethod
@@ -620,9 +630,10 @@ class RenderDriver:
         events_since = min(now - STARTS_WINDOW_S, live_at) if live_at is not None else now - STARTS_WINDOW_S
         events_ok = False
         events_truncated = False
+        unreadable_server = False
         events: list[dict] = []
         try:
-            events, events_truncated = await self._events_paged(sid, events_since)
+            events, events_truncated, unreadable_server = await self._events_paged(sid, events_since)
             events_ok = True
             counted = [e for e in events if e["type"] in START_EVENTS
                        and (_ts(e.get("timestamp")) or 0) >= now - STARTS_WINDOW_S]
@@ -648,7 +659,7 @@ class RenderDriver:
             if instances is not None:
                 if instances:
                     out["asleep"] = 0
-                elif events_ok and live_at is not None:
+                elif events_ok and not unreadable_server and live_at is not None:
                     newest_server = self._newest_server_event(events, live_at)
                     if newest_server is not None:
                         if newest_server["type"] in FAILURE_EVENTS:

@@ -1828,3 +1828,63 @@ async def test_med1_events_paged_and_page_limit_hit_leaves_asleep_out():
     st2 = await (await resolved(fake2)).state(SVC)
     assert seen == [None, "cur99"]
     assert st2["asleep"] == 0 and st2["running"] == 0
+
+
+# ---- fix run 1, MED-2: unreadable events answer never gives asleep 1 --------------------------------
+
+@pytest.mark.parametrize("bad", [
+    httpx.Response(200, json={}),
+    httpx.Response(200, text="<html>gateway</html>"),
+    httpx.Response(200, json=None),
+])
+async def test_med2_unreadable_events_body_leaves_asleep_out(bad):
+    from clockbot.readings import NOT_CHECKED, runtime_readings
+
+    fake = FakeRender()
+    fake.instances = []
+    drv = await resolved(fake)
+    fake.dynamic[("GET", f"/services/{SID}/events")] = lambda r: bad
+    st = await drv.state(SVC)
+    assert "asleep" not in st
+    vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+    assert vals["web.asleep"].state == NOT_CHECKED
+    assert vals["web.asleep"].why == "driver does not report it"
+
+
+@pytest.mark.parametrize("bad_event", [
+    {"timestamp": "2026-11-28T12:02:00Z", "serviceId": SID, "type": "server_failed", "details": {}},
+    {"id": "evt-d0badts00001", "timestamp": "soon", "serviceId": SID, "type": "server_failed", "details": {}},
+    {"timestamp": "2026-11-28T12:02:00Z", "serviceId": SID, "type": "server_available", "details": {}},
+    {"id": "evt-d0badts00002", "timestamp": "soon", "serviceId": SID, "type": "server_restarted", "details": {}},
+])
+async def test_med2_unreadable_server_event_row_leaves_asleep_out(bad_event):
+    from clockbot.readings import NOT_CHECKED, runtime_readings
+
+    fake = FakeRender()
+    fake.instances = []
+    fake.events = [{"event": bad_event, "cursor": "c1"}]
+    drv = await resolved(fake)
+    st = await drv.state(SVC)
+    assert "asleep" not in st
+    vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+    assert vals["web.asleep"].state == NOT_CHECKED
+    assert vals["web.asleep"].why == "driver does not report it"
+
+
+async def test_med2_restart_raises_driver_error_on_unreadable_events_body():
+    fake = FakeRender()
+    drv = await resolved(fake)
+    steps = drv.steps("restart", SID, {})
+    fake.queue[("GET", f"/services/{SID}/events")] = [httpx.Response(200, json={})]
+    with pytest.raises(DriverError, match="not a list"):
+        await steps[0].fn(CancelToken())
+    assert fake.paths("POST") == []
+
+    fake2 = FakeRender()
+    drv2 = await resolved(fake2)
+    steps2 = drv2.steps("restart", SID, {})
+    tok = CancelToken()
+    await steps2[0].fn(tok)
+    fake2.queue[("GET", f"/services/{SID}/events")] = [httpx.Response(200, text="<html>gateway</html>")]
+    with pytest.raises(DriverError, match="not a list"):
+        await steps2[1].fn(tok)
