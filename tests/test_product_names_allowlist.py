@@ -76,10 +76,11 @@ def test_ownership_covers_the_agent_files_the_lanes_were_given():
 
 def test_known_bad_an_entry_duplicated_into_two_lane_files_is_refused(tmp_path):
     folder = _copy_folder(tmp_path)
-    rel = next(k for k in _load(folder, "agent-b.json"))
-    other = _load(folder, "agent-a.json")
+    lane, rel = _first_pinned(folder)  # agent-a.json and agent-b.json are both emptied by part 7: take any pinned entry
+    into = next(x for x in names.LANE_FILES if x != lane)
+    other = _load(folder, into)
     other[rel] = {"shop": 1}
-    _save(folder, "agent-a.json", other)
+    _save(folder, into, other)
     with pytest.raises(names.AllowlistError, match="pinned in both"):
         names.load_allowlist(folder)
 
