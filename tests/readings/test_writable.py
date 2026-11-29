@@ -118,17 +118,85 @@ def test_the_per_mount_statvfs_flag_never_says_read_only():
     assert host.read().value == 1
 
 
-def test_the_mount_that_serves_the_folder_is_the_last_one_listed_that_holds_it():
+def test_the_mount_that_serves_the_folder_is_the_longest_holder_and_ties_go_to_the_last_listed():
+    """The mount that serves a folder is the one with the longest mount point that holds it (a deeper mount shadows the
+    ones above it); two at the same point: the last listed hides the earlier. Known-bad: the last LISTED holder wins even
+    when a deeper mount listed before it serves the folder (a later `/ ro` line pages a writable folder)."""
     text = RW_MOUNTS + "40 36 8:2 / /srv rw shared:2 - ext4 /dev/sdb1 ro\n"
     host = FakeHost(mounts=text)
     assert host.read().why == "filesystem is read-only"
     other = FakeHost(mounts=text + "41 40 8:3 / /srv/app rw shared:3 - ext4 /dev/sdc1 rw\n")
     assert other.read().value == 1
+    tie = FakeHost(mounts=RW_MOUNTS + "40 36 8:2 / /srv/app/content rw shared:2 - ext4 /dev/sdb1 rw\n"
+                   "41 40 8:3 / /srv/app/content ro shared:3 - ext4 /dev/sdc1 ro\n")
+    assert tie.read().why == "filesystem is read-only"          # the same mount point twice: the last listed wins
+    late = FakeHost(mounts=RW_MOUNTS + "40 36 8:2 / /srv/app rw shared:2 - ext4 /dev/sdb1 rw\n"
+                    "41 40 8:3 / / ro shared:3 - ext4 /dev/sdc1 ro\n")
+    assert late.read().value == 1
+
+
+def test_a_mount_line_with_an_empty_source_field_is_parsed():
+    """Some mounts (a bind, a move) leave the source field empty: two spaces where it would be. Known-bad: the line is
+    skipped as too short, so a read-only mount on the folder's path is never seen (reads 1 on a ro mount)."""
+    text = RW_MOUNTS + "70 25 0:99 / /srv/app rw - tmpfs  ro\n"
+    assert FakeHost(mounts=text).read().why == "filesystem is read-only"
+
+
+def test_a_mount_moved_by_mount_move_reads_its_own_options():
+    """A `mount --move` leaves the source field empty and every field after the `-` shifts left. Known-bad: fixed field
+    positions read the wrong word, so the moved mount's own `ro` (or `rw`) is missed."""
+    moved = ("25 1 8:1 / / rw - ext4 /dev/sda1 rw\n"
+             "30 60 8:17 / /srv/data ro - ext4 /dev/sdb1 ro\n"
+             "60 25 8:33 / /srv rw - ext4 /dev/sdc1 rw\n")
+    assert fw.read_only_mount(moved, "/srv/data/x") is True
+    assert fw.read_only_mount(moved, "/opt/elsewhere") is False
 
 
 def test_no_free_blocks_reads_0():
     v = FakeHost(fs=vfs(bavail=0)).read()
     assert (v.value, v.why) == (0, "no free blocks")
+
+
+def test_a_root_service_counts_the_reserved_blocks_too():
+    """LOW-4. Known-bad: `f_bavail` applied to a root unit too (ext4 holds blocks back for root: a root service on a
+    disk with only its reserved blocks left reads 0 and pages a healthy app)."""
+    reserved = SimpleNamespace(f_blocks=1000, f_bavail=0, f_bfree=200, f_files=100, f_favail=50, f_flag=0)
+    root = fw.Account(0, frozenset({0}))
+    assert FakeHost(fs=reserved).read(user="root", account=lambda u, g: root).value == 1
+    empty = SimpleNamespace(f_blocks=1000, f_bavail=0, f_bfree=0, f_files=100, f_favail=50, f_flag=0)
+    assert FakeHost(fs=empty).read(user="root", account=lambda u, g: root).why == "no free blocks"
+    assert FakeHost(fs=reserved).read().why == "no free blocks"     # a non-root user: the reserved blocks stay locked
+
+
+def test_group_set_uses_getgrouplist_on_the_group_and_drops_the_passwd_gid(monkeypatch):
+    """LOW-3. Known-bad: the passwd primary gid stays in the set when the unit sets Group= (the folder is owned by the
+    Group= group; a stale passwd gid can make a group-writable folder read 1 for a user who is not in it)."""
+    fake_pwd = SimpleNamespace(getpwnam=lambda n: SimpleNamespace(pw_name=n, pw_uid=1001, pw_gid=33),
+                               getpwuid=lambda u: SimpleNamespace(pw_name="appsvc", pw_uid=u, pw_gid=33))
+    fake_grp = SimpleNamespace(getgrnam=lambda n: SimpleNamespace(gr_name=n, gr_gid=44),
+                               getgrgid=lambda g: SimpleNamespace(gr_name="g", gr_gid=g))
+    monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    monkeypatch.setitem(sys.modules, "grp", fake_grp)
+    monkeypatch.setattr(os, "getgrouplist", lambda name, gid: [gid, 55], raising=False)
+    assert fw.lookup_account("appsvc", "www-data") == fw.Account(1001, frozenset({44, 55}))   # 33 is NOT in the set
+    assert fw.lookup_account("appsvc", None) == fw.Account(1001, frozenset({33, 55}))         # no Group=: the passwd gid leads
+
+
+def test_a_numeric_user_with_no_passwd_entry_keeps_its_group_set(monkeypatch):
+    """LOW-3. Known-bad: Group= dropped for a numeric User= with no passwd entry (a rootless service has no passwd
+    entry; the unit's group is all it has), and getgrouplist's failure losing the group."""
+    def no_entry(uid):
+        raise KeyError(uid)
+    def broken(name, gid):
+        raise OSError("no user database entry")
+    fake_pwd = SimpleNamespace(getpwuid=no_entry)
+    fake_grp = SimpleNamespace(getgrnam=lambda n: SimpleNamespace(gr_name=n, gr_gid=44),
+                               getgrgid=lambda g: SimpleNamespace(gr_name="g", gr_gid=g))
+    monkeypatch.setitem(sys.modules, "pwd", fake_pwd)
+    monkeypatch.setitem(sys.modules, "grp", fake_grp)
+    monkeypatch.setattr(os, "getgrouplist", broken, raising=False)
+    assert fw.lookup_account("1001", "www-data") == fw.Account(1001, frozenset({44}))
+    assert fw.lookup_account("1001", None) == fw.Account(1001, frozenset())
 
 
 def test_no_free_inodes_reads_0():

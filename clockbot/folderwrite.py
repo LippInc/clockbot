@@ -10,7 +10,8 @@ The answer is COMPUTED from what the host says about the folder; no test file is
   3. the filesystem is not read-only          (the superblock options of `/proc/self/mountinfo`, never `statvfs`'s per-mount
                                                flag: the host ops API runs with ProtectSystem=strict, which makes every
                                                folder it sees a read-only bind mount)
-  4. blocks are free for a user who is not root  (`f_bavail > 0`)
+  4. blocks are free for a user who is not root  (`f_bavail > 0`; a root unit counts the ext4 reserved blocks too:
+     `f_bfree > 0`)
   5. inodes are free                          (`f_favail > 0`; a filesystem with no inode limit reports `f_files == 0`: free)
 
 `judge` returns the first condition that failed, in words: "owner is root:root, mode 755, user appsvc cannot write".
@@ -58,29 +59,35 @@ class Verdict:
 
 def lookup_account(user: str, group: str | None = None) -> Account | None:
     """The uid and every group id of the service user as the host's user database says; None when this machine has no
-    user database or knows no such user (a numeric user with no entry is its number, with no groups). `group` is the
-    unit's Group=: the service's main group; the user's own groups still count."""
+    user database or knows no such user (a numeric user with no entry is its number). `group` is the unit's Group=: the
+    group set is then `getgrouplist(user, Group=)` — the unit's group leads and the passwd primary gid is NOT added to it
+    (a deployment gives the service's folders to the Group= group, not to the login's). A numeric user with no passwd
+    entry keeps its Group= as its only group; a failing `getgrouplist` leaves just the main gid."""
     try:
         import grp
         import pwd
     except ImportError:
         return None
+    uid, main, name = None, None, user
     try:
         entry = pwd.getpwuid(int(user)) if user.isdigit() else pwd.getpwnam(user)
+        uid, main, name = entry.pw_uid, entry.pw_gid, entry.pw_name
     except KeyError:
-        return Account(int(user), frozenset()) if user.isdigit() else None
-    main = entry.pw_gid
+        if not user.isdigit():
+            return None
+        uid = int(user)
     if group:
         try:
             main = grp.getgrgid(int(group)).gr_gid if group.isdigit() else grp.getgrnam(group).gr_gid
         except KeyError:
             return None
-    gids = {main}
+    if main is None:
+        return Account(uid, frozenset())
     try:
-        gids.update(os.getgrouplist(entry.pw_name, entry.pw_gid))
+        gids = frozenset(os.getgrouplist(name, main))
     except (AttributeError, OSError):
-        pass
-    return Account(entry.pw_uid, frozenset(gids))
+        gids = frozenset({main})
+    return Account(uid, gids)
 
 
 def lookup_names(uid: int, gid: int) -> tuple[str, str]:
@@ -113,19 +120,26 @@ _ESCAPE = re.compile(r"\\([0-7]{3})")
 
 def read_only_mount(mountinfo_text: str, real: str) -> bool:
     """The filesystem that serves `real` says `ro` in its own (superblock) options. The mount that serves a path is the
-    last one listed that holds it (a later mount at the same mount point, or above it, hides an earlier one). A text with
-    no such mount, or an empty one, says False: a check that cannot be made never pages."""
+    one with the longest mount point that holds it (a deeper mount shadows the ones above it); two at the same mount
+    point: the last listed hides the earlier. The fields after the `-` are split on single spaces: an empty source field
+    (two spaces, after a `mount --move` or a bind without a source) collapses under `.split()`, so the superblock options
+    are read as the third word after the `-` however wide the gap. A text with no such mount, or an empty one, says
+    False: a check that cannot be made never pages."""
     best: str | None = None
+    best_len = 0
     for line in mountinfo_text.splitlines():
-        parts = line.split()
-        if len(parts) < 10 or "-" not in parts[6:]:
+        head, sep, tail = line.partition(" - ")
+        if not sep:
             continue
-        dash = parts.index("-", 6)
-        if len(parts) < dash + 4:
+        hp = head.split()
+        if len(hp) < 5:
             continue
-        mp = _ESCAPE.sub(lambda m: chr(int(m.group(1), 8)), parts[4])
-        if mp == "/" or real == mp or real.startswith(mp.rstrip("/") + "/"):
-            best = parts[dash + 3]
+        words = tail.split(" ")
+        sopts = words[2] if len(words) > 2 else ""
+        mp = _ESCAPE.sub(lambda m: chr(int(m.group(1), 8)), hp[4])
+        if (mp == "/" or real == mp or real.startswith(mp.rstrip("/") + "/")) and len(mp) >= best_len:
+            best = sopts
+            best_len = len(mp)
     return best is not None and "ro" in best.split(",")
 
 
@@ -188,7 +202,8 @@ def judge(path: str, account: Account, shown_user: str, *, stat: Callable = os.s
     except OSError as exc:
         why = _gone_or_unreachable(exc)
         return Verdict(NO, why) if why else Verdict(UNKNOWN, type(exc).__name__)
-    if getattr(fs, "f_blocks", 1) > 0 and fs.f_bavail <= 0:
+    free = getattr(fs, "f_bfree", getattr(fs, "f_bavail", 1)) if account.uid == 0 else fs.f_bavail
+    if getattr(fs, "f_blocks", 1) > 0 and free <= 0:
         return Verdict(NO, NO_BLOCKS)
     if getattr(fs, "f_files", 1) > 0 and fs.f_favail <= 0:     # f_files == 0: this filesystem has no inode limit
         return Verdict(NO, NO_INODES)
