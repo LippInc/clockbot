@@ -823,11 +823,11 @@ class Manager:
                     if run.held is None:
                         raise
                     prop, unanswered = run.held, f"the model did not answer it ({exc})"  # the fix goes on as it was
+                if not fixes:  # before every judge until the first fix: the model may have thought a while (a re-ask)
+                    gone = await self._reloaded(inc)
+                    if gone is not None:
+                        return gone
                 if table is None:
-                    if not fixes:  # before the first fix too (a reload while collecting or while the model thought)
-                        gone = await self._reloaded(inc)
-                        if gone is not None:
-                            return gone
                     inc.step = "rules table"
                     table = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys,
                                                acted=bool(fixes))

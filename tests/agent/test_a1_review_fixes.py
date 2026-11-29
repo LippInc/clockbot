@@ -205,3 +205,40 @@ async def test_add3_collect_with_a_view_still_says_when_no_action_is_bound():
     b = await collector.collect(ops, alert("NoSuchAlert", service="shop"), AppView(ops.view), 1_800_000_000.0)
     [rb] = [e for e in b.items if e.source == "runbook"]
     assert rb.status == "empty" and rb.text == "no action is bound to NoSuchAlert on shop"
+
+
+# ---- A2 review M1: LIVE, a reload while the model is asked again before the first fix ----------------------------------
+async def test_a2rv_m1_a_reload_during_a_re_ask_before_the_first_fix_is_seen_before_the_next_judge(tmp_path, monkeypatch):
+    """The model's first answer is sent back ("again"); while it thinks again the file is reloaded. The next proposal
+    must not be judged (and so never run) on the old view: the incident hands over naming the reload."""
+    from . import rig
+    from .fakemodel import Script
+
+    clock, ops, m = rig.live(tmp_path, Script())
+    healthy(ops)
+    new = reloaded_view(ops)
+    judged: list[int] = []
+
+    class FakeRun:
+        def __init__(self, *a, **k):
+            self.step, self.held, self.reasked_handover = 0, None, None
+
+        async def propose(self, answer):
+            self.step += 1
+            if self.step == 2:
+                ops.reload(new)        # the file changes while the model is asked again
+            return object()
+
+    async def judge(inc, run, prop, table, fixes, unanswered):
+        judged.append(run.step)
+        if run.step == 1:
+            return ("again", "look again")
+        return ("finish", rep.HANDOVER, "judged on the old view")
+    monkeypatch.setattr(incmod.br, "LiveRun", FakeRun)
+    monkeypatch.setattr(m, "_live_judge", judge)
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert judged == [1]
+    [(outcome, reason)] = outcomes(evs)
+    assert outcome == rep.HANDOVER and "reloaded" in reason and NEW_SHA[:12] in reason
