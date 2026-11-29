@@ -169,6 +169,12 @@ async def _driver_rows(label: str, kind: str, fn, action, profile) -> list[Row]:
             state, detail = ACCEPTED, detail + " (accepted in the setup file: accept_wide_key: true)"
         rows.append(Row(f"{label}: {name}", state, detail, fix_for(name, kind, state, detail),
                         str(getattr(c, "source", "") or src)))
+    # A line that could not be checked because its target did not resolve asks for the same change, not another one.
+    failed = {r.item.rsplit(":", 1)[-1] for r in rows if r.state == PROBLEM and ":" in r.item.split(": ", 1)[-1]}
+    for r in rows:
+        name = r.item.split(": ", 1)[-1]
+        if r.state == NOT_CHECKED and ":" in name and name.rsplit(":", 1)[-1] in failed:
+            r.fix = f"it follows from the PROBLEM line for {name.rsplit(':', 1)[-1]} above: fix that one first"
     return rows
 
 

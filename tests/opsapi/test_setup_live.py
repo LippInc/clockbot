@@ -87,6 +87,7 @@ class Planted:
                 out.append(Check(f"target_resolves:{t}", "met", f"{t} is container {name}", name, source="docker"))
             except DriverError as exc:
                 out.append(Check(f"target_resolves:{t}", "not_met", str(exc), source="docker"))
+                out.append(Check(f"inspect_allowed:{t}", "not_checked", "no container to read", source="docker"))
         out.append(Check("undeclared_restart_refused", "met", "POST /containers/x/restart is refused by the proxy (403)",
                          403, 403, "docker"))
         return out
@@ -189,6 +190,9 @@ async def test_a_wrong_container_name_is_a_problem_with_the_drivers_reason_and_o
     assert "no container of demoapp/web is running" in row["detail"], "the driver's own reason"
     assert "docker compose" in row["fix"] and "platform" in row["fix"]
     assert body["counts"]["problem"] >= 1
+    follow = rows_of(body)["restart_web: inspect_allowed:web"]
+    assert follow["state"] == "not_checked" and "PROBLEM line for web above" in follow["fix"], \
+        "a line that could not be checked for the same target asks for the same change, not the proxy's"
 
 
 async def test_health_probes_and_first_reads_are_rows(rig):
