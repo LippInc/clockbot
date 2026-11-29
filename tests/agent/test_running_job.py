@@ -266,7 +266,8 @@ async def test_running_with_no_job_id_is_the_hand_over_it_always_was(tmp_path):
     [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
     await finish(m)
     [(outcome, reason)] = outcome_of(evs_of(tmp_path, iid))
-    assert outcome == rep.HANDOVER and reason == f"{SWITCH_BACK_WORDS} did not complete (status running)"
+    # train 11: the hand-over's words are check-live D2-2's (main) for a running answer, never "status running"
+    assert outcome == rep.HANDOVER and reason == f"{SWITCH_BACK_WORDS} started, but shop was not healthy within 45 s"
     assert ops.job_reads == []
 
 

@@ -27,6 +27,15 @@ async def _running_fix(tmp_path, reason=REASON):
     clock, ops, m = live(tmp_path, script)
     s1(ops)
     ops.run_status["switch_back"] = "running"      # the fix is still running when its wait ends
+    # Train 11: since incident-autonomy A, a running answer WITH a job id is waited for and verified (tests in
+    # test_running_job.py); D2-1/D2-2 are about the answer that gives nothing to wait on, so it carries no job id here.
+    run = ops.run_op
+
+    async def no_job_id(*a, **k):
+        got = await run(*a, **k)
+        got.body.pop("job_id", None)
+        return got
+    ops.run_op = no_job_id
     ops.log_lines["shop-green"] = [CREDS_LOG]
     [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
     await finish(m)
