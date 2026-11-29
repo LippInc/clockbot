@@ -347,9 +347,24 @@ def show_next_steps(plan: Plan) -> None:
 
 # ---- downloading and checking ---------------------------------------------------------------------------------
 
+def make_dirs(folder: Path) -> None:
+    """Create `folder` and any missing parents, each 0755 whatever the caller's umask: mkdir's mode is cut by the
+    umask, and a folder of 0750 or 0700 root:root would keep the service user from reaching its binary and config."""
+    missing = []
+    current = folder
+    while not current.exists():
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    for created in reversed(missing):
+        created.mkdir(exist_ok=True)
+        os.chmod(created, 0o755)
+
+
 def write_atomic(path: Path, data: bytes, mode: int) -> None:
     """Write `data` to `path` through a temporary file in the same folder, then rename it into place."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    make_dirs(path.parent)
     staging = path.with_name(path.name + ".kit-tmp")
     staging.write_bytes(data)
     try:
