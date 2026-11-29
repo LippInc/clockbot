@@ -1144,16 +1144,18 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return JSONResponse({"reason": "busy"}, 409)
             try:
                 profile = _load_file(cur["path"])
-                # The container install: the same folder check as the start, so a disk line added later never reads
-                # the container's own disk. Before `reg.build`, whose side effects (driver binds, the reader's own
-                # readings) must not happen for a file that is then refused. On the readings pool under a deadline,
-                # single-flight: a dead mount hangs a stat, and the loop's default executor (host names for the health
-                # probes) is never parked on.
+                # The same folder check as the start (container mount view, or host permissions/ReadWritePaths when
+                # CLOCKBOT_HOST_DRIVERS=1), so a disk line or compress folder added later is refused before `reg.build`,
+                # whose side effects (driver binds, the reader's own readings) must not happen for a refused file. On
+                # the readings pool under a deadline, single-flight: a dead mount hangs a stat, and the loop's default
+                # executor (host names for the health probes) is never parked on.
                 view = mounts.active()
-                if view is not None:
+                check = ((folders.reasons, profile, view) if view is not None
+                         else (folders.host_reasons, profile) if folders.on_host(os.environ)
+                         else None)
+                if check is not None:
                     try:
-                        bad = await run_sync(("disk", "reload-folders"), folders.reasons, profile, view,
-                                             timeout_s=FOLDER_CHECK_S)
+                        bad = await run_sync(("disk", "reload-folders"), *check, timeout_s=FOLDER_CHECK_S)
                     except SourceBusy:
                         bad = [Reason("", None, "the last check of the folders is still running (a mount that does not "
                                                 "answer); try again when it has")]

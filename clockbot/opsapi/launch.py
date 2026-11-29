@@ -40,7 +40,7 @@ from clockbot.profile import Profile, ProfileError, Reason, load
 from clockbot.readings import ReadingsSource, log_tail_for, mounts
 
 PORT = 7000
-HOST_FLAG = "CLOCKBOT_HOST_DRIVERS"
+HOST_FLAG = folders.HOST_FLAG
 HOST_ONLY = ("{kind} services run on the host (systemctl and sudo, or a port on the host's loopback); this ops API "
              "is not told it runs on the host, so it cannot build that driver here: a container has neither, and an "
              "ops API on the host is started by deploy/host/install.sh, which sets CLOCKBOT_HOST_DRIVERS=1")
@@ -85,7 +85,7 @@ def _render(env, http, clock):
 
 
 def _on_host(env) -> bool:
-    return str(env.get(HOST_FLAG, "")).strip() == "1"
+    return folders.on_host(env)
 
 
 def _systemd(env, http, clock):
@@ -157,13 +157,13 @@ def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: htt
 
 def _check_folders(profile: Profile, env: Mapping[str, str], path: str,
                    view: mounts.ContainerView | None) -> list[Reason]:
-    """The container install only (ops API not on the host): load the container's mount view and make it the one the
-    readings ask, whether or not the file has a disk line yet (a line added later and applied with /v1/reload meets it).
-    Every declared disk path and compress_logs folder must be inside a mount the owner added to this container, a
-    compress folder on a writable one. The host install reads its own disks: no view, no reasons."""
+    """On the host install (`CLOCKBOT_HOST_DRIVERS=1`), deactivate any container mount view and check that every
+    declared disk path is readable and every `compress_logs` folder is a writable folder. In the container install,
+    load the container's mount view and make it the one the readings ask, whether or not the file has a disk line yet
+    (a line added later and applied with /v1/reload meets it)."""
     if _on_host(env):
         mounts.activate(None)
-        return []
+        return folders.host_reasons(profile)
     unreadable = ""
     if view is None:
         try:

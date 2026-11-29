@@ -174,9 +174,11 @@ def test_an_unreadable_mount_table_refuses_the_disks_it_cannot_check(tmp_path, m
     assert "mountinfo" in str(exc.value) and "CLOCKBOT_HOST_DRIVERS" in str(exc.value)
 
 
-def test_the_host_install_is_unchanged(tmp_path):
+def test_the_host_install_uses_no_mount_view_and_checks_real_host_paths(tmp_path):
+    d = tmp_path / "hostlogs"
+    d.mkdir()
     seen = {}
-    path = write(tmp_path, DISK_FILE)
+    path = write(tmp_path, DISK_FILE.replace("/var/log", d.as_posix()))
     env = env_for(path, CLOCKBOT_HOST_DRIVERS="1")
     launch.build(env, http=httpx.AsyncClient(), create=lambda **kw: seen.update(kw) or "app", view=view())
     assert set(seen) == {"drivers", "readings"} and mounts.active() is None
@@ -206,3 +208,95 @@ def test_a_disk_reading_of_a_path_that_was_not_checked_is_not_a_number(monkeypat
 def test_a_mounted_folder_the_ops_api_user_cannot_enter_stops_the_start(tmp_path):
     r = refused(tmp_path, MOUNTED_DISK, view(access=lambda p, w: False))
     assert len(r) == 1 and "/srv/app/logs" in r[0] and "cannot enter" in r[0] and "Disks and log folders" in r[0]
+
+
+# ---- L1 (host install): compress_logs and disk paths are checked on the host too -------------------------------
+def _deny_access(monkeypatch, folder, mode_mask):
+    import os
+    from clockbot.opsapi import folders
+    if os.name == "posix" and os.geteuid() != 0:
+        os.chmod(folder, 0o555 if (mode_mask & os.W_OK) else 0o000)
+        return
+    # On Windows (or uid 0 on POSIX), chmod on a directory does not block os.access; monkeypatch os.access in folders.
+    target = os.path.normcase(os.path.abspath(str(folder)))
+    real = os.access
+
+    def fake(p, mode, *a, **kw):
+        if os.path.normcase(os.path.abspath(str(p))) == target and (mode & mode_mask):
+            return False
+        return real(p, mode, *a, **kw)
+
+    monkeypatch.setattr(getattr(folders, "os", os), "access", fake)
+
+
+def test_host_compress_folder_unwritable_stops_start_naming_dropin(tmp_path, monkeypatch):
+    import os
+    d = tmp_path / "logs"
+    d.mkdir()
+    _deny_access(monkeypatch, d, os.W_OK)
+    try:
+        r = refused(tmp_path, compress(d.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+    finally:
+        if os.name == "posix":
+            os.chmod(d, 0o755)
+    assert len(r) == 1
+    msg = r[0]
+    assert d.as_posix() in msg
+    assert "sudo systemctl edit clockbot-opsapi" in msg
+    assert "[Service]" in msg
+    assert f"ReadWritePaths={d.as_posix()}" in msg
+    assert "sudo systemctl restart clockbot-opsapi" in msg
+
+
+def test_host_writable_compress_folder_starts(tmp_path):
+    d = tmp_path / "logs"
+    d.mkdir()
+    seen = start(tmp_path, compress(d.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+    assert set(seen) == {"drivers", "readings"} and mounts.active() is None
+
+
+def test_host_missing_compress_folder_is_refused(tmp_path):
+    missing = tmp_path / "no-such-logs"
+    r = refused(tmp_path, compress(missing.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+    assert len(r) == 1 and missing.as_posix() in r[0] and "does not exist" in r[0]
+
+
+def test_host_missing_and_unreadable_disk_paths_are_refused(tmp_path, monkeypatch):
+    import os
+    missing = tmp_path / "missing-disk"
+    r = refused(tmp_path, DISK_FILE.replace("/var/log", missing.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+    assert len(r) == 1 and missing.as_posix() in r[0] and "does not exist" in r[0]
+
+    unreadable = tmp_path / "secret-disk"
+    unreadable.mkdir()
+    _deny_access(monkeypatch, unreadable, os.R_OK)
+    try:
+        r2 = refused(tmp_path, DISK_FILE.replace("/var/log", unreadable.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+    finally:
+        if os.name == "posix":
+            os.chmod(unreadable, 0o755)
+    assert len(r2) == 1 and unreadable.as_posix() in r2[0] and "readable" in r2[0]
+
+
+def test_host_profile_with_no_folder_is_unchanged(tmp_path):
+    seen = start(tmp_path, DISK_FILE.split("impact:")[0], CLOCKBOT_HOST_DRIVERS="1")
+    assert set(seen) == {"drivers", "readings"} and mounts.active() is None
+
+
+def test_host_compress_path_that_is_a_file_is_refused_and_dual_declaration_gives_one_reason(tmp_path, monkeypatch):
+    import os
+    f = tmp_path / "not-a-dir"
+    f.write_text("x", encoding="utf-8")
+    r = refused(tmp_path, compress(f.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+    assert len(r) == 1 and "not a folder" in r[0]
+
+    d = tmp_path / "both"
+    d.mkdir()
+    _deny_access(monkeypatch, d, os.W_OK)
+    try:
+        both = compress(d.as_posix()) + f"impact:\n  - {{reading: 'disk.{d.as_posix()}.used_ratio', op: '<', value: 0.9}}\n"
+        r2 = refused(tmp_path, both, CLOCKBOT_HOST_DRIVERS="1")
+    finally:
+        if os.name == "posix":
+            os.chmod(d, 0o755)
+    assert len(r2) == 1 and f"ReadWritePaths={d.as_posix()}" in r2[0]
