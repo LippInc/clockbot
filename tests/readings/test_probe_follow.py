@@ -132,6 +132,23 @@ async def test_a_redirect_to_another_host_name_reads_down_and_that_host_gets_no_
         assert other.seen == [], "the other host's server was asked"
 
 
+async def test_a_redirect_to_another_host_name_on_the_same_port_sends_that_host_no_request():
+    # both names are on one port, so the port rule cannot stop the hop: only the same-host check does
+    asked: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        asked.append(request.url.host)
+        if request.url.host == "a.example":
+            return httpx.Response(301, headers={"Location": "http://b.example/"})
+        return httpx.Response(200)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as http:
+        rd = reading("http://a.example/", follow=True, samples=1, fail_min=1)
+        v = await probe_reading("http://a.example/", http, NOW, "front_door", rd)
+    assert asked == ["a.example"], asked
+    assert v.value == 0 and v.cause == "redirect" and "another host name (b.example)" in v.why, v
+
+
 async def test_five_redirects_are_followed_the_sixth_reads_down():
     def route(chain):
         def r(p, n):
