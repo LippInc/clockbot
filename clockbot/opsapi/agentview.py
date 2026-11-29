@@ -39,6 +39,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
 from .. import secretshape
+from ..drivers import logshape
 from ..profile import VERB_ORDER
 from ..profile.schema import DISK_READING_RE, SERVICE_READINGS, default_unit
 from ..readings.host import declared_disk_paths, disk_reading_name
@@ -61,37 +62,21 @@ _clock: Callable[[], float] = time.time   # tests replace it
 
 
 # ---- secrets in text that is served -------------------------------------------------------------------------
-# Log lines and text readings are an app's own words: a key can sit in them. They go through the repo's one rule
-# (`secretshape.secret_rule`) before they are served. The mask and the word split are the ones the drivers use for
-# their log tails, so a line masked there is unchanged here: masking twice gives what masking once gives.
-MASK = "[secret masked]"
+# Log lines and text readings are an app's own words: a key can sit in them. They go through the repo's one masking rule
+# (`secretshape.mask_lines`, the one the drivers end their log tails in), after `logshape.clean_line` has taken terminal
+# escapes, control characters and invisible characters out of each line (`mask_lines` does not: an escape inside a
+# secret would hide it from the rule). Masking twice gives what masking once gives.
+MASK = secretshape.MASK
 # Served text is cut to MASK_READ times its served length BEFORE masking, then masked, then cut to length: masking a
 # whole 5 MB line ran 3.2 s on the event loop (review LOW-6), and a secret that crosses the final cut is still whole
 # (or at least as long as the served line) when the rule reads it.
 MASK_READ = 2
-_WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
-_PEM_END = re.compile(r"-----END")
-
-
-def mask_secrets(line: str) -> str:
-    """`line` with every word `secret_rule` calls secret-shaped replaced by `[secret masked]`; the rest is untouched."""
-    return _WORD.sub(lambda m: MASK if secretshape.secret_rule(m.group()) is not None else m.group(), line)
 
 
 def mask_lines(lines: list[str]) -> list[str]:
-    """`mask_secrets` on each line; every line from a `-----BEGIN` line to its `-----END` line (a private key's body,
-    which no one line need look secret) is masked whole."""
-    out: list[str] = []
-    in_key = False
-    for line in lines:
-        if in_key:
-            out.append(MASK)
-            in_key = _PEM_END.search(line) is None
-            continue
-        out.append(mask_secrets(line))
-        if "-----BEGIN" in line and _PEM_END.search(line) is None:
-            in_key = True
-    return out
+    """Every line cleaned (`logshape.clean_line`), then masked by `secretshape.mask_lines` (a private key's lines go
+    whole). The one door every served log line and text reading goes through."""
+    return secretshape.mask_lines([logshape.clean_line(line) for line in lines])
 
 
 def mask_text(text: str) -> str:

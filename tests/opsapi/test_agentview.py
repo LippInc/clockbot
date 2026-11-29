@@ -26,6 +26,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Header, HTTPException
 
+from clockbot import secretshape
 from clockbot.opsapi import agentview
 from clockbot.opsapi.agentview import build_router, profile_view
 from clockbot.profile import load
@@ -617,8 +618,8 @@ async def test_masking_reads_a_bounded_line_not_the_whole_line(app_p, monkeypatc
     masked. Known-bads: mask before any cut (the recorded input is 5 MB long); cut to the served length before masking
     (`MASK_READ = 1`: the first 10 characters of the key are served)."""
     seen: list[int] = []
-    real = agentview.mask_secrets
-    monkeypatch.setattr(agentview, "mask_secrets", lambda line: (seen.append(len(line)), real(line))[1])
+    real = secretshape.mask_secrets   # the per-line masker `secretshape.mask_lines` calls (train 4: one home for the rule)
+    monkeypatch.setattr(secretshape, "mask_secrets", lambda line: (seen.append(len(line)), real(line))[1])
     big = "x" * 5_000_000
     raw_key = "Q7xLp2Vb9TzKm4Rw8NcYh3Jd6FgSa1Ue5WqZo0Xi"   # 40 characters: secret-shaped only when whole (no prefix)
     crossing = "w " * 995 + raw_key + " tail"     # the key starts at 1990 and crosses the 2000 cut
@@ -864,3 +865,54 @@ def write_fixtures() -> None:
 if __name__ == "__main__":
     write_fixtures()
     print("wrote", FIXTURES / "view_sandbox.json", FIXTURES / "view_p.json")
+
+
+# ---- one home for the masking rule (train 4) ----------------------------------------------------------------
+def _mixed_sample() -> list[str]:
+    """313 lines: planted keys (bare, quoted, bracketed), a Slack hook, a private key, an empty line, 300 random lines."""
+    import random
+    rnd = random.Random(313)
+    lines = [f"key {SK}", f'quoted "{GH}" done', f"bracket [{AWS}] end", f"Authorization: Bearer {GH}",
+             "hook https://hooks.slack.com/services/T0123ABCD/B0123ABCD/abcdEFGH0123456789abcdEF",
+             "-----" + "BEGIN RSA PRIVATE KEY" + "-----", "MIIEowIBAAKCAQEAx7Hq3b2k9w0Pq1Zr5T8y", "Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA==",
+             "-----" + "END RSA PRIVATE KEY" + "-----", "", "token=" + SK + " done", "plain words only", "x"]
+    words = ["starting", "worker", "ok", "GET", "/health", "200", "took=12ms", "user=alice", "retry", "3", "of", "5",
+             SK, GH, AWS, "a-b-c", "id:42", "(done)", "{}", "[ok]"]
+    while len(lines) < 313:
+        lines.append(" ".join(rnd.choice(words) for _ in range(rnd.randint(1, 9))))
+    return lines
+
+
+def test_the_agent_view_and_the_one_rule_mask_the_same_313_lines_the_same_way():
+    sample = _mixed_sample()
+    assert len(sample) == 313
+    assert agentview.mask_lines(sample) == secretshape.mask_lines(sample)
+    assert agentview.mask_lines(sample) != sample
+    assert agentview.mask_text("\n".join(sample)) == "\n".join(secretshape.mask_lines(sample))
+
+
+def test_the_agent_view_keeps_no_masking_rule_of_its_own():
+    assert not hasattr(agentview, "mask_secrets") and not hasattr(agentview, "_WORD")
+    assert agentview.MASK == secretshape.MASK
+
+
+RAW = "Q7xLp2Vb9TzKm4Rw8NcYh3Jd6FgSa1Ue5WqZo0Xi"   # 40 characters, no prefix: secret-shaped only when whole
+SPLITS = {"ansi": "\x1b[0m", "ansi-colour": "\x1b[33m", "bell": "\x07", "zero-width": "\u200b", "c1-csi": "\x9b0m"}
+SPLIT_LINES = [pytest.param("key " + RAW[:20] + cut + RAW[20:] + " end", id=name) for name, cut in SPLITS.items()]
+
+
+@pytest.mark.parametrize("line", SPLIT_LINES)
+async def test_an_escape_or_control_character_splitting_a_secret_is_masked_when_the_view_serves_a_log(app_p, line):
+    async with client_for(make_app(app_p, p_readings(), p_drivers([line]))) as c:
+        got = (await c.get("/v1/logs/victoriametrics", headers=KEY)).json()["lines"]
+    assert got and "[secret masked]" in got[0], got
+    assert RAW[:10] not in got[0] and RAW[-10:] not in got[0] and got[0] == "key [secret masked] end"
+
+
+@pytest.mark.parametrize("line", SPLIT_LINES)
+def test_an_escape_splitting_a_secret_is_masked_in_a_text_reading_and_a_list_reading(line):
+    from clockbot.opsapi.agentview import value_dict
+    text = value_dict(ok("x.log_text", line, "log_text", NOW), "untrusted")
+    lst = value_dict(ok("x.log_text", [line, "fine"], "log_text", NOW), "untrusted")
+    assert text["value"] == "key [secret masked] end"
+    assert lst["value"] == ["key [secret masked] end", "fine"]
