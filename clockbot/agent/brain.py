@@ -534,7 +534,7 @@ class LiveRun:
     def _member_notes(self, name: str) -> list[dict]:
         """The collector's note for a reading of a member that its service does not serve through now (as last
         read: `Bundle.resolved`, which the fresh evidence after a fix updates): no customer traffic reaches it, so a
-        fine value there is no evidence of health. None when which member serves is not known."""
+        fine value there is no evidence of health. An empty list when which member serves is not known."""
         svc = self.view.reading_service(name)
         resolved = getattr(self.bundle, "resolved", None) or {}
         return [{"text": MEMBER_NOTE.format(member=svc, service=p), "kinds": [], "reading": None}
