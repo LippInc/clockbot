@@ -1,7 +1,4 @@
 {
- "clockbot/agent/audit.py": {
-  "checkout": 1
- },
  "clockbot/agent/collector.py": {
   "active_color": 3,
   "blue": 4,
