@@ -325,3 +325,26 @@ def test_an_empty_quoted_password_and_the_prompt_stay(line):
 def test_the_mysql_mask_is_idempotent_for_quoted_values():
     once = shaped("mysql -p\"it's\" shop")
     assert logshape.shape_lines([S + once])[0][len(S):] == once
+
+
+# ---- fix run 5: a quoted -p value runs to its own closing quote; glued characters after it go too; the JSON-escaped form -------------------
+@pytest.mark.parametrize("line,out", [
+    ('mysql -p"my pass", -h db', f"mysql -p{M} -h db"),
+    ("mysql -p'my pass'; echo ok", f"mysql -p{M} echo ok"),
+    ('mysql -p"my pass") shop', f"mysql -p{M} shop"),
+    ('mysql -p"my pass"|gzip', f"mysql -p{M}"),
+    ("mysqldump -u root -p'my pass'> /tmp/x.sql", f"mysqldump -u root -p{M} /tmp/x.sql"),
+    (r'mysql -u root -p\"my pass\" shop', r'mysql -u root -p\"' + M + r'\" shop'),
+    (r'mysql -p\"my pass\", -h db', f"mysql -p{M} -h db"),
+    (r'{"cmd":"mysql -u root -p\"my pass\" shop"}', r'{"cmd":"mysql -u root -p\"' + M + r'\" shop"}'),
+    (r'mysql -p\"unterminated shop', f"mysql -p{M} shop"),
+])
+def test_a_quoted_mysql_password_is_masked_to_its_own_closing_quote(line, out):
+    assert shaped(line) == out
+    assert "my pass" not in shaped(line) and "pass\"" not in shaped(line).replace(M, "")
+
+
+def test_the_escaped_and_glued_forms_mask_the_same_line_twice_alike():
+    for line in (r'mysql -p\"my pass\" shop', 'mysql -p"my pass", -h db'):
+        once = shaped(line)
+        assert logshape.shape_lines([S + once])[0][len(S):] == once
