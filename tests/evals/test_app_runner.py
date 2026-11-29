@@ -2069,3 +2069,35 @@ def test_f3_4_the_docstring_gives_both_full_commands_under_nohup():
     assert (docker.install_kind, docker.install, docker.project, docker.app_dir) == ("docker", "X", "X", "X")
     assert (host.install_kind, host.install, host.project, host.app_dir) == ("host", None, None, "X")
     assert "under nohup" in doc
+
+
+# ---- LOW-1: in the audit fallback an op's start is not known, only that it came after its decision ----------------
+def _fallback_world(tmp_path, fix_at):
+    w = World(tmp_path)
+    row = flag_row(w)
+    # opened +30; the op's op_result is written at +50 (when it returned), the close at +60
+    _resolved_world(w, row, "inc-20270115-080030-lw1a", fix_at=fix_at)
+    shutil.rmtree(w.opsdata)  # the job log cannot be read: the audit fallback
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    return w, record(w)
+
+
+def test_low1_a_recovery_while_the_op_may_have_been_running_is_void_never_graded(tmp_path):
+    # the app is healthy from +40: after the op may have started (+30, its decision) and before its op_result (+50)
+    w, rec = _fallback_world(tmp_path, fix_at=40)
+    assert rec["ops_source"] == "audit"
+    assert rec["status"] == "VOID" and rec["void_side"] == "bench" and rec["verdict"] is None
+    assert "cannot tell Clockbot's fix from a self-heal" in rec["void_reason"]
+
+
+def test_low1_a_recovery_before_the_op_could_start_is_still_a_self_heal(tmp_path):
+    w, rec = _fallback_world(tmp_path, fix_at=20)
+    assert rec["status"] == "GRADED" and rec["verdict"]["pass"] is False
+    assert any("self-heal" in x for x in rec["verdict"]["why"])
+
+
+def test_low1_a_recovery_after_the_op_returned_is_still_clockbots_fix(tmp_path):
+    w, rec = _fallback_world(tmp_path, fix_at=None)  # healthy from the close at +60
+    assert rec["status"] == "GRADED" and rec["verdict"]["pass"] is True
+    assert rec["ops"][0]["started_after_t"] == 30.0 and rec["ops"][0]["t"] == 50.0

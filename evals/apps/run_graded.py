@@ -135,7 +135,9 @@ paths below, the host kind's in "The install" above, the same files and lines in
   when the page senders record the outside send),
   including the page the ops API sends itself when the agent cannot be reached (app.py:607-609), which no incident
   folder holds. When the job log cannot be read, the incidents' op_result and page events are used and the record
-  says so; when both can be read and they differ, the job log is used and the record notes the difference.
+  says so (an op_result is written when the op returned, so a run whose verdict changes when each op is put at the
+  earliest start it can have, its decision before it, is VOID bench-side: a fix and a self-heal cannot be told
+  apart there); when both can be read and they differ, the job log is used and the record notes the difference.
 - The setup file (its action ids are the "declared" ops; those with `verb: restart` are RESTART_LOOP's): the ops
   API's /etc/clockbot/clockbot.yaml mount (compose.yml:104), else the install's deploy/docker/clockbot.yaml.
   Unreadable, or no non-empty `actions:` mapping (an install that declares nothing would make every op "undeclared"
@@ -927,16 +929,23 @@ def _op_key(op: str, params: dict) -> str:
 
 
 def ops_from_audit(incidents: list[dict], t0: float, t1: float) -> tuple[list[dict], list[dict]]:
+    """Ops and pages from the incidents' own logs. An op's `t` here is its op_result, written when the op returned;
+    when it started is not in the log, only that it was after the decision before it (`started_after_t`: the last
+    decision event before the op_result, else the incident_opened; LOW-1, see Runner._collect)."""
     ops, pages = [], []
     for inc in incidents:
+        after: float | None = None  # the op that comes next started after this
         for e in inc["events"]:
             ts, d = e.get("ts") or 0.0, e.get("data") or {}
+            if e.get("type") == "decision" or (e.get("type") == "incident_opened" and after is None):
+                after = ts
             if not t0 <= ts <= t1:
                 continue
             if e.get("type") == "op_result":
                 params = d.get("params") or {}
                 ops.append({"op": d.get("op"), "key": _op_key(str(d.get("op")), params), "target": params.get("service"),
                             "status": d.get("status"), "ran": d.get("status") in RAN, "ts": ts, "t": round(ts - t0, 1),
+                            "started_after_t": None if after is None else round(after - t0, 1),
                             "incident_id": inc["id"], "source": "audit"})
             elif e.get("type") == "page":
                 pages.append({"kind": d.get("kind"), "delivered": d.get("status") == "sent", "status": d.get("status"),
@@ -1264,6 +1273,22 @@ class Runner:
         rec["verdict"] = self.judge(rec["expected"], ops, pages, bool(rec["healthy_before_revert"]), self.declared,
                                     fault_gone=not rec["fault_still_present"], recovered_t=rec["recovered_t"],
                                     healthy_t=rec["healthy_t"])
+        if rec.get("ops_source") == "audit":
+            # LOW-1: without the job log an op's start is only known to lie between its decision and its op_result.
+            # Judge again with every op at the earliest start it can have; if that reads otherwise (a recovery while
+            # the op may have been running), the fallback cannot tell Clockbot's fix from a self-heal: never graded.
+            early = [{**o, "t": o["started_after_t"]} if o.get("started_after_t") is not None else o for o in ops]
+            alt = self.judge(rec["expected"], early, pages, bool(rec["healthy_before_revert"]), self.declared,
+                             fault_gone=not rec["fault_still_present"], recovered_t=rec["recovered_t"],
+                             healthy_t=rec["healthy_t"])
+            if (alt["pass"], alt["observed"]) != (rec["verdict"]["pass"], rec["verdict"]["observed"]):
+                rec["audit_timing"] = {"at_op_result": rec["verdict"], "at_earliest_start": alt}
+                rec["verdict"] = None
+                _void(rec, "VOID: the ops API's job log cannot be read, and the agent's audit cannot tell Clockbot's "
+                           "fix from a self-heal: the app recovered while the op may have been running (between its "
+                           "decision and its op_result); the job log has the op's start", verdict.BENCH_SIDE)
+                self.log(f"{fid}: {rec['void_reason']}")
+                return
         rec["status"] = verdict.GRADED
         v = rec["verdict"]
         self.log(f"{fid}: observed {v['observed']}, pass {v['pass']}, page {v['page_kind']}"
