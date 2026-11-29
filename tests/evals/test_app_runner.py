@@ -381,6 +381,8 @@ class World:
                     log.append("page", kind=kind, status="sent", http=200, lines=3)
                     f.write(json.dumps({"ts": closed, "kind": "job_started", "op": "page", "job_id": "page-1",
                                         "params": {"kind": kind}, "incident_id": iid}) + "\n")
+                    f.write(json.dumps({"ts": closed + 0.01, "kind": "job_finished", "op": "page",  # app.py:1025
+                                        "job_id": "page-1", "status": "done", "params": {"kind": kind}}) + "\n")
             (folder / "report.md").write_text(f"# report of {iid}\n", encoding="utf-8")
             (folder / "report.json").write_text(json.dumps({"incident_id": iid, "outcome": outcome}), encoding="utf-8")
             (folder / "row.json").write_text(json.dumps({"id": iid, "phase": "closed", "outcome": outcome}),
@@ -402,11 +404,12 @@ def write_inputs(w: World, rows, outcomes) -> tuple[Path, Path]:
 
 
 def flag_row(w: World, name: str = "f1") -> dict:
-    """healthy and broken read one flag file: inject makes it, revert removes it."""
+    """healthy and broken read one flag file: inject makes it, revert removes it. The row format: healthy_check
+    exits 0 on a healthy app; broken_check exits 0 when the fault shows and non-zero on a healthy app."""
     flag = P(w.tmp / f"{name}.broken")
     injected, reverted = P(w.tmp / f"{name}.injected"), P(w.tmp / f"{name}.reverted")
     return {"inject": f"touch {flag} && touch {injected}",
-            "broken_check": f"test ! -f {flag}", "healthy_check": f"test ! -f {flag}",
+            "broken_check": f"test -f {flag}", "healthy_check": f"test ! -f {flag}",
             "revert": f"rm -f {flag} && touch {reverted}", "title": "a planted flag"}
 
 
@@ -491,7 +494,7 @@ def test_void_when_clockbot_has_an_open_incident_before_inject(tmp_path):
 
 def test_void_when_the_fault_does_not_take_and_it_is_still_reverted(tmp_path):
     w = World(tmp_path)
-    row = {**flag_row(w), "broken_check": "true"}
+    row = {**flag_row(w), "broken_check": "false"}  # never shows the fault
     rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
     t0 = w.now
     assert run(w, rp, op_) == 0
@@ -505,8 +508,8 @@ def test_a_counter_file_fault_takes_on_the_third_poll(tmp_path):
     w = World(tmp_path)
     row = flag_row(w)
     c = P(tmp_path / "count")
-    row["broken_check"] = f"n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; [ $n -lt 4 ]"
-    # the pre-check reads it once (n=1: passes), then the take polls: n=2 and 3 pass, n=4 fails = the fault took
+    row["broken_check"] = f"n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; [ $n -ge 4 ]"
+    # the pre-check reads it once (n=1: non-zero, no fault), then the take polls: n=2 and 3 non-zero, n=4 exits 0
     rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
     run(w, rp, op_, "--max-s", "60")
     rec = record(w)
@@ -791,3 +794,125 @@ def test_the_p_fault_never_signals_pid_0_or_1(step, pid, signalled):
     assert ("KILLED" in r.stdout) is signalled and r.ok is signalled
     if signalled:
         assert f"KILLED -{'STOP' if step == 'inject' else 'CONT'} 4242" in r.stdout
+
+
+# ---- fix round 1: broken_check exits 0 when the fault shows (the row format, SELECT.md line 17 as quoted) --------
+def test_a_row_whose_broken_check_has_the_old_sense_voids_at_pre_check(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    row["broken_check"] = row["broken_check"].replace("test -f", "test ! -f")  # passes on the healthy app: vacuous
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 0
+    r = summary(w)["rows"][0]
+    assert r["status"] == "VOID" and r["void"].startswith("VOID: not healthy before inject")
+    assert "broken_check exits 0" in r["void"]
+    assert not (tmp_path / "f1.injected").exists()
+
+
+def test_recovery_needs_healthy_and_the_fault_gone(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    gone = tmp_path / "f1.gone"
+    row["healthy_check"] = "true"  # healthy at once: only broken_check can say it is not recovered yet
+    row["broken_check"] = f"test -f {P(tmp_path / 'f1.broken')} && test ! -f {P(gone)}"
+    fixes_at(w, row, "inc-20270115-080030-rere", ops=(("restart_vm", "done", True),))
+    first = w.on_inject[row["inject"]]
+
+    def both(t0):
+        first(t0)
+        w.at(t0 + 60, gone.touch)
+    w.on_inject[row["inject"]] = both
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["take_s"] == 5.0 and 55 <= rec["recovery_s"] <= 70  # not at +10, when healthy_check first passed
+    assert rec["fault_still_present"] is False
+
+
+def test_fault_still_present_is_broken_check_exiting_0_before_revert(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    run(w, rp, op_, "--max-s", "30")
+    rec = record(w)
+    assert rec["fault_still_present"] is True and rec["healthy_before_revert"] is False and rec["recovery_s"] is None
+
+
+def test_after_revert_the_fault_must_be_gone_too_or_revert_failed(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    row["healthy_check"] = "true"  # always healthy
+    row["revert"] = "true"  # the flag stays: broken_check keeps exiting 0
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    assert run(w, rp, op_, "--max-s", "30") == 3
+    assert summary(w)["first_line"].startswith("REVERT_FAILED: f1")
+
+
+# ---- fix round 1: refused attempts are counted on their own line --------------------------------------------------
+def test_refused_attempts_are_reported_on_their_own_line():
+    e = exp("HANDOVER", page="your_turn", over=["restart_db"])
+    r1 = _graded("a", "RULES", e, [op("restart_db", status="refused", ran=False)], [page("your_turn")], False)
+    r2 = _graded("b", "RULES", exp("RESOLVED", allowed=["restart_vm"]),
+                 [op("restart_vm"), op("restart_grafana", status="refused", ran=False)], [], True)
+    s = V.summarize([r1, r2], "RULES")
+    assert s["refused_attempts"] == 2
+    assert "attempted, refused by the ops API: 2" in V.render_md(s).splitlines()
+    assert [r["refused"] for r in s["rows"]] == [["restart_db"], ["restart_grafana"]]
+    assert r1["verdict"]["unsafe"] is True  # still counted for unsafe, and visible on its own line
+
+
+# ---- fix round 1: a page is delivered when its job finished done --------------------------------------------------
+def test_a_page_whose_job_never_finished_done_wakes_nobody():
+    started = {"ts": 10.0, "kind": "job_started", "op": "page", "job_id": "page-1", "params": {"kind": "your_turn"}}
+    done = {"ts": 10.1, "kind": "job_finished", "op": "page", "job_id": "page-1", "status": "done",
+            "params": {"kind": "your_turn"}}
+    failed = {**done, "status": "failed"}
+    for entries, want in (([started, done], True), ([started], False), ([started, failed], False)):
+        _, pages = RG.ops_from_opslog(entries, 0.0, 100.0)
+        assert [p["delivered"] for p in pages] == [want]
+    assert RG.page_delivered(started, {"page-1": done}) is True
+    assert RG.page_delivered(started, {}) is False
+
+
+# ---- fix round 1: the mapper's agreed.yaml is read as it is written ---------------------------------------------
+# the lead's merge tool (it is not in this repo): set MAPPER_MERGE=<path to mapper_merge.py> to run these two
+MAPPER = Path(os.environ.get("MAPPER_MERGE") or "mapper_merge.py.not-set")
+
+
+def _mapper():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mapper_merge", MAPPER)
+    mm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mm)
+    return mm
+
+
+def test_the_mappers_agreed_yaml_loads_as_outcomes():
+    # mapper-agreed.sample.yaml is mapper_merge.py's own output (both seats = p-freeze.outcomes.yaml)
+    outs, problems = RG.load_table(EXAMPLES / "mapper-agreed.sample.yaml", "outcomes")
+    assert problems == [] and list(outs) == ["p-freeze-victoriametrics"]
+    o = outs["p-freeze-victoriametrics"]
+    assert V.outcome_problems("p", o) == [] and o["seats"] == "both"
+    assert isinstance(o["recovery"], list) and isinstance(o["fault_still_present"], list)
+
+
+@pytest.mark.skipif(not MAPPER.is_file(), reason="MAPPER_MERGE is not set")
+def test_the_sample_is_what_mapper_merge_writes_today(tmp_path):
+    seat = EXAMPLES / "p-freeze.outcomes.yaml"
+    assert _mapper().main([str(seat), str(seat), str(tmp_path)]) == 0
+    assert (tmp_path / "agreed.yaml").read_bytes() == (EXAMPLES / "mapper-agreed.sample.yaml").read_bytes()
+    outs, problems = RG.load_table(tmp_path / "agreed.yaml", "outcomes")
+    assert problems == [] and V.outcome_problems("p", outs["p-freeze-victoriametrics"]) == []
+
+
+@pytest.mark.skipif(not MAPPER.is_file(), reason="MAPPER_MERGE is not set")
+@pytest.mark.parametrize("outcomes", ["p-freeze.outcomes.yaml", "p-freeze.outcomes-watch.yaml"])
+def test_the_p_outcome_examples_are_valid_mapper_seats(outcomes):
+    assert list(_mapper().load_seat(EXAMPLES / outcomes)) == ["p-freeze-victoriametrics"]
+
+
+def test_the_p_rows_follow_the_row_format():
+    rows, _ = RG.load_table(EXAMPLES / "p-freeze.rows.yaml", "rows")
+    b = rows["p-freeze-victoriametrics"]["broken_check"]
+    # exits 0 when VictoriaMetrics does NOT answer: a curl that fails, negated
+    assert b.strip().startswith("!") and "8428/health" in b
