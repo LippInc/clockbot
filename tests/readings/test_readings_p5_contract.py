@@ -247,6 +247,7 @@ services:
 @pytest.mark.parametrize("mode,cause", [("dns", "dns"), ("refused", "refused"), ("connect", "connect")])
 async def test_value_cause_names_the_connect_failure(tmp_path, mode, cause):
     src, web, _d, clock = make(tmp_path)
+    _d.state_dict["running"] = False        # map 1.6 (b2): all-dns with the service running is a lost attachment, blind
     web.mode["web"] = mode
     await tick(src, 1000.0, clock)
     up = src.read("web.up")
@@ -307,7 +308,9 @@ async def test_count_counts_tick_samples_and_keeps_a_missing_tick_in_the_denomin
     for t, mode in ((1000.0, "up"), (1010.0, "refused"), (1020.0, "refused")):
         web.mode["web"] = mode
         await tick(src, t, clock)
-    # 1030 is never ticked: a missed tick
+    # 1030 is never ticked: a missed tick. The source learns of one from run(), which stamps the
+    # grid time an overrun passed; this test has no loop, so it stamps it the same way.
+    src.ticks.add(1030.0)
     web.mode["web"] = "refused"
     await tick(src, 1040.0, clock)
     src.set_probe_skip({"web": "free_hours"})
@@ -427,8 +430,8 @@ async def test_three_slow_services_end_one_tick_inside_9_s_with_every_value_pres
     once, so the tick takes 8 s, not 13 (known-bad: probe then state in sequence)."""
     src, web, driver, clock = make(tmp_path, THREE)
     for host in ("web", "db", "api"):
-        web.delay[host] = 8.0
-    driver.delay = 5.0
+        web.delay[host] = 7.8       # a page at exactly 8.0 s ties with the 8 s limit; 7.8 s is "probe 8 s" with margin
+    driver.delay = 4.8          # the driver state has its own 5 s limit; 5.0 s would tie with it
     started = time.monotonic()
     await tick(src, 1000.0, clock)
     took = time.monotonic() - started
@@ -450,8 +453,10 @@ async def test_a_source_past_the_deadline_reads_not_checked_with_why_timeout(tmp
     assert took < 10.5, f"the tick took {took:.1f} s: the deadline is 9 s for the whole tick"
     running = src.read("web.running")
     assert running.state == NOT_CHECKED and running.why == "timeout", running
-    late_probe = src.read("db.up")
-    assert late_probe.state == NOT_CHECKED and late_probe.why == "timeout", late_probe
+    late_probe = src.read("db.up")      # map 1.7/286: a page slower than 8 s reads up 0 (its own limit is inside the 9 s)
+    assert late_probe.state == OK and late_probe.value == 0, late_probe
+    late_state = src.read("db.running")
+    assert late_state.state == NOT_CHECKED and late_state.why == "timeout", late_state
     assert src.read("web.up").state == OK and src.read("web.up").value == 1  # the fast one is kept
 
 
