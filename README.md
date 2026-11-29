@@ -76,6 +76,20 @@ Clockbot carries no code for any one app. Everything it knows about yours is in 
 
 Health probes and container or unit state need no monitoring stack of your own. Log tails come from Docker (`logs: docker`) or from the systemd journal (`logs: systemd`; the host install lets Clockbot's ops user read the journal). Disk use is read on the machine the ops API runs on, for the paths your file names: on a host install that is the host's disk; in the Docker install it is the container's own, so read the host's disk through Prometheus with node_exporter (`from: kit`). If you already run Prometheus, a `promql:` reading uses it.
 
+### No monitoring yet? Add the kit
+
+If your app has no monitoring of its own, Clockbot can run a small one beside it. It is optional, and nothing starts until you ask for it. The one command:
+
+```bash
+python tools/setup.py kit --write       # without --write it is a dry run: it prints what it would write and writes nothing
+```
+
+- **What it runs:** Prometheus and node_exporter, in two containers of their own, pinned by image digest. Both run as an unprivileged user (65534) with a read-only root, no capabilities and no published port, on a network that only the ops API joins.
+- **What it can see:** the machine's memory, load and disks, not your app's insides. Clockbot reads the root disk through it by default (`disks: [{path: "/", from: kit}]`), and any other mounted path you name with `--disk /data`. It raises no alert of its own: Clockbot reads it and decides.
+- **The eBPF tier is separate and off:** `--ebpf --open-ports 80,443` adds a third container that counts requests, errors and latency on the ports you name, without changing your app. It needs broad host access, so read the kit lines in [`SAFETY.md`](SAFETY.md) first. Clockbot reads its numbers only through `promql:` readings you write; the command does not write them.
+- **What the command does:** it writes three files into `deploy/docker/kit/` (or the folder you name), never overwrites a file you changed (it shows the difference and stops), checks what it wrote with the kit's own checker, and prints the two lines to add to your `clockbot.yaml` (the real loader has accepted exactly those lines) and the three commands to run. The third file lets the ops API, and only it, join the kit's network.
+- **To remove it:** take those two lines out of `clockbot.yaml`, run the third printed command again without its `-f ... clockbot-join.yml` part, then `docker compose -f deploy/docker/kit/compose.yml -p clockbot-kit --profile ebpf down -v` and delete the folder.
+
 Alerts come from Clockbot's own checks (on by default: a service that stops answering its health probe) or are posted to the ops API by Alertmanager, Grafana, Sentry, Checkly, Uptime Kuma, or any sender you map with a `generic` source (`POST /v1/alerts/in/<source id>`).
 
 Every fix starts in `watch`: Clockbot says what it would do and does nothing. `python tools/setup.py allow <action> ask` shows what will change, asks `[y/N]`, checks the new file with the real loader and only then writes it; with `ask` Clockbot proposes that fix and waits for your yes. `auto` lets it run the fix itself, and is refused unless the file also says the service is safe for it (for example `stateless: true` for a restart).
