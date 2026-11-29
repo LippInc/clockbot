@@ -25,6 +25,7 @@ a list, `~` inverts a capability set):
     exec_privileged_prefix      an `Exec*=` command starting with `+` or `!`, which keeps full privileges
     ebpf_red_line_missing       the OBI unit does not carry the red line word for word
     bad_open_ports              OBI's `OTEL_EBPF_OPEN_PORT` is missing or not a valid port list
+    context_propagation         OBI's `OTEL_EBPF_BPF_CONTEXT_PROPAGATION` is set to anything but disabled
     differs_from_generated      the first difference from the regenerated unit
 
 and for a unit name or a folder: `unknown_unit`, `not_a_unit`, `dropin` (a `<unit>.d` folder: systemd merges its
@@ -49,7 +50,7 @@ from clockbot.kit.verify import Finding, VerifyReport
 UNIT_RULES: frozenset[str] = frozenset({
     "unknown_unit", "not_a_unit", "dropin", "no_new_privileges_missing", "root_user", "bounding_set_not_empty",
     "ambient_capabilities", "obi_capabilities", "listen_not_loopback", "admin_api_enabled", "lifecycle_enabled",
-    "exec_privileged_prefix", "ebpf_red_line_missing", "bad_open_ports", "differs_from_generated",
+    "exec_privileged_prefix", "ebpf_red_line_missing", "bad_open_ports", "context_propagation", "differs_from_generated",
 })
 
 _SHOW_LIMIT = 80
@@ -284,6 +285,15 @@ def _named(service: str, svc: dict[str, list[str]], text: str) -> list[Finding]:
             add("listen_not_loopback",
                 "[Service] IPAddressAllow lets more than loopback through ("
                 + ", ".join(sorted(allow - _LOOPBACK_ALLOW)) + "); it must be localhost")
+        for line in svc.get("Environment", []):
+            try:
+                words = shlex.split(line)
+            except ValueError:
+                words = line.split()
+            for word in words:
+                if word.startswith("OTEL_EBPF_BPF_CONTEXT_PROPAGATION=") and word.split("=", 1)[1] != "disabled":
+                    add("context_propagation",
+                        f"{ascii(word)}: OBI's context propagation writes into the app's traffic; the unit pins it to disabled")
         if EBPF_RED_LINE not in text:
             add("ebpf_red_line_missing", f'the unit must carry the eBPF red line word for word: "{EBPF_RED_LINE}"')
 
@@ -396,7 +406,8 @@ def unit(name: str, text: str) -> VerifyReport:
         if difference:
             path, want, got = difference
             findings.append(Finding(service, "differs_from_generated",
-                                    f"{path}: expected {_show(want)}, found {_show(got)}"))
+                                    f"{path}: expected {_show(want)}, found {_show(got)}; to regenerate the unit run "
+                                    "python tools/kit_install.py --write --force, from the same Clockbot version as `clockbot check`"))
     return VerifyReport(tuple(findings), expected_text)
 
 

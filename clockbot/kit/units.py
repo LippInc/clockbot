@@ -15,9 +15,15 @@ What the units hold (map v2 M6a/M6c, v1 5.5):
   to loopback with `IPAddressDeny=any` and `IPAddressAllow=localhost`. If OBI will not start as the kit user, the
   owner may choose root (`obi_as_root`); the bounding set stays the same six, never more.
 
+OBI also gets `LimitMEMLOCK=infinity` (before kernel 5.11 BPF memory counts against the locked-memory limit, and
+raising it needs CAP_SYS_RESOURCE, which is not one of the six; systemd sets the limit before it drops privileges),
+`OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled` written out (so no future default can make it write into the app's
+traffic), and, when it runs as root, the four `ProtectKernel*`/`ProtectControlGroups` lines (a root process can write
+sysctls without any capability).
+
 Departures from the map's unit sketch, each on purpose: the state folder comes from `StateDirectory=` (systemd
 creates it owned by the service user, so the installer needs no chown and `ReadWritePaths=` would repeat it);
-node_exporter uses `ProtectHome=read-only`, because with `yes` a separate /home mount is hidden and a kit disk
+node_exporter has `MemoryMax=128M` and uses `ProtectHome=read-only`, because with `yes` a separate /home mount is hidden and a kit disk
 declared on it would read the wrong numbers; OBI has no `ProtectHome` (the map lists none for it) and no memory
 limit (its footprint is not measured yet: the live lane P5-10 sets one).
 
@@ -225,6 +231,7 @@ def node_exporter_unit(systemd_collector: bool = False) -> str:
             "ProtectHome=read-only",
             "PrivateTmp=yes",
             "CapabilityBoundingSet=",
+            "MemoryMax=128M",
         )
         + _INSTALL_SECTION
     )
@@ -257,14 +264,18 @@ def obi_unit(open_ports: Iterable[int | str], as_root: bool = False) -> str:
             f"Group={who}",
             f"Environment=OTEL_EBPF_OPEN_PORT={','.join(str(port) for port in ports)}",
             f"Environment=OTEL_EBPF_PROMETHEUS_PORT={OBI_METRICS_PORT}",
+            "Environment=OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled",
             f"ExecStart={pin.binary_path}",
             "Restart=on-failure",
             "RestartSec=5",
+            "LimitMEMLOCK=infinity",
             f"AmbientCapabilities={caps}",
             f"CapabilityBoundingSet={caps}",
             "NoNewPrivileges=yes",
             "ProtectSystem=strict",
             "PrivateTmp=yes",
+            *(["ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectControlGroups=yes",
+               "ProtectKernelLogs=yes"] if as_root else []),
             "IPAddressDeny=any",
             "IPAddressAllow=localhost",
         )
