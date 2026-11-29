@@ -2,8 +2,8 @@
 service on a platform whose free plan counts hours, and names `/` as Docker's data-root disk in the Docker install.
 
 Known-bads (red before the build): a service with a limit and a stats answer printed no ratio; a service with no limit
-was not told MemoryHigh cannot fire; a `/` disk got no word about the Docker install; a probed Render service got no
-probe-hours line.
+was not told its ratio is read against the host's memory (the Docker driver's `memory_ratio_of: "host"`); a `/` disk got
+no word about the Docker install; a probed Render service got no probe-hours line.
 """
 from __future__ import annotations
 
@@ -42,13 +42,14 @@ def init_lines(tmp_path, containers, stats, code=0):
     return said, docker
 
 
-def test_init_prints_the_memory_ratio_of_a_limited_container_and_why_one_without_a_limit_has_none(tmp_path):
+def test_init_prints_the_memory_ratio_of_a_limited_container_and_that_one_without_a_limit_is_read_against_the_host(tmp_path):
     web = limited("demo-web-1", "web", 512 * 1048576)
     api = mk("demo-api-1", "api", exposed=[9000])
     said, docker = init_lines(tmp_path, [web, api], {web["Id"][:12]: "23.40%"})
     text = "\n".join(said)
     assert "  web: memory_ratio now 0.23 of its 512 MiB limit" in said, text
-    assert any(ln.startswith("  api: no memory limit set") and "MemoryHigh cannot fire" in ln for ln in said), text
+    assert any(ln.startswith("  api: no memory limit set") and "against the host's memory" in ln for ln in said), text
+    assert not any("cannot fire" in ln for ln in said), text
     stats = [c for c in docker.calls if c[:2] == ["docker", "stats"]]
     assert stats == [["docker", "stats", "--no-stream", "--format", "{{.ID}} {{.MemPerc}}", web["Id"][:12]]], \
         "one read-only stats call, only for the limited running container"

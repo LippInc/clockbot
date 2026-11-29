@@ -1,17 +1,29 @@
-"""The container install's folder check: every declared disk path and `compress_logs` folder must be a folder the
-ops API container truly sees (`clockbot.readings.mounts`).
+"""The start and `/v1/reload` folder check (`launch.build` and `app.py`), so a disk line or `compress_logs` folder
+added later and applied with a reload meets the same refusal as one in the file at start.
 
-One check, two callers: the start (`launch.build`) and `/v1/reload` (`app.py`), so a disk line added later and applied
-with a reload meets the same refusal as one in the file at start. One reason per path, naming the path and the exact
-compose line to add. Nothing here runs on the host install (no view is active there).
+- Container install: every declared disk path and `compress_logs` folder must be a folder the ops API container truly
+  sees (`clockbot.readings.mounts`). One reason per path, naming the path and the exact compose line to add.
+- Host install (`CLOCKBOT_HOST_DRIVERS=1`): every `compress_logs` folder must exist, be a folder, and be writable and
+  readable by the ops API process (`os.access(path, os.W_OK)`, which also refuses a read-only path under
+  `ProtectSystem=strict`: access(2) checks the mount's read-only flag; compressing reads the files too), and every declared disk path must exist and be reachable (disk use is statvfs, which needs no read permission on the
+  folder itself). One reason per path, naming the path and the drop-in steps.
 """
 from __future__ import annotations
+
+import os
+import stat
+from collections.abc import Mapping
 
 from clockbot.profile import Profile, Reason
 from clockbot.readings import mounts
 from clockbot.readings.host import _compress_folders, declared_disk_paths
 
 HOST_FLAG = "CLOCKBOT_HOST_DRIVERS"
+
+
+def on_host(env: Mapping[str, str] = os.environ) -> bool:
+    """True when the ops API was told it runs on the host (`CLOCKBOT_HOST_DRIVERS=1`)."""
+    return str(env.get(HOST_FLAG, "")).strip() == "1"
 
 
 def needs(profile: Profile) -> dict[str, tuple[str, bool]]:
@@ -60,4 +72,48 @@ def reasons(profile: Profile, view: mounts.ContainerView, unreadable: str | None
         verdict = view.verdict(folder, writable)
         if not verdict.ok:
             out.append(_reason(where, folder, writable, verdict))
+    return out
+
+
+def _host_access(path: str, mode: int) -> bool:
+    if os.access in getattr(os, "supports_effective_ids", ()):
+        return os.access(path, mode, effective_ids=True)
+    return os.access(path, mode)
+
+
+def host_reasons(profile: Profile) -> list[Reason]:
+    """One reason per declared path the ops API process on the host cannot reach or (for `compress_logs`) write
+    and read."""
+    out: list[Reason] = []
+    for folder, (where, writable) in needs(profile).items():
+        try:
+            st = os.stat(folder)
+        except (FileNotFoundError, NotADirectoryError):
+            out.append(Reason(where, None, f"{folder} does not exist on this host (create the folder or fix the path "
+                                           "in the setup file)"))
+            continue
+        except OSError:
+            st = None
+        if st is not None and writable and not stat.S_ISDIR(st.st_mode):
+            out.append(Reason(where, None, f"{folder} is not a folder (compress_logs needs a directory)"))
+            continue
+        if writable:
+            if not _host_access(folder, os.W_OK):
+                out.append(Reason(where, None,
+                                  f"{folder} is not writable by the ops API process (`clockbot-opsapi.service` runs "
+                                  "with ProtectSystem=strict, or folder permissions forbid writes): run "
+                                  "`sudo systemctl edit clockbot-opsapi`, add `[Service]` and "
+                                  f"`ReadWritePaths={folder}`, then `sudo systemctl restart clockbot-opsapi` (and "
+                                  "make sure the ops API user may write there); see deploy/host/README.md"))
+                continue
+            if not _host_access(folder, os.R_OK):
+                out.append(Reason(where, None,
+                                  f"{folder} is not readable by the ops API process: give the ops API user read and "
+                                  f"execute permission on {folder} (and execute permission on its parent folders)"))
+        elif st is None:
+            # A disk reading is `shutil.disk_usage` (statvfs): it needs the path reachable, not the folder readable,
+            # so a database's own 0700 data folder still reads. Only a path the ops API cannot reach is refused.
+            out.append(Reason(where, None,
+                              f"{folder} cannot be reached by the ops API process: give the ops API user execute "
+                              "permission on its parent folders"))
     return out

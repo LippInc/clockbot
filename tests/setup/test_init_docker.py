@@ -177,7 +177,7 @@ def test_app_without_published_ports_loads_and_every_mode_is_watch(tmp_path):
     assert all(s.health is None for s in p.services.values())
     assert list(p.impact) == []
     assert re.search(r'^\s*# No health URL found \(no published port, so init could not ask it\)', text, re.M)
-    assert not [ln for ln in text.splitlines() if ln.lstrip().startswith("# health:")]
+    assert not [ln for ln in text.splitlines() if ln.lstrip("# ").startswith("health:")]
     assert "no published port" in "\n".join(said)
 
 
@@ -213,7 +213,7 @@ def test_a_service_nothing_answers_gets_no_health_line_and_a_comment_saying_what
     assert code == 0
     assert not [ln for ln in uncommented(text) if "health:" in ln]
     assert re.search(r'# No health URL found \(none of the 7 usual paths.*"http://web:8000/<your path>"', text)
-    assert "# impact: no service has a health URL yet" in text
+    assert "no service has a health URL yet" in text and "# impact:" not in text
     assert load(tmp_path / "clockbot.yaml").services["web"].health is None
     assert "services.web.health: not found" in "\n".join(said)
 
@@ -467,12 +467,12 @@ def test_known_bad_the_draft_never_writes_a_word_only_a_human_may_write(tmp_path
             assert word not in said, (name, word)
         assert "mode: \"watch\"" in text
         n_actions = len(re.findall(r'^  "restart_', text, re.M))
-        assert text.count("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == n_actions
+        assert text.count("#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == n_actions
 
 
 def test_every_restart_action_comes_with_the_stateless_comment_and_watch_mode(tmp_path):
     text, _ = notes_draft(tmp_path)
-    assert text.count("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == 1
+    assert text.count("#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == 1
     assert '"restart_web": {verb: "restart", targets: ["web"], mode: "watch", budget: "2/h"}' in text
 
 
@@ -500,7 +500,7 @@ def test_known_bad_a_database_gets_stateful_and_no_restart_action(tmp_path, imag
 def test_a_database_gets_a_commented_tcp_suggestion_not_a_health_line(tmp_path):
     from clockbot.profile import load
     text, _ = notes_draft(tmp_path)
-    assert '# health: "tcp://db:5432"' in text
+    assert '#    health: "tcp://db:5432"' in text
     assert load(tmp_path / "clockbot.yaml").services["db"].health is None
 
 
@@ -535,9 +535,9 @@ def test_prometheus_gets_a_url_line_with_its_service_and_container_port(tmp_path
 def test_the_tools_get_commented_sources_and_a_printed_snippet_and_nothing_of_theirs_is_written(tmp_path):
     code, text, said, *_ = monitored(tmp_path)
     out = "\n".join(said)
-    assert re.search(r'^    # - \{id: "am", kind: "alertmanager", secret_env: "CLOCKBOT_AM_TOKEN"', text, re.M)
-    assert re.search(r'^    # - \{id: "grafana", kind: "grafana", secret_env: "CLOCKBOT_GRAFANA_TOKEN", auth: "bearer"', text, re.M)
-    assert re.search(r'^    # - \{id: "kuma", kind: "uptime_kuma", secret_env: "CLOCKBOT_KUMA_TOKEN"\}', text, re.M)
+    assert re.search(r'^#    - \{id: "am", kind: "alertmanager", secret_env: "CLOCKBOT_AM_TOKEN"', text, re.M)
+    assert re.search(r'^#    - \{id: "grafana", kind: "grafana", secret_env: "CLOCKBOT_GRAFANA_TOKEN", auth: "bearer"', text, re.M)
+    assert re.search(r'^#    - \{id: "kuma", kind: "uptime_kuma", secret_env: "CLOCKBOT_KUMA_TOKEN"\}', text, re.M)
     assert "/v1/alerts/in/am" in out and "credentials_file" in out and "continue: true" in out
     assert "/v1/alerts/in/grafana" in out and "/v1/alerts/in/kuma" in out and "Additional Headers" in out
     for word in ("credentials_file", "webhook_configs", "continue: true", "/v1/alerts/in/"):
@@ -550,8 +550,8 @@ def test_each_commented_source_loads_once_the_owner_removes_the_hash(tmp_path, w
     from clockbot.profile import load
     code, text, *_ = monitored(tmp_path)
     lines = text.splitlines()
-    i = next(n for n, ln in enumerate(lines) if ln.startswith(f'    # - {{id: "{which}"'))
-    lines[i] = lines[i].replace("# - ", "- ", 1)
+    i = next(n for n, ln in enumerate(lines) if ln.startswith(f'#    - {{id: "{which}"'))
+    lines[i] = lines[i][1:]                       # what the file says: delete the first character, the #
     path = tmp_path / "edited.yaml"
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
     p = load(path)
@@ -576,7 +576,7 @@ def test_prometheus_without_a_known_port_stays_a_comment(tmp_path):
 
 # ---- amendment z16: Alertmanager's repeat_interval sets resolve_after_s -------------------------------
 def am_line(text: str) -> str:
-    return next(ln for ln in text.splitlines() if ln.startswith('    # - {id: "am"'))
+    return next(ln for ln in text.splitlines() if ln.startswith('#    - {id: "am"'))
 
 
 def test_z16_an_alertmanager_config_sets_resolve_after_s_to_repeat_interval_plus_900(tmp_path):
@@ -591,7 +591,7 @@ def test_z16_the_written_line_loads_with_that_value(tmp_path):
     from clockbot.profile import load
     code, text, *_ = monitored(tmp_path)
     ln = am_line(text)
-    edited = text.replace(ln, ln.replace("# - ", "- ", 1))
+    edited = text.replace(ln, ln[1:])
     (tmp_path / "e.yaml").write_text(edited, encoding="utf-8")
     assert load(tmp_path / "e.yaml").alerts.sources[1].resolve_after_s == 22500
 
@@ -740,7 +740,7 @@ def _import_names(path):
 def test_the_module_imports_only_the_standard_library_and_the_loaders_one_rule_module():
     names = _import_names(REPO / "clockbot" / "setup" / "init_docker.py")
     others = {n for n in names if n.split(".")[0] not in sys.stdlib_module_names}
-    assert others == {"clockbot.secretshape"}, others
+    assert others == {"clockbot.secretshape", "clockbot.setup"}, others      # `clockbot.setup`: the host branch's init_host
     # the rule's own home must be standard library only too, or init would drag pydantic or yaml in
     rule_roots = {n.split(".")[0] for n in _import_names(REPO / "clockbot" / "secretshape.py")}
     assert rule_roots <= set(sys.stdlib_module_names), rule_roots - set(sys.stdlib_module_names)
@@ -863,7 +863,7 @@ def test_a_large_app_stays_under_the_loaders_size_limit_and_loads(tmp_path):
 # =====================================================================================================
 # Fix round 1 (review MED M1-M6, LOW L1-L12): each test below was red against the first version
 # =====================================================================================================
-SETTING = re.compile(r"^(\s*)# ((?:- )?\{|(?:health|stateless|stateful|prometheus|page|depends_on|resolve_after_s): )")
+SETTING = re.compile(r"^#(\s{2,}|)((?:- )\{id|(?:health|stateless|stateful|prometheus|page|depends_on|resolve_after_s): )")
 
 
 def probe_drafts(tmp_path) -> dict:
@@ -899,7 +899,9 @@ def test_every_commented_setting_line_loads_once_it_is_uncommented(tmp_path):
                 continue
             tried += 1
             new = lines[:]
-            new[i] = m.group(1) + ln[len(m.group(1)) + 2:]
+            new[i] = ln[1:]                 # what the file says: delete the first character, the #
+            if ln.startswith("#page:"):     # and, for a page option, delete the file's own page line first
+                new = [x for j, x in enumerate(new) if j == i or not x.startswith("page:")]
             path = tmp_path / f"{name}.{i}.yaml"
             path.write_text("\n".join(new) + "\n", encoding="utf-8")
             try:
@@ -913,24 +915,26 @@ def test_every_commented_setting_line_loads_once_it_is_uncommented(tmp_path):
 def test_the_stateless_line_uncommented_is_a_valid_word_that_lifts_nothing_else(tmp_path):
     from clockbot.profile import load
     text, _ = notes_draft(tmp_path)
-    edited = text.replace("    # stateless: true   # <- lets", "    stateless: true   # <- lets", 1)
+    edited = text.replace("#    stateless: true   # <- lets", "    stateless: true   # <- lets", 1)
     assert edited != text
     (tmp_path / "e.yaml").write_text(edited, encoding="utf-8")
     p = load(tmp_path / "e.yaml")
     assert p.services["web"].stateless is True and set(p.mode_table().values()) == {"watch"}
 
 
-@pytest.mark.parametrize("option,kind", [('{kind: "ntfy", url_env: "NTFY_URL"}', "ntfy"),
-                                          ('{kind: "slack", url_env: "SLACK_WEBHOOK_URL"}', "slack"),
-                                          ('{kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}',
-                                           "webhook")])
-def test_replacing_the_page_line_with_one_of_the_offered_options_loads(tmp_path, option, kind):
+@pytest.mark.parametrize("option,kind", [('page: {kind: "ntfy", url_env: "NTFY_URL"}', "ntfy"),
+                                          ('page: {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}', "slack"),
+                                          ('page: {kind: "webhook", url_env: "PAGE_WEBHOOK_URL", '
+                                           'secret_env: "PAGE_WEBHOOK_SECRET"}', "webhook")])
+def test_the_page_option_switched_on_by_the_words_of_the_note_loads(tmp_path, option, kind):
+    # train9b: main's three offered options (ntfy, Slack, a webhook) in the lane's switch-on form
     from clockbot.profile import load
     text, _ = notes_draft(tmp_path)
-    assert text.count("\npage:") == 1                                  # one page line, so a swap never duplicates it
-    assert f"#   {option}" in text
-    page_line = next(ln for ln in text.splitlines() if ln.startswith("page:"))
-    (tmp_path / "e.yaml").write_text(text.replace(page_line, f"page: {option}"), encoding="utf-8")
+    assert text.count("\npage:") == 1                                  # one real page line
+    assert f"\n#{option}\n" in text and "delete the page line below, then the first character (the #) of one of" in text
+    lines = [ln for ln in text.splitlines() if not ln.startswith("page:")]          # "delete the page line below"
+    lines[lines.index("#" + option)] = option                                        # "then the first character (the #)"
+    (tmp_path / "e.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert load(tmp_path / "e.yaml").page.kind == kind
 
 
@@ -978,7 +982,7 @@ def test_m3_exporters_and_ordinary_apps_are_not_databases(tmp_path, image):
                                                   ("etcd-thing", [2380, 2379], 2379)])
 def test_l5_the_tcp_suggestion_uses_the_stores_own_port_not_the_lowest(tmp_path, image, exposed, port):
     code, text, *_ = run_init(tmp_path, [mk("a-1", "store", image=image, exposed=exposed)])
-    assert f'# health: "tcp://store:{port}"' in text
+    assert f'#    health: "tcp://store:{port}"' in text
 
 
 # ---- M4: one deadline, skip a timed-out port, one probe per container port, a whole-run budget -----------
@@ -1156,7 +1160,7 @@ def test_l2_the_name_limit_in_the_message_is_the_limit_that_is_applied(tmp_path)
 def test_l3_a_service_with_no_restart_action_gets_no_stateless_offer(tmp_path):
     name = "abcdefgh-" * 6 + "abcdefghi"
     code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
-    assert text.count("# stateless: true") == 1
+    assert text.count("#    stateless: true") == 1
     stateless_line = next(ln for ln in said if "services.<name>.stateless" in ln)
     assert name not in stateless_line and "web" in stateless_line
 
@@ -1271,7 +1275,7 @@ def test_r2_1_a_database_with_an_unusable_host_name_gets_prose_not_a_tcp_line(tm
 
 def test_r2_1_a_database_with_a_usable_name_keeps_its_loadable_tcp_line(tmp_path):
     code, text, *_ = run_init(tmp_path, [mk("a-1", "db", image="postgres:16", exposed=[5432])])
-    assert '# health: "tcp://db:5432"' in text
+    assert '#    health: "tcp://db:5432"' in text
 
 
 @pytest.mark.parametrize("name", ["0x7f", "0xcafe", "0X7F", "0x7f.0x1", "1.0x7f", "0x7f.0.0.1", "017", "0x"])
@@ -1386,7 +1390,7 @@ def test_r4_once_the_owner_gives_the_database_a_health_line_the_dependency_loads
     cs = [mk("a-1", "web", exposed=[8000], published={8000: 8080}, depends="db:service_healthy:true"),
           mk("a-2", "db", image="postgres:16", exposed=[5432])]
     code, text, *_ = run_init(tmp_path, cs, Fetch({"http://127.0.0.1:8080/health": 200}))
-    edited = text.replace('    # health: "tcp://db:5432"   # <-', '    health: "tcp://db:5432"   # <-', 1)
+    edited = text.replace('#    health: "tcp://db:5432"   # <-', '    health: "tcp://db:5432"   # <-', 1)
     lines = edited.splitlines()
     i = next(n for n, ln in enumerate(lines) if "Compose says this service depends on" in ln)
     lines[i] = '    depends_on: ["db"]'
@@ -1544,6 +1548,9 @@ def test_the_page_block_says_where_each_value_goes_how_to_apply_it_and_the_test_
         for name in ("NTFY_URL=", "SLACK_WEBHOOK_URL=", "PAGE_WEBHOOK_URL=", "PAGE_WEBHOOK_SECRET=", "X-Clockbot-Signature"):
             assert name in text, name
         assert "python -m clockbot.pages.testpage" in text
+        for kind in ("ntfy", "slack", "webhook"):                       # each option is a line to switch on
+            assert f'\n#page: {{kind: "{kind}", ' in text, kind
+        assert "delete the page line below, then the first character (the #) of one of these three lines" in text
     assert "deploy/docker/ops.env" in docker and "up -d --force-recreate opsegressconf opsegress opsapi" in docker
     assert 'page: {kind: "file", path: "/data/pages-sent.jsonl"}' in docker
     assert "/etc/clockbot/ops.env" in host and "sudo bash deploy/host/install.sh" in host
@@ -1557,5 +1564,14 @@ def test_the_host_skeleton_carries_the_page_block_and_loads(tmp_path):
     from clockbot.profile import load
     from clockbot.setup import init_docker as I
     f = tmp_path / "skel.yaml"
-    f.write_text(I.render_skeleton(), encoding="utf-8")
+    text = I.render_skeleton()
+    f.write_text(text, encoding="utf-8")
     assert load(f).page.path == "/var/lib/clockbot-ops/pages-sent.jsonl"
+    assert "\n".join(I.page_block("host")) in text
+    # the webhook option switched on as its note says: the file's own page line deleted, then the # of that line
+    lines = [ln for ln in text.splitlines() if not ln.startswith("page:")]
+    hook = next(i for i, ln in enumerate(lines) if ln.startswith('#page: {kind: "webhook"'))
+    lines[hook] = lines[hook][1:]
+    f.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    page = load(f).page
+    assert page.kind == "webhook" and page.url_env == "PAGE_WEBHOOK_URL"

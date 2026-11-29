@@ -1,0 +1,4 @@
+cron.service                  loaded active running Regular background program processing daemon
+notes-web.service             loaded active running Notes web (secret=hunter2)
+acme-api@1.service            loaded active running Acme API instance 1
+  ssh.service                 loaded active running OpenBSD Secure Shell server

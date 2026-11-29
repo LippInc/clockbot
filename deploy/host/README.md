@@ -8,10 +8,36 @@ The host needs systemd, Python 3.12 or newer (`python3 --version`) and network a
 apt); `install.sh` adds `python3-venv`, `sudo` and `nftables` with apt when they are missing, and says what to install by
 hand on a host without apt.
 
-### 1. Write the setup file by hand
+### 1. Draft the setup file with init
 
-The file names your app's units. Save this as `clockbot.yaml` (anywhere outside `/opt/clockbot` and `/etc/clockbot`) and
-change the names and the health URL to yours:
+```bash
+sudo python3 tools/setup.py init --install host
+```
+
+`init` reads the services running on this machine and writes a first `clockbot.yaml` in the current folder (`--out <path>`
+puts it elsewhere; a file that is already there is left alone, and the draft goes beside it as `clockbot.yaml.new`). It
+needs only `python3` (no packages), so it runs before Clockbot is installed. Why `sudo`: to match each listening port to
+the unit that owns it, `init` runs `ss -p`, and `ss` shows another user's sockets only to root. It only reads: it changes
+nothing on the machine, and it never prints or writes a unit's description, working folder, user, environment or command
+line (of `ExecStart` it keeps only the program's file name). Without `sudo` it still writes a draft, says so, and leaves
+the health lines commented.
+
+Which units it writes: a running unit whose unit file is not from an OS package is your app's. A packaged unit is written
+only when it is a datastore (PostgreSQL, Redis and the like: watched only, no restart action) or a web front (nginx, Apache,
+Caddy, HAProxy, Traefik, Envoy, Varnish) listening on TCP. Clockbot's own `clockbot-*` units, transient units and every
+other packaged unit (`ssh`, `cron`, ...) are skipped, and the summary counts them by reason. To write exactly the units you
+choose, name them (repeat the flag): `sudo python3 tools/setup.py init --install host --unit myapp-web.service --unit myapp-worker.service`.
+A name that is not a loaded unit is refused and nothing is written. If no unit qualifies, `init` writes the skeleton and
+says why.
+
+For each unit it writes `platform: {kind: "systemd", unit: "<unit>"}`, `logs: "systemd"`, a restart action in `watch`, and a
+health URL when the port answered a 2xx on one of the usual paths (`/health`, `/healthz`, `/livez`, `/readyz`,
+`/actuator/health`, `/status`, `/`). Everything it cannot read is a commented line for you: the app's description, which
+services are `stateless`, a health URL it did not find, the page (to your phone or Slack). The file is yours to edit; it is
+written by root, so `sudo chown "$USER" clockbot.yaml` first.
+
+To write the file by hand instead (or to change what init drafted), this is the shape. Save it as `clockbot.yaml` (anywhere
+outside `/opt/clockbot` and `/etc/clockbot`) and change the names and the health URL to yours:
 
 ```yaml
 version: 1
@@ -43,8 +69,12 @@ Two keys worth adding to that file:
 
 Every action starts in `watch` (Clockbot looks and pages, changes nothing). `platform: {kind: process, port: 9000}`
 watches something that only listens on a local port. Only the units a `restart` action targets get a sudo line.
-If the app also runs in Docker Compose, `python3 tools/setup.py init --app <project>` can draft a file from the running
-containers (it needs Docker and Clockbot's Python packages); a host-only app has no use for it.
+If the app runs in Docker Compose instead, `python3 tools/setup.py init --app <project>` drafts a file from the running
+containers (it needs Docker); the host install reads Compose first and reads systemd when it finds no Compose app.
+To watch the address your customers use, write a `front_door` reading by hand, or let `init --install host --front-door
+https://your.site/` write it (it works with no Docker too): a probe with `follow: true` that follows up to 5 redirects to the
+same host name and is up only on a 2xx, plus the impact line `- {reading: front_door, op: "==", value: 1}` (with `for_s` at least the longest `start_s` when the file has two or more services; `init` writes it). A service's
+own `health` URL does not follow redirects and is not a customer check.
 
 You do not need to check the file by hand first: step 2 loads it with the real loader, prints every reason and stops
 before it changes anything, and you can run step 2 again as often as you like. To check a file on its own, after a first

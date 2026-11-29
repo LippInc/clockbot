@@ -116,3 +116,107 @@ async def test_a_hung_reload_check_never_parks_its_thread_on_the_default_executo
         await asyncio.wait_for(loop.run_in_executor(None, lambda: 1), 1.0)   # what getaddrinfo needs: still answers
     finally:
         release.set()
+
+
+# ---- init-host fix 4 (L1): host install folder checks on /v1/reload ---------------------------------------------
+def _deny_host_access(monkeypatch, folder, mode_mask):
+    import os
+    from clockbot.opsapi import folders
+    if os.name == "posix" and os.geteuid() != 0:
+        os.chmod(folder, 0o555 if (mode_mask & os.W_OK) else 0o000)
+        return
+    # On Windows (or uid 0 on POSIX), chmod on a directory does not block os.access; monkeypatch os.access in folders.
+    target = os.path.normcase(os.path.abspath(str(folder)))
+    real = os.access
+
+    def fake(p, mode, *a, **kw):
+        if os.path.normcase(os.path.abspath(str(p))) == target and (mode & mode_mask):
+            return False
+        return real(p, mode, *a, **kw)
+
+    monkeypatch.setattr(getattr(folders, "os", os), "access", fake)
+
+
+async def test_host_reloaded_unwritable_compress_folder_is_refused_422_naming_dropin(make, monkeypatch):
+    import os
+    rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
+    assert mounts.active() is None
+    logdir = rig.path.parent / "applogs"
+    logdir.mkdir()
+    _deny_host_access(monkeypatch, logdir, os.W_OK)
+    try:
+        squeeze = f'  squeeze: {{verb: compress_logs, targets: [web], folder: {logdir.as_posix()}, ratio: 0.8, mode: watch}}\n'
+        rig.path.write_text(profile_text(ACTIONS + squeeze), encoding="utf-8", newline="\n")
+        r = await rig.client.post("/v1/reload", headers=TOKEN)
+    finally:
+        if os.name == "posix":
+            os.chmod(logdir, 0o755)
+    assert r.status_code == 422 and r.json()["reason"] == "profile_invalid", r.text
+    msg = r.json()["reasons"][0]["message"]
+    assert logdir.as_posix() in msg
+    assert "sudo systemctl edit clockbot-opsapi" in msg
+    assert "[Service]" in msg
+    assert f"ReadWritePaths={logdir.as_posix()}" in msg
+    assert "sudo systemctl restart clockbot-opsapi" in msg
+
+
+async def test_host_reloaded_writable_compress_folder_loads(make):
+    rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
+    logdir = rig.path.parent / "applogs"
+    logdir.mkdir()
+    squeeze = f'  squeeze: {{verb: compress_logs, targets: [web], folder: {logdir.as_posix()}, ratio: 0.8, mode: watch}}\n'
+    rig.path.write_text(profile_text(ACTIONS + squeeze), encoding="utf-8", newline="\n")
+    r = await rig.client.post("/v1/reload", headers=TOKEN)
+    assert r.status_code == 200, r.text
+
+
+async def test_host_reloaded_missing_folder_is_refused_422(make):
+    rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
+    missing = rig.path.parent / "missing-logs"
+    squeeze = f'  squeeze: {{verb: compress_logs, targets: [web], folder: {missing.as_posix()}, ratio: 0.8, mode: watch}}\n'
+    rig.path.write_text(profile_text(ACTIONS + squeeze), encoding="utf-8", newline="\n")
+    r = await rig.client.post("/v1/reload", headers=TOKEN)
+    assert r.status_code == 422 and missing.as_posix() in r.json()["reasons"][0]["message"]
+
+
+async def test_host_reload_with_no_folder_is_unchanged(make):
+    rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
+    rig.path.write_text(profile_text(ACTIONS), encoding="utf-8", newline="\n")
+    r = await rig.client.post("/v1/reload", headers=TOKEN)
+    assert r.status_code == 200, r.text
+
+
+async def test_host_reloaded_disk_path_the_ops_user_cannot_list_loads(make, monkeypatch):
+    # statvfs needs the path reachable, not readable: a database's 0700 data folder still reads disk use.
+    import os
+    rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
+    d = rig.path.parent / "diskdir"
+    d.mkdir()
+    _deny_host_access(monkeypatch, d, os.R_OK)
+    try:
+        rig.path.write_text(with_disk(d.as_posix()), encoding="utf-8", newline="\n")
+        r = await rig.client.post("/v1/reload", headers=TOKEN)
+    finally:
+        if os.name == "posix":
+            os.chmod(d, 0o755)
+    assert r.status_code == 200, r.text
+
+
+async def test_host_reloaded_unreachable_disk_path_is_refused_422(make, monkeypatch):
+    import os
+    rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
+    d = rig.path.parent / "diskdir"
+    d.mkdir()
+    target = os.path.normcase(os.path.abspath(str(d)))
+    real = os.stat
+
+    def fake(p, *a, **kw):
+        if os.path.normcase(os.path.abspath(str(p))) == target:
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *a, **kw)
+
+    rig.path.write_text(with_disk(d.as_posix()), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(os, "stat", fake)
+    r = await rig.client.post("/v1/reload", headers=TOKEN)
+    monkeypatch.undo()
+    assert r.status_code == 422 and "cannot be reached" in r.json()["reasons"][0]["message"]

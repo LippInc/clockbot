@@ -293,7 +293,7 @@ text = open(sys.argv[1], encoding="utf-8").read()
 text = text.replace('description: ""', 'description: "a two-service fixture for the live check of the Compose install"')
 # the nginx service: say stateless (its commented line), and its restart action runs on its own (auto)
 head, sep, rest = text.partition('  "web":')
-rest = re.sub(r'^    # stateless: true.*$', '    stateless: true', rest, count=1, flags=re.M)
+rest = re.sub(r'^#    stateless: true.*$', '    stateless: true', rest, count=1, flags=re.M)
 text = head + sep + rest
 # the app's alert tool posts to the ops API: one Alertmanager source, its secret read from ALERT_WEBHOOK_TOKEN
 text = text.replace('    - {id: "builtin", kind: "builtin", rules: "on"}',

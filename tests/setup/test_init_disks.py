@@ -79,16 +79,15 @@ def test_the_host_install_needs_no_mount_line(tmp_path):
     assert "create_host_path" not in out
 
 
-def test_the_commented_lines_are_valid_when_the_owner_removes_the_hash(tmp_path):
-    """The owner switches the block on by removing the #: it must then load, in watch."""
+def test_the_commented_lines_are_valid_when_the_owner_deletes_the_first_character(tmp_path):
+    """The owner switches the block on by deleting the first character, the #, of its two lines: it must then load, in watch."""
     text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
     lines = text.splitlines()
-    impact = next(ln for ln in lines if ln.startswith("#   under impact:")).split("under impact:")[1].strip()
-    action = next(ln for ln in lines if ln.startswith("#   under actions:")).split("under actions:")[1].split("   #")[0].strip()
-    nl = chr(10)
-    live = text.replace(nl + "actions:" + nl, nl + "actions:" + nl + "  " + action + nl, 1).replace(
-        nl + "impact:", nl + "impact:" + nl + "  " + impact, 1)
-    (tmp_path / "on.yaml").write_text(live, encoding="utf-8", newline=nl)
+    at = [i for i, ln in enumerate(lines) if ln.startswith("#") and "/srv/demo/logs" in ln]
+    assert len(at) == 2 and all(lines[i].startswith("#  ") for i in at)            # the disk line and the compress line
+    for i in at:
+        lines[i] = lines[i][1:]
+    (tmp_path / "on.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     p = load(tmp_path / "on.yaml")
     a = p.actions["compress_web"]
     assert a.verb == "compress_logs" and a.folder == "/srv/demo/logs" and p.mode_table()["compress_web"] == "watch"
@@ -101,8 +100,7 @@ def test_two_folders_of_one_service_never_share_an_action_id(tmp_path):
     code, text, said, *_ = run_init(
         tmp_path, [_logs2(["/srv/a/logs", "/srv/b/logs"])], Fetch({"http://127.0.0.1:8080/": 200}))
     assert code == 0, said
-    ids = [ln.split("under actions:")[1].split(":")[0].strip().strip('"') for ln in text.splitlines()
-           if ln.startswith("#   under actions:")]
+    ids = [ln[1:].split(":")[0].strip().strip('"') for ln in text.splitlines() if ln.startswith('#  "compress_')]
     assert len(ids) == 2 and len(set(ids)) == 2, ids
 
 
@@ -115,8 +113,64 @@ def _logs2(paths):
 def test_the_host_install_comment_does_not_say_the_folder_must_be_mounted(tmp_path):
     code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
                                     Fetch({"http://127.0.0.1:8080/": 200}), args=["--install", "host"])
-    line = next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))
+    line = next(ln for ln in text.splitlines() if ln.startswith('#  - {reading: "disk.'))
     assert code == 0 and "mounted into the ops API" not in line and "on the host" in line
     code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
                                     Fetch({"http://127.0.0.1:8080/": 200}), args=["--force"])
-    assert "mounted into the ops API" in next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))
+    assert "mounted into the ops API" in next(ln for ln in text.splitlines() if ln.startswith('#  - {reading: "disk.'))
+
+
+def test_host_log_folder_wording_names_the_dropin_for_compress_and_nothing_for_disk_use(tmp_path):
+    from tests.setup import test_init_host_fix1 as HF
+    # 1) Docker --install host
+    code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
+                                    Fetch({"http://127.0.0.1:8080/": 200}), args=["--install", "host"])
+    assert code == 0
+    out = "\n".join(said)
+    assert "no mount is needed" not in text and "no mount is needed" not in out
+    disk_ln = next(ln for ln in text.splitlines() if ln.startswith('#  - {reading: "disk.'))
+    assert "reading disk use on the host needs nothing" in disk_ln
+    comp_ln = next(ln for ln in text.splitlines() if "compress_logs" in ln)
+    for chunk in ("sudo systemctl edit clockbot-opsapi", "[Service]", "ReadWritePaths=/srv/demo/logs",
+                  "sudo systemctl restart clockbot-opsapi"):
+        assert chunk in comp_ln and chunk in out
+    assert "reading disk use on the host needs nothing" in out
+
+    # 2) systemd host draft (restartable + db-only non-restartable)
+    for scenario, path in (("live-shaped", "/var/log/blog-web"), ("db-only-no-impact-no-actions", "/var/log/mariadb")):
+        kw, answers, euid = HF.SCENARIOS[scenario]
+        h = HF.FakeHost(**kw)
+        d = HF.H.discover_host(h, HF.TD.Fetch(h.answers if answers is None else answers), h.read_file, euid=euid)
+        htext = HF.H.render(d)
+        hsaid = "\n".join(HF.H.summary(d, "clockbot.yaml", "Wrote clockbot.yaml."))
+        assert "no mount is needed" not in htext and "no mount is needed" not in hsaid
+        assert "reading disk use on the host needs nothing" in htext and "reading disk use on the host needs nothing" in hsaid
+        assert f"ReadWritePaths={path}" in hsaid
+        assert "sudo systemctl edit clockbot-opsapi" in htext and "sudo systemctl restart clockbot-opsapi" in htext
+
+
+def test_log_folder_disk_lines_carry_for_s_only_with_two_or_more_services(tmp_path):
+    from clockbot.setup.check import impact_warnings
+    from tests.setup import test_init_host_fix1 as HF
+    # 1) Docker 2 services -> for_s: 120 and no check warnings when switched on
+    text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
+    disk_ln = next(ln for ln in text.splitlines() if "disk./srv/demo/logs.used_ratio" in ln)
+    assert "for_s: 120" in disk_ln
+    # 2) Docker 1 service -> no for_s
+    one = [mk("demo-web-1", "web", exposed=[8000], published={8000: 8080})]
+    one[0]["Mounts"] = [bind("/srv/demo/logs", "/app/logs")]
+    code, text1, _said1, *_ = run_init(tmp_path, one, Fetch({"http://127.0.0.1:8080/": 200}), out_name="one.yaml")
+    assert code == 0
+    disk_ln1 = next(ln for ln in text1.splitlines() if "disk./srv/demo/logs.used_ratio" in ln)
+    assert "for_s" not in disk_ln1
+    # 3) systemd 1 service (db-only) -> no for_s
+    db_text = HF.build("db-only-no-impact-no-actions")
+    db_disk = next(ln for ln in db_text.splitlines() if "disk./var/log/mariadb.used_ratio" in ln)
+    assert "for_s" not in db_disk
+    # 4) systemd 2+ services (live-shaped) -> for_s: 120 and no check warnings when all-on
+    live_text = HF.build("live-shaped")
+    live_disk = next(ln for ln in live_text.splitlines() if "disk./var/log/blog-web.used_ratio" in ln)
+    assert "for_s: 120" in live_disk
+    on = HF.turn_on(live_text, HF.marker_lines(live_text))
+    p = HF.write_load(tmp_path, "live_on", on)
+    assert impact_warnings(p) == []

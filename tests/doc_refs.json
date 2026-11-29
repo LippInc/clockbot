@@ -83,7 +83,7 @@
  "clockbot/oncall.py:227": "def unlock(self, args) -> int:",
  "clockbot/oncall.py:276": "def verify(self, args) -> int:",
  "clockbot/oncall.py:287": "def replay(self, args) -> int:",
- "clockbot/opsapi/app.py:1096": "@app.post(\"/v1/audit/anchor\", dependencies=[Depends(agent_key)])",
+ "clockbot/opsapi/app.py:1098": "@app.post(\"/v1/audit/anchor\", dependencies=[Depends(agent_key)])",
  "clockbot/opsapi/app.py:537": "async def hand_alerts_to_agent(changed: list[dict]) -> None:",
  "clockbot/opsapi/app.py:601": "def approval_token(x_approval_token: str = Header(default=\"\")) -> None:",
  "clockbot/opsapi/app.py:664": "@app.post(\"/v1/check/{op}\", dependencies=[Depends(agent_key)])",

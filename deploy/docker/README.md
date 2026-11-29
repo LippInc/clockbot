@@ -25,7 +25,16 @@ label, then `docker inspect` of those, and `docker stats --no-stream` for the me
 limit); it starts nothing, stops nothing and changes no state, though its health search asks up to 7 paths per port and the app may log them. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
-pick a `page:` target (see [Pages](#pages) below). Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
+pick a `page:` target (see [Pages](#pages) below). Every action starts in `watch` (Clockbot looks and pages, changes nothing).
+
+To find a service's health URL, `init` asks each published port for `/health`, `/healthz`, `/livez`, `/readyz`,
+`/actuator/health`, `/status` and `/`. The first that answers 2xx is taken; if none does, a path that redirected to the same
+host (`/` answering 302 to `/login/`, which answers 200) is followed once and its target is taken. A 401 or 403 is never
+taken as health (Clockbot reads it as down), and a redirect to another host is not followed; the notes `init` prints name
+each such path. A service whose Docker healthcheck has a `start_period` over 120 s gets a `start_s` of that period (rounded
+up to 10 s, 600 at most). `--front-door https://your.site/` asks your public address once, following its redirects, and writes
+the `front_door` reading and its impact line (the address is yours to give, with no user name or token in it; without the flag
+they are written commented out). Then:
 
 ```bash
 python tools/setup.py check deploy/docker/clockbot.yaml     # loads it with the real loader, lists each action's mode
@@ -212,7 +221,8 @@ never touched.
 ## Pages
 
 Every page is in the dashboard and in the ops API's job log. The `page:` line of the setup file says where a copy goes
-too; `init` writes a file page and, above it, the lines below. Values go in `deploy/docker/ops.env`, one `NAME=value`
+too; `init` writes a file page and, above it, the other three as commented `#page:` lines: delete the file page line,
+then the first character (the #) of one of them. Values go in `deploy/docker/ops.env`, one `NAME=value`
 per line (they reach the ops API only).
 
 | Sink | `page:` line | In `ops.env` |

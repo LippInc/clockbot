@@ -17,6 +17,7 @@ Three injectable seams keep it testable without Docker or a network:
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import math
@@ -24,12 +25,15 @@ import os
 import posixpath
 import re
 import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from clockbot.secretshape import secret_rule     # the loader's own rule, from its one home (standard library only)
 
@@ -44,6 +48,9 @@ PORT_RE = re.compile(r"[0-9]{1,5}")
 
 HEALTH_PATHS = ("/health", "/healthz", "/livez", "/readyz", "/actuator/health", "/status", "/")
 FETCH_TIMEOUT_S = 2.0
+START_S_DEFAULT = 120        # the setup file's own default for a service's `start_s` (schema.py)
+START_S_MAX = 600            # the setup file's limit for `start_s`
+HEADER_MAX_BYTES = 8192      # the status line and header block a fetch reads (never a body)
 RUN_TIMEOUT_S = 20
 MAX_PORTS_TRIED = 6          # container ports asked per service (7 paths each)
 PROBE_BUDGET_S = 60          # the whole health-probing phase; services not reached are listed as not asked
@@ -113,9 +120,45 @@ def default_run(argv: list) -> tuple:
     return p.returncode, p.stdout
 
 
+class Answer(tuple):
+    """What a fetch answers: `(status, elapsed_s)`, so a caller that unpacks two values still works, and `.location`, the
+    `Location` header a 3xx answer carried (None when it carried none, or the fake gave none)."""
+
+    def __new__(cls, pair, location=None):
+        self = super().__new__(cls, pair)
+        self.location = location
+        return self
+
+
+def location_of(answer) -> Optional[str]:
+    """The `Location` of a fetch answer: the attribute of an `Answer`, or the third item of a plain 3-tuple."""
+    loc = getattr(answer, "location", None)
+    if loc is None and isinstance(answer, tuple) and len(answer) > 2:
+        loc = answer[2]
+    return loc if isinstance(loc, str) else None
+
+
+def answer_from(buf: bytes, t0: float) -> Optional[Answer]:
+    """The status line and the `Location` header of the bytes a fetch read (the first line, then the header block), as
+    an `Answer`; None when the first line is not an HTTP/1.x status. Every real fetch uses it (IPv4 here, IPv6 in
+    init_host), so both read a redirect the same way."""
+    head = buf.split(b"\r\n", 1)
+    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", head[0])
+    if not sm:
+        return None
+    location = None
+    for line in (head[1].split(b"\r\n") if len(head) == 2 else []):
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"location":
+            location = value.strip()[:1024].decode("latin-1")
+            break
+    return Answer((int(sm.group(1)), time.monotonic() - t0), location)
+
+
 def default_fetch(url: str, timeout_s: float):
-    """One GET with ONE deadline for the whole exchange (connect, send, the status line). No redirects, no body,
-    no header read: it reads up to the first line break (1 KB at most) and takes the status code from it."""
+    """One GET with ONE deadline for the whole exchange (connect, send, the status line and the header block). No
+    redirect is followed and no body is read: it takes the status code from the first line and, when the header block
+    arrives within the deadline (8 KB at most), the `Location` header. -> Answer((status, elapsed_s), location) or None."""
     m = re.fullmatch(r"http://([0-9.]+):([0-9]{1,5})(/[A-Za-z0-9_./-]*)", url)
     if not m:
         return None
@@ -128,21 +171,21 @@ def default_fetch(url: str, timeout_s: float):
             sock.settimeout(max(deadline - time.monotonic(), 0.001))
             sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: clockbot-init\r\n"
                          "Connection: close\r\n\r\n".encode("ascii"))
-            while b"\r\n" not in buf and len(buf) < 1024:
+            while b"\r\n\r\n" not in buf and len(buf) < HEADER_MAX_BYTES:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return None
+                    break
                 sock.settimeout(remaining)
-                chunk = sock.recv(1024 - len(buf))
+                try:
+                    chunk = sock.recv(HEADER_MAX_BYTES - len(buf))
+                except socket.timeout:
+                    break
                 if not chunk:
                     break
                 buf += chunk
     except OSError:
         return None
-    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", buf.split(b"\r\n", 1)[0])
-    if not sm:
-        return None
-    return int(sm.group(1)), time.monotonic() - t0
+    return answer_from(buf, t0)
 
 
 def default_read_file(path: str) -> Optional[str]:
@@ -173,6 +216,8 @@ class Svc:
     health_url: Optional[str] = None       # the in-network URL
     health_note: str = ""
     health_elapsed_s: Optional[float] = None
+    path_notes: list = field(default_factory=list)    # what the usual health paths answered that is not 2xx (init's own words)
+    start_period_s: Optional[float] = None            # the largest Docker healthcheck StartPeriod of its containers, seconds
     dropped_deps: list = field(default_factory=list)  # Compose depends_on targets that have no health line (file ids)
     containers: int = 0
     inspect: list = field(default_factory=list)       # raw inspect dicts, used for the Alertmanager config only
@@ -195,6 +240,7 @@ class Found:
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
     memory: list = field(default_factory=list)        # one line per service: its memory ratio now (read_memory)
+    front: Optional["Front"] = None                   # the owner's --front-door and what asking it gave
 
 
 def _is_id(v) -> bool:
@@ -356,9 +402,10 @@ def _mib(n: int) -> str:
 
 def read_memory(run: Run, found: "Found") -> list:
     """Each service's memory ratio now, the way the Docker driver reads `memory_ratio`: memory in use (page cache left
-    out, as `docker stats` shows it) over the container's own limit. A container with no limit gives no ratio (Docker
-    would show the host's memory), so MemoryHigh cannot fire for it. One read-only `docker stats --no-stream` for the
-    running containers that have a limit; a stats call that fails leaves the ratio unread, never a guess."""
+    out, as `docker stats` shows it) over the container's own limit. A container with no limit is read by the driver
+    against the host's total memory (`clockbot/drivers/docker.py` `_memory_ratio`, `memory_ratio_of: "host"`), and its
+    line says so. One read-only `docker stats --no-stream` for the running containers that have a limit; a stats call
+    that fails leaves the ratio unread, never a guess."""
     limits: dict = {}                       # container id -> (service, limit bytes)
     lines: list = []
     for s in found.services.values():
@@ -372,8 +419,9 @@ def read_memory(run: Run, found: "Found") -> list:
         if not s.running:
             lines.append((s, "not running: memory not read"))
         elif not limited:
-            lines.append((s, "no memory limit set, so Clockbot reads no memory_ratio for it and MemoryHigh cannot fire "
-                             "(give it mem_limit, or deploy.resources.limits.memory, in its compose file)"))
+            lines.append((s, "no memory limit set, so Clockbot reads its memory_ratio against the host's memory: it "
+                             "stays small unless the container is eating the host (give it mem_limit, or "
+                             "deploy.resources.limits.memory, in its compose file for a ratio of its own limit)"))
         else:
             for cid, lim in limited:
                 limits[cid] = (s, lim)
@@ -566,6 +614,9 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
         test = _get(hc, "Test")
         if isinstance(hc, dict) and not (isinstance(test, list) and test[:1] == ["NONE"]):
             s.has_healthcheck = True
+            sp = hc.get("StartPeriod")            # nanoseconds, as `docker inspect` prints them
+            if isinstance(sp, (int, float)) and not isinstance(sp, bool) and sp > 0:
+                s.start_period_s = max(s.start_period_s or 0.0, sp / 1e9)
         rp = _get(ins, "HostConfig", "RestartPolicy", "Name")
         if s.restart_policy is None and isinstance(rp, str) and _is_id(rp):
             s.restart_policy = rp
@@ -600,9 +651,48 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
     return dict(sorted(services.items()))
 
 
+HEALTH_PATH_RE = re.compile(r"/[A-Za-z0-9_./-]*")     # the paths init copies into the file, from a Location too
+MAX_PATH_NOTES = 4
+LOGIN_CODES = (401, 403)
+
+
+def same_host_path(location: str, svc: Svc, ip: str, hp: int, cp: int) -> Optional[str]:
+    """The path (no query, no fragment) that a redirect from this service's published port asks for on the SAME host,
+    else None. Taken: a path URL (one leading `/`), or an absolute http URL whose host is the address init asked or the
+    service's own name, with the port that host is reached on: the address init asked with the host port it asked, the
+    service's name with its container port (or the host port); no port means 80. Not taken: another host name, another
+    scheme, another port (this host's other port too), and any path that is not plain (letters, digits, `_` `.` `/` `-`,
+    no `..`, nothing that looks
+    like a secret): such a path is app text and init copies only what it can name."""
+    loc = location.strip()
+    if loc.startswith("/") and not loc.startswith("//"):
+        raw = loc
+    else:
+        try:
+            u = urlsplit(loc)
+            port = u.port
+        except ValueError:
+            return None
+        if u.scheme.lower() != "http" or not u.hostname or "@" in u.netloc:
+            return None
+        eff = 80 if port is None else port              # an http URL with no port means port 80
+        host = u.hostname.lower()                       # urlsplit gives an IPv6 host without its brackets; so must `ip`
+        if not ((host == ip.strip("[]").lower() and eff == hp) or (host == svc.name.lower() and eff in (cp, hp))):
+            return None
+        raw = u.path or "/"
+    path = urlsplit(raw).path
+    if not HEALTH_PATH_RE.fullmatch(path) or ".." in path or "//" in path or secret_rule(path):
+        return None
+    return path
+
+
 def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: float,
                  progress: Callable[[str], None]) -> bool:
-    """Ask a service's published ports for a health URL. -> False when the run's probing budget ended it."""
+    """Ask a service's published ports for a health URL. -> False when the run's probing budget ended it.
+
+    A usual path that answers 2xx is the health URL. Only when none does, a path that answered 3xx with a `Location` on
+    the same host is followed ONCE: if the target answers 2xx it is the health URL (`/` answered 302 to `/login/`,
+    which answered 200). A 401 or 403 is never taken (the runtime reads it as down); the path is named in the notes."""
     if svc.kind == "database":
         svc.health_note = "a database or cache does not answer HTTP; init did not poke it"
         return True
@@ -622,24 +712,376 @@ def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: f
     ports = sorted(by_port.items())
     tried = ports[:MAX_PORTS_TRIED]
     note = f"only the first {MAX_PORTS_TRIED} container ports were tried; " if len(ports) > len(tried) else ""
+    said: list = []                                  # what the usual paths answered that is not 2xx, for the owner
+    redirects: list = []                             # (container port, ip, host port, path, status, target path)
+
+    def tell(text: str) -> None:
+        text = (f"port {cp}: " if len(tried) > 1 else "") + text
+        if text not in said:
+            said.append(text)
+
+    def stopped() -> bool:
+        svc.health_note = note + f"health probing stopped at the {PROBE_BUDGET_S} s limit before it was asked"
+        return False
+
     progress(f"asking {svc.name} for a health URL ({len(tried)} port(s), up to {len(HEALTH_PATHS)} paths each) ...")
     for cp, (ip, hp) in tried:
         for path in HEALTH_PATHS:
             if clock() >= deadline:
-                svc.health_note = note + f"health probing stopped at the {PROBE_BUDGET_S} s limit before it was asked"
-                return False
+                return stopped()
             t0 = clock()
             r = fetch(f"http://{ip}:{hp}{path}", FETCH_TIMEOUT_S)
             if r is not None and 200 <= r[0] < 300:
                 svc.health_url = f"http://{svc.name}:{cp}{path}"
                 svc.health_elapsed_s = r[1]
                 svc.health_note = ""
+                svc.path_notes = said[:MAX_PATH_NOTES]
                 return True
+            if r is not None and r[0] in LOGIN_CODES:
+                tell(f"{path} answered {r[0]}: it needs a login")
+            elif r is not None and 300 <= r[0] < 400 and location_of(r):
+                target = same_host_path(location_of(r), svc, ip, hp, cp)
+                if target is None:
+                    tell(f"{path} answered {r[0]} to another host, another port or a path init does not copy: "
+                         "not followed")
+                elif target != path:
+                    redirects.append((cp, ip, hp, path, r[0], target))
             if r is None and clock() - t0 >= 0.9 * FETCH_TIMEOUT_S:
                 break                                # it timed out: the port is not answering, skip its other paths
+    asked: set = set()
+    for cp, ip, hp, path, status, target in redirects:
+        if (ip, hp, target) in asked:
+            continue
+        asked.add((ip, hp, target))
+        if clock() >= deadline:
+            return stopped()
+        r = fetch(f"http://{ip}:{hp}{target}", FETCH_TIMEOUT_S)
+        head = f"{path} answered {status} to {target}, which "
+        if r is not None and 200 <= r[0] < 300:
+            svc.health_url = f"http://{svc.name}:{cp}{target}"
+            svc.health_elapsed_s = r[1]
+            svc.health_note = ""
+            svc.path_notes = [head + f"answered {r[0]}"] + said[:MAX_PATH_NOTES - 1]
+            return True
+        if r is None:
+            tell(head + "did not answer")
+        else:
+            tell(head + f"answered {r[0]}" + (": it needs a login" if r[0] in LOGIN_CODES else ""))
+    extra = f" ({'; '.join(said[:MAX_PATH_NOTES])}{'; and more' if len(said) > MAX_PATH_NOTES else ''})" if said else ""
     svc.health_note = note + ("none of the 7 usual paths (/health /healthz /livez /readyz /actuator/health /status /) "
-                              "answered 2xx")
+                              "answered 2xx" + extra)
     return True
+
+
+# ---- the front door ----------------------------------------------------------------------------------
+FRONT_TIMEOUT_S = 3.0        # the reading's own default `timeout_s`: init asks the front door under the same deadline
+FRONT_MAX_REDIRECTS = 5      # contract z33
+FRONT_URL_MAX = 2000
+FRONT_LABEL = "the site as a customer reaches it"
+_DEFAULT_PORT = {"http": 80, "https": 443}
+
+
+@dataclass
+class Front:
+    url: str
+    ok: bool           # the one question init asked got a 2xx
+    result: str        # `answered 200 after 1 redirect` / `did not answer: <cause>; check the URL`
+    cause: str = ""    # the words of the failure, when there was one
+
+
+def front_door_url(url: str) -> str:
+    """The `--front-door` URL when it is usable, else a Refusal that names why. Usable: http or https, a host, no user
+    info, no whitespace, at most 2000 characters, and no part the loader would refuse as a secret (`secret_rule`, the
+    loader's one rule, from its one home)."""
+    if not isinstance(url, str) or not url:
+        raise Refusal("--front-door needs the public URL of the site, for example https://www.example.com/")
+    if len(url) > FRONT_URL_MAX:
+        raise Refusal(f"--front-door: the URL is {len(url)} characters; the limit is {FRONT_URL_MAX}")
+    if re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise Refusal("--front-door: a URL holds no spaces or control characters")
+    try:
+        u = urlsplit(url)
+        u.port
+    except ValueError:
+        raise Refusal("--front-door: not a valid URL (check the port)") from None
+    if u.scheme.lower() not in ("http", "https"):
+        raise Refusal("--front-door: the scheme must be http or https (a customer reaches the site by one of them)")
+    if not u.hostname:
+        raise Refusal("--front-door: the URL has no host name")
+    if "@" in u.netloc:
+        raise Refusal("--front-door: the URL carries user info (name:password@); a URL in the setup file never carries "
+                      "a credential. Give the public address without it")
+    for part in (url, u.hostname, u.path, u.query, u.fragment):
+        why = secret_rule(part)
+        if why:
+            raise Refusal(f"--front-door: a part of the URL looks like a secret to the setup file ({why}); the front "
+                          "door is a public address, so give it without the token")
+    return url
+
+
+def _front_shown(text: str, limit: int = 80) -> str:
+    clean = "".join(c if " " < c < "\x7f" else "?" for c in text)
+    return clean if len(clean) <= limit else clean[:limit] + "..."
+
+
+def front_next_hop(current: str, location: Optional[str]):
+    """(next URL, None) when a redirect from `current` to `location` may be followed, else (None, why): the same rule as
+    the reading's `follow` (clockbot/readings/probe.py `_next_hop`; init may not import it, it needs httpx). Same host name,
+    an absolute http(s) URL or a path URL, no user info, http may go to https, a port that is the scheme's default or the
+    one the hop had."""
+    here = urlsplit(current)
+    if location is None or not location.strip():
+        return None, "a redirect with no Location"
+    loc = location.strip()
+    if any(c < " " or c == "\x7f" for c in loc):
+        return None, "a Location that is not an absolute or path URL"
+    try:
+        if loc.startswith("/") and not loc.startswith("//"):
+            target = urlsplit(f"{here.scheme}://{here.netloc}{loc}")
+        else:
+            target = urlsplit(loc)
+            if target.scheme.lower() not in ("http", "https") or not target.netloc or target.hostname is None:
+                return None, "a Location that is not an absolute or path URL"
+        port = target.port
+        here_port = here.port
+    except ValueError:
+        return None, "a Location that is not an absolute or path URL"
+    scheme = target.scheme.lower()
+    if "@" in target.netloc:
+        return None, "a Location with user info"
+    if target.hostname != here.hostname:
+        return None, f"a redirect to another host name ({_front_shown(target.hostname, 60)})"
+    if here.scheme == "https" and scheme == "http":
+        return None, "a redirect from https down to http"
+    effective = _DEFAULT_PORT[here.scheme] if here_port is None else here_port
+    wanted = _DEFAULT_PORT[scheme] if port is None else port
+    if wanted != _DEFAULT_PORT[scheme] and wanted != effective:
+        return None, f"a redirect to another port ({wanted})"
+    host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
+    netloc = host + ("" if port is None else f":{port}")
+    return f"{scheme}://{netloc}{target.path or '/'}" + (f"?{target.query}" if target.query else ""), None
+
+
+def _front_failure(exc: BaseException):
+    """Words for a hop that raised."""
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout"
+    chain, cur = [], exc
+    while cur is not None and len(chain) < 10:
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    if any(isinstance(e, ssl.SSLError) for e in chain):
+        return "the certificate or TLS handshake failed"
+    if any(isinstance(e, socket.gaierror) for e in chain):
+        return "the name did not resolve"
+    if any(isinstance(e, ConnectionRefusedError) for e in chain):
+        return "connect refused"
+    if isinstance(exc, OSError):
+        return "connect failed"
+    return type(exc).__name__
+
+
+def _ask_front(url: str, deadline: float) -> tuple:
+    """(ok, words): the front door under the `follow` rule (z33): at most 5 redirects to the same host name, one deadline for
+    all hops, TLS verified, up only on a 2xx."""
+    hops: list = []
+    current = url
+
+    def said(tail: str) -> str:
+        return " then ".join(hops + [tail])
+
+    for n in range(FRONT_MAX_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, said("timeout")
+        u = urlsplit(current)
+        conn = (http.client.HTTPSConnection(u.hostname, u.port, timeout=remaining, context=ssl.create_default_context())
+                if u.scheme.lower() == "https" else http.client.HTTPConnection(u.hostname, u.port, timeout=remaining))
+        try:
+            conn.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""),
+                         headers={"User-Agent": "clockbot-init", "Connection": "close"})
+            resp = conn.getresponse()
+            status, location = resp.status, resp.getheader("Location")
+        except (OSError, http.client.HTTPException) as exc:
+            return False, said(_front_failure(exc))
+        finally:
+            conn.close()
+        if 200 <= status < 300:
+            return True, f"answered {status}" + (f" after {n} redirect{'s' if n != 1 else ''}" if n else "")
+        if status in (301, 302, 303, 307, 308):
+            if n == FRONT_MAX_REDIRECTS:
+                return False, said(f"{status}: more than {FRONT_MAX_REDIRECTS} redirects are not followed")
+            target, why = front_next_hop(current, location)
+            if target is None:
+                return False, said(f"{status} with {why}")
+            tu = urlsplit(target)
+            hops.append(f"{status} to " + _front_shown(f"{tu.scheme}://{tu.netloc}{tu.path or '/'}"))
+            current = target
+            continue
+        if 300 <= status < 400:
+            return False, said(f"ended on {status}")
+        return False, said(f"http {status}")
+    return False, said("too many redirects")
+
+
+def ask_front_door(url: str, timeout_s: float = FRONT_TIMEOUT_S) -> Front:
+    """Ask the front door once, from this machine, under one deadline. Never raises: a failure is the answer."""
+    box: list = []
+
+    def work():
+        try:
+            box.append(_ask_front(url, time.monotonic() + timeout_s))
+        except Exception as exc:                                  # a note, never a stop
+            box.append((False, type(exc).__name__))
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout_s + 0.25)
+    ok, words = box[0] if box else (False, "timeout")
+    return Front(url, ok, words if ok else f"did not answer: {words}; check the URL", "" if ok else words)
+
+
+FRONT_IMPACT = '{reading: front_door, op: "==", value: 1}'          # contract z33, word for word
+
+
+def front_impact(for_s: Optional[int] = None) -> str:
+    """The front door's impact line. With 2 or more services nobody owns it, so it carries `for_s` (the longest
+    `start_s` of the file); with one it belongs to that service and waits for nothing it does not need."""
+    return FRONT_IMPACT if for_s is None else FRONT_IMPACT[:-1] + f", for_s: {for_s}}}"
+
+
+def front_for_s(services: list) -> Optional[int]:
+    """The `for_s` the front door's impact line gets: the longest `start_s` the file will have (a service with none
+    written has the 120 s default) when there are 2 or more services, else None. `check` warns when an impact line that
+    no one service owns waits less than that."""
+    if len(services) < 2:
+        return None
+    return max(start_s_from_healthcheck(s.start_period_s) or START_S_DEFAULT for s in services)
+
+
+def off(real_line: str) -> str:
+    """A line init leaves for the owner to switch on: `#` in front of the line exactly as the file needs it, indent
+    included. The one way to switch it on, for every such line init writes (health, stateless, logs, an alert source,
+    the front-door block): delete the first character of the line, the `#`, and nothing else. The indent that is left
+    is the one the loader wants. A note line (`# ` and a word) is never one of these."""
+    return "#" + real_line
+
+
+def front_probe_line(url: str) -> str:
+    return (f"front_door: {{probe: {q(url)}, follow: true, samples: 2, fail_min: 2, "
+            f"label: {q(FRONT_LABEL)}}}")
+
+
+def front_block(for_s: Optional[int]) -> list:
+    """The lines of the commented front-door block, each one `off(...)`: what the note counts and the summary names.
+    The block's impact line goes under the file's `impact:` list: the real one, or the commented `impact:` line that
+    `impact_example` writes above it (the one `impact:` key of the file, whoever switches on what)."""
+    return [off(x) for x in ["  - " + front_impact(for_s), "readings:", "  " + front_probe_line("https://<your site>/")]]
+
+
+def impact_example(disk_lines: tuple = ()) -> list:
+    """The file has no `impact:` list (no service has a health URL, no --front-door): the one commented `impact:` line
+    every commented impact entry of the file goes under, and the one entry an owner writes once a service has a health
+    URL. Both are `off(...)`; deleting the first character of each leaves a file that loads once the service name is
+    written (and the service has a `health:`). `disk_lines`: the log folders' impact entries, which sit right after it
+    (they are not part of the front-door block: a Docker folder must be mounted first), each saying how to switch it on."""
+    return ["# The impact list is off: no service has a health URL yet, so nothing here says \"customers are fine\". Once a service has a",
+            "# health URL: write its name where it says <service>, then delete the first character (the #) of these two lines.",
+            off("impact:"),
+            off("  - {reading: \"<service>.up\", op: \"==\", value: 1}"),
+            *[off(x) for x in disk_lines]]
+
+
+def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_listed: bool = True,
+                   disk_lines: tuple = ()) -> list:
+    """The `readings:` block of the front door: written when the owner gave a URL, else the same block commented out
+    with the note that only the services' own health URLs are watched.
+
+    The commented block is made to be switched on by hand. The note's last line names how many lines come directly
+    below it; each of them is YAML with one `#` in front (no space after it) and is at the indent the file needs, so
+    deleting that one character from each leaves a file that loads (see `off`). `impact_listed` says the file already has an
+    `impact:` list (the impact line then goes under it); when it has none, `impact_example` comes first: it is the one
+    commented `impact:` line, and the note says to switch it on too."""
+    if front is not None:
+        return ["readings:",
+                f"  # the front door, from --front-door. init asked it once from this machine: {front.result}",
+                "  " + front_probe_line(front.url)]
+    block = front_block(for_s)
+    return [*([] if impact_listed else impact_example(disk_lines)),
+            "# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
+            "# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.",
+            "# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it",
+            "# says https://<your site>/ below. Then delete the first character (the #, nothing else) of each of the "
+            f"{len(block)} lines directly below this one"
+            + ("." if impact_listed else ", and of the `impact:` line above if it is still off (the impact line below goes "
+               "under it)."),
+            *block]
+
+
+# ---- the log folders: one disk line under impact:, one compress_logs line under actions: -----------------------
+MOUNT_FIRST = "mount the folder into the ops API first (see \"You decide these\"), then "
+HOST_WRITE_FIRST = ("first let the ops API write there (`sudo systemctl edit clockbot-opsapi`, add `[Service]` and "
+                    "`ReadWritePaths={folder}`, then `sudo systemctl restart clockbot-opsapi`), then ")
+
+
+def host_log_where(path: str, source: str) -> str:
+    return f"log folder {path} ({source}); reading disk use on the host needs nothing"
+
+
+def host_log_summary(path: str, who: str) -> str:
+    return (f"log folder {path} ({who}): reading disk use on the host needs nothing; to trim its rotated logs, "
+            "first let the ops API write there: run `sudo systemctl edit clockbot-opsapi`, add `[Service]` and "
+            f"`ReadWritePaths={path}`, then `sudo systemctl restart clockbot-opsapi` (see deploy/host/README.md). "
+            "Then delete the first character (the #) of its commented lines in the file (the ones under impact: and "
+            "under actions:)")
+
+
+def log_where(install: str) -> Callable[[str, list], str]:
+    """What a log folder's disk line says about reaching the folder: the Docker install's ops API needs it mounted, the
+    host install's reads disk use directly."""
+    if install == "docker":
+        return lambda path, fids: (f"log folder {path} (a bind mount of {', '.join(fids)}); the folder must be mounted into "
+                                   "the ops API first, see \"You decide these\"")
+    return lambda path, fids: host_log_where(path, f"a bind mount of {', '.join(fids)}")
+
+
+def disk_impact_lines(logs: list, where: Callable[[str, list], str], header_off: bool = False,
+                      for_s: Optional[int] = None) -> list:
+    """The impact line of each log folder, as the file needs it (`  - {...}` with its note), to be written commented.
+    `header_off`: the file's `impact:` line is itself a comment, so the line names it as the one to switch on too.
+    `for_s`: when the file has 2 or more services, the longest `start_s` (`front_for_s`), so switching the line on does
+    not trigger `check`'s app-wide `for_s` warning."""
+    more = ("; to watch its disk use, delete the first character (the #) of this line and of the `impact:` line above"
+            if header_off else "")
+    tail = "" if for_s is None else f", for_s: {for_s}"
+    return [f"  - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9{tail}}}   # <- {where(path, fids)}{more}"
+            for path, fids, _aid in logs]
+
+
+def disk_extra(withhealth: list, front: Optional[Front], logs: list, where: Callable[[str, list], str],
+               for_s: Optional[int] = None) -> tuple:
+    """The disk lines that go right after the commented `impact:` line: only when the file has no `impact:` list at all
+    (no health URL, no --front-door), so there is one `#impact:` header and not one per writer."""
+    return tuple(disk_impact_lines(logs, where, True, for_s=for_s)) if not withhealth and front is None else ()
+
+
+def actions_off_header(n: int, mount: str = "") -> str:
+    """No restart action is drafted but a log folder has one: the `actions:` line itself is off, with its n lines."""
+    m = mount.replace("{folder}", "<folder>")
+    return off("actions:   # <- to trim the rotated logs of a log folder (no service here may be restarted by a draft, so "
+               f"this block holds only that), {m}delete the first character (the #, nothing else) of this line and of "
+               f"the next {n} line(s)")
+
+
+def compress_lines(logs: list, restartable: bool, mount: str = "") -> list:
+    """Each log folder's compress_logs action, `off(...)`, in watch. When a real `actions:` block exists each line names
+    its own switch-on; when the block's header is off, that header says it for all of them."""
+    return [off(f"  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], folder: {q(path)}, "
+                f"ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # <- log folder {path}; it stays in watch until you "
+                "allow it" + (f"; to trim its rotated logs, {mount.replace('{folder}', path)}"
+                              "delete the first character of this line (the #)"
+                              if restartable else ""))
+            for path, fids, aid in logs]
 
 
 # ---- the Alertmanager config -------------------------------------------------------------------------
@@ -792,7 +1234,8 @@ def _network_words(found: Found):
 
 # ---- discovery ---------------------------------------------------------------------------------------
 def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = None,
-             clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None) -> Found:
+             clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None,
+             units_hint: bool = False) -> Found:
     if app is not None and not _is_project(app):
         raise Refusal("--app names a Compose project: letters, digits, `_`, `.` or `-`, 63 characters at most, "
                       "starting with a letter or digit")
@@ -823,7 +1266,8 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                     "there is no Docker Compose app on this machine")
     if app is None:
         if len(projects) > 1:
-            raise Refusal("several Compose apps are running; name one with --app <name>:\n"
+            raise Refusal("several Compose apps are running; name one with --app <name>"
+                          + (" or name your systemd units with --unit <name>.service" if units_hint else "") + ":\n"
                           + "\n".join(f"  {p}" for p in sorted(projects)))
         project = next(iter(projects))
     else:
@@ -849,6 +1293,12 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
     for s in services.values():
         s.dropped_deps = [services[d].fid for d in s.depends_on if not services[d].health_url]
         s.depends_on = [d for d in s.depends_on if services[d].health_url]
+    for s in services.values():
+        for line in s.path_notes:
+            notes.append(f"service {s.name}: {line}")
+        if s.start_period_s is not None and start_s_from_healthcheck(s.start_period_s) is None:
+            notes.append(f"service {s.name}: its Docker healthcheck start_period is {s.start_period_s:g} s; the "
+                         f"{START_S_DEFAULT} s default for start_s covers it, so no start_s is written")
     stopped = [s.name for s in services.values() if not s.running]
     if stopped:
         notes.append("not running now (kept in the draft, not asked for health): " + ", ".join(stopped))
@@ -890,6 +1340,14 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
 def q(value: str) -> str:
     """A YAML double-quoted scalar."""
     return json.dumps(value, ensure_ascii=True)
+
+
+def start_s_from_healthcheck(start_period_s: Optional[float]) -> Optional[int]:
+    """The `start_s` to write for a Docker healthcheck `start_period`, or None to leave the key out: nothing at or below
+    the setup file's 120 s default; above it, the period rounded up to a multiple of 10 s, 600 s at most (the file's limit)."""
+    if start_period_s is None or start_period_s <= START_S_DEFAULT:
+        return None
+    return min(START_S_MAX, int(math.ceil(start_period_s / 10.0)) * 10)
 
 
 def resolve_after(found: Found):
@@ -955,8 +1413,8 @@ def render(found: Found, install: str = "docker") -> str:
             port = preferred_store_port(s)
             port_text = str(port) if port else "<port>"
             if usable_host(s.name):
-                add(f"    # health: {q(f'tcp://{s.name}:{port_text}')}   # <- a database does not answer HTTP; write a "
-                    "tcp:// address if you want it probed, then remove the first #")
+                add(off(f"    health: {q(f'tcp://{s.name}:{port_text}')}   # <- a database does not answer HTTP; write a "
+                        "tcp:// address if you want it probed, then delete the first character of this line (the #)"))
             else:
                 add("    # No health URL: a database does not answer HTTP, and its name is not a usable host name on "
                     f"the network. To have it probed, write a line  health: \"tcp://<a usable host name>:{port_text}\"  here.")
@@ -982,17 +1440,31 @@ def render(found: Found, install: str = "docker") -> str:
                 "Change this if it is wrong.")
             add("    stateful: true")
         elif s.name in restart_ids:
-            add("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
-                "stopping at ask; say it only if a restart loses nothing")
+            add(off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
+                    "stopping at ask; say it only if a restart loses nothing, then delete the first character of this "
+                    "line (the #)"))
         add('    logs: "docker"')
+        sv = start_s_from_healthcheck(s.start_period_s)
+        if sv is not None:
+            over = (f"; its start_period is {s.start_period_s:g} s, over the file's limit of {START_S_MAX} s"
+                    if s.start_period_s > START_S_MAX else f" ({s.start_period_s:g} s)")
+            add(f"    start_s: {sv}   # from its Docker healthcheck start_period{over}")
     withhealth = [s for s in found.services.values() if s.health_url]
-    if withhealth:
+    logs = log_folders(found)
+    where = log_where(install)
+    mount = MOUNT_FIRST if install == "docker" else HOST_WRITE_FIRST
+    for_s = front_for_s(list(found.services.values()))
+    if withhealth or found.front is not None:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
-    else:
-        add("# impact: no service has a health URL yet. Once one has, add a line like")
-        add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
+        if found.front is not None:
+            add("  - " + front_impact(for_s))
+        for line in disk_impact_lines(logs, where, for_s=for_s):
+            add(off(line + "; to watch its disk use, delete the first character of this line (the #)"))
+    for ln in front_readings(found.front, for_s, bool(withhealth),
+                             disk_extra(withhealth, found.front, logs, where, for_s=for_s)):
+        add(ln)
     if found.prometheus is not None:
         p = found.prometheus
         port = _container_port(p)
@@ -1013,35 +1485,31 @@ def render(found: Found, install: str = "docker") -> str:
     secs, _ = resolve_after(found)
     for s, sid, env in found.alert_tools:
         label = s.kind.replace("_", " ")
-        add(f"    # {label} found as service {s.name}. To receive its alerts: remove the first # on the next line, "
+        add(f"    # {label} found as service {s.name}. To receive its alerts: delete the first character (the #) of the next line, "
             "set the env var to a secret you choose, and follow the steps init printed for its settings.")
         if s.kind == "alertmanager":
             extra = f", resolve_after_s: {secs}" if (secs is not None and sid == "am") else ""
-            add(f"    # - {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
-                f"service_label: \"service\"{extra}}}   # <- service_label: the label your alert rules use "
-                "for the service name")
+            add(off(f"    - {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
+                    f"service_label: \"service\"{extra}}}   # <- service_label: the label your alert rules use "
+                    "for the service name"))
         elif s.kind == "grafana":
-            add(f"    # - {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
-                "# <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to service")
+            add(off(f"    - {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
+                    "# <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to "
+                    "service"))
         else:
-            add(f"    # - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}")
+            add(off(f"    - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}"))
     if found.restartable:
         add("actions:")
         for s in found.restartable:
             add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
+    elif logs:
+        add(actions_off_header(len(logs), mount))
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for path, fids, aid in log_folders(found):
-        first = ("the folder must be mounted into the ops API first, see \"You decide these\"" if install == "docker"
-                 else "the ops API on the host reads the folder directly, no mount is needed")
-        add(f"# Log folder {path} (a bind mount of {', '.join(fids)}). The two lines below are off until you remove their # "
-            f"({first}):")
-        add(f"#   under impact:   - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}")
-        add(f"#   under actions:  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], "
-            f"folder: {q(path)}, ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # trims rotated logs; "
-            "stays in watch until you allow it")
+    for ln in compress_lines(logs, bool(found.restartable), mount):
+        add(ln)
     L += page_block(install)
     return "\n".join(L) + "\n"
 
@@ -1051,8 +1519,10 @@ PAGE_FILE = {"docker": "/data/pages-sent.jsonl", "host": "/var/lib/clockbot-ops/
 
 
 def page_block(install: str = "docker") -> list:
-    """The `page:` line (a file page) and, above it, what to write instead for ntfy, Slack or a webhook: the line, the
-    env var and where its value goes, how to apply it and the one-line test (clockbot.pages.testpage)."""
+    """The `page:` line (a file page) and, above it, the three other ways to be paged, each a line to switch on (`off`):
+    ntfy, Slack and a webhook. Above those, as notes: the env var each needs and where its value goes, how to apply it and
+    the one-line test (clockbot.pages.testpage). The note right above the three lines says to delete the file's own page
+    line first, so one of them is the file's only `page:` key (two on is the loader's duplicate-key refusal)."""
     if install == "host":
         where = "/etc/clockbot/ops.env (as root)"
         apply = "sudo bash deploy/host/install.sh <this file>"
@@ -1063,21 +1533,24 @@ def page_block(install: str = "docker") -> list:
         apply = f"docker compose -f {DOCKER_COMPOSE} up -d --force-recreate opsegressconf opsegress opsapi"
         test = f"docker compose -f {DOCKER_COMPOSE} exec opsapi python -m clockbot.pages.testpage"
     return [
-        "# Where a page goes. Every page is in the dashboard; the page line says where a copy goes too. The line below",
-        "# appends each page to a file next to the ops API's own record. To be paged on your phone, in Slack or by your",
-        f"# own service, replace it with one of these and put the value in {where}, one NAME=value per line:",
-        '#   {kind: "ntfy", url_env: "NTFY_URL"}',
-        "#       NTFY_URL=https://ntfy.sh/<a long random topic>   (your server's topic URL if you run ntfy; ?auth=<token> rides along)",
-        '#   {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}',
-        "#       SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...   (a Slack incoming webhook; the URL is the secret)",
-        '#   {kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}',
-        "#       PAGE_WEBHOOK_URL=https://...   PAGE_WEBHOOK_SECRET=<32 or more random characters>   (JSON, signed with",
-        "#       X-Clockbot-Signature: sha256=<HMAC-SHA256 of '<X-Clockbot-Timestamp>.<body>'>; leave secret_env out to send unsigned)",
-        "#       Your receiver compares the signature in constant time, refuses a timestamp over 300 s from now and drops a",
-        "#       signature it has seen (a retry resends it). The reference is clockbot/alerts/adapters/generic.py and replay.py.",
+        "# Where a page goes. Every page is in the dashboard; the page line says where a copy goes too. The page line at the",
+        "# end of this block appends each page to a file next to the ops API's own record. To be paged on your phone, in Slack",
+        f"# or by your own service, switch on one of the three lines below it and put its value in {where},",
+        "# one NAME=value per line:",
+        "# ntfy: NTFY_URL=https://ntfy.sh/<a long random topic>   (your server's topic URL if you run ntfy; ?auth=<token> rides along)",
+        "# Slack: SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...   (a Slack incoming webhook; the URL is the secret)",
+        "# A webhook: PAGE_WEBHOOK_URL=https://...   PAGE_WEBHOOK_SECRET=<32 or more random characters>   (JSON, signed with",
+        "# X-Clockbot-Signature: sha256=<HMAC-SHA256 of '<X-Clockbot-Timestamp>.<body>'>; leave secret_env out to send unsigned).",
+        "# Your receiver compares the signature in constant time, refuses a timestamp over 300 s from now and drops a",
+        "# signature it has seen (a retry resends it). The reference is clockbot/alerts/adapters/generic.py and replay.py.",
         "# https anywhere; plain http only to a private address or name. Then apply it and send one test page:",
-        f"#   {apply}",
-        f"#   {test}",
+        f"# 1. {apply}",
+        f"# 2. {test}",
+        "# To switch one on: delete the page line below, then the first character (the #) of one of these three lines",
+        "# (switching on two of them is refused: a file has one page line):",
+        off('page: {kind: "ntfy", url_env: "NTFY_URL"}'),
+        off('page: {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}'),
+        off('page: {kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}'),
         f'page: {{kind: "file", path: "{PAGE_FILE.get(install, PAGE_FILE["docker"])}"}}',
     ]
 
@@ -1170,6 +1643,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
     if found.skipped:
         L.append("Skipped:")
         L += [f"  {x}" for x in found.skipped]
+    L += front_summary(found.front)
     L.append("")
     L.append("You decide these (each is a commented line, or an empty value, in the file):")
     n = 1
@@ -1194,7 +1668,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
     for s, sid, env in found.alert_tools:
         n += 1
         L.append(f"  {n}. alerts.sources: {s.kind.replace('_', ' ')} (service {s.name}) is a commented entry; "
-                 f"remove the # and set {env} to switch it on")
+                 f"delete the first character (the #) of that line and set {env} to switch it on")
         if s.kind == "alertmanager" and sid == "am":
             secs, clamp = resolve_after(found)
             if secs is not None and clamp:
@@ -1212,18 +1686,21 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         n += 1
         names = ", ".join(fids)
         if install == "host":
-            L.append(f"  {n}. log folder {path} (service {names}): the ops API on the host reads it directly, no mount "
-                     "is needed; to read its disk use or trim its rotated logs, remove the # from its two lines in the file")
+            L.append(f"  {n}. " + host_log_summary(path, f"service {names}"))
         else:
             line = f"- {{type: bind, source: {path}, target: {path}, read_only: true, bind: {{create_host_path: false}}}}"
             L.append(f"  {n}. log folder {path} (service {names}): to read its disk use or trim its rotated logs, first "
                      f"mount it into the ops API: add this under `opsapi:` `volumes:` in deploy/docker/compose.yml:  "
                      f"{line}  (read-only is enough to read the disk; compress_logs needs the same line writable, "
-                     "without read_only), then remove the # from its two lines in the file; until then the ops API "
+                     "without read_only), then delete the first character (the #) of its commented lines in the file (the ones "
+                     "under impact: and under actions:); until then the ops API "
                      "refuses to start on a disk it cannot see. See deploy/docker/README.md, \"Disks and log folders\"")
     n += 1
-    L.append(f"  {n}. page: a file page is written; to be paged on your phone, in Slack or by a webhook, replace that "
-             "line (the comment above it gives each line, the env var to set and the one-line test page)")
+    L.append(f"  {n}. " + front_decision(found.front, any(s.health_url for s in found.services.values())))
+    n += 1
+    L.append(f"  {n}. page: a file page is written; to be paged on your phone, in Slack or by a webhook, delete the "
+             "page line, then the first character (the #) of one of the page lines above it (the comment above them "
+             "gives the env var to set, where its value goes, how to apply it and the one-line test page)")
     L.append("")
     L += network_lines(found, install)
     L += snippets(found, install)
@@ -1232,6 +1709,26 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         L.append(note)
     L += next_steps(found, out_path, install)
     return L
+
+
+def front_summary(front: Optional[Front]) -> list:
+    if front is None:
+        return ["Front door: none written. Only the services' own health URLs are watched, and a service's own port can "
+                "answer 200 while the address your customers use redirects somewhere that does not work."]
+    return [f"Front door: {front.url} asked once from this machine ({front.result}); written as the reading front_door "
+            "with an impact line."]
+
+
+def front_decision(front: Optional[Front], impact_listed: bool = True) -> str:
+    if front is None:
+        return (f"readings.front_door: a commented block of {len(front_block(None))} lines; write your site's "
+                "public URL in it and delete the first character (the #) of each of those lines"
+                + ("" if impact_listed else " and of the `impact:` line above them")
+                + " (or run init again with --front-door <url>) to watch the address customers use")
+    if front.ok:
+        return "readings.front_door: written from your --front-door; nothing to decide unless the URL is not the public one"
+    return (f"readings.front_door.probe: init got no 2xx from {front.url} ({front.cause}); check the URL is the public "
+            "one before you rely on it")
 
 
 DOCKER_DIR = "deploy/docker"
@@ -1311,7 +1808,7 @@ def next_steps(found: Found, out_path: str, install: str) -> list:
 SKELETON_APP = "myapp"
 
 
-def render_skeleton() -> str:
+def render_skeleton(front: Optional[Front] = None) -> str:
     """The host install's file when there is no Compose app to read: one placeholder service, every word a human writes
     left as a comment. It loads with the real loader and every action is in watch."""
     return "\n".join([
@@ -1328,22 +1825,26 @@ def render_skeleton() -> str:
         f'  "{SKELETON_APP}":',
         f'    platform: {{kind: "systemd", unit: "{SKELETON_APP}.service"}}   # <- the systemd unit that runs it',
         '    # For something that only listens on a local port, use  platform: {kind: "process", port: 9000}  instead.',
-        '    # health: "http://127.0.0.1:8080/healthz"   # <- the address Clockbot asks (or tcp://127.0.0.1:<port>); remove the first # when you know it',
-        "    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing",
-        '    # logs: "systemd"   # <- where its logs are read from',
+        off('    health: "http://127.0.0.1:8080/healthz"   # <- the address Clockbot asks (or tcp://127.0.0.1:<port>); when you know it, delete the first character of this line (the #)'),
+        off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)"),
+        off('    logs: "systemd"   # <- where its logs are read from; to set it, delete the first character of this line (the #)'),
         "actions:",
         f'  # Restart `{SKELETON_APP}`: starts in watch. Rename it together with the service above.',
         f'  "restart_{SKELETON_APP}": {{verb: "restart", targets: ["{SKELETON_APP}"], mode: "watch", budget: "2/h"}}',
+        *(["impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine",
+           "  - " + FRONT_IMPACT] if front is not None else []),
+        *front_readings(front, None, False),
         *page_block("host"),
         "",
     ])
 
 
-def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "") -> list:
+def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "", front: Optional[Front] = None) -> list:
     L = [f"No Compose app was read: {reason}. A host install does not need one.",
          wrote, ]
     if note:
         L.append(note)
+    L += front_summary(front)
     L += ["The file is a skeleton: the service, its systemd unit, health address and logs are placeholders that are "
           "filled in by hand.",
           "You fill in:",
@@ -1354,15 +1855,29 @@ def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "") -> 
           "  4. stateless: only you can say a service is safe to restart without losing data; until then its restart "
           "action stops at ask",
           "  5. impact and alerts: add them when you want them (see the host section of the README)",
-          "  6. page: a file page is written; to be paged on your phone, in Slack or by a webhook, replace that line "
-          "(the comment above it gives each line, the env var to set and the one-line test page)", ""]
+          "  6. page: a file page is written; to be paged on your phone, in Slack or by a webhook, delete the page "
+          "line, then the first character (the #) of one of the page lines above it (the comment above them gives the "
+          "env var to set, where its value goes, how to apply it and the one-line test page)",
+          "  7. " + front_decision(front, False), ""]
     L += next_steps(None, out_path, "host")
     return L
 
 
 # ---- the command -------------------------------------------------------------------------------------
+def asked(url: Optional[str], ask_front: Callable[[str], Front], say: Callable[[str], None]) -> Optional[Front]:
+    """Ask the owner's front door once; a failure is a note in the file and the summary, never a stop."""
+    if url is None:
+        return None
+    say(f"asking the front door {url} once, following its redirects ...")
+    try:
+        return ask_front(url)
+    except Exception as exc:                       # the seam may be anything; init goes on
+        return Front(url, False, f"did not answer: {type(exc).__name__}; check the URL", type(exc).__name__)
+
+
 def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_file: ReadFile = default_read_file,
-         say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic) -> int:
+         say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic,
+         ask_front: Callable[[str], Front] = ask_front_door) -> int:
     ap = argparse.ArgumentParser(prog="setup.py init", description="Draft clockbot.yaml from a running Docker "
                                  "Compose app. Reads only; changes nothing.")
     ap.add_argument("--app", help="the Compose project name (needed when several are running)")
@@ -1370,22 +1885,51 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
                     "this folder holds the Docker install, else ./clockbot.yaml)")
     ap.add_argument("--install", choices=("docker", "host"), default="docker",
                     help="which Clockbot install the printed next steps are for (default docker)")
+    ap.add_argument("--unit", action="append", default=None, metavar="NAME.service",
+                    help="with --install host: write exactly this systemd unit (repeat it for more); init then reads "
+                    "the systemd host and does not look for a Compose app")
     ap.add_argument("--force", action="store_true", help="overwrite --out if it exists")
+    ap.add_argument("--front-door", metavar="URL", default=None,
+                    help="the public URL of the site, as a customer types it (http or https, no user info, no token): "
+                    "init asks it once, follows its redirects, and writes a front_door reading and impact line")
     try:
         args = ap.parse_args(argv)
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
-    found, skeleton_reason = None, None
+    if args.unit and args.install != "host":
+        say("init: --unit names a systemd unit; it belongs to --install host")
+        return 2
+    if args.unit and args.app:
+        say("init: --app names a Compose project and --unit a systemd unit; use one of them")
+        return 2
+    found, skeleton_reason, draft, front = None, None, None, None
     try:
+        front_url = front_door_url(args.front_door) if args.front_door is not None else None
         try:
-            found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
-            found.memory = read_memory(run, found)
-            text = render(found, args.install)
+            if args.unit:
+                from clockbot.setup import init_host     # the systemd read (kept out of the Docker path's imports)
+                draft = init_host.discover_host(run, fetch, read_file, args.unit, clock=clock, progress=say)
+                front = asked(front_url, ask_front, say)
+                text = init_host.render(draft, front)
+            else:
+                found = discover(run, fetch, read_file, args.app, clock=clock, progress=say,
+                                 units_hint=args.install == "host")
+                found.memory = read_memory(run, found)
+                front = asked(front_url, ask_front, say)
+                found.front = front
+                text = render(found, args.install)
         except NoApp as e:
             if args.install != "host":
                 raise
-            skeleton_reason = e.short            # a host install needs no Docker: write the skeleton, say why
-            text = render_skeleton()
+            from clockbot.setup import init_host
+            try:                                 # no Compose app: a host install reads the systemd host instead
+                draft = init_host.discover_host(run, fetch, read_file, None, clock=clock, progress=say)
+                front = asked(front_url, ask_front, say)
+                text = init_host.render(draft, front)
+            except init_host.NoHostApp as n:
+                skeleton_reason = f"{e.short}; {n.short}"      # nothing to read there either: the skeleton, and why
+                front = asked(front_url, ask_front, say)
+                text = render_skeleton(front)
     except Refusal as e:
         say(f"init: {e}")
         return 2
@@ -1419,8 +1963,10 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         return 2
     wrote = f"Wrote {target}" + (" (identical to the draft already there)." if replaced and target != out else
                                  " (replacing the earlier file of that name)." if replaced else ".")
-    if found is None:
-        lines = skeleton_summary(skeleton_reason, str(target), wrote, note)
+    if draft is not None:
+        lines = init_host.summary(draft, str(target), wrote, note, front)
+    elif found is None:
+        lines = skeleton_summary(skeleton_reason, str(target), wrote, note, front)
     else:
         lines = summary(found, str(target), wrote, note, args.install)
     for line in lines:

@@ -1,7 +1,9 @@
 """Write the stack's keys into .env (run once before `docker compose up`), or draft clockbot.yaml.
 
-`python tools/setup.py` writes .env as before. `python tools/setup.py init [--app <project>] [--out <path>] [--force]`
-reads the Docker Compose app that is running here and writes a first clockbot.yaml (it only reads).
+`python tools/setup.py` writes .env as before. `python tools/setup.py init [--app <project>] [--out <path>] [--force] [--front-door <url>]`
+reads the Docker Compose app that is running here and writes a first clockbot.yaml (it only reads; `--front-door` also asks
+the site's public URL once, following its redirects). With `--install host` and no Compose app (or with
+`--unit <name>.service`) it reads the systemd units running here instead.
 
 Existing values are kept, so running it again never rotates a key you already use.
 ANTHROPIC_API_KEY is optional: without it Clockbot runs in RULES mode at no cost.
@@ -149,8 +151,13 @@ USAGE = """usage: python tools/setup.py                      write the stack's k
                                                    also chosen when <path>.env sits beside the install's compose.yml
        python tools/setup.py <path>.env -p <name>  the same, and the line it prints for applying the file carries
                                                    `-p <name>` (--project <name>; for an install run under its own name)
-       python tools/setup.py init [--app <project>] [--out <path>] [--force]
-                                                   read the Docker Compose app running here, draft clockbot.yaml
+       python tools/setup.py init [--app <project>] [--out <path>] [--force] [--front-door <url>]
+                                                   read the Docker Compose app running here, draft clockbot.yaml;
+                                                   --front-door: your site's public URL, watched as a customer reaches it
+       python tools/setup.py init --install host [--unit <name>.service ...] [--out <path>] [--force] [--front-door <url>]
+                                                   a host install: the Compose app if one runs here, else the systemd
+                                                   units running here (run it with sudo: it matches ports to units and
+                                                   only reads); --unit names exactly the units to write
        python tools/setup.py check [file]          prove a setup file loads, list its alert rules and action modes
        python tools/setup.py check --live          ask the running Clockbot to prove the setup (asks for the approval token)
        python tools/setup.py check --test-alert <service>
