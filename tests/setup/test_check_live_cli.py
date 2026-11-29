@@ -141,3 +141,16 @@ def test_oncall_has_the_same_check_command():
                        out=out, stdin=io.StringIO("tok-abcdef\n"))
     assert code == 0, out.getvalue()
     assert seen[0][1] == "/v1/setup/check"
+
+
+def test_a_check_that_outlasts_the_cli_wait_is_named_a_timeout_not_unreachable():
+    """LOW-6 red: a ReadTimeout (the ops API took the request, the answer was late) printed "cannot be reached ...
+    is Clockbot up?"; a connection that never opens still says that."""
+    def slow(request):
+        raise httpx.ReadTimeout("slow", request=request)
+    out = io.StringIO()
+    code = live.main(["--live", "--token-stdin"], http=httpx.Client(transport=httpx.MockTransport(slow)), out=out,
+                     stdin=io.StringIO("t\n"))
+    text = out.getvalue()
+    assert code == 3 and "did not answer within" in text and "timed out" in text, text
+    assert "cannot be reached" not in text and "is Clockbot up" not in text, text

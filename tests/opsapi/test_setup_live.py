@@ -307,6 +307,41 @@ async def test_a_second_live_check_while_one_is_running_gets_busy(rig):
     assert (await first).status_code == 200
 
 
+def test_the_servers_whole_check_bound_is_well_under_the_cli_wait():
+    """LOW-6: the answer must come inside the command's wait, with at least 10 s to spare."""
+    from clockbot.setup import live
+    assert setupcheck.CHECK_BUDGET_S <= live.CHECK_TIMEOUT_S - 10, (setupcheck.CHECK_BUDGET_S, live.CHECK_TIMEOUT_S)
+
+
+async def test_a_check_that_runs_out_of_time_answers_in_time_and_names_what_it_did_not_reach(rig, monkeypatch):
+    """LOW-6 red: items ran one after another at up to ITEM_TIMEOUT_S each, so a check with several slow items ran
+    past the CLI's wait; now the whole check is bounded and the items not reached read `not checked: ...` by name."""
+    import time as _time
+    monkeypatch.setattr(setupcheck, "_clock", _time.monotonic)      # a real clock: the bound is real time
+    monkeypatch.setattr(setupcheck, "CHECK_BUDGET_S", 0.3, raising=False)
+    real_check = rig.driver.check
+
+    async def slow_check(action, services):
+        await asyncio.sleep(3.0)
+        return await real_check(action, services)
+    rig.driver.check = slow_check
+    began = _time.monotonic()
+    r = await rig.client.post("/v1/setup/check", headers=TOKEN)
+    assert r.status_code == 200, r.text
+    assert _time.monotonic() - began < 2.0, "the answer came inside the bound, not after every slow item"
+    rows = rows_of(r.json())
+    for item in ("restart_web: docker check", "db: docker check", "web: health probe", "outside: health probe"):
+        assert rows[item]["state"] == "not_checked", (item, rows[item])
+        assert rows[item]["detail"] == "not checked: the check ran out of time", (item, rows[item])
+    assert r.json()["counts"]["not_checked"] >= 4
+    monkeypatch.setattr(setupcheck, "_clock", lambda: rig.clock.t)
+    rig.clock.t += setupcheck.CHECK_GAP_S + 1
+    monkeypatch.setattr(setupcheck, "CHECK_BUDGET_S", 100.0, raising=False)
+    rig.driver.check = real_check
+    again = rows_of((await rig.client.post("/v1/setup/check", headers=TOKEN)).json())
+    assert again["restart_web: target_resolves:web"]["state"] == "ok", "the bound is per check, not for good"
+
+
 async def test_legacy_mode_says_no_setup_file(tmp_path, monkeypatch):
     rig = build(tmp_path, monkeypatch, legacy=True)
     r = await rig.client.post("/v1/setup/check", headers=TOKEN)

@@ -17,7 +17,9 @@ file (legacy mode: 409 `no_profile`).
                              `not_checked` | `accepted` (a wide platform key the file accepts with `accept_wide_key: true`:
                              never `ok`). It never runs a step, never calls a driver's `steps()`, never starts a job.
                              One check at a time, and one per CHECK_GAP_S (429 naming the wait): it cannot be used to
-                             load the app or the platform.
+                             load the app or the platform. The whole check is bounded at CHECK_BUDGET_S, so the answer
+                             comes inside the command's wait; an item not reached reads `not checked: the check ran out
+                             of time`, by name.
   POST /v1/setup/test-alert  `{"service": <declared service id>}`. One test alert (`clockbot.alerts.testalert`) through
                              the one door, `AlertIntake.accept` (its `alert` log line, the book, the agent is told), so
                              the agent writes a real incident report and sends one page. The mark makes the runbook gate
@@ -31,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import calendar
+import contextvars
 import inspect
 import os
 import time
@@ -51,6 +54,12 @@ OK, PROBLEM, NOT_CHECKED, ACCEPTED = "ok", "problem", "not_checked", "accepted"
 CHECK_GAP_S = 30.0          # the least time between two live checks
 TEST_GAP_S = 60.0           # the least time between two test alerts
 ITEM_TIMEOUT_S = 20.0       # one driver check, or the readings read-through
+CHECK_BUDGET_S = 100.0      # the whole check's bound: at least 10 s under the CLI's wait (setup/live.py CHECK_TIMEOUT_S)
+RAN_OUT = "the check ran out of time"                    # why an item that was not reached has no answer
+OUT_OF_TIME = f"not checked: {RAN_OUT}"                  # what its row says
+OUT_OF_TIME_FIX = (f"run the check again: one check is bounded at {CHECK_BUDGET_S:g} s so the answer comes inside the "
+                   "command's wait, and this item was not reached; if it keeps happening, the slow item above is the one "
+                   "to look at")
 FREE_HOURS_LIMIT = 750      # a free plan's instance-hours a month (the free-hours guard's own rule)
 PLATFORM_VERBS = ("restart", "rollback", "scale", "compress_logs")   # the verbs a platform driver proves (registry.py)
 DECLARED_VERBS = ("set_switch", "run_action")                        # the action runner's
@@ -67,6 +76,29 @@ FALLBACK_FIX = "the reason above names what is wrong; change that and run the ch
 
 _clock: Callable[[], float] = time.monotonic   # the rate limits' clock (tests replace it)
 _sleep = asyncio.sleep                          # the test alert's resolve wait (tests replace it)
+_deadline: contextvars.ContextVar[float | None] = contextvars.ContextVar("setup_check_deadline", default=None)
+
+
+class RanOutOfTime(asyncio.TimeoutError):
+    """An item hit the whole check's bound (not its own ITEM_TIMEOUT_S)."""
+
+
+def _bound() -> float:
+    """The seconds the next item may take: its own limit, or what is left of the whole check's, the smaller."""
+    end = _deadline.get()
+    return ITEM_TIMEOUT_S if end is None else max(0.0, min(ITEM_TIMEOUT_S, end - _clock()))
+
+
+def _out_of_time() -> bool:
+    end = _deadline.get()
+    return end is not None and _clock() >= end
+
+
+class _Late:
+    """Stands where a service's plan facts would be, when the check ran out of time before it asked."""
+
+
+LATE = _Late()
 
 
 @dataclass
@@ -146,12 +178,20 @@ def _why(exc: BaseException) -> str:
 
 async def _call(fn, *args):
     """A driver or runner method that may be sync or async, bounded by ITEM_TIMEOUT_S. A sync one runs off the loop."""
-    if inspect.iscoroutinefunction(fn):
-        return await asyncio.wait_for(fn(*args), ITEM_TIMEOUT_S)
-    out = await asyncio.wait_for(asyncio.to_thread(fn, *args), ITEM_TIMEOUT_S)
-    if inspect.isawaitable(out):
-        out = await asyncio.wait_for(out, ITEM_TIMEOUT_S)
-    return out
+    if _out_of_time():
+        raise RanOutOfTime
+    limit = _bound()
+    try:
+        if inspect.iscoroutinefunction(fn):
+            return await asyncio.wait_for(fn(*args), limit)
+        out = await asyncio.wait_for(asyncio.to_thread(fn, *args), limit)
+        if inspect.isawaitable(out):
+            out = await asyncio.wait_for(out, _bound())
+        return out
+    except asyncio.TimeoutError:
+        if limit < ITEM_TIMEOUT_S or _out_of_time():
+            raise RanOutOfTime from None
+        raise
 
 
 def _line_service(profile, action, name: str) -> str | None:
@@ -174,6 +214,8 @@ async def _driver_rows(label: str, kind: str, fn, action, profile) -> list[Row]:
     src = f"{kind} driver check"
     try:
         checks = await _call(fn, action, profile.services)
+    except RanOutOfTime:
+        return [Row(f"{label}: {kind} check", NOT_CHECKED, OUT_OF_TIME, OUT_OF_TIME_FIX, src)]
     except asyncio.TimeoutError:
         return [Row(f"{label}: {kind} check", NOT_CHECKED, f"the driver's check did not answer within {ITEM_TIMEOUT_S:g} s",
                     "the platform did not answer in time; run the check again, and if it stays slow look at the "
@@ -240,7 +282,7 @@ async def driver_rows(profile, drivers: dict, runner) -> list[Row]:
     out, seen = [], set()
     for r in rows:
         name = r.item.split(": ", 1)[-1]
-        key = (name, r.state, r.detail) if ":" not in name else (r.item, r.state, r.detail)
+        key = (name, r.state, r.detail) if ":" not in name and r.detail != OUT_OF_TIME else (r.item, r.state, r.detail)
         if key in seen:
             continue
         seen.add(key)
@@ -291,18 +333,22 @@ async def read_all(readings, registry, names: list[str], now: float) -> dict:
     if readings is None:
         out.update({n: _NoAnswer("no readings source") for n in rest})
         return out
+    if _out_of_time():
+        return {**out, **{n: _NoAnswer(RAN_OUT) for n in rest}}
     refresh = getattr(readings, "refresh", None)
+    limit = _bound()
     try:
         if callable(refresh):
             got = refresh(rest, now)
-            got = await asyncio.wait_for(got, ITEM_TIMEOUT_S) if inspect.isawaitable(got) else got
+            got = await asyncio.wait_for(got, limit) if inspect.isawaitable(got) else got
             out.update(got or {})
         else:
             for n in rest:
                 v = readings.read(n)
                 out[n] = await v if inspect.isawaitable(v) else v
     except Exception as exc:  # noqa: BLE001  (every reading left reads not_checked, naming why)
-        why = "timeout" if isinstance(exc, asyncio.TimeoutError) else type(exc).__name__
+        why = ((RAN_OUT if limit < ITEM_TIMEOUT_S else "timeout") if isinstance(exc, asyncio.TimeoutError)
+               else type(exc).__name__)
         for n in rest:
             out.setdefault(n, _NoAnswer(why))
     for n in rest:
@@ -339,6 +385,9 @@ def reading_rows(profile, got: dict, facts: dict) -> list[Row]:
         item = f"{sid}: health probe"
         if up is None or getattr(up, "state", None) != "ok":
             why = getattr(up, "why", None) or "no answer"
+            if why == RAN_OUT or facts.get(sid) is LATE:
+                rows.append(Row(item, NOT_CHECKED, OUT_OF_TIME, OUT_OF_TIME_FIX, "probe"))
+                continue
             if why == "free_hours" and _unreadable_fact(facts, sid):
                 # The guard skips the probe and no driver can say the service's plan: that is a setup problem, not
                 # an unknown (HIGH-1) — the service is never probed until the file says `free_hours: accept`.
@@ -377,6 +426,10 @@ def reading_rows(profile, got: dict, facts: dict) -> list[Row]:
                             str(getattr(v, "source", "") or "readings")))
         else:
             why = getattr(v, "why", None) or "no answer"
+            if why == RAN_OUT:
+                rows.append(Row(item, NOT_CHECKED, OUT_OF_TIME, OUT_OF_TIME_FIX,
+                                str(getattr(v, "source", "") or "readings")))
+                continue
             rows.append(Row(item, NOT_CHECKED, f"first read gave no value: {why}{where}",
                             "every line that names this reading reads not checked, so its action never runs: fix the "
                             "source the reason names (for a promql reading, the `prometheus:` block and the query)",
@@ -437,6 +490,9 @@ def probe_hours_rows(profile, facts: dict, now: float) -> list[Row]:
     rows: list[Row] = []
     for sid in declared:
         f = facts.get(sid)
+        if f is LATE:
+            rows.append(Row(f"{sid}: probe-hours", NOT_CHECKED, OUT_OF_TIME, OUT_OF_TIME_FIX, "free-hours guard"))
+            continue
         if _unreadable_fact(facts, sid):
             words = ("this service's plan could not be read, so the free-hours guard skips its probe: a service whose "
                      "plan cannot be read is not probed unless it says `free_hours: accept`"
@@ -474,6 +530,8 @@ async def free_plan_facts(profile, drivers: dict) -> dict:
             continue
         try:
             out[sid] = await _call(fn, svc)
+        except RanOutOfTime:
+            out[sid] = LATE
         except Exception:  # noqa: BLE001  (unknown: the row says so)
             out[sid] = None
     return out
@@ -518,6 +576,7 @@ def install(app, token: Callable) -> None:
             return late
         state["busy"], state["last_check"] = True, _clock()
         began = _clock()
+        bound = _deadline.set(began + CHECK_BUDGET_S)   # every item below is bounded by what is left of this
         try:
             registry = getattr(st, "registry", None)
             env = getattr(registry, "env", None)
@@ -532,6 +591,7 @@ def install(app, token: Callable) -> None:
             rows += page_rows(profile)
             rows += probe_hours_rows(profile, facts, now)
         finally:
+            _deadline.reset(bound)
             state["busy"] = False
         counts = {s: sum(1 for r in rows if r.state == s) for s in (OK, PROBLEM, NOT_CHECKED, ACCEPTED)}
         log = getattr(st, "log", None)

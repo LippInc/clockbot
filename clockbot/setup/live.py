@@ -36,7 +36,7 @@ from ..oncall import clean
 HOST_OPS_URL = "http://127.0.0.1:470"      # the host install's ops API (deploy/host/README.md)
 HOST_AGENT_URL = "http://127.0.0.1:7100"   # and its agent
 EXIT_OK, EXIT_PROBLEM, EXIT_USAGE, EXIT_UNREACHABLE = 0, 1, 2, 3
-CHECK_TIMEOUT_S = 120.0      # the ops API bounds each item; the whole answer comes within this
+CHECK_TIMEOUT_S = 120.0      # the ops API bounds the whole check at least 10 s under this (setupcheck.CHECK_BUDGET_S)
 FOLLOW_S = 180.0             # how long --test-alert follows the incident before it says where to look
 POLL_S = 2.0
 LABEL = {"ok": "ok", "problem": "PROBLEM", "not_checked": "not checked", "accepted": "accepted"}
@@ -111,6 +111,12 @@ class Live:
         try:
             return self.http.post(f"{self.ops}{path}", json=body or {}, headers={"X-Approval-Token": tok},
                                   timeout=timeout)
+        except (httpx.ReadTimeout, httpx.WriteTimeout) as exc:
+            # The ops API took the request and the answer did not come in time: it is up, so never "cannot be reached".
+            raise Fail(EXIT_UNREACHABLE, f"the ops API at {self.ops} took the request but did not answer within "
+                                         f"{timeout:g} s ({type(exc).__name__}); it is running, the check timed out here. "
+                                         "Run it again; if it keeps timing out, a platform or reading the file names is "
+                                         "slow to answer") from None
         except httpx.HTTPError as exc:
             raise Fail(EXIT_UNREACHABLE, f"the ops API at {self.ops} cannot be reached ({type(exc).__name__}); is "
                                          "Clockbot up? (Docker install: run this through `docker compose -f "
