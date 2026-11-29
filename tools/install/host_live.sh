@@ -350,7 +350,7 @@ for f in ops.env agent.env; do
 done
 leak=0
 for u in clockbot-agent.service clockbot-egress.service clockbot-dashboard.service; do
-    if tr '\0' '\n' <"/proc/$(main_pid "$u")/environ" | grep -Eq '^(APPROVAL_TOKEN|ALERT_WEBHOOK_TOKEN|PLATFORM_KEY|VERCEL_TOKEN)='; then leak=1; fail "$u holds no ops secret in its environment"; fi
+    if tr '\0' '\n' <"/proc/$(main_pid "$u")/environ" | grep -Eq '^(APPROVAL_TOKEN|ALERT_WEBHOOK_TOKEN|PLATFORM_KEY|VERCEL_TOKEN|RENDER_API_KEY)='; then leak=1; fail "$u holds no ops secret in its environment"; fi
 done
 [ "$leak" = 0 ] && pass "the agent, egress and dashboard processes hold no ops secret in their environment (names checked)"
 listing="$(runuser -u "$CB_AGENT_USER" -- sudo -n -l 2>&1 </dev/null)"

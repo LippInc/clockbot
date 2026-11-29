@@ -66,7 +66,7 @@ Without a model key Clockbot runs on rules, at no cost. To use the model, put yo
 of `/etc/clockbot/agent.env` (as root), then `sudo systemctl restart clockbot-agent`. To let an action run, change its
 `mode:` in your file (`ask` needs a human's yes in the dashboard; `auto` runs on its own), then
 `sudo bash deploy/host/install.sh clockbot.yaml` again. Anything else your file names (a page's `url_env`, an alert
-source's `secret_env`, `VERCEL_TOKEN`) goes in `/etc/clockbot/ops.env`, one `NAME=value` per line, edited as root: it
+source's `secret_env`, `VERCEL_TOKEN`, `RENDER_API_KEY`) goes in `/etc/clockbot/ops.env`, one `NAME=value` per line, edited as root: it
 reaches the ops API only. Install keeps those lines.
 
 An alert source on this machine posts to `http://127.0.0.1:470/v1/alerts/in/<source id>` with

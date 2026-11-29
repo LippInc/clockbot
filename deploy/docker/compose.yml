@@ -22,7 +22,7 @@
 #                  opsapi and proxyconf; the agent reads it through GET /v1/profile, never from disk.
 #   .env           keys (python tools/setup.py deploy/docker/.env). Compose reads it for the ${...} below.
 #   ops.env        optional: extra variables for the ops API only, the ones your setup file names (a page's url_env,
-#                  an alert source's secret_env, VERCEL_TOKEN, ...). Never reaches the agent.
+#                  an alert source's secret_env, VERCEL_TOKEN, RENDER_API_KEY, ...). Never reaches the agent.
 name: clockbot-install
 
 # One image for every Python service. Only opsapi builds it (no profile, so a plain `up` always does); the rest never
