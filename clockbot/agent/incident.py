@@ -322,8 +322,9 @@ class Manager:
         self._killing: set[str] = set()
         self._reopen_tasks: set[asyncio.Task] = set()
         self._reopening: dict[str, asyncio.Task] = {}  # held incident id -> its running reopen task (one at a time)
-        # Held records a restart rebuilt while its startup read of /v1/alerts fails: not registered until that read
-        # answers, but a resolve sent meanwhile still marks their alert resolved, so a re-fire never pages twice.
+        # The held records a restart rebuilt (and the upstream records they wait on) while its startup read of
+        # /v1/alerts fails: not registered until that read answers, but a resolve sent meanwhile still marks their
+        # alert resolved, so an alert that resolves and fires again in that time never pages twice.
         self._pending_held: list[Incident] = []
         self.listeners: list[Callable[[str, dict], None]] = []
         self._subs: set[Subscriber] = set()
@@ -1846,8 +1847,10 @@ class Manager:
                                             gen: int) -> None:
         """The startup read of /v1/alerts failed: keep reading until it answers, then settle the held records on that
         read, never on the statuses they had before the restart."""
-        live = await self._read_alerts_until_it_answers(held_recs, gen, lambda: True)
-        self._pending_held = []  # no await from here to the registration below
+        try:
+            live = await self._read_alerts_until_it_answers(held_recs, gen, lambda: True)
+        finally:
+            self._pending_held = []  # _settle_recovered is synchronous: no resolve slips in before it registers them
         if live is None or self.generation != gen:
             return
         self._settle_recovered([], upstreams, held_recs, live)
