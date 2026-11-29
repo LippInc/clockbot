@@ -247,7 +247,8 @@ def volume_usage(root: Path) -> tuple[int, int]:
 def rotated_files(folder: Path) -> list[Path]:
     """Rotated logs in one allowlisted folder: `app.log.<n>` only, and only what the compress job would act on: the driver's
     `hostfiles.verdict` decides (a regular file with one name, no leftover `.gz.tmp`). A file whose `.gz` is there counts
-    (the job acts on it, see gzname) unless all nine names for a second copy are taken. An empty or tiny file counts too."""
+    (the job acts on it, see gzname) unless all nine names for a second copy are taken. A file under `TINY_BYTES` is left out
+    (compressing it frees no real space), as `hostfiles.rotated_files` does."""
     if not folder.is_dir() or folder.is_symlink():
         return []
     from clockbot.drivers import hostfiles    # the one rule (a cycle if imported at load: hostfiles imports opsapi)
