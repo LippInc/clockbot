@@ -4,8 +4,10 @@ from __future__ import annotations
 import copy
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -171,6 +173,123 @@ def test_caddyfile_validates_and_planted_red_fails(tmp_path):
         capture_output=True, text=True, timeout=60,
     )
     assert r_bad.returncode != 0
+
+
+def _raw_http(port: int, method: str, target: str, body: bytes = b"") -> tuple[int, str]:
+    """Send a raw HTTP/1.1 request without client-side URL normalization."""
+    req = (
+        f"{method} {target} HTTP/1.1\r\n"
+        f"Host: localhost:{port}\r\n"
+        f"Content-Length: {len(body)}\r\n"
+        f"Connection: close\r\n\r\n"
+    ).encode("ascii") + body
+    with socket.create_connection(("127.0.0.1", port), timeout=10.0) as s:
+        s.sendall(req)
+        chunks = []
+        while True:
+            data = s.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+    raw = b"".join(chunks).decode("utf-8", "replace")
+    head, _, resp_body = raw.partition("\r\n\r\n")
+    status = int(head.split(" ", 2)[1])
+    return status, resp_body
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def _run_caddy_matrix(caddyfile: Path, tmp_path: Path) -> list[str]:
+    echo_cfg = tmp_path / "echo.Caddyfile"
+    echo_cfg.write_text(
+        "http://:8080 {\n\trespond \"echo:dashboard:{method}:{uri}\" 200\n}\n"
+        "http://:8091 {\n\trespond \"echo:gate:{method}:{uri}\" 200\n}\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    port = _free_port()
+    cid = subprocess.check_output(
+        [
+            "docker", "run", "-d", "--rm",
+            "--add-host=dashboard:127.0.0.1",
+            "--add-host=gate:127.0.0.1",
+            "-p", f"127.0.0.1:{port}:8088",
+            "-e", "DEMO_HOST=http://:8088",
+            "-v", f"{caddyfile}:/etc/caddy/Caddyfile:ro",
+            "-v", f"{echo_cfg}:/etc/caddy/echo.Caddyfile:ro",
+            "caddy:2", "sh", "-c",
+            "caddy run --adapter caddyfile --config /etc/caddy/echo.Caddyfile >/dev/null 2>&1 & "
+            "exec caddy run --adapter caddyfile --config /etc/caddy/Caddyfile",
+        ],
+        text=True, timeout=60,
+    ).strip()
+    problems: list[str] = []
+    try:
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            try:
+                st, _ = _raw_http(port, "GET", "/health")
+                if st == 200:
+                    break
+            except OSError:
+                time.sleep(0.1)
+        else:
+            raise AssertionError("caddy test container did not become ready on /health")
+
+        for path in (
+            "/api/kill",
+            "/api/%6Bill",
+            "/API/KILL",
+            "//api/kill",
+            "/api//kill",
+            "/x/../api/kill",
+            "/%61pi/kill",
+            "/api/approvals/ap-0123abcd/decide",
+            "/api/unlock",
+        ):
+            st, _ = _raw_http(port, "POST", path, b"{}")
+            if st != 403:
+                problems.append(f"POST {path} returned {st}, expected 403")
+
+        for method in ("PUT", "DELETE", "PATCH", "OPTIONS"):
+            for path in ("/api/kill", "/api/status"):
+                st, _ = _raw_http(port, method, path)
+                if st != 404:
+                    problems.append(f"{method} {path} returned {st}, expected 404")
+
+        st, _ = _raw_http(port, "GET", "/static/../app.py")
+        if st != 404:
+            problems.append(f"GET /static/../app.py returned {st}, expected 404")
+
+        for method, path, want_uri in (
+            ("GET", "/chaos/scenarios", "/scenarios"),
+            ("GET", "/chaos/status", "/status"),
+            ("POST", "/chaos/break/bad-deploy", "/break/bad-deploy"),
+        ):
+            st, body = _raw_http(port, method, path)
+            if st != 200 or not body.startswith(f"echo:gate:{method}:{want_uri}"):
+                problems.append(f"{method} {path} -> {st} {body!r}, expected 200 echo:gate:{method}:{want_uri}")
+
+        for path in ("/", "/health", "/api/config", "/api/status", "/api/incidents", "/api/stream", "/static/app.js"):
+            st, body = _raw_http(port, "GET", path)
+            if st != 200 or not body.startswith("echo:dashboard:GET:"):
+                problems.append(f"GET {path} -> {st} {body!r}, expected 200 echo:dashboard")
+
+        st_big, _ = _raw_http(port, "POST", "/chaos/break/bad-deploy", b"x" * 20000)
+        if st_big != 413:
+            problems.append(f"POST 20000-byte body returned {st_big}, expected 413")
+    finally:
+        subprocess.run(["docker", "rm", "-f", cid], capture_output=True, timeout=30)
+    return problems
+
+
+@needs_docker
+def test_m4_caddy_route_matrix_with_echo_backends(tmp_path):
+    assert _run_caddy_matrix(CADDYFILE, tmp_path) == []
 
 
 @needs_bash
