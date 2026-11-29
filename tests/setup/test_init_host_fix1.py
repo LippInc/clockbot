@@ -273,7 +273,7 @@ def hostile_host():
     """13 units listed: 6 readable and running, 6 with names the rule refuses, 1 listed but with no unit loaded."""
     good = [f"app{i}.service" for i in range(6)]
     bad = ["a;b.service", "-H.service", "x$(y).service", "q\"uote.service", "back`tick`.service", "--property=E.service"]
-    gone = "ghost-listed.service"
+    gone = "gone-listed.service"
     listed = good + bad + [gone]
 
     def run(argv):
@@ -307,9 +307,9 @@ def test_n_running_counts_only_units_that_were_read_and_are_active():
 def test_a_listed_unit_with_no_unit_loaded_gets_its_own_reason_not_transient():
     run, _ = hostile_host()
     d = H.discover_host(run, lambda u, t: None, lambda p: None, euid=0)
-    assert d.skip[H.R_NOT_FOUND] == ["ghost-listed.service"] and H.R_TRANSIENT not in d.skip
+    assert d.skip[H.R_NOT_FOUND] == ["gone-listed.service"] and H.R_TRANSIENT not in d.skip
     out = "\n".join(H.skipped_lines(d))
-    assert "ghost-listed.service" in out and "no unit loaded" in out
+    assert "gone-listed.service" in out and "no unit loaded" in out
     assert d.skip[H.R_NAME] == [None] * 6
 
 
