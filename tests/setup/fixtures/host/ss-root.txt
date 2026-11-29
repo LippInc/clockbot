@@ -1,0 +1,9 @@
+LISTEN 0      4096    127.0.0.53%lo:53         0.0.0.0:*    users:(("systemd-resolve",pid=612,fd=14))
+LISTEN 0      128           0.0.0.0:22         0.0.0.0:*    users:(("sshd",pid=801,fd=3))
+LISTEN 0      511           0.0.0.0:3000       0.0.0.0:*    users:(("node",pid=2210,fd=19))
+LISTEN 0      4096            [::1]:8001            [::]:*    users:(("python3",pid=2301,fd=7))
+LISTEN 0      128              [::]:22            [::]:*    users:(("sshd",pid=801,fd=4))
+LISTEN 0      4096        127.0.0.1:631          0.0.0.0:*
+LISTEN 0      511                 *:80                 *:*    users:(("nginx",pid=900,fd=6),("nginx",pid=901,fd=6))
+LISTEN 0      4096   [fe80::1%eth0]:7000            [::]:*    users:(("agent",pid=950,fd=9))
+ESTAB  0      0         10.0.0.5:22          10.0.0.9:50514

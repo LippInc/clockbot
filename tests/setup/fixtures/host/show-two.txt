@@ -1,0 +1,27 @@
+Id=notes-web.service
+LoadState=loaded
+ActiveState=active
+FragmentPath=/etc/systemd/system/notes-web.service
+MainPID=2210
+ExecStart={ path=/usr/bin/node ; argv[]=/usr/bin/node /srv/notes/server.js --token=@TOKEN@ ; ignore_errors=no ; start_time=[Sun 2026-11-29 08:01:11 UTC] ; stop_time=[n/a] ; pid=2210 ; code=(null) ; status=0/0 }
+MemoryMax=infinity
+Restart=always
+Requires=system.slice sysinit.target
+BindsTo=
+Wants=network-online.target
+After=network-online.target system.slice basic.target
+LogsDirectory=notes-web
+
+Id=acme-api@1.service
+LoadState=loaded
+ActiveState=active
+FragmentPath=/etc/systemd/system/acme-api@.service
+MainPID=2301
+ExecStart={ path=/usr/bin/python3 ; argv[]=/usr/bin/python3 -m acme.api ; ignore_errors=no ; start_time=[n/a] ; stop_time=[n/a] ; pid=0 ; code=(null) ; status=0/0 }
+MemoryMax=536870912
+Restart=on-failure
+Requires=postgresql@16-main.service
+BindsTo=
+Wants=notes-web.service
+After=notes-web.service postgresql@16-main.service
+LogsDirectory=

@@ -1,0 +1,4 @@
+12:pids:/system.slice/notes-web.service
+5:memory:/system.slice/notes-web.service
+1:name=systemd:/system.slice/notes-web.service
+0::/system.slice/notes-web.service
