@@ -278,3 +278,17 @@ async def test_state_records_the_declaration_as_well(env):
     drv = fresh_driver(env)
     await drv.state(env.web)
     assert (await drv.steps("restart", "notes-web-1", {})[0].fn(CancelToken()))["container"] == "notes-web-1"
+
+
+async def test_after_a_resolve_of_an_exited_container_the_same_step_runs(env):
+    crashed(env, "notes-web-1", started_ago=900)
+    drv = fresh_driver(env)
+    assert await drv.resolve(env.web, verb="restart") == "notes-web-1"
+    assert (await drv.steps("restart", "notes-web-1", {})[0].fn(CancelToken()))["container"] == "notes-web-1"
+
+
+async def test_a_plain_resolve_records_the_declaration_too(env):
+    env.docker.add("notes-web-1")
+    drv = fresh_driver(env)
+    assert await drv.resolve(env.web) == "notes-web-1"
+    assert (await drv.steps("restart", "notes-web-1", {})[0].fn(CancelToken()))["container"] == "notes-web-1"
