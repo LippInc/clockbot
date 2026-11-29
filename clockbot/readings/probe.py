@@ -17,7 +17,7 @@ resolve), `refused`, or `connect` (any other failure to connect). A timeout, an 
 failure and any error after the connection was made leave it None. The `why` strings are unchanged.
 
 When the caller asks for `tls_days` (the `tls_name=` argument), the same handshake's peer
-certificate answers it too — whole days (a float, negative once expired) until its `notAfter` —
+certificate answers it too — days (fractional, e.g. 13.4; negative once expired) until its `notAfter` —
 read from the response's network stream, never a second connection. No TLS (an `http://` or
 `tcp://` URL), a stream with no certificate, or an unparseable `notAfter` reads not_checked
 ("no tls" or "no certificate"); a timeout or transport failure leaves it not_checked with the
@@ -77,7 +77,7 @@ def _peercert(response) -> dict | None:
 
 
 def _tls_days(name: str, now: float, cert: dict | None) -> Value:
-    """Whole days (a float, negative once expired) until the certificate's `notAfter`, or
+    """Days (fractional, e.g. 13.4; negative once expired) until the certificate's `notAfter`, or
     not_checked ("no certificate") when the handshake gave none or an unparseable one."""
     text = (cert or {}).get("notAfter")
     try:

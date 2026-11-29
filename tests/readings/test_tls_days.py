@@ -1,4 +1,4 @@
-"""`<service>.tls_days`: whole days (a float) until the certificate of the health URL's TLS
+"""`<service>.tls_days`: days (fractional, e.g. 13.4) until the certificate of the health URL's TLS
 handshake expires, read from the same handshake the health probe already makes — never a second
 connection. An `http://` or `tcp://` health URL has no certificate: the reading is not_checked,
 never 0. A handshake that fails leaves no value: the probe's existing error paths stand and their
