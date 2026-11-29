@@ -53,3 +53,116 @@ def test_med1_a_demo_file_outside_a_sandbox_folder_is_still_refused(tmp_path):
     said = Said()
     assert A.main(["flag_log_level_debug", "ask", "--yes", "--file", str(p)], say=said) == 1
     assert "only allowed in a file under sandbox/" in said.text
+
+
+# ---- LOW-1: an action with no `mode:` line whose last value is a block list, a mapping or a flow list ---------
+import pytest
+
+FIXTURE = REPO / "tests" / "setup" / "fixtures" / "allow_app.yaml"
+
+
+def with_actions(actions: str, tail: str = 'page: {kind: "file", path: "/data/pages-sent.jsonl"}\n') -> str:
+    text = FIXTURE.read_text(encoding="utf-8")
+    return text[:text.index("actions:")] + "actions:\n" + actions + tail
+
+
+def run_allow(tmp_path, text, aid="restart_web", mode="ask", ask=lambda q: "y"):
+    p = tmp_path / "clockbot.yaml"
+    p.write_text(text, encoding="utf-8")
+    said = Said()
+    code = A.main([aid, mode, "--file", str(p)], say=said, ask=ask)
+    return code, said.text, p
+
+
+def block_of(text: str, aid: str) -> list:
+    lines = text.splitlines()
+    start = next(i for i, ln in enumerate(lines) if ln.startswith(f"  {aid}:"))
+    end = next((i for i in range(start + 1, len(lines)) if lines[i] and not lines[i].startswith("   ")), len(lines))
+    return lines[start:end]
+
+
+CASE_A = ("  restart_web:\n    verb: restart\n    targets:\n      - web\n"
+          "  restart_db:\n    verb: restart\n    targets:\n      - db\n")
+CASE_B = ("  restart_web:\n    verb: restart\n    targets: [web]\n    when:\n"
+          "      - {reading: web.up, op: \"==\", value: 0}\n"
+          "  restart_api: {verb: restart, targets: [api]}\n")
+CASE_C = "  restart_web:\n    verb: restart\n    targets:\n      - web\n# a comment at the top level\n"
+CASE_D = "  restart_web: {verb: restart,\n    targets: [web]  # note\n  }\n"
+CASE_E = "  restart_web:\n    verb: restart\n    targets: [web,\n      ]\n  restart_api: {verb: restart, targets: [api]}\n"
+
+
+def test_low1_a_block_list_as_the_last_value_gets_the_mode_inside_its_own_action(tmp_path):
+    code, out, p = run_allow(tmp_path, with_actions(CASE_A))
+    assert code == 0, out
+    text = p.read_text(encoding="utf-8")
+    assert block_of(text, "restart_web")[-1] == "    mode: ask"
+    assert not [ln for ln in block_of(text, "restart_db") if "mode" in ln]
+    prof = load(p)
+    assert prof.actions["restart_web"].mode == "ask" and prof.actions["restart_db"].mode == "watch"
+
+
+def test_low1_a_when_list_followed_by_a_flow_action(tmp_path):
+    code, out, p = run_allow(tmp_path, with_actions(CASE_B))
+    assert code == 0, out
+    text = p.read_text(encoding="utf-8")
+    assert block_of(text, "restart_web")[-1] == "    mode: ask"
+    assert "  restart_api: {verb: restart, targets: [api]}" in text
+    assert load(p).actions["restart_web"].mode == "ask" and load(p).actions["restart_api"].mode == "watch"
+
+
+def test_low1_a_list_before_a_top_level_comment_keeps_the_comment_after_the_action(tmp_path):
+    code, out, p = run_allow(tmp_path, with_actions(CASE_C))
+    assert code == 0, out
+    lines = p.read_text(encoding="utf-8").splitlines()
+    i = lines.index("# a comment at the top level")
+    assert lines[i - 2:i] == ["      - web", "    mode: ask"], lines[i - 3:i + 1]
+    assert load(p).actions["restart_web"].mode == "ask"
+
+
+def test_low1_a_flow_mapping_with_a_comment_before_the_closing_brace(tmp_path):
+    code, out, p = run_allow(tmp_path, with_actions(CASE_D))
+    assert code == 0, out
+    text = p.read_text(encoding="utf-8")
+    assert "targets: [web], mode: ask  # note" in text
+    assert load(p).actions["restart_web"].mode == "ask"
+
+
+def test_low1_a_flow_list_that_closes_on_its_own_line(tmp_path):
+    code, out, p = run_allow(tmp_path, with_actions(CASE_E))
+    assert code == 0, out
+    assert load(p).actions["restart_web"].mode == "ask" and load(p).actions["restart_api"].mode == "watch"
+
+
+@pytest.mark.parametrize("case", [CASE_A, CASE_B, CASE_C, CASE_D, CASE_E], ids="ABCDE")
+def test_low1_the_edit_is_one_insertion_and_nothing_else_changes(tmp_path, case):
+    text = with_actions(case)
+    code, out, p = run_allow(tmp_path, text)
+    assert code == 0, out
+    after = p.read_text(encoding="utf-8")
+    n = 0
+    while text[n] == after[n]:
+        n += 1
+    m = 0
+    while m < len(text) - n and text[-1 - m] == after[-1 - m]:
+        m += 1
+    assert text[n:len(text) - m] == "", "something was removed or changed, not only added"
+    assert len(after) - len(text) <= len("    mode: ask\n")
+
+
+def test_low1_text_that_breaks_as_yaml_is_never_blamed_on_the_loader(tmp_path, monkeypatch):
+    broken = A.Edit("actions: [\n  :::\n", "", "    mode: ask\n")
+    monkeypatch.setattr(A, "edit_mode", lambda text, aid, mode: broken)
+    code, out, p = run_allow(tmp_path, with_actions(CASE_A))
+    assert code == 2 and "allow cannot add a mode: line to restart_web safely; add `mode: ask` by hand" in out
+    assert "loader refuses" not in out and "bug in allow" not in out
+    assert p.read_text(encoding="utf-8") == with_actions(CASE_A)
+
+
+def test_low1_a_misplaced_line_is_reported_as_cannot_add_not_as_a_bug(tmp_path, monkeypatch):
+    # an edit that loads but sets another action's mode: the compare stops it, and the words are the same
+    text = with_actions(CASE_A)
+    wrong = text.replace("  restart_db:\n", "  restart_db:\n    mode: ask\n")
+    monkeypatch.setattr(A, "edit_mode", lambda t, aid, mode: A.Edit(wrong, "", "    mode: ask\n"))
+    code, out, p = run_allow(tmp_path, text)
+    assert code == 2 and "allow cannot add a mode: line to restart_web safely; add `mode: ask` by hand" in out
+    assert "bug in allow" not in out and p.read_text(encoding="utf-8") == text
