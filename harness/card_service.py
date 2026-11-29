@@ -273,7 +273,7 @@ class CardService:
             if stop is not None:
                 v = {**v, "card": {**(v.get("card") or {}), "not_graded": f"the fault was reset or replaced "
                                    f"{stop - float(rec['injected_at']):.0f} s after the break, before the check ended"}}
-                self._save(v)
+                self._replace(v)
         finally:
             if v is None:  # only an error in the card's own code gets here
                 v = {"run_id": run_id, "template": rec.get("template"), "outcome": "HARNESS_ERROR", "success": None,
@@ -282,12 +282,27 @@ class CardService:
                 r["verdict"], r["phase"] = v, "done"
             self._trim()
 
-    def _save(self, v: dict) -> None:
+    def _save(self, v: dict) -> bool:
         """Write the record beside the card's verdicts; a write that fails is noted on the record, never fatal."""
         try:
             grader._write(v)
         except OSError as exc:
             v.setdefault("card", {})["not_saved"] = f"{type(exc).__name__}: {exc}"[:200]
+            return False
+        (v.get("card") or {}).pop("not_saved", None)
+        return True
+
+    def _replace(self, v: dict) -> None:
+        """Save a record over the one `observe` already wrote for this run (a PASS or FAIL the run no longer stands
+        for). If that write fails, the old record would come back as the run's grade after a restart, so it is
+        removed (which also frees the space) and the write is tried once more."""
+        if self._save(v):
+            return
+        try:
+            (self.cards_dir / f"{v['run_id']}.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._save(v)
 
     def _record(self, rec: dict, outcome: str, reason: str, alarms: list[str] | None = None) -> dict:
         """A record for a break the card did not grade, in the shape of harness.run's VOID and HARNESS_ERROR ones,

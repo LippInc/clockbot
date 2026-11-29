@@ -488,3 +488,39 @@ def test_the_stack_project_the_card_reads_containers_of_is_a_setting():
     assert run({"STACK_PROJECT": "b"}) == "b"
     env = {k: v for k, v in __import__("os").environ.items() if k != "STACK_PROJECT"}
     assert subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, env=env).stdout.strip() == "clockbot"
+
+
+def _interrupted_then_resave_fails(tmp_path, monkeypatch, fails):
+    """L1: a PASS is on disk (observe wrote it), the fault was reset before the check ended, and the writes of the
+    record that says so fail on the call numbers in `fails` (observe's own write is call 1)."""
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    press_and_watch(rig)
+    rig.chaos.active = None
+    rig.at(T0 + 40).svc.step()
+    real, calls = grader._write, []
+
+    def flaky(v):
+        calls.append(1)
+        if fails(len(calls)):
+            raise OSError(28, "No space left on device")
+        real(v)
+    monkeypatch.setattr(grader, "_write", flaky)
+    rig.deferred.pop()()
+    (c,) = rig.cards_now()
+    again = cs.CardService(truth=TRUTH, cap_usd=0.25, cards_dir=rig.cards, graded_dir=rig.graded, runs_dir=rig.runs,
+                           chaos_url="http://chaos:8090", http=rig.svc.http, clock=lambda: T0 + 500, probe_world=object())
+    return c, again.snapshot()["cards"]
+
+
+def test_an_interrupted_run_whose_resave_fails_once_is_still_unknown_after_a_restart(tmp_path, monkeypatch):
+    c, after = _interrupted_then_resave_fails(tmp_path, monkeypatch, fails=lambda n: n == 2)
+    assert c["word"] == "UNKNOWN"
+    (c2,) = after
+    assert c2["word"] == "UNKNOWN", f"a restart brought back {c2['word']} for a run reset before its check ended"
+    assert "reset or replaced" in c2["line"]
+
+
+def test_an_interrupted_run_whose_resave_keeps_failing_is_never_a_pass_after_a_restart(tmp_path, monkeypatch):
+    c, after = _interrupted_then_resave_fails(tmp_path, monkeypatch, fails=lambda n: n >= 2)
+    assert c["word"] == "UNKNOWN"
+    assert [x["word"] for x in after] in ([], ["UNKNOWN"]), f"a restart brought back {[x['word'] for x in after]}"
