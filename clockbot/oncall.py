@@ -12,6 +12,8 @@ agent's run records read-only. What it can do:
   replay INCIDENT            the incident's timeline, rebuilt from its audit log after checking the chain
   verify INCIDENT|FILE       checks the audit chain (and the ops API's anchors, which the agent cannot rewrite);
                              exit 1 and the first bad line when anything was changed, removed or cut short
+  check --live               the running ops API proves the setup once, read-only (asks for the approval token)
+  check --test-alert SERVICE one marked test alert, then the incident report it gave (asks for the approval token)
 
 The token is typed at a hidden prompt, or read from stdin with --token-stdin; it is never a command-line
 argument, so it stays out of shell history and process lists. Audit text can come from logs and alerts, so every
@@ -322,12 +324,18 @@ def parser() -> argparse.ArgumentParser:
     s.add_argument("--anyway", action="store_true", help="show the events before a broken line")
     s = sub.add_parser("verify", help="check an incident's audit chain and anchors")
     s.add_argument("target", help="an incident id (inc-...) or a path to an audit.jsonl")
+    sub.add_parser("check", add_help=False, help="check --live | --test-alert SERVICE: prove the setup on the running "
+                   "Clockbot (clockbot/setup/live.py; asks for the approval token)")
     return p
 
 
 def main(argv: list[str] | None = None, http: httpx.Client | None = None, out: TextIO | None = None,
          stdin: TextIO | None = None, ask_token: Callable[[str], str] | None = None) -> int:
     out = out or sys.stdout
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["check"]:  # its own parser: the setup check's flags, the same in tools/setup.py check
+        from clockbot.setup import live
+        return live.main(argv[1:], http=http, out=out, stdin=stdin, ask_token=ask_token, prog="oncall check")
     try:
         args = parser().parse_args(argv)
     except SystemExit as exc:

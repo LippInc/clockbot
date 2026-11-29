@@ -4,6 +4,9 @@ It runs the same check as `python -m clockbot.profile` (the loader's own summary
 two lists the summary leaves out: which of Clockbot's built-in alert rules cover each service, and each action's mode
 and why it is there. Unlike `init`, this runs in Clockbot's own Python environment (it needs the loader, which needs
 pydantic and PyYAML). It reads one file and writes nothing.
+
+`check --live` and `check --test-alert <service>` ask the running Clockbot instead (`clockbot/setup/live.py`): the file
+loading is only the first proof; those two prove the containers, health URLs, readings, keys and the page path.
 """
 from __future__ import annotations
 
@@ -27,9 +30,14 @@ def default_file() -> str:
     return DEFAULT_FILE
 
 
+LIVE_FLAGS = ("--live", "--test-alert")
+
+
 def usage() -> str:
     return (f"usage: python tools/setup.py check [file]   (default ./{DEFAULT_FILE}; run it in Clockbot's Python "
-            "environment)")
+            "environment)\n"
+            "       python tools/setup.py check --live [--token-stdin]               the running Clockbot proves the setup\n"
+            "       python tools/setup.py check --test-alert <service> [--token-stdin]  one marked test alert, end to end")
 
 
 def impact_warnings(p) -> list:
@@ -129,6 +137,9 @@ def action_lines(p) -> list:
 
 
 def main(argv: list, say: Callable[[str], None] = print) -> int:
+    if any(a in LIVE_FLAGS or a.startswith(tuple(f + "=" for f in LIVE_FLAGS)) for a in argv):
+        from clockbot.setup import live
+        return live.main(argv)
     if len(argv) > 1 or (argv and argv[0] in ("-h", "--help")):
         say(usage())
         return 0 if argv and argv[0] in ("-h", "--help") else 2
