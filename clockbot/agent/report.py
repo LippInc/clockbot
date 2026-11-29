@@ -402,6 +402,12 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
             elif o["state"] == "gated":
                 gates = [c for c in o.get("checks", []) if c.get("state") != "met"]
                 why = "; ".join(c["detail"] for c in gates) or ("the ops API is locked down" if o.get("lockdown") else "a limit")
+                if o.get("mode") == "watch":
+                    # A1 gates a watch action in the rules and never calls the ops API: the decision carries the command.
+                    cmd = o.get("allow_cmd") if isinstance(o.get("allow_cmd"), str) and ALLOW_CMD.fullmatch(o["allow_cmd"]) else None
+                    why = "it is in watch mode, so Clockbot did nothing" + (f"; to let it run: {cmd}" if cmd else "")
+                    if cmd and not any(r["op"] == o.get("op") for r in refused):
+                        refused.append({"op": o.get("op"), "cmd": cmd, "words": words})
                 if words not in seen_rule_out:
                     seen_rule_out.add(words)
                     held_back.append(f"{words}: not run; the evidence supports it, but {why}")
