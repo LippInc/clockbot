@@ -577,10 +577,13 @@ async def test_logs_only_for_docker_or_systemd_services(app_p, sandbox, tmp_path
         r = await c.get("/v1/logs/victoriametrics?tail=5", headers=KEY)
         assert r.status_code == 200 and r.json() == {"service": "victoriametrics", "lines": ["line one", "line two"]}
         assert (await c.get("/v1/logs/nonexistent", headers=KEY)).status_code == 404
-    # the sandbox file declares no log source on any service: every one is a 404
+    # the sandbox file declares `logs: docker` on its two colours only (part 7, G13): they answer, every other is a 404
+    with_logs = [sid for sid, svc in sandbox.services.items() if svc.logs in ("docker", "systemd")]
+    assert with_logs == ["shop-blue", "shop-green"]
     async with client_for(make_app(sandbox, sandbox_readings(), by_id(sandbox, FakeDriver({}, logs=["x"])))) as c:
         for sid in sandbox.services:
-            assert (await c.get(f"/v1/logs/{sid}", headers=KEY)).status_code == 404, sid
+            want = 200 if sid in with_logs else 404
+            assert (await c.get(f"/v1/logs/{sid}", headers=KEY)).status_code == want, sid
     # one service of a file that logs elsewhere (`none`)
     text = LEAK_FILE.replace("    stateful: true\n", "    stateful: true\n    logs: none\n")
     f = tmp_path / "clockbot.yaml"

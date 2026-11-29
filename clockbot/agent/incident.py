@@ -141,7 +141,7 @@ class Limits:
 
 def _ts(iso: Any) -> float | None:
     """An alert time as unix seconds: RFC 3339 text, or unix seconds already (a number). Anything else, a
-    non-finite number or a time before 1970 reads None."""
+    non-finite number or a time at or before 1970 (unix 0 or less) reads None."""
     if isinstance(iso, bool):
         return None
     if isinstance(iso, (int, float)):
@@ -257,6 +257,8 @@ def _row_from_log(folder: Path) -> dict:
                     alerts.setdefault(str(a["fingerprint"]), _row_alert(a))
         elif t in ("resolved_alert", "alert_refired") and str(d.get("fingerprint")) in alerts:
             alerts[str(d["fingerprint"])]["status"] = "resolved" if t == "resolved_alert" else "firing"
+        elif t == "alert_passed_on":  # it went to an incident of its own: not this one's any more
+            alerts.pop(str(d.get("fingerprint")), None)
         elif t == "outcome":
             row["outcome"] = d.get("outcome")
         elif t == "reset":
@@ -823,11 +825,11 @@ class Manager:
                     if run.held is None:
                         raise
                     prop, unanswered = run.held, f"the model did not answer it ({exc})"  # the fix goes on as it was
+                if not fixes:  # before every judge until the first fix: the model may have thought a while (a re-ask)
+                    gone = await self._reloaded(inc)
+                    if gone is not None:
+                        return gone
                 if table is None:
-                    if not fixes:  # before the first fix too (a reload while collecting or while the model thought)
-                        gone = await self._reloaded(inc)
-                        if gone is not None:
-                            return gone
                     inc.step = "rules table"
                     table = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys,
                                                acted=bool(fixes))
@@ -1276,7 +1278,8 @@ class Manager:
                     self._log_bundle(inc, fresh, fresh_after_fix=True)
                 except Exception as exc:
                     inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
-            await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}")
+            moved = await self._reloaded(inc)  # a reload while it verified: the hand-over says so too
+            await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}" + (f"; {moved[2]}" if moved else ""))
             return
         pairs = self._holding(inc)
         if not pairs:
@@ -1434,6 +1437,8 @@ class Manager:
                                  window_s=self.limits.repeat_page_s,
                                  need=NEED_ALREADY.format(id=have[0].id, services=", ".join(svcs)))
                 report = self._build(inc, outcome, reason)
+                if isinstance(report, PlainReport):  # the rebuild failed: the plain report still holds the page back
+                    report.page_kind, report.need = None, NEED_ALREADY.format(id=have[0].id, services=", ".join(svcs))
         elif report.model_down_no_fix and report.page_kind and self._model_down_paged_lately(report):
             last_id, last_at = self.model_down_page or ("", 0.0)
             inc.audit.append("page_held_back", kind="fyi", already_paged=last_id, also=[],
@@ -1559,8 +1564,12 @@ class Manager:
         return n
 
     async def recover(self) -> list[str]:
-        """On start, every incident a crash left open is handed to a human with the audit so far."""
-        out = []
+        """On start, every incident a crash left open is handed to a human with the audit so far. Once every one is
+        closed, the hand-overs it made are kept as closed records (no task) where the repeat-page backstop looks, so a
+        new alert on the same service soon after the restart does not page that person a second time. One an outside
+        file opened (intake) is never kept: nothing read from outside may hold back a real alert's page."""
+        out: list[str] = []
+        kept: list[Incident] = []
         if not self.runs_dir.exists():
             return out
         for folder in sorted(self.runs_dir.glob("inc-*")):
@@ -1597,6 +1606,11 @@ class Manager:
             except Exception:  # one broken folder must not leave the other open incidents unannounced
                 continue
             out.append(inc.id)
+            opened = next((e for e in events if e["type"] == "incident_opened"), None)
+            if inc.phase == CLOSED and ((opened or {}).get("data") or {}).get("source") != "intake":
+                kept.append(inc)
+        for inc in kept:  # after the loop: the recovery pages themselves are judged as before
+            self.incidents.setdefault(inc.id, inc)
         return out
 
 

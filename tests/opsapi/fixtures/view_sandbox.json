@@ -1,8 +1,8 @@
 {
- "sha256": "13084dc7604c9178467777ca5a5be9044e10e50e289ee6948ae0da7134c6e62b",
+ "sha256": "835adee2c2685771979e83b2736d0dceed355ecf323fc66d04fcf62c8b6a823f",
  "app": {
   "name": "shop",
-  "description": "The demo shop: two colours behind a blue/green router, a payments provider we do not run, flags on the router.",
+  "description": "A small web shop. The shop runs in two colors, shop-blue and shop-green, behind a router that sends traffic to one of them (the active color); it depends on a payments service it does not run, and it writes logs to a shared log volume.",
   "hold_s": 20
  },
  "services": {
@@ -18,12 +18,21 @@
     "shop-green"
    ],
    "external": false,
-   "aka": []
+   "aka": [
+    "web shop",
+    "online shop",
+    "storefront",
+    "checkout",
+    "shopping cart",
+    "cart",
+    "website",
+    "our store"
+   ]
   },
   "shop-blue": {
    "kind": "docker",
    "health": true,
-   "logs": null,
+   "logs": "docker",
    "depends_on": [],
    "members": [],
    "external": false,
@@ -32,7 +41,7 @@
   "shop-green": {
    "kind": "docker",
    "health": true,
-   "logs": null,
+   "logs": "docker",
    "depends_on": [],
    "members": [],
    "external": false,
@@ -71,7 +80,7 @@
    "budget": "2/h",
    "degrades": false,
    "cause": null,
-   "description": "",
+   "description": "Switch traffic back to the previous version; the router flips to the still-warm previous color. For a bad deploy: a deploy shortly before the alert and 5xx errors on the new version.",
    "offered": true
   },
   "restart_service": {
@@ -97,7 +106,7 @@
    "budget": "2/h",
    "degrades": false,
    "cause": null,
-   "description": "",
+   "description": "Restart one shop container (the shop keeps no state). For memory high or growing in that container.",
    "offered": true
   },
   "compress_logs": {
@@ -116,7 +125,7 @@
    "budget": "3/h",
    "degrades": false,
    "cause": null,
-   "description": "",
+   "description": "Compress the rotated log files in that shop's own log folder; content is kept. For a log volume over 85 % full.",
    "offered": true
   },
   "flag_log_level_info": {
@@ -144,8 +153,8 @@
    },
    "budget": "8/h",
    "degrades": false,
-   "cause": null,
-   "description": "",
+   "cause": "disk_fill",
+   "description": "Set the log level back to its default, so the volume stops filling. Stop the cause before cleaning up after it: this comes before compressing logs.",
    "offered": true
   },
   "flag_degraded_on": {
@@ -178,9 +187,9 @@
     "value": 1
    },
    "budget": "8/h",
-   "degrades": false,
+   "degrades": true,
    "cause": null,
-   "description": "",
+   "description": "The shop queues orders and charges them when payments is back; for payments failing or too slow.",
    "offered": true
   },
   "flag_degraded_off": {
@@ -221,7 +230,7 @@
    "budget": "8/h",
    "degrades": false,
    "cause": null,
-   "description": "",
+   "description": "Back to normal once payments is healthy again.",
    "offered": true
   },
   "flag_recommendations_off": {
@@ -260,9 +269,9 @@
     "value": 1
    },
    "budget": "8/h",
-   "degrades": false,
-   "cause": null,
-   "description": "",
+   "degrades": true,
+   "cause": "memory_leak",
+   "description": "Switch off the recommendations feature, where a memory leak can live, when memory is high again after a restart; this comes before restarting again.",
    "offered": true
   },
   "flag_log_level_debug": {
@@ -383,7 +392,24 @@
    "for_s": 0
   }
  ],
- "recovery": {},
+ "recovery": {
+  "ShopLogVolumeFull": [
+   {
+    "reading": "shop.log_volume_ratio",
+    "op": "<",
+    "value": 0.7,
+    "for_s": 0
+   }
+  ],
+  "ShopMemoryHigh": [
+   {
+    "reading": "shop.memory_used_ratio",
+    "op": "<",
+    "value": 0.6,
+    "for_s": 0
+   }
+  ]
+ },
  "readings": {
   "shop.error_ratio_5xx": {
    "kind": "promql",
@@ -459,6 +485,76 @@
    "kind": "promql",
    "trust": "TRUSTED",
    "service": "client",
+   "label": null,
+   "unit": "seconds"
+  },
+  "shop.log_volume_ratio": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": null,
+   "unit": "ratio"
+  },
+  "shop.memory_used_ratio": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": null,
+   "unit": "ratio"
+  },
+  "shop.error_ratio_4xx": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": null,
+   "unit": "count"
+  },
+  "shop.error_ratio_all": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": null,
+   "unit": "count"
+  },
+  "shop.request_rate": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": null,
+   "unit": "count"
+  },
+  "shop.checkout_p95_s": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": null,
+   "unit": "seconds"
+  },
+  "payments.p95_s": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "payments",
+   "label": null,
+   "unit": "seconds"
+  },
+  "payments.error_rate": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "payments",
+   "label": null,
+   "unit": "count"
+  },
+  "shop.memory_rss_bytes": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
+   "label": null,
+   "unit": "bytes"
+  },
+  "shop.memory_growth_bytes_per_s": {
+   "kind": "promql",
+   "trust": "TRUSTED",
+   "service": "shop",
    "label": null,
    "unit": "seconds"
   }

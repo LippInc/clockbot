@@ -205,3 +205,108 @@ async def test_add3_collect_with_a_view_still_says_when_no_action_is_bound():
     b = await collector.collect(ops, alert("NoSuchAlert", service="shop"), AppView(ops.view), 1_800_000_000.0)
     [rb] = [e for e in b.items if e.source == "runbook"]
     assert rb.status == "empty" and rb.text == "no action is bound to NoSuchAlert on shop"
+
+
+# ---- A2 review M1: LIVE, a reload while the model is asked again before the first fix ----------------------------------
+async def test_a2rv_m1_a_reload_during_a_re_ask_before_the_first_fix_is_seen_before_the_next_judge(tmp_path, monkeypatch):
+    """The model's first answer is sent back ("again"); while it thinks again the file is reloaded. The next proposal
+    must not be judged (and so never run) on the old view: the incident hands over naming the reload."""
+    from . import rig
+    from .fakemodel import Script
+
+    clock, ops, m = rig.live(tmp_path, Script())
+    healthy(ops)
+    new = reloaded_view(ops)
+    judged: list[int] = []
+
+    class FakeRun:
+        def __init__(self, *a, **k):
+            self.step, self.held, self.reasked_handover = 0, None, None
+
+        async def propose(self, answer):
+            self.step += 1
+            if self.step == 2:
+                ops.reload(new)        # the file changes while the model is asked again
+            return object()
+
+    async def judge(inc, run, prop, table, fixes, unanswered):
+        judged.append(run.step)
+        if run.step == 1:
+            return ("again", "look again")
+        return ("finish", rep.HANDOVER, "judged on the old view")
+    monkeypatch.setattr(incmod.br, "LiveRun", FakeRun)
+    monkeypatch.setattr(m, "_live_judge", judge)
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert judged == [1]
+    [(outcome, reason)] = outcomes(evs)
+    assert outcome == rep.HANDOVER and "reloaded" in reason and NEW_SHA[:12] in reason
+
+
+# ---- A2 review L1: a held-back hand-over whose report cannot be rendered never pages again -----------------------------
+class StandInReport:
+    """A report that reads the log as the real one does for its page: no page once the backstop held it back."""
+    model_down_no_fix = False
+    model: dict = {}
+
+    def __init__(self, iid, events, broken=False):
+        self.title, self.broken = f"NoSuchAlert on shop ({iid})", broken
+        held = any(e["type"] == "page_held_back" for e in events)
+        self.page_kind, self.need = (None, "already paged") if held else ("your_turn", "your turn")
+
+    def markdown(self):
+        if self.broken:
+            raise RuntimeError("markdown cannot render")
+        return "# r"
+
+    def as_dict(self):
+        return {"title": self.title, "page_kind": self.page_kind}
+
+    def page_lines(self):
+        return [self.title]
+
+
+@pytest.mark.parametrize("broken", [False, True])
+async def test_a2rv_l1_a_held_back_hand_over_pages_once_even_when_its_rebuilt_report_cannot_render(tmp_path, monkeypatch,
+                                                                                                    broken):
+    first: list[str] = []
+
+    def build(iid, events, view=None):
+        held = any(e["type"] == "page_held_back" for e in events)
+        return StandInReport(iid, events, broken=broken and held and iid not in first)
+    monkeypatch.setattr(rep, "build", build)
+    clock, ops, m = setup(tmp_path, repeat_page_s=600, handover_settle_s=0)
+    [a] = m.on_alerts([alert("NoSuchAlert", "fpA")])
+    first.append(a)
+    await finish(m)
+    clock.t += 5
+    [b] = m.on_alerts([alert("NoSuchAlert", "fpB")])
+    await finish(m)
+    assert [p["incident_id"] for p in ops.pages] == [a]       # one page for the fault, not two
+    evs_b = [e["type"] for e in events(m, b)]
+    assert "page_held_back" in evs_b and "page" not in evs_b
+
+
+# ---- A2 review L2: a reload during a verify that fails is named in the hand-over --------------------------------------
+async def test_a2rv_l2_a_reload_during_a_failed_verify_is_named_in_the_hand_over(tmp_path):
+    clock, ops, m = bad_deploy(tmp_path, verify_max_s=20)
+    ops.set(**{"client.success_ratio": 0.5})        # the fix does not help
+    ran_at: list[float] = []
+    ops.on_run["switch_back"] = lambda p: ran_at.append(clock())
+    real = ops.readings
+    new = reloaded_view(ops)
+
+    async def readings(names):
+        if ran_at and clock() >= ran_at[0] + 4 and ops.state_sha != NEW_SHA:
+            ops.reload(new)
+        return await real(names)
+    ops.readings = readings
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert [e["data"]["status"] for e in evs if e["type"] == "verify_result"] != ["RECOVERED"]
+    [(outcome, reason)] = outcomes(evs)
+    assert outcome == rep.HANDOVER and reason.startswith("the fix did not verify")
+    assert "reloaded" in reason and NEW_SHA[:12] in reason
+    assert any(e["type"] == "profile_reloaded" for e in evs)
