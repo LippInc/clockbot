@@ -355,6 +355,16 @@ def _say(text: str = "") -> None:
     print(text)
 
 
+def _current_args(root: Path, name: str) -> str | None:
+    """The ARGS lines of the distro's /etc/default/<name>, read only; None when the file is not there."""
+    try:
+        text = _target(root, f"/etc/default/{name}").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    lines = [line.strip() for line in text.splitlines() if line.strip().startswith("ARGS")]
+    return " ".join(lines) if lines else "(no ARGS line)"
+
+
 def show_plan(plan: Plan, write: bool) -> None:
     mode = "Writing" if write else "This is a dry run: nothing is downloaded, written or started. Add --write to do this"
     _say(f"Clockbot kit, {'distro packages (apt)' if plan.apt else 'host install'}. {mode}.")
@@ -365,6 +375,10 @@ def show_plan(plan: Plan, write: bool) -> None:
         _say(f"     sudo {units.apt_install_command()}")
         for line in plan.versions:
             _say(f"     {line}")
+        for name in ("prometheus", "prometheus-node-exporter"):
+            args = _current_args(plan.root, name)
+            _say(f"     Your current ARGS in /etc/default/{name} (read-only, never changed): "
+                 + (args if args else f"no /etc/default/{name} found"))
         _say("2. Copy these into your own files. This tool never writes the distro's files "
              "(/etc/prometheus/prometheus.yml, /etc/default/prometheus, /etc/default/prometheus-node-exporter):")
     else:
@@ -389,7 +403,8 @@ def show_plan(plan: Plan, write: bool) -> None:
 
 def show_next_steps(plan: Plan) -> None:
     if plan.apt:
-        _say("3. Restart the two services so the new ARGS lines and jobs take effect:")
+        _say("3. Check your config, then restart the two services so the added flags and jobs take effect:")
+        _say("     promtool check config /etc/prometheus/prometheus.yml")
         _say("     sudo systemctl restart prometheus prometheus-node-exporter")
         _say('4. In clockbot.yaml: prometheus: {url: "http://127.0.0.1:9090"}')
         return

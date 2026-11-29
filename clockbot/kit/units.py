@@ -334,7 +334,8 @@ def apt_install_command() -> str:
 
 _APT_JOBS_HEADER = (
     "# Clockbot kit scrape jobs for a distro Prometheus. Clockbot never writes /etc/prometheus/prometheus.yml: add these\n"
-    "# under scrape_configs: yourself. If your file already scrapes 127.0.0.1:9100, the job below is not needed.\n"
+    "# under scrape_configs: yourself, indented to match the entries already there. A distro default file may already scrape\n"
+    "# localhost:9100 (check your scrape_configs); if yours does, the job below is not needed.\n"
     "# scrape_interval is on the job, so your own global setting stays as it is: 15 s gives four samples a minute, so a\n"
     "# 1-minute rate has data (our own choice).\n"
 )
@@ -355,20 +356,27 @@ def _apt_scrape_jobs() -> str:
 
 def apt_files(systemd_collector: bool = False) -> dict[str, str]:
     """What the apt path prints (and, with --write, saves under /etc/clockbot-kit/apt/): the scrape jobs to add,
-    and the two `ARGS` lines for the distro's /etc/default files. The owner copies them; Clockbot writes none of
-    the distro's own files."""
-    prometheus_args = " ".join([f"--web.listen-address={PROMETHEUS_LISTEN}", *RETENTION_FLAGS])
-    node_args = " ".join([f"--web.listen-address={NODE_EXPORTER_LISTEN}"] + (["--collector.systemd"] if systemd_collector else []))
+    and the flags to ADD to the ARGS line of the distro's two /etc/default files. The owner keeps every flag already
+    there; no retention flag is ever suggested, because a shorter retention deletes the owner's older data (the
+    kit needs 2 days, Prometheus keeps 15 by default). Clockbot writes none of the distro's own files."""
+    node_flags = " ".join([f"--web.listen-address={NODE_EXPORTER_LISTEN}"] + (["--collector.systemd"] if systemd_collector else []))
     return {
         "scrape-jobs.yml": _apt_scrape_jobs(),
         "etc-default-prometheus": (
-            "# For /etc/default/prometheus. Clockbot never writes that file: replace its ARGS line with this one, then\n"
-            "# sudo systemctl restart prometheus. Loopback only; two days or 1 GB of history, whichever is hit first.\n"
-            f'ARGS="{prometheus_args}"\n'
+            "# For /etc/default/prometheus. Clockbot never writes that file. ADD this flag inside the quotes of the ARGS line there,\n"
+            "# and keep every flag you already have:\n"
+            f"#   --web.listen-address={PROMETHEUS_LISTEN}\n"
+            "# It makes Prometheus listen on loopback only, so a reader on another host (Grafana, say) can no longer reach it.\n"
+            "# The kit needs at least 2 days of history, and Prometheus keeps 15 days by default. Keep your own retention flags and\n"
+            "# never set a shorter one: a shorter value deletes older data at the next retention run.\n"
+            "# Then: promtool check config /etc/prometheus/prometheus.yml && sudo systemctl restart prometheus\n"
         ),
         "etc-default-prometheus-node-exporter": (
-            "# For /etc/default/prometheus-node-exporter. Clockbot never writes that file: replace its ARGS line with this one, then\n"
-            "# sudo systemctl restart prometheus-node-exporter. Loopback only.\n"
-            f'ARGS="{node_args}"\n'
+            "# For /etc/default/prometheus-node-exporter. Clockbot never writes that file. "
+            f"ADD {'these flags' if systemd_collector else 'this flag'} inside the quotes of the ARGS\n"
+            "# line there, and keep every flag you already have:\n"
+            f"#   {node_flags}\n"
+            "# It makes node_exporter listen on loopback only, so a reader on another host can no longer reach it.\n"
+            "# Then: sudo systemctl restart prometheus-node-exporter\n"
         ),
     }
