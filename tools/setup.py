@@ -85,11 +85,12 @@ def write_private(path: Path, text: str) -> None:
 
 PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")        # what Compose accepts as a project name
 _SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
+_SAFE_WORD_WINDOWS = re.compile(r"[A-Za-z0-9_@%+=:,./\\-]+")     # a backslash is a path separator there, an escape on POSIX
 
 
 def _shell_word(text: str) -> str:
     """`text` as one word of a shell line (a path with a space stays one word); unchanged when nothing needs quoting."""
-    if _SAFE_WORD.fullmatch(text):
+    if (_SAFE_WORD if _POSIX else _SAFE_WORD_WINDOWS).fullmatch(text):
         return text
     return shlex.quote(text) if _POSIX else '"' + text + '"'
 
@@ -228,7 +229,7 @@ def write_install_env(path: Path, project: str | None = None) -> int:
         set_dir_mode(d, bits)
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
-        print(f"Next: echo APP_NETWORK=<your app's network> >> {path}      (docker network ls lists the networks)")
+        print(f"Next: echo APP_NETWORK=<your app's network> >> {_shell_word(str(path))}      (docker network ls lists the networks)")
     if values["ANTHROPIC_API_KEY"].strip("\"' "):          # the key is in the file: say what the file now sets, and how to apply it
         now = lines[at].partition("=")[2].strip() if at is not None else mode
         print(f"CLOCKBOT_MODE is {now} in {path}. A running agent keeps its old mode until you apply the file with:")
