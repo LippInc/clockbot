@@ -570,7 +570,8 @@ async def test_s5_false_alarm_live_takes_no_action_and_sends_no_page(tmp_path):
     r = report_of(tmp_path, iid)
     assert ops.ran() == [] and ops.pages == [] and r["outcome"] == rep.NO_ACTION
     assert r["cause"]["fault_class"] == "false_alarm"
-    assert "switch traffic back to the previous version: ruled out, no deploy in the ledger (platform ledger)" in r["ruled_out"]
+    assert ("roll shop back to its previous release (switch_back): ruled out, no deploy in the ledger (platform ledger)"
+            in r["ruled_out"])
 
 
 async def test_nothing_to_fix_while_customers_hurt_escalates_then_hands_over(tmp_path):
