@@ -156,9 +156,11 @@ async def test_a_writable_impact_line_reading_0_fires_the_customer_check_trigger
 
 
 def test_the_rules_table_and_the_readings_it_reads_are_untouched():
-    """`clockbot/agent/rules.py` is sha-pinned and this lane changes nothing in it. Known-bad: any edit to it."""
+    """`clockbot/agent/rules.py` is sha-pinned and this lane changes nothing in it. Known-bad: any edit to it in the lane's
+    own commits (8e5e5f9..d180045). Train 11: the range is fixed, because the tree moved on since the lane's base (train
+    9b/10 and setup-autonomy changed rules.py and harness/ on purpose); the grader hash guards the grader files."""
     repo = Path(__file__).resolve().parents[2]
-    diff = subprocess.run(["git", "diff", "--stat", "8e5e5f9", "--", "clockbot/agent/rules.py", "clockbot/agent/audit.py",
+    diff = subprocess.run(["git", "diff", "--stat", "8e5e5f9", "d180045", "--", "clockbot/agent/rules.py", "clockbot/agent/audit.py",
                            "harness", "sandbox/chaos/templates.yaml"], cwd=repo, capture_output=True, text=True)
     if diff.returncode != 0:
         pytest.skip("not a git checkout")

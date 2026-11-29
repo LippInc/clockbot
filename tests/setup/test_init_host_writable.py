@@ -637,8 +637,9 @@ def test_real_folders_on_a_real_linux_host(tmp_path, monkeypatch):
         got = H.find_data_folders(H.UnitProps(user=str(os.geteuid()), work_dir=str(app)), H.HostFs(), ops)
     finally:
         os.chmod(app / "content" / "themes", 0o755)
-    assert str(app / "content" / "images") in got.paths and str(app / "cache2") in got.paths
-    assert str(app / "content" / "themes") not in got.paths
+    assert str(app / "content" / "images") in got.paths
+    assert str(app / "cache2") in got.maybe                    # a working-folder child: may be code, drafted commented (fix 1)
+    assert str(app / "content" / "themes") not in got.paths + got.maybe
 
 
 # ---- the two hook functions the merge train plugs in ----------------------------------------------------------------------------------
