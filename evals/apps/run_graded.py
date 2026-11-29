@@ -45,7 +45,10 @@ Per run (the protocol is fixed)
    Ops and pages are those between t0 and this moment.
 5. Revert, always (a `finally`; an interrupt still reverts). Then healthy_check must pass within 600 s, else
    REVERT_FAILED: the series stops (never run on a broken app), the summary says so on its first line, exit 3.
-6. Cool-down: the next inject waits until `--cooldown` s (default 960) after the last revert. 960 = a restored
+6. Cool-down: an inject waits until `--cooldown` s (default 960) after the latest of the last revert and the last
+   alert line in the ops API's job log (clockbot/alerts/intake.py:68), so an earlier invocation's fault counts too;
+   alerts that never stay quiet that long within 2 x --cooldown make the run `VOID: not healthy before inject`
+   (nothing injected). It is never shorter than --cooldown after a revert. 960 = a restored
    ServiceDown holds its gate about 60 s, then counts as recently resolved for 900 s (clockbot/opsapi/config.py:51,
    used at clockbot/opsapi/registry.py:196). It is not cut short: the only place that shows the alert book's holds
    is GET /v1/alerts (clockbot/opsapi/app.py:770), which needs the agent key, and no keyless route or file shows
@@ -112,6 +115,7 @@ REVERT_HEAL_S = 600.0
 COMPOSE_UP_S = 300.0
 AGENT_UP_S = 180.0
 AGENT_POLL_S = 2.0
+QUIET_MAX = 2.0  # the cool-down gives up (the run is VOID, nothing injected) after this many --cooldown
 EXIT_OK, EXIT_INPUT, EXIT_REVERT, EXIT_INSTALL, EXIT_INSTRUMENT = 0, 2, 3, 4, 5
 OPEN_OUTCOMES = ("HOLDING", "WAITING")  # a close that leaves the incident open (incident.py:1191, :1289)
 RAN = ("done", "failed", "cancelled", "killed", "unknown", "running")  # op_result statuses of a job that started
@@ -473,15 +477,40 @@ class Runner:
     def open_incidents(self) -> list[str]:
         return [i["id"] for i in map(read_incident, incident_folders(self.where["runs"])) if not i["closed"]]
 
-    def cooldown(self) -> None:
-        if self.last_revert is None or self.args.cooldown <= 0:
-            return
-        wait = self.last_revert + self.args.cooldown - self.clock()
-        if wait > 0:
-            self.log(f"cool-down: {wait:.0f} s (until {self.args.cooldown:.0f} s after the last revert)")
-        while wait > 0:
+    def last_alert_line(self) -> tuple[float | None, str]:
+        """The time and words of the newest alert line in the ops API's job log (clockbot/alerts/intake.py:68 writes
+        one at every status change of every source, the built-in rules included; app.py:1246 for a webhook)."""
+        entries, _ = read_opslog(self.where["opsdata"])
+        lines = [e for e in entries or [] if str(e.get("kind", "")).startswith("alert")]
+        if not lines:
+            return None, ""
+        e = lines[-1]
+        return float(e["ts"]), f"{e.get('kind')} {e.get('alertname') or e.get('key') or ''} {e.get('status') or ''}"
+
+    def cooldown(self) -> str | None:
+        """Wait until --cooldown s after the latest of the last revert and the last alert line in the job log (an
+        earlier series' fault counts too). Never shorter than --cooldown after a revert. None when quiet; the reason
+        when alerts kept changing for QUIET_MAX times --cooldown."""
+        cd = self.args.cooldown
+        if cd <= 0:
+            return None
+        start, said = self.clock(), False
+        while True:
+            alert_ts, words = self.last_alert_line()
+            marks = [m for m in (self.last_revert, alert_ts) if m is not None]
+            if not marks:
+                return None
+            wait = max(marks) + cd - self.clock()
+            if wait <= 0:
+                return None
+            if self.clock() - start + wait > QUIET_MAX * cd:
+                return (f"alerts kept changing: no {cd:.0f} s without an alert line in the ops API's job log for "
+                        f"{QUIET_MAX * cd:.0f} s (the last: {words.strip()} at {_utc(alert_ts or 0)})")
+            if not said:
+                why = "the last revert" if max(marks) == self.last_revert else f"the last alert line ({words.strip()})"
+                self.log(f"cool-down: {wait:.0f} s (until {cd:.0f} s after {why})")
+                said = True
             self.sleep(min(wait, 60.0))
-            wait = self.last_revert + self.args.cooldown - self.clock()
 
     def run_one(self, fid: str, row: dict, expected: dict) -> dict:
         a, steps = self.args, []
@@ -490,9 +519,9 @@ class Runner:
                                                                    if k not in verdict.ROW_KEYS},
                                "verdict": None, "recovery_s": None, "take_s": None, "notes": [], "incidents": [],
                                "ops": [], "pages": [], "revert_failed": False}
-        self.cooldown()
+        noisy = self.cooldown()
         self.log(f"{fid}: pre-check")
-        problems = []
+        problems = [noisy] if noisy else []
         open_ = self.open_incidents()
         if open_:
             problems.append(f"Clockbot has open incident(s) {', '.join(open_[:5])}")
@@ -663,7 +692,9 @@ def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, 
             continue
         r, e = rows[fid], outcomes[fid]
         say(f"{fid}: expected {e['expected_outcome']}, page {e.get('page') or 'none'}")
-        say(f"{fid}: cool-down: until {a.cooldown:.0f} s after the last revert")
+        say(f"{fid}: cool-down: until {a.cooldown:.0f} s after the latest of the last revert and the last alert line "
+            f"in the ops API's job log (<its /data>/opslog/*.jsonl); VOID if not quiet within "
+            f"{QUIET_MAX * a.cooldown:.0f} s")
         say(f"{fid}: pre-check ({TIMEOUT['check']:.0f} s each): healthy_check: {r['healthy_check']}")
         say(f"{fid}: pre-check: broken_check: {r['broken_check']}")
         say(f"{fid}: pre-check: the agent is healthy; no open incident under the runs folder")
