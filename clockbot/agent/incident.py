@@ -972,7 +972,11 @@ class Manager:
                                  candidate=c.as_dict(), outcomes=outcomes, impact=None, source="live")
                 return ("finish", rep.HANDOVER, "the ops API is locked down: a human must unlock it")
             failing = [x for x in o.checks if x.get("state") != rules.MET]
-            facts = "; ".join(f"{x.get('name')} {x.get('state')}: {x.get('detail')}" for x in failing) or o.error
+            facts = ("; ".join(f"{x.get('name')} {x.get('state')}: {x.get('detail')}" if x.get("detail")
+                               else f"{x.get('name')} {x.get('state')}" for x in failing)
+                     or o.error
+                     or "; ".join(f"{x.get('name')}: {x.get('state')}" for x in o.checks)
+                     or "no check result from the ops API")
             if table_key and table_key != c.key:
                 signals.append("the proposed fix differs from the rules table's concrete answer")
             if not o.would_run and o.state != rules.GATED:

@@ -140,3 +140,48 @@ async def test_item1_gated_proposal_that_differs_from_table_still_escalates_once
     out = _of_type(evs, "outcome")[-1]
     assert out["outcome"] == rep.HANDOVER
     assert "evidence checks are met" in out["reason"] and "watch mode" in out["reason"]
+
+
+# ---- Item 2: No empty parentheses --------------------------------------------------------------------------
+async def test_item2_not_met_with_empty_failing_list_has_no_empty_parens(tmp_path):
+    script = Script(brain=[_propose_action("restart_web_worker"), _propose_action("restart_web_worker")])
+    _, ops, m = _live(tmp_path, _web_view(mode="auto"), script)
+
+    async def all_met_but_refused(op, params):
+        from clockbot.agent.opsclient import OpResult
+        return OpResult(200, {
+            "op": op, "params": params, "would_run": False, "lockdown": False, "mode": "auto",
+            "checks": [chk("runbook_allows", "met", "listed", "setup file")],
+        })
+    ops.check = all_met_but_refused
+    [iid] = m.on_alerts([alert("ServiceDown", "web-worker")])
+    await _finish(m)
+    evs = _events(tmp_path, iid)
+    escs = _of_type(evs, "escalation")
+    assert len(escs) == 1
+    assert any("failed precondition" in s and "()" not in s and "runbook_allows: met" in s for s in escs[0]["signals"])
+    out = _of_type(evs, "outcome")[-1]
+    assert out["outcome"] == rep.HANDOVER
+    assert "did not pass its preconditions" in out["reason"]
+    assert "()" not in out["reason"] and "runbook_allows: met" in out["reason"]
+
+
+async def test_item2_not_met_with_no_checks_at_all_says_no_check_result(tmp_path):
+    script = Script(brain=[_propose_action("restart_web_worker"), _propose_action("restart_web_worker")])
+    _, ops, m = _live(tmp_path, _web_view(mode="auto"), script)
+
+    async def empty_checks(op, params):
+        from clockbot.agent.opsclient import OpResult
+        return OpResult(200, {"op": op, "params": params, "would_run": False, "lockdown": False, "mode": "auto", "checks": []})
+    ops.check = empty_checks
+    [iid] = m.on_alerts([alert("ServiceDown", "web-worker")])
+    await _finish(m)
+    evs = _events(tmp_path, iid)
+    escs = _of_type(evs, "escalation")
+    assert len(escs) == 1
+    assert any("failed precondition" in s and "()" not in s and "no check result from the ops API" in s for s in escs[0]["signals"])
+    out = _of_type(evs, "outcome")[-1]
+    assert out["outcome"] == rep.HANDOVER
+    assert "did not pass its preconditions" in out["reason"]
+    assert "()" not in out["reason"] and "no check result from the ops API" in out["reason"]
+
