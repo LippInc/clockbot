@@ -85,6 +85,9 @@ APPROVAL_POLL_S, APPROVAL_MAX_S = 5.0, 900.0  # the ops API denies at its own de
 # the wall cap, and the ops API's lockdown latch is read on every poll.
 SETTLE_STEP = "settle before hand-over"
 SETTLE_FIRST = "settle first"     # tags a no-fix hand-over verdict that may wait for sibling alerts
+# Also tags one that rests on customer impact alone (the model found nothing to fix, impact read broken): after the
+# wait with nothing joined, the rules table reads impact once more, and "nothing to fix" closes it with no page.
+SETTLE_IMPACT = "settle first, impact"
 HANDOVER_SETTLE_MARGIN_S = 10.0   # wall time kept back for the decision after the window (and a kill's grace)
 HANDOVER_SETTLE_POLL_S = 1.0
 # The repeat-page backstop holds back only a sibling of the same fault: an alert with a name the earlier hand-over
@@ -777,6 +780,11 @@ class Manager:
                     if s is not None and s[0] == "joined":
                         await self._read_state(inc)
                         continue  # decide again with every alert of the incident
+                    if s is not None and s[0] == "quiet":
+                        again = await self._decide_after_wait(inc)  # the wait passed: the state may have moved
+                        if again[0] == "finish":
+                            return again
+                        return ("finish", rep.HANDOVER, self._after_wait_reason(again[1]))
                     if s is not None:
                         return s
                 return ("finish", rep.HANDOVER, d.reason)
@@ -811,7 +819,8 @@ class Manager:
         incident instead of opening another one with its own page. `seen` = how many of the incident's alerts the
         decision looked at; one that joined after that counts at once. Returns ("joined", [the new alerts]) as soon
         as one joins, ("finish", KILLED, reason) when the ops API is locked down and no kill reached this task
-        within the grace, or None when the window passed with no new alert. A kill cancels this task in its sleep.
+        within the grace, ("quiet",) when the window passed with no new alert, or None when there was no window (cut
+        to nothing by the wall cap, or the latch was read and no kill was pending). A kill cancels this task in its sleep.
         The window is cut to the wall cap minus HANDOVER_SETTLE_MARGIN_S."""
         left = inc.opened_at + self.limits.wall_cap_s - self.clock() - HANDOVER_SETTLE_MARGIN_S
         wait = min(self.limits.handover_settle_s, left)
@@ -850,7 +859,31 @@ class Manager:
                 return ("finish", rep.KILLED, f"the ops API was locked down (kill switch or lockdown) during step "
                                               f"{inc.step}")
             return None
-        return ("joined", list(joined)) if joined else None
+        return ("joined", list(joined)) if joined else ("quiet",)
+
+    async def _decide_after_wait(self, inc: Incident) -> tuple:
+        """The sibling-alert wait ended with nothing joined: read the state again and decide once more (once, no
+        loop). Returns ("finish", NO_ACTION, reason) when the table now closes it as nothing to fix (an alert that
+        resolved and impact back inside its limits during the wait), ("finish", ...) on a reload, else
+        ("handover", the new Decision). It never runs a fix: a fix met now stays a hand-over, so this can only turn a
+        hand-over into a close with no page."""
+        gone = await self._reloaded(inc)
+        if gone is not None:
+            return gone
+        inc.step = "decide again"
+        await self._read_state(inc)
+        d = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys, acted=False)
+        inc.audit.append("decision", **d.as_dict(), source="after_wait")
+        if d.kind == rules.NO_ACTION:
+            return ("finish", rep.NO_ACTION, d.reason)
+        return ("handover", d)
+
+    @staticmethod
+    def _after_wait_reason(d: rules.Decision) -> str:
+        if d.kind == rules.ACT:  # never run here: the wait is over and nothing runs after it
+            return (f"a fix became possible during the wait for sibling alerts ({d.reason}); Clockbot runs no fix "
+                    f"after that wait, so a person decides")
+        return d.reason
 
     @staticmethod
     def _locked_since_open(inc: Incident, lock: dict) -> bool:
@@ -993,14 +1026,22 @@ class Manager:
                 if got[0] == "verify":
                     break
                 if got[0] != "ran":
-                    if got[0] == "finish" and got[-1] == SETTLE_FIRST and not fixes:
+                    if got[0] == "finish" and got[-1] in (SETTLE_FIRST, SETTLE_IMPACT) and not fixes:
                         s = await self._settle_before_handover(inc, seen)
                         if s is not None and s[0] == "joined":
                             await self._read_state(inc)
                             answer, table = self._joined_note(inc, run, s[1]), None
                             seen += len(s[1])
                             continue  # the model and the rules table look again with every alert
-                        if s is not None:
+                        if s is not None and s[0] == "quiet" and got[-1] == SETTLE_IMPACT:
+                            # The wait passed with nothing joined, and the hand-over rests on customer impact alone:
+                            # the rules table reads the state once more (no model call). Only a "nothing to fix" close
+                            # changes the outcome; the model's hand-over otherwise goes out in its own words. A model
+                            # hand-over for any other reason (what the table cannot see) goes out untouched.
+                            again = await self._decide_after_wait(inc)
+                            if again[0] == "finish":
+                                return again
+                        elif s is not None and s[0] != "quiet":
                             return s
                     return got[:3] if got[0] == "finish" else got
                 fixes.append(got[1])
@@ -1259,7 +1300,7 @@ class Manager:
                                  f"customer impact is {impact.state}", candidate=None, outcomes=self._outcomes(table),
                                  impact=impact.as_dict(), source="live")
                 return ("finish", rep.HANDOVER, f"the model found nothing to fix, but customer impact is "
-                                                f"{impact.state}: a human must look", SETTLE_FIRST)
+                                                f"{impact.state}: a human must look", SETTLE_IMPACT)
             inc.audit.append("decision", kind=rules.NO_ACTION, reason=f"the model: {prop.reason}"[:400], candidate=None,
                              outcomes=self._outcomes(table), impact=impact.as_dict(), source="live")
             return ("finish", rep.NO_ACTION, f"no fix's condition holds and every impact line holds ({prop.reason})"[:400])
