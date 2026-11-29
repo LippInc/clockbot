@@ -113,3 +113,57 @@ def test_a_login_wall_on_an_internal_service_is_never_taken(tmp_path):
     code, text, said = run_a(tmp_path, app_with_internal_api(), fetch, Reach({"172.20.0.5"}))
     assert code == 0 and 'health: "http://api' not in text
     assert "needs a login" in "\n".join(said + [text])
+
+
+# ---- B: monitoring tools are not "customers are fine" lines ------------------------------------------
+NOTE_B = "a monitoring tool: customers do not use it; delete the # if they do"
+
+
+def _viability(path):
+    from tests.setup.test_init_host_discover import viability
+    return viability(path)
+
+
+def _impact_lines(text: str) -> list:
+    return [ln for ln in text.splitlines() if re.match(r'#?\s*- \{reading: "[A-Za-z0-9_-]+\.up"', ln)]
+
+
+def test_web_plus_grafana_web_is_on_and_grafana_is_commented_with_the_note(tmp_path):
+    web = mk("web", "web", published={8000: 8080})
+    gr = mk("grafana", "grafana", image="grafana/grafana:11.3.0", published={3000: 3001})
+    fetch = Fetch({"http://127.0.0.1:8080/health": 200, "http://127.0.0.1:3001/health": 200})
+    code, text, said = run_a(tmp_path, [web, gr], fetch)
+    assert code == 0
+    lines = _impact_lines(text)
+    assert [ln for ln in lines if '"web.up"' in ln and not ln.startswith("#")]
+    g = [ln for ln in lines if '"grafana.up"' in ln]
+    assert len(g) == 1 and g[0].startswith("#  - {reading: ") and g[0].endswith(NOTE_B)
+    prof = _viability(tmp_path / "clockbot.yaml")
+    assert [c.reading for c in prof.impact] == ["web.up"]
+
+
+def test_an_app_that_is_only_monitoring_tools_keeps_every_line_on(tmp_path):
+    pr = mk("prometheus", "prometheus", image="prom/prometheus:v2.55.0", published={9090: 9091})
+    gr = mk("grafana", "grafana", image="grafana/grafana:11.3.0", published={3000: 3001})
+    fetch = Fetch({"http://127.0.0.1:9091/health": 200, "http://127.0.0.1:3001/health": 200})
+    code, text, said = run_a(tmp_path, [pr, gr], fetch)
+    assert code == 0
+    lines = _impact_lines(text)
+    assert len(lines) == 2 and not [ln for ln in lines if ln.startswith("#")] and NOTE_B not in text
+    prof = _viability(tmp_path / "clockbot.yaml")
+    assert sorted(c.reading for c in prof.impact) == ["grafana.up", "prometheus.up"]
+
+
+def test_the_host_draft_comments_a_monitoring_unit_the_same_way(tmp_path):
+    from tests.setup import test_init_host_discover as HD
+    extra = [{"name": "grafana-server.service", "fragment": "/etc/systemd/system/grafana-server.service", "owner": None,
+              "pid": 5100, "exec": "/opt/grafana/bin/grafana-server", "restart": "always", "memory": "infinity",
+              "listen": ["127.0.0.1:3300"]}]
+    host = HD.FakeHost(extra=extra)
+    answers = dict(host.answers)
+    answers["http://127.0.0.1:3300/health"] = 200
+    text, said, d, host, fetch = HD.draft(tmp_path, host=host, answers=answers)
+    g = [ln for ln in _impact_lines(text) if "grafana" in ln]
+    assert len(g) == 1 and g[0].startswith("#  - {reading: ") and g[0].endswith(NOTE_B)
+    prof = _viability(tmp_path / "clockbot.yaml")
+    assert "notes-web.up" in [c.reading for c in prof.impact] and not [c for c in prof.impact if "grafana" in c.reading]

@@ -1312,6 +1312,26 @@ def off(real_line: str) -> str:
     return "#" + real_line
 
 
+MONITORING_KINDS = ("prometheus", "alertmanager", "grafana", "uptime_kuma")
+MONITORING_NOTE = "a monitoring tool: customers do not use it; delete the # if they do"
+
+
+def up_impact_lines(withhealth: list) -> list:
+    """The `<service>.up == 1` impact lines for every service with a health URL. A monitoring tool (Prometheus,
+    Alertmanager, Grafana, Uptime Kuma) is not part of "customers are fine": its line is written commented with a note,
+    so a down Grafana does not turn every no-fix incident into a hand-over. When EVERY service with a health URL is a
+    monitoring tool, the app is a monitoring stack and the lines stay on."""
+    stack = bool(withhealth) and all(s.kind in MONITORING_KINDS for s in withhealth)
+    out: list = []
+    for s in withhealth:
+        line = f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}"
+        if s.kind in MONITORING_KINDS and not stack:
+            out.append(off(line + f"   # {MONITORING_NOTE}"))
+        else:
+            out.append(line)
+    return out
+
+
 def front_probe_line(url: str) -> str:
     return (f"front_door: {{probe: {q(url)}, follow: true, samples: 2, fail_min: 2, "
             f"label: {q(FRONT_LABEL)}}}")
@@ -1925,8 +1945,8 @@ def render(found: Found, install: str = "docker") -> str:
     extra_imp = extra_impact_lines(found, install=install, for_s=for_s, has_impact=has_impact)
     if has_impact:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
-        for s in withhealth:
-            add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
+        for line in up_impact_lines(withhealth):
+            add(line)
         if found.front is not None:
             add("  - " + front_impact(for_s))
         for line in disk_on:

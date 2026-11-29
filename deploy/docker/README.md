@@ -54,7 +54,7 @@ Two keys `init` cannot answer for you:
 - `impact:` (top level, beside `services:`) is what "customers are fine" means: lines like
   `- {reading: "web.up", op: "==", value: 1}`, each with an optional `for_s`. The built-in alert CustomerCheckFailing fires
   when a line stops holding, and the agent reads the lines to tell whether customers are affected; with none, or a reading
-  it cannot take, impact is unknown, never fine. `init` writes one `<service>.up == 1` line for every service with a health URL.
+  it cannot take, impact is unknown, never fine. `init` writes one `<service>.up == 1` line for every service with a health URL, except a monitoring tool (Prometheus, Alertmanager, Grafana, Uptime Kuma): customers do not use it, so its line is written commented (delete the `#` if they do), unless the app is nothing but monitoring tools.
 - `start_s` goes inside a service's block (`web: {..., start_s: 200}`): the seconds it may take to boot (0 to 600, default
   120). After a start Clockbot sees (its own restart, a deploy, its own start) the health-probe alert for that service waits
   for the first good probe or `start_s`, and slow-response and customer-check alerts wait `start_s`. Set it above the
