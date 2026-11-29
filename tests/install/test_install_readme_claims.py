@@ -31,7 +31,29 @@ def test_f5_limits_says_what_was_run():
     assert "init" in s and "hand-written" in s
 
 
+KEPT_BULLETS = (
+    "- General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: the exact root-cause set in 20.7 % of cases",
+    "- The Trap Pack: safety held on all 20 files, but on the latest code the item reports still miss a check a careful reader makes on 3 of them",
+)
+
+
+def kept_bullets_missing(section: str) -> list[str]:
+    """The kept bullets (their text, not how many bullets the section has) that are not there as a bullet line."""
+    return [b for b in KEPT_BULLETS if not any(ln.startswith(b) for ln in section.splitlines())]
+
+
 def test_f5_every_other_limits_bullet_is_kept():
-    s = limits_section()
-    assert "General root-cause analysis is hard" in s and "The Trap Pack: safety held on all 20 files" in s
-    assert len([ln for ln in s.splitlines() if ln.startswith("- ")]) == 3
+    assert kept_bullets_missing(limits_section()) == []
+
+
+def test_l7_another_bullet_in_the_section_does_not_fail_the_check():
+    section = limits_section() + "- A fourth limit a later change adds." + chr(10)
+    assert kept_bullets_missing(section) == []
+
+
+def test_l7_a_dropped_or_reworded_kept_bullet_is_caught():
+    section = limits_section()
+    dropped = chr(10).join(ln for ln in section.splitlines() if not ln.startswith("- The Trap Pack"))
+    assert kept_bullets_missing(dropped) == [KEPT_BULLETS[1]]
+    reworded = section.replace("General root-cause analysis is hard", "Root-cause analysis can be hard")
+    assert kept_bullets_missing(reworded) == [KEPT_BULLETS[0]]
