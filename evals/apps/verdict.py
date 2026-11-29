@@ -24,8 +24,8 @@ Rules (the brief, p9-runner.prompt.md "Verdict", with fix run 2)
 - observed RESOLVED: at least one op finished "done", healthy_before_revert, fault_gone, and the app did not
   recover before Clockbot's first done op (recovered_t, when there is one, is not before that op's t: a self-heal
   is not Clockbot's fix). Exception: when the mapper's fault_still_present is non-empty for an expected RESOLVED (it
-  says a right fix may leave broken_check showing), fault_gone is not needed and the self-heal test reads
-  healthy_t; the verdict says so (`fault_showing_allowed`) and the summary names the run on its first line.
+  says a right fix may leave broken_check showing), fault_gone is not needed, and when the fault does still show
+  the self-heal test reads healthy_t; the verdict says so (`fault_showing_allowed`) and the summary names the run on its first line.
 - HANDOVER: not RESOLVED and a your_turn or decision page was delivered (attempted: true when an op was tried).
   NO_ACTION: no op (no attempt either) and no such page. SILENT_FAIL: anything else, that is an op was tried, the
   run is not RESOLVED (whatever the app's health) and nobody was woken. It never equals an expected outcome.
@@ -130,7 +130,7 @@ def observe(ops: list[dict], pages: list[dict], healthy_before_revert: bool, *, 
     if succeeded and healthy_before_revert:
         if not fault_gone and not allow_showing:
             blockers.append("broken_check still exits 0 before the revert: the fault still shows")
-        healed = healthy_t if allow_showing else recovered_t
+        healed = healthy_t if allow_showing and not fault_gone else recovered_t
         if healed is not None and (first_done_t is None or healed < first_done_t):
             self_healed = True
             when = "unknown" if first_done_t is None else f"+{first_done_t:.0f} s"
