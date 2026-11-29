@@ -94,6 +94,20 @@ async def test_it_never_asks_for_approval(tmp_path):
     assert len(ops.pages) == 1 and ops.pages[0]["kind"] == "fyi", "a test never pages your_turn or a decision"
 
 
+async def test_the_ask_wording_says_what_a_real_alert_would_ask(tmp_path):
+    """LOW-5 red: an ask action's test report said `would run X`, but a real alert would first ask the owner."""
+    _, ops, m = manager(tmp_path, healthy=False)
+    ops.check_rules["restart_grafana"] = [chk("grafana.up", "met")]
+    ops.view["actions"]["restart_grafana"]["mode"] = "ask"
+    m.view = AppView(ops.view)
+    [iid] = m.on_alerts([marked()])
+    await done(m)
+    events = read_events(m.incidents[iid].audit.path)
+    out = [e for e in events if e["type"] == "outcome"][-1]["data"]["reason"]
+    assert "would ask you to approve restart_grafana" in out, out
+    assert "would run" not in out, out
+
+
 async def test_a_test_incidents_page_says_it_is_a_test_page(tmp_path):
     """LOW-4 red: pages went out with no source, so a test page drew on the real incidents' page budget."""
     _, ops, m = manager(tmp_path)

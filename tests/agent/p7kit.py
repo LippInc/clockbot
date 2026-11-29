@@ -261,8 +261,11 @@ class ViewOps:
             checks = [chk("runbook_allows", "met", "listed", "setup file")] + list(rule() if callable(rule) else rule)
         mode = self.view["actions"][op]["mode"]
         met = bool(checks) and all(c["state"] == "met" for c in checks) and not self.lockdown and mode != "watch"
-        return OpResult(200, {"op": op, "params": params, "would_run": met, "lockdown": self.lockdown,
-                              "checks": checks, "plan": {}, "mode": mode})
+        body = {"op": op, "params": params, "would_run": met, "lockdown": self.lockdown,
+                "checks": checks, "plan": {}, "mode": mode}
+        if mode == "ask":
+            body["needs_approval"] = True   # the real ops API sets this for an ask action (app.py)
+        return OpResult(200, body)
 
     async def run_op(self, op, params, incident_id, idempotency_key, reason, approval_id=None, wait_s=45.0):
         key = self.key(op, params)

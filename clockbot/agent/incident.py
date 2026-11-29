@@ -556,7 +556,9 @@ class Manager:
         d = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys)
         inc.audit.append("decision", **d.as_dict())
         if d.kind == rules.ACT and d.candidate is not None:
-            return ("finish", rep.NO_ACTION, f"{TEST_WORDS}: on a real alert Clockbot would run {d.candidate.key} "
+            would = (f"would ask you to approve {d.candidate.key}" if d.outcomes and d.outcomes[-1].needs_approval
+                     else f"would run {d.candidate.key}")
+            return ("finish", rep.NO_ACTION, f"{TEST_WORDS}: on a real alert Clockbot {would} "
                                              f"({d.reason}); a test alert never runs a fix, so nothing was run")
         if d.kind == rules.NO_ACTION:
             return ("finish", rep.NO_ACTION, f"{TEST_WORDS}: {d.reason}; nothing was run")
