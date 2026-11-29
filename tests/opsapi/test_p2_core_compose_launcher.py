@@ -18,12 +18,13 @@ from tests.opsapi.test_p2_core_kit import AGENT, REPO, Clock, Drv, Src47, named
 # (command, CLOCKBOT_PROFILE and CLOCKBOT_PROFILE_SHADOW in environment, the setup-file mount).
 # Moved since: the verdict card (the verdict-card service, and CARD_PUBLIC_URL in the dashboard's environment), whose
 # project, host port and dashboard origin are settings (STACK_PROJECT, CARD_PORT, CARD_CORS_ORIGINS).
+# The grader's STACK_PROJECT is the same setting (today's value its default, so `make eval` and the card read one project).
 BASE = {'shop-blue': '30954d0ddf74c939', 'shop-green': '65473e85cd24ca3b', 'platform': '41b3da3e3757b26e',
         'payments': 'c1e29f46a3c798d6', 'toxiproxy': '9c7f0d89e784e3e5', 'traffic': 'edbaccee989a6d9a',
         'prometheus': 'b6364ba0fc02b97d', 'alertmanager': '52c25e7ad1c0da29', 'chaos': '135d32cde2fb13d8',
         'sockproxy-chaos': 'f5fba8199f56999f', 'sockproxy-ops': 'd8fefd5cd5d48855', 'agent': '3ec260ac7c89207a',
         'dashboard': '0599f0705211851d', 'oncall': 'cbc2d5d1a248b5f8', 'egress': 'cf768e07d1bb9711',
-        'grader': '27df7a4628a5a666', 'trappack': '12228393d7f1020a',
+        'grader': '78c0f5a1410bc82e', 'trappack': '12228393d7f1020a',
         'verdict-card': 'bf1d8c646d1089b3'}
 BASE_TOP = '6279d9671b1642bb'
 BASE_OPSAPI_REST = 'cef534ecdfd33b20'

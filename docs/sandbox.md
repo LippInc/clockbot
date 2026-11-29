@@ -127,7 +127,7 @@ The grader's own check of every break, for the dashboard's "Independent check" p
 - Routes, all GET: `/health`, `/card` (the newest cards and whether the next press will be checked), `/verdict/<run_id>` (the full verdict record).
 - It watches chaos's `/status`, reads the break's record from `GET /truth/<run_id>`, and grades with the same code and truth file as `make eval` (`harness/run.py`, `harness/verdict.py`). The pass or fail word is exactly `make eval`'s success or failure; cost never moves it. The cost and spend-cap parts are Clockbot's own report, labelled so.
 - It writes its records to `eval-results/cards/` and never to the folder the scoreboard reads. For a run `make eval` also graded, it shows that record.
-- Settings (today's values are the defaults): `STACK_PROJECT` (the compose project whose containers it reads, `clockbot`), `CARD_PORT` (host port, `8091`), `CARD_CORS_ORIGINS` (dashboard origins whose page may read it, `http://localhost:8080,http://127.0.0.1:8080`). The agent's `CLOCKBOT_MODE`, `CLOCKBOT_INCIDENT_USD` and `CLOCKBOT_DAY_USD` are passed unchanged.
+- Settings (today's values are the defaults): `STACK_PROJECT` (the compose project whose containers it reads, `clockbot`; the `grader` service takes the same setting, so `make eval` and the card read one project), `CARD_PORT` (host port, `8091`), `CARD_CORS_ORIGINS` (dashboard origins whose page may read it, `http://localhost:8080,http://127.0.0.1:8080`). The agent's `CLOCKBOT_MODE`, `CLOCKBOT_INCIDENT_USD` and `CLOCKBOT_DAY_USD` are passed unchanged.
 
 ## ops API (`clockbot/opsapi/`, port 7000) and agent (`clockbot/agent/`, port 7100)
 

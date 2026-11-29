@@ -209,3 +209,12 @@ def test_planted_breaks_are_caught():
     }
     missed = [name for name, m in planted.items() if not _break(m)]
     assert missed == []
+
+
+def test_the_graders_stack_project_is_a_setting_with_todays_value_as_its_default():
+    """The grader (`make eval`) and the card read the shop containers of one compose project: both take STACK_PROJECT."""
+    compose = load()
+    grader = compose["services"]["grader"]
+    assert resolve(grader["environment"]["STACK_PROJECT"], BENCH) == "b"
+    assert resolve(grader["environment"]["STACK_PROJECT"]) == "clockbot"
+    assert resolve(_env(compose["services"][CARD])["STACK_PROJECT"], BENCH) == resolve(grader["environment"]["STACK_PROJECT"], BENCH)

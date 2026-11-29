@@ -247,7 +247,7 @@ services:
     restart: "no"
     command: ["python", "-m", "harness.run", "--help"]
     environment:
-      STACK_PROJECT: clockbot
+      STACK_PROJECT: "${STACK_PROJECT:-clockbot}"  # the compose project whose shop containers it reads; the verdict card reads the same setting
       CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"
     volumes: ["shoplogs:/var/log/shop:ro", "./runs:/data/runs:ro", "./eval-results:/data/eval"]
     networks: [appnet, dockchaos]
