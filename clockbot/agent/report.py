@@ -311,7 +311,7 @@ def _impact_finding(imp: dict) -> tuple[str | None, str | None]:
     return None, "impact: " + ("; ".join(imp.get("errors") or []) or "its readings gave no data")
 
 
-ALREADY_NAMES = ("already_in_place", "flag_differs")  # the checks that say "the switch is already back"
+ALREADY_NAMES = ("already_in_place",)  # the loader's check that says "the switch is already in the state asked for"
 
 
 def _only_already(checks) -> bool:

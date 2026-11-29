@@ -26,12 +26,6 @@ def test_med1_an_undo_someone_else_made_is_not_still_on():
     assert "flag_degraded_on is off again" in r.state_now
 
 
-def test_med1_the_flag_differs_check_counts_the_same_way():
-    evs = _hold_then(("decision", {"kind": "NO_ACTION", "reason": "r", "impact": None, "outcomes": [
-        outcome("flag_degraded_off", {}, "not_met", [chk("flag_differs", "not_met", "already off", "platform")])]}))
-    assert "running with" not in rep.build("inc-x", evs, view=VIEW).state_now
-
-
 def test_med1_a_409_set_back_between_check_and_run_counts():
     r = rep.build("inc-x", _hold_then(("op_result", {
         "op": "flag_degraded_off", "params": {}, "status": "refused", "http": 409,
