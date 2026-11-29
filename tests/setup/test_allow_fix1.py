@@ -221,3 +221,49 @@ def test_low2_no_note_when_a_file_is_named_or_the_root_file_exists(tmp_path, mon
     assert C.main([], say=out.append) == 0 and NOTE not in "\n".join(out)
     said = Said()
     assert A.main(["restart_web", "watch", "--yes"], say=said) == 0 and NOTE not in said.text
+
+
+# ---- fix run 2, LOW-R1: a no-mode action whose last value is (or holds) a YAML alias --------------------------------
+ALIAS_SENTENCE = "the place for a new `mode:` line is not in this action's own text; add `mode: ask` by hand"
+
+ALIAS_FLOW = ("  restart_web: {verb: restart, targets: &t [web], mode: watch}\n"
+              "  restart_web2: {verb: restart, targets: *t}\n")
+ALIAS_FLOW_NO_MODE = ("  restart_web: {verb: restart, targets: &t [web]}\n"
+                      "  restart_web2: {verb: restart, targets: *t}\n")
+ALIAS_BLOCK = ("  restart_web:\n    verb: restart\n    targets: &t [web]\n    mode: watch\n"
+               "  restart_web2:\n    verb: restart\n    targets: *t\n")
+ALIAS_WHEN = ("  restart_web:\n    verb: restart\n    targets: [web]\n    mode: watch\n    when: &w\n"
+              "      - {reading: web.up, op: \"==\", value: 0}\n"
+              "  restart_web2:\n    verb: restart\n    targets: [web]\n    when: *w\n")
+
+
+@pytest.mark.parametrize("case,aid", [(ALIAS_FLOW, "restart_web2"), (ALIAS_FLOW_NO_MODE, "restart_web2"),
+                                      (ALIAS_BLOCK, "restart_web2"), (ALIAS_WHEN, "restart_web2")],
+                         ids=["flow", "flow-no-mode-on-the-anchor", "block", "alias-inside-a-when-list"])
+def test_lowr1_an_alias_as_the_last_value_is_refused_by_name_and_nothing_changes(tmp_path, case, aid):
+    text = with_actions(case)
+    code, out, p = run_allow(tmp_path, text, aid=aid)
+    assert code == 2, out
+    assert f"the last value of `{aid}` is a YAML alias (*name), so " + ALIAS_SENTENCE in out, out
+    assert "loader refuses" not in out and "allow cannot add" not in out
+    assert p.read_bytes() == text.encode("utf-8")                         # 0 bytes changed
+
+
+def test_lowr1_the_action_that_owns_no_alias_in_the_same_file_still_works(tmp_path):
+    text = with_actions("  restart_web: {verb: restart, targets: [web]}\n  restart_api: {verb: restart, targets: [api]}\n")
+    code, out, p = run_allow(tmp_path, text, aid="restart_api")
+    assert code == 0 and load(p).actions["restart_api"].mode == "ask"
+
+
+ALIAS_DEEP = ("  restart_web:\n    verb: restart\n    targets: [web]\n    mode: watch\n    when:\n"
+              "      - &c {reading: web.up, op: \"==\", value: 0}\n"
+              "  restart_web2:\n    verb: restart\n    targets: [web]\n    when:\n      - *c\n")
+
+
+def test_lowr1_an_alias_deeper_in_the_last_value_is_refused_the_same_way(tmp_path):
+    text = with_actions(ALIAS_DEEP)
+    code, out, p = run_allow(tmp_path, text, aid="restart_web2")
+    assert code == 2, out
+    assert "the last value of `restart_web2` holds a YAML alias (*name), so " + ALIAS_SENTENCE in out, out
+    assert "loader refuses" not in out and "allow cannot add" not in out
+    assert p.read_bytes() == text.encode("utf-8")
