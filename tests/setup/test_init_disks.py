@@ -1,0 +1,122 @@
+"""`init --app`: a bind mount of the app that looks like a log folder gets a commented block (a disk reading and a
+compress_logs action in watch) and one "You decide these" line naming the compose mount the ops API needs. Init never
+writes a mount into the owner's files, and a named volume (its host path is Docker's) gets nothing."""
+from __future__ import annotations
+
+from clockbot.profile import load
+from tests.setup.test_init_docker import Fetch, mk, run_init, uncommented
+
+
+def app(mounts):
+    web = mk("demo-web-1", "web", exposed=[8000], published={8000: 8080})
+    web["Mounts"] = mounts
+    db = mk("demo-db-1", "db", image="postgres:16", exposed=[5432])
+    return [web, db]
+
+
+def bind(src, dest, rw=True):
+    return {"Type": "bind", "Source": src, "Destination": dest, "Mode": "" if rw else "ro", "RW": rw}
+
+
+def draft(tmp_path, mounts, args=()):
+    code, text, said, *_ = run_init(tmp_path, app(mounts), Fetch({"http://127.0.0.1:8080/": 200}), args=args)
+    assert code == 0, said
+    return text, "\n".join(said)
+
+
+def test_a_log_bind_mount_gets_a_commented_block_and_a_decide_line(tmp_path):
+    text, said = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
+    block = [ln for ln in text.splitlines() if "/srv/demo/logs" in ln]
+    assert any("disk./srv/demo/logs.used_ratio" in ln for ln in block)
+    assert any('verb: "compress_logs"' in ln and 'folder: "/srv/demo/logs"' in ln and 'mode: "watch"' in ln
+               for ln in block)
+    assert all(ln.lstrip().startswith("#") for ln in block)             # commented: nothing is switched on
+    decide = [ln for ln in said.splitlines() if "/srv/demo/logs" in ln and "volumes" in ln]
+    assert len(decide) == 1
+    assert "source: /srv/demo/logs, target: /srv/demo/logs" in decide[0] and "deploy/docker/compose.yml" in decide[0]
+    assert "read_only: true" in decide[0] and "writable" in decide[0]
+
+
+def test_the_draft_still_loads_and_the_block_writes_nothing_live(tmp_path):
+    text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
+    p = load(tmp_path / "clockbot.yaml")
+    assert set(p.actions) == {"restart_web"}
+    assert not any("/srv/demo/logs" in ln for ln in uncommented(text))
+
+
+def test_a_target_that_says_log_counts_too_and_a_plain_data_mount_does_not(tmp_path):
+    text, said = draft(tmp_path, [bind("/srv/demo/data", "/var/log/demo"), bind("/srv/demo/uploads", "/app/uploads")])
+    assert "disk./srv/demo/data.used_ratio" in text
+    assert "/srv/demo/uploads" not in text and "/srv/demo/uploads" not in said
+
+
+def test_a_named_volume_gets_nothing(tmp_path):
+    vol = {"Type": "volume", "Name": "demo_logs", "Source": "/var/lib/docker/volumes/demo_logs/_data",
+           "Destination": "/app/logs", "Driver": "local", "Mode": "z", "RW": True}
+    text, said = draft(tmp_path, [vol])
+    assert "used_ratio" not in text.split("actions:")[1] and "compress_logs" not in text
+    assert "volumes/demo_logs" not in text and "volumes/demo_logs" not in said
+    assert "log folder" not in said
+
+
+def test_a_path_init_cannot_write_safely_is_not_drafted_and_not_echoed(tmp_path):
+    odd = "/srv/demo/lo gs\n# x: [y]"
+    text, said = draft(tmp_path, [bind(odd, "/app/logs"), bind("/srv/ok/logs", "/app/other")])
+    assert "lo gs" not in text and "lo gs" not in said
+    assert "disk./srv/ok/logs.used_ratio" in text                      # the safe one is still drafted
+
+
+def test_the_same_folder_on_two_mounts_is_one_block(tmp_path):
+    text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs"), bind("/srv/demo/logs", "/var/log/demo")])
+    assert text.count("disk./srv/demo/logs.used_ratio") == 1
+
+
+def test_the_host_install_needs_no_mount_line(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
+                                    Fetch({"http://127.0.0.1:8080/": 200}), args=["--install", "host"])
+    out = "\n".join(said)
+    assert code == 0 and "disk./srv/demo/logs.used_ratio" in text
+    assert "create_host_path" not in out
+
+
+def test_the_commented_lines_are_valid_when_the_owner_removes_the_hash(tmp_path):
+    """The owner switches the block on by removing the #: it must then load, in watch."""
+    text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
+    lines = text.splitlines()
+    impact = next(ln for ln in lines if ln.startswith("#   under impact:")).split("under impact:")[1].strip()
+    action = next(ln for ln in lines if ln.startswith("#   under actions:")).split("under actions:")[1].split("   #")[0].strip()
+    nl = chr(10)
+    live = text.replace(nl + "actions:" + nl, nl + "actions:" + nl + "  " + action + nl, 1).replace(
+        nl + "impact:", nl + "impact:" + nl + "  " + impact, 1)
+    (tmp_path / "on.yaml").write_text(live, encoding="utf-8", newline=nl)
+    p = load(tmp_path / "on.yaml")
+    a = p.actions["compress_web"]
+    assert a.verb == "compress_logs" and a.folder == "/srv/demo/logs" and p.mode_table()["compress_web"] == "watch"
+    assert any(c.reading == "disk./srv/demo/logs.used_ratio" for c in p.impact)
+
+
+# ---- fix run 1 ----------------------------------------------------------------------------------------------------
+def test_two_folders_of_one_service_never_share_an_action_id(tmp_path):
+    # `compress_logs_2` is both the first folder's own id (service logs_2) and the fallback of the second
+    code, text, said, *_ = run_init(
+        tmp_path, [_logs2(["/srv/a/logs", "/srv/b/logs"])], Fetch({"http://127.0.0.1:8080/": 200}))
+    assert code == 0, said
+    ids = [ln.split("under actions:")[1].split(":")[0].strip().strip('"') for ln in text.splitlines()
+           if ln.startswith("#   under actions:")]
+    assert len(ids) == 2 and len(set(ids)) == 2, ids
+
+
+def _logs2(paths):
+    c = mk("demo-logs_2-1", "logs_2", exposed=[8000], published={8000: 8080})
+    c["Mounts"] = [bind(p, "/app/logs") for p in paths]
+    return c
+
+
+def test_the_host_install_comment_does_not_say_the_folder_must_be_mounted(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
+                                    Fetch({"http://127.0.0.1:8080/": 200}), args=["--install", "host"])
+    line = next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))
+    assert code == 0 and "mounted into the ops API" not in line and "on the host" in line
+    code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
+                                    Fetch({"http://127.0.0.1:8080/": 200}), args=["--force"])
+    assert "mounted into the ops API" in next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))

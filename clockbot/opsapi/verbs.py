@@ -46,6 +46,8 @@ from typing import Any
 
 from ..profile.rules import RULES
 from ..profile.schema import DISK_READING_RE, IDEMPOTENCY_TOKEN, SERVICE_READINGS, SERVICE_TOKEN
+from ..readings import mounts
+from ..readings.runtime import SourceBusy, run_sync
 from ..readings.host import kit_disk_paths
 from ..watch import triggers as rule_tests
 from . import config
@@ -56,6 +58,7 @@ from .readings import Reader, Reading, settle
 # lines, the `ratio` of compress_logs, the replica bounds of scale, `min_previous_live_s` and the rules' numbers).
 RESTART_STARTS_10M_LIMIT = int(RULES["CrashLooping"]["settings"]["starts"]["default"])  # 3 starts in 10 min = looping
 ROLLBACK_PREVIOUS_LIVE_S = 600        # the default of `min_previous_live_s` (amendment (z12))
+FOLDER_TIMEOUT_S = 2.0                # the deadline of the folder check (a dead mount hangs a thread, not the loop)
 DEFAULT_BUDGETS = {                   # when the action declares no budget: (count, window in seconds)
     "restart": (2, 3600), "rollback": (2, 3600), "scale": (2, 3600), "set_switch": (8, 3600),
     "compress_logs": (3, 3600), "run_action": (2, 3600), "page": (30, 3600),
@@ -647,8 +650,27 @@ async def compress_logs(env: Env, entry, params: dict, key: str | None = None) -
     from ..drivers.hostfiles import rotated_files
     svc = entry.service_of(params)
     a = entry.action
-    target, resolved = await _resolve(env, svc)
     folder = a.folder_for(svc)
+    if env.profile.services[svc].platform.kind == "docker":
+        # The ops API compresses the folder itself (rotated files are not open), so the fix needs the folder, never a
+        # running container: a disk fill that stopped the app must not block it. The folder must be one the ops API
+        # truly sees and can write (`readings.mounts`).
+        target = None
+        try:
+            # realpath and access on a dead network mount hang: on the readings pool, under a deadline, never the loop
+            why = await run_sync(("disk", "folder:" + folder), mounts.folder_problem, folder, timeout_s=FOLDER_TIMEOUT_S)
+        except SourceBusy:
+            resolved = RCheck("folder_writable", NOT_CHECKED, f"not checked: the last look at {folder} is still running",
+                              source="host")
+        except (asyncio.TimeoutError, TimeoutError):
+            resolved = RCheck("folder_writable", NOT_CHECKED, f"not checked: {folder} did not answer in "
+                                                              f"{FOLDER_TIMEOUT_S:g} s", source="host")
+        else:
+            resolved = RCheck("folder_writable", MET if why is None else NOT_MET,
+                              f"{folder} is a folder the ops API can write" if why is None else f"{folder}: {why}",
+                              source="host")
+    else:
+        target, resolved = await _resolve(env, svc)
     disk = f"disk.{folder}.used_ratio"
     await env.reader.refresh([disk])
     used = await env.reader.get(disk)

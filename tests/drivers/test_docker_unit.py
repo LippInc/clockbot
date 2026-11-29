@@ -401,11 +401,11 @@ async def test_each_service_keeps_its_own_ring(env):
 
 
 # ---- steps -----------------------------------------------------------------------------------------------------------
-def test_compress_logs_is_refused_with_the_reason_and_the_way_out(env):
+def test_the_docker_driver_refuses_compress_and_says_the_ops_api_does_it_on_a_mounted_folder(env):
     with pytest.raises(DriverRefused) as e:
         env.driver.steps("compress_logs", "notes-web-1", {})
     msg = str(e.value)
-    assert "Docker's own storage" in msg and "bind mount" in msg and "systemd/host path" in msg and "run_action" in msg
+    assert "ops API" in msg and "folder" in msg and "writable" in msg and "never touched" in msg
 
 
 def test_a_verb_the_driver_does_not_do_is_refused_by_name(env):
