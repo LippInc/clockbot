@@ -224,6 +224,13 @@ def test_low2_no_note_when_a_file_is_named_or_the_root_file_exists(tmp_path, mon
 
 
 # ---- fix run 2, LOW-R1: a no-mode action whose last value is (or holds) a YAML alias --------------------------------
+def same_bytes(tmp_path, text):
+    """What `text` is on disk when written the way run_allow writes it (so the compare holds on every platform)."""
+    ref = tmp_path / "reference.yaml"
+    ref.write_text(text, encoding="utf-8")
+    return ref.read_bytes()
+
+
 ALIAS_SENTENCE = "the place for a new `mode:` line is not in this action's own text; add `mode: ask` by hand"
 
 ALIAS_FLOW = ("  restart_web: {verb: restart, targets: &t [web], mode: watch}\n"
@@ -246,7 +253,7 @@ def test_lowr1_an_alias_as_the_last_value_is_refused_by_name_and_nothing_changes
     assert code == 2, out
     assert f"the last value of `{aid}` is a YAML alias (*name), so " + ALIAS_SENTENCE in out, out
     assert "loader refuses" not in out and "allow cannot add" not in out
-    assert p.read_bytes() == text.encode("utf-8")                         # 0 bytes changed
+    assert p.read_bytes() == same_bytes(tmp_path, text)                         # 0 bytes changed
 
 
 def test_lowr1_the_action_that_owns_no_alias_in_the_same_file_still_works(tmp_path):
@@ -266,4 +273,4 @@ def test_lowr1_an_alias_deeper_in_the_last_value_is_refused_the_same_way(tmp_pat
     assert code == 2, out
     assert "the last value of `restart_web2` holds a YAML alias (*name), so " + ALIAS_SENTENCE in out, out
     assert "loader refuses" not in out and "allow cannot add" not in out
-    assert p.read_bytes() == text.encode("utf-8")
+    assert p.read_bytes() == same_bytes(tmp_path, text)

@@ -111,6 +111,14 @@ def edit_mode(text: str, action_id: str, new_mode: str) -> Edit:
     # no `mode:` line: the action is in the default, watch; add one
     nl = "\r\n" if "\r\n" in text else "\n"
     pairs = body.value
+    # An alias is the anchored node itself, so its marks point into ANOTHER action's text: a `mode:` placed from them would
+    # land in that action. Refuse, by name, before any position is taken from such a node.
+    def no_alias(what: str) -> CannotEdit:
+        return CannotEdit(f"line {line}: the last value of `{action_id}` {what} a YAML alias (*name), so the place for a "
+                          f"new `mode:` line is not in this action's own text; add `mode: {new_mode}` by hand")
+
+    if id(pairs[-1][1]) in shared:
+        raise no_alias("is")
     if body.flow_style:
         at = pairs[-1][1].end_mark.index                 # just after the last value: a comment before the } stays after it
         add = f", mode: {new_mode}"
@@ -122,6 +130,8 @@ def edit_mode(text: str, action_id: str, new_mode: str) -> Edit:
     while not isinstance(node, yaml.ScalarNode) and not node.flow_style and node.value:
         last = node.value[-1]
         node = last[1] if isinstance(node, yaml.MappingNode) else last
+        if id(node) in shared:
+            raise no_alias("holds")
     at = node.end_mark.index
     if node.end_mark.column != 0:                        # inside a line: go to the line's end, comment and all
         nxt = text.find("\n", at)
