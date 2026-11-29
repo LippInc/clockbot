@@ -225,15 +225,19 @@ async def make_app(tmp_path, monkeypatch, text, *, drivers=None, inject=True, en
     monkeypatch.setenv("AM_TOKEN", "am-secret-1234")
     e.profile = load(e.path)
     drivers = drivers or {"docker": e.driver}
+    probe_http = httpx.AsyncClient(transport=httpx.MockTransport(e.probes))
     if inject:
-        probe_http = httpx.AsyncClient(transport=httpx.MockTransport(e.probes))
         e.src = ReadingsSource(e.profile, drivers, probe_http, clock=e.clock)
+    else:
+        # create_app refuses a setup file without `readings` (W1): the launcher builds the source and hands
+        # it over (clockbot/opsapi/launch.py). Build one the same way, on the real clock, and never tick or
+        # run it here: the app must start its poll itself (z23).
+        e.src = ReadingsSource(e.profile, drivers, probe_http)
     e.outside.probes = e.probes
     http = httpx.AsyncClient(transport=httpx.MockTransport(e.outside))
     settings = make_settings(tmp_path, e.path)
     kw = dict(http=http, clock=e.clock, drivers=drivers)
-    if inject:
-        kw["readings"] = e.src
+    kw["readings"] = e.src
     e.app = opsapp.create_app(settings, **kw)
     e.outside.holder["app"] = e.app
     e.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=e.app), base_url="http://opsapi")
@@ -490,7 +494,8 @@ async def test_free_hours_accept_probes_every_service(tmp_path, monkeypatch):
     e = await free_hours_world(tmp_path, monkeypatch, accept=True)
     try:
         for sid in ("alpha", "beta", "gamma", "delta", "solo", "unk"):
-            assert e.probes.calls.get(sid, 0) == 1, sid
+            # the app's own poll ticks at start (z23) and the test ticks once more: at least one probe each
+            assert e.probes.calls.get(sid, 0) >= 1, sid
         assert e.oplog("probe_refused") == []
     finally:
         await e.close()
