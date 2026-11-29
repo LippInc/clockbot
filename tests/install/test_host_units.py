@@ -1087,3 +1087,88 @@ def test_n3_install_checks_the_ports_with_that_function_before_the_first_change(
     text = INSTALL.read_text(encoding="utf-8")
     assert "cb_port_problem" in text and text.index("cb_port_problem") < text.index("apt-get install")
     assert "is already in use by something else" not in text, "the message lives in lib.sh now"
+
+
+# ---- host-journal: the ops user may read the systemd journal (so `logs: systemd` works on a default install) --------------------------
+def journal_problems(install_text: str) -> list[str]:
+    """What is wrong with how install.sh gives out journal access: it must be asked for the ops user, once, and for nobody else."""
+    out: list[str] = []
+    calls = re.findall(r"^[ \t]*cb_journal_access\b[^\n]*$", install_text, re.M)
+    if calls != ['cb_journal_access "$CB_OPS_USER"']:
+        out.append(f"install.sh must call `cb_journal_access \"$CB_OPS_USER\"` once and nothing else, found {calls}")
+    for n in ("AGENT", "EGRESS", "DASH"):
+        if re.search(rf"journal[^\n]*CB_{n}_USER|CB_{n}_USER[^\n]*journal|usermod[^\n]*CB_{n}_USER", install_text):
+            out.append(f"the {n.lower()} user must get no journal access")
+    if "usermod" in install_text:
+        out.append("usermod belongs in lib.sh's cb_journal_access, not in install.sh")
+    return out
+
+
+def _journal_stubs(tmp_path: Path, *, group: bool, member: bool) -> Path:
+    """A bin folder with stand-ins for getent, id and usermod; usermod appends its arguments to calls.log."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "getent").write_text(f'#!/bin/sh\n[ "$1" = group ] && [ "$2" = systemd-journal ] && exit {0 if group else 2}\nexit 2\n')
+    (bin_ / "id").write_text(f'#!/bin/sh\n[ "$1" = -nG ] && {{ echo "clockbot-ops{" systemd-journal" if member else ""}"; exit 0; }}\nexit 1\n')
+    (bin_ / "usermod").write_text(f'#!/bin/sh\necho "$@" >> "{(tmp_path / "calls.log").as_posix()}"\nexit 0\n')
+    for f in bin_.iterdir():
+        f.chmod(0o755)
+    return bin_
+
+
+def _run_journal_access(tmp_path: Path, user: str = "clockbot-ops", **kw):
+    bin_ = _journal_stubs(tmp_path, **kw)
+    r = sh('PATH="$1:$PATH"; CB_CHANGED=0; cb_journal_access "$2"; echo "changed=$CB_CHANGED"', bin_.as_posix(), user)
+    calls = (tmp_path / "calls.log").read_text().splitlines() if (tmp_path / "calls.log").exists() else []
+    return r, calls
+
+
+def test_hj_install_asks_for_journal_access_for_the_ops_user_only():
+    assert journal_problems(INSTALL.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda t: t.replace('cb_journal_access "$CB_OPS_USER"', "true"), id="line-dropped"),
+    pytest.param(lambda t: t.replace('cb_journal_access "$CB_OPS_USER"', 'cb_journal_access "$CB_AGENT_USER"'), id="agent-instead"),
+    pytest.param(lambda t: t.replace('cb_journal_access "$CB_OPS_USER"',
+                                     'cb_journal_access "$CB_OPS_USER"\ncb_journal_access "$CB_AGENT_USER"'), id="agent-too"),
+    pytest.param(lambda t: t + '\nusermod -aG systemd-journal "$CB_AGENT_USER"\n', id="agent-by-hand"),
+])
+def test_hj_known_bad_install_text_is_caught(change):
+    assert journal_problems(change(INSTALL.read_text(encoding="utf-8")))
+
+
+@needs_bash
+def test_hj_the_group_line_runs_once_for_the_ops_user(tmp_path):
+    r, calls = _run_journal_access(tmp_path, group=True, member=False)
+    assert r.returncode == 0, r.stderr
+    assert calls == ["-aG systemd-journal clockbot-ops"]
+    assert "changed=1" in r.stdout
+    said = [ln for ln in r.stdout.splitlines() if ln.startswith("install:")]
+    assert len(said) == 1 and "journal" in said[0] and "masked" in said[0] and "capped" in said[0], r.stdout
+
+
+@needs_bash
+def test_hj_a_second_run_changes_nothing_and_says_nothing(tmp_path):
+    r, calls = _run_journal_access(tmp_path, group=True, member=True)
+    assert r.returncode == 0, r.stderr
+    assert calls == [] and r.stdout.strip() == "changed=0", r.stdout
+
+
+@needs_bash
+def test_hj_without_the_group_it_says_logs_systemd_reads_nothing_and_goes_on(tmp_path):
+    r, calls = _run_journal_access(tmp_path, group=False, member=False)
+    assert r.returncode == 0, r.stderr
+    assert calls == [] and "changed=0" in r.stdout
+    assert "logs: systemd" in r.stdout and "nothing" in r.stdout
+
+
+def test_hj_uninstall_adds_and_removes_no_group_of_its_own():
+    un = UNINSTALL.read_text(encoding="utf-8")
+    assert "usermod" not in un and "gpasswd" not in un and "groupdel" not in un   # userdel takes the membership with the user
+
+
+def test_hj_readme_and_the_driver_doc_say_the_install_does_it():
+    assert "systemd-journal" in README.read_text(encoding="utf-8")
+    doc = (REPO / "docs" / "systemd-driver.md").read_text(encoding="utf-8")
+    assert "The host install" in doc and "clockbot-ops" in doc
