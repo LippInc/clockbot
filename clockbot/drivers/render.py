@@ -384,7 +384,10 @@ class RenderDriver:
             if cursor is not None:
                 params["cursor"] = cursor
             body = self._json(await self._call("GET", "/services", params=params))
-            rows = body if isinstance(body, list) else []
+            if not isinstance(body, list):
+                raise DriverError("Render's service list answered something that is not a list; "
+                                  "the free-hours count stays unknown")
+            rows = body
             for row in rows:
                 other = row.get("service") if isinstance(row, dict) else None
                 if not isinstance(other, dict):

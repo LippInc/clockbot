@@ -1323,6 +1323,26 @@ async def test_the_count_follows_the_cursor_over_a_long_workspace():
     assert fake.calls[-1][2] == {"ownerId": OWNER, "limit": "100", "cursor": "cur99"}
 
 
+@pytest.mark.parametrize("page", [0, 1])
+@pytest.mark.parametrize("answer", [
+    httpx.Response(200, json={"error": "wrapped"}), httpx.Response(200, json=None),
+    httpx.Response(200, json={}), httpx.Response(200, text="<html>gateway</html>")])
+async def test_a_list_page_that_is_not_a_list_leaves_the_count_unknown(page, answer):
+    """A 200 whose body is not an array is not "the end of the list": the count is unknown, so it raises (on
+    a later page it would otherwise stop the count at the earlier pages' total and let the probe run)."""
+    fake = FakeRender()
+    base = copy.deepcopy(fake.service)
+    paid = copy.deepcopy(base)
+    paid["serviceDetails"]["plan"] = "starter"
+    page1 = [{"service": base, "cursor": "cur0"}] + [
+        {"service": {**paid, "id": f"srv-d0{i:018d}"}, "cursor": f"cur{i}"} for i in range(1, 100)]
+    answers = iter([answer] if page == 0 else [httpx.Response(200, json=page1), answer])
+    fake.dynamic[("GET", "/services")] = lambda r: next(answers)
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="not a list"):
+        await drv.free_plan_facts(SVC)
+
+
 async def test_a_paid_service_is_paid_and_never_counts_the_workspace():
     fake = FakeRender()
     fake.service = ws_service(SID, "starter")
