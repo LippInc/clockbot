@@ -459,7 +459,7 @@ def _take_away(dfd: int, name: str, ident: tuple[int, int]) -> tuple[bool, dict]
     keys). Nothing is lost and nothing is overwritten on any path."""
     tag = secrets.token_hex(6)
     private = f"{name}{KEPT_INFIX}{tag}"
-    if len(private.encode()) > 255:   # a name too long to add to: a short private name (the same rules apply)
+    if len(os.fsencode(private)) > 255:   # a name too long to add to: a short private name (the same rules apply)
         private = f"{DEL_PREFIX}{tag}"
     try:
         os.rename(name, private, src_dir_fd=dfd, dst_dir_fd=dfd)
@@ -577,13 +577,24 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
         cur = None
     now_src = os.fstat(src)
     if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
-        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)",
-                "copy_kept_bytes": mine.st_size}
+        return {"file": name, "refused": CHANGED, **_keep_or_drop_copy(dfd, gz, mine, src)}
     deleted, extra = _take_away(dfd, name, (now_src.st_dev, now_src.st_ino))   # the one thing this driver deletes
     if not deleted:
-        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)",
-                "copy_kept_bytes": mine.st_size, **extra}
+        return {"file": name, "refused": CHANGED, **_keep_or_drop_copy(dfd, gz, mine, src), **extra}
     return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
+
+
+def _keep_or_drop_copy(dfd: int, gz: str, mine: os.stat_result, src: int) -> dict:
+    """A publish whose original could not be deleted because the name changed (the app rotated meanwhile). While the file
+    that was read still exists (it was only renamed: `st_nlink >= 1`) our finished copy is removed, so the refused file costs
+    nothing, the same as not having compressed it; repeated jobs under fast rotation would otherwise fill the disk with copies
+    of logs that are still there. Only when the app has already deleted that file (`st_nlink == 0`) is our copy the only one
+    left: it is kept, and `copy_kept_bytes` says how much space it uses (the job's `bytes_freed` subtracts it)."""
+    if os.fstat(src).st_nlink >= 1:
+        _remove_published(dfd, gz, mine)
+        return {}
+    return {"copy_kept": f"{gz} (finished and kept: the original was deleted meanwhile, so this is the only copy)",
+            "copy_kept_bytes": mine.st_size}
 
 
 def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> None:

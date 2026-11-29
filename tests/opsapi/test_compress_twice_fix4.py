@@ -113,7 +113,11 @@ async def test_the_stop_reaches_the_owner_as_a_failed_job_with_the_plain_text(tm
     d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 6)})
     app_moves_the_log_away(monkeypatch, d)
     runner = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
-    task = runner.start("job-1", "compress_logs", {"service": "shop-blue"}, jobs.compress_steps(None, plan(d)))
+    class Tel:                                       # the measure step reads the disk
+        def disk(self):
+            return {"used_ratio": 0.9}
+
+    task = runner.start("job-1", "compress_logs", {"service": "shop-blue"}, jobs.compress_steps(Tel(), plan(d)))
     await asyncio.wait_for(task, 30)
     state = runner.results["job-1"]
     assert state["status"] == "failed" and "rotates its logs faster than compressing can free space" in state["error"], state

@@ -329,6 +329,9 @@ def restart_steps(tel: Telemetry, service: str) -> list[Step]:
     return [Step("find_container", find), Step("restart", restart), Step("wait_healthy", wait_healthy)]
 
 
+ROTATED_TOO_FAST_REFUSALS = 3     # refused files (the app renamed them while they were compressed) after which a job gives up
+
+
 def _host_compress():
     """The product driver's fd-safe compress (clockbot/drivers/hostfiles.py), imported when a job needs it: that module
     imports this one for `CancelToken` and `StepFailed`, so a top-level import here would be a cycle."""
@@ -398,6 +401,13 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
             if "cancelled" in res:        # the kill was seen inside this file: it was left as it was
                 raise stopped()
             done.append(res)
+            refused = sum(1 for d in done if "refused" in d)
+            kept = sum(d.get("copy_kept_bytes", 0) for d in done)
+            if refused >= ROTATED_TOO_FAST_REFUSALS or (kept > 0 and total()["bytes_freed"] <= 0):
+                raise StepFailed(
+                    f"compress stopped: {refused} of the {len(done)} files tried were refused because the app rotated them "
+                    f"while they were being compressed (net bytes freed {total()['bytes_freed']}). The app rotates its logs "
+                    f"faster than compressing can free space, so trying again now would not help; a person should look")
         return total()
 
     async def measure(token: CancelToken) -> dict:
