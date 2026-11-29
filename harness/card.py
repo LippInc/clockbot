@@ -232,10 +232,10 @@ def running(*, run_id: str, template: str, seed: object, injected_at: float, now
 
 def waiting_for_eval(*, run_id: str, template: str, seed: object, injected_at: float | None,
                      incident_id: str | None) -> dict:
-    """The card for a break `make eval` drove, between the card's own check ending and make eval's record landing:
+    """The card for a break `make eval` or `make shift` drove, between the card's own check ending and its record landing:
     no pass or fail word, so the two can never show different results for one run."""
-    text = ("still running: make eval graded this break too and its own record of it has not landed yet; the card "
-            "shows that record when it does")
+    text = ("still running: a harness run (make eval or make shift) drove this break and grades it too, and its own "
+            "record of it has not landed yet; the card shows that record when it does")
     return {"run_id": run_id, "template": template, "seed": seed, "mode": None, "incident_id": incident_id,
             "word": RUNNING, "state": STATE[RUNNING], "line": PREFIX + text, "parts": [_part("running", text, "dim")],
             "facts": [], "grader_hash": None, "injected_at": injected_at}

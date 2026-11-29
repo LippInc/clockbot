@@ -1713,7 +1713,7 @@
       kids.push(h("p", { class: "vc-top" },
         h("span", { class: "vc-word", text: String(c.word || "UNKNOWN") }),
         h("span", { class: "vc-what" }, h("b", { text: faultTitle(c.template) }), cardWhen(c) ? ` · ${cardWhen(c)}` : ""),
-        c.source === "make eval" ? h("span", { class: "tag", title: "make eval graded this run too: its own record is shown", text: "make eval's verdict" }) : null));
+        (c.source === "make eval" || c.source === "make shift") ? h("span", { class: "tag", title: `${c.source} graded this run too: its own record is shown`, text: `${c.source}'s verdict` }) : null));
       kids.push(cardLine(c));
       const acts = [];
       if (c.state !== "running") acts.push(h("button", { type: "button", class: "btn small", onclick: () => openVerdict(c), text: "Verdict and trace" }));
@@ -1766,7 +1766,7 @@
     put(box,
       cardLine(c),
       kv([
-        ["source", res.body.source === "make eval" ? "make eval's own verdict for this run" : "the card service's own check (the grader's code, same as make eval)"],
+        ["source", (res.body.source === "make eval" || res.body.source === "make shift") ? `${res.body.source}'s own verdict for this run` : "the card service's own check (the grader's code, same as make eval)"],
         ["run", str(v.run_id)], ["fault", `${faultTitle(v.template)} (${str(v.template)})`],
         ["outcome", v.outcome ? `${str(v.outcome)}${v.expected_outcome ? ` (expected ${str(v.expected_outcome)})` : ""}` : null],
         ["why", v.outcome_reason ? clip(v.outcome_reason, 300) : null],

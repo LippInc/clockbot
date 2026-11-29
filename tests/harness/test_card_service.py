@@ -615,7 +615,74 @@ def test_a_start_reads_only_the_newest_cards_it_will_keep_not_every_card_on_disk
     assert sorted(svc.runs) == sorted(ids)[-cs.KEEP_DONE:]  # the newest ones are the ones kept
 
 
-# ---- fix 2: the settle time ------------------------------------------------------------------------------------
+# ---- fix 2 ---------------------------------------------------------------------------------------------------
+SHIFT_A = "shift-20261129T100000Z-s7"
+
+
+def _shift_record(rig, folder=SHIFT_A, run_id=RID, **over):
+    d = rig.graded / folder
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{run_id}.json").write_text(json.dumps({**FIXED, "run_id": run_id, "template": "bad-deploy", "seed": 4242, **over}),
+                                      encoding="utf-8")
+
+
+def _shift_press(tmp_path, monkeypatch):
+    """A break `make shift` drove: it posts an int seed (1000-9999) and writes its records to eval-results/shift-<id>/."""
+    rig = Rig(tmp_path, monkeypatch)
+    rig.at(T0 - 2).svc.step()
+    rig.svc.probe_step()
+    rig.chaos.press(at=T0, seed=4242)
+    rig.at(T0 + 1).svc.step()
+    return rig
+
+
+def test_a_break_make_shift_drove_is_held_in_words_true_for_it_and_shows_the_shifts_own_record(tmp_path, monkeypatch):
+    """M: make shift posts an int seed too, but its records live in eval-results/shift-<id>/. The card holds RUNNING
+    with a line that is true for either harness run, then shows the shift's record, never its own PASS over it."""
+    rig = _shift_press(tmp_path, monkeypatch)
+    (c,) = rig.at(T0 + 5).cards_now()
+    assert c["word"] == "RUNNING"
+    assert "make eval" in c["line"] and "make shift" in c["line"], c["line"]
+    assert "graded this break too" not in c["line"]          # the old words claimed make eval had graded it
+    _shift_record(rig, success=False, outcome="FAILED", outcome_reason="unhealthy after close: client_success_ratio")
+    (c,) = rig.at(T0 + 6).cards_now()
+    assert c["word"] == "FAIL" and c["source"] == "make shift", (c["word"], c["source"])
+    v, source = rig.svc.verdict(RID)
+    assert source == "make shift" and v["success"] is False
+
+
+def test_the_shifts_record_still_wins_when_it_lands_after_the_wait_ended(tmp_path, monkeypatch):
+    rig = _shift_press(tmp_path, monkeypatch)
+    assert rig.at(T0 + 1 + cs.EVAL_GRACE_S + 1).cards_now()[0]["word"] == "PASS"   # nothing landed in time: the card stands
+    _shift_record(rig, success=False, outcome="FAILED")
+    (c,) = rig.at(T0 + 1 + cs.EVAL_GRACE_S + 2).cards_now()
+    assert c["word"] == "FAIL" and c["source"] == "make shift"
+
+
+def test_a_shift_record_is_looked_for_only_in_the_newest_shift_folders(tmp_path, monkeypatch):
+    """The same newest-KEEP_DONE bound as the card's own start: a long bench leaves many shift folders."""
+    rig = _shift_press(tmp_path, monkeypatch)
+    for i in range(cs.KEEP_DONE):                                                 # 50 folders named newer ...
+        (rig.graded / f"shift-20261101T{i:06d}Z-s1").mkdir(parents=True)
+    _shift_record(rig, folder="shift-20260101T000000Z-s1", success=False, outcome="FAILED")   # ... than this one
+    assert rig.svc.graded(RID) is None
+    _shift_record(rig, folder="shift-20261129T100000Z-s7", success=False, outcome="FAILED")   # in the newest: found
+    assert rig.svc.graded(RID)["success"] is False
+
+
+def test_only_a_shift_folders_own_record_for_this_run_counts(tmp_path, monkeypatch):
+    rig = _shift_press(tmp_path, monkeypatch)
+    _shift_record(rig, folder="notashift", success=False, outcome="FAILED")                    # not a shift-* folder
+    _shift_record(rig, folder="cards", success=False, outcome="FAILED")                        # the card's own folder
+    _shift_record(rig, run_id="r-20261129T095940Z-aa00", success=False, outcome="FAILED")      # another run's record
+    (rig.graded / "shift-file.json").write_text("{}", encoding="utf-8")                        # a file, not a folder
+    (rig.graded / SHIFT_A / f"{RID}.json").write_text(
+        json.dumps({**FIXED, "run_id": "r-other", "outcome": "FAILED"}), encoding="utf-8")     # a record for another run
+    assert rig.svc.graded(RID) is None
+    (c,) = rig.at(T0 + 1 + cs.EVAL_GRACE_S + 1).cards_now()
+    assert c["word"] == "PASS" and c["source"] == "card"
+
+
 def _slow_probe(rig, lasting_s, problems):
     def probe(w, wait_s):
         rig.now[0] += lasting_s

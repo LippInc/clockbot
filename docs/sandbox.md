@@ -25,7 +25,7 @@ The agent cannot reach the shop, Prometheus, the platform, toxiproxy, chaos or t
 | `platformdata` | platform, `/data` | active color, flags, ledger |
 | `opsdata` | opsapi, `/data` | ops job log, lockdown latch, audit head hashes |
 | `./runs` (bind) | agent at `/data/runs` (rw); oncall, grader, verdict-card, trappack (ro) | incidents (`inc-*`), intake items (`item-*`, each with `audit.jsonl`, `report.md`, `report.json`), `intake-index.jsonl`, `outbound.jsonl`, and the intake watcher's heartbeat `intake-watcher.json` |
-| `./eval-results` (bind) | grader at `/data/eval` (rw); verdict-card at `/data/eval` (rw, its own records in `cards/` only) | `make eval`'s verdicts `<run>.json`, which the scoreboard reads. No other service mounts it: the card shows a `<run>.json` here as `make eval`'s own record (a test checks this against compose) |
+| `./eval-results` (bind) | grader at `/data/eval` (rw); verdict-card at `/data/eval` (rw, its own records in `cards/` only) | `make eval`'s verdicts `<run>.json`, which the scoreboard reads. No other service mounts it: the card shows a `<run>.json` here as `make eval`'s own record, and a `shift-<id>/<run>.json` as `make shift`'s (a test checks this against compose) |
 | `./intake` (bind) | agent at `/data/intake` (ro); trappack at `/data/intake` (rw) | outside files to triage; the agent can never change or delete them |
 | `./tests/trap-pack` (bind) | trappack at `/data/trap-pack` (rw) | where the runner writes `RUN-<UTC time>.md` |
 | `TRAP_DIR` (bind, default `./tests/intake/hostile`) | trappack at `/data/trap` (ro) | the folder `make trap-pack DIR=...` runs |
@@ -126,7 +126,7 @@ The fault injector and the grader. On `front`, `appnet` and `dockchaos`; never o
 The grader's own check of every break, for the dashboard's "Independent check" panel. On `front`, `appnet` and `dockchaos`; never on `opsnet`, so the agent cannot reach it, and it holds no key. Starts on a plain `docker compose up`.
 - Routes, all GET: `/health`, `/card` (the newest cards and whether the next press will be checked), `/verdict/<run_id>` (the full verdict record).
 - It watches chaos's `/status`, reads the break's record from `GET /truth/<run_id>`, and grades with the same code and truth file as `make eval` (`harness/run.py`, `harness/verdict.py`). The pass or fail word is exactly `make eval`'s success or failure; cost never moves it. The cost and spend-cap parts are Clockbot's own report, labelled so.
-- It writes its records to `eval-results/cards/` and never to the folder the scoreboard reads. For a run `make eval` also graded, it shows that record.
+- It writes its records to `eval-results/cards/` and never to the folder the scoreboard reads. For a run `make eval` or `make shift` also graded, it shows that record (`make shift` writes to `eval-results/shift-<id>/`; the card looks in the newest 50 of those folders).
 - Settings (today's values are the defaults): `STACK_PROJECT` (the compose project whose containers it reads, `clockbot`; the `grader` service takes the same setting, so `make eval` and the card read one project), `CARD_PORT` (host port, `8091`), `CARD_CORS_ORIGINS` (dashboard origins whose page may read it, `http://localhost:8080,http://127.0.0.1:8080`). The agent's `CLOCKBOT_MODE`, `CLOCKBOT_INCIDENT_USD` and `CLOCKBOT_DAY_USD` are passed unchanged.
 
 ## ops API (`clockbot/opsapi/`, port 7000) and agent (`clockbot/agent/`, port 7100)

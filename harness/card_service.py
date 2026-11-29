@@ -16,9 +16,10 @@ It never resets, breaks or changes anything, and the agent's view is the same wi
 
 A break is checked only when the card saw it within LATE_S of the fault going in (its own before-picture of the world
 must come before the agent can act) and a clean pre-probe lies within CLEAN_WINDOW_S before the break; a reset or
-another break before the check ends leaves it unknown. When `make eval` graded the same run (eval-results/<run_id>.json),
-the card shows that record, and shows RUNNING for a break `make eval` drove until that record lands (EVAL_GRACE_S). The card's own records go to EVAL_DIR (eval-results/cards/ in compose), never to the folder
-the scoreboard reads: the service refuses to start if they are the same folder.
+another break before the check ends leaves it unknown. When `make eval` (eval-results/<run_id>.json) or `make shift`
+(eval-results/shift-<id>/<run_id>.json) graded the same run, the card shows that record, and shows RUNNING for a break
+one of them drove until that record lands (EVAL_GRACE_S). The card's own records go to EVAL_DIR (eval-results/cards/ in
+compose), never to the folder the scoreboard reads: the service refuses to start if they are the same folder.
 
 Routes, all GET: /health; /card (the newest cards, and whether the next break will be checked); /verdict/<run_id>
 (the full verdict record, facts included).
@@ -63,14 +64,16 @@ CLEAN_WINDOW_S = 20.0
 # the break, so a dirty one is skipped. 2 s is a judgement, not a measured figure: a pass is a handful of GETs and takes
 # well under a second, so it covers a pass that read the last step as it landed, plus the time chaos takes to stamp.
 INJECTION_SETTLE_S = 2.0
-# `make eval` writes its record the moment its own observation ends, which is within seconds of the card's. A break it
-# drove (it posts an int seed; the dashboard's Break it posts none) shows RUNNING until the record lands, for at most this
-# long after the card's own check ended, so a dead eval run never leaves a card waiting for ever.
+# `make eval` and `make shift` write their record the moment their own observation ends, which is within seconds of the
+# card's. A break either drove (both post an int seed; the dashboard's Break it posts none) shows RUNNING until the
+# record lands, for at most this long after the card's own check ended, so a dead harness run never leaves a card
+# waiting for ever.
 EVAL_GRACE_S = 60.0
 MAX_CHECKS = 4           # checks at once; one more break is said as not checked, never queued silently
 KEEP = 10                # cards served
 KEEP_DONE = 50           # finished runs kept in memory (all are on disk)
 CORS_ORIGINS = "http://localhost:8080,http://127.0.0.1:8080"
+SHIFT_DIR_RE = re.compile(r"^shift-[0-9A-Za-z-]+$")  # harness/shift.py new_folder: shift-<UTC stamp>-s<seed>[-<k>]
 
 
 def cors_origins(env=os.environ) -> str:
@@ -348,20 +351,40 @@ class CardService:
                 del self._cards[key]
 
     # ---- what is served ---------------------------------------------------------------------------------
-    def graded(self, run_id: str) -> dict | None:
-        """`make eval`'s own verdict for this run, when it graded it too."""
-        p = self.graded_dir / f"{run_id}.json"
+    def _shift_folders(self) -> list[Path]:
+        """The newest KEEP_DONE shift folders (`make shift` writes eval-results/shift-<UTC stamp>-s<seed>/): the stamp
+        leads the name, so the name order is the time order, and a long bench's old shifts are never listed."""
         try:
-            v = json.loads(p.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return None
-        return v if isinstance(v, dict) and v.get("run_id") == run_id and "outcome" in v else None
+            names = sorted((p for p in self.graded_dir.iterdir() if SHIFT_DIR_RE.match(p.name) and p.is_dir()),
+                           key=lambda p: p.name, reverse=True)
+        except OSError:
+            return []
+        return names[:KEEP_DONE]
+
+    def _graded(self, run_id: str) -> tuple[dict, str] | None:
+        """(the harness run's own verdict for this run, whose it is): `make eval`'s `<run_id>.json` beside the
+        scoreboard's records, else `make shift`'s in its own shift folder. Never the card's own folder."""
+        for path, source in [(self.graded_dir / f"{run_id}.json", "make eval"),
+                             *((d / f"{run_id}.json", "make shift") for d in self._shift_folders())]:
+            try:
+                v = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(v, dict) and v.get("run_id") == run_id and "outcome" in v:
+                return v, source
+        return None
+
+    def graded(self, run_id: str) -> dict | None:
+        """The verdict `make eval` or `make shift` wrote for this run, when one of them graded it too."""
+        found = self._graded(run_id)
+        return found[0] if found else None
 
     def verdict(self, run_id: str) -> tuple[dict | None, str]:
-        """(the record, where it came from): `make eval`'s when it graded the run, else the card's own."""
-        v = self.graded(run_id)
-        if v is not None:
-            return v, "make eval"
+        """(the record, where it came from): the harness run's when it graded the run ("make eval" or "make shift"),
+        else the card's own."""
+        found = self._graded(run_id)
+        if found is not None:
+            return found
         r = self.runs.get(run_id)
         if r and r["verdict"] is not None:
             return r["verdict"], "card"
@@ -373,7 +396,8 @@ class CardService:
         return (v, "card") if isinstance(v, dict) and v.get("run_id") == run_id else (None, "")
 
     def _eval_due(self, run_id: str, r: dict, now: float) -> bool:
-        """Did `make eval` drive this break, and is its record still within its grace to land?"""
+        """Did a harness run (`make eval` or `make shift`) drive this break, and is its record still within its grace
+        to land? Either posts an int seed; the dashboard's Break it and the chaos panel post none."""
         seed, done_at = r["rec"].get("seed"), r.get("done_at")
         return (isinstance(seed, int) and not isinstance(seed, bool) and done_at is not None
                 and now - done_at < EVAL_GRACE_S and self.graded(run_id) is None)
