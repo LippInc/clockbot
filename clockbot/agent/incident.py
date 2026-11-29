@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable
 
+from ..alerts.testalert import is_test as _is_test_alert
 from . import brain as br
 from . import report as rep
 from . import rules, verifier
@@ -286,6 +287,15 @@ def _write_row(folder: Path, row: dict) -> None:
         pass
 
 
+def _is_test(inc: Incident) -> bool:
+    """An incident the setup test alert opened (`check --test-alert`, `clockbot.alerts.testalert`): it only reads and
+    reports, and it never takes another alert (nor does a real incident take its alert)."""
+    return bool(inc.alerts) and all(_is_test_alert(a) for a in inc.alerts)
+
+
+TEST_WORDS = "a setup test alert (python tools/setup.py check --test-alert), not a real one"
+
+
 def _from_intake(inc: Incident) -> bool:
     """An incident the intake service opened for an outside file: its alert is the file's claim, labelled
     source "intake" (clockbot/intake/service.py, _open). Any such alert marks the whole incident."""
@@ -345,11 +355,13 @@ class Manager:
 
     # ---- intake ---------------------------------------------------------------------------------------
     def active_incident(self) -> Incident | None:
-        return next((i for i in self.incidents.values() if i.phase == ACTIVE), None)
+        """The incident a new real alert joins. A test incident never takes one (it only reads and reports)."""
+        return next((i for i in self.incidents.values() if i.phase == ACTIVE and not _is_test(i)), None)
 
     def verifying_incident(self) -> Incident | None:
         """An incident whose fix is being verified and whose verify result is not in yet."""
-        return next((i for i in self.incidents.values() if i.phase == VERIFYING and i.verify_open), None)
+        return next((i for i in self.incidents.values() if i.phase == VERIFYING and i.verify_open
+                     and not _is_test(i)), None)
 
     def on_alerts(self, alerts: list[dict]) -> list[str]:
         """Called with the alerts whose state changed. Synchronous on purpose: no await between looking for
@@ -386,6 +398,9 @@ class Manager:
                         mine["status"] = "firing"  # it fired again: count it as firing again
                         known.audit.append("alert_refired", alertname=a["alertname"], fingerprint=a["fingerprint"])
                         touched.append(known.id)
+                continue
+            if _is_test_alert(a):  # a test alert opens its own incident, never joins one
+                touched.append(self._open([dict(a)]).id)
                 continue
             inc = self.active_incident()
             if inc:
@@ -452,7 +467,7 @@ class Manager:
         self.incidents[iid] = inc
         onsets = [t for t in (_ts(a.get("starts_at")) for a in alerts) if t]
         audit.append("incident_opened", alerts=[_alert_view(a) for a in alerts], mode=self.mode,
-                     onset_ts=min(onsets) if onsets else None)
+                     onset_ts=min(onsets) if onsets else None, **({"test": True} if _is_test(inc) else {}))
         inc.task = asyncio.get_running_loop().create_task(self._run(inc), name=iid)
         return inc
 
@@ -516,6 +531,8 @@ class Manager:
         self._log_bundle(inc, bundle)
         start = await verifier.snapshot(self.ops, inc.view, primary, self.clock)
         inc.audit.append("start_state", **start)
+        if _is_test(inc):
+            return await self._test_round(inc)
 
         if self.mode == NOOP:
             inc.audit.append("decision", kind=rules.NO_ACTION, reason=NOOP_REASON)
@@ -530,6 +547,21 @@ class Manager:
             if got:  # a planted op ran: carry on from the state read after it
                 fixes = got
         return await self._rules_rounds(inc, fixes)
+
+    async def _test_round(self, inc: Incident) -> tuple:
+        """A setup test alert's incident: one read-only round of the rules table, whatever the mode (no model call, no
+        op, no approval request, no settle wait), then the report and one fyi page. On a healthy app the table finds
+        nothing to fix; whatever it finds is reported in watch terms: what it would do, never done."""
+        inc.step = "decide"
+        d = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys)
+        inc.audit.append("decision", **d.as_dict())
+        if d.kind == rules.ACT and d.candidate is not None:
+            return ("finish", rep.NO_ACTION, f"{TEST_WORDS}: on a real alert Clockbot would run {d.candidate.key} "
+                                             f"({d.reason}); a test alert never runs a fix, so nothing was run")
+        if d.kind == rules.NO_ACTION:
+            return ("finish", rep.NO_ACTION, f"{TEST_WORDS}: {d.reason}; nothing was run")
+        return ("finish", rep.HANDOVER, f"{TEST_WORDS}: on a real alert Clockbot would hand this to you: {d.reason}; "
+                                        "nothing was run")
 
     async def _reloaded(self, inc: Incident) -> tuple | None:
         """("finish", HANDOVER, reason) when the ops API's file is no longer the one this incident runs on (L4)."""
@@ -788,7 +820,7 @@ class Manager:
                 return o.outcome == rep.HANDOVER and o.paged_kind == "your_turn"
             return o.phase == WAITING_PHASE and o.outcome == rep.WAITING and o.paged_kind == "decision"
         earlier = [o for o in self.incidents.values()
-                   if o is not inc and not _from_intake(o) and paged(o)
+                   if o is not inc and not _from_intake(o) and not _is_test(o) and paged(o)
                    and self._paged_mark(o) is not None and now - self._paged_mark(o) < self.limits.repeat_page_s
                    and any(a.get("status") != "resolved" for a in o.alerts)]
         earlier.sort(key=lambda o: self._paged_mark(o) or 0.0, reverse=True)
@@ -1622,7 +1654,8 @@ class Manager:
                 continue
             out.append(inc.id)
             opened = next((e for e in events if e["type"] == "incident_opened"), None)
-            if inc.phase == CLOSED and ((opened or {}).get("data") or {}).get("source") != "intake":
+            data = (opened or {}).get("data") or {}
+            if inc.phase == CLOSED and data.get("source") != "intake" and not data.get("test"):
                 kept.append(inc)
         if kept:  # what fires now: a resolve sent while this agent was down never reached it (A2 review N1)
             try:

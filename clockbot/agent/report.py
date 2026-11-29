@@ -32,6 +32,10 @@ BASIS_LINE = "the model did not record the finding this fix rests on"
 NEED_NOTHING = "What I need from you: nothing, this is for your information."
 NEED_TURN = "What I need from you: your turn."
 NEED_DECISION = "What I need from you: a decision."
+# The setup test alert's incident (`check --test-alert`): one fyi page whatever it found, its title marked.
+TEST_TITLE = "TEST: "
+NEED_TEST = ("What I need from you: nothing, this was a setup test alert and Clockbot ran nothing. This page is how a "
+             "real incident's page reaches you.")
 
 # The checks that are gates, not evidence about the fault: they never count toward a strength label.
 GATE_CHECKS = ("runbook_allows", "budget", "day_cap", "approved")
@@ -620,6 +624,8 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
         # Not for a hand-over held back: the first incident's page already carried the model problem (and the
         # report still says it).
         page_kind = "fyi"  # the fix may be clean, but a human must hear that the model could not serve
+    if opened and opened["data"].get("test"):
+        title, page_kind, need, already_paged = TEST_TITLE + title, "fyi", NEED_TEST, {}
     timeline = [f"{clock_time(ev['ts'])} {ev['type']}" + _summary(ev, view) for ev in events
                 if ev["type"] in ("incident_opened", "alert_attached", "decision", "op_result", "verify_result", "page",
                                   "holding", "resolved_alert", "killed", "cap_hit", "outcome", "approval_requested",
