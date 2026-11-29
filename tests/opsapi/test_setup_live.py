@@ -253,6 +253,18 @@ def test_an_unhealthy_probe_line_carries_the_reason():
         assert f"({why})" in row.detail, row
 
 
+def test_permission_problems_name_the_way_out():
+    """MED-2: a k8s or systemd permission problem's fix names the module that prints the grant — never the
+    fallback sentence. The docker forbidden-call name (no service suffix) still takes the proxy's fix."""
+    for name in ("k8s.api.can_patch", "k8s.api.can_scale", "k8s.api.can_list_replicasets"):
+        fix = setupcheck.fix_for(name, "k8s", "problem", "the key lacks this permission")
+        assert "clockbot.drivers.k8s_rbac" in fix and fix != setupcheck.FALLBACK_FIX, (name, fix)
+    for name in ("restart_allowed:web", "undeclared_restart_refused:web", "stop_refused:web"):
+        fix = setupcheck.fix_for(name, "systemd", "problem", "sudo exited 1")
+        assert "clockbot.drivers.sudoers" in fix and "--user" in fix and fix != setupcheck.FALLBACK_FIX, (name, fix)
+    assert setupcheck.fix_for("undeclared_restart_refused", "docker", "problem", "403") is setupcheck.PROXY_FIX
+
+
 async def test_alert_source_secrets_are_named_never_shown(rig):
     body = (await rig.client.post("/v1/setup/check", headers=TOKEN)).json()
     rows = rows_of(body)
