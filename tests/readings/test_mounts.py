@@ -145,3 +145,15 @@ def test_a_mounted_folder_the_ops_api_user_cannot_enter_is_not_readable():
     v = ContainerView(parse_mountinfo(SAMPLE), own=("/data",), realpath=posixpath.normpath, access=lambda p, w: False)
     got = v.verdict("/srv/app/logs")
     assert not got.ok and got.code == "not_readable" and "uid" in got.why
+
+
+@pytest.mark.skipif(not hasattr(__import__("os"), "geteuid") or __import__("os").name != "posix", reason="needs posix modes")
+def test_can_enters_a_folder_and_reads_a_plain_file(tmp_path):
+    d = tmp_path / "logs"
+    d.mkdir()
+    f = d / "app.log"
+    f.write_text("x", encoding="utf-8")
+    f.chmod(0o644)                                    # a file with no execute bit is still readable
+    assert mounts._can(str(d), False) and mounts._can(str(f), False)
+    assert mounts._can(str(d), True)
+    assert not mounts._can(str(tmp_path / "missing"), False)

@@ -80,8 +80,8 @@ class Verdict:
 
 
 def _can(path: str, writable: bool) -> bool:
-    """This process (its effective user) can enter and read `path`, and write in it when `writable`."""
-    flags = os.R_OK | os.X_OK | (os.W_OK if writable else 0)
+    """This process (its effective user) can enter (a folder) or read `path`, and write in it when `writable`."""
+    flags = os.R_OK | (os.X_OK if os.path.isdir(path) else 0) | (os.W_OK if writable else 0)
     if os.access in getattr(os, "supports_effective_ids", ()):
         return os.access(path, flags, effective_ids=True)
     return os.access(path, flags)
