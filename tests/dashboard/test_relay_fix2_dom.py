@@ -7,9 +7,11 @@ Each was RED on 372dd0c first; the failing lines are in the lane return file.
 """
 from __future__ import annotations
 
+import json
 import time
 
-from .test_relay_dom import (break_resp, card, cards_payload, detail, events_for, make_world, mk_iid, report_for,
+from .test_public_demo import _run_dashboard_dom
+from .test_relay_dom import (break_resp, card, cards_payload, config, detail, events_for, make_world, mk_iid, report_for,
                              row_active, row_closed, run, running_card)
 
 HIDDEN = "a hidden fault"
@@ -58,3 +60,62 @@ def test_n1_the_named_fault_buttons_are_one_column_on_the_relay_page_at_any_widt
     # `.grid.has-card .break-grid` (0,3,0) and the plain `.break-grid` rules in the media queries (0,1,0)
     last_multi = max(x.start() for x in re.finditer(r"\.break-grid\s*\{\s*grid-template-columns:\s*repeat", css))
     assert m.start() > last_multi
+
+
+# ---- N3: a not-graded card of a run still in flight does not name the fault -------------------------------------------
+def _void_card(iid_, onset, template="disk-fill"):
+    c = card("UNKNOWN", "not graded: the stack was not clean before the break",
+             [{"k": "state", "tone": "warn", "src": "grader", "text": "not graded"}], iid_, onset)
+    c["state"] = "unknown"
+    c["template"] = template  # an old grader: the page must not print it either
+    return c
+
+
+def test_n3_a_void_card_of_the_active_run_does_not_name_the_fault_in_another_tab():
+    onset = time.time() - 5
+    iid_ = mk_iid(onset, "9301")
+    w = make_world(incidents=[row_active(iid_)], details={iid_: detail(iid_, events_for(onset, 0, recovered=False))},
+                   chaos_status={"active_run": "r-fixture-0001"}, cards=cards_payload([_void_card(iid_, onset)]))
+    s = run(world=w)
+    assert s["cardTitle"] == "a fault (named when the run ends)", s["cardTitle"]
+    assert "Fill the disk" not in (s["grdText"] or "") and "disk-fill" not in (s["grdText"] or "")
+
+
+def test_n3_a_void_card_of_a_finished_run_still_names_it():
+    onset = time.time() - 300
+    iid_ = mk_iid(onset, "9302")
+    w = make_world(incidents=[row_closed(iid_)],
+                   details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": None}, cards=cards_payload([_void_card(iid_, onset)]))
+    assert run(world=w)["cardTitle"] == "Fill the disk"
+
+
+# ---- N4: after the reveal the running card says the revealed name, not "a hidden fault" ---------------------------------
+def test_n4_after_the_reveal_the_running_card_names_the_fault_the_page_just_revealed():
+    # the gate closed the run and revealed its name; the grader still reads the app (its card is still RUNNING)
+    onset = time.time() - 80
+    iid_ = mk_iid(onset, "9401")
+    c = running_card(iid_, onset)
+    c["template"] = None
+    w = make_world(incidents=[row_closed(iid_)],
+                   details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": None}, cards=cards_payload([c]),
+                   reveal={"revealed": True, "template": "disk-fill", "title": "Disk filling: debug logging left on"})
+    # a reload of the tab that pressed Surprise me: the session key restores the surprise
+    sess = {"clockbot.surprise": json.dumps({"run_id": "r-fixture-0001", "injected_at": onset - 20})}
+    a = _run_dashboard_dom(config(), world=w, script=[{"wait": 12}, {"snap": "a"}], session=sess)["a"]
+    assert a["botRevealText"] == "The fault was: Disk filling: debug logging left on.", a["botRevealText"]
+    assert a["cardTitle"] == "Fill the disk", a["cardTitle"]
+    assert "hidden fault" not in (a["grdText"] or ""), a["grdText"]
+
+
+def test_n4_before_the_reveal_the_running_card_still_says_a_hidden_fault():
+    onset = time.time() - 5
+    iid_ = mk_iid(onset, "9402")
+    c = running_card(iid_, onset)
+    c["template"] = None
+    w = make_world(incidents=[row_active(iid_)], details={iid_: detail(iid_, events_for(onset, 0, recovered=False))},
+                   chaos_status={"active_run": "r-fixture-0001"}, cards=cards_payload([c]), reveal={"revealed": False})
+    sess = {"clockbot.surprise": json.dumps({"run_id": "r-fixture-0001", "injected_at": onset - 20})}
+    a = _run_dashboard_dom(config(), world=w, script=[{"wait": 8}, {"snap": "a"}], session=sess)["a"]
+    assert a["cardTitle"] == HIDDEN, a["cardTitle"]

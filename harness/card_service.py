@@ -434,6 +434,10 @@ class CardService:
             hit = {**c, "source": source, "injected_at": _injected_at(v) or r["rec"].get("injected_at")}
             with self.lock:
                 self._cards[key] = hit
+        if v.get("graded") is False and run_id == self.chaos.get("active_run"):
+            # a record written at once (VOID, NOT_CHECKED, nothing graded) for the fault that is still going: nameless,
+            # like a running card, until that run is no longer the active one (demo-relay N3). The cache keeps the name.
+            return {**hit, "template": None}
         return hit
 
     def _running(self, run_id: str, r: dict, now: float) -> dict:

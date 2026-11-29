@@ -68,3 +68,21 @@ def test_the_card_service_waiting_for_make_eval_serves_no_fault_name(tmp_path, m
     (c,) = rig.at(T0 + 5).cards_now()
     assert c["word"] == "RUNNING" and "make eval" in c["line"]
     assert not leaks(c), c
+
+
+def test_a_not_graded_card_of_the_run_still_in_flight_does_not_name_the_fault(tmp_path, monkeypatch):
+    """N3: the VOID / NOT_CHECKED card is written at once, while the injected fault is still the active run and Clockbot
+    is still working on it. The card service serves it nameless until the run is no longer the active one."""
+    rig = Rig(tmp_path, monkeypatch, problems=["2 alerts are pending or firing"])
+    rig.at(T0 - 2).svc.step()
+    rig.svc.probe_step()
+    rig.chaos.press(template=FAULT, at=T0)
+    rig.at(T0 + 1).svc.step()
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and c["run_id"] == RID, c
+    assert not leaks(c), c
+    assert not leaks(rig.svc.snapshot()), "nothing served names the fault while its run is the active one"
+    rig.chaos.active = None  # the run is over: the card names what it graded, as before
+    rig.at(T0 + 100).svc.step()
+    (done,) = rig.cards_now()
+    assert done["template"] == FAULT, done

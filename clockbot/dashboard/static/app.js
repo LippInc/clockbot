@@ -1787,12 +1787,19 @@
     // the fault's name is not printed while its run is going, unless this tab picked it by name; a Surprise me run's
     // name stays hidden until the gate reveals it. The grader's running card carries no name either (harness/card.py).
     if (!c) return false;
-    if (S.surprise && S.surprise.run_id && !S.revealed && String(c.run_id) === S.surprise.run_id) return true;
-    return c.state === "running" && !ownNamedPress(c);
+    if (S.surprise && S.surprise.run_id && String(c.run_id) === S.surprise.run_id) return !S.revealed;
+    if (c.state === "running") return !ownNamedPress(c);
+    // a record written at once for the run that is still going (not graded: VOID, NOT_CHECKED) is no longer "running",
+    // but the fault is still in flight
+    return c.state === "unknown" && !!S.chaosRun && String(c.run_id) === String(S.chaosRun) && !ownNamedPress(c);
   }
   function cardName(c) {
     if (!c) return "a fault";
-    if (hiddenName(c)) return S.surprise && String(c.run_id) === S.surprise.run_id ? "a hidden fault" : "a fault (named when the check ends)";
+    if (hiddenName(c)) {
+      if (S.surprise && String(c.run_id) === S.surprise.run_id) return "a hidden fault";
+      return c.state === "running" ? "a fault (named when the check ends)" : "a fault (named when the run ends)";
+    }
+    if (S.surprise && S.revealed && String(c.run_id) === S.surprise.run_id) return faultTitle(S.revealed.template);  // the gate revealed it
     if (c.state === "running") return faultTitle(S.lastBreak.template);  // own named press
     return faultTitle(c.template);
   }
