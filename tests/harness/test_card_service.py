@@ -224,7 +224,8 @@ def test_armed_only_on_a_fresh_clean_reading(rig):
     assert rig.svc.ready(T0 + 30)["armed"] is False
     rig.problems.append("client success ratio is None")
     rig.svc.probe_step()
-    assert rig.svc.ready(T0 + 1) == {"armed": False, "why": "the stack is not clean: client success ratio is None"}
+    assert rig.svc.ready(T0 + 1) == {"armed": False, "why": "the stack is not clean yet (client success ratio is None); "
+                                                            "wait for it to settle after start-up, or make reset"}
 
 
 def test_more_breaks_than_it_can_check_at_once_are_said_as_not_checked(tmp_path, monkeypatch):

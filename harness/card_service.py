@@ -219,7 +219,8 @@ class CardService:
             return
         rec = {**rec, "run_id": run_id, "template": template}
         late = now - t0
-        busy = sum(1 for r in self.runs.values() if r["phase"] == "checking")
+        with self.lock:
+            busy = sum(1 for r in self.runs.values() if r["phase"] == "checking")
         if late > LATE_S:
             self._done(rec, self._record(rec, "NOT_CHECKED", f"the card saw this break {late:.0f} s after the fault "
                                                              f"went in, too late for its own picture of the world "
@@ -308,10 +309,14 @@ class CardService:
         v, source = self.verdict(run_id)
         v = v or r["verdict"]
         key = (run_id, source)
-        if key not in self._cards:
+        with self.lock:  # the request handler fills this cache while a check thread may trim it
+            hit = self._cards.get(key)
+        if hit is None:
             c = card_of(v, self.truth, cost=run_cost(self.runs_dir, v), cap_usd=self.cap_usd)
-            self._cards[key] = {**c, "source": source, "injected_at": _injected_at(v) or r["rec"].get("injected_at")}
-        return self._cards[key]
+            hit = {**c, "source": source, "injected_at": _injected_at(v) or r["rec"].get("injected_at")}
+            with self.lock:
+                self._cards[key] = hit
+        return hit
 
     def _running(self, run_id: str, r: dict, now: float) -> dict:
         rec, w = r["rec"], r["world"]
@@ -337,7 +342,8 @@ class CardService:
             return {"armed": False, "why": "the grader has not read the stack yet"}
         ts, problems = self.probes[-1]
         if problems:
-            return {"armed": False, "why": "the stack is not clean: " + "; ".join(problems)}
+            return {"armed": False, "why": "the stack is not clean yet (" + "; ".join(problems) + "); wait for it to "
+                                          "settle after start-up, or make reset"}
         if now - ts > CLEAN_WINDOW_S:
             return {"armed": False, "why": f"the last reading of the stack is {now - ts:.0f} s old"}
         return {"armed": True, "why": "the stack is clean: the next Break it press gets an independent check"}
