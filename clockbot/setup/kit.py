@@ -184,7 +184,10 @@ def _diff(name: str, on_disk: str, new: str) -> list[str]:
 
 
 def _findings(report) -> list[str]:
-    return [f"{f.rule}{' on ' + f.service if f.service else ''}: {f.detail}" for f in report.findings]
+    out = [f"{f.rule}{' on ' + f.service if f.service else ''}: {f.detail}" for f in report.findings]
+    if len(out) > 10:
+        out = out[:10] + [f"and {len(out) - 10} more"]
+    return out
 
 
 def _normalized_line(compose_path: Path, expected_text: str | None) -> str:

@@ -2,8 +2,8 @@
 
 The owner may change three things in the file `clockbot init` writes: whether the eBPF part is on (the
 "obi" service is present), the ports OBI watches, and the read-only kit-disk mounts on node-exporter.
-`compose(text)` reads those three choices out of the file, regenerates the file from them and refuses the
-first difference, naming its dotted path (`services.prometheus.user`) and both values. There is no list of
+`compose(text)` reads those three choices out of the file, regenerates the file from them and refuses every
+difference, each naming its dotted path (`services.prometheus.user`) and both values. There is no list of
 bad spellings to get around: whatever the file holds beyond the three choices is a difference.
 
 File-only: nothing here starts a container. Before the comparison, a gate refuses, each by name:
@@ -285,33 +285,33 @@ def _join(path: str, key: object) -> str:
     return f"{path}.{key}" if path else str(key)
 
 
-def _first_diff(expected: object, found: object, path: str = "") -> tuple[str, object, object] | None:
-    """The first difference between two parsed structures, as (dotted path, expected, found). Mappings compare
-    by key whatever their order; lists by position; scalars by type and value (`True` is not `1`)."""
+def _all_diffs(expected: object, found: object, path: str = "") -> list[tuple[str, object, object]]:
+    """Every difference between two parsed structures, as (dotted path, expected, found), in the order the walk
+    meets them. Mappings compare by key whatever their order; lists by position; scalars by type and value
+    (`True` is not `1`)."""
     if isinstance(expected, dict) and isinstance(found, dict):
+        out: list[tuple[str, object, object]] = []
         for key, value in expected.items():
             if key not in found:
-                return _join(path, key), value, _MISSING
-            difference = _first_diff(value, found[key], _join(path, key))
-            if difference:
-                return difference
+                out.append((_join(path, key), value, _MISSING))
+            else:
+                out.extend(_all_diffs(value, found[key], _join(path, key)))
         for key, value in found.items():
             if key not in expected:
-                return _join(path, key), _ABSENT, value
-        return None
+                out.append((_join(path, key), _ABSENT, value))
+        return out
     if isinstance(expected, list) and isinstance(found, list):
+        out = []
         for index, (item, other) in enumerate(zip(expected, found)):
-            difference = _first_diff(item, other, f"{path}[{index}]")
-            if difference:
-                return difference
+            out.extend(_all_diffs(item, other, f"{path}[{index}]"))
         if len(found) < len(expected):
-            return f"{path}[{len(found)}]", expected[len(found)], _MISSING
+            out.append((f"{path}[{len(found)}]", expected[len(found)], _MISSING))
         if len(found) > len(expected):
-            return f"{path}[{len(expected)}]", _ABSENT, found[len(expected)]
-        return None
+            out.append((f"{path}[{len(expected)}]", _ABSENT, found[len(expected)]))
+        return out
     if type(expected) is not type(found) or expected != found:
-        return path or "file", expected, found
-    return None
+        return [(path or "file", expected, found)]
+    return []
 
 
 def _difference(path: str, expected: object, found: object) -> Finding:
@@ -457,9 +457,7 @@ def compose(text: str, kit_disks: Sequence = ()) -> VerifyReport:
     else:
         ebpf, open_ports, disks = choices
         expected_text = compose_text(ebpf=ebpf, open_ports=open_ports, kit_disks=disks)
-        difference = _first_diff(_load(expected_text), doc)
-        if difference:
-            findings.append(_difference(*difference))
+        findings.extend(_difference(*d) for d in _all_diffs(_load(expected_text), doc))
 
     node_exporter = services.get("node-exporter")
     if isinstance(node_exporter, dict):
@@ -469,11 +467,11 @@ def compose(text: str, kit_disks: Sequence = ()) -> VerifyReport:
 
 def compose_config(config_json: dict, expected_config_json: dict) -> VerifyReport:
     """The normalized second check: what `docker compose config` reads from the owner's file against the
-    same command on the regenerated file, with the same first-difference rule as `compose`."""
-    difference = _first_diff(expected_config_json, config_json)
-    if difference is None:
+    same command on the regenerated file, with the same every-difference rule as `compose`."""
+    diffs = _all_diffs(expected_config_json, config_json)
+    if not diffs:
         return VerifyReport()
-    return VerifyReport((_difference(*difference),))
+    return VerifyReport(tuple(_difference(*d) for d in diffs))
 
 
 def normalized_with_reason(path: os.PathLike[str] | str, project_directory: os.PathLike[str] | str | None = None

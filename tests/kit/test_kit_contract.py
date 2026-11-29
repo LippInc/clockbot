@@ -236,7 +236,9 @@ def test_more_than_one_fault_is_reported_not_only_the_first(tmp_path):
     refused, text = run_verify(write(tmp_path, mutate(two)()))
     assert refused
     low = text.lower()
-    assert any(w in low for w in ("digest", "sha256", "image", "privileged")), f"no fault named: {text!r}"
+    # both faults named (the sealed assertions; the sealed "digest" word is named today by the image path or
+    # the sha256 pin it shows, cut to 80 characters)
+    assert any(w in low for w in ("digest", "sha256", "image")) and "privileged" in low, f"only part of the faults named: {text!r}"
 
 
 def has_red_line(text: str) -> bool:

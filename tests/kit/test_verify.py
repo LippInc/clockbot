@@ -457,14 +457,18 @@ ITEM_IDS = [item[0] for item in ITEMS]
 @pytest.mark.parametrize(["item", "old", "new", "expected"], ITEMS, ids=ITEM_IDS)
 def test_each_changed_item_is_refused_as_a_difference_naming_its_path(item, old, new, expected):
     mutated = changed(good(), old, new)
-    (finding,) = refusal(mutated)
+    findings = refusal(mutated)
+    # the one fault, nothing else: a swap of two list items ("command order") is two positional differences of it
+    assert len(findings) == (2 if item == "command order" else 1), (item, findings)
+    finding = findings[0]
     assert (finding.rule, finding.kind) == ("differs_from_generated", "refusal"), (item, finding.detail)
     assert finding.detail.startswith(expected), (item, finding.detail)
     if expected.startswith("services."):
         assert finding.service == expected.split(": ", 1)[0].split(".")[1].split("[")[0], (item, finding.service)
     else:
         assert finding.service is None, (item, finding.service)
-    assert compose(mutated).findings == (finding,)  # the one refusal, nothing else
+    assert all(f.rule == "differs_from_generated" and f.kind == "refusal" for f in findings), (item, findings)
+    assert {f.service for f in findings} == {finding.service}, (item, findings)
 
 
 def test_a_missing_service_is_a_difference():
@@ -497,16 +501,60 @@ def test_the_root_mount_and_a_kit_disk_in_long_form_are_differences_we_write_the
 
 def test_a_kit_disk_mount_written_before_the_root_mount_is_a_difference():
     order = "      - /:/host:ro,rslave\n      - /data:/host/data:ro,rslave\n"
-    (finding,) = refusal(changed(good(kit_disks=("/data",)), order, "      - /data:/host/data:ro,rslave\n      - /:/host:ro,rslave\n"))
-    assert finding.detail == "services.node-exporter.volumes[0]: expected '/:/host:ro,rslave', found '/data:/host/data:ro,rslave'"
+    findings = refusal(changed(good(kit_disks=("/data",)), order, "      - /data:/host/data:ro,rslave\n      - /:/host:ro,rslave\n"))
+    # a swap is a difference at both positions: every difference is named, in the order the walk meets them
+    assert [f.detail for f in findings] == [
+        "services.node-exporter.volumes[0]: expected '/:/host:ro,rslave', found '/data:/host/data:ro,rslave'",
+        "services.node-exporter.volumes[1]: expected '/data:/host/data:ro,rslave', found '/:/host:ro,rslave'",
+    ]
 
 
-def test_only_the_first_difference_is_reported():
+def test_three_differences_are_all_reported_in_the_order_the_walk_meets_them():
     text = changed(good(), PROM_MEM, "    mem_limit: 1g\n")
     text = changed(text, NE_VOLUMES, NE_VOLUMES.replace("ro,rslave", "rw,rslave"))
     text = changed(text, "name: clockbot-kit\n", "name: other\n")
-    (finding,) = refusal(text)
-    assert finding.detail == "name: expected 'clockbot-kit', found 'other'"
+    findings = refusal(text)
+    assert [f.detail.split(": ", 1)[0] for f in findings] == [
+        "name", "services.prometheus.mem_limit", "services.node-exporter.volumes[0]",
+    ]
+    assert {f.rule for f in findings} == {"differs_from_generated"}
+
+
+def test_three_differences_in_three_services_give_three_findings_each_naming_its_path():
+    text = changed(good(), generate.PROMETHEUS_IMAGE, "prom/prometheus:v1.0")
+    text = changed(text, NE_VOLUMES, NE_VOLUMES + "    privileged: true\n")
+    text = changed(text, OBI_ENV, OBI_ENV + '      OTEL_EBPF_EXTRA: "1"\n')
+    findings = refusal(text)
+    assert [f.rule for f in findings] == ["differs_from_generated"] * 3
+    assert [f.service for f in findings] == ["prometheus", "node-exporter", "obi"]
+    assert findings[0].detail.startswith("services.prometheus.image: expected 'prom/prometheus:v3.16.0@sha256:"), findings[0].detail
+    assert findings[0].detail.endswith("found 'prom/prometheus:v1.0'"), findings[0].detail
+    assert [f.detail for f in findings[1:]] == [
+        "services.node-exporter.privileged: expected <absent>, found True",
+        "services.obi.environment.OTEL_EBPF_EXTRA: expected <absent>, found '1'",
+    ]
+
+
+def test_the_three_kit_shapes_still_give_no_finding():
+    assert compose(good(ebpf=False)).findings == ()                            # plain
+    assert compose(good(ebpf=False, kit_disks=("/data",))).findings == ()      # plain --disk /data
+    assert compose(good(kit_disks=("/data",))).findings == ()                  # --ebpf --open-ports 80,443 --disk /data
+    assert compose(good()).findings == ()                                      # --ebpf --open-ports 80,443
+
+
+def test_twelve_differences_show_ten_and_the_count_of_the_rest():
+    # through the kit command's printing helper, which joins the findings for the owner
+    from clockbot.setup import kit as kit_command
+    text = good()
+    extras = ("privileged", "pid", "ipc", "cgroup", "userns_mode", "network_mode",
+              "ports", "devices", "volumes_from", "extends", "env_file", "shm_size")
+    for key in reversed(extras):   # each insert lands first, so plant in reverse to keep the document order
+        text = changed(text, "  prometheus:\n", f"  prometheus:\n    {key}: hand-edit\n")
+    findings = refusal(text)
+    assert len(findings) == 12
+    lines = kit_command._findings(compose(text))
+    assert len(lines) == 11 and lines[-1] == "and 2 more"
+    assert [ln.split(": ", 2)[1] for ln in lines[:10]] == [f"services.prometheus.{key}" for key in extras[:10]]
 
 
 def test_a_value_is_shown_cut_to_80_characters():
