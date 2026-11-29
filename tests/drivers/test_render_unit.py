@@ -1450,6 +1450,18 @@ async def test_a_list_row_that_is_not_a_service_stays_unknown():
         await drv.free_plan_facts(SVC)
 
 
+async def test_previews_are_counted_the_list_asks_for_the_default_and_the_docstring_says_so():
+    """Render's list includes previews by default (`includePreviews` defaults to true); the driver sends no
+    override, so a free preview counts like any service (the safe direction), and the docstring says that."""
+    fake = FakeRender()
+    fake.named = [fake.service]
+    drv = await resolved(fake)
+    await drv.free_plan_facts(SVC)
+    assert "includePreviews" not in fake.calls[-1][2]
+    doc = RenderDriver.free_plan_facts.__doc__
+    assert "includePreviews" in doc and "stay out of the list" not in doc
+
+
 @pytest.mark.parametrize("last_cursor", ["", "c" * 201, 7, None])
 async def test_a_full_page_with_no_usable_next_cursor_leaves_the_count_unknown(last_cursor):
     fake = FakeRender()

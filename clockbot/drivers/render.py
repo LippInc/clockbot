@@ -349,9 +349,11 @@ class RenderDriver:
         - `workspace`: the service record's `ownerId` — the spec's name for the workspace's id.
         - `free_in_workspace`: free-plan services counted over GET /services?ownerId=... — every service in
           the workspace, declared or not; the key reaches them all. Static sites name no plan and consume no
-          instance hours, so they are not counted. Preview instances are a service's own instances, not
-          services of the workspace, and stay out of the list, so a busy preview can still push the workspace
-          past its free hours.
+          instance hours, so they are not counted. Preview services are in the list by default (`includePreviews`
+          defaults to true) and are counted like any service: an overcount, the safe direction. A count that
+          cannot be read for certain (a row with no plan that is not a static site, a plan that is not text or
+          outside the enum, a page that is not a list, the declared service missing from its own workspace's
+          list) raises.
         """
         sid = await self._declared_id(service)
         svc = await self._service(sid)
