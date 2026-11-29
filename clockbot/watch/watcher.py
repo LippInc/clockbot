@@ -518,11 +518,13 @@ class Watcher:
         was_on = self._rules_on
         for key, why in self._apply(profile, now):
             self.intake.withdraw(key, why, now)
+        tail = _tail_for_reload(old, profile)
         candidate = ReadingsSource(profile, old.drivers, old.http, clock=old.clock, poll_s=old.poll_s,
-                                   deadline_s=old.deadline_s, control=old.control,
-                                   log_tail=None if _is_file_tail(old) else old.log_tail)
+                                   deadline_s=old.deadline_s, control=old.control, log_tail=tail)
         if _same_inputs(old, candidate):
             old.profile = profile  # what a tick reads live: services, readings, impact lines
+            if _is_routed(old):
+                old.log_tail = tail  # the routing follows the file (the same tail object when nothing about the logs changed)
             old.set_probe_skip(self._skip)  # a removed service's skip goes
             if self._rules_on and not was_on:
                 self.attach()  # the rules were off and are on now: the hook was never registered
@@ -552,6 +554,32 @@ def _carry_history(old, new) -> None:
 def _is_file_tail(source) -> bool:
     from clockbot.readings.logs import FileLogTail
     return isinstance(source.log_tail, FileLogTail)
+
+
+def _is_routed(source) -> bool:
+    from clockbot.readings.logs import RoutedLogTail
+    return isinstance(source.log_tail, RoutedLogTail)
+
+
+def _routing(tail) -> tuple:
+    """What a `RoutedLogTail` fixed from the file: each service's kind and why-not, the files, and for each driver-read
+    service its driver and its platform (the container or unit the driver is asked for)."""
+    sources = {sid: (id(driver), svc.platform) for sid, (driver, svc) in tail.driver_tail.sources.items()}
+    return tail.kinds, tail.why, tail.file_tail.paths, sources
+
+
+def _tail_for_reload(old, profile):
+    """The log tail the source built for `profile` reads from. A `FileLogTail` source gets None (the source builds the
+    new file's tail itself); a `RoutedLogTail` is built again from the new file, with the drivers the launcher gave
+    `log_tail_for` (the source's own `drivers`), and the old one is kept when nothing it fixed has changed (a file
+    tail's warm-up is not thrown away by a reload that did not touch the logs); any other tail was injected and stays."""
+    from clockbot.readings.logs import log_tail_for
+    if _is_file_tail(old):
+        return None
+    if not _is_routed(old):
+        return old.log_tail
+    new = log_tail_for(profile, old.drivers, clock=old.log_tail.file_tail.clock)
+    return old.log_tail if _routing(new) == _routing(old.log_tail) else new
 
 
 def _same_inputs(old, new) -> bool:
