@@ -1,0 +1,526 @@
+"""P5-9: tools/kit_install.py, the installer for the kit without Docker.
+
+Every test writes only under a temporary root folder the test creates (`--root`); nothing here touches this
+machine's real root, runs systemd, or reaches the network (the fetch function is the test's own). The pins are
+fake ones whose sha256 matches fake tarballs the test builds, because the real pins name real releases.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import io
+import os
+import tarfile
+from pathlib import Path
+
+import pytest
+
+from clockbot.kit import EBPF_RED_LINE, units, verify_units
+from clockbot.kit.units import Pin
+
+TOOL = Path(__file__).resolve().parents[2] / "tools" / "kit_install.py"
+spec = importlib.util.spec_from_file_location("kit_install_tool", TOOL)
+kit_install = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(kit_install)
+
+BASE = "https://example.invalid/releases"
+
+
+def tarball(members: dict[str, bytes], kind: dict[str, bytes] | None = None) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        for name, data in members.items():
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            info.mode = 0o755
+            tar.addfile(info, io.BytesIO(data))
+    return buffer.getvalue()
+
+
+class World:
+    """Fake pins, the tarballs they name, and a fetch function that serves them (and records every call)."""
+
+    def __init__(self):
+        self.files: dict[str, bytes] = {}
+        self.calls: list[str] = []
+        self.pins: dict[str, Pin] = {}
+        for name, version, binary, flat in (("prometheus", "9.1.0", "prometheus", False),
+                                            ("node_exporter", "9.2.0", "node_exporter", False),
+                                            ("obi", "9.3.0", "obi", True)):
+            for arch in ("amd64", "arm64"):
+                stem = f"{name}-{version}.linux-{arch}" if not flat else f"{name}-v{version}-linux-{arch}"
+                member = binary if flat else f"{stem}/{binary}"
+                data = tarball({member: f"#!fake {name} {arch}\n".encode()})
+                self.files[f"{BASE}/{name}/{stem}.tar.gz"] = data
+        for name, version, binary, flat in (("prometheus", "9.1.0", "prometheus", False),
+                                            ("node_exporter", "9.2.0", "node_exporter", False),
+                                            ("obi", "9.3.0", "obi", True)):
+            files = {}
+            for arch in ("amd64", "arm64"):
+                stem = f"{name}-{version}.linux-{arch}" if not flat else f"{name}-v{version}-linux-{arch}"
+                data = self.files[f"{BASE}/{name}/{stem}.tar.gz"]
+                files[arch] = (f"{stem}.tar.gz", hashlib.sha256(data).hexdigest())
+            sums = None
+            if name == "obi":
+                sums = "SHA256SUMS"
+            self.pins[name] = Pin(name=name, version=version, binary=binary, files=files, base_url=f"{BASE}/{name}",
+                                  flat=flat, sums_name=sums)
+        self.publish_sums()
+
+    def publish_sums(self):
+        pin = self.pins["obi"]
+        text = "".join(f"{sha}  {filename}\n" for filename, sha in pin.files.values())
+        self.files[f"{pin.base_url}/SHA256SUMS"] = text.encode()
+
+    def fetch(self, url: str, max_bytes: int) -> bytes:
+        self.calls.append(url)
+        assert max_bytes > 0
+        if url not in self.files:
+            raise OSError(f"404 for {url}")
+        return self.files[url]
+
+    def env(self, **overrides) -> "kit_install.Env":
+        base = dict(fetch=self.fetch, pins=self.pins, machine="x86_64", system="Linux", kernel_release="6.8.0-45-generic",
+                    btf_present=True, read_version=lambda binary: None)
+        base.update(overrides)
+        return kit_install.Env(**base)
+
+
+@pytest.fixture
+def world():
+    return World()
+
+
+def run(argv, env, root, capsys, *extra):
+    code = kit_install.main([*argv, "--root", str(root), *extra], env)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def tree(root: Path) -> list[str]:
+    if not root.exists():
+        return []
+    return sorted(str(p.relative_to(root)).replace(os.sep, "/") for p in root.rglob("*"))
+
+
+def forbid_network(url, max_bytes):
+    raise AssertionError(f"the dry run reached the network: {url}")
+
+
+# ---- a dry run is the default ----------------------------------------------------------------------------
+
+def test_without_write_it_is_a_dry_run_that_writes_and_downloads_nothing(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, out, err = run([], world.env(fetch=forbid_network), root, capsys)
+    assert code == 0, err
+    assert not root.exists()
+    assert "dry run" in out and "--write" in out
+
+
+def test_the_dry_run_prints_every_file_it_would_write_and_where(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, out, err = run(["--ebpf", "--ports", "80,443"], world.env(fetch=forbid_network), root, capsys)
+    assert code == 0, err
+    for name, text in units.unit_files(ebpf=True, open_ports=[80, 443]).items():
+        assert f"/etc/systemd/system/{name}" in out and text in out
+    assert "/etc/clockbot-kit/prometheus.yml" in out and units.host_prometheus_config(True) in out
+    for pin in world.pins.values():
+        assert pin.url("amd64") in out and pin.files["amd64"][1] in out
+
+
+def test_the_dry_run_does_not_say_it_installed_anything(world, tmp_path, capsys):
+    _, out, _ = run([], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert "wrote" not in out.lower() and "installed" not in out.lower().replace("not installed", "")
+
+
+def test_the_real_pins_appear_in_the_default_dry_run(tmp_path, capsys):
+    env = kit_install.default_env()
+    env = kit_install.Env(**{**env.__dict__, "fetch": forbid_network, "machine": "x86_64", "system": "Linux"})
+    code, out, err = run([], env, tmp_path / "root", capsys)
+    assert code == 0, err
+    for name in ("prometheus", "node_exporter"):
+        assert units.PINS[name].files["amd64"][1] in out
+        assert units.PINS[name].url("amd64") in out
+
+
+# ---- --write ----------------------------------------------------------------------------------------------
+
+def test_write_puts_every_file_under_the_root_and_the_units_verify_clean(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, out, err = run(["--write", "--ebpf", "--ports", "80,443"], world.env(), root, capsys)
+    assert code == 0, err
+    assert (root / "etc/clockbot-kit/prometheus.yml").read_text(encoding="utf-8") == units.host_prometheus_config(True)
+    for name, text in units.unit_files(ebpf=True, open_ports=[80, 443]).items():
+        assert (root / "etc/systemd/system" / name).read_text(encoding="utf-8") == text
+    assert verify_units.directory(root / "etc/systemd/system").clean
+    assert (root / "opt/clockbot-kit/prometheus-9.1.0/prometheus").read_bytes().startswith(b"#!fake prometheus amd64")
+    assert (root / "opt/clockbot-kit/node_exporter-9.2.0/node_exporter").exists()
+    assert (root / "opt/clockbot-kit/obi-9.3.0/obi").exists()
+    assert not any(p.suffix == ".gz" for p in root.rglob("*")), "the tarballs are not kept"
+
+
+def test_write_in_tier1_makes_no_obi_files(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, _, err = run(["--write"], world.env(), root, capsys)
+    assert code == 0, err
+    assert not any("obi" in path for path in tree(root))
+    assert not any("obi" in url for url in world.calls)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="file modes are a POSIX matter")
+def test_binaries_are_executable_and_not_writable_by_the_service_user(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    mode = (root / "opt/clockbot-kit/prometheus-9.1.0/prometheus").stat().st_mode & 0o777
+    assert mode == 0o755
+    assert (root / "etc/systemd/system/clockbot-kit-prometheus.service").stat().st_mode & 0o777 == 0o644
+
+
+def test_write_prints_the_files_and_the_commands_it_leaves_to_the_owner(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    _, out, _ = run(["--write", "--ebpf", "--ports", "80"], world.env(), root, capsys)
+    assert units.unit_files(ebpf=True, open_ports=[80])["clockbot-kit-prometheus.service"] in out
+    assert "useradd" in out and "daemon-reload" in out and "enable --now" in out
+    assert "http://127.0.0.1:9090" in out
+    assert EBPF_RED_LINE in out
+
+
+def test_tier1_does_not_print_the_red_line(world, tmp_path, capsys):
+    _, out, _ = run(["--write"], world.env(), tmp_path / "root", capsys)
+    assert EBPF_RED_LINE not in out
+
+
+def test_the_installer_runs_no_command_of_its_own(world, tmp_path, capsys, monkeypatch):
+    import subprocess
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: pytest.fail("the installer started a process"))
+    monkeypatch.setattr(subprocess, "Popen", lambda *a, **k: pytest.fail("the installer started a process"))
+    assert run(["--write", "--ebpf", "--ports", "80"], world.env(), tmp_path / "root", capsys)[0] == 0
+
+
+def test_arm64_uses_the_arm64_files(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, _, err = run(["--write"], world.env(machine="aarch64"), root, capsys)
+    assert code == 0, err
+    assert all("arm64" in url for url in world.calls)
+    assert b"arm64" in (root / "opt/clockbot-kit/prometheus-9.1.0/prometheus").read_bytes()
+
+
+def test_an_arch_flag_overrides_the_machine(world, tmp_path, capsys):
+    code, out, _ = run(["--arch", "arm64"], world.env(fetch=forbid_network, machine="x86_64"), tmp_path / "root", capsys)
+    assert code == 0 and "linux-arm64" in out
+
+
+def test_an_architecture_without_a_pin_is_refused_naming_the_supported_ones(world, tmp_path, capsys):
+    code, out, err = run(["--write"], world.env(machine="riscv64"), tmp_path / "root", capsys)
+    assert code == 2 and "riscv64" in err and "amd64" in err and "arm64" in err
+    assert not (tmp_path / "root").exists() and world.calls == []
+
+
+# ---- a wrong sha256 is refused (known-bad) -----------------------------------------------------------------
+
+def test_a_tarball_with_a_wrong_sha256_is_refused_and_nothing_is_written(world, tmp_path, capsys):
+    pin = world.pins["node_exporter"]
+    filename, sha = pin.files["amd64"]
+    url = pin.url("amd64")
+    world.files[url] = world.files[url] + b"x"          # one byte more: the pinned hash no longer matches
+    root = tmp_path / "root"
+    code, out, err = run(["--write"], world.env(), root, capsys)
+    assert code == 2
+    assert filename in err and sha in err and hashlib.sha256(world.files[url]).hexdigest() in err
+    assert tree(root) == [], "nothing may be written when any tarball fails its check"
+
+
+def test_the_first_tarball_good_and_the_last_bad_still_writes_nothing(world, tmp_path, capsys):
+    url = world.pins["obi"].url("amd64")
+    world.files[url] = b"not the release"
+    root = tmp_path / "root"
+    code, _, err = run(["--write", "--ebpf", "--ports", "80"], world.env(), root, capsys)
+    assert code == 2 and "obi" in err
+    assert tree(root) == []
+
+
+def test_a_release_whose_sums_file_disagrees_with_the_pin_is_refused(world, tmp_path, capsys):
+    pin = world.pins["obi"]
+    filename, sha = pin.files["amd64"]
+    sums = world.files[f"{pin.base_url}/SHA256SUMS"].decode().replace(sha, "0" * 64)
+    world.files[f"{pin.base_url}/SHA256SUMS"] = sums.encode()
+    root = tmp_path / "root"
+    code, _, err = run(["--write", "--ebpf", "--ports", "80"], world.env(), root, capsys)
+    assert code == 2 and "SHA256SUMS" in err and sha in err
+    assert tree(root) == []
+
+
+def test_a_sums_file_that_does_not_list_the_tarball_is_refused(world, tmp_path, capsys):
+    pin = world.pins["obi"]
+    world.files[f"{pin.base_url}/SHA256SUMS"] = b"\n"
+    code, _, err = run(["--write", "--ebpf", "--ports", "80"], world.env(), tmp_path / "root", capsys)
+    assert code == 2 and "SHA256SUMS" in err and tree(tmp_path / "root") == []
+
+
+def test_a_download_that_fails_is_refused_naming_the_url_and_writes_nothing(world, tmp_path, capsys):
+    del world.files[world.pins["prometheus"].url("amd64")]
+    root = tmp_path / "root"
+    code, _, err = run(["--write"], world.env(), root, capsys)
+    assert code == 1 and world.pins["prometheus"].url("amd64") in err
+    assert tree(root) == []
+
+
+# ---- a hostile tarball (its sha256 matches the pin, so the content is the question) -----------------------
+
+def pinned_world_with(world, name, data):
+    pin = world.pins[name]
+    filename, _ = pin.files["amd64"]
+    world.files[pin.url("amd64")] = data
+    files = dict(pin.files)
+    files["amd64"] = (filename, hashlib.sha256(data).hexdigest())
+    world.pins[name] = Pin(**{**pin.__dict__, "files": files})
+    world.publish_sums()
+
+
+def symlink_tarball(top: str) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        info = tarfile.TarInfo(f"{top}/prometheus")
+        info.type = tarfile.SYMTYPE
+        info.linkname = "/etc/shadow"
+        tar.addfile(info)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("label, data", [
+    ("the binary is missing", tarball({"prometheus-9.1.0.linux-amd64/other": b"x"})),
+    ("the binary is under another folder", tarball({"../prometheus-9.1.0.linux-amd64/prometheus": b"x"})),
+    ("the binary is a symlink", symlink_tarball("prometheus-9.1.0.linux-amd64")),
+    ("not a gzip tarball", b"this is not a tar file"),
+    ("the binary is empty", tarball({"prometheus-9.1.0.linux-amd64/prometheus": b""})),
+], ids=lambda v: v if isinstance(v, str) else "")
+def test_a_tarball_that_is_not_what_the_pin_names_is_refused_and_nothing_is_written(world, tmp_path, capsys, label, data):
+    pinned_world_with(world, "prometheus", data)
+    root = tmp_path / "root"
+    code, _, err = run(["--write"], world.env(), root, capsys)
+    assert code == 2, label
+    assert "prometheus" in err and tree(root) == []
+
+
+def test_a_binary_over_the_size_limit_is_refused(world, tmp_path, capsys, monkeypatch):
+    monkeypatch.setattr(kit_install, "MAX_BINARY_BYTES", 8)
+    code, _, err = run(["--write"], world.env(), tmp_path / "root", capsys)
+    assert code == 2 and "8 bytes" in err and tree(tmp_path / "root") == []
+
+
+# ---- files that are already there --------------------------------------------------------------------------
+
+def test_a_second_run_changes_nothing_and_says_so(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    assert run(["--write"], world.env(), root, capsys)[0] == 0
+    before = {p: (root / p).read_bytes() for p in tree(root) if (root / p).is_file()}
+    world.calls.clear()
+    code, out, err = run(["--write"], world.env(), root, capsys)
+    assert code == 0, err
+    assert {p: (root / p).read_bytes() for p in tree(root) if (root / p).is_file()} == before
+    assert world.calls == [], "binaries that are already there are not downloaded again"
+    assert "already" in out
+
+
+def test_a_file_the_owner_changed_is_refused_not_overwritten(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    config = root / "etc/clockbot-kit/prometheus.yml"
+    config.write_text("# mine\n", encoding="utf-8")
+    code, _, err = run(["--write"], world.env(), root, capsys)
+    assert code == 2 and "prometheus.yml" in err and "--force" in err
+    assert config.read_text(encoding="utf-8") == "# mine\n"
+
+
+def test_force_overwrites_the_changed_file(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    config = root / "etc/clockbot-kit/prometheus.yml"
+    config.write_text("# mine\n", encoding="utf-8")
+    assert run(["--write", "--force"], world.env(), root, capsys)[0] == 0
+    assert config.read_text(encoding="utf-8") == units.host_prometheus_config()
+
+
+def test_the_dry_run_reports_a_file_that_would_be_refused(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    run(["--write"], world.env(), root, capsys)
+    (root / "etc/systemd/system/clockbot-kit-prometheus.service").write_text("[Service]\nUser=root\n", encoding="utf-8")
+    code, _, err = run([], world.env(fetch=forbid_network), root, capsys)
+    assert code == 2 and "clockbot-kit-prometheus.service" in err
+
+
+def test_a_write_that_the_system_refuses_says_to_run_with_sudo(world, tmp_path, capsys, monkeypatch):
+    def deny(path, data, mode):
+        raise PermissionError(13, "Permission denied", str(path))
+    monkeypatch.setattr(kit_install, "write_atomic", deny)
+    code, _, err = run(["--write"], world.env(), tmp_path / "root", capsys)
+    assert code == 1 and "sudo" in err and "Permission denied" in err
+
+
+# ---- the eBPF tier: its own limits -------------------------------------------------------------------------
+
+def test_ebpf_needs_ports(world, tmp_path, capsys):
+    code, _, err = run(["--ebpf"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert code == 2 and "--ports" in err
+
+
+def test_ports_need_ebpf(world, tmp_path, capsys):
+    code, _, err = run(["--ports", "80"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert code == 2 and "--ebpf" in err
+
+
+@pytest.mark.parametrize("ports", ["0", "65536", "80,80", "80;1", "", "80,"])
+def test_a_bad_port_list_is_refused_naming_the_limit(world, tmp_path, capsys, ports):
+    code, _, err = run(["--ebpf", "--ports", ports], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert code == 2 and ("1 to 65535" in err or "twice" in err), err
+
+
+def test_obi_as_root_needs_ebpf_and_writes_a_root_unit(world, tmp_path, capsys):
+    code, _, err = run(["--obi-as-root"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert code == 2 and "--ebpf" in err
+    root = tmp_path / "root"
+    assert run(["--write", "--ebpf", "--ports", "80", "--obi-as-root"], world.env(), root, capsys)[0] == 0
+    text = (root / "etc/systemd/system/clockbot-kit-obi.service").read_text(encoding="utf-8")
+    assert "User=root\n" in text and verify_units.unit("clockbot-kit-obi.service", text).clean
+
+
+@pytest.mark.parametrize("kernel, ok", [("5.7.19", False), ("5.8.0", True), ("5.8.0-generic", True), ("6.8.0-45-generic", True),
+                                       ("4.18.0-553.el8_10.x86_64", False), ("5.10.0-1017-azure", True)])
+def test_ebpf_needs_linux_5_8_or_later(world, tmp_path, capsys, kernel, ok):
+    root = tmp_path / "root"
+    code, _, err = run(["--write", "--ebpf", "--ports", "80"], world.env(kernel_release=kernel), root, capsys)
+    if ok:
+        assert code == 0, err
+    else:
+        assert code == 2 and "5.8" in err and kernel in err
+        assert tree(root) == []
+
+
+def test_ebpf_needs_btf(world, tmp_path, capsys):
+    code, _, err = run(["--write", "--ebpf", "--ports", "80"], world.env(btf_present=False), tmp_path / "root", capsys)
+    assert code == 2 and "/sys/kernel/btf/vmlinux" in err and tree(tmp_path / "root") == []
+
+
+def test_a_kernel_text_that_cannot_be_read_is_refused_for_ebpf(world, tmp_path, capsys):
+    code, _, err = run(["--write", "--ebpf", "--ports", "80"], world.env(kernel_release="weird"), tmp_path / "root", capsys)
+    assert code == 2 and "weird" in err
+
+
+def test_tier1_does_not_look_at_the_kernel(world, tmp_path, capsys):
+    code, _, err = run(["--write"], world.env(kernel_release="3.10.0", btf_present=False), tmp_path / "root", capsys)
+    assert code == 0, err
+
+
+# ---- the real root --------------------------------------------------------------------------------------------
+
+def test_write_to_the_real_root_needs_linux(world, capsys):
+    code = kit_install.main(["--write"], world.env(system="Windows", fetch=forbid_network))
+    out = capsys.readouterr()
+    assert code == 2 and "Linux" in out.err and "Windows" in out.err
+
+
+def test_a_dry_run_names_nothing_wrong_on_another_system(world, capsys):
+    assert kit_install.main([], world.env(system="Windows", fetch=forbid_network)) == 0
+
+
+# ---- the --apt path -------------------------------------------------------------------------------------------
+
+SENTINEL = b"# the owner's own prometheus.yml\nscrape_configs: []\n"
+
+
+def seed_distro_files(root: Path):
+    (root / "etc/prometheus").mkdir(parents=True)
+    (root / "etc/prometheus/prometheus.yml").write_bytes(SENTINEL)
+    (root / "etc/default").mkdir(parents=True)
+    (root / "etc/default/prometheus").write_bytes(b'ARGS=""\n')
+    (root / "etc/default/prometheus-node-exporter").write_bytes(b'ARGS=""\n')
+
+
+def distro_snapshot(root: Path) -> dict[str, bytes]:
+    return {p: (root / p).read_bytes() for p in tree(root) if (root / p).is_file() and (p.startswith("etc/prometheus") or p.startswith("etc/default"))}
+
+
+def test_apt_dry_run_prints_the_command_the_jobs_and_the_args_and_writes_nothing(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, out, err = run(["--apt"], world.env(fetch=forbid_network), root, capsys)
+    assert code == 0, err
+    assert not root.exists()
+    assert "apt install prometheus prometheus-node-exporter" in out
+    for text in units.apt_files().values():
+        assert text in out
+    assert "dry run" in out
+
+
+def test_apt_write_never_writes_the_distro_config_files_known_bad_target(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    seed_distro_files(root)
+    before = distro_snapshot(root)
+    code, out, err = run(["--apt", "--write"], world.env(fetch=forbid_network), root, capsys)
+    assert code == 0, err
+    assert distro_snapshot(root) == before, "an owner's distro config file changed"
+    assert (root / "etc/prometheus/prometheus.yml").read_bytes() == SENTINEL
+    written = [p for p in tree(root) if p not in before and (root / p).is_file()]
+    assert written and all(p.startswith("etc/clockbot-kit/apt/") for p in written), written
+    for name, text in units.apt_files().items():
+        assert (root / "etc/clockbot-kit/apt" / name).read_text(encoding="utf-8") == text
+
+
+def test_apt_write_creates_no_distro_folder_when_there_is_none(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    assert run(["--apt", "--write"], world.env(fetch=forbid_network), root, capsys)[0] == 0
+    assert not (root / "etc/prometheus").exists() and not (root / "etc/default").exists()
+    assert not (root / "etc/systemd").exists() and not (root / "opt").exists()
+
+
+def test_apt_with_the_systemd_collector_changes_only_the_node_exporter_args(world, tmp_path, capsys):
+    _, out, _ = run(["--apt", "--systemd-collector"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert "--collector.systemd" in out
+
+
+def test_apt_refuses_the_ebpf_tier_which_has_no_distro_package(world, tmp_path, capsys):
+    code, _, err = run(["--apt", "--ebpf", "--ports", "80"], world.env(fetch=forbid_network), tmp_path / "root", capsys)
+    assert code == 2 and "OBI" in err and "package" in err
+
+
+@pytest.mark.parametrize("prometheus, node, code", [
+    ("2.30.0", "1.3.1", 2), ("2.31.0", "1.3.1", 0), ("2.45.3", "1.7.0", 0), ("2.31.2", "1.3.0", 2), ("2.31.2", "1.2.9", 2),
+    (None, None, 0), ("2.31.2", None, 0),
+])
+def test_apt_takes_a_minimum_version_of_what_is_already_installed(world, tmp_path, capsys, prometheus, node, code):
+    versions = {"prometheus": prometheus, "prometheus-node-exporter": node}
+    got, out, err = run(["--apt"], world.env(fetch=forbid_network, read_version=versions.get), tmp_path / "root", capsys)
+    assert got == code, (out, err)
+    if code == 2:
+        assert "2.31" in err or "1.3.1" in err
+        assert ("2.30.0" in err) or ("1.3.0" in err) or ("1.2.9" in err)
+
+
+def test_apt_with_a_version_it_cannot_read_is_refused(world, tmp_path, capsys):
+    versions = {"prometheus": "banana", "prometheus-node-exporter": None}
+    code, _, err = run(["--apt"], world.env(fetch=forbid_network, read_version=versions.get), tmp_path / "root", capsys)
+    assert code == 2 and "banana" in err
+
+
+def test_apt_refused_version_writes_nothing(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    versions = {"prometheus": "2.30.0"}
+    code, _, _ = run(["--apt", "--write"], world.env(fetch=forbid_network, read_version=versions.get), root, capsys)
+    assert code == 2 and tree(root) == []
+
+
+# ---- the command line -------------------------------------------------------------------------------------------
+
+def test_host_is_accepted_as_a_word_so_setup_py_can_pass_its_arguments_through(world, tmp_path, capsys):
+    assert run(["--host"], world.env(fetch=forbid_network), tmp_path / "root", capsys)[0] == 0
+
+
+@pytest.mark.parametrize("argv", [["--nonsense"], ["--ports"], ["--arch", "mips"], ["--root"], ["extra"]])
+def test_an_unknown_or_incomplete_argument_is_a_usage_refusal_that_writes_nothing(world, capsys, argv, tmp_path):
+    code = kit_install.main(argv, world.env(fetch=forbid_network))
+    err = capsys.readouterr().err
+    assert code == 2 and "usage" in err.lower()
+
+
+def test_help_prints_usage_and_exits_zero(world, capsys):
+    assert kit_install.main(["-h"], world.env(fetch=forbid_network)) == 0
+    assert "--write" in capsys.readouterr().out

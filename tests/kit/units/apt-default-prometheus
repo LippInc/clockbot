@@ -1,0 +1,3 @@
+# For /etc/default/prometheus. Clockbot never writes that file: replace its ARGS line with this one, then
+# sudo systemctl restart prometheus. Loopback only; two days or 1 GB of history, whichever is hit first.
+ARGS="--web.listen-address=127.0.0.1:9090 --storage.tsdb.retention.time=2d --storage.tsdb.retention.size=1GB"
