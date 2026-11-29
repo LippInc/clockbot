@@ -589,3 +589,27 @@ def test_a_press_with_no_seed_is_not_held_for_a_make_eval_record(tmp_path, monke
     press_and_watch(rig)  # the dashboard's Break it posts no body: seed None, no make eval behind it
     (c,) = rig.at(T0 + 5).cards_now()
     assert c["word"] == "PASS" and c["source"] == "card"
+
+
+def test_a_start_reads_only_the_newest_cards_it_will_keep_not_every_card_on_disk(tmp_path, monkeypatch):
+    """L7: after a long bench the card folder holds hundreds of records with their facts; a start reads KEEP_DONE."""
+    cards = tmp_path / "eval" / "cards"
+    cards.mkdir(parents=True)
+    monkeypatch.setattr(grader, "OUT", cards)
+    ids = [f"r-20261129T{h:02d}{m:02d}00Z-{(h * 60 + m):04x}" for h in range(10, 12) for m in range(0, 60, 2)]  # 60 runs
+    assert len(ids) == 60 and len(set(ids)) == 60
+    for i, rid in enumerate(ids):
+        (cards / f"{rid}.json").write_text(json.dumps({**FIXED, "run_id": rid, "injected_at": 1000.0 + i}), encoding="utf-8")
+    (cards / "notes.json").write_text("{}", encoding="utf-8")  # not a card: never opened
+    reads = []
+    real = Path.read_text
+
+    def counting(self, *a, **k):
+        reads.append(self.name)
+        return real(self, *a, **k)
+    monkeypatch.setattr(Path, "read_text", counting)
+    svc = cs.CardService(truth=TRUTH, cap_usd=0.25, cards_dir=cards, graded_dir=tmp_path / "eval", runs_dir=tmp_path / "runs",
+                         chaos_url="http://chaos:8090", probe_world=object())
+    card_reads = [n for n in reads if n.startswith("r-")]
+    assert len(card_reads) == cs.KEEP_DONE and "notes.json" not in reads
+    assert sorted(svc.runs) == sorted(ids)[-cs.KEEP_DONE:]  # the newest ones are the ones kept

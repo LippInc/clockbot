@@ -146,7 +146,13 @@ class CardService:
     def _reload(self) -> None:
         """The cards of earlier runs, from the card's own folder (a restart keeps them)."""
         found = []
-        for p in self.cards_dir.glob("r-*.json") if self.cards_dir.is_dir() else []:
+        # run ids begin with the break's own UTC time, so the name order is the time order: read the newest KEEP_DONE
+        # (the rest are on disk and not served), not every card a long bench left behind, facts and all
+        names = sorted((p for p in self.cards_dir.glob("r-*.json") if RUN_ID_RE.match(p.stem)),
+                       key=lambda p: p.stem, reverse=True) if self.cards_dir.is_dir() else []
+        for p in names:
+            if len(found) >= KEEP_DONE:
+                break
             try:
                 v = json.loads(p.read_text(encoding="utf-8"))
             except (OSError, ValueError):
