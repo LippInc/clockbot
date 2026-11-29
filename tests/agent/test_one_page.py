@@ -786,3 +786,70 @@ async def test_upstream_resolve_during_anchor_still_reopens_held_alert(tmp_path)
     release_anchor.set()
     await finish(m)
     assert len(ops.pages) == 2 and ops.pages[1]["kind"] == "your_turn" and "web" in ops.pages[1]["title"]
+
+
+async def test_restart_rebuilds_held_behind_and_pages_when_upstream_resolves_after_restart(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+    }
+    clock, ops, m, ik = _wire_intake(services, tmp_path)
+    t0 = clock.t
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0)], clock.t)
+    await finish(m)
+    db_inc = ops.pages[0]["incident_id"]
+
+    clock.t += 50
+    web_firing = _am_alert("ServiceDown", "fp-web", "web", clock.t)
+    ik.accept([web_firing], clock.t)
+    await finish(m)
+    held_inc = next(iid for iid in m.incidents if iid != db_inc)
+
+    m2 = incmod.Manager(ops, AppView(ops.view), tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
+    ik.forward = lambda views: m2.on_alerts(views)
+    await m2.recover()
+    await finish(m2)
+    assert len(ops.pages) == 1
+    assert m2.incidents[held_inc].held_behind == [db_inc]
+
+    clock.t += 70
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), web_firing], clock.t)
+    await finish(m2)
+    assert len(ops.pages) == 2 and ops.pages[1]["kind"] == "your_turn" and "web" in ops.pages[1]["title"]
+
+
+async def test_restart_reopens_held_alert_when_upstream_resolved_while_agent_was_down(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+    }
+    clock, ops, m, ik = _wire_intake(services, tmp_path)
+    t0 = clock.t
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0)], clock.t)
+    await finish(m)
+
+    clock.t += 50
+    web_firing = _am_alert("ServiceDown", "fp-web", "web", clock.t)
+    ik.accept([web_firing], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 1
+
+    # Agent is down when db resolves
+    ik.forward = lambda views: None
+    clock.t += 70
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), web_firing], clock.t)
+
+    m2 = incmod.Manager(ops, AppView(ops.view), tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
+    ik.forward = lambda views: m2.on_alerts(views)
+    await m2.recover()
+    await finish(m2)
+    assert len(ops.pages) == 2 and ops.pages[1]["kind"] == "your_turn" and "web" in ops.pages[1]["title"]
+
+    # A second restart must not double-page
+    m3 = incmod.Manager(ops, AppView(ops.view), tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
+    ik.forward = lambda views: m3.on_alerts(views)
+    await m3.recover()
+    await finish(m3)
+    assert len(ops.pages) == 2

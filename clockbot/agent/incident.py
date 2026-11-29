@@ -450,17 +450,27 @@ class Manager:
         if self.generation != gen:
             return
         held.held_behind = []
+        self._open_firing_alerts(held, alerts, live)
+
+    def _open_firing_alerts(self, held: Incident, alerts: list[dict], live: dict | None) -> None:
         firing = {a.get("fingerprint"): a for a in (live or {}).get("firing", [])
                   if isinstance(a, dict) and a.get("fingerprint")}
-        to_open = []
+        to_open: list[dict] = []
+        released: list[str] = []
         for a in alerts:
             fp = a.get("fingerprint")
-            if not fp or fp not in firing or fp in held.reopened_fps:
+            if not fp:
+                continue
+            if fp not in held.reopened_fps:
+                released.append(fp)
+                held.reopened_fps.add(fp)
+            if fp not in firing:
                 continue
             if any(i.phase != CLOSED and fp in i.fingerprints() for i in self.incidents.values()):
                 continue
-            held.reopened_fps.add(fp)
             to_open.append(dict(firing[fp]))
+        if released:
+            _append_if_it_can(held, "held_released", fingerprints=released)
         if to_open:
             self.on_alerts(to_open)
 
@@ -1667,6 +1677,7 @@ class Manager:
         file opened (intake) is never kept: nothing read from outside may hold back a real alert's page."""
         out: list[str] = []
         kept: list[Incident] = []
+        held_recs: list[Incident] = []
         if not self.runs_dir.exists():
             return out
         for folder in sorted(self.runs_dir.glob("inc-*")):
@@ -1682,6 +1693,20 @@ class Manager:
                 continue  # the harness discarded it, even if something was written after the marker
             unpaged = bool(last_outcome) and _handover_unpaged(events, last_outcome)
             if last_outcome and last_outcome["data"].get("outcome") not in (rep.HOLDING, rep.WAITING) and not unpaged:
+                held_ev = _held_back_event(events, last_outcome)
+                opened = next((e for e in events if e["type"] == "incident_opened"), None)
+                if held_ev and ((opened or {}).get("data") or {}).get("source") != "intake":
+                    w = self._load_closed_incident(folder, events, last_outcome)
+                    if w is not None:
+                        released = {str(fp) for e in events if e["type"] == "held_released"
+                                    for fp in (e.get("data") or {}).get("fingerprints") or []}
+                        w.reopened_fps = released
+                        if any(a.get("status") != "resolved" and a.get("fingerprint") not in released for a in w.alerts):
+                            d = held_ev.get("data") or {}
+                            raw_ids = ([d["already_paged"]] if d.get("already_paged") else []) + list(d.get("also") or [])
+                            w.held_behind = list(dict.fromkeys(str(x) for x in raw_ids if x))
+                            if w.held_behind:
+                                held_recs.append(w)
                 continue
             try:
                 audit = AuditLog(path, clock=self.clock, secrets=self.secrets)
@@ -1707,20 +1732,80 @@ class Manager:
             opened = next((e for e in events if e["type"] == "incident_opened"), None)
             if inc.phase == CLOSED and ((opened or {}).get("data") or {}).get("source") != "intake":
                 kept.append(inc)
-        if kept:  # what fires now: a resolve sent while this agent was down never reached it (A2 review N1)
+        upstreams: dict[str, Incident] = {}
+        kept_ids = {inc.id for inc in kept}
+        for w in held_recs:
+            for oid in w.held_behind:
+                if oid in self.incidents or oid in kept_ids or oid in upstreams:
+                    continue
+                u_folder = self.runs_dir / oid
+                u_path = u_folder / "audit.jsonl"
+                if not u_path.exists():
+                    continue
+                try:
+                    u_events = read_events(u_path)
+                except ValueError:
+                    continue
+                if any(e["type"] == "reset" for e in u_events):
+                    continue
+                u_outcome = next((e for e in reversed(u_events) if e["type"] == "outcome"), None)
+                u = self._load_closed_incident(u_folder, u_events, u_outcome)
+                if u is not None:
+                    upstreams[oid] = u
+        live: dict | None = None
+        if kept or held_recs:  # what fires now: a resolve sent while this agent was down never reached it (A2 review N1)
             try:
                 live = await self.ops.alerts()
                 firing = {a.get("fingerprint") for a in (live or {}).get("firing", []) if isinstance(a, dict)}
             except Exception:
-                kept, firing = [], set()  # cannot tell: keep none (fewer pages held back, never more)
-            for inc in kept:
-                for a in inc.alerts:
-                    if a.get("fingerprint") not in firing:
-                        a["status"] = "resolved"
-                self._save_row(inc)  # its row says the same as the record
-        for inc in kept:  # after the loop: the recovery pages themselves are judged as before
+                kept, firing, live = [], set(), None  # cannot tell: keep none (fewer pages held back, never more)
+            if live is not None:
+                for inc in [*kept, *upstreams.values(), *held_recs]:
+                    for a in inc.alerts:
+                        if a.get("fingerprint") not in firing:
+                            a["status"] = "resolved"
+                    self._save_row(inc)  # its row says the same as the record
+        for inc in [*kept, *upstreams.values(), *held_recs]:  # after the loop: the recovery pages themselves are judged as before
             self.incidents.setdefault(inc.id, inc)
+        if held_recs:
+            for w in held_recs:
+                resolved_upstreams = {
+                    oid for oid in w.held_behind
+                    if (o := self.incidents.get(oid)) is None or not any(x.get("status") != "resolved" for x in o.alerts)
+                }
+                if not resolved_upstreams:
+                    continue
+                if live is not None:
+                    uncovered = [
+                        dict(a) for a in w.alerts
+                        if a.get("status") != "resolved" and a.get("fingerprint") not in w.reopened_fps
+                        and not any(
+                            o is not None and any(x.get("status") != "resolved" for x in o.alerts) and self._sibling_of(a, o)
+                            for o in (self.incidents.get(oid) for oid in w.held_behind)
+                        )
+                    ]
+                    if uncovered:
+                        w.held_behind = []
+                        self._open_firing_alerts(w, uncovered, live)
+                else:
+                    self._schedule_held_reopen(resolved_upstreams)
         return out
+
+    def _load_closed_incident(self, folder: Path, events: list[dict], last_outcome: dict | None) -> Incident | None:
+        try:
+            audit = AuditLog(folder / "audit.jsonl", clock=self.clock, secrets=self.secrets)
+        except ValueError:
+            return None
+        logged = _read_row(folder) or _row_from_log(folder)
+        inc = Incident(folder.name, folder, audit, [dict(a) for a in logged["alerts"]], phase=CLOSED,
+                       step="closed", outcome=logged.get("outcome"), mode=logged.get("mode"))
+        inc.closed_at = last_outcome["ts"] if last_outcome else (events[-1]["ts"] if events else None)
+        last_page = next((e for e in reversed(events)
+                          if e["type"] == "page" and (e.get("data") or {}).get("status") == "sent"), None)
+        if last_page:
+            inc.paged_kind = (last_page.get("data") or {}).get("kind")
+            inc.paged_at = last_page.get("ts")
+        return inc
 
 
 def _append_if_it_can(inc: Incident, type_: str, **data: Any) -> None:
@@ -1742,6 +1827,14 @@ def _handover_unpaged(events: list[dict], outcome: dict) -> bool:
     after = events[next(i for i, e in enumerate(events) if e is outcome) + 1:]
     return not any(e["type"] == "page_held_back"
                    or (e["type"] == "page" and (e.get("data") or {}).get("status") == "sent") for e in after)
+
+
+def _held_back_event(events: list[dict], outcome: dict | None) -> dict | None:
+    if not outcome or (outcome.get("data") or {}).get("outcome") != rep.HANDOVER:
+        return None
+    after = events[next(i for i, e in enumerate(events) if e is outcome) + 1:]
+    return next((e for e in after if e["type"] == "page_held_back"
+                 and (e.get("data") or {}).get("kind") == "your_turn"), None)
 
 
 def _alert_view(a: dict) -> dict:
