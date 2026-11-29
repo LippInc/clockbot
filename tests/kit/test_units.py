@@ -270,8 +270,7 @@ def test_obi_must_be_fenced_to_loopback_since_it_documents_no_listen_address(cha
 
 
 def test_obi_with_no_allow_line_is_unreachable_not_exposed_so_it_is_a_difference_only():
-    report = verify_units.unit(OBI, mutate(golden(OBI), "IPAddressAllow=localhost
-", ""))
+    report = verify_units.unit(OBI, mutate(golden(OBI), "IPAddressAllow=localhost\n", ""))
     assert rules(report) == {"differs_from_generated"}
 
 
