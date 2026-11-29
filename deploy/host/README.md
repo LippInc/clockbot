@@ -49,6 +49,8 @@ again after you edit the file: it changes only what changed. To move a port:
 `sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (defaults: ops API 470, agent 7100, egress
 proxy 3128, dashboard 8080; all on 127.0.0.1; the ops API port must stay below 600, see below).
 
+To upgrade Clockbot to a new version (or go back while keeping your setup file, keys and incident history), see [`docs/upgrade.md`](../../docs/upgrade.md#systemd-host-install).
+
 ### 3. Look
 
 ```bash

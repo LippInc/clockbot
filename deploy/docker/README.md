@@ -86,6 +86,8 @@ python tools/setup.py check deploy/docker/clockbot.yaml
 docker compose -f deploy/docker/compose.yml up -d --force-recreate proxyconf sockproxy opsapi   # re-renders the rule, reloads the file
 ```
 
+To upgrade Clockbot to a new version (or go back while keeping your setup file, keys and incident history), see [`docs/upgrade.md`](../../docs/upgrade.md#docker-install).
+
 ## 6. Stop
 
 ```bash
