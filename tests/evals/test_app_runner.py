@@ -2023,3 +2023,18 @@ def test_f3_2_host_a_drop_in_folder_not_as_found_after_the_set_back_is_mode_not_
     first = first_md_line(w)
     assert first.startswith("MODE NOT RESTORED: RULES") and "is not as it was found" in first
     assert "10-owner.conf" in first
+
+
+def test_f3_4_the_docstring_gives_both_full_commands_under_nohup():
+    import re
+    import shlex as sh
+    doc = RG.__doc__
+    cmds = []
+    for m in re.finditer(r"nohup python3 -m evals\.apps\.run_graded (.*?) > <out>\.log 2>&1 &", doc, re.S):
+        words = sh.split(re.sub(r"<[^>]*>", "X", m.group(1).replace("\\\n", " ")))
+        cmds.append(words)
+    assert len(cmds) == 2
+    docker, host = (RG.parse(c) for c in cmds)  # both parse with the runner's own flags
+    assert (docker.install_kind, docker.install, docker.project, docker.app_dir) == ("docker", "X", "X", "X")
+    assert (host.install_kind, host.install, host.project, host.app_dir) == ("host", None, None, "X")
+    assert "under nohup" in doc

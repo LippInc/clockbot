@@ -11,6 +11,18 @@ mode set back before it exits (exit 6). A second signal during that cleanup is d
 undo (the revert of the fault injected now, the mode line), or "nothing to restore". A run into an --out whose
 RESTORE.sh still holds something to undo stops before anything (exit 4) and leaves it as it is.
 
+Commands (as root, from the root of a Clockbot checkout; always `--dry-run` first, which prints every step and runs
+nothing). A series can take hours and one run up to about 47 minutes, so run it under nohup and read the log: a
+closed ssh session then cannot stop it, and if it does get a SIGHUP it cleans up and exits 6.
+- An app whose Clockbot is the Docker Compose install (deploy/docker/), its rows run in the app's compose folder:
+    nohup python3 -m evals.apps.run_graded --rows <rows.yaml> --outcomes <agreed.yaml> \\
+        --install <the folder holding deploy/docker/compose.yml> --project <its compose project> \\
+        --app-dir <the app's compose folder> --mode RULES --out <out> > <out>.log 2>&1 &
+- An app whose Clockbot is the host install (deploy/host/install.sh, systemd), its rows run in the app's folder:
+    nohup python3 -m evals.apps.run_graded --rows <rows.yaml> --outcomes <agreed.yaml> \\
+        --install-kind host --app-dir <the app's folder> --mode RULES --out <out> > <out>.log 2>&1 &
+  Then `tail -f <out>.log`; the headline is the first line of <out>/summary.md. Stop with `kill -INT <its pid>`.
+
 Run it on the server, as root, from the root of a Clockbot checkout (stdlib + PyYAML; it imports only
 clockbot/agent/audit.py from the product, to check each incident's hash chain). `--app-dir` is the folder every row
 command runs in, and the one RESTORE.sh's revert line goes to (default: the folder the runner was started in; a
