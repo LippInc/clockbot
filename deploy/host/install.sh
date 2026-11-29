@@ -195,7 +195,11 @@ run_clockbot() {   # python module of the installed copy, as root, writing no by
 }
 
 # ---- 4 sudoers: render, gate, check; no user, key or unit exists yet -----------------------------------------------------------------
-[ -d "$SUDOERS_DIR" ] || install -d -m 0750 -o root -g root "$SUDOERS_DIR"
+if [ -n "${CB_SUDOERS_DIR:-}" ]; then
+    [ -d "$CB_SUDOERS_DIR" ] || install -d -m 0750 -o root -g root "$CB_SUDOERS_DIR"
+else
+    [ -d /etc/sudoers.d ] || install -d -m 0750 -o root -g root /etc/sudoers.d
+fi
 run_clockbot -m clockbot.drivers.sudoers "$SETUP_SRC" --user "$CB_OPS_USER" --systemctl "$SYSTEMCTL_BIN" > "$SUDOERS_NEW" \
     || die "the sudoers lines could not be rendered from $SETUP_SRC (reasons above)"
 cb_chown "$SUDOERS_NEW" root root
