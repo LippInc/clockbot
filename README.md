@@ -49,8 +49,6 @@ Open http://localhost:8080. You see the demo shop's health, Clockbot's live view
 
 First pull and build: Clockbot's own image builds in about 20 s with no build cache (measured on a fresh clone, Windows 11, Docker Desktop, 2026-11-28). The first `docker compose up` also downloads about 225 MB of images (the Python base, Prometheus, Alertmanager, Toxiproxy and the Docker socket proxy), so allow a few minutes on a slow connection.
 
-To watch an app of your own that runs under Docker Compose, `python tools/setup.py init` drafts `clockbot.yaml` from the running app (it only reads); `--app <project>` names the Compose project when several are running, `--out <path>` sets where the draft goes, and `--force` lets it overwrite an existing file. The owner reviews the draft before using it.
-
 ### Keys and what a run costs
 
 | Key in `.env` | Needed for | Notes |
@@ -66,6 +64,23 @@ The mode shows in a banner on every screen, trace and report.
 
 - **LIVE** (key set): the agent. Claude Haiku 5.5 runs each step and escalates once to Sonnet 5.5 on signals checked in code.
 - **RULES** (no key, $0): the same stack, policy engine and actuator, with decisions from a code decision table. It is the baseline the LIVE numbers are compared against and the fallback when the model API is down. The table resolves all six scenarios too; anything it does not know it hands over.
+
+## Use it on your own app
+
+Clockbot carries no code for any one app. Everything it knows about yours is in one setup file, `clockbot.yaml`: your services and where they run, the readings it may look at, the fixes it may run, and each fix's mode. `python tools/setup.py check <file>` loads that file the way Clockbot will and lists each action's mode before anything runs.
+
+| Your app runs as | Follow | The setup file |
+|---|---|---|
+| Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads) |
+| systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | written by hand: copy the short example in that page's step 1 and change the unit name and health URL |
+
+Health probes and container or unit state need no monitoring stack of your own. Log tails come from Docker (`logs: docker`) or from the systemd journal (`logs: systemd`; the host install lets Clockbot's ops user read the journal). Disk use is read on the machine the ops API runs on, for the paths your file names: on a host install that is the host's disk; in the Docker install it is the container's own, so read the host's disk through Prometheus with node_exporter (`from: kit`). If you already run Prometheus, a `promql:` reading uses it.
+
+Alerts come from Clockbot's own checks (on by default: a service that stops answering its health probe) or are posted to the ops API by Alertmanager, Grafana, Sentry, Checkly, Uptime Kuma, or any sender you map with a `generic` source (`POST /v1/alerts/in/<source id>`).
+
+Every fix starts in `watch`: Clockbot says what it would do and does nothing. `python tools/setup.py allow <action> ask` shows what will change, asks `[y/N]`, checks the new file with the real loader and only then writes it; with `ask` Clockbot proposes that fix and waits for your yes. `auto` lets it run the fix itself, and is refused unless the file also says the service is safe for it (for example `stateless: true` for a restart).
+
+Other platforms: the setup file can also name Kubernetes (`k8s`, a service account token mounted into the ops API) and Vercel (`VERCEL_TOKEN`) services; each driver has been run by its own test script against a real kind cluster and a real Vercel project. Render (`RENDER_API_KEY`) is built the same way; its driver was run against Render's API by its own script. Railway, Netlify, Cloudflare, Fly and Heroku can be named, read through their health URL, and have no driver.
 
 ## The six scenarios
 
