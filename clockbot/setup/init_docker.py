@@ -470,8 +470,10 @@ def log_folders(found: "Found") -> list:
     taken: set = set()
     for i, (path, fids) in enumerate(rows.items(), 1):
         aid = f"compress_{fids[0]}"
-        if len(aid) > ACTION_ID_MAX or secret_rule(aid) or aid in taken:
-            aid = f"compress_logs_{i}"
+        n = i
+        while len(aid) > ACTION_ID_MAX or secret_rule(aid) or aid in taken:
+            aid = f"compress_logs_{n}"
+            n += 1
         taken.add(aid)
         out.append((path, fids, aid))
     return out
@@ -982,8 +984,10 @@ def render(found: Found, install: str = "docker") -> str:
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
     for path, fids, aid in log_folders(found):
+        first = ("the folder must be mounted into the ops API first, see \"You decide these\"" if install == "docker"
+                 else "the ops API on the host reads the folder directly, no mount is needed")
         add(f"# Log folder {path} (a bind mount of {', '.join(fids)}). The two lines below are off until you remove their # "
-            "(see \"You decide these\": the folder must be mounted into the ops API first):")
+            f"({first}):")
         add(f"#   under impact:   - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}")
         add(f"#   under actions:  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], "
             f"folder: {q(path)}, ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # trims rotated logs; "

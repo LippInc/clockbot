@@ -96,25 +96,36 @@ docker compose -f deploy/docker/compose.yml down -v     # removes it too
 ## Disks and log folders
 
 The ops API is a container, so it sees only the folders you mount into it. A disk reading
-(`disk./var/log.used_ratio`, or a `disks` entry) or a `compress_logs` folder works on a folder you mount **at the same
-path as on the host**; without the mount the ops API would measure its own container's disk, so it refuses to start
-instead, naming the path and the line to add. `init` drafts these lines (commented out) for each bind mount of your app
-whose path says `log`.
+(`disk./var/log/myapp.used_ratio`, or a `disks` entry) or a `compress_logs` folder works on a folder you mount **at the
+same path as on the host**. The ops API refuses to start if such a path is not mounted (and `/v1/reload` refuses a file
+that adds one), naming the path and the line to add, because without the mount it would measure its own container's
+disk. `init` drafts the setup-file lines for each bind mount of your app whose path says `log` (a disk reading and a
+`compress_logs` action in `watch`, commented out) and prints the compose line you need; it never writes a compose line.
 
-Add one line under `opsapi:` `volumes:` in `deploy/docker/compose.yml`:
+Add the line under `opsapi:` `volumes:` in `deploy/docker/compose.yml`:
 
 ```yaml
       # to read a disk's use: read-only is enough
       - {type: bind, source: /var/log/myapp, target: /var/log/myapp, read_only: true, bind: {create_host_path: false}}
-      # to run compress_logs on a folder: the same line without read_only, and the folder must let the ops API's user
-      # (uid 10001) write: `chown 10001 /var/log/myapp`, or `chmod o+w` it
+      # to run compress_logs on a folder: the same line without read_only
       - {type: bind, source: /srv/myapp/logs, target: /srv/myapp/logs, bind: {create_host_path: false}}
+```
+
+For `compress_logs` the folder must also be writable, and its rotated files readable, by the ops API's user (uid 10001).
+Prefer an ACL or a group to opening the folder to everyone, for example:
+
+```bash
+setfacl -m u:10001:rwx /srv/myapp/logs            # the folder: list, create and delete
+setfacl -d -m u:10001:r /srv/myapp/logs           # files created from now on
+setfacl -m u:10001:r /srv/myapp/logs/app.log.*    # the rotated files that are already there
 ```
 
 Then `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`. `compress_logs` gzips rotated files
 (`app.log.1`, never the live one) in that folder only, keeps the content, and works even when the app's container is
-stopped. It stays in `watch` until you `allow` it (section 5). Only mount what you want Clockbot to read or compress:
-a folder you do not mount is never touched.
+stopped. The action `init` drafts is in `watch`, and stays there until you `allow` it (section 5); one you write with
+`mode: auto` runs on its own. A folder on a memory filesystem (tmpfs, including a host tmpfs you bind) is not read as a
+disk and the start refuses it. Only mount what you want Clockbot to read or compress: a folder you do not mount is
+never touched.
 
 ## What is isolated
 

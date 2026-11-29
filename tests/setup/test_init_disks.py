@@ -93,3 +93,30 @@ def test_the_commented_lines_are_valid_when_the_owner_removes_the_hash(tmp_path)
     a = p.actions["compress_web"]
     assert a.verb == "compress_logs" and a.folder == "/srv/demo/logs" and p.mode_table()["compress_web"] == "watch"
     assert any(c.reading == "disk./srv/demo/logs.used_ratio" for c in p.impact)
+
+
+# ---- fix run 1 ----------------------------------------------------------------------------------------------------
+def test_two_folders_of_one_service_never_share_an_action_id(tmp_path):
+    # `compress_logs_2` is both the first folder's own id (service logs_2) and the fallback of the second
+    code, text, said, *_ = run_init(
+        tmp_path, [_logs2(["/srv/a/logs", "/srv/b/logs"])], Fetch({"http://127.0.0.1:8080/": 200}))
+    assert code == 0, said
+    ids = [ln.split("under actions:")[1].split(":")[0].strip().strip('"') for ln in text.splitlines()
+           if ln.startswith("#   under actions:")]
+    assert len(ids) == 2 and len(set(ids)) == 2, ids
+
+
+def _logs2(paths):
+    c = mk("demo-logs_2-1", "logs_2", exposed=[8000], published={8000: 8080})
+    c["Mounts"] = [bind(p, "/app/logs") for p in paths]
+    return c
+
+
+def test_the_host_install_comment_does_not_say_the_folder_must_be_mounted(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
+                                    Fetch({"http://127.0.0.1:8080/": 200}), args=["--install", "host"])
+    line = next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))
+    assert code == 0 and "mounted into the ops API" not in line and "on the host" in line
+    code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
+                                    Fetch({"http://127.0.0.1:8080/": 200}), args=["--force"])
+    assert "mounted into the ops API" in next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))
