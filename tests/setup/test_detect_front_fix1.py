@@ -427,6 +427,7 @@ Found Compose app demo: 1 service(s).
 Memory now (memory_ratio as Clockbot reads it; MemoryHigh fires at 0.90 and rising, or 0.97):
   web: no memory limit set, so Clockbot reads its memory_ratio against the host's memory: it stays small unless the container is eating the host (give it mem_limit, or deploy.resources.limits.memory, in its compose file for a ratio of its own limit)
 Front door: http://127.0.0.1:PORT/ asked once from this machine (answered 200); written as the reading front_door with an impact line.
+Data folders: no `writable` readings are written for a Docker app. Reading a folder inside the app's container needs `docker exec` in it, which is a new privilege Clockbot does not take. To watch a data folder by hand, run `docker exec <container> sh -c 'test -w <folder> && echo yes'` now and then (it prints yes while the app's user can write there), or mount the folder into the ops API to watch its disk use (see deploy/docker/README.md).
 
 You decide these (each is a commented line, or an empty value, in the file):
   1. app.description: write what the app is for (shown to the model, 300 characters at most)

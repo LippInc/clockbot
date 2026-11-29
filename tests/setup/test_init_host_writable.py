@@ -361,7 +361,8 @@ def test_a_unit_that_names_no_folder_says_nothing(tmp_path, fs):
     """Known-bad: a note for every unit on a host where init cannot look up a user."""
     fs[0].users = {}
     text, said = draft(tmp_path, ["--unit", "notes-web.service"], host_with(user="appsvc"))
-    assert "data folder" not in said and not writable_lines(text)
+    before = said.split("Not watched (")[0]          # notice's Not watched list names the item on purpose
+    assert "data folder" not in before and not writable_lines(text)
 
 
 def test_a_datastore_from_a_package_is_not_an_app_unit(tmp_path, fs):
