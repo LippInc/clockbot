@@ -365,12 +365,22 @@ class Restore:
         else:
             lines += ["# Run it ONLY if the runner died without its own cleanup (kill -9, an OOM kill, a reboot): its "
                       "log then ends", "# without a '<id>: revert' or 'mode set back' line after the last inject.",
-                      "set -x"]
+                      "# When every step below works it rewrites itself to say nothing is left (LOW-4); else it is kept.",
+                      "set -x", "fail="]
             if self.revert:
                 fid, cmd = self.revert
-                lines += [f"# the revert of {fid}", f"cd {shlex.quote(self.app_dir)} && (", cmd.rstrip("\n"), ")"]
+                lines += [f"# the revert of {fid}", "{", f"cd {shlex.quote(self.app_dir)} && (", cmd.rstrip("\n"), ")",
+                          "} || fail=1"]
             if self.mode:
-                lines += self.install.restore_lines(self.mode)
+                lines += [x if x.startswith("#") else f"{x} || fail=1" for x in self.install.restore_lines(self.mode)]
+            # the done text is split in two quoted words: a pending RESTORE.sh must never hold the phrase the next
+            # run reads as "done" (_series), only the file this line writes may
+            done = shlex.quote(self.path.resolve().as_posix())
+            lines += ['if [ -z "$fail" ]; then',
+                      f"  printf '%s\\n' '#!/bin/sh' \"# nothing \"'to restore: RESTORE.sh ran to the end at '\""
+                      f"$(date -u +%Y-%m-%dT%H:%M:%SZ) and undid all it held.\" 'exit 0' > {done}",
+                      "else", '  echo "RESTORE.sh: a step failed (above); this file is kept as it is" >&2', "  exit 1",
+                      "fi"]
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         try:

@@ -2123,3 +2123,34 @@ def test_low3_help_says_run_it_under_nohup(capsys):
         RG.parse(["--help"])
     out = " ".join(capsys.readouterr().out.split())
     assert "under nohup" in out and "exit 6" in out and "--dry-run first" in out
+
+
+# ---- LOW-4: RESTORE.sh, once every step it holds has worked, rewrites itself to "nothing to restore" ---------------
+def _left_restore(tmp_path, revert: str) -> Path:
+    """The RESTORE.sh a runner killed with -9 right after an inject leaves (the revert pending, the mode untouched)."""
+    w = World(tmp_path)
+    inst = RG.DockerInstall(w.install, None, w, w.clock, w.sleep, lambda m: None)
+    r = RG.Restore(tmp_path / "out", inst, w.clock, lambda m: None, str(tmp_path))
+    r.revert = ("f1", revert)
+    r.write()
+    return r.path
+
+
+def test_low4_restore_sh_that_undid_everything_says_nothing_to_restore_and_the_next_run_goes(tmp_path):
+    flag = tmp_path / "f1.broken"
+    flag.write_text("x", encoding="utf-8")
+    path = _left_restore(tmp_path, "rm -f f1.broken")  # relative: it must run in the app's folder
+    assert "nothing to restore" not in path.read_text(encoding="utf-8")
+    r = RG.Shell().run(f"sh {RG.shlex.quote(path.as_posix())}", 30)
+    assert r.ok, r.stderr
+    assert not flag.exists() and "nothing to restore" in path.read_text(encoding="utf-8")
+    w = World(tmp_path)
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 0  # not exit 4: nothing is left to undo
+
+
+def test_low4_restore_sh_whose_step_fails_is_kept_as_it_was(tmp_path):
+    path = _left_restore(tmp_path, "false")
+    before = path.read_text(encoding="utf-8")
+    r = RG.Shell().run(f"sh {RG.shlex.quote(path.as_posix())}", 30)
+    assert r.rc == 1 and path.read_text(encoding="utf-8") == before and "nothing to restore" not in before
