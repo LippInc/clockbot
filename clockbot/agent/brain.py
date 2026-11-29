@@ -34,12 +34,12 @@ from typing import Any
 from ..profile import SERVICE_READINGS
 from ..profile import ownertext  # the one instruction rule, shared with the loader (A3 dropped brain's re-export)
 from ..profile.ownertext import owner_text_problem
+from . import opsline
 from . import prompt
 from .audit import AuditLog
 from .basis import OPS_API, BasisGap, basis_gap as _basis_gap, norm
 from .appview import alert_service
-from .collector import (EMPTY, FAILED, LOG_KEEP, LOG_TAIL, MEMBER_NOTE, OK, TRUSTED, UNTRUSTED, Bundle, Evidence,
-                        parse_log_line)
+from .collector import (EMPTY, FAILED, LOG_TAIL, MEMBER_NOTE, OK, TRUSTED, UNTRUSTED, Bundle, Evidence, add_logs)
 from .model import HAIKU, SONNET, IncidentModel, Reply
 from .opsclient import OpsClient, SourceDown
 from .rules import GATE_CHECKS
@@ -64,7 +64,6 @@ KIND = {"metrics": "metrics", "promql": "metrics", "probe": "probes", "probes": 
 # An answered reading's item source by the reading's own source (plan critic H2: promql stays `metrics`,
 # a probe stays `probe`); any other source keeps its own name.
 READING_ITEM_SOURCE = {"promql": "metrics", "probe": "probe"}
-LOG_LEVELS = ("critical", "fatal", "error", "warning", "warn", "info", "debug", "unparsed")
 _STATE_KEY = re.compile(r"[a-z][a-z0-9_]{0,47}")
 _WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,39}")
 
@@ -541,26 +540,16 @@ class LiveRun:
                 for p in self.view.parents(svc) if p in resolved and resolved[p] != svc]
 
     async def _read_logs(self, svc: str) -> None:
-        b = self.bundle
+        """A service's log tail, shown by the collector's own renderer (`add_logs`), so a line reads the same here as in
+        the first bundle, prefix included. The ops log is read again for Clockbot's own changes; when it cannot be read
+        the lines come without the prefix (the prefix says only what the ops log shows)."""
         raw = await self.ops.logs(svc, LOG_TAIL)
-        parsed = [parse_log_line(x) for x in (raw or {}).get("lines", [])]
-        levels: dict[str, int] = {}
-        statuses: dict[str, int] = {}
-        for p in parsed:
-            level = str(p.get("level") or "").lower()
-            level = level if level in LOG_LEVELS else "other"   # a trusted count holds code's words only
-            levels[level] = levels.get(level, 0) + 1
-            if isinstance(p.get("status"), int) and not isinstance(p.get("status"), bool):
-                statuses[str(p["status"])] = statuses.get(str(p["status"]), 0) + 1
-        b.add("log_summary", svc, TRUSTED, OK if parsed else EMPTY,
-              {"levels": levels, "statuses": statuses, "lines": len(parsed)},
-              f"last {len(parsed)} log lines of {svc}: levels {json.dumps(levels, sort_keys=True)}, "
-              f"statuses {json.dumps(statuses, sort_keys=True)}")
-        bad = [p for p in parsed if str(p.get("level") or "").lower() in ("critical", "fatal", "error", "warning",
-                                                                          "warn", "unparsed")][-LOG_KEEP:]
-        text = "\n".join(f"{p.get('ts') or p.get('docker_ts') or ''} {p.get('level')} status={p.get('status')} "
-                         f"path={p.get('path', '')} msg={p.get('msg', '')}" for p in bad)
-        b.add("logs", svc, UNTRUSTED, OK if bad else EMPTY, bad, text)
+        try:
+            entries = await self.ops.oplog(self.session.gw.clock() - 3600)
+        except SourceDown:
+            entries = None
+        changes = [] if entries is None else opsline.own_changes(entries, self.view.actions)
+        add_logs(self.bundle, svc, raw if isinstance(raw, dict) else {}, changes=changes)
 
     async def _read_source(self, src: str) -> None:
         b = self.bundle
@@ -574,12 +563,8 @@ class LiveRun:
             self._add_alerts(data)
         elif src == "oplog":
             data = await self.ops.oplog(self.session.gw.clock() - 3600)
-            rows = data.get("entries") if isinstance(data, dict) else data
-            es = [e for e in rows if isinstance(e, dict) and e.get("kind") in ("job_started", "job_finished", "refused")] \
-                if isinstance(rows, list) else []
-            b.add("oplog", "oplog (re-read)", TRUSTED, OK, data, "ops in the last hour: " + ("; ".join(
-                f"{e.get('kind')} {e.get('op')} {json.dumps(e.get('params', {}), sort_keys=True)} at {e.get('ts')}"
-                for e in es[-12:]) or "none"))
+            b.add("oplog", "oplog (re-read)", TRUSTED, OK, data,
+                  opsline.render_oplog(data, self.session.gw.clock(), opsline.session_incident_id(self.session)))
 
     def _service_lines(self, data: Any) -> list[dict]:
         """The ops API's driver state per service as reading lines: TRUSTED numbers under id-shaped keys, the

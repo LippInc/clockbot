@@ -517,7 +517,7 @@ class IntakeService:
         self._open_by_service[service] = st
         audit.append("incident_opened", alerts=[claim], mode=m.mode, onset_ts=None, source="intake", item_id=item_id,
                      read_only=True)
-        bundle = await collect(self.ops, claim, self.view, m.clock())
+        bundle = await collect(self.ops, claim, self.view, m.clock(), incident_id=iid)
         audit.append("evidence", fresh_after_fix=False, resolved=getattr(bundle, "resolved", None) or {}, called=bundle.called,
                      items=[e.as_audit() for e in bundle.items])
         audit.append("intake_claim", item_id=item_id, sha256=doc.sha256, format=_fmt(doc), service=service,

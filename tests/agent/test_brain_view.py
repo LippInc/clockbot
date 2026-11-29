@@ -9,7 +9,7 @@ import pytest
 
 from clockbot.agent import brain as br
 from clockbot.agent import prompt
-from clockbot.agent.collector import FAILED, OK, TRUSTED, UNTRUSTED, Bundle
+from clockbot.agent.collector import FAILED, LOG_LEVELS, OK, TRUSTED, UNTRUSTED, Bundle
 
 from .tb_rig import (P_YAML, SANDBOX_YAML, RigOps, events, expected_fixes_block, make_run, make_view, mutated,
                      tool_use, view_dict)
@@ -378,9 +378,10 @@ async def test_read_source_alerts_keeps_annotation_text_out_of_the_trusted_item(
 
 
 @pytest.mark.parametrize("answer,want", [
-    ([], "ops in the last hour: none"),
+    ([], "ops in the last hour (now 00:00:00 UTC): none"),
     ({"entries": [{"kind": "job_finished", "op": "restart_grafana", "params": {}, "ts": 5.0},
-                  {"kind": "note", "op": "x"}]}, 'ops in the last hour: job_finished restart_grafana {} at 5.0'),
+                  {"kind": "note", "op": "x"}]},
+     'ops in the last hour (now 00:00:00 UTC): job_finished restart_grafana {} at 00:00:05 UTC (after now: the clocks differ)'),
 ])
 async def test_read_source_oplog_lists_the_ops_of_the_last_hour(tmp_path, answer, want):
     class OplogOps(RigOps):
@@ -400,7 +401,7 @@ async def test_read_logs_counts_only_code_written_level_words_in_its_trusted_sum
     await run._run_tool(tool_use("read_logs", service="grafana"))
     summary = run.bundle.items[0]
     assert summary.trust == TRUSTED and summary.source == "log_summary"
-    assert set(summary.data["levels"]) <= set(br.LOG_LEVELS) | {"other"} and "obeyme" not in summary.text
+    assert set(summary.data["levels"]) <= set(LOG_LEVELS) | {"other"} and "obeyme" not in summary.text
 
 
 @pytest.mark.parametrize("answer,want_trust,want_status", [

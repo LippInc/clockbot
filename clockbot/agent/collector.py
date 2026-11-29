@@ -20,6 +20,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from . import opsline
 from .appview import AppView, alert_service
 from .opsclient import OpsClient, SourceDown
 
@@ -28,6 +29,9 @@ OK, FAILED, EMPTY = "ok", "failed", "empty"
 
 LOG_TAIL = 300
 LOG_KEEP = 40
+LOG_LEVELS = ("critical", "fatal", "error", "warning", "warn", "info", "debug", "unparsed")
+# the levels whose lines the model reads (an app's own word for its level is lower-cased first)
+BAD_LEVELS = ("critical", "fatal", "error", "warning", "warn", "unparsed")
 DATAMARK = "ˆ"  # spotlighting: the model sees untrusted text with this mark between words
 # The item source of each reading kind (critic H2: a promql reading is `metrics`, a probe reading is `probe`).
 SOURCE_OF_KIND = {"promql": "metrics", "probe": "probe", "runtime": "runtime", "host": "host", "log_count": "log_count"}
@@ -303,8 +307,11 @@ def _resolved(view: AppView, rows: Any) -> dict[str, str]:
     return out
 
 
-def add_logs(b: Bundle, svc: str, raw: Any, error: str = "") -> None:
-    """A service's log tail: a TRUSTED summary (levels, statuses) and its UNTRUSTED error and warning lines."""
+def add_logs(b: Bundle, svc: str, raw: Any, error: str = "", changes: list[dict] | None = None) -> None:
+    """A service's log tail: a TRUSTED summary (levels, statuses) and its UNTRUSTED error and warning lines. `changes`
+    are Clockbot's own restarts, rollbacks and redeploys from the ops log (`opsline.own_changes`): a line of this
+    service logged within a minute after one of its own gets a plain prefix saying so, facts only. The time is the
+    container runtime's stamp on the line (the app's own `ts` only when the runtime gave none)."""
     if raw is None:
         b.add("logs", svc, UNTRUSTED, FAILED, error=error, text="")
         b.add("log_summary", svc, TRUSTED, FAILED, error=error, text=f"logs of {svc}: not available ({error})")
@@ -313,16 +320,21 @@ def add_logs(b: Bundle, svc: str, raw: Any, error: str = "") -> None:
     counts: dict[str, int] = {}
     statuses: dict[str, int] = {}
     for p in parsed:
-        counts[p["level"]] = counts.get(p["level"], 0) + 1
-        if p.get("status"):
+        level = str(p.get("level") or "").lower()
+        level = level if level in LOG_LEVELS else "other"   # a trusted count holds code's words only
+        counts[level] = counts.get(level, 0) + 1
+        if isinstance(p.get("status"), int) and not isinstance(p.get("status"), bool):
             statuses[str(p["status"])] = statuses.get(str(p["status"]), 0) + 1
     b.add("log_summary", svc, TRUSTED, OK if parsed else EMPTY, {"levels": counts, "statuses": statuses, "lines": len(parsed)},
           f"last {len(parsed)} log lines of {svc}: levels {json.dumps(counts, sort_keys=True)}, statuses "
           f"{json.dumps(statuses, sort_keys=True)}")
-    bad = [p for p in parsed if p["level"] in ("error", "warning", "unparsed")][-LOG_KEEP:]
-    text = "\n".join(f"{p.get('ts') or p['docker_ts']} {p['level']}"
-                     + (f" status={p.get('status')} path={p.get('path', '')}" if "path" in p else "")
-                     + f" msg={p['msg']}" for p in bad)
+    bad = [p for p in parsed if str(p.get("level") or "").lower() in BAD_LEVELS][-LOG_KEEP:]
+    text = "\n".join(
+        opsline.after_own_change((p["docker_ts"], p.get("ts")), svc, changes or [])
+        + f"{p.get('ts') or p['docker_ts']} {p['level']}"
+        + (f" status={p.get('status')} path={p.get('path', '')}" if "path" in p else "")
+        + f" msg={p['msg']}"
+        for p in bad)
     b.add("logs", svc, UNTRUSTED, OK if bad else EMPTY, bad, text)
 
 
@@ -340,10 +352,13 @@ def runbook_text(view: AppView, alert: str, service: str | None) -> tuple[list, 
     return entries, "; ".join(parts)
 
 
-async def collect(ops: OpsClient, alert: dict, view: AppView | None, now: float, into: Bundle | None = None) -> Bundle:
+async def collect(ops: OpsClient, alert: dict, view: AppView | None, now: float, into: Bundle | None = None,
+                  incident_id: str | None = None) -> Bundle:
     """The standard bundle for an alert. Reads only; nothing here changes the world. `into` appends to an
     existing bundle (LIVE's fresh evidence after a fix keeps the ids the model already cites unique). With no view
-    (intake's read-only claim incidents, until intake reads the view) only the services and the job log are read."""
+    (intake's read-only claim incidents, until intake reads the view) only the services and the job log are read.
+    `incident_id` is the incident the bundle is for: the ops-history line marks its own jobs `this incident`
+    (without it a job of this incident reads `for incident <id>`, still true and still not another incident's)."""
     b = into if into is not None else Bundle()
     add_alert(b, alert)
     service = alert_service(alert)
@@ -377,12 +392,15 @@ async def collect(ops: OpsClient, alert: dict, view: AppView | None, now: float,
             add_readings(b, view, names, None, got.detail if isinstance(got, SourceDown) else repr(got)[:200])
         else:
             add_readings(b, view, names, got if isinstance(got, dict) else {})
+    oplog = results.get("oplog")
+    changes = ([] if oplog is None or isinstance(oplog, BaseException)
+               else opsline.own_changes(oplog, view.actions if view is not None else None))
     for s in logs:
         got = results[f"logs:{s}"]
         if isinstance(got, BaseException):
             add_logs(b, s, None, got.detail if isinstance(got, SourceDown) else repr(got)[:200])
         else:
-            add_logs(b, s, got if isinstance(got, dict) else {})
+            add_logs(b, s, got if isinstance(got, dict) else {}, changes=changes)
     if disk:
         got = results["disk"]
         if isinstance(got, BaseException):
@@ -396,7 +414,7 @@ async def collect(ops: OpsClient, alert: dict, view: AppView | None, now: float,
         if isinstance(got, BaseException):
             _failed(b, name, got)
         else:
-            b.add(name, name, TRUSTED, OK, got, render(name, got))
+            b.add(name, name, TRUSTED, OK, got, render(name, got, now=now, incident_id=incident_id))
 
     alertname = alert.get("alertname", "?")
     if view is None:
@@ -411,7 +429,8 @@ async def collect(ops: OpsClient, alert: dict, view: AppView | None, now: float,
     return b
 
 
-def render(name: str, data: Any, words: frozenset[str] = frozenset()) -> str:
+def render(name: str, data: Any, words: frozenset[str] = frozenset(), now: float | None = None,
+           incident_id: str | None = None) -> str:
     if name == "services":
         parts = []
         for s in (data or {}).get("services", []) if isinstance(data, dict) else []:
@@ -450,8 +469,9 @@ def render(name: str, data: Any, words: frozenset[str] = frozenset()) -> str:
             parts.append(f"largest files in {key(k)}: {listing}")
         return "; ".join(parts)
     if name == "oplog":
-        es = [e for e in data.get("entries", []) if e.get("kind") in ("job_started", "job_finished", "refused")]
-        return "ops in the last hour: " + ("; ".join(f"{e.get('kind')} {e.get('op')} {json.dumps(e.get('params', {}), sort_keys=True)} at {e.get('ts')}" for e in es[-12:]) or "none")
+        if now is None:
+            raise ValueError("render('oplog') needs the bundle's clock as now")
+        return opsline.render_oplog(data, now, incident_id)
     if name == "alerts":
         def row(a: dict) -> str:
             svc = alert_service(a)

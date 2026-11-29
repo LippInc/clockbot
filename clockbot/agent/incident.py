@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from ..profile import ownertext  # the one instruction rule (owner_text_problem's), shared with the loader
 from . import brain as br
+from . import opsline
 from . import report as rep
 from . import rules, verifier
 from .appview import AppView, ViewError, alert_service
@@ -504,7 +505,7 @@ class Manager:
         inc.view = self.view
         inc.step = "collect"
         primary = inc.alerts[0]
-        bundle = await collect(self.ops, primary, inc.view, self.clock())
+        bundle = await collect(self.ops, primary, inc.view, self.clock(), incident_id=inc.id)
         inc.resolved = dict(bundle.resolved)
         self._log_bundle(inc, bundle)
         start = await verifier.snapshot(self.ops, inc.view, primary, self.clock)
@@ -1267,7 +1268,7 @@ class Manager:
                 await self._live_diagnosis(inc, v.reason)
             else:
                 try:
-                    fresh = await collect(self.ops, inc.alerts[0], inc.view, self.clock())
+                    fresh = await collect(self.ops, inc.alerts[0], inc.view, self.clock(), incident_id=inc.id)
                     self._log_bundle(inc, fresh, fresh_after_fix=True)
                 except Exception as exc:
                     inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
@@ -1306,7 +1307,7 @@ class Manager:
         run: br.LiveRun = inc.live
         start = len(run.bundle.items)
         try:
-            await collect(self.ops, inc.alerts[0], inc.view, self.clock(), into=run.bundle)
+            await collect(self.ops, inc.alerts[0], inc.view, self.clock(), into=run.bundle, incident_id=inc.id)
         except Exception as exc:
             inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
         new = run.bundle.items[start:]
@@ -1506,11 +1507,8 @@ class Manager:
                          items=[e.as_audit() for e in b.items])
         oplog = b.get("oplog")
         if oplog and oplog.status == "ok" and not fresh_after_fix:
-            for e in [e for e in (oplog.data or {}).get("entries", []) if e.get("kind") == "job_finished"
-                      and e.get("op") not in ("page",)][-5:]:
-                inc.audit.append("seen_before", line=f"{e.get('op')} {json.dumps(e.get('params', {}), sort_keys=True)} "
-                                                     f"finished {e.get('status')} at {rep.clock_time(e.get('ts'))} "
-                                                     f"(ops log; a pointer, never a precondition)")
+            for row in opsline.render_rows(oplog.data, self.clock(), inc.id, kinds=("job_finished",), keep=5, skip_ops=("page",)):
+                inc.audit.append("seen_before", line=f"{row} (ops log; a pointer, never a precondition)")
 
     # ---- control --------------------------------------------------------------------------------------
     async def kill(self, by: str, at: float | None) -> list[str]:
