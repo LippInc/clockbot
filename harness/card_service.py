@@ -61,9 +61,22 @@ LATE_S = 8.0
 CLEAN_WINDOW_S = 20.0
 # Chaos applies a break's steps (flags, deploy, toxics) and only then stamps `injected_at`, so a pre-probe pass that
 # ends within this long of the stamp may have read the fault going in. Such a pass cannot say the stack was dirty before
-# the break, so a dirty one is skipped. 2 s is a judgement, not a measured figure: a pass is a handful of GETs and takes
-# well under a second, so it covers a pass that read the last step as it landed, plus the time chaos takes to stamp.
+# the break, so a dirty one is skipped, but only when every problem it shows is one of BREAK_CAUSED, below. 2 s is a
+# judgement, not a measured figure: a pass is a handful of GETs and takes well under a second, so it covers a pass that
+# read the last step as it landed, plus the time chaos takes to stamp.
 INJECTION_SETTLE_S = 2.0
+# The pre_probe problems (harness/run.py pre_probe's own wording, matched by prefix; a test pins them to it) that a
+# break's own steps cause at once, so a reading showing only these, inside INJECTION_SETTLE_S, may be the fault going in:
+#   "a chaos run is still active"   chaos marks the run active (sandbox/chaos/app.py:222, set_active) right after the
+#                                   steps and the stamp, so a pass begun before the stamp can read it
+#   "router is not on blue"         the deploy step (sandbox/chaos/inject.py:298, apply_deploy) switches the router
+#   "flag "                         the flags step (sandbox/chaos/inject.py:226, apply_flags) sets flags off baseline
+#   "payments proxy is not clean"   the toxiproxy step (sandbox/chaos/inject.py:310, apply_toxiproxy) disables the proxy
+#                                   or adds latency to it
+# Every other problem is not skipped, whatever its timing, because a break cannot cause it within this long:
+# "N alerts are pending or firing" (a 5 s scrape plus `for:` 5-10 s in sandbox/config/alerts.yml), "client success
+# ratio is X" (a 30 s rate window), "cannot read the alerts", and "probe error <Exc>" (a dead service or a timeout).
+BREAK_CAUSED = ("a chaos run is still active", "router is not on blue", "flag ", "payments proxy is not clean")
 # `make eval` and `make shift` write their record the moment their own observation ends, which is within seconds of the
 # card's. A break either drove (both post an int seed; the dashboard's Break it posts none) shows RUNNING until the
 # record lands, for at most this long after the card's own check ended, so a dead harness run never leaves a card
@@ -233,10 +246,12 @@ class CardService:
     def _not_clean(self, t0: float) -> list[str]:
         """Empty only when the NEWEST trusted reading within CLEAN_WINDOW_S before the break is clean; else what was
         wrong. A newer dirty reading wins over an older clean one, so a break is never graded on a stack the card's
-        own ready line would call not armed, except a dirty pass that ended within INJECTION_SETTLE_S of the break:
-        it may have read the fault going in, so it is skipped (and counts only when no other reading exists)."""
+        own ready line would call not armed, except a dirty pass that ended within INJECTION_SETTLE_S of the break and
+        shows only problems the break's own steps cause at once (BREAK_CAUSED): it may have read the fault going in,
+        so it is skipped (and counts only when no other reading exists). Any other problem decides as before."""
         before = [(ts, p, end) for ts, p, end in self.probes if ts <= t0]
-        trusted = [(ts, p, end) for ts, p, end in before if not p or end <= t0 - INJECTION_SETTLE_S] or before
+        trusted = [(ts, p, end) for ts, p, end in before
+                   if not p or end <= t0 - INJECTION_SETTLE_S or not all(x.startswith(BREAK_CAUSED) for x in p)] or before
         window = [(ts, p) for ts, p, end in trusted if ts >= t0 - CLEAN_WINDOW_S]
         if window:
             return window[-1][1]
@@ -361,11 +376,14 @@ class CardService:
             return []
         return names[:KEEP_DONE]
 
-    def _graded(self, run_id: str) -> tuple[dict, str] | None:
+    def _graded(self, run_id: str, folders: list[Path] | None = None) -> tuple[dict, str] | None:
         """(the harness run's own verdict for this run, whose it is): `make eval`'s `<run_id>.json` beside the
-        scoreboard's records, else `make shift`'s in its own shift folder. Never the card's own folder."""
+        scoreboard's records, else `make shift`'s in its own shift folder. Never the card's own folder. `folders` is a
+        list of shift folders already taken (a poll lists them once for all its cards); None lists them now."""
+        if folders is None:
+            folders = self._shift_folders()
         for path, source in [(self.graded_dir / f"{run_id}.json", "make eval"),
-                             *((d / f"{run_id}.json", "make shift") for d in self._shift_folders())]:
+                             *((d / f"{run_id}.json", "make shift") for d in folders)]:
             try:
                 v = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, ValueError):
@@ -379,10 +397,10 @@ class CardService:
         found = self._graded(run_id)
         return found[0] if found else None
 
-    def verdict(self, run_id: str) -> tuple[dict | None, str]:
+    def verdict(self, run_id: str, folders: list[Path] | None = None) -> tuple[dict | None, str]:
         """(the record, where it came from): the harness run's when it graded the run ("make eval" or "make shift"),
         else the card's own."""
-        found = self._graded(run_id)
+        found = self._graded(run_id, folders)
         if found is not None:
             return found
         r = self.runs.get(run_id)
@@ -395,18 +413,18 @@ class CardService:
             return None, ""
         return (v, "card") if isinstance(v, dict) and v.get("run_id") == run_id else (None, "")
 
-    def _eval_due(self, run_id: str, r: dict, now: float) -> bool:
+    def _eval_due(self, run_id: str, r: dict, now: float, folders: list[Path] | None = None) -> bool:
         """Did a harness run (`make eval` or `make shift`) drive this break, and is its record still within its grace
         to land? Either posts an int seed; the dashboard's Break it and the chaos panel post none."""
         seed, done_at = r["rec"].get("seed"), r.get("done_at")
         return (isinstance(seed, int) and not isinstance(seed, bool) and done_at is not None
-                and now - done_at < EVAL_GRACE_S and self.graded(run_id) is None)
+                and now - done_at < EVAL_GRACE_S and self._graded(run_id, folders) is None)
 
-    def _finished(self, run_id: str, r: dict, now: float) -> dict:
-        if self._eval_due(run_id, r, now):
+    def _finished(self, run_id: str, r: dict, now: float, folders: list[Path] | None = None) -> dict:
+        if self._eval_due(run_id, r, now, folders):
             return waiting_for_eval(run_id=run_id, template=r["rec"].get("template"), seed=r["rec"].get("seed"),
                                     injected_at=r["rec"].get("injected_at"), incident_id=None)
-        v, source = self.verdict(run_id)
+        v, source = self.verdict(run_id, folders)
         v = v or r["verdict"]
         key = (run_id, source)
         with self.lock:  # the request handler fills this cache while a check thread may trim it
@@ -452,7 +470,8 @@ class CardService:
         now = self.clock()
         with self.lock:
             runs = sorted(self.runs.items(), key=lambda kv: float(kv[1]["rec"].get("injected_at") or 0), reverse=True)
-        cards = [self._running(rid, r, now) if r["phase"] == "checking" else self._finished(rid, r, now)
+        folders = self._shift_folders()  # listed once for the whole poll, not once per card
+        cards = [self._running(rid, r, now) if r["phase"] == "checking" else self._finished(rid, r, now, folders)
                  for rid, r in runs[:KEEP]]
         return {"cards": cards, "ready": self.ready(now), "grader_hash": grader_hash(), "now": now,
                 "hold_s": self.truth.get("hold_s"), "time_cap_s": self.truth.get("time_cap_s")}

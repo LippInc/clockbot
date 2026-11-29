@@ -750,3 +750,141 @@ def test_a_lone_dirty_pass_inside_the_settle_time_is_still_reported_not_ignored(
     rig.at(T0 + 1).svc.step()
     (c,) = rig.cards_now()
     assert c["word"] == "UNKNOWN" and "router is not on blue" in c["line"]
+
+
+# ---- fix 3 ---------------------------------------------------------------------------------------------------
+def _settle_probe(tmp_path, monkeypatch, *, dirty_at, dirty_problems, lasting_s=0.0, clean_at=T0 - 3.0):
+    """A clean pass at `clean_at`, then one dirty pass that BEGAN at `dirty_at` and lasted `lasting_s`, then the break."""
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    rig.at(clean_at).svc.step()
+    rig.svc.probe_step()                                   # clean
+    _slow_probe(rig, lasting_s, dirty_problems)
+    rig.at(dirty_at).svc.probe_step()
+    rig.chaos.press(at=T0)
+    rig.at(T0 + 1).svc.step()
+    return rig
+
+
+def test_an_alert_pending_just_before_the_break_still_voids_the_press(tmp_path, monkeypatch):
+    """MED probe 1: a break cannot raise an alert within INJECTION_SETTLE_S (scrape plus `for:` takes 5-10 s), so a
+    pending alert read 1.9 s before it was already there: the stack was not clean."""
+    rig = _settle_probe(tmp_path, monkeypatch, dirty_at=T0 - 1.9, dirty_problems=["1 alerts are pending or firing"])
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and "1 alerts are pending or firing" in c["line"], (c["word"], c["line"])
+    assert rig.observed == [] and not rig.deferred
+
+
+def test_a_low_success_ratio_just_before_the_break_still_voids_the_press(tmp_path, monkeypatch):
+    """MED probe 2: the ratio is a 30 s rate, so a break cannot pull it under 0.95 within 2 s."""
+    rig = _settle_probe(tmp_path, monkeypatch, dirty_at=T0 - 1.9, dirty_problems=["client success ratio is 0.62"])
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and "client success ratio is 0.62" in c["line"], (c["word"], c["line"])
+    assert rig.observed == [] and not rig.deferred
+
+
+def test_a_pass_that_timed_out_on_a_dead_service_just_before_the_break_still_voids_the_press(tmp_path, monkeypatch):
+    """MED probe 3: a pass that began 11 s before and ended 1 s before the break (the World's 10 s timeout on a dead
+    dependency) is no reading of the break going in; the clean pass 14 s before is too old to stand against it."""
+    rig = _settle_probe(tmp_path, monkeypatch, dirty_at=T0 - 11.0, lasting_s=10.0, clean_at=T0 - 14.0,
+                        dirty_problems=["probe error ConnectTimeout"])
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and "probe error ConnectTimeout" in c["line"], (c["word"], c["line"])
+    assert rig.observed == [] and not rig.deferred
+
+
+def test_a_reading_with_one_problem_the_break_cannot_cause_is_not_skipped_even_beside_one_it_can(tmp_path, monkeypatch):
+    rig = _settle_probe(tmp_path, monkeypatch, dirty_at=T0 - 0.5,
+                        dirty_problems=["router is not on blue", "1 alerts are pending or firing"])
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and "1 alerts are pending or firing" in c["line"], (c["word"], c["line"])
+
+
+@pytest.mark.parametrize("problem", ["a chaos run is still active", "router is not on blue", "flag log_level is debug",
+                                     "payments proxy is not clean"])
+def test_each_problem_the_breaks_own_steps_cause_at_once_is_still_skipped_inside_the_settle_time(tmp_path, monkeypatch,
+                                                                                                  problem):
+    rig = _settle_probe(tmp_path, monkeypatch, dirty_at=T0 - 0.5, dirty_problems=[problem])
+    (c,) = rig.cards_now()
+    assert c["word"] != "UNKNOWN" and len(rig.deferred) == 1, (c["word"], c["line"])
+
+
+class _FakeWorld:
+    """What pre_probe reads, with one thing wrong at a time."""
+
+    def __init__(self, **wrong):
+        self.wrong = wrong
+        self.urls = Urls()
+
+    def _get(self, url):
+        return {"active_run": "r-x"} if self.wrong.get("active") else {"active_run": None}
+
+    def router(self):
+        if "router_raises" in self.wrong:
+            raise httpx.ConnectTimeout("dead")
+        return "green" if self.wrong.get("router") else "blue"
+
+    def flags(self):
+        return {**grader.BASELINE_FLAGS, **self.wrong.get("flags", {})}
+
+    def payments_proxy(self):
+        return {"enabled": not self.wrong.get("proxy_off"), "latency_ms": self.wrong.get("latency", 0)}
+
+    def active_alerts(self):
+        return self.wrong.get("alerts", 0)
+
+    def prom(self, q):
+        return self.wrong.get("ratio", 1.0)
+
+
+_CAUSED = [dict(active=True), dict(router=True), dict(flags={next(iter(grader.BASELINE_FLAGS)): "flipped"}),
+           dict(proxy_off=True), dict(latency=3000)]
+_NOT_CAUSED = [dict(alerts=2), dict(alerts=None), dict(ratio=0.62), dict(ratio=None), dict(router_raises=True)]
+
+
+def test_the_problems_skipped_inside_the_settle_time_are_the_ones_the_graders_pre_probe_words_for_the_breaks_steps():
+    """Pins BREAK_CAUSED to harness.run.pre_probe's own wording, so a grader change cannot silently desync them."""
+    for wrong in _CAUSED:
+        problems = grader.pre_probe(_FakeWorld(**wrong), wait_s=-1.0)
+        assert problems and all(p.startswith(cs.BREAK_CAUSED) for p in problems), (wrong, problems)
+    for wrong in _NOT_CAUSED:
+        problems = grader.pre_probe(_FakeWorld(**wrong), wait_s=-1.0)
+        assert problems and not any(p.startswith(cs.BREAK_CAUSED) for p in problems), (wrong, problems)
+    assert grader.pre_probe(_FakeWorld(), wait_s=-1.0) == []                       # the fake is clean when nothing is wrong
+
+
+def _ten_cards_and_shift_folders(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch)
+    for i in range(10):
+        rid = f"r-20261129T10{i:02d}00Z-{i:04x}"
+        rec = {"run_id": rid, "template": "bad-deploy", "seed": 4242 if i % 2 else None, "injected_at": T0 + i}
+        # odd ones are inside the wait for a harness record (they list shift folders to see whether it landed), even
+        # ones are past it (their verdict is looked for in them)
+        rig.svc.runs[rid] = {"rec": rec, "phase": "done", "verdict": {**FIXED, "run_id": rid}, "world": None,
+                             "interrupted_at": None, "done_at": T0 + 100 - (0 if i % 2 else 3 * cs.EVAL_GRACE_S)}
+    for i in range(4):
+        (rig.graded / f"shift-20261129T10{i:02d}00Z-s{i}").mkdir(parents=True)
+    return rig
+
+
+def test_one_poll_lists_the_eval_results_folder_once_not_once_per_card(tmp_path, monkeypatch):
+    """LOW: with 3000 make eval records a listing cost tens of ms, and every poll made up to 20 of them."""
+    rig = _ten_cards_and_shift_folders(tmp_path, monkeypatch)
+    listed = []
+    real = Path.iterdir
+
+    def counting(self):
+        if self == rig.graded:
+            listed.append(self)
+        return real(self)
+    monkeypatch.setattr(Path, "iterdir", counting)
+    cards = rig.at(T0 + 101).cards_now()
+    assert len(cards) == 10
+    assert len(listed) <= 1, f"{len(listed)} listings of eval-results/ in one poll"
+
+
+def test_the_one_listing_a_poll_makes_still_finds_a_shift_record(tmp_path, monkeypatch):
+    rig = _ten_cards_and_shift_folders(tmp_path, monkeypatch)
+    rid = "r-20261129T100000Z-0000"                            # an even one, past its wait
+    _shift_record(rig, folder="shift-20261129T100200Z-s2", run_id=rid, success=False, outcome="FAILED")
+    by_id = {c["run_id"]: c for c in rig.at(T0 + 101).cards_now()}
+    assert by_id[rid]["word"] == "FAIL" and by_id[rid]["source"] == "make shift"
