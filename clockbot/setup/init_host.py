@@ -924,8 +924,8 @@ def render(d: Draft) -> str:
             port = D.preferred_store_port(s)
             addr = i.addr.get(port) if port else None
             if port and addr:
-                add(f"    # health: {q(f'tcp://{addr}:{port}')}   # <- a database does not answer HTTP; remove the "
-                    "first # if you want it probed")
+                add(f"    #health: {q(f'tcp://{addr}:{port}')}   # <- a database does not answer HTTP; delete the # at "
+                    "the start of this line if you want it probed")
             else:
                 add("    # No health URL: a database does not answer HTTP, and init saw no address it listens on. To "
                     "have it probed, write a line  health: \"tcp://<address>:<port>\"  here.")
@@ -950,17 +950,26 @@ def render(d: Draft) -> str:
                 "Change this if it is wrong.")
             add("    stateful: true")
         elif s.name in restart_ids:
-            add("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
-                "stopping at ask; say it only if a restart loses nothing")
+            add("    #stateless: true   # <- delete the # to let a restart of this service run on its own (mode auto) "
+                "instead of stopping at ask; do it only if a restart loses nothing")
         add('    logs: "systemd"')
     withhealth = [s for s in found.services.values() if s.health_url]
+    logs = D.log_folders(found)
     if withhealth:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
     else:
-        add("# impact: no service has a health URL yet. Once one has, add a line like")
-        add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
+        add("# impact: no service has a health URL yet, so there is no \"customers are fine\" check. Once one has, add "
+            "an  impact:  block with a line  - {reading: \"<service>.up\", op: \"==\", value: 1}  (the service's id in "
+            "place of <service>).")
+        if logs:
+            add("#impact:   # <- delete the # at the start of this line and of the line(s) below it to watch the disk "
+                "use of a log folder (this block then holds only that)")
+    for path, fids, _aid in logs:
+        add(f"  #- {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}   # <- log folder {path} "
+            f"(LogsDirectory= of {', '.join(fids)}): delete the # at the start of this line to watch its disk use (the "
+            "ops API on the host reads the folder directly, no mount is needed)")
     if d.prom is not None:
         unit, addr, port = d.prom
         if port is not None and addr:
@@ -977,38 +986,37 @@ def render(d: Draft) -> str:
     secs, _ = D.resolve_after(found)
     for s, sid, env in found.alert_tools:
         label = s.kind.replace("_", " ")
-        add(f"    # {label} found as unit {s.name}. To receive its alerts: remove the first # on the next line, "
+        add(f"    # {label} found as unit {s.name}. To receive its alerts: delete the # at the start of the next line, "
             "set the env var to a secret you choose, and follow the steps init printed for its settings.")
         if s.kind == "alertmanager":
             extra = f", resolve_after_s: {secs}" if (secs is not None and sid == "am") else ""
-            add(f"    # - {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
+            add(f"    #- {{id: {q(sid)}, kind: \"alertmanager\", secret_env: {q(env)}, "
                 f"service_label: \"service\"{extra}}}   # <- service_label: the label your alert rules use "
                 "for the service name; resolve_after_s is Alertmanager's own 4 h default + 900 s, NOT read from "
                 "your config: raise it if your repeat_interval is longer")
         elif s.kind == "grafana":
-            add(f"    # - {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
+            add(f"    #- {{id: {q(sid)}, kind: \"grafana\", secret_env: {q(env)}, auth: \"bearer\"}}   "
                 "# <- auth: bearer, or signature if you set a signing key in Grafana; service_label defaults to service")
         else:
-            add(f"    # - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}")
+            add(f"    #- {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}")
     if found.restartable:
         add("actions:")
         for s in found.restartable:
             add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
+    elif logs:
+        add("#actions:   # <- delete the # at the start of this line and of the line(s) below it to trim the rotated "
+            "logs of a log folder (no service here may be restarted by a draft, so this block holds only that)")
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for path, fids, aid in D.log_folders(found):
-        add(f"# Log folder {path} (LogsDirectory= of {', '.join(fids)}). The two lines below are off until you remove their # "
-            "(the ops API on the host reads the folder directly, no mount is needed):")
-        add(f"#   under impact:   - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}")
-        add(f"#   under actions:  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], "
-            f"folder: {q(path)}, ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # trims rotated logs; "
-            "stays in watch until you allow it")
-    add("# To be paged on your phone or in Slack, replace the page line below with one of these two lines")
-    add("# (the env var holds your ntfy topic URL, or the Slack webhook URL):")
-    add("#   {kind: \"ntfy\", url_env: \"NTFY_URL\"}")
-    add("#   {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}")
+    for path, fids, aid in logs:
+        add(f"  #{q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], folder: {q(path)}, "
+            f"ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # <- log folder {path}: delete the # at the start of "
+            "this line to trim its rotated logs; it stays in watch until you allow it")
+    add("# To be paged on your phone or in Slack, replace the value after `page:` on the next line with  "
+        "{kind: \"ntfy\", url_env: \"NTFY_URL\"}  or  {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}  "
+        "(the env var holds your ntfy topic URL, or the Slack webhook URL).")
     add(f"page: {{kind: \"file\", path: {q(HOST_PAGE_FILE)}}}")
     return "\n".join(L) + "\n"
 
@@ -1093,7 +1101,7 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "") -> list:
     for s, sid, env in found.alert_tools:
         n += 1
         L.append(f"  {n}. alerts.sources: {s.kind.replace('_', ' ')} (unit {s.name}) is a commented entry; "
-                 f"remove the # and set {env} to switch it on")
+                 f"delete the # at the start of its line and set {env} to switch it on")
         if s.kind == "alertmanager" and sid == "am":
             secs, clamp = D.resolve_after(found)
             L.append(f"     resolve_after_s is {secs}: {found.am_note}; {secs} = Alertmanager's own default of 4 h "
@@ -1102,10 +1110,11 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "") -> list:
     for path, fids, aid in D.log_folders(found):
         n += 1
         L.append(f"  {n}. log folder {path} (unit {', '.join(fids)}): the ops API on the host reads it directly, no mount "
-                 "is needed; to read its disk use or trim its rotated logs, remove the # from its two lines in the file")
+                 "is needed; to read its disk use or trim its rotated logs, delete the # at the start of its two "
+                 "lines in the file (the one under impact: and the one under actions:)")
     n += 1
     L.append(f"  {n}. page: a file page is written ({HOST_PAGE_FILE}); to be paged on your phone or in Slack, replace "
-             "that line (the comment above it shows the two options)")
+             "the value after `page:` (the comment above it shows the two options)")
     L.append("")
     L += D.snippets(found, "host")
     L.append(wrote)

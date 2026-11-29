@@ -31,6 +31,184 @@ def unit(name, port=None, pid=9000, fragment=None, owner=None, logs="", exe="/us
 
 
 # a host shaped like a real Ubuntu server: usrmerge package spelling, a database on two ports, a web front, an app, the tools
+LIVE = dict(units=[], extra=[
+    unit("blog-web.service", 2368, 9101, logs="blog-web"),
+    unit("blog-cron.service", 2369, 9102),
+    unit("mysql.service", None, 9103, fragment="/usr/lib/systemd/system/mysql.service",
+         owner="/lib/systemd/system/mysql.service", exe="/usr/sbin/mysqld", listen=["127.0.0.1:3306", "127.0.0.1:33060"],
+         logs="mysql"),
+    unit("nginx.service", 80, 9104, fragment="/usr/lib/systemd/system/nginx.service",
+         owner="/lib/systemd/system/nginx.service", exe="/usr/sbin/nginx", listen=["0.0.0.0:80", "[::]:80"]),
+    tool_unit("alertmanager.service", 9093, 9301), tool_unit("grafana-server.service", 3001, 9302),
+    tool_unit("uptime-kuma.service", 3002, 9303)])
+LIVE_ANSWERS = {"http://127.0.0.1:2368/": 200, "http://127.0.0.1:2369/": 200, "http://127.0.0.1:80/": 200}
+
+# a host whose only unit is a packaged database with a log folder: no restart action, no health URL, so the draft has neither
+# an `impact:` key nor an `actions:` key where the log lines go
+DB_ONLY = dict(units=[], extra=[unit("mariadb.service", None, 9201, fragment="/usr/lib/systemd/system/mariadb.service",
+                                     owner="/lib/systemd/system/mariadb.service", exe="/usr/sbin/mariadbd",
+                                     listen=["127.0.0.1:3306"], logs="mariadb")])
+
+SCENARIOS = {
+    "fixture-full": (dict(extra=[tool_unit("alertmanager.service", 9093, 9301), tool_unit("grafana-server.service", 3001, 9302),
+                                 tool_unit("uptime-kuma.service", 3002, 9303)]), None, 0),
+    "fixture-no-health": (dict(), {}, 0),                                   # every health line missing: no `impact:` key
+    "fixture-not-root": (dict(root=False), None, 1000),
+    "fixture-one-unit": (dict(units=["notes-web.service", "ssh.service"]), None, 0),
+    "live-shaped": (LIVE, LIVE_ANSWERS, 0),
+    "live-shaped-no-health": (LIVE, {}, 0),
+    "db-only-no-impact-no-actions": (DB_ONLY, {}, 0),
+}
+
+
+def build(name):
+    kw, answers, euid = SCENARIOS[name]
+    h = FakeHost(**kw)
+    d = H.discover_host(h, TD.Fetch(h.answers if answers is None else answers), h.read_file, euid=euid)
+    return H.render(d)
+
+
+def write_load(tmp_path, tag, text):
+    p = tmp_path / f"{tag}.yaml"
+    p.write_text(text, encoding="utf-8", newline="\n")
+    return load(p)                                    # raises ProfileError with every problem
+
+
+def marker_lines(text):
+    return [i for i, ln in enumerate(text.split("\n")) if MARK.match(ln)]
+
+
+def blocks(idx):
+    """Consecutive marker lines form one block: a commented header with the lines that belong under it."""
+    out: list = []
+    for i in idx:
+        if out and out[-1][-1] == i - 1:
+            out[-1].append(i)
+        else:
+            out.append([i])
+    return out
+
+
+def turn_on(text, lines_idx):
+    lines = text.split("\n")
+    for i in lines_idx:
+        lines[i] = MARK.sub(r"\1", lines[i], count=1)             # delete the `#`, nothing else
+    return "\n".join(lines)
+
+
+def explained(text, block):
+    """The instruction for a block says `delete the #`, on its first line or in the comment lines just above it."""
+    lines = text.split("\n")
+    i = block[0]
+    near = lines[i]
+    j = i - 1
+    while j >= 0 and lines[j].lstrip().startswith("#") and not MARK.match(lines[j]):
+        near = lines[j] + "\n" + near
+        j -= 1
+    return "delete the #" in near
+
+
+@pytest.mark.parametrize("name", sorted(SCENARIOS))
+def test_every_commented_line_loads_when_the_owner_deletes_its_hash(tmp_path, name):
+    text = build(name)
+    lines = text.splitlines()
+    write_load(tmp_path, "as-written", text)                      # the draft itself loads
+    idx = marker_lines(text)
+    assert idx, "the scenario writes no line to turn on: it proves nothing"
+    for b in blocks(idx):
+        assert explained(text, b), f"line {b[0] + 1} has a `#` to delete but no `delete the #` instruction: {lines[b[0]]}"
+        if not lines[b[0]].startswith(("#impact:", "#actions:")):    # a line that is not under a commented header
+            for i in b:                                              # the obvious edit: this one line, hash gone
+                write_load(tmp_path, f"{name}-line{i}", turn_on(text, [i]))
+        write_load(tmp_path, f"{name}-block{b[0]}", turn_on(text, b))      # the whole block, as its instruction says
+    write_load(tmp_path, f"{name}-all", turn_on(text, idx))        # every line at once
+
+
+def test_the_scenarios_between_them_write_every_kind_of_line_the_owner_turns_on():
+    bodies = []
+    for name in SCENARIOS:
+        text = build(name)
+        t = text.splitlines()
+        bodies += [MARK.sub("", t[i], count=1).strip() for i in marker_lines(text)]
+    for start in ("stateless: true", "health: \"tcp://", "- {id:", "- {reading: \"disk.", "\"compress_", "impact:", "actions:"):
+        assert any(b.startswith(start) for b in bodies), start
+
+
+def test_a_log_folder_goes_under_a_commented_header_when_the_draft_has_no_impact_or_actions_key(tmp_path):
+    text = build("db-only-no-impact-no-actions")
+    lines = text.split("\n")
+    assert "impact:" not in [ln.split("#")[0].strip() for ln in lines if ln.startswith("impact")]
+    assert [ln for ln in lines if ln.startswith("#impact:")] and [ln for ln in lines if ln.startswith("#actions:")]
+    assert not [ln for ln in lines if ln.startswith("actions:")]
+    on = write_load(tmp_path, "on", turn_on(text, marker_lines(text)))
+    assert on.actions["compress_mariadb"].verb == "compress_logs"
+    assert any(c.reading == "disk./var/log/mariadb.used_ratio" for c in on.impact)
+    off = write_load(tmp_path, "off", text)
+    assert "compress_mariadb" not in off.actions and not off.impact
+
+
+def test_the_log_folder_lines_sit_inside_the_real_impact_and_actions_blocks_when_those_exist(tmp_path):
+    text = build("fixture-full")
+    lines = text.split("\n")
+    i = next(n for n, ln in enumerate(lines) if ln.startswith("  #- {reading: \"disk."))
+    assert lines[i - 1].startswith("  - {reading:") and lines[i].startswith("  #- {")
+    j = next(n for n, ln in enumerate(lines) if ln.startswith("  #\"compress_"))
+    assert lines[j - 1].startswith("  \"restart_") and lines[j].startswith("  #\"compress_notes-web\": {verb: \"compress_logs\"")
+    on = write_load(tmp_path, "on", turn_on(text, [i, j]))
+    assert on.mode_table()["compress_notes-web"] == "watch"
+
+
+def test_the_stateless_line_is_the_real_line_with_a_hash_before_its_first_character(tmp_path):
+    text = build("fixture-full")
+    lines = [ln for ln in text.split("\n") if ln.lstrip().startswith("#stateless: true")]
+    assert lines and all(ln.startswith("    #stateless: true   # <- delete the # to") for ln in lines)
+    first = next(n for n, ln in enumerate(text.split("\n")) if ln.startswith("    #stateless: true"))
+    prof = write_load(tmp_path, "s", turn_on(text, [first]))
+    assert [k for k, v in prof.services.items() if v.stateless] == ["acme-api_1"]       # the service the line sits in
+
+
+def test_the_database_health_line_is_the_real_line_with_a_hash_before_its_first_character(tmp_path):
+    text = build("fixture-full")
+    first = next(n for n, ln in enumerate(text.split("\n")) if ln.startswith('    #health: "tcp://127.0.0.1:5432"'))
+    assert "delete the # at the start of this line" in text.split("\n")[first]
+    assert write_load(tmp_path, "h", turn_on(text, [first])).services["postgresql_16-main"].health == "tcp://127.0.0.1:5432"
+
+
+def test_an_alert_source_line_is_turned_on_by_deleting_its_hash(tmp_path):
+    text = build("fixture-full")
+    lines = text.split("\n")
+    srcs = [n for n, ln in enumerate(lines) if ln.startswith("    #- {id:")]
+    assert len(srcs) == 3
+    on = write_load(tmp_path, "src", turn_on(text, srcs))
+    assert sorted(s.kind for s in on.alerts.sources) == ["alertmanager", "builtin", "grafana", "uptime_kuma"]
+
+
+@pytest.mark.parametrize("name", ["fixture-full", "live-shaped", "fixture-no-health"])
+def test_the_page_hint_says_to_replace_the_value_after_page_and_both_options_load(tmp_path, name):
+    text = build(name)
+    lines = text.split("\n")
+    p = next(n for n, ln in enumerate(lines) if ln.startswith("page:"))
+    hint = "\n".join(ln for ln in lines[:p] if ln.startswith("# To be paged"))
+    assert "replace the value after `page:`" in hint
+    options = re.findall(r"\{kind: \"(?:ntfy|slack)\"[^}]*\}", hint)
+    assert len(options) == 2
+    for k, opt in enumerate(options):
+        lines2 = lines[:]
+        lines2[p] = "page: " + opt
+        prof = write_load(tmp_path, f"page{k}", "\n".join(lines2))
+        assert prof.page.kind in ("ntfy", "slack")
+
+
+def test_no_line_writes_a_hash_then_a_space_before_a_line_the_owner_is_told_to_turn_on():
+    """The older style (`# stateless: true`, `# - {...}`, `#   under impact:`) must not come back."""
+    for name in SCENARIOS:
+        text = build(name)
+        for ln in text.split("\n"):
+            s = ln.lstrip()
+            assert not re.match(r"# (stateless|health|- \{|\"compress_)", s), ln
+            assert "under impact:" not in ln and "under actions:" not in ln and "remove the first #" not in ln, ln
+            assert "replace the page line" not in ln, ln
+
 
 # ---- M2: the verdict does not depend on the host's language ---------------------------------------------------
 TRANSLATED = "dpkg-query: kein Pfad gefunden, der auf Muster {} passt\n"
@@ -109,6 +287,20 @@ def test_every_host_command_runs_in_the_c_locale(monkeypatch):
 
 def test_host_run_still_maps_a_missing_program_to_127():
     assert H.host_run(["definitely-not-a-program-xyz"]) == (127, "", "")
+
+
+# ---- L1 -------------------------------------------------------------------------------------------------------
+def test_the_several_compose_apps_refusal_under_host_names_the_unit_option_too_and_docker_does_not(tmp_path):
+    containers = TD.load_fixture("notes") + TD.load_fixture("monitored")
+    code, text, said, run, fetch = T.main_host(tmp_path, [], containers=containers)
+    out = "\n".join(said)
+    assert code == 2 and "several Compose apps are running; name one with --app <name>" in out
+    assert "or name your systemd units with --unit <name>.service" in out
+    said2: list = []
+    code2 = I.main(["--out", str(tmp_path / "d.yaml")], run=T.Both(FakeHost(), containers), fetch=TD.Fetch({}),
+                   read_file=lambda p: None, say=said2.append)
+    assert code2 == 2 and "several Compose apps are running" in "\n".join(said2)
+    assert "--unit" not in "\n".join(said2)
 
 
 # ---- L2 -------------------------------------------------------------------------------------------------------

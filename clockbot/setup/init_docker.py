@@ -742,7 +742,8 @@ def _network_words(found: Found):
 
 # ---- discovery ---------------------------------------------------------------------------------------
 def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = None,
-             clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None) -> Found:
+             clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None,
+             units_hint: bool = False) -> Found:
     if app is not None and not _is_project(app):
         raise Refusal("--app names a Compose project: letters, digits, `_`, `.` or `-`, 63 characters at most, "
                       "starting with a letter or digit")
@@ -773,7 +774,8 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                     "there is no Docker Compose app on this machine")
     if app is None:
         if len(projects) > 1:
-            raise Refusal("several Compose apps are running; name one with --app <name>:\n"
+            raise Refusal("several Compose apps are running; name one with --app <name>"
+                          + (" or name your systemd units with --unit <name>.service" if units_hint else "") + ":\n"
                           + "\n".join(f"  {p}" for p in sorted(projects)))
         project = next(iter(projects))
     else:
@@ -1304,7 +1306,8 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
                 draft = init_host.discover_host(run, fetch, read_file, args.unit, clock=clock, progress=say)
                 text = init_host.render(draft)
             else:
-                found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
+                found = discover(run, fetch, read_file, args.app, clock=clock, progress=say,
+                                 units_hint=args.install == "host")
                 text = render(found, args.install)
         except NoApp as e:
             if args.install != "host":
