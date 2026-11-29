@@ -4,7 +4,8 @@ version: 1
 app: {name: notes, description: "A small notes app: a web service in front of a database.", hold_s: 30}
 services:
   web:  {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz",
-         depends_on: [db], stateless: true, logs: docker}
+         depends_on: [db], stateless: true, logs: docker,
+         start_s: 90}                     # seconds a start may take (default 120); alerts for it wait that long after a start
   db:   {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
 impact:                                   # "customers are fine"; a missing value is unknown, never fine
   - {reading: web.up, op: "==", value: 1}

@@ -2,8 +2,17 @@
 
 From an app that is already running under Docker Compose to Clockbot watching it. Run every command below from the
 Clockbot folder (the repository's root), in order; `deploy/docker/compose.yml` is the only file you start, and Compose
-reads `deploy/docker/.env` next to it. Python 3.12 with `pip install -r requirements.txt` is needed for
+reads `deploy/docker/.env` next to it. Python 3.12 or newer with Clockbot's packages is needed for
 `init`, `check` and `allow` (they read your app and your file); the containers bring their own. Docker Compose 2.24 or newer.
+Do this once, first (a stock Ubuntu has `python3` and no `python`, and none of the packages; inside the venv `python` works,
+and every `python tools/setup.py ...` line below runs as written):
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+```
+
+A full example setup file, with every key shown once, is [`docs/examples/clockbot.yaml`](../../docs/examples/clockbot.yaml);
+the smallest useful one is [`docs/examples/one-service.yaml`](../../docs/examples/one-service.yaml).
 
 ## 1. Draft the setup file
 
@@ -21,6 +30,18 @@ pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages,
 python tools/setup.py check deploy/docker/clockbot.yaml     # loads it with the real loader, lists each action's mode
 chmod 644 deploy/docker/clockbot.yaml                       # the containers run as an unprivileged user
 ```
+
+Two keys `init` cannot answer for you:
+
+- `impact:` (top level, beside `services:`) is what "customers are fine" means: lines like
+  `- {reading: "web.up", op: "==", value: 1}`, each with an optional `for_s`. The built-in alert CustomerCheckFailing fires
+  when a line stops holding, and the agent reads the lines to tell whether customers are affected; with none, or a reading
+  it cannot take, impact is unknown, never fine. `init` writes one `<service>.up == 1` line for every service with a health URL.
+- `start_s` goes inside a service's block (`web: {..., start_s: 200}`): the seconds it may take to boot (0 to 600, default
+  120). After a start Clockbot sees (its own restart, a deploy, its own start) the health-probe alert for that service waits
+  for the first good probe or `start_s`, and slow-response and customer-check alerts wait `start_s`. Set it above the
+  longest normal boot when that is over 2 minutes: left too low, an alert can fire while the service is still booting, and
+  with its restart in `auto` Clockbot restarts a booting service.
 
 `check` also warns (the exit code stays 0) when an app-wide impact line waits a shorter `for_s` than the longest
 `start_s` in the file: when Clockbot restarts that service, customers could be paged during a normal boot.
@@ -42,7 +63,8 @@ It writes the install's five keys (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALER
 without). A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
 the only service that gets the key; without it Clockbot runs on rules, at no cost. Anything else your setup file names (a page's `url_env`, an alert
 source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`, a `RENDER_API_KEY`) goes in `deploy/docker/ops.env`, one
-`NAME=value` per line: it reaches the ops API only.
+`NAME=value` per line: it reaches the ops API only. With the key in place and the mode LIVE the command says
+`ANTHROPIC_API_KEY is set and CLOCKBOT_MODE is LIVE.` (it never prints the key).
 
 ## 3. Name your app's network
 
@@ -65,6 +87,12 @@ The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes t
 localhost). `docker compose -f deploy/docker/compose.yml run --rm oncall --help` is the command line. Runs and traces
 land in `deploy/docker/runs`.
 
+A container's memory reading (`<service>.memory_ratio`) is its usage over its memory limit. A container with no memory
+limit is read over the host's total memory (what Docker puts in the stats `limit` then), and the restart check says "of the
+host's memory (the service has no memory limit)": it stays small unless the container is eating the host, so set a
+memory limit in your Compose file (for example `mem_limit`) if you want the memory trigger to fire sooner. When Docker's stats cannot be read there is
+no number and the report says why. A health-probe "service down" alert needs no memory reading to allow a restart.
+
 If `proxyconf` fails, the file did not render a proxy rule and nothing else starts:
 `docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
 
@@ -76,7 +104,7 @@ the recreate line below. Run from the repository's root with no `--file` (and no
 `deploy/docker/clockbot.yaml`.
 
 ```bash
-python tools/setup.py allow restart_web ask             # <action id> <ask|auto|watch>
+python tools/setup.py allow restart_web ask             # <action id> <ask|auto|watch>; `init` names them restart_<service>
 ```
 
 Any other edit, by hand:
