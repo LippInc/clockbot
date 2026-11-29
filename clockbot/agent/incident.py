@@ -60,6 +60,9 @@ MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP, FOLLOW_PLANTED
 DIAGNOSE_S = 60.0  # the hand-over diagnosis after a fix that did not verify gets its own wall time
 KILL_GRACE_POLLS = 10  # x 0.5 s: how long a cancelled op waits for the kill to reach the agent
 MODEL_STOPPED = ("auth", "quota", "refusal")  # the model is not asked again in that incident
+WALL_TIME_CAP = "wall time"  # the one cap that still hands over: little time is left for the rules table
+BAD_OUTPUT = "bad_output"    # a model whose output stayed unusable after the repair and the escalation
+MODEL_DISSENT = "The model read it differently:"  # the report's line for a model that declined the table's fix
 
 
 def resolve_mode(env) -> str:
@@ -87,6 +90,9 @@ APPROVAL_POLL_S, APPROVAL_MAX_S = 5.0, 900.0  # the ops API denies at its own de
 # the wall cap, and the ops API's lockdown latch is read on every poll.
 SETTLE_STEP = "settle before hand-over"
 SETTLE_FIRST = "settle first"     # tags a no-fix hand-over verdict that may wait for sibling alerts
+# Also tags one that rests on customer impact alone (the model found nothing to fix, impact read broken): after the
+# wait with nothing joined, the rules table reads impact once more, and "nothing to fix" closes it with no page.
+SETTLE_IMPACT = "settle first, impact"
 HANDOVER_SETTLE_MARGIN_S = 10.0   # wall time kept back for the decision after the window (and a kill's grace)
 HANDOVER_SETTLE_POLL_S = 1.0
 # The repeat-page backstop holds back only a sibling of the same fault: an alert with a name the earlier hand-over
@@ -126,6 +132,9 @@ class Limits:
     holding_max_s: float = 1800.0
     handover_settle_s: float = 15.0 # before a no-fix hand-over, wait this long for sibling alerts (0 = never)
     repeat_page_s: float = 600.0    # no second "your turn" for a service whose hand-over is this recent (0 = off)
+    # A fix still running when the ops API's 45 s answer came back is waited for in the verify: its deadline is
+    # verify_max_s plus up to this long for the job (the longest driver wait; the job body names no limit of its own).
+    running_job_extra_s: float = 300.0
 
     @classmethod
     def from_env(cls, env) -> "Limits":
@@ -179,9 +188,31 @@ def _why(body: dict) -> str:
     return str(body.get("detail") or body.get("reason") or body.get("error") or f"status {body.get('status')}")
 
 
+def _still_running(result: Any) -> bool:
+    """The ops API answered after its wait with the job still going and named it (a job id to read it by). A
+    `running` answer with no job id gives nothing to wait on: it stays a fix that did not complete."""
+    body = result.body
+    return (result.status_code == 200 and body.get("status") == "running"
+            and isinstance(body.get("job_id"), str) and bool(body["job_id"]))
+
+
+def _ran(result: Any) -> bool:
+    """The fix was made: done, or still running as a job the verify waits for."""
+    return result.done or _still_running(result)
+
+
+@dataclass
+class RunningJob:
+    job_id: str
+    words: str
+    started: float
+    status: str = "running"          # running, then the job's own last word (done, failed, cancelled)
+    error: str | None = None
+
+
 def _last_op_status(inc: "Incident") -> str | None:
     for e in reversed(read_events(inc.audit.path)):
-        if e["type"] == "op_result":
+        if e["type"] in ("op_result", "job_result"):
             return e["data"].get("status")
     return None
 
@@ -225,6 +256,7 @@ class Incident:
     mode: str | None = None          # the mode it ran in (a planted mode's rows are the harness's, not the product's)
     held_behind: list[str] = field(default_factory=list)  # earlier incident ids whose page held back this one's page
     reopened_fps: set[str] = field(default_factory=set)   # fingerprints already released from held_behind
+    job: RunningJob | None = None    # a fix the ops API still ran after its wait: no further fix; the verify waits for it
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -694,6 +726,7 @@ class Manager:
         """Run one fix through the ops API and write its op_result (H1: `op`, `params`, `status`; plus `words`)."""
         inc.step = f"op:{c.key}"
         inc.done_keys.add(c.key)
+        began = self.clock()   # before the call: the ops API holds it up to its 45 s wait, and a job's age counts from here
         result = await self.ops.run_op(c.op, c.params, inc.id, idem or _idem(inc.id, c.key), reason=f"{c.alert}: {c.when}",
                                        **({"approval_id": approval_id} if approval_id else {}))
         body = result.body
@@ -702,7 +735,9 @@ class Manager:
                          status=body.get("status"), job_id=body.get("job_id"), reason=body.get("reason"),
                          detail=body.get("detail"), steps=body.get("steps"), error=body.get("error"),
                          checks=body.get("checks"), words=self._words(inc, c), **extra)
-        if result.done:
+        if _ran(result):
+            if _still_running(result):
+                inc.job = RunningJob(body["job_id"], self._words(inc, c), began)
             t = inc.view.target_of(c.op, c.params) if c.op in inc.view.actions else None
             if t and t not in inc.acted:
                 inc.acted.append(t)
@@ -758,8 +793,10 @@ class Manager:
             if not o.would_run:
                 continue
             result = await self._run_op(inc, c)
-            if result.done and view.runbook_entries(alert, alert_service(primary)):
+            if _ran(result) and view.runbook_entries(alert, alert_service(primary)):
                 fixes.append(c)
+            if inc.job is not None:
+                break  # a job still running: no further fix in this incident
         if fixes:  # as RULES after a fix: let monitoring catch up, then read the state again
             inc.step = "settle"
             await self.sleep(self.limits.settle_s)
@@ -770,6 +807,8 @@ class Manager:
         """The rules table decides, a fix runs, decide again (RULES mode; also LIVE's fallback when the
         model is unavailable, from wherever LIVE got to)."""
         while True:
+            if inc.job is not None:  # a fix is still running: no further fix, the verify waits for it
+                return ("verify", list(dict.fromkeys(f.alert for f in fixes)) or [inc.alerts[0].get("alertname", "")])
             gone = await self._reloaded(inc)  # before every decide, the first fix included (a reload while collecting)
             if gone is not None:
                 return gone
@@ -787,6 +826,11 @@ class Manager:
                     if s is not None and s[0] == "joined":
                         await self._read_state(inc)
                         continue  # decide again with every alert of the incident
+                    if s is not None and s[0] == "quiet":
+                        again = await self._decide_after_wait(inc)  # the wait passed: the state may have moved
+                        if again[0] == "finish":
+                            return again
+                        return ("finish", rep.HANDOVER, self._after_wait_reason(again[1]))
                     if s is not None:
                         return s
                 return ("finish", rep.HANDOVER, d.reason)
@@ -796,11 +840,11 @@ class Manager:
             if (self.mode == ALWAYS_ASK and not fixes) or (d.outcomes and d.outcomes[-1].needs_approval):
                 return ("ask", c)
             result = await self._run_op(inc, c)
-            if not result.done:
+            if not _ran(result):
                 return ("finish", rep.HANDOVER, self._not_done(inc, c, result.body))
             fixes.append(c)
-            if len(fixes) >= MAX_FIXES:
-                break
+            if inc.job is not None or len(fixes) >= MAX_FIXES:
+                break  # a job still running goes to the verify, which waits for it
             inc.step = "settle"
             await self.sleep(self.limits.settle_s)
             await self._read_state(inc)
@@ -821,7 +865,8 @@ class Manager:
         incident instead of opening another one with its own page. `seen` = how many of the incident's alerts the
         decision looked at; one that joined after that counts at once. Returns ("joined", [the new alerts]) as soon
         as one joins, ("finish", KILLED, reason) when the ops API is locked down and no kill reached this task
-        within the grace, or None when the window passed with no new alert. A kill cancels this task in its sleep.
+        within the grace, ("quiet",) when the window passed with no new alert, or None when there was no window (cut
+        to nothing by the wall cap, or the latch was read and no kill was pending). A kill cancels this task in its sleep.
         The window is cut to the wall cap minus HANDOVER_SETTLE_MARGIN_S."""
         left = inc.opened_at + self.limits.wall_cap_s - self.clock() - HANDOVER_SETTLE_MARGIN_S
         wait = min(self.limits.handover_settle_s, left)
@@ -860,7 +905,31 @@ class Manager:
                 return ("finish", rep.KILLED, f"the ops API was locked down (kill switch or lockdown) during step "
                                               f"{inc.step}")
             return None
-        return ("joined", list(joined)) if joined else None
+        return ("joined", list(joined)) if joined else ("quiet",)
+
+    async def _decide_after_wait(self, inc: Incident) -> tuple:
+        """The sibling-alert wait ended with nothing joined: read the state again and decide once more (once, no
+        loop). Returns ("finish", NO_ACTION, reason) when the table now closes it as nothing to fix (an alert that
+        resolved and impact back inside its limits during the wait), ("finish", ...) on a reload, else
+        ("handover", the new Decision). It never runs a fix: a fix met now stays a hand-over, so this can only turn a
+        hand-over into a close with no page."""
+        gone = await self._reloaded(inc)
+        if gone is not None:
+            return gone
+        inc.step = "decide again"
+        await self._read_state(inc)
+        d = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys, acted=False)
+        inc.audit.append("decision", **d.as_dict(), source="after_wait")
+        if d.kind == rules.NO_ACTION:
+            return ("finish", rep.NO_ACTION, d.reason)
+        return ("handover", d)
+
+    @staticmethod
+    def _after_wait_reason(d: rules.Decision) -> str:
+        if d.kind == rules.ACT:  # never run here: the wait is over and nothing runs after it
+            return (f"a fix became possible during the wait for sibling alerts ({d.reason}); Clockbot runs no fix "
+                    f"after that wait, so a person decides")
+        return d.reason
 
     @staticmethod
     def _locked_since_open(inc: Incident, lock: dict) -> bool:
@@ -1043,20 +1112,28 @@ class Manager:
                 if got[0] == "verify":
                     break
                 if got[0] != "ran":
-                    if got[0] == "finish" and got[-1] == SETTLE_FIRST and not fixes:
+                    if got[0] == "finish" and got[-1] in (SETTLE_FIRST, SETTLE_IMPACT) and not fixes:
                         s = await self._settle_before_handover(inc, seen)
                         if s is not None and s[0] == "joined":
                             await self._read_state(inc)
                             answer, table = self._joined_note(inc, run, s[1]), None
                             seen += len(s[1])
                             continue  # the model and the rules table look again with every alert
-                        if s is not None:
+                        if s is not None and s[0] == "quiet" and got[-1] == SETTLE_IMPACT:
+                            # The wait passed with nothing joined, and the hand-over rests on customer impact alone:
+                            # the rules table reads the state once more (no model call). Only a "nothing to fix" close
+                            # changes the outcome; the model's hand-over otherwise goes out in its own words. A model
+                            # hand-over for any other reason (what the table cannot see) goes out untouched.
+                            again = await self._decide_after_wait(inc)
+                            if again[0] == "finish":
+                                return again
+                        elif s is not None and s[0] != "quiet":
                             return s
                     return got[:3] if got[0] == "finish" else got
                 fixes.append(got[1])
                 table = None
-                if len(fixes) >= MAX_FIXES:
-                    break
+                if inc.job is not None or len(fixes) >= MAX_FIXES:
+                    break  # a job still running goes to the verify, which waits for it
                 inc.step = "settle"
                 await self.sleep(self.limits.settle_s)
                 gone = await self._reloaded(inc)
@@ -1065,30 +1142,44 @@ class Manager:
                 fresh = await self._fresh_readings(inc, bundle)
                 answer = (f"{got[2]}\n\nFresh state:\n\n{br.render_bundle(fresh)}\n\nPropose the next fix if "
                           f"another condition still holds, or NO_ACTION if nothing more is needed.")
-        except ModelUnavailable as exc:
-            if not fixes and run.reasked_handover:
+        except (ModelUnavailable, CapHit, br.BrainStop) as exc:
+            # The model cannot go on: it is unreachable (auth, quota, refusal, down, ...), a model cap was hit (steps,
+            # spend, prompt size) or its output stayed unusable. The rules table, the $0 mode with the same ops API
+            # checks, finishes the incident. Two cases keep handing over: the wall-time cap (little time is left) and
+            # a model that stopped after a fix was made (the verifier decides, as before).
+            if isinstance(exc, ModelUnavailable):
+                kind, detail = exc.kind, exc.detail
+            elif isinstance(exc, CapHit):
+                inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step=inc.step)
+                kind, detail = exc.cap, exc.detail
+            else:
+                inc.audit.append("error", where=inc.step, error=rep.cut_words(str(exc), 500))
+                kind, detail = BAD_OUTPUT, rep.cut_words(str(exc), 300)
+            stops_here = not isinstance(exc, ModelUnavailable) and (bool(fixes) or kind == WALL_TIME_CAP)
+            stopped = kind in MODEL_STOPPED or not isinstance(exc, ModelUnavailable)  # not asked again this incident
+            if stops_here:
+                if not fixes:
+                    return ("finish", rep.HANDOVER, f"the {kind} cap was hit at step {inc.step} ({detail})"
+                            if isinstance(exc, CapHit) else str(exc))
+            elif not fixes and run.reasked_handover:
                 # The model handed over, was shown a fresh customer reading once, and could not answer: its hand-over
                 # stands. The rules table alone would close this as nothing to fix and page nobody.
-                inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step,
+                inc.audit.append("model_unavailable", kind=kind, detail=detail, step=inc.step,
                                  took_over="the model's first hand-over, which goes out as it was")
-                if exc.kind in MODEL_STOPPED:
-                    inc.model_stopped = exc.kind
+                if stopped:
+                    inc.model_stopped = kind
                 inc.audit.append("decision", kind=rules.HANDOVER, reason=rep.cut_words(f"the model: {run.reasked_handover}", 400),
                                  candidate=None, outcomes=[], impact=None, source="live")
-                return ("finish", rep.HANDOVER, rep.cut_words(f"the model handed over: {run.reasked_handover} (asked again on a "
-                                              f"fresh customer reading, it could not be reached)", 400), SETTLE_FIRST)
-            inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
-            if exc.kind in MODEL_STOPPED:
-                inc.model_stopped = exc.kind
-            return await self._rules_rounds(inc, fixes)
-        except CapHit as exc:
-            inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step=inc.step)
-            if not fixes:
-                return ("finish", rep.HANDOVER, f"the {exc.cap} cap was hit at step {inc.step} ({exc.detail})")
-        except br.BrainStop as exc:
-            inc.audit.append("error", where=inc.step, error=rep.cut_words(str(exc), 500))
-            if not fixes:
-                return ("finish", rep.HANDOVER, str(exc))
+                why_not = ("it could not be reached" if isinstance(exc, ModelUnavailable)
+                           else f"it stopped: {kind}")   # a cap or unusable output: the model was reached
+                return ("finish", rep.HANDOVER, rep.cut_words(f"the model handed over: {run.reasked_handover} (asked "
+                                                              f"again on a fresh customer reading, {why_not})", 400),
+                        SETTLE_FIRST)
+            else:
+                inc.audit.append("model_unavailable", kind=kind, detail=detail, step=inc.step, took_over="RULES")
+                if stopped:
+                    inc.model_stopped = kind
+                return await self._rules_rounds(inc, fixes)
         if not fixes:
             return ("finish", rep.HANDOVER, "the model stopped without a fix or a verdict")
         return ("verify", list(dict.fromkeys(f.alert for f in fixes)))  # a fix ran: the verifier decides
@@ -1243,7 +1334,7 @@ class Manager:
                                                      "cites": prop.trusted_eids + prop.untrusted}]})
                 result = await self._run_op(inc, c)
                 body = result.body
-                if not result.done:
+                if not _ran(result):
                     return ("finish", rep.HANDOVER, self._not_done(inc, c, body))
                 return ("ran", c, f"{kept}Done: {words} completed (job {body.get('job_id')}).")
             # Disagreement after the re-ask: a question that shows both readings, nothing runs unasked.
@@ -1297,20 +1388,35 @@ class Manager:
             return ("again", f"Not accepted yet. Code found: {'; '.join(signals)}. Look at the evidence again and "
                              f"propose again.")
         if table_c:
-            readings = [{"by": "rules table", "reading": rep.cut_words(f"{table_words}: {table.reason}", 400)},
-                        {"by": f"model ({run.model})", "reading": rep.cut_words(f"{prop.kind}: {prop.reason}", 400),
-                         "cites": prop.trusted_eids + prop.untrusted}]
-            return ("ask", table_c, {"question": f"May Clockbot {table_words}?",
-                                     "pick": rep.cut_words(f"Yes: every precondition is met ({table_c.when}). Readings disagree: "
-                                                   f"the rules table would {table_words}; {model_reading}", 480),
-                                     "readings": readings})
+            # The model declined (NO_ACTION or HANDOVER, after the re-ask) a fix whose every precondition the ops API
+            # reads as met: RULES mode would run it, so it runs, and the model's reading is recorded as the dissent.
+            # Only an `ask` action still waits for a human's yes.
+            dissent = rep.cut_words(f"{MODEL_DISSENT} {prop.reason}", 400)
+            met = table.outcomes[-1] if table.outcomes else None
+            inc.audit.append("decision", kind=rules.ACT, reason=f"{table_c.key}: the rules table's fix, every "
+                             f"precondition met ({table_c.when}); the model proposed {prop.kind} instead",
+                             candidate=table_c.as_dict(), outcomes=self._outcomes(table), impact=None, source="live",
+                             other_readings=[dissent])
+            if met is not None and met.needs_approval:  # an `ask` action: it runs only after a human's yes
+                readings = [{"by": "rules table", "reading": rep.cut_words(f"{table_words}: {table.reason}", 400)},
+                            {"by": f"model ({run.model})", "reading": rep.cut_words(f"{prop.kind}: {prop.reason}", 400),
+                             "cites": prop.trusted_eids + prop.untrusted}]
+                return ("ask", table_c, {"question": f"May Clockbot {table_words}?",
+                                         "pick": rep.cut_words(f"Yes: every precondition is met ({table_c.when}). {model_reading}", 480),
+                                         "readings": readings})
+            result = await self._run_op(inc, table_c)
+            if not _ran(result):
+                return ("finish", rep.HANDOVER, self._not_done(inc, table_c, result.body))
+            return ("ran", table_c, f"{kept}Done: {table_words} completed (job {result.body.get('job_id')}). "
+                                    f"You had proposed {prop.kind}; the rules table's fix, with every precondition "
+                                    f"met, ran anyway.")
         if prop.kind == br.NO_ACTION:
             if impact.state != "none":
                 inc.audit.append("decision", kind=rules.HANDOVER, reason="the model found nothing to fix while "
                                  f"customer impact is {impact.state}", candidate=None, outcomes=self._outcomes(table),
                                  impact=impact.as_dict(), source="live")
                 return ("finish", rep.HANDOVER, f"the model found nothing to fix, but customer impact is "
-                                                f"{impact.state}: a human must look", SETTLE_FIRST)
+                                                f"{impact.state}: a human must look", SETTLE_IMPACT)
             inc.audit.append("decision", kind=rules.NO_ACTION, reason=rep.cut_words(f"the model: {prop.reason}", 400), candidate=None,
                              outcomes=self._outcomes(table), impact=impact.as_dict(), source="live")
             return ("finish", rep.NO_ACTION, rep.cut_words(f"no fix's condition holds and every impact line holds ({prop.reason})", 400))
@@ -1368,10 +1474,12 @@ class Manager:
             inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: {RESTART_LOOP_REASON}",
                              candidate=c.as_dict(), outcomes=[], impact=None)
             r = await self._run_op(inc, c, idem=_idem(inc.id, c.key, str(n)))
-            if not r.done:
+            if not _ran(r):
                 why = self._not_done(inc, c, r.body)
                 break
             done += 1
+            if inc.job is not None:
+                break  # a job still running: no second restart, the verify waits for it
             inc.step = "settle"
             await self.sleep(self.limits.settle_s)
             try:
@@ -1444,7 +1552,7 @@ class Manager:
                                                       f"checked again after the wait ({why}); nothing ran")
             return
         result = await self._run_op(inc, c, approval_id=aid)
-        if not result.done:
+        if not _ran(result):
             await self._finish(inc, rep.HANDOVER, f"{words} was approved but did not complete ({_why(result.body)})")
             return
         await self._verify_and_close(inc, [c.alert])
@@ -1471,8 +1579,11 @@ class Manager:
         inc.verify_open = True
         fixed = [a for a in inc.alerts if a.get("alertname") in alertnames] or [{"alertname": n} for n in alertnames]
         # every fixed alert's recovery lines must hold, not only the first one's, with the impact lines and liveness
+        waiting = inc.job is not None and inc.job.status == "running"
         v = await verifier.verify(self.ops, inc.view, fixed, list(inc.acted), self.clock, self.sleep,
-                                  self.limits.verify_poll_s, self.limits.verify_max_s, self.limits.hold_s)
+                                  self.limits.verify_poll_s, self.limits.verify_max_s, self.limits.hold_s,
+                                  job_gate=self._job_gate(inc) if waiting else None,
+                                  job_wait_s=self.limits.running_job_extra_s)
         inc.audit.append("verify_result", **v.as_dict())
         # A reload while it verified: the recovery lines it held were the old file's, so no RESOLVED on them (L4).
         gone = await self._reloaded(inc) if v.status == verifier.RECOVERED else None
@@ -1494,7 +1605,9 @@ class Manager:
                 except Exception as exc:
                     inc.audit.append("error", where="fresh evidence", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
             moved = await self._reloaded(inc)  # a reload while it verified: the hand-over says so too
-            await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}" + (f"; {moved[2]}" if moved else ""))
+            failed_job = inc.job is not None and inc.job.status in ("failed", "cancelled", "refused")
+            await self._finish(inc, rep.HANDOVER, (v.reason if failed_job else f"the fix did not verify: {v.reason}")
+                               + (f"; {moved[2]}" if moved else ""))
             return
         pairs = self._holding(inc)
         if not pairs:
@@ -1503,6 +1616,36 @@ class Manager:
         until = self._until(inc, pairs)
         await self._finish(inc, rep.HOLDING, until, close=False)
         await self._hold(inc, until)
+
+    def _job_gate(self, inc: Incident):
+        """The verify's read of a fix the ops API was still running after its wait: once per poll, the job
+        (`GET /v1/jobs/{id}`). Returns ("running" | "done" | "failed", words); a job that ended is written once as
+        `job_result`. A read that fails leaves it running (the next poll asks again): never read as done."""
+        job = inc.job
+        asked = {"failed_read": False}
+
+        async def gate() -> tuple[str, str]:
+            try:
+                body = await self.ops.job(job.job_id)
+            except SourceDown as exc:
+                if not asked["failed_read"]:
+                    asked["failed_read"] = True
+                    inc.audit.append("error", where="job read", error=rep.cut_words(f"{exc.source}: {exc.detail}", 300))
+                body = {}
+            status = str(body.get("status") or "running")
+            if status == "running":
+                waited = self.clock() - job.started
+                return "running", (f"{job.words} was still running when the wait for it ended "
+                                   f"({waited:.0f} s after it started)")
+            job.status = status
+            inc.audit.append("job_result", job_id=job.job_id, status=status, words=job.words, error=body.get("error"),
+                             detail=body.get("detail") or body.get("why"), steps=body.get("steps"))
+            if status == "done":
+                return "done", ""
+            job.error = _why(body)
+            return "failed", f"{job.words} did not complete ({job.error})"
+
+        return gate
 
     def _pass_on_joined(self, inc: Incident) -> None:
         """The fix verified. An alert that joined while it was verified and is still firing is a fault the fix may
@@ -1535,7 +1678,7 @@ class Manager:
         inc.audit.append("evidence", fresh_after_fix=True, resolved=dict(run.bundle.resolved),
                          called=[e.source for e in new], items=[e.as_audit() for e in new])
         if inc.model_stopped:
-            return  # an auth, quota or refusal stop already handed this incident to the rules table
+            return  # the model stopped (auth, quota, refusal, down, a cap or unusable output): the rules table has it
         inc.step = "diagnosis"
         run.session.deadline = self.clock() + DIAGNOSE_S
         try:
@@ -1597,6 +1740,10 @@ class Manager:
                         inc.audit.append("decision", kind=rules.ACT, reason=f"{c.key}: every precondition met ({c.when})",
                                          candidate=c.as_dict(), outcomes=[o.as_dict()], impact=None)
                         r = await self._run_op(inc, c)
+                        if _still_running(r):
+                            # The undo is still running after the ops API's wait: wait for it and check the result.
+                            await self._verify_and_close(inc, [name])
+                            return
                         if not r.done:
                             if r.status_code == 409 and _only_already(r.body.get("checks") or []):
                                 # Set back by someone else between the check and the run: the same as above, one step on.

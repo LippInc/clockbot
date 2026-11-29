@@ -542,17 +542,43 @@ async def test_a_disagreement_the_checker_rejects_twice_becomes_a_question_namin
     assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
 
 
-async def test_a_model_that_hands_over_against_a_met_table_fix_asks_with_both_readings(tmp_path):
+async def test_an_approved_question_on_a_fix_the_checker_rejected_runs_that_fix_with_the_approval_id(tmp_path):
+    def degrade(body):
+        shop, pay = eid(body, "metrics", "shop"), eid(body, "probe", "payments")
+        return [hyp("H1", "Payments fails its probe while degraded mode is off.", "CONFIRMED",
+                    [cite(shop, "shop.flag_degraded_mode_on 0"), cite(pay, "payments.probe_1s 0")]),
+                propose("ACT", "flag_degraded_on", "Payments looks down; queue the orders.", ["H1"],
+                        [cite(pay, "payments.probe_1s 0")])]
+    script = Script(brain=[turn(degrade), turn(degrade), turn(degrade)],
+                    checker=[verdict("no", "no payments problem shown"), verdict("no", "errors follow a deploy, not payments")])
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.set(**{"shop.flag_degraded_mode_on": 0, "payments.probe_1s": 0})
+    ops.check_rules["flag_degraded_on"] = [chk("dependency_failing", "met", "payments probe failed 3 of 3", "probe")]
+    ops.approval_answer = "approved"   # the human says yes to the model's fix the checker rejected
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    [aid] = ops.approvals
+    assert ops.ran() == ["flag_degraded_on"] and ops.run_approvals == [aid]   # that fix ran, carrying its approval
+    assert [e["status"] for e in of_type(evs, "approval_decided")] == ["approved"]
+
+
+async def test_a_model_that_hands_over_against_a_met_table_fix_does_not_stop_it_and_its_reading_is_reported(tmp_path):
     script = Script(brain=[message(propose("HANDOVER", reason="I am unsure.")),
-                           message(propose("HANDOVER", reason="Still unsure."))])
+                           message(propose("HANDOVER", reason="Still unsure.")),
+                           message(propose("NO_ACTION", reason="Traffic is back on blue."))])
     clock, ops, m = live(tmp_path, script)
     s1(ops)
     [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
     await finish(m)
-    assert ops.ran() == []
-    [a] = ops.approvals.values()
-    assert a["op"] == "switch_back"
-    assert "Still unsure." in json.dumps(of_type(events_of(tmp_path, iid), "approval_requested")[0]["readings"])
+    evs = events_of(tmp_path, iid)
+    assert ops.ran() == ["switch_back"] and ops.approvals == {} and not script.overrun
+    assert outcomes(evs) == [rep.RESOLVED] and ops.pages == []            # the verifier decided, as after any fix
+    assert script.of("checker") == []                                      # the table's fix, as RULES runs it
+    assert "The model read it differently: Still unsure." in report_of(tmp_path, iid)["other_readings"]
+    act = [d for d in of_type(evs, "decision") if d["kind"] == "ACT"][0]
+    assert act["other_readings"] == ["The model read it differently: Still unsure."]
 
 
 # ---- nothing to fix ---------------------------------------------------------------------------------------
@@ -655,6 +681,23 @@ async def test_a_hand_over_whose_re_ask_cannot_reach_the_model_still_goes_out(tm
     [u] = of_type(evs, "model_unavailable")
     assert u["took_over"] != "RULES" and "hand-over" in u["took_over"]
     assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
+
+
+async def test_a_hand_over_whose_re_ask_gets_unusable_output_says_the_model_stopped_not_that_it_could_not_be_reached(
+        tmp_path):
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "client.success_ratio 0.95")]
+    script.brain += [message(text("Thinking."), stop="end_turn")] * 4   # the re-ask: repair, escalation, then BrainStop
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    [u] = of_type(evs, "model_unavailable")
+    assert u["kind"] == "bad_output" and "hand-over" in u["took_over"]
+    [(outcome, reason)] = [(e["data"]["outcome"], e["data"]["reason"]) for e in evs if e["type"] == "outcome"]
+    assert outcome == rep.HANDOVER and "it stopped: bad_output" in reason and "could not be reached" not in reason
+    assert ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
 
 
 async def test_a_hand_over_for_something_no_fix_covers_is_not_asked_again(tmp_path):
@@ -785,34 +828,96 @@ def reader(body):
     return [read_use("shop-green.memory_high")]
 
 
-async def test_the_step_cap_stops_with_a_hand_over(tmp_path):
+def took_over(evs, kind):
+    """The model stopped on `kind` and the rules table took the incident (the audit says so, once)."""
+    [u] = of_type(evs, "model_unavailable")
+    assert u["kind"] == kind and u["took_over"] == "RULES"
+
+
+async def test_the_step_cap_stops_the_model_and_the_rules_table_finishes_the_incident(tmp_path):
     script = Script(brain=[turn(reader)] * 12)
     clock, ops, m, iid = await run_s1(tmp_path, script)
     evs = events_of(tmp_path, iid)
     assert len(script.of("brain")) == 8
     assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["brain steps"]
-    assert outcomes(evs) == [rep.HANDOVER] and ops.ran() == []
-    assert any("brain steps cap hit" in n for n in report_of(tmp_path, iid)["not_checked"])
+    took_over(evs, "brain steps")
+    assert outcomes(evs) == [rep.RESOLVED] and ops.ran() == ["switch_back"] and ops.pages == []
+    r = report_of(tmp_path, iid)
+    assert any("brain steps cap hit" in n for n in r["not_checked"])
+    assert r["model"]["unavailable"] == "brain steps"
+    md = (tmp_path / iid / "report.md").read_text(encoding="utf-8")
+    assert "The model stopped (its step cap). The rules table, Clockbot's $0 mode" in md and "finished this incident" in md
 
 
-async def test_the_incident_spend_cap_stops_before_the_call_that_could_pass_it(tmp_path):
+async def test_the_incident_spend_cap_stops_before_the_call_that_could_pass_it_and_the_rules_table_finishes(tmp_path):
     big = {"input_tokens": 10000, "output_tokens": 2000, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0}
     script = Script(brain=[turn(reader, usage=big)] * 4)
     clock, ops, m, iid = await run_s1(tmp_path, script, caps=Caps(incident_usd=0.0025))
     evs = events_of(tmp_path, iid)
     assert len(script.of("brain")) == 1
     [cap] = of_type(evs, "cap_hit")
-    assert cap["cap"] == "incident spend" and outcomes(evs) == [rep.HANDOVER]
+    assert cap["cap"] == "incident spend" and outcomes(evs) == [rep.RESOLVED] and ops.ran() == ["switch_back"]
+    took_over(evs, "incident spend")
     assert of_type(evs, "model_call")[0]["cost_usd"] == 0.002  # 10000 x $0.10/M + 2000 x $0.50/M
 
 
-async def test_the_day_spend_cap_holds_across_a_restart(tmp_path):
+async def test_the_day_spend_cap_holds_across_a_restart_and_the_rules_table_fixes_it_with_no_model_call(tmp_path):
     DaySpend(tmp_path / "model_spend.json").add(ViewClock()(), 1.9995)  # an earlier process spent this today
     script = Script(brain=[s1_turn()])
     clock, ops, m, iid = await run_s1(tmp_path, script)
     evs = events_of(tmp_path, iid)
-    assert script.requests == []  # refused before anything was sent
-    assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["day spend"] and outcomes(evs) == [rep.HANDOVER]
+    assert script.requests == []  # refused before anything was sent, and no model call after the cap
+    assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["day spend"]
+    took_over(evs, "day spend")
+    assert outcomes(evs) == [rep.RESOLVED] and ops.ran() == ["switch_back"] and ops.pages == []
+    assert of_type(evs, "model_call") == []
+
+
+async def test_unusable_model_output_hands_the_incident_to_the_rules_table(tmp_path):
+    script = Script(brain=[message(text("Thinking."), stop="end_turn")] * 3)  # repair, escalation, then BrainStop
+    clock, ops, m, iid = await run_s1(tmp_path, script)
+    evs = events_of(tmp_path, iid)
+    took_over(evs, "bad_output")
+    assert outcomes(evs) == [rep.RESOLVED] and ops.ran() == ["switch_back"] and ops.pages == []
+    assert report_of(tmp_path, iid)["model"]["unavailable"] == "bad_output"
+
+
+async def test_unusable_model_output_then_a_rules_fix_that_does_not_verify_never_calls_the_model_again(tmp_path):
+    script = Script(brain=[message(text("Thinking."), stop="end_turn")] * 3)  # repair, escalation, then BrainStop
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.on_run["switch_back"] = lambda p: ops.set(**{"client.success_ratio": 0.5})  # customers still hurt after it
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m, timeout=30)
+    evs = events_of(tmp_path, iid)
+    took_over(evs, "bad_output")
+    assert ops.ran() == ["switch_back"] and outcomes(evs) == [rep.HANDOVER]
+    assert len(script.requests) == 3 and script.overrun == []   # no diagnosis call after the model stopped
+
+
+async def test_the_day_cap_then_a_rules_fix_that_does_not_verify_never_calls_the_model_again(tmp_path):
+    DaySpend(tmp_path / "model_spend.json").add(ViewClock()(), 1.9995)  # an earlier process spent this today
+    script = Script(brain=[])
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.on_run["switch_back"] = lambda p: ops.set(**{"client.success_ratio": 0.5})
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m, timeout=30)
+    evs = events_of(tmp_path, iid)
+    took_over(evs, "day spend")
+    assert ops.ran() == ["switch_back"] and outcomes(evs) == [rep.HANDOVER]
+    assert script.requests == [] and of_type(evs, "model_call") == []
+    assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["day spend"]   # the cap was met once, not again after the fix
+
+
+async def test_a_model_cap_hit_after_a_fix_was_made_keeps_the_verifier_in_charge(tmp_path):
+    # one fix ran, then the step cap hit: no hand-over to the rules table, the verifier decides (as before)
+    script = Script(brain=[s1_turn(), turn(reader)] * 12, checker=[verdict("yes")])
+    clock, ops, m, iid = await run_s1(tmp_path, script, caps=Caps(max_steps=2))
+    evs = events_of(tmp_path, iid)
+    assert [c["cap"] for c in of_type(evs, "cap_hit")][:1] == ["brain steps"]
+    assert of_type(evs, "model_unavailable") == []
+    assert ops.ran() == ["switch_back"] and outcomes(evs) == [rep.RESOLVED]
 
 
 async def test_the_wall_time_cap_stops_with_a_hand_over(tmp_path):
@@ -831,14 +936,16 @@ async def test_the_wall_time_cap_stops_with_a_hand_over(tmp_path):
     evs = events_of(tmp_path, iid)
     assert len(script.of("brain")) == 1
     assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["wall time"] and outcomes(evs) == [rep.HANDOVER]
+    assert of_type(evs, "model_unavailable") == [] and ops.ran() == []   # the wall-time cap still hands over
 
 
-async def test_the_prompt_size_cap_refuses_before_sending(tmp_path):
+async def test_the_prompt_size_cap_refuses_before_sending_and_the_rules_table_finishes(tmp_path):
     script = Script(brain=[s1_turn()])
     clock, ops, m, iid = await run_s1(tmp_path, script, caps=Caps(prompt_tokens=2000))
     evs = events_of(tmp_path, iid)
     assert script.requests == []
-    assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["prompt size"] and outcomes(evs) == [rep.HANDOVER]
+    assert [c["cap"] for c in of_type(evs, "cap_hit")] == ["prompt size"] and outcomes(evs) == [rep.RESOLVED]
+    took_over(evs, "prompt size")
 
 
 # ---- the model unavailable: the rules table takes over -----------------------------------------------------

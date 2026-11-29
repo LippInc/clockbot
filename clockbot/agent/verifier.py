@@ -170,9 +170,15 @@ async def snapshot(ops: OpsClient, view: AppView, alert: dict, clock: Callable[[
 
 async def verify(ops: OpsClient, view: AppView, alerts: list[dict], acted: list[str],
                  clock: Callable[[], float] = time.time, sleep=asyncio.sleep, poll_s: float = POLL_S,
-                 max_s: float = MAX_S, hold_s: float | None = None) -> VerifyResult:
+                 max_s: float = MAX_S, hold_s: float | None = None, job_gate=None,
+                 job_wait_s: float = 0.0) -> VerifyResult:
     """Poll until every line holds for the hold, or the deadline. `alerts` are the alerts the fixes were for,
-    `acted` the service ids the fixes acted on."""
+    `acted` the service ids the fixes acted on.
+
+    `job_gate` (a fix the ops API still ran when its answer came back): an async callable read once per poll before
+    the lines, returning ("running" | "done" | "failed", words). Nothing is read as recovery while the job runs; a
+    failed job ends the verify at once, NOT_RECOVERED, with its words; one still running `job_wait_s` after the verify
+    began ends it the same way. The normal `max_s` counts from the poll that first saw the job done."""
     names = list(dict.fromkeys(a.get("alertname", "") for a in alerts))
     lines = recovery_lines(view, names)
     hold = float(hold_s if hold_s is not None else view.app.get("hold_s", 20))
@@ -184,7 +190,20 @@ async def verify(ops: OpsClient, view: AppView, alerts: list[dict], acted: list[
     history: list[dict] = []
     last: Poll | None = None
     polls = 0
+    window_from = started   # the normal deadline counts from here; with a job still running, from when it ended
+    job_ended = job_gate is None
     while True:
+        if not job_ended:
+            state, why = await job_gate()
+            now = clock()
+            if state == "failed":
+                return VerifyResult(NOT_RECOVERED, why, started, now, 0.0, hold, last, polls, history)
+            if state == "running":
+                if now - started >= job_wait_s:
+                    return VerifyResult(NOT_RECOVERED, why, started, now, 0.0, hold, last, polls, history)
+                await sleep(poll_s)
+                continue
+            job_ended, window_from = True, now
         last = await read_lines(ops, view, lines, acted, clock, stale_after(poll_s))
         polls += 1
         if not history or history[-1]["state"] != last.state:
@@ -198,7 +217,7 @@ async def verify(ops: OpsClient, view: AppView, alerts: list[dict], acted: list[
         else:
             streak_from = None
         # A hold already under way at the deadline may finish; a new one may not start.
-        if now - started >= max_s and (streak_from is None or now - started >= max_s + hold):
+        if now - window_from >= max_s and (streak_from is None or now - window_from >= max_s + hold):
             held = 0.0 if streak_from is None else now - streak_from
             failing = [r for r in last.reads if r.state == FAIL]
             if last.state == NODATA:
@@ -206,6 +225,6 @@ async def verify(ops: OpsClient, view: AppView, alerts: list[dict], acted: list[
                 return VerifyResult(UNKNOWN, f"no data for {gaps}: not counted as healthy", started, now, held, hold,
                                     last, polls, history)
             text = ", ".join(f"{r.reading} {r.value} (needs {r.op} {r.threshold})" for r in failing)
-            return VerifyResult(NOT_RECOVERED, f"not recovered after {now - started:.0f} s: {text or 'hold not reached'}",
+            return VerifyResult(NOT_RECOVERED, f"not recovered after {now - window_from:.0f} s: {text or 'hold not reached'}",
                                 started, now, held, hold, last, polls, history)
         await sleep(poll_s)

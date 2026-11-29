@@ -95,8 +95,8 @@ async def test_two_sibling_alerts_five_seconds_apart_make_one_incident_and_one_p
     r = report_of(tmp_path, first)
     assert r["alerts"] == ["ShopLatencyHigh", "ShopErrorRateHigh"]
     assert ops.pages[0]["lines"][0].startswith("ShopLatencyHigh on shop + ShopErrorRateHigh on shop")
-    # decided again with both alerts after the settle, then closed once
-    assert [d["kind"] for d in of_type(e, "decision")] == ["HANDOVER", "HANDOVER"]
+    # decided again with both alerts after the join, and once more after the second wait ended with nothing joined
+    assert [d["kind"] for d in of_type(e, "decision")] == ["HANDOVER", "HANDOVER", "HANDOVER"]
     assert verify(tmp_path / first / "audit.jsonl", ops.anchors).ok
 
 
