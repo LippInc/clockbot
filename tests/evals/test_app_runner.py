@@ -1473,3 +1473,30 @@ def test_h2_a_restore_sh_left_by_a_killed_run_stops_the_next_run_and_is_kept(tmp
     assert not (tmp_path / "f1.injected").exists() and w.mode_history == []
     assert summary(w)["first_line"].startswith("RESTORE.sh NOT RUN")
     assert (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8") == left
+
+
+def test_h2_a_dead_terminal_never_stops_the_revert_or_the_mode_restore(tmp_path):
+    # SIGHUP's usual cause: the ssh session closed without nohup. From then on every write to the terminal fails
+    # (EIO); a log line must never cut the revert or the mode restore short.
+    class Dead:
+        broken = False
+
+        def write(self, s):
+            if self.broken:
+                raise OSError(5, "Input/output error")
+            return len(s)
+
+        def flush(self):
+            if self.broken:
+                raise OSError(5, "Input/output error")
+
+    out = Dead()
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    w.on_inject[row["inject"]] = lambda t0: setattr(out, "broken", True)
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    argv = ["--rows", str(rp), "--outcomes", str(op_), "--install", str(w.install), "--out", str(tmp_path / "out"),
+            "--cooldown", "0", "--mode", "ALWAYS_PAGE", "--max-s", "30"]
+    assert RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep, stdout=out) == 0
+    assert (tmp_path / "f1.reverted").exists() and w.mode == "RULES"
+    assert record(w)["status"] == "GRADED" and summary(w)["graded"] == 1
