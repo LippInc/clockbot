@@ -923,7 +923,8 @@ class TestSource:
         assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").trust == "TRUSTED"
         text = src.read("web.bad_text")
         assert text.value == ["ERROR x"] and text.trust == "UNTRUSTED"
-        assert [c.platform.service for c in driver.calls] == ["web", "db"]  # fix 8: Service objects
+        # fix 8: Service objects. The services are polled concurrently, so their order is not a contract.
+        assert sorted(c.platform.service for c in driver.calls) == ["db", "web"]
         assert sorted(seen_hosts) == ["edge", "edge", "prom", "web"]
 
     async def test_read_does_no_io(self, tmp_path, monkeypatch):
