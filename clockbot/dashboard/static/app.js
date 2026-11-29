@@ -1768,6 +1768,11 @@
       const res = await getJSON(`${S.cardUrl}/card`, { credentials: "omit", timeout: 4000 });
       if (!res.ok || !res.body || !Array.isArray(res.body.cards)) throw new Error(`status ${res.status}`);
       S.card = res.body; S.cardErr = null; S.cardAt = Date.now();
+      // this tab's own run, by the grader card's incident link: read it even when it is not the newest incident
+      const lb = S.lastBreak;
+      const rc = lb && res.body.cards.find((x) => x && String(x.run_id) === String(lb.run_id));
+      const own = rc && rc.incident_id ? S.incidents.get(rc.incident_id) : null;
+      if (own && !own.loaded && !own.loading) load(own.id);
     } catch (e) {
       S.cardErr = `the grader's card service at ${S.cardUrl} does not answer`;
     }
@@ -1947,6 +1952,11 @@
   function relayOwnRun() {
     const lb = S.lastBreak;
     if (!lb || typeof lb.injected_at !== "number") return null;
+    // the grader's card for this tab's own run names its incident: that one, however many runs came after it
+    const cards = S.card && Array.isArray(S.card.cards) ? S.card.cards : [];
+    const rc = cards.find((x) => x && String(x.run_id) === String(lb.run_id));
+    const linked = rc && rc.incident_id ? S.incidents.get(rc.incident_id) : null;
+    if (linked && linked.d && linked.events.length) return linked;
     let best = null;
     for (const r of S.incidents.values()) {
       if (!r.d || !r.events.length || typeof r.d.onset !== "number") continue;

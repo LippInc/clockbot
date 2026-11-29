@@ -11,7 +11,7 @@ import json
 import time
 
 from .test_public_demo import _run_dashboard_dom
-from .test_relay_dom import (break_resp, card, cards_payload, config, detail, events_for, make_world, mk_iid, report_for,
+from .test_relay_dom import (break_resp, card, cards_payload, config, detail, events_for, make_world, mk_iid, pass_card, report_for,
                              row_active, row_closed, run, running_card)
 
 HIDDEN = "a hidden fault"
@@ -119,3 +119,21 @@ def test_n4_before_the_reveal_the_running_card_still_says_a_hidden_fault():
     sess = {"clockbot.surprise": json.dumps({"run_id": "r-fixture-0001", "injected_at": onset - 20})}
     a = _run_dashboard_dom(config(), world=w, script=[{"wait": 8}, {"snap": "a"}], session=sess)["a"]
     assert a["cardTitle"] == HIDDEN, a["cardTitle"]
+
+
+def test_n2_a_stale_tab_shows_its_own_run_by_the_grader_cards_incident_link_not_the_newest_one():
+    # the tab pressed Surprise me (r-sur-1, 61 s run); another visitor's later run (50 s) is already closed, nothing is
+    # active any more, so the tab never saw it going. The grader's card for r-sur-1 names the tab's own incident.
+    now = time.time()
+    own, other = mk_iid(now - 280, "9206"), mk_iid(now - 60, "9207")
+    c = pass_card(own, now - 280)
+    c["run_id"] = "r-sur-1"
+    w = make_world(incidents=[row_closed(other), row_closed(own)],
+                   details={own: detail(own, events_for(now - 280, 61), report_for(own, now - 280, 61)),
+                            other: detail(other, events_for(now - 60, 50), report_for(other, now - 60, 50))},
+                   chaos_status={"active_run": None}, cards=cards_payload([c]),
+                   surprise={"run_id": "r-sur-1", "injected_at": now - 300},
+                   reveal={"revealed": True, "template": "disk-fill", "title": "Disk filling: debug logging left on"})
+    a = run(world=w, script=[{"click": "#surprise-btn"}, {"wait": 12}, {"snap": "a"}])["a"]
+    assert a["bodyPage"] == "done" and "in 1:01" in (a["doneLine"] or ""), a["doneLine"]
+    assert a["botRevealText"] == "The fault was: Disk filling: debug logging left on."
