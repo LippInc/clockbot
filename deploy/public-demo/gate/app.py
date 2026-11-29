@@ -41,7 +41,7 @@ class GateSettings:
     ip_limit: int = 6
     ip_window_s: float = 3600.0
     daily_limit: int = 150
-    break_grace_s: float = 90.0
+    break_grace_s: float = 240.0
     client_ip_header: str = "X-Real-IP"
     poll_interval_s: float = 2.0
     reset_timeout_s: float = 180.0
@@ -60,7 +60,7 @@ class GateSettings:
             ip_limit=int(os.environ.get("GATE_IP_LIMIT", "6")),
             ip_window_s=float(os.environ.get("GATE_IP_WINDOW_S", "3600")),
             daily_limit=int(os.environ.get("GATE_DAILY_LIMIT", "150")),
-            break_grace_s=float(os.environ.get("GATE_BREAK_GRACE_S", "90")),
+            break_grace_s=float(os.environ.get("GATE_BREAK_GRACE_S", "240")),
             client_ip_header=os.environ.get("GATE_CLIENT_IP_HEADER", "X-Real-IP"),
             poll_interval_s=float(os.environ.get("GATE_POLL_INTERVAL_S", "2")),
             reset_timeout_s=float(os.environ.get("GATE_RESET_TIMEOUT_S", "180")),
@@ -192,7 +192,9 @@ class BreakGate:
                 self.saw_open = False
                 self.last_seen_open = False
                 self.closed_at = now
-            elif active_run is not None and self.last_break_at is not None and (now - self.last_break_at) < self.settings.break_grace_s:
+            elif active_run is not None or (
+                self.last_break_at is not None and (now - self.last_break_at) < self.settings.break_grace_s
+            ):
                 return "busy", rows, active_run
             else:
                 self.in_flight = False

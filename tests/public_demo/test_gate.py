@@ -237,3 +237,47 @@ async def test_daily_cap_and_utc_rollover():
     # Roll past 00:00 UTC next day -> allowed again
     clk.advance(2)
     assert (await c.post("/break/bad-deploy", headers={"X-Real-IP": "198.51.100.2"})).status_code == 200
+
+
+async def test_h1_slow_alert_at_100s_and_200s_is_never_reset():
+    assert gate_app.GateSettings().break_grace_s == 240.0
+    w, clk = FakeWorld(), FakeClock()
+    app, c = _make_gate(w, clk)
+    assert (await c.post("/break/bad-deploy", headers={"X-Real-IP": "1.2.3.4"})).status_code == 200
+    assert w.active_run == "r-1"
+
+    # At 100 s and 200 s before any alert fires, chaos still reports active_run -> gate must stay busy and not reset.
+    for step_s in (100, 100, 50):
+        clk.advance(step_s)
+        await app.state.gate.poll_once()
+        assert w.active_run == "r-1"
+        assert not any(call.url.path == "/reset" for call in w.calls)
+        r_busy = await c.post("/break/disk-fill", headers={"X-Real-IP": "5.6.7.8"})
+        assert r_busy.status_code == 409
+        assert r_busy.json()["detail"] == gate_app.BUSY_MESSAGE
+
+    # Now the delayed alert arrives and closes -> gate resets cleanly.
+    w.incidents = [{"id": "inc-1", "phase": "active", "mode": "RULES"}]
+    await app.state.gate.poll_once()
+    assert not any(call.url.path == "/reset" for call in w.calls)
+
+    w.incidents = [{"id": "inc-1", "phase": "closed", "outcome": "RESOLVED", "mode": "RULES"}]
+    await app.state.gate.poll_once()
+    assert any(call.url.path == "/reset" for call in w.calls)
+    assert w.active_run is None
+
+
+async def test_h1_grace_resets_only_when_chaos_reports_no_active_run():
+    w, clk = FakeWorld(), FakeClock()
+    app, c = _make_gate(w, clk, cooldown_s=0.0)
+    assert (await c.post("/break/bad-deploy", headers={"X-Real-IP": "1.2.3.4"})).status_code == 200
+
+    # Even if chaos stops reporting active_run early (before 240 s), grace still holds until 240 s.
+    w.active_run = None
+    clk.advance(239)
+    await app.state.gate.poll_once()
+    assert not any(call.url.path == "/reset" for call in w.calls)
+
+    clk.advance(1)
+    await app.state.gate.poll_once()
+    assert any(call.url.path == "/reset" for call in w.calls)
