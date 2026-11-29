@@ -8,6 +8,7 @@ ANTHROPIC_API_KEY is optional: without it Clockbot runs in RULES mode at no cost
 """
 from __future__ import annotations
 
+import os
 import secrets
 import sys
 from pathlib import Path
@@ -31,6 +32,25 @@ INSTALL_DIRS = {"runs": 0o777,    # the agent (uid 10001) writes its traces here
 INSTALL_ENV = Path("deploy") / "docker" / ".env"
 MODE_MARKER = ("# CLOCKBOT_MODE follows ANTHROPIC_API_KEY: tools/setup.py keeps it in step every time it runs. "
                "Delete this line to set CLOCKBOT_MODE yourself.")
+
+
+_POSIX = os.name == "posix"      # the file mode means something here; on Windows nothing new is done
+_chmod = os.chmod                # a seam: tests record the call, so the mode-setting runs on Windows too
+
+
+def make_private(path: Path, posix: bool | None = None, chmod=None) -> None:
+    """The install's .env holds the agent key, the approval token and the Anthropic key: owner read/write only (0600)."""
+    if _POSIX if posix is None else posix:
+        (chmod or _chmod)(path, 0o600)
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write `text` to `path`; a new file is created 0600 (never briefly world-readable) where the mode means something."""
+    if _POSIX:
+        with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+    else:
+        path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def default_path(install: bool) -> Path:
@@ -130,7 +150,8 @@ def write_install_env(path: Path) -> int:
             lines[at] = f"CLOCKBOT_MODE={mode}"
             added.append(f"CLOCKBOT_MODE {was} -> {mode} (follows ANTHROPIC_API_KEY)")
     if added or not path.exists():
-        path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        write_private(path, "\n".join(lines) + "\n")
+    make_private(path)                                   # also an existing 0644 file from an earlier run
     print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
     for name, bits in INSTALL_DIRS.items():
         d = path.parent / name

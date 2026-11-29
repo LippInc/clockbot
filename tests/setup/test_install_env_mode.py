@@ -1,0 +1,80 @@
+"""Install polish F8: the install's .env holds the agent key, the approval token and the Anthropic key, so on POSIX it is
+written 0600 (created with that mode, and tightened on a re-run). The mode-setting call is tested through a seam so it
+runs on Windows too; the real-file test runs on POSIX only."""
+from __future__ import annotations
+
+import importlib.util
+import os
+import stat
+from pathlib import Path
+
+import pytest
+
+REPO = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("setup_tool_mode", REPO / "tools" / "setup.py")
+tool = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(tool)
+
+
+class Recorder:
+    def __init__(self):
+        self.calls = []
+
+    def __call__(self, path, mode):
+        self.calls.append((Path(path).name, mode))
+
+
+def test_f8_the_mode_setting_call_runs_through_the_seam_and_asks_for_0600(tmp_path, monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(tool, "_POSIX", True, raising=False)
+    monkeypatch.setattr(tool, "_chmod", rec, raising=False)
+    p = tmp_path / ".env"
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    assert (".env", 0o600) in rec.calls, rec.calls
+
+
+def test_f8_a_rerun_that_changes_nothing_still_tightens_an_existing_file(tmp_path, monkeypatch):
+    p = tmp_path / ".env"
+    assert tool.main(["setup.py", str(p), "--install"]) == 0          # a complete file, as the old tool wrote it
+    rec = Recorder()
+    monkeypatch.setattr(tool, "_POSIX", True, raising=False)
+    monkeypatch.setattr(tool, "_chmod", rec, raising=False)
+    before = p.read_bytes()
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    assert p.read_bytes() == before
+    assert (".env", 0o600) in rec.calls, rec.calls
+
+
+def test_f8_on_windows_nothing_new_is_called(tmp_path, monkeypatch):
+    rec = Recorder()
+    monkeypatch.setattr(tool, "_POSIX", False, raising=False)
+    monkeypatch.setattr(tool, "_chmod", rec, raising=False)
+    assert tool.main(["setup.py", str(tmp_path / ".env"), "--install"]) == 0
+    assert rec.calls == []
+
+
+def test_f8_make_private_is_the_one_place_the_mode_is_set(tmp_path):
+    rec = Recorder()
+    f = tmp_path / "x"
+    f.write_text("k=v\n")
+    tool.make_private(f, posix=True, chmod=rec)
+    assert rec.calls == [("x", 0o600)]
+    rec2 = Recorder()
+    tool.make_private(f, posix=False, chmod=rec2)
+    assert rec2.calls == []
+
+
+@pytest.mark.skipif(os.name != "posix", reason="file mode bits are meaningful on POSIX only; Windows ignores 0600")
+def test_f8_posix_new_file_is_0600_and_an_old_0644_file_is_tightened(tmp_path):
+    p = tmp_path / ".env"
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+    p.chmod(0o644)
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    assert stat.S_IMODE(p.stat().st_mode) == 0o600
+
+
+def test_f8_the_readmes_say_the_env_file_is_0600_on_linux_and_macos():
+    for name in ("README.md", "deploy/docker/README.md"):
+        text = (REPO / name).read_text(encoding="utf-8").replace(chr(10), " ")
+        assert "On Linux and macOS" in text and "mode 0600" in text and "readable by you only" in text, name
