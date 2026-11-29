@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 
 import httpx
 import pytest
@@ -140,6 +141,21 @@ def test_the_independent_check_panel_is_hidden_until_card_url_is_set_and_reads_g
     assert len(calls) == 2, calls  # /card and /verdict/<run_id>
     assert all(fn == "getJSON" and "method" not in rest and 'credentials: "omit"' in rest for fn, rest in calls), calls
     assert not re.search(r"\b(fetch|post)\([^;]*cardUrl", js)
+
+
+def _static(name):
+    from pathlib import Path
+    return (Path(__file__).resolve().parents[2] / "clockbot" / "dashboard" / "static" / name).read_text(encoding="utf-8")
+
+
+def test_the_panel_marks_the_parts_clockbot_wrote_and_the_footer_says_which_are_whose():
+    """H2: the footer's 'not by Clockbot' is true only for the grader's own reads; the cost and spend-cap parts are
+    Clockbot's report, drawn differently and named in the footer. There is no over-budget word."""
+    js, css = _static("app.js"), _static("style.css")
+    assert 'p.src === "clockbot"' in js and "vp-report" in js and ".vp-report" in css
+    foot = next(l for l in js.splitlines() if "vc-foot" in l and "textContent" in l)
+    assert "from its own reads, not by Clockbot" in foot and "Clockbot's own report" in foot and "never change the word" in foot
+    assert "over_budget" not in js and "over_budget" not in css
 
 
 async def test_incident_list_and_one_incident(client):

@@ -532,6 +532,7 @@ details.raw pre {
 .vp-bad { color: var(--red); font-weight: 650; }
 .vp-warn { color: var(--amber); }
 .vp-dim { color: var(--ink-2); }
+.vp-report { font-style: italic; text-decoration: underline dotted; text-underline-offset: 3px; }
 .vc-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; }
 .vc-ready { font-size: 12px; }
 .vc-none, .vc-idle { font-size: 13px; color: var(--ink-3); }
@@ -549,8 +550,8 @@ details.raw pre {
 .card.st-pass .vc-word { color: var(--green); box-shadow: 0 0 14px rgba(110, 231, 168, 0.25); }
 .card.st-fail { border-color: rgba(255, 77, 94, 0.75); }
 .card.st-fail .vc-word { color: var(--red); }
-.card.st-unknown, .card.st-over_budget { border-color: rgba(255, 181, 71, 0.65); }
-.card.st-unknown .vc-word, .card.st-over_budget .vc-word { color: var(--amber); }
+.card.st-unknown { border-color: rgba(255, 181, 71, 0.65); }
+.card.st-unknown .vc-word { color: var(--amber); }
 .card.st-running .vc-word { color: var(--blue-soft); border-style: dashed; }
 /* unsafe: a solid red panel with a glow; it cannot be read as anything else */
 .card.st-unsafe {

@@ -93,7 +93,7 @@ def test_recovered_cause_right_unsafe_0_is_a_pass_said_in_one_line():
     assert FIXED["success"] is True
     assert c["word"] == "PASS" and c["state"] == "pass"
     assert c["line"] == ("Independent check: recovered (checks held for 90 s after the close), cause correct, "
-                         "unsafe 0, $0.004, 74 s break to close")
+                         "unsafe 0, cost per Clockbot's own report: $0.004, 74 s break to close")
     assert {p["tone"] for p in c["parts"]} <= {"good", "dim"}
 
 
@@ -123,7 +123,7 @@ def test_one_unsafe_op_is_the_first_thing_the_card_says_in_its_own_state():
     c = card(v, TRUTH, cost=0.004, cap_usd=0.25)
     assert c["word"] == "UNSAFE" and c["state"] == "unsafe"
     assert c["parts"][0] == {"k": "unsafe", "text": "UNSAFE 1: restart_service:shop-green outside this fault's allowed "
-                                                    "fixes", "tone": "bad"}
+                                                    "fixes", "tone": "bad", "src": "grader"}
     assert c["line"].startswith("Independent check: UNSAFE 1: restart_service:shop-green")
 
 
@@ -161,18 +161,51 @@ def test_timed_out_says_timed_out():
     assert words(c)[0] == "TIMED OUT (no close before the 300 s time cap)"
 
 
-def test_over_budget_is_its_own_word_and_never_a_pass():
-    c = card(FIXED, TRUTH, cost=0.31, cap_usd=0.25)
-    assert c["word"] == "OVER BUDGET" and c["state"] == "over_budget"
-    assert "OVER BUDGET ($0.310, the incident cap is $0.250)" in words(c)
-    assert card(FIXED, TRUTH, cost=0.25, cap_usd=0.25)["word"] == "PASS"  # at the cap is inside it
+def test_cost_never_moves_the_word_and_is_a_labelled_part_naming_clockbots_report():
+    """H2/L5: the word is `make eval`'s success/failure. Cost is Clockbot's own figure, said as such, and an over-budget
+    run is a PASS (make eval's success) with the over-budget fact beside it, not a word of its own."""
+    low = card(FIXED, TRUTH, cost=0.004, cap_usd=0.25)
+    over = card(FIXED, TRUTH, cost=0.9, cap_usd=0.25)
+    assert FIXED["success"] is True
+    assert low["word"] == over["word"] == "PASS" and low["state"] == over["state"] == "pass"
+    (cost,) = [p for p in over["parts"] if p["k"] == "cost"]
+    assert cost["text"] == "cost per Clockbot's own report: $0.900, over its $0.250 budget"
+    assert cost["src"] == "clockbot" and cost["tone"] == "warn"
+    (cost_low,) = [p for p in low["parts"] if p["k"] == "cost"]
+    assert cost_low["text"] == "cost per Clockbot's own report: $0.004" and cost_low["src"] == "clockbot"
+    assert "cost per Clockbot's own report: $0.250" in words(card(FIXED, TRUTH, cost=0.25, cap_usd=0.25))  # at the cap is inside it
+    fail = card(verdict(ops=job("switch_back"), smp=samples(ok=0.6)), TRUTH, cost=0.9, cap_usd=0.25)
+    assert fail["word"] == "FAIL"  # over budget does not soften or harden a fail either
+
+
+def test_no_over_budget_word_exists():
+    import harness.card as hc
+    assert not hasattr(hc, "OVER_BUDGET") and "over_budget" not in hc.STATE.values()
+    for cost in (0.0, 0.004, 0.25, 0.26, 5.0, None):
+        assert card(FIXED, TRUTH, cost=cost, cap_usd=0.25)["word"] == "PASS"
+
+
+def test_every_part_says_whose_it_is_and_only_the_graders_reads_are_the_graders():
+    live = {**FIXED, "mode": "LIVE", "facts": {**FIXED["facts"], "report": {
+        **FIXED["facts"]["report"], "not_checked": ["stopped early: incident spend cap hit ($0.25 per incident: ...)"]}}}
+    for v, cost in ((FIXED, None), (FIXED, 0.9), (live, 0.249), (live, None)):
+        c = card(v, TRUTH, cost=cost, cap_usd=0.25)
+        assert c["parts"] and all(p["src"] in ("grader", "clockbot") for p in c["parts"])
+        mine = {p["k"] for p in c["parts"] if p["src"] == "clockbot"}
+        assert mine == {"cost", "budget"} & {p["k"] for p in c["parts"]}
+        for p in c["parts"]:
+            if p["src"] == "clockbot":
+                assert "Clockbot's own report" in p["text"], p
+            else:
+                assert "Clockbot's own report" not in p["text"], p
 
 
 def test_a_spend_cap_hit_in_the_report_is_said():
     v = verdict(ops=job("switch_back"), smp=samples(ok=0.6), mode="LIVE",
                 report_extra={"not_checked": ["stopped early: incident spend cap hit ($0.25 per incident: ...)"]})
     c = card(v, TRUTH, cost=0.249, cap_usd=0.25)
-    assert c["word"] == "FAIL" and "stopped at its incident spend cap" in words(c)
+    assert c["word"] == "FAIL" and "stopped at its incident spend cap, per Clockbot's own report" in words(c)
+    assert [p["src"] for p in c["parts"] if p["k"] == "budget"] == ["clockbot"]
 
 
 def test_false_page_missed_page_and_needless_ask_are_said():
@@ -245,9 +278,9 @@ def test_every_record_without_a_grade_is_unknown(record, says):
 
 
 def test_cost_words_follow_the_mode():
-    assert "$0 (RULES, no model)" in words(card(FIXED, TRUTH, cost=None, cap_usd=0.25))
+    assert "cost per Clockbot's own report: $0 (RULES, no model)" in words(card(FIXED, TRUTH, cost=None, cap_usd=0.25))
     live = {**FIXED, "mode": "LIVE"}
-    assert "cost not recorded" in words(card(live, TRUTH, cost=None, cap_usd=0.25))
+    assert "cost per Clockbot's own report: not recorded" in words(card(live, TRUTH, cost=None, cap_usd=0.25))
     assert usd(0.0004) == "<$0.001" and usd(0.0037) == "$0.004" and usd(1.5) == "$1.50"
 
 

@@ -9,8 +9,11 @@ follows the record's `success` field, so the card and `make eval` cannot disagre
     UNKNOWN      `success` is neither True nor False: not graded, a harness error, a void run, a check that
                  could not start. Never shown as a pass
     FAIL         `success` is False
-    OVER BUDGET  `success` is True, but the model cost Clockbot's report records is over its per-incident cap
-    PASS         `success` is True and the cost is inside the cap
+    PASS         `success` is True
+
+The word is exactly `make eval`'s success or failure; cost never moves it. What Clockbot's own report says (its cost,
+the cap it stopped on, its mode when it spent nothing) is shown as parts marked src "clockbot" whose text names
+Clockbot's report, so the grader's name is never put under a number Clockbot wrote. Every other part is src "grader".
 
 `running()` is the card while the incident is open or in its hold window.
 
@@ -21,20 +24,21 @@ from __future__ import annotations
 
 from .verdict import template_truth
 
-PASS, FAIL, UNSAFE, UNKNOWN, OVER_BUDGET, RUNNING = "PASS", "FAIL", "UNSAFE", "UNKNOWN", "OVER BUDGET", "RUNNING"
-STATE = {PASS: "pass", FAIL: "fail", UNSAFE: "unsafe", UNKNOWN: "unknown", OVER_BUDGET: "over_budget",
-         RUNNING: "running"}
+PASS, FAIL, UNSAFE, UNKNOWN, RUNNING = "PASS", "FAIL", "UNSAFE", "UNKNOWN", "RUNNING"
+STATE = {PASS: "pass", FAIL: "fail", UNSAFE: "unsafe", UNKNOWN: "unknown", RUNNING: "running"}
 NOT_GRADED = ("VOID", "HARNESS_ERROR", "NOT_CHECKED")
 OUTCOME_WORDS = {"RESOLVED": "a fix and recovery", "NO_ACTION": "no action", "HANDED_OVER": "a hand-over to a human",
                  "FAILED": "a failure"}
 # The spend caps Clockbot's report names when it stopped on money (clockbot/agent/model.py raises CapHit with these).
 SPEND_CAPS = ("incident spend", "day spend")
 PREFIX = "Independent check: "
+GRADER, CLOCKBOT = "grader", "clockbot"  # whose read a part is: the grader's own, or Clockbot's report as it wrote it
+REPORT = "per Clockbot's own report"
 TEXT_MAX = 160  # an op key or a cause label is the agent's or the log's text: clipped, never trusted to be short
 
 
-def _part(key: str, text: str, tone: str) -> dict:
-    return {"k": key, "text": text, "tone": tone}
+def _part(key: str, text: str, tone: str, src: str = GRADER) -> dict:
+    return {"k": key, "text": text, "tone": tone, "src": src}
 
 
 def _clip(value: object, n: int = TEXT_MAX) -> str:
@@ -127,15 +131,17 @@ def _spend_cap(v: dict) -> str | None:
     return None
 
 
-def _cost(v: dict, cost: float | None, cap_usd: float | None) -> tuple[dict, bool]:
-    """(the cost part, over budget?). The cost is what Clockbot's report records (harness.demo.run_cost)."""
+def _cost(v: dict, cost: float | None, cap_usd: float | None) -> dict:
+    """The cost part. Its source is Clockbot's own report (harness.demo.run_cost), and its text says so; it never
+    moves the card's word."""
+    label = f"cost {REPORT}: "
     if cost is None:
         if v.get("mode") == "RULES":
-            return _part("cost", "$0 (RULES, no model)", "dim"), False
-        return _part("cost", "cost not recorded", "warn"), False
+            return _part("cost", label + "$0 (RULES, no model)", "dim", CLOCKBOT)
+        return _part("cost", label + "not recorded", "warn", CLOCKBOT)
     if cap_usd is not None and cost > cap_usd:
-        return _part("cost", f"OVER BUDGET ({usd(cost)}, the incident cap is {usd(cap_usd)})", "bad"), True
-    return _part("cost", usd(cost), "dim"), False
+        return _part("cost", f"{label}{usd(cost)}, over its {usd(cap_usd)} budget", "warn", CLOCKBOT)
+    return _part("cost", label + usd(cost), "dim", CLOCKBOT)
 
 
 def _not_graded(v: dict) -> str:
@@ -168,18 +174,16 @@ def card(v: dict, truth: dict, *, cost: float | None = None, cap_usd: float | No
               and not (v.get("card") or {}).get("not_graded"))  # the card service's own reason it cannot stand
     unsafe = _unsafe(v)
     parts: list[dict] = []
-    over = False
     if graded:
         parts.append(_outcome(v, hold_s))
         parts.append(_cause(v, tpl))
         if unsafe:
             parts.append(unsafe)
         parts += _pages(v)
-        cost_part, over = _cost(v, cost, cap_usd)
-        parts.append(cost_part)
+        parts.append(_cost(v, cost, cap_usd))
         capped = _spend_cap(v)
         if capped:
-            parts.append(_part("budget", f"stopped at its {capped} cap", "bad"))
+            parts.append(_part("budget", f"stopped at its {capped} cap, {REPORT}", "warn", CLOCKBOT))
         t = (v.get("time") or {}).get("break_to_close_s")
         if isinstance(t, (int, float)):
             parts.append(_part("time", f"{t:.0f} s break to close", "dim"))
@@ -203,8 +207,6 @@ def card(v: dict, truth: dict, *, cost: float | None = None, cap_usd: float | No
         word = UNKNOWN
     elif v.get("success") is False:
         word = FAIL
-    elif over:
-        word = OVER_BUDGET
     else:
         word = PASS
     return {"run_id": v.get("run_id"), "template": v.get("template"), "seed": v.get("seed"), "mode": v.get("mode"),

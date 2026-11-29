@@ -1644,7 +1644,7 @@
   // The one panel on this page that is not Clockbot's claim. The grader's card service (its own container, its own
   // port, off every network the agent joins) grades each break with the code `make eval` grades with, and this browser
   // reads it at card_url. The dashboard's server never calls it. Its words come from the grader as they are.
-  const CARD_TONE = { pass: "b-good", fail: "b-bad", unsafe: "b-bad", unknown: "b-warn", over_budget: "b-warn", running: "b-blue" };
+  const CARD_TONE = { pass: "b-good", fail: "b-bad", unsafe: "b-bad", unknown: "b-warn", running: "b-blue" };
   const PART_TONE = { good: "vp-good", bad: "vp-bad", warn: "vp-warn", dim: "vp-dim" };
   function pollCardSoon(ms) { clearTimeout(S.cardTimer); S.cardTimer = setTimeout(pollCard, ms); }
   async function pollCard() {
@@ -1669,7 +1669,10 @@
     const out = [];
     parts.forEach((p, i) => {
       if (i) out.push(", ");
-      out.push(h("span", { class: `vp ${PART_TONE[p && p.tone] || "vp-dim"}`, text: clip(p && p.text, 400) }));
+      // a part that is Clockbot's own report, said as such (src "clockbot"), looks different from the grader's reads
+      const fromReport = p && p.src === "clockbot";
+      out.push(h("span", { class: `vp ${PART_TONE[p && p.tone] || "vp-dim"}${fromReport ? " vp-report" : ""}`,
+                           title: fromReport ? "this part is Clockbot's own report, shown as it wrote it" : "", text: clip(p && p.text, 400) }));
     });
     return h("p", { class: "vc-line" }, out.length ? out : clip(c.line, 600));
   }
@@ -1729,7 +1732,7 @@
         h("span", { class: "vc-row-t", text: faultTitle(x.template) }),
         h("span", { class: "vc-row-w", text: typeof x.injected_at === "number" ? utc(x.injected_at) : "" })))));
     const hash = body && typeof body.grader_hash === "string" ? body.grader_hash : "?";
-    $("vc-foot").textContent = `Written by the grader (harness/verdict.py, ${hash}) from its own reads, not by Clockbot · ${S.cardUrl}`;
+    $("vc-foot").textContent = `The word and the checks are written by the grader (harness/verdict.py, ${hash}) from its own reads, not by Clockbot. Italic parts (cost, spend cap) are Clockbot's own report, shown as it wrote it, and never change the word · ${S.cardUrl}`;
     // say a finished check once, when it arrives
     if (c && c.state !== "running" && S.cardSaid !== `${c.run_id}|${c.word}`) {
       if (S.cardSaid) announce(`Independent check: ${c.word}. ${clip(c.line, 300)}`);

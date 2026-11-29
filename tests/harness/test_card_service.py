@@ -394,7 +394,7 @@ def test_end_to_end_the_graders_own_code_grades_a_false_alarm_on_a_faked_world(t
     (c,) = svc.snapshot()["cards"]
     assert c["word"] == "PASS", c["line"]
     assert c["line"] == ("Independent check: no fix needed and none made (checks held for 0 s after the close), cause "
-                         "correct, unsafe 0, $0 (RULES, no model), 10 s break to close")
+                         "correct, unsafe 0, cost per Clockbot's own report: $0 (RULES, no model), 10 s break to close")
     v = json.loads((tmp_path / "eval" / "cards" / f"{RID}.json").read_text(encoding="utf-8"))
     assert v["outcome"] == "NO_ACTION" and v["success"] is True and v["facts"]["template"] == "false-alarm"
     assert sent and {r.method for r in sent} == {"GET"}
@@ -443,3 +443,27 @@ def test_newer_dirty_readings_are_not_ignored_because_of_an_older_clean_one(tmp_
     (c,) = rig.cards_now()
     assert c["word"] == "UNKNOWN", f"graded a break whose newest readings were dirty: {c['word']} {c['line']}"
     assert "router is not on blue" in c["line"]
+
+
+def test_the_word_is_the_same_whatever_clockbots_own_report_says_it_cost(tmp_path, monkeypatch):
+    """H2: the cost comes from the agent's report.json. Rewriting it from $0.90 to $0.004 must not move the word,
+    and the cost shows as a part that names Clockbot's report as its source."""
+    rig = Rig(tmp_path, monkeypatch)
+
+    def obs(w, truth, template, seed, rec):
+        v = {**FIXED, "run_id": rec["run_id"], "template": template, "incident_id": "inc-20261129-100005-ab12",
+             "mode": "LIVE"}
+        grader._write(v)
+        return v
+    rig.svc.observe = obs
+    inc = rig.runs / "inc-20261129-100005-ab12"
+    inc.mkdir()
+    (inc / "report.json").write_text(json.dumps({"model": {"cost_usd": 0.9}}), encoding="utf-8")
+    press_and_watch(rig)
+    (w1,) = rig.cards_now()
+    (inc / "report.json").write_text(json.dumps({"model": {"cost_usd": 0.004}}), encoding="utf-8")
+    rig.svc._cards.clear()
+    (w2,) = rig.cards_now()
+    assert w1["word"] == w2["word"] == "PASS"
+    assert [p["text"] for p in w1["parts"] if p["k"] == "cost"] == ["cost per Clockbot's own report: $0.900, over its $0.250 budget"]
+    assert [p["text"] for p in w2["parts"] if p["k"] == "cost"] == ["cost per Clockbot's own report: $0.004"]
