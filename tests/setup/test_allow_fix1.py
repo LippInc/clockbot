@@ -166,3 +166,58 @@ def test_low1_a_misplaced_line_is_reported_as_cannot_add_not_as_a_bug(tmp_path, 
     code, out, p = run_allow(tmp_path, text)
     assert code == 2 and "allow cannot add a mode: line to restart_web safely; add `mode: ask` by hand" in out
     assert "bug in allow" not in out and p.read_text(encoding="utf-8") == text
+
+
+# ---- LOW-2: a run that took the deploy/docker/clockbot.yaml fallback says so first -----------------------------------
+from clockbot.setup import check as C
+
+NOTE = "(no ./clockbot.yaml here: using deploy/docker/clockbot.yaml)"
+
+
+def docker_only(tmp_path, monkeypatch, text=None):
+    folder = tmp_path / "deploy" / "docker"
+    folder.mkdir(parents=True)
+    (folder / "clockbot.yaml").write_text(text or FIXTURE.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    return folder / "clockbot.yaml"
+
+
+def test_low2_check_names_the_fallback_file_first_on_success_and_on_failure(tmp_path, monkeypatch):
+    p = docker_only(tmp_path, monkeypatch)
+    out: list = []
+    assert C.main([], say=out.append) == 0 and out[0] == NOTE
+    p.write_text(p.read_text(encoding="utf-8").replace("targets: [db]", "targets: [nope]", 1), encoding="utf-8")
+    out = []
+    assert C.main([], say=out.append) == 1
+    assert out[0] == NOTE and "is not a declared service" in "\n".join(out[1:])
+
+
+def test_low2_allow_names_the_fallback_file_first_on_every_path(tmp_path, monkeypatch):
+    p = docker_only(tmp_path, monkeypatch)
+    for argv, code in ((["restart_db", "auto", "--yes"], 1),            # the loader refuses (db is not stateless)
+                       (["restart_nothing", "ask", "--yes"], 2),         # unknown action
+                       (["restart_web", "watch"], 0),                    # nothing to change
+                       (["restart_web", "ask", "--yes"], 0)):            # written
+        said = Said()
+        assert A.main(argv, say=said) == code, (argv, said.text)
+        assert said.lines[0] == NOTE, (argv, said.lines[:2])
+    assert load(p).actions["restart_web"].mode == "ask"
+
+
+def test_low2_a_usage_error_before_any_file_is_chosen_prints_no_note(tmp_path, monkeypatch):
+    docker_only(tmp_path, monkeypatch)
+    said = Said()
+    assert A.main(["restart_web", "manual"], say=said) == 2 and NOTE not in said.text
+
+
+def test_low2_no_note_when_a_file_is_named_or_the_root_file_exists(tmp_path, monkeypatch):
+    p = docker_only(tmp_path, monkeypatch)
+    said = Said()
+    assert A.main(["restart_web", "ask", "--yes", "--file", str(p)], say=said) == 0 and NOTE not in said.text
+    out: list = []
+    assert C.main([str(p)], say=out.append) == 0 and NOTE not in "\n".join(out)
+    (tmp_path / "clockbot.yaml").write_bytes(p.read_bytes())
+    out = []
+    assert C.main([], say=out.append) == 0 and NOTE not in "\n".join(out)
+    said = Said()
+    assert A.main(["restart_web", "watch", "--yes"], say=said) == 0 and NOTE not in said.text
