@@ -414,7 +414,7 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
             # they are at least three AND at least as many as the files that did compress
             if refused >= ROTATED_TOO_FAST_REFUSALS and refused >= worked:
                 stop = StepFailed(rotated_too_fast_text(refused, len(done)))
-                stop.result = total()         # the record keeps which files were compressed (like a kill after some were done)
+                stop.result = total()         # the record keeps every file tried and which of them compressed (like a kill after some were done)
                 raise stop
         return total()
 

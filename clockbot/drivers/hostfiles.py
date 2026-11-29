@@ -60,7 +60,7 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 CHANGED = "the log changed during compress; nothing deleted"
 _IN_THE_WAY = ("{name}: a temporary copy {tmp} is in the way (another compress job may be running; if none is, it is a "
                "leftover you can remove)")
-TINY_BYTES = 64     # a rotated file under this is left alone: its gzip is not smaller, so compressing it frees nothing
+TINY_BYTES = 64     # a rotated file under this is left alone: gzip adds 18 bytes of its own and both files take a disk block, so compressing it frees no real space
 KEPT_INFIX = ".clockbot-kept-"     # `<name>.clockbot-kept-<hex>`: what a log is renamed to just before it is deleted, and kept as if it was not ours
 DEL_PREFIX = ".clockbot-del-"      # the same, for a name too long to add the infix to (and what the first version of this fix used)
 
@@ -78,8 +78,9 @@ def verdict(st: os.stat_result, tmp_present: bool = False, no_free_name: bool = 
     `tmp_present` is for the count only: the job itself finds a leftover temp when it creates its own (exclusive) and
     fails that file loudly, so a person removes it; the count leaves such a file out and `check_folder` names it.
     `no_free_name` is the case of a `.gz` already there and all nine names for a second copy taken. A file under
-    `TINY_BYTES` is skipped: gzip's own header makes a copy of it larger than it, and an app that rotates very fast
-    makes such files all the time (each compress would add bytes instead of freeing them)."""
+    `TINY_BYTES` is skipped: gzip adds 18 bytes of header and trailer, so such a file shrinks by a few dozen bytes at most
+    (very repetitive text) or grows, and the file and its copy each take a whole disk block anyway; an app that rotates very
+    fast makes such files all the time."""
     if stat.S_ISLNK(st.st_mode):
         return "refused", "is a symlink"
     if not stat.S_ISREG(st.st_mode):
@@ -100,7 +101,7 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
     `verdict` (a regular file with one name). A hard-linked file, a symlink, a file with a leftover `.gz.tmp` and a file
     whose `.gz` exists with all nine second-copy names taken are left out, so `rotated_files_present` is not true for a
     folder where the job would do nothing. A file whose `.gz` exists is counted: the job compresses it again to a new
-    name, or finishes the earlier compress (`gzname`). A file under `TINY_BYTES` is left out (compressing it frees nothing),
+    name, or finishes the earlier compress (`gzname`). A file under `TINY_BYTES` is left out (compressing it frees no real space),
     so the count and the job agree. With
     `include_links` a symlink is listed too. A folder that is not a directory raises DriverError."""
     try:

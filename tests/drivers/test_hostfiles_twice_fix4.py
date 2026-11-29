@@ -5,7 +5,7 @@
 - MED-2a: a refused publish removes our finished copy while the original still exists (it costs nothing, like doing nothing);
   (fix run 5 made this always: the copy is removed also when the app has already deleted the original, so there is no
   `copy_kept` / `copy_kept_bytes` any more);
-- LOW-1: `copy_kept_bytes` on the guard path, the long-name fallback on the not-ours path, and the forced step of the double
+- LOW-1 (as fix run 4 had it; `copy_kept_bytes` is gone since fix run 5): the guard path, the long-name fallback on the not-ours path, and the forced step of the double
   rollover test really runs.
 The legacy arm's job-level tests are in tests/opsapi/test_compress_twice_fix4.py."""
 from __future__ import annotations

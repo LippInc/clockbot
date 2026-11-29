@@ -71,8 +71,8 @@ and holds `oom` at 1 for 600 s from the entry's own time.
 
 - The code is `clockbot/drivers/hostfiles.py`, one helper for any host folder (`rotated_files(folder)` counts the rotated
   files, `compress_steps(folder)` builds the steps); the ops API calls it whatever the service's kind.
-- Rotated files only (`<name>.1` to `.9`, `<name>.log.<n>`); the live `<name>.log` is never touched. A rotated file under 64 bytes is left alone (its gzip is not smaller, so
-  compressing it frees nothing); the count (`rotated_files`, one rule `verdict`) leaves it out and the job skips it.
+- Rotated files only (`<name>.1` to `.9`, `<name>.log.<n>`); the live `<name>.log` is never touched. A rotated file under 64 bytes is left alone (gzip adds 18 bytes of its own and
+  both files take a disk block, so compressing it frees no real space); the count (`rotated_files`, one rule `verdict`) leaves it out and the job skips it.
 - The driver works through the folder's file descriptor: it opens the log without following a symlink, refuses a log with
   more than one hard link, writes a temp copy it created exclusively, sets mode, times and (as root) owner on that open
   file, publishes by a hard link that never overwrites an existing `.gz`, and deletes the original only if its name still
@@ -85,7 +85,7 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   nothing, the same as not having compressed it, and no copy is kept or counted. The job stops, as a failed job, only when at least 3 files were
   refused AND at least as many as the files that did compress; its error says: the app moved or deleted N of the M files tried while Clockbot was compressing
   them, so the job stopped; a person should look at how the app rotates its logs (under 300 characters, so the page keeps
-  it whole), and the record keeps which files were compressed. The agent then hands over (it pages) instead of retrying. A rotated name that is not valid UTF-8 is handled as the filesystem sees it (bytes).
+  it whole), and the record keeps every file tried and which of them compressed. The agent then hands over (it pages) instead of retrying. A rotated name that is not valid UTF-8 is handled as the filesystem sees it (bytes).
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
 - An app that rotates by renaming makes the same names again, so an earlier `.gz` can sit beside a new `app.log.1`. The rule
