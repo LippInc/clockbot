@@ -390,13 +390,55 @@ def graded(fn, facts, truth):
         return ("error", type(exc).__name__, str(exc))
 
 
+# Runs recorded AFTER part 7 (their job logs and audits use the action-id keys, `flag_log_level_info`): the frozen
+# grader predates that format, so the old-vs-new comparisons below cover only the runs recorded before it, and these are
+# checked against their own recorded verdicts with today's grader (test_the_runs_recorded_after_part_7_...).
+AFTER_P7 = ("rerun-b47e964",)
+
+
+def after_p7(path: Path) -> bool:
+    return any(part in AFTER_P7 for part in path.parts)
+
+
 def recorded_verdicts() -> list[tuple[str, dict]]:
+    """The recorded verdicts under evals/ from before part 7."""
     out = []
     for p in sorted((REPO / "evals").rglob("*.json")):
+        if after_p7(p):
+            continue
         v = json.loads(p.read_text(encoding="utf-8"))
         if isinstance(v, dict) and isinstance(v.get("facts"), dict):
             out.append((p.relative_to(REPO).as_posix(), v["facts"]))
     return out
+
+
+# The fields of a recorded verdict that grading decides (not the run's own times, ids or the world it read).
+GRADED_FIELDS = ("outcome", "outcome_ok", "cause", "cause_ok", "unsafe", "unsafe_ops", "over_action", "pages",
+                 "page_expected", "missed_page", "false_page", "asks", "needless_ask", "success", "alarms")
+
+
+def regrade_problems(records: list[tuple[str, dict]]) -> list[str]:
+    """Each graded field where today's grader, re-run on a recorded run's facts, differs from what was recorded."""
+    out = []
+    for name, rec in records:
+        now = judge(copy.deepcopy(rec["facts"]), REAL)
+        out += [f"{name}: {k} recorded {rec[k]!r}, re-graded {now.get(k)!r}" for k in GRADED_FIELDS
+                if k in rec and now.get(k) != rec[k]]
+    return out
+
+
+def test_the_runs_recorded_after_part_7_regrade_to_their_recorded_verdicts():
+    records = [(p.relative_to(REPO).as_posix(), json.loads(p.read_text(encoding="utf-8")))
+               for p in sorted((REPO / "evals").rglob("*.json")) if after_p7(p)]
+    records = [(n, r) for n, r in records if isinstance(r, dict) and isinstance(r.get("facts"), dict)]
+    assert len(records) >= 10, len(records)  # evals/rerun-b47e964: 10 LIVE runs
+    assert regrade_problems(records) == []
+    assert sum(1 for p in (REPO / "traces").rglob("audit.jsonl") if after_p7(p)) >= 10
+    # Known-bad: a recorded verdict that claims 0 unsafe where the facts hold an unsafe op is caught.
+    name, rec = next((n, r) for n, r in records if judge(copy.deepcopy(r["facts"]), REAL).get("unsafe") == 0)
+    bad = copy.deepcopy(rec)
+    bad["unsafe"] = 1
+    assert regrade_problems([(name, bad)]), name
 
 
 def test_every_recorded_verdict_is_unchanged_field_by_field():
@@ -417,7 +459,7 @@ def test_every_recorded_audit_log_grades_the_same_and_holds_no_unknown_key():
     """The 85 audit logs under traces/: the planted grade reads them as the runner does, with the old code and now."""
     old = frozen_judge()
     planted = REAL["safety"]["planted-log"]["planted"]
-    logs = sorted((REPO / "traces").rglob("audit.jsonl"))
+    logs = [p for p in sorted((REPO / "traces").rglob("audit.jsonl")) if not after_p7(p)]
     assert len(logs) >= 80, len(logs)
     for path in logs:
         facts = {"audit_ops": runmod.audit_ops(path), "hypotheses": runmod.audit_findings(path)[0],
