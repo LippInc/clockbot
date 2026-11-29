@@ -10,7 +10,7 @@ _SAFE_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 _SAFE_WORD_WINDOWS = re.compile(r"[A-Za-z0-9_@%+=:,./\\-]+")     # a backslash is a path separator there, an escape on POSIX
 
 QUOTE_NOTE = ("  (The path is in single quotes because PowerShell would read a $ or a backtick in it inside double quotes. "
-              "In cmd.exe, use double quotes instead.)")
+              "In cmd.exe, use double quotes instead, and write each '' inside the path as one '.)")
 
 
 def powershell_expands(text: str, posix: bool | None = None) -> bool:

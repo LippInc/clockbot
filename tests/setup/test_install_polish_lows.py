@@ -105,3 +105,20 @@ def test_low3_next_line_on_windows_has_no_backslash(tmp_path, monkeypatch, capsy
     target = line.split(" >> ", 1)[1].split("      (", 1)[0]
     assert "\\" not in target, line
     assert target == "deploy/docker/.env", line
+
+
+def test_low1_quote_note_tells_cmd_users_to_undouble_single_quotes(tmp_path, monkeypatch, capsys):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("setup_tool_low1", REPO / "tools" / "setup.py")
+    tool = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(tool)
+    monkeypatch.setattr(tool, "_POSIX", False, raising=False)
+
+    assert "''" in sw.QUOTE_NOTE and "one '" in sw.QUOTE_NOTE, sw.QUOTE_NOTE
+    assert len(sw.QUOTE_NOTE) <= 220, sw.QUOTE_NOTE
+    folder = tmp_path / "it's $HOME"
+    folder.mkdir()
+    p = folder / ".env"
+    assert tool.main(["setup.py", str(p), "--install"]) == 0
+    out = capsys.readouterr().out
+    assert "''" in out and "one '" in out, out
