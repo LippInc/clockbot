@@ -57,7 +57,9 @@ START_S_MAX = 600            # the setup file's limit for `start_s`
 HEADER_MAX_BYTES = 8192      # the status line and header block a fetch reads (never a body)
 RUN_TIMEOUT_S = 20
 MAX_PORTS_TRIED = 6          # container ports asked per service (7 paths each)
-PROBE_BUDGET_S = 60          # the whole health-probing phase; services not reached are listed as not asked
+REACH_TIMEOUT_S = 0.4        # one quick TCP connect per container IP before its ports are asked
+MAX_NETS_TRIED = 3           # container IPs (one per network) connected to per service
+PROBE_BUDGET_S = 60         # the whole health-probing phase; services not reached are listed as not asked
 AM_DEFAULT_REPEAT_S = 14400  # Alertmanager's own repeat_interval default (4 h), inherited by routes that set none
 MAX_CONFIG_BYTES = 256 * 1024
 INSPECT_CHUNK = 50
@@ -115,6 +117,7 @@ DISK_AUTO_ON_MAX_RATIO = 0.8
 
 Run = Callable[[list], tuple]
 Fetch = Callable[[str, float], Optional[tuple]]
+Reach = Callable[[str, int, float], bool]
 ReadFile = Callable[[str], Optional[str]]
 
 
@@ -214,6 +217,19 @@ def default_fetch(url: str, timeout_s: float):
     return answer_from(buf, t0)
 
 
+def default_reach(ip: str, port: int, timeout_s: float) -> bool:
+    """One TCP connect, nothing sent. True when the address answered at all: the connection opened, or the port said
+    no (refused: the network is reachable, nothing listens there). False on a timeout or no route (Docker Desktop, a
+    network marked `internal: true`)."""
+    try:
+        with socket.create_connection((ip, port), timeout=timeout_s):
+            return True
+    except ConnectionRefusedError:
+        return True
+    except OSError:
+        return False
+
+
 def default_read_file(path: str) -> Optional[str]:
     try:
         with open(path, "rb") as f:
@@ -266,6 +282,8 @@ class Svc:
     containers: int = 0
     inspect: list = field(default_factory=list)       # raw inspect dicts, used for the Alertmanager config only
     log_mounts: list = field(default_factory=list)    # host paths of its bind mounts that look like log folders
+    net_ips: list = field(default_factory=list)       # its IPv4 address on each user-defined network (`docker inspect`)
+    hc_paths: dict = field(default_factory=dict)      # container port -> the path its own Docker healthcheck asks on localhost
 
 
 @dataclass
@@ -489,6 +507,48 @@ def _ports_of(ins: dict):
     return sorted(exposed), published
 
 
+def _network_ips(ins: dict) -> list:
+    """The container's IPv4 address on each user-defined network (never the default `bridge`, `host` or `none`),
+    in network-name order."""
+    nets = _get(ins, "NetworkSettings", "Networks")
+    out: list = []
+    for name, n in sorted(nets.items(), key=lambda kv: str(kv[0])) if isinstance(nets, dict) else []:
+        if name in ("bridge", "host", "none"):
+            continue
+        ip = _get(n, "IPAddress")
+        if not isinstance(ip, str) or not ip:
+            continue
+        try:
+            if ipaddress.ip_address(ip).version != 4:
+                continue
+        except ValueError:
+            continue
+        if ip not in out:
+            out.append(ip)
+    return out
+
+
+HC_URL_RE = re.compile(r"http://(?:localhost|127\.0\.0\.1):([0-9]{1,5})(/[A-Za-z0-9_./-]*)(?![A-Za-z0-9_./?&=%#-])")
+
+
+def _healthcheck_paths(test) -> dict:
+    """container port -> path, from a Docker healthcheck command that asks `http://localhost:<port><path>` (or
+    127.0.0.1). Only a plain path init may copy; the first URL per port wins."""
+    if isinstance(test, str):
+        text = test
+    elif isinstance(test, list) and all(isinstance(t, str) for t in test):
+        text = " ".join(test)
+    else:
+        return {}
+    out: dict = {}
+    for m in HC_URL_RE.finditer(text):
+        cp, path = _port(m.group(1)), m.group(2)
+        if cp is None or ".." in path or "//" in path or secret_rule(path) or cp in out:
+            continue
+        out[cp] = path
+    return out
+
+
 def group_projects(infos: list, skipped: list, refused: Optional[list] = None) -> dict:
     """project -> list of inspect dicts. Containers outside Compose, or with a name that is not id-shaped,
     go to `skipped` (never echoing author text). A project counts when at least one of its containers runs; its
@@ -613,6 +673,11 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
             sp = hc.get("StartPeriod")            # nanoseconds, as `docker inspect` prints them
             if isinstance(sp, (int, float)) and not isinstance(sp, bool) and sp > 0:
                 s.start_period_s = max(s.start_period_s or 0.0, sp / 1e9)
+        for ip in _network_ips(ins):
+            if ip not in s.net_ips:
+                s.net_ips.append(ip)
+        for cp, hpath in _healthcheck_paths(test).items():
+            s.hc_paths.setdefault(cp, hpath)
         rp = _get(ins, "HostConfig", "RestartPolicy", "Name")
         if s.restart_policy is None and isinstance(rp, str) and _is_id(rp):
             s.restart_policy = rp
@@ -683,8 +748,12 @@ def same_host_path(location: str, svc: Svc, ip: str, hp: int, cp: int) -> Option
 
 
 def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: float,
-                 progress: Callable[[str], None]) -> bool:
+                 progress: Callable[[str], None], reach: Reach = default_reach) -> bool:
     """Ask a service's published ports for a health URL. -> False when the run's probing budget ended it.
+
+    A service with no published port (the usual Compose app publishes only its front proxy) is asked on its own
+    network instead: its container ports at its IP on each user-defined network, after one quick TCP connect per IP
+    shows the network is reachable from this host. The file still gets the service NAME, never the IP.
 
     A usual path that answers 2xx is the health URL. Only when none does, a path that answered 3xx with a `Location` on
     the same host is followed ONCE: if the target answers 2xx it is the health URL (`/` answered 302 to `/login/`,
@@ -699,12 +768,28 @@ def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: f
     if not svc.running:
         svc.health_note = "it is not running now, so init could not ask it"
         return True
-    if not svc.published:
-        svc.health_note = "no published port, so init could not ask it"
-        return True
     by_port: dict = {}
-    for ip, hp, cp in sorted(svc.published, key=lambda t: (t[2], t[1])):
-        by_port.setdefault(cp, (ip, hp))            # one host port per container port: replicas are one port
+    if svc.published:
+        for ip, hp, cp in sorted(svc.published, key=lambda t: (t[2], t[1])):
+            by_port.setdefault(cp, (ip, hp))        # one host port per container port: replicas are one port
+    else:
+        if not svc.net_ips or not svc.exposed:
+            svc.health_note = "no published port, so init could not ask it"
+            return True
+        ip = None
+        for cand in svc.net_ips[:MAX_NETS_TRIED]:
+            if clock() >= deadline:
+                svc.health_note = f"health probing stopped at the {PROBE_BUDGET_S} s limit before it was asked"
+                return False
+            if reach(cand, svc.exposed[0], REACH_TIMEOUT_S):
+                ip = cand
+                break
+        if ip is None:
+            svc.health_note = ("no published port, and init could not reach its network from this host (Docker "
+                               "Desktop and `internal: true` networks cannot be reached from outside)")
+            return True
+        for cp in svc.exposed:
+            by_port[cp] = (ip, cp)                   # inside the network a container port is asked as it is
     ports = sorted(by_port.items())
     tried = ports[:MAX_PORTS_TRIED]
     note = f"only the first {MAX_PORTS_TRIED} container ports were tried; " if len(ports) > len(tried) else ""
@@ -720,9 +805,11 @@ def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: f
         svc.health_note = note + f"health probing stopped at the {PROBE_BUDGET_S} s limit before it was asked"
         return False
 
-    progress(f"asking {svc.name} for a health URL ({len(tried)} port(s), up to {len(HEALTH_PATHS)} paths each) ...")
+    progress(f"asking {svc.name} for a health URL ({len(tried)} port(s), up to {len(HEALTH_PATHS)} paths each"
+             + ("" if svc.published else ", on its own network") + ") ...")
     for cp, (ip, hp) in tried:
-        for path in HEALTH_PATHS:
+        own = svc.hc_paths.get(cp)                   # the path its own Docker healthcheck asks goes first
+        for path in ((own,) if own else ()) + tuple(p for p in HEALTH_PATHS if p != own):
             if clock() >= deadline:
                 return stopped()
             t0 = clock()
@@ -1614,7 +1701,7 @@ def _network_words(found: Found):
 # ---- discovery ---------------------------------------------------------------------------------------
 def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = None,
              clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None,
-             units_hint: bool = False) -> Found:
+             units_hint: bool = False, reach: Reach = default_reach) -> Found:
     if app is not None and not _is_project(app):
         raise Refusal("--app names a Compose project: letters, digits, `_`, `.` or `-`, 63 characters at most, "
                       "starting with a letter or digit")
@@ -1664,7 +1751,7 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
     deadline = clock() + PROBE_BUDGET_S
     not_asked: list = []
     for s in services.values():
-        if not probe_health(s, fetch, clock, deadline, progress):
+        if not probe_health(s, fetch, clock, deadline, progress, reach):
             not_asked.append(s.name)
     if not_asked:
         notes.append(f"health probing stopped at the {PROBE_BUDGET_S} s limit; not asked (or not finished): "
@@ -2404,7 +2491,8 @@ def asked(url: Optional[str], ask_front: Callable[[str], Front], say: Callable[[
 def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_file: ReadFile = default_read_file,
          say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic,
          ask_front: Callable[[str], Front] = ask_front_door, page_ask: Optional[Callable] = None,
-         list_dir: Optional[Callable] = None, disk_usage: Optional[Callable] = None) -> int:
+         list_dir: Optional[Callable] = None, disk_usage: Optional[Callable] = None,
+         reach: Reach = default_reach) -> int:
     ap = argparse.ArgumentParser(prog="setup.py init", description="Draft clockbot.yaml from a running Docker "
                                  "Compose app. Reads only; changes nothing.")
     ap.add_argument("--app", help="the Compose project name (needed when several are running)")
@@ -2444,7 +2532,7 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
                 text = init_host.render(draft, front)
             else:
                 found = discover(run, fetch, read_file, args.app, clock=clock, progress=say,
-                                 units_hint=args.install == "host")
+                                 units_hint=args.install == "host", reach=reach)
                 if args.install == "host":
                     measure_host_disks(found, disk_usage)
                 if front_url is not None:

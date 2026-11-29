@@ -26,7 +26,9 @@ It ends by printing the steps of this page with your app's network filled in. Op
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
 pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing).
 
-To find a service's health URL, `init` asks each published port for `/health`, `/healthz`, `/livez`, `/readyz`,
+To find a service's health URL, `init` asks each published port (or, for a service that publishes none, its container port at its
+address on the app's network, when `init` can reach that network from this host; the file still gets the service name) for the path
+its own Docker healthcheck uses, if it has one, and `/health`, `/healthz`, `/livez`, `/readyz`,
 `/actuator/health`, `/status` and `/`. The first that answers 2xx is taken; if none does, a path that redirected to the same
 host (`/` answering 302 to `/login/`, which answers 200) is followed once and its target is taken. A 401 or 403 is never
 taken as health (Clockbot reads it as down), and a redirect to another host is not followed; the notes `init` prints name
