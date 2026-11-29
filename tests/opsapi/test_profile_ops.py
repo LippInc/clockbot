@@ -985,7 +985,7 @@ async def test_reload_keeps_the_alert_book_the_idempotency_keys_and_the_budget_h
     assert (await reload(rig)).status_code == 200
     # the alert book: the alert that fired before is still firing
     firing = (await rig.client.get("/v1/alerts", headers=AGENT)).json()["firing"]
-    assert [a["fingerprint"] for a in firing] == ["fp-HighErrorRate-web"]
+    assert [a["fingerprint"].split(":", 1)[1] for a in firing] == ["fp-HighErrorRate-web"]  # P5-7: the book key
     # idempotency keys: a replay answers with the first run and runs nothing
     again = await rig.client.post("/v1/ops/restart_web", json=body(key="idem-key-first"), headers=AGENT)
     assert again.status_code == 200 and again.json()["job_id"] == first.json()["job_id"]

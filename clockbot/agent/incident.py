@@ -135,11 +135,17 @@ class Limits:
 
 
 def _ts(iso: Any) -> float | None:
+    """An alert time as unix seconds: RFC 3339 text, or unix seconds already (a number). Anything else, a
+    non-finite number or a time before 1970 reads None."""
+    if isinstance(iso, bool):
+        return None
+    if isinstance(iso, (int, float)):
+        return float(iso) if 0 < iso < float("inf") else None
     if not iso or not isinstance(iso, str):
         return None
     try:
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
@@ -581,8 +587,10 @@ class Manager:
 
     @staticmethod
     def _service_of(a: dict, runbooks: dict) -> str | None:
-        """The service an alert is about: its service label, else its runbook's service."""
-        svc = (a.get("labels") or {}).get("service") or getattr(runbooks.get(a.get("alertname", "")), "service", None)
+        """The service an alert is about: its top-level `service` (the ops API's own resolution of the alert, a
+        declared service id), else its service label, else its runbook's service."""
+        svc = (a.get("service") or (a.get("labels") or {}).get("service")
+               or getattr(runbooks.get(a.get("alertname", "")), "service", None))
         return str(svc) if svc else None
 
     @staticmethod
