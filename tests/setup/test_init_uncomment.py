@@ -1,5 +1,7 @@
 """Every commented line `init` writes for the owner to switch on must give a file the real loader accepts when the
 owner does what its words say: delete the first character of the line, the `#` (front-door fix run 2, MED-3 and LOW-6).
+One test for both writers: the Docker draft (`init_docker.py`) and the systemd host draft (`init_host.py`, which builds its
+switch-on lines with the same `init_docker.off()` and the same words; init-host fix run 2).
 
 The test cannot go stale: it builds every init output the other tests build, finds the switch-on lines by what they
 are (a key line behind a `#`, or a line that starts `#` with no single space after it), applies the instruction
@@ -14,6 +16,7 @@ import pytest
 from clockbot.profile import load
 from tests.setup import test_init_docker as D
 from tests.setup import test_init_front_door as F
+from tests.setup import test_init_host_fix1 as HF
 
 SITE = "https://www.example.com/"
 
@@ -65,6 +68,8 @@ def shapes(tmp_path) -> dict:
     out["notes fixture"] = D.run_init(tmp_path, D.load_fixture("notes"), D.NOTES_HEALTH, out_name="notes.yaml")[1]
     out["web+db, host install"] = F.run(tmp_path, F.web_db(), F.WEB_OK, (), install="host", name="host_db.yaml")[1]
     out["host skeleton"] = F.run(tmp_path, [], None, (), F.AskFront(), "host", name="skel.yaml")[1]
+    for name in sorted(HF.SCENARIOS):          # the host writer: the fixture host, the live-shaped one, a unit with LogsDirectory,
+        out["host draft: " + name] = HF.build(name)    # a packaged datastore (db-only), the not-root and no-health shapes
     for name, text in out.items():
         assert text, name
     return out
@@ -104,19 +109,32 @@ def test_every_switch_on_line_init_writes_loads_when_its_first_character_is_dele
     assert todo and not failures, "\n".join(failures)
 
 
+def kind_of(block_text: str) -> str:
+    if "front_door" in block_text:
+        return "front-door block"
+    if '"disk.' in block_text or "compress_logs" in block_text:
+        return "log folder"
+    first = block_text.split("\n")[0].lstrip("# ").strip()
+    if first.startswith("- {id:"):
+        return "alert source " + re.search(r'id: "(\w+)"', first).group(1)
+    return first.split(":")[0]
+
+
 def test_the_cases_reach_every_block_init_writes(tmp_path):
-    """The finder is not blind: each kind of block shows up in the shapes, so the test above is not empty."""
+    """The finder is not blind: each kind of block shows up in the shapes of both writers, so the test above is not empty."""
     todo = cases(tmp_path)
     kinds: dict = {}
     for shape, at, lines in todo:
-        first = lines[at[0]].lstrip("# ").strip()
-        key = ("alert source " + re.search(r'id: "(\w+)"', first).group(1)) if first.startswith("- {id:") else \
-            "front-door block" if first.startswith(("impact:", "- {reading: front_door")) else first.split(":")[0]
-        kinds.setdefault(key, set()).add(shape)
+        kinds.setdefault(kind_of("\n".join(lines[i] for i in at)), set()).add(shape)
     assert {"health", "stateless", "logs", "alert source am", "alert source grafana", "alert source kuma",
-            "front-door block"} <= set(kinds), sorted(kinds)
+            "front-door block", "log folder"} <= set(kinds), sorted(kinds)
     assert "web+db, health on web" in kinds["health"] and "host skeleton" in kinds["health"]
     assert "monitored fixture" in kinds["alert source am"] and "host skeleton" in kinds["stateless"]
+    for kind in ("health", "stateless", "alert source am", "alert source grafana", "alert source kuma", "log folder"):
+        assert any(sh.startswith("host draft") for sh in kinds[kind]), f"the host writer never writes a {kind} line"
+    assert any(sh.startswith("host draft: live-shaped") for sh in kinds["log folder"])       # a unit with LogsDirectory
+    assert "host draft: db-only-no-impact-no-actions" in kinds["health"]                    # a packaged datastore
+    assert "host draft: db-only-no-impact-no-actions" in kinds["log folder"]               # under a commented header
 
 
 def test_there_is_one_style_no_key_line_is_commented_behind_a_note_style_hash(tmp_path):
@@ -125,6 +143,36 @@ def test_there_is_one_style_no_key_line_is_commented_behind_a_note_style_hash(tm
         for ln in text.split("\n"):
             if KEYLINE.match(ln):
                 assert MARK.match(ln), f"{shape}: {ln[:80]!r} is a key line behind a note-style #"
+
+
+def test_every_switch_on_block_carries_the_one_instruction_in_the_one_wording(tmp_path):
+    """Each block says `first character` (and so `the #`) on one of its own lines or the comment lines just above it."""
+    todo = cases(tmp_path)
+    for shape, at, lines in todo:
+        near = [lines[i] for i in at]
+        j = at[0] - 1
+        while j >= 0 and lines[j].startswith("# ") or j >= 0 and lines[j].lstrip().startswith("# "):
+            near.append(lines[j])
+            j -= 1
+        text = "\n".join(near)
+        assert "first character" in text and "(the #" in text, f"{shape}: {lines[at[0]][:90]!r} has no instruction"
+        assert "delete the # " not in text and "remove the #" not in text and "remove their #" not in text, (shape, text)
+
+
+@pytest.mark.parametrize("name", sorted(HF.SCENARIOS))
+def test_the_host_page_hint_says_to_replace_the_value_after_page_and_both_options_load(tmp_path, name):
+    lines = HF.build(name).split("\n")
+    p = next(n for n, ln in enumerate(lines) if ln.startswith("page:"))
+    hint = "\n".join(ln for ln in lines[:p] if ln.startswith("# To be paged"))
+    assert "replace the value after `page:`" in hint
+    options = re.findall(r"\{kind: \"(?:ntfy|slack)\"[^}]*\}", hint)
+    assert len(options) == 2
+    for k, opt in enumerate(options):
+        edited = lines[:]
+        edited[p] = "page: " + opt
+        path = tmp_path / f"page{k}.yaml"
+        path.write_text("\n".join(edited), encoding="utf-8", newline="\n")
+        assert load(path).page.kind in ("ntfy", "slack")
 
 
 def test_the_finder_flags_the_old_style_and_the_loader_refuses_it(tmp_path):

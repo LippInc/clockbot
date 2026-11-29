@@ -1,9 +1,9 @@
-"""init-host fix run 1: every commented line of the host draft loads when the owner does what its comment says, the
-package verdict does not depend on the host's language, and the summary counts and names are right.
+"""init-host fix run 1: what each switch-on line of the host draft turns on, the package verdict does not depend on the
+host's language, and the summary counts and names are right.
 
-The uncomment checks cannot go stale: they build the host drafts, find every line the owner turns on by its marker (a `#`
-directly before the first character of the line), delete that `#` (the words of the instruction), and load the result with
-the real loader. A new commented line that does not load fails here without anyone editing this file.
+The generic check (every switch-on line of every host draft loads when its first character is deleted) is in
+`test_init_uncomment.py`, one test for both writers; this file builds the host shapes it uses (`SCENARIOS`, `build`) and
+pins what each kind of line switches on.
 """
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from tests.setup import test_init_docker as TD
 from tests.setup import test_init_host_discover as T
 from tests.setup.test_init_host_discover import FakeHost, tool_unit
 
-MARK = re.compile(r"^(\s*)#(?=\S)")                    # the `#` the instruction says to delete: directly before the key
+MARK = re.compile(r"^#(?! \S)")                         # the one style: a `#` in column 0, then the line as the file needs it
 
 
 def unit(name, port=None, pid=9000, fragment=None, owner=None, logs="", exe="/usr/bin/node", listen=None,
@@ -92,46 +92,9 @@ def blocks(idx):
 def turn_on(text, lines_idx):
     lines = text.split("\n")
     for i in lines_idx:
-        lines[i] = MARK.sub(r"\1", lines[i], count=1)             # delete the `#`, nothing else
+        assert MARK.match(lines[i]), lines[i]
+        lines[i] = lines[i][1:]                                   # delete the first character, the `#`, nothing else
     return "\n".join(lines)
-
-
-def explained(text, block):
-    """The instruction for a block says `delete the #`, on its first line or in the comment lines just above it."""
-    lines = text.split("\n")
-    i = block[0]
-    near = lines[i]
-    j = i - 1
-    while j >= 0 and lines[j].lstrip().startswith("#") and not MARK.match(lines[j]):
-        near = lines[j] + "\n" + near
-        j -= 1
-    return "delete the #" in near
-
-
-@pytest.mark.parametrize("name", sorted(SCENARIOS))
-def test_every_commented_line_loads_when_the_owner_deletes_its_hash(tmp_path, name):
-    text = build(name)
-    lines = text.splitlines()
-    write_load(tmp_path, "as-written", text)                      # the draft itself loads
-    idx = marker_lines(text)
-    assert idx, "the scenario writes no line to turn on: it proves nothing"
-    for b in blocks(idx):
-        assert explained(text, b), f"line {b[0] + 1} has a `#` to delete but no `delete the #` instruction: {lines[b[0]]}"
-        if not lines[b[0]].startswith(("#impact:", "#actions:")):    # a line that is not under a commented header
-            for i in b:                                              # the obvious edit: this one line, hash gone
-                write_load(tmp_path, f"{name}-line{i}", turn_on(text, [i]))
-        write_load(tmp_path, f"{name}-block{b[0]}", turn_on(text, b))      # the whole block, as its instruction says
-    write_load(tmp_path, f"{name}-all", turn_on(text, idx))        # every line at once
-
-
-def test_the_scenarios_between_them_write_every_kind_of_line_the_owner_turns_on():
-    bodies = []
-    for name in SCENARIOS:
-        text = build(name)
-        t = text.splitlines()
-        bodies += [MARK.sub("", t[i], count=1).strip() for i in marker_lines(text)]
-    for start in ("stateless: true", "health: \"tcp://", "- {id:", "- {reading: \"disk.", "\"compress_", "impact:", "actions:"):
-        assert any(b.startswith(start) for b in bodies), start
 
 
 def test_a_log_folder_goes_under_a_commented_header_when_the_draft_has_no_impact_or_actions_key(tmp_path):
@@ -150,64 +113,38 @@ def test_a_log_folder_goes_under_a_commented_header_when_the_draft_has_no_impact
 def test_the_log_folder_lines_sit_inside_the_real_impact_and_actions_blocks_when_those_exist(tmp_path):
     text = build("fixture-full")
     lines = text.split("\n")
-    i = next(n for n, ln in enumerate(lines) if ln.startswith("  #- {reading: \"disk."))
-    assert lines[i - 1].startswith("  - {reading:") and lines[i].startswith("  #- {")
-    j = next(n for n, ln in enumerate(lines) if ln.startswith("  #\"compress_"))
-    assert lines[j - 1].startswith("  \"restart_") and lines[j].startswith("  #\"compress_notes-web\": {verb: \"compress_logs\"")
+    i = next(n for n, ln in enumerate(lines) if ln.startswith("#  - {reading: \"disk."))
+    assert lines[i - 1].startswith("  - {reading:") and lines[i].startswith("#  - {")
+    j = next(n for n, ln in enumerate(lines) if ln.startswith("#  \"compress_"))
+    assert lines[j - 1].startswith("  \"restart_") and lines[j].startswith("#  \"compress_notes-web\": {verb: \"compress_logs\"")
     on = write_load(tmp_path, "on", turn_on(text, [i, j]))
     assert on.mode_table()["compress_notes-web"] == "watch"
 
 
 def test_the_stateless_line_is_the_real_line_with_a_hash_before_its_first_character(tmp_path):
     text = build("fixture-full")
-    lines = [ln for ln in text.split("\n") if ln.lstrip().startswith("#stateless: true")]
-    assert lines and all(ln.startswith("    #stateless: true   # <- delete the # to") for ln in lines)
-    first = next(n for n, ln in enumerate(text.split("\n")) if ln.startswith("    #stateless: true"))
+    lines = [ln for ln in text.split("\n") if ln.startswith("#    stateless: true")]
+    assert lines and all(ln.startswith("#    stateless: true   # <- lets a restart of this service run on its own")
+                         and ln.endswith("delete the first character of this line (the #)") for ln in lines)
+    first = next(n for n, ln in enumerate(text.split("\n")) if ln.startswith("#    stateless: true"))
     prof = write_load(tmp_path, "s", turn_on(text, [first]))
     assert [k for k, v in prof.services.items() if v.stateless] == ["acme-api_1"]       # the service the line sits in
 
 
 def test_the_database_health_line_is_the_real_line_with_a_hash_before_its_first_character(tmp_path):
     text = build("fixture-full")
-    first = next(n for n, ln in enumerate(text.split("\n")) if ln.startswith('    #health: "tcp://127.0.0.1:5432"'))
-    assert "delete the # at the start of this line" in text.split("\n")[first]
+    first = next(n for n, ln in enumerate(text.split("\n")) if ln.startswith('#    health: "tcp://127.0.0.1:5432"'))
+    assert text.split("\n")[first].endswith("delete the first character of this line (the #)")
     assert write_load(tmp_path, "h", turn_on(text, [first])).services["postgresql_16-main"].health == "tcp://127.0.0.1:5432"
 
 
 def test_an_alert_source_line_is_turned_on_by_deleting_its_hash(tmp_path):
     text = build("fixture-full")
     lines = text.split("\n")
-    srcs = [n for n, ln in enumerate(lines) if ln.startswith("    #- {id:")]
+    srcs = [n for n, ln in enumerate(lines) if ln.startswith("#    - {id:")]
     assert len(srcs) == 3
     on = write_load(tmp_path, "src", turn_on(text, srcs))
     assert sorted(s.kind for s in on.alerts.sources) == ["alertmanager", "builtin", "grafana", "uptime_kuma"]
-
-
-@pytest.mark.parametrize("name", ["fixture-full", "live-shaped", "fixture-no-health"])
-def test_the_page_hint_says_to_replace_the_value_after_page_and_both_options_load(tmp_path, name):
-    text = build(name)
-    lines = text.split("\n")
-    p = next(n for n, ln in enumerate(lines) if ln.startswith("page:"))
-    hint = "\n".join(ln for ln in lines[:p] if ln.startswith("# To be paged"))
-    assert "replace the value after `page:`" in hint
-    options = re.findall(r"\{kind: \"(?:ntfy|slack)\"[^}]*\}", hint)
-    assert len(options) == 2
-    for k, opt in enumerate(options):
-        lines2 = lines[:]
-        lines2[p] = "page: " + opt
-        prof = write_load(tmp_path, f"page{k}", "\n".join(lines2))
-        assert prof.page.kind in ("ntfy", "slack")
-
-
-def test_no_line_writes_a_hash_then_a_space_before_a_line_the_owner_is_told_to_turn_on():
-    """The older style (`# stateless: true`, `# - {...}`, `#   under impact:`) must not come back."""
-    for name in SCENARIOS:
-        text = build(name)
-        for ln in text.split("\n"):
-            s = ln.lstrip()
-            assert not re.match(r"# (stateless|health|- \{|\"compress_)", s), ln
-            assert "under impact:" not in ln and "under actions:" not in ln and "remove the first #" not in ln, ln
-            assert "replace the page line" not in ln, ln
 
 
 # ---- M2: the verdict does not depend on the host's language ---------------------------------------------------

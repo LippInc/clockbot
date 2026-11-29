@@ -512,7 +512,7 @@ def test_the_full_host_draft_names_exactly_the_expected_services_and_lines(tmp_p
     assert text.splitlines()[0].endswith("from the running systemd units.")
     assert "Compose" not in text and "network" not in text.lower()
     assert "# restart stops at ask until service notes-web says stateless: true" in text
-    assert "#stateless: true" in text and "restart_postgresql" not in text
+    assert "#    stateless: true" in text and "restart_postgresql" not in text
     assert "# found: program node; ports 3000; Restart=always; no memory limit" in text
     assert "# found: program python3; Restart=on-failure; MemoryMax=1073741824" in text
 
@@ -885,9 +885,9 @@ def test_an_alertmanager_unit_gives_the_commented_source_line_with_the_4_h_defau
     out = "\n".join(said)
     assert "# alertmanager found as unit alertmanager.service" in text
     assert 'resolve_after_s: 14400' not in text.split("alerts:")[0]
-    line = next(ln for ln in text.splitlines() if ln.startswith('    #- {id: "am"'))
+    line = next(ln for ln in text.splitlines() if ln.startswith('#    - {id: "am"'))
     assert "resolve_after_s: 15300" in line and "NOT read from your config" in line
-    assert '    #- {id: "grafana", kind: "grafana"' in text
+    assert '#    - {id: "grafana", kind: "grafana"' in text
     assert "resolve_after_s is 15300: init does not read an Alertmanager config on a host" in out
     assert "Alertmanager (service alertmanager.service): merge these three steps" in out
     prof = viability(tmp_path / "clockbot.yaml")
