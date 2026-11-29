@@ -231,9 +231,47 @@ async def test_a_render_service_whose_plan_cannot_be_read_is_a_problem_naming_fr
     row = rows["api: health probe"]
     assert row["state"] == "problem", row
     assert "its plan could not be read, so its health is not probed" in row["detail"], row
-    assert "free_hours: accept" in row["fix"] and "probe-hours" in row["fix"], row
-    assert "free_hours: accept" in rows["api: probe-hours"]["detail"], body
+    said = "add `free_hours: accept` to the builtin alert source (it covers every free-plan service in the file)"
+    assert said in row["fix"] and "probe-hours" in row["fix"], row
+    assert said in rows["api: probe-hours"]["detail"], body
     assert body["counts"]["problem"] >= 1, f"the run must not exit 0 on this line alone: {body['counts']}"
+
+
+def _apply_printed_instruction(text: str, doc: dict) -> dict:
+    """Do what the printed words say, as the owner would: "add `key: value` to the <where>". Only the two places the
+    words can name are known; any other wording fails the test, so a sentence cannot dodge it by being vague."""
+    import re
+    m = re.search(r"add `(\w+): (\w+)` to the (service|builtin alert source)", text)
+    assert m, f"no instruction the owner can follow in: {text!r}"
+    key, value, where = m.groups()
+    if where == "service":
+        doc["services"]["api"][key] = value
+    else:
+        next(src for src in doc["alerts"]["sources"] if src["kind"] == "builtin")[key] = value
+    return doc
+
+
+async def test_the_printed_free_hours_instruction_makes_a_file_that_loads(tmp_path, monkeypatch):
+    """MED-A: the lines told the owner to put `free_hours: accept` on the service; the loader refuses it there (it is
+    a key of the builtin alert source). Each place that says it, done literally to a sample file, loads: 0 problems."""
+    import yaml
+    from clockbot.profile.load import load
+    from clockbot.setup import check as static_check
+    rig = build(tmp_path, monkeypatch, text=RENDER_FILE, src_cls=FreeHoursSrc)
+    body = (await rig.client.post("/v1/setup/check", headers=TOKEN)).json()
+    rows = rows_of(body)
+    static: list = []
+    sample = tmp_path / "sample.yaml"
+    sample.write_text(RENDER_FILE.replace("PAGES", (tmp_path / "pages.jsonl").as_posix()), encoding="utf-8")
+    assert static_check.main([str(sample)], say=static.append, now=1_795_000_000.0) == 0
+    texts = {"the problem row's fix": rows["api: health probe"]["fix"],
+             "the probe-hours row": rows["api: probe-hours"]["detail"],
+             "the static check line": next(ln for ln in static if ln.startswith("probe-hours this month"))}
+    for place, text in texts.items():
+        doc = _apply_printed_instruction(text, yaml.safe_load(RENDER_FILE.replace("PAGES", (tmp_path / "pages.jsonl").as_posix())))
+        f = tmp_path / f"applied-{len(place)}.yaml"
+        f.write_text(yaml.safe_dump(doc), encoding="utf-8")
+        load(f)      # raises ProfileError carrying every problem; no raise = 0 problems
 
 
 def test_an_unhealthy_probe_line_carries_the_reason():

@@ -393,8 +393,8 @@ def reading_rows(profile, got: dict, facts: dict) -> list[Row]:
                 # an unknown (HIGH-1) — the service is never probed until the file says `free_hours: accept`.
                 rows.append(Row(item, PROBLEM, f"{sid} on {svc.platform.kind.capitalize()}: its plan could not be "
                                 "read, so its health is not probed",
-                                "add `free_hours: accept` to the service if you accept the probe hours it uses, or "
-                                "see the probe-hours line", "probe"))
+                                "add `free_hours: accept` to the builtin alert source (it covers every free-plan service "
+                                "in the file) if you accept the probe hours it uses, or see the probe-hours line", "probe"))
                 continue
             fix = ("the free-hours guard does not let Clockbot probe this service (see the probe-hours line)"
                    if why == "free_hours" else HEALTH_FIX)
@@ -495,7 +495,8 @@ def probe_hours_rows(profile, facts: dict, now: float) -> list[Row]:
             continue
         if _unreadable_fact(facts, sid):
             words = ("this service's plan could not be read, so the free-hours guard skips its probe: a service whose "
-                     "plan cannot be read is not probed unless it says `free_hours: accept`"
+                     "plan cannot be read is not probed; to probe it, add `free_hours: accept` to the builtin alert "
+                     "source (it covers every free-plan service in the file)"
                      + ("; the file says it, so the poll probes it" if accept else ""))
             rows.append(Row(f"{sid}: probe-hours", NOT_CHECKED, words, "", "free-hours guard"))
             continue

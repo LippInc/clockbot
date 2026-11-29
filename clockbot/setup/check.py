@@ -159,8 +159,9 @@ def probe_hour_lines(p, now: float) -> list:
             continue
         out.append(f"probe-hours this month ({hours} h in it): {', '.join(probed)} on {kind}. A {kind.capitalize()} "
                    f"service on the free plan is probed only inside its free hours, once Clockbot can read its plan "
-                   f"(`check --live` says so per service); a service whose plan cannot be read is not probed unless it "
-                   f"says `free_hours: accept`. If all of these are on the free plan and probed, keeping them awake "
+                   f"(`check --live` says so per service); a service whose plan cannot be read is not probed; to probe it, "
+                   f"add `free_hours: accept` to the builtin alert source (it covers every free-plan service in the file). "
+                   f"If all of these are on the free plan and probed, keeping them awake "
                    f"would use {len(probed) * hours} h of the {limit} free instance-hours a workspace has a month"
                    + (" (more than the free hours)" if len(probed) * hours > limit else "") + ".")
     return out

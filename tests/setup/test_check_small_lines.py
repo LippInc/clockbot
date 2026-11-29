@@ -87,7 +87,8 @@ def test_check_prints_probe_hours_for_a_probed_render_service(tmp_path):
     # MED-3: the dictated truth, true before and after the render plan lane merges:
     assert ("is probed only inside its free hours, once Clockbot can read its plan (`check --live` says so per "
             "service)") in line
-    assert "a service whose plan cannot be read is not probed unless it says `free_hours: accept`" in line
+    assert ("a service whose plan cannot be read is not probed; to probe it, add `free_hours: accept` to the builtin "
+            "alert source (it covers every free-plan service in the file)") in line
     assert "probed every 10 s" not in line, "the old false words"
     assert "and fails above the free hours" not in line, "the old false words"
 
