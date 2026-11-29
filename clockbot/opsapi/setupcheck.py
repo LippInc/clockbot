@@ -336,8 +336,13 @@ def reading_rows(profile, got: dict, facts: dict) -> list[Row]:
             rows.append(Row(item, OK, "it answered healthy" + (f" in {took:.3g} s" if isinstance(took, (int, float))
                                                                 else ""), "", "probe"))
         else:
-            why = getattr(up, "why", None)
-            rows.append(Row(item, PROBLEM, "it did not answer healthy" + (f" ({why})" if why else ""), HEALTH_FIX, "probe"))
+            # The probe answered but not healthy: the reason is in `up.cause` and `lat.why` (probe.py) — refused,
+            # dns, a timeout, or the HTTP status. Name it; "it did not answer healthy" alone is not a reason.
+            parts = [str(w) for w in (getattr(up, "cause", None),
+                                      getattr(lat, "why", None) if lat is not None
+                                      and getattr(lat, "state", None) != "ok" else None) if w]
+            rows.append(Row(item, PROBLEM, "it did not answer healthy"
+                            + (f" ({', '.join(parts)})" if parts else ""), HEALTH_FIX, "probe"))
     docker_root = in_container()
     for n, v in got.items():
         if n in done:

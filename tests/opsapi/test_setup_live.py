@@ -236,6 +236,23 @@ async def test_a_render_service_whose_plan_cannot_be_read_is_a_problem_naming_fr
     assert body["counts"]["problem"] >= 1, f"the run must not exit 0 on this line alone: {body['counts']}"
 
 
+def test_an_unhealthy_probe_line_carries_the_reason():
+    """The three ways a probe answers unhealthy (probe.py): refused (cause + the exception's name), a bad HTTP
+    status, a timeout. The detail names the reason; `HEALTH_FIX` alone was never enough (MED-1)."""
+    from types import SimpleNamespace as NS
+    from clockbot.readings.value import not_checked as nc, ok as v_ok
+    profile = NS(services={"web": NS(health="http://web:8000/h")})
+    refused = {"web.up": v_ok("web.up", 0, "probe", 1.0, cause="refused"),
+               "web.latency_s": nc("web.latency_s", "probe", "ConnectError", 1.0, cause="refused")}
+    row = setupcheck.reading_rows(profile, refused, {})[0]
+    assert row.state == "problem" and "(refused, ConnectError)" in row.detail, row
+    for why in ("http 503", "timeout"):
+        got = {"web.up": v_ok("web.up", 0, "probe", 1.0),
+               "web.latency_s": nc("web.latency_s", "probe", why, 1.0)}
+        row = setupcheck.reading_rows(profile, got, {})[0]
+        assert f"({why})" in row.detail, row
+
+
 async def test_alert_source_secrets_are_named_never_shown(rig):
     body = (await rig.client.post("/v1/setup/check", headers=TOKEN)).json()
     rows = rows_of(body)
