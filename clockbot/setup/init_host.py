@@ -355,3 +355,341 @@ class Owners:
                 continue
             return None
         return False
+
+
+# ---- reading the whole host -----------------------------------------------------------------------------
+WEB_FRONT_WORDS = frozenset({"nginx", "apache2", "httpd", "caddy", "haproxy", "traefik", "envoy", "varnish"})
+KIT_PREFIX = "clockbot-kit-"
+OWN_PREFIX = "clockbot-"
+ANY_ADDRESSES = ("*", "0.0.0.0", "::")
+
+
+@dataclass
+class HostUnit:
+    name: str                                  # `notes-web.service`
+    props: UnitProps
+    running: bool = True
+    ports: list = field(default_factory=list)             # TCP ports it listens on, ascending
+    addr: dict = field(default_factory=dict)              # port -> the address to ask (`127.0.0.1`, `[::1]`), or None
+    visible: bool = True                       # False: ss may not have shown all of its sockets (init was not root)
+
+    @property
+    def stem(self) -> str:
+        return self.name[:-len(".service")]
+
+
+@dataclass
+class HostRead:
+    units: list                                # [HostUnit], in the order read
+    notes: list = field(default_factory=list)
+    partial: bool = False                      # ss rows without a process were seen and init is not root
+    ss_ok: bool = True
+    owners: Optional[Owners] = None
+
+
+def _euid() -> Optional[int]:
+    return os.geteuid() if hasattr(os, "geteuid") else None
+
+
+def listen_address(entries: list) -> Optional[str]:
+    """The address to ask for a port, from the rows that listen on it: `127.0.0.1` for any address or the loopback one,
+    another loopback IPv4 address as it is, `[::1]` for loopback IPv6 only, else the address itself (IPv6 in brackets).
+    A link-local IPv6 address needs a scope id to reach, so a port that has only that gives None."""
+    best = None
+    for e in entries:
+        a = e.address
+        if e.scoped:
+            continue
+        if a in ANY_ADDRESSES:
+            cand = (0, "127.0.0.1")
+        else:
+            try:
+                ip = ipaddress.ip_address(a)
+            except ValueError:
+                continue
+            if ip.version == 6 and ip.ipv4_mapped is not None:
+                ip = ip.ipv4_mapped
+            if ip.version == 4:
+                cand = (0, "127.0.0.1") if str(ip) == "127.0.0.1" else (1 if ip.is_loopback else 3, str(ip))
+            else:
+                cand = (2, "[::1]") if ip.is_loopback else (3, f"[{ip.compressed}]")
+        if best is None or cand < best:
+            best = cand
+    return best[1] if best else None
+
+
+def read_host(run: Callable, read_file: Callable, units: Optional[list] = None, euid="auto") -> HostRead:
+    """Ask the host. `units` are checked names (`--unit`): only those. Else every running service.
+    Raises NoHostApp when systemd cannot be read (no named units), D.Refusal when a named read fails."""
+    if units is None:
+        code, text, _e = call(run, LIST_UNITS)
+        if code != 0:
+            raise NoHostApp("`systemctl` could not run (exit " + str(code) + ")" if code != 127
+                            else "`systemctl` is not on this machine")
+        names = parse_list_units(text)
+        if not names:
+            raise NoHostApp("systemctl lists no running service")
+    else:
+        names = list(units)
+    askable = [n for n in names if UNIT_RE.fullmatch(n) and not n.startswith("-")]
+    props = show_units(run, askable)
+    by_name = dict(zip(askable, props))
+    hr = HostRead(units=[], owners=Owners(run))
+    for n in names:
+        p = by_name.get(n)
+        if p is None:
+            hr.units.append(HostUnit(name=n, props=UnitProps(id=n)))
+            continue
+        hr.units.append(HostUnit(name=n, props=p, running=p.active in ("active", "reloading")))
+    # sockets and the units that own them
+    code, text, _e = call(run, SS)
+    listeners = parse_ss(text) if code == 0 else []
+    hr.ss_ok = code == 0
+    if code != 0:
+        hr.notes.append("`ss` could not run" + (" (it is not on this machine)" if code == 127 else f" (exit {code})")
+                        + ", so init could not match ports to units and asked no health URL")
+    root = _euid() if euid == "auto" else euid
+    hr.partial = bool(listeners) and any(not l.has_users for l in listeners) and root != 0
+    pid_unit: dict = {}
+    for u in hr.units:
+        if u.props.main_pid:
+            pid_unit[u.props.main_pid] = u.name
+    pids = sorted({p for l in listeners for p in l.pids})[:PROC_MAX_PIDS]
+    cg: dict = {}
+    for pid in pids:
+        txt = read_file(f"/proc/{pid}/cgroup")
+        cg[pid] = unit_of_cgroup(txt) if isinstance(txt, str) else None
+    rows: dict = {}                                       # unit -> port -> [Listener]
+    for l in listeners:
+        for pid in l.pids:
+            unit = cg.get(pid) or pid_unit.get(pid)
+            if unit:
+                rows.setdefault(unit, {}).setdefault(l.port, []).append(l)
+    for u in hr.units:
+        ports = rows.get(u.name, {})
+        u.ports = sorted(ports)
+        u.addr = {p: listen_address(es) for p, es in ports.items()}
+        u.visible = not hr.partial
+    if hr.partial:
+        hr.notes.append("run init with sudo to match ports to units; it only reads (ss shows no process for other "
+                        "users' sockets, so a unit's ports may be missing here)")
+    return hr
+
+
+# ---- choosing the units ---------------------------------------------------------------------------------
+R_NAME = ("its name is not one the setup file takes (letters, digits, `@`, `.`, `_` and `-`, starting with a letter or "
+          "digit)")
+R_SECRET = "its unit name looks like a secret to the setup file (rename the unit to include it)"
+R_OWN = "Clockbot's own unit (clockbot-*)"
+R_TRANSIENT = "transient unit: no unit file of its own"
+R_PATH = "its unit file path is not plain text init could use to find its package"
+R_PKG = "from an OS package, and neither a datastore nor a web front"
+R_PKG_QUIET = "a packaged datastore or web front that listens on no TCP port"
+R_ID = "no legal service id for it in the setup file (a service id is at most 64 characters)"
+R_ID_SECRET = "the service id it would get looks like a secret to the setup file"
+
+WHY_APP = "an app unit (its unit file is not from an OS package)"
+WHY_DB = "a datastore from an OS package (watched only, no restart action)"
+WHY_FRONT = "a web front from an OS package"
+WHY_NAMED = "named with --unit"
+
+
+def words_of(stem: str) -> list:
+    """The lower-case words of a unit's name, template instance left out: `postgresql@16-main` -> postgresql."""
+    return [w for w in re.split(r"[-_.]+", stem.split("@", 1)[0].lower()) if w]
+
+
+def host_kind(stem: str, ports: list) -> Optional[str]:
+    """database | prometheus | alertmanager | grafana | uptime_kuma | None, by the Docker draft's word and port rules
+    (init_docker.classify), with the tools told apart by the words of the unit name."""
+    words = words_of(stem)
+    ws = set(words)
+    if "exporter" in ws:
+        return None
+    if "alertmanager" in ws:
+        return "alertmanager"
+    if words[-1:] == ["prometheus"] or words[-2:] == ["prometheus", "server"]:
+        return "prometheus"
+    if "grafana" in ws and ws <= {"grafana", "server", "oss"}:
+        return "grafana"
+    if {"uptime", "kuma"} <= ws:
+        return "uptime_kuma"
+    return D.classify("-".join(words), ports) if words else None
+
+
+def is_web_front(stem: str) -> bool:
+    return bool(set(words_of(stem)) & WEB_FRONT_WORDS)
+
+
+@dataclass
+class HostInfo:
+    unit: str
+    why: str
+    program: Optional[str] = None
+    memory: str = ""
+    restart: str = ""
+    ports: list = field(default_factory=list)
+    addr: dict = field(default_factory=dict)
+
+
+@dataclass
+class Draft:
+    found: D.Found
+    info: dict                                      # service id -> HostInfo
+    skip: dict                                      # reason -> [unit name or None (not shown)], in the order met
+    n_running: int = 0
+    prom: Optional[tuple] = None                    # (unit, address, port | None)
+    prom_extra: list = field(default_factory=list)
+    app_name: str = ""
+    app_guessed: bool = False
+    partial: bool = False
+    named: bool = False
+    ss_ok: bool = True
+
+
+def _skip(skip: dict, reason: str, name: Optional[str]) -> None:
+    skip.setdefault(reason, []).append(name)
+
+
+def _first_word_name(stems: list) -> Optional[str]:
+    """One word every app unit's name starts with (3 letters or digits or more), or None."""
+    firsts = {(words_of(s) or [""])[0] for s in stems}
+    if len(firsts) == 1:
+        w = next(iter(firsts))
+        if re.fullmatch(r"[a-z][a-z0-9]{2,30}", w) and not secret_rule(w):
+            return w
+    return None
+
+
+def prometheus_of(hr: HostRead) -> tuple:
+    """-> ((unit, address, port | None) | None, [other prometheus units]). The kit's own Prometheus first."""
+    cands = []
+    for u in hr.units:
+        if not (UNIT_RE.fullmatch(u.name) and u.running and not secret_rule(u.name)):
+            continue
+        if host_kind(u.stem, u.ports) != "prometheus":
+            continue
+        port = 9090 if 9090 in u.ports else (u.ports[0] if u.ports else None)
+        cands.append((0 if u.stem.startswith(KIT_PREFIX) else 1, u.name, u.addr.get(port) if port else None, port))
+    cands.sort(key=lambda c: (c[0], c[1]))
+    if not cands:
+        return None, []
+    first = cands[0]
+    return (first[1], first[2], first[3]), [c[1] for c in cands[1:]]
+
+
+def choose(hr: HostRead, named: bool = False) -> Draft:
+    """Pick the units to write, per contract amendment z34, and build the services. `named`: the units of `hr` are the
+    ones given with `--unit`, and exactly those are written. Raises NoHostApp when a read of the whole host finds no
+    app unit."""
+    skip: dict = {}
+    notes: list = list(hr.notes)
+    picked: list = []                                # [(HostUnit, why)]
+    for u in hr.units:
+        name = u.name
+        if not (UNIT_RE.fullmatch(name) and name[0].isalnum()):
+            _skip(skip, R_NAME, None)
+            continue
+        if secret_rule(name):
+            _skip(skip, R_SECRET, None)
+            continue
+        if named:
+            picked.append((u, WHY_NAMED))
+            continue
+        if u.stem.startswith(OWN_PREFIX):
+            _skip(skip, R_OWN, name)
+            continue
+        frag = u.props.fragment
+        if not frag or frag.startswith(TRANSIENT_DIRS):
+            _skip(skip, R_TRANSIENT, name)
+            continue
+        if not (PLAIN_PATH.fullmatch(frag) and len(frag) <= 300):
+            _skip(skip, R_PATH, name)
+            continue
+        if not hr.owners.packaged(frag):
+            picked.append((u, WHY_APP))
+            continue
+        kind = host_kind(u.stem, u.ports)
+        if kind == "database" or is_web_front(u.stem):
+            if u.ports or not u.visible:
+                picked.append((u, WHY_DB if kind == "database" else WHY_FRONT))
+            else:
+                _skip(skip, R_PKG_QUIET, name)
+        else:
+            _skip(skip, R_PKG, name)
+    prom, prom_extra = prometheus_of(hr)
+    if not picked:
+        if named:
+            raise D.Refusal("none of the named units can be written")
+        raise NoHostApp("every running service comes from an OS package; name yours with --unit")
+    # service ids from the unit stems (`.` and `@` are not legal in an id)
+    taken: set = set()
+    cand: dict = {}
+    for u, _w in picked:
+        base = re.sub(r"[@.]", "_", u.stem)
+        c, i = base, 1
+        while c in taken:
+            i += 1
+            c = f"{base}_{i}"
+        taken.add(c)
+        cand[u.name] = c
+    ids = D.assign_file_ids(list(cand.values()))
+    services: dict = {}
+    info: dict = {}
+    for u, why in picked:
+        fid = ids.get(cand[u.name])
+        if fid is None:
+            _skip(skip, R_ID, u.name)
+            continue
+        if secret_rule(fid):
+            _skip(skip, R_ID_SECRET, None)
+            continue
+        kind = host_kind(u.stem, u.ports)
+        rp = u.props.restart
+        s = D.Svc(name=u.name, fid=fid, running=u.running, kind=kind, exposed=list(u.ports),
+                  restart_policy=rp if D.ID_RE.fullmatch(rp or "") else None)
+        s.containers = 1
+        services[u.name] = s
+        mem = u.props.memory_max
+        info[fid] = HostInfo(unit=u.name, why=why, program=u.props.program,
+                             memory=(mem if mem == "infinity" or mem.isdigit() else ""),
+                             restart=s.restart_policy or "", ports=list(u.ports), addr=dict(u.addr))
+        if fid != u.stem:
+            notes.append(f"unit {u.name} is written as service {fid} (the setup file's service ids start with a "
+                         "letter and have no `.` or `@`); its platform line keeps the real unit name")
+        if not u.running:
+            notes.append(f"unit {u.name} is not running now (kept in the draft, not asked for health)")
+    if not services:
+        if named:
+            raise D.Refusal("no named unit could be given a legal service id; nothing to write")
+        raise NoHostApp("no unit could be given a legal service id")
+    by_unit = {u.name: u for u, _w in picked}
+    for name, s in services.items():
+        p = by_unit[name].props
+        want = list(p.requires) + list(p.binds_to) + [d for d in p.wants if d in p.after]
+        s.depends_on = [d for d in dict.fromkeys(want) if d in services and d != name]
+        s.log_mounts, unsafe = _log_dirs(p.logs_dirs)
+        if unsafe:
+            notes.append(f"unit {name}: {unsafe} LogsDirectory= name(s) init cannot write safely, so no disk or "
+                         "compress_logs lines are drafted for them")
+    found = D.Found(project="", services=dict(sorted(services.items())), skipped=[], notes=notes)
+    d = Draft(found=found, info=info, skip=skip, n_running=sum(1 for u in hr.units if u.running), prom=prom,
+              prom_extra=prom_extra, partial=hr.partial, named=named, ss_ok=hr.ss_ok)
+    guess = _first_word_name([u.stem for u, why in picked if why != WHY_DB and why != WHY_FRONT and u.name in services])
+    d.app_name, d.app_guessed = (guess, True) if guess else ("myapp", False)
+    found.project = d.app_name
+    return d
+
+
+def _log_dirs(names: list):
+    found: list = []
+    unsafe = 0
+    for n in names:
+        path = "/var/log/" + n
+        if (not n or len(path) > D.FOLDER_MAX or not D.SAFE_FOLDER.fullmatch(path) or posixpath.normpath(path) != path
+                or ".." in path.split("/") or secret_rule(path)):
+            unsafe += 1
+            continue
+        if path not in found:
+            found.append(path)
+    return found, unsafe

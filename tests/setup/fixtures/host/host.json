@@ -1,0 +1,43 @@
+{
+  "note": "a generic host: names are made up. `owner` is the path a package database records for the unit file ('/lib' spelling on a usrmerge host); null means no package owns it.",
+  "units": [
+    {"name": "notes-web.service", "fragment": "/etc/systemd/system/notes-web.service", "owner": null, "pid": 2210,
+     "exec": "/usr/bin/node", "argv_tail": "/srv/notes/server.js --token=@TOKEN@", "restart": "always", "memory": "infinity",
+     "after": "network.target", "logs": "notes-web", "env": "DB_PASSWORD=hunter2-not-a-real-one",
+     "listen": ["0.0.0.0:3000"]},
+    {"name": "billing-worker.service", "fragment": "/etc/systemd/system/billing-worker.service", "owner": null, "pid": 2250,
+     "exec": "/usr/bin/python3", "restart": "on-failure", "memory": "1073741824",
+     "requires": "notes-web.service postgresql@16-main.service", "wants": "acme-api@1.service wiki_main.service",
+     "after": "acme-api@1.service network.target", "listen": []},
+    {"name": "acme-api@1.service", "fragment": "/etc/systemd/system/acme-api@.service", "owner": null, "pid": 2301,
+     "exec": "/usr/bin/python3", "restart": "on-failure", "memory": "infinity", "listen": ["[::1]:8001"]},
+    {"name": "wiki_main.service", "fragment": "/lib/systemd/system/wiki_main.service", "owner": null, "pid": 2400,
+     "exec": "/opt/wiki/bin/wiki", "restart": "always", "memory": "infinity", "listen": ["127.0.0.1:2400"]},
+    {"name": "postgresql@16-main.service", "fragment": "/usr/lib/systemd/system/postgresql@.service",
+     "owner": "/lib/systemd/system/postgresql@.service", "pid": 700, "exec": "/usr/lib/postgresql/16/bin/postgres",
+     "restart": "on-failure", "memory": "infinity", "listen": ["127.0.0.1:5432"]},
+    {"name": "nginx.service", "fragment": "/usr/lib/systemd/system/nginx.service",
+     "owner": "/lib/systemd/system/nginx.service", "pid": 900, "exec": "/usr/sbin/nginx", "restart": "",
+     "memory": "infinity", "listen": ["0.0.0.0:80", "[::]:80"]},
+    {"name": "ssh.service", "fragment": "/usr/lib/systemd/system/ssh.service",
+     "owner": "/lib/systemd/system/ssh.service", "pid": 801, "exec": "/usr/sbin/sshd", "restart": "on-failure",
+     "memory": "infinity", "listen": ["0.0.0.0:22", "[::]:22"]},
+    {"name": "cron.service", "fragment": "/usr/lib/systemd/system/cron.service",
+     "owner": "/lib/systemd/system/cron.service", "pid": 600, "exec": "/usr/sbin/cron", "restart": "", "memory": "infinity",
+     "listen": []},
+    {"name": "clockbot-opsapi.service", "fragment": "/etc/systemd/system/clockbot-opsapi.service", "owner": null,
+     "pid": 3001, "exec": "/opt/clockbot/venv/bin/python", "restart": "on-failure", "memory": "infinity",
+     "listen": ["127.0.0.1:470"]},
+    {"name": "clockbot-kit-prometheus.service", "fragment": "/etc/systemd/system/clockbot-kit-prometheus.service",
+     "owner": null, "pid": 3100, "exec": "/opt/clockbot-kit/prometheus", "restart": "always", "memory": "infinity",
+     "listen": ["127.0.0.1:9090"]},
+    {"name": "run-u77.service", "fragment": "", "owner": null, "pid": 4000, "exec": "/usr/bin/sleep", "restart": "no",
+     "memory": "infinity", "listen": []}
+  ],
+  "answers": {
+    "http://127.0.0.1:3000/healthz": 200,
+    "http://[::1]:8001/": 200,
+    "http://127.0.0.1:2400/health": 200,
+    "http://127.0.0.1:80/": 200
+  }
+}
