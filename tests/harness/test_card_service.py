@@ -398,3 +398,48 @@ def test_end_to_end_the_graders_own_code_grades_a_false_alarm_on_a_faked_world(t
     v = json.loads((tmp_path / "eval" / "cards" / f"{RID}.json").read_text(encoding="utf-8"))
     assert v["outcome"] == "NO_ACTION" and v["success"] is True and v["facts"]["template"] == "false-alarm"
     assert sent and {r.method for r in sent} == {"GET"}
+
+
+RID_A = "r-20261129T095940Z-aa00"
+
+
+def test_a_dirty_reading_after_a_reset_beats_an_older_clean_one_in_the_window(tmp_path, monkeypatch):
+    """H1: clean probe, break A, a quick reset, dirty readings, then break B. B sits on a stack whose
+    newest reading is dirty, inside the window of the older clean one — make eval would VOID it."""
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    rig.at(T0 - 15).svc.step()
+    rig.svc.probe_step()                       # clean at T0-15
+    rig.chaos.press(run_id=RID_A, at=T0 - 14)
+    rig.at(T0 - 13).svc.step()                 # A seen, checked (deferred)
+    rig.chaos.active = None                    # the reset clears chaos's run before the shops settle
+    rig.at(T0 - 8).svc.step()
+    rig.problems[:] = ["3 alerts are pending or firing", "client success ratio is 0.61"]
+    rig.at(T0 - 5).svc.probe_step()            # dirty after the reset
+    rig.at(T0 - 2).svc.probe_step()            # still dirty
+    assert rig.svc.ready(T0 - 1)["armed"] is False  # the card's own line says: not armed
+    rig.chaos.press(run_id=RID, at=T0)
+    rig.at(T0 + 1).svc.step()
+    for fn in list(rig.deferred):
+        fn()
+    (c,) = [x for x in rig.cards_now() if x["run_id"] == RID]
+    assert c["word"] == "UNKNOWN", f"B was graded on a stack the card's own line called not clean: {c['word']} {c['line']}"
+    assert "3 alerts are pending or firing" in c["line"]
+
+
+def test_newer_dirty_readings_are_not_ignored_because_of_an_older_clean_one(tmp_path, monkeypatch):
+    """H1, no reset needed: one clean reading 18 s before the break, four dirty ones after it. The
+    newest reading in the window decides, not the presence of any clean one."""
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    rig.at(T0 - 18).svc.step()
+    rig.svc.probe_step()                                   # clean at T0-18
+    rig.problems[:] = ["router is not on blue", "client success ratio is 0.4"]
+    for t in (T0 - 15, T0 - 12, T0 - 9, T0 - 6):           # four dirty readings after the clean one
+        rig.at(t).svc.probe_step()
+    assert rig.svc.ready(T0 - 1)["armed"] is False
+    rig.chaos.press(at=T0)
+    rig.at(T0 + 1).svc.step()
+    for fn in list(rig.deferred):
+        fn()
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN", f"graded a break whose newest readings were dirty: {c['word']} {c['line']}"
+    assert "router is not on blue" in c["line"]

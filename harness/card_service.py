@@ -204,10 +204,16 @@ class CardService:
         self.probes = (self.probes + [(now, problems)])[-40:]
 
     def _not_clean(self, t0: float) -> list[str]:
-        """Empty when a clean pre-probe lies within CLEAN_WINDOW_S before the break; else what was wrong."""
+        """Empty only when the NEWEST reading within CLEAN_WINDOW_S before the break is clean; else what was
+        wrong. A newer dirty reading always wins over an older clean one, so a break is never graded on a
+        stack the card's own ready line would call not armed."""
         before = [(ts, p) for ts, p in self.probes if ts <= t0]
-        if any(not p for ts, p in before if ts >= t0 - CLEAN_WINDOW_S):
-            return []
+        window = [(ts, p) for ts, p in before if ts >= t0 - CLEAN_WINDOW_S]
+        if window:
+            ts, problems = window[-1]
+            if not problems:
+                return []
+            return problems
         if not before:
             return ["the card had not read the stack before the break"]
         ts, problems = before[-1]
