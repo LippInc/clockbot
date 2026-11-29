@@ -33,7 +33,7 @@ Demo video (3 min, one unattended run, then the kill switch as a second run): [T
 
 ## Run it in 15 minutes
 
-You need Docker with Compose v2, Make, Python 3 for the one-time setup script, and about 1 GB of free RAM for the containers (540 MiB measured during a live demo). Tested on Windows 11 (Docker Desktop) and in a Linux container; a native Linux host and macOS are untested. No Make? Each target in the [`Makefile`](Makefile) is one plain `docker compose` line you can paste.
+You need Docker with Compose v2, Make, Python 3 for the one-time setup script, and about 1 GB of free RAM for the containers (540 MiB measured during a live demo). The demo was tested on Windows 11 (Docker Desktop) and in a Linux container; it is untested on a native Linux host and on macOS. The own-app installs (below) were run on a native Ubuntu Linux server. No Make? Each target in the [`Makefile`](Makefile) is one plain `docker compose` line you can paste.
 
 ```
 git clone <this repository's URL>
@@ -45,7 +45,7 @@ docker compose up
 
 Open http://localhost:8080. You see the demo shop's health, Clockbot's live view and one "Break it" button per scenario. Press one and watch: the alert fires, Clockbot works the incident on screen with its cost and elapsed time, the report appears, the shop is healthy again, and the grader shows whether the real state matches the expected outcome. Each incident writes its trace to `runs/<incident>/` (`audit.jsonl`, the hash-chained log of every step, plus `report.md` and `report.json`), and each graded run writes its verdict to `eval-results/<run>.json`. `make reset` puts everything back.
 
-`oncall` is Clockbot's command line, run as `docker compose run --rm oncall <command>`: `status`, `incidents`, `kill`, `unlock`, `approve <id>`, `deny <id>`, `replay <incident>`, `verify <incident>`. It holds no key and no token; `unlock`, `approve` and `deny` ask for the approval token at a hidden prompt.
+`oncall` is Clockbot's command line, run in the demo as `docker compose run --rm oncall <command>` (for your own app, see "Use it on your own app" below): `status`, `incidents`, `kill`, `unlock`, `approve <id>`, `deny <id>`, `replay <incident>`, `verify <incident>`. It holds no key and no token; `unlock`, `approve` and `deny` ask for the approval token at a hidden prompt.
 
 First pull and build: Clockbot's own image builds in about 20 s with no build cache (measured on a fresh clone, Windows 11, Docker Desktop, 2026-11-28). The first `docker compose up` also downloads about 225 MB of images (the Python base, Prometheus, Alertmanager, Toxiproxy and the Docker socket proxy), so allow a few minutes on a slow connection.
 
@@ -67,12 +67,30 @@ The mode shows in a banner on every screen, trace and report.
 
 ## Use it on your own app
 
-Clockbot carries no code for any one app. Everything it knows about yours is in one setup file, `clockbot.yaml`: your services and where they run, the readings it may look at, the fixes it may run, and each fix's mode. `python tools/setup.py check <file>` loads that file the way Clockbot will and lists each action's mode before anything runs.
+Clockbot carries no code for any one app. Everything it knows about yours is in one setup file, `clockbot.yaml`: your services and where they run, the readings it may look at, the fixes it may run, and each fix's mode. `python tools/setup.py check <file>` loads that file the way Clockbot will and lists each action's mode before anything runs. A full example with every key shown once is [`docs/examples/clockbot.yaml`](docs/examples/clockbot.yaml); the smallest useful one is [`docs/examples/one-service.yaml`](docs/examples/one-service.yaml).
+
+1. Set up Python once, in the repository's root (Python 3.12 or newer; a stock Ubuntu has `python3`, no `python`, and none of Clockbot's packages):
+
+   ```
+   python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
+   ```
+
+   Inside that venv `python` exists, so the `python tools/setup.py ...` lines on this page and in the install pages run as written. On a minimal Ubuntu `python3 -m venv` may first ask for `sudo apt install python3-venv`. A host install needs none of this to install (its installer makes its own venv), only to run `tools/setup.py` yourself.
+2. Pick your install and follow its page:
 
 | Your app runs as | Follow | The setup file |
 |---|---|---|
-| Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads) |
-| systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | written by hand: copy the short example in that page's step 1 and change the unit name and health URL |
+| Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads); then `python tools/setup.py check deploy/docker/clockbot.yaml` |
+| systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | written by hand: copy the short example in that page's step 1 and change the unit name and health URL. `sudo bash deploy/host/install.sh clockbot.yaml` loads the file with the real loader and, if it fails, stops before it makes any user, unit or sudo line. After the install, check a file with the installed loader: `sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.profile clockbot.yaml` |
+
+Both paths have been run end to end on another system than the demo: one Docker Compose app and one systemd app, each set up from the repository's docs alone by a tester who asked no question (an AI agent, one run on each path), who got an incident report from a test alert and switched one fix to `auto`. That is all that has been shown: two apps, one tester each.
+
+Two keys in the setup file are worth setting early:
+
+- `impact:` (top level, beside `services:`) says what "customers are fine" means: a list of lines such as `- {reading: web.up, op: "==", value: 1}`, each with an optional `for_s` (seconds the line must keep failing before it counts; without it the line waits the CustomerCheckFailing rule's 60 s). Clockbot uses the lines twice: the built-in alert CustomerCheckFailing fires when a line stops holding, and during an incident the agent reads them to tell whether customers are affected. With no lines, or a reading it cannot take, the impact is unknown, and unknown is never read as fine. Set at least one line per service that has a health URL (`init` writes them; on a host, write them by hand).
+- `start_s` goes inside a service's block (`web: {..., start_s: 200}`): the seconds that service may take to boot, from 0 to 600, default 120. After a start Clockbot sees (a restart it ran, a deploy, or its own start), the built-in "stopped answering its health probe" alert (ServiceDown) for that service waits for the first good probe or `start_s` seconds, whichever is first, and the slow-response and customer-check alerts wait `start_s`. Set it when the service takes longer than 2 minutes to boot. Left too low, an alert can fire while the service is still booting, and with that service's restart in `auto` Clockbot then restarts a service that is booting. `check` warns when an `impact` line waits a shorter `for_s` than the longest `start_s`.
+
+Where the report is, and what to run to look. Docker Compose install: `deploy/docker/runs/<incident>/` (`report.md`, `report.json`, `audit.jsonl`), and `docker compose -f deploy/docker/compose.yml run --rm oncall <command>` as in the demo. Host install: `/var/lib/clockbot-agent/runs/<incident>/`, read as root (`sudo ls /var/lib/clockbot-agent/runs`). No `oncall` command is installed on a host. Use the dashboard (<http://127.0.0.1:8080>, through `ssh -L 8080:127.0.0.1:8080 you@server` from your computer) for status, the kill button and approvals. `incidents`, `replay <incident>` and `verify <incident>` run from the installed copy: `sudo env PYTHONPATH=/opt/clockbot/app RUNS_DIR=/var/lib/clockbot-agent/runs OPS_URL=http://127.0.0.1:470 /opt/clockbot/venv/bin/python -m clockbot.oncall incidents`. The other `oncall` commands (`status`, `kill`, `unlock`, `approve`, `deny`) have not been tried against a host install; use the dashboard for them.
 
 Health probes and container or unit state need no monitoring stack of your own. Log tails come from Docker (`logs: docker`) or from the systemd journal (`logs: systemd`; the host install lets Clockbot's ops user read the journal). Disk use is read on the machine the ops API runs on, for the paths your file names: on a host install that is the host's disk; in the Docker install you mount each of those folders into the ops API at the same path as on the host ([`deploy/docker/README.md`](deploy/docker/README.md#disks-and-log-folders)), and the ops API refuses to start on a path it cannot see instead of measuring its own container's disk. The host's disk can also come from Prometheus with node_exporter (`from: kit`). If you already run Prometheus, a `promql:` reading uses it.
 
@@ -94,7 +112,7 @@ python tools/setup.py kit --write       # without --write it is a dry run: it pr
 
 Alerts come from Clockbot's own checks (on by default: a service that stops answering its health probe) or are posted to the ops API by Alertmanager, Grafana, Sentry, Checkly, Uptime Kuma, or any sender you map with a `generic` source (`POST /v1/alerts/in/<source id>`).
 
-Every fix starts in `watch`: Clockbot says what it would do and does nothing. `python tools/setup.py allow <action> ask` shows what will change, asks `[y/N]`, checks the new file with the real loader and only then writes it; with `ask` Clockbot proposes that fix and waits for your yes. `auto` lets it run the fix itself, and is refused unless the file also says the service is safe for it (for example `stateless: true` for a restart).
+Every fix starts in `watch`: Clockbot says what it would do and does nothing. On a Docker Compose install, `python tools/setup.py allow <action> ask` shows what will change, asks `[y/N]`, checks the new file with the real loader and only then writes it; on a host install, change the action's `mode:` in your file and run `sudo bash deploy/host/install.sh clockbot.yaml` again. With `ask` Clockbot proposes that fix and waits for your yes. `auto` lets it run the fix itself, and is refused unless the file also says the service is safe for it (for example `stateless: true` for a restart).
 
 Other platforms: the setup file can also name Kubernetes (`k8s`, a service account token mounted into the ops API) and Vercel (`VERCEL_TOKEN`) services; each driver has been run by its own test script against a real kind cluster and a real Vercel project. Render (`RENDER_API_KEY`) is built the same way; its driver was run against Render's API by its own script. Railway, Netlify, Cloudflare, Fly and Heroku can be named, read through their health URL, and have no driver.
 

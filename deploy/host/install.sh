@@ -46,6 +46,7 @@ die() { echo "install: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root: sudo bash deploy/host/install.sh <setup file>"
 [ "$#" -eq 1 ] || die "usage: sudo bash deploy/host/install.sh <path to your setup file (clockbot.yaml)>"
+RERUN="bash deploy/host/install.sh $(printf %q "$1")"     # shown by a port refusal, so the owner can paste it
 SETUP_SRC="$(cd "$(dirname "$1")" 2>/dev/null && pwd)/$(basename "$1")"
 [ -f "$SETUP_SRC" ] || die "$1 is not a file (write one by hand: see deploy/host/README.md step 1)"
 [ -d /run/systemd/system ] || die "this host is not running systemd (no /run/systemd/system)"
@@ -80,7 +81,7 @@ DASH_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_DASHBOARD_PORT)"
 out="$(cb_unprivileged_port_problem "$OPS_PORT")" || die "$out"
 for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT"             "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
     IFS=: read -r svc port var <<< "$spec"
-    out="$(cb_port_problem "$port" "$svc" "$var")" || die "$out"
+    out="$(cb_port_problem "$port" "$svc" "$var" "$RERUN")" || die "$out"
 done
 
 # ---- 1 packages ------------------------------------------------------------------------------------------------------------------

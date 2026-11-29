@@ -2,6 +2,8 @@
 
 Clockbot's code has no app in it. A specific app arrives as a **setup file** (`clockbot.yaml`): which services exist, on which platform, their health URLs and readings, the alerts that count, and the actions Clockbot may take, each bound to one verb of a closed list. The demo shop in this repo is setup file number 1: [`sandbox/clockbot.yaml:1`](../sandbox/clockbot.yaml) (its own `demo` platform kind, the traffic router, is sandbox-only and a real app has no such line).
 
+Pointing Clockbot at your own app this way is built for Docker Compose and systemd services, with one setup file and no code change (the README's "Use it on your own app"), and it has been tried on one Compose app and one systemd app, each set up by a tester (an AI agent) who had only the repository's docs.
+
 The path from the file to the world, and every step is code on this tree:
 
 1. **The file is the only input.** `CLOCKBOT_PROFILE=<path>` names it; unset or the old `legacy` value is refused with one line, exit code 2 (`clockbot/opsapi/app.py:250`). `clockbot/profile/load.py:1259` reads and cross-checks it offline — no network, no environment values, every reason collected before it refuses. The verbs an action may bind are a closed list in code (`clockbot/profile/verbs.py:41`); the file can never add one, and each verb's code ceiling decides whether it may run unasked.

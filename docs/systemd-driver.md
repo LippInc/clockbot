@@ -65,6 +65,24 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   before (NRestarts above 0, or it hit its start limit) and started inside the last 10 minutes has no known count: the
   reading is left out (not_checked) until the driver has watched it for 10 minutes or its last start is older than that.
   The driver keeps this in memory, so it starts again after a Clockbot restart.
+- `memory_ratio` is the unit's memory over its `MemoryMax`. The unit's memory is `MemoryCurrent` less the inactive page
+  cache of its cgroup (`inactive_file` in the cgroup v2 `memory.stat` of the unit's `ControlGroup`, the same way the
+  Docker driver reads a container): cache the unit has only read is not counted, so a unit that reads many files does
+  not look full. A unit with no `MemoryMax` (it reads `infinity`) is read
+  over the host's total memory instead (`MemTotal` in `/proc/meminfo`): the state then carries `memory_ratio_of: host`,
+  and the restart check says "of the host's memory (the service has no memory limit)"; the reading itself carries the same
+  words ("of the host's memory: the service has no memory limit"), so the agent and the report show them beside the
+  number. Such a ratio is small unless the
+  unit is eating the host, so the memory part of a restart's trigger fires late for it; set a `MemoryMax` on the unit
+  if you want it to fire sooner. With no honest number the reading is left out and says why (not_checked, with the reason
+  in the report): `MemoryCurrent` or `MemoryMax` not reported, `MemoryCurrent` not set (memory accounting is off for the
+  unit), a `MemoryMax` that is not a limit (`0`), a `MemTotal` that cannot be read, or a `memory.stat` that cannot be read
+  (a host on cgroup v1; the raw `MemoryCurrent` is never used instead, because it counts page cache).
+- A restart's built-in trigger is any one of: the service is down (`<service>.up` is 0, or `<service>.running` for a
+  service with no health URL), an out-of-memory kill, memory at the 0.97 ceiling or over the `MemoryHigh` line and rising,
+  or slow responses. A health-probe "service down" alert therefore needs no memory reading to allow a restart
+  (`tests/opsapi/test_restart_memory_basis.py`); a service that still answers and has no memory number reads "could not
+  check" for the memory part, with the reason.
 - `state()` on a masked or not-found unit raises `DriverError` ("unit not loaded"); it never returns zeros.
 - Needs systemd 248 or newer (`--timestamp=unix`); an older systemd gets a refusal that names this.
 
