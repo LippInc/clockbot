@@ -961,6 +961,8 @@ def page_block(install: str = "docker") -> list:
         '#   {kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}',
         "#       PAGE_WEBHOOK_URL=https://...   PAGE_WEBHOOK_SECRET=<32 or more random characters>   (JSON, signed with",
         "#       X-Clockbot-Signature: sha256=<HMAC-SHA256 of '<X-Clockbot-Timestamp>.<body>'>; leave secret_env out to send unsigned)",
+        "#       Your receiver compares the signature in constant time, refuses a timestamp over 300 s from now and drops a",
+        "#       signature it has seen (a retry resends it). The reference is clockbot/alerts/adapters/generic.py and replay.py.",
         "# https anywhere; plain http only to a private address or name. Then apply it and send one test page:",
         f"#   {apply}",
         f"#   {test}",

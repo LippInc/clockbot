@@ -113,7 +113,12 @@ per line (they reach the ops API only).
 
 The webhook body is JSON: `version`, `incident_id`, `kind` (`fyi`, `decision` or `your_turn`), `title`, `lines`, `key`,
 `source`, `at`. It is signed the way Clockbot's own `generic` alert source checks a sender: `X-Clockbot-Timestamp: <unix
-seconds>` and `X-Clockbot-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`. A URL may be `https`
+seconds>` and `X-Clockbot-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`. A receiver you write checks
+three things, in this order: the signature, with a constant-time compare (`hmac.compare_digest`, never `==`); the
+timestamp, refusing one more than 300 seconds from now; and a repeat, dropping a signature it has already seen (a retry
+resends the same timestamp and signature, so a page that reached you once is not acted on twice). The reference receiver
+is Clockbot's own `generic` alert source: `auth` in `clockbot/alerts/adapters/generic.py` does the first two and
+`clockbot/alerts/replay.py` is the third. A URL may be `https`
 anywhere; plain `http` only to a private address or name (loopback, 10/8, 172.16/12, 192.168/16, 100.64/10, a one-word
 container name, or a name under `.internal`, `.home.arpa` or `.local`). The page leaves through the ops egress proxy,
 which is not on your app's network, so a sink that runs as one of your app's containers is not reached by its
