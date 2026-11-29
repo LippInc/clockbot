@@ -235,7 +235,7 @@ def unbound(alerts: list[dict], view: AppView) -> list[str]:
     return out
 
 
-def _held_why(o: CheckOutcome) -> str:
+def held_why(o: CheckOutcome) -> str:
     """Why a fix whose evidence is met did not run: its watch mode (with the owner's command), or the limit."""
     if o.mode == "watch":
         return (f"it is in watch mode, so Clockbot only reports it; to let it run after a yes: "
@@ -271,13 +271,13 @@ async def decide(ops: OpsClient, alerts: list[dict], view: AppView, resolved: di
         if held:  # said plainly: which fix's evidence was met, that no impact line failed, and that nothing was done
             o = held[0]
             return Decision(NO_ACTION, f"{o.candidate.key} ({view.words(o.candidate.op, o.candidate.params)}): its "
-                                       f"evidence checks are met, but {_held_why(o)}; no impact line failed "
+                                       f"evidence checks are met, but {held_why(o)}; no impact line failed "
                                        f"({impact.words()}), so nothing was done", outcomes=outcomes, impact=impact)
         return Decision(NO_ACTION, f"no fix is met and every impact line holds: nothing to fix ({impact.words()})",
                         outcomes=outcomes, impact=impact)
     if held:
         o = held[0]
-        return Decision(HANDOVER, f"{o.candidate.key} would fix it: its evidence checks are met, but {_held_why(o)}",
+        return Decision(HANDOVER, f"{o.candidate.key} would fix it: its evidence checks are met, but {held_why(o)}",
                         outcomes=outcomes, impact=impact)
     if impact.state == "unknown":
         return Decision(HANDOVER, f"no fix is met and customer impact is unknown ({impact.words()})",

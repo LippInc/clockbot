@@ -4,7 +4,9 @@ file says, never from a table of one app's ids.
 A label for the report and nothing else: no action, page or rule reads it. The owner's own `cause` on an action
 (setup file, closed list) wins. Without one the label comes from the fix that ran: its verb, the readings its own
 checks met, and, for a switch, whether the service it protects depends on one whose liveness read 0 when the
-decision was made. Anything the evidence does not settle is `unknown`, never a guess.
+decision was made. When no fix ran, it comes the same way from a fix whose evidence checks were met but that a mode
+or a limit held back, if the newest decision about that fix still said so (the report marks it "held back, not
+fixed"). Anything the evidence does not settle is `unknown`, never a guess.
 """
 from __future__ import annotations
 
@@ -29,10 +31,10 @@ def _service_of(reading: str, view) -> str | None:
 
 
 def _met_readings(decisions: list[dict], op: str, params: dict) -> list[str]:
-    """The readings the checks of this fix read, from the last decision that judged it met (or held it by a gate)."""
+    """The readings the checks of this fix read, from the last decision that judged it met or gated."""
     for d in reversed(decisions):
         for o in d.get("outcomes", []):
-            if o.get("op") == op and (o.get("params") or {}) == (params or {})                     and o.get("state") in ("met", "gated"):  # gated: watch mode or a limit held a fix whose evidence held
+            if o.get("op") == op and (o.get("params") or {}) == (params or {}) and o.get("state") in ("met", "gated"):
                 return [str(c["reading"]) for c in o.get("checks", []) if c.get("reading") and c.get("state") == "met"]
     return []
 
@@ -57,14 +59,10 @@ def _dependency(view, action: dict, service: str | None, reads: list[str]) -> st
     return None
 
 
-def cause_for(view, alerts: list[dict], done: list[dict], outcome: str, impact_state: str | None,
-              decisions: list[dict], levels: dict[str, float]) -> dict:
-    """`alerts`: [{alertname, service}] in the order they came; `done`: the fixes that ran ({op, params});
-    `decisions`: the audit's decision payloads; `levels`: reading id -> the last number read before the first fix
-    (evidence lines)."""
-    service = next((a["service"] for a in alerts if a.get("service")), None)
+def _from_candidates(view, service: str | None, items: list[dict], decisions: list[dict],
+                     levels: dict[str, float]) -> dict | None:
     actions = getattr(view, "actions", None) or {}
-    for a in done:
+    for a in items:
         label = (actions.get(a["op"]) or {}).get("cause")
         if label:
             act = actions.get(a["op"]) or {}
@@ -72,7 +70,7 @@ def cause_for(view, alerts: list[dict], done: list[dict], outcome: str, impact_s
             if str(label).startswith("dependency_"):  # G7: the target of a dependency cause is the dependency
                 target = _dependency(view, act, service, _met_readings(decisions, a["op"], a.get("params") or {})) or target
             return {"fault_class": label, "target": target}
-    for a in done:
+    for a in items:
         act = actions.get(a["op"])
         if act is None:
             continue
@@ -90,6 +88,35 @@ def cause_for(view, alerts: list[dict], done: list[dict], outcome: str, impact_s
             seen = [levels[n] for n in (f"{dep}.up", f"{dep}.running") if n in levels]
             if seen:
                 return {"fault_class": "dependency_down" if seen[0] == 0 else "dependency_slow", "target": dep}
-    if not done and outcome == "NO_ACTION" and impact_state == "none":
-        return {"fault_class": "false_alarm", "target": service or "unknown"}
-    return dict(UNKNOWN)
+    return None
+
+
+def cause_with_held(view, alerts: list[dict], done: list[dict], outcome: str, impact_state: str | None,
+                    decisions: list[dict], levels: dict[str, float]) -> tuple[dict, bool]:
+    """`(cause_dict, from_held)`: `from_held` is True when no fix ran and the cause came from a gated candidate."""
+    service = next((a["service"] for a in alerts if a.get("service")), None)
+    if done:
+        found = _from_candidates(view, service, done, decisions, levels)
+        return (found if found is not None else dict(UNKNOWN)), False
+    newest: dict[tuple[str, str], tuple[dict, object]] = {}  # (op, params) -> (fix, its newest state); first-seen order
+    for d in decisions:
+        for o in d.get("outcomes", []):
+            if o.get("op"):
+                fix = {"op": o["op"], "params": o.get("params") or {}}
+                newest[(fix["op"], repr(sorted(fix["params"].items())))] = (fix, o.get("state"))
+    held = [fix for fix, state in newest.values() if state == "gated"]  # a later decision that ruled it out wins
+    if held:
+        found = _from_candidates(view, service, held, decisions, levels)
+        if found is not None:
+            return found, True
+    if outcome == "NO_ACTION" and impact_state == "none":
+        return {"fault_class": "false_alarm", "target": service or "unknown"}, False
+    return dict(UNKNOWN), False
+
+
+def cause_for(view, alerts: list[dict], done: list[dict], outcome: str, impact_state: str | None,
+              decisions: list[dict], levels: dict[str, float]) -> dict:
+    """`alerts`: [{alertname, service}] in the order they came; `done`: the fixes that ran ({op, params});
+    `decisions`: the audit's decision payloads; `levels`: reading id -> the last number read before the first fix
+    (evidence lines)."""
+    return cause_with_held(view, alerts, done, outcome, impact_state, decisions, levels)[0]

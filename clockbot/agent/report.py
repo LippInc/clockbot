@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .cause import UNKNOWN as UNKNOWN_CAUSE
-from .cause import cause_for
+from .cause import cause_for, cause_with_held
 
 RESOLVED, HOLDING, NO_ACTION, HANDOVER, KILLED = "RESOLVED", "HOLDING", "NO_ACTION", "HANDOVER", "KILLED"
 WAITING = "WAITING"  # a held op waits for a human's approval; still open, the page asks for the decision
@@ -270,6 +270,7 @@ class Report:
     cause_unproven: str = ""         # the cause label is the fix's, which did not run or did not finish: why it is not proven
     top_finding: str = ""            # no cause label at all: the strongest finding, shown on the Cause line
     related: dict = field(default_factory=dict)   # an earlier hand-over on the same service or a neighbour of it
+    cause_held: bool = False         # no fix ran and the cause came from a gated candidate
 
     def cause_line(self) -> str:
         fault, target = self.cause.get("fault_class", "unknown"), self.cause.get("target", "unknown")
@@ -278,7 +279,8 @@ class Report:
         text = f"{fault} on {target}"
         if self.cause_unproven:
             return f"{text} (not proven: {self.cause_unproven})"
-        return text + (" (the fix did not verify)" if self.fix_unverified else "")
+        return (text + (" (the fix did not verify)" if self.fix_unverified else "")
+                + (" (held back, not fixed)" if self.cause_held else ""))
 
     def related_line(self, link: bool = False) -> str:
         r = self.related
@@ -766,9 +768,9 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     seen_before = [ev["data"]["line"] for ev in by_type.get("seen_before", [])]
     before_fix = next((n for n, ev in enumerate(events) if ev["type"] == "op_result"), None)
     levels = {name: v for _, name, v in _samples(events, before_fix)}
-    cause = cause_for(view, alert_rows, [{"op": a["op"], "params": a["params"] or {}} for a in done], outcome,
-                      impacts[-1]["state"] if impacts else None,
-                      [ev["data"] for ev in by_type.get("decision", [])], levels)
+    cause, cause_held = cause_with_held(
+        view, alert_rows, [{"op": a["op"], "params": a["params"] or {}} for a in done], outcome,
+        impacts[-1]["state"] if impacts else None, [ev["data"] for ev in by_type.get("decision", [])], levels)
     note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"), view, alert_rows)
     fix_unverified = bool(done and outcome == HANDOVER and verify_ev and verify_ev["data"].get("status") != "RECOVERED")
     unproven, top = "", ""
@@ -795,7 +797,7 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
                   model_findings, already_paged, note, model_down_no_fix, fix_unverified=fix_unverified,
-                  lead_lines=lead, cause_unproven=unproven, top_finding=top, related=related)
+                  lead_lines=lead, cause_unproven=unproven, top_finding=top, related=related, cause_held=cause_held)
 
 
 def _summary(ev: dict, view=None) -> str:

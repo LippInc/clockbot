@@ -1047,10 +1047,14 @@ class Manager:
                                  candidate=c.as_dict(), outcomes=outcomes, impact=None, source="live")
                 return ("finish", rep.HANDOVER, "the ops API is locked down: a human must unlock it")
             failing = [x for x in o.checks if x.get("state") != rules.MET]
-            facts = "; ".join(f"{x.get('name')} {x.get('state')}: {x.get('detail')}" for x in failing) or o.error
+            facts = ("; ".join(f"{x.get('name')} {x.get('state')}: {x.get('detail')}" if x.get("detail")
+                               else f"{x.get('name')} {x.get('state')}" for x in failing)
+                     or o.error
+                     or "; ".join(f"{x.get('name')}: {x.get('state')}" for x in o.checks)
+                     or "no check result from the ops API")
             if table_key and table_key != c.key:
                 signals.append("the proposed fix differs from the rules table's concrete answer")
-            if not o.would_run:
+            if not o.would_run and o.state != rules.GATED:
                 signals.append(f"failed precondition ({facts})")
             if signals and run.escalate(signals):
                 return ("again", f"Not run yet: {words}. Code found: {'; '.join(signals)}. Precondition results "
@@ -1058,6 +1062,13 @@ class Manager:
                                  f"{x.get('detail')}" for x in o.checks) + "\nLook at the evidence again and "
                                  "propose again: the same fix if the evidence supports it, another one, or a hand-over.")
             if not o.would_run:
+                if o.state == rules.GATED:
+                    why = rules.held_why(o)
+                    inc.audit.append("decision", kind=rules.HANDOVER,
+                                     reason=f"{c.key}: its evidence checks are met, but {why}",
+                                     candidate=c.as_dict(), outcomes=outcomes, impact=None, source="live")
+                    return ("finish", rep.HANDOVER,
+                            f"the model proposed to {words}: its evidence checks are met, but {why}", SETTLE_FIRST)
                 inc.audit.append("decision", kind=rules.HANDOVER, reason=f"{c.key}: the model's proposal did not pass "
                                  f"its preconditions", candidate=c.as_dict(), outcomes=outcomes, impact=None,
                                  source="live")
