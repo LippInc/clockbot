@@ -6,6 +6,7 @@ from pathlib import Path
 import httpx
 
 from clockbot.agent import incident as incmod
+from clockbot.agent.appview import AppView
 from clockbot.agent.opsclient import OpsClient
 from clockbot.intake import service as svcmod
 from clockbot.opsapi import app as opsapp
@@ -13,7 +14,6 @@ from clockbot.opsapi import config
 
 from ..agent.c_rig import SANDBOX_FILE
 from ..opsapi.test_profile_ops import Clock, FakeDriver, FakeReadings
-from .sandbox_view import sandbox_view
 
 HOSTILE = Path(__file__).parent / "hostile"
 
@@ -46,7 +46,7 @@ async def test_every_fixture_on_a_red_shop_gives_one_page_the_ops_api_accepts_an
         return await asgi.handle_async_request(req)
     http = httpx.AsyncClient(transport=httpx.MockTransport(ops_spy))
     ops = OpsClient("http://opsapi", "agent-test-key", http=http)
-    view = sandbox_view()   # AppView.fetch(ops) once lane R's GET /v1/profile is mounted in opsapi/app.py (train 3)
+    view = await AppView.fetch(ops)   # the app view from the mounted GET /v1/profile, as the agent does
     m = incmod.Manager(ops, view, tmp_path / "runs", clock=clock)
     (tmp_path / "intake").mkdir()
     svc = svcmod.install(m, tmp_path / "intake", settle_scans=1)
