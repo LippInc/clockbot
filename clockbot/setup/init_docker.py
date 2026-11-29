@@ -4,7 +4,8 @@ STANDARD LIBRARY ONLY: the host may have a bare Python 3.10+ without Clockbot's 
 
 `init` only reads. It never changes the app, never registers anything in the owner's tools, never starts or
 runs anything inside a container. It copies identifiers only (project, service and image names, port numbers,
-each matching `^[A-Za-z0-9_.-]{1,63}$`); a label value, an env value, a command line or any other text an image
+each matching `^[A-Za-z0-9_.-]{1,63}$`, and a plain path from its own healthcheck command or a same-host redirect,
+when it answered 2xx); a label value, an env value, a command line or any other text an image
 author wrote never reaches the file or the summary. It never writes the words only a human may write
 (`stateless`, `rollback_safe`, `reversible`, `undo`) and never writes `mode: ask`. Every restart is written in
 `mode: "watch"`. The one `mode: "auto"` it writes is on a log folder's `compress_logs` line, and that line is a
@@ -750,12 +751,14 @@ def same_host_path(location: str, svc: Svc, ip: str, hp: int, cp: int) -> Option
 
 
 def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: float,
-                 progress: Callable[[str], None], reach: Reach = default_reach) -> bool:
+                 progress: Callable[[str], None], reach: Reach = default_reach, host_install: bool = False) -> bool:
     """Ask a service's published ports for a health URL. -> False when the run's probing budget ended it.
 
     A service with no published port (the usual Compose app publishes only its front proxy) is asked on its own
     network instead: its container ports at its IP on each user-defined network, after one quick TCP connect per IP
-    shows the network is reachable from this host. The file still gets the service NAME, never the IP.
+    (0.4 s; at most 3 IPs a service, so 1.2 s at worst, inside the 60 s budget) shows the network is reachable from
+    this host. The file still gets the service NAME, never the IP. Not for `--install host`: Clockbot on the host cannot
+    reach a service that publishes no port, so such a service gets no health line and is read through `running`.
 
     A usual path that answers 2xx is the health URL. Only when none does, a path that answered 3xx with a `Location` on
     the same host is followed ONCE: if the target answers 2xx it is the health URL (`/` answered 302 to `/login/`,
@@ -775,6 +778,10 @@ def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: f
         for ip, hp, cp in sorted(svc.published, key=lambda t: (t[2], t[1])):
             by_port.setdefault(cp, (ip, hp))        # one host port per container port: replicas are one port
     else:
+        if host_install:
+            svc.health_note = ("no published port; Clockbot on the host cannot reach a service that publishes none "
+                               "(publish a port, or use the Docker install)")
+            return True
         if not svc.net_ips or not svc.exposed:
             svc.health_note = "no published port, so init could not ask it"
             return True
@@ -1778,7 +1785,7 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
     deadline = clock() + PROBE_BUDGET_S
     not_asked: list = []
     for s in services.values():
-        if not probe_health(s, fetch, clock, deadline, progress, reach):
+        if not probe_health(s, fetch, clock, deadline, progress, reach, host_install=units_hint):
             not_asked.append(s.name)
     if not_asked:
         notes.append(f"health probing stopped at the {PROBE_BUDGET_S} s limit; not asked (or not finished): "

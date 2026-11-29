@@ -55,6 +55,26 @@ def test_internal_service_asked_on_its_network_ip_and_written_by_name(tmp_path):
     assert [ln for ln in uncommented(text) if "up\", op:" in ln and "api.up" in ln]      # and its impact line is drafted
 
 
+def test_host_install_keeps_todays_reading_for_a_service_with_no_published_port(tmp_path):
+    """Clockbot on the host cannot reach a service that publishes no port: no health line, no ON `api.up` line."""
+    fetch = Fetch({"http://127.0.0.1:8080/health": 200, "http://172.20.0.5:9000/health": 200})
+    reach = Reach({"172.20.0.5"})
+    code, text, said = run_a(tmp_path, app_with_internal_api(), fetch, reach, args=("--install", "host"))
+    assert code == 0
+    assert not [ln for ln in uncommented(text) if 'health: "http://api' in ln]
+    assert not [ln for ln in uncommented(text) if "api.up" in ln]
+    assert "Clockbot on the host cannot reach a service that publishes none (publish a port, or use the Docker install)"         in text
+    assert not reach.calls and not any("172.20.0.5" in u for u, _t in fetch.calls)    # never asked on its network
+    assert 'health: "http://web:8000/health"' in text                              # a published service is as before
+
+
+def test_docker_install_still_asks_the_internal_service_on_its_network(tmp_path):
+    fetch = Fetch({"http://127.0.0.1:8080/health": 200, "http://172.20.0.5:9000/health": 200})
+    code, text, _s = run_a(tmp_path, app_with_internal_api(), fetch, Reach({"172.20.0.5"}), args=("--install", "docker"))
+    assert 'health: "http://api:9000/health"' in text
+    assert [ln for ln in uncommented(text) if "api.up" in ln]
+
+
 def test_unreachable_network_falls_back_to_the_note_in_bounded_time(tmp_path):
     fetch = Fetch({"http://127.0.0.1:8080/health": 200, "http://172.20.0.5:9000/health": 200})
     reach = Reach(up=())
