@@ -92,10 +92,15 @@ def delete_after_the_publish(monkeypatch, d, name):
 
 
 # ---- MED-1: a name that is not valid UTF-8 -------------------------------------------------------------------------------
-BAD = os.fsdecode(b"app\xff.log.1")
+try:
+    BAD = os.fsdecode(b"app\xff.log.1")
+except UnicodeDecodeError:        # a host whose filesystem encoding cannot hold such a name (Windows)
+    BAD = None
 
 
 def make_bad(d, body):
+    if BAD is None:
+        pytest.skip("this host cannot name a file that is not valid UTF-8")
     try:
         with open(os.path.join(os.fsencode(str(d)), b"app\xff.log.1"), "wb") as f:
             f.write(body)
