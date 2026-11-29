@@ -1,0 +1,32 @@
+[Unit]
+Description=Clockbot ops egress proxy (the ops API's way out for pages: CONNECT to the hosts install.sh rendered from the setup file)
+After=network.target
+
+[Service]
+Type=simple
+# The same user as the agent's proxy: it holds nothing either. The agent cannot reach this port (firewall.nft lets the
+# agent's user connect to the ops API's port and the agent's proxy port only).
+User=clockbot-egress
+Group=clockbot-egress
+EnvironmentFile=/etc/clockbot/ports.env
+# the exact host:port list, rendered by install.sh (python -m clockbot.opsapi.egressallow, from the setup file and the
+# page URL in ops.env); this unit never reads ops.env. Run install.sh again after you change the page line or its URL.
+Environment=EGRESS_ALLOW_FILE=/etc/clockbot/ops-egress.allow
+Environment=PYTHONPATH=/opt/clockbot/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/clockbot/venv/bin/python /opt/clockbot/bin/serve.py opsegress
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

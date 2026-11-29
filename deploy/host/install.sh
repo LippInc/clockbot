@@ -7,7 +7,7 @@
 #   0  checks          nothing is changed until all of these pass: Clockbot's folder and your setup file are not inside
 #                      /opt/clockbot or /etc/clockbot (uninstall deletes what install made there); neither folder exists
 #                      without install.sh's marker (it never adopts a folder that is not its own); none of the four
-#                      user names is taken by something else; none of the four ports is in use by something else (the ops port
+#                      user names is taken by something else; none of the five ports is in use by something else (the ops port
 #                      also needs net.ipv4.ip_unprivileged_port_start above it)
 #   1  packages        python3 (3.12 or newer) with venv, sudo (visudo), nftables: installed with apt when missing
 #   2  /opt/clockbot   a copy of clockbot/ and runbooks/ (app/), a venv with requirements.txt (venv/), scripts (bin/)
@@ -17,14 +17,16 @@
 #   5  users           clockbot-ops, clockbot-agent, clockbot-egress, clockbot-dash: system users, no shell, no password;
 #                      clockbot-ops (only) joins the group systemd-journal when the host has it, to read the journal for `logs: systemd`
 #   6  /etc/clockbot   ops.env and agent.env (root:root 0600), ports.env, firewall.nft, clockbot.yaml (0640 root:clockbot-ops),
-#                      the sudoers file, the units; then start
+#                      ops-egress.allow (the ops egress proxy's list, rendered from the setup file and the page URL in ops.env;
+#                      a list that does not render stops the install here, naming the setting), the sudoers file, the units;
+#                      then start
 #   7  checks          the files' modes, the agent's file, `sudo -n -l` as the agent, each service's /health
 # Before step 4 the only things changed on the system are apt packages (step 1) and /opt/clockbot (step 2).
 #
 # Running it again changes nothing that is already right: keys, ports and the owner's own lines in ops.env are kept, a file
 # whose content is unchanged is not rewritten, and a service is restarted only when something it reads changed.
-# Variables: CLOCKBOT_PYTHON (default python3), CLOCKBOT_OPS_PORT / _AGENT_PORT / _EGRESS_PORT / _DASHBOARD_PORT
-# (defaults 470 7100 3128 8080; kept from the last run when not given; the ops port must be below 600).
+# Variables: CLOCKBOT_PYTHON (default python3), CLOCKBOT_OPS_PORT / _AGENT_PORT / _EGRESS_PORT / _OPS_EGRESS_PORT /
+# _DASHBOARD_PORT (defaults 470 7100 3128 3129 8080; kept from the last run when not given; the ops port must be below 600).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -76,9 +78,10 @@ CB_CHANGED=$saved_changed
 OPS_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_OPS_PORT)"
 AGENT_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_AGENT_PORT)"
 EGRESS_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_EGRESS_PORT)"
+OPS_EGRESS_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_OPS_EGRESS_PORT)"
 DASH_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_DASHBOARD_PORT)"
 out="$(cb_unprivileged_port_problem "$OPS_PORT")" || die "$out"
-for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT"             "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
+for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT"             "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "opsegress:$OPS_EGRESS_PORT:CLOCKBOT_OPS_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
     IFS=: read -r svc port var <<< "$spec"
     out="$(cb_port_problem "$port" "$svc" "$var")" || die "$out"
 done
@@ -175,10 +178,16 @@ cb_journal_access "$CB_OPS_USER" || die "could not give $CB_OPS_USER read access
 
 # ---- 6 /etc/clockbot, sudoers, units, start --------------------------------------------------------------------------------------------
 install -d -m 0755 -o root -g root "$ETC"
-cb_write_marker "$ETC" ops.env agent.env ports.env firewall.nft clockbot.yaml
+cb_write_marker "$ETC" ops.env agent.env ports.env firewall.nft clockbot.yaml ops-egress.allow
 cb_put "$stage/ports.env" "$ETC/ports.env" 644 root root
 cb_write_ops_env "$ETC/ops.env"
 cb_write_agent_env "$ETC/agent.env" "$ETC/ops.env" "http://127.0.0.1:$EGRESS_PORT"
+# the ops egress proxy's allow list: the page sink's host:port (from the URL in ops.env) and any managed platform's API
+# host. Not secret (host and port only); it needs ops.env, so it is rendered here, after ops.env exists.
+if ! run_clockbot -m clockbot.opsapi.egressallow "$SETUP_SRC" --env-file "$ETC/ops.env" > "$stage/ops-egress.allow"; then
+    die "the ops egress proxy's allow list could not be rendered (the reason above): set the page's env var in $ETC/ops.env (as root), or change the page: line, then run this again"
+fi
+cb_put "$stage/ops-egress.allow" "$ETC/ops-egress.allow" 644 root root
 cb_put "$SETUP_SRC" "$SETUP_DST" 640 root "$CB_OPS_USER"
 cb_render_firewall "$HERE/firewall.nft.in" "$stage/firewall.nft" "$OPS_PORT" "$EGRESS_PORT"
 cb_put "$stage/firewall.nft" "$ETC/firewall.nft" 644 root root

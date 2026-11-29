@@ -32,7 +32,7 @@ esac
 
 # units: the timer and the services first (the firewall unit last: the agent requires it), then take the files away
 systemctl disable --now "$CB_TIMER" >/dev/null 2>&1
-for u in clockbot-dashboard.service clockbot-agent.service clockbot-opsapi.service clockbot-egress.service clockbot-firewall.service; do
+for u in clockbot-dashboard.service clockbot-agent.service clockbot-opsapi.service clockbot-opsegress.service clockbot-egress.service clockbot-firewall.service; do
     systemctl disable --now "$u" >/dev/null 2>&1
 done
 for u in $CB_UNITS; do
