@@ -9,5 +9,5 @@ impact:
   - {reading: web.up, op: "==", value: 1}
 alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
 actions:
-  set_flag: {verb: set_switch, targets: [web], http: {method: POST, url_env: FLAG_URL, body: {flag: "{flag}", state: "{state}"}}, params: {flag: {enum: [cache, theme]}, state: {enum: [on, off, dark, light]}}, params_one_of: [{flag: cache, state: on}, {flag: cache, state: off}, {flag: theme, state: dark}, {flag: theme, state: light}], when: [{reading: db.up, op: "==", value: 1}], mode: watch}
+  set_flag: {verb: set_switch, targets: [web], http: {method: POST, url_env: FLAG_URL, body: {flag: "{flag}", state: "{state}"}}, params: {flag: {enum: [cache, theme]}, state: {enum: ["on", "off", dark, light]}}, params_one_of: [{flag: cache, state: "on"}, {flag: cache, state: "off"}, {flag: theme, state: dark}, {flag: theme, state: light}], when: [{reading: db.up, op: "==", value: 1}], mode: watch}
 page: {kind: ntfy, url_env: NTFY_URL}
