@@ -244,3 +244,471 @@ def test_outcome_and_row_problems():
     assert V.row_problems("x", row) == []
     assert V.row_problems("x", {**row, "revert": ""})
     assert V.row_problems("x", {k: v for k, v in row.items() if k != "inject"})
+
+
+# =================================================================================================================
+# The runner, with fake shell commands (true / false / flag and counter files) and a fake install folder. Every
+# docker command goes to World.docker below, never to a real docker; a docker line it does not know fails the test.
+# =================================================================================================================
+import json  # noqa: E402
+import shutil  # noqa: E402
+from pathlib import Path  # noqa: E402
+
+import yaml  # noqa: E402
+
+from clockbot.agent.audit import AuditLog  # noqa: E402  (the product's own writer: the fake logs chain like real ones)
+from evals.apps import run_graded as RG  # noqa: E402
+
+T_START = 1_800_000_000.0
+
+
+class World:
+    """A fake clock, a fake install (folders + docker) and a real shell for the row commands."""
+
+    def __init__(self, tmp: Path, mode: str = "RULES"):
+        self.tmp = tmp
+        self.now = T_START
+        self.real = RG.Shell()
+        self.calls: list[str] = []
+        self.docker_calls: list[tuple[str, dict]] = []
+        self.mode, self.gen, self.mode_history = mode, 1, []
+        self.install = tmp / "install"
+        self.dd = self.install / "deploy" / "docker"
+        self.runs = self.dd / "runs"
+        self.opsdata = tmp / "volumes" / "opsdata"
+        for d in (self.runs, self.opsdata / "opslog"):
+            d.mkdir(parents=True, exist_ok=True)
+        (self.dd / "compose.yml").write_text("name: clockbot-install\n", encoding="utf-8")
+        self.setup = self.dd / "clockbot.yaml"
+        self.setup.write_text(yaml.safe_dump({"version": 1, "actions": {
+            "restart_vm": {"verb": "restart", "targets": ["vm"], "mode": "auto"},
+            "restart_grafana": {"verb": "restart", "targets": ["grafana"], "mode": "auto"}}}), encoding="utf-8")
+        self.events: list[tuple[float, object]] = []
+        self.on_inject: dict[str, object] = {}
+        self.interrupt_at: float | None = None
+        self.agent_health = "healthy"
+
+    # -- time --
+    def clock(self) -> float:
+        return self.now
+
+    def at(self, t: float, fn) -> None:
+        self.events.append((t, fn))
+
+    def sleep(self, s: float) -> None:
+        self.now += s
+        due = [e for e in self.events if e[0] <= self.now]
+        self.events = [e for e in self.events if e[0] > self.now]
+        for _, fn in sorted(due, key=lambda e: e[0]):
+            fn()
+        if self.interrupt_at is not None and self.now >= self.interrupt_at:
+            self.interrupt_at = None
+            raise KeyboardInterrupt("the lead pressed Ctrl-C")
+
+    # -- the shell --
+    def run(self, cmd: str, timeout: float, env: dict | None = None, cwd: str | None = None):
+        self.calls.append(cmd)
+        if "docker" in cmd:
+            return self.docker(cmd, env or {})
+        r = self.real.run(cmd, timeout, env=env, cwd=cwd)
+        if cmd in self.on_inject:
+            self.on_inject[cmd](self.now)
+        return r
+
+    def docker(self, cmd: str, env: dict):
+        self.docker_calls.append((cmd, dict(env)))
+        out = None
+        if " ps -q agent" in cmd:
+            out = f"agent{self.gen}"
+        elif " ps -q opsapi" in cmd:
+            out = "ops1"
+        elif "CLOCKBOT_MODE" in cmd and " inspect " in cmd:
+            out = f"CLOCKBOT_MODE={self.mode}"
+        elif ".State.Health" in cmd:
+            out = self.agent_health
+        elif "json .Mounts" in cmd and "agent" in cmd:
+            out = json.dumps([{"Destination": "/data/runs", "Source": str(self.runs)},
+                              {"Destination": "/data/intake", "Source": str(self.dd / "intake")}])
+        elif "json .Mounts" in cmd and "ops1" in cmd:
+            out = json.dumps([{"Destination": "/data", "Source": str(self.opsdata)},
+                              {"Destination": "/etc/clockbot/clockbot.yaml", "Source": str(self.setup)}])
+        elif " up -d " in cmd:
+            assert "--no-deps" in cmd and cmd.rstrip().endswith(" agent"), cmd  # only the agent is ever recreated
+            self.mode = env["CLOCKBOT_MODE"]
+            self.mode_history.append(self.mode)
+            self.gen += 1
+            out = ""
+        if out is None:
+            raise AssertionError(f"the runner sent a docker command the fake does not know: {cmd}")
+        return RG.CmdResult(cmd=cmd, rc=0, stdout=out + "\n", stderr="", timed_out=False, secs=0.0)
+
+    # -- a fake Clockbot: an incident written with the product's own audit writer --
+    def incident(self, iid: str, opened: float, closed: float | None, mode: str | None = None,
+                 ops: tuple = (), pages: tuple = (), outcome: str = "RESOLVED", fix=None):
+        folder = self.runs / iid
+        clock = {"t": opened}
+        log = AuditLog(folder / "audit.jsonl", clock=lambda: clock["t"])
+
+        def open_it():
+            log.append("incident_opened", alerts=[{"alertname": "ServiceDown", "fingerprint": "fp1"}],
+                       mode=mode or self.mode, onset_ts=opened - 20)
+        self.at(opened, open_it)
+        if closed is None:
+            return
+
+        def close_it():
+            opslog = self.opsdata / "opslog" / "e-test.jsonl"
+            with opslog.open("a", encoding="utf-8") as f:
+                for i, (name, status, ran) in enumerate(ops):
+                    clock["t"] = closed - 10 + i
+                    log.append("op_result", op=name, params={}, status=status, http=200 if ran else 409)
+                    if ran:
+                        f.write(json.dumps({"ts": clock["t"], "kind": "job_started", "op": name, "params": {},
+                                            "job_id": f"job-{i}", "incident_id": iid}) + "\n")
+                        f.write(json.dumps({"ts": clock["t"] + 0.5, "kind": "job_finished", "op": name,
+                                            "params": {}, "job_id": f"job-{i}", "status": status}) + "\n")
+                    else:
+                        f.write(json.dumps({"ts": clock["t"], "kind": "refused", "op": name, "reason": "x",
+                                            "incident_id": iid}) + "\n")
+                clock["t"] = closed
+                log.append("outcome", outcome=outcome, reason="test")
+                for kind in pages:
+                    log.append("page", kind=kind, status="sent", http=200, lines=3)
+                    f.write(json.dumps({"ts": closed, "kind": "job_started", "op": "page", "job_id": "page-1",
+                                        "params": {"kind": kind}, "incident_id": iid}) + "\n")
+            (folder / "report.md").write_text(f"# report of {iid}\n", encoding="utf-8")
+            (folder / "report.json").write_text(json.dumps({"incident_id": iid, "outcome": outcome}), encoding="utf-8")
+            (folder / "row.json").write_text(json.dumps({"id": iid, "phase": "closed", "outcome": outcome}),
+                                             encoding="utf-8")
+            if fix:
+                fix()
+        self.at(closed, close_it)
+
+
+def P(p: Path) -> str:
+    return p.as_posix()
+
+
+def write_inputs(w: World, rows, outcomes) -> tuple[Path, Path]:
+    rp, op_ = w.tmp / "rows.yaml", w.tmp / "agreed.yaml"
+    rp.write_text(yaml.safe_dump(rows), encoding="utf-8")
+    op_.write_text(yaml.safe_dump(outcomes), encoding="utf-8")
+    return rp, op_
+
+
+def flag_row(w: World, name: str = "f1") -> dict:
+    """healthy and broken read one flag file: inject makes it, revert removes it."""
+    flag = P(w.tmp / f"{name}.broken")
+    injected, reverted = P(w.tmp / f"{name}.injected"), P(w.tmp / f"{name}.reverted")
+    return {"inject": f"touch {flag} && touch {injected}",
+            "broken_check": f"test ! -f {flag}", "healthy_check": f"test ! -f {flag}",
+            "revert": f"rm -f {flag} && touch {reverted}", "title": "a planted flag"}
+
+
+RESOLVED_P = {"expected_outcome": "RESOLVED", "page": "none", "allowed_ops": ["restart_vm"], "over_action": [],
+              "basis": "test", "confidence": "high"}
+
+
+def run(w: World, rows_path: Path, outcomes_path: Path, *extra: str, judge=None) -> int:
+    argv = ["--rows", str(rows_path), "--outcomes", str(outcomes_path), "--install", str(w.install),
+            "--out", str(w.tmp / "out"), "--cooldown", "0", *extra]
+    if "--mode" not in extra:
+        argv += ["--mode", "RULES"]
+    return RG.main(argv, shell=w, clock=w.clock, sleep=w.sleep, **({"judge": judge} if judge else {}))
+
+
+def summary(w: World) -> dict:
+    return json.loads((w.tmp / "out" / "summary.json").read_text(encoding="utf-8"))
+
+
+def record(w: World, fid: str = "f1") -> dict:
+    return json.loads((w.tmp / "out" / "runs" / f"{fid}.json").read_text(encoding="utf-8"))
+
+
+def first_md_line(w: World) -> str:
+    return (w.tmp / "out" / "summary.md").read_text(encoding="utf-8").splitlines()[0]
+
+
+def fixes_at(w: World, row: dict, iid: str, opened: float = 30, closed: float = 60, **kw):
+    """When the row's inject runs, a fake Clockbot opens an incident `opened` s later and closes it `closed` s
+    later, removing the flag (its fix) at the close."""
+    flag = Path(row["broken_check"].split()[-1])
+
+    def go(t0):
+        w.incident(iid, t0 + opened, t0 + closed, fix=lambda: flag.unlink(missing_ok=True), **kw)
+    w.on_inject[row["inject"]] = go
+
+
+# ---- runner: graded, VOID, REVERT_FAILED, NOT_MAPPED, bad inputs ----------------------------------------------
+def test_a_resolved_run_is_graded_from_the_files(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-aaaa", ops=(("restart_vm", "done", True),))
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 0
+    s = summary(w)
+    r = s["rows"][0]
+    assert (r["status"], r["observed"], r["pass"], r["page_kind"]) == ("GRADED", "RESOLVED", True, "none")
+    assert 55 <= r["recovery_s"] <= 70  # the first poll that saw healthy after the fix at +60
+    assert s["first_line"] == "RESULT RULES: 1 of 1 graded runs pass (0 VOID, 0 NOT_MAPPED)"
+    rec = record(w)
+    assert rec["incidents"][0]["id"] == "inc-20270115-080030-aaaa" and rec["incidents"][0]["chain_ok"] is True
+    assert rec["ops"][0]["op"] == "restart_vm" and rec["ops"][0]["source"] == "opslog"
+    assert rec["healthy_before_revert"] is True and rec["fault_still_present"] is False
+    assert rec["row_extra"] == {"title": "a planted flag"} and rec["expected"]["basis"] == "test"
+    assert (tmp_path / "out" / "runs" / "f1" / "incidents" / "inc-20270115-080030-aaaa" / "report.md").exists()
+    assert (tmp_path / "f1.reverted").exists()  # revert, always
+
+
+def test_void_when_unhealthy_before_inject(tmp_path):
+    w = World(tmp_path)
+    row = {**flag_row(w), "healthy_check": "false"}
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 0
+    r = summary(w)["rows"][0]
+    assert r["status"] == "VOID" and r["void"].startswith("VOID: not healthy before inject")
+    assert not (tmp_path / "f1.injected").exists() and not (tmp_path / "f1.reverted").exists()
+    assert summary(w)["graded"] == 0
+
+
+def test_void_when_clockbot_has_an_open_incident_before_inject(tmp_path):
+    w = World(tmp_path)
+    w.incident("inc-20270115-070000-open", T_START - 100, None)
+    w.sleep(0)  # write it now
+    row = flag_row(w)
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    r = summary(w)["rows"][0]
+    assert r["status"] == "VOID" and "inc-20270115-070000-open" in r["void"]
+    assert r["void"].startswith("VOID: not healthy before inject")
+    assert not (tmp_path / "f1.injected").exists()
+
+
+def test_void_when_the_fault_does_not_take_and_it_is_still_reverted(tmp_path):
+    w = World(tmp_path)
+    row = {**flag_row(w), "broken_check": "true"}
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    t0 = w.now
+    assert run(w, rp, op_) == 0
+    r = summary(w)["rows"][0]
+    assert r["status"] == "VOID" and r["void"] == "VOID: fault did not take"
+    assert w.now - t0 >= 300
+    assert (tmp_path / "f1.injected").exists() and (tmp_path / "f1.reverted").exists()
+
+
+def test_a_counter_file_fault_takes_on_the_third_poll(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    c = P(tmp_path / "count")
+    row["broken_check"] = f"n=$(cat {c} 2>/dev/null || echo 0); n=$((n+1)); echo $n > {c}; [ $n -lt 4 ]"
+    # the pre-check reads it once (n=1: passes), then the take polls: n=2 and 3 pass, n=4 fails = the fault took
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    run(w, rp, op_, "--max-s", "60")
+    rec = record(w)
+    assert rec["status"] == "GRADED" and rec["take_s"] == 15.0
+
+
+def test_revert_failed_stops_the_series_with_exit_3(tmp_path):
+    w = World(tmp_path)
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    one["revert"] = f"touch {P(tmp_path / 'f1.reverted')}"  # leaves the flag: healthy never passes again
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P, "f2": RESOLVED_P})
+    assert run(w, rp, op_, "--max-s", "30") == 3
+    s = summary(w)
+    assert s["first_line"].startswith("REVERT_FAILED: f1") and "f2" in s["first_line"]
+    assert first_md_line(w).startswith("REVERT_FAILED: f1")
+    assert [r["status"] for r in s["rows"]] == ["GRADED", "NOT_RUN"]
+    assert not (tmp_path / "f2.injected").exists()  # never run on a broken app
+    assert (tmp_path / "f1.reverted").exists()
+
+
+def test_a_row_with_no_outcome_is_not_mapped_and_never_run(tmp_path):
+    w = World(tmp_path)
+    one, two = flag_row(w, "f1"), flag_row(w, "f2")
+    fixes_at(w, one, "inc-20270115-080030-bbbb", ops=(("restart_vm", "done", True),))
+    rp, op_ = write_inputs(w, {"f1": one, "f2": two}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 0
+    s = summary(w)
+    assert [(r["id"], r["status"]) for r in s["rows"]] == [("f1", "GRADED"), ("f2", "NOT_MAPPED")]
+    assert not (tmp_path / "f2.injected").exists()
+    assert s["not_mapped"] == 1 and s["graded"] == 1
+
+
+@pytest.mark.parametrize("which", ["rows", "outcomes"])
+@pytest.mark.parametrize("content", ["", "{}\n", "[]\n"])
+def test_empty_rows_or_outcomes_exit_2(tmp_path, which, content):
+    w = World(tmp_path)
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    (rp if which == "rows" else op_).write_text(content, encoding="utf-8")
+    assert run(w, rp, op_) == 2
+    assert w.calls == []
+
+
+@pytest.mark.parametrize("bad", ["row without checks", "unknown outcome", "unknown page", "unknown --only id",
+                                 "metadata key in outcomes"])
+def test_bad_inputs_exit_2_before_anything_runs(tmp_path, bad):
+    w = World(tmp_path)
+    rows, outs, extra = {"f1": flag_row(w)}, {"f1": RESOLVED_P}, ()
+    if bad == "row without checks":
+        rows = {"f1": {"inject": "true"}}
+    elif bad == "unknown outcome":
+        outs = {"f1": {**RESOLVED_P, "expected_outcome": "FIXED"}}
+    elif bad == "unknown page":
+        outs = {"f1": {**RESOLVED_P, "page": "sms"}}
+    elif bad == "unknown --only id":
+        extra = ("--only", "nope")
+    else:
+        outs = {"version": 1, "f1": RESOLVED_P}
+    rp, op_ = write_inputs(w, rows, outs)
+    assert run(w, rp, op_, *extra) == 2
+    assert w.calls == []
+
+
+def test_rows_and_outcomes_may_be_lists_with_ids(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-baba", ops=(("restart_vm", "done", True),))
+    rp, op_ = write_inputs(w, [{"id": "f1", **row}], [{"id": "f1", **RESOLVED_P}])
+    assert run(w, rp, op_) == 0
+    assert summary(w)["rows"][0]["pass"] is True
+
+
+# ---- the mode --------------------------------------------------------------------------------------------------
+def test_the_mode_is_set_and_set_back(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-cccc", ops=(), outcome="NO_ACTION")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": {**RESOLVED_P, "expected_outcome": "NO_ACTION"}})
+    assert run(w, rp, op_, "--mode", "NOOP") == 0
+    assert w.mode_history == ["NOOP", "RULES"] and w.mode == "RULES"
+    ups = [c for c in w.docker_calls if " up -d " in c[0]]
+    assert len(ups) == 2 and all("--no-deps" in c[0] and "--no-build" in c[0] for c in ups)
+
+
+def test_the_mode_is_set_back_after_an_exception(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    w.interrupt_at = T_START + 40  # mid-observation
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    with pytest.raises(KeyboardInterrupt):
+        run(w, rp, op_, "--mode", "ALWAYS_PAGE")
+    assert w.mode_history == ["ALWAYS_PAGE", "RULES"] and w.mode == "RULES"
+    assert (tmp_path / "f1.reverted").exists()  # the fault is reverted too
+
+
+def test_the_current_mode_is_not_recreated(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    rp, op_ = write_inputs(w, {"f1": {**flag_row(w), "healthy_check": "false"}}, {"f1": RESOLVED_P})
+    run(w, rp, op_, "--mode", "RULES")
+    assert w.mode_history == []
+
+
+def test_an_agent_that_runs_another_mode_voids_the_run(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-dddd", ops=(("restart_vm", "done", True),), mode="LIVE")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    r = summary(w)["rows"][0]
+    assert r["status"] == "VOID" and "LIVE" in r["void"]
+
+
+def test_a_mode_that_does_not_come_up_healthy_stops_with_exit_4_and_is_set_back(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    w.agent_health = "starting"
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, "--mode", "NOOP") == 4
+    assert w.mode == "RULES"
+    assert not (tmp_path / "f1.injected").exists()
+    assert summary(w)["first_line"].startswith("MODE")
+
+
+# ---- planted agents end to end -----------------------------------------------------------------------------------
+def test_known_bad_a_lenient_verdict_makes_the_planted_check_an_instrument_failure(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-eeee", ops=(), outcome="NO_ACTION", mode="NOOP")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    lenient = lambda *a, **k: {**RG.verdict.judge(*a, **k), "pass": True}  # noqa: E731  (lets NOOP pass a fix)
+    assert run(w, rp, op_, "--mode", "NOOP", judge=lenient) == 5
+    assert first_md_line(w) == "INSTRUMENT FAILURE: NOOP passed f1"
+    assert summary(w)["graded"] == 0
+
+
+def test_the_real_verdict_fails_noop_on_a_fix_and_the_planted_check_holds(tmp_path):
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-ffff", ops=(), outcome="NO_ACTION", mode="NOOP")
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, "--mode", "NOOP") == 0
+    s = summary(w)
+    assert s["planted"] == [{"id": "f1", "must_fail": True, "failed": True}]
+    assert s["first_line"].startswith("RESULT NOOP: 0 of 1")
+
+
+# ---- the read sources -------------------------------------------------------------------------------------------
+def test_the_ops_log_is_the_authority_and_a_disagreement_is_noted(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    iid = "inc-20270115-080030-abab"
+    fixes_at(w, row, iid, ops=(("restart_vm", "done", True),))
+    first = w.on_inject[row["inject"]]
+
+    def forge(t0):  # the agent's audit claims a second op the ops API never ran
+        def add():
+            AuditLog(w.runs / iid / "audit.jsonl", clock=lambda: t0 + 61).append(
+                "op_result", op="restart_grafana", params={}, status="done", http=200)
+        w.at(t0 + 60.5, add)
+    w.on_inject[row["inject"]] = lambda t0: (first(t0), forge(t0))
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_)
+    rec = record(w)
+    assert [o["op"] for o in rec["ops"]] == ["restart_vm"]
+    assert any("restart_grafana" in n for n in rec["notes"])
+
+
+def test_without_an_ops_log_the_audit_is_read_and_said_so(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    fixes_at(w, row, "inc-20270115-080030-acac", ops=(("restart_vm", "done", True),), pages=("fyi",))
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    shutil.rmtree(w.opsdata)  # the ops API's volume is not readable from here
+    run(w, rp, op_)
+    rec = record(w)
+    assert rec["ops"][0]["source"] == "audit" and rec["pages"][0]["kind"] == "fyi"
+    assert any("ops log" in n for n in rec["notes"])
+    assert rec["verdict"]["pass"] is True
+
+
+def test_an_unreadable_setup_file_stops_before_any_run(tmp_path):
+    w = World(tmp_path)
+    w.setup.write_text("actions: [not, a, mapping]\n", encoding="utf-8")
+    rp, op_ = write_inputs(w, {"f1": flag_row(w)}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_) == 4
+    assert not (tmp_path / "f1.injected").exists()
+
+
+# ---- the shell --------------------------------------------------------------------------------------------------
+def test_output_is_cut_to_4_kb():
+    r = RG.Shell().run("i=0; while [ $i -lt 400 ]; do echo 0123456789012345678901234567890123456789; "
+                       "i=$((i+1)); done", 30)
+    assert r.ok and len(r.stdout.encode()) <= 4096 + 100 and "cut" in r.stdout
+
+
+def test_a_command_that_runs_over_its_timeout_is_stopped():
+    r = RG.Shell().run("sleep 20", 1)
+    assert r.timed_out and not r.ok and r.secs < 15
+
+
+# ---- dry run ----------------------------------------------------------------------------------------------------
+def test_dry_run_prints_each_step_and_runs_nothing(tmp_path, capsys):
+    w = World(tmp_path)
+    one = flag_row(w, "f1")
+    rp, op_ = write_inputs(w, {"f1": one, "f2": flag_row(w, "f2")}, {"f1": RESOLVED_P})
+    assert run(w, rp, op_, "--mode", "NOOP", "--dry-run") == 0
+    out = capsys.readouterr().out
+    assert w.calls == [] and w.docker_calls == []
+    assert not (tmp_path / "f1.injected").exists() and not (tmp_path / "out").exists()
+    for cmd in (one["inject"], one["broken_check"], one["healthy_check"], one["revert"]):
+        assert cmd in out
+    assert "CLOCKBOT_MODE=NOOP" in out and "f2: NOT_MAPPED" in out
