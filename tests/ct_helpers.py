@@ -1,6 +1,8 @@
-"""Shared by the compress-twice tests of both homes (tests/drivers/test_hostfiles_twice.py, tests/opsapi/test_compress_twice.py).
+"""Shared by the compress-twice fix tests of both homes: tests/drivers/test_hostfiles_twice_fix1.py, tests/drivers/test_hostfiles_twice_fix2.py
+and tests/opsapi/test_compress_twice_fix1.py.
 
-`crc_forge` and `holds` follow the review probe probes/probe_ct.py (P8, P14)."""
+`crc_forge` and `holds` were written after the first review's probes (a CRC32 forgery, a live rotation thread); those probe
+scripts are not in this repository."""
 from __future__ import annotations
 
 import gzip

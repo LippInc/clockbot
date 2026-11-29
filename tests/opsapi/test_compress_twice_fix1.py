@@ -1,8 +1,8 @@
 """compress-twice fix run 1, the legacy arm (clockbot/opsapi/jobs.py): H1, M1, L1, P-H1 (the legacy arm does its file work
 through the product driver's `hostfiles.compress_one`) and L3, L4 (a byte-exact, bounded "already compressed" match).
 
-Linux only (the driver's directory file descriptors). The driver's copy of the L3/L4 tests is in
-tests/drivers/test_hostfiles_twice.py."""
+Linux only (the driver's directory file descriptors). The driver's copy of the L3/L4 tests (and L2) is in
+tests/drivers/test_hostfiles_twice_fix1.py."""
 from __future__ import annotations
 
 import gzip
