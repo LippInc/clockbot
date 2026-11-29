@@ -66,7 +66,7 @@ def test_the_app_registry_holds_a_render_driver_for_the_service(tmp_path, monkey
     s = config.Settings(data_dir=tmp_path / "d", agent_key="agent-test-key", webhook_token="hook-test-token")
     monkeypatch.setenv("AM_TOKEN", "hook-test-token")
     app = opsapp.create_app(s, http=httpx.AsyncClient(), drivers=seen["drivers"], readings=FakeReadings(lambda: 0.0))
-    assert type(app.state.drivers["render"]).__name__ == "RenderDriver"
+    assert type(app.state.drivers["site"]).__name__ == "RenderDriver"
 
 
 def test_without_the_key_the_start_exits_2_and_the_reason_names_the_variable(tmp_path, monkeypatch, capsys):
