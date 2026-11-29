@@ -247,12 +247,16 @@ class GuardedOps:
         except OSError:
             pass  # the record is for the evaluation; a full disk must never stop a page
 
-    async def _send_page(self, incident_id: str, kind: str, title: str, lines: list[str], key: str) -> OpResult:
+    async def _send_page(self, incident_id: str, kind: str, title: str, lines: list[str], key: str,
+                         source: str | None = None) -> OpResult:
         """The page, marked as intake's when it is, so it never uses up the pages kept for real incidents. An intake
         page goes out only marked: through the ops client's own POST, or a page() that takes a source. A client
-        that can do neither gets no page at all (fail closed, logged), never one on the real incidents' budget."""
+        that can do neither gets no page at all (fail closed, logged), never one on the real incidents' budget.
+        A real-incident wrapper passes on the caller's own mark (the setup test alert's `test`) when it has one."""
         if self.page_source != "intake":
-            return await self.inner.page(incident_id, kind, title, lines, key)
+            if source is None:
+                return await self.inner.page(incident_id, kind, title, lines, key)
+            return await self.inner.page(incident_id, kind, title, lines, key, source=source)
         if isinstance(self.inner, OpsClient):
             return await self.inner.post("/v1/page", {"incident_id": incident_id, "kind": kind, "title": title[:200],
                                                       "lines": [ln[:500] for ln in lines[:80]],
@@ -266,16 +270,17 @@ class GuardedOps:
     def _why(self, incident_id: str, texts: list[str]) -> str | None:
         return self.taint.check(incident_id, texts) if self.taint is not None else None
 
-    async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str) -> OpResult:
+    async def page(self, incident_id: str, kind: str, title: str, lines: list[str], idempotency_key: str,
+                   source: str | None = None) -> OpResult:
         why = self._why(incident_id, [title, *lines])
         if why:
             fb = fallback_lines(incident_id)
-            r = await self._send_page(incident_id, "your_turn", FALLBACK_TITLE, fb, idempotency_key)
+            r = await self._send_page(incident_id, "your_turn", FALLBACK_TITLE, fb, idempotency_key, source)
             self._log("page", incident_id, {"kind": "your_turn", "title": FALLBACK_TITLE, "lines": fb,
                                             "status": r.body.get("status")}, why)
             status = "sent_fallback" if r.body.get("status") == "sent" else r.body.get("status")
             return OpResult(r.status_code, {**r.body, "status": status, "guard": why})
-        r = await self._send_page(incident_id, kind, title, lines, idempotency_key)
+        r = await self._send_page(incident_id, kind, title, lines, idempotency_key, source)
         self._log("page", incident_id, {"kind": kind, "title": title, "lines": list(lines), "status": r.body.get("status")})
         return r
 
