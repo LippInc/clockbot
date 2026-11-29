@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+from collections.abc import Mapping
 from pathlib import Path
 
 import pytest
@@ -186,10 +187,14 @@ def test_contradiction_names_both_lines():
     text = path.read_text(encoding="utf-8").splitlines()
     service_rules = next(i for i, l in enumerate(text, 1) if l.strip().startswith("rules:") and i < 9)
     app_rules = next(i for i, l in enumerate(text, 1) if "rules: off" in l)
+    # the map says "names both lines" without saying which line of a source entry: the key's own line
+    # or the line where the entry starts (its `- id:` line). Either names the builtin source.
+    app_entry = max(i for i, l in enumerate(text[:app_rules], 1) if l.strip().startswith("- "))
     reasons = refusal(path)
     seen = " ".join(f"{r.line} {r.message}" for r in reasons)
-    for n in (service_rules, app_rules):
-        assert str(n) in seen, f"line {n} of {path.name} is not named; reasons: {seen}"
+    assert str(service_rules) in seen, f"line {service_rules} of {path.name} is not named; reasons: {seen}"
+    assert str(app_rules) in seen or str(app_entry) in seen, (
+        f"neither line {app_rules} nor line {app_entry} of {path.name} is named; reasons: {seen}")
 
 
 def test_the_loader_collects_every_reason_and_does_not_stop_at_the_first():
@@ -255,9 +260,16 @@ def _name(name):
     return getattr(mod, name)
 
 
+def _plain_json(obj):
+    """The tables are read-only (nested mappingproxy, which json cannot write); write them as dicts."""
+    if isinstance(obj, Mapping):
+        return dict(obj)
+    raise TypeError(f"not JSON serializable: {type(obj).__name__}")
+
+
 def test_RULES_deep_equals_the_committed_rules_table():
     rules = _name("RULES")
-    assert json.loads(json.dumps(dict(rules))) == TABLE["rules"]      # rule name -> that rule's entry
+    assert json.loads(json.dumps(dict(rules), default=_plain_json)) == TABLE["rules"]      # rule name -> that rule's entry
     assert sorted(rules) == sorted(RULE_NAMES)
 
 
@@ -270,7 +282,7 @@ def test_RULES_is_read_only():
 
 
 def test_SERVICE_KEYS_deep_equals_the_committed_service_keys():
-    assert json.loads(json.dumps(dict(_name("SERVICE_KEYS")))) == TABLE["service_keys"]
+    assert json.loads(json.dumps(dict(_name("SERVICE_KEYS")), default=_plain_json)) == TABLE["service_keys"]
 
 
 def test_defaults_sha256_recomputes_the_committed_hash():

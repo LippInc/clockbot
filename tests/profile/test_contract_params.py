@@ -156,6 +156,8 @@ def test_service_readings_are_in_builtin_readings_with_the_disk_reading():
         "oom",
         "memory_ratio",
         "last_change_at",
+        "clockbot_restarts_1h",     # L1, contract section 3 (SERVICE_READINGS = 8)
+        "rollout_at",               # loader round 13 (the lead's call after the contract's 8)
     }, names
     text = repr(BUILTIN_READINGS)
     for n in names:
