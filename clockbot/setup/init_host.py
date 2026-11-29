@@ -30,6 +30,7 @@ import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from clockbot.secretshape import secret_rule
 from clockbot.setup import init_docker as D
@@ -367,7 +368,7 @@ class Owners:
 
 
 # ---- reading the whole host -----------------------------------------------------------------------------
-WEB_FRONT_WORDS = frozenset({"nginx", "apache2", "httpd", "caddy", "haproxy", "traefik", "envoy", "varnish"})
+WEB_FRONT_WORDS = D.WEB_FRONT_WORDS
 KIT_PREFIX = "clockbot-kit-"
 OWN_PREFIX = "clockbot-"
 ANY_ADDRESSES = ("*", "0.0.0.0", "::")
@@ -563,6 +564,7 @@ class Draft:
     partial: bool = False
     named: bool = False
     ss_ok: bool = True
+    auto_front: Optional[D.Front] = None
 
 
 def _skip(skip: dict, reason: str, name: Optional[str]) -> None:
@@ -799,9 +801,539 @@ def _break_cycles(found: D.Found, fid_of: dict) -> None:
         s.depends_on = kept[n]
 
 
+# ---- web-front config parsing and front-door discovery --------------------------------------------------
+NGINX_SITES_DIR = "/etc/nginx/sites-enabled"
+NGINX_CONFD_DIR = "/etc/nginx/conf.d"
+CADDYFILE_PATH = "/etc/caddy/Caddyfile"
+APACHE_SITES_DIR = "/etc/apache2/sites-enabled"
+HTTPD_CONFD_DIR = "/etc/httpd/conf.d"
+
+
+class ConfigParseError(Exception):
+    """Raised when a web-front config file is malformed and should be skipped with a note."""
+
+
+def _usable_server_name(name: str) -> bool:
+    if not name or name in ("_", "localhost"):
+        return False
+    if "*" in name or name.startswith((".", "~")):
+        return False
+    return D.usable_host(name) and not secret_rule(name)
+
+
+def _extract_port_token(tok: str, default_http: bool = False) -> Optional[int]:
+    t = tok.strip().strip(";")
+    if not t:
+        return None
+    if "://" in t:
+        try:
+            u = urlsplit(t)
+            if u.port is not None:
+                return u.port
+            if default_http and u.scheme.lower() in ("http", "ws"):
+                return 80
+            if default_http and u.scheme.lower() in ("https", "wss"):
+                return 443
+            return None
+        except ValueError:
+            return None
+    if t.startswith("["):
+        _h, sep, rest = t.partition("]:")
+        p_str = rest if sep else ""
+    elif ":" in t:
+        p_str = t.rpartition(":")[2]
+    else:
+        p_str = t
+    if p_str.isdigit():
+        p = int(p_str)
+        return p if 1 <= p <= 65535 else None
+    return None
+
+
+def _nginx_tokenize(text: str) -> list:
+    tokens: list = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "#":
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl + 1
+        elif ch in ("{", "}", ";"):
+            tokens.append(ch)
+            i += 1
+        elif ch in ('"', "'"):
+            q = ch
+            i += 1
+            start = i
+            while i < n and text[i] != q:
+                if text[i] == "\\" and i + 1 < n:
+                    i += 2
+                else:
+                    i += 1
+            if i >= n:
+                raise ConfigParseError("unterminated quote")
+            tokens.append(text[start:i])
+            i += 1
+        else:
+            start = i
+            while i < n and not text[i].isspace() and text[i] not in ("{", "}", ";", "#"):
+                i += 1
+            tokens.append(text[start:i])
+    return tokens
+
+
+def _nginx_parse_block(tokens: list, idx: int, top: bool = False) -> tuple:
+    stmts: list = []
+    cur: list = []
+    n = len(tokens)
+    while idx < n:
+        tok = tokens[idx]
+        idx += 1
+        if tok == ";":
+            if cur:
+                stmts.append((cur, None))
+                cur = []
+        elif tok == "{":
+            body, idx = _nginx_parse_block(tokens, idx, top=False)
+            stmts.append((cur, body))
+            cur = []
+        elif tok == "}":
+            if top:
+                raise ConfigParseError("unexpected closing brace")
+            if cur:
+                stmts.append((cur, None))
+            return stmts, idx
+        else:
+            cur.append(tok)
+    if not top:
+        raise ConfigParseError("unclosed brace")
+    if cur:
+        raise ConfigParseError("trailing statement without semicolon")
+    return stmts, idx
+
+
+def _nginx_collect_servers(stmts: list, upstreams: dict, servers: list) -> None:
+    for head, body in stmts:
+        if body is None or not head:
+            continue
+        kw = head[0].lower()
+        if kw == "upstream" and len(head) >= 2:
+            ports = []
+            for sub_h, sub_b in body:
+                if sub_b is None and sub_h and sub_h[0].lower() == "server" and len(sub_h) >= 2:
+                    p = _extract_port_token(sub_h[1])
+                    if p:
+                        ports.append(p)
+            upstreams[head[1]] = ports
+        elif kw == "server" and len(head) == 1:
+            servers.append(body)
+        else:
+            _nginx_collect_servers(body, upstreams, servers)
+
+
+def _nginx_proxy_ports(stmts: list, upstreams: dict) -> list:
+    ports: list = []
+    for head, body in stmts:
+        if body is not None:
+            ports.extend(_nginx_proxy_ports(body, upstreams))
+        elif head and head[0].lower() == "proxy_pass" and len(head) >= 2:
+            target = head[1]
+            u = urlsplit(target) if "://" in target else None
+            if u and u.hostname and u.port is None and u.hostname in upstreams:
+                ports.extend(upstreams[u.hostname])
+            else:
+                p = _extract_port_token(target, default_http=True)
+                if p:
+                    ports.append(p)
+    return ports
+
+
+def parse_nginx_config(text: str, app_ports: dict) -> list:
+    """-> [(candidate_url, upstream_port)]. Raises ConfigParseError if the file is malformed."""
+    tokens = _nginx_tokenize(text)
+    if not tokens:
+        return []
+    stmts, _ = _nginx_parse_block(tokens, 0, top=True)
+    upstreams: dict = {}
+    servers: list = []
+    _nginx_collect_servers(stmts, upstreams, servers)
+    out: list = []
+    for body in servers:
+        listens: list = []
+        names: list = []
+        for head, sub in body:
+            if sub is not None or not head:
+                continue
+            kw = head[0].lower()
+            if kw == "listen" and len(head) >= 2:
+                p = _extract_port_token(head[1])
+                if p:
+                    listens.append(p)
+            elif kw == "server_name":
+                names.extend(head[1:])
+        proxy_ports = [p for p in _nginx_proxy_ports(body, upstreams) if p in app_ports]
+        if not proxy_ports:
+            continue
+        usable = next((nm for nm in names if _usable_server_name(nm)), None)
+        if usable:
+            url = f"https://{usable}/" if 443 in listens else f"http://{usable}/"
+        else:
+            lp = listens[0] if listens else 80
+            url = f"http://127.0.0.1:{lp}/"
+        for up in proxy_ports:
+            out.append((url, up))
+    return out
+
+
+def _caddy_strip_comments_and_check_braces(text: str) -> list:
+    """Split a Caddyfile into logical lines while validating quotes and balanced `{}`."""
+    depth = 0
+    in_quote = None
+    lines: list = []
+    buf: list = []
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < n:
+                buf.append(text[i:i + 2])
+                i += 2
+                continue
+            if ch == in_quote:
+                in_quote = None
+            buf.append(ch)
+            i += 1
+        elif ch in ('"', "'"):
+            in_quote = ch
+            buf.append(ch)
+            i += 1
+        elif ch == "#":
+            nl = text.find("\n", i)
+            i = n if nl == -1 else nl
+        elif ch == "{":
+            depth += 1
+            buf.append(" { ")
+            i += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                raise ConfigParseError("unexpected closing brace")
+            buf.append(" } ")
+            i += 1
+        elif ch == "\n":
+            line = "".join(buf).strip()
+            if line:
+                lines.append(line)
+            buf = []
+            i += 1
+        else:
+            buf.append(ch)
+            i += 1
+    if in_quote is not None:
+        raise ConfigParseError("unterminated quote")
+    if depth != 0:
+        raise ConfigParseError("unclosed brace")
+    tail = "".join(buf).strip()
+    if tail:
+        lines.append(tail)
+    return lines
+
+
+def _caddy_site_url(addr: str) -> Optional[str]:
+    a = addr.strip().rstrip(",")
+    if not a or a.startswith("(") or "*" in a:
+        return None
+    if a.startswith(("http://", "https://")):
+        try:
+            u = urlsplit(a)
+        except ValueError:
+            return None
+        scheme = u.scheme.lower()
+        host = u.hostname or ""
+        port = u.port
+        if not host:
+            return f"http://127.0.0.1:{port}/" if port else None
+        if not _usable_server_name(host):
+            return f"http://127.0.0.1:{port or (443 if scheme == 'https' else 80)}/"
+        if port and port != (443 if scheme == "https" else 80):
+            return f"{scheme}://{host}:{port}/"
+        return f"{scheme}://{host}/"
+    if a.startswith(":") and a[1:].isdigit():
+        p = int(a[1:])
+        return f"http://127.0.0.1:{p}/" if 1 <= p <= 65535 else None
+    if ":" in a:
+        host, _, p_str = a.rpartition(":")
+        if not p_str.isdigit():
+            return None
+        p = int(p_str)
+        if not (1 <= p <= 65535):
+            return None
+        if not _usable_server_name(host):
+            return f"http://127.0.0.1:{p}/"
+        return f"https://{host}/" if p == 443 else f"https://{host}:{p}/"
+    if _usable_server_name(a):
+        return f"https://{a}/"
+    return None
+
+
+def parse_caddy_config(text: str, app_ports: dict) -> list:
+    """-> [(candidate_url, upstream_port)]. Raises ConfigParseError if malformed."""
+    lines = _caddy_strip_comments_and_check_braces(text)
+    if not lines:
+        return []
+    out: list = []
+    depth = 0
+    site_addrs: list = []
+    site_ports: list = []
+    for line in lines:
+        toks = line.split()
+        if depth == 0:
+            if "{" in toks:
+                before = toks[:toks.index("{")]
+                site_addrs = [a.rstrip(",") for a in before if a.rstrip(",")]
+                site_ports = []
+                depth += toks.count("{") - toks.count("}")
+                if depth == 0 and site_addrs:
+                    # single-line block: addr { reverse_proxy ... }
+                    inner = toks[toks.index("{") + 1:toks.index("}")]
+                    if inner and inner[0] == "reverse_proxy":
+                        for t in inner[1:]:
+                            if not t.startswith("-"):
+                                p = _extract_port_token(t, default_http=True)
+                                if p and p in app_ports:
+                                    site_ports.append(p)
+                    for a in site_addrs:
+                        u = _caddy_site_url(a)
+                        if u and site_ports:
+                            for p in site_ports:
+                                out.append((u, p))
+                            break
+            continue
+        if toks and toks[0] == "reverse_proxy":
+            for t in toks[1:]:
+                if t in ("{", "}") or t.startswith("-"):
+                    if t == "{":
+                        break
+                    continue
+                p = _extract_port_token(t, default_http=True)
+                if p and p in app_ports:
+                    site_ports.append(p)
+        depth += toks.count("{") - toks.count("}")
+        if depth == 0 and site_addrs and site_ports:
+            for a in site_addrs:
+                u = _caddy_site_url(a)
+                if u:
+                    for p in site_ports:
+                        out.append((u, p))
+                    break
+            site_addrs = []
+            site_ports = []
+    return out
+
+
+def parse_apache_config(text: str, app_ports: dict) -> list:
+    """-> [(candidate_url, upstream_port)]. Raises ConfigParseError if malformed."""
+    out: list = []
+    in_vhost = False
+    listens: list = []
+    server_name: Optional[str] = None
+    ssl_on = False
+    proxy_ports: list = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("<"):
+            if ">" not in line:
+                raise ConfigParseError("unclosed directive tag")
+            low = line.lower()
+            if low.startswith("<virtualhost"):
+                if in_vhost:
+                    raise ConfigParseError("nested VirtualHost")
+                in_vhost = True
+                listens = []
+                server_name = None
+                ssl_on = False
+                proxy_ports = []
+                inner = line[len("<virtualhost"):line.index(">")].strip()
+                for tok in inner.split():
+                    p = _extract_port_token(tok)
+                    if p:
+                        listens.append(p)
+            elif low.startswith("</virtualhost"):
+                if not in_vhost:
+                    raise ConfigParseError("unexpected </VirtualHost>")
+                in_vhost = False
+                matched = [p for p in proxy_ports if p in app_ports]
+                if matched:
+                    usable = server_name if (server_name and _usable_server_name(server_name)) else None
+                    if usable:
+                        url = f"https://{usable}/" if (443 in listens or ssl_on) else f"http://{usable}/"
+                    else:
+                        lp = listens[0] if listens else 80
+                        url = f"http://127.0.0.1:{lp}/"
+                    for p in matched:
+                        out.append((url, p))
+            continue
+        if not in_vhost:
+            continue
+        toks = line.split()
+        kw = toks[0].lower()
+        if kw == "servername" and len(toks) >= 2:
+            host = toks[1].strip("\"'").split(":", 1)[0]
+            server_name = host
+        elif kw == "sslengine" and len(toks) >= 2 and toks[1].lower() == "on":
+            ssl_on = True
+        elif kw == "proxypass" and len(toks) >= 3 and toks[-1] != "!":
+            for t in toks[1:]:
+                if "://" in t:
+                    p = _extract_port_token(t, default_http=True)
+                    if p:
+                        proxy_ports.append(p)
+    if in_vhost:
+        raise ConfigParseError("unclosed <VirtualHost>")
+    return out
+
+
+def find_front_candidates(app_ports: dict, read_file: Callable, list_dir: Optional[Callable] = None,
+                          notes: Optional[list] = None) -> list:
+    """-> [(candidate_url, config_path, upstream_port)], capped at D.MAX_FRONT_CANDIDATES."""
+    if not app_ports:
+        return []
+    is_real_read = getattr(read_file, "__name__", "") == "default_read_file" and getattr(
+        read_file, "__module__", "").endswith("init_docker")
+    if list_dir is None:
+        list_dir = D.default_list_dir if is_real_read else (lambda _d: [])
+    sources: list = []
+    for name in list_dir(NGINX_SITES_DIR):
+        if not name.startswith("."):
+            sources.append((f"{NGINX_SITES_DIR}/{name}", parse_nginx_config))
+    for name in list_dir(NGINX_CONFD_DIR):
+        if name.endswith(".conf") and not name.startswith("."):
+            sources.append((f"{NGINX_CONFD_DIR}/{name}", parse_nginx_config))
+    sources.append((CADDYFILE_PATH, parse_caddy_config))
+    for name in list_dir(APACHE_SITES_DIR):
+        if not name.startswith("."):
+            sources.append((f"{APACHE_SITES_DIR}/{name}", parse_apache_config))
+    for name in list_dir(HTTPD_CONFD_DIR):
+        if not name.startswith("."):
+            sources.append((f"{HTTPD_CONFD_DIR}/{name}", parse_apache_config))
+    out: list = []
+    seen: set = set()
+    for path, parser in sources:
+        text = read_file(path)
+        if text is None:
+            continue
+        try:
+            items = parser(text, app_ports)
+        except ConfigParseError:
+            if notes is not None:
+                shown = path if not secret_rule(path) else "a web-front config file"
+                notes.append(f"could not parse {shown}; skipped")
+            continue
+        for url, port in items:
+            try:
+                D.front_door_url(url)
+            except D.Refusal:
+                continue
+            if url not in seen:
+                seen.add(url)
+                out.append((url, path, port))
+            if len(out) >= D.MAX_FRONT_CANDIDATES:
+                return out
+    return out
+
+
+def _host_app_targets(d: Draft) -> tuple:
+    """-> (port_to_svc, svc_root_url_by_fid)."""
+    port_to_svc: dict = {}
+    url_by_fid: dict = {}
+    for s in d.found.services.values():
+        info = d.info[s.fid]
+        if info.why == WHY_FRONT or s.kind == "database" or not s.running:
+            continue
+        for p in info.ports:
+            addr = info.addr.get(p)
+            if addr and p not in port_to_svc:
+                port_to_svc[p] = s
+                url_by_fid.setdefault(s.fid, f"http://{addr}:{p}/")
+    return port_to_svc, url_by_fid
+
+
+def _host_app_page_for_flag(d: Draft) -> tuple:
+    for s in d.found.services.values():
+        info = d.info[s.fid]
+        if info.why == WHY_FRONT or s.kind == "database" or not s.running:
+            continue
+        if s.health_url:
+            try:
+                u = urlsplit(s.health_url)
+                if u.hostname and u.port:
+                    return s, f"http://{u.hostname}:{u.port}/"
+            except ValueError:
+                pass
+        for p in info.ports:
+            addr = info.addr.get(p)
+            if addr:
+                return s, f"http://{addr}:{p}/"
+    return None, None
+
+
+def check_front_door_flag(d: Draft, front_url: str, fetch: Callable, ask_front: Callable,
+                          page_ask: Optional[Callable], front: Optional[D.Front]) -> None:
+    app_svc, app_url = _host_app_page_for_flag(d)
+    d.found.front_check_note = D.check_front_door_same_app(
+        front_url, app_svc, app_url,
+        D.resolve_page_ask(fetch, page_ask, ask_front, for_flag=True), front)
+
+
+def probe_host_front_door(d: Draft, read_file: Callable, list_dir: Optional[Callable],
+                          page_ask: Optional[Callable], progress: Callable[[str], None]) -> None:
+    if page_ask is None:
+        return
+    port_to_svc, _ = _host_app_targets(d)
+    cands = find_front_candidates(port_to_svc, read_file, list_dir=list_dir, notes=d.found.notes)
+    if not cands:
+        return
+    app_cache: dict = {}
+    rejections: list = []
+    for cand_url, cfg_path, up_port in cands:
+        svc = port_to_svc[up_port]
+        addr = d.info[svc.fid].addr.get(up_port)
+        if not addr:
+            continue
+        app_url = f"http://{addr}:{up_port}/"
+        progress(f"checking front-door candidate {cand_url} from {cfg_path} ...")
+        cand_res = page_ask(cand_url, D.FRONT_TIMEOUT_S)
+        if app_url not in app_cache:
+            app_cache[app_url] = page_ask(app_url, D.FRONT_TIMEOUT_S)
+        app_res = app_cache[app_url]
+        ok, why = D.same_app_pages(cand_res, app_res, svc.fid, app_url)
+        if ok:
+            shown_cfg = cfg_path if not secret_rule(cfg_path) else "web-front config"
+            d.auto_front = D.Front(cand_url, True, cand_res.result)
+            d.found.front_note = (f"found {cand_url} in {shown_cfg}; it answered {cand_res.status} and shows the "
+                                  f"same app as {svc.fid}'s own page")
+            d.found.front_outcome = (f"Front door: {d.found.front_note}; written as the reading front_door "
+                                     "with an impact line.")
+            return
+        rejections.append((cand_url, why))
+    if rejections:
+        details = "; ".join(f"{u} ({why})" for u, why in rejections)
+        if len(rejections) == 1:
+            u, why = rejections[0]
+            d.found.front_note = f"Front door candidate {u}: not used ({why})."
+        else:
+            d.found.front_note = f"Front door candidates not used: {details}."
+        d.found.front_outcome = f"Front door: none written; tried {details}."
+
+
 def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Optional[list] = None,
                   clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None,
-                  euid="auto") -> Draft:
+                  euid="auto", list_dir: Optional[Callable] = None, page_ask: Optional[Callable] = None,
+                  disk_usage: Optional[Callable] = None, check_front: bool = True) -> Draft:
     """Read the host and build the draft. `units`: the names given with `--unit` (exactly those). Raises D.Refusal
     (exit 2) for a named unit that is refused, NoHostApp when a whole-host read finds nothing to write."""
     run, fetch = seams(run, fetch)
@@ -871,6 +1403,9 @@ def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Op
                                  f"service id) looks like a secret to the setup file ({why})")
             continue
         found.restartable.append(s)
+    D.measure_host_disks(found, disk_usage)
+    if check_front:
+        probe_host_front_door(d, read_file, list_dir, D.resolve_page_ask(fetch, page_ask), progress)
     return d
 
 
@@ -907,7 +1442,14 @@ def disk_extra(withhealth: list, front, logs: list, for_s: Optional[int] = None)
     return D.disk_extra(withhealth, front, logs, log_where, for_s=for_s)
 
 
+def extra_impact_lines(d: Draft, for_s: Optional[int] = None, has_impact: bool = False) -> list:
+    """Hook for detect-write to add extra lines to the `impact:` block (or `#impact:` when `has_impact` is False)."""
+    return []
+
+
 def render(d: Draft, front: Optional[D.Front] = None) -> str:
+    if front is None:
+        front = d.auto_front
     found = d.found
     L: list = []
     add = L.append
@@ -973,15 +1515,24 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
     logs = D.log_folders(found)
     services = list(found.services.values())
     for_s = D.front_for_s(services)
-    if withhealth or front is not None:                    # a real `impact:` list: the disk lines are commented inside it
+    has_impact = bool(withhealth) or front is not None
+    disk_on, disk_off = D.split_disk_lines(logs, log_where, "host", found.disk_ratios, has_impact=has_impact, for_s=for_s)
+    extra_imp = extra_impact_lines(d, for_s=for_s, has_impact=has_impact)
+    if has_impact:                    # a real `impact:` list: safe disk lines are ON, others commented inside it
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
         if front is not None:
             add("  - " + D.front_impact(for_s))
-        for line in D.disk_impact_lines(logs, log_where, for_s=for_s):
-            add(D.off(line + "; to watch its disk use, delete the first character of this line (the #)"))
-    for ln in D.front_readings(front, for_s, bool(withhealth), disk_extra(withhealth, front, logs, for_s=for_s)):
+        for line in disk_on:
+            add(line)
+        for line in disk_off:
+            add(D.off(line))
+        for line in extra_imp:
+            add(line)
+    for ln in D.front_readings(front, for_s, has_impact,
+                               D.disk_extra_lines(has_impact, disk_off, extra_imp),
+                               front_note=found.front_note):
         add(ln)
     if d.prom is not None:
         unit, addr, port = d.prom
@@ -1051,6 +1602,8 @@ def skipped_lines(d: Draft) -> list:
 
 
 def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional[D.Front] = None) -> list:
+    if front is None:
+        front = d.auto_front
     found = d.found
     kind = "the units you named" if d.named else "the running systemd units"
     L: list = [f"Read {kind}: {d.n_running} running, {len(found.services)} written to the draft."]
@@ -1084,7 +1637,8 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
         unit, addr, port = d.prom
         L.append(f"Prometheus: unit {unit}" + (f" at http://{addr}:{port}, written as the prometheus: block."
                                                 if port and addr else ", no address known, so no prometheus: block."))
-    L += D.front_summary(front)
+    L += D.front_summary_lines(found) if (found.front_outcome or found.front_check_note) else D.front_summary(front)
+    L += D.disk_summary_lines(found, "host")
     L.append("")
     L.append("You decide these (each is a commented line, or an empty value, in the file):")
     n = 1
@@ -1118,12 +1672,15 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
             L.append(f"     resolve_after_s is {secs}: {found.am_note}; {secs} = Alertmanager's own default of 4 h "
                      f"+ {D.RESOLVE_PAD_S} s, written out so it does not depend on the loader's default; raise it "
                      "if your repeat_interval is longer")
+    withhealth = [s for s in found.services.values() if s.health_url]
+    has_impact = bool(withhealth) or front is not None
     for path, fids, aid in D.log_folders(found):
         n += 1
-        L.append(f"  {n}. " + D.host_log_summary(path, f"unit {', '.join(fids)}"))
-    withhealth = [s for s in found.services.values() if s.health_url]
+        ratio = found.disk_ratios.get(path)
+        is_on = has_impact and ratio is not None and ratio < D.DISK_AUTO_ON_MAX_RATIO
+        L.append(f"  {n}. " + D.host_log_summary(path, f"unit {', '.join(fids)}", disk_on=is_on))
     n += 1
-    L.append(f"  {n}. " + D.front_decision(front, bool(withhealth)))
+    L.append(f"  {n}. " + D.front_decision(front, has_impact, auto_found=bool(found.front_note and front is not None)))
     n += 1
     L.append(f"  {n}. page: a file page is written ({HOST_PAGE_FILE}); to be paged on your phone or in Slack, delete that "
              "line, then the first character (the #) of one of the two page lines above it")

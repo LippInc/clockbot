@@ -33,7 +33,14 @@ taken as health (Clockbot reads it as down), and a redirect to another host is n
 each such path. A service whose Docker healthcheck has a `start_period` over 120 s gets a `start_s` of that period (rounded
 up to 10 s, 600 at most). `--front-door https://your.site/` asks your public address once, following its redirects, and writes
 the `front_door` reading and its impact line (the address is yours to give, with no user name or token in it; without the flag
-they are written commented out). Then:
+they are written commented out).
+
+Without `--front-door`, `init` still looks for a candidate front door on a published web-front container (or the service
+with a health URL) and tests that it answers 2xx, is not a default web-server page, and matches the app's own page; on a
+Docker install the candidate is always a loopback address that the ops API container cannot reach, so `init` leaves the block
+commented out with a note telling you to write the public URL there or pass `--front-door`.
+
+Then:
 
 ```bash
 python tools/setup.py check deploy/docker/clockbot.yaml     # loads it with the real loader, lists each action's mode

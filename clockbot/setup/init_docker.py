@@ -17,6 +17,7 @@ Three injectable seams keep it testable without Docker or a network:
 from __future__ import annotations
 
 import argparse
+import gzip
 import http.client
 import ipaddress
 import json
@@ -24,6 +25,7 @@ import math
 import os
 import posixpath
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -31,6 +33,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Optional
 from urllib.parse import urlsplit
@@ -86,6 +89,22 @@ TOOL_IMAGES = {
 }
 TOOL_DEFAULT_PORT = {"prometheus": 9090, "alertmanager": 9093, "grafana": 3000, "uptime_kuma": 3001}
 ALERTMANAGER_DEFAULT_CONFIG = "/etc/alertmanager/alertmanager.yml"
+WEB_FRONT_WORDS = frozenset({"nginx", "apache2", "httpd", "caddy", "haproxy", "traefik", "envoy", "varnish"})
+DEFAULT_PAGE_MARKERS = (
+    "Welcome to nginx",
+    "Apache2 Ubuntu Default Page",
+    "Apache2 Debian Default Page",
+    "It works!",
+    "Test Page for the Apache",
+    "Caddy works",
+    "Congratulations! Your new site is live",
+    "IIS Windows Server",
+)
+SAME_APP_JACCARD_MIN = 0.5
+PAGE_BODY_MAX_BYTES = 64 * 1024
+DEFAULT_PAGE_HEAD_BYTES = 4 * 1024
+MAX_FRONT_CANDIDATES = 3
+DISK_AUTO_ON_MAX_RATIO = 0.8
 
 Run = Callable[[list], tuple]
 Fetch = Callable[[str, float], Optional[tuple]]
@@ -199,6 +218,24 @@ def default_read_file(path: str) -> Optional[str]:
     return data.decode("utf-8", errors="replace")
 
 
+def default_list_dir(path: str) -> list:
+    try:
+        with os.scandir(path) as it:
+            return sorted(e.name for e in it if e.is_file())
+    except OSError:
+        return []
+
+
+def default_disk_usage(path: str):
+    """Read disk usage for an existing, readable directory; None when missing or unreadable by the setup user."""
+    try:
+        if not os.path.isdir(path) or not os.access(path, os.R_OK):
+            return None
+        return shutil.disk_usage(path)
+    except OSError:
+        return None
+
+
 # ---- what was found ----------------------------------------------------------------------------------
 @dataclass
 class Svc:
@@ -239,7 +276,11 @@ class Found:
     am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
-    front: Optional["Front"] = None                   # the owner's --front-door and what asking it gave
+    front: Optional["Front"] = None                   # the owner's --front-door (or host-verified front) and what asking it gave
+    front_note: str = ""                              # note written in the drafted file about the front-door check
+    front_outcome: str = ""                           # one-line front-door summary when auto-probed
+    front_check_note: str = ""                        # extra summary line when --front-door fails same-app check
+    disk_ratios: dict = field(default_factory=dict)     # path -> float | None (host installs only)
 
 
 def _is_id(v) -> bool:
@@ -889,6 +930,202 @@ def ask_front_door(url: str, timeout_s: float = FRONT_TIMEOUT_S) -> Front:
     return Front(url, ok, words if ok else f"did not answer: {words}; check the URL", "" if ok else words)
 
 
+@dataclass
+class PageResult:
+    """Result of asking a URL and reading up to PAGE_BODY_MAX_BYTES of its body (used for the same-app check)."""
+    ok: bool
+    status: Optional[int] = None
+    final_url: str = ""
+    title: str = ""
+    body: str = ""
+    result: str = ""
+    cause: str = ""
+
+
+class _TextExtractor(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self._in_title = False
+        self._got_title = False
+        self._skip_depth = 0
+        self.title_parts: list = []
+        self.text_parts: list = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "title" and not self._got_title:
+            self._in_title = True
+        elif t in ("script", "style", "noscript"):
+            self._skip_depth += 1
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "title" and self._in_title:
+            self._in_title = False
+            self._got_title = True
+        elif t in ("script", "style", "noscript") and self._skip_depth > 0:
+            self._skip_depth -= 1
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._skip_depth == 0:
+            self.text_parts.append(data)
+
+
+def extract_page_info(body: str) -> tuple:
+    """-> (normalized title, visible text). Tolerates truncated or malformed HTML."""
+    p = _TextExtractor()
+    try:
+        p.feed(body)
+        p.close()
+        title = " ".join("".join(p.title_parts).split())
+        visible = " ".join(" ".join(p.text_parts).split())
+        return title, visible
+    except Exception:
+        m = re.search(r"<title[^>]*>(.*?)</title>", body, re.I | re.S)
+        title = " ".join(m.group(1).split()) if m else ""
+        stripped = re.sub(r"<(script|style|noscript)[^>]*>.*?</\1>", " ", body, flags=re.I | re.S)
+        visible = " ".join(re.sub(r"<[^>]+>", " ", stripped).split())
+        return title, visible
+
+
+def visible_word_set(body: str) -> set:
+    _title, visible = extract_page_info(body[:PAGE_BODY_MAX_BYTES])
+    return set(re.findall(r"\w+", visible.lower()))
+
+
+def is_default_page(title: str, body: str) -> bool:
+    hay_title = title.lower()
+    hay_head = body[:DEFAULT_PAGE_HEAD_BYTES].lower()
+    for marker in DEFAULT_PAGE_MARKERS:
+        m = marker.lower()
+        if m in hay_title or m in hay_head:
+            return True
+    return False
+
+
+def same_app_pages(cand: PageResult, app: PageResult, service_name: str, app_url: str) -> tuple:
+    """-> (ok, reason_if_not). Both pages must be 2xx, candidate must not be a web server default page,
+    and they must share a non-empty <title> or have visible-word Jaccard >= SAME_APP_JACCARD_MIN."""
+    if not cand.ok:
+        return False, f"no 2xx: {cand.cause}"
+    if is_default_page(cand.title, cand.body):
+        return False, "default web-server page"
+    if not app.ok:
+        return False, f"{service_name}'s own page ({app_url}) returned no 2xx: {app.cause}"
+    ct = " ".join(cand.title.split())
+    at = " ".join(app.title.split())
+    if ct and at and ct == at:
+        return True, ""
+    cw = visible_word_set(cand.body)
+    aw = visible_word_set(app.body)
+    if cw and aw:
+        jaccard = len(cw & aw) / len(cw | aw)
+        if jaccard >= SAME_APP_JACCARD_MIN:
+            return True, ""
+    return False, "different app"
+
+
+def _ask_front_page(url: str, deadline: float) -> PageResult:
+    """Follow up to FRONT_MAX_REDIRECTS same-host redirects under one deadline and read up to PAGE_BODY_MAX_BYTES."""
+    hops: list = []
+    current = url
+
+    def said(tail: str) -> str:
+        return " then ".join(hops + [tail])
+
+    for n in range(FRONT_MAX_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return PageResult(False, final_url=current, cause=said("timeout"))
+        u = urlsplit(current)
+        conn = (http.client.HTTPSConnection(u.hostname, u.port, timeout=remaining, context=ssl.create_default_context())
+                if u.scheme.lower() == "https" else http.client.HTTPConnection(u.hostname, u.port, timeout=remaining))
+        try:
+            conn.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""),
+                         headers={"User-Agent": "clockbot-init", "Connection": "close",
+                                  "Accept-Encoding": "identity"})
+            resp = conn.getresponse()
+            status, location = resp.status, resp.getheader("Location")
+            raw = b""
+            enc = (resp.getheader("Content-Encoding") or "").lower()
+            charset = resp.headers.get_content_charset() or "utf-8"
+            if 200 <= status < 300:
+                rem2 = deadline - time.monotonic()
+                if rem2 <= 0:
+                    return PageResult(False, status=status, final_url=current, cause=said("timeout"))
+                if conn.sock is not None:
+                    conn.sock.settimeout(max(rem2, 0.001))
+                raw = resp.read(PAGE_BODY_MAX_BYTES)
+        except (OSError, http.client.HTTPException) as exc:
+            return PageResult(False, final_url=current, cause=said(_front_failure(exc)))
+        finally:
+            conn.close()
+        if 200 <= status < 300:
+            if enc == "gzip" and raw:
+                try:
+                    raw = gzip.decompress(raw)[:PAGE_BODY_MAX_BYTES]
+                except (OSError, EOFError):
+                    pass
+            try:
+                body = raw.decode(charset, errors="replace")
+            except LookupError:
+                body = raw.decode("utf-8", errors="replace")
+            title, _ = extract_page_info(body)
+            words = f"answered {status}" + (f" after {n} redirect{'s' if n != 1 else ''}" if n else "")
+            return PageResult(True, status=status, final_url=current, title=title, body=body, result=words)
+        if status in (301, 302, 303, 307, 308):
+            if n == FRONT_MAX_REDIRECTS:
+                return PageResult(False, status=status, final_url=current,
+                                  cause=said(f"{status}: more than {FRONT_MAX_REDIRECTS} redirects are not followed"))
+            target, why = front_next_hop(current, location)
+            if target is None:
+                return PageResult(False, status=status, final_url=current, cause=said(f"{status} with {why}"))
+            tu = urlsplit(target)
+            hops.append(f"{status} to " + _front_shown(f"{tu.scheme}://{tu.netloc}{tu.path or '/'}"))
+            current = target
+            continue
+        if 300 <= status < 400:
+            return PageResult(False, status=status, final_url=current, cause=said(f"ended on {status}"))
+        return PageResult(False, status=status, final_url=current, cause=said(f"http {status}"))
+    return PageResult(False, final_url=current, cause=said("too many redirects"))
+
+
+def ask_page(url: str, timeout_s: float = FRONT_TIMEOUT_S) -> PageResult:
+    """Ask a URL once with redirect following and body read under one deadline. Never raises."""
+    box: list = []
+
+    def work():
+        try:
+            box.append(_ask_front_page(url, time.monotonic() + timeout_s))
+        except Exception as exc:
+            box.append(PageResult(False, final_url=url, cause=type(exc).__name__))
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout_s + 0.25)
+    return box[0] if box else PageResult(False, final_url=url, cause="timeout")
+
+
+def is_web_front_image(raw: str) -> bool:
+    if not raw:
+        return False
+    words = set(_repo_words(raw))
+    return "exporter" not in words and bool(words & WEB_FRONT_WORDS)
+
+
+def is_local_or_private_url(url: str) -> bool:
+    host = (urlsplit(url).hostname or "").lower()
+    if host in ("localhost", "::1"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_loopback or ip.is_private
+    except ValueError:
+        return False
+
+
 FRONT_IMPACT = '{reading: front_door, op: "==", value: 1}'          # contract z33, word for word
 
 
@@ -952,9 +1189,9 @@ def page_options() -> list:
 
 
 def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_listed: bool = True,
-                   disk_lines: tuple = ()) -> list:
-    """The `readings:` block of the front door: written when the owner gave a URL, else the same block commented out
-    with the note that only the services' own health URLs are watched.
+                   disk_lines: tuple = (), front_note: str = "") -> list:
+    """The `readings:` block of the front door: written when the owner gave a URL (or host auto-verified it),
+    else the same block commented out with the note that only the services' own health URLs are watched.
 
     The commented block is made to be switched on by hand. The note's last line names how many lines come directly
     below it; each of them is YAML with one `#` in front (no space after it) and is at the indent the file needs, so
@@ -962,11 +1199,15 @@ def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_l
     `impact:` list (the impact line then goes under it); when it has none, `impact_example` comes first: it is the one
     commented `impact:` line, and the note says to switch it on too."""
     if front is not None:
+        note_line = (f"  # {front_note}" if front_note else
+                     f"  # the front door, from --front-door. init asked it once from this machine: {front.result}")
         return ["readings:",
-                f"  # the front door, from --front-door. init asked it once from this machine: {front.result}",
+                note_line,
                 "  " + front_probe_line(front.url)]
     block = front_block(for_s)
+    extra_note = [f"# {front_note}"] if front_note else []
     return [*([] if impact_listed else impact_example(disk_lines)),
+            *extra_note,
             "# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
             "# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.",
             "# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it",
@@ -987,7 +1228,12 @@ def host_log_where(path: str, source: str) -> str:
     return f"log folder {path} ({source}); reading disk use on the host needs nothing"
 
 
-def host_log_summary(path: str, who: str) -> str:
+def host_log_summary(path: str, who: str, disk_on: bool = False) -> str:
+    if disk_on:
+        return (f"log folder {path} ({who}): disk use is written ON under impact:; to trim its rotated logs, "
+                "first let the ops API write there: run `sudo systemctl edit clockbot-opsapi`, add `[Service]` and "
+                f"`ReadWritePaths={path}`, then `sudo systemctl restart clockbot-opsapi` (see deploy/host/README.md). "
+                "Then delete the first character (the #) of its compress_logs line under actions:")
     return (f"log folder {path} ({who}): reading disk use on the host needs nothing; to trim its rotated logs, "
             "first let the ops API write there: run `sudo systemctl edit clockbot-opsapi`, add `[Service]` and "
             f"`ReadWritePaths={path}`, then `sudo systemctl restart clockbot-opsapi` (see deploy/host/README.md). "
@@ -1022,6 +1268,66 @@ def disk_extra(withhealth: list, front: Optional[Front], logs: list, where: Call
     """The disk lines that go right after the commented `impact:` line: only when the file has no `impact:` list at all
     (no health URL, no --front-door), so there is one `#impact:` header and not one per writer."""
     return tuple(disk_impact_lines(logs, where, True, for_s=for_s)) if not withhealth and front is None else ()
+
+
+def disk_used_ratio(path: str, disk_usage: Optional[Callable] = None) -> Optional[float]:
+    """`1 - free/total` (matching `clockbot/readings/host.py`), or None when missing or unreadable."""
+    fn = default_disk_usage if disk_usage is None else disk_usage
+    try:
+        usage = fn(path)
+    except OSError:
+        return None
+    if usage is None:
+        return None
+    total = getattr(usage, "total", None)
+    free = getattr(usage, "free", None)
+    if total is None or free is None:
+        total, _used, free = usage[0], usage[1], usage[2]
+    if not total or total <= 0:
+        return None
+    return 1.0 - (free / total)
+
+
+def measure_host_disks(found: Found, disk_usage: Optional[Callable] = None) -> None:
+    for path, _fids, _aid in log_folders(found):
+        found.disk_ratios[path] = disk_used_ratio(path, disk_usage)
+
+
+def split_disk_lines(logs: list, where: Callable[[str, list], str], install: str, disk_ratios: dict,
+                     has_impact: bool, for_s: Optional[int] = None) -> tuple:
+    """-> (on_lines, off_lines). On a host install with an existing real `impact:` list (H1), a readable log folder
+    below DISK_AUTO_ON_MAX_RATIO is written ON; everything else stays commented (with the measured ratio if >= 0.8)."""
+    on_lines: list = []
+    off_lines: list = []
+    for path, fids, aid in logs:
+        base = disk_impact_lines([(path, fids, aid)], where, not has_impact, for_s=for_s)[0]
+        ratio = disk_ratios.get(path) if install == "host" else None
+        if install == "host" and has_impact and ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO:
+            on_lines.append(f"{base}; {ratio:.2f} used at setup")
+        elif install == "host" and ratio is not None and ratio >= DISK_AUTO_ON_MAX_RATIO:
+            note = f"already {ratio:.2f} used at setup: switch it on once there is room"
+            if has_impact:
+                off_lines.append(f"{base}; {note}; to watch its disk use, delete the first character of this line (the #)")
+            else:
+                off_lines.append(base.replace("; to watch its disk use", f"; {note}; to watch its disk use", 1))
+        else:
+            if has_impact:
+                off_lines.append(base + "; to watch its disk use, delete the first character of this line (the #)")
+            else:
+                off_lines.append(base)
+    return on_lines, off_lines
+
+
+def extra_impact_lines(found: Found, install: str = "docker", for_s: Optional[int] = None,
+                       has_impact: bool = False) -> list:
+    """Hook for detect-write to add extra lines to the `impact:` block (or `#impact:` when `has_impact` is False)."""
+    return []
+
+
+def disk_extra_lines(has_impact: bool, disk_off: list, extra_imp: list) -> tuple:
+    if has_impact:
+        return ()
+    return tuple(disk_off) + tuple(extra_imp)
 
 
 def actions_off_header(n: int, mount: str = "") -> str:
@@ -1413,16 +1719,24 @@ def render(found: Found, install: str = "docker") -> str:
     where = log_where(install)
     mount = MOUNT_FIRST if install == "docker" else HOST_WRITE_FIRST
     for_s = front_for_s(list(found.services.values()))
-    if withhealth or found.front is not None:
+    has_impact = bool(withhealth) or found.front is not None
+    disk_on, disk_off = split_disk_lines(logs, where, install, found.disk_ratios, has_impact=has_impact, for_s=for_s)
+    extra_imp = extra_impact_lines(found, install=install, for_s=for_s, has_impact=has_impact)
+    if has_impact:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
         if found.front is not None:
             add("  - " + front_impact(for_s))
-        for line in disk_impact_lines(logs, where, for_s=for_s):
-            add(off(line + "; to watch its disk use, delete the first character of this line (the #)"))
-    for ln in front_readings(found.front, for_s, bool(withhealth),
-                             disk_extra(withhealth, found.front, logs, where, for_s=for_s)):
+        for line in disk_on:
+            add(line)
+        for line in disk_off:
+            add(off(line))
+        for line in extra_imp:
+            add(line)
+    for ln in front_readings(found.front, for_s, has_impact,
+                             disk_extra_lines(has_impact, disk_off, extra_imp),
+                             front_note=found.front_note):
         add(ln)
     if found.prometheus is not None:
         p = found.prometheus
@@ -1560,7 +1874,8 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
     if found.skipped:
         L.append("Skipped:")
         L += [f"  {x}" for x in found.skipped]
-    L += front_summary(found.front)
+    L += front_summary_lines(found)
+    L += disk_summary_lines(found, install)
     L.append("")
     L.append("You decide these (each is a commented line, or an empty value, in the file):")
     n = 1
@@ -1603,7 +1918,10 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         n += 1
         names = ", ".join(fids)
         if install == "host":
-            L.append(f"  {n}. " + host_log_summary(path, f"service {names}"))
+            ratio = found.disk_ratios.get(path)
+            has_impact = any(s.health_url for s in found.services.values()) or found.front is not None
+            is_on = has_impact and ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO
+            L.append(f"  {n}. " + host_log_summary(path, f"service {names}", disk_on=is_on))
         else:
             line = f"- {{type: bind, source: {path}, target: {path}, read_only: true, bind: {{create_host_path: false}}}}"
             L.append(f"  {n}. log folder {path} (service {names}): to read its disk use or trim its rotated logs, first "
@@ -1613,7 +1931,8 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
                      "under impact: and under actions:); until then the ops API "
                      "refuses to start on a disk it cannot see. See deploy/docker/README.md, \"Disks and log folders\"")
     n += 1
-    L.append(f"  {n}. " + front_decision(found.front, any(s.health_url for s in found.services.values())))
+    L.append(f"  {n}. " + front_decision(found.front, any(s.health_url for s in found.services.values()) or found.front is not None,
+                                          auto_found=bool(found.front_note and found.front is not None)))
     n += 1
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, delete that line, then the "
              "first character (the #) of one of the two page lines above it")
@@ -1635,14 +1954,37 @@ def front_summary(front: Optional[Front]) -> list:
             "with an impact line."]
 
 
-def front_decision(front: Optional[Front], impact_listed: bool = True) -> str:
+def front_summary_lines(found: Found) -> list:
+    out = [found.front_outcome] if found.front_outcome else front_summary(found.front)
+    if found.front_check_note:
+        out.append(found.front_check_note)
+    return out
+
+
+def disk_summary_lines(found: Found, install: str) -> list:
+    if install != "host":
+        return []
+    has_impact = any(s.health_url for s in found.services.values()) or found.front is not None
+    if not has_impact:
+        return []
+    out: list = []
+    for path, _fids, _aid in log_folders(found):
+        ratio = found.disk_ratios.get(path)
+        if ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO:
+            out.append(f"Disk {path}: {ratio:.2f} used at setup (below {DISK_AUTO_ON_MAX_RATIO}); written under "
+                       f"impact: as disk.{path}.used_ratio < 0.9.")
+    return out
+
+
+def front_decision(front: Optional[Front], impact_listed: bool = True, auto_found: bool = False) -> str:
     if front is None:
         return (f"readings.front_door: a commented block of {len(front_block(None))} lines; write your site's "
                 "public URL in it and delete the first character (the #) of each of those lines"
                 + ("" if impact_listed else " and of the `impact:` line above them")
                 + " (or run init again with --front-door <url>) to watch the address customers use")
     if front.ok:
-        return "readings.front_door: written from your --front-door; nothing to decide unless the URL is not the public one"
+        src = "from the web-front config" if auto_found else "from your --front-door"
+        return f"readings.front_door: written {src}; nothing to decide unless the URL is not the public one"
     return (f"readings.front_door.probe: init got no 2xx from {front.url} ({front.cause}); check the URL is the public "
             "one before you rely on it")
 
@@ -1776,6 +2118,147 @@ def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "", fro
 
 
 # ---- the command -------------------------------------------------------------------------------------
+def resolve_page_ask(fetch, page_ask: Optional[Callable], ask_front: Optional[Callable] = None,
+                     for_flag: bool = False) -> Optional[Callable]:
+    """Use injected `page_ask` when given; use real `ask_page` only when `fetch` (and `ask_front` for --front-door)
+    are the real network seams so offline unit tests never hit the network."""
+    if page_ask is not None:
+        return page_ask
+    fname = getattr(fetch, "__name__", "")
+    fmod = getattr(fetch, "__module__", "")
+    is_real_fetch = (fname == "default_fetch" and fmod.endswith("init_docker")) or (
+        fname == "host_fetch" and fmod.endswith("init_host"))
+    if not is_real_fetch:
+        return None
+    if for_flag and ask_front is not None and ask_front is not ask_front_door:
+        return None
+    return ask_page
+
+
+def _svc_root_url(s: Svc) -> Optional[str]:
+    if not s.running or not s.published:
+        return None
+    target_cp = None
+    if s.health_url:
+        try:
+            target_cp = urlsplit(s.health_url).port
+        except ValueError:
+            target_cp = None
+    for ip, hp, cp in s.published:
+        if target_cp is None or cp == target_cp:
+            return f"http://{ip}:{hp}/"
+    ip, hp, _cp = s.published[0]
+    return f"http://{ip}:{hp}/"
+
+
+def docker_app_target(found: Found) -> tuple:
+    """-> (service, root_url) for the service's own page on Docker, or (None, None)."""
+    svcs = [s for s in found.services.values() if s.running and s.kind != "database" and not is_web_front_image(s.image_raw)]
+    for s in [x for x in svcs if x.health_url] + [x for x in svcs if not x.health_url]:
+        u = _svc_root_url(s)
+        if u is not None:
+            return s, u
+    return None, None
+
+
+def docker_front_candidates(found: Found) -> list:
+    """-> [(cand_url, cand_svc)] capped at MAX_FRONT_CANDIDATES."""
+    out: list = []
+    seen: set = set()
+    fronts = [s for s in found.services.values() if s.running and is_web_front_image(s.image_raw) and s.published]
+    if fronts:
+        for s in fronts:
+            for _ip, hp, _cp in s.published:
+                u = f"http://127.0.0.1:{hp}/"
+                if u not in seen:
+                    seen.add(u)
+                    out.append((u, s))
+                if len(out) >= MAX_FRONT_CANDIDATES:
+                    return out
+        return out
+    for s in found.services.values():
+        if s.running and s.health_url and s.published:
+            u = _svc_root_url(s)
+            if u is not None:
+                hp = urlsplit(u).port
+                cand = f"http://127.0.0.1:{hp}/"
+                if cand not in seen:
+                    seen.add(cand)
+                    out.append((cand, s))
+                if len(out) >= MAX_FRONT_CANDIDATES:
+                    return out
+    return out
+
+
+def check_front_door_same_app(url: str, app_svc, app_url: Optional[str], page_ask: Optional[Callable],
+                              front: Optional[Front]) -> str:
+    """Run the same-app test for an explicit --front-door URL; returns one summary note on failure, else ''."""
+    if page_ask is None or app_svc is None or app_url is None:
+        return ""
+    if front is not None and not front.ok:
+        return ""
+    cand_res = page_ask(url, FRONT_TIMEOUT_S)
+    app_res = page_ask(app_url, FRONT_TIMEOUT_S)
+    ok, why = same_app_pages(cand_res, app_res, app_svc.fid, app_url)
+    if ok:
+        return ""
+    return f"Front door check: {url} failed the same-app test ({why}); kept because --front-door was given."
+
+
+def probe_docker_front_door(found: Found, install: str, page_ask: Optional[Callable],
+                            say: Callable[[str], None]) -> None:
+    if page_ask is None:
+        return
+    cands = docker_front_candidates(found)
+    if not cands:
+        return
+    app_svc, app_url = docker_app_target(found)
+    app_res = None
+    rejections: list = []
+    for cand_url, cand_svc in cands:
+        say(f"checking front-door candidate {cand_url} ...")
+        cand_res = page_ask(cand_url, FRONT_TIMEOUT_S)
+        if not cand_res.ok:
+            rejections.append((cand_url, f"no 2xx: {cand_res.cause}"))
+            continue
+        if is_default_page(cand_res.title, cand_res.body):
+            rejections.append((cand_url, "default web-server page"))
+            continue
+        if app_svc is None or app_url is None:
+            rejections.append((cand_url, "no service page reachable from this host to compare against"))
+            continue
+        if app_res is None:
+            app_res = page_ask(app_url, FRONT_TIMEOUT_S)
+        ok, why = same_app_pages(cand_res, app_res, app_svc.fid, app_url)
+        if not ok:
+            rejections.append((cand_url, why))
+            continue
+        if install == "docker" or is_local_or_private_url(cand_url):
+            found.front_note = (
+                f"Front door candidate {cand_url} answered {cand_res.status} and shows the same app as "
+                f"{app_svc.fid}'s own page, but Clockbot runs in its own container and cannot reach that address; "
+                "write the public URL there (or run init again with --front-door <public url>)."
+            )
+            found.front_outcome = (
+                f"Front door: found {cand_url} (answered {cand_res.status}, matches {app_svc.fid}), kept commented "
+                "because Clockbot runs in its own container and cannot reach that address."
+            )
+            return
+        found.front = Front(cand_url, True, cand_res.result)
+        found.front_note = (f"found {cand_url} on service {cand_svc.fid}; it answered {cand_res.status} and shows the "
+                            f"same app as {app_svc.fid}'s own page")
+        found.front_outcome = (f"Front door: {found.front_note}; written as the reading front_door with an impact line.")
+        return
+    if rejections:
+        details = "; ".join(f"{u} ({why})" for u, why in rejections)
+        if len(rejections) == 1:
+            u, why = rejections[0]
+            found.front_note = f"Front door candidate {u}: not used ({why})."
+        else:
+            found.front_note = f"Front door candidates not used: {details}."
+        found.front_outcome = f"Front door: none written; tried {details}."
+
+
 def asked(url: Optional[str], ask_front: Callable[[str], Front], say: Callable[[str], None]) -> Optional[Front]:
     """Ask the owner's front door once; a failure is a note in the file and the summary, never a stop."""
     if url is None:
@@ -1789,7 +2272,8 @@ def asked(url: Optional[str], ask_front: Callable[[str], Front], say: Callable[[
 
 def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_file: ReadFile = default_read_file,
          say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic,
-         ask_front: Callable[[str], Front] = ask_front_door) -> int:
+         ask_front: Callable[[str], Front] = ask_front_door, page_ask: Optional[Callable] = None,
+         list_dir: Optional[Callable] = None, disk_usage: Optional[Callable] = None) -> int:
     ap = argparse.ArgumentParser(prog="setup.py init", description="Draft clockbot.yaml from a running Docker "
                                  "Compose app. Reads only; changes nothing.")
     ap.add_argument("--app", help="the Compose project name (needed when several are running)")
@@ -1820,22 +2304,39 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         try:
             if args.unit:
                 from clockbot.setup import init_host     # the systemd read (kept out of the Docker path's imports)
-                draft = init_host.discover_host(run, fetch, read_file, args.unit, clock=clock, progress=say)
+                draft = init_host.discover_host(run, fetch, read_file, args.unit, clock=clock, progress=say,
+                                                list_dir=list_dir, page_ask=page_ask, disk_usage=disk_usage,
+                                                check_front=(front_url is None))
                 front = asked(front_url, ask_front, say)
+                if front_url is not None:
+                    init_host.check_front_door_flag(draft, front_url, fetch, ask_front, page_ask, front)
                 text = init_host.render(draft, front)
             else:
                 found = discover(run, fetch, read_file, args.app, clock=clock, progress=say,
                                  units_hint=args.install == "host")
-                front = asked(front_url, ask_front, say)
-                found.front = front
+                if args.install == "host":
+                    measure_host_disks(found, disk_usage)
+                if front_url is not None:
+                    front = asked(front_url, ask_front, say)
+                    found.front = front
+                    app_svc, app_url = docker_app_target(found)
+                    found.front_check_note = check_front_door_same_app(
+                        front_url, app_svc, app_url,
+                        resolve_page_ask(fetch, page_ask, ask_front, for_flag=True), front)
+                else:
+                    probe_docker_front_door(found, args.install, resolve_page_ask(fetch, page_ask), say)
                 text = render(found, args.install)
         except NoApp as e:
             if args.install != "host":
                 raise
             from clockbot.setup import init_host
             try:                                 # no Compose app: a host install reads the systemd host instead
-                draft = init_host.discover_host(run, fetch, read_file, None, clock=clock, progress=say)
+                draft = init_host.discover_host(run, fetch, read_file, None, clock=clock, progress=say,
+                                                list_dir=list_dir, page_ask=page_ask, disk_usage=disk_usage,
+                                                check_front=(front_url is None))
                 front = asked(front_url, ask_front, say)
+                if front_url is not None:
+                    init_host.check_front_door_flag(draft, front_url, fetch, ask_front, page_ask, front)
                 text = init_host.render(draft, front)
             except init_host.NoHostApp as n:
                 skeleton_reason = f"{e.short}; {n.short}"      # nothing to read there either: the skeleton, and why
