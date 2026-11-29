@@ -15,7 +15,7 @@ python tools/setup.py init --app myapp     # --app: the Compose project name; wr
 label, then `docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
-pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
+pick a `page:` target (see [Pages](#pages) below). Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
 
 ```bash
 python tools/setup.py check deploy/docker/clockbot.yaml     # loads it with the real loader, lists each action's mode
@@ -58,7 +58,7 @@ receive alerts at `http://opsapi:7000/v1/alerts/in/<source id>`); the agent neve
 
 ```bash
 docker compose -f deploy/docker/compose.yml up -d --build
-docker compose -f deploy/docker/compose.yml ps     # opsapi, agent, dashboard healthy; proxyconf exited 0 (it renders the proxy rule)
+docker compose -f deploy/docker/compose.yml ps     # opsapi, agent, dashboard healthy; proxyconf and opsegressconf exited 0
 ```
 
 The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes the port; it never binds beyond
@@ -66,7 +66,9 @@ localhost). `docker compose -f deploy/docker/compose.yml run --rm oncall --help`
 land in `deploy/docker/runs`.
 
 If `proxyconf` fails, the file did not render a proxy rule and nothing else starts:
-`docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
+`docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons. If `opsegressconf` fails, the ops
+API's egress list did not render (most often: the page's env var is not in `ops.env`) and the ops API does not start:
+`docker compose -f deploy/docker/compose.yml logs opsegressconf` names the setting.
 
 ## 5. After you change the file
 
@@ -86,12 +88,49 @@ python tools/setup.py check deploy/docker/clockbot.yaml
 docker compose -f deploy/docker/compose.yml up -d --force-recreate proxyconf sockproxy opsapi   # re-renders the rule, reloads the file
 ```
 
+After a change to the `page:` line or to its URL in `ops.env`, recreate the ops egress proxy too (its allow list is
+rendered at start): `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsegressconf opsegress opsapi`.
+
 ## 6. Stop
 
 ```bash
 docker compose -f deploy/docker/compose.yml down        # keeps the audit log (volume opsdata)
 docker compose -f deploy/docker/compose.yml down -v     # removes it too
 ```
+
+## Pages
+
+Every page is in the dashboard and in the ops API's job log. The `page:` line of the setup file says where a copy goes
+too; `init` writes a file page and, above it, the lines below. Values go in `deploy/docker/ops.env`, one `NAME=value`
+per line (they reach the ops API only).
+
+| Sink | `page:` line | In `ops.env` |
+|---|---|---|
+| file | `{kind: file, path: /data/pages-sent.jsonl}` | nothing: one JSON line per page in the ops API's data volume (`opsdata`) |
+| ntfy | `{kind: ntfy, url_env: NTFY_URL}` | `NTFY_URL=https://ntfy.sh/<topic>`: the topic URL (on the public server the topic name is the secret, so make it long and random; a token as `?auth=<token>` rides along) |
+| Slack | `{kind: slack, url_env: SLACK_WEBHOOK_URL}` | `SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...`: a Slack incoming webhook (the URL is the secret) |
+| webhook | `{kind: webhook, url_env: PAGE_WEBHOOK_URL, secret_env: PAGE_WEBHOOK_SECRET}` | `PAGE_WEBHOOK_URL=https://...` and `PAGE_WEBHOOK_SECRET=<32 or more random characters>`; without `secret_env` the page is sent unsigned |
+
+The webhook body is JSON: `version`, `incident_id`, `kind` (`fyi`, `decision` or `your_turn`), `title`, `lines`, `key`,
+`source`, `at`. It is signed the way Clockbot's own `generic` alert source checks a sender: `X-Clockbot-Timestamp: <unix
+seconds>` and `X-Clockbot-Signature: sha256=<hex HMAC-SHA256 of "<timestamp>.<raw body>">`. A URL may be `https`
+anywhere; plain `http` only to a private address or name (loopback, 10/8, 172.16/12, 192.168/16, 100.64/10, a one-word
+container name, or a name under `.internal`, `.home.arpa` or `.local`).
+
+Apply, then send one test page through the running ops API (the real path: the budget, the dashboard, the sink, the
+egress proxy); it prints `sent: ...`, `local only: ...` or `failed: <reason>`:
+
+```bash
+docker compose -f deploy/docker/compose.yml up -d --force-recreate opsegressconf opsegress opsapi
+docker compose -f deploy/docker/compose.yml exec opsapi python -m clockbot.pages.testpage
+```
+
+A page goes out through the ops egress proxy (`opsegress`, below). A send takes at most 25 seconds: 10 per try, and one
+second try only after a 429, a 5xx, a connection error or a timeout. A host the proxy does not list is refused and not
+tried again. When the sink does not take a page, the page stays in the dashboard with the reason, the job log's
+`job_finished` line says `failed`, and the ops API answers `send_failed`: the agent then does not count that page as
+one a person has seen, so the next hand-over for the same fault is paged again (each page counts against the hourly
+page budget, sent or not).
 
 ## What is isolated
 
@@ -114,7 +153,13 @@ capability and no privilege gain. `sockproxy` and `opsapi` share one internal ne
   gives names, images, command lines, labels, mounts and networks; not their environment).
 
 The agent is on an internal network with the ops API and reaches the internet only through `egress`
-(`api.anthropic.com:443`). The host holds no address on Clockbot's internal networks (`inhibit_ipv4`), so the agent
+(`api.anthropic.com:443`). The ops API has its own egress proxy, `opsegress`, on a network only the two of them join
+(`opsout`): its allow list is rendered from your file at each start by `opsegressconf` (a one-shot with no network that
+reads the file and `ops.env`): the page sink's host and port, and `api.vercel.com:443` or `api.render.com:443` when a
+service runs there. The agent is not on that network and its own proxy never reads that list, so a page host or a
+platform's API is never a way out for the agent. A page uses that proxy and nothing else; the ops API's probes of your
+health URLs and its calls to the agent never go through it. The managed platforms' drivers do not use it yet: today
+they call their API over the ops API's other networks. The host holds no address on Clockbot's internal networks (`inhibit_ipv4`), so the agent
 cannot reach a process on the host either. The image holds Clockbot alone (the Dockerfile's `product` target: no
 sandbox, no grader).
 
