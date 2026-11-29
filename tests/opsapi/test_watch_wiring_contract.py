@@ -16,7 +16,8 @@ Known-bads covered (each a test that goes red when the wiring is wrong):
   M3  a restart with a firing builtin line: no forward at start, one forward at the first fresh MET.
   M4  a reload with the rule off withdraws the alert at once: the gate reads NOT_MET, no resolve.
   M5  a second free service in one workspace is not probed without `free_hours: accept`.
-  Also: a harness reset clears the watch state; legacy mode never expires an alert (z16).
+  Also: a harness reset clears the watch state. (Legacy mode, whose alerts never expired (z16), is gone with
+  part 2's legacy lane: an unset CLOCKBOT_PROFILE is refused, tests/opsapi/test_p2_legacy_gone.py.)
 
 The profile-mode start of `create_app` is built by part 2; until it merges these tests fail at
 `make_app` with a plain message naming the missing `drivers`/`readings` parameters.
@@ -506,7 +507,7 @@ async def test_free_hours_accept_probes_every_service(tmp_path, monkeypatch):
 
 
 # =============================================================================================
-# harness reset and legacy
+# harness reset
 # =============================================================================================
 
 async def test_a_harness_reset_clears_the_watch_state(tmp_path, monkeypatch):
@@ -524,24 +525,3 @@ async def test_a_harness_reset_clears_the_watch_state(tmp_path, monkeypatch):
         assert again[0]["id"] != old["id"], "the tracker kept its state across a harness reset"   # known-bad
     finally:
         await e.close()
-
-
-async def test_legacy_mode_never_expires_an_alert(tmp_path, monkeypatch):
-    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    clock = FakeClock()
-    s = config.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", platform_key="pk",
-                        project="clockbot", agent_key="agent-test-key", approval_token="approve-test-token",
-                        harness_key="harness-test-key", webhook_token="hook-test-token")
-    (tmp_path / "logs").mkdir()
-    outside = Outside()
-    app = opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(outside)), clock=clock)
-    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://opsapi")
-    payload = {"alerts": [{"status": "firing", "fingerprint": "fp-legacy",
-                           "labels": {"alertname": "HighErrorRate", "service": "shop", "severity": "page"},
-                           "annotations": {"summary": "x"}, "startsAt": "2027-01-15T08:00:00Z"}]}
-    r = await client.post("/v1/alerts/webhook", json=payload, headers={"Authorization": "Bearer hook-test-token"})
-    assert r.status_code == 200
-    clock.now += 20 * 3600.0                         # twenty hours, far past any resolve_after
-    body = (await client.get("/v1/alerts", headers=AGENT)).json()
-    assert [a["alertname"] for a in body["firing"]] == ["HighErrorRate"], body
-    await client.aclose()
