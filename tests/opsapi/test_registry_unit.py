@@ -253,7 +253,8 @@ async def test_held_needs_samples_that_cover_the_whole_span():
 async def test_restart_reads_met_when_one_trigger_fails_and_nothing_blocks(tmp_path):
     w = world(tmp_path)
     healthy(w)
-    for trigger in ({"api__up": 0}, {"api__memory_ratio": config.MEMORY_HIGH_RATIO}, {"api__oom": 1}):
+    w.set(api__latency_s=0.1)  # z20: the trigger reads latency too; this world never set it
+    for trigger in ({"api__up": 0}, {"api__memory_ratio": 0.97}, {"api__oom": 1}):  # z20: memory alone triggers at the 0.97 ceiling
         w.set(**trigger)
         checks, _ = await w.prepare("restart_api")
         assert set(states(checks).values()) == {MET}, trigger
@@ -262,9 +263,10 @@ async def test_restart_reads_met_when_one_trigger_fails_and_nothing_blocks(tmp_p
 
 async def test_restart_known_bad_each_block_alone_reads_not_met(tmp_path):
     w = world(tmp_path)
+    w.set(api__latency_s=0.1)  # z20: the trigger reads latency too; this world never set it
     cases = {
         "no trigger": ({}, "trigger"),
-        "memory just under": ({"api__up": 1, "api__memory_ratio": 0.7999}, "trigger"),
+        "memory just under": ({"api__up": 1, "api__memory_ratio": 0.8999}, "trigger"),  # z20: just under MemoryHigh above 0.90
         "crash loop": ({"api__up": 0, "api__starts_10m": 3}, "not_crash_looping"),
         "dependency down": ({"api__up": 0, "db__up": 0}, "dependencies_healthy"),
     }
@@ -289,14 +291,14 @@ async def test_restart_with_a_dead_reading_says_not_checked_and_never_met(tmp_pa
         w.readings.dead.add(name.replace("__", "."))
         checks, _ = await w.prepare("restart_api")
         blocked = "not_crash_looping" if name.startswith("api") else "dependencies_healthy"
-        assert checks[blocked].state == NOT_MET and "not checked" in checks[blocked].detail, name
+        assert checks[blocked].state == NOT_CHECKED and "not checked" in checks[blocked].detail, name  # N2: dead reads not_checked
         w.readings.dead.clear()
     # a dead trigger source alone is also not met, and says so
     healthy(w)
     for n in ("api.up", "api.memory_ratio", "api.oom"):
         w.readings.dead.add(n)
     checks, _ = await w.prepare("restart_api")
-    assert checks["trigger"].state == NOT_MET and "not checked" in checks["trigger"].detail
+    assert checks["trigger"].state == NOT_CHECKED and "not checked" in checks["trigger"].detail  # N2: not_checked, still blocks
 
 
 async def test_restart_trusts_only_trusted_readings(tmp_path):
@@ -305,7 +307,7 @@ async def test_restart_trusts_only_trusted_readings(tmp_path):
     w.set(api__up=0)
     w.readings.untrusted.add("api.up")
     checks, _ = await w.prepare("restart_api")
-    assert checks["trigger"].state == NOT_MET, "an untrusted 'down' reading is not a trigger"
+    assert checks["trigger"].state == NOT_CHECKED, "an untrusted 'down' reading is not a trigger"  # N2: not_checked, still blocks
 
 
 async def test_a_driver_that_cannot_report_its_state_or_resolve_blocks_the_run(tmp_path):
@@ -314,7 +316,7 @@ async def test_a_driver_that_cannot_report_its_state_or_resolve_blocks_the_run(t
     w.set(api__up=0)
     w.k8s.state_raises = True
     checks, _ = await w.prepare("restart_api")
-    assert checks["platform_idle"].state == NOT_MET and "not checked" in checks["platform_idle"].detail
+    assert checks["platform_idle"].state == NOT_CHECKED and "not checked" in checks["platform_idle"].detail  # N2: not_checked, still blocks
     w.k8s.state_raises = False
     w.k8s.fail_resolve = True
     checks, _ = await w.prepare("restart_api")
@@ -376,11 +378,11 @@ async def test_rollback_a_key_the_driver_left_out_reads_not_checked_never_met(tm
     del w.k8s.state_map["api"][key]
     checks, _ = await w.prepare("rollback_api")
     assert [n for n, c in checks.items() if c.state != MET] == [blocked]
-    assert checks[blocked].state == NOT_MET and "not checked" in checks[blocked].detail
+    assert checks[blocked].state == NOT_CHECKED and "not checked" in checks[blocked].detail  # N2: not_checked, still blocks
     w.k8s.state_raises = True  # no state at all
     checks, _ = await w.prepare("rollback_api")
-    assert all(checks[n].state == NOT_MET for n in ("deploy_in_window", "previous_live_long_enough",
-                                                      "previous_release_pinned", "previous_release_available"))
+    assert all(checks[n].state == NOT_CHECKED for n in ("deploy_in_window", "previous_live_long_enough",
+                                                      "previous_release_pinned", "previous_release_available"))  # N2: no state reads not_checked
 
 
 async def test_rollback_wants_the_service_healthy_before_the_release_where_samples_reach_back(tmp_path):
@@ -390,7 +392,7 @@ async def test_rollback_wants_the_service_healthy_before_the_release_where_sampl
     await w.prepare("rollback_api")  # first sample (down) at NOW: before the release
     w.clock.t += 20
     checks, _ = await w.prepare("rollback_api")
-    assert checks["healthy_before"].state == NOT_MET
+    assert "healthy_before" not in checks  # D4: the reads this process took are not tick samples; a source with no count gives no check
     w2 = world(tmp_path / "b")
     rollback_world(w2, release_at=NOW + 10)
     w2.set(api__up=1)
@@ -398,7 +400,7 @@ async def test_rollback_wants_the_service_healthy_before_the_release_where_sampl
     w2.set(api__up=0)
     w2.clock.t += 20
     checks, _ = await w2.prepare("rollback_api")
-    assert checks["healthy_before"].state == MET
+    assert "healthy_before" not in checks  # D4: same, the healthy-then-down world too (the span tests are in test_p2_templates)
     w3 = world(tmp_path / "c")
     rollback_world(w3)
     checks, _ = await w3.prepare("rollback_api")
@@ -420,7 +422,7 @@ async def test_scale_needs_saturation_and_room_and_asks_the_driver_for_the_reque
     assert checks["room_to_scale"].state == NOT_MET, "the target is the count it already has"
     w.k8s.state_map["api"] = {}
     checks, _ = await w.prepare_raw("scale_api", {"replicas": "3"})
-    assert checks["room_to_scale"].state == NOT_MET and "not checked" in checks["room_to_scale"].detail
+    assert checks["room_to_scale"].state == NOT_CHECKED and "not checked" in checks["room_to_scale"].detail  # N2: not_checked, still blocks
     w.k8s.state_map["api"] = {"replicas": 2}
     w.set(api__memory_ratio=0.5)
     checks, _ = await w.prepare_raw("scale_api", {"replicas": "3"})
@@ -456,14 +458,14 @@ async def test_a_when_line_on_an_untrusted_or_dead_reading_is_not_met(tmp_path):
     w.set(db__up=1)
     w.readings.untrusted.add("db.up")
     checks, _ = await w.prepare("flip_back")
-    assert [c for n, c in checks.items() if n.startswith("when")][0].state == NOT_MET
+    assert [c for n, c in checks.items() if n.startswith("when")][0].state == NOT_CHECKED  # N2: an untrusted reading reads not_checked
     w.readings.untrusted.clear()
     checks, _ = await w.prepare("flip_back")
     assert [c for n, c in checks.items() if n.startswith("when")][0].state == MET
     w.readings.dead.add("db.up")
     checks, _ = await w.prepare("flip_back")
     when = [c for n, c in checks.items() if n.startswith("when")][0]
-    assert when.state == NOT_MET and "not checked" in when.detail
+    assert when.state == NOT_CHECKED and "not checked" in when.detail  # N2: not_checked, still blocks
 
 
 async def test_params_fill_only_a_whole_token_and_only_from_the_checked_value(tmp_path):
@@ -483,8 +485,10 @@ async def test_params_fill_only_a_whole_token_and_only_from_the_checked_value(tm
 
 # ---- compress_logs ------------------------------------------------------------------------------------------
 
-async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path):
+async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path, monkeypatch):  # z11: monkeypatch
     w = world(tmp_path)
+    from clockbot.drivers import hostfiles  # z11: rotated_files_present reads the host folder
+    monkeypatch.setattr(hostfiles, "rotated_files", lambda folder: ["notes.log.1"])  # z11: one rotated file there
     w.set(**{"disk./var/log/notes.used_ratio": 0.9})
     checks, p = await w.prepare("squeeze")
     assert set(states(checks).values()) == {MET}
@@ -495,7 +499,7 @@ async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path):
     w.set(**{"disk./var/log/notes.used_ratio": 0.95})
     w.readings.dead.add("disk./var/log/notes.used_ratio")
     checks, _ = await w.prepare("squeeze")
-    assert checks["folder_disk_over_ratio"].state == NOT_MET and "not checked" in checks["folder_disk_over_ratio"].detail
+    assert checks["folder_disk_over_ratio"].state == NOT_CHECKED and "not checked" in checks["folder_disk_over_ratio"].detail  # N2: not_checked, still blocks
 
 
 # ---- the registry and the gate ------------------------------------------------------------------------------
@@ -557,7 +561,7 @@ async def test_the_gate_needs_an_alert_on_the_service_whose_runbook_lists_the_ac
     book2 = AlertBook(w.clock)  # the same alert, naming db: its runbook lists restart_api, but not for db
     book2.ingest({"alerts": [{"status": "firing", "fingerprint": "f2", "labels": {"alertname": "Slow",
                                                                                    "app_part": "db"}}]})
-    assert gate(book2).state == NOT_MET
+    assert gate(book2).state == MET  # G1: an alert's own runbook covers its dependants, and api depends on db
     book3 = AlertBook(w.clock)  # a different alert on api: no runbook of its own, so the service's actions
     book3.ingest({"alerts": [{"status": "firing", "fingerprint": "f3", "labels": {"alertname": "Other",
                                                                                    "app_part": "api"}}]})
@@ -632,7 +636,8 @@ async def test_rollback_runs_in_auto_on_the_driver_of_its_target_and_logs_its_ve
     await fire(r)
     resp = await op(r, "rollback_api")
     assert resp.status_code == 200 and resp.json()["status"] == "done", resp.text
-    assert r.w.k8s.steps_calls == [("rollback", "k8s:api", {"previous_release_id": "rel-41"})]
+    assert r.w.k8s.steps_calls == [("rollback", "k8s:api", {"previous_release_id": "rel-41",
+                                                                "idempotency_key": "idem-key-0001"})]  # S1: the checked key reaches the steps
     start = [e for e in (await r.client.get("/v1/oplog")).json()["entries"] if e["kind"] == "job_started"][0]
     assert start["op"] == "rollback_api" and start["verb"] == "rollback" and start["mode"] == "auto"
     again = await op(r, "rollback_api", key="idem-key-0002")  # the budget is 1/h
@@ -655,11 +660,21 @@ async def test_scale_in_ask_runs_only_with_an_approval_and_the_driver_gets_the_r
     await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
     resp = await op(r, "scale_api", want, key="idem-key-0002", approval_id=aid)
     assert resp.status_code == 200, resp.text
-    assert r.w.k8s.steps_calls == [("scale", "k8s:api", {"replicas": 3, "min_replicas": 1, "max_replicas": 4})]
+    assert r.w.k8s.steps_calls == [("scale", "k8s:api", {"replicas": 3, "min_replicas": 1, "max_replicas": 4,
+                                                             "idempotency_key": "idem-key-0002"})]  # S1: the checked key reaches the steps
 
 
 async def test_a_switch_gets_its_filled_in_command_and_a_page_action_never_runs(tmp_path, monkeypatch):
     r = app_rig(tmp_path, monkeypatch)
+    from clockbot.actions.run import ActionRunner  # W2: a declared action runs on the action runner
+    sent = []  # W2
+
+    def answer(req):  # W2
+        sent.append(req)
+        return httpx.Response(200, json={})
+    monkeypatch.setenv("FLIP_URL", "http://api:8000/flip")  # W2: this world never set the action's URL variable
+    monkeypatch.setattr(ActionRunner, "default_client",  # W2: its calls go to this fake
+                        staticmethod(lambda: httpx.AsyncClient(transport=httpx.MockTransport(answer))))
     r.w.set(db__up=0)
     await fire(r)
     r.w.clock.t += 31
@@ -669,15 +684,16 @@ async def test_a_switch_gets_its_filled_in_command_and_a_page_action_never_runs(
         "incident_id": "inc-t-1", "op": "flip", "params": {"mode": "read_only"}, "question": "q", "pick": "p"})
     aid = ask.json()["id"]
     await r.client.post(f"/v1/approvals/{aid}/decide", headers=TOKEN, json={"decision": "approve"})
-    blocked = await op(r, "flip", {"mode": "read_only"}, approval_id=aid)
+    blocked = await op(r, "flip", {"mode": "read_only"}, approval_id=aid, wait_s=2)  # W2: wait for the call
     assert blocked.status_code == 200, blocked.text
-    verb, target, params = r.w.k8s.steps_calls[0]
-    assert verb == "set_switch" and params["_action"]["http"]["body"] == {"mode": "read_only", "fixed": "x"}
+    assert r.w.k8s.steps_calls == [] and len(sent) == 1, blocked.text  # W2: the action runner sent it, no driver
+    assert sent[0].method == "POST" and str(sent[0].url) == "http://api:8000/flip"  # W2
+    assert json.loads(sent[0].content) == {"mode": "read_only", "fixed": "x"}  # W2: the filled-in command
     page = await op(r, "announce", key="idem-key-0003")
     assert page.status_code == 409 and page.json()["reason"] == "precondition_not_met"
     assert [c["name"] for c in page.json()["checks"] if c["state"] != "met"] == ["runbook_allows", "page_action"] or \
         "page_action" in [c["name"] for c in page.json()["checks"]]
-    assert len(r.w.k8s.steps_calls) == 1
+    assert r.w.k8s.steps_calls == [] and len(sent) == 1  # W2: the page action sent nothing either
 
 
 async def test_a_driver_that_cannot_build_steps_is_a_loud_refusal_and_no_job_starts(tmp_path, monkeypatch):
