@@ -544,10 +544,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         svc = services.get(svc_id)
         if svc is None or name in readings or tail not in SERVICE_READINGS:
             return []
-        if svc.platform.kind == "external" and tail not in ("up", "latency_s"):
+        if svc.platform.kind == "external" and tail not in ("up", "latency_s", "tls_days"):
             return [f"{svc_id} is an external service, so {name} (a runtime reading) is not available; "
-                    "use up, latency_s (from its health URL) or a declared reading"]
-        if tail in ("up", "latency_s") and svc.health is None:
+                    "use up, latency_s, tls_days (from its health URL) or a declared reading"]
+        if tail in ("up", "latency_s", "tls_days") and svc.health is None:
             return [f"{svc_id} has no health, so {name} can never be checked (give the service a `health` URL)"]
         return []
 

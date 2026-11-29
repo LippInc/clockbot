@@ -56,7 +56,7 @@ SERIES_MIN_S, SERIES_MAX_S = 60, 900
 TEXT_CHARS = 2000
 STATE_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 LOG_KINDS = ("docker", "systemd")
-HEALTH_READINGS = ("up", "latency_s")      # the built-ins a health URL gives; the rest of SERVICE_READINGS are runtime
+HEALTH_READINGS = ("up", "latency_s", "tls_days")  # the built-ins a health URL gives; the rest of SERVICE_READINGS are runtime
 
 _clock: Callable[[], float] = time.time   # tests replace it
 

@@ -64,7 +64,7 @@ WINDOW_S = {"h": 3600, "day": 86400}
 # A release id as a driver reports it: a revision, a version, a commit or a digest (`sha256:...`). No space, no
 # control character, at most 253 characters (a Kubernetes name).
 RELEASE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:@/+=-]{0,252}")
-PROBE_BUILTINS = ("up", "latency_s")
+PROBE_BUILTINS = ("up", "latency_s", "tls_days")
 OWN_BUILTINS = ("clockbot_restarts_1h",)  # the ops API's own record (L1)
 
 OPS = {"==": operator.eq, "!=": operator.ne, "<": operator.lt, "<=": operator.le, ">": operator.gt,

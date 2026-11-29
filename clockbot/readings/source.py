@@ -334,7 +334,7 @@ class ReadingsSource:
         built = self._builtin_service(name)
         if built is not None:
             sid, builtin = built
-            return ("probe", sid) if builtin in ("up", "latency_s") else ("state", sid)
+            return ("probe", sid) if builtin in ("up", "latency_s", "tls_days") else ("state", sid)
         if name in self.profile.readings:
             return ("reading", name)
         m = DISK_READING_RE.fullmatch(name)
@@ -350,7 +350,8 @@ class ReadingsSource:
             sid = key[1]
             svc = self.profile.services[sid]
             up_name, latency_name = f"{sid}.up", f"{sid}.latency_s"
-            names = [up_name, latency_name]
+            tls_name = f"{sid}.tls_days"
+            names = [up_name, latency_name, tls_name]
             why = self._probe_skip.get(sid)
             if why is not None:
                 return _Unit(names, "probe", static=[not_checked(n, "probe", why, now) for n in names])
@@ -360,7 +361,8 @@ class ReadingsSource:
 
             async def probe() -> list[Value]:
                 try:
-                    return list(await probe_health(svc.health, self.http, now, up_name, latency_name))
+                    return list(await probe_health(svc.health, self.http, now, up_name,
+                                                   latency_name, tls_name=tls_name))
                 except Exception as exc:
                     return [not_checked(n, "probe", type(exc).__name__, now) for n in names]
             return _Unit(names, "probe", run=probe)
