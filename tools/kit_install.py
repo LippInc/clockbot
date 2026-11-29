@@ -52,6 +52,7 @@ MAX_SUMS_BYTES = 1024 * 1024
 ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 OBI_MIN_KERNEL = (5, 8)
 BTF_FILE = "/sys/kernel/btf/vmlinux"
+CGROUP2_FILE = "/sys/fs/cgroup/cgroup.controllers"
 
 USAGE = """usage: python tools/kit_install.py [--ebpf --ports 80,443] [--systemd-collector] [--obi-as-root]
                                    [--arch amd64|arm64] [--root DIR] [--force] [--write]
@@ -85,6 +86,7 @@ class Env:
     kernel_release: str
     btf_present: bool
     read_version: Callable[[str], str | None]
+    cgroup2: bool = True
 
 
 def _fetch(url: str, max_bytes: int) -> bytes:
@@ -112,10 +114,12 @@ def _read_version(binary: str) -> str | None:
     return found.group(1) if found else (text.splitlines()[0] if text else "")
 
 
-def default_env() -> Env:
+def default_env(sys_root: Path = Path("/")) -> Env:
+    """The real machine. `sys_root` is where /sys is looked for (a test passes a folder of its own)."""
     return Env(
         fetch=_fetch, pins=units.PINS, machine=platform.machine(), system=platform.system(),
-        kernel_release=platform.release(), btf_present=Path(BTF_FILE).exists(), read_version=_read_version,
+        kernel_release=platform.release(), btf_present=_target(sys_root, BTF_FILE).exists(), read_version=_read_version,
+        cgroup2=_target(sys_root, CGROUP2_FILE).exists(),
     )
 
 
@@ -195,6 +199,10 @@ def _kernel_check(env: Env) -> None:
                       "so the eBPF tier is not offered on them")
     if not env.btf_present:
         raise Refused(f"OBI needs kernel BTF, and {BTF_FILE} is missing on this machine, so the eBPF tier is not offered")
+    if not env.cgroup2:
+        raise Refused(f"OBI's metrics port can only be fenced to loopback on a cgroup v2 host, and {CGROUP2_FILE} is missing "
+                      "here: systemd's IPAddressDeny/IPAddressAllow then have no effect and OBI would listen unfenced, "
+                      "so the eBPF tier is not offered")
 
 
 def _min_text(component: str) -> str:
