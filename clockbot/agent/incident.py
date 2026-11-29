@@ -322,6 +322,9 @@ class Manager:
         self._killing: set[str] = set()
         self._reopen_tasks: set[asyncio.Task] = set()
         self._reopening: dict[str, asyncio.Task] = {}  # held incident id -> its running reopen task (one at a time)
+        # Held records a restart rebuilt while its startup read of /v1/alerts fails: not registered until that read
+        # answers, but a resolve sent meanwhile still marks their alert resolved, so a re-fire never pages twice.
+        self._pending_held: list[Incident] = []
         self.listeners: list[Callable[[str, dict], None]] = []
         self._subs: set[Subscriber] = set()
         self.listeners.append(self._dispatch)  # the live stream (dashboard); never blocks an incident
@@ -379,6 +382,10 @@ class Manager:
                                 resolved_incs.add(inc.id)
                         inc.audit.append("resolved_alert", alertname=a["alertname"], fingerprint=a["fingerprint"])
                         touched.append(inc.id)
+                for inc in self._pending_held:
+                    for mine in inc.alerts:
+                        if mine.get("fingerprint") == a["fingerprint"]:
+                            mine["status"] = "resolved"
                 self._resolve_stored(str(a["fingerprint"]))
                 continue
             known = next((i for i in self.incidents.values()
@@ -1683,6 +1690,7 @@ class Manager:
             if not t.done():
                 t.cancel()
         self._reopen_tasks.clear()
+        self._pending_held = []
         n = 0
         for inc in list(self.incidents.values()):
             if inc.task and not inc.task.done():
@@ -1796,8 +1804,9 @@ class Manager:
                 # held ones; a task keeps reading until the ops API answers, then settles them on what it reads.
                 if held_recs:
                     wanted = {oid for w in held_recs for oid in w.held_behind}
-                    self._spawn_reopen("recover", self._settle_held_when_alerts_read(
-                        [*upstreams.values(), *(k for k in kept if k.id in wanted)], held_recs, self.generation))
+                    ups = [*upstreams.values(), *(k for k in kept if k.id in wanted)]
+                    self._pending_held = [*ups, *held_recs]
+                    self._spawn_reopen("recover", self._settle_held_when_alerts_read(ups, held_recs, self.generation))
             else:
                 self._settle_recovered(kept, list(upstreams.values()), held_recs, live)
         return out
@@ -1838,6 +1847,7 @@ class Manager:
         """The startup read of /v1/alerts failed: keep reading until it answers, then settle the held records on that
         read, never on the statuses they had before the restart."""
         live = await self._read_alerts_until_it_answers(held_recs, gen, lambda: True)
+        self._pending_held = []  # no await from here to the registration below
         if live is None or self.generation != gen:
             return
         self._settle_recovered([], upstreams, held_recs, live)

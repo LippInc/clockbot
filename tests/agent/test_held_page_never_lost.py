@@ -425,3 +425,66 @@ async def test_while_the_startup_read_still_fails_a_new_dependent_fault_pages_an
     state["down"] = False  # the ops API is back: the held web alert (db resolved while down) pages too
     await finish(m2)
     assert len(ops.pages) == 3 and "web" in ops.pages[2]["title"], [p["title"] for p in ops.pages]
+
+
+# ---- cascade fix 2 re-review HIGH1: a resolve while the startup read fails must reach the rebuilt held records ----
+async def _spin(cond, n=200000):
+    for _ in range(n):
+        if cond():
+            return True
+        await asyncio.sleep(0)
+    return cond()
+
+
+def _alerts_down_while(ops, ik, resend):
+    """The alerts read is down while st["down"]; Alertmanager keeps resending `resend` meanwhile."""
+    real = ops.alerts
+    st = {"down": True, "calls": 0}
+
+    async def alerts():
+        st["calls"] += 1
+        if resend:
+            ik.accept(list(resend), ops.clock())
+        if st["down"]:
+            raise SourceDown("alerts", "alerts read down")
+        return await real()
+    ops.alerts = alerts
+    return st
+
+
+async def _refire_during_startup_outage(tmp_path, wait_after_page_s):
+    clock, ops, m, ik, t0, db, web, db_inc, held = await _held(tmp_path)
+    ik.forward = lambda views: None
+    clock.t += 70
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), web], clock.t)  # db back while down
+    firing = [web]
+    st = _alerts_down_while(ops, ik, firing)
+    m2 = _restart(ops, clock, tmp_path, m, ik)
+    await m2.recover()
+    assert await _spin(lambda: st["calls"] >= 3)
+    firing.clear()
+    clock.t += 30
+    ik.accept([_am_alert("ServiceDown", "fp-web", "web", web.starts_at, status="resolved")], clock.t)
+    clock.t += 30
+    web2 = _am_alert("ServiceDown", "fp-web", "web", clock.t)  # web fires again: a real new fault
+    ik.accept([web2], clock.t)
+    firing.append(web2)
+    new = list(m2.incidents)
+    assert len(new) == 1, new
+    await asyncio.wait_for(m2.incidents[new[0]].task, 10)
+    paged_at = clock.t
+    assert [p["title"] for p in ops.pages] == ["ServiceDown on db", "ServiceDown on web"]
+    assert await _spin(lambda: clock.t >= paged_at + wait_after_page_s)
+    st["down"] = False
+    await finish(m2)
+    return [p["title"] for p in ops.pages]
+
+
+async def test_web_resolves_and_fires_again_during_a_short_startup_outage_pages_web_once(tmp_path):
+    assert await _refire_during_startup_outage(tmp_path, 120) == ["ServiceDown on db", "ServiceDown on web"]
+
+
+async def test_web_resolves_and_fires_again_during_a_startup_outage_past_the_repeat_window_pages_web_once(tmp_path):
+    # past Limits.repeat_page_s (10 min) the repeat-page backstop no longer hides a second page: only the resolve
+    # reaching the rebuilt held record does
+    assert await _refire_during_startup_outage(tmp_path, 700) == ["ServiceDown on db", "ServiceDown on web"]
