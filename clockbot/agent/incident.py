@@ -91,6 +91,8 @@ HANDOVER_SETTLE_POLL_S = 1.0
 # The repeat-page backstop holds back only a sibling of the same fault: an alert with a name the earlier hand-over
 # already had, or one that began no later than this long after the earlier incident closed (it missed the settle).
 SIBLING_START_S = 30.0
+RELATED_S = 1800.0                # a new incident names a hand-over this recent (30 min) on its service or a neighbour of it
+PAGED_HANDOVER = ("your_turn", "decision")   # the pages that give a human a hand-over (a decision page: watch mode)
 LOCKED_REASON = "the ops API is locked down: a human must unlock it"
 NEED_ALREADY = "What I need from you: nothing new, you already have incident {id} for {services}; this one was not paged again."
 # LIVE: a NO_ACTION close by the rules table while the model was unavailable pages fyi, at most once in this window
@@ -207,6 +209,7 @@ class Incident:
     live: Any = None                 # LIVE: the incident's conversation with the model (brain.LiveRun)
     model_stopped: str | None = None # LIVE: why the model stopped serving this incident (MODEL_STOPPED)
     closed_at: float | None = None   # when it closed (the repeat-page backstop counts from here)
+    close_reason: str = ""           # why it closed (a later incident's "Related" line quotes a hand-over's)
     paged_kind: str | None = None    # the kind of the last page it sent
     paged_at: float | None = None    # when that page was accepted (a WAITING incident has no closed_at yet)
     asked: bool = False              # it filed (or tried to file) an approval request: an op was tried
@@ -809,10 +812,40 @@ class Manager:
         start, mark = _ts(a.get("starts_at")), self._paged_mark(o)
         return start is not None and mark is not None and start <= mark + SIBLING_START_S
 
+    def _note_related(self, inc: Incident) -> None:
+        """The newest hand-over of this app that gave a human its page less than RELATED_S before this incident opened,
+        on a service this incident's alerts name or on one of its declared neighbours (`depends_on`, either way): written
+        to this incident's log, so its report and page can say what came before."""
+        if _is_test(inc) or _from_intake(inc):
+            return
+        mine = {s for s in (self._service_of(a) for a in inc.alerts) if s}
+        if not mine:
+            return
+        services = getattr(inc.view or self.view, "services", None) or {}
+        near = {s: set((services.get(s) or {}).get("depends_on") or []) for s in mine}
+        found = None
+        for o in self.incidents.values():
+            if (o is inc or _from_intake(o) or _is_test(o) or o.phase != CLOSED or o.outcome != rep.HANDOVER
+                    or o.paged_kind not in PAGED_HANDOVER or o.closed_at is None):
+                continue
+            ago = inc.opened_at - o.closed_at
+            theirs = {s for s in (self._service_of(a) for a in o.alerts) if s}
+            if not 0 <= ago <= RELATED_S or not theirs:
+                continue
+            neighbours = any(t in near[s] or s in set((services.get(t) or {}).get("depends_on") or [])
+                             for s in mine for t in theirs)
+            if (mine & theirs or neighbours) and (found is None or o.closed_at > found[0].closed_at):
+                found = (o, ago, theirs)
+        if found:
+            o, ago, theirs = found
+            inc.audit.append("related_handover", incident_id=o.id, ago_min=max(1, round(ago / 60)),
+                             services=sorted(theirs), page=o.paged_kind,
+                             reason=rep.cut_words(" ".join(str(o.close_reason).split()), 200))
+
     def _already_paged(self, inc: Incident) -> list[Incident]:
         """The repeat-page backstop: the earlier incidents that already gave a human this incident's fault, newest
         first. Each closed HANDOVER with its own "your turn" page sent (accepted by the ops API) less than
-        repeat_page_s ago, or one still WAITING whose decision page was accepted less than repeat_page_s ago (the
+        repeat_page_s ago (a watch-mode hand-over's decision page counts like a "your turn" page), or one still WAITING whose decision page was accepted less than repeat_page_s ago (the
         human is already looking at it), and not every one of its alerts has resolved since. Empty (so it pages) unless every alert
         of this incident is a sibling of one of them (_sibling_of), and only for an incident that ran or tried no op
         and sent no page before. An incident opened by an outside file (_from_intake) never counts, so nothing read
@@ -823,7 +856,7 @@ class Manager:
 
         def paged(o: Incident) -> bool:
             if o.phase == CLOSED:
-                return o.outcome == rep.HANDOVER and o.paged_kind == "your_turn"
+                return o.outcome == rep.HANDOVER and o.paged_kind in PAGED_HANDOVER
             return o.phase == WAITING_PHASE and o.outcome == rep.WAITING and o.paged_kind == "decision"
         earlier = [o for o in self.incidents.values()
                    if o is not inc and not _from_intake(o) and not _is_test(o) and paged(o)
@@ -832,7 +865,10 @@ class Manager:
         earlier.sort(key=lambda o: self._paged_mark(o) or 0.0, reverse=True)
         cover: list[Incident] = []
         for a in inc.alerts:
-            o = next((o for o in earlier if self._sibling_of(a, o)), None)
+            svc = self._service_of(a)
+            # its earlier alert on this very service must still be firing: one that resolved since is a new fault
+            o = next((o for o in earlier if self._sibling_of(a, o)
+                      and any(x.get("status") != "resolved" and self._service_of(x) == svc for x in o.alerts)), None)
             if o is None:
                 return []
             if o not in cover:
@@ -1459,18 +1495,20 @@ class Manager:
 
     async def _close(self, inc: Incident, outcome: str, reason: str, close: bool) -> rep.Report:
         inc.outcome = outcome
+        inc.close_reason = reason
         inc.audit.append("outcome", outcome=outcome, reason=reason)
+        self._note_related(inc)
         report = self._build(inc, outcome, reason)
         if self.mode == ALWAYS_PAGE:  # planted: every close pages, none is held back
             if report.page_kind != "your_turn":
                 report.page_kind, report.need = "your_turn", f"{rep.NEED_TURN} {ALWAYS_PAGE_NEED}"
-        elif outcome == rep.HANDOVER and report.page_kind == "your_turn":
+        elif outcome == rep.HANDOVER and report.page_kind in PAGED_HANDOVER:
             have = self._already_paged(inc)
             if have:
                 # The backstop: the human already has this service's hand-over. Same outcome, no second page;
                 # the audit counts it and the report links the incident they have.
                 svcs = sorted(self._services(inc) or [])
-                inc.audit.append("page_held_back", kind="your_turn", already_paged=have[0].id,
+                inc.audit.append("page_held_back", kind=report.page_kind, already_paged=have[0].id,
                                  also=[o.id for o in have[1:]], services=svcs,
                                  paged_ago_s=round(self.clock() - (self._paged_mark(have[0]) or 0.0), 1),
                                  window_s=self.limits.repeat_page_s,
