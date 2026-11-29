@@ -495,3 +495,14 @@ async def test_known_bad_a_usable_reload_and_no_reload_page_nobody_about_the_fil
     _reloaded(ops, payments=["card vault"])
     await drop(s, "b.txt", b"The shop is down right now. (b)")
     assert [p for p in ops.pages if p["kind"] == "fyi"] == []
+
+
+async def test_the_same_unusable_sha_is_not_paged_again_after_the_window(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    bad = _reloaded(ops)
+    bad["actions"]["restart_ghost"] = {**next(iter(bad["actions"].values())), "targets": ["ghost"]}
+    ops.reload(bad)
+    await drop(s, "e0.txt", b"The shop is down right now. (e0)")
+    clock.t += 601
+    await drop(s, "e1.txt", b"The shop is down right now. (e1)")
+    assert [p["kind"] for p in ops.pages] == ["fyi"]
