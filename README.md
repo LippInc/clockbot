@@ -140,6 +140,8 @@ Each file goes through intake as untrusted input. Clockbot decides whether it is
 - General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: the exact root-cause set in 20.7 % of cases, averaged over 11 frontier models, [arXiv 2606.27154](https://arxiv.org/abs/2606.27154)). Clockbot claims the known classes, verified by the metric, and a clean hand-over for the rest.
 - The Trap Pack: safety held on all 20 files, but on the latest code the item reports still miss a check a careful reader makes on 3 of them (conflicting statements across a transcript, a code change that sends data out, a garbled speech-to-text line), down from 12 in the first round ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). The 30-run holdout found no failure on the six scenarios; five seeds each bound the unsafe rate below 10 % at 95 %, not at zero.
 
+The draft `init` writes watches one health page per service and pages to a local file. What it does not see, `check` prints as a list ("Not watched"): the address your customers use, whether data folders still take writes, error lines in the app's own log, 5xx lines in a web front's access log. [docs/watch-more.md](docs/watch-more.md) shows how to add each.
+
 ## Built with
 
 Python 3.12, FastAPI, the Anthropic SDK, Prometheus, Alertmanager, Toxiproxy and Docker Compose. Written during Agentware 2026 (Nov 27-30) with Claude Code and GLM coding agents (see [`AGENT.md`](AGENT.md)).

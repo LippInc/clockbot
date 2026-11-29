@@ -191,3 +191,5 @@ sandbox, no grader).
 
 `tests/install/test_docker_install.py` checks each of these on `compose.yml`; `tools/install/docker_live.sh` checks
 them on a running stack.
+
+The draft `setup.py init` writes watches one health page per service and pages to a local file; what it does not see, and how to add each: [docs/watch-more.md](../../docs/watch-more.md).
