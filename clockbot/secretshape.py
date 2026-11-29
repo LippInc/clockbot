@@ -12,7 +12,12 @@ _SECRET_VALUES = [
     (re.compile(r"(?<![A-Za-z0-9_.-])sk-[A-Za-z0-9_-]{4,}"), "sk-"),
     (re.compile(r"(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{4,}"), "ghp_"),
     (re.compile(r"(?<![A-Za-z0-9])gho_[A-Za-z0-9]{4,}"), "gho_"),
-    (re.compile(r"(?<![A-Za-z0-9])xox[bap]-[A-Za-z0-9-]{4,}"), "xox"),
+    (re.compile(r"(?<![A-Za-z0-9])gh[usr]_[A-Za-z0-9]{4,}"), "ghs_"),
+    (re.compile(r"(?<![A-Za-z0-9])github_pat_[A-Za-z0-9_]{4,}"), "github_pat_"),
+    (re.compile(r"(?<![A-Za-z0-9_.-])glpat-[A-Za-z0-9_-]{4,}"), "glpat-"),
+    (re.compile(r"(?<![A-Za-z0-9])[sr]k_(?:live|test)_[A-Za-z0-9]{4,}"), "sk_live_"),
+    (re.compile(r"(?<![A-Za-z0-9])xox[bapsr]-[A-Za-z0-9-]{4,}"), "xox"),
+    (re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_-]{35}"), "AIza"),
     (re.compile(r"(?<![A-Z0-9])AKIA[0-9A-Z]{16}"), "AKIA"),
     (re.compile(r"-----BEGIN"), "-----BEGIN"),
 ]
@@ -125,9 +130,92 @@ MASK = "[secret masked]"
 _WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
 
 
+# ---- secrets that a log line shows by context: the key, the header or the URL says what the value is ---------------------
+# These are rules of the MASK path only. `secret_rule` is what the loader uses to refuse an owner's text and names, and
+# `password=hunter2` is an ordinary string there; in a log line the value after `password=` is a secret whatever it looks like.
+_HEADER = re.compile(r"""\b(?P<name>proxy-authorization|authorization|set-cookie|cookie|x-api-key|x-auth-token|private-token)"""
+                     r"""(?P<mid>\\?["']?\s*:\s*\\?["']?)""", re.I)
+_AUTH_VALUE = re.compile(r"""(?:(?:bearer|basic|digest|negotiate|ntlm|token)\s+)?[^\s"',;\\]+""", re.I)
+_COOKIE_VALUE = re.compile(r"""[^"'\\\r\n]+""")
+_HEADER_VALUE = re.compile(r"""[^\s"',;\\]+""")
+_USERINFO = re.compile(r"""(?P<pre>\b[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"'<>]*:)(?P<pw>[^\s/"'<>]+)(?=@)""")
+_KEY_SEP = re.compile(r"""(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z][A-Za-z0-9_.-]*)\\?["']?(?:\s*=|\s*:\s*)""")
+_KEY_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
+_BARE_VALUE = re.compile(r"""[^\s"',;&}\])]+""")          # after `=`: `&` ends it, as in a query string
+_BARE_COLON_VALUE = re.compile(r"""[^\s"',;}\])]+""")      # after `:`: no query string, so `&` may be part of the value
+# a key is secret-looking when its LAST word is one of these, or its last two words are one of the pairs: `password_reset_count`
+# and `max_tokens` keep their values, `db_password`, `apiKey` and `X-Auth-Token` do not
+_LAST_WORDS = frozenset({"password", "passwd", "pwd", "secret", "token", "apikey", "auth", "authorization", "session", "sid"})
+_LAST_PAIRS = frozenset({("api", "key"), ("access", "key"), ("private", "key"), ("secret", "key")})
+
+
+def _secret_key(key: str) -> bool:
+    words = [w.lower() for w in _KEY_WORDS.findall(key)]
+    return bool(words) and (words[-1] in _LAST_WORDS or tuple(words[-2:]) in _LAST_PAIRS)
+
+
+def _mask_spans(line: str, spans: list[tuple[int, int]]) -> str:
+    out, i = [], 0
+    for start, end in spans:
+        out += [line[i:start], MASK]
+        i = end
+    out.append(line[i:])
+    return "".join(out)
+
+
+def _mask_headers(line: str) -> str:
+    """The value of Authorization, Cookie, Set-Cookie, X-Api-Key, X-Auth-Token and Private-Token (plain or as a JSON pair)."""
+    spans: list[tuple[int, int]] = []
+    for m in _HEADER.finditer(line):
+        if spans and m.start() < spans[-1][1] or line.startswith(MASK, m.end()):
+            continue
+        name = m.group("name").lower()
+        rx = _AUTH_VALUE if name.endswith("authorization") else _COOKIE_VALUE if name.endswith("cookie") else _HEADER_VALUE
+        v = rx.match(line, m.end())
+        if v and v.end() > v.start():
+            spans.append((v.start(), v.end()))
+    return _mask_spans(line, spans)
+
+
+def _mask_userinfo(line: str) -> str:
+    """The password of `scheme://user:password@host` (the user, the host and the rest of the URL stay)."""
+    return _USERINFO.sub(lambda m: m.group("pre") + MASK if m.group("pw") != MASK else m.group(), line)
+
+
+def _value_span(line: str, pos: int, bare: re.Pattern = _BARE_VALUE) -> tuple[int, int] | None:
+    """Where the value that starts at `pos` begins and ends (inside its quotes when it has them), or None."""
+    if line.startswith(MASK, pos):
+        return None
+    if line.startswith(("\\\"", "\\'"), pos):
+        pos += 1                                   # an escaped quote, as in a JSON string inside a JSON string
+    if pos < len(line) and line[pos] in "\"'":
+        start = pos + 1
+        end = line.find(line[pos], start)
+        end = len(line) if end < 0 else end
+        if end > start and line[end - 1] == "\\":
+            end -= 1
+        return (start, end) if end > start and not line.startswith(MASK, start) else None
+    m = bare.match(line, pos)
+    return (m.start(), m.end()) if m and not line.startswith(MASK, m.start()) else None
+
+
+def _mask_pairs(line: str) -> str:
+    """The value after a secret-looking key, in `key=value`, `key: value` and `"key": "value"` (single or double quotes)."""
+    spans: list[tuple[int, int]] = []
+    for m in _KEY_SEP.finditer(line):
+        if (spans and m.start() < spans[-1][1]) or not _secret_key(m.group("key")):
+            continue
+        v = _value_span(line, m.end(), _BARE_COLON_VALUE if ":" in m.group()[len(m.group("key")):] else _BARE_VALUE)
+        if v is not None:
+            spans.append(v)
+    return _mask_spans(line, spans)
+
+
 def mask_secrets(line: str) -> str:
-    """`line` with every word that `secret_rule` calls secret-shaped replaced by `[secret masked]`. The rest of the line is
-    untouched, so a log still reads."""
+    """`line` with its secrets replaced by `[secret masked]`: the value of a credential header, the password of a URL, the
+    value after a secret-looking key (`password=`, `"api_key":`, `token:`...), and every word that `secret_rule` calls
+    secret-shaped. The rest of the line is untouched, so a log still reads."""
+    line = _mask_pairs(_mask_userinfo(_mask_headers(line)))
     return _WORD.sub(lambda m: MASK if secret_rule(m.group()) is not None else m.group(), line)
 
 
