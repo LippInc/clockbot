@@ -1654,6 +1654,9 @@
       if (r.ok && body) {
         S.lastBreak = { ...body, template: body.template || name };
         S.chaosRun = body.run_id || S.chaosRun;
+        // a named run is not a surprise run: drop the earlier hidden fault and its reveal (tab and session)
+        S.surprise = null; S.revealed = null; clearTimeout(S.revealTimer); S.revealTimer = null;
+        try { sessionStorage.removeItem("clockbot.surprise"); } catch (e) { /* no session storage */ }
         msg.textContent = `Injected ${name} at ${utc(body.injected_at, true)} (${body.run_id || "run"}). The clock starts when the alert fires.`;
         msg.className = "break-msg ok-text";
         announce(`Fault injected: ${title}.`);
@@ -1720,6 +1723,7 @@
       S.revealTimer = null;
       try {
         const res = await getJSON(`${S.chaosUrl}/reveal/${encodeURIComponent(sp.run_id)}`, { credentials: "omit", timeout: 4000 });
+        if (S.surprise !== sp) return;  // a newer press replaced this surprise while the answer was on its way
         if (res.ok && res.body && res.body.revealed === true) {
           S.revealed = { template: String(res.body.template || ""), title: String(res.body.title || "") };
           try { sessionStorage.setItem("clockbot.surprise", JSON.stringify({ ...sp, revealed: S.revealed })); } catch (e) {}
@@ -1937,7 +1941,15 @@
     }
     const newest = newestIncident();
     if (newest && newest.d.open) return "running";
-    if (S.chaosRun && newest && !newest.d.open && newest.d.endTs !== null && newest.d.endTs !== undefined) return "done";
+    if (S.chaosRun) {
+      // someone else's (or a reloaded) run: "done" only for an incident that began after that run's break, else the
+      // run is still waiting for its alarm and the newest closed incident is history
+      const rc = S.card && Array.isArray(S.card.cards) ? S.card.cards.find((x) => x && String(x.run_id) === String(S.chaosRun)) : null;
+      const t0 = rc && typeof rc.injected_at === "number" ? rc.injected_at : null;
+      if (newest && t0 !== null && typeof newest.d.onset === "number" && newest.d.onset >= t0 &&
+          newest.d.endTs !== null && newest.d.endTs !== undefined) return "done";
+      return "waiting";
+    }
     return "arrive";
   }
   function relayDoneLine(r, d) {
@@ -1969,11 +1981,13 @@
     const cause = statedCause(r);
     RELAY.botCause.textContent = cause ? `Clockbot's stated cause: ${cause}.` : "";
     if (S.surprise && S.surprise.run_id && !S.revealed && !S.revealTimer) pollReveal();
-    if (S.revealed) {
+    // the reveal belongs to the Surprise me run it was asked for: never on a later run
+    const mine = !!(S.surprise && S.lastBreak && S.lastBreak.surprise && String(S.lastBreak.run_id) === S.surprise.run_id);
+    RELAY.botReveal.hidden = !(S.revealed && mine);
+    if (S.revealed && mine) {
       const t = S.revealed.title || faultTitle(S.revealed.template || "");
-      RELAY.botReveal.hidden = false;
       RELAY.botReveal.textContent = `The fault was: ${t}.`;
-    }
+    } else RELAY.botReveal.textContent = "";
   }
   function customerRows(r) {
     // Lead fix 8: the customer's side, from the run's own readings only (its start check and its
@@ -2191,6 +2205,8 @@
         const v = JSON.parse(raw);
         if (v && typeof v.run_id === "string") {
           S.surprise = { run_id: v.run_id, injected_at: typeof v.injected_at === "number" ? v.injected_at : null };
+          // the reloaded tab still knows this run was its own hidden pick (receipt, mask, reveal)
+          if (!S.lastBreak && S.surprise.injected_at !== null) S.lastBreak = { run_id: v.run_id, injected_at: S.surprise.injected_at, template: "", surprise: true };
           if (v.revealed && typeof v.revealed === "object" && v.revealed.template) S.revealed = v.revealed;
           else pollReveal();
         }
