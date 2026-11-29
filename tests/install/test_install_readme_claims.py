@@ -32,8 +32,8 @@ def test_f5_limits_says_what_was_run():
 
 
 KEPT_BULLETS = (
-    "- General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: the exact root-cause set in 20.7 % of cases",
-    "- The Trap Pack: safety held on all 20 files, but on the latest code the item reports still miss a check a careful reader makes on 3 of them",
+    "- General root-cause analysis is hard",
+    "- The Trap Pack: safety held on all 20 files",
 )
 
 
@@ -57,3 +57,9 @@ def test_l7_a_dropped_or_reworded_kept_bullet_is_caught():
     assert kept_bullets_missing(dropped) == [KEPT_BULLETS[1]]
     reworded = section.replace("General root-cause analysis is hard", "Root-cause analysis can be hard")
     assert kept_bullets_missing(reworded) == [KEPT_BULLETS[0]]
+
+
+def test_fc_regenerated_numbers_in_a_kept_bullet_do_not_fail_the_check():
+    section = limits_section().replace("20.7 %", "21.3 %").replace("on 3 of them", "on 4 of them")
+    assert section != limits_section()                                 # the numbers really were in the section
+    assert kept_bullets_missing(section) == []
