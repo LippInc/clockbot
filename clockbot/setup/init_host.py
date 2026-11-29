@@ -864,6 +864,8 @@ def ops_can_reach(path: str, fs, ops) -> bool:
         real = fs.realpath(path)
     except OSError:
         return False
+    if _under(real, NO_OPS_TREES):   # a link into a hidden tree: the kernel follows it, the ops unit cannot
+        return False
     for target in {path, real}:
         parts = target.strip("/").split("/")
         here = "/"
@@ -886,9 +888,10 @@ def find_data_folders(p: UnitProps, fs, ops) -> DataFolders:
     """The folders of one unit to draft a `writable` line for. Every candidate passes the path checks, is not under a
     skipped tree, can be reached by the ops API's user, and (the test that matters) the unit's own user can write it NOW.
     A folder the unit itself names that the user cannot write now is listed in `not_writable`, with no line. The working
-    folder, its plain children and the children of a data parent may be code, not data: unwritable ones just get no line
-    (never a note — "make your code writable" is never the advice), writable ones come back in `maybe` (drafted
-    commented), and a deeper subfolder that is not writable is just not a data folder of this unit."""
+    folder and its plain children may be code, not data: unwritable ones just get no line (never a note — "make your
+    code writable" is never the advice), writable ones come back in `maybe` (drafted commented). A data parent
+    (DATA_PARENT_NAMES) and its writable children are data and are drafted ON; a deeper subfolder that is not writable is
+    just not a data folder of this unit."""
     out = DataFolders(user=p.user or "root", group=p.group or "")
     paths, data_named = named_paths(p)
     if not paths:                          # the unit names no folder at all: nothing to look at, nothing to say

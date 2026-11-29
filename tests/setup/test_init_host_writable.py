@@ -405,6 +405,21 @@ def test_a_working_folder_through_a_link_whose_target_the_ops_user_cannot_reach_
     assert "/srv/app/current" in said and "cannot reach" in said
 
 
+def test_a_working_folder_through_a_link_into_a_hidden_tree_gets_no_line(tmp_path, fs):
+    """/srv/app -> /home/deploy/app: every folder on both paths may be searched, but the ops unit runs with
+    ProtectHome=yes, so the real folder is hidden from it. Known-bad: the hidden-tree check on the path as written only
+    (an ON line that reads 0 "folder cannot be reached" on a healthy app)."""
+    fs[0].add("/home", 0o755, 0, 0)
+    fs[0].add("/home/deploy", 0o755, 1001, 1001)
+    fs[0].add("/home/deploy/app", 0o755, 1001, 1001)
+    fs[0].add("/home/deploy/app/content", 0o755, 1001, 1001)
+    fs[0].add("/home/deploy/app/content/images", 0o755, 1001, 1001)
+    fs[0].realpath = lambda p: p.replace("/srv/app", "/home/deploy/app", 1) if p == "/srv/app" or p.startswith("/srv/app/") else p
+    text, said = draft(tmp_path, ["--unit", "notes-web.service"], host_with(user="appsvc", workdir="/srv/app"))
+    assert not writable_lines(text)
+    assert "cannot reach" in said
+
+
 def test_the_ops_user_may_enter_through_its_group(tmp_path, fs):
     fs[0].add("/srv", 0o710, 0, 990)
     text, _ = draft(tmp_path, ["--unit", "notes-web.service"], host_with(user="appsvc", workdir="/srv/app"))
