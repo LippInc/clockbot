@@ -386,6 +386,9 @@ def test_a_resolved_left_showing_under_the_mappers_exception_is_listed():
                 True, fault_gone=False)
     s = V.summarize([r], "RULES")
     assert r["verdict"]["pass"] is True and s["fault_showing_allowed"] == ["f1"]
+    # it moves the headline, so it is on the first line, never only in the body
+    assert s["first_line"].endswith(" | RESOLVED with the fault still showing, allowed only by the mapper's "
+                                    "fault_still_present: f1")
     assert any("f1" in line and "fault_still_present" in line for line in V.render_md(s).splitlines())
 
 
