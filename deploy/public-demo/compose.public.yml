@@ -26,6 +26,10 @@ services:
     restart: unless-stopped
     logging: *log-json
 
+  verdict-card:
+    restart: unless-stopped
+    logging: *log-json
+
   toxiproxy:
     restart: unless-stopped
     logging: *log-json

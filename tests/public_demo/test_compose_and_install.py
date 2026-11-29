@@ -417,6 +417,10 @@ def _init_mini_repo(repo_dir: Path) -> None:
     (repo_dir / "docker-compose.yml").write_text("services: {}\n", encoding="utf-8", newline="\n")
     (repo_dir / "tools").mkdir()
     shutil.copy2(REPO / "tools" / "setup.py", repo_dir / "tools" / "setup.py")
+    # tools/setup.py imports clockbot.setup.shellword (train 8): the mini repo carries that module too
+    (repo_dir / "clockbot" / "setup").mkdir(parents=True)
+    for rel in ("clockbot/__init__.py", "clockbot/setup/__init__.py", "clockbot/setup/shellword.py"):
+        shutil.copy2(REPO / rel, repo_dir / rel)
     (repo_dir / "deploy" / "public-demo").mkdir(parents=True)
     (repo_dir / "deploy" / "public-demo" / "compose.public.yml").write_text("services: {}\n", encoding="utf-8", newline="\n")
     shutil.copy2(INSTALL, repo_dir / "deploy" / "public-demo" / "install.sh")
