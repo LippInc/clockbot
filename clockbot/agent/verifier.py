@@ -27,6 +27,11 @@ OPS = {"<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge,
 
 POLL_S = 2.0
 MAX_S = 120.0
+STALE_MIN_S = 60.0  # a reading answered longer ago than max(2 * poll, this) is stale: no data, never recovery
+
+
+def stale_after(poll_s: float) -> float:
+    return max(2 * float(poll_s), STALE_MIN_S)
 
 
 def number(v: Any) -> float | int | None:
@@ -110,7 +115,7 @@ async def read_resolved(ops: OpsClient, view: AppView) -> dict | None:
 
 
 async def read_lines(ops: OpsClient, view: AppView, lines: list[dict], acted: list[str],
-                     clock: Callable[[], float] = time.time) -> Poll:
+                     clock: Callable[[], float] = time.time, stale_s: float = STALE_MIN_S) -> Poll:
     resolved = await read_resolved(ops, view)
     wanted = [dict(ln) for ln in lines]
     gaps: list[CheckRead] = []
@@ -142,7 +147,11 @@ async def read_lines(ops: OpsClient, view: AppView, lines: list[dict], acted: li
             continue
         a = got.get(r) if isinstance(got, dict) else None
         v = number(a.get("value")) if isinstance(a, dict) and a.get("state") == "ok" else None
-        if v is None:
+        at = number(a.get("at")) if isinstance(a, dict) else None
+        if v is not None and at is not None and clock() - at > stale_s:
+            reads.append(CheckRead(r, op_s, thr, None, NODATA, f"stale: answered {clock() - at:.0f} s ago "
+                                                               f"(the limit is {stale_s:.0f} s)", kind))
+        elif v is None:
             why = err or str((a or {}).get("why") or "no data")[:120]
             reads.append(CheckRead(r, op_s, thr, None, NODATA, why, kind))
         else:
@@ -176,7 +185,7 @@ async def verify(ops: OpsClient, view: AppView, alerts: list[dict], acted: list[
     last: Poll | None = None
     polls = 0
     while True:
-        last = await read_lines(ops, view, lines, acted, clock)
+        last = await read_lines(ops, view, lines, acted, clock, stale_after(poll_s))
         polls += 1
         if not history or history[-1]["state"] != last.state:
             history.append(last.as_dict())
