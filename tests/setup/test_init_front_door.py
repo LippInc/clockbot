@@ -3,6 +3,7 @@ healthcheck, and the memory line (lane front-door). No real Docker; the front do
 the real asker runs only against servers this file starts on loopback."""
 from __future__ import annotations
 
+import re
 import socket
 import threading
 import time
@@ -137,8 +138,8 @@ def test_with_no_flag_the_block_is_commented_out_and_the_note_says_only_the_heal
     ask = AskFront()
     code, text, said, _ = run(tmp_path, web_db(), WEB_OK, (), ask)
     assert code == 0 and ask.calls == []
-    assert "# readings:" in text and '#   front_door: {probe: "https://<your site>/", follow: true, samples: 2, fail_min: 2, ' in text
-    assert '# impact line:   - {reading: front_door, op: "==", value: 1, for_s: 120}' in text
+    assert "\n#readings:\n" in text and '\n#  front_door: {probe: "https://<your site>/", follow: true, samples: 2, fail_min: 2, ' in text
+    assert '\n#  - {reading: front_door, op: "==", value: 1, for_s: 120}\n' in text
     assert "only the services' own health URLs" in text
     p = load(tmp_path / "clockbot.yaml")
     assert "front_door" not in p.readings and [c.reading for c in p.impact] == ["web.up"]
@@ -184,6 +185,51 @@ def test_the_commented_no_flag_impact_line_of_several_services_carries_for_s_too
     assert code == 0 and 'value: 1, for_s: 120}' in text
 
 
+def follow_the_note(text, url):
+    """Do exactly what the no-flag block says: write the public URL where it says `https://<your site>/`, then delete
+    the `#` that is the first character of each of the N lines directly below the note's last line, and nothing else."""
+    lines = text.split("\n")
+    at = next(i for i, ln in enumerate(lines) if "lines directly below this one" in ln)
+    n = int(re.search(r"each of the (\d+) lines directly below this one", lines[at]).group(1))
+    for i in range(at + 1, at + 1 + n):
+        assert lines[i].startswith("#"), lines[i]
+        lines[i] = lines[i][1:]
+    return "\n".join(lines).replace("https://<your site>/", url)
+
+
+def test_following_the_no_flag_note_literally_gives_a_file_that_loads_with_the_front_door(tmp_path):
+    from clockbot.setup.check import impact_warnings
+    cases = {"one service with a health url": (one_web(), Fetch({"http://127.0.0.1:18080/": 200}), ["web.up", "front_door"]),
+             "two services": (web_db(), WEB_OK, ["web.up", "front_door"]),
+             "no service has a health url": (web_db(), Fetch(), ["front_door"]),
+             "one service, no health url": (one_web(), Fetch(), ["front_door"])}
+    for name, (containers, fetch, impact) in cases.items():
+        code, text, _s, _ = run(tmp_path, containers, fetch, (), name=name.replace(" ", "_") + ".yaml")
+        assert code == 0, name
+        edited = tmp_path / ("edited_" + name.replace(" ", "_") + ".yaml")
+        edited.write_text(follow_the_note(text, "https://www.example.com/"), encoding="utf-8", newline="\n")
+        p = load(edited)
+        r = p.readings["front_door"]
+        assert (r.probe, r.follow) == ("https://www.example.com/", True), name
+        assert [c.reading for c in p.impact] == impact, name
+        assert impact_warnings(p) == [], name
+
+
+def test_following_the_note_in_the_host_skeleton_gives_a_file_that_loads_with_the_front_door(tmp_path):
+    code, text, _s, _ = run(tmp_path, [], None, (), AskFront(), "host")
+    assert code == 0
+    edited = tmp_path / "edited.yaml"
+    edited.write_text(follow_the_note(text, "https://www.example.com/"), encoding="utf-8", newline="\n")
+    p = load(edited)
+    assert p.readings["front_door"].follow is True and [c.reading for c in p.impact] == ["front_door"]
+
+
+def test_the_note_starts_an_impact_list_only_when_the_file_has_none(tmp_path):
+    _c, with_list, _s, _ = run(tmp_path, web_db(), WEB_OK, (), name="a.yaml")
+    _c, without, _s, _ = run(tmp_path, web_db(), Fetch(), (), name="b.yaml")
+    assert "\n#impact:\n" not in with_list and "\n#impact:\n#  - {reading: front_door" in without
+
+
 def test_the_host_skeleton_takes_the_front_door_too(tmp_path):
     ask = AskFront(True, "answered 200")
     code, text, said, _ = run(tmp_path, [], None, ("--front-door", URL), ask, "host")
@@ -195,7 +241,7 @@ def test_the_host_skeleton_takes_the_front_door_too(tmp_path):
 
 def test_the_host_skeleton_without_the_flag_has_the_commented_block_and_loads(tmp_path):
     code, text, said, _ = run(tmp_path, [], None, (), AskFront(), "host")
-    assert code == 0 and "# readings:" in text and "front_door" not in load(tmp_path / "clockbot.yaml").readings
+    assert code == 0 and "\n#readings:\n" in text and "front_door" not in load(tmp_path / "clockbot.yaml").readings
     assert any(line.startswith("Front door: none written") for line in said)
 
 

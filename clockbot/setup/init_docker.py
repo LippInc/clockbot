@@ -850,20 +850,27 @@ def front_probe_line(url: str) -> str:
             f"label: {q(FRONT_LABEL)}}}")
 
 
-def front_readings(front: Optional[Front], for_s: Optional[int] = None) -> list:
+def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_listed: bool = True) -> list:
     """The `readings:` block of the front door: written when the owner gave a URL, else the same block commented out
-    with the note that only the services' own health URLs are watched."""
+    with the note that only the services' own health URLs are watched.
+
+    The commented block is made to be uncommented by hand. The note's last line names how many lines come directly
+    below it; each of them is YAML with one `#` in front (no space after it) and is at the indent the file needs, so
+    deleting that one character from each leaves a file that loads. `impact_listed` says the file already has an
+    `impact:` list (the impact line then goes under it); when it has none the block starts one with `#impact:`."""
     if front is not None:
         return ["readings:",
                 f"  # the front door, from --front-door. init asked it once from this machine: {front.result}",
                 "  " + front_probe_line(front.url)]
+    block = ([] if impact_listed else ["#impact:"]) + ["#  - " + front_impact(for_s), "#readings:",
+                                                       "#  " + front_probe_line("https://<your site>/")]
     return ["# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
             "# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.",
-            "# To watch it: write your public URL in the second line, remove the first # of the two `readings` lines, and add",
-            "# the impact line to the `impact:` list above (or run init again with --front-door <url>, which writes all three).",
-            "# readings:",
-            "#   " + front_probe_line("https://<your site>/"),
-            "# impact line:   - " + front_impact(for_s)]
+            "# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it",
+            "# says https://<your site>/ below" + ("" if impact_listed else " (the file has no `impact:` list yet, so the block starts one)")
+            + ". Then delete the `#` that is the first character (that one only) of each of the "
+            f"{len(block)} lines directly below this one.",
+            *block]
 
 
 # ---- the Alertmanager config -------------------------------------------------------------------------
@@ -1238,7 +1245,7 @@ def render(found: Found, install: str = "docker") -> str:
     else:
         add("# impact: no service has a health URL yet. Once one has, add a line like")
         add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
-    for ln in front_readings(found.front, front_for_s(list(found.services.values()))):
+    for ln in front_readings(found.front, front_for_s(list(found.services.values())), bool(withhealth)):
         add(ln)
     if found.prometheus is not None:
         p = found.prometheus
@@ -1547,7 +1554,7 @@ def render_skeleton(front: Optional[Front] = None) -> str:
         f'  "restart_{SKELETON_APP}": {{verb: "restart", targets: ["{SKELETON_APP}"], mode: "watch", budget: "2/h"}}',
         *(["impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine",
            "  - " + FRONT_IMPACT] if front is not None else []),
-        *front_readings(front),
+        *front_readings(front, None, False),
         "",
     ])
 
