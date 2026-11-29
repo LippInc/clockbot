@@ -67,7 +67,11 @@ def cause_for(view, alerts: list[dict], done: list[dict], outcome: str, impact_s
     for a in done:
         label = (actions.get(a["op"]) or {}).get("cause")
         if label:
-            return {"fault_class": label, "target": _target(service, actions.get(a["op"]) or {})}
+            act = actions.get(a["op"]) or {}
+            target = _target(service, act)
+            if str(label).startswith("dependency_"):  # G7: the target of a dependency cause is the dependency
+                target = _dependency(view, act, service, _met_readings(decisions, a["op"], a.get("params") or {})) or target
+            return {"fault_class": label, "target": target}
     for a in done:
         act = actions.get(a["op"])
         if act is None:

@@ -59,7 +59,7 @@ FALLBACK = ("Clockbot incident {incident_id}: an outside report needs a look.",
 TEMPLATES = (TITLE, STATE_RED, STATE_UNKNOWN, NEED, ASKED, ITEM_LINE, MORE, MORE_ITEMS, OTHERS_OK, FALLBACK_TITLE,
              *FALLBACK,
              *AGREES.values(), rep.NEED_NOTHING, rep.NEED_TURN, rep.NEED_DECISION, rep.SIGNATURE,
-             "Findings: Ruled out: Held back by a limit: Not checked: still down handed over a fix is waiting for your "
+             "Findings: Ruled out: Held back by a limit: Not checked: not fixed yet still firing handed over a fix is waiting for your "
              "approval Yes runs it no or no answer by the deadline leaves it undone and hands the incident to you "
              "May Clockbot Its pick is yes IntakeClaim CONFIRMED ONE SOURCE UNVERIFIED INFERRED RULED OUT",
              *cc.SERVICE_WORDS.values(), *cc.STATE_WORDS.values(), *FORMATS,

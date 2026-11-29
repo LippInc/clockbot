@@ -115,3 +115,81 @@ async def test_med2_app_p_in_watch_through_the_real_manager_names_the_command(tm
     assert any("watch mode, so Clockbot did nothing" in x and cmd in x for x in r.held_back), r.held_back
     assert not any("a limit" in x for x in r.held_back)
     assert cmd in r.need
+
+
+# ---- LOW-1: "still down" is a claim the alert may not make -------------------------------------------------------------
+def test_low1_a_hand_over_says_still_firing_and_a_waiting_fix_says_not_fixed_yet_never_down():
+    hand = rep.build("inc-x", base(outcome="HANDOVER"), view=VIEW)
+    assert "still firing, handed over" in hand.state_now and "still down" not in hand.state_now
+    wait = rep.build("inc-x", base(outcome="WAITING", extra=[("approval_requested", {"op": "switch_back"})]), view=VIEW)
+    assert wait.state_now.startswith("not fixed yet") and "still down" not in wait.state_now
+    watch = rep.build("inc-x", base(outcome="HANDOVER", extra=[_watch_decision()]), view=VIEW)
+    assert "still firing, handed over" in watch.state_now
+
+
+def test_low1_the_outbound_vocabulary_has_the_new_words_and_not_the_old_ones():
+    from clockbot.intake import outbound
+    text = " ".join(outbound.TEMPLATES)
+    assert "not fixed yet" in text and "still firing" in text and "still down" not in text
+
+
+# ---- LOW-2: the markdown cause line says when the fix did not verify -------------------------------------------------
+def _roll_back(verify, outcome_="HANDOVER"):
+    evs = base(outcome=outcome_, extra=[("op_result", {"op": "switch_back", "params": {}, "status": "done"}),
+                                        ("verify_result", {"status": verify, "reason": "r", "last": {"reads": []}})])
+    return rep.build("inc-x", evs, view=VIEW)
+
+
+def test_low2_an_unverified_fix_marks_the_markdown_cause_line_and_leaves_the_cause_dict_alone():
+    r = _roll_back("NOT_RECOVERED")
+    cause = [ln for ln in r.markdown().splitlines() if ln.startswith("Cause: ")]
+    assert cause and cause[0].endswith("(the fix did not verify)")
+    assert r.cause == _roll_back("RECOVERED", "RESOLVED").cause     # the graded dict is the same either way
+
+
+def test_low2_known_bad_a_verified_fix_or_no_fix_has_no_such_note():
+    for r in (_roll_back("RECOVERED", "RESOLVED"), rep.build("inc-x", base(outcome="HANDOVER"), view=VIEW)):
+        assert "did not verify" not in r.markdown()
+
+
+# ---- LOW-3: the flat restart note says nothing about memory ---------------------------------------------------------
+def test_low3_the_flat_restart_note_has_no_memory_talk():
+    assert "memory" not in rep.RESTART_NOTE_FLAT.lower() and "frees" not in rep.RESTART_NOTE_FLAT
+    assert rep.RESTART_NOTE_FLAT == "A restart clears what the process held; if it fails again, the cause is still there."
+
+
+# ---- LOW-4: an owner dependency cause names the dependency ---------------------------------------------------------------
+def test_low4_an_owner_dependency_cause_targets_the_dependency():
+    from clockbot.agent.cause import cause_for
+    view = VIEW
+    sw = next(a for a in view.actions if view.actions[a].get("verb") == "set_switch" and view.actions[a].get("degrades"))
+    services = view.services
+    owner = view.actions[sw]["targets"][0]
+    dep = next(iter(services[owner].get("depends_on") or []), None)
+    assert dep, "the sandbox's protected service depends on one"
+    saved = view.actions[sw].get("cause")
+    view.actions[sw]["cause"] = "dependency_down"
+    try:
+        decisions = [{"outcomes": [{"op": sw, "params": {}, "state": "met",
+                                    "checks": [{"name": "dep", "state": "met", "reading": f"{dep}.up"}]}]}]
+        got = cause_for(view, [{"alertname": "A", "service": owner}], [{"op": sw, "params": {}}], "RESOLVED", None,
+                        decisions, {f"{dep}.up": 0.0})
+        assert got == {"fault_class": "dependency_down", "target": dep}
+        # known-bad: the label is kept but no reading names a dependency: the alert's service stays the target
+        got = cause_for(view, [{"alertname": "A", "service": owner}], [{"op": sw, "params": {}}], "RESOLVED", None,
+                        [], {})
+        assert got == {"fault_class": "dependency_down", "target": owner}
+    finally:
+        view.actions[sw]["cause"] = saved
+
+
+# ---- LOW-8: an action the view no longer holds keeps its target in words ------------------------------------------
+def test_low8_an_id_the_view_does_not_hold_reads_as_op_and_service():
+    assert rep.op_words("restart_old", {"service": "grafana"}, VIEW) == "restart_old grafana"
+    assert rep.op_words("restart_old", {}, VIEW) == "restart_old"
+
+
+def test_low8_known_bad_an_id_the_view_holds_keeps_the_views_words():
+    sw = next(a for a in VIEW.actions if VIEW.actions[a].get("verb") == "restart")
+    svc = VIEW.actions[sw]["targets"][0]
+    assert rep.op_words(sw, {"service": svc}, VIEW) == VIEW.words(sw, {"service": svc})

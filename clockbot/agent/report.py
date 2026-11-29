@@ -71,7 +71,7 @@ QUIET_NO_IMPACT = "no reading it could take is outside its limit"
 
 # After a verified restart: what a restart does and does not do, in the report's top block. The leak note is written
 # only when the restarted service's own memory reading rose across the samples the bundle holds before the restart.
-RESTART_NOTE_FLAT = "A restart frees memory; if memory climbs again, the cause is still there."
+RESTART_NOTE_FLAT = "A restart clears what the process held; if it fails again, the cause is still there."
 RESTART_NOTE_LEAK = (
     "A restart frees memory; it does not fix a leak. {service}.memory_ratio went from {first} to {last} before it, so it is "
     "likely to climb again. The action's own budget is {budget}, so Clockbot may restart it again within that and no "
@@ -95,7 +95,8 @@ def op_words(op: str, params: dict, view=None) -> str:
     params = params or {}
     if view is not None:
         try:
-            return view.words(op, params)
+            if op in (getattr(view, "actions", None) or {}):  # an id the view lost (a reload) keeps its target
+                return view.words(op, params)
         except Exception:
             pass
     return f"{op} {params['service']}" if params.get("service") else str(op)
@@ -154,6 +155,7 @@ class Report:
     already_paged: dict = field(default_factory=dict)         # a hand-over not paged again: the incident the human has
     restart_note: str = ""           # after a verified restart: what it does and does not do (top block)
     model_down_no_fix: bool = False  # LIVE: NO_ACTION by the rules table while the model was unavailable
+    fix_unverified: bool = False     # a fix ran, the check did not see it recover, and the incident was handed over
 
     def page_lines(self) -> list[str]:
         """The page, always inside the page client's PAGE_LINES: at most PAGE_MODEL_FINDINGS model findings, and
@@ -196,7 +198,8 @@ class Report:
             a = self.already_paged
             out += [f"Not paged again: you already have incident [{a['incident_id']}]({a['report']}) for "
                     f"{', '.join(a.get('services') or []) or 'this service'}.", ""]
-        out += [f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}", ""]
+        out += [f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}"
+                + (" (the fix did not verify)" if self.fix_unverified else ""), ""]
         if self.times:
             out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
         for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out), ("Held back by a limit", self.held_back),
@@ -563,7 +566,7 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     elif outcome == WAITING:
         asked = (by_type.get("approval_requested") or [None])[-1]
         which = f" Approving runs {asked['data'].get('op')}." if asked and asked["data"].get("op") else ""
-        state_now = "still down, a fix is waiting for your approval" + (f" (done so far: {fixes})" if fixes else "")
+        state_now = "not fixed yet, a fix is waiting for your approval" + (f" (done so far: {fixes})" if fixes else "")
         need, page_kind = (f"{NEED_DECISION} {reason}.{which} Yes runs it; no or no answer by the deadline leaves it "
                            f"undone and hands the incident to you."), "decision"
     elif outcome == KILLED:
@@ -571,11 +574,11 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
         need, page_kind = f"{NEED_TURN} Clockbot stopped at a kill; the ops API is locked until a human unlocks it.", "your_turn"
     elif refused:
         r = refused[-1]
-        state_now = f"still down, handed over: {reason} (it would have run: {r['words']})"
+        state_now = f"still firing, handed over: {reason} (it would have run: {r['words']})"
         need, page_kind = (f"{NEED_DECISION} {r['words']} is in watch mode, so Clockbot did nothing. To let it act, run: "
                            f"{r['cmd']}"), "decision"
     else:
-        state_now = f"still down, handed over: {reason}" + (f" (tried: {fixes})" if fixes else "")
+        state_now = f"still firing, handed over: {reason}" + (f" (tried: {fixes})" if fixes else "")
         need, page_kind = f"{NEED_TURN} {reason}", "your_turn"
 
     # ---- times, from the audit log only ----------------------------------------------------------------
@@ -631,7 +634,9 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
     note = restart_note(events, done, bool(verify_ev and verify_ev["data"].get("status") == "RECOVERED"), view, alert_rows)
     return Report(incident_id, outcome, title, state_now, need, page_kind, alerts, timeline, findings, ruled_out,
                   not_checked, actions, times, seen_before, cause, held_back, other_readings, model, model_lines,
-                  model_findings, already_paged, note, model_down_no_fix)
+                  model_findings, already_paged, note, model_down_no_fix,
+                  fix_unverified=bool(done and outcome == HANDOVER and verify_ev
+                                      and verify_ev["data"].get("status") != "RECOVERED"))
 
 
 def _summary(ev: dict, view=None) -> str:
