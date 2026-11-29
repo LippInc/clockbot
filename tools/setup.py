@@ -137,7 +137,7 @@ USAGE = """usage: python tools/setup.py                      write the stack's k
        python tools/setup.py init [--app <project>] [--out <path>] [--force]
                                                    read the Docker Compose app running here, draft clockbot.yaml
        python tools/setup.py check [file]          prove a setup file loads, list its alert rules and action modes
-       python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes]
+       python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes] [-p <name>]
                                                    change one action's mode in the setup file, after you say yes
        python tools/setup.py -h | --help           this text"""
 
