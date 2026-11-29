@@ -33,7 +33,7 @@ from .appview import AppView, ViewError, alert_service
 from .audit import AuditLog, read_events
 from .collector import DATAMARK, OK, UNTRUSTED, Bundle, Evidence, add_alert, add_readings, collect, reading_names
 from .model import CapHit, ModelGateway, ModelUnavailable
-from .opsclient import OpsClient, SourceDown
+from .opsclient import OP_WAIT_S, OpsClient, SourceDown
 
 ACTIVE, VERIFYING, HOLDING_PHASE, WAITING_PHASE, CLOSED = "active", "verifying", "holding", "waiting", "closed"
 # An ACTIVE incident (collect, decide, act) takes new alerts. So does one that is VERIFYING its fix, and only until
@@ -598,6 +598,10 @@ class Manager:
 
     @staticmethod
     def _not_done(inc: Incident, c: rules.Candidate, body: dict) -> str:
+        if body.get("status") == "running":  # still going when its wait ended: started, not proven healthy
+            view = inc.view
+            svc = (view.target_of(c.op, c.params) if view is not None and c.op in view.actions else None)                 or c.params.get("service") or next((s for s in (alert_service(a) for a in inc.alerts) if s), None)
+            return f"{Manager._words(inc, c)} started, but {svc or 'the service'} was not healthy within {OP_WAIT_S:g} s"
         return f"{Manager._words(inc, c)} did not complete ({_why(body)})"
 
     async def _follow_planted(self, inc: Incident, bundle: Bundle, primary: dict) -> list[rules.Candidate]:

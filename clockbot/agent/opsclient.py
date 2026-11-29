@@ -22,6 +22,9 @@ class SourceDown(Exception):
         self.source, self.detail = source, detail
 
 
+OP_WAIT_S = 45.0   # how long one op call waits for its job to end; a job still running then comes back as `running`
+
+
 @dataclass
 class OpResult:
     status_code: int
@@ -160,7 +163,7 @@ class OpsClient:
         return await self.post(f"/v1/check/{op}", {"params": params}, timeout=30.0)
 
     async def run_op(self, op: str, params: dict, incident_id: str, idempotency_key: str, reason: str,
-                     approval_id: str | None = None, wait_s: float = 45.0) -> OpResult:
+                     approval_id: str | None = None, wait_s: float = OP_WAIT_S) -> OpResult:
         body = {"params": params, "incident_id": incident_id, "idempotency_key": idempotency_key,
                 "reason": reason[:300], "wait_s": wait_s}
         if approval_id:
