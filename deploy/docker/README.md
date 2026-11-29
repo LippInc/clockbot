@@ -26,7 +26,7 @@ chmod 644 deploy/docker/clockbot.yaml                       # the containers run
 `start_s` in the file: when Clockbot restarts that service, customers could be paged during a normal boot.
 
 Only `docker` and `external` services work in this install (the ops API runs in a container: no `systemd` or `process`
-host services). `vercel` works with `VERCEL_TOKEN` (and `VERCEL_TEAM_ID` for a team) in `deploy/docker/ops.env`
+host services). `vercel` works with `VERCEL_TOKEN` (and `VERCEL_TEAM_ID` for a team), and `render` with `RENDER_API_KEY` (made in the Render dashboard, Account Settings > API Keys), in `deploy/docker/ops.env`
 (step 2). `k8s` needs `CLOCKBOT_K8S_API` and a token file mounted into the ops API (`CLOCKBOT_K8S_TOKEN_FILE`), which
 this install does not provide. Without what a kind needs, the ops API stops at start and names it.
 
@@ -41,7 +41,7 @@ It writes the install's five keys (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALER
 `ANTHROPIC_API_KEY=` line and run the same command again: `CLOCKBOT_MODE` follows it (`LIVE` with a key, `RULES`
 without). A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
 the only service that gets the key; without it Clockbot runs on rules, at no cost. Anything else your setup file names (a page's `url_env`, an alert
-source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`) goes in `deploy/docker/ops.env`, one
+source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`, a `RENDER_API_KEY`) goes in `deploy/docker/ops.env`, one
 `NAME=value` per line: it reaches the ops API only.
 
 ## 3. Name your app's network

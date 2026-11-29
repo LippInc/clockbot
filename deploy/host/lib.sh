@@ -147,7 +147,7 @@ cb_user_problems() {
 # Both are root:root 0600: systemd reads an EnvironmentFile= as root and hands the values to the unit, so no service user
 # needs to read, or could rewrite, its own file.
 
-# cb_write_ops_env FILE: the ops API's secrets file. Keeps every line it has (the owner's VERCEL_TOKEN and the like) and
+# cb_write_ops_env FILE: the ops API's secrets file. Keeps every line it has (the owner's VERCEL_TOKEN, RENDER_API_KEY and the like) and
 # adds only the keys that are missing. 0600 root:root.
 cb_write_ops_env() {
     local f=$1 name made=0
