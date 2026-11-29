@@ -542,6 +542,28 @@ async def test_a_disagreement_the_checker_rejects_twice_becomes_a_question_namin
     assert outcomes(evs) == [rep.WAITING, rep.HANDOVER]
 
 
+async def test_an_approved_question_on_a_fix_the_checker_rejected_runs_that_fix_with_the_approval_id(tmp_path):
+    def degrade(body):
+        shop, pay = eid(body, "metrics", "shop"), eid(body, "probe", "payments")
+        return [hyp("H1", "Payments fails its probe while degraded mode is off.", "CONFIRMED",
+                    [cite(shop, "shop.flag_degraded_mode_on 0"), cite(pay, "payments.probe_1s 0")]),
+                propose("ACT", "flag_degraded_on", "Payments looks down; queue the orders.", ["H1"],
+                        [cite(pay, "payments.probe_1s 0")])]
+    script = Script(brain=[turn(degrade), turn(degrade), turn(degrade)],
+                    checker=[verdict("no", "no payments problem shown"), verdict("no", "errors follow a deploy, not payments")])
+    clock, ops, m = live(tmp_path, script)
+    s1(ops)
+    ops.set(**{"shop.flag_degraded_mode_on": 0, "payments.probe_1s": 0})
+    ops.check_rules["flag_degraded_on"] = [chk("dependency_failing", "met", "payments probe failed 3 of 3", "probe")]
+    ops.approval_answer = "approved"   # the human says yes to the model's fix the checker rejected
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    [aid] = ops.approvals
+    assert ops.ran() == ["flag_degraded_on"] and ops.run_approvals == [aid]   # that fix ran, carrying its approval
+    assert [e["status"] for e in of_type(evs, "approval_decided")] == ["approved"]
+
+
 async def test_a_model_that_hands_over_against_a_met_table_fix_does_not_stop_it_and_its_reading_is_reported(tmp_path):
     script = Script(brain=[message(propose("HANDOVER", reason="I am unsure.")),
                            message(propose("HANDOVER", reason="Still unsure.")),
