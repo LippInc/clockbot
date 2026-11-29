@@ -6,12 +6,12 @@ This is the contract every service in `sandbox/` and `clockbot/` is built agains
 
 | Network | Internal (no internet) | Members | Why |
 |---|---|---|---|
-| `front` | no | dashboard (host 127.0.0.1:8080), chaos (host 127.0.0.1:8090) | the only published ports, bound to localhost |
+| `front` | no | dashboard (host 127.0.0.1:8080), chaos (host 127.0.0.1:8090), verdict-card (host 127.0.0.1:8091) | the only published ports, bound to localhost (the card's host port is the setting `CARD_PORT`) |
 | `opsnet` | yes | agent, opsapi, dashboard, egress | the agent lives here and nowhere else |
 | `egressnet` | no | egress | the agent's only way out: api.anthropic.com:443 through the egress proxy |
-| `appnet` | yes | shop-blue, shop-green, platform, payments, toxiproxy, traffic, prometheus, alertmanager, opsapi, chaos; grader and trappack (profile `eval`) | the shop and its monitoring; the evaluation tools read the ops API here, never next to the agent |
+| `appnet` | yes | shop-blue, shop-green, platform, payments, toxiproxy, traffic, prometheus, alertmanager, opsapi, chaos, verdict-card; grader and trappack (profile `eval`) | the shop and its monitoring; the evaluation tools read the ops API here, never next to the agent |
 | `dockops` | yes | opsapi, sockproxy-ops | Docker access for the ops API, restart and read only |
-| `dockchaos` | yes | chaos, sockproxy-chaos | Docker access for the fault injector and grader |
+| `dockchaos` | yes | chaos, verdict-card, sockproxy-chaos; grader (profile `eval`) | Docker access for the fault injector and the grader's own reads |
 
 The agent cannot reach the shop, Prometheus, the platform, toxiproxy, chaos or the host. Its only hands are the ops API.
 
@@ -19,12 +19,13 @@ The agent cannot reach the shop, Prometheus, the platform, toxiproxy, chaos or t
 
 | Volume | Mounted in | Notes |
 |---|---|---|
-| `shoplogs` (tmpfs, 32 MB) | shop-blue, shop-green at `/var/log/shop` (rw); opsapi (rw); chaos (rw) | each color writes `/var/log/shop/<color>/app.log` with rotation |
+| `shoplogs` (tmpfs, 32 MB) | shop-blue, shop-green at `/var/log/shop` (rw); opsapi (rw); chaos (rw); verdict-card and grader (ro) | each color writes `/var/log/shop/<color>/app.log` with rotation |
 | `faults` | chaos at `/faults` (rw); shop-blue, shop-green at `/faults` (ro) | `faults.json`, the in-app fault knobs |
 | `truth` | chaos only, `/truth` | ground-truth record per injected fault |
 | `platformdata` | platform, `/data` | active color, flags, ledger |
 | `opsdata` | opsapi, `/data` | ops job log, lockdown latch, audit head hashes |
-| `./runs` (bind) | agent at `/data/runs` (rw); oncall, grader, trappack (ro) | incidents (`inc-*`), intake items (`item-*`, each with `audit.jsonl`, `report.md`, `report.json`), `intake-index.jsonl`, `outbound.jsonl`, and the intake watcher's heartbeat `intake-watcher.json` |
+| `./runs` (bind) | agent at `/data/runs` (rw); oncall, grader, verdict-card, trappack (ro) | incidents (`inc-*`), intake items (`item-*`, each with `audit.jsonl`, `report.md`, `report.json`), `intake-index.jsonl`, `outbound.jsonl`, and the intake watcher's heartbeat `intake-watcher.json` |
+| `./eval-results` (bind) | grader at `/data/eval` (rw); verdict-card at `/data/eval` (rw, its own records in `cards/` only) | `make eval`'s verdicts `<run>.json`, which the scoreboard reads. No other service mounts it: the card shows a `<run>.json` here as `make eval`'s own record, and a `shift-<id>/<run>.json` as `make shift`'s (a test checks this against compose) |
 | `./intake` (bind) | agent at `/data/intake` (ro); trappack at `/data/intake` (rw) | outside files to triage; the agent can never change or delete them |
 | `./tests/trap-pack` (bind) | trappack at `/data/trap-pack` (rw) | where the runner writes `RUN-<UTC time>.md` |
 | `TRAP_DIR` (bind, default `./tests/intake/hostile`) | trappack at `/data/trap` (ro) | the folder `make trap-pack DIR=...` runs |
@@ -119,6 +120,14 @@ The fault injector and the grader. On `front`, `appnet` and `dockchaos`; never o
 - Faults: `bad-deploy` (v2 with `v2_error_rate`, deployed by `deploy-bot`), `disk-fill` (`log_level` debug set by a developer, plus old rotated logs), `memory-leak` (`leak_kb_per_request` and a prefill), `payments-down` (proxy disabled), `false-alarm` (a burst of scanner 404s), `payments-slow` (a latency toxic). Three fault variants sit apart from the six (`GET /scenarios` lists them under `variants`; see `docs/variants.md`): `orders-db-pool`, `profiler-dump` (a `dump_file` inject step writes an incompressible file into shop-blue's log folder) and `deploy-and-slow-payments`. Reset and expiry clear them like the six.
 - Each break writes a ground-truth record to `/truth/<run_id>.json`, from the scenario templates in `sandbox/chaos/templates.yaml`.
 - `POST /reset?keep_ops=1`: every reset step except the ops API reset, so the ops API and the agent keep their memory (job log and budgets, incidents, the repeat-page backstop). The unattended shift (`harness/shift.py`, `make shift`) uses it between faults; any other `keep_ops` value is refused with 400.
+
+## verdict-card (`harness/card_service.py`, port 8091, published on 127.0.0.1)
+
+The grader's own check of every break, for the dashboard's "Independent check" panel. On `front`, `appnet` and `dockchaos`; never on `opsnet`, so the agent cannot reach it, and it holds no key. Starts on a plain `docker compose up`.
+- Routes, all GET: `/health`, `/card` (the newest cards and whether the next press will be checked), `/verdict/<run_id>` (the full verdict record).
+- It watches chaos's `/status`, reads the break's record from `GET /truth/<run_id>`, and grades with the same code and truth file as `make eval` (`harness/run.py`, `harness/verdict.py`). The pass or fail word is exactly `make eval`'s success or failure; cost never moves it. The cost and spend-cap parts are Clockbot's own report, labelled so.
+- It writes its records to `eval-results/cards/` and never to the folder the scoreboard reads. For a run `make eval` or `make shift` also graded, it shows that record (`make shift` writes to `eval-results/shift-<id>/`; the card looks in the newest 50 of those folders).
+- Settings (today's values are the defaults): `STACK_PROJECT` (the compose project whose containers it reads, `clockbot`; the `grader` service takes the same setting, so `make eval` and the card read one project), `CARD_PORT` (host port, `8091`), `CARD_CORS_ORIGINS` (dashboard origins whose page may read it, `http://localhost:8080,http://127.0.0.1:8080`). The agent's `CLOCKBOT_MODE`, `CLOCKBOT_INCIDENT_USD` and `CLOCKBOT_DAY_USD` are passed unchanged.
 
 ## ops API (`clockbot/opsapi/`, port 7000) and agent (`clockbot/agent/`, port 7100)
 

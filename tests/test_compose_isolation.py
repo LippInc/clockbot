@@ -2,8 +2,9 @@
 
 The agent may only talk to the ops API, the dashboard, the oncall tool and the
 egress proxy. It must never share a network with the fault injector (chaos),
-the grader or a Docker socket proxy, hold a Docker socket, publish a port, or
-carry a secret that lets it approve, unlock or reset anything.
+the grader, the grader's verdict card or a Docker socket proxy, hold a Docker
+socket, publish a port, or carry a secret that lets it approve, unlock or reset
+anything.
 
 isolation_problems() returns every broken rule as text; the real file must give
 none, and each planted break below must be caught.
@@ -17,7 +18,7 @@ COMPOSE = Path(__file__).resolve().parents[1] / "docker-compose.yml"
 
 AGENT = "agent"
 AGENT_MAY_REACH = {"opsapi", "dashboard", "oncall", "egress"}
-NEVER_NEXT_TO_AGENT = {"chaos", "grader", "sockproxy-chaos", "sockproxy-ops"}
+NEVER_NEXT_TO_AGENT = {"chaos", "grader", "verdict-card", "sockproxy-chaos", "sockproxy-ops"}
 SOCKET_HOLDERS = {"sockproxy-chaos", "sockproxy-ops"}
 # Secrets that would let the agent approve, unlock, reset the harness or the
 # platform, or post fake alerts. AGENT_KEY is its own key and is expected.
@@ -100,7 +101,7 @@ def isolation_problems(compose):
             if not str(p).startswith("127.0.0.1:"):
                 out.append(f"{name} publishes {p} beyond localhost")
 
-    for name in ("chaos", "grader", "sockproxy-chaos"):
+    for name in ("chaos", "grader", "verdict-card", "sockproxy-chaos"):
         if name in services and "opsnet" in _nets(services[name]):
             out.append(f"{name} is on opsnet")
     return out
@@ -131,6 +132,7 @@ def test_planted_breaks_are_caught():
         "agent on dockchaos": lambda c: s(c)[AGENT]["networks"].append("dockchaos"),
         "chaos on opsnet": lambda c: s(c)["chaos"]["networks"].append("opsnet"),
         "grader on opsnet": lambda c: s(c)["grader"]["networks"].append("opsnet"),
+        "verdict card on opsnet": lambda c: s(c)["verdict-card"]["networks"].append("opsnet"),
         "opsnet not internal": lambda c: c["networks"]["opsnet"].pop("internal"),
         "agent on front": lambda c: s(c)[AGENT]["networks"].append("front"),
         "agent without networks": lambda c: s(c)[AGENT].pop("networks"),

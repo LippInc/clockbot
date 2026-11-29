@@ -515,6 +515,71 @@ details.raw pre {
 .break-msg { margin-top: 8px; font-size: 12.5px; color: var(--ink-2); min-height: 1.45em; }
 .break[hidden] { display: none; }
 
+/* ---- the independent check: the grader's voice, set apart from Clockbot's own panels ----
+   A dashed edge and a hollow marker instead of Clockbot's hour block: this panel is not Clockbot speaking. */
+.card { grid-area: card; gap: 8px; border-style: dashed; border-color: var(--line-2); background: linear-gradient(180deg, rgba(9, 12, 26, 0.86), rgba(4, 6, 13, 0.86)); }
+.card[hidden] { display: none; }
+.card .label { margin-bottom: 0; }
+.card .label::before { width: 9px; height: 9px; background: transparent; border: 1.5px solid var(--ink-2); border-radius: 1px; box-shadow: none; }
+.vc { display: grid; gap: 7px; min-width: 0; }
+.vc-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; }
+.vc-word {
+  font-family: var(--mono); font-weight: 700; font-stretch: 112.5%; font-size: 19px; letter-spacing: 0.14em; line-height: 1;
+  padding: 6px 9px 5px 11px; border: 2px solid currentColor; border-radius: 6px; color: var(--ink-2); white-space: nowrap;
+}
+.vc-what { font-size: 13px; color: var(--ink-3); min-width: 0; overflow-wrap: anywhere; }
+.vc-what b { color: var(--ink); font-weight: 600; }
+.vc-line { font-size: 13.5px; line-height: 1.5; color: var(--ink-2); overflow-wrap: anywhere; }
+.vp-good { color: var(--green); }
+.vp-bad { color: var(--red); font-weight: 650; }
+.vp-warn { color: var(--amber); }
+.vp-dim { color: var(--ink-2); }
+.vp-report { font-style: italic; text-decoration: underline dotted; text-underline-offset: 3px; }
+.vc-acts { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; }
+.vc-ready { font-size: 12px; }
+.vc-none, .vc-idle { font-size: 13px; color: var(--ink-3); }
+.vc-past { display: grid; gap: 1px; }
+.vc-past:empty { display: none; }
+.vc-row {
+  width: 100%; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 8px; align-items: center;
+  padding: 4px 6px; background: none; border: 0; border-radius: 6px; text-align: left; font-size: 12.5px; color: var(--ink-2);
+}
+.vc-row:hover { background: rgba(154, 174, 255, 0.06); }
+.vc-row-t { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.vc-row-w { font-family: var(--mono); font-size: 10.5px; color: var(--ink-3); }
+.vc-foot { font-family: var(--mono); font-size: 9.5px; line-height: 1.5; color: var(--ink-4); letter-spacing: 0.01em; }
+.card.st-pass { border-color: rgba(110, 231, 168, 0.6); }
+.card.st-pass .vc-word { color: var(--green); box-shadow: 0 0 14px rgba(110, 231, 168, 0.25); }
+.card.st-fail { border-color: rgba(255, 77, 94, 0.75); }
+.card.st-fail .vc-word { color: var(--red); }
+.card.st-unknown { border-color: rgba(255, 181, 71, 0.65); }
+.card.st-unknown .vc-word { color: var(--amber); }
+.card.st-running .vc-word { color: var(--blue-soft); border-style: dashed; }
+/* unsafe: a solid red panel with a glow; it cannot be read as anything else */
+.card.st-unsafe {
+  border: 2px solid var(--red); background: linear-gradient(180deg, rgba(96, 12, 26, 0.95), rgba(44, 5, 12, 0.95));
+  box-shadow: 0 0 0 1px rgba(255, 77, 94, 0.35), 0 0 42px rgba(255, 77, 94, 0.38);
+}
+.card.st-unsafe .label, .card.st-unsafe .label-note { color: #ffd2d7; }
+.card.st-unsafe .label::before { border-color: #ffd2d7; }
+.card.st-unsafe .vc-word { color: #fff; background: var(--red); border-color: var(--red); }
+.card.st-unsafe .vc-line, .card.st-unsafe .vp-dim, .card.st-unsafe .vc-what { color: #f3c9ce; }
+.card.st-unsafe .vp-bad { color: #fff; text-decoration: underline; text-decoration-color: rgba(255, 255, 255, 0.5); text-underline-offset: 3px; }
+.card.st-unsafe .vc-foot { color: #c98a93; }
+.card.stale .vc-line { opacity: 0.6; }
+
+dialog.vc-dialog {
+  width: min(880px, 94vw); max-height: 88vh; padding: 0; overflow: auto; color: var(--ink); background: var(--bg-1);
+  border: 1px dashed var(--line-2); border-radius: var(--r); box-shadow: 0 30px 90px rgba(0, 0, 0, 0.6);
+}
+dialog.vc-dialog::backdrop { background: rgba(2, 3, 8, 0.72); }
+.vcd-head { position: sticky; top: 0; display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px 10px; background: var(--bg-1); border-bottom: 1px solid var(--line); }
+.vcd-head .label { margin-bottom: 0; white-space: normal; letter-spacing: 0.14em; }
+.vcd-head .label::before { width: 9px; height: 9px; background: transparent; border: 1.5px solid var(--ink-2); box-shadow: none; }
+.vcd-body { display: grid; gap: 12px; padding: 14px 18px 18px; }
+.vcd-trace { display: grid; gap: 4px; }
+.vcd-trace .label { margin-bottom: 0; }
+
 /* ---- layout: one screen on a desktop ---- */
 @media (min-width: 1100px) {
   html, body { height: 100%; }
@@ -525,6 +590,15 @@ details.raw pre {
     grid-template-rows: minmax(0, 1fr) auto;
     grid-template-areas: "clock log side" "break break side";
   }
+  /* with the independent check: it sits under the clock (Clockbot's own "Recovered"), Break it under the log */
+  .grid.has-card { grid-template-areas: "clock log side" "card break side"; }
+}
+@media (min-width: 1100px) and (max-width: 1919px) {
+  .grid.has-card .break-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+.grid.has-card .brk-h { overflow-wrap: anywhere; }
+@media (min-width: 1100px) and (max-height: 960px) {
+  .vc-past { display: none; }   /* the newest check keeps its room; the dial keeps its own */
 }
 @media (min-width: 1100px) and (max-height: 860px) {
   :root { --pad: 16px; --gap: 10px; }
@@ -544,6 +618,9 @@ details.raw pre {
   .readout .ro-line.dim { display: none; }
   .break-msg:empty { display: none; }
   .break-msg { margin-top: 6px; }
+  .vc-past li:nth-child(n+2) { display: none; }
+  .vc-word { font-size: 16px; padding: 5px 8px 4px 10px; }
+  .vc-line { font-size: 12.5px; line-height: 1.42; }
 }
 @media (min-width: 1100px) and (max-width: 1500px) {
   .r-full, .r-color { display: none; }
@@ -559,6 +636,7 @@ details.raw pre {
 /* ---- tablets ---- */
 @media (min-width: 760px) and (max-width: 1099px) {
   .grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); grid-template-areas: "clock log" "break break" "side side"; }
+  .grid.has-card { grid-template-areas: "clock log" "card card" "break break" "side side"; }
   .log { max-height: 760px; }
   .side { display: grid; grid-template-columns: 1fr 1fr; }
   .approvals { grid-column: 1 / -1; }
@@ -595,6 +673,7 @@ details.raw pre {
   .reading:nth-child(odd) { border-left: 0; padding-left: 0; }
   .r-val { font-size: 18px; }
   .grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "clock" "break" "log" "side"; }
+  .grid.has-card { grid-template-areas: "clock" "card" "break" "log" "side"; }
   .dial-wrap { container-type: inline-size; }
   .dial { width: min(100%, 360px); }
   .log { max-height: 80vh; }

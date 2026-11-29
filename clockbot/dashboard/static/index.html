@@ -77,12 +77,28 @@
     </section>
   </aside>
 
+  <!-- The one panel that is not Clockbot's own claim: the grader's verdict, read by this browser from its own service. -->
+  <section class="panel card" id="card" aria-labelledby="card-title" hidden>
+    <h2 class="label" id="card-title">Independent check <span class="label-note" id="card-note">the grader, not Clockbot</span></h2>
+    <div class="vc" id="vc"></div>
+    <ul class="vc-past" id="vc-past" aria-label="Earlier checks"></ul>
+    <p class="vc-foot" id="vc-foot"></p>
+  </section>
+
   <section class="panel break" id="break" aria-labelledby="break-title" hidden>
     <h2 class="label" id="break-title">Break it <span class="label-note" id="break-note">fault injector</span></h2>
     <div class="break-grid" id="break-grid"></div>
     <p class="break-msg" id="break-msg" role="status"></p>
   </section>
 </main>
+
+<dialog class="vc-dialog" id="vc-dialog" aria-labelledby="vcd-title">
+  <div class="vcd-head">
+    <h2 class="label" id="vcd-title">Independent check</h2>
+    <button type="button" class="btn quiet small" id="vcd-close">Close</button>
+  </div>
+  <div class="vcd-body" id="vcd-body"></div>
+</dialog>
 
 <div class="sr-only" id="announce" aria-live="polite"></div>
 <noscript><p class="noscript">The Clockbot dashboard needs JavaScript.</p></noscript>
