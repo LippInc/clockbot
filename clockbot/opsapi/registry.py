@@ -185,21 +185,26 @@ class Registry:
     def alert_service(self, alert: dict) -> str | None:
         return alert_service(self.profile, alert)
 
-    def _gate_alerts(self, alerts, now: float | None) -> list[tuple[str, str | None, str]]:
+    def _gate_alerts(self, alerts, now: float | None, with_source: bool = False) -> list[tuple]:
         """(alert name, the service it names, firing | resolved) for every firing and recently resolved alert, from
-        the profile-mode alert book (`clockbot.alerts.AlertBook`, Alert records) or today's book (dict records)."""
+        the profile-mode alert book (`clockbot.alerts.AlertBook`, Alert records) or today's book (dict records).
+        `with_source` adds the id of the source that sent it (today's book only ever holds Alertmanager's)."""
         if isinstance(alerts, FileAlertBook):
             t = self.env.clock() if now is None else now
             # An alert of a source the loaded file no longer lists (a reload removed it) releases nothing: its
             # recently resolved alerts stay in the book for ALERT_RECENT_S, and the file is the only authority.
             # The setup test alert (`check --test-alert`) is never real: it releases nothing (`testalert.is_test`).
             listed = {src.id for src in self.profile.alerts.sources}
-            return ([(a.name, a.service, "firing") for a in alerts.firing(t) if a.source in listed and not is_test(a)]
-                    + [(a.name, a.service, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)
+            def row(a, phase):
+                return (a.name, a.service, phase) + ((a.source,) if with_source else ())
+            return ([row(a, "firing") for a in alerts.firing(t) if a.source in listed and not is_test(a)]
+                    + [row(a, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)
                        if a.source in listed and not is_test(a)])
-        return ([(a["alertname"], self.alert_service(a), "firing") for a in alerts.firing()]
-                + [(a["alertname"], self.alert_service(a), "resolved")
-                   for a in alerts.recently_resolved(config.ALERT_RECENT_S)])
+
+        def legacy(a, phase):
+            return (a["alertname"], self.alert_service(a), phase) + (("alertmanager",) if with_source else ())
+        return ([legacy(a, "firing") for a in alerts.firing()]
+                + [legacy(a, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S)])
 
     def _test_alerts(self, alerts, now: float | None) -> list[str]:
         """`<name> on <service>` of each setup test alert the book holds as firing or recently resolved: the gate names
@@ -229,22 +234,24 @@ class Registry:
             return RCheck("runbook_allows", NOT_MET, f"{entry.id} acts on no service, so no alert can release it", [],
                           source="setup file")
         svc = entry.service_of(params)
-        allowed_by, seen = set(), set()
-        for name, at, phase in self._gate_alerts(alerts, now):
+        allowed_by, seen, sent_by, released_by = set(), set(), set(), set()
+        for name, at, phase, source in self._gate_alerts(alerts, now, with_source=True):
             tag = " (resolved)" if phase == "resolved" else ""
             seen.add(f"{name}{tag}" + (f" on {at}" if at else " (no service)"))
+            sent_by.add(source)
             if self.releases(entry.id, name, at, phase, svc):
                 allowed_by.add(name)
+                released_by.add(source)
         for name in self._test_alerts(alerts, now):
             seen.add(f"{name} (a setup test alert: it releases nothing)")
         if allowed_by:
             names = sorted(allowed_by)
             return RCheck("runbook_allows", MET, f"the setup file lists {entry.id} for {', '.join(names)} on {svc}",
-                          names, source="alertmanager+setup file")
+                          names, source="+".join(sorted(released_by)) + "+setup file")
         if not seen:
-            return RCheck("runbook_allows", NOT_MET, "no alert is firing or recently resolved", [], source="alertmanager")
+            return RCheck("runbook_allows", NOT_MET, "no alert is firing or recently resolved", [], source="alert book")
         return RCheck("runbook_allows", NOT_MET, f"no alert releases {entry.id} on {svc}: " + ", ".join(sorted(seen)),
-                      sorted(seen), source="alertmanager+setup file")
+                      sorted(seen), source="+".join(sorted(sent_by)) + "+setup file" if sent_by else "alert book")
 
     def budget_checks(self, entry: Entry, log, params: dict | None = None, legacy_log: bool = False) -> list[RCheck]:
         """The action's budget (B1: per target service with `budget_scope: target`) and the day cap, from the job
