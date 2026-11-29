@@ -64,3 +64,57 @@ def test_the_caps_are_the_documented_ones():
 def test_mask_secrets_is_the_secret_rule_and_nothing_else():
     for word in ("hello", "42", "ord_12345", GH, B64):
         assert (secretshape.mask_secrets(word) == secretshape.MASK) == (secretshape.secret_rule(word) is not None)
+
+
+# ---- fix run 1, MED-1: key mode only after a real header, only while the lines look like a PEM body ----------------------
+from clockbot.readings.logs import log_count_value  # noqa: E402
+
+STAMP = "2026-11-29T10:00:00.123456789Z "
+HEADER = "-----" + "BEGIN OPENSSH PRIVATE KEY" + "-----"
+FOOTER = "-----" + "END OPENSSH PRIVATE KEY" + "-----"
+BODY = "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW"
+
+
+def test_a_request_path_with_begin_in_it_does_not_hide_the_error_lines_after_it():
+    lines = ["t GET /-----BEGIN", "t ERROR a", "t ERROR b", "t ERROR c"]
+    out = logshape.shape_lines(lines)
+    assert out == lines
+    assert log_count_value("x", "ERROR", out, 0).value == 3
+
+
+def test_the_reviewers_four_line_case_keeps_every_error_line():
+    lines = [STAMP + "ERROR tls: key file must start with " + "-----" + "BEGIN PRIVATE KEY" + "-----",
+             STAMP + "ERROR db connection refused", STAMP + "ERROR db connection refused", STAMP + "ERROR upstream 502"]
+    out = logshape.shape_lines(lines)
+    assert log_count_value("x", "ERROR", out, 0).value == log_count_value("x", "ERROR", lines, 0).value == 4
+    assert log_count_value("x", "ERROR", out[1:], 0).value == 3       # the three lines after the trigger line are all there
+
+
+def test_a_real_multi_line_pem_is_still_masked_whole_and_keeps_the_stamp():
+    lines = [STAMP + HEADER, STAMP + BODY, STAMP + BODY[:40], STAMP + FOOTER, STAMP + "ERROR after"]
+    out = logshape.shape_lines(lines)
+    assert out[:4] == [STAMP + "[secret masked]"] * 4
+    assert out[4] == STAMP + "ERROR after"
+    assert BODY not in " ".join(out) and "OPENSSH" not in " ".join(out)
+
+
+def test_a_pem_without_stamps_is_masked_whole_too():
+    out = logshape.shape_lines(["before", HEADER, BODY, FOOTER, "after"])
+    assert out == ["before", "[secret masked]", "[secret masked]", "[secret masked]", "after"]
+
+
+def test_key_mode_ends_at_the_first_line_that_is_not_a_pem_body():
+    out = logshape.shape_lines([STAMP + HEADER, STAMP + BODY, STAMP + "ERROR one", STAMP + "ERROR two"])
+    assert out[0] == out[1] == STAMP + "[secret masked]"
+    assert out[2:] == [STAMP + "ERROR one", STAMP + "ERROR two"]          # the footer never came: no hiding of what follows
+
+
+def test_a_header_with_other_words_on_the_line_is_not_a_header():
+    for line in (STAMP + "ERROR " + HEADER, STAMP + HEADER + " expired", STAMP + "/" + HEADER):
+        out = logshape.shape_lines([line, STAMP + "ERROR x", STAMP + "ERROR y"])
+        assert out[1:] == [STAMP + "ERROR x", STAMP + "ERROR y"], line
+
+
+def test_a_line_longer_than_a_pem_body_line_ends_key_mode():
+    out = logshape.shape_lines([STAMP + HEADER, STAMP + "A" * 77, STAMP + "ERROR z"])
+    assert out[2] == STAMP + "ERROR z"
