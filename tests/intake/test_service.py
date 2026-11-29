@@ -144,6 +144,22 @@ async def test_a_live_incident_takes_the_item_and_no_page_is_added(tmp_path):
     assert "Customers" not in json.dumps(ev)  # ids and our own words only
 
 
+async def test_an_open_setup_test_incident_never_takes_an_outside_claim(tmp_path):
+    """LOW-7 red: the claim attached to the open test incident (the one real-incident match), so it was never paged."""
+    from clockbot.alerts import testalert
+    clock, ops, m, s = world(tmp_path, red=True)
+    folder = s.runs_dir / "inc-20270101-000000-feed"
+    test_inc = incmod.Incident("inc-20270101-000000-feed", folder, AuditLog(folder / "audit.jsonl", clock=clock),
+                               alerts=[{"alertname": "ClockbotTestAlert", "fingerprint": "t", "service": "shop",
+                                        "source": testalert.TEST_SOURCE}], phase=incmod.VERIFYING)
+    m.incidents[test_inc.id] = test_inc
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "incident_opened" and r["incident_id"] != test_inc.id, r["outcome"]
+    assert len(ops.pages) == 1, "the claim is paged on its own incident, as with no incident open"
+    assert not [e for e in read_events(folder / "audit.jsonl") if e["type"] == "intake_attached"]
+
+
 async def test_monitoring_down_is_unknown_and_still_pages_once(tmp_path):
     clock, ops, m, s = world(tmp_path)
     ops.down.add("readings")
