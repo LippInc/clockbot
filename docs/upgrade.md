@@ -8,6 +8,12 @@ Configured by [`deploy/docker/compose.yml`](../deploy/docker/compose.yml) (see [
 
 ### What you run
 
+Which `docker compose` flags to use (keep the same flags for every `build`, `run`, `up` and `logs` command below, and in "How to go back"):
+
+- **Default install:** `docker compose -f deploy/docker/compose.yml ...`
+- **Install under its own Compose project name** (a second install on the same host, with its own `CLOCKBOT_IMAGE_TAG` and `CLOCKBOT_DASHBOARD_PORT`): `docker compose -f deploy/docker/compose.yml -p <name> ...` (without `-p <name>`, Compose acts on the default `clockbot-install` project).
+- **With the monitoring kit on** (after `python tools/setup.py kit --write`): `docker compose -f deploy/docker/compose.yml -f deploy/docker/kit/clockbot-join.yml ...` (add `-p <name>` too if that install has its own project name; without the join file, `opsapi` leaves the kit's network and kit readings go `not_checked`).
+
 1. Fetch the new version in your Clockbot checkout (for example `git pull`, or check out the release commit/tag).
 2. Build the new image, then check your setup file with it **before** restarting anything:
 
@@ -61,7 +67,7 @@ Configured by [`deploy/host/install.sh`](../deploy/host/install.sh) and the unit
 sudo bash deploy/host/install.sh /path/to/clockbot.yaml
 ```
 
-`install.sh` is also the check. Before it touches anything that runs, it stages the new code, builds the new packages into `/opt/clockbot/venv.new` from the new `requirements.txt` (it reuses the installed venv only when that venv was built from the same `requirements.txt`; building needs the network), and loads your setup file with the new code on those packages. A file the new code refuses stops the run there. You do not need `python` on the host or any other check beforehand.
+`install.sh` is also the check. Before it touches anything that runs, it stages the new code, builds the new packages into `/opt/clockbot/venv.new` from the new `requirements.txt` (it reuses the installed venv only when that venv was built from the same `requirements.txt`; building needs the network), and loads your setup file with the new code on those packages. A file the new code refuses stops the run there. You do not need `python` on the host or any other check beforehand. Run one install or upgrade at a time: `install.sh` does not lock against two runs at once.
 
 ### What is kept
 
@@ -78,7 +84,7 @@ sudo bash deploy/host/install.sh /path/to/clockbot.yaml
   - `/opt/clockbot/app.old` (the code), `/opt/clockbot/venv.old` (the packages, when the new version needs new ones) and `/opt/clockbot/bin.old`;
   - `/opt/clockbot/etc.old`: copies, with their modes and owners, of `/etc/clockbot/clockbot.yaml`, `ports.env`, `agent.env`, `firewall.nft`, `/etc/sudoers.d/clockbot-ops` and the unit files in `/etc/systemd/system`.
 
-  If anything fails after that (the sudoers check, a unit that does not start, step 7's checks, or a signal such as your ssh session dropping), `install.sh` puts all of it back, runs `systemctl daemon-reload`, restarts every Clockbot unit, runs step 7's checks again (file modes, `agent.env`, `sudo -n -l`, `/health` on ops API, agent and dashboard, `systemctl is-active`) and prints which step failed and exactly one of `rolled back and healthy` or `rolled back but NOT healthy: <reasons>`. It exits `1`. Once step 7 passes, the kept copies are deleted.
+  If anything fails after that (the sudoers check, a unit that does not start, step 7's checks, or a signal such as your ssh session dropping), `install.sh` puts all of it back, runs `systemctl daemon-reload`, restarts every Clockbot unit only if the upgrade had already restarted them, runs step 7's checks again (file modes, `agent.env`, `sudo -n -l`, `/health` on ops API, agent and dashboard, `systemctl is-active`) and prints which step failed and exactly one of `rolled back and healthy` or `rolled back but NOT healthy: <reasons>`. It exits `1` (or `130`, `143`, or `129` after Ctrl-C, `TERM`, or `HUP`). Once step 7 passes, the kept copies are deleted.
 - **Not rolled back:** `/etc/clockbot/ops.env` (an upgrade only adds keys that are missing), the system users and the journal group membership, apt packages, and the state folders (`/var/lib/clockbot-ops`, `/var/lib/clockbot-agent`), which install.sh never touches.
 - **A run that was killed outright** (`kill -9`, power loss) leaves the kept copies. The next run puts `app.old` back as `app` if `app` is missing (and says so), keeps any `.old` copy next to a live folder as the copy to go back to, and never deletes one before step 7 passes.
 - **Manual downgrade:** check out the old version (`git checkout <old-ref>`) and run the same command:
