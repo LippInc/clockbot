@@ -98,6 +98,7 @@ async def test_an_incident_open_when_the_agent_died_is_handed_over_with_its_aler
         await asyncio.sleep(0)
     m.incidents[iid].task.cancel()      # the process dies mid-incident
     await asyncio.gather(m.incidents[iid].task, return_exceptions=True)
+    ops.live_alerts = {"firing": [alert("ShopErrorRateHigh", "fp9")], "recently_resolved": []}  # it still fires
     m2 = incmod.Manager(ops, VIEW, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
     assert await m2.recover() == [iid]
     r = row_of(m2, iid)
@@ -176,6 +177,7 @@ async def test_a_recovered_hand_over_holds_back_a_repeat_page_after_a_restart(tm
     await asyncio.gather(m.incidents[iid].task, return_exceptions=True)
     ops.services = real_services
     assert ops.pages == []
+    ops.live_alerts = {"firing": [alert("NoSuchAlert", "fpR")], "recently_resolved": []}  # it still fires (N1)
     m2 = incmod.Manager(ops, VIEW, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
     assert await m2.recover() == [iid]
     assert [p["incident_id"] for p in ops.pages] == [iid] and ops.pages[0]["kind"] == "your_turn"

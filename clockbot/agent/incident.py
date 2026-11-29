@@ -1609,6 +1609,17 @@ class Manager:
             opened = next((e for e in events if e["type"] == "incident_opened"), None)
             if inc.phase == CLOSED and ((opened or {}).get("data") or {}).get("source") != "intake":
                 kept.append(inc)
+        if kept:  # what fires now: a resolve sent while this agent was down never reached it (A2 review N1)
+            try:
+                live = await self.ops.alerts()
+                firing = {a.get("fingerprint") for a in (live or {}).get("firing", []) if isinstance(a, dict)}
+            except Exception:
+                kept, firing = [], set()  # cannot tell: keep none (fewer pages held back, never more)
+            for inc in kept:
+                for a in inc.alerts:
+                    if a.get("fingerprint") not in firing:
+                        a["status"] = "resolved"
+                self._save_row(inc)  # its row says the same as the record
         for inc in kept:  # after the loop: the recovery pages themselves are judged as before
             self.incidents.setdefault(inc.id, inc)
         return out
