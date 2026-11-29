@@ -472,6 +472,10 @@ def test_p3_every_service_binds_loopback_and_nothing_can_widen_it():
         sys.path.remove(str(HOST))
 
 
+def test_p3_serve_never_trusts_forwarded_headers():
+    assert "proxy_headers=False" in SERVE.read_text(encoding="utf-8")
+
+
 def test_p3_serve_refuses_an_unknown_service(capsys):
     sys.path.insert(0, str(HOST))
     try:

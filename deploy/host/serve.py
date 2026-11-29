@@ -68,7 +68,8 @@ def main(argv: list[str]) -> int:
     else:
         from clockbot.dashboard.app import create_app
         app = create_app()
-    uvicorn.run(app, host=HOST, port=port, access_log=False)
+    # proxy_headers off: uvicorn would otherwise let X-Forwarded-For rewrite the peer address (as in launch.main)
+    uvicorn.run(app, host=HOST, port=port, access_log=False, proxy_headers=False)
     return 0
 
 
