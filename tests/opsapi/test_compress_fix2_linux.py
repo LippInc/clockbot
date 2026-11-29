@@ -107,3 +107,44 @@ async def test_a_legacy_job_whose_first_file_fails_keeps_the_plain_record(tmp_pa
     deny_open(monkeypatch, "app.log.3")
     state = await run_job(tmp_path, jobs.compress_steps(Tel(), plan(d)))
     assert state["status"] == "failed" and state["steps"][0] == {"step": "compress", "ok": False}, state["steps"]
+
+
+# ---- fix run 3, MED-1: symlinks and hard links named like rotated logs are refused and recorded, and never stop the job -----------
+def _only_the_real_log_is_compressed(d, state):
+    assert state["status"] == "done" and not state.get("error"), state
+    assert (d / "app.log.1.gz").exists() and not (d / "app.log.1").exists()      # the real rotated log was compressed
+    assert [s["file"] for s in state["steps"]] == ["app.log.1", "app.log.2", "app.log.3", "app.log.4"], state["steps"]
+    assert all("refused" in s and "moved" not in s for s in state["steps"][1:]), state["steps"]   # in the record, not counted
+
+
+async def test_profile_route_one_real_log_and_three_symlinks_is_done(tmp_path):
+    d = folder_of(tmp_path, {"app.log.1": A})
+    (tmp_path / "elsewhere").write_bytes(A)
+    for k in (2, 3, 4):
+        os.symlink(tmp_path / "elsewhere", d / f"app.log.{k}")
+    state = await run_job(tmp_path, hostfiles.compress_steps(str(d)))
+    _only_the_real_log_is_compressed(d, state)
+    assert [s["refused"] for s in state["steps"][1:]] == ["is a symlink"] * 3
+    assert (tmp_path / "elsewhere").read_bytes() == A and all((d / f"app.log.{k}").is_symlink() for k in (2, 3, 4))
+
+
+async def test_profile_route_one_real_log_and_three_hard_linked_logs_is_done(tmp_path):
+    d = folder_of(tmp_path, {"app.log.1": A})
+    (tmp_path / "elsewhere").write_bytes(A)
+    for k in (2, 3, 4):
+        os.link(tmp_path / "elsewhere", d / f"app.log.{k}")
+    state = await run_job(tmp_path, hostfiles.compress_steps(str(d)))
+    _only_the_real_log_is_compressed(d, state)
+    assert all(s["refused"].startswith("has other names") for s in state["steps"][1:]), state["steps"]
+    assert all((d / f"app.log.{k}").read_bytes() == A for k in (2, 3, 4))      # no hard-linked log was deleted
+
+
+async def test_profile_route_three_symlinks_and_three_changed_of_four_real_files_stops_on_three_changed_vs_one_done(
+        tmp_path, monkeypatch):
+    d = folder_of(tmp_path, {f"app.log.{k}": A for k in (4, 5, 6, 7)})
+    (tmp_path / "elsewhere").write_bytes(A)
+    for k in (1, 2, 3):
+        os.symlink(tmp_path / "elsewhere", d / f"app.log.{k}")
+    app_moves_the_log_away(monkeypatch, d, only={"app.log.5", "app.log.6", "app.log.7"})
+    state = await run_job(tmp_path, hostfiles.compress_steps(str(d)))
+    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 7), state   # 3 changed, 1 done, 7 tried

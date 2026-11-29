@@ -351,7 +351,8 @@ class CompressTally:
     one-step-per-file job share this class, so the stop rule is written once). `add` takes each file's result; `stop` is the
     failed job that rule asks for, or None. A refused file costs nothing (our copy is removed), so refusals alone free nothing:
     the job gives up only when they are at least `ROTATED_TOO_FAST_REFUSALS` AND at least as many as the files that did compress.
-    A skipped file counts toward the files tried only."""
+    Only a refusal marked `"moved": True` counts (the app changed the file while we worked on it); a file refused for what it is
+    (a symlink, a second hard link) stays in the record like a skipped one and counts toward the files tried only."""
 
     def __init__(self) -> None:
         self.done: list[dict] = []
@@ -368,7 +369,7 @@ class CompressTally:
         return any(compress_acted(d) for d in self.done)
 
     def stop(self) -> StepFailed | None:
-        refused = sum(1 for d in self.done if "refused" in d)
+        refused = sum(1 for d in self.done if d.get("moved"))      # only the refusals that mean the app changed the file; a symlink or hard link is recorded, never counted
         worked = sum(1 for d in self.done if compress_acted(d))
         if refused >= ROTATED_TOO_FAST_REFUSALS and refused >= worked:
             err = StepFailed(rotated_too_fast_text(refused, len(self.done)))

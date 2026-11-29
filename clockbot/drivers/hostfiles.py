@@ -5,7 +5,7 @@ the service the folder belongs to: the systemd driver's steps, and the ops API's
 
 - `rotated_files(folder)`: the files in a folder that match the rotation pattern (the template's `rotated_files_present`);
 - `compress_steps(folder)`: one job step per rotated file, built on `compress_one`, all counting into one `jobs.CompressTally`
-  (the stop rule of the built-in table's job: 3 refused files and at least as many as worked ends the job as failed);
+  (the stop rule of the built-in table's job: 3 files the app changed under us and at least as many as worked ends the job as failed);
 - `compress_one(...)`: gzip one file through file descriptors (below);
 - `check_folder(...)`: read-only-ish proofs that this process can write the folder and refuses a symlink out of it.
 
@@ -325,6 +325,13 @@ def _refused(name: str, why: str) -> dict:
     return {"file": name, "refused": why}
 
 
+def _moved(name: str, why: str, **extra) -> dict:
+    """A refusal that means the app changed the file under us (rotated, replaced or deleted it while we worked). Only these carry
+    `"moved": True`, and only these count toward the job's stop rule (`jobs.CompressTally.stop`): a symlink or a hard-linked file
+    is refused too, but the app changed nothing, so it is recorded and never stops a job."""
+    return {"file": name, "refused": why, "moved": True, **extra}
+
+
 def _other_names(st: os.stat_result) -> str:
     return f"has other names (st_nlink {st.st_nlink}); a log with a second hard link is never compressed"
 
@@ -414,7 +421,7 @@ def _compress_in(dfd: int, name: str, stop) -> dict:
         if not stat.S_ISREG(fst.st_mode):
             return _refused(name, "is not a regular file")
         if not os.path.samestat(st, fst):
-            return _refused(name, "changed while being opened")
+            return _moved(name, "changed while being opened")
         if fst.st_nlink > 1:
             return _refused(name, _other_names(fst))
         if gz_present:
@@ -552,10 +559,10 @@ def _finish_earlier(dfd: int, name: str, src: int, fst: os.stat_result, stop) ->
     except FileNotFoundError:
         cur = None
     if cur is None or (cur.st_dev, cur.st_ino) != (fst.st_dev, fst.st_ino) or cur.st_nlink != 1:
-        return {"file": name, "refused": CHANGED}
+        return _moved(name, CHANGED)
     deleted, extra = _take_away(dfd, name, (fst.st_dev, fst.st_ino))
     if not deleted:
-        return {"file": name, "refused": CHANGED, **extra}
+        return _moved(name, CHANGED, **extra)
     return {"file": name, "finished": gzname.FINISHED, "bytes_freed": fst.st_size}
 
 
@@ -616,7 +623,7 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
     try:
         os.link(tmp, gz, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
     except FileExistsError:
-        return _refused(name, f"{gz} appeared while compressing; it was not overwritten")
+        return _moved(name, f"{gz} appeared while compressing; it was not overwritten")
     except OSError as exc:
         raise StepFailed(f"{name}: cannot publish {gz} by hard link ({exc.strerror}); no copy is made without hard "
                          f"links, the original is kept") from None
@@ -628,8 +635,8 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
     if pub is None or not os.path.samestat(mine, pub):
         if pub is not None and stat.S_ISLNK(pub.st_mode):
             _unlink_quiet(dfd, gz)       # a link to the symlink that was swapped in: only the name goes
-        return _refused(name, f"the temporary copy was replaced while compressing, so {gz} was not published; "
-                              f"nothing deleted")
+        return _moved(name, f"the temporary copy was replaced while compressing, so {gz} was not published; "
+                           f"nothing deleted")
     _fsync_dir(dfd)
     # 5. one more look right before the delete, and the name must still lead to the file that was read
     if stop():
@@ -641,10 +648,10 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
         cur = None
     now_src = os.fstat(src)
     if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
-        return {"file": name, "refused": CHANGED, **_remove_published(dfd, gz, mine)}
+        return _moved(name, CHANGED, **_remove_published(dfd, gz, mine))
     deleted, extra = _take_away(dfd, name, (now_src.st_dev, now_src.st_ino))   # the one thing this driver deletes
     if not deleted:
-        return {"file": name, "refused": CHANGED, **extra, **_remove_published(dfd, gz, mine)}
+        return _moved(name, CHANGED, **extra, **_remove_published(dfd, gz, mine))
     return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
 
 

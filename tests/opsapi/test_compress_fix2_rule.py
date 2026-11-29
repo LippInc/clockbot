@@ -19,7 +19,13 @@ def worked(name):
 
 
 def refused(name):
-    return {"file": name, "refused": REFUSED}
+    """What the driver returns when the app changed the file under us (`hostfiles._moved`): it carries `moved`."""
+    return {"file": name, "refused": REFUSED, "moved": True}
+
+
+def refused_for_what_it_is(name, why="is a symlink"):
+    """A refusal that is about the file itself (a symlink, a second hard link): the app changed nothing, so no `moved`."""
+    return {"file": name, "refused": why}
 
 
 def skipped(name):
@@ -94,3 +100,42 @@ def test_the_tally_is_the_one_rule_for_both_routes():
     assert err is not None and str(err) == jobs.rotated_too_fast_text(3, 3) and len(err.result["files"]) == 3
     fresh = CompressTally()
     assert fresh.stop() is None and fresh.total() == {"files": [], "bytes_freed": 0}     # empty: no stop, no crash
+
+
+# ---- fix run 3, MED-1: only a refusal that means "the app changed the file" counts toward the stop ---------------------------------
+async def test_a_symlink_or_hard_link_refusal_is_recorded_but_never_stops_a_job_that_worked(tmp_path, monkeypatch):
+    rs = [worked("app.log.1")] + [refused_for_what_it_is(f"app.log.{k}") for k in (2, 3, 4)]
+    state = await run_profile_job(tmp_path, monkeypatch, rs)
+    assert state["status"] == "done" and not state.get("error"), state
+    assert [s["file"] for s in state["steps"]] == ["app.log.1", "app.log.2", "app.log.3", "app.log.4"]
+    assert [s["refused"] for s in state["steps"][1:]] == ["is a symlink"] * 3         # every refusal stays in the record
+
+
+async def test_the_stop_counts_the_files_the_app_changed_not_the_ones_refused_for_what_they_are(tmp_path, monkeypatch):
+    # 3 symlinks, then 4 real files: 1 compressed, 3 changed under us. The stop is "3 changed vs 1 done", reached at the last
+    # file; counting the symlinks would have stopped it after the third one, before any real file was tried.
+    rs = [refused_for_what_it_is(f"app.log.{k}") for k in (7, 6, 5)] + [worked("app.log.4")] \
+        + [refused(f"app.log.{k}") for k in (3, 2, 1)]
+    state = await run_profile_job(tmp_path, monkeypatch, rs)
+    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 7), state
+    assert len(state["steps"]) == 7 and not state["pending"], state
+
+
+async def test_two_files_changed_among_three_symlinks_is_done(tmp_path, monkeypatch):
+    rs = [refused_for_what_it_is(f"app.log.{k}") for k in (6, 5, 4)] + [refused("app.log.3"), refused("app.log.2"),
+                                                                       worked("app.log.1")]
+    state = await run_profile_job(tmp_path, monkeypatch, rs)
+    assert state["status"] == "done", state
+
+
+def test_the_tally_counts_only_the_marked_refusals():
+    t = CompressTally()
+    for k in range(5):
+        t.add(refused_for_what_it_is(f"a{k}"))
+    assert t.stop() is None and len(t.done) == 5          # 5 refused for what they are: no stop
+    for k in range(2):
+        t.add(refused(f"m{k}"))
+    assert t.stop() is None                                # 2 changed: not yet
+    t.add(refused("m2"))
+    err = t.stop()
+    assert err is not None and str(err) == jobs.rotated_too_fast_text(3, 8)
