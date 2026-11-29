@@ -729,7 +729,6 @@
    "NAME_HEX": "[0-9a-fA-F]{6,}",
    "NAME_KEEP": 40,
    "NAME_MAX": 64,
-   "NAME_STAMP": "[0-9]{8}T[0-9]{6}Z",
    "NAME_UNSAFE": "[^A-Za-z0-9._-]",
    "NAME_WORDS": [
     "access",

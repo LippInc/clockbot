@@ -435,7 +435,6 @@ async def test_degraded_mode_off_needs_the_resolved_alert_and_a_healthy_minute(e
 
 # ---- log compression ------------------------------------------------------------------------
 
-@pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="the legacy compress calls the driver's fd-safe compress: Linux only")
 async def test_compress_touches_only_rotated_files_in_the_folder(env, monkeypatch, tmp_path):
     _, client, world, clock, s = env
     monkeypatch.setattr(telemetry, "volume_usage", lambda root: (1000, 900))
