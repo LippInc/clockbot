@@ -4,7 +4,9 @@ file says, never from a table of one app's ids.
 A label for the report and nothing else: no action, page or rule reads it. The owner's own `cause` on an action
 (setup file, closed list) wins. Without one the label comes from the fix that ran: its verb, the readings its own
 checks met, and, for a switch, whether the service it protects depends on one whose liveness read 0 when the
-decision was made. Anything the evidence does not settle is `unknown`, never a guess.
+decision was made. When no fix ran, it comes the same way from a fix whose evidence checks were met but that a mode
+or a limit held back, if the newest decision about that fix still said so (the report marks it "held back, not
+fixed"). Anything the evidence does not settle is `unknown`, never a guess.
 """
 from __future__ import annotations
 
@@ -96,9 +98,13 @@ def cause_with_held(view, alerts: list[dict], done: list[dict], outcome: str, im
     if done:
         found = _from_candidates(view, service, done, decisions, levels)
         return (found if found is not None else dict(UNKNOWN)), False
-    held = [{"op": o["op"], "params": o.get("params") or {}}
-            for d in decisions for o in d.get("outcomes", [])
-            if o.get("op") and o.get("state") == "gated"]
+    newest: dict[tuple[str, str], tuple[dict, object]] = {}  # (op, params) -> (fix, its newest state); first-seen order
+    for d in decisions:
+        for o in d.get("outcomes", []):
+            if o.get("op"):
+                fix = {"op": o["op"], "params": o.get("params") or {}}
+                newest[(fix["op"], repr(sorted(fix["params"].items())))] = (fix, o.get("state"))
+    held = [fix for fix, state in newest.values() if state == "gated"]  # a later decision that ruled it out wins
     if held:
         found = _from_candidates(view, service, held, decisions, levels)
         if found is not None:

@@ -275,6 +275,25 @@ def test_item3_not_met_and_not_checked_stay_unknown():
         assert got == UNKNOWN
 
 
+def test_item3_held_then_ruled_out_by_a_later_decision_gives_no_held_cause():
+    """Review L1: round 1 holds the restart, a joined alert starts round 2, which reads the fix not_met. The newest
+    decision about the fix wins: no held cause (false_alarm when nothing was done and customers are fine)."""
+    from clockbot.agent.cause import UNKNOWN, cause_with_held
+    view = _cause_view()
+    alerts = [{"alertname": "ServiceDown", "service": "web-worker"}]
+    held = {"op": "restart_web_worker", "params": {}, "state": "gated",
+            "checks": [chk("trigger", "met", "down", reading="web-worker.up")]}
+    ruled_out = {"op": "restart_web_worker", "params": {}, "state": "not_met",
+                 "checks": [chk("trigger", "not_met", "up again", reading="web-worker.up")]}
+    decisions = [{"outcomes": [held]}, {"outcomes": [ruled_out]}]
+    assert cause_with_held(view, alerts, [], "NO_ACTION", "none", decisions, {}) == (
+        {"fault_class": "false_alarm", "target": "web-worker"}, False)
+    assert cause_with_held(view, alerts, [], "HANDOVER", "impact", decisions, {}) == (dict(UNKNOWN), False)
+    # the other order still gives the held cause: not_met first, then held
+    assert cause_with_held(view, alerts, [], "HANDOVER", "impact", [{"outcomes": [ruled_out]}, {"outcomes": [held]}],
+                           {}) == ({"fault_class": "service_down", "target": "web-worker"}, True)
+
+
 # ---- Item 4: Report line -----------------------------------------------------------------------------------
 def test_item4_held_cause_renders_suffix_and_keeps_two_key_cause_in_report_json(tmp_path):
     view = _cause_view()
