@@ -337,9 +337,12 @@ class Watcher:
                 track.observe(now, view, self.jobs)
             except Exception as exc:
                 log.warning("watcher: the track of %s raised %s", sid, type(exc).__name__)
-            seen = _proven_number(view.read(f"{sid}.last_change_at"))
-            if seen is not None:  # one failed driver read must not forget the start our job made
-                self._last_change[sid] = seen
+            try:
+                seen = _proven_number(view.read(f"{sid}.last_change_at"))
+                if seen is not None:  # one failed driver read must not forget the start our job made
+                    self._last_change[sid] = seen
+            except Exception as exc:  # the kept start stays; the rest of the tick runs
+                log.warning("watcher: the last_change_at of %s raised %s", sid, type(exc).__name__)
         try:  # after the tracks: this tick's start is already armed
             self._app_job_hold = self._job_hold(now)
         except Exception as exc:

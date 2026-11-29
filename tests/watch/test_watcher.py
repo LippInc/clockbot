@@ -1928,3 +1928,40 @@ def test_l1_a_clock_step_back_after_our_restart_does_not_hold_the_group_past_the
                events=[(150, one_job)], offset=lambda t: -700.0 if t >= 300 else 0.0)
     first = rig.intake.change_calls("CustomerCheckFailing", "firing")[0]
     assert first.t == 360.0, first.t
+
+
+# ---- fix run 3: a read of last_change_at that raises must not end the tick ---------------------------------------------
+class RaisingChangeRead(ReadingsSource):
+    """web.last_change_at raises from loop time 280 on (every other reading answers)."""
+
+    def read(self, name):
+        if name == "web.last_change_at" and self.clock() >= BASE_T + 280:
+            raise RuntimeError("secret text of the read error")
+        return super().read(name)
+
+
+def worker_down_from_300(sid, t):
+    return "down" if sid == "worker" and t >= 300 else web_boots_200_to_290(sid, t)
+
+
+def test_a_last_change_read_that_raises_does_not_end_the_tick_and_keeps_the_kept_start(tmp_path, monkeypatch, caplog):
+    # web's last_change_at read raises from 280 on. The tick still observes worker's track after web's, still evaluates
+    # every target (worker's ServiceDown fires), the group is still held by the start kept from 210 (205, 75 s old at
+    # 280) until it is 120 s old, and pages at 330; the log names the error's class, never its text.
+    observed = []
+    real = track_mod.ServiceTrack.observe
+
+    def observe(self, now, view, jobs):
+        observed.append((self.service, now - BASE_T))
+        return real(self, now, view, jobs)
+
+    monkeypatch.setattr(track_mod.ServiceTrack, "observe", observe)
+    with caplog.at_level("WARNING", logger="clockbot.watch.watcher"):
+        rig = play(tmp_path, monkeypatch, app_doc(), health=worker_down_from_300, state=job_restart_state,
+                   disk=violated_from_200, duration=420, jobs=lambda clock: JobLedger(clock),
+                   events=[(150, one_job)], source_cls=RaisingChangeRead)
+    assert ("worker", 400.0) in observed and ("worker", 330.0) in observed  # the track after web's still runs
+    assert ("ServiceDown", "firing") in rig.intake.changes()  # a target rule still runs on a tick where the read raised
+    assert app_pages(rig) == [("firing", 330.0)]
+    assert any("last_change_at of web raised RuntimeError" in r.getMessage() for r in caplog.records)
+    assert not any("secret text" in r.getMessage() for r in caplog.records)
