@@ -141,19 +141,24 @@ _HEADER = re.compile(r"""\b(?P<name>proxy-authorization|authorization|set-cookie
                      r"""(?P<mid>\\?["']?\s*:\s*\\?["']?)""", re.I)
 # an Authorization value: an optional `[` (Go prints a header map as `Authorization:[Bearer tok]`), one scheme word (a known one in
 # any case, or any capitalised one such as `ApiKey`) and the credential; with no scheme word, just the one word
-_AUTH_VALUE = re.compile(r"""\[?(?:(?:(?i:bearer|basic|digest|negotiate|ntlm|token)|[A-Z][A-Za-z0-9-]*)\s+)?[^\s"',;\\\]]+""")
+# The scheme word is a known one (any case), `AWS4-HMAC-SHA256`, or a capitalised word of letters only (no digits: `ApiKey`) that is
+# followed by a credential that is not itself `key=value`; so `Authorization: Sk3cr3tValue user=bob` is a bare credential (masked
+# whole) and `user=bob` stays.
+_AUTH_VALUE = re.compile(r"""\[?(?:(?i:bearer|basic|digest|negotiate|ntlm|token)\s+|AWS4-HMAC-SHA256\s+"""
+                         r"""|[A-Z][A-Za-z-]*\s+(?![^\s=]+=[^\s=]))?[^\s"',;\\\]]+""")
 # a Cookie or Set-Cookie value: name=value pairs and what follows them after a `;` (`Path=/`, `HttpOnly`); text that is not
 # a pair (`invalid cookie: signature mismatch, ERROR count 3`) is not a cookie value and is left alone
 _COOKIE_VALUE = re.compile(r"""[^\s"'\\;=]+=[^\s"'\\;]*(?:;\s*[^\s"'\\;]+)*""")
 _HEADER_VALUE = re.compile(r"""[^\s"',;\\]+""")
 _USERINFO = re.compile(r"""(?P<pre>\b[A-Za-z][A-Za-z0-9+.-]*://[^\s:/@"'<>]*:)(?P<pw>[^\s/"'<>]+)(?=@)""")
-_KEY_SEP = re.compile(r"""(?<![A-Za-z0-9_.-])(?P<key>[A-Za-z][A-Za-z0-9_.-]*)\\?["']?(?:\s*=|\s*:\s*)""")
+_KEY_SEP = re.compile(r"""(?:(?<![A-Za-z0-9_.-])|(?<=--))(?P<key>[A-Za-z][A-Za-z0-9_.-]*)\\?["']?(?:\s*=|\s*:\s*)""")
 _KEY_WORDS = re.compile(r"[A-Z]+(?![a-z])|[A-Z]?[a-z]+|[0-9]+")
 _BARE_VALUE = re.compile(r"""[^\s"',;&}\])]+""")          # after `=`: `&` ends it, as in a query string
 _BARE_COLON_VALUE = re.compile(r"""[^\s"',;}\])]+""")      # after `:`: no query string, so `&` may be part of the value
 # a key is secret-looking when its LAST word is one of these, or its last two words are one of the pairs: `password_reset_count`
 # and `max_tokens` keep their values, `db_password`, `apiKey` and `X-Auth-Token` do not
-_LAST_WORDS = frozenset({"password", "passwd", "pwd", "secret", "token", "apikey", "auth", "authorization", "session", "sid"})
+_LAST_WORDS = frozenset({"password", "passwd", "pwd", "pass", "passphrase", "secret", "token", "apikey", "auth", "authorization",
+                         "session", "sid", "credential", "credentials"})
 _LAST_PAIRS = frozenset({("api", "key"), ("access", "key"), ("private", "key"), ("secret", "key")})
 
 
@@ -235,11 +240,29 @@ def _mask_pairs(line: str) -> str:
     return _mask_spans(line, spans)
 
 
+_MYSQL = re.compile(r"\b(?:mysql(?:dump|admin|check|import|show)?|mariadb(?:-[a-z]+)?)\b")
+# `-p<value>` with the value attached (a quoted one too); `-p` alone asks for the password, `-P 3306` is the port (capital P)
+_MYSQL_P = re.compile(r"""(?<=\s)-p(?:(?P<q>["'])(?P<qv>[^"']+)(?P=q)|(?P<v>[^\s"']+))""")
+
+
+def _mask_mysql(line: str) -> str:
+    """The password attached to `-p` on a logged mysql, mysqldump, mysqladmin or mariadb command line."""
+    cmd = _MYSQL.search(line)
+    if cmd is None:
+        return line
+    spans: list[tuple[int, int]] = []
+    for m in _MYSQL_P.finditer(line, cmd.end()):
+        g = "qv" if m.group("qv") is not None else "v"
+        if not line.startswith(MASK, m.start(g)):
+            spans.append((m.start(g), m.end(g)))
+    return _mask_spans(line, spans)
+
+
 def mask_secrets(line: str) -> str:
     """`line` with its secrets replaced by `[secret masked]`: the value of a credential header, the password of a URL, the
     value after a secret-looking key (`password=`, `"api_key":`, `token:`...), and every word that `secret_rule` calls
     secret-shaped. The rest of the line is untouched, so a log still reads."""
-    line = _mask_pairs(_mask_userinfo(_mask_headers(line)))
+    line = _mask_mysql(_mask_pairs(_mask_userinfo(_mask_headers(line))))
     return _WORD.sub(lambda m: MASK if secret_rule(m.group()) is not None else m.group(), line)
 
 

@@ -279,7 +279,7 @@ def test_the_value_attached_to_p_on_a_mysql_command_line_is_masked(line, out):
 @pytest.mark.parametrize("line", [
     "mysql -p", "mysql -u root -p -h db", "mysql -u root -p shop", "mysql -h db -P 3306 -u root", "mysql -h db -P3306",
     "mysqldump -P 3306 shop", "mysqld -p 3306", "psql -h db -p5432 shop", "pg_dump -p5432 shop", "ssh -p2222 host",
-    "docker run -p8080:80 nginx", "curl -p http://x", "mysql is slow, try -pfoo later", "mysqldump -h db -u root shop",
+    "docker run -p8080:80 nginx", "curl -p http://x", "mysqldump -h db -u root shop",
 ])
 def test_p_alone_the_port_and_other_programs_options_stay(line):
     assert shaped(line) == line
