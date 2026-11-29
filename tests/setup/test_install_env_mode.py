@@ -74,7 +74,34 @@ def test_f8_posix_new_file_is_0600_and_an_old_0644_file_is_tightened(tmp_path):
     assert stat.S_IMODE(p.stat().st_mode) == 0o600
 
 
+def refuse(path, mode):
+    raise PermissionError(1, "Operation not permitted", str(path))
+
+
+def test_l3_a_refused_chmod_prints_one_line_and_the_run_goes_on(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(tool, "_POSIX", True, raising=False)
+    monkeypatch.setattr(tool, "_chmod", refuse, raising=False)
+    p = tmp_path / ".env"
+    assert tool.main(["setup.py", str(p), "--install"]) == 0          # no traceback: the keys are written, the folders made
+    captured = capsys.readouterr()
+    said = [ln for ln in (captured.out + captured.err).splitlines() if "0600" in ln and ".env" in ln]
+    assert len(said) == 1, captured
+    assert "could not" in said[0] and str(p) in said[0], said
+    assert "AGENT_KEY=" in p.read_text(encoding="utf-8")
+    assert (tmp_path / "runs").is_dir() and (tmp_path / "intake").is_dir()
+    assert "ready for the containers" in captured.out                 # the run reached its last step
+
+
+def test_l3_make_private_names_the_file_and_the_mode(tmp_path, capsys):
+    f = tmp_path / "x.env"
+    f.write_text("k=v" + chr(10))
+    tool.make_private(f, posix=True, chmod=refuse)
+    captured = capsys.readouterr()
+    assert str(f) in captured.out + captured.err and "0600" in captured.out + captured.err
+
+
 def test_f8_the_readmes_say_the_env_file_is_0600_on_linux_and_macos():
     for name in ("README.md", "deploy/docker/README.md"):
         text = (REPO / name).read_text(encoding="utf-8").replace(chr(10), " ")
         assert "On Linux and macOS" in text and "mode 0600" in text and "readable by you only" in text, name
+        assert "refuses that mode" in text and "ignores chmod" in text and "ls -l" in text, name     # L3: what happens where chmod fails

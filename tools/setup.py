@@ -41,7 +41,11 @@ _chmod = os.chmod                # a seam: tests record the call, so the mode-se
 def make_private(path: Path, posix: bool | None = None, chmod=None) -> None:
     """The install's .env holds the agent key, the approval token and the Anthropic key: owner read/write only (0600)."""
     if _POSIX if posix is None else posix:
-        (chmod or _chmod)(path, 0o600)
+        try:
+            (chmod or _chmod)(path, 0o600)
+        except OSError as e:     # e.g. a file owned by another user, or a mount that refuses chmod: say so, finish the run
+            print(f"setup.py: could not set mode 0600 on {path} ({e.strerror or e}); the file keeps the mode it has. "
+                  "Check it with ls -l: it holds your keys.", file=sys.stderr)
 
 
 def write_private(path: Path, text: str) -> None:
