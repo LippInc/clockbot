@@ -158,6 +158,12 @@ def test_the_panel_marks_the_parts_clockbot_wrote_and_the_footer_says_which_are_
     assert "over_budget" not in js and "over_budget" not in css
 
 
+def test_when_the_card_service_stops_answering_the_old_armed_line_is_not_kept():
+    """L3: 'Unreachable ... none is implied' and 'armed: the stack is clean' must never show together."""
+    js = _static("app.js")
+    assert re.search(r"const ready = !S\.cardErr &&", js), "the ready line must be dropped while the card service does not answer"
+
+
 async def test_incident_list_and_one_incident(client):
     assert (await client.get("/api/incidents")).json()["incidents"][0]["id"] == "inc-20261127-200000-ab12"
     assert (await client.get("/api/incidents/inc-20261127-200000-ab12")).status_code == 200

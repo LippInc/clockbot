@@ -1686,7 +1686,8 @@
     const body = S.card;
     const cards = body && Array.isArray(body.cards) ? body.cards.filter((c) => c && typeof c === "object") : [];
     const c = cards[0] || null;
-    const ready = body && body.ready && typeof body.ready === "object" ? body.ready : null;
+    // the armed line is the last good answer: while the service does not answer it is stale, so it is dropped
+    const ready = !S.cardErr && body && body.ready && typeof body.ready === "object" ? body.ready : null;
     const state = c ? String(c.state || "unknown") : "idle";
     // Rebuild only when what is shown changes, so a focused button survives the 3 s poll; a running line updates in place.
     const key = JSON.stringify([S.cardErr, c && [c.run_id, c.state, c.source, c.incident_id, c.state === "running" ? "" : c.line],
