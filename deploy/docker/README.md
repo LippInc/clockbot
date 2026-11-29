@@ -8,17 +8,22 @@ reads `deploy/docker/.env` next to it. Python 3.12 with `pip install -r requirem
 ## 1. Draft the setup file
 
 ```bash
-python tools/setup.py init --app myapp --out deploy/docker/clockbot.yaml   # --app: the Compose project name
+python tools/setup.py init --app myapp     # --app: the Compose project name; writes deploy/docker/clockbot.yaml
 ```
 
-`init` only reads the running containers. Open the file and answer what it could not: write the `description`, say which
-services are `stateless: true` (safe to restart), check the health URLs, pick a `page:` target. Every action starts in
-`watch` (Clockbot looks and pages, changes nothing). Then:
+`init` only reads that project's running containers (`docker ps` filtered by its Compose project label, then
+`docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
+It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
+not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
+pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
 
 ```bash
 python tools/setup.py check deploy/docker/clockbot.yaml     # loads it with the real loader, lists each action's mode
 chmod 644 deploy/docker/clockbot.yaml                       # the containers run as an unprivileged user
 ```
+
+`check` also warns (the exit code stays 0) when an app-wide impact line waits a shorter `for_s` than the longest
+`start_s` in the file: when Clockbot restarts that service, customers could be paged during a normal boot.
 
 Only `docker` and `external` services work in this install (the ops API runs in a container: no `systemd` or `process`
 host services). `vercel` works with `VERCEL_TOKEN` (and `VERCEL_TEAM_ID` for a team) in `deploy/docker/ops.env`
@@ -31,16 +36,18 @@ this install does not provide. Without what a kind needs, the ops API stops at s
 python tools/setup.py deploy/docker/.env      # random keys; existing values are kept
 ```
 
-To let the agent use the model, put your key on the `ANTHROPIC_API_KEY=` line of that file and change
-`CLOCKBOT_MODE=RULES` to `CLOCKBOT_MODE=LIVE` (the agent is the only service that gets the key; without it Clockbot
-runs on rules, at no cost). Anything else your setup file names (a page's `url_env`, an alert
+It writes the install's five keys (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, `ANTHROPIC_API_KEY`,
+`CLOCKBOT_MODE`) and makes the `runs` and `intake` folders. To let the agent use the model, put your key on the
+`ANTHROPIC_API_KEY=` line and run the same command again: `CLOCKBOT_MODE` follows it (`LIVE` with a key, `RULES`
+without). A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
+the only service that gets the key; without it Clockbot runs on rules, at no cost. Anything else your setup file names (a page's `url_env`, an alert
 source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`) goes in `deploy/docker/ops.env`, one
 `NAME=value` per line: it reaches the ops API only.
 
 ## 3. Name your app's network
 
 ```bash
-docker network ls                                       # the app's network, usually <project>_default
+docker network ls                                       # the network init named; usually <project>_default
 echo APP_NETWORK=myapp_default >> deploy/docker/.env
 ```
 
@@ -62,6 +69,17 @@ If `proxyconf` fails, the file did not render a proxy rule and nothing else star
 `docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
 
 ## 5. After you change the file
+
+To change one action's mode, let `allow` do it (the ops API prints this line when it refuses an action that is in
+`watch`). It shows the change, asks, checks the edited file with the loader before it writes anything, and then prints
+the recreate line below. Run from the repository's root with no `--file` (and no `clockbot.yaml` of your own in the root), it edits
+`deploy/docker/clockbot.yaml`.
+
+```bash
+python tools/setup.py allow restart_web ask             # <action id> <ask|auto|watch>
+```
+
+Any other edit, by hand:
 
 ```bash
 python tools/setup.py check deploy/docker/clockbot.yaml
