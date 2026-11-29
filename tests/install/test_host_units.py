@@ -53,7 +53,7 @@ FIREWALL_UNIT = "clockbot-firewall.service"
 WATCH_SERVICE, WATCH_TIMER = "clockbot-firewall-watch.service", "clockbot-firewall-watch.timer"
 WATCH_SERVICE, WATCH_TIMER = "clockbot-firewall-watch.service", "clockbot-firewall-watch.timer"
 USERS = {"ops": "clockbot-ops", "agent": "clockbot-agent", "egress": "clockbot-egress", "dash": "clockbot-dash"}
-OPS_PORT, EGRESS_PORT = 735, 3128
+OPS_PORT, EGRESS_PORT = 470, 3128
 HARDENING = ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes")
 AGENT_ENV_NAMES = {"AGENT_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY"}
 OPS_SECRET_NAMES = ("APPROVAL_TOKEN", "ALERT_WEBHOOK_TOKEN", "PLATFORM_KEY")
@@ -169,7 +169,7 @@ def unit_problems(role: str, text: str, users: dict[str, str] = USERS) -> list[s
         out.append(f"{role}: RestrictAddressFamilies=AF_INET AF_INET6 (no unix sockets, no D-Bus)")
     caps = (svc.get("AmbientCapabilities") or [""])[0]
     if role == "ops" and caps != "CAP_NET_BIND_SERVICE":
-        out.append("ops: AmbientCapabilities=CAP_NET_BIND_SERVICE (the ops port is below 1024)")
+        out.append("ops: AmbientCapabilities=CAP_NET_BIND_SERVICE (the ops port is below 600)")
     if role != "ops" and caps:
         out.append(f"{role}: no ambient capability belongs here")
     if "0.0.0.0" in text:
@@ -403,7 +403,7 @@ def test_p2_nothing_is_changed_before_the_sudoers_check():
 @needs_bash
 def test_p3_the_rendered_rule_lets_the_agent_reach_the_ops_api_and_the_proxy_only(tmp_path):
     out = tmp_path / "firewall.nft"
-    r = sh('cb_render_firewall "$1" "$2" 735 3128', NFT.as_posix(), str(out))
+    r = sh('cb_render_firewall "$1" "$2" 470 3128', NFT.as_posix(), str(out))
     assert r.returncode == 0, r.stderr
     text = out.read_text(encoding="utf-8")
     assert firewall_problems(text) == []
@@ -420,8 +420,8 @@ def test_p3_the_rule_is_idempotent_to_load(tmp_path):
 
 
 @pytest.mark.parametrize("name,change", [
-    ("a whole-loopback accept", lambda t: t.replace("tcp dport { 735, 3128 }", "")),
-    ("an app port added", lambda t: t.replace("{ 735, 3128 }", "{ 735, 3128, 8080 }")),
+    ("a whole-loopback accept", lambda t: t.replace("tcp dport { 470, 3128 }", "")),
+    ("an app port added", lambda t: t.replace("{ 470, 3128 }", "{ 470, 3128, 8080 }")),
     ("no final reject", lambda t: re.sub(r'\n[^\n]*meta skuid "clockbot-agent" reject[^\n]*', "", t)),
     ("an accept of every address", lambda t: t.replace("ip daddr 127.0.0.1", "ip daddr 0.0.0.0/0")),
     ("the reject first", lambda t: t.replace("meta skuid \"clockbot-agent\" reject\n", "")
@@ -432,7 +432,7 @@ def test_p3_known_bad_a_loosened_rule_is_caught(tmp_path, name, change):
     if BASH is None:
         pytest.skip("no bash")
     out = tmp_path / "firewall.nft"
-    assert sh('cb_render_firewall "$1" "$2" 735 3128', NFT.as_posix(), str(out)).returncode == 0
+    assert sh('cb_render_firewall "$1" "$2" 470 3128', NFT.as_posix(), str(out)).returncode == 0
     good = out.read_text(encoding="utf-8")
     bad = change(good)
     assert bad != good, name
@@ -576,7 +576,7 @@ def test_p6_keys_ports_and_files_are_kept_on_a_second_run(tmp_path):
     # a port override is taken, and the rest kept
     assert sh(script, str(ops), str(agent), str(ports), env={"CLOCKBOT_DASHBOARD_PORT": "8899"}).returncode == 0
     text = ports.read_text()
-    assert "CLOCKBOT_DASHBOARD_PORT=8899" in text and "CLOCKBOT_OPS_PORT=735" in text and "OPS_URL=http://127.0.0.1:735" in text
+    assert "CLOCKBOT_DASHBOARD_PORT=8899" in text and "CLOCKBOT_OPS_PORT=470" in text and "OPS_URL=http://127.0.0.1:470" in text
 
 
 @needs_bash
@@ -893,7 +893,7 @@ def test_l1_a_user_or_group_that_is_not_ours_is_found_before_anything_is_made():
 def test_l1_the_checks_come_before_the_first_change():
     text = INSTALL.read_text(encoding="utf-8")
     first = text.index("apt-get install")
-    assert text.index("cb_user_problems") < first and text.index("is already in use") < first
+    assert text.index("cb_user_problems") < first and text.index("cb_port_problem") < first
 
 
 def test_l2_python3_comes_with_its_venv_package():
@@ -936,7 +936,7 @@ def test_l8_the_live_script_restores_and_checks_only_what_existed():
 
 
 def test_l9_the_ops_port_is_privileged_and_only_the_ops_unit_may_bind_it():
-    assert OPS_PORT < 1024
+    assert OPS_PORT < 600
     assert parse_unit(unit_text(UNITS["ops"]))["Service"]["AmbientCapabilities"] == ["CAP_NET_BIND_SERVICE"]
     for role in ("agent", "egress", "dash"):
         assert "AmbientCapabilities" not in parse_unit(unit_text(UNITS[role]))["Service"]
@@ -945,12 +945,12 @@ def test_l9_the_ops_port_is_privileged_and_only_the_ops_unit_may_bind_it():
 
 
 @needs_bash
-def test_l9_known_bad_an_ops_port_above_1023_is_refused(tmp_path):
+def test_l9_known_bad_an_ops_port_of_600_or_more_is_refused(tmp_path):
     ports = tmp_path / "ports.env"
     r = sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "7000"})
-    assert r.returncode != 0 and "1024" in r.stderr and not ports.exists()
-    assert sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "800"}).returncode == 0
-    assert "CLOCKBOT_OPS_PORT=800" in ports.read_text()
+    assert r.returncode != 0 and "600" in r.stderr and not ports.exists()
+    assert sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "480"}).returncode == 0
+    assert "CLOCKBOT_OPS_PORT=480" in ports.read_text()
 
 
 def test_l10_both_secret_files_are_root_owned_0600():
@@ -986,3 +986,189 @@ def test_m1_the_watch_reads_the_number_nft_prints_for_the_agent_user(tmp_path):
     nft.write_text("#!/usr/bin/env bash\necho '\t\tmeta skuid 995 reject'\n", newline="\n")   # someone else's number: not in force
     r = subprocess.run([BASH, WATCH.as_posix()], capture_output=True, text=True, env=env, timeout=30)
     assert "restart clockbot-firewall.service" in log.read_text()
+
+
+# ======================================================================================================================
+# Fix run 2 (delta review): N1 restart the agent by hand, N2 the unprivileged-port sysctl, N3 the ops port below 600
+# ======================================================================================================================
+# ---- N1 ---------------------------------------------------------------------------------------------------------------------------------
+def test_n1_readme_says_nothing_starts_a_stopped_agent_again_and_how_to_start_it():
+    text = README.read_text(encoding="utf-8")
+    fw = text[text.index("**Your own firewall.**"):text.index("**Why the ops port")]
+    assert re.search(r"nothing starts (it|the agent) again", fw), "say plainly that nothing restarts a stopped agent"
+    assert "sudo systemctl start clockbot-agent" in fw
+    assert "nft list table inet clockbot" in fw and "systemctl is-active clockbot-firewall" in fw, "how to see the rule is back"
+    assert "journalctl -u clockbot-firewall-watch" in fw
+    assert "Upholds" not in text
+
+
+# ---- N2 ---------------------------------------------------------------------------------------------------------------------------------
+def _sysctl_stub(tmp_path, value):
+    f = tmp_path / "sysctl"
+    f.write_text("#!/usr/bin/env bash\n" + (f'echo {value}\n' if value is not None else "exit 1\n"), newline="\n")
+    f.chmod(0o755)
+    return f.as_posix()
+
+
+@needs_bash
+@pytest.mark.parametrize("start,port,ok", [(1024, 470, True), (471, 470, True), (470, 470, False), (469, 470, False), (0, 470, False),
+                                            (1, 470, False), (32768, 470, True)])
+def test_n2_the_protection_needs_the_unprivileged_start_above_the_ops_port(tmp_path, start, port, ok):
+    stub = _sysctl_stub(tmp_path, start)
+    r = sh('cb_unprivileged_port_problem "$1"', str(port), env={"CB_SYSCTL": stub})
+    assert (r.returncode == 0) is ok, r.stdout
+    if not ok:
+        assert "ip_unprivileged_port_start" in r.stdout and str(start) in r.stdout and str(port) in r.stdout
+
+
+@needs_bash
+def test_n2_an_unreadable_sysctl_is_refused_not_assumed(tmp_path):
+    r = sh('cb_unprivileged_port_problem 470', env={"CB_SYSCTL": _sysctl_stub(tmp_path, None), "CB_UNPRIV_PROC": (tmp_path / "nope").as_posix()})
+    assert r.returncode != 0 and "cannot read" in r.stdout
+
+
+def test_n2_install_asks_before_it_changes_anything():
+    text = INSTALL.read_text(encoding="utf-8")
+    assert "cb_unprivileged_port_problem" in text
+    assert text.index("cb_unprivileged_port_problem") < text.index("apt-get install")
+    assert re.search(r'cb_unprivileged_port_problem "\$OPS_PORT"\)" \|\| die', text)
+
+
+# ---- N3 ---------------------------------------------------------------------------------------------------------------------------------
+OLD_OPS_PORT = "73" + "5"      # the fix-run-1 default; written so that a grep for the number finds no use
+
+
+def test_n3_the_ops_port_is_below_600_and_no_old_number_is_left():
+    assert OPS_PORT < 600
+    for path in [p for p in HOST.glob("*") if p.is_file()] + [REPO / "tools" / "install" / "host_live.sh"]:
+        text = path.read_text(encoding="utf-8", errors="ignore")
+        assert not re.search(r"(?<![\w.])" + OLD_OPS_PORT + r"(?![\w.])", text), f"{path.name} still names the old ops port {OLD_OPS_PORT}"
+
+
+@pytest.mark.skipif(not Path("/etc/services").exists(), reason="no /etc/services")
+def test_n3_the_ops_port_is_not_a_named_service_here():
+    named = set()
+    for line in Path("/etc/services").read_text(encoding="utf-8", errors="ignore").splitlines():
+        parts = line.split("#")[0].split()
+        if len(parts) >= 2 and "/" in parts[1]:
+            named.add(parts[1].split("/")[0])
+    assert str(OPS_PORT) not in named
+
+
+@needs_bash
+@pytest.mark.parametrize("port,ok", [(470, True), (599, True), (600, False), (665, False), (700, False), (1023, False), (7000, False)])
+def test_n3_the_ops_port_must_stay_below_600(tmp_path, port, ok):
+    ports = tmp_path / "ports.env"
+    r = sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": str(port)})
+    assert (r.returncode == 0) is ok, r.stderr
+    if not ok:
+        assert "600" in r.stderr and not ports.exists()
+
+
+@needs_bash
+def test_n3_a_port_that_is_taken_is_refused_naming_the_process(tmp_path):
+    ss_taken = ('ss() { echo \'LISTEN 0 4096 127.0.0.1:470 0.0.0.0:* users:(("nginx",pid=812,fd=6))\'; }; '
+                'systemctl() { return 3; }; ')
+    r = sh(ss_taken + 'cb_port_problem 470 opsapi CLOCKBOT_OPS_PORT')
+    assert r.returncode != 0
+    assert "470" in r.stdout and "nginx" in r.stdout and "812" in r.stdout and "CLOCKBOT_OPS_PORT" in r.stdout
+    # bound, but ss cannot say by whom
+    r = sh('ss() { echo "LISTEN 0 4096 127.0.0.1:470 0.0.0.0:*"; }; systemctl() { return 3; }; cb_port_problem 470 opsapi CLOCKBOT_OPS_PORT')
+    assert r.returncode != 0 and "470" in r.stdout and "CLOCKBOT_OPS_PORT" in r.stdout
+    # free
+    r = sh('ss() { :; }; systemctl() { return 3; }; cb_port_problem 470 opsapi CLOCKBOT_OPS_PORT')
+    assert r.returncode == 0 and r.stdout.strip() == ""
+    # bound by our own running unit: that is a reinstall, not a clash
+    r = sh(ss_taken.replace("return 3", "return 0") + 'cb_port_problem 470 opsapi CLOCKBOT_OPS_PORT')
+    assert r.returncode == 0
+
+
+def test_n3_install_checks_the_ports_with_that_function_before_the_first_change():
+    text = INSTALL.read_text(encoding="utf-8")
+    assert "cb_port_problem" in text and text.index("cb_port_problem") < text.index("apt-get install")
+    assert "is already in use by something else" not in text, "the message lives in lib.sh now"
+
+
+# ---- host-journal: the ops user may read the systemd journal (so `logs: systemd` works on a default install) --------------------------
+def journal_problems(install_text: str) -> list[str]:
+    """What is wrong with how install.sh gives out journal access: it must be asked for the ops user, once, and for nobody else."""
+    out: list[str] = []
+    calls = re.findall(r"^[ \t]*(cb_journal_access[ \t]+\S+)", install_text, re.M)
+    if calls != ['cb_journal_access "$CB_OPS_USER"']:
+        out.append(f"install.sh must call `cb_journal_access \"$CB_OPS_USER\"` once and nothing else, found {calls}")
+    for n in ("AGENT", "EGRESS", "DASH"):
+        if re.search(rf"journal[^\n]*CB_{n}_USER|CB_{n}_USER[^\n]*journal|usermod[^\n]*CB_{n}_USER", install_text):
+            out.append(f"the {n.lower()} user must get no journal access")
+    if re.search(r"^[ \t]*usermod\b", install_text, re.M):
+        out.append("usermod belongs in lib.sh's cb_journal_access, not in install.sh")
+    return out
+
+
+def _journal_stubs(tmp_path: Path, *, group: bool, member: bool) -> Path:
+    """A bin folder with stand-ins for getent, id and usermod; usermod appends its arguments to calls.log."""
+    bin_ = tmp_path / "bin"
+    bin_.mkdir()
+    (bin_ / "getent").write_text(f'#!/bin/sh\n[ "$1" = group ] && [ "$2" = systemd-journal ] && exit {0 if group else 2}\nexit 2\n')
+    (bin_ / "id").write_text(f'#!/bin/sh\n[ "$1" = -nG ] && {{ echo "clockbot-ops{" systemd-journal" if member else ""}"; exit 0; }}\nexit 1\n')
+    (bin_ / "usermod").write_text(f'#!/bin/sh\necho "$@" >> "{(tmp_path / "calls.log").as_posix()}"\nexit 0\n')
+    for f in bin_.iterdir():
+        f.chmod(0o755)
+    return bin_
+
+
+def _run_journal_access(tmp_path: Path, user: str = "clockbot-ops", **kw):
+    bin_ = _journal_stubs(tmp_path, **kw)
+    r = sh('PATH="$(cygpath -u "$1" 2>/dev/null || echo "$1"):$PATH"; CB_CHANGED=0; cb_journal_access "$2"; echo "changed=$CB_CHANGED"', bin_.as_posix(), user)
+    calls = (tmp_path / "calls.log").read_text().splitlines() if (tmp_path / "calls.log").exists() else []
+    return r, calls
+
+
+def test_hj_install_asks_for_journal_access_for_the_ops_user_only():
+    assert journal_problems(INSTALL.read_text(encoding="utf-8")) == []
+
+
+@pytest.mark.parametrize("change", [
+    pytest.param(lambda t: t.replace('cb_journal_access "$CB_OPS_USER"', "true"), id="line-dropped"),
+    pytest.param(lambda t: t.replace('cb_journal_access "$CB_OPS_USER"', 'cb_journal_access "$CB_AGENT_USER"'), id="agent-instead"),
+    pytest.param(lambda t: t.replace('cb_journal_access "$CB_OPS_USER"',
+                                     'cb_journal_access "$CB_OPS_USER"\ncb_journal_access "$CB_AGENT_USER"'), id="agent-too"),
+    pytest.param(lambda t: t + '\nusermod -aG systemd-journal "$CB_AGENT_USER"\n', id="agent-by-hand"),
+])
+def test_hj_known_bad_install_text_is_caught(change):
+    assert journal_problems(change(INSTALL.read_text(encoding="utf-8")))
+
+
+@needs_bash
+def test_hj_the_group_line_runs_once_for_the_ops_user(tmp_path):
+    r, calls = _run_journal_access(tmp_path, group=True, member=False)
+    assert r.returncode == 0, r.stderr
+    assert calls == ["-aG systemd-journal clockbot-ops"]
+    assert "changed=1" in r.stdout
+    said = [ln for ln in r.stdout.splitlines() if ln.startswith("install:")]
+    assert len(said) == 1 and "journal" in said[0] and "masked" in said[0] and "capped" in said[0], r.stdout
+
+
+@needs_bash
+def test_hj_a_second_run_changes_nothing_and_says_nothing(tmp_path):
+    r, calls = _run_journal_access(tmp_path, group=True, member=True)
+    assert r.returncode == 0, r.stderr
+    assert calls == [] and r.stdout.strip() == "changed=0", r.stdout
+
+
+@needs_bash
+def test_hj_without_the_group_it_says_logs_systemd_reads_nothing_and_goes_on(tmp_path):
+    r, calls = _run_journal_access(tmp_path, group=False, member=False)
+    assert r.returncode == 0, r.stderr
+    assert calls == [] and "changed=0" in r.stdout
+    assert "logs: systemd" in r.stdout and "nothing" in r.stdout
+
+
+def test_hj_uninstall_adds_and_removes_no_group_of_its_own():
+    un = UNINSTALL.read_text(encoding="utf-8")
+    assert "usermod" not in un and "gpasswd" not in un and "groupdel" not in un   # userdel takes the membership with the user
+
+
+def test_hj_readme_and_the_driver_doc_say_the_install_does_it():
+    assert "systemd-journal" in README.read_text(encoding="utf-8")
+    doc = (REPO / "docs" / "systemd-driver.md").read_text(encoding="utf-8")
+    assert "The host install" in doc and "clockbot-ops" in doc

@@ -18,7 +18,7 @@ HOST = "127.0.0.1"
 SERVICES = ("ops", "agent", "dashboard", "egress")
 PORT_VARS = {"ops": "CLOCKBOT_OPS_PORT", "agent": "CLOCKBOT_AGENT_PORT", "dashboard": "CLOCKBOT_DASHBOARD_PORT",
              "egress": "CLOCKBOT_EGRESS_PORT"}
-DEFAULT_PORTS = {"ops": 735, "agent": 7100, "dashboard": 8080, "egress": 3128}
+DEFAULT_PORTS = {"ops": 470, "agent": 7100, "dashboard": 8080, "egress": 3128}
 
 
 def port_of(which: str) -> int:

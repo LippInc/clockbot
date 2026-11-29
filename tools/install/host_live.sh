@@ -18,7 +18,11 @@
 # Fix run 1 adds: install refuses a folder it did not make and a clone or setup file inside /opt/clockbot or /etc/clockbot,
 # uninstall keeps the owner's files, the rule comes back after a flush (run in a network namespace of its own, never in the
 # host's: this script never restarts, reloads or flushes nftables outside it), the agent has no unix sockets, and the ops
-# port is below 1024.
+# port is below 600.
+#
+# host-journal adds: clockbot-ops (only) is in systemd-journal after install, the other three users are not, `journalctl -u` as
+# clockbot-ops returns lines and as clockbot-agent returns none, the systemd driver's setup check journal_readable:web is met (run as the ops user); with
+# the ops user taken out of the group (the state a skipped group line leaves) it reads not_checked, and install puts it back once.
 #
 # It touches only what it makes: the bed's own /etc/clockbot (if there is one) is moved aside for the run and put back at the end; the bed's
 # /etc/sudoers.d/clockbot, users and sample unit are never edited (the sample unit is restarted through the ops API, which is
@@ -37,6 +41,7 @@ SUDOERS=/etc/sudoers.d/clockbot-ops
 UNIT_DIR=/etc/systemd/system
 ASIDE="/etc/clockbot.bed-save.$$"
 NS="cbwatch$$"
+NS2="cbsys$$"
 SYS_PY=python3
 export COLUMNS=200
 
@@ -71,6 +76,8 @@ HAD_BED_ETC=0
 cleanup() {
     [ -z "$LISTENER" ] || kill "$LISTENER" 2>/dev/null
     ip netns delete "$NS" >/dev/null 2>&1
+    ip netns delete "$NS2" >/dev/null 2>&1
+    [ -z "${TAKER:-}" ] || kill "$TAKER" 2>/dev/null
     local pid
     pid="$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null)"
     { [ -z "$pid" ] || [ "$pid" = 0 ]; } || kill -CONT "$pid" 2>/dev/null
@@ -143,9 +150,23 @@ async def main():
         print(name, v.value, v.state, v.why or "")
 asyncio.run(main())
 PY
+cat >"$WORK/jcheck.py" <<'PY'
+import asyncio, os, httpx
+from clockbot.opsapi.launch import drivers_for
+from clockbot.profile import load
+profile = load(os.environ["CLOCKBOT_PROFILE"])
+async def main():
+    async with httpx.AsyncClient() as http:
+        drv = drivers_for(profile, os.environ, http=http)["systemd"]
+        for c in await drv.check(profile.actions["restart_web"], profile.services):
+            if c.name == "journal_readable:web":
+                print(c.state); return
+        print("absent")
+asyncio.run(main())
+PY
 chmod 644 "$WORK"/*.py
 
-OPS_PORT=735
+OPS_PORT=470
 # apicall USER ENVFILE ENVNAME HEADER PREFIX METHOD PATH [BODY]: as USER, on the ops API; prints "<status> <body>"
 apicall() {
     local user=$1 envfile=$2 envname=$3 header=$4 prefix=$5 method=$6 path=$7 body=${8:-}
@@ -226,6 +247,42 @@ elif grep -q "is inside $ETC" "$WORK/refuse3.out" && [ -f "$ETC/myapp.yaml" ] &&
 else red_missed "a setup file inside $ETC" "$(tail -2 "$WORK/refuse3.out" | tr '
 ' '|')"; fi
 rm -rf "$ETC"                       # made by this script a moment ago
+# N3: a port that is already bound stops install before it changes anything, and names the process
+"$SYS_PY" -m http.server 470 --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
+TAKER=$!
+sleep 1
+if bash "$HOSTDIR/install.sh" "$WORK/clockbot.yaml" >"$WORK/refuse4.out" 2>&1; then red_missed "install onto a taken ops port"
+elif grep -q "port 470 (opsapi) is already in use by python3 (pid $TAKER)" "$WORK/refuse4.out" && no_trace && [ ! -e "$ETC" ] && [ ! -e "$OPT" ]; then
+    red_caught "the ops port 470 is already bound" "refused naming the process: $(grep -o 'port 470.*' "$WORK/refuse4.out" | head -c 110); nothing made"
+else red_missed "install onto a taken ops port" "$(tail -2 "$WORK/refuse4.out" | tr '\n' '|')"; fi
+kill "$TAKER" 2>/dev/null; wait "$TAKER" 2>/dev/null
+
+# N2: the unprivileged-port start decides whether the ops port is protected. It is a per-namespace sysctl, so it is
+# changed only inside a network namespace of its own ($NS2), never on the host.
+if ip netns add "$NS2" 2>/dev/null; then
+    start_host="$(sysctl -n net.ipv4.ip_unprivileged_port_start)"
+    for v in 1024 471 470 0; do
+        ip netns exec "$NS2" sysctl -qw net.ipv4.ip_unprivileged_port_start="$v" >/dev/null 2>&1
+        out="$(ip netns exec "$NS2" bash -c ". '$HOSTDIR/lib.sh'; cb_unprivileged_port_problem 470")"; rc=$?
+        if [ "$v" -gt 470 ]; then
+            if [ "$rc" = 0 ]; then pass "ip_unprivileged_port_start=$v (above 470): the ops port check passes"; else fail "start=$v passes" "$out"; fi
+        else
+            if [ "$rc" != 0 ]; then red_caught "ip_unprivileged_port_start=$v (at or below the ops port 470)" "$(echo "$out" | head -c 100)"; else red_missed "start=$v"; fi
+        fi
+    done
+    ip netns exec "$NS2" sysctl -qw net.ipv4.ip_unprivileged_port_start=470 >/dev/null 2>&1
+    if bash -c ". '$HOSTDIR/lib.sh'; cb_unprivileged_port_problem 470" >/dev/null 2>&1; then pass "the host's own value ($start_host) is untouched by the namespace probes"; else fail "the host's own sysctl is untouched" "$(sysctl -n net.ipv4.ip_unprivileged_port_start)"; fi
+    ip netns delete "$NS2"
+else
+    echo "NOTE  ip netns is not available here: the sysctl probes were skipped (they never change the host's own sysctl)"
+fi
+# N3: what the port choice rests on, read on this host
+minres="$(cat /proc/sys/sunrpc/min_resvport 2>/dev/null)"
+if [ -n "$minres" ] && [ 470 -lt "$minres" ]; then pass "the ops port 470 is below the kernel's sunrpc min_resvport ($minres)"
+elif [ -z "$minres" ]; then echo "NOTE  no /proc/sys/sunrpc/min_resvport here (sunrpc not loaded); the documented default is 665"
+else fail "the ops port is below sunrpc min_resvport" "$minres"; fi
+if [ -r /etc/services ] && awk '!/^#/ && $2 ~ /^470\// {found=1} END {exit !found}' /etc/services; then fail "470 is not a named service in /etc/services" "$(grep -E '[[:space:]]470/' /etc/services | head -1)"
+else pass "470 is not named in /etc/services"; fi
 [ ! -e "$ETC" ] && [ ! -e "$OPT" ] && pass "after the refusals $ETC and $OPT are gone again (the script's own copies), no user, unit or sudoers file was made" || fail "after the refusals the host is as it was"
 
 # ================================================================================================ install
@@ -419,6 +476,45 @@ if wait_app; then
     if [ -n "$after" ] && [ "$after" != "$before" ]; then pass "$UNIT is back: answers 200, new main pid ($before -> $after)"; else fail "$UNIT is back with a new main pid" "$before -> $after"; fi
 else fail "$UNIT is back" "no 200"; fi
 
+say "host-journal: clockbot-ops reads the journal (logs: systemd), clockbot-agent does not"
+JGRP=$CB_JOURNAL_GROUP
+journal_check() {   # journal_check: the systemd driver's own setup check for the journal of web, run as the ops user with the ops API's
+                    # environment (the ops API does not call the driver's setup checks on this tree): prints its state word
+    runuser -u "$CB_OPS_USER" -- env PYTHONPATH="$OPT/app" PYTHONDONTWRITEBYTECODE=1 CLOCKBOT_HOST_DRIVERS=1 CLOCKBOT_PROFILE="$ETC/clockbot.yaml" \
+        "$OPT/venv/bin/python" "$WORK/jcheck.py" 2>&1 | tail -1
+}
+opspid_groups() { grep '^Groups:' "/proc/$(main_pid clockbot-opsapi.service)/status" 2>/dev/null; }
+if id -nG "$CB_OPS_USER" | tr ' ' '\n' | grep -qx "$JGRP"; then pass "install put $CB_OPS_USER in $JGRP"; else fail "install put $CB_OPS_USER in $JGRP" "$(id -nG "$CB_OPS_USER")"; fi
+for u in $CB_AGENT_USER $CB_EGRESS_USER $CB_DASH_USER; do
+    if id -nG "$u" | tr ' ' '\n' | grep -qx "$JGRP"; then fail "$u is not in $JGRP" "$(id -nG "$u")"; else pass "$u is not in $JGRP"; fi
+done
+members="$(getent group "$JGRP" | cut -d: -f4)"
+echo "     members of $JGRP: $members"
+case ",$members," in *,clockbot-agent,*|*,clockbot-egress,*|*,clockbot-dash,*) fail "only the ops user of the four was added to $JGRP" "$members" ;; *) pass "only the ops user of the four was added to $JGRP" ;; esac
+if grep -q "adding $CB_OPS_USER to the group $JGRP" "$WORK/install.out"; then pass "the first install printed the line that says why: $(grep "adding $CB_OPS_USER" "$WORK/install.out" | cut -c1-120)..."; else fail "the first install printed the line that says why"; fi
+if grep -q "adding $CB_OPS_USER" "$WORK/install2.out" 2>/dev/null; then fail "the second install said nothing about the group"; else pass "the second install said nothing about the group and changed nothing there"; fi
+echo "     ops API process $(opspid_groups) (gid of $JGRP: $(getent group "$JGRP" | cut -d: -f3))"
+case " $(opspid_groups) " in *" $(getent group "$JGRP" | cut -d: -f3) "*) pass "the running ops API process holds the gid of $JGRP" ;; *) fail "the running ops API process holds the gid of $JGRP" "$(opspid_groups)" ;; esac
+out="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>&1 | cut -c1-110)"
+echo "$out" | sed 's/^/     ops: /'
+n="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
+if [ "$n" -ge 1 ]; then pass "as $CB_OPS_USER, journalctl -u $UNIT returns $n lines (the call a logs: systemd tail makes)"; else fail "as $CB_OPS_USER, journalctl -u $UNIT returns lines" "$n"; fi
+n="$(runuser -u "$CB_AGENT_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
+if [ "$n" = 0 ]; then pass "as $CB_AGENT_USER, journalctl -u $UNIT returns no line"; else fail "as $CB_AGENT_USER, journalctl returns no line" "$n lines"; fi
+got="$(journal_check)"; echo "     driver setup check journal_readable:web (as $CB_OPS_USER) = $got"
+if [ "$got" = met ]; then pass "the systemd driver's setup check journal_readable:web, run as $CB_OPS_USER, is met"; else fail "the systemd driver's journal_readable:web is met" "$got"; fi
+# known-bad: the state a skipped group line leaves (the ops user not in the group; a new process of that user is what runs journalctl)
+gpasswd -d "$CB_OPS_USER" "$JGRP" >/dev/null 2>&1
+got="$(journal_check)"; echo "     without the group: journal_readable:web = $got"
+n="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
+if [ "$got" = not_checked ] && [ "$n" = 0 ]; then red_caught "ops user without $JGRP" "the setup check reads not_checked and journalctl returns $n lines"; else red_missed "ops user without $JGRP is read as not_checked" "check=$got lines=$n"; fi
+# the same install again puts it back, once, and the ops API (restarted by it) reads the journal again
+bash "$HOSTDIR/install.sh" "$WORK/clockbot.yaml" >"$WORK/install3.out" 2>&1 || fail "the install after the planted removal ran to the end" "$(tail -3 "$WORK/install3.out" | tr '\n' '|')"
+if [ "$(grep -c "adding $CB_OPS_USER to the group $JGRP" "$WORK/install3.out")" = 1 ]; then pass "install put the ops user back, with one line"; else fail "install put the ops user back, with one line" "$(grep -c 'adding' "$WORK/install3.out")"; fi
+v=""; for _ in $(seq 1 60); do v="$(open_get "http://127.0.0.1:$OPS_PORT/health")"; case "$v" in "200 "*) break ;; esac; sleep 0.5; done
+got="$(journal_check)"; echo "     after install again: journal_readable:web = $got"
+if [ "$got" = met ]; then pass "after install again the setup check journal_readable:web is met"; else fail "after install again journal_readable:web is met" "$got"; fi
+
 say "the same action in watch"
 write_setup watch
 if bash "$HOSTDIR/install.sh" "$WORK/clockbot.yaml" >"$WORK/install4.out" 2>&1; then pass "install.sh took the changed file (restart_web watch)"; else fail "install.sh took the changed file" "$(tail -3 "$WORK/install4.out" | tr '\n' '|')"; fi
@@ -578,7 +674,7 @@ if [ "$r" = connected ]; then pass "and under the same restriction the ops API p
 kill "$UNIXSRV" 2>/dev/null; rm -f /run/hostlive-app.sock
 
 # ---- L9: the ops port is privileged and only its unit can bind it -------------------------------------------------------------------
-say "L9: the ops port is below 1024; nobody else can bind it while the service is down"
+say "L9: the ops port is below 600; nobody else can bind it while the service is down"
 cat >"$WORK/bind.py" <<'PY'
 import socket, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -588,7 +684,7 @@ except OSError as e:
     print("refused", e.errno)
 PY
 chmod 644 "$WORK/bind.py"
-if [ "$OPS_PORT" -lt 1024 ]; then pass "the ops API port is $OPS_PORT (below 1024)"; else fail "the ops port is below 1024" "$OPS_PORT"; fi
+if [ "$OPS_PORT" -lt 600 ]; then pass "the ops API port is $OPS_PORT (below 600)"; else fail "the ops port is below 600" "$OPS_PORT"; fi
 caps="$(grep CapAmb "/proc/$(main_pid clockbot-opsapi.service)/status" | awk '{print $2}')"
 if [ "$caps" = 0000000000000400 ]; then pass "the ops API process holds CAP_NET_BIND_SERVICE and nothing else as an ambient capability ($caps)"; else fail "ops ambient capabilities" "$caps"; fi
 for u in clockbot-agent.service clockbot-egress.service clockbot-dashboard.service; do
@@ -630,6 +726,7 @@ for u in $CB_OPS_USER $CB_AGENT_USER $CB_EGRESS_USER $CB_DASH_USER; do
     ! id -u "$u" >/dev/null 2>&1 || left="$left user:$u"
     ! getent group "$u" >/dev/null || left="$left group:$u"
 done
+case "$(getent group "$CB_JOURNAL_GROUP" | cut -d: -f4)" in *clockbot*) left="$left member-of-$CB_JOURNAL_GROUP" ;; esac
 ! nft list table inet clockbot >/dev/null 2>&1 || left="$left nft-table"
 for u in $CB_UNITS; do [ "$(systemctl show -p LoadState --value "$u")" != loaded ] || left="$left loaded:$u"; done
 for port in "$OPS_PORT" "$AGENT_PORT" "$EGRESS_PORT" "$DASH_PORT"; do ss -ltnH "sport = :$port" | grep -q . && left="$left listening:$port"; done
