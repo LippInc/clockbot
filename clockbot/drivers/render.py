@@ -60,6 +60,7 @@ LIST_PAGES_MAX = 5
 # Source: the `type` enum of GET /services/{serviceId}/events (server_restarted, server_failed,
 # server_hardware_failure).
 START_EVENTS = frozenset({"server_restarted", "server_failed", "server_hardware_failure"})
+FAILURE_EVENTS = frozenset({"server_failed", "server_hardware_failure"})
 
 # How many deploys back a rollback can reach. The count runs over the deploys list newest first, every
 # status counted, failed and newer-than-live ones included (the stricter reading; Render does not say how it
@@ -562,26 +563,33 @@ class RenderDriver:
         svc = await self._service(sid)
         out: dict = {}
         suspended = svc.get("suspended") == "suspended"
+        deploys_ok = True
         try:
             deploys = self._sorted(await self._deploys(sid))
         except DriverError:
             deploys = []
+            deploys_ok = False
+        has_live = any(d.get("status") == "live" for d in deploys)
         last_change: list[float] = []
         if deploys:
             # serving = not suspended and some deploy is live (a newer deploy that is building or failed does not
             # stop the live one: "your original service instance continues running without interruption")
-            out["running"] = 1 if (not suspended and any(d.get("status") == "live" for d in deploys)) else 0
+            out["running"] = 1 if (not suspended and has_live) else 0
             t = self._changed_at(deploys[0])
             if t is not None:
                 last_change.append(t)
             out.update(self._release_readings(deploys, self._depth(svc)))
         elif suspended:
             out["running"] = 0
+        events_ok = False
+        has_failure = False
         try:
             events = await self._events(sid, now - STARTS_WINDOW_S)
+            events_ok = True
             counted = [e for e in events if e["type"] in START_EVENTS
                        and (_ts(e.get("timestamp")) or 0) >= now - STARTS_WINDOW_S]
             out["starts_10m"] = len(counted)
+            has_failure = any(e["type"] in FAILURE_EVENTS for e in counted)
             for e in events:
                 if e["type"] in START_EVENTS:
                     t = _ts(e.get("timestamp"))
@@ -589,6 +597,22 @@ class RenderDriver:
                         last_change.append(t)
         except DriverError:
             pass
+        details = svc.get("serviceDetails")
+        plan = details.get("plan") if isinstance(details, dict) else None
+        is_free = plan == "free"
+        is_paid = (isinstance(plan, str) and plan in PAID_PLANS) or (plan is None and svc.get("type") == "static_site")
+        if suspended or is_paid or (deploys_ok and not has_live):
+            out["asleep"] = 0
+        elif is_free and deploys_ok and has_live:
+            try:
+                instances = await self._instances(sid)
+            except DriverError:
+                instances = None
+            if instances is not None:
+                if instances:
+                    out["asleep"] = 0
+                elif events_ok:
+                    out["asleep"] = 0 if has_failure else 1
         if last_change:
             out["last_change_at"] = max(last_change)
         try:
@@ -622,10 +646,14 @@ class RenderDriver:
                          budget: tuple[float, int] | None = None) -> list[dict]:
         resp = await self._call("GET", f"/services/{sid}/instances", token=token, budget=budget)
         body = self._json(resp)
+        if not isinstance(body, list):
+            raise DriverError("Render's instance list answered something that is not a list")
         out = []
-        for row in body if isinstance(body, list) else []:
+        for row in body:
             if isinstance(row, dict) and isinstance(row.get("id"), str) and INSTANCE_ID.match(row["id"]):
                 out.append(row)
+        if body and not out:
+            raise DriverError("Render's instance list had no readable instance")
         return out
 
     def _restart_steps(self, sid: str) -> list[DriverStep]:

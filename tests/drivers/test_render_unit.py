@@ -236,6 +236,7 @@ async def test_state_every_key():
     st = await (await resolved(fake)).state(SVC)
     assert st == {
         "running": 1,
+        "asleep": 0,
         "starts_10m": 2,                        # server_restarted 12:01 + server_failed 11:58; 11:40 is outside
         "memory_ratio": pytest.approx(0.5),     # 256 MB of 512 MB, newest point
         "last_change_at": pytest.approx(NOW - 240),   # server_restarted 12:01 is the newest change
@@ -1548,3 +1549,112 @@ async def test_the_app_reads_unknown_facts_and_logs_one_line_naming_the_service(
     assert [r.getMessage() for r in caplog.records if r.name == "clockbot.opsapi.app"] \
         == ["free-hours facts of web: DriverError"]
     assert decide(["web"], facts, accept=False) == {"web": False}
+
+
+# ---- asleep on Render free services (lane render-asleep, step 1) -------------------------------------
+
+def _quiet_events(fake: FakeRender) -> None:
+    """Keep only events outside the 10 min failure window (deploy_ended at 11:50, restart at 11:40)."""
+    fake.events = [row for row in fake.events if row["event"]["type"] not in ("server_failed", "server_hardware_failure")]
+
+
+async def test_asleep_one_when_free_instances_empty_and_no_failure_event():
+    fake = FakeRender()
+    fake.instances = []
+    _quiet_events(fake)
+    st = await (await resolved(fake)).state(SVC)
+    assert st["asleep"] == 1
+    assert st["running"] == 1
+
+
+async def test_asleep_zero_when_free_instances_empty_and_failure_event_in_window():
+    for kind in ("server_failed", "server_hardware_failure"):
+        fake = FakeRender()
+        fake.instances = []
+        _quiet_events(fake)
+        fake.events.insert(0, {"event": {"id": "evt-d0fail000001", "timestamp": "2026-11-28T12:02:00Z",
+                                         "serviceId": SID, "type": kind, "details": {}}, "cursor": "c"})
+        st = await (await resolved(fake)).state(SVC)
+        assert st["asleep"] == 0
+
+
+async def test_asleep_one_when_failure_event_is_outside_the_ten_minute_window():
+    fake = FakeRender()
+    fake.instances = []
+    _quiet_events(fake)
+    fake.events.insert(0, {"event": {"id": "evt-d0oldfail001", "timestamp": "2026-11-28T11:40:00Z",
+                                     "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c"})
+    st = await (await resolved(fake)).state(SVC)
+    assert st["asleep"] == 1
+
+
+async def test_asleep_zero_when_instances_present():
+    fake = FakeRender()
+    st = await (await resolved(fake)).state(SVC)
+    assert st["asleep"] == 0
+
+
+async def test_asleep_never_one_on_paid_plan_or_suspended_service():
+    fake = FakeRender()
+    fake.instances = []
+    _quiet_events(fake)
+    fake.service["serviceDetails"]["plan"] = "starter"
+    drv = await resolved(fake)
+    assert (await drv.state(SVC)).get("asleep") != 1
+    fake.service["serviceDetails"]["plan"] = "free"
+    fake.service["suspended"] = "suspended"
+    assert (await drv.state(SVC)).get("asleep") != 1
+
+
+async def test_asleep_left_out_with_a_why_when_instances_or_plan_unreadable():
+    from clockbot.readings import NOT_CHECKED, runtime_readings
+
+    for bad in ([httpx.Response(500, json={}), httpx.Response(500, json={})],
+                [httpx.Response(200, json={"error": "bad"})],
+                [httpx.Response(200, text="<html>gateway</html>")]):
+        fake = FakeRender()
+        _quiet_events(fake)
+        drv = await resolved(fake)
+        fake.queue[("GET", f"/services/{SID}/instances")] = list(bad)
+        st = await drv.state(SVC)
+        assert "asleep" not in st
+        fake.queue[("GET", f"/services/{SID}/instances")] = list(bad)
+        vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+        assert vals["web.asleep"].state == NOT_CHECKED
+        assert vals["web.asleep"].why == "driver does not report it"
+
+    # Unreadable plan and unreadable events when instances are empty also leave asleep out
+    fake = FakeRender()
+    fake.instances = []
+    _quiet_events(fake)
+    fake.service["serviceDetails"].pop("plan")
+    st = await (await resolved(fake)).state(SVC)
+    assert "asleep" not in st
+
+    fake2 = FakeRender()
+    fake2.instances = []
+    drv2 = await resolved(fake2)
+    fake2.queue[("GET", f"/services/{SID}/events")] = [httpx.Response(403, json={})]
+    st2 = await drv2.state(SVC)
+    assert "asleep" not in st2
+
+
+async def test_asleep_blocks_servicedown_on_waking_free_service():
+    from clockbot.watch.track import ServiceTrack
+    from clockbot.readings import runtime_readings, ok
+
+    fake = FakeRender()
+    fake.instances = []
+    _quiet_events(fake)
+    drv = await resolved(fake)
+    vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+    vals["web.up"] = ok("web.up", 0, "probe", NOW)
+
+    class MapView:
+        def read(self, name):
+            return vals[name]
+
+    track = ServiceTrack("web", has_health=True, started_at=NOW - 300.0)
+    track.observe(NOW, MapView(), None)
+    assert vals["web.asleep"].value == 1
+    assert track.blocks("ServiceDown", NOW) is True
