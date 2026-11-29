@@ -44,6 +44,9 @@ VERB_WORDS = {
 }
 
 
+APP_NAME_MAX = 64  # app.name is shown to the model as a heading: one short line of owner text
+
+
 class ViewError(ValueError):
     """The view cannot be used as it is: the message names the field and the limit."""
 
@@ -100,7 +103,9 @@ class AppView:
 
     def _owner_text(self) -> None:
         """G16, again on the agent side: owner prose that the loader would refuse is never shown to a model."""
-        fields = [("app.description", self.app.get("description") or "")]
+        name = self.app["name"]
+        _need(len(name) <= APP_NAME_MAX, f"app.name is {len(name)} characters; the limit is {APP_NAME_MAX}")
+        fields = [("app.name", name), ("app.description", self.app.get("description") or "")]
         fields += [(f"actions.{aid}.description", a.get("description") or "") for aid, a in self.actions.items()]
         fields += [(f"readings.{rid}.label", r.get("label") or "") for rid, r in self.readings.items()]
         fields += [(f"services.{sid}.aka", w) for sid, s in self.services.items() for w in (s.get("aka") or [])]
