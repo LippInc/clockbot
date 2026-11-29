@@ -89,6 +89,11 @@ class Refusal(Exception):
     """A loud stop: the message names what was missing or over a limit. Exit code 2."""
 
 
+class NoApp(Refusal):
+    """Docker cannot be asked, or it holds no Compose app to read. A Docker install stops here (exit 2); a host install
+    does not need Docker, so it writes a skeleton instead."""
+
+
 # ---- the real seams ----------------------------------------------------------------------------------
 def default_run(argv: list) -> tuple:
     try:
@@ -313,8 +318,8 @@ def list_containers(run: Run, app: Optional[str] = None) -> list:
         argv += ["--filter", f"label={PROJECT_LABEL}={app}"]
     code, out = run(argv + ["--format", "{{json .}}"])
     if code != 0:
-        raise Refusal(f"could not run `docker ps` (exit {code}); is Docker installed, running, and "
-                      "is this user allowed to use it?")
+        raise NoApp(f"could not run `docker ps` (exit {code}); is Docker installed, running, and "
+                    "is this user allowed to use it?")
     return _json_lines(out, "`docker ps`")
 
 
@@ -705,8 +710,8 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
         raise Refusal(f"no container of the Compose project {app} found (running or stopped). `docker compose ls -a` "
                       "lists the projects Docker knows; --app takes the name in its first column" + listing)
     if not projects:
-        raise Refusal("no Compose app found; init for systemd comes later, or name the app with --app "
-                      "(containers started with plain `docker run` are not supported yet)" + listing)
+        raise NoApp("no Compose app found; init for systemd comes later, or name the app with --app "
+                    "(containers started with plain `docker run` are not supported yet)" + listing)
     if app is None:
         if len(projects) > 1:
             raise Refusal("several Compose apps are running; name one with --app <name>:\n"
@@ -1067,6 +1072,8 @@ DOCKER_DIR = "deploy/docker"
 DOCKER_FILE = DOCKER_DIR + "/clockbot.yaml"        # what deploy/docker/compose.yml reads (CLOCKBOT_FILE changes it)
 DOCKER_ENV = DOCKER_DIR + "/.env"
 DOCKER_COMPOSE = DOCKER_DIR + "/compose.yml"
+HOST_CHECK = ("python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && "
+              ".venv/bin/python tools/setup.py check")
 HOST_README = 'the "Install on a host (systemd)" section of README.md'
 CHECK_NOTE = ("(run it in Clockbot's Python environment: it loads the file with the real loader, then lists each "
               "service's built-in alert rules and each action's mode)")
@@ -1109,8 +1116,9 @@ def network_lines(found: Found, install: str) -> list:
 
 def next_steps(found: Found, out_path: str, install: str) -> list:
     if install == "host":
-        return [f"Next (host install): follow {HOST_README}. Check the file first:",
-                f"  python tools/setup.py check {out_path}   {CHECK_NOTE}"]
+        return [f"Next (host install): follow {HOST_README}. Check the file first; this works before Clockbot is "
+                "installed (run it from the Clockbot folder; it needs python3 with venv):",
+                f"  {HOST_CHECK} {out_path}"]
     here = os.path.normcase(os.path.abspath(out_path)) == os.path.normcase(os.path.abspath(DOCKER_FILE))
     net = pick_network(found)
     L = ["Next steps (Docker install: the commands of deploy/docker/README.md, in order; run them all from the Clockbot "
@@ -1134,6 +1142,55 @@ def next_steps(found: Found, out_path: str, install: str) -> list:
     return L
 
 
+SKELETON_APP = "myapp"
+
+
+def render_skeleton() -> str:
+    """The host install's file when there is no Compose app to read: one placeholder service, every word a human writes
+    left as a comment. It loads with the real loader and every action is in watch."""
+    return "\n".join([
+        "# clockbot.yaml: a skeleton written by `python tools/setup.py init --install host`. There was no Docker Compose app",
+        "# to read, so every service below is a placeholder that you fill in by hand. A line starting with # is yours to decide.",
+        "# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).",
+        "version: 1",
+        "app:",
+        f'  name: "{SKELETON_APP}"   # <- the name of your app',
+        "  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.",
+        '  description: ""',
+        "services:",
+        f"  # One entry per thing Clockbot watches. Copy the block for each; replace `{SKELETON_APP}` (letters, digits, - and _).",
+        f'  "{SKELETON_APP}":',
+        f'    platform: {{kind: "systemd", unit: "{SKELETON_APP}.service"}}   # <- the systemd unit that runs it',
+        '    # For something that only listens on a local port, use  platform: {kind: "process", port: 9000}  instead.',
+        '    # health: "http://127.0.0.1:8080/healthz"   # <- the address Clockbot asks (or tcp://127.0.0.1:<port>); remove the first # when you know it',
+        "    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing",
+        '    # logs: "systemd"   # <- where its logs are read from',
+        "actions:",
+        f'  # Restart `{SKELETON_APP}`: starts in watch. Rename it together with the service above.',
+        f'  "restart_{SKELETON_APP}": {{verb: "restart", targets: ["{SKELETON_APP}"], mode: "watch", budget: "2/h"}}',
+        "",
+    ])
+
+
+def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "") -> list:
+    L = [f"init did not read a Docker Compose app ({reason}); a host install does not need one.",
+         wrote, ]
+    if note:
+        L.append(note)
+    L += ["The file is a skeleton: the service, its systemd unit, health address and logs are placeholders that are "
+          "filled in by hand.",
+          "You fill in:",
+          f"  1. app.name and app.description",
+          f"  2. services: rename `{SKELETON_APP}` to your app's name, set platform.unit to its systemd unit "
+          "(copy the block for each service)",
+          "  3. health (a commented line): the address Clockbot asks; without it the service is not probed",
+          "  4. stateless: only you can say a service is safe to restart without losing data; until then its restart "
+          "action stops at ask",
+          "  5. impact, alerts and page: add them when you want them (see the host section of the README)", ""]
+    L += next_steps(None, out_path, "host")
+    return L
+
+
 # ---- the command -------------------------------------------------------------------------------------
 def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_file: ReadFile = default_read_file,
          say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic) -> int:
@@ -1149,9 +1206,16 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         args = ap.parse_args(argv)
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
+    found, skeleton_reason = None, None
     try:
-        found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
-        text = render(found, args.install)
+        try:
+            found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
+            text = render(found, args.install)
+        except NoApp as e:
+            if args.install != "host":
+                raise
+            skeleton_reason = str(e)            # a host install needs no Docker: write the skeleton, say why
+            text = render_skeleton()
     except Refusal as e:
         say(f"init: {e}")
         return 2
@@ -1185,7 +1249,11 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         return 2
     wrote = f"Wrote {target}" + (" (identical to the draft already there)." if replaced and target != out else
                                  " (replacing the earlier file of that name)." if replaced else ".")
-    for line in summary(found, str(target), wrote, note, args.install):
+    if found is None:
+        lines = skeleton_summary(skeleton_reason, str(target), wrote, note)
+    else:
+        lines = summary(found, str(target), wrote, note, args.install)
+    for line in lines:
         say(line)
     return 0
 

@@ -37,7 +37,7 @@ def init_cli(tmp_path, *args, path_dir=None):
 def test_host_install_without_docker_on_the_path_writes_a_skeleton_and_exits_0(tmp_path):
     r, work = init_cli(tmp_path, "--install", "host", "--out", "clockbot.yaml")
     assert r.returncode == 0, r.stdout + r.stderr
-    assert "could not run" not in r.stdout + r.stderr
+    assert "init: " not in r.stdout + r.stderr and r.stderr == ""      # no error line; the reason is only a note
     out = r.stdout
     assert "filled in by hand" in out
     f = work / "clockbot.yaml"
