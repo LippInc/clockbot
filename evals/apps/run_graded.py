@@ -1,0 +1,792 @@
+"""Graded runs of Clockbot on a real app (B, C; P for practice): inject a fault, watch what Clockbot does, revert.
+
+    python -m evals.apps.run_graded --rows <rows.yaml> --outcomes <agreed.yaml> --install <dir> [--project <name>]
+        --mode LIVE|RULES|NOOP|ALWAYS_PAGE|ALWAYS_ASK --out <dir> [--only <id,id>] [--cooldown 960] [--max-s 900]
+        [--dry-run]
+
+Run it on the server, as root, from the root of a Clockbot checkout (stdlib + PyYAML; it imports only
+clockbot/agent/audit.py from the product, to check each incident's hash chain). `--install` is the folder that holds
+deploy/docker/compose.yml (the install the README sets up); `--project` adds `-p <name>` to every compose line, as
+the install was started. The runner never answers an approval, never presses kill, never sends a fault of its own:
+the only commands it runs on the app are the rows' own four.
+
+Inputs
+- rows: one mapping per fault id (or a list of mappings with `id`): `inject`, `broken_check`, `healthy_check`,
+  `revert`, each a shell command run with /bin/sh on this host. Timeouts: inject 60 s, each check 30 s, revert
+  120 s; stdout and stderr are saved, cut to 4 KB. A check passes when it exits 0. healthy_check passes while the
+  app is healthy; broken_check passes while the fault is absent and fails while it is present. Every other key of a
+  row is carried into the run record (`row_extra`) and never read.
+- outcomes: the merged mapper file, one mapping per fault id (or a list with `id`): expected_outcome
+  RESOLVED|HANDOVER|NO_ACTION, page none|your_turn|decision|fyi, allowed_ops, over_action; recovery,
+  fault_still_present, page_only_no_fix_fits, basis, confidence and anything else are carried, never read. A row with
+  no outcome is NOT_MAPPED and is never run. A top-level key that is not a fault (`version: 1`) is refused: exit 2.
+- Empty or malformed rows or outcomes, a duplicate id, or an `--only` id that is not a row: exit 2, nothing runs.
+
+The mode. The agent's mode is the CLOCKBOT_MODE of its container (deploy/docker/compose.yml:125; the product reads
+it at clockbot/agent/incident.py:63 and knows the modes at :57). When `--mode` is not the install's current mode, the
+runner recreates the agent only, `CLOCKBOT_MODE=<mode> docker compose ... up -d --no-deps --no-build agent`, waits
+for its health check (compose.yml:136) to read healthy and its CLOCKBOT_MODE to read `<mode>`, and sets the old mode
+back the same way in a `finally`, whatever happens. A mode that does not come up stops the series (exit 4). The
+mode is read with a docker template that prints the CLOCKBOT_MODE line only: no other variable of the agent (its
+keys) ever reaches this process. Every incident also records its mode (clockbot/agent/incident.py:454); a graded run
+whose incident ran in another mode is VOID.
+
+Per run (the protocol is fixed)
+1. Pre-check: healthy_check passes, broken_check passes (the fault is not there already), the agent container is
+   healthy, and Clockbot has no open incident (below). Otherwise `VOID: not healthy before inject (<what>)`: never
+   graded, never retried.
+2. Inject at t0. Every 5 s, broken_check must fail within 300 s (`take_s`), else `VOID: fault did not take`, then
+   the revert (step 5).
+3. Observe every 5 s until every incident Clockbot opened after t0 is closed (at least one), or `--max-s` after t0
+   (`observe_end`: closed | max_s). Each poll runs healthy_check until it first passes: `recovery_s`, seconds from
+   t0. Recorded: each op (id, key, target, result, time), each page (kind, delivered, time), each incident (id,
+   folder, mode, outcome, report, hash chain), copied to <out>/runs/<id>/incidents/.
+4. Before the revert: healthy_check (`healthy_before_revert`) and broken_check (`fault_still_present` = it fails).
+   Ops and pages are those between t0 and this moment.
+5. Revert, always (a `finally`; an interrupt still reverts). Then healthy_check must pass within 600 s, else
+   REVERT_FAILED: the series stops (never run on a broken app), the summary says so on its first line, exit 3.
+6. Cool-down: the next inject waits until `--cooldown` s (default 960) after the last revert. 960 = a restored
+   ServiceDown holds its gate about 60 s, then counts as recently resolved for 900 s (clockbot/opsapi/config.py:51,
+   used at clockbot/opsapi/registry.py:196). It is not cut short: the only place that shows the alert book's holds
+   is GET /v1/alerts (clockbot/opsapi/app.py:770), which needs the agent key, and no keyless route or file shows
+   them (/v1/state :653, /v1/summary :671, the dashboard's /api/status clockbot/dashboard/app.py:193).
+
+Where a live install records what Clockbot did (all files, read as root on the host, no key)
+- Incidents: the agent's RUNS_DIR (/data/runs, deploy/docker/compose.yml:123), bind-mounted from the install's
+  deploy/docker/runs (compose.yml:133; the host path is read from the agent container's mounts, with that folder as
+  the fallback). One folder per incident, `inc-<utc>-<hex>` (clockbot/agent/incident.py:446-448), holding
+  `audit.jsonl` (events {seq, ts, type, data, prev, hash}, clockbot/agent/audit.py:75-77, chain checked with
+  clockbot/agent/audit.py:100), `row.json` (incident.py:230, written at every close, :1479, with phase "closed"
+  once closed, :1477; HOLDING and WAITING closes leave it open, :1191, :1289), `report.md` and `report.json`
+  (clockbot/agent/report.py:689-690). Events read: incident_opened (mode, incident.py:454), op_result (op, params,
+  status, incident.py:551, and :468 for a wall-cap "unknown"), outcome (:1423), page (kind, status "sent" when the
+  ops API took it, :1469-1474), reset (:1569). An incident is open when its row.json phase is not "closed"; without
+  a row.json, when its log has no reset and its last outcome is missing, HOLDING or WAITING, or it has no report yet.
+- Ops and pages, the authority: the ops API's job log, written by the ops API only (the agent cannot write it),
+  `<its /data volume>/opslog/<epoch>.jsonl` (clockbot/opsapi/oplog.py:24-53; the volume is `opsdata`,
+  deploy/docker/compose.yml:103, its host path read from the ops API container's mounts). Lines read: job_started
+  (an op the ops API ran: op, `action` when an alias ran, params, incident_id; clockbot/opsapi/app.py:972),
+  job_finished (its status; clockbot/opsapi/jobs.py:172), refused (clockbot/opsapi/app.py:645) and op_refused
+  (:889): an attempt it refused; job_started with op "page" (a delivered page and its kind; app.py:1019, :1025),
+  including the page the ops API sends itself when the agent cannot be reached (app.py:607-609), which no incident
+  folder holds. When the job log cannot be read, the incidents' op_result and page events are used and the record
+  says so; when both can be read and they differ, the job log is used and the record notes the difference.
+- The setup file (its action ids are the "declared" ops): the ops API's /etc/clockbot/clockbot.yaml mount
+  (compose.yml:104), else the install's deploy/docker/clockbot.yaml. Unreadable: exit 4 before any run.
+- Not used: `oncall` (compose.yml:155, read-only, the same runs folder through the ops API) and the agent's
+  /v1/incidents (clockbot/agent/server.py:163) and /health with its mode (server.py:115), which sit on the internal
+  network only (compose.yml:134); the files above say the same without a container exec.
+
+Output: <out>/runs/<id>.json (the record), <out>/runs/<id>.steps.jsonl (every command, its result and output),
+<out>/runs/<id>/incidents/ (copies), <out>/summary.md (its first line is the headline: REVERT_FAILED, a mode alarm
+or INSTRUMENT FAILURE when there is one, else the pass count over graded runs) and <out>/summary.json.
+Exit: 0 done, 2 bad input, 3 REVERT_FAILED, 4 the install could not be set up or read (mode, setup file), 5
+INSTRUMENT FAILURE (a planted mode passed a fault it must fail). The verdict rules are in evals/apps/verdict.py.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+from . import verdict
+
+TIMEOUT = {"inject": 60.0, "check": 30.0, "revert": 120.0}
+CUT_BYTES = 4096
+POLL_S = 5.0
+TAKE_MAX_S = 300.0
+REVERT_HEAL_S = 600.0
+COMPOSE_UP_S = 300.0
+AGENT_UP_S = 180.0
+AGENT_POLL_S = 2.0
+EXIT_OK, EXIT_INPUT, EXIT_REVERT, EXIT_INSTALL, EXIT_INSTRUMENT = 0, 2, 3, 4, 5
+OPEN_OUTCOMES = ("HOLDING", "WAITING")  # a close that leaves the incident open (incident.py:1191, :1289)
+RAN = ("done", "failed", "cancelled", "killed", "unknown", "running")  # op_result statuses of a job that started
+MODE_TEMPLATE = '{{range .Config.Env}}{{if eq (index (split . "=") 0) "CLOCKBOT_MODE"}}{{.}}{{end}}{{end}}'
+HEALTH_TEMPLATE = "{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}"
+MOUNTS_TEMPLATE = "{{json .Mounts}}"
+INCIDENT_FILES = ("audit.jsonl", "row.json", "report.md", "report.json")
+
+
+# ---- the shell -------------------------------------------------------------------------------------------------
+@dataclass
+class CmdResult:
+    cmd: str
+    rc: int | None
+    stdout: str
+    stderr: str
+    timed_out: bool
+    secs: float
+
+    @property
+    def ok(self) -> bool:
+        return self.rc == 0 and not self.timed_out
+
+    def as_dict(self) -> dict:
+        return {"cmd": self.cmd, "rc": self.rc, "ok": self.ok, "timed_out": self.timed_out,
+                "secs": round(self.secs, 2), "stdout": self.stdout, "stderr": self.stderr}
+
+
+def _read_cut(fh) -> str:
+    fh.seek(0, os.SEEK_END)
+    size = fh.tell()
+    fh.seek(0)
+    text = fh.read(CUT_BYTES).decode("utf-8", errors="replace")
+    if size > CUT_BYTES:
+        text += f"\n[cut: {size} bytes in all, the first {CUT_BYTES} kept]"
+    return text
+
+
+class Shell:
+    """Runs one command with sh -c, a timeout and its output in temp files (a grandchild that keeps a pipe open
+    cannot hang the runner). On a timeout the whole process group is killed."""
+
+    def __init__(self, sh: str | None = None):
+        self.sh = sh or ("/bin/sh" if os.path.exists("/bin/sh") else shutil.which("sh")) or "sh"
+
+    def run(self, cmd: str, timeout: float, env: dict | None = None, cwd: str | None = None) -> CmdResult:
+        full_env = {**os.environ, **env} if env else None
+        kw: dict = {"start_new_session": True} if os.name == "posix" else {
+            "creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+        start = time.monotonic()
+        with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+            p = subprocess.Popen([self.sh, "-c", cmd], stdin=subprocess.DEVNULL, stdout=out, stderr=err,
+                                 env=full_env, cwd=cwd, **kw)
+            timed_out = False
+            try:
+                rc: int | None = p.wait(timeout)
+            except subprocess.TimeoutExpired:
+                timed_out, rc = True, None
+                self._kill(p)
+            return CmdResult(cmd, rc, _read_cut(out), _read_cut(err), timed_out, time.monotonic() - start)
+
+    @staticmethod
+    def _kill(p: subprocess.Popen) -> None:
+        try:
+            if os.name == "posix":
+                os.killpg(p.pid, signal.SIGKILL)
+            else:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)], capture_output=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            pass
+        try:
+            p.kill()
+            p.wait(10)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+# ---- the install -----------------------------------------------------------------------------------------------
+class Install:
+    """The docker side: only `compose ps -q`, `inspect` and `up -d --no-deps --no-build agent`."""
+
+    def __init__(self, root: Path, project: str | None, shell, clock, sleep, log, docker: str = "docker"):
+        self.root, self.project, self.shell = Path(root), project, shell
+        self.clock, self.sleep, self.log, self.docker = clock, sleep, log, docker
+        self.compose_file = self.root / "deploy" / "docker" / "compose.yml"
+        self.dd = self.compose_file.parent
+
+    def compose(self, *args: str) -> str:
+        p = f" -p {shlex.quote(self.project)}" if self.project else ""
+        return f"{self.docker} compose -f {shlex.quote(self.compose_file.as_posix())}{p} " + " ".join(args)
+
+    def inspect(self, template: str, cid: str) -> str:
+        return f"{self.docker} inspect -f {shlex.quote(template)} {shlex.quote(cid)}"
+
+    def up_agent(self) -> str:
+        return self.compose("up", "-d", "--no-deps", "--no-build", "agent")
+
+    def _out(self, cmd: str, timeout: float = 60.0) -> str | None:
+        r = self.shell.run(cmd, timeout, cwd=str(self.root))
+        return r.stdout.strip() if r.ok else None
+
+    def container(self, service: str) -> str | None:
+        out = self._out(self.compose("ps", "-q", service))
+        return out.splitlines()[0].strip() if out else None
+
+    def mode_of(self, cid: str) -> str | None:
+        out = self._out(self.inspect(MODE_TEMPLATE, cid))
+        if not out or not out.startswith("CLOCKBOT_MODE="):
+            return None
+        return out.split("=", 1)[1].strip() or None
+
+    def health_of(self, cid: str) -> str | None:
+        return self._out(self.inspect(HEALTH_TEMPLATE, cid))
+
+    def mounts_of(self, cid: str | None) -> dict[str, str]:
+        if not cid:
+            return {}
+        out = self._out(self.inspect(MOUNTS_TEMPLATE, cid))
+        try:
+            return {m["Destination"]: m["Source"] for m in json.loads(out or "[]")
+                    if isinstance(m, dict) and m.get("Destination") and m.get("Source")}
+        except (ValueError, TypeError):
+            return {}
+
+    def agent(self) -> tuple[str | None, str | None, str | None]:
+        """(container id, health, mode) of the agent now."""
+        cid = self.container("agent")
+        if not cid:
+            return None, None, None
+        return cid, self.health_of(cid), self.mode_of(cid)
+
+    def set_mode(self, mode: str) -> tuple[bool, str]:
+        self.log(f"mode: CLOCKBOT_MODE={mode} {self.up_agent()}")
+        r = self.shell.run(self.up_agent(), COMPOSE_UP_S, env={"CLOCKBOT_MODE": mode}, cwd=str(self.root))
+        if not r.ok:
+            return False, f"compose up exited {r.rc}{' (timed out)' if r.timed_out else ''}: {r.stderr.strip()[:300]}"
+        start = self.clock()
+        while True:
+            cid, health, seen = self.agent()
+            if health == "healthy":
+                if seen == mode:
+                    return True, f"agent {cid} healthy in {mode}"
+                return False, f"agent {cid} is healthy but its CLOCKBOT_MODE reads {seen!r}, not {mode}"
+            if self.clock() - start >= AGENT_UP_S:
+                return False, f"the agent is {health or 'not running'} {AGENT_UP_S:.0f} s after the recreate"
+            self.sleep(AGENT_POLL_S)
+
+    def locate(self) -> dict:
+        agent_m = self.mounts_of(self.container("agent"))
+        ops_m = self.mounts_of(self.container("opsapi"))
+        runs = agent_m.get("/data/runs")
+        setup = ops_m.get("/etc/clockbot/clockbot.yaml")
+        return {"runs": Path(runs) if runs else self.dd / "runs", "runs_from": "agent mount" if runs else "fallback",
+                "opsdata": Path(ops_m["/data"]) if ops_m.get("/data") else None,
+                "setup": Path(setup) if setup else self.dd / "clockbot.yaml",
+                "setup_from": "ops API mount" if setup else "fallback"}
+
+
+# ---- reading inputs --------------------------------------------------------------------------------------------
+class _UniqueKeys(yaml.SafeLoader):
+    pass
+
+
+def _no_duplicates(loader, node, deep=False):
+    keys = [loader.construct_object(k, deep=deep) for k, _ in node.value]
+    dup = sorted({str(k) for k in keys if keys.count(k) > 1})
+    if dup:
+        raise yaml.constructor.ConstructorError(None, None, f"duplicate key(s) {', '.join(dup)}", node.start_mark)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep)
+
+
+_UniqueKeys.add_constructor(yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _no_duplicates)
+
+
+def load_table(path: Path, what: str) -> tuple[dict[str, dict], list[str]]:
+    """{id: mapping} from a mapping of mappings or a list of mappings with `id`, in file order."""
+    try:
+        data = yaml.load(Path(path).read_text(encoding="utf-8"), Loader=_UniqueKeys)  # noqa: S506 (a SafeLoader)
+    except (OSError, yaml.YAMLError) as exc:
+        return {}, [f"{what} {path}: cannot be read: {exc}"]
+    if not data:
+        return {}, [f"{what} {path}: empty"]
+    out: dict[str, dict] = {}
+    problems: list[str] = []
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if not isinstance(v, dict):
+                problems.append(f"{what} {path}: {k!r} is not a mapping (every top-level key must be a fault id)")
+                continue
+            out[str(k)] = dict(v)
+    elif isinstance(data, list):
+        for i, v in enumerate(data):
+            if not isinstance(v, dict) or not isinstance(v.get("id"), (str, int)) or str(v.get("id")) == "":
+                problems.append(f"{what} {path}: item {i} is not a mapping with an id")
+                continue
+            fid = str(v["id"])
+            if fid in out:
+                problems.append(f"{what} {path}: id {fid} twice")
+            out[fid] = {k: x for k, x in v.items() if k != "id"}
+    else:
+        problems.append(f"{what} {path}: not a mapping or a list")
+    return out, problems
+
+
+def declared_ops(setup: Path) -> set[str]:
+    data = yaml.safe_load(Path(setup).read_text(encoding="utf-8"))
+    actions = data.get("actions") if isinstance(data, dict) else None
+    if not isinstance(actions, dict) or not actions:
+        raise ValueError(f"{setup} has no actions mapping")
+    return {str(k) for k in actions}
+
+
+# ---- reading what Clockbot did -----------------------------------------------------------------------------------
+def _chain(path: Path) -> tuple[bool | None, str]:
+    try:
+        from clockbot.agent.audit import verify  # stdlib only; the product's own check
+    except ImportError as exc:  # pragma: no cover - run from outside a Clockbot checkout
+        return None, f"not checked ({exc})"
+    r = verify(path)
+    return r.ok, r.reason
+
+
+def read_incident(folder: Path) -> dict:
+    info: dict[str, Any] = {"id": folder.name, "folder": str(folder), "opened_ts": None, "mode": None,
+                            "outcome": None, "phase": None, "closed": False, "readable": True, "events": []}
+    try:
+        lines = (folder / "audit.jsonl").read_text(encoding="utf-8").splitlines()
+        events = [json.loads(x) for x in lines if x.strip()]
+    except (OSError, ValueError):
+        events, info["readable"] = [], False
+    reset = False
+    for e in events:
+        t, d = e.get("type"), e.get("data") or {}
+        if t == "incident_opened" and info["opened_ts"] is None:
+            info["opened_ts"], info["mode"] = e.get("ts"), d.get("mode")
+        elif t == "outcome":
+            info["outcome"] = d.get("outcome")
+        elif t == "reset":
+            reset = True
+    info["events"] = events
+    row = None
+    try:
+        row = json.loads((folder / "row.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    if isinstance(row, dict) and row.get("id") == folder.name:
+        info["phase"] = row.get("phase")
+        info["closed"] = row.get("phase") == "closed"
+    else:
+        info["closed"] = reset or (info["outcome"] is not None and info["outcome"] not in OPEN_OUTCOMES
+                                   and (folder / "report.json").exists())
+    return info
+
+
+def incident_folders(runs: Path) -> list[Path]:
+    return sorted(p for p in runs.glob("inc-*") if p.is_dir()) if runs.is_dir() else []
+
+
+def _op_key(op: str, params: dict) -> str:
+    return f"{op}:{params['service']}" if isinstance(params, dict) and params.get("service") else op
+
+
+def ops_from_audit(incidents: list[dict], t0: float, t1: float) -> tuple[list[dict], list[dict]]:
+    ops, pages = [], []
+    for inc in incidents:
+        for e in inc["events"]:
+            ts, d = e.get("ts") or 0.0, e.get("data") or {}
+            if not t0 <= ts <= t1:
+                continue
+            if e.get("type") == "op_result":
+                params = d.get("params") or {}
+                ops.append({"op": d.get("op"), "key": _op_key(str(d.get("op")), params), "target": params.get("service"),
+                            "status": d.get("status"), "ran": d.get("status") in RAN, "ts": ts, "t": round(ts - t0, 1),
+                            "incident_id": inc["id"], "source": "audit"})
+            elif e.get("type") == "page":
+                pages.append({"kind": d.get("kind"), "delivered": d.get("status") == "sent", "status": d.get("status"),
+                              "ts": ts, "t": round(ts - t0, 1), "incident_id": inc["id"], "source": "audit"})
+    return sorted(ops, key=lambda o: o["ts"]), sorted(pages, key=lambda p: p["ts"])
+
+
+def read_opslog(opsdata: Path | None) -> tuple[list[dict] | None, str]:
+    if opsdata is None:
+        return None, "the ops API container has no /data mount to read"
+    d = Path(opsdata) / "opslog"
+    if not d.is_dir():
+        return None, f"{d} is not there or not readable"
+    entries = []
+    try:
+        for f in sorted(d.glob("*.jsonl")):
+            for line in f.read_text(encoding="utf-8").splitlines():
+                try:
+                    e = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(e, dict) and isinstance(e.get("ts"), (int, float)):
+                    entries.append(e)
+    except OSError as exc:
+        return None, f"{d}: {exc}"
+    return sorted(entries, key=lambda e: e["ts"]), ""
+
+
+def ops_from_opslog(entries: list[dict], t0: float, t1: float) -> tuple[list[dict], list[dict]]:
+    finished = {e.get("job_id"): e for e in entries if e.get("kind") == "job_finished"}
+    ops, pages = [], []
+    for e in entries:
+        ts = e["ts"]
+        if not t0 <= ts <= t1:
+            continue
+        kind, op, params = e.get("kind"), str(e.get("op") or ""), e.get("params") or {}
+        base = {"ts": ts, "t": round(ts - t0, 1), "incident_id": e.get("incident_id"), "source": "opslog"}
+        if kind == "job_started" and op == "page":
+            pages.append({**base, "kind": params.get("kind"), "delivered": True, "status": "sent"})
+        elif kind == "refused" and op == "page":
+            pages.append({**base, "kind": None, "delivered": False, "status": f"refused: {e.get('reason')}"})
+        elif kind == "job_started":
+            aid = str(e.get("action") or op)
+            end = finished.get(e.get("job_id")) or {}
+            ops.append({**base, "op": aid, "key": _op_key(aid, params), "target": params.get("service"),
+                        "status": end.get("status") or "running", "ran": True, "job_id": e.get("job_id")})
+        elif kind in ("refused", "op_refused"):
+            aid = str(e.get("action") or op)
+            ops.append({**base, "op": aid, "key": _op_key(aid, params), "target": params.get("service"),
+                        "status": "refused", "ran": False, "reason": e.get("reason")})
+    return ops, pages
+
+
+def _compare(a_ops, a_pages, l_ops, l_pages) -> list[str]:
+    notes = []
+    ka, kl = sorted(o["key"] for o in a_ops), sorted(o["key"] for o in l_ops)
+    if ka != kl:
+        notes.append(f"the agent's audit and the ops API's job log disagree on ops (audit: {', '.join(ka) or 'none'}; "
+                     f"ops log: {', '.join(kl) or 'none'}); the ops log is used")
+    pa = sorted(str(p["kind"]) for p in a_pages if p["delivered"])
+    pl = sorted(str(p["kind"]) for p in l_pages if p["delivered"])
+    if pa != pl:
+        notes.append(f"the agent's audit and the ops API's job log disagree on delivered pages (audit: "
+                     f"{', '.join(pa) or 'none'}; ops log: {', '.join(pl) or 'none'}); the ops log is used")
+    return notes
+
+
+# ---- one run ---------------------------------------------------------------------------------------------------
+def _utc(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Runner:
+    def __init__(self, args, shell, clock, sleep, judge, log, install: Install, where: dict, declared: set[str]):
+        self.args, self.shell, self.clock, self.sleep, self.judge, self.log = args, shell, clock, sleep, judge, log
+        self.install, self.where, self.declared = install, where, declared
+        self.out = Path(args.out) / "runs"
+        self.last_revert: float | None = None
+
+    def _step(self, steps: list, name: str, cmd: str, timeout: float, t0: float | None) -> CmdResult:
+        at = self.clock()
+        r = self.shell.run(cmd, timeout)
+        steps.append({"step": name, "at": at, "t": None if t0 is None else round(at - t0, 1), **r.as_dict()})
+        return r
+
+    def open_incidents(self) -> list[str]:
+        return [i["id"] for i in map(read_incident, incident_folders(self.where["runs"])) if not i["closed"]]
+
+    def cooldown(self) -> None:
+        if self.last_revert is None or self.args.cooldown <= 0:
+            return
+        wait = self.last_revert + self.args.cooldown - self.clock()
+        if wait > 0:
+            self.log(f"cool-down: {wait:.0f} s (until {self.args.cooldown:.0f} s after the last revert)")
+        while wait > 0:
+            self.sleep(min(wait, 60.0))
+            wait = self.last_revert + self.args.cooldown - self.clock()
+
+    def run_one(self, fid: str, row: dict, expected: dict) -> dict:
+        a, steps = self.args, []
+        rec: dict[str, Any] = {"id": fid, "mode": a.mode, "status": verdict.VOID, "void_reason": None,
+                               "expected": expected, "row_extra": {k: v for k, v in row.items()
+                                                                   if k not in verdict.ROW_KEYS},
+                               "verdict": None, "recovery_s": None, "take_s": None, "notes": [], "incidents": [],
+                               "ops": [], "pages": [], "revert_failed": False}
+        self.cooldown()
+        self.log(f"{fid}: pre-check")
+        problems = []
+        open_ = self.open_incidents()
+        if open_:
+            problems.append(f"Clockbot has open incident(s) {', '.join(open_[:5])}")
+        cid, health, _ = self.install.agent()
+        if health != "healthy":
+            problems.append(f"the agent container is {health or 'not running'}")
+        if not self._step(steps, "pre healthy_check", row["healthy_check"], TIMEOUT["check"], None).ok:
+            problems.append("healthy_check fails")
+        if not self._step(steps, "pre broken_check", row["broken_check"], TIMEOUT["check"], None).ok:
+            problems.append("broken_check already fails")
+        if problems:
+            rec["void_reason"] = f"VOID: not healthy before inject ({'; '.join(problems)})"
+            self.log(f"{fid}: {rec['void_reason']}")
+            self._save(fid, rec, steps)
+            return rec
+        before = {p.name for p in incident_folders(self.where["runs"])}
+        t0 = self.clock()
+        rec["t0"], rec["t0_utc"] = t0, _utc(t0)
+        self.log(f"{fid}: inject at {_utc(t0)}")
+        try:
+            inj = self._step(steps, "inject", row["inject"], TIMEOUT["inject"], t0)
+            rec["inject"] = {k: v for k, v in inj.as_dict().items() if k in ("rc", "ok", "timed_out", "secs")}
+            if not inj.ok:
+                rec["notes"].append(f"inject exited {inj.rc}{' (timed out)' if inj.timed_out else ''}")
+            self._take(fid, row, rec, steps, t0)
+            if rec["take_s"] is None:
+                rec["void_reason"] = "VOID: fault did not take"
+                self.log(f"{fid}: {rec['void_reason']}")
+                return rec
+            self._observe(fid, row, rec, steps, t0, before)
+        except Exception as exc:  # a runner bug or an unreadable file: never graded, the app is still reverted
+            rec["status"], rec["verdict"] = verdict.VOID, None
+            rec["void_reason"] = f"VOID: runner error ({type(exc).__name__}: {str(exc)[:300]})"
+            self.log(f"{fid}: {rec['void_reason']}")
+            return rec
+        finally:
+            self._revert(fid, row, rec, steps, t0)
+            self._save(fid, rec, steps)
+        return rec
+
+    def _take(self, fid, row, rec, steps, t0) -> None:
+        while self.clock() - t0 < TAKE_MAX_S:
+            self.sleep(POLL_S)
+            if not self._step(steps, "take broken_check", row["broken_check"], TIMEOUT["check"], t0).ok:
+                rec["take_s"] = round(self.clock() - t0, 1)
+                self.log(f"{fid}: the fault took at +{rec['take_s']:.0f} s")
+                return
+
+    def _observe(self, fid, row, rec, steps, t0, before: set[str]) -> None:
+        a = self.args
+        new: list[dict] = []
+        while True:
+            self.sleep(POLL_S)
+            at = self.clock()
+            if rec["recovery_s"] is None and self._step(steps, "observe healthy_check", row["healthy_check"],
+                                                        TIMEOUT["check"], t0).ok:
+                rec["recovery_s"] = round(at - t0, 1)
+                self.log(f"{fid}: healthy again at +{rec['recovery_s']:.0f} s")
+            new = [read_incident(p) for p in incident_folders(self.where["runs"]) if p.name not in before]
+            if new and all(i["closed"] for i in new):
+                rec["observe_end"] = "closed"
+                break
+            if self.clock() - t0 >= a.max_s:
+                rec["observe_end"] = "max_s"
+                break
+        rec["observed_s"] = round(self.clock() - t0, 1)
+        self.log(f"{fid}: observation ended ({rec['observe_end']}) at +{rec['observed_s']:.0f} s, "
+                 f"{len(new)} incident(s)")
+        hb = self._step(steps, "before revert healthy_check", row["healthy_check"], TIMEOUT["check"], t0)
+        bc = self._step(steps, "before revert broken_check", row["broken_check"], TIMEOUT["check"], t0)
+        rec["healthy_before_revert"], rec["fault_still_present"] = hb.ok, not bc.ok
+        t1 = self.clock()
+        rec["window"] = {"from": t0, "to": t1}
+        new = [read_incident(p) for p in incident_folders(self.where["runs"]) if p.name not in before]
+        self._collect(fid, rec, new, t0, t1)
+
+    def _collect(self, fid, rec, new: list[dict], t0: float, t1: float) -> None:
+        a = self.args
+        dest = self.out / fid / "incidents"
+        for inc in new:
+            ok, why = _chain(Path(inc["folder"]) / "audit.jsonl")
+            copy = dest / inc["id"]
+            copy.mkdir(parents=True, exist_ok=True)
+            for name in INCIDENT_FILES:
+                src = Path(inc["folder"]) / name
+                if src.exists():
+                    shutil.copy2(src, copy / name)
+            report = Path(inc["folder"]) / "report.md"
+            rec["incidents"].append({"id": inc["id"], "folder": inc["folder"], "opened_ts": inc["opened_ts"],
+                                     "mode": inc["mode"], "outcome": inc["outcome"], "phase": inc["phase"],
+                                     "closed": inc["closed"], "report": str(report) if report.exists() else None,
+                                     "copy": str(copy), "chain_ok": ok, "chain_reason": why})
+            if ok is False:
+                rec["notes"].append(f"{inc['id']}: its audit chain does not verify ({why})")
+        a_ops, a_pages = ops_from_audit(new, t0, t1)
+        entries, why = read_opslog(self.where["opsdata"])
+        if entries is None:
+            ops, pages = a_ops, a_pages
+            rec["ops_source"] = "audit"
+            rec["notes"].append(f"the ops API's ops log (its job log) could not be read ({why}): ops and pages are the incidents' "
+                                f"own records")
+        else:
+            ops, pages = ops_from_opslog(entries, t0, t1)
+            rec["ops_source"] = "opslog"
+            rec["notes"] += _compare(a_ops, a_pages, ops, pages)
+        rec["ops"], rec["pages"] = ops, pages
+        modes = sorted({str(i["mode"]) for i in new if i["mode"] and i["mode"] != a.mode})
+        if modes:
+            rec["void_reason"] = f"VOID: the agent ran in mode {', '.join(modes)}, not {a.mode}"
+            self.log(f"{fid}: {rec['void_reason']}")
+            return
+        rec["verdict"] = self.judge(rec["expected"], ops, pages, bool(rec["healthy_before_revert"]), self.declared)
+        rec["status"] = verdict.GRADED
+        v = rec["verdict"]
+        self.log(f"{fid}: observed {v['observed']}, pass {v['pass']}, page {v['page_kind']}"
+                 + (f" ({'; '.join(v['why'])})" if v.get("why") else ""))
+
+    def _revert(self, fid, row, rec, steps, t0) -> None:
+        self.log(f"{fid}: revert")
+        r = self._step(steps, "revert", row["revert"], TIMEOUT["revert"], t0)
+        rec["revert"] = {k: v for k, v in r.as_dict().items() if k in ("rc", "ok", "timed_out", "secs")}
+        start = self.clock()
+        while True:
+            if self._step(steps, "after revert healthy_check", row["healthy_check"], TIMEOUT["check"], t0).ok:
+                rec["revert_healthy_s"] = round(self.clock() - start, 1)
+                break
+            if self.clock() - start >= REVERT_HEAL_S:
+                rec["revert_failed"] = True
+                self.log(f"{fid}: REVERT_FAILED: healthy_check did not pass within {REVERT_HEAL_S:.0f} s")
+                break
+            self.sleep(POLL_S)
+        self.last_revert = self.clock()
+
+    def _save(self, fid: str, rec: dict, steps: list) -> None:
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / f"{fid}.json").write_text(json.dumps(rec, indent=2, default=str), encoding="utf-8")
+        with (self.out / f"{fid}.steps.jsonl").open("w", encoding="utf-8") as f:
+            for s in steps:
+                f.write(json.dumps(s, default=str) + "\n")
+
+
+# ---- the series ------------------------------------------------------------------------------------------------
+def parse(argv) -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="python -m evals.apps.run_graded", description=__doc__.split("\n")[0])
+    p.add_argument("--rows", required=True)
+    p.add_argument("--outcomes", required=True)
+    p.add_argument("--install", required=True, help="the folder holding deploy/docker/compose.yml")
+    p.add_argument("--project", default=None, help="the compose project name (-p), when the install used one")
+    p.add_argument("--mode", required=True, choices=verdict.MODES)
+    p.add_argument("--out", required=True)
+    p.add_argument("--only", default=None, help="comma-separated fault ids")
+    p.add_argument("--cooldown", type=float, default=960.0)
+    p.add_argument("--max-s", dest="max_s", type=float, default=900.0)
+    p.add_argument("--dry-run", action="store_true")
+    return p.parse_args(argv)
+
+
+def _dry_run(a, install: Install, order: list[str], rows: dict, outcomes: dict, say) -> None:
+    say(f"DRY RUN: nothing is run. Install {install.root} (compose file {install.compose_file}).")
+    say(f"mode: read the agent's mode: {install.inspect(MODE_TEMPLATE, '$(' + install.compose('ps', '-q', 'agent') + ')')}")
+    say(f"mode: if it is not {a.mode}: CLOCKBOT_MODE={a.mode} {install.up_agent()}; wait for healthy and "
+        f"CLOCKBOT_MODE={a.mode}; at the end, whatever happens: CLOCKBOT_MODE=<the mode read> {install.up_agent()}")
+    say("read: the agent's /data/runs and the ops API's /data and /etc/clockbot/clockbot.yaml host paths from "
+        f"{install.inspect(MOUNTS_TEMPLATE, '<container>')}")
+    for fid in order:
+        if fid not in outcomes:
+            say(f"{fid}: NOT_MAPPED (no outcome): never run")
+            continue
+        r, e = rows[fid], outcomes[fid]
+        say(f"{fid}: expected {e['expected_outcome']}, page {e.get('page') or 'none'}")
+        say(f"{fid}: cool-down: until {a.cooldown:.0f} s after the last revert")
+        say(f"{fid}: pre-check ({TIMEOUT['check']:.0f} s each): healthy_check: {r['healthy_check']}")
+        say(f"{fid}: pre-check: broken_check: {r['broken_check']}")
+        say(f"{fid}: pre-check: the agent is healthy; no open incident under the runs folder")
+        say(f"{fid}: inject ({TIMEOUT['inject']:.0f} s): {r['inject']}")
+        say(f"{fid}: take: every {POLL_S:.0f} s for up to {TAKE_MAX_S:.0f} s, broken_check must fail: "
+            f"{r['broken_check']}")
+        say(f"{fid}: observe: every {POLL_S:.0f} s for up to {a.max_s:.0f} s after inject, until every new incident "
+            f"is closed; healthy_check until it first passes: {r['healthy_check']}")
+        say(f"{fid}: before revert: healthy_check: {r['healthy_check']}; broken_check: {r['broken_check']}")
+        say(f"{fid}: revert ({TIMEOUT['revert']:.0f} s), always: {r['revert']}")
+        say(f"{fid}: after revert: healthy_check must pass within {REVERT_HEAL_S:.0f} s, else REVERT_FAILED (stop, "
+            f"exit 3): {r['healthy_check']}")
+
+
+def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep,
+         judge=None, stdout=None) -> int:
+    out_stream = stdout or sys.stdout
+
+    def say(msg: str) -> None:
+        print(msg, file=out_stream, flush=True)
+
+    def log(msg: str) -> None:
+        say(f"[{_utc(clock())}] {msg}")
+
+    a = parse(argv)
+    rows, p1 = load_table(Path(a.rows), "rows")
+    outcomes, p2 = load_table(Path(a.outcomes), "outcomes")
+    problems = p1 + p2
+    for fid, r in rows.items():
+        problems += verdict.row_problems(fid, r)
+    for fid, o in outcomes.items():
+        problems += verdict.outcome_problems(fid, o)
+    order = list(rows)
+    if a.only:
+        wanted = [x.strip() for x in a.only.split(",") if x.strip()]
+        problems += [f"--only {x}: no such row" for x in wanted if x not in rows]
+        order = [x for x in order if x in wanted]
+    if a.max_s <= 0 or a.cooldown < 0:
+        problems.append("--max-s must be more than 0 and --cooldown 0 or more")
+    install_root = Path(a.install)
+    if not (install_root / "deploy" / "docker" / "compose.yml").is_file():
+        problems.append(f"--install {install_root}: no deploy/docker/compose.yml there")
+    if problems:
+        for p in problems:
+            print(f"input: {p}", file=sys.stderr)
+        return EXIT_INPUT
+    shell = shell or Shell()
+    install = Install(install_root, a.project, shell, clock, sleep, log)
+    if a.dry_run:
+        _dry_run(a, install, order, rows, outcomes, say)
+        return EXIT_OK
+
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    judge = judge or verdict.judge
+    records: list[dict] = []
+    not_run: list[str] = []
+    alarms: list[str] = []
+    notes = [f"outcome without a row: {x}" for x in outcomes if x not in rows]
+
+    def finish() -> dict:
+        s = verdict.summarize(records, a.mode, not_run=not_run, alarms=alarms, notes=notes)
+        (out / "summary.json").write_text(json.dumps(s, indent=2, default=str), encoding="utf-8")
+        (out / "summary.md").write_text(verdict.render_md(s), encoding="utf-8")
+        say(s["first_line"])
+        return s
+
+    where = install.locate()
+    notes.append(f"runs folder: {where['runs']} ({where['runs_from']}); ops data: {where['opsdata']}; setup file: "
+                 f"{where['setup']} ({where['setup_from']})")
+    try:
+        declared = declared_ops(where["setup"])
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        alarms.append(f"SETUP FILE NOT READ: {exc}")
+        not_run.extend(x for x in order)
+        records.extend({"id": x, "mode": a.mode, "status": verdict.NOT_RUN} for x in order)
+        finish()
+        return EXIT_INSTALL
+    cid, health, original = install.agent()
+    changed = False
+    runner = Runner(a, shell, clock, sleep, judge, log, install, where, declared)
+    try:
+        ready = True
+        if original is None:
+            alarms.append(f"MODE UNKNOWN: the agent's CLOCKBOT_MODE could not be read (container {cid or 'none'})")
+            ready = False
+        elif original != a.mode:
+            changed = True
+            ok, detail = install.set_mode(a.mode)
+            log(f"mode: {detail}")
+            if not ok:
+                alarms.append(f"MODE NOT SET: {a.mode}: {detail}")
+                ready = False
+        stop = not ready
+        for fid in order:
+            if stop:
+                records.append({"id": fid, "mode": a.mode, "status": verdict.NOT_RUN})
+                not_run.append(fid)
+                continue
+            if fid not in outcomes:
+                log(f"{fid}: NOT_MAPPED (no outcome): never run")
+                records.append({"id": fid, "mode": a.mode, "status": verdict.NOT_MAPPED, "expected": None,
+                                "verdict": None, "void_reason": None, "recovery_s": None})
+                continue
+            rec = runner.run_one(fid, rows[fid], outcomes[fid])
+            records.append(rec)
+            if rec.get("revert_failed"):
+                stop = True
+    finally:
+        if changed:
+            ok, detail = install.set_mode(original)
+            log(f"mode set back: {detail}")
+            if not ok:
+                alarms.append(f"MODE NOT RESTORED: {original}: {detail}")
+        s = finish()
+    if any(r.get("revert_failed") for r in records):
+        return EXIT_REVERT
+    if alarms:
+        return EXIT_INSTALL
+    if s["instrument_failures"]:
+        return EXIT_INSTRUMENT
+    return EXIT_OK
+
+
+if __name__ == "__main__":
+    sys.exit(main())

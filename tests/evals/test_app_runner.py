@@ -251,6 +251,7 @@ def test_outcome_and_row_problems():
 # docker command goes to World.docker below, never to a real docker; a docker line it does not know fails the test.
 # =================================================================================================================
 import json  # noqa: E402
+import os  # noqa: E402
 import shutil  # noqa: E402
 from pathlib import Path  # noqa: E402
 
@@ -358,7 +359,8 @@ class World:
 
         def close_it():
             opslog = self.opsdata / "opslog" / "e-test.jsonl"
-            with opslog.open("a", encoding="utf-8") as f:
+            # an ops API volume that is not there (a test removed it) takes nothing
+            with (opslog.open("a", encoding="utf-8") if opslog.parent.is_dir() else open(os.devnull, "w")) as f:
                 for i, (name, status, ran) in enumerate(ops):
                     clock["t"] = closed - 10 + i
                     log.append("op_result", op=name, params={}, status=status, http=200 if ran else 409)
@@ -656,9 +658,9 @@ def test_the_ops_log_is_the_authority_and_a_disagreement_is_noted(tmp_path):
 
     def forge(t0):  # the agent's audit claims a second op the ops API never ran
         def add():
-            AuditLog(w.runs / iid / "audit.jsonl", clock=lambda: t0 + 61).append(
+            AuditLog(w.runs / iid / "audit.jsonl", clock=lambda: t0 + 60).append(
                 "op_result", op="restart_grafana", params={}, status="done", http=200)
-        w.at(t0 + 60.5, add)
+        w.at(t0 + 60, add)  # right after the close (same time, scheduled later)
     w.on_inject[row["inject"]] = lambda t0: (first(t0), forge(t0))
     rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
     run(w, rp, op_)
