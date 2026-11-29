@@ -1,0 +1,181 @@
+"""What the ops API container can truly see: the folders its owner mounted into it.
+
+In the Docker install the ops API is a container, so `shutil.disk_usage("/var/log")` answers for the container's own
+overlay root, a tmpfs or Clockbot's own volume, never the owner's host. A disk reading, or a `compress_logs` folder,
+therefore counts only when it lies inside a bind or volume mount the owner added to the ops API container; anything
+else is refused at start (`clockbot.opsapi.launch`) and read as not_checked afterwards, never as a number.
+
+The mount table is `/proc/self/mountinfo` (`parse_mountinfo` is a pure parser, no shell-out). A path is judged by
+the mount that serves it: the one with the longest mount point that holds the path (the last listed wins a tie).
+That mount is the owner's unless it is
+  - the root (`/`: the image's overlay, or whatever graph driver Docker uses),
+  - a pseudo or memory filesystem (tmpfs, proc, sysfs, devpts, cgroup, ...: `/tmp` is one),
+  - under `/proc`, `/sys` or `/dev`,
+  - a file Docker puts in every container (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`),
+  - or Clockbot's own: the data volume and the setup file (`own`).
+
+The host install does not use any of this: the ops API is on the host, and no view is active.
+"""
+from __future__ import annotations
+
+import os
+import posixpath
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+
+MOUNTINFO = "/proc/self/mountinfo"
+DOCKER_FILES = ("/etc/hosts", "/etc/hostname", "/etc/resolv.conf")
+SYSTEM_TREES = ("/proc", "/sys", "/dev")
+NOT_FOLDER_FS = frozenset({
+    "overlay", "overlayfs", "aufs", "tmpfs", "ramfs", "rootfs", "proc", "sysfs", "devtmpfs", "devpts", "mqueue",
+    "cgroup", "cgroup2", "securityfs", "debugfs", "tracefs", "pstore", "configfs", "fusectl", "binfmt_misc",
+    "hugetlbfs", "bpf", "nsfs", "autofs", "selinuxfs", "efivarfs", "shm"})
+DOCS = 'deploy/docker/README.md, section "Disks and log folders"'
+
+_ESCAPE = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape(text: str) -> str:
+    return _ESCAPE.sub(lambda m: chr(int(m.group(1), 8)), text)
+
+
+@dataclass(frozen=True)
+class Mount:
+    mountpoint: str
+    root: str                      # the path inside the filesystem that is mounted here (a bind's host subfolder)
+    options: frozenset[str]        # per-mount options (rw/ro ...)
+    fstype: str
+    source: str
+    super_options: frozenset[str]  # the filesystem's own options (a read-only filesystem says ro here)
+
+    @property
+    def writable(self) -> bool:
+        return "rw" in self.options and "ro" not in self.options and "ro" not in self.super_options
+
+
+def parse_mountinfo(text: str) -> list[Mount]:
+    """The mounts of a `/proc/self/mountinfo` text, in file order. A line that is not in the format is skipped:
+    `id parent major:minor root mountpoint options [optional fields...] - fstype source super_options`."""
+    out: list[Mount] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 10 or "-" not in parts[6:]:
+            continue
+        dash = parts.index("-", 6)
+        if len(parts) < dash + 4:
+            continue
+        out.append(Mount(
+            mountpoint=_unescape(parts[4]), root=_unescape(parts[3]),
+            options=frozenset(parts[5].split(",")), fstype=parts[dash + 1], source=_unescape(parts[dash + 2]),
+            super_options=frozenset(parts[dash + 3].split(","))))
+    return out
+
+
+@dataclass(frozen=True)
+class Verdict:
+    ok: bool
+    code: str      # ok | not_mounted | read_only | not_writable | relative
+    why: str
+
+
+def _own_writable(path: str) -> bool:
+    flags = os.W_OK | os.X_OK
+    if os.access in getattr(os, "supports_effective_ids", ()):
+        return os.access(path, flags, effective_ids=True)
+    return os.access(path, flags)
+
+
+def _resolve(path: str) -> str:
+    return os.path.realpath(path) if os.name == "posix" else posixpath.normpath(path)
+
+
+class ContainerView:
+    """The owner's mounts of this container, from a parsed mount table."""
+
+    def __init__(self, table: Iterable[Mount], own: Iterable[str] = ("/data",),
+                 realpath: Callable[[str], str] | None = None, access: Callable[[str], bool] | None = None):
+        self.table = list(table)
+        self.own = frozenset(posixpath.normpath(p) for p in own if p)
+        self.realpath = realpath or _resolve
+        self.access = access or _own_writable
+
+    def _owners(self, m: Mount) -> bool:
+        mp = m.mountpoint
+        if mp == "/" or mp in self.own or mp in DOCKER_FILES:
+            return False
+        if any(mp == t or mp.startswith(t + "/") for t in SYSTEM_TREES):
+            return False
+        return m.fstype not in NOT_FOLDER_FS
+
+    def serving(self, path: str) -> Mount | None:
+        """The mount that serves an absolute, resolved path: the longest mount point holding it, the last listed on a tie."""
+        best: Mount | None = None
+        for m in self.table:
+            mp = m.mountpoint
+            holds = mp == "/" or path == mp or path.startswith(mp.rstrip("/") + "/")
+            if holds and (best is None or len(mp) >= len(best.mountpoint)):
+                best = m
+        return best
+
+    def verdict(self, path: str, writable: bool = False) -> Verdict:
+        if not isinstance(path, str) or not path.startswith("/"):
+            return Verdict(False, "relative", "not an absolute path")
+        try:
+            real = posixpath.normpath(self.realpath(path))
+        except (OSError, ValueError):
+            return Verdict(False, "not_mounted", "cannot be resolved in this container")
+        m = self.serving(real)
+        if m is None or not self._owners(m):
+            return Verdict(False, "not_mounted",
+                           "not a folder mounted into this container, so it would read the container's own disk")
+        if writable:
+            if not m.writable:
+                return Verdict(False, "read_only", "on a read-only mount, and this needs a folder the ops API can "
+                                                    "write (writable)")
+            if not self.access(real):
+                uid = os.geteuid() if hasattr(os, "geteuid") else "the ops API's"
+                return Verdict(False, "not_writable", f"not writable by the ops API's user (uid {uid}): the folder's "
+                                                      "permissions on the host must let that user write")
+        return Verdict(True, "ok", "a folder mounted into this container")
+
+
+def own_mounts(env, profile_path: str = "") -> tuple[str, ...]:
+    """Clockbot's own mount points: the data volume (`DATA_DIR`, /data) and the setup file."""
+    data = (env.get("DATA_DIR") or "/data").strip() or "/data"
+    return tuple(p for p in ("/data", data, profile_path.strip()) if p)
+
+
+def load_view(path: str = MOUNTINFO, own: Iterable[str] = ("/data",),
+              realpath: Callable[[str], str] | None = None, access: Callable[[str], bool] | None = None) -> ContainerView:
+    """The view from a mountinfo file (OSError when it cannot be read)."""
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return ContainerView(parse_mountinfo(fh.read()), own, realpath, access)
+
+
+def compose_line(path: str, writable: bool) -> str:
+    """The compose line that mounts `path` at the same path inside the ops API container."""
+    ro = "" if writable else ", read_only: true"
+    return f"- {{type: bind, source: {path}, target: {path}{ro}, bind: {{create_host_path: false}}}}"
+
+
+# ---- the one view the running ops API asks (set by the launcher; None = the ops API is on the host) ------------
+_active: ContainerView | None = None
+
+
+def activate(view: ContainerView | None) -> None:
+    global _active
+    _active = view
+
+
+def active() -> ContainerView | None:
+    return _active
+
+
+def refusal(path: str, writable: bool = False) -> str | None:
+    """Why the active view does not see `path` (None: seen, or no view is active)."""
+    view = _active
+    if view is None:
+        return None
+    v = view.verdict(path, writable)
+    return None if v.ok else v.why
