@@ -8,9 +8,12 @@ It posts one `fyi` page ("Clockbot test page") to the ops API's `POST /v1/page` 
 environment (AGENT_KEY; the host install's key file holds it), at OPS_URL (default http://127.0.0.1:7000, the ops API
 inside its own container; the host install's ports.env sets OPS_URL). So the page takes the real path: the page
 budget, the local record and the dashboard, the setup file's `page:` sink, the ops egress proxy. It uses one page of
-the hour's budget. It prints one line and exits 0 when the sink took the page (or there is no `page:` line and the
-dashboard is the only sink), 1 when the send failed (the line gives the sender's reason) or the ops API refused.
-The key is never printed.
+the hour's budget. It prints one line and exits 0 when the sink took the page, 1 when the send failed (the line gives
+the sender's reason) or the ops API refused.
+
+It first reads the setup file the ops API runs with (CLOCKBOT_PROFILE, else /etc/clockbot/clockbot.yaml) and, when that
+file has no `page:` line, refuses before any request: exit 1 and one line naming the `page:` line to add. A test page
+with nowhere to go would only spend one of the hour's pages and leave a card in the dashboard. The key is never printed.
 """
 from __future__ import annotations
 
@@ -45,6 +48,28 @@ def _env(argv: list[str], env: Mapping[str, str]) -> tuple[dict[str, str] | None
     return merged, ""
 
 
+DEFAULT_PROFILE = "/etc/clockbot/clockbot.yaml"
+ADD_A_PAGE_LINE = ("add a `page:` line to it, for example `page: {kind: ntfy, url_env: NTFY_URL}` "
+                   "(the Pages section of the README lists ntfy, slack, webhook and file), then restart the ops API")
+
+
+def no_sink(env: Mapping[str, str]) -> str:
+    """Why a test page must not be sent (one line), or "" when the setup file in force has a `page:` line. Reads the file
+    the ops API starts with: CLOCKBOT_PROFILE, else the host install's /etc/clockbot/clockbot.yaml."""
+    from clockbot.profile import ProfileError, load
+    where = (env.get("CLOCKBOT_PROFILE") or "").strip() or DEFAULT_PROFILE
+    if where == "legacy":
+        return "refused: the ops API runs without a setup file, so there is no page: line and nowhere to send a test page"
+    try:
+        profile = load(where)
+    except ProfileError as exc:  # the loader names a file it cannot open as one reason, never the folder
+        first = str(exc.reasons[0]) if exc.reasons else "it was refused"
+        return f"refused: the setup file {where} does not load, so its page: line cannot be checked ({first})"
+    if profile.page is None:
+        return f"refused: the setup file {where} has no page: line, so there is nowhere to send a test page; {ADD_A_PAGE_LINE}"
+    return ""
+
+
 def describe(status: int, body: dict) -> tuple[int, str]:
     """(exit code, the one line printed) for the ops API's answer."""
     if status == 401:
@@ -74,6 +99,10 @@ def main(argv: list[str] | None = None, env: Mapping[str, str] | None = None,
         print("AGENT_KEY is not set here: run this inside the ops API's container, or give the host install's "
               "--env-file /etc/clockbot/ops.env", file=sys.stderr)
         return 2
+    refusal = no_sink(merged)
+    if refusal:
+        print(refusal)
+        return 1
     ops = (merged.get("OPS_URL") or DEFAULT_OPS).strip().rstrip("/")
     now = int(time.time())
     body = {"incident_id": f"inc-page-test-{now}", "kind": "fyi", "title": TITLE, "lines": LINES,
