@@ -32,8 +32,8 @@ docker compose -f deploy/docker/compose.yml up -d --build
 
 ### What is kept
 
-- **Setup file:** `deploy/docker/clockbot.yaml` (or `CLOCKBOT_FILE`) is mounted `read_only: true` into `proxyconf` and `opsapi` only; an upgrade never writes to it.
-- **Keys and ports:** `deploy/docker/.env` (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, `ANTHROPIC_API_KEY`, `CLOCKBOT_MODE`, `APP_NETWORK`, `CLOCKBOT_DASHBOARD_PORT`) and optional `deploy/docker/ops.env` (your platform tokens and extra variables) are read by Compose and `opsapi` only; no service mounts `.env` writable. (Running `python tools/setup.py deploy/docker/.env` again keeps existing keys.)
+- **Setup file:** `deploy/docker/clockbot.yaml` (or `CLOCKBOT_FILE`) is mounted `read_only: true` into `proxyconf`, `opsegressconf` and `opsapi` only; an upgrade never writes to it.
+- **Keys and ports:** `deploy/docker/.env` (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, `ANTHROPIC_API_KEY`, `CLOCKBOT_MODE`, `APP_NETWORK`, `CLOCKBOT_DASHBOARD_PORT`) and optional `deploy/docker/ops.env` (your platform tokens and extra variables) are read by Compose and `opsapi` only, and `ops.env` also by `opsegressconf`, which renders the ops egress proxy's host list from it; no service mounts `.env` writable. (Running `python tools/setup.py deploy/docker/.env` again keeps existing keys.)
 - **Incident history and state:**
   - Named volume `opsdata` (mounted at `/data` in `opsapi`) keeps the ops API's state across `up -d --build` and `down` (only `down -v` removes it).
   - Bind mount `./runs:/data/runs` (`deploy/docker/runs`, writable in `agent`, `:ro` in `oncall`) keeps incident traces (`report.md`, `report.json`, `audit.jsonl`).
@@ -76,7 +76,7 @@ sudo bash deploy/host/install.sh /path/to/clockbot.yaml
 - **Incident history in the `StateDirectory=` folders:**
   - `/var/lib/clockbot-ops` (`StateDirectory=clockbot-ops` in [`deploy/host/clockbot-opsapi.service`](../deploy/host/clockbot-opsapi.service), `DATA_DIR=/var/lib/clockbot-ops`) holds the ops API's audit log.
   - `/var/lib/clockbot-agent` and `/var/lib/clockbot-agent/runs` (`StateDirectory=clockbot-agent clockbot-agent/runs` in [`deploy/host/clockbot-agent.service`](../deploy/host/clockbot-agent.service), `RUNS_DIR=/var/lib/clockbot-agent/runs`) hold incident runs and traces.
-  - `clockbot-egress.service`, `clockbot-dashboard.service`, `clockbot-firewall.service` and `clockbot-firewall-watch.service` have no `StateDirectory=`.
+  - `clockbot-egress.service`, `clockbot-opsegress.service`, `clockbot-dashboard.service`, `clockbot-firewall.service` and `clockbot-firewall-watch.service` have no `StateDirectory=`.
 
 ### How to go back
 
@@ -85,7 +85,7 @@ sudo bash deploy/host/install.sh /path/to/clockbot.yaml
   - `/opt/clockbot/etc.old`: copies, with their modes and owners, of `/etc/clockbot/clockbot.yaml`, `ports.env`, `agent.env`, `firewall.nft`, `/etc/sudoers.d/clockbot-ops` and the unit files in `/etc/systemd/system`.
 
   If anything fails after that (the sudoers check, a unit that does not start, step 7's checks, or a signal such as your ssh session dropping), `install.sh` puts all of it back, runs `systemctl daemon-reload`, restarts every Clockbot unit only if the upgrade had already restarted them, runs step 7's checks again (file modes, `agent.env`, `sudo -n -l`, `/health` on ops API, agent and dashboard, `systemctl is-active`) and prints which step failed and exactly one of `rolled back and healthy` or `rolled back but NOT healthy: <reasons>`. It exits `1` (or `130`, `143`, or `129` after Ctrl-C, `TERM`, or `HUP`). Once step 7 passes, the kept copies are deleted.
-- **Not rolled back:** `/etc/clockbot/ops.env` (an upgrade only adds keys that are missing), the system users and the journal group membership, apt packages, and the state folders (`/var/lib/clockbot-ops`, `/var/lib/clockbot-agent`), which install.sh never touches.
+- **Not rolled back:** `/etc/clockbot/ops.env` (an upgrade only adds keys that are missing), `/etc/clockbot/ops-egress.allow` (the ops egress proxy's host list, which step 6 renders from the new setup file), the system users and the journal group membership, apt packages, and the state folders (`/var/lib/clockbot-ops`, `/var/lib/clockbot-agent`), which install.sh never touches.
 - **A run that was killed outright** (`kill -9`, power loss) leaves the kept copies. The next run puts `app.old` back as `app` if `app` is missing (and says so), keeps any `.old` copy next to a live folder as the copy to go back to, and never deletes one before step 7 passes.
 - **Manual downgrade:** check out the old version (`git checkout <old-ref>`) and run the same command:
 

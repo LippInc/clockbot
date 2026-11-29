@@ -687,7 +687,7 @@ def test_u3_setup_file_mounts_are_read_only_and_env_is_never_mounted_writable():
         for v in (svc.get("volumes") or [])
         if _is_file_mount(_mount_text(v))
     ]
-    assert len(setup_mounts) == 2
+    assert len(setup_mounts) == 3          # proxyconf, opsegressconf (pages-wire, train 8) and opsapi
     for name, v in setup_mounts:
         assert isinstance(v, dict) and v.get("read_only") is True, (name, v)
 
