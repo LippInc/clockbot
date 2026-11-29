@@ -1240,3 +1240,20 @@ async def test_the_source_gone_withdrawal_writes_its_line_before_the_book_change
     log.append = spy
     assert (await r.reload(doc().replace(f"    - {AM}\n", ""))).status_code == 200
     assert at_line == ["firing"], "the book held the alert when the line was written"
+
+
+async def test_c2_lengthen_then_gap_book_and_tracker_agree(rig):
+    """L-2: an expiry-only reload must reach the tracker too. If the tracker keeps its old (shorter) expiry, it opens a
+    new episode in the gap that the book (on the longer expiry) still holds as the old one, and that new id then gets
+    no line and no forward."""
+    r = rig(doc(builtin_extra=", resolve_after_s: 120"))
+    await kill_web(r)
+    first = r.book().firing(r.clock.t)[0]
+    resp = await r.reload(doc(builtin_extra=", resolve_after_s: 3000"))
+    assert resp.status_code == 200, resp.text
+    r.clock.t += 1000        # a 1000 s gap with no tick, between the old 120 and the new 3000
+    await r.tick(1)
+    book_now = r.book().firing(r.clock.t)
+    tracker_now = r.app.state.watcher.tracker.firing()
+    assert [a.id for a in book_now] == [a.id for a in tracker_now], "the book and the tracker name different episodes"
+    assert [a.id for a in book_now] == [first.id]
