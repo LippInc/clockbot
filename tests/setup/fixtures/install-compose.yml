@@ -94,7 +94,6 @@ services:
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py deploy/docker/.env}"
       APPROVAL_TOKEN: "${CLOCKBOT_APPROVAL_TOKEN:-}"
       ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:-}"
-      RUNBOOK_DIR: /app/runbooks
       DOCKER_URL: http://sockproxy:2375
       # From your app's network only /health and alert intake answer; everything else only on opsnet, where this
       # alias exists (clockbot/opsapi/origin.py). The ops API stops at start if the alias does not resolve.
@@ -121,7 +120,6 @@ services:
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py deploy/docker/.env}"
       OPS_URL: http://opsapi:7000
       RUNS_DIR: /data/runs
-      RUNBOOK_DIR: /app/runbooks
       CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"  # tools/setup.py sets LIVE when ANTHROPIC_API_KEY is present
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       CLOCKBOT_INCIDENT_USD: "${CLOCKBOT_INCIDENT_USD:-}"  # model spend caps in dollars; unset = $0.25 per incident, $2 per UTC day

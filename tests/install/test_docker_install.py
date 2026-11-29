@@ -45,7 +45,7 @@ OPS = "opsnet"
 DOCKOPS = "dockops"
 SOCKET_HOLDER = "sockproxy"
 FILE_HOLDERS = {"opsapi", "proxyconf"}
-AGENT_ENV_ALLOWED = {"AGENT_KEY", "OPS_URL", "RUNS_DIR", "RUNBOOK_DIR", "CLOCKBOT_MODE", "ANTHROPIC_API_KEY",
+AGENT_ENV_ALLOWED = {"AGENT_KEY", "OPS_URL", "RUNS_DIR", "CLOCKBOT_MODE", "ANTHROPIC_API_KEY",
                      "CLOCKBOT_INCIDENT_USD", "CLOCKBOT_DAY_USD", "HTTPS_PROXY", "NO_PROXY", "INTAKE_DIR"}
 # what a platform driver or an alert source would read: never in the agent's environment, even by another name
 PLATFORM_NAMES = {"VERCEL_TOKEN", "VERCEL_TEAM_ID", "RENDER_API_KEY", "CLOCKBOT_K8S_API", "CLOCKBOT_K8S_TOKEN_FILE", "DOCKER_URL"}
