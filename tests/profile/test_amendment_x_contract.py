@@ -195,6 +195,9 @@ def test_contradiction_names_both_lines():
     assert str(service_rules) in seen, f"line {service_rules} of {path.name} is not named; reasons: {seen}"
     assert str(app_rules) in seen or str(app_entry) in seen, (
         f"neither line {app_rules} nor line {app_entry} of {path.name} is named; reasons: {seen}")
+    # F3 (sealed-rerun review): for a block-form builtin entry, the reason names the `rules:` key's
+    # own line, so a reader lands on the `off` they must turn on.
+    assert str(app_rules) in seen, f"the builtin source's `rules:` line {app_rules} is not named; reasons: {seen}"
 
 
 def test_the_loader_collects_every_reason_and_does_not_stop_at_the_first():

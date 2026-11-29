@@ -1099,9 +1099,10 @@ def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: di
                           f"{ctx.line_of(('alerts', 'sources'))}) has no builtin source; add `{{id: builtin, kind: builtin}}`, "
                           "or take the service's rules out")
         elif first is not None and rules_off(first[1].get("rules")):
-            ctx.add(base, f"{here} can never apply: the builtin source on line "
-                          f"{ctx.line_of(('alerts', 'sources', first[0]))} says `rules: off`; turn its rules on, or take "
-                          "the service's rules out")
+            entry_line = ctx.line_of(("alerts", "sources", first[0]))
+            rules_line = ctx.line_of(("alerts", "sources", first[0], "rules"))
+            ctx.add(base, f"{here} can never apply: the builtin source (line {entry_line}) says `rules: off` "
+                          f"on line {rules_line}; turn its rules on, or take the service's rules out")
 
 
 def rules_off(v: Any) -> bool:
