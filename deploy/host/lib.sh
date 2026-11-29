@@ -222,11 +222,13 @@ cb_agent_env_problems() {
 
 # cb_write_ports_env FILE: the addresses of the four services. Non-secret, 0644. A value already in the file is kept; an
 # environment variable (CLOCKBOT_OPS_PORT, CLOCKBOT_AGENT_PORT, CLOCKBOT_EGRESS_PORT, CLOCKBOT_DASHBOARD_PORT) replaces it.
-# The ops API's port must be below 1024: only its unit holds CAP_NET_BIND_SERVICE, so while that service is down no other
-# local user can bind the port and answer the agent in its place.
+# The ops API's port must be below 600, and below the kernel's net.ipv4.ip_unprivileged_port_start (install checks that too):
+# only its unit holds CAP_NET_BIND_SERVICE, so while that service is down no other local user can bind the port and answer the
+# agent in its place. Below 600 because Linux RPC/NFS daemons take reserved ports from 600 (libtirpc's bindresvport) and
+# 665 (the kernel sunrpc client's min_resvport) up to 1023, and one of them may hold the port at boot before the ops API starts.
 cb_write_ports_env() {
     local f=$1 tmp ops agent egress dash
-    ops=${CLOCKBOT_OPS_PORT:-$(cb_getval "$f" CLOCKBOT_OPS_PORT)};             ops=${ops:-735}
+    ops=${CLOCKBOT_OPS_PORT:-$(cb_getval "$f" CLOCKBOT_OPS_PORT)};             ops=${ops:-470}
     agent=${CLOCKBOT_AGENT_PORT:-$(cb_getval "$f" CLOCKBOT_AGENT_PORT)};       agent=${agent:-7100}
     egress=${CLOCKBOT_EGRESS_PORT:-$(cb_getval "$f" CLOCKBOT_EGRESS_PORT)};    egress=${egress:-3128}
     dash=${CLOCKBOT_DASHBOARD_PORT:-$(cb_getval "$f" CLOCKBOT_DASHBOARD_PORT)}; dash=${dash:-8080}
@@ -235,8 +237,8 @@ cb_write_ports_env() {
         case "$p" in ''|*[!0-9]*) echo "cb_write_ports_env: '$p' is not a port number" >&2; return 1 ;; esac
         if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then echo "cb_write_ports_env: $p is not a port number" >&2; return 1; fi
     done
-    if [ "$ops" -ge 1024 ]; then
-        echo "cb_write_ports_env: the ops API port must be below 1024 (got $ops): only a port that needs CAP_NET_BIND_SERVICE keeps another local user from binding it while the service is down" >&2
+    if [ "$ops" -ge 600 ]; then
+        echo "cb_write_ports_env: the ops API port must be below 600 (got $ops): a port that needs CAP_NET_BIND_SERVICE keeps another local user from binding it while the service is down, and the range from 600 up is where RPC/NFS daemons take reserved ports at boot" >&2
         return 1
     fi
     tmp="$f.new.$$"
@@ -341,4 +343,35 @@ cb_leftovers() {
         done
     fi
     [ "$n" -eq 0 ]
+}
+
+# cb_unprivileged_port_problem PORT: the ops port is protected only while the kernel does not let ordinary users bind it, that
+# is while net.ipv4.ip_unprivileged_port_start is above PORT. Prints a reason and exits 1 when it is at or below PORT, or
+# cannot be read. CB_SYSCTL (default sysctl) and CB_UNPRIV_PROC (default the /proc file) let the tests stub the read.
+cb_unprivileged_port_problem() {
+    local port=$1 start="" proc="${CB_UNPRIV_PROC:-/proc/sys/net/ipv4/ip_unprivileged_port_start}"
+    start="$("${CB_SYSCTL:-sysctl}" -n net.ipv4.ip_unprivileged_port_start 2>/dev/null)" || start=""
+    [ -n "$start" ] || start="$(cat "$proc" 2>/dev/null)" || start=""
+    case "$start" in ''|*[!0-9]*)
+        echo "cannot read net.ipv4.ip_unprivileged_port_start, so I cannot tell whether an ordinary user may bind the ops API port $port; the port's protection depends on it"
+        return 1 ;;
+    esac
+    if [ "$start" -le "$port" ]; then
+        echo "net.ipv4.ip_unprivileged_port_start is $start, at or below the ops API port $port: any local user could bind $port while the ops API is down and receive the agent's key. Raise it (sysctl -w net.ipv4.ip_unprivileged_port_start=1024, and in /etc/sysctl.d) or leave it at the kernel default of 1024, then run this again"
+        return 1
+    fi
+}
+
+# cb_port_problem PORT SERVICE VAR: PORT is already bound by something that is not this install's own running unit
+# clockbot-SERVICE.service. Prints a reason that names the process when ss can say which (needs root), and the variable that
+# moves the port; exit 1 when it is taken.
+cb_port_problem() {
+    local port=$1 svc=$2 var=$3 line who=""
+    line="$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n 1)"
+    [ -n "$line" ] || return 0
+    if systemctl is-active --quiet "clockbot-$svc.service" 2>/dev/null; then return 0; fi
+    who="$(printf '%s\n' "$line" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p')"
+    if [ -n "$who" ]; then who=" by $who"; else who=" by something ss could not name"; fi
+    echo "port $port ($svc) is already in use$who; stop it, or run this again with $var=<a free port>"
+    return 1
 }

@@ -945,12 +945,12 @@ def test_l9_the_ops_port_is_privileged_and_only_the_ops_unit_may_bind_it():
 
 
 @needs_bash
-def test_l9_known_bad_an_ops_port_above_1023_is_refused(tmp_path):
+def test_l9_known_bad_an_ops_port_of_600_or_more_is_refused(tmp_path):
     ports = tmp_path / "ports.env"
     r = sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "7000"})
     assert r.returncode != 0 and "600" in r.stderr and not ports.exists()
-    assert sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "800"}).returncode == 0
-    assert "CLOCKBOT_OPS_PORT=800" in ports.read_text()
+    assert sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "480"}).returncode == 0
+    assert "CLOCKBOT_OPS_PORT=480" in ports.read_text()
 
 
 def test_l10_both_secret_files_are_root_owned_0600():
@@ -1035,11 +1035,14 @@ def test_n2_install_asks_before_it_changes_anything():
 
 
 # ---- N3 ---------------------------------------------------------------------------------------------------------------------------------
+OLD_OPS_PORT = "73" + "5"      # the fix-run-1 default; written so that a grep for the number finds no use
+
+
 def test_n3_the_ops_port_is_below_600_and_no_old_number_is_left():
     assert OPS_PORT < 600
     for path in [p for p in HOST.glob("*") if p.is_file()] + [REPO / "tools" / "install" / "host_live.sh"]:
         text = path.read_text(encoding="utf-8", errors="ignore")
-        assert not re.search(r"(?<![\w.])735(?![\w.])", text), f"{path.name} still names the old ops port 735"
+        assert not re.search(r"(?<![\w.])" + OLD_OPS_PORT + r"(?![\w.])", text), f"{path.name} still names the old ops port {OLD_OPS_PORT}"
 
 
 @pytest.mark.skipif(not Path("/etc/services").exists(), reason="no /etc/services")

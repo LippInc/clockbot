@@ -46,15 +46,15 @@ sudo bash deploy/host/install.sh clockbot.yaml
 
 It checks first (nothing is changed until the checks pass), then stops at the first problem and says what it is. Run it
 again after you edit the file: it changes only what changed. To move a port:
-`sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (defaults: ops API 735, agent 7100, egress
-proxy 3128, dashboard 8080; all on 127.0.0.1; the ops API port must stay below 1024, see below).
+`sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (defaults: ops API 470, agent 7100, egress
+proxy 3128, dashboard 8080; all on 127.0.0.1; the ops API port must stay below 600, see below).
 
 ### 3. Look
 
 ```bash
 systemctl status clockbot-opsapi clockbot-agent clockbot-egress clockbot-dashboard clockbot-firewall
 journalctl -u clockbot-opsapi -n 30            # also -u clockbot-agent, -u clockbot-egress
-curl -s http://127.0.0.1:735/health             # {"ok":true}
+curl -s http://127.0.0.1:470/health             # {"ok":true}
 ```
 
 The dashboard is at <http://127.0.0.1:8080>, on this machine only: from your own computer use
@@ -69,7 +69,7 @@ of `/etc/clockbot/agent.env` (as root), then `sudo systemctl restart clockbot-ag
 source's `secret_env`, `VERCEL_TOKEN`) goes in `/etc/clockbot/ops.env`, one `NAME=value` per line, edited as root: it
 reaches the ops API only. Install keeps those lines.
 
-An alert source on this machine posts to `http://127.0.0.1:735/v1/alerts/in/<source id>` with
+An alert source on this machine posts to `http://127.0.0.1:470/v1/alerts/in/<source id>` with
 `Authorization: Bearer <ALERT_WEBHOOK_TOKEN>` (the token is in `/etc/clockbot/ops.env`; the ops API listens on
 127.0.0.1 only).
 
@@ -113,10 +113,20 @@ touches your app.
   (`nft flush ruleset` by hand, `nft -f` of your own file) is caught within 15 seconds by `clockbot-firewall-watch.timer`,
   which re-applies the rule, or stops the agent when it cannot. If your firewall tool loads rules on its own schedule,
   `include "/etc/clockbot/firewall.nft"` in its config keeps the rule in the same load.
-- **Why the ops port is below 1024.** `clockbot-opsapi` is the only unit with `AmbientCapabilities=CAP_NET_BIND_SERVICE`, so
-  while it is down or restarting no other local user can bind the port and receive the agent's key. Install refuses an ops
-  port of 1024 or more. The egress proxy port (3128) is not protected the same way: a stand-in there would only see
-  CONNECT lines (the model's TLS session is end to end), but it could refuse them.
+  **Once the agent has been stopped, nothing starts it again.** That happens when `nftables.service` is stopped, or when the
+  watch could not put the rule back and stopped the agent (`journalctl -u clockbot-firewall-watch` says which). A restart of
+  `nftables.service` brings the rule and the agent back by itself; a stop or a failed re-apply does not. Once the rule is
+  back (`sudo systemctl is-active clockbot-firewall` says `active` and `sudo nft list table inet clockbot` shows the agent's
+  `reject` rule), start the agent by hand: `sudo systemctl start clockbot-agent`.
+- **Why the ops port is 470, below 600.** `clockbot-opsapi` is the only unit with `AmbientCapabilities=CAP_NET_BIND_SERVICE`, so
+  while it is down or restarting no other local user can bind the port and receive the agent's key. That holds only while
+  the kernel keeps ordinary users off the port: install reads `net.ipv4.ip_unprivileged_port_start` (1024 by default) and
+  refuses to go on when it is at or below the ops port, and it refuses an ops port of 600 or more. 600 because Linux RPC and
+  NFS daemons take reserved ports from 600 (libtirpc) and 665 (the kernel's `sunrpc` client) up to 1023 at boot, and one of
+  them could hold the port before the ops API starts. 470 is not a named service in `/etc/services`. Install also stops
+  when any of the four ports is already bound, and names the process when `ss` can. The egress proxy port (3128) is not
+  protected the same way: a stand-in there would only see CONNECT lines (the model's TLS session is end to end), but it
+  could refuse them.
 - **Hardening.** The agent, egress and dashboard units set `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`
   and `PrivateTmp=yes`. The ops API unit does not set `NoNewPrivileges`: `sudo` is setuid, and the restart is a
   `sudo -n systemctl restart`. It keeps `ProtectSystem=strict`; a `compress_logs` folder needs a drop-in

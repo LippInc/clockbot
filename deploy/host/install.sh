@@ -7,7 +7,8 @@
 #   0  checks          nothing is changed until all of these pass: Clockbot's folder and your setup file are not inside
 #                      /opt/clockbot or /etc/clockbot (uninstall deletes what install made there); neither folder exists
 #                      without install.sh's marker (it never adopts a folder that is not its own); none of the four
-#                      user names is taken by something else; none of the four ports is in use by something else
+#                      user names is taken by something else; none of the four ports is in use by something else (the ops port
+#                      also needs net.ipv4.ip_unprivileged_port_start above it)
 #   1  packages        python3 (3.12 or newer) with venv, sudo (visudo), nftables: installed with apt when missing
 #   2  /opt/clockbot   a copy of clockbot/ and runbooks/ (app/), a venv with requirements.txt (venv/), scripts (bin/)
 #   3  the setup file  loaded with the real loader; a file that does not load stops the install here
@@ -22,7 +23,7 @@
 # Running it again changes nothing that is already right: keys, ports and the owner's own lines in ops.env are kept, a file
 # whose content is unchanged is not rewritten, and a service is restarted only when something it reads changed.
 # Variables: CLOCKBOT_PYTHON (default python3), CLOCKBOT_OPS_PORT / _AGENT_PORT / _EGRESS_PORT / _DASHBOARD_PORT
-# (defaults 735 7100 3128 8080; kept from the last run when not given; the ops port must be below 1024).
+# (defaults 470 7100 3128 8080; kept from the last run when not given; the ops port must be below 600).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -75,12 +76,10 @@ OPS_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_OPS_PORT)"
 AGENT_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_AGENT_PORT)"
 EGRESS_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_EGRESS_PORT)"
 DASH_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_DASHBOARD_PORT)"
-for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT" \
-            "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
+out="$(cb_unprivileged_port_problem "$OPS_PORT")" || die "$out"
+for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT"             "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
     IFS=: read -r svc port var <<< "$spec"
-    if ss -ltnH "sport = :$port" 2>/dev/null | grep -q . && ! systemctl is-active --quiet "clockbot-$svc.service"; then
-        die "port $port ($svc) is already in use by something else; run this again with $var=<a free port>"
-    fi
+    out="$(cb_port_problem "$port" "$svc" "$var")" || die "$out"
 done
 
 # ---- 1 packages ------------------------------------------------------------------------------------------------------------------

@@ -18,7 +18,7 @@
 # Fix run 1 adds: install refuses a folder it did not make and a clone or setup file inside /opt/clockbot or /etc/clockbot,
 # uninstall keeps the owner's files, the rule comes back after a flush (run in a network namespace of its own, never in the
 # host's: this script never restarts, reloads or flushes nftables outside it), the agent has no unix sockets, and the ops
-# port is below 1024.
+# port is below 600.
 #
 # It touches only what it makes: the bed's own /etc/clockbot (if there is one) is moved aside for the run and put back at the end; the bed's
 # /etc/sudoers.d/clockbot, users and sample unit are never edited (the sample unit is restarted through the ops API, which is
@@ -145,7 +145,7 @@ asyncio.run(main())
 PY
 chmod 644 "$WORK"/*.py
 
-OPS_PORT=735
+OPS_PORT=470
 # apicall USER ENVFILE ENVNAME HEADER PREFIX METHOD PATH [BODY]: as USER, on the ops API; prints "<status> <body>"
 apicall() {
     local user=$1 envfile=$2 envname=$3 header=$4 prefix=$5 method=$6 path=$7 body=${8:-}
@@ -578,7 +578,7 @@ if [ "$r" = connected ]; then pass "and under the same restriction the ops API p
 kill "$UNIXSRV" 2>/dev/null; rm -f /run/hostlive-app.sock
 
 # ---- L9: the ops port is privileged and only its unit can bind it -------------------------------------------------------------------
-say "L9: the ops port is below 1024; nobody else can bind it while the service is down"
+say "L9: the ops port is below 600; nobody else can bind it while the service is down"
 cat >"$WORK/bind.py" <<'PY'
 import socket, sys
 s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -588,7 +588,7 @@ except OSError as e:
     print("refused", e.errno)
 PY
 chmod 644 "$WORK/bind.py"
-if [ "$OPS_PORT" -lt 1024 ]; then pass "the ops API port is $OPS_PORT (below 1024)"; else fail "the ops port is below 1024" "$OPS_PORT"; fi
+if [ "$OPS_PORT" -lt 600 ]; then pass "the ops API port is $OPS_PORT (below 600)"; else fail "the ops port is below 600" "$OPS_PORT"; fi
 caps="$(grep CapAmb "/proc/$(main_pid clockbot-opsapi.service)/status" | awk '{print $2}')"
 if [ "$caps" = 0000000000000400 ]; then pass "the ops API process holds CAP_NET_BIND_SERVICE and nothing else as an ambient capability ($caps)"; else fail "ops ambient capabilities" "$caps"; fi
 for u in clockbot-agent.service clockbot-egress.service clockbot-dashboard.service; do
