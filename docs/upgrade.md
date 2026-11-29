@@ -9,15 +9,16 @@ Configured by [`deploy/docker/compose.yml`](../deploy/docker/compose.yml) (see [
 ### What you run
 
 1. Fetch the new version in your Clockbot checkout (for example `git pull`, or check out the release commit/tag).
-2. Check your setup file with the new code **before** restarting anything:
+2. Build the new image, then check your setup file with it **before** restarting anything:
 
 ```bash
-python tools/setup.py check deploy/docker/clockbot.yaml
+docker compose -f deploy/docker/compose.yml build
+docker compose -f deploy/docker/compose.yml run --rm --no-deps opsapi python -m clockbot.profile /etc/clockbot/clockbot.yaml
 ```
 
-(Pass your file's path if you set `CLOCKBOT_FILE`.)
+`build` replaces nothing that runs. The `run` starts one throw-away container on the new image with the setup file the ops API mounts (`CLOCKBOT_FILE` if you set it), loads it with the new code's loader (`python -m clockbot.profile`, the loader the ops API starts with) and removes itself. It prints a one-screen summary and exits `0`, or prints each reason and exits `1`. Do not run `proxyconf` by hand to check: its command deletes the rendered proxy rule first.
 
-3. Rebuild and restart the stack:
+3. Only when that check passes, restart the stack on the new image:
 
 ```bash
 docker compose -f deploy/docker/compose.yml up -d --build
@@ -44,8 +45,8 @@ docker compose -f deploy/docker/compose.yml up -d --build
 
 ### What a refusal looks like
 
-- `python tools/setup.py check deploy/docker/clockbot.yaml` prints each reason as `<dotted.path> line <n>: <message>` (for example `actions.restart_web.mode line 12: ...`) and exits `1`, leaving the running containers untouched.
-- If you run `up -d --build` with a file the new code refuses, `proxyconf` (`python -m clockbot.drivers.dockguard /etc/clockbot/clockbot.yaml`) exits non-zero before `sockproxy` or `opsapi` starts (`docker compose -f deploy/docker/compose.yml logs proxyconf` shows why), and `opsapi` also stops on `ProfileError`.
+- The step 2 check prints each reason as `<dotted.path> line <n>: <message>` (for example `actions.restart_web.mode line 12: ...`) and exits `1`, leaving the running containers untouched.
+- **If you skip the check and run `up -d --build` with a file the new code refuses, Clockbot stays stopped.** By then Compose has replaced the containers that run the rebuilt image, and `proxyconf` (`python -m clockbot.drivers.dockguard /etc/clockbot/clockbot.yaml`) exits non-zero, so `sockproxy`, `opsapi` and what depends on them do not start (`docker compose -f deploy/docker/compose.yml logs proxyconf` shows why). Nothing puts the old containers back. Fix the file and run the same `up -d --build` again, or check out the old version and run it (see "How to go back").
 
 ## systemd host install
 
@@ -54,19 +55,13 @@ Configured by [`deploy/host/install.sh`](../deploy/host/install.sh) and the unit
 ### What you run
 
 1. Fetch the new version in your Clockbot checkout (outside `/opt/clockbot` and `/etc/clockbot`, for example `/srv/clockbot`).
-2. Check your setup file with the new code **before** restarting anything:
-
-```bash
-python tools/setup.py check /path/to/clockbot.yaml
-```
-
-(If your host's `python3` has only the standard library, run the new checkout with the installed venv instead: `PYTHONPATH=. /opt/clockbot/venv/bin/python -m clockbot.profile /path/to/clockbot.yaml`.)
-
-3. Run the host installer:
+2. Run the host installer:
 
 ```bash
 sudo bash deploy/host/install.sh /path/to/clockbot.yaml
 ```
+
+`install.sh` is also the check. Before it touches anything that runs, it stages the new code, builds the new packages into `/opt/clockbot/venv.new` from the new `requirements.txt` (it reuses the installed venv only when that venv was built from the same `requirements.txt`; building needs the network), and loads your setup file with the new code on those packages. A file the new code refuses stops the run there. You do not need `python` on the host or any other check beforehand.
 
 ### What is kept
 
@@ -79,7 +74,13 @@ sudo bash deploy/host/install.sh /path/to/clockbot.yaml
 
 ### How to go back
 
-- **Automatic rollback:** `install.sh` keeps the previous `/opt/clockbot/app` tree as `/opt/clockbot/app.old` until step 7's checks (file modes, `agent.env`, `sudo -n -l`, `/health` on ops API, agent and dashboard, and `systemctl is-active`) pass. If step 7 fails after an upgrade changed `/opt/clockbot/app`, `install.sh` moves `/opt/clockbot/app.old` back to `/opt/clockbot/app`, restarts the services, says why it rolled back and exits `1`. Once step 7 passes, `/opt/clockbot/app.old` is deleted.
+- **Automatic rollback.** Before it changes anything that runs, `install.sh` keeps what the old install runs on:
+  - `/opt/clockbot/app.old` (the code), `/opt/clockbot/venv.old` (the packages, when the new version needs new ones) and `/opt/clockbot/bin.old`;
+  - `/opt/clockbot/etc.old`: copies, with their modes and owners, of `/etc/clockbot/clockbot.yaml`, `ports.env`, `agent.env`, `firewall.nft`, `/etc/sudoers.d/clockbot-ops` and the unit files in `/etc/systemd/system`.
+
+  If anything fails after that (the sudoers check, a unit that does not start, step 7's checks, or a signal such as your ssh session dropping), `install.sh` puts all of it back, runs `systemctl daemon-reload`, restarts every Clockbot unit, runs step 7's checks again (file modes, `agent.env`, `sudo -n -l`, `/health` on ops API, agent and dashboard, `systemctl is-active`) and prints which step failed and exactly one of `rolled back and healthy` or `rolled back but NOT healthy: <reasons>`. It exits `1`. Once step 7 passes, the kept copies are deleted.
+- **Not rolled back:** `/etc/clockbot/ops.env` (an upgrade only adds keys that are missing), the system users and the journal group membership, apt packages, and the state folders (`/var/lib/clockbot-ops`, `/var/lib/clockbot-agent`), which install.sh never touches.
+- **A run that was killed outright** (`kill -9`, power loss) leaves the kept copies. The next run puts `app.old` back as `app` if `app` is missing (and says so), keeps any `.old` copy next to a live folder as the copy to go back to, and never deletes one before step 7 passes.
 - **Manual downgrade:** check out the old version (`git checkout <old-ref>`) and run the same command:
 
 ```bash
@@ -88,5 +89,5 @@ sudo bash deploy/host/install.sh /path/to/clockbot.yaml
 
 ### What a refusal looks like
 
-- Before touching `/opt/clockbot/app`, `install.sh` loads your setup file with the staged new code (`clockbot.profile`). If the file is refused, it prints each reason (`<dotted.path> line <n>: <message>`) and `install: the setup file <path> does not load with the new code (reasons above); fix it and run this again. Nothing under /opt/clockbot/app was changed.`, and exits `1` leaving `/opt/clockbot/app` and the running services untouched.
-- If step 7 fails after `/opt/clockbot/app` was replaced, `install.sh` prints `install: CHECK FAILED: ...`, rolls `/opt/clockbot/app` back to `/opt/clockbot/app.old`, restarts the services and exits `1`.
+- If the file is refused, `install.sh` prints each reason (`<dotted.path> line <n>: <message>`) and `install: the setup file <path> does not load with the new code (reasons above); fix it and run this again. Nothing in /opt/clockbot/app, /opt/clockbot/venv, /opt/clockbot/bin or /etc/clockbot was changed.`, and exits `1`. The running services are not touched. The only thing it made is `/opt/clockbot/venv.new` (and `/opt/clockbot` itself on a first install), and it removes them before it exits; the line says so.
+- If a step fails after that, you get `install: CHECK FAILED: ...` or the failing command's message, then the rollback lines above, and exit `1`.
