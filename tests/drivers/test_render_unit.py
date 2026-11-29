@@ -1373,6 +1373,17 @@ async def test_a_plan_that_is_not_text_is_unknown_in_a_row_and_in_the_own_record
         await own.driver().free_plan_facts(SVC)
 
 
+async def test_a_declared_static_site_is_not_free_hours_and_the_guard_probes_it():
+    """A static site has no compute plan and uses no instance hours: its facts read, it is probed, and the
+    file-wide `free_hours: accept` is not the only way out."""
+    fake = FakeRender()
+    fake.service = static_site(SID)
+    facts = await fake.driver().free_plan_facts(SVC)
+    assert facts == {"free": False, "workspace": OWNER}
+    assert "/services" not in fake.paths()                           # no list read: nothing to count
+    assert decide(["web"], {"web": facts}, accept=False) == {"web": True}
+
+
 async def test_an_unknown_plan_value_is_unknown():
     fake = FakeRender()
     fake.service = ws_service(SID, "hobby")

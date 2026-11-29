@@ -342,7 +342,10 @@ class RenderDriver:
         raises DriverError: the caller treats that as unknown and does not probe the service until the facts
         read, logging one line naming it. Never answers `free` from a missing read.
 
-        - `free`: the service's own `serviceDetails.plan` is `free` (the spec's plan enum).
+        - `free`: the service's own `serviceDetails.plan` is `free` (the spec's plan enum). It means "on the free
+          instance-hours plan": a static site has no compute plan, so it reads `free: False` and is probed like
+          a paid service (the answer is then `{free: False, workspace}`, with no count). Any other record
+          without a plan still raises.
         - `workspace`: the service record's `ownerId` — the spec's name for the workspace's id.
         - `free_in_workspace`: free-plan services counted over GET /services?ownerId=... — every service in
           the workspace, declared or not; the key reaches them all. Static sites name no plan and consume no
@@ -356,6 +359,9 @@ class RenderDriver:
         if not isinstance(owner, str) or not owner:
             raise DriverError(f"Render answered no workspace id for {sid}")
         plan = self._plan(svc)
+        if plan is None and svc.get("type") == "static_site":
+            # A static site has no compute plan and uses no instance hours: it is not on the free-hours plan.
+            return {"free": False, "workspace": owner}
         if plan is None:
             raise DriverError(f"Render answered no compute plan for {sid}; the free-hours count stays unknown")
         if plan == "free":
