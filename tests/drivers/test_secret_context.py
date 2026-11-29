@@ -76,19 +76,47 @@ def test_the_value_of_a_credential_header_is_masked(line, out):
     assert shaped(line) == out
 
 
-# ---- 7: short well-known prefixes are secret_rule's own ----------------------------------------------------------------------
-@pytest.mark.parametrize("token", ["glpat-abcd1234efgh", "glpat-Ab3dE6gH9jK2mN5pQ8sT", "ghs_abcd1234", "ghu_abcd1234", "ghr_abcd1234",
-                                   "github_pat_11ABC0123", "sk_live_4eC39HqLyjWD", "sk_test_4eC39HqLyjWD", "rk_live_4eC39HqLyjWD",
-                                   "xox" + "s-1234567890-abcd", "xox" + "r-1234567890-abcd", "AIza" + "SyA-1234567890abcdefghijklmnopqrstu"])
-def test_secret_rule_knows_the_short_prefixes(token):
+# ---- 7: well-known prefixes followed by a credential-length run are secret_rule's own ----------------------------------------
+REAL = {   # token-shaped: the prefix and a body as long as a real token's (built from parts so no scanner reads one whole in this file)
+    "ghs": "ghs_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6",
+    "ghu": "ghu_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6",
+    "ghr": "ghr_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6",
+    "github_pat": "github_pat_" + "11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ",
+    "glpat": "glpat-" + "Ab3dE6gH9jK2mN5pQ8sT",
+    "sk_live": "sk_live_" + "4eC39HqLyjWDarjtT1zdp7dc",
+    "sk_test": "sk_test_" + "4eC39HqLyjWDarjtT1zdp7dc",
+    "rk_live": "rk_live_" + "4eC39HqLyjWDarjtT1zdp7dc",
+    "xoxs": "xox" + "s-1234567890-1234567890123-Ab3dE6gH9jK2mN5pQ8sT",
+    "xoxr": "xox" + "r-1234567890-1234567890123-Ab3dE6gH9jK2mN5pQ8sT",
+    "AIza": "AIza" + "SyA-1234567890abcdefghijklmnopqrstu",
+}
+
+
+@pytest.mark.parametrize("token", list(REAL.values()), ids=list(REAL))
+def test_secret_rule_knows_the_prefixed_tokens(token):
     assert secretshape.secret_rule(token) is not None
     assert secretshape.secret_rule("x " + token) is not None
     assert M in shaped("key " + token + " end") and token not in shaped("key " + token + " end")
 
 
-@pytest.mark.parametrize("name", ["glpat", "glpat-x", "ghs", "ghs_", "ghs_ab", "my-glpat-service", "sk_live", "AIza", "github_pat"])
+@pytest.mark.parametrize("name", ["glpat", "glpat-x", "ghs", "ghs_", "ghs_ab", "my-glpat-service", "sk_live", "AIza", "github_pat",
+                                  # the names a real owner's file has (review of bb86caf, LOW-3): all must load
+                                  "ghs_labels", "ghr_sync", "ghu_portal", "search_ghr_reports", "my-ghs_worker", "restart_ghs_labels",
+                                  "sk_test_runner", "rk_live_feed", "xoxs-bridge", "xoxr-relay", "glpat-proxy", "github_pat_rotator",
+                                  "Rotates the ghs_xxxx install token hourly", "ghs_labels_sync_service", "xoxs-bridge-2"])
 def test_a_name_that_only_looks_a_little_like_a_prefix_is_not_a_secret(name):
     assert secretshape.secret_rule(name) is None
+    assert secretshape.echo(name) != "this value" or not secretshape.ECHO_RE.fullmatch(name)
+
+
+@pytest.mark.parametrize("prefix,body", [("ghs_", "a" * 19), ("glpat-", "b" * 19), ("sk_live_", "c" * 15), ("github_pat_", "d" * 19)])
+def test_one_short_of_a_credential_length_is_still_a_name(prefix, body):
+    assert secretshape.secret_rule(prefix + body) is None
+
+
+def test_the_older_prefixes_are_unchanged():
+    for token in ("sk-abcd1234efgh", "ghp_abcd1234", "gho_abcd1234", "xoxb-abcd1234", "xoxa-abcd1234", "xoxp-abcd1234"):
+        assert secretshape.secret_rule(token) is not None, token
 
 
 # ---- the context rules are not secret_rule's: the loader's refusal of owner text and names is unchanged ------------------------
@@ -102,7 +130,7 @@ def test_secret_rule_itself_does_not_learn_the_context_forms(text):
 @pytest.mark.parametrize("token", ["AKIA" + "IOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
                                    "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
                                    "sk_live_4eC39HqLyjWDarjtT1zdp7dc", "AIza" + "SyA-1234567890abcdefghijklmnopqrstu",
-                                   "github_pat_11ABCDEFG0123456789_abcdefghijklmnop", "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6"])
+                                   REAL["github_pat"], "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6"])
 def test_what_was_already_caught_still_is(token):
     assert token not in shaped("using " + token + " now")
 
@@ -123,3 +151,26 @@ def test_a_line_that_is_not_a_secret_is_left_alone(line):
 def test_masking_is_idempotent():
     once = shaped("password=hunter2 Authorization: Bearer abc postgres://a:b@h/x")
     assert logshape.shape_lines([S + once])[0][len(S):] == once
+
+
+# ---- fix run 2, LOW-3: the loader still refuses a token-shaped value in a setup file and loads the plausible names -------------
+def _setup(tmp_path, service="web"):
+    (tmp_path / "clockbot.yaml").write_text(
+        "version: 1\napp: {name: notes}\nservices:\n"
+        f"  {service}: {{platform: {{kind: docker, project: notes, service: {service}}}}}\n", encoding="utf-8")
+    return tmp_path / "clockbot.yaml"
+
+
+@pytest.mark.parametrize("name", ["ghs_labels", "search_ghr_reports", "sk_test_runner", "xoxs-bridge"])
+def test_the_loader_loads_a_service_named_like_a_prefix(tmp_path, name):
+    from clockbot.profile import load
+    assert name in load(_setup(tmp_path, name)).services
+
+
+@pytest.mark.parametrize("token", [REAL["ghs"], REAL["glpat"], REAL["sk_test"], REAL["xoxs"]])
+def test_the_loader_still_refuses_a_token_shaped_value(tmp_path, token):
+    from clockbot.profile import ProfileError, load
+    path = _setup(tmp_path)
+    path.write_text(path.read_text(encoding="utf-8").replace("kind: docker,", f"kind: docker, note: {token},"), encoding="utf-8")
+    with pytest.raises(ProfileError):
+        load(path)
