@@ -282,11 +282,26 @@ async def test_memory_ratio_reads_the_old_cgroup_key_and_never_goes_below_zero(e
     assert (await env.driver.state(env.web))["memory_ratio"] == 0.0
 
 
-async def test_no_memory_limit_means_memory_ratio_is_left_out_and_stats_are_not_even_read(env):
-    env.docker.add("notes-web-1", memory=0)
+async def test_no_memory_limit_reads_the_ratio_against_the_hosts_memory_and_says_so(env):
+    """Docker's stats `limit` of a container with no limit is the host's total memory: that is the denominator."""
+    env.docker.add("notes-web-1", memory=0)          # usage 100 MB, inactive 40 MB, stats limit 16 GB (the fake host)
     s = await env.driver.state(env.web)
-    assert "memory_ratio" not in s and s["running"] == 1
-    assert not any(p.endswith("/stats") for _, p in env.docker.calls)
+    assert s["memory_ratio"] == round(60 / (16 * 1024), 4) and s["memory_ratio_of"] == "host"
+    assert "memory_ratio_why" not in s and s["running"] == 1
+    assert ("GET", "/containers/notes-web-1/stats") in env.docker.calls
+
+
+async def test_a_set_limit_carries_no_other_denominator(env):
+    env.docker.add("notes-web-1", memory=512 * MB)
+    assert "memory_ratio_of" not in await env.driver.state(env.web)
+
+
+async def test_no_memory_limit_and_no_host_total_in_the_stats_leaves_the_ratio_out_with_a_reason(env):
+    c = env.docker.add("notes-web-1", memory=0)
+    c["stats"]["memory_stats"].pop("limit")
+    s = await env.driver.state(env.web)
+    assert "memory_ratio" not in s and "memory_ratio_of" not in s and s["running"] == 1
+    assert "no memory limit" in s["memory_ratio_why"] and "host" in s["memory_ratio_why"]
 
 
 async def test_stats_that_cannot_be_read_leave_only_memory_ratio_out(env):

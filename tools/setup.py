@@ -1,8 +1,9 @@
 """Write the stack's keys into .env (run once before `docker compose up`), or draft clockbot.yaml.
 
-`python tools/setup.py` writes .env as before. `python tools/setup.py init [--app <project>] [--out <path>] [--force]`
-reads the Docker Compose app that is running here and writes a first clockbot.yaml (it only reads). With `--install host`
-and no Compose app (or with `--unit <name>.service`) it reads the systemd units running here instead.
+`python tools/setup.py` writes .env as before. `python tools/setup.py init [--app <project>] [--out <path>] [--force] [--front-door <url>]`
+reads the Docker Compose app that is running here and writes a first clockbot.yaml (it only reads; `--front-door` also asks
+the site's public URL once, following its redirects). With `--install host` and no Compose app (or with
+`--unit <name>.service`) it reads the systemd units running here instead.
 
 Existing values are kept, so running it again never rotates a key you already use.
 ANTHROPIC_API_KEY is optional: without it Clockbot runs in RULES mode at no cost.
@@ -62,9 +63,10 @@ USAGE = """usage: python tools/setup.py                      write the stack's k
        python tools/setup.py <path>.env            the same, into that .env file
        python tools/setup.py <path>.env --install  only the Docker install's keys and folders (no path: deploy/docker/.env);
                                                    also chosen when <path>.env sits beside the install's compose.yml
-       python tools/setup.py init [--app <project>] [--out <path>] [--force]
-                                                   read the Docker Compose app running here, draft clockbot.yaml
-       python tools/setup.py init --install host [--unit <name>.service ...] [--out <path>] [--force]
+       python tools/setup.py init [--app <project>] [--out <path>] [--force] [--front-door <url>]
+                                                   read the Docker Compose app running here, draft clockbot.yaml;
+                                                   --front-door: your site's public URL, watched as a customer reaches it
+       python tools/setup.py init --install host [--unit <name>.service ...] [--out <path>] [--force] [--front-door <url>]
                                                    a host install: the Compose app if one runs here, else the systemd
                                                    units running here (run it with sudo: it matches ports to units and
                                                    only reads); --unit names exactly the units to write
@@ -144,8 +146,15 @@ def write_install_env(path: Path) -> int:
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
         print(f"Next: echo APP_NETWORK=<your app's network> >> {path}      (docker network ls lists the networks)")
-    print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
-          "CLOCKBOT_MODE then follows it.")
+    if values["ANTHROPIC_API_KEY"].strip("\"' "):
+        # the key is never printed: only that it is there, and the mode the file now says
+        mode_line = next((ln for ln in lines if not ln.lstrip().startswith("#")
+                          and ln.partition("=")[0].strip() == "CLOCKBOT_MODE" and "=" in ln), f"CLOCKBOT_MODE={mode}")
+        now = mode_line.partition("=")[2].strip().strip("\"'")
+        print(f"ANTHROPIC_API_KEY is set and CLOCKBOT_MODE is {now}.")
+    else:
+        print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
+              "CLOCKBOT_MODE then follows it.")
     return 0
 
 

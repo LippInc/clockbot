@@ -4,12 +4,20 @@ version: 1
 app: {name: notes, description: "A small notes app: a web service in front of a database.", hold_s: 30}
 services:
   web:  {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz",
-         depends_on: [db], stateless: true, logs: docker}
+         depends_on: [db], stateless: true, logs: docker,
+         start_s: 180}                    # set only when a normal boot takes over 2 minutes (default 120); alerts for it wait that long after a start
   db:   {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
 impact:                                   # "customers are fine"; a missing value is unknown, never fine
-  - {reading: web.up, op: "==", value: 1}
+  - {reading: web.up, op: "==", value: 1}      # one line per service that has a health URL
   - {reading: web.latency_s, op: "<", value: 1.5}
+  - {reading: db.up, op: "==", value: 1}
+  # The site as a customer reaches it (the front_door reading below). No service owns this line, so it waits for_s: that
+  # long, and `check` warns when it waits less than the longest start_s (180 here).
+  - {reading: front_door, op: "==", value: 1, for_s: 180}
 readings:                                 # extra named readings; built-ins exist for every service
+  # A probe that FOLLOWS redirects (up to 5, each to the same host name; up only on a 2xx): a front door that answers 301
+  # to a https address that does not work reads 0. A service's own `health` URL is a liveness check, not this.
+  front_door: {probe: "https://notes.example.com/", follow: true, samples: 2, fail_min: 2, label: "the site as a customer reaches it"}
   web.errors: {promql: 'sum(rate(http_requests_total{job="web",code=~"5.."}[1m]))'}
 prometheus: {url: "http://prometheus:9090"}   # where every promql reading is asked (or url_env: NAME)
 alerts:

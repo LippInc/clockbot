@@ -381,16 +381,21 @@ cb_unprivileged_port_problem() {
     fi
 }
 
-# cb_port_problem PORT SERVICE VAR: PORT is already bound by something that is not this install's own running unit
+# cb_port_problem PORT SERVICE VAR [RERUN]: PORT is already bound by something that is not this install's own running unit
 # clockbot-SERVICE.service. Prints a reason that names the process when ss can say which (needs root), and the variable that
-# moves the port; exit 1 when it is taken.
+# moves the port; exit 1 when it is taken. With RERUN (the install command as the owner typed it, without sudo) the
+# message is the whole line to run again, the variable placed after `sudo` (before `sudo`, sudo drops it).
 cb_port_problem() {
-    local port=$1 svc=$2 var=$3 line who=""
+    local port=$1 svc=$2 var=$3 rerun=${4:-} line who=""
     line="$(ss -ltnpH "sport = :$port" 2>/dev/null | head -n 1)"
     [ -n "$line" ] || return 0
     if systemctl is-active --quiet "clockbot-$svc.service" 2>/dev/null; then return 0; fi
     who="$(printf '%s\n' "$line" | sed -n 's/.*users:(("\([^"]*\)",pid=\([0-9]*\).*/\1 (pid \2)/p')"
     if [ -n "$who" ]; then who=" by $who"; else who=" by something ss could not name"; fi
-    echo "port $port ($svc) is already in use$who; stop it, or run this again with $var=<a free port>"
+    if [ -n "$rerun" ]; then
+        echo "port $port ($svc) is already in use$who; stop it, or run this again with a free port (the variable goes after sudo): sudo $var=<a free port> $rerun"
+    else
+        echo "port $port ($svc) is already in use$who; stop it, or run this again with $var=<a free port>"
+    fi
     return 1
 }

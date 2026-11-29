@@ -297,7 +297,7 @@ def _any(parts: list[tuple[str, str, str]]) -> tuple[str, str, str]:
     states = [p[0] for p in parts]
     state = MET if MET in states else NOT_CHECKED if NOT_CHECKED in states else NOT_MET
     deciding = [p for p in parts if p[0] == state] if state != NOT_MET else parts
-    return state, "; ".join(p[1] for p in deciding), deciding[0][2]
+    return state, "; ".join(dict.fromkeys(p[1] for p in deciding)), deciding[0][2]
 
 
 def _slow_part(env: Env, svc: str, latency: Reading) -> tuple[str, str, str] | None:
@@ -321,7 +321,12 @@ def down_reading(env: Env, svc: str) -> str:
                                                     health=bool(svc_def.health)))
 
 
-async def _builtin_restart_trigger(env: Env, svc: str) -> RCheck:
+async def _builtin_restart_trigger(env: Env, svc: str, state: dict | None = None) -> RCheck:
+    """`state` is the driver's state for the service (None when it could not be read): it says which denominator the
+    memory reading used (`memory_ratio_of`) and why there is none (`memory_ratio_why`), and those words go into the check."""
+    of_host = bool(state) and state.get("memory_ratio_of") == "host"
+    why = state.get("memory_ratio_why") if state else None
+    why = why[:200] if isinstance(why, str) and why else None
     up, oom, mem, latency = [await env.reader.get(n) for n in
                              (down_reading(env, svc), f"{svc}.oom", f"{svc}.memory_ratio", f"{svc}.latency_s")]
     ceiling = RULES["MemoryHigh"]["fixed"]["ceiling"]
@@ -335,12 +340,17 @@ async def _builtin_restart_trigger(env: Env, svc: str) -> RCheck:
     parts.append(now_part(up, lambda v: v == 0, f"{svc} is down", f"{svc} is up"))
     parts.append(now_part(oom, lambda v: v == 1, "an out-of-memory kill was seen", "no out-of-memory kill"))
     rule_state, rule_why = _rule_fire(env, "MemoryHigh", svc, mem, lambda v: v < numbers["above"])
-    at_ceiling = now_part(mem, lambda v: v >= ceiling, f"memory at {_num(mem.value)}, at or over the ceiling {ceiling:g}",
-                          f"memory under the ceiling {ceiling:g}")
+    basis = " of the host's memory (the service has no memory limit)" if of_host else ""
+    at_ceiling = now_part(mem, lambda v: v >= ceiling, f"memory at {_num(mem.value)}{basis}, at or over the ceiling {ceiling:g}",
+                          f"memory under the ceiling {ceiling:g}{basis}")
+    if at_ceiling[0] == NOT_CHECKED and why:
+        at_ceiling = (NOT_CHECKED, f"{_dead(mem)}: {why}", mem.name)
     parts.append(at_ceiling)
-    parts.append((rule_state, {MET: f"memory over {_num(numbers['above'])} for {_num(numbers['for_s'])} s and rising",
-                               NOT_MET: f"memory not over {_num(numbers['above'])} and rising"}.get(rule_state, rule_why),
-                  f"{svc}.memory_ratio"))
+    rule_words = {MET: f"memory{basis} over {_num(numbers['above'])} for {_num(numbers['for_s'])} s and rising",
+                  NOT_MET: f"memory{basis} not over {_num(numbers['above'])} and rising"}.get(rule_state, rule_why)
+    if rule_state == NOT_CHECKED and why and not mem.usable:
+        rule_words = f"{_dead(mem)}: {why}"
+    parts.append((rule_state, rule_words, f"{svc}.memory_ratio"))
     slow = _slow_part(env, svc, latency)
     if slow is not None:
         parts.append(slow)
@@ -360,10 +370,11 @@ async def restart(env: Env, entry, params: dict, key: str | None = None) -> Prep
     names = (_when_names(entry, svc) if entry.action.when
              else [down_reading(env, svc)] + [f"{svc}.{k}" for k in ("latency_s", "oom", "memory_ratio")])
     await env.reader.refresh(names + [f"{svc}.starts_10m"] + [f"{d}.up" for d in deps])
+    state = await _driver_state(env, svc)
     if entry.action.when:
         trigger = [await _line(env, c, svc) for c in entry.action.when]
     else:
-        trigger = [await _builtin_restart_trigger(env, svc)]
+        trigger = [await _builtin_restart_trigger(env, svc, state)]
     limit = _crash_starts(env, svc)
     starts = await env.reader.get(f"{svc}.starts_10m")
     loop = _single(env, "not_crash_looping", starts, "<", limit, f"fewer than {limit} starts in 10 minutes")
@@ -382,7 +393,6 @@ async def restart(env: Env, entry, params: dict, key: str | None = None) -> Prep
                           "; ".join(_dead(dreads[d]) for d in dead), first, dead)
         else:
             dep = _rcheck(env, "dependencies_healthy", MET, "every dependency is up: " + ", ".join(deps), first, deps)
-    state = await _driver_state(env, svc)
     if state is None:
         idle = _rcheck(env, "platform_idle", NOT_CHECKED, "not checked: the driver could not report the platform's state",
                        f"{svc}.acting", source="driver")

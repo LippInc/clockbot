@@ -108,14 +108,43 @@ async def test_state_oom():
     assert (await driver(state_run(Result="exit-code")).state(SVC))["oom"] == 0
 
 
-@pytest.mark.parametrize("limit", ["infinity", "18446744073709551615", "", "0"])
-async def test_state_memory_ratio_left_out_without_a_limit(limit):
-    assert "memory_ratio" not in await driver(state_run(MemoryMax=limit)).state(SVC)
+GIB = 1 << 30
+
+
+def driver_with_host_memory(run, total=GIB):
+    """A driver whose host's MemTotal (bytes) is `total`, or None for a host whose meminfo cannot be read."""
+    return SystemdDriver(run=run, clock=FakeClock(T0), meminfo=lambda: total)
+
+
+@pytest.mark.parametrize("limit", ["infinity", "18446744073709551615"])
+async def test_state_memory_ratio_of_the_host_when_the_unit_has_no_memory_max(limit):
+    """MemoryMax=infinity: MemoryCurrent over the host's MemTotal, and the state says which denominator was used."""
+    got = await driver_with_host_memory(state_run(MemoryMax=limit, MemoryCurrent=str(GIB // 8))).state(SVC)
+    assert got["memory_ratio"] == 0.125 and got["memory_ratio_of"] == "host"
+    assert "memory_ratio_why" not in got
+
+
+async def test_state_memory_ratio_of_a_set_limit_names_no_other_denominator():
+    got = await driver_with_host_memory(state_run()).state(SVC)       # MemoryMax is 200 MiB in state_reply
+    assert got["memory_ratio"] == 0.5 and "memory_ratio_of" not in got
+
+
+async def test_state_memory_ratio_stays_out_with_a_reason_when_the_host_total_cannot_be_read():
+    got = await driver_with_host_memory(state_run(MemoryMax="infinity"), total=None).state(SVC)
+    assert "memory_ratio" not in got and "memory_ratio_of" not in got
+    assert "MemTotal" in got["memory_ratio_why"] and "MemoryMax" in got["memory_ratio_why"]
+
+
+@pytest.mark.parametrize("limit", ["", "0"])
+async def test_state_memory_ratio_left_out_when_memory_max_says_nothing_usable(limit):
+    got = await driver_with_host_memory(state_run(MemoryMax=limit)).state(SVC)
+    assert "memory_ratio" not in got and "MemoryMax" in got["memory_ratio_why"]
 
 
 @pytest.mark.parametrize("cur", ["[not set]", "18446744073709551615", ""])
 async def test_state_memory_ratio_left_out_without_a_reading(cur):
-    assert "memory_ratio" not in await driver(state_run(MemoryCurrent=cur)).state(SVC)
+    got = await driver(state_run(MemoryCurrent=cur)).state(SVC)
+    assert "memory_ratio" not in got and "MemoryCurrent" in got["memory_ratio_why"]
 
 
 async def test_state_leaves_out_what_it_cannot_read():

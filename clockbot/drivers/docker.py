@@ -323,9 +323,7 @@ class DockerDriver:
                 out["starts_10m"] = starts
         if st:
             out["acting"] = bool(st.get("Restarting")) or str(st.get("Status", "")).lower() in ACTING_STATUSES
-        ratio = await self._memory_ratio(name, info, st)
-        if ratio is not None:
-            out["memory_ratio"] = ratio
+        out.update(await self._memory_ratio(name, info, st))
         return out
 
     def _release(self, project: str, svc: str, cid: str, info: dict, started: float | None) -> float | None:
@@ -402,25 +400,34 @@ class DockerDriver:
             return None
         return len(h.events)
 
-    async def _memory_ratio(self, name: str, info: dict, st: dict) -> float | None:
+    async def _memory_ratio(self, name: str, info: dict, st: dict) -> dict:
+        """`memory_ratio` of a running container: the usage (cache not counted) over its memory limit. A container with no
+        limit is read against the host's total memory, which is what Docker puts in the stats `limit` then, and the answer
+        says so (`memory_ratio_of: "host"`); a container with a limit carries no such key. With no honest number,
+        `memory_ratio` is left out, and `memory_ratio_why` says why when there is something to say."""
         host = info.get("HostConfig") if isinstance(info.get("HostConfig"), dict) else {}
         set_limit = host.get("Memory")
-        if not isinstance(set_limit, int) or set_limit <= 0 or st.get("Running") is not True:
-            return None  # no limit set (Docker's stats would show the host's memory) or not running: not reported
+        if st.get("Running") is not True:
+            return {}                              # a stopped container has no memory reading
+        limited = isinstance(set_limit, int) and set_limit > 0
         try:
             stats = await self._get_json(f"/containers/{name}/stats", {"stream": "false"}, STATS_TIMEOUT_S)
         except DriverError:
-            return None
+            return {"memory_ratio_why": "Docker's stats for the container could not be read"}
         ms = stats.get("memory_stats") if isinstance(stats, dict) and isinstance(stats.get("memory_stats"), dict) else {}
         usage = ms.get("usage")
         detail = ms.get("stats") if isinstance(ms.get("stats"), dict) else {}
         inactive = detail.get("inactive_file", detail.get("total_inactive_file", 0))
         limit = ms.get("limit")
         if not isinstance(limit, int) or limit <= 0:
-            limit = set_limit
+            limit = set_limit if limited else None
+        if limit is None:
+            return {"memory_ratio_why": "the container has no memory limit and Docker's stats give no host memory total "
+                                        "to read it against"}
         if not isinstance(usage, int) or not isinstance(inactive, int):
-            return None
-        return round(max(usage - inactive, 0) / limit, 4)
+            return {"memory_ratio_why": "Docker's stats do not say how much memory the container uses"}
+        ratio = round(max(usage - inactive, 0) / limit, 4)
+        return {"memory_ratio": ratio} if limited else {"memory_ratio": ratio, "memory_ratio_of": "host"}
 
     # ---- steps ------------------------------------------------------------------------------------------------
     def steps(self, verb: str, target: str, params: dict | None = None, health: str | None = None) -> list[Step]:

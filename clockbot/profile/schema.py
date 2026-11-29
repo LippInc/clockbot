@@ -76,6 +76,7 @@ PROBE_WORDS: dict[str, str] = {
     "gap_s": "`gap_s` must be a number of seconds from 0.1 to 5",
     "fail_min": "`fail_min` must be a whole number from 1 to `samples` (at most 5)",
     "timeout_s": "`timeout_s` must be a number of seconds from 0.2 to 10",
+    "follow": "`follow` must be true or false, written bare: a quoted \"true\" or the number 1 is not a yes (no quotes)",
 }
 
 PROBE_BUDGET_S = 8.0  # (z32) a declared probe reading, all its samples and gaps in the worst case, must fit one tick's probe budget
@@ -412,6 +413,7 @@ class Reading(BaseModel):
     gap_s: float = Field(1.0, ge=0.1, le=5, allow_inf_nan=False)  # probe only: seconds between samples
     fail_min: int = Field(1, ge=1)  # probe only: failed samples (of `samples`) that make the reading 0
     timeout_s: float = Field(3.0, ge=0.2, le=10, allow_inf_nan=False)  # probe only: seconds per sample
+    follow: bool = False  # probe only (z33): follow up to 5 redirects to the same host name; up only when the last answer is 2xx
     label: str | None = Field(None, min_length=1, max_length=60)  # owner text a person (and the model) reads
     unit: Literal["ratio", "seconds", "count", "bytes", "flag", "per_second"] | None = None  # load.py fills the default from the id suffix
 
@@ -452,7 +454,8 @@ class Reading(BaseModel):
             raise ValueError("`service` belongs to log_count and log_text readings only")
         sampling = [f for f in PROBE_WORDS if f in self.model_fields_set]
         if kinds[0] != "probe" and sampling:
-            raise ValueError(", ".join(f"`{f}`" for f in sampling) + f" belong to a probe reading only, not a {kinds[0]} reading")
+            raise ValueError(", ".join(f"`{f}`" for f in sampling) + (" belongs" if len(sampling) == 1 else " belong")
+                             + f" to a probe reading only, not a {kinds[0]} reading")
         if kinds[0] == "probe":
             worst = self.samples * self.timeout_s + (self.samples - 1) * self.gap_s
             if round(worst, 9) > PROBE_BUDGET_S:

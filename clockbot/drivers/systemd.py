@@ -70,6 +70,23 @@ JOURNAL_FIELDS = "--output-fields=MESSAGE,__REALTIME_TIMESTAMP"
 JOURNAL_DENIED = ("insufficient permissions", "not seeing messages from other users")
 
 FORBIDDEN_UNITS = ("ssh.service", "sshd.service")
+UINT64_MAX = (1 << 64) - 1    # systemd's "not set" / "infinity" as a number
+MEMINFO = "/proc/meminfo"
+
+
+def host_mem_total() -> int | None:
+    """The host's MemTotal in bytes (`/proc/meminfo`, in kB), or None when it cannot be read."""
+    try:
+        with open(MEMINFO, encoding="ascii") as f:
+            for line in f:
+                m = re.fullmatch(r"MemTotal:\s+([0-9]+) kB\s*", line)
+                if m:
+                    return int(m.group(1)) * 1024
+    except (OSError, UnicodeDecodeError):
+        return None
+    return None
+
+
 _KILLED = object()
 
 
@@ -155,8 +172,9 @@ class _History:
 
 class SystemdDriver:
     def __init__(self, *, run: Run | None = None, http: httpx.AsyncClient | None = None, clock=None,
-                 systemctl: str = SYSTEMCTL, sudo: str = SUDO, journalctl: str = JOURNALCTL):
+                 systemctl: str = SYSTEMCTL, sudo: str = SUDO, journalctl: str = JOURNALCTL, meminfo=None):
         self._run = run or default_run
+        self._meminfo = meminfo or host_mem_total
         self._http = http
         self._clock = clock or SystemClock()
         self._systemctl = check_command_path(systemctl, "systemctl path", "systemctl")
@@ -275,10 +293,7 @@ class SystemdDriver:
             out["running"] = running
         if active is not None:
             out["acting"] = 1 if active in ACTING_STATES else 0
-        cur, limit = _uint(p.get("MemoryCurrent")), _uint(p.get("MemoryMax"))
-        unset = (1 << 64) - 1  # systemd's "not set" / "infinity" as a number
-        if cur is not None and limit is not None and cur != unset and limit not in (0, unset):
-            out["memory_ratio"] = cur / limit
+        out.update(await asyncio.to_thread(self._memory, p.get("MemoryCurrent"), p.get("MemoryMax")))
         entered, exited = _unix(p.get("ActiveEnterTimestamp")), _unix(p.get("InactiveExitTimestamp"))
         if entered is not None:
             out["last_change_at"] = entered
@@ -295,6 +310,26 @@ class SystemdDriver:
         if starts is not None:
             out["starts_10m"] = starts
         return out
+
+    def _memory(self, current: str | None, max_: str | None) -> dict:
+        """`memory_ratio`: MemoryCurrent over MemoryMax, the unit's own limit. A unit with no limit (MemoryMax=infinity)
+        is read against the host's MemTotal, and the answer says so (`memory_ratio_of: "host"`); a unit with a limit
+        carries no such key. With no honest number, `memory_ratio` is left out and `memory_ratio_why` says why."""
+        if current is None or max_ is None:
+            return {}                          # `systemctl show` did not say: the reading says only that it is not reported
+        cur, limit = _uint(current), _uint(max_)
+        if cur is None or cur == UINT64_MAX:
+            return {"memory_ratio_why": f"MemoryCurrent is {current!r}: systemd does not count this unit's memory "
+                                        f"(memory accounting is off for it)"}
+        if max_ == "infinity" or limit == UINT64_MAX:
+            total = self._meminfo()
+            if total is None or total <= 0:
+                return {"memory_ratio_why": "MemoryMax is infinity (no limit) and the host's MemTotal cannot be read, "
+                                            "so there is nothing to divide by"}
+            return {"memory_ratio": round(cur / total, 6), "memory_ratio_of": "host"}
+        if limit is None or limit == 0:
+            return {"memory_ratio_why": f"MemoryMax is {max_!r}: not a limit to divide by"}
+        return {"memory_ratio": cur / limit}
 
     def _starts(self, unit: str, restarts: int | None, last: float | None, limit_hit: bool,
                 failed: bool = False) -> int | None:

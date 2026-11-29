@@ -10,7 +10,7 @@ awaited under one `STATE_TIMEOUT_S` deadline, a sync one runs on the package's o
 (`run_sync`) under the same deadline — a slow driver never blocks the poll loop, and a hung one
 reads not_checked ("timeout") instead of stalling it. A sync driver whose last call has not
 returned is not called again: its readings are not_checked ("busy"). A key the driver does not report reads not_checked ("driver
-does not report it") — a missing fact is never a zero — and a driver that raises reads all of them
+does not report it", plus the driver's own `<key>_why` when it gives one) — a missing fact is never a zero — and a driver that raises reads all of them
 not_checked: a broken driver must not look like an outage.
 """
 from __future__ import annotations
@@ -107,7 +107,9 @@ async def runtime_readings(service: str, driver, now: float, svc=None) -> list[V
         name = f"{service}.{key}"
         raw = state.get(key)
         if raw is None:
-            out.append(not_checked(name, "runtime", "driver does not report it", now))
+            reason = state.get(f"{key}_why")   # a driver may say why it has no number (never a number itself)
+            out.append(not_checked(name, "runtime", "driver does not report it"
+                                   + (f": {reason[:200]}" if isinstance(reason, str) and reason else ""), now))
         elif isinstance(raw, bool):
             out.append(ok(name, int(raw), "runtime", now))
         elif isinstance(raw, (int, float)):
