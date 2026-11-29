@@ -82,8 +82,14 @@ def test_check_prints_probe_hours_for_a_probed_render_service(tmp_path):
     said: list = []
     assert check.main([f], say=said.append, now=NOV) == 0
     line = next(ln for ln in said if ln.startswith("probe-hours this month"))
-    assert "(720 h in it)" in line and "api, two on render" in line and "1440 h (more than the free hours)" in line
-    assert "check --live" in line
+    assert "(720 h in it)" in line and "api, two on render" in line and "1440 h" in line
+    assert "(more than the free hours)" in line
+    # MED-3: the dictated truth, true before and after the render plan lane merges:
+    assert ("is probed only inside its free hours, once Clockbot can read its plan (`check --live` says so per "
+            "service)") in line
+    assert "a service whose plan cannot be read is not probed unless it says `free_hours: accept`" in line
+    assert "probed every 10 s" not in line, "the old false words"
+    assert "and fails above the free hours" not in line, "the old false words"
 
 
 def test_check_names_slash_as_dockers_data_root_disk(tmp_path):

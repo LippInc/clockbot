@@ -147,20 +147,22 @@ def month_hours(now: float) -> int:
 
 
 def probe_hour_lines(p, now: float) -> list:
-    """The month's probe-hours of each probed service on a platform whose free plan counts instance-hours. A probe every
-    10 s keeps a free service awake the whole month. The file does not say the plan; `check --live` asks the driver, and
-    fails the line above the free hours."""
+    """The month's probe-hours of each service on a platform whose free plan counts instance-hours: a probe every 10 s
+    keeps a free service awake the whole month, so a workspace's free instance-hours bound how many of its free
+    services can be probed. The file does not say the plan; what the poll probes is the free-hours guard's decision,
+    and `check --live` reports it per service."""
     out = []
     hours = month_hours(now)
     for kind, limit in FREE_PLAN_HOURS.items():
         probed = [sid for sid, s in p.services.items() if s.platform.kind == kind and s.health]
         if not probed:
             continue
-        out.append(f"probe-hours this month ({hours} h in it): {', '.join(probed)} on {kind}, probed every 10 s: "
-                   f"{hours} h each. If a service is on the free plan, its workspace has {limit} free instance-hours a "
-                   f"month: {len(probed)} probed free services would use {len(probed) * hours} h"
-                   + (" (more than the free hours)" if len(probed) * hours > limit else "")
-                   + ". The file does not say the plan: `check --live` asks the platform, and fails above the free hours.")
+        out.append(f"probe-hours this month ({hours} h in it): {', '.join(probed)} on {kind}. A {kind.capitalize()} "
+                   f"service on the free plan is probed only inside its free hours, once Clockbot can read its plan "
+                   f"(`check --live` says so per service); a service whose plan cannot be read is not probed unless it "
+                   f"says `free_hours: accept`. If all of these are on the free plan and probed, keeping them awake "
+                   f"would use {len(probed) * hours} h of the {limit} free instance-hours a workspace has a month"
+                   + (" (more than the free hours)" if len(probed) * hours > limit else "") + ".")
     return out
 
 
