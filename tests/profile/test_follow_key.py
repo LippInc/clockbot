@@ -16,14 +16,14 @@ def file(line: str) -> str:
 
 
 def test_follow_loads_on_a_probe_reading_and_defaults_to_false(tmp_path):
-    r = load(write(tmp_path, file("front_door: {probe: 'https://shop.example/', follow: true, samples: 2, fail_min: 2}"))).readings["front_door"]
+    r = load(write(tmp_path, file("front_door: {probe: 'https://www.example/', follow: true, samples: 2, fail_min: 2}"))).readings["front_door"]
     assert r.follow is True and r.samples == 2
-    r = load(write(tmp_path, file("front_door: {probe: 'https://shop.example/'}"))).readings["front_door"]
+    r = load(write(tmp_path, file("front_door: {probe: 'https://www.example/'}"))).readings["front_door"]
     assert r.follow is False
 
 
 @pytest.mark.parametrize("source", [
-    "promql: 'up'", "log_count: 'error'", "log_text: 'error'", "http_body: 'https://shop.example/h'",
+    "promql: 'up'", "log_count: 'error'", "log_text: 'error'", "http_body: 'https://www.example/h'",
 ])
 @pytest.mark.parametrize("value", ["true", "false"])
 def test_follow_on_any_other_source_is_refused_naming_the_key_and_the_reading(tmp_path, source, value):
@@ -35,12 +35,12 @@ def test_follow_on_any_other_source_is_refused_naming_the_key_and_the_reading(tm
 
 @pytest.mark.parametrize("bad", ["'true'", "1", "yes_please"])
 def test_follow_must_be_a_bare_true_or_false(tmp_path, bad):
-    reasons = refused(tmp_path, file(f"front_door: {{probe: 'https://shop.example/', follow: {bad}}}"))
+    reasons = refused(tmp_path, file(f"front_door: {{probe: 'https://www.example/', follow: {bad}}}"))
     named(reasons, "readings.front_door.follow", "front_door:", "`follow`", "true or false")
 
 
 def test_a_probe_reading_with_follow_reads_back_through_its_dump(tmp_path):
-    r = load(write(tmp_path, file("front_door: {probe: 'https://shop.example/', follow: true}"))).readings["front_door"]
+    r = load(write(tmp_path, file("front_door: {probe: 'https://www.example/', follow: true}"))).readings["front_door"]
     assert r.model_dump()["follow"] is True
     other = load(write(tmp_path, file("web.e: {log_count: 'x'}"))).readings["web.e"]
     assert "follow" not in other.model_dump()  # a dump of a non-probe reading leaves the probe-only keys out

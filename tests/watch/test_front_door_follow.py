@@ -9,7 +9,7 @@ import httpx
 
 from tests.watch.test_watcher import doc, play, refused_error
 
-FRONT = "shop.example.com"
+FRONT = "www.example.com"
 IMPACT = '{reading: front_door, op: "==", value: 1}'
 
 
