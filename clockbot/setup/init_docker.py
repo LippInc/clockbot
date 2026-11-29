@@ -30,6 +30,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
 
+from clockbot.secretshape import secret_rule     # the loader's own rule, from its one home (standard library only)
+
 ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,63}")
 # The setup file's own limits are tighter than the shared identifier shape. A platform project or service name
 # starts with a letter or digit. The file's service id (the key under `services:`) starts with a letter and has no
@@ -44,7 +46,6 @@ FETCH_TIMEOUT_S = 2.0
 RUN_TIMEOUT_S = 20
 MAX_PORTS_TRIED = 6          # container ports asked per service (7 paths each)
 PROBE_BUDGET_S = 60          # the whole health-probing phase; services not reached are listed as not asked
-SECRET_LEN = 32              # the setup file reads a run of this many base64 or hex characters as a secret
 AM_DEFAULT_REPEAT_S = 14400  # Alertmanager's own repeat_interval default (4 h), inherited by routes that set none
 MAX_CONFIG_BYTES = 256 * 1024
 INSPECT_CHUNK = 50
@@ -177,6 +178,7 @@ class Found:
     prometheus: Optional[Svc] = None
     extra_prometheus: list = field(default_factory=list)
     am_used_default: bool = False
+    networks: list = field(default_factory=list)      # the app's Compose network names (safe to print)
     am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
@@ -186,19 +188,9 @@ def _is_id(v) -> bool:
     return isinstance(v, str) and ID_RE.fullmatch(v) is not None
 
 
-_PLAIN_WORD = re.compile(r"[a-z]{1,19}")
-NAME_LIMIT = (f"a name of {SECRET_LEN} or more characters is refused unless it is 2 or more plain lower-case words "
-              "(letters only, under 20 each) joined by `-`, `_` or `.`: the setup file reads a longer name as a secret")
-
-
-def name_is_safe(text: str) -> bool:
-    """Will the setup file accept this as a key or a value? Under 32 characters always; from 32 on only words of
-    lower-case letters joined by `-`, `_` or `.` (a conservative copy of the loader's one exemption: it can never be
-    read as a secret, and a test checks every name init accepts against the loader's own rule)."""
-    if len(text) < SECRET_LEN:
-        return True
-    words = re.split(r"[-_.]", text)
-    return len(words) > 1 and all(_PLAIN_WORD.fullmatch(w) for w in words)
+PROJECT_FIX = ("The Compose project name comes from `name:` in the compose file, the folder name, "
+               "`COMPOSE_PROJECT_NAME` or `docker compose -p <name>`: run the app under another name there, "
+               "then run init again.")
 
 
 _HOST_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9_-]*[A-Za-z0-9])?")
@@ -386,7 +378,7 @@ def _ports_of(ins: dict):
     return sorted(exposed), published
 
 
-def group_projects(infos: list, skipped: list) -> dict:
+def group_projects(infos: list, skipped: list, refused: Optional[list] = None) -> dict:
     """project -> list of inspect dicts. Containers outside Compose, or with a name that is not id-shaped,
     go to `skipped` (never echoing author text). A project counts when at least one of its containers runs; its
     stopped ones are kept so a crashed service stays in the draft."""
@@ -407,8 +399,13 @@ def group_projects(infos: list, skipped: list) -> dict:
         if not _is_project(proj):
             skipped.append(f"container {cid}: skipped: not id-shaped (its Compose project name)")
             continue
-        if not name_is_safe(proj):
-            skipped.append(f"container {cid}: skipped: its Compose project name is too long: {NAME_LIMIT}")
+        why = secret_rule(proj)
+        if why:
+            line = (f"container {cid}: skipped: its Compose project name looks like a secret to the setup file "
+                    f"({why})")
+            skipped.append(line + "; " + PROJECT_FIX)
+            if refused is not None:
+                refused.append((cid, why))
             continue
         if str(labels.get(ONEOFF_LABEL, "")).lower() == "true":
             skipped.append(f"container {cid}: a one-off `compose run` container, skipped")
@@ -428,8 +425,10 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
             skipped.append(f"container {cid}: skipped: not id-shaped (its Compose service name: letters, digits, "
                            "`_`, `.` or `-`, starting with a letter or digit, 63 characters at most)")
             continue
-        if not name_is_safe(name):
-            skipped.append(f"container {cid}: skipped: its Compose service name is too long: {NAME_LIMIT}")
+        why = secret_rule(name)
+        if why:
+            skipped.append(f"container {cid}: skipped: its Compose service name looks like a secret to the setup "
+                           f"file ({why}); rename the service in the compose file to include it")
             continue
         s = services.get(name)
         if s is None:
@@ -466,9 +465,9 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
             skipped.append(f"service {name}: skipped: no legal id for it in the setup file (a service id is at "
                            "most 64 characters)")
             del services[name]
-        elif not name_is_safe(ids[name]):
-            skipped.append(f"service {name}: skipped: the id it would get in the setup file ({ids[name]}) is too "
-                           f"long: {NAME_LIMIT}")
+        elif secret_rule(ids[name]):
+            skipped.append(f"service `{name}`: skipped: the id it would get in the setup file looks like a secret "
+                           f"to the setup file ({secret_rule(ids[name])}); rename the service in the compose file")
             del services[name]
         elif ids[name] != name:
             services[name].fid = ids[name]
@@ -628,14 +627,35 @@ def read_alertmanager_interval(svc: Svc, read_file: ReadFile):
     return v, "", used_default
 
 
+def _networks_of(services: dict) -> list:
+    """The user-defined networks the app's containers are on (`p_default`), sorted; only names that are id-shaped and
+    that the setup file would not read as a secret, since init prints them."""
+    names = set()
+    for svc in services.values():
+        for ins in svc.inspect:
+            nets = _get(ins, "NetworkSettings", "Networks")
+            for n in (nets if isinstance(nets, dict) else {}):
+                if isinstance(n, str) and n not in ("bridge", "host", "none") and _is_id(n) and not secret_rule(n):
+                    names.add(n)
+    return sorted(names)
+
+
+def _network_words(found: Found):
+    """-> (names text, plural)."""
+    if not found.networks:
+        return "(init could not read its name)", False
+    return ", ".join(f"`{n}`" for n in found.networks), len(found.networks) > 1
+
+
 # ---- discovery ---------------------------------------------------------------------------------------
 def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = None,
              clock: Callable[[], float] = time.monotonic, progress: Callable[[str], None] = lambda _m: None) -> Found:
     if app is not None and not _is_project(app):
         raise Refusal("--app names a Compose project: letters, digits, `_`, `.` or `-`, 63 characters at most, "
                       "starting with a letter or digit")
-    if app is not None and not name_is_safe(app):
-        raise Refusal(f"--app: {NAME_LIMIT}")
+    if app is not None and secret_rule(app):
+        raise Refusal(f"--app: that project name looks like a secret to the setup file ({secret_rule(app)}). "
+                      + PROJECT_FIX)
     skipped: list = []
     ids = []
     for row in list_containers(run):
@@ -643,8 +663,13 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
         if isinstance(cid, str) and CONTAINER_ID_RE.fullmatch(cid):
             ids.append(cid)
     infos = inspect_containers(run, ids) if ids else []
-    projects = group_projects(infos, skipped)
+    refused: list = []
+    projects = group_projects(infos, skipped, refused)
     listing = "".join("\n  " + s for s in skipped)
+    if not projects and refused:
+        ids_text = ", ".join(c for c, _w in refused)
+        raise Refusal(f"found a Compose app (container {ids_text}), but its project name looks like a secret to the "
+                      f"setup file ({refused[0][1]}), so init cannot draft it. " + PROJECT_FIX)
     if not projects:
         raise Refusal("no Compose app found; init for systemd comes later, or name the app with --app "
                       "(containers started with plain `docker run` are not supported yet)" + listing)
@@ -664,6 +689,7 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
         raise Refusal("the Compose app has no service whose name is id-shaped; nothing to write"
                       + "".join("\n  " + s for s in skipped))
     found = Found(project=project, services=services, skipped=skipped, notes=notes)
+    found.networks = _networks_of(services)
     deadline = clock() + PROBE_BUDGET_S
     not_asked: list = []
     for s in services.values():
@@ -703,9 +729,10 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
             skipped.append(f"service {s.name}: no restart action: skipped: its action id would be over "
                            f"{ACTION_ID_MAX} characters")
             continue
-        if not name_is_safe(f"restart_{s.fid}"):
-            skipped.append(f"service {s.name}: no restart action: skipped: its action id (restart_ plus the service "
-                           f"id) is too long: {NAME_LIMIT}")
+        why = secret_rule(f"restart_{s.fid}")
+        if why:
+            skipped.append(f"service `{s.name}`: no restart action: skipped: its action id (restart_ plus the "
+                           f"service id) looks like a secret to the setup file ({why})")
             continue
         found.restartable.append(s)
     return found
@@ -749,6 +776,10 @@ def render(found: Found) -> str:
     add("  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.")
     add('  description: ""')
     add("services:")
+    if any(s.health_url for s in found.services.values()):
+        names, many = _network_words(found)
+        add(f"  # The health URLs below are Compose service names: they resolve only on the app's Compose "
+            f"network{'s' if many else ''} {names}; the ops API must join {'one of them' if many else 'it'}.")
     for s in found.services.values():
         add(f"  {q(s.fid)}:")
         facts = []
@@ -798,7 +829,8 @@ def render(found: Found) -> str:
                 "Change this if it is wrong.")
             add("    stateful: true")
         elif s.name in restart_ids:
-            add("    # stateless: true   # <- only you can say this; until then restart stops at ask")
+            add("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
+                "stopping at ask; say it only if a restart loses nothing")
         add('    logs: "docker"')
     withhealth = [s for s in found.services.values() if s.health_url]
     if withhealth:
@@ -950,9 +982,11 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
     for s in found.services.values():
         if s.dropped_deps:
             n += 1
+            many = len(s.dropped_deps) > 1
             L.append(f"  {n}. services.{s.fid}.depends_on: Compose says it depends on {', '.join(s.dropped_deps)}, "
-                     "which has no health line, so it is not written (the setup file refuses a dependency that can "
-                     "never be seen healthy); give it a health line, then add it")
+                     f"which {'have' if many else 'has'} no health line, so {'they are' if many else 'it is'} not "
+                     "written (the setup file refuses a dependency that can never be seen healthy); give "
+                     f"{'them' if many else 'it'} a health line, then add {'them' if many else 'it'}")
     for s in found.services.values():
         if not s.health_url:
             n += 1
@@ -979,12 +1013,23 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "") -> list:
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
              "(the comment above it shows the two options)")
     L.append("")
+    if any(s.health_url for s in found.services.values()):
+        names, many = _network_words(found)
+        if found.networks:
+            first = found.networks[0]
+            L.append(f"The ops API must join the network{'s' if many else ''} {names} so the health URLs resolve "
+                     f"(for example `docker network connect {first} <ops API container>`, or list it under `networks:` "
+                     "in Clockbot's compose file).")
+        else:
+            L.append("The ops API must join the app's Compose network so the health URLs resolve (init could not read "
+                     "its name; `docker network ls` lists the networks).")
+        L.append("")
     L += snippets(found)
     L.append(wrote)
     if note:
         L.append(note)
-    L.append("Next: python tools/setup.py check   (the check command arrives in a later build; until then, from "
-             f"Clockbot's Python environment, `python -m clockbot.profile {out_path}` proves the file loads)")
+    L.append(f"Next: python tools/setup.py check {out_path}   (run it in Clockbot's Python environment: it loads the "
+             "file with the real loader, then lists each service's built-in alert rules and each action's mode)")
     return L
 
 

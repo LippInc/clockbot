@@ -230,7 +230,7 @@ async def test_a_stale_value_never_proves_a_trigger(rig):
     rig.readings.read = stale
     r = await run(rig, "restart_web")
     assert r.status_code == 409 and r.json()["reason"] == "precondition_not_met"
-    assert states(r)["trigger"] == "not_met" and rig.driver.steps_calls == []
+    assert states(r)["trigger"] == "not_checked" and rig.driver.steps_calls == []  # N2: a stale value reads not_checked, still blocks
 
 
 # (alert expiry is tested in test_p1_fix2.py: legacy never expires, a file by its source's resolve_after_s)

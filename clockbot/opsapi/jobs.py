@@ -78,7 +78,7 @@ KILL_WAIT_SLACK_S = 1.0    # the wait after the declared time, before the task i
 KILL_TASK_SLACK_S = 0.5    # how long a task cancel is given to end the step before the kill reads "not confirmed"
 KILLED_NOTE = "started, not finished; it may have taken effect"
 KILL_CONFIRMED, KILL_NOT_CONFIRMED = "killed", "kill sent, not confirmed"
-KILL_TOO_LATE_NOTE = "the kill arrived after the step ended"
+KILL_TOO_LATE_NOTE = "the job ended by itself before the kill took effect"
 CANCELLED_AFTER_EFFECT = "cancelled_after_effect"
 STEP_CANCELLED_ITSELF = "step_cancelled_itself"
 
