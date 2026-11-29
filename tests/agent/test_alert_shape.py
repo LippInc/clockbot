@@ -17,7 +17,7 @@ from clockbot.alerts.record import Alert, make_id
 from clockbot.alerts.views import agent_view
 
 from .fakeops import FakeClock, FakeOps
-from .test_incident import BOOKS, finish, setup
+from .test_incident import finish, setup
 
 T = 1764345600.0  # 2025-11-28T16:00:00Z
 
@@ -29,6 +29,9 @@ def OLD_TS(iso):  # the base's `_ts`, kept here as the known-bad
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
     except ValueError:
         return None
+
+
+BOOKS: dict = {}  # train5: part 7's agent has no runbook book; the known-bad below reads none
 
 
 def OLD_SERVICE_OF(a, runbooks):  # the base's `_service_of`
@@ -55,27 +58,27 @@ def test_ts_reads_nothing_else(bad):
 # ---- _service_of -----------------------------------------------------------------------------------------
 def test_the_top_level_service_is_read_first():
     a = {"alertname": "ServiceDown", "service": "web", "labels": {"alertname": "ServiceDown", "service": "other"}}
-    assert incmod.Manager._service_of(a, BOOKS) == "web"
+    assert incmod.Manager._service_of(a) == "web"
     assert OLD_SERVICE_OF(a, BOOKS) == "other", "known-bad: the old reading takes the sender's label"
 
 
 def test_the_top_level_service_alone_names_the_service():
     a = {"alertname": "SomethingNew", "service": "web", "labels": {"alertname": "SomethingNew"}}
-    assert incmod.Manager._service_of(a, BOOKS) == "web"
+    assert incmod.Manager._service_of(a) == "web"
     assert OLD_SERVICE_OF(a, BOOKS) is None
 
 
 @pytest.mark.parametrize("top", [None, "", 0])
 def test_without_a_top_level_service_the_label_is_read(top):
     a = {"alertname": "X", "service": top, "labels": {"service": "shop-blue"}}
-    assert incmod.Manager._service_of(a, BOOKS) == "shop-blue"
+    assert incmod.Manager._service_of(a) == "shop-blue"
 
 
-def test_without_either_the_runbooks_service_is_read_and_nothing_names_none():
-    name = next(n for n, rb in BOOKS.items() if getattr(rb, "service", None))
-    assert incmod.Manager._service_of({"alertname": name, "labels": {}}, BOOKS) == BOOKS[name].service
-    assert incmod.Manager._service_of({"alertname": "NoSuchBook", "labels": {}}, BOOKS) is None
-    assert incmod.Manager._service_of({"alertname": "NoSuchBook"}, BOOKS) is None
+def test_without_either_nothing_names_the_service():
+    # train5: part 7 dropped the runbook-book fallback; such an alert names no service and always pages
+    assert incmod.Manager._service_of({"alertname": "ServiceDown", "labels": {}}) is None
+    assert incmod.Manager._service_of({"alertname": "NoSuchBook", "labels": {}}) is None
+    assert incmod.Manager._service_of({"alertname": "NoSuchBook"}) is None
 
 
 # ---- the record the door sends, read by the agent --------------------------------------------------------
@@ -95,7 +98,7 @@ async def test_the_agent_opens_an_incident_on_a_door_record_and_knows_its_servic
     inc = next(iter(m.incidents.values()))
     opened = next(e for e in read_events(inc.audit.path) if e["type"] == "incident_opened")
     assert opened["data"]["onset_ts"] == T, "the RFC 3339 text of a door record reads as seconds"
-    assert m._services(inc, BOOKS) == {"web"}
+    assert m._services(inc) == {"web"}
     m.incidents.clear()
     await asyncio.sleep(0)
 
@@ -106,7 +109,7 @@ async def test_a_door_record_whose_labels_name_no_service_still_names_it_through
     a = Alert(**{**a.__dict__, "labels": {"alertname": "ServiceDown"}})
     m.on_alerts([agent_view(a)])
     inc = next(iter(m.incidents.values()))
-    assert m._services(inc, BOOKS) == {"web"}
+    assert m._services(inc) == {"web"}
     assert OLD_SERVICE_OF(inc.alerts[0], BOOKS) is None, "known-bad: the old reading would page for any such alert"
 
 
