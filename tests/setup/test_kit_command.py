@@ -6,6 +6,7 @@ no `docker compose config` runs. The loader tests use the real loader on the lin
 from __future__ import annotations
 
 import hashlib
+import pathlib
 import re
 import subprocess
 import sys
@@ -360,3 +361,113 @@ def test_host_calls_kit_install_once_it_exists_and_passes_its_arguments_on(tmp_p
     code, _ = run(["--host", "--ebpf", "--open-ports", "80,443", "--write"], root=root)
     assert code == 7
     assert (root / "argv.txt").read_text(encoding="utf-8") == "--ebpf --ports 80,443 --write"
+
+
+# ---- fix run 1: the review of lane kit-route (MED-1..MED-4, LOW-1, LOW-3, LOW-5, LOW-11) ------------------------
+@pytest.fixture
+def verify_refuses_the_file_as_written(monkeypatch):
+    """Whatever this command writes as compose.yml reaches the disk with `read_only: true` turned off, once."""
+    real = pathlib.Path.write_text
+    done: list[int] = []
+
+    def planted(self, data, *a, **k):
+        if self.name == "compose.yml" and not done:
+            done.append(1)
+            data = data.replace("read_only: true", "read_only: false", 1)
+        return real(self, data, *a, **k)
+    monkeypatch.setattr(pathlib.Path, "write_text", planted)
+    return done
+
+
+def test_a_written_file_that_verify_refuses_fails_the_command(tmp_path, verify_refuses_the_file_as_written):
+    # MED-2: verify must read the file that is on disk and its answer must decide the exit code. Known-bads: verify the
+    # in-memory text instead (mutant C), or ignore the answer (mutant F): both leave this green on the old tests.
+    code, out = run([tmp_path / "kit", "--write"])
+    assert verify_refuses_the_file_as_written, "the plant did not run"
+    assert code == 1, out
+    assert "verify refuses the written compose.yml" in out
+    assert "verify: the written compose.yml holds" not in out
+
+
+def test_when_verify_refuses_after_the_write_the_owner_is_told_what_to_do_next(tmp_path, verify_refuses_the_file_as_written):
+    # LOW-11
+    folder = tmp_path / "kit"
+    code, out = run([folder, "--write"])
+    assert code == 1
+    assert f"the files are left in {folder}" in out and "delete them and run this again, or report this" in out
+
+
+def test_the_changed_file_message_names_no_command_that_does_not_verify(tmp_path):
+    # MED-1: `setup.py check` never reads the kit's compose file
+    folder = tmp_path / "kit"
+    assert run([folder, "--write"])[0] == 0
+    p = folder / "compose.yml"
+    p.write_text(p.read_text(encoding="utf-8") + "# a note of mine\n", encoding="utf-8")
+    code, out = run([folder, "--write"])
+    assert code == 1
+    assert "setup.py check" not in out
+    assert "running `python tools/setup.py kit <the same flags>` again says whether verify still holds it" in out
+
+
+def test_a_changed_file_says_how_to_write_the_new_choices(tmp_path):
+    # LOW-5: kit --disk /data after a first --write differs only by the command's own earlier output
+    folder = tmp_path / "kit"
+    assert run([folder, "--write"])[0] == 0
+    code, out = run([folder, "--write", "--disk", "/data"])
+    assert code == 1
+    assert "delete the generated files and run this again to write the new ones" in out
+
+
+def test_every_later_install_command_is_told_to_carry_the_join_file():
+    # MED-3 (text only): the install's own commands (README step 4 and 5, the line `allow` prints) leave the join file out
+    code, out = run([])          # a dry run with the default folder writes nothing
+    assert code == 0, out
+    line = next(ln for ln in out.splitlines() if ln.startswith("From now on"))
+    assert "add `-f deploy/docker/kit/clockbot-join.yml` to every `docker compose -f deploy/docker/compose.yml ...` command" in line
+    assert "the one `allow` prints included" in line
+    assert "the kit readings read not_checked" in line
+
+
+def builtin_replacement(out: str) -> str:
+    return re.search(r'^\s*(- \{id: "builtin".+\})$', out, re.M).group(1)
+
+
+def test_the_printed_builtin_line_pasted_over_inits_line_loads(tmp_path):
+    # MED-4: init writes the builtin source as one flow line; `disks:` on a new line, or at sources level, is refused
+    from clockbot.setup import init_docker
+    init_body = '- {id: "builtin", kind: "builtin", rules: "on"}'
+    assert init_body in Path(init_docker.__file__).read_text(encoding="utf-8"), "init no longer writes this line"
+    init_line = "    " + init_body
+    code, out = run([tmp_path / "kit", "--disk", "/data"])
+    assert code == 0, out
+    assert "replace the `builtin` line under alerts: sources:" in out
+    replacement = builtin_replacement(out)
+    prom, _ = printed_lines(out)
+    f = tmp_path / "owner.yaml"
+    f.write_text(
+        "version: 1\n"
+        'app: {name: t, description: "Stand-in."}\n'
+        "services:\n"
+        '  web: {platform: {kind: docker, project: t, service: web}, health: "http://web:8000/healthz"}\n'
+        f"{prom}\n"
+        "alerts:\n  sources:\n" + init_line.replace(init_body, replacement) + "\n",
+        encoding="utf-8", newline="\n")
+    p = load(f)
+    builtin = next(s for s in p.alerts.sources if s.kind == "builtin")
+    assert [(d.path, d.from_) for d in builtin.disks] == [("/", "kit"), ("/data", "kit")]
+    assert replacement.startswith('- {id: "builtin", kind: "builtin", rules: "on", disks: [')
+
+
+def test_a_repeated_open_ports_is_refused_not_silently_cut_to_the_last(tmp_path, capsys):
+    # LOW-1
+    code, out = run([tmp_path / "kit", "--ebpf", "--open-ports", "80", "--open-ports", "443"])
+    assert code == 2
+    assert "--open-ports is given once" in capsys.readouterr().err
+
+
+def test_another_project_name_says_to_start_the_kit_only_with_the_printed_command(tmp_path):
+    # LOW-3: the generated compose still says `name: clockbot-kit`
+    code, out = run([tmp_path / "kit", "--project", "krkit"])
+    assert code == 0 and "start the kit only with the printed command" in out and "clockbot-kit" in out.split("start the kit only")[1][:200]
+    code, out = run([tmp_path / "kit"])
+    assert code == 0 and "start the kit only with the printed command" not in out
