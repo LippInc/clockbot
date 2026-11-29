@@ -157,7 +157,7 @@ async def test_an_open_setup_test_incident_never_takes_an_outside_claim(tmp_path
     r = report(s, iid)
     assert r["outcome"] == "incident_opened" and r["incident_id"] != test_inc.id, r["outcome"]
     assert len(ops.pages) == 1, "the claim is paged on its own incident, as with no incident open"
-    assert not [e for e in read_events(folder / "audit.jsonl") if e["type"] == "intake_attached"]
+    assert not (folder / "audit.jsonl").exists() or         not [e for e in read_events(folder / "audit.jsonl") if e["type"] == "intake_attached"]
 
 
 async def test_monitoring_down_is_unknown_and_still_pages_once(tmp_path):
