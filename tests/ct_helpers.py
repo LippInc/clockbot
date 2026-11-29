@@ -1,5 +1,5 @@
-"""Shared by the compress-twice fix tests of both homes: tests/drivers/test_hostfiles_twice_fix1.py, tests/drivers/test_hostfiles_twice_fix2.py
-and tests/opsapi/test_compress_twice_fix1.py.
+"""Shared by the compress-twice fix tests: tests/drivers/test_hostfiles_twice_fix1.py and tests/drivers/test_hostfiles_twice_fix2.py
+(the legacy arm's copy, tests/opsapi/test_compress_twice_fix1.py, went with that arm in the legacy cut).
 
 `crc_forge` and `holds` were written after the first review's probes (a CRC32 forgery, a live rotation thread); those probe
 scripts are not in this repository."""

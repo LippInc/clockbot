@@ -1,5 +1,6 @@
-"""compress-twice fix run 5, the legacy job (clockbot/opsapi/jobs.py `compress_steps`) and the one verdict
-(clockbot/drivers/hostfiles.py `verdict`):
+"""compress-twice fix run 5: the stop text and the one verdict (clockbot/drivers/hostfiles.py `verdict`). The tests of the
+built-in table's job (clockbot/opsapi/jobs.py `compress_steps`, MED-1b and LOW-2 below) went with that job in the legacy cut;
+the same rule on the driver route is tested in tests/opsapi/test_compress_fix2_rule.py and test_compress_fix2_linux.py:
 
 - MED-1b: the job stops only when refusals >= 3 AND refusals >= the files that worked (a job that frees space goes on);
 - LOW-1: the stop's text is under 300 characters, true for its one reason, and reaches the owner's page whole, tested through the
@@ -64,100 +65,6 @@ def test_the_stop_text_is_short_true_and_reaches_the_page_whole(refused, tried, 
     assert all(len(ln) <= clean.LINE_MAX for ln in lines)
 
 
-# ---- MED-1b: the rule --------------------------------------------------------------------------------------------------------
-@LINUX
-async def test_three_refusals_do_not_stop_a_job_that_compressed_more_files(tmp_path, monkeypatch):
-    d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 9)})
-    app_moves_the_log_away(monkeypatch, d, only={"app.log.4", "app.log.3", "app.log.2"})     # 8,7,6,5 work; 4,3,2 are refused
-    res = await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())
-    kinds = [("refused" if "refused" in f else "done") for f in res["files"]]
-    assert kinds == ["done"] * 4 + ["refused"] * 3 + ["done"], kinds
-    assert res["bytes_freed"] > 0
-
-
-@LINUX
-async def test_the_job_stops_when_the_refusals_catch_up_with_the_files_that_worked(tmp_path, monkeypatch):
-    d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 9)})
-    app_moves_the_log_away(monkeypatch, d, only={"app.log.6", "app.log.5", "app.log.4"})     # 8,7 work; 6,5,4 refused: 3 >= 2
-    with pytest.raises(StepFailed) as got:
-        await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())
-    assert str(got.value) == jobs.rotated_too_fast_text(3, 5), str(got.value)
-    assert not (d / "app.log.3.gz").exists() and (d / "app.log.3").exists()      # nothing after the stop was touched
-
-
-@LINUX
-async def test_the_job_stops_when_the_refusals_equal_the_files_that_worked(tmp_path, monkeypatch):
-    d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 9)})
-    app_moves_the_log_away(monkeypatch, d, only={"app.log.5", "app.log.4", "app.log.3"})     # 8,7,6 work; 5,4,3 refused: 3 >= 3
-    with pytest.raises(StepFailed) as got:
-        await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())
-    assert str(got.value) == jobs.rotated_too_fast_text(3, 6)
-
-
-@LINUX
-async def test_one_rotation_at_the_backup_count_does_not_stop_a_job_that_frees_space(tmp_path, monkeypatch):
-    """The reviewer's `falsestop full`: a real RotatingFileHandler (backupCount 5) rotates once while the first file (the
-    highest number, the one its pruning deletes) is published. One refused file; the job goes on and the folder ends smaller."""
-    d = tmp_path / "blue"
-    d.mkdir()
-    bodies = {k: (f"#{k} the log of round {k}: payment ok\n".encode()) * 3000 for k in range(1, 6)}
-    for k, body in bodies.items():
-        (d / f"app.log.{k}").write_bytes(body)
-    (d / "app.log").write_bytes(b"live\n" * 300)
-    before = sum(p.stat().st_size for p in d.iterdir())
-    h = logging.handlers.RotatingFileHandler(d / "app.log", maxBytes=1, backupCount=5, delay=True)
-    real_link, fired = os.link, []
-
-    def link_then_one_rotation(src, dst, *a, **k):
-        out = real_link(src, dst, *a, **k)
-        if str(dst).endswith(".gz") and not fired:
-            fired.append(1)
-            h.doRollover()
-            (d / "app.log").write_bytes(b"quiet from now on\n" * 20)
-        return out
-
-    monkeypatch.setattr(os, "link", link_then_one_rotation)
-    try:
-        res = await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())
-    finally:
-        monkeypatch.setattr(os, "link", real_link)
-        h.close()
-    assert fired and sum(1 for f in res["files"] if "refused" in f) == 1 and len(res["files"]) == 5, res
-    assert res["bytes_freed"] > 0
-    assert sum(p.stat().st_size for p in d.iterdir()) < before                 # net positive: below doing nothing
-
-
-# ---- LOW-2: the record of a stopped job -----------------------------------------------------------------------------------------
-@LINUX
-async def test_a_stopped_job_keeps_which_files_were_compressed(tmp_path, monkeypatch):
-    d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 9)})
-    app_moves_the_log_away(monkeypatch, d, only={"app.log.6", "app.log.5", "app.log.4"})
-    with pytest.raises(StepFailed) as got:
-        await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())
-    result = got.value.result
-    assert [f["file"] for f in result["files"] if "bytes_before" in f] == ["app.log.8", "app.log.7"], result
-    assert result["bytes_freed"] > 0 and len(result["files"]) == 5
-
-
-@LINUX
-async def test_the_job_record_of_a_stopped_job_lists_the_compressed_files(tmp_path, monkeypatch):
-    d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 9)})
-    app_moves_the_log_away(monkeypatch, d, only={"app.log.6", "app.log.5", "app.log.4"})
-
-    class Tel:
-        def disk(self):
-            return {"used_ratio": 0.9}
-
-    runner = JobRunner(OpsLog(tmp_path / "data"), Lockdown(tmp_path / "data"))
-    task = runner.start("job-5", "compress_logs", {"service": "shop-blue"}, jobs.compress_steps(Tel(), plan(d)))
-    await asyncio.wait_for(task, 30)
-    state = runner.results["job-5"]
-    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 5), state
-    step = next(s for s in state["steps"] if s["step"] == "compress")
-    assert [f["file"] for f in step["files"] if "bytes_before" in f] == ["app.log.8", "app.log.7"], step
-    assert step["bytes_freed"] > 0
-
-
 # ---- the 64-byte skip: one rule, count and job agree --------------------------------------------------------------------------
 @pytest.mark.parametrize("size,skipped", [(0, True), (1, True), (5, True), (63, True), (64, False), (65, False)])
 def test_verdict_skips_a_file_under_64_bytes(tmp_path, size, skipped):
@@ -192,18 +99,3 @@ def test_the_job_skips_the_tiny_file_the_count_leaves_out(tmp_path):
     assert (d / "app.log.1").read_bytes() == b"live\n" and not (d / "app.log.1.gz").exists()
     assert hostfiles.rotated_files(str(d)) == ["app.log.2"]
 
-
-@LINUX
-async def test_the_legacy_job_ends_at_or_below_doing_nothing_on_tiny_rotated_files(tmp_path):
-    """The 5 ms starve row: the rotated files are the app's tiny new log (5 bytes), whose gzip is larger than the file."""
-    d = tmp_path / "blue"
-    d.mkdir()
-    for k in range(1, 7):
-        (d / f"app.log.{k}").write_bytes(b"live\n")
-    (d / "app.log.7").write_bytes(A)
-    (d / "app.log").write_bytes(b"live\n")
-    before = sum(p.stat().st_size for p in d.iterdir())
-    res = await jobs.compress_steps(None, {"folder": str(d), "files": sorted(p.name for p in d.iterdir())})[0].fn(CancelToken())
-    assert [f["file"] for f in res["files"]] == ["app.log.7"], res        # the count (and so the job) never lists the tiny ones
-    assert sum(p.stat().st_size for p in d.iterdir()) <= before - res["bytes_freed"] and res["bytes_freed"] > 0
-    assert sum(p.stat().st_size for p in d.iterdir()) < before

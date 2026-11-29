@@ -1,6 +1,6 @@
 """compress-twice fix run 1, the product driver (clockbot/drivers/hostfiles.py): L2 (the setup check names a leftover
 temp of a stamped name), L3 (a byte-exact "already compressed" match) and L4 (bounded by the log, not by the old .gz).
-The legacy arm's copy is tests/opsapi/test_compress_twice_fix1.py."""
+(The legacy arm's copy went with that arm in the legacy cut.)"""
 from __future__ import annotations
 
 import gzip
