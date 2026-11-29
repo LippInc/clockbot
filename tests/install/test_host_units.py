@@ -50,8 +50,10 @@ UNITS = {
     "dash": "clockbot-dashboard.service",
 }
 FIREWALL_UNIT = "clockbot-firewall.service"
+WATCH_SERVICE, WATCH_TIMER = "clockbot-firewall-watch.service", "clockbot-firewall-watch.timer"
+WATCH_SERVICE, WATCH_TIMER = "clockbot-firewall-watch.service", "clockbot-firewall-watch.timer"
 USERS = {"ops": "clockbot-ops", "agent": "clockbot-agent", "egress": "clockbot-egress", "dash": "clockbot-dash"}
-OPS_PORT, EGRESS_PORT = 7000, 3128
+OPS_PORT, EGRESS_PORT = 735, 3128
 HARDENING = ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes")
 AGENT_ENV_NAMES = {"AGENT_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY"}
 OPS_SECRET_NAMES = ("APPROVAL_TOKEN", "ALERT_WEBHOOK_TOKEN", "PLATFORM_KEY")
@@ -163,6 +165,13 @@ def unit_problems(role: str, text: str, users: dict[str, str] = USERS) -> list[s
             out.append(f"{role}: IPAddressDeny=any with IPAddressAllow=127.0.0.1/32 is the second wall (no internet)")
     if role == "ops" and (svc.get("Environment") is None or "CLOCKBOT_HOST_DRIVERS=1" not in svc["Environment"]):
         out.append("ops: CLOCKBOT_HOST_DRIVERS=1 builds the systemd and process drivers")
+    if role in ("agent", "dash") and (svc.get("RestrictAddressFamilies") or [""])[0] != "AF_INET AF_INET6":
+        out.append(f"{role}: RestrictAddressFamilies=AF_INET AF_INET6 (no unix sockets, no D-Bus)")
+    caps = (svc.get("AmbientCapabilities") or [""])[0]
+    if role == "ops" and caps != "CAP_NET_BIND_SERVICE":
+        out.append("ops: AmbientCapabilities=CAP_NET_BIND_SERVICE (the ops port is below 1024)")
+    if role != "ops" and caps:
+        out.append(f"{role}: no ambient capability belongs here")
     if "0.0.0.0" in text:
         out.append(f"{role}: nothing may name 0.0.0.0")
     return out
@@ -210,8 +219,8 @@ def _write_setup() -> str:
 
 # ---- the files exist ---------------------------------------------------------------------------------------------------
 def test_the_deploy_host_files_are_there():
-    for name in (*UNITS.values(), FIREWALL_UNIT, "install.sh", "uninstall.sh", "lib.sh", "firewall.nft.in", "serve.py",
-                 "README.md"):
+    for name in (*UNITS.values(), FIREWALL_UNIT, WATCH_SERVICE, WATCH_TIMER, "firewall-watch.sh", "install.sh",
+                 "uninstall.sh", "lib.sh", "firewall.nft.in", "serve.py", "README.md"):
         assert (HOST / name).is_file(), f"deploy/host/{name} is missing"
 
 
@@ -394,7 +403,7 @@ def test_p2_nothing_is_changed_before_the_sudoers_check():
 @needs_bash
 def test_p3_the_rendered_rule_lets_the_agent_reach_the_ops_api_and_the_proxy_only(tmp_path):
     out = tmp_path / "firewall.nft"
-    r = sh('cb_render_firewall "$1" "$2" 7000 3128', NFT.as_posix(), str(out))
+    r = sh('cb_render_firewall "$1" "$2" 735 3128', NFT.as_posix(), str(out))
     assert r.returncode == 0, r.stderr
     text = out.read_text(encoding="utf-8")
     assert firewall_problems(text) == []
@@ -411,8 +420,8 @@ def test_p3_the_rule_is_idempotent_to_load(tmp_path):
 
 
 @pytest.mark.parametrize("name,change", [
-    ("a whole-loopback accept", lambda t: t.replace("tcp dport { 7000, 3128 }", "")),
-    ("an app port added", lambda t: t.replace("{ 7000, 3128 }", "{ 7000, 3128, 8080 }")),
+    ("a whole-loopback accept", lambda t: t.replace("tcp dport { 735, 3128 }", "")),
+    ("an app port added", lambda t: t.replace("{ 735, 3128 }", "{ 735, 3128, 8080 }")),
     ("no final reject", lambda t: re.sub(r'\n[^\n]*meta skuid "clockbot-agent" reject[^\n]*', "", t)),
     ("an accept of every address", lambda t: t.replace("ip daddr 127.0.0.1", "ip daddr 0.0.0.0/0")),
     ("the reject first", lambda t: t.replace("meta skuid \"clockbot-agent\" reject\n", "")
@@ -423,7 +432,7 @@ def test_p3_known_bad_a_loosened_rule_is_caught(tmp_path, name, change):
     if BASH is None:
         pytest.skip("no bash")
     out = tmp_path / "firewall.nft"
-    assert sh('cb_render_firewall "$1" "$2" 7000 3128', NFT.as_posix(), str(out)).returncode == 0
+    assert sh('cb_render_firewall "$1" "$2" 735 3128', NFT.as_posix(), str(out)).returncode == 0
     good = out.read_text(encoding="utf-8")
     bad = change(good)
     assert bad != good, name
@@ -451,7 +460,7 @@ def test_p3_the_firewall_unit_loads_and_removes_the_table():
     s = u["Service"]
     assert s["Type"] == ["oneshot"] and s["RemainAfterExit"] == ["yes"]
     assert s["ExecStart"] == ["/usr/sbin/nft -f /etc/clockbot/firewall.nft"]
-    assert s["ExecStop"] == ["/usr/sbin/nft delete table inet clockbot"]
+    assert s["ExecStop"] == ["-/usr/sbin/nft delete table inet clockbot"], "a missing table must not fail the stop"
     assert s.get("User") is None, "loading a rule needs root: this is the one unit that runs as root"
     assert "ExecReload" not in s or "nft -f" in s["ExecReload"][0]
 
@@ -567,7 +576,7 @@ def test_p6_keys_ports_and_files_are_kept_on_a_second_run(tmp_path):
     # a port override is taken, and the rest kept
     assert sh(script, str(ops), str(agent), str(ports), env={"CLOCKBOT_DASHBOARD_PORT": "8899"}).returncode == 0
     text = ports.read_text()
-    assert "CLOCKBOT_DASHBOARD_PORT=8899" in text and "CLOCKBOT_OPS_PORT=7000" in text and "OPS_URL=http://127.0.0.1:7000" in text
+    assert "CLOCKBOT_DASHBOARD_PORT=8899" in text and "CLOCKBOT_OPS_PORT=735" in text and "OPS_URL=http://127.0.0.1:735" in text
 
 
 @needs_bash
@@ -621,11 +630,11 @@ def test_p6_leftovers_finds_each_piece_and_none_when_clean(tmp_path):
     etc.mkdir()
     opt.mkdir()
     sudoers.write_text("x")
-    for name in (*UNITS.values(), FIREWALL_UNIT):
+    for name in (*UNITS.values(), FIREWALL_UNIT, WATCH_SERVICE, WATCH_TIMER):
         (units / name).write_text("x")
     r = sh(script, str(etc), str(opt), str(units), str(sudoers), env={"CB_LEFTOVERS_FILES_ONLY": "1"})
     assert r.returncode != 0
-    for piece in (str(etc), str(opt), str(sudoers), *UNITS.values(), FIREWALL_UNIT):
+    for piece in (str(etc), str(opt), str(sudoers), *UNITS.values(), FIREWALL_UNIT, WATCH_SERVICE, WATCH_TIMER):
         assert piece in r.stdout, piece
 
 
@@ -636,9 +645,11 @@ def test_p6_uninstall_removes_only_users_it_made_and_keeps_data_unless_asked():
 
 
 def test_p6_uninstall_never_runs_a_wide_delete():
-    un = UNINSTALL.read_text(encoding="utf-8")
+    un = UNINSTALL.read_text(encoding="utf-8") + LIB.read_text(encoding="utf-8")
     for m in re.finditer(r"rm -[a-z]*r[a-z]* ([^\n;&|]+)", un):
         target = m.group(1).strip()
+        if target.startswith("-- "):
+            target = target[3:].strip()
         assert target.startswith(('"$', "$")) or target.startswith("/var/lib/clockbot-"), target
         assert target not in ("/", "/*", '"/"'), target
 
@@ -686,3 +697,270 @@ def test_p7_a_watch_only_systemd_kind_is_read_through_the_driver_on_the_host(tmp
     lines: list[str] = []
     got = launch.drivers_for(load(str(p)), {"CLOCKBOT_HOST_DRIVERS": "1"}, say=lines.append)
     assert set(got) == {"systemd"} and lines == []
+
+
+# ======================================================================================================================
+# Fix run 1 (review install-host-review.md): H1, M1, M2, M3, L1-L10
+# ======================================================================================================================
+WATCH = HOST / "firewall-watch.sh"
+
+
+# ---- H1: uninstall removes only what install made -----------------------------------------------------------------------------
+@needs_bash
+def test_h1_remove_made_takes_only_the_listed_names_and_keeps_the_owners_files(tmp_path):
+    d = tmp_path / "etc-clockbot"
+    d.mkdir()
+    for name in ("ops.env", "ports.env"):
+        (d / name).write_text("x")
+    (d / "myapp.yaml").write_text("the owner's own file")
+    (d / "sub").mkdir()
+    (d / "sub" / "f").write_text("x")
+    assert sh('cb_write_marker "$1" ops.env ports.env sub', str(d)).returncode == 0
+    r = sh('cb_remove_made "$1"', str(d))
+    assert r.returncode != 0, "a folder that still holds the owner's file is not clean: exit non-zero"
+    assert (d / "myapp.yaml").read_text() == "the owner's own file"
+    assert not (d / "ops.env").exists() and not (d / "sub").exists() and not (d / "ports.env").exists()
+    assert "myapp.yaml" in r.stdout and "left alone" in r.stdout
+    (d / "myapp.yaml").unlink()
+    r = sh('cb_remove_made "$1"', str(d))
+    assert r.returncode == 0 and not d.exists(), r.stdout
+
+
+@needs_bash
+def test_h1_a_folder_without_the_marker_is_left_whole(tmp_path):
+    d = tmp_path / "opt-clockbot"
+    d.mkdir()
+    (d / "NOTES.local").write_text("mine")
+    (d / "clockbot.yaml").write_text("mine too")
+    r = sh('cb_remove_made "$1"', str(d))
+    assert r.returncode != 0 and "no install marker" in r.stdout
+    assert sorted(p.name for p in d.iterdir()) == ["NOTES.local", "clockbot.yaml"]
+    assert sh('cb_remove_made "$1"', str(tmp_path / "nope")).returncode == 0     # absent is fine
+
+
+@needs_bash
+@pytest.mark.parametrize("name", ["../victim", "/etc", "a/b", "..", ".", ".hidden", "-rf", "a b"])
+def test_h1_known_bad_a_marker_that_names_a_path_outside_is_refused(tmp_path, name):
+    d = tmp_path / "etc-clockbot"
+    d.mkdir()
+    victim = tmp_path / "victim"
+    victim.mkdir()
+    (victim / "keep").write_text("x")
+    (d / ".made-by-clockbot-install").write_text("# made by install.sh\nops.env\n" + name + "\n")
+    (d / "ops.env").write_text("x")
+    r = sh('cb_remove_made "$1"', str(d))
+    assert (victim / "keep").exists()
+    assert r.returncode != 0 and "refused" in r.stdout
+
+
+@needs_bash
+def test_h1_inside_is_decided_on_real_paths(tmp_path):
+    parent = tmp_path / "opt"
+    (parent / "clone" / "deploy").mkdir(parents=True)
+    other = tmp_path / "optional"
+    other.mkdir()
+    assert sh('cb_is_inside "$1" "$2"', str(parent / "clone" / "deploy"), str(parent)).returncode == 0
+    assert sh('cb_is_inside "$1" "$2"', str(parent), str(parent)).returncode == 0
+    assert sh('cb_is_inside "$1" "$2"', str(other), str(parent)).returncode != 0, "/opt/clockbot-x is not inside /opt/clockbot"
+    assert sh('cb_is_inside "$1" "$2"', str(parent / "clone" / ".." / ".." / "optional"), str(parent)).returncode != 0
+    if os.name != "nt":
+        link = tmp_path / "link"
+        link.symlink_to(parent)
+        assert sh('cb_is_inside "$1" "$2"', str(link / "clone"), str(parent)).returncode == 0
+
+
+@needs_bash
+def test_h1_install_will_not_take_over_a_folder_it_did_not_make(tmp_path):
+    d = tmp_path / "etc-clockbot"
+    d.mkdir()
+    (d / "ops.env").write_text("the bed's own")
+    r = sh('cb_check_made_dir "$1"', str(d))
+    assert r.returncode != 0 and str(d) in r.stdout and "marker" in r.stdout
+    assert sh('cb_check_made_dir "$1"', str(tmp_path / "absent")).returncode == 0
+    assert sh('cb_write_marker "$1" ops.env && cb_check_made_dir "$1"', str(d)).returncode == 0
+
+
+def test_h1_install_checks_before_it_changes_anything():
+    text = INSTALL.read_text(encoding="utf-8")
+    first_change = min(text.index("apt-get install"), text.index("useradd --system"),
+                       text.index('install -d -m 0755 -o root -g root "$OPT"'))
+    for needle in ('cb_is_inside "$REPO"', 'cb_is_inside "$SETUP_SRC"', 'cb_check_made_dir "$ETC"', 'cb_check_made_dir "$OPT"'):
+        assert needle in text, needle
+        assert text.index(needle) < first_change, f"{needle} must come before the first change"
+    assert "cb_write_marker" in text
+
+
+def test_h1_uninstall_uses_the_marker_and_leaves_a_sudoers_file_that_is_not_its_own():
+    un = UNINSTALL.read_text(encoding="utf-8")
+    assert 'cb_remove_made "$ETC"' in un and 'cb_remove_made "$OPT"' in un
+    assert not re.search(r'rm -rf "\$(OPT|ETC)"', un), "no blanket delete of the two folders"
+    assert "Generated by clockbot.drivers.sudoers" in un
+
+
+# ---- M1: the rule comes back, or the agent stops ---------------------------------------------------------------------------------
+def test_m1_the_firewall_unit_follows_nftables():
+    def follows(text):
+        u = parse_unit(text)["Unit"]
+        return "nftables.service" in " ".join(u.get("After", [])) and "nftables.service" in " ".join(u.get("PartOf", []))
+    good = unit_text(FIREWALL_UNIT)
+    assert follows(good)
+    assert not follows(good.replace("PartOf=nftables.service", "")) and not follows(good.replace("After=nftables.service", ""))
+
+
+def test_m1_a_timer_notices_a_flush_the_units_cannot_see():
+    t = parse_unit(unit_text(WATCH_TIMER))
+    assert t["Timer"]["OnUnitActiveSec"] and t["Install"]["WantedBy"] == ["timers.target"]
+    sv = parse_unit(unit_text(WATCH_SERVICE))["Service"]
+    assert sv["Type"] == ["oneshot"] and sv["ExecStart"] == ["/opt/clockbot/bin/firewall-watch.sh"]
+
+
+@needs_bash
+def test_m1_the_watch_reapplies_the_rule_or_stops_the_agent(tmp_path):
+    """firewall-watch.sh with a fake nft and a fake systemctl that record what they were asked."""
+    log = tmp_path / "log"
+    state = tmp_path / "table"
+    nft = tmp_path / "nft"
+    nft.write_text('#!/usr/bin/env bash\n[ -f "$CB_STATE" ]\nexit $?\n', newline="\n")
+    sc = tmp_path / "systemctl"
+    sc.write_text('#!/usr/bin/env bash\necho "systemctl $*" >> "$CB_LOG"\ncase "$1 $2" in\n'
+                  '  "is-active --quiet") exit "${CB_ACTIVE:-0}" ;;\n'
+                  '  "restart clockbot-firewall.service") [ "${CB_APPLY:-ok}" = ok ] && touch "$CB_STATE"; [ "${CB_APPLY:-ok}" = ok ]; exit $? ;;\n'
+                  'esac\nexit 0\n', newline="\n")
+    nft.chmod(0o755)
+    sc.chmod(0o755)
+    env = {"CB_NFT": nft.as_posix(), "CB_SYSTEMCTL": sc.as_posix(), "CB_LOG": log.as_posix(), "CB_STATE": state.as_posix()}
+
+    def run(**extra):
+        log.write_text("")
+        r = subprocess.run([BASH, WATCH.as_posix()], capture_output=True, text=True, env={**os.environ, **env, **extra}, timeout=30)
+        return r, log.read_text()
+
+    state.write_text("x")                                   # the table is there: nothing to do
+    r, calls = run()
+    assert r.returncode == 0 and "restart" not in calls and "stop" not in calls
+    state.unlink()                                          # flushed: re-apply
+    r, calls = run()
+    assert r.returncode == 0 and "systemctl restart clockbot-firewall.service" in calls and state.exists()
+    state.unlink()                                          # flushed and the rule cannot be applied: the agent stops
+    r, calls = run(CB_APPLY="fail")
+    assert r.returncode != 0 and "systemctl stop clockbot-agent.service" in calls
+    r, calls = run(CB_ACTIVE="3")                           # the firewall unit is not up: nothing to watch
+    assert r.returncode == 0 and "restart" not in calls
+
+
+# ---- M2: no unix sockets ---------------------------------------------------------------------------------------------------------------
+@pytest.mark.parametrize("role", ["agent", "dash"])
+def test_m2_known_bad_a_unit_that_may_open_unix_sockets_is_caught(role):
+    text = unit_text(UNITS[role])
+    assert "RestrictAddressFamilies=AF_INET AF_INET6" in text.splitlines()
+    for bad in (text.replace("RestrictAddressFamilies=AF_INET AF_INET6\n", ""),
+                text.replace("RestrictAddressFamilies=AF_INET AF_INET6", "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX")):
+        assert any("RestrictAddressFamilies" in p for p in unit_problems(role, bad))
+
+
+def test_m2_nothing_the_agent_or_dashboard_runs_opens_a_unix_socket_by_name():
+    """They connect to 127.0.0.1 literals; asyncio's self-pipe is socketpair(), which the filter does not cover."""
+    for rel in ("clockbot/agent", "clockbot/dashboard"):
+        for p in (REPO / rel).rglob("*.py"):
+            text = p.read_text(encoding="utf-8")
+            assert "AF_UNIX" not in text and "unix_socket" not in text and "open_unix_connection" not in text, p
+
+
+# ---- M3: the README's first step can be typed -------------------------------------------------------------------------------------------
+def test_m3_step_one_is_a_file_written_by_hand_and_the_check_runs_before_install():
+    text = README.read_text(encoding="utf-8")
+    one = text[text.index("### 1."):text.index("### 2.")]
+    assert "by hand" in one and "kind: systemd" in one
+    assert not re.search(r"^python3? tools/setup\.py init", one, re.M), "init is not the first step for a host with no Docker"
+    assert "Docker Compose" in one and "only if" in one
+    assert "PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.profile" in text
+    assert not re.search(r"^python tools/setup\.py", text, re.M), "every command uses python3 or the venv"
+
+
+# ---- L1 ... L10 --------------------------------------------------------------------------------------------------------------------------
+@needs_bash
+def test_l1_a_user_or_group_that_is_not_ours_is_found_before_anything_is_made():
+    script = ('id() { case "$2" in clockbot-agent) return 0 ;; *) return 1 ;; esac; }; '
+              'getent() { case "$1 $2" in "passwd clockbot-agent") echo "clockbot-agent:x:1:1:someone else:/:/bin/false" ;; '
+              '"group clockbot-dash") echo "clockbot-dash:x:9:" ;; *) return 2 ;; esac; }; ')
+    r = sh(script + "cb_user_problems")
+    assert r.returncode != 0
+    assert "clockbot-agent" in r.stdout and "clockbot-dash" in r.stdout, r.stdout
+    r = sh('id() { return 1; }; getent() { return 2; }; cb_user_problems')
+    assert r.returncode == 0 and r.stdout.strip() == ""
+
+
+def test_l1_the_checks_come_before_the_first_change():
+    text = INSTALL.read_text(encoding="utf-8")
+    first = text.index("apt-get install")
+    assert text.index("cb_user_problems") < first and text.index("is already in use") < first
+
+
+def test_l2_python3_comes_with_its_venv_package():
+    assert re.search(r'need_pkgs="\$need_pkgs python3 python3-venv"', INSTALL.read_text(encoding="utf-8"))
+
+
+def test_l3_ss_is_required():
+    assert re.search(r"for need in [^\n]*\bss\b", INSTALL.read_text(encoding="utf-8"))
+
+
+def test_l4_a_loosened_sudoers_file_is_repaired():
+    text = INSTALL.read_text(encoding="utf-8")
+    assert re.search(r"stat -c '%a %U %G' \"\$SUDOERS_FILE\"", text) and "440 root root" in text
+
+
+def test_l5_a_failed_enable_stops_with_a_reason():
+    assert re.search(r"systemctl enable [^\n]*\|\| die", INSTALL.read_text(encoding="utf-8"))
+
+
+def test_l6_the_header_does_not_claim_more_than_it_does():
+    text = INSTALL.read_text(encoding="utf-8")
+    head = text[:text.index("set -euo pipefail")]
+    assert "nothing before step 5" not in head
+    assert "[ -d /etc/sudoers.d ] ||" in text
+
+
+@needs_bash
+@pytest.mark.parametrize("proxy", ["http://127.0.0.1:3128@evil.example.com:80", "http://127.0.0.1:3128/x", "http://127.0.0.1:",
+                                   "http://127.0.0.1:31x8", "https://127.0.0.1:3128"])
+def test_l7_known_bad_a_proxy_with_a_suffix_is_caught(tmp_path, proxy):
+    ops, agent = tmp_path / "ops.env", tmp_path / "agent.env"
+    assert sh('cb_write_ops_env "$1" && cb_write_agent_env "$2" "$1" "$3"', str(ops), str(agent), proxy).returncode == 0
+    r = sh('cb_agent_env_problems "$1" "$2"', str(agent), str(ops))
+    assert r.returncode != 0 and "HTTPS_PROXY" in r.stdout
+
+
+def test_l8_the_live_script_restores_and_checks_only_what_existed():
+    text = (REPO / "tools" / "install" / "host_live.sh").read_text(encoding="utf-8")
+    assert "HAD_BED_ETC" in text and re.search(r'if \[ "\$HAD_BED_ETC" = 1 \]', text)
+
+
+def test_l9_the_ops_port_is_privileged_and_only_the_ops_unit_may_bind_it():
+    assert OPS_PORT < 1024
+    assert parse_unit(unit_text(UNITS["ops"]))["Service"]["AmbientCapabilities"] == ["CAP_NET_BIND_SERVICE"]
+    for role in ("agent", "egress", "dash"):
+        assert "AmbientCapabilities" not in parse_unit(unit_text(UNITS[role]))["Service"]
+    assert f'DEFAULT_PORTS = {{"ops": {OPS_PORT},' in SERVE.read_text(encoding="utf-8")
+    assert "7000" not in README.read_text(encoding="utf-8") and "7000" not in LIB.read_text(encoding="utf-8")
+
+
+@needs_bash
+def test_l9_known_bad_an_ops_port_above_1023_is_refused(tmp_path):
+    ports = tmp_path / "ports.env"
+    r = sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "7000"})
+    assert r.returncode != 0 and "1024" in r.stderr and not ports.exists()
+    assert sh('cb_write_ports_env "$1"', str(ports), env={"CLOCKBOT_OPS_PORT": "800"}).returncode == 0
+    assert "CLOCKBOT_OPS_PORT=800" in ports.read_text()
+
+
+def test_l10_both_secret_files_are_root_owned_0600():
+    lib = LIB.read_text(encoding="utf-8")
+    assert lib.count('cb_chown "$f" root root') >= 2
+    assert 'cb_chown "$f" "$CB_OPS_USER"' not in lib and 'cb_chown "$f" "$CB_AGENT_USER"' not in lib
+    text = INSTALL.read_text(encoding="utf-8")
+    assert "$ETC/ops.env 600 root root" in text and "$ETC/agent.env 600 root root" in text
+
+
+def test_the_new_units_are_in_the_install_and_uninstall_lists():
+    assert WATCH_SERVICE in LIB.read_text(encoding="utf-8") and WATCH_TIMER in LIB.read_text(encoding="utf-8")
+    assert "firewall-watch.sh" in INSTALL.read_text(encoding="utf-8")
