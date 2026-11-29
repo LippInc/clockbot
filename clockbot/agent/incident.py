@@ -614,10 +614,9 @@ class Manager:
         """The rules table decides, a fix runs, decide again (RULES mode; also LIVE's fallback when the
         model is unavailable, from wherever LIVE got to)."""
         while True:
-            if fixes:
-                gone = await self._reloaded(inc)
-                if gone is not None:
-                    return gone
+            gone = await self._reloaded(inc)  # before every decide, the first fix included (a reload while collecting)
+            if gone is not None:
+                return gone
             inc.step = "decide"
             seen = len(inc.alerts)
             d = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys, acted=bool(fixes))
@@ -825,6 +824,10 @@ class Manager:
                         raise
                     prop, unanswered = run.held, f"the model did not answer it ({exc})"  # the fix goes on as it was
                 if table is None:
+                    if not fixes:  # before the first fix too (a reload while collecting or while the model thought)
+                        gone = await self._reloaded(inc)
+                        if gone is not None:
+                            return gone
                     inc.step = "rules table"
                     table = await rules.decide(self.ops, inc.alerts, inc.view, inc.resolved, inc.done_keys,
                                                acted=bool(fixes))
