@@ -53,6 +53,7 @@ from ..alerts.replay import ReplayGuard
 from ..alerts.views import agent_view
 from ..profile import Profile, ProfileError, Reason, load as load_profile
 from ..readings import ReadingsSource, mounts
+from ..readings.runtime import SourceBusy, run_sync
 from ..runbooks import load_runbooks
 from ..watch import freehours
 from ..watch.watcher import JobLedger, Watcher
@@ -317,7 +318,7 @@ def _service_drivers(profile: Profile, drivers: dict) -> dict:
     return {sid: drivers[svc.platform.kind] for sid, svc in profile.services.items() if svc.platform.kind in drivers}
 
 
-FOLDER_CHECK_S = 10.0    # a reload's check of the new file's disks and folders (container install)
+FOLDER_CHECK_S = 2.0     # a reload's check of the new file's disks and folders (container install); as the compress check
 SWEEP_S = 15.0           # how often the file's alert book is swept for alerts nobody repeated (rules on or off)
 FREE_HOURS_EVERY_S = 600.0  # the free-hours guard reads the plan facts at start and every 10 minutes (map 4.6)
 FACTS_TIMEOUT_S = 5.0
@@ -1143,17 +1144,24 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 return JSONResponse({"reason": "busy"}, 409)
             try:
                 profile = _load_file(cur["path"])
-                registry = reg.build(profile, driver_table, reader, clock, log, runner=actions)
                 # The container install: the same folder check as the start, so a disk line added later never reads
-                # the container's own disk (on a thread under a deadline: a dead mount hangs a stat)
+                # the container's own disk. Before `reg.build`, whose side effects (driver binds, the reader's own
+                # readings) must not happen for a file that is then refused. On the readings pool under a deadline,
+                # single-flight: a dead mount hangs a stat, and the loop's default executor (host names for the health
+                # probes) is never parked on.
                 view = mounts.active()
                 if view is not None:
                     try:
-                        bad = await asyncio.wait_for(asyncio.to_thread(folders.reasons, profile, view), FOLDER_CHECK_S)
+                        bad = await run_sync(("disk", "reload-folders"), folders.reasons, profile, view,
+                                             timeout_s=FOLDER_CHECK_S)
+                    except SourceBusy:
+                        bad = [Reason("", None, "the last check of the folders is still running (a mount that does not "
+                                                "answer); try again when it has")]
                     except (asyncio.TimeoutError, TimeoutError):
                         bad = [Reason("", None, f"the folders of the new file did not answer in {FOLDER_CHECK_S:g} s")]
                     if bad:
                         raise ProfileError(bad)
+                registry = reg.build(profile, driver_table, reader, clock, log, runner=actions)
             except ProfileError as exc:
                 rows = [{"path": r.path, "line": r.line, "message": r.message} for r in exc.reasons]
                 log.append("config_reload_refused", reasons=rows, name=cur["path"].name)

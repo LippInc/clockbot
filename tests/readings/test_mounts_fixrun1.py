@@ -5,6 +5,7 @@ import posixpath
 
 import pytest
 
+from clockbot.readings import mounts
 from clockbot.readings.mounts import ContainerView, parse_mountinfo
 from tests.readings.test_mounts import SAMPLE, view  # noqa: F401  (the fixture)
 
@@ -52,3 +53,28 @@ def test_a_missing_folder_in_a_good_mount_says_it_does_not_exist_not_permissions
     gone = v.verdict("/srv/app/uploads/gone", writable=True)
     assert not gone.ok and gone.code == "missing" and "does not exist" in gone.why and "permission" not in gone.why
     assert v.verdict("/srv/app/uploads", writable=True).ok
+
+
+def test_a_folder_the_user_cannot_traverse_is_not_told_it_is_missing(monkeypatch):
+    """N3: `os.path.exists` says False on a permission error; an existing folder under a parent the ops API user cannot
+    enter must reach the access test and be refused as unreadable, not as missing."""
+    import os
+
+    def stat(path, *a, **k):
+        raise PermissionError(13, "Permission denied")
+    monkeypatch.setattr(os, "stat", stat)
+    v = ContainerView(parse_mountinfo(SAMPLE), own=("/data",), realpath=posixpath.normpath,
+                      access=lambda p, w: False, exists=mounts._exists)
+    got = v.verdict("/srv/app/uploads/sub")
+    assert not got.ok and got.code == "not_readable" and "does not exist" not in got.why
+
+
+@pytest.mark.parametrize("err,expect", [(FileNotFoundError, False), (NotADirectoryError, False),
+                                        (PermissionError, True)])
+def test_exists_counts_only_a_missing_path_as_missing(monkeypatch, err, expect):
+    import os
+
+    def stat(path, *a, **k):
+        raise err(2, "x")
+    monkeypatch.setattr(os, "stat", stat)
+    assert mounts._exists("/anything") is expect

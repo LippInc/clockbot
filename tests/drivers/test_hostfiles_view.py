@@ -60,3 +60,23 @@ def test_without_a_view_the_host_install_is_unchanged(tmp_path):
     (tmp_path / "app.log.1").write_text("old", encoding="utf-8")
     assert mounts.active() is None
     assert len(hostfiles.compress_steps(str(tmp_path))) == 1
+
+
+def test_a_real_view_over_a_real_fd_judges_the_folder_it_opened(tmp_path):
+    """The real `ContainerView` (not a stub) over a synthetic mount table whose writable mount is the folder: the fd's
+    own path is judged. A declared path swapped to a folder the overlay root serves is refused."""
+    good, other = tmp_path / "good", tmp_path / "other"
+    good.mkdir()
+    other.mkdir()
+    real = os.path.realpath(good)
+    table = mounts.parse_mountinfo("1 0 0:1 / / rw - overlay overlay rw\n"
+                                   f"2 1 8:1 /g {real} rw,relatime - ext4 /dev/sda1 rw\n")
+    mounts.activate(mounts.ContainerView(table, own=("/data",)))
+    (good / "app.log.1").write_text("old", encoding="utf-8")
+    (other / "app.log.1").write_text("not yours", encoding="utf-8")
+    assert [s.name for s in hostfiles.compress_steps(str(good))] == ["compress:app.log.1"]
+    link = tmp_path / "declared"
+    link.symlink_to(other)
+    with pytest.raises(DriverRefused) as e:
+        hostfiles.compress_steps(str(link))
+    assert "not a folder mounted" in str(e.value)

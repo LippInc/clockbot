@@ -90,6 +90,18 @@ def _can(path: str, writable: bool) -> bool:
     return os.access(path, flags)
 
 
+def _exists(path: str) -> bool:
+    """False only when the path is truly missing. `os.path.exists` also says False on a permission error, which would
+    report a folder the ops API user cannot enter as "does not exist"; here that reaches the access test instead."""
+    try:
+        os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    return True
+
+
 def _own_writable(path: str) -> bool:
     return _can(path, True)
 
@@ -110,7 +122,7 @@ class ContainerView:
         self.realpath = realpath or _resolve
         self.access = access or _can
         # a caller that fakes `access` fakes the file system too: its paths are not on this machine
-        self.exists = exists or (os.path.exists if access is None else (lambda _p: True))
+        self.exists = exists or (_exists if access is None else (lambda _p: True))
 
     def _owners(self, m: Mount) -> bool:
         mp = m.mountpoint
