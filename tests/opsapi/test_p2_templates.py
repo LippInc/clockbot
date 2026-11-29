@@ -591,7 +591,7 @@ def z11_rig(make, tmp_path):
     for d in (a, b):
         d.mkdir()
         (d / "app.log").write_text("live", encoding="utf-8")
-    (a / "app.log.1").write_text("old", encoding="utf-8")   # web has a rotated file, worker has none
+    (a / "app.log.1").write_text("old " * 16, encoding="utf-8")   # web has a rotated file, worker has none
     actions = (f'  trim: {{verb: compress_logs, targets: [web, worker], folder: {{web: "{a.as_posix()}", worker: "{b.as_posix()}"}}, '
                'ratio: 0.85, mode: auto}\n')
     rig = make(profile(actions))

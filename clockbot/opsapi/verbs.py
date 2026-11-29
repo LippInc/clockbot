@@ -657,7 +657,7 @@ async def compress_logs(env: Env, entry, params: dict, key: str | None = None) -
     present there, counted by the one product helper (`clockbot.drivers.hostfiles.rotated_files`; TRUSTED: the ops
     API's own listing)."""
     from ..drivers.base import DriverError
-    from ..drivers.hostfiles import rotated_files
+    from ..drivers.hostfiles import all_tiny_reason, rotated_files
     svc = entry.service_of(params)
     a = entry.action
     folder = a.folder_for(svc)
@@ -690,9 +690,10 @@ async def compress_logs(env: Env, entry, params: dict, key: str | None = None) -
     except DriverError as exc:
         rot = RCheck("rotated_files_present", NOT_CHECKED, f"not checked: {exc}", None, 1, "host")
     else:
+        none_why = None if files else await asyncio.to_thread(all_tiny_reason, folder, svc)
         rot = RCheck("rotated_files_present", MET if files else NOT_MET,
                      f"{len(files)} rotated file(s) to compress in {svc}'s folder" if files
-                     else f"no rotated file to compress in {svc}'s folder", len(files), 1, "host")
+                     else none_why or f"no rotated file to compress in {svc}'s folder", len(files), 1, "host")
     spec = action_spec(entry, params)
     sp = {**params, "_action": spec, "folder": folder}
     if key is not None:

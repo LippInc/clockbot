@@ -264,3 +264,55 @@ class JobRunner:
             out["result"] = state["status"]
             out["note"] = KILL_TOO_LATE_NOTE
         return out
+
+
+ROTATED_TOO_FAST_REFUSALS = 3     # refused files (the app moved or deleted them while they were compressed): the least that stops a job
+
+
+def rotated_too_fast_text(refused: int, tried: int) -> str:
+    """Why a compress job stopped, in plain words and short enough (under 300 characters, a page line's cap) to reach the owner
+    whole: the agent hands over with "<what it did> did not complete (<this>)" and that line is cut at 300. The one reason: the
+    app moved or deleted `refused` of the `tried` files while they were being compressed. It says no more than that: files
+    compressed before the stop did free space, so "frees no space" would be false."""
+    return (f"the app moved or deleted {refused} of the {tried} files tried while Clockbot was compressing them, so the job "
+            f"stopped; a person should look at how the app rotates its logs")
+
+
+def compress_acted(res: dict) -> bool:
+    """A compress result that changed something: a file was compressed and its original deleted, or an earlier compress was finished."""
+    return "bytes_before" in res or "finished" in res
+
+
+class CompressTally:
+    """The one count of how a compress job's files ended (a setup file's one-step-per-file job, `hostfiles.compress_steps`,
+    counts every step into one of these, so the stop rule is written once). `add` takes each file's result; `stop` is the
+    failed job that rule asks for, or None. A refused file costs nothing (our copy is removed), so refusals alone free nothing:
+    the job gives up only when they are at least `ROTATED_TOO_FAST_REFUSALS` AND at least as many as the files that did compress.
+    Only a refusal marked `"moved": True` counts (the app changed the file while we worked on it); a file refused for what it is
+    (a symlink, a second hard link) stays in the record and is not counted at all. Nor is any file the driver marked
+    `"kind": "what"` (refused or skipped for what the file is: a symlink, not a regular file, other names, under the size floor,
+    a temporary in the way, no free name): the stop text's "of the N files tried" counts the files Clockbot really tried."""
+
+    def __init__(self) -> None:
+        self.done: list[dict] = []
+
+    def add(self, res: dict) -> None:
+        self.done.append(res)
+
+    def total(self) -> dict:
+        freed = sum(d["bytes_freed"] if "bytes_freed" in d else d.get("bytes_before", 0) - d.get("bytes_after", 0)
+                    for d in self.done)
+        return {"files": self.done, "bytes_freed": freed}
+
+    def acted(self) -> bool:
+        return any(compress_acted(d) for d in self.done)
+
+    def stop(self) -> StepFailed | None:
+        refused = sum(1 for d in self.done if d.get("moved"))      # only the refusals that mean the app changed the file; a symlink or hard link is recorded, never counted
+        tried = sum(1 for d in self.done if d.get("kind") != "what")     # only the files Clockbot really tried: not the ones the driver refused or skipped for what they are
+        worked = sum(1 for d in self.done if compress_acted(d))
+        if refused >= ROTATED_TOO_FAST_REFUSALS and refused >= worked:
+            err = StepFailed(rotated_too_fast_text(refused, tried))
+            err.result = self.total()         # the record keeps every file tried and which of them compressed (like a kill after some were done)
+            return err
+        return None
