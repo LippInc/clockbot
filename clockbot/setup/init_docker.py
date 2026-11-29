@@ -138,6 +138,23 @@ def location_of(answer) -> Optional[str]:
     return loc if isinstance(loc, str) else None
 
 
+def answer_from(buf: bytes, t0: float) -> Optional[Answer]:
+    """The status line and the `Location` header of the bytes a fetch read (the first line, then the header block), as
+    an `Answer`; None when the first line is not an HTTP/1.x status. Every real fetch uses it (IPv4 here, IPv6 in
+    init_host), so both read a redirect the same way."""
+    head = buf.split(b"\r\n", 1)
+    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", head[0])
+    if not sm:
+        return None
+    location = None
+    for line in (head[1].split(b"\r\n") if len(head) == 2 else []):
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"location":
+            location = value.strip()[:1024].decode("latin-1")
+            break
+    return Answer((int(sm.group(1)), time.monotonic() - t0), location)
+
+
 def default_fetch(url: str, timeout_s: float):
     """One GET with ONE deadline for the whole exchange (connect, send, the status line and the header block). No
     redirect is followed and no body is read: it takes the status code from the first line and, when the header block
@@ -168,17 +185,7 @@ def default_fetch(url: str, timeout_s: float):
                 buf += chunk
     except OSError:
         return None
-    head = buf.split(b"\r\n", 1)
-    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", head[0])
-    if not sm:
-        return None
-    location = None
-    for line in (head[1].split(b"\r\n") if len(head) == 2 else []):
-        name, _, value = line.partition(b":")
-        if name.strip().lower() == b"location":
-            location = value.strip()[:1024].decode("latin-1")
-            break
-    return Answer((int(sm.group(1)), time.monotonic() - t0), location)
+    return answer_from(buf, t0)
 
 
 def default_read_file(path: str) -> Optional[str]:
@@ -617,8 +624,8 @@ def same_host_path(location: str, svc: Svc, ip: str, hp: int, cp: int) -> Option
         if u.scheme.lower() != "http" or not u.hostname or "@" in u.netloc:
             return None
         eff = 80 if port is None else port              # an http URL with no port means port 80
-        host = u.hostname.lower()
-        if not ((host == ip and eff == hp) or (host == svc.name.lower() and eff in (cp, hp))):
+        host = u.hostname.lower()                       # urlsplit gives an IPv6 host without its brackets; so must `ip`
+        if not ((host == ip.strip("[]").lower() and eff == hp) or (host == svc.name.lower() and eff in (cp, hp))):
             return None
         raw = u.path or "/"
     path = urlsplit(raw).path
@@ -913,13 +920,17 @@ def front_probe_line(url: str) -> str:
             f"label: {q(FRONT_LABEL)}}}")
 
 
-def front_block(for_s: Optional[int], impact_listed: bool) -> list:
-    """The lines of the commented front-door block, each one `off(...)`: what the note counts and the summary names."""
-    return [off(x) for x in ([] if impact_listed else ["impact:"]) + ["  - " + front_impact(for_s), "readings:",
+def front_block(for_s: Optional[int], impact_listed: bool, extra_impact: tuple = ()) -> list:
+    """The lines of the commented front-door block, each one `off(...)`: what the note counts and the summary names.
+    `extra_impact`: more impact lines (each `  - {...}`, as the file needs it) that belong under the same `impact:` header
+    when the block starts it. The host draft puts its log-folder disk lines there, so a file never has two `#impact:`."""
+    return [off(x) for x in ([] if impact_listed else ["impact:"]) + ["  - " + front_impact(for_s), *extra_impact,
+                                                                      "readings:",
                                                                       "  " + front_probe_line("https://<your site>/")]]
 
 
-def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_listed: bool = True) -> list:
+def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_listed: bool = True,
+                   extra_impact: tuple = ()) -> list:
     """The `readings:` block of the front door: written when the owner gave a URL, else the same block commented out
     with the note that only the services' own health URLs are watched.
 
@@ -931,7 +942,7 @@ def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_l
         return ["readings:",
                 f"  # the front door, from --front-door. init asked it once from this machine: {front.result}",
                 "  " + front_probe_line(front.url)]
-    block = front_block(for_s, impact_listed)
+    block = front_block(for_s, impact_listed, extra_impact)
     return ["# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
             "# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.",
             "# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it",
@@ -1536,9 +1547,9 @@ def front_summary(front: Optional[Front]) -> list:
             "with an impact line."]
 
 
-def front_decision(front: Optional[Front], impact_listed: bool = True) -> str:
+def front_decision(front: Optional[Front], impact_listed: bool = True, extra_impact: tuple = ()) -> str:
     if front is None:
-        return (f"readings.front_door: a commented block of {len(front_block(None, impact_listed))} lines; write your site's "
+        return (f"readings.front_door: a commented block of {len(front_block(None, impact_listed, extra_impact))} lines; write your site's "
                 "public URL in it and delete the first character (the #) of each of those lines (or run init again with "
                 "--front-door <url>) to watch the address customers use")
     if front.ok:
@@ -1721,7 +1732,8 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
             if args.unit:
                 from clockbot.setup import init_host     # the systemd read (kept out of the Docker path's imports)
                 draft = init_host.discover_host(run, fetch, read_file, args.unit, clock=clock, progress=say)
-                text = init_host.render(draft)
+                front = asked(front_url, ask_front, say)
+                text = init_host.render(draft, front)
             else:
                 found = discover(run, fetch, read_file, args.app, clock=clock, progress=say,
                                  units_hint=args.install == "host")
@@ -1734,7 +1746,8 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
             from clockbot.setup import init_host
             try:                                 # no Compose app: a host install reads the systemd host instead
                 draft = init_host.discover_host(run, fetch, read_file, None, clock=clock, progress=say)
-                text = init_host.render(draft)
+                front = asked(front_url, ask_front, say)
+                text = init_host.render(draft, front)
             except init_host.NoHostApp as n:
                 skeleton_reason = f"{e.short}; {n.short}"      # nothing to read there either: the skeleton, and why
                 front = asked(front_url, ask_front, say)
@@ -1773,7 +1786,7 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
     wrote = f"Wrote {target}" + (" (identical to the draft already there)." if replaced and target != out else
                                  " (replacing the earlier file of that name)." if replaced else ".")
     if draft is not None:
-        lines = init_host.summary(draft, str(target), wrote, note)
+        lines = init_host.summary(draft, str(target), wrote, note, front)
     elif found is None:
         lines = skeleton_summary(skeleton_reason, str(target), wrote, note, front)
     else:

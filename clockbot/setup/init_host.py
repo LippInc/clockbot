@@ -77,7 +77,8 @@ def host_run(argv: list) -> tuple:
 
 def _fetch_v6(url: str, timeout_s: float):
     """`default_fetch` for a bracketed IPv6 literal (`http://[::1]:8001/health`), which it does not read. The same
-    exchange: one GET, one deadline, no redirect, no body, the status code from the first line."""
+    exchange: one GET, one deadline, no redirect, no body, the status code from the first line and the `Location` of
+    the header block (8 KB at most) -> `Answer((status, elapsed_s), location)`, so a redirect is followed as for IPv4."""
     m = re.fullmatch(r"http://\[([0-9A-Fa-f:.]+)\]:([0-9]{1,5})(/[A-Za-z0-9_./-]*)", url)
     if not m:
         return None
@@ -90,19 +91,21 @@ def _fetch_v6(url: str, timeout_s: float):
             sock.settimeout(max(deadline - time.monotonic(), 0.001))
             sock.sendall(f"GET {path} HTTP/1.1\r\nHost: [{host}]:{port}\r\nUser-Agent: clockbot-init\r\n"
                          "Connection: close\r\n\r\n".encode("ascii"))
-            while b"\r\n" not in buf and len(buf) < 1024:
+            while b"\r\n\r\n" not in buf and len(buf) < D.HEADER_MAX_BYTES:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return None
+                    break
                 sock.settimeout(remaining)
-                chunk = sock.recv(1024 - len(buf))
+                try:
+                    chunk = sock.recv(D.HEADER_MAX_BYTES - len(buf))
+                except socket.timeout:
+                    break
                 if not chunk:
                     break
                 buf += chunk
     except OSError:
         return None
-    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", buf.split(b"\r\n", 1)[0])
-    return None if not sm else (int(sm.group(1)), time.monotonic() - t0)
+    return D.answer_from(buf, t0)
 
 
 def host_fetch(url: str, timeout_s: float):
@@ -764,6 +767,7 @@ def _ask_health(s: D.Svc, info: HostInfo, d: Draft, fetch, clock, deadline, prog
     ok = D.probe_health(probe, fetch, clock, deadline, lambda m: progress(m.replace(PROBE_NAME, shown, 1)))
     s.health_note = probe.health_note
     s.health_elapsed_s = probe.health_elapsed_s
+    s.path_notes = probe.path_notes                  # what the usual paths answered that is not 2xx (the summary keeps them)
     if probe.health_url:
         s.health_url = rewrite_health_url(probe.health_url, askable)
     return ok
@@ -834,6 +838,9 @@ def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Op
     if not_asked:
         found.notes.append(f"health probing stopped at the {D.PROBE_BUDGET_S} s limit; not asked (or not finished): "
                            + ", ".join(not_asked))
+    for s in found.services.values():
+        for line in s.path_notes:
+            found.notes.append(f"unit {s.name}: {line}")
     fid_of = {n: s.fid for n, s in found.services.items()}
     for s in found.services.values():
         s.dropped_deps = [fid_of[x] for x in s.depends_on if not found.services[x].health_url]
@@ -892,7 +899,23 @@ def _found_line(s: D.Svc, i: HostInfo) -> str:
     return "    # found: " + "; ".join(facts) if facts else ""
 
 
-def render(d: Draft) -> str:
+def disk_impact_lines(logs: list) -> list:
+    """The impact line of each log folder, as the file needs it (`  - {...}` with its note), to be written commented."""
+    out = []
+    for path, fids, _aid in logs:
+        where = (f"log folder {path} (LogsDirectory= of {', '.join(fids)}); the ops API on the host reads the folder "
+                 "directly, no mount is needed")
+        out.append(f"  - {{reading: {D.q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}   # <- {where}")
+    return out
+
+
+def disk_extra(withhealth: list, front, logs: list) -> list:
+    """The disk lines that go inside the commented front-door block: only when the file has no `impact:` list at all
+    (no health URL, no --front-door), so there is one `#impact:` header and not one per writer."""
+    return disk_impact_lines(logs) if not withhealth and front is None else []
+
+
+def render(d: Draft, front: Optional[D.Front] = None) -> str:
     found = d.found
     L: list = []
     add = L.append
@@ -956,22 +979,22 @@ def render(d: Draft) -> str:
         add('    logs: "systemd"')
     withhealth = [s for s in found.services.values() if s.health_url]
     logs = D.log_folders(found)
-    if withhealth:
+    services = list(found.services.values())
+    for_s = D.front_for_s(services)
+    if withhealth or front is not None:                    # a real `impact:` list: the disk lines are commented inside it
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
+        if front is not None:
+            add("  - " + D.front_impact(for_s))
+        for line in disk_impact_lines(logs):
+            add(D.off(line + "; to watch its disk use, delete the first character of this line (the #)"))
     else:
         add("# impact: no service has a health URL yet, so there is no \"customers are fine\" check. Once one has, add "
             "an  impact:  block with a line  - {reading: \"<service>.up\", op: \"==\", value: 1}  (the service's id in "
             "place of <service>).")
-        if logs:
-            add(D.off("impact:   # <- to watch the disk use of a log folder (this block then holds only that), delete the "
-                      f"first character (the #, nothing else) of this line and of the next {len(logs)} line(s)"))
-    for path, fids, _aid in logs:
-        where = (f"log folder {path} (LogsDirectory= of {', '.join(fids)}); the ops API on the host reads the folder "
-                 "directly, no mount is needed")
-        add(D.off(f"  - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}   # <- {where}"
-                  + ("" if not withhealth else "; to watch its disk use, delete the first character of this line (the #)")))
+    for ln in D.front_readings(front, for_s, bool(withhealth), tuple(disk_extra(withhealth, front, logs))):
+        add(ln)
     if d.prom is not None:
         unit, addr, port = d.prom
         if port is not None and addr:
@@ -1045,7 +1068,7 @@ def skipped_lines(d: Draft) -> list:
     return out
 
 
-def summary(d: Draft, out_path: str, wrote: str, note: str = "") -> list:
+def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional[D.Front] = None) -> list:
     found = d.found
     kind = "the units you named" if d.named else "the running systemd units"
     L: list = [f"Read {kind}: {d.n_running} running, {len(found.services)} written to the draft."]
@@ -1079,6 +1102,7 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "") -> list:
         unit, addr, port = d.prom
         L.append(f"Prometheus: unit {unit}" + (f" at http://{addr}:{port}, written as the prometheus: block."
                                                 if port and addr else ", no address known, so no prometheus: block."))
+    L += D.front_summary(front)
     L.append("")
     L.append("You decide these (each is a commented line, or an empty value, in the file):")
     n = 1
@@ -1117,6 +1141,9 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "") -> list:
         L.append(f"  {n}. log folder {path} (unit {', '.join(fids)}): the ops API on the host reads it directly, no mount "
                  "is needed; to read its disk use or trim its rotated logs, delete the first character (the #) of "
                  "its commented lines in the file (the ones under impact: and under actions:)")
+    withhealth = [s for s in found.services.values() if s.health_url]
+    n += 1
+    L.append(f"  {n}. " + D.front_decision(front, bool(withhealth), tuple(disk_extra(withhealth, front, D.log_folders(found)))))
     n += 1
     L.append(f"  {n}. page: a file page is written ({HOST_PAGE_FILE}); to be paged on your phone or in Slack, replace "
              "the value after `page:` (the comment above it shows the two options)")

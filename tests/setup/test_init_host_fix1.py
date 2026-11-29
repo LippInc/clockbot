@@ -94,7 +94,7 @@ def turn_on(text, lines_idx):
     for i in lines_idx:
         assert MARK.match(lines[i]), lines[i]
         lines[i] = lines[i][1:]                                   # delete the first character, the `#`, nothing else
-    return "\n".join(lines)
+    return "\n".join(lines).replace("https://<your site>/", "https://www.example.com/")    # the one place the owner writes
 
 
 def test_a_log_folder_goes_under_a_commented_header_when_the_draft_has_no_impact_or_actions_key(tmp_path):

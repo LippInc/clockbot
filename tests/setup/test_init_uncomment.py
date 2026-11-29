@@ -17,6 +17,7 @@ from clockbot.profile import load
 from tests.setup import test_init_docker as D
 from tests.setup import test_init_front_door as F
 from tests.setup import test_init_host_fix1 as HF
+from tests.setup import test_init_host_front as HFR
 
 SITE = "https://www.example.com/"
 
@@ -70,6 +71,9 @@ def shapes(tmp_path) -> dict:
     out["host skeleton"] = F.run(tmp_path, [], None, (), F.AskFront(), "host", name="skel.yaml")[1]
     for name in sorted(HF.SCENARIOS):          # the host writer: the fixture host, the live-shaped one, a unit with LogsDirectory,
         out["host draft: " + name] = HF.build(name)    # a packaged datastore (db-only), the not-root and no-health shapes
+    out["host draft: --front-door given"] = HFR.run_host(tmp_path, ["--unit", "notes-web.service", "--front-door", SITE],
+                                                         name="host_front.yaml")[1]
+    out["host draft: no flag, whole host"] = HFR.run_host(tmp_path, [], name="host_whole.yaml")[1]
     for name, text in out.items():
         assert text, name
     return out
@@ -173,6 +177,17 @@ def test_the_host_page_hint_says_to_replace_the_value_after_page_and_both_option
         path = tmp_path / f"page{k}.yaml"
         path.write_text("\n".join(edited), encoding="utf-8", newline="\n")
         assert load(path).page.kind in ("ntfy", "slack")
+
+
+@pytest.mark.parametrize("name", sorted(HF.SCENARIOS))
+def test_every_switch_on_line_of_a_host_draft_on_at_once_loads(tmp_path, name):
+    """The owner may do all of it: a header written once, so no key is there twice."""
+    lines = HF.build(name).split("\n")
+    at = [i for i, ln in enumerate(lines) if MARK.match(ln) and not ln[1:].strip().startswith(EXAMPLES)]
+    assert at
+    path = tmp_path / "all_on.yaml"
+    path.write_text(switch_on(lines, at), encoding="utf-8", newline="\n")
+    load(path)
 
 
 def test_the_finder_flags_the_old_style_and_the_loader_refuses_it(tmp_path):
