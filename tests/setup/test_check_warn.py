@@ -135,3 +135,12 @@ def test_render_robots_txt_health_url_warns_naming_the_service(tmp_path):
     warn_lines = [ln for ln in out.splitlines() if ln.startswith("warning:")]
     assert len(warn_lines) == 1, out
     assert "api" in warn_lines[0] and "/robots.txt" in warn_lines[0] and "Render" in warn_lines[0]
+
+
+def test_render_robots_txt_notes_wrapped_and_qualified():
+    readme = Path(__file__).resolve().parents[2] / "deploy" / "docker" / "README.md"
+    robots_lines = [ln for ln in readme.read_text(encoding="utf-8").splitlines() if "/robots.txt" in ln]
+    assert len(robots_lines) == 1
+    assert len(robots_lines[0]) <= 120 and "(step 2)" not in robots_lines[0] and "k8s" not in robots_lines[0]
+    doc = C.render_robots_warnings.__doc__ or ""
+    assert "spun down" in doc and "broken" in doc

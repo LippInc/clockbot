@@ -67,7 +67,7 @@ def render_robots_warnings(p) -> list:
     """Warnings (never refusals) when a Render service's `health:` path is `/robots.txt`.
 
     Render answers `GET /robots.txt` itself while a free service sleeps without reaching or waking
-    the service, so a sleeping or broken app reads `up` there."""
+    the service, so while the app is spun down a sleeping or broken app reads `up` there."""
     from urllib.parse import urlsplit
     out = []
     for sid, s in p.services.items():
