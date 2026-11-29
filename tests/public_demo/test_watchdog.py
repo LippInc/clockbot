@@ -134,3 +134,18 @@ async def test_watchdog_daily_0400_utc_reset_when_idle():
     clk.advance(23 * 3600 + 40 * 60)
     assert await wd.step() == "daily_reset"
     assert stack.resets == 2
+
+
+async def test_m1_fresh_break_after_20m_idle_is_not_reset():
+    # 03:40 UTC -> +20 min hits 04:00 UTC too, exercising both reset rules while active_run is set.
+    start = datetime(2026, 12, 1, 3, 40, tzinfo=timezone.utc).timestamp()
+    stack, clk = FakeStack(), FakeClock(start)
+    wd = _make_wd(stack, clk)
+
+    # 20 minutes idle, then a fresh break 20 s ago (unhealthy, no incident opened yet).
+    clk.advance(1180)
+    stack.active_run = "r-fresh"
+    stack.quiet = False
+    clk.advance(20)
+    assert await wd.step() == "busy"
+    assert stack.resets == 0

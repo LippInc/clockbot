@@ -90,6 +90,9 @@ class Watchdog:
             self.last_open_at = now
             return "open"
 
+        if active_run is not None:
+            return "busy"
+
         utc_now = datetime.fromtimestamp(now, tz=timezone.utc)
         today = utc_now.strftime("%Y-%m-%d")
         if (
