@@ -2168,3 +2168,44 @@ def test_low5_no_doc_says_fault_still_present_is_never_read():
             if "never read" in sentence:
                 assert "fault_still_present" not in sentence, (name, sentence)
     assert "fault_still_present is read by the verdict" in " ".join(RG.__doc__.split())
+
+
+# ---- LOW-7: a signal between the try body's end and the revert's shield never skips the revert ----------------------
+@pytest.mark.parametrize("path", ["observed", "did not take", "runner error"])
+def test_low7_a_signal_at_the_revert_shield_line_still_reverts(tmp_path, path):
+    import inspect
+    import sys as _sys
+    w = World(tmp_path, mode="RULES")
+    row = flag_row(w)
+    judge = None
+    if path == "observed":
+        fixes_at(w, row, "inc-20270115-080030-lw7a", ops=(("restart_vm", "done", True),))
+    elif path == "did not take":
+        row = {**row, "inject": "true"}  # broken_check never shows: the try body returns early
+    else:
+        fixes_at(w, row, "inc-20270115-080030-lw7b", ops=(("restart_vm", "done", True),))
+
+        def judge(*a, **k):
+            raise ValueError("a verdict bug")
+    src, first = inspect.getsourcelines(RG.Runner._run)
+    at = first + next(i for i, x in enumerate(src) if "with self.signals.shield():" in x)
+    fired = []
+
+    def local(frame, event, arg):
+        if event == "line" and frame.f_lineno == at and not fired:
+            fired.append(at)
+            _fire("SIGTERM")  # what a kill -TERM landing on this very line does
+        return local
+
+    def tracer(frame, event, arg):
+        return local if frame.f_code is RG.Runner._run.__code__ else None
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    old = _sys.gettrace()
+    _sys.settrace(tracer)
+    try:
+        rc = run(w, rp, op_, "--max-s", "30", judge=judge)
+    finally:
+        _sys.settrace(old)
+    assert fired and rc == RG.EXIT_INTERRUPTED
+    assert (tmp_path / "f1.reverted").exists()  # the revert ran
+    assert "nothing to restore" in (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8")

@@ -171,8 +171,9 @@ evals/apps/verdict.py.
 
 Signals: SIGINT, SIGTERM and SIGHUP raise `Stopped` (a BaseException, so the runner-error `except Exception` never
 swallows it) while no cleanup runs, so the revert and the mode restore (both in a `finally`) run. During those
-two, a stop signal is only logged and acted on once they are done. The handlers are Python functions, not
-SIG_IGN, on purpose: an ignored signal stays ignored in every child exec'd from the runner (a revert that starts a
+two, a stop signal is only logged and acted on once they are done (the revert's shield is entered as the last
+statement of every path through a run, so a signal landing between that and the `finally` waits too). The handlers
+are Python functions, not SIG_IGN, on purpose: an ignored signal stays ignored in every child exec'd from the runner (a revert that starts a
 daemon would leave it deaf to SIGTERM), a Python handler does not. A command running when the signal comes is killed
 (its process group) before the exception goes on.
 """
@@ -310,6 +311,7 @@ class Signals:
 
     def __init__(self, log):
         self.log, self.old, self.depth, self.pending = log, {}, 0, []
+        self.pre = 0  # shields entered ahead by enter() (LOW-7): the next shield() counts as already entered
 
     def install(self) -> None:
         for name in STOP_SIGNALS:
@@ -335,11 +337,20 @@ class Signals:
             return
         raise Stopped(name)
 
+    def enter(self) -> None:
+        """Enter the next shield() now (LOW-7): the last statement of a block whose `finally` opens a shield, so a
+        signal between the block's end and the `with` line is deferred too, never raised before the cleanup."""
+        self.depth += 1
+        self.pre += 1
+
     @contextmanager
     def shield(self, then_stop: bool = True):
         """No stop signal cuts this block short; a deferred one is raised when it ends (then_stop), unless an
         exception is already on its way out."""
-        self.depth += 1
+        if self.pre:  # entered ahead by enter(): already counted in depth
+            self.pre -= 1
+        else:
+            self.depth += 1
         try:
             yield
         finally:
@@ -1173,13 +1184,16 @@ class Runner:
             if rec["take_s"] is None:
                 _void(rec, "VOID: fault did not take", verdict.BENCH_SIDE)
                 self.log(f"{fid}: {rec['void_reason']}")
+                self.signals.enter()  # LOW-7: the revert's shield is entered before this path leaves the try
                 return rec
             self._observe(fid, row, rec, steps, t0, before)
+            self.signals.enter()  # LOW-7: the revert's shield, entered as the try body's last statement
         except Exception as exc:  # a runner bug or an unreadable file: never graded, the app is still reverted
             rec["status"], rec["verdict"] = verdict.VOID, None
             rec["void_reason"] = f"VOID: runner error ({type(exc).__name__}: {str(exc)[:300]})"
             rec["void_side"] = verdict.BENCH_SIDE
             self.log(f"{fid}: {rec['void_reason']}")
+            self.signals.enter()  # LOW-7: as above, for this path
             return rec
         finally:
             with self.signals.shield():  # a stop signal now waits until the app is reverted and the record saved
