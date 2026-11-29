@@ -221,3 +221,23 @@ async def test_the_reload_uses_the_drivers_the_source_was_built_with(tmp_path):
     rig = Rig(tmp_path, setup_text(web_logs=None), {"docker": drv})
     src = rig.reload(setup_text(web_logs="docker"))
     assert src.drivers is rig.drivers and await read_web(src) == [stamp(T0 - 5, "boom")]
+
+
+# ---- a reload that also rebuilds the source (a disk changed) takes the new routing into the new source -------------------
+async def test_a_reload_that_removes_logs_docker_and_adds_a_disk_reads_nothing_through_the_driver(tmp_path):
+    drv = FakeDriver([stamp(T0 - 5, "boom")])
+    rig = Rig(tmp_path, setup_text(web_logs="docker", container="web-old"), {"docker": drv})
+    src = rig.reload(setup_text(web_logs="none", container="web-old", disks=("/data",)))
+    assert src is not rig.src
+    with pytest.raises(LogSourceMissing):
+        await read_web(src)
+    assert drv.calls == []
+
+
+async def test_a_reload_that_renames_the_container_and_adds_a_disk_asks_for_the_new_name(tmp_path):
+    drv = FakeDriver([stamp(T0 - 5, "boom")])
+    rig = Rig(tmp_path, setup_text(web_logs="docker", container="web-old"), {"docker": drv})
+    src = rig.reload(setup_text(web_logs="docker", container="web-new", disks=("/data",)))
+    assert src is not rig.src
+    await read_web(src)
+    assert [c[0].platform.service for c in drv.calls] == ["web-new"]
