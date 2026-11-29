@@ -74,6 +74,7 @@ services:
     environment:
       PUBLIC_DEMO: "1"
       CHAOS_PUBLIC_URL: "https://${DEMO_HOST:?set DEMO_HOST}/chaos"
+      CARD_PUBLIC_URL: "https://${DEMO_HOST:?set DEMO_HOST}/card"  # the verdict card, read-only GET routes through Caddy (same origin, CSP connect-src self)
 
   egress:
     restart: unless-stopped

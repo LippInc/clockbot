@@ -26,6 +26,10 @@
 	@chaos {
 		path /chaos/*
 	}
+	@card {
+		method GET HEAD
+		path /card/health /card/card /card/verdict/*
+	}
 
 	route {
 		respond @api_post 403
@@ -45,6 +49,11 @@
 			reverse_proxy gate:8091 {
 				header_up X-Real-IP {remote_host}
 			}
+		}
+
+		handle @card {
+			uri strip_prefix /card
+			reverse_proxy verdict-card:8091
 		}
 
 		respond 404
