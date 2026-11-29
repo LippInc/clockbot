@@ -10,9 +10,11 @@ def test_the_status_paragraph_does_not_say_the_own_app_path_uses_none_of_the_ada
     assert "That path does not use the files below" not in PAGE
 
 
-def test_the_status_paragraph_names_what_the_own_app_path_does_not_use():
-    assert ("That path does not use the shop's own step functions and telemetry queries described below; "
-            "the drivers under `clockbot/drivers/` do that work.") in PAGE
+def test_the_status_sentence_says_what_is_built_and_what_was_tried():
+    flat = " ".join(PAGE.split())
+    assert "built for Docker Compose and systemd services, with one setup file and no code change" in flat
+    assert "tried on one Compose app and one systemd app, each set up by a tester (an AI agent)" in flat
+    assert "Not built" not in PAGE
 
 
 def test_the_drivers_do_import_from_the_adapter_files_so_no_file_is_unused_outright():
