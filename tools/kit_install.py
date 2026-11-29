@@ -33,12 +33,14 @@ import platform
 import re
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import tarfile
+import tempfile
 import urllib.request
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.dont_write_bytecode = True       # run as root from a user's checkout, it must not leave root-owned __pycache__ in it
@@ -65,6 +67,7 @@ except ImportError as _missing:
 MAX_TARBALL_BYTES = 400 * 1024 * 1024
 MAX_BINARY_BYTES = 500 * 1024 * 1024
 MAX_SUMS_BYTES = 1024 * 1024
+COPY_CHUNK = 1024 * 1024      # the binary is copied and hashed in pieces of this size, never held whole in memory
 
 ARCHES = {"x86_64": "amd64", "amd64": "amd64", "aarch64": "arm64", "arm64": "arm64"}
 OBI_MIN_KERNEL = (5, 8)
@@ -106,6 +109,7 @@ class Env:
     cgroup2: bool = True
     is_root: bool = False
     stat: Callable = os.stat
+    port_in_use: Callable[[int], bool] = lambda port: False
 
 
 def _fetch(url: str, max_bytes: int) -> bytes:
@@ -133,6 +137,13 @@ def _read_version(binary: str) -> str | None:
     return found.group(1) if found else (text.splitlines()[0] if text else "")
 
 
+def _port_in_use(port: int) -> bool:
+    """True when something already accepts connections on 127.0.0.1:port (a local connect, nothing leaves the machine)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.5)
+        return probe.connect_ex(("127.0.0.1", port)) == 0
+
+
 def default_env(sys_root: Path = Path("/")) -> Env:
     """The real machine. `sys_root` is where /sys is looked for (a test passes a folder of its own)."""
     return Env(
@@ -140,6 +151,7 @@ def default_env(sys_root: Path = Path("/")) -> Env:
         kernel_release=platform.release(), btf_present=_target(sys_root, BTF_FILE).exists(), read_version=_read_version,
         cgroup2=_target(sys_root, CGROUP2_FILE).exists(),
         is_root=hasattr(os, "geteuid") and os.geteuid() == 0,
+        port_in_use=_port_in_use,
     )
 
 
@@ -180,7 +192,7 @@ class TextFile:
 class Binary:
     pin: units.Pin
     arch: str
-    state: str = "new"   # new | present
+    state: str = "new"   # new | present (its hash matches the pin) | stale (there, but it does not)
 
     @property
     def path(self) -> str:
@@ -195,6 +207,7 @@ class Plan:
     files: list[TextFile]
     binaries: list[Binary]
     versions: list[str]
+    busy_ports: list[tuple[int, str]] = field(default_factory=list)
 
 
 def _target(root: Path, path: str) -> Path:
@@ -266,6 +279,34 @@ def _state_of(root: Path, item: TextFile, force: bool) -> None:
                       "(read it, then add --force to replace it)")
 
 
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while chunk := handle.read(COPY_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _sidecar(path: Path) -> Path:
+    return path.with_name(path.name + ".sha256")
+
+
+def _binary_state(root: Path, binary: Binary, force: bool) -> str:
+    """new: nothing there (or --force); present: the binary's hash is the one recorded beside it when this kit installed
+    it from this pin; stale: a file is there that this kit did not install from this pin (another architecture or
+    version, a hand-copied or changed file)."""
+    where = _target(root, binary.path)
+    if force or not where.exists():
+        return "new"
+    pinned = binary.pin.files[binary.arch][1]
+    try:
+        recorded = _sidecar(where).read_text(encoding="utf-8")
+        current = _file_sha256(where)
+    except OSError:
+        return "stale"
+    return "present" if recorded == f"{current}  {pinned}\n" else "stale"
+
+
 def build_plan(opts: argparse.Namespace, env: Env) -> Plan:
     root = Path(opts.root)
     ports: tuple[int, ...] = ()
@@ -313,9 +354,12 @@ def build_plan(opts: argparse.Namespace, env: Env) -> Plan:
     for item in files:
         _state_of(root, item, opts.force)
     for binary in binaries:
-        if _target(root, binary.path).exists() and not opts.force:
-            binary.state = "present"
-    return Plan(root, opts.apt, opts.ebpf, files, binaries, versions)
+        binary.state = _binary_state(root, binary, opts.force)
+    busy: list[tuple[int, str]] = []
+    if not opts.apt:
+        needed = [(9090, "Prometheus"), (9100, "node_exporter")] + ([(units.OBI_METRICS_PORT, "OBI")] if opts.ebpf else [])
+        busy = [(port, what) for port, what in needed if env.port_in_use(port)]
+    return Plan(root, opts.apt, opts.ebpf, files, binaries, versions, busy)
 
 
 def replaceable_by_others(paths, stat) -> list[Path]:
@@ -386,12 +430,20 @@ def show_plan(plan: Plan, write: bool) -> None:
         for binary in plan.binaries:
             pin = binary.pin
             if binary.state == "present":
-                _say(f"  {pin.name} {pin.version}: already at {binary.path}, kept (add --force to download it again)")
+                _say(f"  {pin.name} {pin.version}: already at {binary.path}, its hash matches the pin, kept "
+                     "(add --force to download it again)")
                 continue
+            if binary.state == "stale":
+                _say(f"  {pin.name} {pin.version}: {binary.path} is there but its hash does not match the pin, "
+                     "so it is downloaded again")
             _say(f"  {pin.name} {pin.version}  {pin.url(binary.arch)}")
             _say(f"    sha256 {pin.files[binary.arch][1]}  ->  {binary.path} (mode 755)")
             if pin.sums_name:
                 _say(f"    also checked against the release's own {pin.sums_name}")
+        for port, what in plan.busy_ports:
+            _say(f"Warning: port {port} is already in use on 127.0.0.1 and the kit's {what} needs it. If it is a {what} you "
+                 "already run, point clockbot.yaml at your own and leave this kit unit out; if it is this kit from an earlier "
+                 "run, ignore this.")
         _say()
         _say("Files:")
     for item in plan.files:
@@ -410,10 +462,22 @@ def show_next_steps(plan: Plan) -> None:
         return
     names = " ".join(item.path.rsplit("/", 1)[1] for item in plan.files if item.path.endswith(".service"))
     _say("Next steps. This tool starts nothing and creates no user; run these as root:")
-    _say(f"  id {units.USER} >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin {units.USER}")
+    paths = " ".join(item.path for item in plan.files if item.path.endswith(".service"))
+    _say(f"  id {units.USER} >/dev/null 2>&1 || useradd --system --user-group --no-create-home "
+         f"--shell /usr/sbin/nologin {units.USER}")
     _say("  systemctl daemon-reload")
     _say(f"  systemctl enable --now {names}")
     _say('Then in clockbot.yaml: prometheus: {url: "http://127.0.0.1:9090"}')
+    _say("To confirm it works:")
+    _say(f"  systemctl status {names}")
+    _say("  curl -s http://127.0.0.1:9090/-/ready")
+    _say("  python tools/setup.py check")
+    _say("To remove it later:")
+    _say(f"  systemctl disable --now {names}")
+    _say(f"  rm {paths}")
+    _say("  systemctl daemon-reload")
+    _say(f"  rm -r {units.INSTALL_DIR} {units.CONFIG_DIR} {units.STATE_DIR}")
+    _say(f"  userdel {units.USER}")
     if plan.ebpf:
         _say()
         _say(f"RED LINE: {generate.EBPF_RED_LINE}")
@@ -449,6 +513,20 @@ def write_atomic(path: Path, data: bytes, mode: int) -> None:
         raise
 
 
+def install_staged(source: Path, path: Path, mode: int) -> None:
+    """Copy a staged file into place through a temporary file next to it, then rename it over `path`."""
+    make_dirs(path.parent)
+    staging = path.with_name(path.name + ".kit-tmp")
+    with source.open("rb") as src, staging.open("wb") as out:
+        shutil.copyfileobj(src, out, COPY_CHUNK)
+    try:
+        os.chmod(staging, mode)
+        os.replace(staging, path)
+    except BaseException:
+        staging.unlink(missing_ok=True)
+        raise
+
+
 def _sums_entry(sums: str, filename: str) -> str | None:
     for line in sums.splitlines():
         found = re.fullmatch(r"([0-9a-fA-F]{64})\s+\*?(\S+)", line.strip())
@@ -457,8 +535,9 @@ def _sums_entry(sums: str, filename: str) -> str | None:
     return None
 
 
-def _download(binary: Binary, env: Env) -> bytes:
-    """The binary's bytes from its pinned tarball, after every check; raises Refused or Failed, writes nothing."""
+def _download(binary: Binary, env: Env, stage: Path) -> tuple[Path, str]:
+    """The binary from its pinned tarball, after every check, as a file in `stage` and its sha256; raises Refused
+    or Failed. Only the staging folder is written; the tarball is held in memory one at a time."""
     pin, arch = binary.pin, binary.arch
     filename, pinned = pin.files[arch]
     url = pin.url(arch)
@@ -483,12 +562,13 @@ def _download(binary: Binary, env: Env) -> bytes:
         if listed != pinned:
             raise Refused(f"{pin.name}: the release's {pin.sums_name} says {listed} for {filename}, but this kit pins "
                           f"{pinned}; the release changed or the pin is stale; nothing was written")
-    return _extract(data, pin.member(arch), pin.name)
+    staged = stage / f"{pin.name}-{arch}.bin"
+    return staged, _extract(data, pin.member(arch), pin.name, staged)
 
 
-def _extract(data: bytes, member: str, label: str) -> bytes:
-    """Only the one binary the pin names, read out of the tarball by that exact name: no other member is
-    extracted and no path from the tarball is used."""
+def _extract(data: bytes, member: str, label: str, dest: Path) -> str:
+    """Only the one binary the pin names, read out of the tarball by that exact name and copied in chunks to `dest`
+    (returns its sha256): no other member is extracted and no path from the tarball is used."""
     try:
         tar = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
     except (tarfile.TarError, OSError, EOFError):
@@ -508,10 +588,18 @@ def _extract(data: bytes, member: str, label: str) -> bytes:
             raise Refused(f"{label}: {member} is {info.size} bytes, over the limit of {MAX_BINARY_BYTES} bytes; "
                           "nothing was written")
         handle = tar.extractfile(info)
-        content = handle.read(MAX_BINARY_BYTES + 1) if handle else b""
-    if not content:
+        digest = hashlib.sha256()
+        size = 0
+        with dest.open("wb") as out:
+            while handle is not None and (chunk := handle.read(COPY_CHUNK)):
+                size += len(chunk)
+                if size > MAX_BINARY_BYTES:
+                    raise Refused(f"{label}: {member} is over the limit of {MAX_BINARY_BYTES} bytes; nothing was written")
+                digest.update(chunk)
+                out.write(chunk)
+    if size == 0:
         raise Refused(f"{label}: {member} in the tarball is empty; nothing was written")
-    return content
+    return digest.hexdigest()
 
 
 # ---- running -------------------------------------------------------------------------------------------------
@@ -528,26 +616,31 @@ def run(opts: argparse.Namespace, env: Env) -> int:
         _say(f"  sudo {command}")
         return 0
     warn_if_tree_is_not_root_only(env)
-    staged: list[tuple[Binary, bytes]] = []
-    for binary in plan.binaries:
-        if binary.state == "present":
-            continue
-        staged.append((binary, _download(binary, env)))     # every download and check before the first write
-    try:
-        for binary, data in staged:
-            write_atomic(_target(plan.root, binary.path), data, 0o755)
-            _say(f"wrote {binary.path}")
-        for item in plan.files:
-            if item.state == "same":
-                _say(f"kept {item.path} (already there, same content)")
+    with tempfile.TemporaryDirectory(prefix="clockbot-kit-") as folder:      # root-only, removed whatever happens
+        stage = Path(folder)
+        staged: list[tuple[Binary, Path, str]] = []
+        for binary in plan.binaries:
+            if binary.state == "present":
                 continue
-            write_atomic(_target(plan.root, item.path), item.text.encode("utf-8"), item.mode)
-            _say(f"wrote {item.path}")
-    except PermissionError as exc:
-        raise Failed(f"{exc.strerror or exc}: {exc.filename or ''} cannot be written by this user; run this command with "
-                     "sudo (root)") from None
-    except OSError as exc:
-        raise Failed(f"could not write {exc.filename or 'a file'}: {exc.strerror or exc}") from None
+            path, digest = _download(binary, env, stage)     # every download and check before the first write
+            staged.append((binary, path, digest))
+        try:
+            for binary, path, digest in staged:
+                where = _target(plan.root, binary.path)
+                install_staged(path, where, 0o755)
+                write_atomic(_sidecar(where), f"{digest}  {binary.pin.files[binary.arch][1]}\n".encode("ascii"), 0o644)
+                _say(f"wrote {binary.path}")
+            for item in plan.files:
+                if item.state == "same":
+                    _say(f"kept {item.path} (already there, same content)")
+                    continue
+                write_atomic(_target(plan.root, item.path), item.text.encode("utf-8"), item.mode)
+                _say(f"wrote {item.path}")
+        except PermissionError as exc:
+            raise Failed(f"{exc.strerror or exc}: {exc.filename or ''} cannot be written by this user; run this command "
+                         "with sudo (root)") from None
+        except OSError as exc:
+            raise Failed(f"could not write {exc.filename or 'a file'}: {exc.strerror or exc}") from None
     _say()
     show_next_steps(plan)
     return 0
