@@ -266,6 +266,30 @@ def _choices(services: dict) -> tuple[bool, tuple[int, ...], tuple[str, ...]] | 
     return ebpf, ports, tuple(disks)
 
 
+def _hand_edited_environment(services: dict) -> Finding | None:
+    """obi is present and its environment is there but not the generated mapping, and it does not even state
+    the ports in its own spelling: the choices cannot be read, so the whole-file comparison cannot run — but
+    this difference is known, so the refusal names the hand-edited field. (When the list form states
+    OTEL_EBPF_OPEN_PORT, the bad_open_ports refusal names the spelling instead, as the generated file never
+    writes a list.)"""
+    obi = services.get("obi")
+    if not isinstance(obi, dict):
+        return None
+    environment = obi.get("environment")
+    if environment is None or isinstance(environment, dict):
+        return None
+    if isinstance(environment, list) and any(
+        isinstance(item, str) and item.split("=", 1)[0].strip() == _OPEN_PORT for item in environment
+    ):
+        return None
+    return Finding(
+        "obi",
+        "differs_from_generated",
+        f"services.obi.environment: expected the generated mapping ({_OPEN_PORT}, OTEL_EBPF_PROMETHEUS_PORT), "
+        f"found {_show(environment)}",
+    )
+
+
 # ---- the comparison -------------------------------------------------------------------------------------
 
 _MISSING = object()   # a key or item the file lacks
@@ -454,6 +478,9 @@ def compose(text: str, kit_disks: Sequence = ()) -> VerifyReport:
     choices = _choices(services)
     if isinstance(choices, Finding):
         findings.append(choices)
+        hand_edited = _hand_edited_environment(services)
+        if hand_edited:
+            findings.append(hand_edited)
     else:
         ebpf, open_ports, disks = choices
         expected_text = compose_text(ebpf=ebpf, open_ports=open_ports, kit_disks=disks)

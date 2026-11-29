@@ -315,6 +315,17 @@ def test_a_missing_or_reshaped_port_setting_is_refused_as_bad_open_ports():
         assert (finding.rule, finding.service) == ("bad_open_ports", "obi"), finding.detail
 
 
+def test_an_obi_environment_that_states_no_ports_is_refused_and_names_the_field():
+    # a list spelling is a hand edit; when it does not even state the ports, the whole-file comparison cannot
+    # run, so the refusal also names the hand-edited field itself (strict equality, lead call 2026-11-29)
+    text = changed(good(), "    environment:\n" + OBI_ENV, '    environment: ["OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled"]\n')
+    findings = refusal(text)
+    assert [f.rule for f in findings] == ["bad_open_ports", "differs_from_generated"]
+    assert findings[1].detail.startswith("services.obi.environment: expected the generated mapping"), findings[1].detail
+    assert "OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled" in findings[1].detail, findings[1].detail
+    # the list form that does state the port keeps the one bad_open_ports refusal (the test above)
+
+
 @pytest.mark.parametrize(
     ["mount", "path"],
     [

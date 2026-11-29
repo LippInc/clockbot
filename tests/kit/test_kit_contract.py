@@ -142,10 +142,14 @@ BAD = {
 
 GOOD_VARIANTS = {
     "the_kit_as_the_map_writes_it": lambda c: c,
-    "obi_may_run_as_root": lambda c: (c["services"]["obi"].update({"user": "0:0"}), c)[1],
-    "obi_with_propagation_disabled_in_list_form": lambda c: (
-        c["services"]["obi"].update({"environment": ["OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled"]}), c)[1],
     "the_ebpf_tier_left_out": lambda c: (c["services"].pop("obi"), c)[1],
+}
+
+# strict equality to the generated file (lead call 2026-11-29): owners re-run setup.py kit instead of editing the file.
+HAND_EDITED = {
+    "obi_may_run_as_root": ("services.obi.user", lambda c: (c["services"]["obi"].update({"user": "0:0"}), c)[1]),
+    "obi_with_propagation_disabled_in_list_form": ("services.obi.environment", lambda c: (
+        c["services"]["obi"].update({"environment": ["OTEL_EBPF_BPF_CONTEXT_PROPAGATION=disabled"]}), c)[1]),
 }
 
 
@@ -204,6 +208,14 @@ def write(tmp_path: Path, compose: dict, name="docker-compose.yml") -> Path:
 def test_the_good_kit_is_accepted(tmp_path, name):
     refused, text = run_verify(write(tmp_path, GOOD_VARIANTS[name](good_compose())))
     assert not refused, f"a good kit was refused: {text}"
+
+
+@pytest.mark.parametrize("name", sorted(HAND_EDITED))
+def test_a_hand_edited_kit_is_refused_and_names_the_field(tmp_path, name):
+    field, build = HAND_EDITED[name]
+    refused, text = run_verify(write(tmp_path, build(good_compose())))
+    assert refused, f"a hand-edited kit was accepted: {text}"
+    assert any(s.startswith("differs_from_generated") and field in s for s in text.split(" | ")), text
 
 
 @pytest.mark.parametrize("name", sorted(BAD))

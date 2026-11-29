@@ -146,6 +146,19 @@ def test_a_changed_compose_says_whether_verify_still_holds_it(tmp_path):
     assert p.read_text(encoding="utf-8") == bad_edit
 
 
+def test_a_hand_edited_compose_shows_the_difference_and_how_to_get_the_generated_version_back(tmp_path):
+    folder = tmp_path / "kit"
+    assert run([folder, "--write", "--ebpf", "--open-ports", "80,443"])[0] == 0
+    p = folder / "compose.yml"
+    edited = p.read_text(encoding="utf-8").replace("  obi:\n", '  obi:\n    user: "0:0"\n')
+    p.write_text(edited, encoding="utf-8")
+    code, out = run([folder, "--write", "--ebpf", "--open-ports", "80,443"])
+    assert code == 1
+    assert "services.obi.user" in out and "differs_from_generated" in out   # the difference, named
+    assert "delete the generated files and run this again" in out          # how to get the generated version back
+    assert p.read_text(encoding="utf-8") == edited                          # never overwritten
+
+
 def test_a_folder_in_the_place_of_a_file_is_refused(tmp_path):
     folder = tmp_path / "kit"
     (folder / "compose.yml").mkdir(parents=True)
