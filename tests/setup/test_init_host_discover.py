@@ -865,3 +865,70 @@ def test_the_real_script_refuses_a_named_unit_it_cannot_ask_about(tmp_path):
     from tests.setup import test_init_host_skeleton as S
     r, work = S.init_cli(tmp_path, "--install", "host", "--unit", "notes-web.service", "--out", "clockbot.yaml")
     assert r.returncode == 2 and "systemctl show" in r.stdout and not (work / "clockbot.yaml").exists()
+
+
+# ---- monitoring tools on the host ------------------------------------------------------------------------------
+def tool_unit(name, port, pid, fragment="/etc/systemd/system/"):
+    return {"name": name, "fragment": fragment + name, "owner": None, "pid": pid, "exec": "/usr/local/bin/tool",
+            "restart": "always", "memory": "infinity", "listen": [f"0.0.0.0:{port}"]}
+
+
+def test_an_alertmanager_unit_gives_the_commented_source_line_with_the_4_h_default_marked_as_not_read(tmp_path):
+    h = FakeHost(units=["notes-web.service"], extra=[tool_unit("alertmanager.service", 9093, 9301),
+                                                    tool_unit("grafana-server.service", 3001, 9302)])
+    text, said, d, *_ = draft(tmp_path, host=h, answers={"http://127.0.0.1:3000/healthz": 200})
+    out = "\n".join(said)
+    assert "# alertmanager found as unit alertmanager.service" in text
+    assert 'resolve_after_s: 14400' not in text.split("alerts:")[0]
+    line = next(ln for ln in text.splitlines() if ln.startswith('    # - {id: "am"'))
+    assert "resolve_after_s: 15300" in line and "NOT read from your config" in line
+    assert '    # - {id: "grafana", kind: "grafana"' in text
+    assert "resolve_after_s is 15300: init does not read an Alertmanager config on a host" in out
+    assert "Alertmanager (service alertmanager.service): merge these three steps" in out
+    prof = viability(tmp_path / "clockbot.yaml")
+    assert [s.kind for s in prof.alerts.sources] == ["builtin"]            # the tools' sources stay commented out
+    assert set(prof.services) >= {"alertmanager", "grafana-server"}
+
+
+def test_an_app_prometheus_gives_the_block_and_the_kits_comes_first_when_both_run(tmp_path):
+    h = FakeHost(units=["notes-web.service", "clockbot-kit-prometheus.service"],
+                 extra=[tool_unit("prometheus.service", 9091, 9303)])
+    text, said, d, *_ = draft(tmp_path, host=h, answers={})
+    assert d.prom == ("clockbot-kit-prometheus.service", "127.0.0.1", 9090)
+    assert d.prom_extra == ["prometheus.service"]
+    assert '  url: "http://127.0.0.1:9090"   # from the unit clockbot-kit-prometheus.service' in text
+    assert "another Prometheus is also running (unit prometheus.service)" in text
+    prof = viability(tmp_path / "clockbot.yaml")
+    assert prof.prometheus.url == "http://127.0.0.1:9090" and "prometheus" in prof.services
+    h2 = FakeHost(units=["notes-web.service"], extra=[tool_unit("prometheus-node-exporter.service", 9100, 9304)])
+    d2 = H.discover_host(h2, TD.Fetch({}), h2.read_file, euid=0)
+    assert d2.prom is None and "prometheus-node-exporter.service" in d2.found.services      # an exporter is no Prometheus
+
+
+def test_a_prometheus_without_a_known_address_is_a_comment_not_a_block(tmp_path):
+    h = FakeHost(units=["notes-web.service", "clockbot-kit-prometheus.service"], root=False)
+    text, said, d, *_ = draft(tmp_path, host=h, euid=1000)
+    assert "prometheus:\n" not in text and "# Prometheus found as unit clockbot-kit-prometheus.service" in text
+    viability(tmp_path / "clockbot.yaml")
+
+
+def test_an_address_other_than_loopback_is_asked_as_it_is_and_named_in_the_url(tmp_path):
+    u = tool_unit("lan-app.service", 8500, 9400)
+    u["listen"] = ["10.0.0.5:8500", "[2001:db8::7]:8501"]
+    h = FakeHost(units=[], extra=[u])
+    text, said, d, host, fetch = draft(tmp_path, host=h, answers={"http://10.0.0.5:8500/health": 200})
+    assert 'health: "http://10.0.0.5:8500/health"' in text
+    assert d.info["lan-app"].addr == {8500: "10.0.0.5", 8501: "[2001:db8::7]"}
+    viability(tmp_path / "clockbot.yaml")
+
+
+def test_listen_address_rule():
+    L = H.Listener
+    la = H.listen_address
+    assert la([L("0.0.0.0", 1), L("[::]".strip("[]"), 1)]) == "127.0.0.1"
+    assert la([L("*", 1)]) == "127.0.0.1" and la([L("127.0.0.1", 1)]) == "127.0.0.1"
+    assert la([L("::1", 1)]) == "[::1]" and la([L("::1", 1), L("127.0.0.1", 1)]) == "127.0.0.1"
+    assert la([L("127.0.0.53", 1)]) == "127.0.0.53"
+    assert la([L("::ffff:10.0.0.9", 1)]) == "10.0.0.9"
+    assert la([L("fe80::1", 1, scoped=True)]) is None and la([]) is None
+    assert la([L("not-an-address", 1)]) is None
