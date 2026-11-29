@@ -189,8 +189,12 @@ class Registry:
         the profile-mode alert book (`clockbot.alerts.AlertBook`, Alert records) or today's book (dict records)."""
         if isinstance(alerts, FileAlertBook):
             t = self.env.clock() if now is None else now
-            return ([(a.name, a.service, "firing") for a in alerts.firing(t)]
-                    + [(a.name, a.service, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)])
+            # An alert of a source the loaded file no longer lists (a reload removed it) releases nothing: its
+            # recently resolved alerts stay in the book for ALERT_RECENT_S, and the file is the only authority.
+            listed = {src.id for src in self.profile.alerts.sources}
+            return ([(a.name, a.service, "firing") for a in alerts.firing(t) if a.source in listed]
+                    + [(a.name, a.service, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)
+                       if a.source in listed])
         return ([(a["alertname"], self.alert_service(a), "firing") for a in alerts.firing()]
                 + [(a["alertname"], self.alert_service(a), "resolved")
                    for a in alerts.recently_resolved(config.ALERT_RECENT_S)])
