@@ -201,7 +201,10 @@ class Report:
                     f"{', '.join(a.get('services') or []) or 'this service'}.", ""]
         suffix = ((" (the fix did not verify)" if self.fix_unverified else "")
                   + (" (held back, not fixed)" if self.cause_held else ""))
-        out += [f"Cause: {self.cause.get('fault_class', 'unknown')} on {self.cause.get('target', 'unknown')}{suffix}", ""]
+        fc = self.cause.get("fault_class", "unknown")
+        tgt = self.cause.get("target", "unknown")
+        cause_line = "not settled" if (fc, tgt) == ("unknown", "unknown") else f"{fc} on {tgt}"
+        out += [f"Cause: {cause_line}{suffix}", ""]
         if self.times:
             out += ["## Times", ""] + [f"- {k}: {v}" for k, v in self.times.items()] + [""]
         for head, rows in (("Findings", self.findings), ("Ruled out", self.ruled_out), ("Held back by a limit", self.held_back),
