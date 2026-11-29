@@ -197,6 +197,19 @@ input:focus-visible { outline: 2px solid var(--blue-soft); outline-offset: 1px; 
 .lock-msg:empty { display: none; }
 body.is-locked .kill { box-shadow: 0 0 0 1px rgba(255, 77, 94, 0.5); }
 
+/* ---- public demo banner ---- */
+.public-banner {
+  padding: 8px var(--pad);
+  border-bottom: 1px solid var(--line);
+  background: rgba(51, 84, 255, 0.09);
+  color: var(--ink-2);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+body.is-public .killbox,
+body.is-public .lock-form,
+body.is-public .ap-token { display: none; }
+
 /* ---- app health ---- */
 .health {
   display: grid; grid-template-columns: minmax(170px, auto) minmax(0, 1fr); align-items: stretch; gap: 0 22px;
@@ -517,6 +530,7 @@ details.raw pre {
 @media (min-width: 1100px) {
   html, body { height: 100%; }
   body { display: grid; grid-template-rows: auto auto auto minmax(0, 1fr); overflow: hidden; }
+  body.is-public { grid-template-rows: auto auto auto auto minmax(0, 1fr); }
   .grid {
     min-height: 0;
     grid-template-columns: clamp(330px, 27vw, 540px) minmax(0, 1fr) clamp(320px, 23.5vw, 450px);

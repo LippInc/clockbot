@@ -32,6 +32,7 @@
   // ---- state ----------------------------------------------------------------------------------------------
   const S = {
     chaosUrl: null,
+    publicDemo: false,
     app: "", readings: [],      // the app's name and the readings it lists, from /api/config
     words: new Map(),           // "<action id>|<target>" -> the words an op_result gave for it
     status: null, statusErr: null, statusAt: 0,
@@ -557,7 +558,7 @@
   // only locks the ops API; `oncall unlock` or the unlock button, with the approval token, undoes it.
   let killBusy = false;
   async function onKill() {
-    if (killBusy) return;                                   // a second press while the first is in flight
+    if (S.publicDemo || killBusy) return;                                   // a second press while the first is in flight
     killBusy = true;
     const btn = $("kill");
     btn.disabled = true;
@@ -609,6 +610,7 @@
     $("lock-detail").textContent = parts.join("");
   }
   async function onUnlock() {
+    if (S.publicDemo) return;
     const msg = $("lock-msg");
     syncToken($("unlock-token").value);
     if (!S.token) { msg.textContent = "Type the approval token first."; $("unlock-token").focus(); return; }
@@ -1406,7 +1408,7 @@
         h("dt", { text: "incident" }), h("dd", null, h("button", { type: "button", class: "linkish mono", onclick: () => openIncident(a.incident_id), text: a.incident_id })),
         h("dt", { text: "asked" }), h("dd", { text: typeof a.created_at === "number" ? `${utc(a.created_at, true)} · ${a.id}` : a.id })),
       Array.isArray(a.readings) && a.readings.length ? h("ul", { class: "plain" }, a.readings.map((x) => h("li", { text: clip(str(x), 160) }))) : null,
-      h("div", { class: "ap-actions" }, approve, deny, timer), msg);
+      h("div", { class: "ap-actions" }, S.publicDemo ? null : approve, S.publicDemo ? null : deny, timer), msg);
     const c = { el, msg, timer, keep: false };
     const decide = async (decision) => {
       syncToken($("ap-token").value);
@@ -1621,9 +1623,13 @@
         msg.className = "break-msg ok-text";
         announce(`Fault injected: ${title}.`);
       } else if (r.status === 409) {
-        msg.textContent = `A fault is already running${body && body.active_run ? ` (${body.active_run})` : ""}. Wait for it to end, then try again.`;
+        const d = detailOf(body);
+        msg.textContent = S.publicDemo && d ? d : `A fault is already running${body && body.active_run ? ` (${body.active_run})` : ""}. Wait for it to end, then try again.`;
         msg.className = "break-msg warn-text";
         if (body && body.active_run) S.chaosRun = body.active_run;
+      } else if (r.status === 429 && detailOf(body)) {
+        msg.textContent = detailOf(body);
+        msg.className = "break-msg warn-text";
       } else {
         msg.textContent = `The injector refused: ${detailOf(body) || "status " + r.status}${body && body.failed_step ? ` (step ${body.failed_step})` : ""}.`;
         msg.className = "break-msg warn-text";
@@ -1642,6 +1648,26 @@
     if (apCards.size) renderApprovals();
     const fast = r && r.d && r.d.endTs === null && !reduced.matches;
     setTimeout(tick, fast ? 200 : 1000);
+  }
+
+  function applyPublicDemo() {
+    document.body.classList.add("is-public");
+    for (const sel of [".killbox", ".lock-form", ".ap-token"]) {
+      const el = document.querySelector(sel);
+      if (el) el.hidden = true;
+    }
+    $("kill").disabled = true;
+    $("unlock").disabled = true;
+    if (!$("public-banner")) {
+      const banner = h("p", {
+        class: "public-banner",
+        id: "public-banner",
+        role: "note",
+        text: "Public demo: press Break it and watch Clockbot work. The kill switch and approvals are off here; the video shows them.",
+      });
+      const top = document.querySelector("header.top");
+      if (top) top.insertAdjacentElement("afterend", banner);
+    }
   }
 
   async function start() {
@@ -1663,8 +1689,10 @@
     try {
       const res = await getJSON("/api/config");
       S.chaosUrl = res.ok && res.body && typeof res.body.chaos_url === "string" ? res.body.chaos_url.replace(/\/+$/, "") : null;
+      S.publicDemo = !!(res.ok && res.body && res.body.public_demo === true);
       S.app = res.ok && res.body && typeof res.body.app === "string" ? res.body.app : "";
       S.readings = res.ok && res.body && Array.isArray(res.body.readings) ? res.body.readings : [];
+      if (S.publicDemo) applyPublicDemo();
       renderHealth();
     } catch (e) { S.chaosUrl = null; }
     $("break").hidden = !S.chaosUrl;     // no injector for this app: the Break it panel is not shown

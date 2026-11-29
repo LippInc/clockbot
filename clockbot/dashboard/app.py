@@ -140,10 +140,11 @@ def headline(summary: dict | None, rows: list | None) -> dict:
 
 
 def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None, agent_url: str | None = None,
-               chaos_url: str | None = None) -> FastAPI:
+               chaos_url: str | None = None, public_demo: bool | None = None) -> FastAPI:
     ops = (ops_url or os.environ.get("OPS_URL", "http://opsapi:7000")).rstrip("/")
     agent = (agent_url or os.environ.get("AGENT_URL", "http://agent:7100")).rstrip("/")
     chaos = (chaos_url or os.environ.get("CHAOS_PUBLIC_URL") or "").rstrip("/") or None
+    is_public = (os.environ.get("PUBLIC_DEMO", "").strip().lower() in ("1", "true", "yes")) if public_demo is None else bool(public_demo)
     client = http or httpx.AsyncClient(timeout=httpx.Timeout(5.0))
     app = FastAPI(title="Clockbot dashboard", docs_url=None, redoc_url=None, openapi_url=None)
     app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -163,6 +164,10 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
     def need_write_header(request: Request) -> None:
         if request.headers.get(WRITE_HEADER) != "1":
             raise HTTPException(403, "write calls come from the dashboard page only")
+
+    def ensure_not_public() -> None:
+        if is_public:
+            raise HTTPException(403, "public demo: kill switch and approvals are disabled here")
 
     async def relay(r: httpx.Response) -> JSONResponse:
         try:
@@ -187,8 +192,11 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
                     for s in summary.get("signals") or [] if isinstance(s, dict) and isinstance(s.get("name"), str)]
         app_name = summary.get("app") if isinstance(summary.get("app"), str) else None
         sw = summary.get("switches")
-        return {"chaos_url": chaos, "app": app_name, "readings": readings,
-                "switches": sw if isinstance(sw, dict) else {}}
+        out = {"chaos_url": chaos, "app": app_name, "readings": readings,
+               "switches": sw if isinstance(sw, dict) else {}}
+        if is_public:
+            out["public_demo"] = True
+        return out
 
     @app.get("/api/status")
     async def status(range_s: int = 0):
@@ -241,6 +249,7 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
 
     @app.post("/api/kill")
     async def kill(request: Request):
+        ensure_not_public()
         need_write_header(request)
         try:
             wait = await kill_wait(client, ops)
@@ -253,6 +262,7 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
     @app.post("/api/approvals/{aid}/decide")
     async def decide(aid: str, request: Request, body: dict = Body(default_factory=dict),
                      x_approval_token: str = Header(default="")):
+        ensure_not_public()
         need_write_header(request)
         if not APPROVAL_ID.match(aid):
             raise HTTPException(404, "unknown approval")
@@ -267,6 +277,7 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
 
     @app.post("/api/unlock")
     async def unlock(request: Request, x_approval_token: str = Header(default="")):
+        ensure_not_public()
         need_write_header(request)
         try:
             r = await client.post(f"{ops}/v1/unlock", json={"by": "dashboard"},
