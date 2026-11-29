@@ -524,3 +524,28 @@ def test_an_interrupted_run_whose_resave_keeps_failing_is_never_a_pass_after_a_r
     c, after = _interrupted_then_resave_fails(tmp_path, monkeypatch, fails=lambda n: n >= 2)
     assert c["word"] == "UNKNOWN"
     assert [x["word"] for x in after] in ([], ["UNKNOWN"]), f"a restart brought back {[x['word'] for x in after]}"
+
+
+def test_lateness_is_measured_after_the_truth_read_not_before_it(tmp_path, monkeypatch):
+    """L2: a slow /truth answer put the before-picture 9 s after the break and the card still graded it: the clock
+    for LATE_S is read after the injector's record is in hand, which is when the before-picture can be taken."""
+    seen_at_observe = []
+    rig = Rig(tmp_path, monkeypatch)
+    orig = rig.chaos.handle
+
+    def slow_truth(req):
+        if req.url.path.startswith("/truth/"):
+            rig.now[0] += 7.0  # the injector answers slowly (the client's own timeout is 5 s; two slow reads fit)
+        return orig(req)
+    rig.svc.http = httpx.Client(transport=httpx.MockTransport(slow_truth))
+
+    def obs(w, truth, template, seed, rec):
+        seen_at_observe.append(rig.now[0] - rec["injected_at"])
+        v = {**FIXED, "run_id": rec["run_id"], "template": template}
+        grader._write(v)
+        return v
+    rig.svc.observe = obs
+    press_and_watch(rig, seen_at=T0 + 2)
+    (c,) = rig.cards_now()
+    assert seen_at_observe == [] and c["word"] == "UNKNOWN", (seen_at_observe, c["word"], c["line"])
+    assert "too late" in c["line"] and "9 s after the fault" in c["line"]

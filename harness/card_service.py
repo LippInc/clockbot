@@ -238,7 +238,7 @@ class CardService:
                                                              f"be read ({type(exc).__name__})"))
             return
         rec = {**rec, "run_id": run_id, "template": template}
-        late = now - t0
+        late = self.clock() - t0  # after the read: the before-picture is taken now, not when this look at chaos began
         with self.lock:
             busy = sum(1 for r in self.runs.values() if r["phase"] == "checking")
         if late > LATE_S:
