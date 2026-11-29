@@ -1,0 +1,13 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+alerts:
+  sources:
+    - id: builtin
+      kind: builtin
+      rules: on
+      disks: [{path: "/", from: host}]
+prometheus: {url: "http://prom:9090"}

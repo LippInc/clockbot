@@ -1,0 +1,14 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    start_s: 4000
+alerts:
+  sources:
+    - id: builtin
+      kind: builtin
+      rules: 
+        SlowResponses: {above_s: 9}
+        ServiceDown: {for_s: 700}

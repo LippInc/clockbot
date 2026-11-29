@@ -1,0 +1,13 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+alerts:
+  sources:
+    - id: builtin
+      kind: builtin
+      rules: 
+        DiskFilling: {above: 1.5}
+      disks: ["/var/log/notes"]
