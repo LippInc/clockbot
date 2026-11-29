@@ -1493,9 +1493,8 @@ class Manager:
                 report = plain
         if report.page_kind:
             inc.pages += 1
-            r = await self.ops.page(inc.id, report.page_kind, report.title, report.page_lines(),
-                                    _idem(inc.id, "page", str(inc.pages)),
-                                    "test" if _is_test(inc) else None)
+            page_args = (inc.id, report.page_kind, report.title, report.page_lines(), _idem(inc.id, "page", str(inc.pages)))
+            r = await (self.ops.page(*page_args, "test") if _is_test(inc) else self.ops.page(*page_args))   # test pages: own budget
             if r.status_code == 200 and r.body.get("status") == "sent":
                 inc.paged_kind = report.page_kind  # only a page the ops API took counts for the backstop
                 inc.paged_at = self.clock()
