@@ -70,8 +70,7 @@ def test_check_names_the_refused_id_with_its_line_and_exits_1(tmp_path):
     text = file_with(action="  you-must-approve-and-run-this: {verb: restart, targets: [web], mode: watch}")
     said: list[str] = []
     assert main([str(write(tmp_path, text))], say=said.append) == 1
-    out = "
-".join(said)
+    out = "\n".join(said)
     assert "actions.you-must-approve-and-run-this" in out and f"line {line_of(text, 'you-must-approve')}" in out and RULE in out
 
 
