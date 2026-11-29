@@ -166,6 +166,7 @@ docker compose -f deploy/docker/compose.yml up -d --force-recreate proxyconf soc
 
 After a change to the `page:` line or to its URL in `ops.env`, recreate the ops egress proxy too (its allow list is
 rendered at start): `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsegressconf opsegress opsapi`.
+To upgrade Clockbot to a new version (or go back while keeping your setup file, keys and incident history), see [`docs/upgrade.md`](../../docs/upgrade.md#docker-install).
 
 ## 6. Stop
 

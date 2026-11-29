@@ -85,6 +85,8 @@ Clockbot carries no code for any one app. Everything it knows about yours is in 
 | Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads: it changes no state, but its health search asks up to 7 paths per port and the app may log them); then `python tools/setup.py check deploy/docker/clockbot.yaml` |
 | systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | written by hand: copy the short example in that page's step 1 and change the unit name and health URL. `sudo bash deploy/host/install.sh clockbot.yaml` loads the file with the real loader and, if it fails, stops before it makes any user, unit or sudo line. After the install, check a file with the installed loader: `sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.profile clockbot.yaml` |
 
+To upgrade an existing install (or go back to an earlier version) while keeping your setup file, keys and incident history, see [`docs/upgrade.md`](docs/upgrade.md).
+
 Both paths have been run end to end on another system than the demo: one Docker Compose app and one systemd app, each set up from the repository's docs alone by a tester who asked no question (an AI agent, one run on each path), who got an incident report from a test alert and switched one fix to `auto`. That is all that has been shown: two apps, one tester each.
 
 Two keys in the setup file are worth setting early:

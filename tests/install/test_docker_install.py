@@ -101,6 +101,33 @@ def _source(v: str) -> str:
     return v.split(":", 1)[0]
 
 
+def _resolve_vars(text: str) -> str:
+    """Compose's ${VAR:-default}, ${VAR-default}, ${VAR:?msg} and ${VAR} as Compose reads them with the variable unset."""
+    text = re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*:?-([^}]*)\}", r"\1", text)
+    return re.sub(r"\$\{[A-Za-z_][A-Za-z0-9_]*(?::?[?+][^}]*)?\}", "", text)
+
+
+def _bind_mount(raw) -> tuple[str, str, bool] | None:
+    """(source with variables resolved, target, read-only) of a bind mount in either syntax; None for a named volume or tmpfs."""
+    if isinstance(raw, dict):
+        if raw.get("type") != "bind":
+            return None
+        return _resolve_vars(str(raw.get("source", ""))), str(raw.get("target", "")), raw.get("read_only") is True
+    parts = _resolve_vars(str(raw)).split(":")
+    if not parts[0].startswith((".", "/", "~")):
+        return None
+    options = parts[2].split(",") if len(parts) > 2 else []
+    return parts[0], parts[1] if len(parts) > 1 else "", "ro" in options and "rw" not in options
+
+
+def _holds_the_files(source: str) -> bool:
+    """The source is the folder that holds .env and clockbot.yaml (deploy/docker), or a folder above it."""
+    norm = os.path.normpath(source).replace(chr(92), "/") if source else ""
+    if norm == "." or re.fullmatch(r"(\.\./)*\.\.", norm):
+        return True
+    return norm == "/" or (source.startswith("/") and COMPOSE.parent.as_posix().startswith(source.rstrip("/") + "/"))
+
+
 def _is_file_mount(v: str) -> bool:
     return "CLOCKBOT_FILE" in _source(v) or _source(v).endswith("clockbot.yaml")
 
@@ -359,14 +386,25 @@ def install_problems(compose) -> list[str]:
         if alias in services:
             out.append(f"the trusted alias {alias} is also a service name (it resolves on every network)")
 
-    # 5: the setup file
+    # 5: the setup file, and no service mounts .env writable
     holders = {n for n, s in services.items() if any(_is_file_mount(v) for v in _mounts(s))}
     if holders != FILE_HOLDERS:
         out.append(f"the setup file is mounted into {sorted(holders)}, expected {sorted(FILE_HOLDERS)}")
     for n in holders:
-        for v in _mounts(services[n]):
-            if _is_file_mount(v) and not v.endswith(":ro"):
+        for raw_v in services[n].get("volumes") or []:
+            v = _mount_text(raw_v)
+            if _is_file_mount(v) and (not v.endswith(":ro") or (isinstance(raw_v, dict) and raw_v.get("read_only") is not True)):
                 out.append(f"{n} mounts the setup file read-write")
+    for n, s in services.items():
+        for raw_v in s.get("volumes") or []:
+            mount = _bind_mount(raw_v)
+            if mount is None or mount[2]:
+                continue
+            src, _target, _ro = mount
+            if Path(src).name.endswith(".env"):
+                out.append(f"{n} mounts {Path(src).name} writable")
+            if _holds_the_files(src):
+                out.append(f"{n} mounts {src}, the folder that holds .env and clockbot.yaml (or one above it), writable")
 
     # 13 (LOW-5): a missing single file stops the start; it never becomes a root-owned directory on the host
     for n, s in services.items():
@@ -523,8 +561,12 @@ def test_planted_breaks_are_caught():
         "setup file into dashboard": lambda c: s(c)["dashboard"].update(
             {"volumes": ["./clockbot.yaml:/etc/clockbot/clockbot.yaml:ro"]}),
         "setup file writable in opsapi": lambda c: _vol_edit(s(c)["opsapi"], "clockbot.yaml", _rw),
+        "setup file without read_only in proxyconf": lambda c: _vol_edit(
+            s(c)["proxyconf"], "clockbot.yaml", lambda v: {k: x for k, x in v.items() if k != "read_only"}),
         "setup file missing from proxyconf": lambda c: s(c)["proxyconf"].update(
             {"volumes": [v for v in s(c)["proxyconf"]["volumes"] if "clockbot.yaml" not in _mount_text(v)]}),
+        ".env mounted writable in opsapi": lambda c: s(c)["opsapi"]["volumes"].append("./.env:/app/.env"),
+        "ops.env mounted writable in opsapi": lambda c: s(c)["opsapi"]["volumes"].append("./ops.env:/app/ops.env"),
         # 13
         "setup file in short syntax": lambda c: _vol_edit(s(c)["opsapi"], "clockbot.yaml",
                                                           lambda v: "${CLOCKBOT_FILE:-./clockbot.yaml}:/etc/clockbot/clockbot.yaml:ro"),
@@ -632,3 +674,69 @@ def test_resolved_config_keeps_the_same_shape():
     assert sv["egress"]["environment"]["EGRESS_ALLOW"] == "api.anthropic.com:443"
     assert not any("sandbox" in str(v) for v in sv.values())
     assert re.fullmatch(r"[a-z0-9_-]+", doc["name"])
+
+
+def test_u3_setup_file_mounts_are_read_only_and_env_is_never_mounted_writable():
+    """U3: every mount of the setup file in deploy/docker/compose.yml is read_only: true, and no service mounts .env writable."""
+    raw = COMPOSE.read_text(encoding="utf-8")
+    doc = yaml.safe_load(raw)
+    assert install_problems(doc) == []
+    setup_mounts = [
+        (name, v)
+        for name, svc in doc["services"].items()
+        for v in (svc.get("volumes") or [])
+        if _is_file_mount(_mount_text(v))
+    ]
+    assert len(setup_mounts) == 2
+    for name, v in setup_mounts:
+        assert isinstance(v, dict) and v.get("read_only") is True, (name, v)
+
+    # Known-bad compose text: one setup mount without read_only: true, and one writable .env mount
+    bad_no_ro = yaml.safe_load(raw.replace("read_only: true,\n         bind: {create_host_path: false}",
+                                           "bind: {create_host_path: false}", 1))
+    assert any("read-write" in p for p in install_problems(bad_no_ro))
+
+    bad_env = copy.deepcopy(doc)
+    bad_env["services"]["opsapi"]["volumes"].append("./.env:/app/.env")
+    assert any(".env" in p and "writable" in p for p in install_problems(bad_env))
+
+
+@pytest.mark.parametrize("mount,bad", [
+    # writable binds of .env, in every spelling
+    ("./.env:/app/.env", True),
+    ("./.env:/app/.env:rw", True),
+    ("./.env:/app/.env:rw,z", True),
+    ("${CLOCKBOT_ENV:-./.env}:/app/.env", True),
+    ("${CLOCKBOT_ENV:-./.env}:/app/.env:rw", True),
+    ({"type": "bind", "source": "${CLOCKBOT_ENV:-./.env}", "target": "/app/.env"}, True),
+    ({"type": "bind", "source": "./.env", "target": "/app/.env", "read_only": False}, True),
+    # writable binds of the folder that holds .env and clockbot.yaml, or one above it
+    ("./:/cfg", True),
+    (".:/cfg", True),
+    ("../..:/src", True),
+    ("..:/src", True),
+    ("/:/host", True),
+    ("${CLOCKBOT_DIR:-.}:/cfg", True),
+    ({"type": "bind", "source": ".", "target": "/cfg"}, True),
+    # read-only, or not those files
+    ("./.env:/app/.env:ro", False),
+    ("./.env:/app/.env:ro,z", False),
+    ("${CLOCKBOT_ENV:-./.env}:/app/.env:ro,z", False),
+    ({"type": "bind", "source": "${CLOCKBOT_ENV:-./.env}", "target": "/app/.env", "read_only": True}, False),
+    (".:/cfg:ro", False),
+    ("../..:/src:ro,z", False),
+    ("./runs:/data/runs", False),
+    ("./intake:/data/intake:ro", False),
+    ("opsdata:/data", False),
+    ({"type": "volume", "source": "opsdata", "target": "/data"}, False),
+])
+def test_u3_known_bad_writable_binds_of_env_or_its_folder_are_caught_and_read_only_ones_pass(mount, bad):
+    doc = copy.deepcopy(yaml.safe_load(COMPOSE.read_text(encoding="utf-8")))
+    doc["services"]["opsapi"]["volumes"].append(mount)
+    problems = [p for p in install_problems(doc) if "writable" in p]
+    assert bool(problems) is bad, (mount, problems)
+
+
+def test_u3_the_real_compose_has_no_writable_bind_of_env_or_its_folder():
+    doc = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))
+    assert [p for p in install_problems(doc) if "writable" in p] == []

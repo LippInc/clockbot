@@ -67,6 +67,8 @@ again after you edit the file: it changes only what changed. To move a port:
 proxy 3128, ops egress proxy 3129 (`CLOCKBOT_OPS_EGRESS_PORT`), dashboard 8080; all on 127.0.0.1; the ops API port must
 stay below 600, see below).
 
+To upgrade Clockbot to a new version (or go back while keeping your setup file, keys and incident history), see [`docs/upgrade.md`](../../docs/upgrade.md#systemd-host-install).
+
 ### 3. First incident, two ways
 
 **A test alert.** `python3 tools/setup.py check --test-alert web` sends one marked test alert for that service through Clockbot's own alert path (it asks for the approval token: `APPROVAL_TOKEN` in `/etc/clockbot/ops.env`). The agent opens an incident, reads your app and decides once with the rules table; it never runs a fix and never calls the model. It writes a real report (`/var/lib/clockbot-agent/runs/<incident>/report.md`) and sends one page. On a healthy app the headline reads `TEST: ClockbotTestAlert on web`, `NO_ACTION`.
