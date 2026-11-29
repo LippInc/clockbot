@@ -498,7 +498,7 @@ class Manager:
             raise  # a kill or a reset; the canceller writes what must be written
         except Exception as exc:  # a bug must still end in a report and a page
             try:
-                inc.audit.append("error", where=inc.step, error=f"{type(exc).__name__}: {exc}"[:500])
+                inc.audit.append("error", where=inc.step, error=rep.cut_words(f"{type(exc).__name__}: {exc}", 500))
                 await self._finish(inc, rep.HANDOVER, f"Clockbot hit an internal error at step {inc.step}")
             except Exception:
                 pass
@@ -516,13 +516,13 @@ class Manager:
             # The ops API holds a reloaded file this agent cannot use: acting on the old picture is acting on a view
             # it knows is stale, so it stops before reading or running anything and a person takes it.
             inc.view = self.view
-            inc.audit.append("error", where="view", error=f"the reloaded app view cannot be used: {exc}"[:300])
+            inc.audit.append("error", where="view", error=rep.cut_words(f"the reloaded app view cannot be used: {exc}", 300))
             sha = await self.view.reloaded(self.ops) or "unknown"
             inc.audit.append("profile_reloaded", was=self.view.sha256, now=sha, step=inc.step, usable=False)
             return ("finish", rep.HANDOVER, RELOAD_REASON.format(new=sha[:12], old=self.view.sha256[:12])
-                    + f"; this agent cannot use the reloaded file ({str(exc)[:200]})")
+                    + f"; this agent cannot use the reloaded file ({rep.cut_words(str(exc), 200)})")
         except SourceDown as exc:  # the view cannot be read again now: go on with the one it has
-            inc.audit.append("error", where="view", error=f"the app view could not be read again: {exc}"[:300])
+            inc.audit.append("error", where="view", error=rep.cut_words(f"the app view could not be read again: {exc}", 300))
         inc.view = self.view
         inc.step = "collect"
         primary = inc.alerts[0]
@@ -904,10 +904,10 @@ class Manager:
                                  took_over="the model's first hand-over, which goes out as it was")
                 if exc.kind in MODEL_STOPPED:
                     inc.model_stopped = exc.kind
-                inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {run.reasked_handover}"[:400],
+                inc.audit.append("decision", kind=rules.HANDOVER, reason=rep.cut_words(f"the model: {run.reasked_handover}", 400),
                                  candidate=None, outcomes=[], impact=None, source="live")
-                return ("finish", rep.HANDOVER, f"the model handed over: {run.reasked_handover} (asked again on a "
-                                                f"fresh customer reading, it could not be reached)"[:400], SETTLE_FIRST)
+                return ("finish", rep.HANDOVER, rep.cut_words(f"the model handed over: {run.reasked_handover} (asked again on a "
+                                              f"fresh customer reading, it could not be reached)", 400), SETTLE_FIRST)
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
             if exc.kind in MODEL_STOPPED:
                 inc.model_stopped = exc.kind
@@ -917,7 +917,7 @@ class Manager:
             if not fixes:
                 return ("finish", rep.HANDOVER, f"the {exc.cap} cap was hit at step {inc.step} ({exc.detail})")
         except br.BrainStop as exc:
-            inc.audit.append("error", where=inc.step, error=str(exc)[:500])
+            inc.audit.append("error", where=inc.step, error=rep.cut_words(str(exc), 500))
             if not fixes:
                 return ("finish", rep.HANDOVER, str(exc))
         if not fixes:
@@ -1032,11 +1032,12 @@ class Manager:
             support = [x for x in o.checks if x.get("name") not in rules.GATE_CHECKS and x.get("state") == rules.MET]
             if not support:
                 # The ops API found no trusted evidence for it: whatever the model cited, it never runs unasked.
-                quoted = "; ".join(f"{c_['eid']}: \"{c_['quote']}\"" for c_ in prop.citations if c_.get("found"))[:300]
+                quoted = "; ".join(f"{c_['eid']}: \"{c_['quote']}\"" for c_ in prop.citations if c_.get("found"))
+                quoted = rep.cut_words(quoted, 300)
                 return ("ask", c, {"question": f"May Clockbot {words}? Its only support is untrusted text "
                                                f"({quoted or 'nothing quoted'}).",
                                    "pick": "No: no trusted evidence supports it",
-                                   "readings": [{"by": "model", "reading": prop.reason[:400], "cites": prop.untrusted}]})
+                                   "readings": [{"by": "model", "reading": rep.cut_words(prop.reason, 400), "cites": prop.untrusted}]})
             back = self._basis_gate(inc, run, prop, c.key, words)
             if back is not None:
                 return back
@@ -1057,8 +1058,8 @@ class Manager:
                                  source="live", checker=[r["verdict"] for r in rounds], other_readings=others)
                 if o.needs_approval:  # an `ask` action: it runs only after a human's yes
                     return ("ask", c, {"question": f"May Clockbot {words}?",
-                                       "pick": f"Yes: its preconditions are met ({c.when})"[:480],
-                                       "readings": [{"by": f"model ({run.model})", "reading": prop.reason[:400],
+                                       "pick": rep.cut_words(f"Yes: its preconditions are met ({c.when})", 480),
+                                       "readings": [{"by": f"model ({run.model})", "reading": rep.cut_words(prop.reason, 400),
                                                      "cites": prop.trusted_eids + prop.untrusted}]})
                 result = await self._run_op(inc, c)
                 body = result.body
@@ -1066,14 +1067,14 @@ class Manager:
                     return ("finish", rep.HANDOVER, self._not_done(inc, c, body))
                 return ("ran", c, f"{kept}Done: {words} completed (job {body.get('job_id')}).")
             # Disagreement after the re-ask: a question that shows both readings, nothing runs unasked.
-            readings = [{"by": f"model ({run.model})", "reading": f"{words}: {prop.reason}"[:400],
+            readings = [{"by": f"model ({run.model})", "reading": rep.cut_words(f"{words}: {prop.reason}", 400),
                          "cites": prop.trusted_eids + prop.untrusted},
-                        {"by": f"action checker ({last['model']})", "reading": f"no: {last['reason']}"[:400]}]
+                        {"by": f"action checker ({last['model']})", "reading": rep.cut_words(f"no: {last['reason']}", 400)}]
             if table_c:
-                readings.append({"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]})
+                readings.append({"by": "rules table", "reading": rep.cut_words(f"{table_words}: {table.reason}", 400)})
             text = "; ".join(f"{r['by']}: {r['reading']}" for r in readings)
             return ("ask", c, {"question": f"May Clockbot {words}?",
-                               "pick": f"Yes: its preconditions are met ({c.when}). Readings disagree: {text}"[:480],
+                               "pick": rep.cut_words(f"Yes: its preconditions are met ({c.when}). Readings disagree: {text}", 480),
                                "readings": readings})
 
         if fixes and not table_key:
@@ -1082,7 +1083,7 @@ class Manager:
             # after a bad deploy), the model declining it gets the same handling as before any fix, below:
             # the signal, the one escalation per incident, then the question with both readings.
             inc.audit.append("decision", kind=rules.NO_ACTION if prop.kind == br.NO_ACTION else rules.HANDOVER,
-                             reason=f"the model: {prop.reason}"[:400], candidate=None, outcomes=self._outcomes(table),
+                             reason=rep.cut_words(f"the model: {prop.reason}", 400), candidate=None, outcomes=self._outcomes(table),
                              impact=None, source="live")
             return ("verify",)
         if table_key:
@@ -1116,12 +1117,12 @@ class Manager:
             return ("again", f"Not accepted yet. Code found: {'; '.join(signals)}. Look at the evidence again and "
                              f"propose again.")
         if table_c:
-            readings = [{"by": "rules table", "reading": f"{table_words}: {table.reason}"[:400]},
-                        {"by": f"model ({run.model})", "reading": f"{prop.kind}: {prop.reason}"[:400],
+            readings = [{"by": "rules table", "reading": rep.cut_words(f"{table_words}: {table.reason}", 400)},
+                        {"by": f"model ({run.model})", "reading": rep.cut_words(f"{prop.kind}: {prop.reason}", 400),
                          "cites": prop.trusted_eids + prop.untrusted}]
             return ("ask", table_c, {"question": f"May Clockbot {table_words}?",
-                                     "pick": f"Yes: every precondition is met ({table_c.when}). Readings disagree: "
-                                             f"the rules table would {table_words}; {model_reading}"[:480],
+                                     "pick": rep.cut_words(f"Yes: every precondition is met ({table_c.when}). Readings disagree: "
+                                                   f"the rules table would {table_words}; {model_reading}", 480),
                                      "readings": readings})
         if prop.kind == br.NO_ACTION:
             if impact.state != "none":
@@ -1130,12 +1131,12 @@ class Manager:
                                  impact=impact.as_dict(), source="live")
                 return ("finish", rep.HANDOVER, f"the model found nothing to fix, but customer impact is "
                                                 f"{impact.state}: a human must look", SETTLE_FIRST)
-            inc.audit.append("decision", kind=rules.NO_ACTION, reason=f"the model: {prop.reason}"[:400], candidate=None,
+            inc.audit.append("decision", kind=rules.NO_ACTION, reason=rep.cut_words(f"the model: {prop.reason}", 400), candidate=None,
                              outcomes=self._outcomes(table), impact=impact.as_dict(), source="live")
-            return ("finish", rep.NO_ACTION, f"no fix's condition holds and every impact line holds ({prop.reason})"[:400])
-        inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {prop.reason}"[:400], candidate=None,
+            return ("finish", rep.NO_ACTION, rep.cut_words(f"no fix's condition holds and every impact line holds ({prop.reason})", 400))
+        inc.audit.append("decision", kind=rules.HANDOVER, reason=rep.cut_words(f"the model: {prop.reason}", 400), candidate=None,
                          outcomes=self._outcomes(table), impact=impact.as_dict() if impact else None, source="live")
-        return ("finish", rep.HANDOVER, f"the model handed over: {prop.reason}"[:400], SETTLE_FIRST)
+        return ("finish", rep.HANDOVER, rep.cut_words(f"the model handed over: {prop.reason}", 400), SETTLE_FIRST)
 
     @staticmethod
     def _basis_gate(inc: Incident, run: "br.LiveRun", prop: "br.Proposal", key: str, words: str) -> tuple | None:
@@ -1311,7 +1312,7 @@ class Manager:
                     fresh = await collect(self.ops, inc.alerts[0], inc.view, self.clock())
                     self._log_bundle(inc, fresh, fresh_after_fix=True)
                 except Exception as exc:
-                    inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
+                    inc.audit.append("error", where="fresh evidence", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
             moved = await self._reloaded(inc)  # a reload while it verified: the hand-over says so too
             await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}" + (f"; {moved[2]}" if moved else ""))
             return
@@ -1349,7 +1350,7 @@ class Manager:
         try:
             await collect(self.ops, inc.alerts[0], inc.view, self.clock(), into=run.bundle)
         except Exception as exc:
-            inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
+            inc.audit.append("error", where="fresh evidence", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
         new = run.bundle.items[start:]
         inc.audit.append("evidence", fresh_after_fix=True, resolved=dict(run.bundle.resolved),
                          called=[e.source for e in new], items=[e.as_audit() for e in new])
@@ -1365,7 +1366,7 @@ class Manager:
             inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step="diagnosis",
                              took_over="the hand-over goes out without the model's diagnosis")
         except br.BrainStop as exc:
-            inc.audit.append("error", where="diagnosis", error=str(exc)[:300])
+            inc.audit.append("error", where="diagnosis", error=rep.cut_words(str(exc), 300))
 
     async def _hold(self, inc: Incident, until: str) -> None:
         """Wait for the alert to resolve, then run its `resolved` runbook entries when the ops API agrees (the undo
@@ -1485,7 +1486,7 @@ class Manager:
             rep.write(report, inc.folder)
         except Exception as exc:  # a disk that refuses (a disk fill is exactly when) never swallows the page
             disk_refused = True
-            err = f"{type(exc).__name__}: {exc}"[:200]
+            err = rep.cut_words(f"{type(exc).__name__}: {exc}", 200)
             _append_if_it_can(inc, "error", where="report_write", error=err)  # the log is on the same disk
             if report.page_kind:  # the plain page text, which says the report could not be written
                 plain = PlainReport(inc, outcome, reason, err)
@@ -1532,8 +1533,8 @@ class Manager:
             report.page_lines()
             return report
         except Exception as exc:
-            inc.audit.append("error", where="report", error=f"{type(exc).__name__}: {exc}"[:300])
-            return PlainReport(inc, outcome, reason, f"{type(exc).__name__}: {exc}"[:200])
+            inc.audit.append("error", where="report", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
+            return PlainReport(inc, outcome, reason, rep.cut_words(f"{type(exc).__name__}: {exc}", 200))
         finally:
             rules.REPORT_CONTEXT.reset(token)
 
@@ -1584,7 +1585,7 @@ class Manager:
                 except Exception as exc:  # one broken close must not skip the others
                     inc.phase = CLOSED
                     try:
-                        inc.audit.append("error", where="kill", error=f"{type(exc).__name__}: {exc}"[:300])
+                        inc.audit.append("error", where="kill", error=rep.cut_words(f"{type(exc).__name__}: {exc}", 300))
                     except Exception:
                         pass
         finally:

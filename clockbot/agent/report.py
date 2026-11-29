@@ -90,6 +90,21 @@ def strip_clock_times(text: str) -> str:
     return " ".join(CLOCK_TIME.sub("", text or "").split())
 
 
+def cut_words(text: str, limit: int = 400) -> str:
+    """Human text cut to at most `limit` characters at the last word boundary, with `…` where it was cut. Text that
+    already fits is returned as it is; one word longer than the limit is cut at the limit."""
+    text = str(text)
+    if len(text) <= limit:
+        return text
+    room = max(limit - 1, 0)
+    head = text[:room]
+    if not text[room:room + 1].isspace():          # the cut falls inside a word: back up to the space before it
+        spaces = [m.start() for m in re.finditer(r"\s", head)]
+        if spaces and spaces[-1] > 0:
+            head = head[:spaces[-1]]
+    return head.rstrip() + "…"
+
+
 def _action(view, op: str) -> dict:
     return (getattr(view, "actions", None) or {}).get(op) or {}
 
