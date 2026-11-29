@@ -268,12 +268,13 @@ class _P2:
         self.services = services
 
 
-def test_profile_data_names_the_readings_the_impact_and_recovery_lines_read(tmp_path):
+def test_profile_data_names_the_readings_the_impact_lines_read(tmp_path):
     from clockbot.profile import load
     p = tmp_path / "clockbot.yaml"
     p.write_text(FULL_LOADABLE_YAML, encoding="utf-8")
     assert set(unwatched.profile_data(load(str(p)))["impact_reads"]) == {"front_door", "web.log_errors"}
-    assert unwatched.profile_data(_P())["impact_reads"] == {"front_door"}   # a recovery line counts as a read
+    # LOW-A (fix run 2): a recovery-only read is not an impact read (_P has impact = (), recovery reading front_door)
+    assert unwatched.profile_data(_P())["impact_reads"] == set()
 
 
 def test_profile_data_says_whether_the_app_is_docker():
@@ -336,6 +337,40 @@ impact:
   - {reading: web.log_errors, op: ">", value: 20, for_s: 300}
   - {reading: web.data_writes, op: "==", value: 1}
 """
+
+
+# ---- fix run 2 (LOW-A): only an impact line clears an item -----------------------------------------------------------
+RECOVERY_ONLY_YAML = """version: 1
+app: {name: notes-web}
+services:
+  web: {platform: {kind: systemd, unit: notes-web.service}, health: "http://web:8000/healthz", logs: systemd}
+page: {kind: "ntfy", url_env: "NTFY_URL"}
+readings:
+  front_door: {probe: "http://web:8000/", follow: true, samples: 2, fail_min: 2, label: "the front door"}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+recovery:
+  ServiceDown:
+    - {reading: front_door, op: "==", value: 1}
+"""
+
+IMPACT_READS_FRONT_YAML = RECOVERY_ONLY_YAML.replace(
+    'impact:\n  - {reading: web.up, op: "==", value: 1}\nrecovery:\n  ServiceDown:\n'
+    '    - {reading: front_door, op: "==", value: 1}\n',
+    'impact:\n  - {reading: web.up, op: "==", value: 1}\n  - {reading: front_door, op: "==", value: 1}\n')
+
+
+def test_only_an_impact_line_clears_an_item_a_recovery_only_read_does_not(tmp_path):
+    # CustomerCheckFailing iterates the impact lines only (watch/settings.py builds its targets from
+    # profile.impact), so a reading only a `recovery:` line reads never pages and must not clear its item.
+    from clockbot.profile import load
+    p = tmp_path / "clockbot.yaml"
+    p.write_text(RECOVERY_ONLY_YAML, encoding="utf-8")
+    body = "\n".join(unwatched.check_lines(load(str(p))))
+    assert "the address your customers use" in body, "front item cleared by a recovery-only read"
+    q = tmp_path / "clockbot2.yaml"
+    q.write_text(IMPACT_READS_FRONT_YAML, encoding="utf-8")
+    assert "the address your customers use" not in "\n".join(unwatched.check_lines(load(str(q))))
 
 
 def test_check_lines_over_a_loaded_file(tmp_path):

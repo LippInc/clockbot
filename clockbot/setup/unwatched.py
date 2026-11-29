@@ -8,14 +8,15 @@ how-to for each item lives in docs/watch-more.md.
 Both callers hand over plain data (init cannot import the loader, pydantic or PyYAML), never the loader's models:
     {"readings": {reading id: {"kind": <str or None>, "writable": <path or True or None>}},
      "impact_lines": <int>,    # how many impact lines the file declares (0 = the list is absent or empty)
-     "impact_reads": <ids the impact and recovery lines name>,
+     "impact_reads": <ids the impact lines name>,
      "page_kind": <"file"|"ntfy"|"slack"|"webhook" or None>,   # None = the file has no page line at all
      "docker": <bool>,         # a Docker app: the data-folders item names the disk route instead
      "services": {service id: <health URL or None>}}
 `draft_data` and `init_lines` build it from init's draft; `profile_data` and `check_lines` from a loaded profile.
 
-An item clears only when the file declares a reading of that kind AND an impact line (or a recovery line) reads it:
-a reading no impact line names never fires CustomerCheckFailing, so declaring it alone watches nothing.
+An item clears only when the file declares a reading of that kind AND an impact line reads it: CustomerCheckFailing
+iterates the impact lines only, so a reading nothing impact-named reads (declared alone, or read by a recovery line
+only) never fires, and declaring it alone watches nothing.
 """
 from __future__ import annotations
 
@@ -184,16 +185,14 @@ def _reads(lines) -> set:
 
 
 def profile_data(p) -> dict:
-    """The plain data for a loaded profile (duck-typed: only readings' kind/writable, the impact and recovery lines'
-    reading names, the impact count, the page kind, the platforms' kinds, health)."""
+    """The plain data for a loaded profile (duck-typed: only readings' kind/writable, the impact lines' reading
+    names, the impact count, the page kind, the platforms' kinds, health)."""
     readings = {}
     for rid, r in getattr(p, "readings", {}).items():
         kind = getattr(r, "kind", None)
         w = getattr(r, "writable", None)
         readings[rid] = {"kind": kind, "writable": w if w else (True if kind == "writable" else None)}
-    reads = _reads(getattr(p, "impact", ()))
-    for lines in (getattr(p, "recovery", {}) or {}).values():
-        reads |= _reads(lines)
+    reads = _reads(getattr(p, "impact", ()))   # impact lines only: a reading a recovery line reads never pages
     services = getattr(p, "services", {}) or {}
     kinds = {getattr(getattr(s, "platform", None), "kind", None) for s in services.values()}
     page = getattr(p, "page", None)
