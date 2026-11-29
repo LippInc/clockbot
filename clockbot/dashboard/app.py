@@ -96,6 +96,20 @@ def _outside(sig: dict) -> str | None:
     return f"{name} is {value:g}{need}"
 
 
+SUMMARY_KEYS = ("app", "at", "switches", "resolved", "errors", "lockdown")
+SIGNAL_KEYS = ("name", "label", "value", "state", "unit", "limit", "holds")
+
+
+def _summary_view(summary):
+    """The ops API's summary as the page draws it, and nothing it may grow later: only the fields the page reads."""
+    if not isinstance(summary, dict):
+        return summary
+    out = {k: summary[k] for k in SUMMARY_KEYS if k in summary}
+    if isinstance(summary.get("signals"), list):
+        out["signals"] = [{k: s[k] for k in SIGNAL_KEYS if k in s} for s in summary["signals"] if isinstance(s, dict)]
+    return out
+
+
 def headline(summary: dict | None, rows: list | None) -> dict:
     """What the page says in one line: "All quiet" only when nothing is open and every reading holds. A list or a
     summary that could not be read is never quiet."""
@@ -108,7 +122,8 @@ def headline(summary: dict | None, rows: list | None) -> dict:
             services = _services(row)
             status = [a.get("status") for a in row.get("alerts") or [] if isinstance(a, dict)]
             if row.get("outcome") is None:
-                reasons.append(f"incident {_clean(row.get('id'), 80)} is still running ({_title(row)})")
+                if row.get("phase") != "closed":  # a closed row with no outcome in it yet is not running
+                    reasons.append(f"incident {_clean(row.get('id'), 80)} is still running ({_title(row)})")
             elif row["outcome"] in OPEN_OUTCOMES and not (services & newer) \
                     and not (status and all(x == "resolved" for x in status)):
                 reasons.append(f"incident {_clean(row.get('id'), 80)} ended in {_clean(row['outcome'], 20)} and nobody "
@@ -184,7 +199,7 @@ def create_app(http: httpx.AsyncClient | None = None, ops_url: str | None = None
         errors = {k: v for k, v in (("summary", e1), ("approvals", e2), ("state", e3), ("agent", e4),
                                     ("pages", e5)) if v}
         rows = listed.get("incidents") if isinstance(listed, dict) and isinstance(listed.get("incidents"), list) else None
-        return {"summary": summary, "approvals": (approvals or {}).get("pending", []), "state": state,
+        return {"summary": _summary_view(summary), "approvals": (approvals or {}).get("pending", []), "state": state,
                 "agent": agent_health, "pages": (pages or {}).get("pages", []), "errors": errors,
                 "headline": headline(summary if isinstance(summary, dict) else None, None if e6 else rows)}
 
