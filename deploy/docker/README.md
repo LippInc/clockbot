@@ -74,6 +74,39 @@ docker compose -f deploy/docker/compose.yml run --rm oncall check --live        
 docker compose -f deploy/docker/compose.yml run --rm oncall check --test-alert web    # one marked test alert, its report
 ```
 
+#### First incident, two ways
+
+**A test alert.** `docker compose -f deploy/docker/compose.yml run --rm oncall check --test-alert web` sends one marked test alert for that service through Clockbot's own alert path (it asks for the approval token: `CLOCKBOT_APPROVAL_TOKEN` in `deploy/docker/.env`). The agent opens an incident, reads your app and decides once with the rules table; it never runs a fix and never calls the model. It writes a real report (`deploy/docker/runs/<incident>/report.md`) and sends one page. On a healthy app the headline reads `TEST: ClockbotTestAlert on web`, `NO_ACTION`.
+
+**A real alert from a `generic` source.** Add this to your setup file (if it already has an `alerts:` section, add only the `mycheck` source to it; `web` is a service id of your file and the token is the install's own `ALERT_WEBHOOK_TOKEN`), then recreate the ops API (`docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`):
+
+```yaml
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - id: mycheck
+      kind: generic
+      secret_env: ALERT_WEBHOOK_TOKEN
+      auth: bearer
+      fields: {name: name, status: status, service: service, fingerprint: id}
+      firing_values: ["down"]
+      resolved_values: ["up"]
+```
+
+Send this body to `/v1/alerts/in/mycheck`:
+
+```json
+{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}
+```
+
+The ops API is not published on the host, so the command runs on your app's network (it pulls `curlimages/curl` once):
+
+```bash
+docker run --rm --network "$(grep '^APP_NETWORK=' deploy/docker/.env | cut -d= -f2)" curlimages/curl:8.10.1 -s -X POST http://opsapi:7000/v1/alerts/in/mycheck -H "Authorization: Bearer $(grep '^ALERT_WEBHOOK_TOKEN=' deploy/docker/.env | cut -d= -f2)" -H 'Content-Type: application/json' -d '{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}'
+```
+
+It answers `{"received": 1, "changed": 1}`. Send the body again with `"status": "up"` and the alert resolves.
+
 If `proxyconf` fails, the file did not render a proxy rule and nothing else starts:
 `docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
 

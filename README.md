@@ -78,6 +78,45 @@ Health probes and container or unit state need no monitoring stack of your own. 
 
 Alerts come from Clockbot's own checks (on by default: a service that stops answering its health probe) or are posted to the ops API by Alertmanager, Grafana, Sentry, Checkly, Uptime Kuma, or any sender you map with a `generic` source (`POST /v1/alerts/in/<source id>`).
 
+### First incident, two ways
+
+**A test alert.** `python tools/setup.py check --test-alert web` (Docker install: `docker compose -f deploy/docker/compose.yml run --rm oncall check --test-alert web`) sends one marked test alert for that service through Clockbot's own alert path. The agent opens an incident, reads your app and decides once with the rules table; it never runs a fix and never calls the model. It writes a real report (`runs/<incident>/report.md`; Docker install: `deploy/docker/runs/`; host install: `/var/lib/clockbot-agent/runs/`) and sends one page. On a healthy app the headline reads `TEST: ClockbotTestAlert on web`, `NO_ACTION`.
+
+**A real alert from a `generic` source.** Add this to your setup file (if it already has an `alerts:` section, add only the `mycheck` source to it; `web` is a service id of your file and the token is the install's own `ALERT_WEBHOOK_TOKEN`), then recreate the ops API (Docker: `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`; host: `sudo bash deploy/host/install.sh clockbot.yaml`):
+
+```yaml
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - id: mycheck
+      kind: generic
+      secret_env: ALERT_WEBHOOK_TOKEN
+      auth: bearer
+      fields: {name: name, status: status, service: service, fingerprint: id}
+      firing_values: ["down"]
+      resolved_values: ["up"]
+```
+
+Send this body to `/v1/alerts/in/mycheck`:
+
+```json
+{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}
+```
+
+On the host the command is:
+
+```bash
+curl -s -X POST http://127.0.0.1:470/v1/alerts/in/mycheck -H "Authorization: Bearer $(sudo grep '^ALERT_WEBHOOK_TOKEN=' /etc/clockbot/ops.env | cut -d= -f2)" -H 'Content-Type: application/json' -d '{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}'
+```
+
+In the Docker install the ops API is not published on the host, so the command runs on your app's network (it needs `curlimages/curl` pulled once):
+
+```bash
+docker run --rm --network "$(grep '^APP_NETWORK=' deploy/docker/.env | cut -d= -f2)" curlimages/curl:8.10.1 -s -X POST http://opsapi:7000/v1/alerts/in/mycheck -H "Authorization: Bearer $(grep '^ALERT_WEBHOOK_TOKEN=' deploy/docker/.env | cut -d= -f2)" -H 'Content-Type: application/json' -d '{"name": "CheckoutSlow", "status": "down", "service": "web", "id": "check-1"}'
+```
+
+It answers `{"received": 1, "changed": 1}`. Send the body again with `"status": "up"` and the alert resolves.
+
 Before you trust it, prove the setup against the running Clockbot, in this order. In the Docker install run steps 2 and 3 as `docker compose -f deploy/docker/compose.yml run --rm oncall check --live` (and `... oncall check --test-alert <service>`), since only Clockbot's own network reaches the ops API; on a host install run them as written. Both ask for the approval token at a hidden prompt (`--token-stdin` reads it from stdin).
 
 1. `python tools/setup.py check <file>`: the file loads. Good: the summary, each service's alert rules and each action's mode, exit 0.
