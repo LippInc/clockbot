@@ -438,6 +438,9 @@ function snapshot() {
     botRevealHidden: elHidden(".bot-reveal"),
     breakDisabled: (() => { const b = root.querySelector("#break button.brk"); return b ? !!b.disabled : null; })(),
     surpriseBtn: (() => { const b = root.querySelector("#surprise-btn"); return b ? { hidden: !!b.hidden, disabled: !!b.disabled } : null; })(),
+    custText: txt(".cust"),
+    custHidden: elHidden(".cust"),
+    pagesOpen: (() => { const t = root.querySelector("#pages-tile"); return t ? !!t.open : null; })(),
     timelineRows: (() => {
       const tl = root.querySelector("#timeline");
       return tl ? tl.children.filter((c) => c.tagName === "LI").length : 0;

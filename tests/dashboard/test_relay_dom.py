@@ -9,8 +9,10 @@ block landed; the RED assertion lines are recorded in the lane return file.
 """
 from __future__ import annotations
 
+import json
 import re
 import time
+from pathlib import Path
 
 import pytest
 
@@ -340,3 +342,127 @@ def test_static_guard_the_honest_line_and_the_real_apps_link_live_in_the_source(
     assert "body.relay" in css
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     assert "Shop health" not in html
+
+
+# ---- Ship step 3: false alarm, hand-over, the customer panel, phone order. ----
+# The critic's binding fix: the edge states are proved through the DOM with the real holdout
+# traces (traces/holdout/*-s101/audit.jsonl), not only with synthetic events.
+
+def holdout(scen):
+    p = Path(__file__).parents[2] / "traces" / "holdout" / f"{scen}-s101" / "audit.jsonl"
+    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def holdout_world(scen, tag="9011"):
+    evs = holdout(scen)
+    opened_ev = next(e for e in evs if e["type"] == "incident_opened")
+    opened = opened_ev["data"] or {}
+    onset = opened_ev["ts"]
+    outcome = next((e["data"]["outcome"] for e in evs if e["type"] == "outcome" and e.get("data")), None)
+    # the trace is from 2026-11-28; the page auto-loads only a RECENT newest incident, so the
+    # synthetic id is wall-clock fresh. The event data (times, reads, decisions) stays real.
+    iid_ = mk_iid(time.time() - 3600, tag)
+    row = {"id": iid_, "phase": "closed", "step": "", "outcome": outcome, "mode": opened.get("mode"),
+           "alerts": [{"alertname": a.get("alertname"), "status": a.get("status", "resolved"),
+                       "service": (a.get("labels") or {}).get("service")} for a in opened.get("alerts", [])]}
+    w = make_world(incidents=[row], details={iid_: detail(iid_, evs)},
+                   brk=break_resp(scen, onset - 20), chaos_status={"active_run": "r-fixture-0001"})
+    return w, iid_, onset
+
+
+def test_false_alarm_from_the_real_holdout_trace_closes_as_no_fix_needed():
+    w, iid_, onset = holdout_world("false-alarm")
+    s = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])
+    d = s["done"]
+    assert d["bodyPage"] == "done"
+    # figures below are computed from the trace itself: the page's onset is the alarm
+    # (incident_opened's data.onset_ts), which sits ~4.2 s before the opened event's ts
+    assert d["doneLine"] == "Closed, no fix needed, at 0:18. LIVE mode."
+    assert "Fixed and verified" not in (d["botText"] or "")  # never overclaims a fix
+    assert d["barTime"] == "0:18"
+    assert d["custHidden"] is False
+    # no reading ever left its limit: the brief's all-held sentence, not per-reading rows
+    assert "The customer-side readings stayed inside their limits during this run." in d["custText"]
+    assert "went outside" not in d["custText"]
+
+
+def test_payments_down_from_the_real_holdout_trace_opens_pages_sent_and_speaks_the_customer_rows():
+    w, iid_, onset = holdout_world("payments-down", tag="9012")
+    s = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])
+    d = s["done"]
+    assert d["bodyPage"] == "done"
+    # figures computed from the trace itself, as the page does: onset = data.onset_ts
+    assert d["doneLine"] == "Fixed and verified in 1:10, 50 s inside the 2:00 target. LIVE mode."
+    assert d["barTime"] == "1:10"
+    assert d["pagesOpen"] is True  # the run paged on-call: the delivery lines live in Pages sent
+    assert "client_success_ratio (needs >= 0.99): went outside at 0:04, back inside at 0:50." in d["custText"]
+    assert "active_liveness (needs == 1): stayed inside its limit the whole run." in d["custText"]
+    assert "stayed inside their limits during this run" not in d["custText"]  # one did not: no all-held line
+
+
+def test_a_handover_run_reads_handed_to_a_human_and_a_reading_still_outside_says_so():
+    onset = time.time() - 3600
+    iid_ = mk_iid(onset, "9013")
+    evs = [
+        ev(0, "incident_opened", onset, {"mode": "RULES", "alerts": [
+            {"alertname": "PaymentsUnreachable", "status": "firing", "labels": {"service": "payments"}}]}),
+        ev(1, "start_state", onset + 0.4, {"at": onset + 0.4, "reads": [
+            {"query": "client_success_ratio", "op": ">=", "threshold": 0.99, "value": 0.47, "state": "fail"}]}),
+        ev(2, "decision", onset + 3, {"kind": "ACT", "reason": "payments unreachable",
+                                      "candidate": {"op": "noop", "params": {}}, "outcomes": []}),
+        ev(3, "verify_result", onset + 100, {"status": "NOT_RECOVERED", "polls": 2, "reason": "still failing",
+            "history": [{"at": onset + 60, "state": "fail",
+                         "reads": [{"query": "client_success_ratio", "state": "fail", "value": 0.5}]}]}),
+        ev(4, "outcome", onset + 101, {"outcome": "HANDOVER", "reason": "no fix is met"}),
+        ev(5, "page", onset + 101.5, {"kind": "decision", "lines": 6, "status": "sent"}),
+    ]
+    w = make_world(incidents=[row_closed(iid_, outcome="HANDOVER")],
+                   details={iid_: detail(iid_, evs)},
+                   brk=break_resp("payments-down", onset - 20),
+                   chaos_status={"active_run": "r-fixture-0001"})
+    s = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])
+    d = s["done"]
+    assert d["bodyPage"] == "done"
+    assert d["doneLine"] == "Handed to a human at 1:41. RULES mode."
+    assert "Fixed and verified" not in (d["botText"] or "")
+    assert d["pagesOpen"] is True  # the hand-over flow: the page goes to Pages sent
+    assert "went outside at 0:00 and was still outside when the run closed." in d["custText"]
+
+
+def test_static_guard_phone_done_order_is_grader_then_bot_then_you():
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    blk = css[css.index("@media (max-width:759px)"):]
+    blk = blk[:blk.index("\n}") + 1]
+    assert 'body.relay[data-page="done"] .leg.grd { order:1; }' in blk
+    assert 'body.relay[data-page="done"] .leg.bot { order:2; }' in blk
+    assert 'body.relay[data-page="done"] .leg.you { order:3; }' in blk
+
+
+def test_static_guard_hidden_beats_data_show_so_empty_panels_stay_painted_away():
+    # the data-show rules set display:block at their state; the UA default for the hidden
+    # attribute would lose to that, so style.css must win it back — else a hidden-but-empty
+    # .cust at done still paints its border-top as a stray line
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    show = css.index('body.relay[data-page="done"] [data-show~="done"] { display:block; }')
+    guard = css.index("body.relay [data-show][hidden] { display:none; }")
+    assert guard > show  # same specificity: later in source wins
+
+
+def test_customer_panel_hides_when_the_run_has_no_readings():
+    onset = time.time() - 3600
+    iid_ = mk_iid(onset, "9014")
+    evs = [
+        ev(0, "incident_opened", onset, {"mode": "RULES", "alerts": [
+            {"alertname": "PaymentsUnreachable", "status": "firing", "labels": {"service": "payments"}}]}),
+        ev(1, "decision", onset + 3, {"kind": "ACT", "reason": "killed by operator",
+                                      "candidate": {"op": "noop", "params": {}}, "outcomes": []}),
+        ev(2, "outcome", onset + 5, {"outcome": "KILLED", "reason": "killed by operator"}),
+    ]
+    w = make_world(incidents=[row_closed(iid_, outcome="KILLED")],
+                   details={iid_: detail(iid_, evs)},
+                   brk=break_resp("payments-down", onset - 20),
+                   chaos_status={"active_run": "r-fixture-0001"})
+    s = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])
+    d = s["done"]
+    assert d["bodyPage"] == "done"
+    assert d["custHidden"] is True  # no readings to speak of: no panel, no stray border

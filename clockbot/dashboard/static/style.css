@@ -787,6 +787,9 @@ body.relay[data-page="arrive"] [data-show~="arrive"] { display:block; }
 body.relay[data-page="waiting"] [data-show~="waiting"] { display:block; }
 body.relay[data-page="running"] [data-show~="running"] { display:block; }
 body.relay[data-page="done"] [data-show~="done"] { display:block; }
+/* the page hides some shown elements with the hidden attribute (bot-reveal, .cust);
+   an author display rule would beat the UA default, so hidden must win back here */
+body.relay [data-show][hidden] { display:none; }
 body.relay .honest { max-width:1060px; margin:10px auto 0; padding:12px 18px; border:1px solid var(--r-line); border-left:3px solid var(--paper-green); border-radius:10px; background:var(--r-surface); }
 body.relay .honest-line { margin:0; color:var(--r-ink); font-size:15px; line-height:1.5; }
 body.relay .honest-go { margin:6px 0 0; }
@@ -854,6 +857,11 @@ body.relay .tile[open] summary { margin-bottom:8px; }
   body.relay .bar-t { font-size:32px; }
 }
 @media (prefers-reduced-motion: reduce) { body.relay .cells i.is-now { animation:none; } }
+body.relay .cust { margin:10px 0 0; padding-top:10px; border-top:1px solid var(--r-line); }
+body.relay .cust-t { margin:0 0 6px; font-weight:600; }
+body.relay .cust-rows { margin:0; padding-left:18px; }
+body.relay .cust-rows li { margin:2px 0; }
+body.relay .cust-all { margin:0; }
 body.relay #surprise-btn { border-color:#8fa2ff; background:rgba(143,162,255,.08); }
 body.relay #surprise-btn::before { background:rgba(143,162,255,.55); }
 body.relay #surprise-btn .brk-h { color:#c9d4ff; }

@@ -1935,7 +1935,7 @@
       if (n === TARGET_S) return `Fixed and verified in ${dur(n)}, exactly on the 2:00 target.${mode}`;
       return `Fixed and verified in ${dur(n)}, ${n - TARGET_S} s over the 2:00 target.${mode}`;
     }
-    const at = d.endTs ? `at ${dur(d.endTs - d.onset)}` : "";
+    const at = d.endTs ? `at ${dur(Math.round(d.endTs - d.onset))}` : "";
     if (d.state === "noaction") return `Closed, no fix needed, ${at}.${mode}`;
     if (d.state === "handover") return `Handed to a human ${at}.${mode}`;
     if (d.state === "killed") return `Stopped with the kill switch ${at}.${mode}`;
@@ -1961,6 +1961,50 @@
       RELAY.botReveal.hidden = false;
       RELAY.botReveal.textContent = `The fault was: ${t}.`;
     }
+  }
+  function customerRows(r) {
+    // Lead fix 8: the customer's side, from the run's own readings only (its start check and its
+    // recovery polls). Each reading gets one plain line, with the limit the run checked against.
+    // No composed "fails, then succeeds" story: a reading that never left its limit says so.
+    const d = r && r.d;
+    if (!d || typeof d.onset !== "number" || !Array.isArray(r.events)) return null;
+    const seen = new Map();
+    const note = (q, op, th, state, ts) => {
+      if (!q) return;
+      let e = seen.get(q);
+      if (!e) { e = { limit: "", outside: null, back: null }; seen.set(q, e); }
+      if (e.limit === "" && op && typeof th === "number") e.limit = `${op} ${th}`;
+      if (state !== "pass") { if (e.outside === null) e.outside = ts; }
+      else if (e.outside !== null && e.back === null) e.back = ts;
+    };
+    for (const e of r.events) {
+      const x = e.data || {};
+      if (e.type === "start_state") for (const y of x.reads || []) note(y.query || y.reading, y.op, y.threshold, y.state, x.at || e.ts);
+      else if (e.type === "verify_result") for (const p of x.history || []) for (const y of p.reads || []) note(y.query || y.reading, y.op, y.threshold, y.state, p.at);
+    }
+    if (!seen.size) return null;
+    const atOf = (ts) => dur(Math.round(Math.max(0, ts - d.onset)));
+    const lim = (e) => e.limit ? ` (needs ${e.limit})` : "";
+    const rows = [];
+    let held = true;
+    for (const [q, e] of seen) {
+      if (e.outside === null) rows.push(h("li", null, h("b", { text: q }), lim(e), ": stayed inside its limit the whole run."));
+      else {
+        held = false;
+        if (e.back !== null) rows.push(h("li", null, h("b", { text: q }), lim(e), `: went outside at ${atOf(e.outside)}, back inside at ${atOf(e.back)}.`));
+        else rows.push(h("li", null, h("b", { text: q }), lim(e), `: went outside at ${atOf(e.outside)} and was still outside when the run closed.`));
+      }
+    }
+    return { held, rows };
+  }
+  function renderCustomer(r) {
+    if (!RELAY.customer) return;
+    const c = r ? customerRows(r) : null;
+    if (!c) { RELAY.customer.hidden = true; RELAY.customer.replaceChildren(); return; }
+    RELAY.customer.hidden = false;
+    const head = h("p", { class: "cust-t", text: "The customer's side" });
+    if (c.held) RELAY.customer.replaceChildren(head, h("p", { class: "cust-all", text: "The customer-side readings stayed inside their limits during this run." }));
+    else RELAY.customer.replaceChildren(head, h("ul", { class: "cust-rows" }, c.rows));
   }
   function buildBar(host) {
     const cells = h("div", { class: "cells", role: "img", "aria-label": "Twelve blocks of ten seconds: the 2:00 target" });
@@ -2052,7 +2096,13 @@
       const doneTxt = RELAY.botDone && RELAY.botDone.querySelector(".bot-done-txt");
       if (doneTxt) doneTxt.textContent = relayDoneLine(r, d);
       renderReveal(r);
+      // a run that paged on-call: its delivery lines live in the Pages sent tile (D3 hand-over flow)
+      if ((r.events || []).some((e) => e && e.type === "page")) {
+        const tile = $("pages-tile");
+        if (tile && !tile.open) tile.open = true;
+      }
     }
+    renderCustomer(st === "done" ? r : null);
     renderReceipt(st, d);
     renderLastRun(st);
   }
@@ -2087,12 +2137,13 @@
     RELAY.botDone = h("p", { class: "leg-sub bot-done", "data-show": "done" }, h("span", { class: "bot-done-txt", text: "" }));
     RELAY.botCause = h("p", { class: "leg-sub bot-cause", "data-show": "done", text: "" });
     RELAY.botReveal = h("p", { class: "leg-sub bot-reveal", "data-show": "done", hidden: true, text: "" });
+    RELAY.customer = h("div", { class: "cust", "data-show": "done", hidden: true });
     RELAY.lastRun = h("p", { class: "last-run leg-sub", "data-show": "arrive" });
     legBot.append(botClock,
       h("p", { class: "leg-sub", "data-show": "arrive", text: "Target: from the store's alarm to a verified fix inside 2:00. Below is Clockbot's audit log, live as it writes it." }),
       RELAY.botWait,
       h("p", { class: "leg-sub bot-run", "data-show": "running" }, h("b", { class: "live", text: "live" }), RELAY.botRunTxt),
-      RELAY.botDone, RELAY.botCause, RELAY.botReveal, RELAY.lastRun, $("log"));
+      RELAY.botDone, RELAY.botCause, RELAY.botReveal, RELAY.customer, RELAY.lastRun, $("log"));
     const grdLegend = h("div", { class: "grd-legend", "data-show": "arrive" },
       h("p", { class: "grd-intro", text: "After Clockbot closes the incident, a separate grader reads the app on its own and writes one word:" }),
       h("dl", { class: "words" },
