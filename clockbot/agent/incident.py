@@ -257,6 +257,8 @@ def _row_from_log(folder: Path) -> dict:
                     alerts.setdefault(str(a["fingerprint"]), _row_alert(a))
         elif t in ("resolved_alert", "alert_refired") and str(d.get("fingerprint")) in alerts:
             alerts[str(d["fingerprint"])]["status"] = "resolved" if t == "resolved_alert" else "firing"
+        elif t == "alert_passed_on":  # it went to an incident of its own: not this one's any more
+            alerts.pop(str(d.get("fingerprint")), None)
         elif t == "outcome":
             row["outcome"] = d.get("outcome")
         elif t == "reset":

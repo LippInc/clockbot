@@ -140,3 +140,19 @@ async def test_the_rows_are_newest_first_and_a_running_incident_has_no_outcome(t
     assert row_of(m, second)["outcome"] is None and row_of(m, second)["phase"] != "closed"
     m.incidents[second].task.cancel()
     await asyncio.gather(m.incidents[second].task, return_exceptions=True)
+
+
+async def test_c2_passed_on_alert_after_restart_with_no_row_file(tmp_path):
+    """A2 review L3: an alert passed on to another incident is no longer the first one's, also when its row is read
+    back from the log (row file missing, or a recovered incident)."""
+    from . import test_verify_join as vj
+
+    clock, ops, m = vj.switch_world(tmp_path)
+    [a] = m.on_alerts([vj.alert("ShopErrorRateHigh", "a")])
+    await vj.verifying(m, a)
+    m.on_alerts([vj.alert("ShopMemoryHigh", "b")])
+    await vj.drain(m)
+    assert [x["fingerprint"] for x in row_of(m, a)["alerts"]] == ["a"]          # in memory
+    (tmp_path / a / incmod.ROW_FILE).unlink()
+    m2 = incmod.Manager(ops, VIEW, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
+    assert [x["fingerprint"] for x in row_of(m2, a)["alerts"]] == ["a"]         # read back from the log
