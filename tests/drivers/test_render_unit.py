@@ -1600,10 +1600,26 @@ async def test_asleep_never_one_on_paid_plan_or_suspended_service():
     _quiet_events(fake)
     fake.service["serviceDetails"]["plan"] = "starter"
     drv = await resolved(fake)
-    assert (await drv.state(SVC)).get("asleep") != 1
+    assert (await drv.state(SVC))["asleep"] == 0
     fake.service["serviceDetails"]["plan"] = "free"
     fake.service["suspended"] = "suspended"
-    assert (await drv.state(SVC)).get("asleep") != 1
+    assert (await drv.state(SVC))["asleep"] == 0
+    fake.service = static_site(SID)
+    assert (await drv.state(SVC))["asleep"] == 0
+
+
+async def test_asleep_left_out_when_instances_have_no_readable_id():
+    from clockbot.readings import NOT_CHECKED, runtime_readings
+
+    fake = FakeRender()
+    _quiet_events(fake)
+    fake.instances = [{"id": "inst-123", "createdAt": "2026-11-28T12:00:00Z"}]
+    drv = await resolved(fake)
+    st = await drv.state(SVC)
+    assert "asleep" not in st
+    vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+    assert vals["web.asleep"].state == NOT_CHECKED
+    assert vals["web.asleep"].why == "driver does not report it"
 
 
 async def test_asleep_left_out_with_a_why_when_instances_or_plan_unreadable():
