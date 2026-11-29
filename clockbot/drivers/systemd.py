@@ -204,6 +204,9 @@ class SystemdDriver:
         stay inside `max_lines` and `max_bytes`, and when an entry had to be left out (its MESSAGE null, not text, or
         missing, or the line not a journal entry): a window with a hole in it is not whole."""
         unit = self._unit(service)
+        if unit.endswith("@.service"):
+            raise DriverError(f"{unit} is a template with no instance name, so no journal entry belongs to it; declare an "
+                              f"instance such as {unit[:-len('.service')]}name.service for its logs")
         argv = [self._journalctl, "-u", unit, "-n", str(int(tail)), "--no-pager", "-o", "json",
                 "--all", JOURNAL_FIELDS]
         if since is not None:
@@ -219,6 +222,9 @@ class SystemdDriver:
             raise DriverError(f"`journalctl -u {unit}` failed (rc {rc}): {_short(err or out, 120)}")
         with self._lock:
             self._left_out.get(unit, {}).pop("logs", None)
+        if not out.strip():
+            # journalctl says nothing for a unit that does not exist just as for one that has logged nothing: ask once
+            await self.resolve(service)     # DriverError unless the unit is loaded
         keeper = Keeper(max_lines, max_bytes)
         left_out = bad = 0
         for raw in out.splitlines():
