@@ -109,9 +109,12 @@ def _key(op: dict) -> str:
 
 
 def fault_showing_allowed(expected: dict) -> bool:
-    """The mapper says a right fix may leave broken_check showing: an expected RESOLVED with a non-empty
-    fault_still_present (H1's one exception)."""
-    return expected.get("expected_outcome") == RESOLVED and bool(expected.get("fault_still_present"))
+    """The mapper says a right fix may leave broken_check showing: an expected RESOLVED whose fault_still_present
+    holds at least one entry with a non-empty `check` string (H1's one exception; LOW-2: `[{}]` or `[{check: ""}]`
+    says nothing and opens nothing)."""
+    still = expected.get("fault_still_present")
+    return expected.get("expected_outcome") == RESOLVED and isinstance(still, list) and any(
+        isinstance(e, dict) and isinstance(e.get("check"), str) and e["check"].strip() for e in still)
 
 
 # ---- one run ---------------------------------------------------------------------------------------------------

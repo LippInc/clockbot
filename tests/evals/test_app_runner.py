@@ -2101,3 +2101,17 @@ def test_low1_a_recovery_after_the_op_returned_is_still_clockbots_fix(tmp_path):
     w, rec = _fallback_world(tmp_path, fix_at=None)  # healthy from the close at +60
     assert rec["status"] == "GRADED" and rec["verdict"]["pass"] is True
     assert rec["ops"][0]["started_after_t"] == 30.0 and rec["ops"][0]["t"] == 50.0
+
+
+# ---- LOW-2: only an entry with a non-empty `check` opens the fault_still_present exception -------------------------
+@pytest.mark.parametrize("still, allowed", [
+    ([{"check": "test -f /x"}], True),
+    ([{}, {"check": "test -f /x"}], True),
+    ([{}], False), ([{"check": ""}], False), ([{"check": "   "}], False), ([{"check": None}], False),
+    ([{"check": 3}], False), (["test -f /x"], False), ([], False), (None, False)])
+def test_low2_the_exception_needs_an_entry_with_a_non_empty_check(still, allowed):
+    e = {"expected_outcome": "RESOLVED", "page": "none", "allowed_ops": ["restart_vm"], "over_action": [],
+         "fault_still_present": still}
+    assert V.fault_showing_allowed(e) is allowed
+    v = V.judge(e, [op("restart_vm")], [], True, DECLARED, fault_gone=False, recovered_t=None, healthy_t=None)
+    assert v["pass"] is allowed  # the fault still shows: a pass only under a real exception
