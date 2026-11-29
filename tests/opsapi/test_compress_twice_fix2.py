@@ -11,6 +11,7 @@ from pathlib import Path
 import httpx
 import pytest
 
+from clockbot.drivers import hostfiles  # noqa: F401  (imported before a test patches os.rename: `fd_ops()` is decided at import)
 from clockbot.opsapi import config, jobs, telemetry
 from clockbot.opsapi.jobs import Cancelled, CancelToken
 
@@ -120,7 +121,8 @@ async def test_the_disk_reading_lists_a_kept_log_with_its_size_and_never_as_rota
 
 
 @pytest.mark.skipif(not hasattr(os, "O_DIRECTORY"), reason="the legacy compress calls the driver: Linux only")
-async def test_bytes_freed_does_not_count_a_kept_copy_as_freed(tmp_path, monkeypatch):
+async def test_bytes_freed_is_what_was_freed_when_the_app_deletes_a_log_meanwhile(tmp_path, monkeypatch):
+    """Fix run 5: the refused file's copy is removed (no `copy_kept_bytes`), so `bytes_freed` is the other file's saving."""
     d = folder_of(tmp_path, ["app.log", "app.log.1", "app.log.2"])
     real_rename, hit = os.rename, []
 
@@ -137,6 +139,6 @@ async def test_bytes_freed_does_not_count_a_kept_copy_as_freed(tmp_path, monkeyp
     done = [f for f in res["files"] if "bytes_before" in f]
     refused = [f for f in res["files"] if "refused" in f]
     assert hit and len(done) == 1 and len(refused) == 1, res
-    gz_size = (d / "app.log.1.gz").stat().st_size
-    assert refused[0]["copy_kept_bytes"] == gz_size and gz_size > 0
-    assert res["bytes_freed"] == (done[0]["bytes_before"] - done[0]["bytes_after"]) - gz_size   # the kept copy is not "freed"
+    assert "copy_kept_bytes" not in refused[0] and "copy_kept" not in refused[0]
+    assert not (d / "app.log.1.gz").exists()
+    assert res["bytes_freed"] == done[0]["bytes_before"] - done[0]["bytes_after"] > 0

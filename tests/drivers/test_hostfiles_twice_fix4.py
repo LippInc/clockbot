@@ -3,7 +3,8 @@
 - MED-1: a rotated name that is not valid UTF-8 (`app\\xff.log.1`) must not break compress (the length check of the private
   name used `str.encode()`, which raises on a surrogate-escaped name, after the `.gz` was published);
 - MED-2a: a refused publish removes our finished copy while the original still exists (it costs nothing, like doing nothing);
-  the copy is kept, and counted in `copy_kept_bytes`, only when the app has already deleted the original;
+  (fix run 5 made this always: the copy is removed also when the app has already deleted the original, so there is no
+  `copy_kept` / `copy_kept_bytes` any more);
 - LOW-1: `copy_kept_bytes` on the guard path, the long-name fallback on the not-ours path, and the forced step of the double
   rollover test really runs.
 The legacy arm's job-level tests are in tests/opsapi/test_compress_twice_fix4.py."""
@@ -144,7 +145,7 @@ def test_a_not_utf8_name_that_is_not_ours_is_kept_whole_under_a_kept_name(tmp_pa
     got = one(d, BAD)
     assert got["refused"] == hf.CHANGED and got["was_named"] == BAD, got
     assert (d / got["kept_as"]).read_bytes() == B and ".clockbot-kept-" in got["kept_as"]
-    assert holds(tmp_path, A) and holds(tmp_path, B)
+    assert holds(tmp_path, B) and not (d / (BAD + ".gz")).exists()      # fix run 5: A is gone (the app replaced it), no copy of it is left
 
 
 # ---- MED-2a: a refused publish removes our copy while the original still exists ----------------------------------------------
@@ -198,25 +199,26 @@ def test_the_guard_path_removes_our_copy_too_when_the_name_only_moved(tmp_path, 
 
 
 @pytest.mark.parametrize("path", list(SHAPES))
-def test_the_copy_is_kept_and_counted_when_the_app_already_deleted_the_original_on_the_guard_path(tmp_path, monkeypatch, path):
+def test_the_copy_is_removed_too_when_the_app_already_deleted_the_original_on_the_guard_path(tmp_path, monkeypatch, path):
+    """Fix run 5 (MED-1a): a refused publish ALWAYS removes our copy. This used to keep it ("the only copy")."""
     files, new_gz = SHAPES[path]
     d = folder_of(tmp_path, files)
     hit = delete_after_the_publish(monkeypatch, d, "app.log.1")
     got = one(d)
-    gz_size = (d / new_gz).stat().st_size
-    assert hit and got["refused"] == hf.CHANGED and got["copy_kept_bytes"] == gz_size > 0, got      # LOW-1(a)
-    assert "copy_kept" in got and gzip.decompress((d / new_gz).read_bytes()) == A                  # the only copy of A
+    assert hit and got["refused"] == hf.CHANGED, got
+    assert "copy_kept" not in got and "copy_kept_bytes" not in got, got
+    assert not (d / new_gz).exists(), sorted(p.name for p in d.iterdir())
 
 
 @pytest.mark.parametrize("path", list(SHAPES))
-def test_the_copy_is_kept_and_counted_when_the_app_deleted_the_original_before_the_take_away(tmp_path, monkeypatch, path):
+def test_the_copy_is_removed_too_when_the_app_deleted_the_original_before_the_take_away(tmp_path, monkeypatch, path):
     files, new_gz = SHAPES[path]
     d = folder_of(tmp_path, files)
     hit = delete_before_the_take_away(monkeypatch, d, "app.log.1")
     got = one(d)
-    gz_size = (d / new_gz).stat().st_size
-    assert hit and got["refused"] == hf.CHANGED and got["copy_kept_bytes"] == gz_size > 0, got
-    assert gzip.decompress((d / new_gz).read_bytes()) == A
+    assert hit and got["refused"] == hf.CHANGED, got
+    assert "copy_kept" not in got and "copy_kept_bytes" not in got, got
+    assert not (d / new_gz).exists(), sorted(p.name for p in d.iterdir())
 
 
 # ---- LOW-1(c): the long-name fallback, on the not-ours path -------------------------------------------------------------------
@@ -238,12 +240,13 @@ def test_a_long_name_is_kept_under_a_private_name_when_it_is_not_ours(tmp_path, 
     assert c.state == "not_met" and kept in c.detail, c
 
 
-def test_the_long_name_fallback_keeps_both_logs(tmp_path, monkeypatch):
+def test_the_long_name_fallback_keeps_the_log_that_is_there_and_no_copy_of_the_one_the_app_replaced(tmp_path, monkeypatch):
     name = "x" * (229 - len(".log.1")) + ".log.1"
     d = folder_of(tmp_path, {name: A})
     swap_before_the_take_away(monkeypatch, d, name, B)
     one(d, name)
-    assert holds(tmp_path, B) and holds(tmp_path, A)       # A in its .gz, B under the private name
+    assert holds(tmp_path, B)                              # B under the private name
+    assert not [p for p in d.iterdir() if p.name.endswith(".gz")]       # fix run 5: our copy of A is removed
 
 
 # ---- LOW-1(b): the double rollover test's forced steps really run -----------------------------------------------------------

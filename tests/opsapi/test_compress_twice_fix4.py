@@ -75,7 +75,7 @@ async def test_the_job_stops_after_three_refused_files_and_says_the_app_rotates_
     with pytest.raises(StepFailed) as got:
         await steps[0].fn(CancelToken())
     text = str(got.value)
-    assert "rotates" in text and "faster" in text and "free space" in text and "3 " in text, text
+    assert text == jobs.rotated_too_fast_text(3, 3), text
     assert len(seen) == 3, seen                                         # it stopped: files 4..1 were never opened
     names = sorted(p.name for p in d.iterdir())
     assert not [n for n in names if n.endswith(".gz")], names           # the copies of the refused files were removed
@@ -92,19 +92,21 @@ async def test_one_refused_file_does_not_stop_the_job(tmp_path, monkeypatch):
     assert res["bytes_freed"] > 0
 
 
-async def test_the_job_stops_when_the_kept_copies_make_the_net_not_positive(tmp_path, monkeypatch):
+async def test_a_job_whose_files_the_app_deletes_stops_after_three_and_leaves_no_copy(tmp_path, monkeypatch):
+    """Fix run 5: the app prunes (deletes) each log while it is taken away; our copy is removed, not kept (so net bytes freed
+    is never below 0 because of a kept copy), and the job stops by the refusal rule."""
     d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 6)})
     seen = app_deletes_the_log(monkeypatch, d)
-    with pytest.raises(StepFailed, match="faster than compressing can free space"):
+    with pytest.raises(StepFailed, match="moved or deleted 3 of the 3 files tried"):
         await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())
-    assert len(seen) == 1                                               # after the first file: net bytes freed is below 0
-    assert holds(tmp_path, A)                                           # the only copy of that content is kept
+    assert len(seen) == 3
+    assert not [p.name for p in d.iterdir() if p.name.endswith(".gz")]
 
 
-async def test_a_tiny_or_empty_first_file_with_no_refusal_does_not_stop_the_job(tmp_path):
+async def test_a_job_with_a_first_file_that_frees_nothing_and_no_refusal_does_not_stop(tmp_path):
     d = folder_of(tmp_path, {"app.log.5": b"", "app.log.4": b"x", "app.log.3": A, "app.log.2": A, "app.log.1": A})
-    res = await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())     # app.log.5 is first: net bytes freed is below 0
-    assert len(res["files"]) == 5 and all("bytes_before" in f for f in res["files"]), res
+    res = await jobs.compress_steps(None, plan(d))[0].fn(CancelToken())     # fix run 5: the tiny ones are skipped, not compressed
+    assert len(res["files"]) == 3 and all("bytes_before" in f for f in res["files"]), res
 
 
 async def test_the_stop_reaches_the_owner_as_a_failed_job_with_the_plain_text(tmp_path, monkeypatch):
@@ -120,4 +122,4 @@ async def test_the_stop_reaches_the_owner_as_a_failed_job_with_the_plain_text(tm
     task = runner.start("job-1", "compress_logs", {"service": "shop-blue"}, jobs.compress_steps(Tel(), plan(d)))
     await asyncio.wait_for(task, 30)
     state = runner.results["job-1"]
-    assert state["status"] == "failed" and "rotates its logs faster than compressing can free space" in state["error"], state
+    assert state["status"] == "failed" and state["error"] == jobs.rotated_too_fast_text(3, 3), state
