@@ -93,7 +93,7 @@ posix_only = pytest.mark.skipif(os.name == "nt" or BASH is None, reason="file mo
 def sh(script: str, *args: str, env: dict | None = None) -> subprocess.CompletedProcess:
     """Run `script` in bash with lib.sh sourced; stdout and stderr come back as text."""
     full = {**os.environ, **(env or {})}
-    return subprocess.run([BASH, "-c", f'. "$1"; shift; {script}', "bash", LIB.as_posix(), *args], capture_output=True,
+    return subprocess.run([BASH, "-c", f'set -euo pipefail; . "$1"; shift; {script}', "bash", LIB.as_posix(), *args], capture_output=True,
                           text=True, env=full, timeout=60, encoding="utf-8")
 
 

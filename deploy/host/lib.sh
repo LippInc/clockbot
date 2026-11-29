@@ -19,7 +19,7 @@ cb_token() {                      # a random URL-safe token of 32 characters
 # cb_getval FILE NAME: the value of NAME= in FILE (the first line that has it); nothing when absent. For use inside
 # other functions only: callers must not echo it.
 cb_getval() {
-    sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1
+    { sed -n "s/^$2=//p" "$1" 2>/dev/null || true; } | head -n 1
 }
 
 cb_hasname() {                    # cb_hasname FILE NAME: the file has a non-comment NAME= line
