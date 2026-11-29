@@ -12,7 +12,7 @@ python tools/setup.py init --app myapp     # --app: the Compose project name; wr
 ```
 
 `init` only reads that project's containers, running or stopped (`docker ps -a` filtered by its Compose project
-label, then `docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
+label, then `docker inspect` of those); it starts, stops and changes no state, though its health search asks up to 7 paths per port and the app may log them. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
 pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:

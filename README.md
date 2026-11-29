@@ -71,7 +71,7 @@ Clockbot carries no code for any one app. Everything it knows about yours is in 
 
 | Your app runs as | Follow | The setup file |
 |---|---|---|
-| Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads) |
+| Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads: it changes no state, but its health search asks up to 7 paths per port and the app may log them) |
 | systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | written by hand: copy the short example in that page's step 1 and change the unit name and health URL |
 
 A change to `deploy/docker/.env` takes effect at the next `docker compose -f deploy/docker/compose.yml up -d --build`, not before; the setup script prints that line when you re-run it with your key in the file. On Linux and macOS it writes that file with mode 0600 (readable by you only), because it holds your keys.
