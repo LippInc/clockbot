@@ -26,21 +26,27 @@ from urllib.parse import urlsplit
 DOC = "docs/watch-more.md"
 
 # a path segment with one of these words is a purpose-built health endpoint (`/api/health`, `/status/ping`), never
-# a login page, even when the rest of the path is an admin area
+# a login page, even when the rest of the path is an admin area; a segment that starts with `health` or is
+# `heartbeat` counts too (`/healthcheck`, `/health-check`, `/api/heartbeat`, `/health.json`)
 HEALTH_WORDS = ("health", "healthz", "livez", "readyz", "ping", "status", "ready", "alive")
+
+
+def _is_health_word(seg: str) -> bool:
+    return seg in HEALTH_WORDS or seg.startswith("health") or seg == "heartbeat"
 
 
 class LoginishPath(NamedTuple):
     """Path fragments of health URLs that can answer while the app's database is down: a login, an admin page or an
     API. A fragment matches whole path segments at a boundary (`/user/login/` matches `login`; `/loginhealth` and
-    `/admin-health` match nothing), and a path that names a health word in any segment never matches."""
+    `/admin-health` match nothing), where a `/` or a `.` ends a segment (so `/login.php` matches, `/api/v1.2` does
+    not extend a match), and a path that names a health word in any segment never matches."""
 
-    fragments: tuple = ("/login", "/signin", "/sign-in", "/sign_in", "/log-in", "/log_in", "/admin", "/wp-admin",
-                        "/wp-login.php", "/user/login", "/account/login", "/session", "/api", "/graphql")
+    fragments: tuple = ("/login", "/signin", "/sign-in", "/sign_in", "/log-in", "/log_in", "/admin", "/administrator",
+                        "/wp-admin", "/wp-login.php", "/user/login", "/account/login", "/session", "/api", "/graphql")
 
     def match(self, path: str) -> Optional[str]:
         low = (path or "").lower()
-        if any(seg in HEALTH_WORDS for seg in low.split("/")):
+        if any(_is_health_word(seg) for seg in low.split("/")):
             return None
         for frag in self.fragments:
             start = 0
@@ -49,7 +55,7 @@ class LoginishPath(NamedTuple):
                 if i == -1:
                     break
                 after = i + len(frag)
-                if after == len(low) or low[after] == "/":   # the fragment ends at a segment boundary
+                if after == len(low) or low[after] in "/.":   # the fragment ends at a segment boundary
                     return frag
                 start = i + 1
         return None

@@ -160,6 +160,10 @@ WARN_TABLE = [
     ("http://web:8000/api/v4/system/ping", False), ("http://web:8000/loginhealth", False),
     ("http://web:8000/admin-health", False), ("http://web:8000/administrator/health", False),
     ("http://web:8000/status/admin", False), ("http://web:8000/wp-admin/health", False),
+    # fix run 2 (LOW-B): health words with extensions or prefixes, right at 0a39e88, went silent at 930efe1
+    ("http://web:8000/healthcheck", False), ("http://web:8000/heartbeat", False),
+    ("http://web:8000/api/healthcheck", False), ("http://web:8000/api/v1/healthcheck", False),
+    ("http://web:8000/api/health-check", False), ("http://web:8000/api/heartbeat", False),
     ("http://web:8000/login", True), ("http://web:8000/login/", True), ("http://web:8000/signin", True),
     ("http://web:8000/admin", True), ("http://web:8000/Admin/", True), ("http://web:8000/wp-admin/", True),
     ("http://web:8000/user/login", True), ("http://web:8000/api/", True), ("http://web:8000/api/posts", True),
@@ -167,6 +171,11 @@ WARN_TABLE = [
     ("http://web:8000/auth/login", True), ("http://web:8000/users/sign_in", True),
     ("http://web:8000/users/sign-in", True), ("http://web:8000/log_in", True),
     ("http://web:8000/session/new", True),
+    # fix run 2 (LOW-B): login and admin pages with a file extension warned at 0a39e88, went silent at 930efe1
+    ("http://web:8000/login.php", True), ("http://web:8000/login.html", True),
+    ("http://web:8000/admin.php", True), ("http://web:8000/signin.aspx", True),
+    ("http://web:8000/administrator/", True), ("http://web:8000/administrator/index.php", True),
+    ("http://web:8000/index.php/login", True),
 ]
 
 
