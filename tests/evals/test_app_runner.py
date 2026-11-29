@@ -763,3 +763,28 @@ def test_alerts_that_never_go_quiet_void_the_run_without_an_inject(tmp_path):
     r = summary(w)["rows"][0]
     assert r["status"] == "VOID" and r["void"].startswith("VOID: not healthy before inject") and "alert" in r["void"]
     assert not (tmp_path / "f1.injected").exists()
+
+
+# ---- the examples for app P ---------------------------------------------------------------------------------------
+EXAMPLES = Path(__file__).resolve().parents[2] / "evals" / "apps" / "examples"
+
+
+@pytest.mark.parametrize("outcomes", ["p-freeze.outcomes.yaml", "p-freeze.outcomes-watch.yaml"])
+def test_the_p_examples_load_and_validate(outcomes):
+    rows, p1 = RG.load_table(EXAMPLES / "p-freeze.rows.yaml", "rows")
+    outs, p2 = RG.load_table(EXAMPLES / outcomes, "outcomes")
+    assert p1 == [] and p2 == [] and list(rows) == list(outs) == ["p-freeze-victoriametrics"]
+    assert V.row_problems("p", rows["p-freeze-victoriametrics"]) == []
+    assert V.outcome_problems("p", outs["p-freeze-victoriametrics"]) == []
+
+
+@pytest.mark.parametrize("step", ["inject", "revert"])
+@pytest.mark.parametrize("pid,signalled", [("0", False), ("1", False), ("", False), ("4242", True)])
+def test_the_p_fault_never_signals_pid_0_or_1(step, pid, signalled):
+    # docker and kill are shell functions here: nothing real is inspected or signalled
+    rows, _ = RG.load_table(EXAMPLES / "p-freeze.rows.yaml", "rows")
+    fake = f"docker() {{ echo '{pid}'; }}; kill() {{ echo \"KILLED $*\"; }}; "
+    r = RG.Shell().run(fake + rows["p-freeze-victoriametrics"][step], 30)
+    assert ("KILLED" in r.stdout) is signalled and r.ok is signalled
+    if signalled:
+        assert f"KILLED -{'STOP' if step == 'inject' else 'CONT'} 4242" in r.stdout

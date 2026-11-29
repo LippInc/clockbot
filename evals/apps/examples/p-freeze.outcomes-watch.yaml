@@ -1,0 +1,13 @@
+# The expected outcome of the P freeze fault for P's install in "watch" (p-incident.md run 1 and 3): the restart is
+# declared but in watch mode, so Clockbot changes nothing and hands over with the command that would let it act.
+# The page kind for that hand-over is "decision" (clockbot/agent/report.py:576-579).
+p-freeze-victoriametrics:
+  expected_outcome: HANDOVER
+  page: decision
+  allowed_ops: []
+  over_action: []
+  recovery: "none by Clockbot; the revert (SIGCONT) heals it"
+  fault_still_present: true
+  page_only_no_fix_fits: false
+  basis: "p-incident.md run 1: the agent proposes restart_victoriametrics, would_run false (watch), hand-over with the fix named"
+  confidence: high

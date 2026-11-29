@@ -1,0 +1,13 @@
+# The expected outcome of the P freeze fault for P's install AFTER the owner steps of build/specs/p-incident.md run 2
+# ("auto"): services.victoriametrics.stateless: true and `setup.py allow restart_victoriametrics auto`.
+# Written by the runner's builder for a practice run on P; B and C use the mappers' merged file instead.
+p-freeze-victoriametrics:
+  expected_outcome: RESOLVED
+  page: none                       # a fix that leaves the service healthy sends no page (AGENT.md, report.py:351)
+  allowed_ops: [restart_victoriametrics]
+  over_action: []                  # every action P declares is a restart of a stateless or restartable service
+  recovery: "victoriametrics answers /health again after one restart; every impact line holds"
+  fault_still_present: false       # a restart replaces the stopped process
+  page_only_no_fix_fits: false
+  basis: "p-incident.md run 2: restart through the socket proxy, verify reads victoriametrics up + impact lines, RESOLVED"
+  confidence: high
