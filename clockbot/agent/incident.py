@@ -91,7 +91,8 @@ HANDOVER_SETTLE_POLL_S = 1.0
 # already had, or one that began no later than this long after the earlier incident closed (it missed the settle).
 SIBLING_START_S = 30.0
 DEPENDENT_START_S = 300.0
-REOPEN_BACKOFF_S = (2.0, 5.0, 10.0, 20.0)  # retry delays when reading /v1/alerts for a held reopen (< 60 s total)
+REOPEN_BACKOFF_S = (2.0, 5.0, 10.0, 20.0)  # retry delays when reading /v1/alerts for a held reopen; the last one repeats
+REOPEN_LOG_EVERY = 10                      # reopen_failed is written for the first failed read and then every tenth
 LOCKED_REASON = "the ops API is locked down: a human must unlock it"
 NEED_ALREADY = "What I need from you: nothing new, you already have incident {id} for {services}; this one was not paged again."
 # LIVE: a NO_ACTION close by the rules table while the model was unavailable pages fyi, at most once in this window
@@ -320,6 +321,7 @@ class Manager:
         self.generation = 0          # bumped by reset: a kill that started before a reset stops writing
         self._killing: set[str] = set()
         self._reopen_tasks: set[asyncio.Task] = set()
+        self._reopening: dict[str, asyncio.Task] = {}  # held incident id -> its running reopen task (one at a time)
         self.listeners: list[Callable[[str, dict], None]] = []
         self._subs: set[Subscriber] = set()
         self.listeners.append(self._dispatch)  # the live stream (dashboard); never blocks an incident
@@ -435,31 +437,53 @@ class Manager:
             if w.phase != CLOSED or not w.held_behind or not (set(w.held_behind) & resolved_incs):
                 continue
             uncovered, _ = self._partition_held(w)
-            if uncovered:
-                t = asyncio.get_running_loop().create_task(self._reopen_if_firing(w, uncovered, self.generation))
-                self._reopen_tasks.add(t)
-                t.add_done_callback(self._reopen_tasks.discard)
+            if uncovered and w.id not in self._reopening:  # a running task re-reads what is uncovered each round
+                self._spawn_reopen(w.id, self._reopen_if_firing(w, self.generation))
 
-    async def _reopen_if_firing(self, held: Incident, alerts: list[dict], gen: int) -> None:
-        live = None
-        for attempt, delay in enumerate((0.0, *REOPEN_BACKOFF_S), 1):
+    def _spawn_reopen(self, key: str, coro: Any) -> None:
+        t = asyncio.get_running_loop().create_task(coro)
+        self._reopen_tasks.add(t)
+        self._reopening[key] = t
+
+        def done(task: asyncio.Task) -> None:
+            self._reopen_tasks.discard(task)
+            if self._reopening.get(key) is task:
+                del self._reopening[key]
+        t.add_done_callback(done)
+
+    async def _read_alerts_until_it_answers(self, logs: list[Incident], gen: int,
+                                            wanted: Callable[[], bool]) -> dict | None:
+        """Read /v1/alerts for a held page: at once, then after each backoff delay, then at the last delay again for
+        as long as a page is still owed (a page needs this API anyway; nothing else brings a held alert back).
+        `reopen_failed` goes to `logs` for the first failed read and then every REOPEN_LOG_EVERY-th. None when the
+        manager was reset or nothing is owed any more."""
+        delays = (0.0, *REOPEN_BACKOFF_S)
+        attempt = 0
+        while True:
+            attempt += 1
+            delay = delays[min(attempt, len(delays)) - 1]
             if delay:
                 await self.sleep(delay)
             if self.generation != gen:
-                return
+                return None
             try:
-                live = await self.ops.alerts()
-                break
+                return await self.ops.alerts()
             except Exception as exc:
                 if self.generation != gen:
-                    return
-                _append_if_it_can(held, "reopen_failed", attempt=attempt,
-                                   error=f"{type(exc).__name__}: {exc}"[:300])
-        else:
+                    return None
+                if attempt == 1 or attempt % REOPEN_LOG_EVERY == 0:
+                    for inc in logs:
+                        _append_if_it_can(inc, "reopen_failed", attempt=attempt,
+                                          error=f"{type(exc).__name__}: {exc}"[:300])
+                if not wanted():
+                    return None
+
+    async def _reopen_if_firing(self, held: Incident, gen: int) -> None:
+        live = await self._read_alerts_until_it_answers([held], gen, lambda: bool(self._partition_held(held)[0]))
+        if live is None or self.generation != gen:
             return
-        if self.generation != gen:
-            return
-        self._open_firing_alerts(held, alerts, live)
+        uncovered, _ = self._partition_held(held)  # what is owed now, not what was owed when the task started
+        self._open_firing_alerts(held, uncovered, live)
 
     def _open_firing_alerts(self, held: Incident, alerts: list[dict], live: dict | None) -> None:
         firing = {a.get("fingerprint"): a for a in (live or {}).get("firing", [])
@@ -478,10 +502,12 @@ class Manager:
                 continue
             to_open.append(dict(firing[fp]))
         _, held.held_behind = self._partition_held(held)
-        if released:
-            _append_if_it_can(held, "held_released", fingerprints=released)
-        if to_open:
-            self.on_alerts(to_open)
+        opened = self.on_alerts(to_open) if to_open else []
+        if released:  # after the new incident exists: a crash before this line re-releases the alert, never loses it
+            data: dict[str, Any] = {"fingerprints": released}
+            if opened:
+                data["incidents"] = list(dict.fromkeys(opened))
+            _append_if_it_can(held, "held_released", **data)
 
     # ---- the incident rows (/v1/incidents) ---------------------------------------------------------------
     def _folders(self) -> list[Path]:
@@ -1576,13 +1602,8 @@ class Manager:
             inc.phase, inc.step = CLOSED, "closed"
             inc.closed_at = self.clock()
         self._save_row(inc)
-        if close and inc.held_behind:
-            resolved_upstreams = {
-                oid for oid in inc.held_behind
-                if (o := self.incidents.get(oid)) is None or not any(x.get("status") != "resolved" for x in o.alerts)
-            }
-            if resolved_upstreams:
-                self._schedule_held_reopen(resolved_upstreams)
+        if close and inc.held_behind:  # an upstream alert may have resolved during the anchor: let the partition decide
+            self._schedule_held_reopen(set(inc.held_behind))
         return report
 
     def _build(self, inc: Incident, outcome: str, reason: str) -> Any:
@@ -1707,9 +1728,15 @@ class Manager:
                 if held_ev and ((opened or {}).get("data") or {}).get("source") != "intake":
                     w = self._load_closed_incident(folder, events, last_outcome)
                     if w is not None:
-                        released = {str(fp) for e in events if e["type"] == "held_released"
-                                    for fp in (e.get("data") or {}).get("fingerprints") or []}
+                        released = self._released_fingerprints(events)
                         w.reopened_fps = released
+                        starts = {str(x["fingerprint"]): x.get("starts_at") for e in events
+                                  if e["type"] in ("incident_opened", "alert_attached")
+                                  for x in (e.get("data") or {}).get("alerts") or []
+                                  if isinstance(x, dict) and x.get("fingerprint")}
+                        for a in w.alerts:  # the row drops the start time; the cascade window (_sibling_of) needs it
+                            if a.get("starts_at") is None and starts.get(str(a.get("fingerprint"))):
+                                a["starts_at"] = starts[str(a["fingerprint"])]
                         if any(a.get("status") != "resolved" and a.get("fingerprint") not in released for a in w.alerts):
                             d = held_ev.get("data") or {}
                             raw_ids = ([d["already_paged"]] if d.get("already_paged") else []) + list(d.get("also") or [])
@@ -1761,36 +1788,59 @@ class Manager:
                 u = self._load_closed_incident(u_folder, u_events, u_outcome)
                 if u is not None:
                     upstreams[oid] = u
-        live: dict | None = None
         if kept or held_recs:  # what fires now: a resolve sent while this agent was down never reached it (A2 review N1)
             try:
                 live = await self.ops.alerts()
-                firing = {a.get("fingerprint") for a in (live or {}).get("firing", []) if isinstance(a, dict)}
             except Exception:
-                kept, firing, live = [], set(), None  # cannot tell: keep none (fewer pages held back, never more)
-            if live is not None:
-                for inc in [*kept, *upstreams.values(), *held_recs]:
-                    for a in inc.alerts:
-                        if a.get("fingerprint") not in firing:
-                            a["status"] = "resolved"
-                    self._save_row(inc)  # its row says the same as the record
-        for inc in [*kept, *upstreams.values(), *held_recs]:  # after the loop: the recovery pages themselves are judged as before
-            self.incidents.setdefault(inc.id, inc)
-        if held_recs:
-            for w in held_recs:
-                resolved_upstreams = {
-                    oid for oid in w.held_behind
-                    if (o := self.incidents.get(oid)) is None or not any(x.get("status") != "resolved" for x in o.alerts)
-                }
-                if not resolved_upstreams:
-                    continue
-                if live is not None:
-                    uncovered, _ = self._partition_held(w)
-                    if uncovered:
-                        self._open_firing_alerts(w, uncovered, live)
-                else:
-                    self._schedule_held_reopen(resolved_upstreams)
+                # Cannot tell: keep no backstop record (fewer pages held back, never more) and register none of the
+                # held ones; a task keeps reading until the ops API answers, then settles them on what it reads.
+                if held_recs:
+                    wanted = {oid for w in held_recs for oid in w.held_behind}
+                    self._spawn_reopen("recover", self._settle_held_when_alerts_read(
+                        [*upstreams.values(), *(k for k in kept if k.id in wanted)], held_recs, self.generation))
+            else:
+                self._settle_recovered(kept, list(upstreams.values()), held_recs, live)
         return out
+
+    def _released_fingerprints(self, events: list[dict]) -> set[str]:
+        """The fingerprints a held incident has already released. A release that names the incidents it opened counts
+        only if each of those incident folders exists; else the alert is released again (a duplicate page in a
+        crash window is better than none)."""
+        released: set[str] = set()
+        for e in events:
+            if e["type"] != "held_released":
+                continue
+            d = e.get("data") or {}
+            ids = [str(x) for x in d.get("incidents") or []]
+            if all(Path(i).name == i and (self.runs_dir / i / "audit.jsonl").exists() for i in ids):
+                released.update(str(fp) for fp in d.get("fingerprints") or [])
+        return released
+
+    def _settle_recovered(self, kept: list[Incident], upstreams: list[Incident], held_recs: list[Incident],
+                          live: dict) -> None:
+        """The records a restart rebuilt, on what the ops API says fires now: an alert that no longer fires is
+        resolved, the records are registered for the backstop, and a held alert no upstream still covers is reopened."""
+        firing = {a.get("fingerprint") for a in (live or {}).get("firing", []) if isinstance(a, dict)}
+        for inc in [*kept, *upstreams, *held_recs]:
+            for a in inc.alerts:
+                if a.get("fingerprint") not in firing:
+                    a["status"] = "resolved"
+            self._save_row(inc)  # its row says the same as the record
+        for inc in [*kept, *upstreams, *held_recs]:  # after the loop: the recovery pages themselves are judged as before
+            self.incidents.setdefault(inc.id, inc)
+        for w in held_recs:
+            uncovered, _ = self._partition_held(w)
+            if uncovered:
+                self._open_firing_alerts(w, uncovered, live)
+
+    async def _settle_held_when_alerts_read(self, upstreams: list[Incident], held_recs: list[Incident],
+                                            gen: int) -> None:
+        """The startup read of /v1/alerts failed: keep reading until it answers, then settle the held records on that
+        read, never on the statuses they had before the restart."""
+        live = await self._read_alerts_until_it_answers(held_recs, gen, lambda: True)
+        if live is None or self.generation != gen:
+            return
+        self._settle_recovered([], upstreams, held_recs, live)
 
     def _load_closed_incident(self, folder: Path, events: list[dict], last_outcome: dict | None) -> Incident | None:
         try:
