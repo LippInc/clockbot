@@ -261,21 +261,46 @@ def test_host_missing_compress_folder_is_refused(tmp_path):
     assert len(r) == 1 and missing.as_posix() in r[0] and "does not exist" in r[0]
 
 
-def test_host_missing_and_unreadable_disk_paths_are_refused(tmp_path, monkeypatch):
+def _deny_stat(monkeypatch, folder):
     import os
+    target = os.path.normcase(os.path.abspath(str(folder)))
+    real = os.stat
+
+    def fake(p, *a, **kw):
+        if os.path.normcase(os.path.abspath(str(p))) == target:
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *a, **kw)
+
+    monkeypatch.setattr(os, "stat", fake)
+
+
+def test_host_missing_disk_path_is_refused(tmp_path):
     missing = tmp_path / "missing-disk"
     r = refused(tmp_path, DISK_FILE.replace("/var/log", missing.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
     assert len(r) == 1 and missing.as_posix() in r[0] and "does not exist" in r[0]
 
-    unreadable = tmp_path / "secret-disk"
+
+def test_host_disk_path_the_ops_user_cannot_list_still_starts(tmp_path, monkeypatch):
+    # A database's own data folder (0700 mysql, 0750 postgres) is not readable by clockbot-ops, but disk use is
+    # statvfs, which needs only the path reachable: refusing it would stop a working install.
+    import os
+    unreadable = tmp_path / "db-data"
     unreadable.mkdir()
     _deny_access(monkeypatch, unreadable, os.R_OK)
     try:
-        r2 = refused(tmp_path, DISK_FILE.replace("/var/log", unreadable.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+        seen = start(tmp_path, DISK_FILE.replace("/var/log", unreadable.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
     finally:
         if os.name == "posix":
             os.chmod(unreadable, 0o755)
-    assert len(r2) == 1 and unreadable.as_posix() in r2[0] and "readable" in r2[0]
+    assert set(seen) == {"drivers", "readings"} and mounts.active() is None
+
+
+def test_host_disk_path_the_ops_user_cannot_reach_is_refused(tmp_path, monkeypatch):
+    blocked = tmp_path / "behind-a-closed-parent"
+    blocked.mkdir()
+    _deny_stat(monkeypatch, blocked)
+    r = refused(tmp_path, DISK_FILE.replace("/var/log", blocked.as_posix()), CLOCKBOT_HOST_DRIVERS="1")
+    assert len(r) == 1 and blocked.as_posix() in r[0] and "cannot be reached" in r[0]
 
 
 def test_host_profile_with_no_folder_is_unchanged(tmp_path):

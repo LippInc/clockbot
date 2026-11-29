@@ -186,7 +186,8 @@ async def test_host_reload_with_no_folder_is_unchanged(make):
     assert r.status_code == 200, r.text
 
 
-async def test_host_reloaded_unreadable_disk_path_is_refused_422(make, monkeypatch):
+async def test_host_reloaded_disk_path_the_ops_user_cannot_list_loads(make, monkeypatch):
+    # statvfs needs the path reachable, not readable: a database's 0700 data folder still reads disk use.
     import os
     rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
     d = rig.path.parent / "diskdir"
@@ -198,4 +199,24 @@ async def test_host_reloaded_unreadable_disk_path_is_refused_422(make, monkeypat
     finally:
         if os.name == "posix":
             os.chmod(d, 0o755)
-    assert r.status_code == 422 and "readable" in r.json()["reasons"][0]["message"]
+    assert r.status_code == 200, r.text
+
+
+async def test_host_reloaded_unreachable_disk_path_is_refused_422(make, monkeypatch):
+    import os
+    rig = make(profile_text(ACTIONS), env_extra={"CLOCKBOT_HOST_DRIVERS": "1"})
+    d = rig.path.parent / "diskdir"
+    d.mkdir()
+    target = os.path.normcase(os.path.abspath(str(d)))
+    real = os.stat
+
+    def fake(p, *a, **kw):
+        if os.path.normcase(os.path.abspath(str(p))) == target:
+            raise PermissionError(13, "Permission denied", str(p))
+        return real(p, *a, **kw)
+
+    rig.path.write_text(with_disk(d.as_posix()), encoding="utf-8", newline="\n")
+    monkeypatch.setattr(os, "stat", fake)
+    r = await rig.client.post("/v1/reload", headers=TOKEN)
+    monkeypatch.undo()
+    assert r.status_code == 422 and "cannot be reached" in r.json()["reasons"][0]["message"]

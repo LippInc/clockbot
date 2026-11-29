@@ -5,7 +5,8 @@ added later and applied with a reload meets the same refusal as one in the file 
   sees (`clockbot.readings.mounts`). One reason per path, naming the path and the exact compose line to add.
 - Host install (`CLOCKBOT_HOST_DRIVERS=1`): every `compress_logs` folder must exist, be a folder, and be writable by
   the ops API process (`os.access(path, os.W_OK)`, which also refuses a read-only path under `ProtectSystem=strict`),
-  and every declared disk path must exist and be readable. One reason per path, naming the path and the drop-in steps.
+  and every declared disk path must exist and be reachable (disk use is statvfs, which needs no read permission on the
+  folder itself). One reason per path, naming the path and the drop-in steps.
 """
 from __future__ import annotations
 
@@ -81,7 +82,7 @@ def _host_access(path: str, mode: int) -> bool:
 
 
 def host_reasons(profile: Profile) -> list[Reason]:
-    """One reason per declared path the ops API process on the host cannot read or (for `compress_logs`) write."""
+    """One reason per declared path the ops API process on the host cannot reach or (for `compress_logs`) write."""
     out: list[Reason] = []
     for folder, (where, writable) in needs(profile).items():
         try:
@@ -108,8 +109,10 @@ def host_reasons(profile: Profile) -> list[Reason]:
                 out.append(Reason(where, None,
                                   f"{folder} is not readable by the ops API process: give the ops API user read and "
                                   f"execute permission on {folder} (and execute permission on its parent folders)"))
-        elif not _host_access(folder, os.R_OK):
+        elif st is None:
+            # A disk reading is `shutil.disk_usage` (statvfs): it needs the path reachable, not the folder readable,
+            # so a database's own 0700 data folder still reads. Only a path the ops API cannot reach is refused.
             out.append(Reason(where, None,
-                              f"{folder} is not readable by the ops API process: give the ops API user read "
-                              f"permission on {folder} (and execute permission on its parent folders)"))
+                              f"{folder} cannot be reached by the ops API process: give the ops API user execute "
+                              "permission on its parent folders"))
     return out

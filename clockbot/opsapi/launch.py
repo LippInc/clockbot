@@ -158,9 +158,9 @@ def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: htt
 def _check_folders(profile: Profile, env: Mapping[str, str], path: str,
                    view: mounts.ContainerView | None) -> list[Reason]:
     """On the host install (`CLOCKBOT_HOST_DRIVERS=1`), deactivate any container mount view and check that every
-    declared disk path is readable and every `compress_logs` folder is a writable folder. In the container install,
-    load the container's mount view and make it the one the readings ask, whether or not the file has a disk line yet
-    (a line added later and applied with /v1/reload meets it)."""
+    declared disk path is reachable (statvfs needs no read permission on the folder) and every `compress_logs` folder
+    is a writable folder. In the container install, load the container's mount view and make it the one the readings
+    ask, whether or not the file has a disk line yet (a line added later and applied with /v1/reload meets it)."""
     if _on_host(env):
         mounts.activate(None)
         return folders.host_reasons(profile)
