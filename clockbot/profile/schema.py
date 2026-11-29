@@ -13,6 +13,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import PurePosixPath, PureWindowsPath
@@ -28,6 +29,7 @@ from pydantic_core import ValidationError as PydanticValidationError
 from ..secretshape import (  # the secret-shape rule has one home (standard library only); every name stays importable here
     ECHO_RE, SLACK_HOOK, _CAMEL_WORD, _HEX_BLOB, _KEY_PREFIX, _MAX_RUN, _RUN, _SECRET_VALUES, _camel_name, _long_token,
     _name_in_words, _name_word, _names_only, _pieces, echo, path_part, secret_rule)
+from .ownertext import owner_text_problem, plain_text_problem, script_of
 from .verbs import VERB_ORDER
 
 ID_RE = r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"          # service, action and source ids; no dot, so a reading splits cleanly
@@ -79,11 +81,13 @@ PROBE_WORDS: dict[str, str] = {
 PROBE_BUDGET_S = 8.0  # (z32) a declared probe reading, all its samples and gaps in the worst case, must fit one tick's probe budget
 
 # Names the code's own checks use: a `when` line's `name:` is only a label, and may not pass for one of these.
+# `already_in_place` is the new name of the `already:` check (G11); `flag_differs` stays reserved until the registry side has
+# dropped it and the sealed p2 test (lane/p2-tests, test_z14) that still lists it is updated.
 RESERVED_CHECK_NAMES: tuple[str, ...] = (
     "approved", "budget", "day_cap", "runbook_allows", "deploy_in_window", "deploy_still_active",
     "errors_on_new_version", "previous_version_healthy", "previous_release_available", "previous_release_warm",
     "healthy_before", "memory_high", "log_volume_full", "rotated_files_present", "dependency_failing",
-    "dependency_healthy_window", "flag_differs", "leak_recurred", "forbidden_call_refused",
+    "dependency_healthy_window", "already_in_place", "flag_differs", "leak_recurred", "forbidden_call_refused",
     "dependencies_healthy", "docker_target", "failing_now", "name_unique", "page_action", "platform_idle",
     "previous_live_long_enough", "previous_release_id", "room_to_scale", "target_resolves", "trigger",
 )
@@ -268,6 +272,19 @@ class App(BaseModel):
     description: str = Field("", max_length=300)  # owner-written, shown to the model
     hold_s: int = Field(30, **_ge_le("hold_s"))
 
+    @field_validator("name", "description")
+    @classmethod
+    def _owner_words(cls, v, info):
+        return _owner_text(v, info.field_name)  # the name is shown to the model beside the description
+
+
+def _owner_text(v: str, what: str) -> str:
+    """Owner text a prompt will show the model (G16): one line, no mark of untrusted text, nothing that reads like an order."""
+    problem = owner_text_problem(v)
+    if problem:
+        raise ValueError(f"`{what}` is text a model reads, and {problem}")
+    return v
+
 
 def rule_words(v):
     """YAML 1.1 reads a bare on/off as a boolean: a rule's `on` or `off` is turned back into the word."""
@@ -276,6 +293,14 @@ def rule_words(v):
     if isinstance(v, dict):
         return {k: ("on" if x is True else "off" if x is False else x) for k, x in v.items()}
     return v
+
+
+def _joins_non_latin(word: str, k: int) -> bool:
+    """A ZWNJ or ZWJ at word[k] sits between two letters of a script other than Latin, Cyrillic and Greek (Persian
+    `می\u200cخواهم` needs it); next to those scripts it could hide a word, and the owner-text rule refuses it there."""
+    near = word[k - 1:k] + word[k + 1:k + 2] if k > 0 else ""
+    return (0 < k < len(word) - 1 and len(near) == 2
+            and all(unicodedata.category(c)[0] in "LM" and script_of(c) not in ("LATIN", "CYRILLIC", "GREEK") for c in near))
 
 
 class Service(BaseModel):
@@ -289,6 +314,7 @@ class Service(BaseModel):
     rollback_safe: bool = False
     logs: str | None = None
     start_s: int = Field(120, **_ge_le("start_s"))  # seconds a start may take before the service counts as down
+    aka: Seq[str] = Field(default=(), max_length=8)  # other names people use for this service (intake claim matching only)
     rules: Any = Field(default_factory=dict)  # rule name -> off | on | {settings}; the service-level rules (load.py checks them)
 
     @field_validator("rules", mode="before")
@@ -301,6 +327,19 @@ class Service(BaseModel):
     def _rules_map(cls, v):
         if not isinstance(v, dict):
             raise ValueError("`rules` must be a map of rule name to off, on or settings")
+        return v
+
+    @field_validator("aka")
+    @classmethod
+    def _aka(cls, v):
+        for i, word in enumerate(v):
+            plain = all(unicodedata.category(ch)[0] in "LM" or unicodedata.category(ch) == "Nd" or ch in " -"
+                        or (ch in "\u200c\u200d" and _joins_non_latin(word, k)) for k, ch in enumerate(word))
+            named = any(unicodedata.category(ch)[0] == "L" or unicodedata.category(ch) == "Nd" for ch in word)
+            if not (2 <= len(word) <= 40 and plain and named):
+                raise ValueError(f"`aka` entry {i + 1} must be 2 to 40 characters of letters (any language), digits, space and `-`, "
+                                 "with at least one letter or digit (at most 8 entries)")
+            _owner_text(word, "aka")
         return v
 
     @field_validator("health")
@@ -373,6 +412,13 @@ class Reading(BaseModel):
     gap_s: float = Field(1.0, ge=0.1, le=5, allow_inf_nan=False)  # probe only: seconds between samples
     fail_min: int = Field(1, ge=1)  # probe only: failed samples (of `samples`) that make the reading 0
     timeout_s: float = Field(3.0, ge=0.2, le=10, allow_inf_nan=False)  # probe only: seconds per sample
+    label: str | None = Field(None, min_length=1, max_length=60)  # owner text a person (and the model) reads
+    unit: Literal["ratio", "seconds", "count", "bytes", "flag"] | None = None  # load.py fills the default from the id suffix
+
+    @field_validator("label")
+    @classmethod
+    def _label_text(cls, v):
+        return v if v is None else _owner_text(v, "label")
 
     @field_validator("fail_min")
     @classmethod
@@ -756,6 +802,10 @@ class Param(BaseModel):
     def _enum(cls, v):
         if v is not None and not v:
             raise ValueError("`enum` needs at least one value")
+        for i, value in enumerate(v or ()):
+            problem = plain_text_problem(value)
+            if problem:
+                raise ValueError(f"`enum` value {i + 1} is text the agent is shown, and {problem}")
         return v
 
     @field_validator("regex")
@@ -779,6 +829,9 @@ class Param(BaseModel):
         if self.regex is None and self.max_len is not None:
             raise ValueError("`max_len` belongs to a `regex` param only")
         return self
+
+
+CAUSES = ("bad_deploy", "disk_fill", "memory_leak", "dependency_down", "dependency_slow", "service_down", "overload", "unknown")
 
 
 class Alias(BaseModel):
@@ -814,6 +867,19 @@ class Action(BaseModel):
     timeout_s: int = Field(60, **_ge_le("timeout_s"))  # the action runner's limit for a set_switch or run_action
     params: dict[Id, Param] = Field(default_factory=dict)
     params_one_of: Seq[dict[str, str]] = Field(default=())  # () = any combination of the declared params
+    description: str = Field("", max_length=200)  # owner text the model reads; stored, never parsed
+    cause: Literal[CAUSES] | None = None  # a report label only; the default by verb is the agent's, not the loader's
+    degrades: bool = False  # the app runs reduced while this switch is on (set_switch and run_action only)
+
+    @field_validator("description")
+    @classmethod
+    def _description(cls, v):
+        return _owner_text(v, "description")
+
+    @property
+    def offered(self) -> bool:
+        """False when a declared param is a `regex`: its value has no source the agent may use (contract 6c)."""
+        return not any(p.regex is not None for p in self.params.values())
 
     @field_validator("budget", mode="before")
     @classmethod
@@ -1176,6 +1242,44 @@ for _dumper in (yaml.SafeDumper, yaml.Dumper, getattr(yaml, "CSafeDumper", None)
     _dumper.add_representer(FrozenList, _represent_frozen)
 
 
+OFFERED_KEY_CAP = 200  # the most keys (an action, or an action and one of its targets) a file may offer the agent
+
+
+def default_unit(reading_id: str) -> str:
+    """The unit a declared reading has when it names none: `_ratio` is a ratio, `_s` is seconds, `_bytes` is bytes,
+    anything else a count. The agent view uses this function, so the rule has one home."""
+    if reading_id.endswith("_ratio"):
+        return "ratio"
+    if reading_id.endswith("_bytes"):
+        return "bytes"
+    if reading_id.endswith("_s"):
+        return "seconds"
+    return "count"
+
+
+def offered_keys_of(actions: dict[str, Action], runbooks: dict[str, list[str]], runbook_fallback: str = "generated") -> list[str]:
+    """The keys the agent may name to fix something, in file order: `<action id>` for an action with one target (or none),
+    `<action id>:<target>` for each target of an action with two or more. An action is offered when an alert's runbook lists
+    it, or (with `runbook_fallback: generated`) when a generated runbook can hold it (it has a target and a verb in
+    VERB_ORDER); a `page` action and an action with a `regex` param (G12) are never offered."""
+    listed = {a for ids in runbooks.values() for a in ids}
+    out: list[str] = []
+    for aid, a in actions.items():
+        if a.verb == "page" or not a.offered:
+            continue
+        generated = runbook_fallback == "generated" and bool(a.targets) and a.verb in VERB_ORDER
+        if aid not in listed and not generated:
+            continue
+        targets = list(dict.fromkeys(a.targets))
+        out.extend(f"{aid}:{t}" for t in targets) if len(targets) >= 2 else out.append(aid)
+    return out
+
+
+def offered_keys(profile: "Profile") -> list[str]:
+    """`offered_keys_of` for a loaded profile: the one place the agent side counts the keys it will offer."""
+    return offered_keys_of(profile.actions, profile.runbooks, profile.runbook_fallback)
+
+
 class Profile(BaseModel):
     """A loaded, cross-checked setup file. The profile is read-only: its list fields are tuples (the runbook lists
     are read-only lists), and callers never change its dicts (`services`, `actions`, `readings`, `runbooks`) or
@@ -1193,7 +1297,12 @@ class Profile(BaseModel):
     prometheus: Prometheus | None = None
     runbook_fallback: Literal["generated", "none"] = "generated"  # an alert with no runbook of its own: generated, or nothing
     runbook_phases: dict[str, tuple[str, ...]] = Field(default_factory=dict)  # per runbook: any | firing | resolved, entry by entry
+    recovery: dict[str, Seq[Condition]] = Field(default_factory=dict)  # alert name -> readings that must hold before it counts as recovered
     sha256: str
+
+    def offered_keys(self) -> list[str]:
+        """The keys the agent may offer, in file order (see `offered_keys_of`)."""
+        return offered_keys(self)
 
     def mode_table(self) -> dict[str, str]:
         """Action id -> watch | ask | auto."""

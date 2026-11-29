@@ -16,7 +16,7 @@ from tests.profile.test_loader_unit import GOOD, named, plus, refused, write
 REAL_NAMES = [
     "postgres-db01-replica-europe-west", "worker2-queue-consumer-v2-production-db01", "api-gateway-7f3a9c2-ingress-controller",
     "api-7f3a9c2-ingress-controller-production", "redis-cache-0a1b-primary-eu-central-prod", "orders-service-9c4e1f2a-canary-deployment",
-    "POSTGRES-DB01-REPLICA-EUROPE-WEST-ZONE", "billing_worker_queue_db01_replica_europe_west",
+    "POSTGRES-DB01-REPLICA-EUROPE-WEST-ZONE", "api-gateway-7f3a9c2e1-ingress-controller", "api-gateway-a3f9c2e1b7d4-ingress-controller", "billing_worker_queue_db01_replica_europe_west",
 ]
 # a name whose words are all names, as before z1b (no hex-looking word at all)
 OLD_NAMES = ["payment-gateway-eu-central-primary-ingress", "frontend-web-cluster-production-europe-west-2"]
@@ -43,7 +43,7 @@ STILL_REFUSED = [
     ("a mixed-case 40-char token", "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY3zA5bC7d"),
     ("base64 with a plus", "wJalrXUtnFEMI+K7MDENG+bPxRfiCYEXAMPLEKEY12"),
     ("base64 with a slash", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY12"),
-    ("a hex word of 9 characters", "api-gateway-7f3a9c2e1-ingress-controller"),
+    ("a hex word of 13 characters", "api-gateway-7f3a9c2e1b7d4-ingress-controller"),
     ("mostly hex words", "db01-a1b2-c3d4-e5f6-ingress-deadbeef-cafe0001"),
     ("hex words and no word with g-z", "db01-a1b2-c3d4-e5f6-0001-b2c3-d4e5-f6a7"),
     ("an sk- key", "sk-" + "a" * 40),
@@ -59,10 +59,13 @@ def test_a_secret_shaped_value_is_still_refused(what, value):
 
 
 # ---- z1b: each of the three conditions holds its own case -------------------------------------------------------------------------------
-def test_the_blob_word_is_at_most_eight_characters():
+def test_the_blob_word_is_at_most_twelve_characters():
+    # z1b said 8; a git short sha is 7 to 12 characters (round 14 fix run: a real service name must load)
     assert secret_rule("api-gateway-7f3a9c2-ingress-controller") is None
     assert secret_rule("api-gateway-7f3a9c2e-ingress-controller") is None
-    assert secret_rule("api-gateway-7f3a9c2e1-ingress-controller") is not None
+    assert secret_rule("api-gateway-7f3a9c2e1-ingress-controller") is None
+    assert secret_rule("api-gateway-a3f9c2e1b7d4-ingress-controller") is None
+    assert secret_rule("api-gateway-a3f9c2e1b7d45-ingress-controller") is not None
 
 
 def test_the_hex_words_are_fewer_than_half_of_the_words():

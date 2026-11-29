@@ -8,17 +8,19 @@ from __future__ import annotations
 
 import hashlib
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 import yaml
 from pydantic import BaseModel, ValidationError
 
+from .ownertext import plain_text_problem
 from .params import value_problem
 from .schema import (
     COMPILE_BUDGET_S, CREDENTIAL_KINDS, _budget,
     ALERT_KINDS, DISK_READING_RE, ENV_RE, ID_RE, RANGES, READING_ID_RE, READING_TRUST, SERVICE_READINGS, TRUSTED,
-    UNTRUSTED, Action, Alerts, App, Condition, Page, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
+    OFFERED_KEY_CAP, UNTRUSTED, Action, Alerts, App, Condition, Page, default_unit, offered_keys_of, Profile, ProfileError, Prometheus, Reading, Reason, Service, echo,
     range_message, secret_rule, path_part,
     PARAM_TOKEN_RE, has_dot_dot, norm_disk_path, text_runner_before, IDEMPOTENCY_TOKEN, PROBE_WORDS, SERVICE_TOKEN,
 )
@@ -31,7 +33,7 @@ RESERVED_SERVICE_ID = "app"  # the app-wide group's name in built-in alert finge
 MAX_BYTES = 64 * 1024      # a larger file is refused before it is parsed
 MAX_NODES = 5000           # YAML nodes, counted as if every alias were written out
 MAX_DEPTH = 32             # nesting of lists and mappings
-TOP_KEYS = ("version", "app", "services", "impact", "readings", "alerts", "actions", "runbooks", "runbook_fallback", "page", "prometheus")
+TOP_KEYS = ("version", "app", "services", "impact", "readings", "alerts", "actions", "runbooks", "runbook_fallback", "recovery", "page", "prometheus")
 
 _TAG_PREFIX = "tag:yaml.org,2002:"
 _MAP_TAG, _SEQ_TAG, _MERGE_TAG = _TAG_PREFIX + "map", _TAG_PREFIX + "seq", _TAG_PREFIX + "merge"
@@ -471,9 +473,29 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                  failed_readings: set[str], raw_readings: dict,
                  actions: dict[str, Action], failed_actions: set[str], partials: Partials, impact: list[Condition],
                  runbooks: dict[str, list[str]], alerts: Alerts | None, file_path: Path,
-                 has_prometheus: bool = True) -> None:
+                 has_prometheus: bool = True, recovery: dict[str, list[Condition]] | None = None,
+                 runbook_fallback: str = "generated") -> None:
     known_services = set(services) | failed_services
     known_actions = set(actions) | failed_actions
+
+    # aka: another name for a service must point at one service (intake matches a claim by it)
+    def fold(text: str) -> str:  # full-width and other look-alike forms equal their plain ones
+        return unicodedata.normalize("NFKC", " ".join(text.split())).casefold()
+
+    by_id = {fold(sid): sid for sid in known_services}
+    aka_of: dict[str, str] = {}
+    for sid, svc in services.items():
+        for i, word in enumerate(svc.aka):
+            key = fold(word)
+            other = by_id.get(key)
+            if other is not None and other != sid:
+                ctx.add(("services", sid, "aka", i), f"{sid}: `aka` entry {i + 1} is the id of service {echo(other)}; "
+                        "an aka names this service, not another")
+            elif key in aka_of and aka_of[key] != sid:
+                ctx.add(("services", sid, "aka", i), f"{sid}: `aka` entry {i + 1} is also an aka of service {echo(aka_of[key])}; "
+                        "one name points at one service")
+            else:
+                aka_of.setdefault(key, sid)
 
     def resolve(name: str) -> tuple[str, str] | None:
         """(trust, kind) of a named reading, or None when no such reading exists."""
@@ -606,18 +628,28 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                         f"{rid}: a promql reading needs a `prometheus` block at the top of the file "
                         "(`prometheus: {url: \"http://...\"}` or `prometheus: {url_env: NAME}`)")
 
-    # impact
-    for i, c in enumerate(impact):
-        res = resolve(c.reading)
-        if res is None:
-            ctx.add(("impact", i, "reading"), f"impact: `reading` names {not_a_reading(c.reading)}")
-            continue
-        if res[0] == UNTRUSTED:
-            ctx.add(("impact", i, "reading"),
-                    f"impact: `reading` names {echo(c.reading)}, an UNTRUSTED reading (kind {res[1]}); "
-                    "impact may read TRUSTED readings only")
-        for why in unavailable(c.reading):
-            ctx.add(("impact", i, "reading"), f"impact: {why}")
+    # impact, and recovery (the same rule: TRUSTED readings that exist)
+    def trusted_lines(block: str, path: tuple, lines: list[Condition]) -> None:
+        for i, c in enumerate(lines):
+            res = resolve(c.reading)
+            if res is None:
+                ctx.add(path + (i, "reading"), f"{block}: `reading` names {not_a_reading(c.reading)}")
+                continue
+            if res[0] == UNTRUSTED:
+                ctx.add(path + (i, "reading"),
+                        f"{block}: `reading` names {echo(c.reading)}, an UNTRUSTED reading (kind {res[1]}); "
+                        f"{block.split()[0]} may read TRUSTED readings only")
+            for why in unavailable(c.reading):
+                ctx.add(path + (i, "reading"), f"{block}: {why}")
+
+    trusted_lines("impact", ("impact",), impact)
+    known_alerts = set(RULES) | set(runbooks)
+    for alert, lines in (recovery or {}).items():
+        if alert not in known_alerts and runbook_fallback == "none":  # a generated runbook answers any alert the monitoring sends
+            ctx.add(("recovery", alert), f"recovery names the alert {echo(alert)}, which this file does not know; with "
+                    "`runbook_fallback: none` an alert is one of the built-in rules (" + ", ".join(RULES)
+                    + ") or one named under `runbooks`")
+        trusted_lines(f"recovery {path_part(alert)}", ("recovery", alert), lines)
 
     # actions: the valid ones, then the ones that lost fields to a schema failure (what is left is still checked)
     aliases_seen: dict[tuple, str] = {}
@@ -1095,6 +1127,29 @@ def _load(path: str | Path) -> Profile:
                 if c is not None:
                     impact.append(c)
 
+    recovery: dict[str, list[Condition]] = {}
+    rec_raw = raw.get("recovery")
+    if rec_raw is not None:
+        if not isinstance(rec_raw, dict):
+            ctx.add(("recovery",), "`recovery` must be a mapping of alert name to a list of reading checks "
+                                   "(`{reading: ..., op: ..., value: ...}`)")
+        else:
+            for name, lst in rec_raw.items():
+                if not (1 <= len(name) <= 128):
+                    ctx.add(("recovery", name), "an alert name is 1 to 128 characters")
+                elif plain_text_problem(name):
+                    ctx.add(("recovery", name), f"recovery {path_part(name)}: the alert name is text the agent is shown, and "
+                            + plain_text_problem(name))
+                elif not isinstance(lst, list) or not lst:
+                    ctx.add(("recovery", name), f"recovery {path_part(name)}: must be a non-empty list of reading checks "
+                                                "(leave the alert out to ask for nothing beyond the impact lines)")
+                else:
+                    recovery[name] = []
+                    for i, item in enumerate(lst):
+                        c = _build(ctx, Condition, item, ("recovery", name, i))
+                        if c is not None:
+                            recovery[name].append(c)
+
     alerts = _build(ctx, Alerts, raw["alerts"], ("alerts",)) if raw.get("alerts") is not None else Alerts()
 
     runbooks: dict[str, list[str]] = {}
@@ -1107,6 +1162,9 @@ def _load(path: str | Path) -> Profile:
             for name, lst in rb_raw.items():
                 if not (1 <= len(name) <= 128):
                     ctx.add(("runbooks", name), "an alert name is 1 to 128 characters")
+                elif plain_text_problem(name):
+                    ctx.add(("runbooks", name), f"runbook {path_part(name)}: the alert name is text the agent is shown, and "
+                            + plain_text_problem(name))
                 elif not isinstance(lst, list) or not lst:
                     ctx.add(("runbooks", name), f"runbook {path_part(name)}: must be a non-empty list of action ids "
                                                 "(or `{action: <id>, on: firing|resolved}` entries)")
@@ -1156,7 +1214,14 @@ def _load(path: str | Path) -> Profile:
     raw_readings = raw.get("readings") if isinstance(raw.get("readings"), dict) else {}
     _cross_check(ctx, services, failed_services, readings, failed_readings, raw_readings, actions, failed_actions,
                  partials, impact, runbooks, alerts, p,
-                 has_prometheus=raw.get("prometheus") is not None)
+                 has_prometheus=raw.get("prometheus") is not None, recovery=recovery,
+                 runbook_fallback=fallback)
+
+    keys = offered_keys_of(actions, runbooks, fallback)
+    if len(keys) > OFFERED_KEY_CAP:
+        ctx.add(("actions",), f"the file offers {len(keys)} fix keys to the agent, and the limit is {OFFERED_KEY_CAP} (a key is an "
+                "action, or an action and one of its targets when it has two or more); take actions out of the runbooks, give "
+                "fewer targets to an action, or set `runbook_fallback: none` and list under `runbooks` the actions to offer")
 
     _rule_checks(ctx, raw, services, actions, partials, impact, raw.get("prometheus") is not None)
 
@@ -1165,10 +1230,13 @@ def _load(path: str | Path) -> Profile:
         order = sorted(range(len(reasons)), key=lambda i: (reasons[i].line or 0, i))
         raise ProfileError([reasons[i] for i in order])
     assert app is not None
+    for rid, r in list(readings.items()):
+        if r.unit is None:
+            readings[rid] = r.model_copy(update={"unit": default_unit(rid)})  # the id's suffix says the unit
     return Profile(
         version=1, app=app, services=services, impact=impact, readings=readings, alerts=alerts,
         actions=actions, runbooks=runbooks, page=page, prometheus=prometheus, runbook_fallback=fallback,
-        runbook_phases=phases, sha256=hashlib.sha256(data).hexdigest(),
+        runbook_phases=phases, recovery=recovery, sha256=hashlib.sha256(data).hexdigest(),
     )
 
 
