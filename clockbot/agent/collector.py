@@ -163,19 +163,20 @@ def add_alert(b: Bundle, alert: dict) -> list[Evidence]:
 
 # File names in the log folders are written by the managed service, and a file name is a channel into a TRUSTED
 # item. So the listing shows only names made of ordinary log-folder words (an allowlist, never a denylist):
-# every chunk between non-alphanumerics must be all digits, hex of 6 or more characters, a word of NAME_WORDS or a
-# word of one of the app's own service ids. Everything else is withheld with its length, size and a hash prefix. A
-# name that also reads like an instruction says so. A shown name keeps only this character set (anything else
-# becomes "?", as `ls -q` shows it) and is cut when long.
+# every chunk between non-alphanumerics must be all digits, hex of 6 or more characters, a UTC stamp, a word of
+# NAME_WORDS or a word of one of the app's own service ids. Everything else is withheld with its length, size and a
+# hash prefix. A name that also reads like an instruction says so. A shown name keeps only this character set
+# (anything else becomes "?", as `ls -q` shows it) and is cut when long.
 NAME_UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
 NAME_CHUNKS = re.compile(r"[^A-Za-z0-9]+")
 NAME_HEX = re.compile(r"[0-9a-fA-F]{6,}")
+NAME_STAMP = re.compile(r"[0-9]{8}T[0-9]{6}Z")  # the UTC stamp of a second compressed copy (opsapi/gzname.py)
 NAME_WORDS = frozenset("""
     app log logs access error err out stdout stderr debug trace traces audit gc heap heapdump dump core mem
     memprofile profile prof pprof hprof cpu cpuprofile jfr bin dat data tmp temp cache bak backup old gz zip tar
     tgz bz2 xz zst json jsonl ndjson txt csv db sql snapshot crash metrics
     wal lock pid part partial rotated current latest
-""".split())  # covers what an app commonly writes there: app.log[.<n>[.gz[.tmp]]], memprofile-7.bin
+""".split())  # covers what an app commonly writes there: app.log[.<n>[.<stamp>[-k]][.gz[.tmp]]], memprofile-7.bin
 NAME_MAX = 64
 NAME_KEEP = 40
 LARGEST_FILES = 5  # per log folder, as `du` would show them first on a full disk
@@ -187,8 +188,10 @@ def id_words(ids) -> frozenset[str]:
 
 
 def familiar_name(raw: str, words: frozenset[str] = frozenset()) -> bool:
-    """Every chunk is digits, long hex, or an ordinary log-folder word (case-insensitive)."""
-    return all(c.isdigit() or NAME_HEX.fullmatch(c) or c.lower() in NAME_WORDS or c.lower() in words
+    """Every chunk is digits, long hex, a UTC stamp, an ordinary log-folder word or a word of the app's own ids
+    (case-insensitive)."""
+    return all(c.isdigit() or NAME_HEX.fullmatch(c) or NAME_STAMP.fullmatch(c) or c.lower() in NAME_WORDS
+               or c.lower() in words
                for c in NAME_CHUNKS.split(raw) if c)
 
 
