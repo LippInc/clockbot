@@ -13,7 +13,6 @@ A refusal that does not name its item fails (a bare exception from a wrong call 
 """
 from __future__ import annotations
 
-import copy
 import importlib
 import re
 from pathlib import Path
@@ -33,36 +32,6 @@ def good_compose() -> dict:
     the whole file is the product's own; every bad file below is this plus one fault)."""
     from clockbot.kit.generate import compose_text
     return yaml.safe_load(compose_text(ebpf=True, open_ports=(80,)))
-
-
-def _map_changed_lines() -> dict:
-    hardened = {"read_only": True, "cap_drop": ["ALL"], "security_opt": ["no-new-privileges:true"]}
-    return {
-        "services": {
-            "prometheus": {
-                "image": f"prom/prometheus@{DIGEST}", "user": "65534:65534", **copy.deepcopy(hardened),
-                "command": ["--config.file=/etc/prometheus/prometheus.yml",
-                            "--storage.tsdb.retention.time=2d", "--storage.tsdb.retention.size=1GB",
-                            "--web.listen-address=0.0.0.0:9090"],
-                "volumes": ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro", "prom-data:/prometheus"],
-                "networks": ["kitnet"],
-            },
-            "node-exporter": {
-                "image": f"prom/node-exporter@{DIGEST}", "user": "65534:65534", "pid": "host",
-                **copy.deepcopy(hardened),
-                "volumes": ["/:/host:ro,rslave"], "command": ["--path.rootfs=/host"], "networks": ["kitnet"],
-            },
-            "obi": {
-                "image": f"otel/ebpf-instrument@{DIGEST}", "profiles": ["ebpf"], "pid": "host",
-                "read_only": True, "cap_drop": ["ALL"], "cap_add": list(OBI_CAPS),
-                "security_opt": ["no-new-privileges:true"],
-                "environment": {"OTEL_EBPF_BPF_CONTEXT_PROPAGATION": "disabled"},
-                "networks": ["kitnet"],
-            },
-        },
-        "networks": {"kitnet": {}},
-        "volumes": {"prom-data": {}},
-    }
 
 
 def mutate(fn):
@@ -141,7 +110,7 @@ BAD = {
 }
 
 GOOD_VARIANTS = {
-    "the_kit_as_the_map_writes_it": lambda c: c,
+    "the_generated_kit": lambda c: c,
     "the_ebpf_tier_left_out": lambda c: (c["services"].pop("obi"), c)[1],
 }
 
@@ -208,6 +177,52 @@ def write(tmp_path: Path, compose: dict, name="docker-compose.yml") -> Path:
 def test_the_good_kit_is_accepted(tmp_path, name):
     refused, text = run_verify(write(tmp_path, GOOD_VARIANTS[name](good_compose())))
     assert not refused, f"a good kit was refused: {text}"
+
+
+def test_the_generated_kit_meets_the_map():
+    """M6a held against the generated file itself (F1 of the sealed-rerun review): `verify` is strict
+    equality to whatever the generator writes, so this is the one blind check that the file `verify`
+    accepts meets the map's M6a list, per service."""
+    from clockbot.kit.generate import compose_text
+    kit = yaml.safe_load(compose_text(ebpf=True, open_ports=(80,)))
+    services = kit["services"]
+    assert set(services) == {"prometheus", "node-exporter", "obi"}, sorted(services)
+    for name, svc in services.items():
+        assert "privileged" not in svc, f"{name}: privileged is set"
+        assert svc.get("cap_drop") == ["ALL"], f"{name}: cap_drop {svc.get('cap_drop')!r} is not ['ALL']"
+        sec = svc.get("security_opt") or []
+        assert "no-new-privileges:true" in sec, f"{name}: security_opt {sec!r} has no no-new-privileges:true"
+        assert not any("unconfined" in s for s in sec), f"{name}: security_opt {sec!r} has an unconfined"
+        assert svc.get("read_only") is True, f"{name}: read_only {svc.get('read_only')!r} is not true"
+        assert "ports" not in svc, f"{name}: ports is published"
+        assert svc.get("network_mode") != "host", f"{name}: network_mode is host"
+        assert "@sha256:" in str(svc.get("image", "")), f"{name}: image {svc.get('image')!r} has no digest"
+        for vol in svc.get("volumes") or []:
+            assert "docker.sock" not in str(vol), f"{name}: the docker.sock is mounted ({vol})"
+            parts = str(vol).split(":")
+            if parts[0] == "/":                       # a mount of the host root
+                assert len(parts) > 2 and "ro" in parts[2].split(","), f"{name}: read-write / mount {vol!r}"
+        cmd = svc.get("command") or []
+        joined = " ".join(cmd) if isinstance(cmd, list) else str(cmd)
+        assert "--web.enable-admin-api" not in joined and "--web.enable-lifecycle" not in joined, \
+            f"{name}: an admin or lifecycle flag is set ({joined})"
+    for name in ("prometheus", "node-exporter"):
+        svc = services[name]
+        user = str(svc.get("user", ""))
+        first = user.split(":")[0] if user else ""
+        assert user and first not in ("0", "root"), f"{name}: user {user!r} is unset, 0 or root"
+        assert "cap_add" not in svc, f"{name}: cap_add {svc.get('cap_add')!r}"
+    assert services["prometheus"].get("pid") != "host", "prometheus: pid is host"
+    obi = services["obi"]
+    assert obi.get("profiles") == ["ebpf"], f"obi: profiles {obi.get('profiles')!r}"
+    assert set(obi.get("cap_add") or []) <= set(OBI_CAPS), f"obi: cap_add {obi.get('cap_add')!r} exceeds OBI_CAPS"
+    env = obi.get("environment") or {}
+    if isinstance(env, dict):
+        propagation = env.get("OTEL_EBPF_BPF_CONTEXT_PROPAGATION")
+    else:                                             # a list of NAME=value strings
+        propagation = next((e.split("=", 1)[1] for e in env
+                            if str(e).startswith("OTEL_EBPF_BPF_CONTEXT_PROPAGATION=")), None)
+    assert propagation in (None, "disabled"), f"obi: propagation {propagation!r} is not absent or disabled"
 
 
 @pytest.mark.parametrize("name", sorted(HAND_EDITED))
