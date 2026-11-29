@@ -191,6 +191,9 @@ def follow_the_note(text, url):
     lines = text.split("\n")
     at = next(i for i, ln in enumerate(lines) if "lines directly below this one" in ln)
     n = int(re.search(r"each of the (\d+) lines directly below this one", lines[at]).group(1))
+    if "and of the `impact:` line above" in lines[at]:             # the note names one more line: the file's one `#impact:`
+        j = max(i for i in range(at) if lines[i] == "#impact:")
+        lines[j] = lines[j][1:]
     for i in range(at + 1, at + 1 + n):
         assert lines[i].startswith("#"), lines[i]
         lines[i] = lines[i][1:]
@@ -227,7 +230,9 @@ def test_following_the_note_in_the_host_skeleton_gives_a_file_that_loads_with_th
 def test_the_note_starts_an_impact_list_only_when_the_file_has_none(tmp_path):
     _c, with_list, _s, _ = run(tmp_path, web_db(), WEB_OK, (), name="a.yaml")
     _c, without, _s, _ = run(tmp_path, web_db(), Fetch(), (), name="b.yaml")
-    assert "\n#impact:\n" not in with_list and "\n#impact:\n#  - {reading: front_door" in without
+    assert "\n#impact:\n" not in with_list and "and of the `impact:` line above" not in with_list
+    assert without.count("\n#impact:\n") == 1 and "and of the `impact:` line above" in without
+    assert "\n#  - {reading: front_door" in without              # the front line goes under that one header, not under its own
 
 
 def test_the_host_skeleton_takes_the_front_door_too(tmp_path):

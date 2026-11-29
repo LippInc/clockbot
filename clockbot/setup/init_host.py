@@ -899,20 +899,13 @@ def _found_line(s: D.Svc, i: HostInfo) -> str:
     return "    # found: " + "; ".join(facts) if facts else ""
 
 
-def disk_impact_lines(logs: list) -> list:
-    """The impact line of each log folder, as the file needs it (`  - {...}` with its note), to be written commented."""
-    out = []
-    for path, fids, _aid in logs:
-        where = (f"log folder {path} (LogsDirectory= of {', '.join(fids)}); the ops API on the host reads the folder "
-                 "directly, no mount is needed")
-        out.append(f"  - {{reading: {D.q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}   # <- {where}")
-    return out
+def log_where(path: str, fids: list) -> str:
+    return (f"log folder {path} (LogsDirectory= of {', '.join(fids)}); the ops API on the host reads the folder "
+            "directly, no mount is needed")
 
 
-def disk_extra(withhealth: list, front, logs: list) -> list:
-    """The disk lines that go inside the commented front-door block: only when the file has no `impact:` list at all
-    (no health URL, no --front-door), so there is one `#impact:` header and not one per writer."""
-    return disk_impact_lines(logs) if not withhealth and front is None else []
+def disk_extra(withhealth: list, front, logs: list) -> tuple:
+    return D.disk_extra(withhealth, front, logs, log_where)
 
 
 def render(d: Draft, front: Optional[D.Front] = None) -> str:
@@ -987,13 +980,9 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
         if front is not None:
             add("  - " + D.front_impact(for_s))
-        for line in disk_impact_lines(logs):
+        for line in D.disk_impact_lines(logs, log_where):
             add(D.off(line + "; to watch its disk use, delete the first character of this line (the #)"))
-    else:
-        add("# impact: no service has a health URL yet, so there is no \"customers are fine\" check. Once one has, add "
-            "an  impact:  block with a line  - {reading: \"<service>.up\", op: \"==\", value: 1}  (the service's id in "
-            "place of <service>).")
-    for ln in D.front_readings(front, for_s, bool(withhealth), tuple(disk_extra(withhealth, front, logs))):
+    for ln in D.front_readings(front, for_s, bool(withhealth), disk_extra(withhealth, front, logs)):
         add(ln)
     if d.prom is not None:
         unit, addr, port = d.prom
@@ -1032,19 +1021,13 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
     elif logs:
-        add(D.off("actions:   # <- to trim the rotated logs of a log folder (no service here may be restarted by a draft, "
-                  "so this block holds only that), delete the first character (the #, nothing else) of this line and of "
-                  f"the next {len(logs)} line(s)"))
+        add(D.actions_off_header(len(logs)))
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for path, fids, aid in logs:
-        add(D.off(f"  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], folder: {q(path)}, "
-                  f"ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # <- log folder {path}; it stays in watch until "
-                  "you allow it" + ("; to trim its rotated logs, delete the first character of this line (the #)"
-                                    if found.restartable else "")))
-    add("# To be paged on your phone or in Slack, replace the value after `page:` on the next line with  "
-        "{kind: \"ntfy\", url_env: \"NTFY_URL\"}  or  {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}  "
-        "(the env var holds your ntfy topic URL, or the Slack webhook URL).")
+    for ln in D.compress_lines(logs, bool(found.restartable)):
+        add(ln)
+    for ln in D.page_options():
+        add(ln)
     add(f"page: {{kind: \"file\", path: {q(HOST_PAGE_FILE)}}}")
     return "\n".join(L) + "\n"
 
@@ -1143,10 +1126,10 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
                  "its commented lines in the file (the ones under impact: and under actions:)")
     withhealth = [s for s in found.services.values() if s.health_url]
     n += 1
-    L.append(f"  {n}. " + D.front_decision(front, bool(withhealth), tuple(disk_extra(withhealth, front, D.log_folders(found)))))
+    L.append(f"  {n}. " + D.front_decision(front, bool(withhealth)))
     n += 1
-    L.append(f"  {n}. page: a file page is written ({HOST_PAGE_FILE}); to be paged on your phone or in Slack, replace "
-             "the value after `page:` (the comment above it shows the two options)")
+    L.append(f"  {n}. page: a file page is written ({HOST_PAGE_FILE}); to be paged on your phone or in Slack, delete that "
+             "line, then the first character (the #) of one of the two page lines above it")
     L.append("")
     L += D.snippets(found, "host")
     L.append(wrote)

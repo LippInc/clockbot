@@ -133,8 +133,9 @@ def test_no_health_and_a_log_folder_and_no_flag_write_one_commented_impact_heade
     assert code == 0, said
     lines = text.split("\n")
     assert len([ln for ln in lines if ln.startswith("#impact:")]) == 1          # one header, not one per writer
+    assert "and of the `impact:` line above if it is still off" in text         # the block's note names it
     assert not [ln for ln in lines if ln.startswith("impact:")]
-    on = [ln[1:] if MARK.match(ln) else ln for ln in lines]
+    on = [ln[1:] if MARK.match(ln) and "<service>" not in ln and not ln.startswith("#page:") else ln for ln in lines]
     p = tmp_path / "all_on.yaml"
     p.write_text("\n".join(on).replace("https://<your site>/", SITE), encoding="utf-8", newline="\n")
     prof = load(p)
@@ -148,7 +149,7 @@ def test_the_host_summary_counts_the_lines_of_the_block_it_names(tmp_path):
     n = int(re.search(r"each of the (\d+) lines directly below this one", text).group(1))
     line = next(s for s in said if "readings.front_door" in s)
     assert f"{n} lines" in line, (n, line)
-    assert n == 5      # #impact:, the front line, the disk line of the log folder, #readings:, the probe line: one block
+    assert n == 3      # the front line, #readings:, the probe line: one block; `#impact:` and the disk line (a folder may need mounting) are above
 
 
 # ---- L3: an IPv6 listener's one same-host redirect, and the notes ------------------------------------------------

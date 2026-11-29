@@ -213,7 +213,7 @@ def test_a_service_nothing_answers_gets_no_health_line_and_a_comment_saying_what
     assert code == 0
     assert not [ln for ln in uncommented(text) if "health:" in ln]
     assert re.search(r'# No health URL found \(none of the 7 usual paths.*"http://web:8000/<your path>"', text)
-    assert "# impact: no service has a health URL yet" in text
+    assert "no service has a health URL yet" in text and "# impact:" not in text
     assert load(tmp_path / "clockbot.yaml").services["web"].health is None
     assert "services.web.health: not found" in "\n".join(said)
 
@@ -900,6 +900,8 @@ def test_every_commented_setting_line_loads_once_it_is_uncommented(tmp_path):
             tried += 1
             new = lines[:]
             new[i] = ln[1:]                 # what the file says: delete the first character, the #
+            if ln.startswith("#page:"):     # and, for a page option, delete the file's own page line first
+                new = [x for j, x in enumerate(new) if j == i or not x.startswith("page:")]
             path = tmp_path / f"{name}.{i}.yaml"
             path.write_text("\n".join(new) + "\n", encoding="utf-8")
             try:
@@ -920,15 +922,16 @@ def test_the_stateless_line_uncommented_is_a_valid_word_that_lifts_nothing_else(
     assert p.services["web"].stateless is True and set(p.mode_table().values()) == {"watch"}
 
 
-@pytest.mark.parametrize("option,kind", [('{kind: "ntfy", url_env: "NTFY_URL"}', "ntfy"),
-                                          ('{kind: "slack", url_env: "SLACK_WEBHOOK_URL"}', "slack")])
-def test_replacing_the_page_line_with_one_of_the_offered_options_loads(tmp_path, option, kind):
+@pytest.mark.parametrize("option,kind", [('page: {kind: "ntfy", url_env: "NTFY_URL"}', "ntfy"),
+                                          ('page: {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}', "slack")])
+def test_the_page_option_switched_on_by_the_words_of_the_note_loads(tmp_path, option, kind):
     from clockbot.profile import load
     text, _ = notes_draft(tmp_path)
-    assert text.count("\npage:") == 1                                  # one page line, so a swap never duplicates it
-    assert f"#   {option}" in text
-    page_line = next(ln for ln in text.splitlines() if ln.startswith("page:"))
-    (tmp_path / "e.yaml").write_text(text.replace(page_line, f"page: {option}"), encoding="utf-8")
+    assert text.count("\npage:") == 1                                  # one real page line
+    assert f"\n#{option}\n" in text and "delete the page line below, then the first character (the #) of one of" in text
+    lines = [ln for ln in text.splitlines() if not ln.startswith("page:")]          # "delete the page line below"
+    lines[lines.index("#" + option)] = option                                        # "then the first character (the #)"
+    (tmp_path / "e.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
     assert load(tmp_path / "e.yaml").page.kind == kind
 
 

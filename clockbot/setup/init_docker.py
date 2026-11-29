@@ -920,36 +920,107 @@ def front_probe_line(url: str) -> str:
             f"label: {q(FRONT_LABEL)}}}")
 
 
-def front_block(for_s: Optional[int], impact_listed: bool, extra_impact: tuple = ()) -> list:
+def front_block(for_s: Optional[int]) -> list:
     """The lines of the commented front-door block, each one `off(...)`: what the note counts and the summary names.
-    `extra_impact`: more impact lines (each `  - {...}`, as the file needs it) that belong under the same `impact:` header
-    when the block starts it. The host draft puts its log-folder disk lines there, so a file never has two `#impact:`."""
-    return [off(x) for x in ([] if impact_listed else ["impact:"]) + ["  - " + front_impact(for_s), *extra_impact,
-                                                                      "readings:",
-                                                                      "  " + front_probe_line("https://<your site>/")]]
+    The block's impact line goes under the file's `impact:` list: the real one, or the commented `impact:` line that
+    `impact_example` writes above it (the one `impact:` key of the file, whoever switches on what)."""
+    return [off(x) for x in ["  - " + front_impact(for_s), "readings:", "  " + front_probe_line("https://<your site>/")]]
+
+
+def impact_example(disk_lines: tuple = ()) -> list:
+    """The file has no `impact:` list (no service has a health URL, no --front-door): the one commented `impact:` line
+    every commented impact entry of the file goes under, and the one entry an owner writes once a service has a health
+    URL. Both are `off(...)`; deleting the first character of each leaves a file that loads once the service name is
+    written (and the service has a `health:`). `disk_lines`: the log folders' impact entries, which sit right after it
+    (they are not part of the front-door block: a Docker folder must be mounted first), each saying how to switch it on."""
+    return ["# The impact list is off: no service has a health URL yet, so nothing here says \"customers are fine\". Once a service has a",
+            "# health URL: write its name where it says <service>, then delete the first character (the #) of these two lines.",
+            off("impact:"),
+            off("  - {reading: \"<service>.up\", op: \"==\", value: 1}"),
+            *[off(x) for x in disk_lines]]
+
+
+def page_options() -> list:
+    """The two ways to be paged, each a line to switch on. The file's own `page:` line comes right after them; the note
+    says to delete it first, so one of the two is the file's only `page:` key (both on is the loader's duplicate-key
+    refusal)."""
+    return ["# To be paged on your phone or in Slack: delete the page line below, then the first character (the #) of one of "
+            "these two lines",
+            "# (the env var holds your ntfy topic URL, or the Slack webhook URL; switching on both is refused: one page line):",
+            off("page: {kind: \"ntfy\", url_env: \"NTFY_URL\"}"),
+            off("page: {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}")]
 
 
 def front_readings(front: Optional[Front], for_s: Optional[int] = None, impact_listed: bool = True,
-                   extra_impact: tuple = ()) -> list:
+                   disk_lines: tuple = ()) -> list:
     """The `readings:` block of the front door: written when the owner gave a URL, else the same block commented out
     with the note that only the services' own health URLs are watched.
 
-    The commented block is made to be uncommented by hand. The note's last line names how many lines come directly
+    The commented block is made to be switched on by hand. The note's last line names how many lines come directly
     below it; each of them is YAML with one `#` in front (no space after it) and is at the indent the file needs, so
     deleting that one character from each leaves a file that loads (see `off`). `impact_listed` says the file already has an
-    `impact:` list (the impact line then goes under it); when it has none the block starts one with `#impact:`."""
+    `impact:` list (the impact line then goes under it); when it has none, `impact_example` comes first: it is the one
+    commented `impact:` line, and the note says to switch it on too."""
     if front is not None:
         return ["readings:",
                 f"  # the front door, from --front-door. init asked it once from this machine: {front.result}",
                 "  " + front_probe_line(front.url)]
-    block = front_block(for_s, impact_listed, extra_impact)
-    return ["# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
+    block = front_block(for_s)
+    return [*([] if impact_listed else impact_example(disk_lines)),
+            "# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
             "# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.",
             "# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it",
-            "# says https://<your site>/ below" + ("" if impact_listed else " (the file has no `impact:` list yet, so the block starts one)")
-            + f". Then delete the first character (the #, nothing else) of each of the {len(block)} lines directly "
-            "below this one.",
+            "# says https://<your site>/ below. Then delete the first character (the #, nothing else) of each of the "
+            f"{len(block)} lines directly below this one"
+            + ("." if impact_listed else ", and of the `impact:` line above if it is still off (the impact line below goes "
+               "under it)."),
             *block]
+
+
+# ---- the log folders: one disk line under impact:, one compress_logs line under actions: -----------------------
+MOUNT_FIRST = "mount the folder into the ops API first (see \"You decide these\"), then "
+
+
+def log_where(install: str) -> Callable[[str, list], str]:
+    """What a log folder's disk line says about reaching the folder: the Docker install's ops API needs it mounted, the
+    host install's reads it directly."""
+    if install == "docker":
+        return lambda path, fids: (f"log folder {path} (a bind mount of {', '.join(fids)}); the folder must be mounted into "
+                                   "the ops API first, see \"You decide these\"")
+    return lambda path, fids: (f"log folder {path} (a bind mount of {', '.join(fids)}); the ops API on the host reads the "
+                               "folder directly, no mount is needed")
+
+
+def disk_impact_lines(logs: list, where: Callable[[str, list], str], header_off: bool = False) -> list:
+    """The impact line of each log folder, as the file needs it (`  - {...}` with its note), to be written commented.
+    `header_off`: the file's `impact:` line is itself a comment, so the line names it as the one to switch on too."""
+    more = ("; to watch its disk use, delete the first character (the #) of this line and of the `impact:` line above"
+            if header_off else "")
+    return [f"  - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}   # <- {where(path, fids)}{more}"
+            for path, fids, _aid in logs]
+
+
+def disk_extra(withhealth: list, front: Optional[Front], logs: list, where: Callable[[str, list], str]) -> tuple:
+    """The disk lines that go right after the commented `impact:` line: only when the file has no `impact:` list at all
+    (no health URL, no --front-door), so there is one `#impact:` header and not one per writer."""
+    return tuple(disk_impact_lines(logs, where, True)) if not withhealth and front is None else ()
+
+
+def actions_off_header(n: int, mount: str = "") -> str:
+    """No restart action is drafted but a log folder has one: the `actions:` line itself is off, with its n lines."""
+    return off("actions:   # <- to trim the rotated logs of a log folder (no service here may be restarted by a draft, so "
+               f"this block holds only that), {mount}delete the first character (the #, nothing else) of this line and of "
+               f"the next {n} line(s)")
+
+
+def compress_lines(logs: list, restartable: bool, mount: str = "") -> list:
+    """Each log folder's compress_logs action, `off(...)`, in watch. When a real `actions:` block exists each line names
+    its own switch-on; when the block's header is off, that header says it for all of them."""
+    return [off(f"  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], folder: {q(path)}, "
+                f"ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # <- log folder {path}; it stays in watch until you "
+                "allow it" + (f"; to trim its rotated logs, {mount}delete the first character of this line (the #)"
+                              if restartable else ""))
+            for path, fids, aid in logs]
 
 
 # ---- the Alertmanager config -------------------------------------------------------------------------
@@ -1318,16 +1389,19 @@ def render(found: Found, install: str = "docker") -> str:
                     if s.start_period_s > START_S_MAX else f" ({s.start_period_s:g} s)")
             add(f"    start_s: {sv}   # from its Docker healthcheck start_period{over}")
     withhealth = [s for s in found.services.values() if s.health_url]
+    logs = log_folders(found)
+    where = log_where(install)
+    mount = MOUNT_FIRST if install == "docker" else ""
     if withhealth or found.front is not None:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
         if found.front is not None:
             add("  - " + front_impact(front_for_s(list(found.services.values()))))
-    else:
-        add("# impact: no service has a health URL yet. Once one has, add a line like")
-        add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
-    for ln in front_readings(found.front, front_for_s(list(found.services.values())), bool(withhealth)):
+        for line in disk_impact_lines(logs, where):
+            add(off(line + "; to watch its disk use, delete the first character of this line (the #)"))
+    for ln in front_readings(found.front, front_for_s(list(found.services.values())), bool(withhealth),
+                             disk_extra(withhealth, found.front, logs, where)):
         add(ln)
     if found.prometheus is not None:
         p = found.prometheus
@@ -1368,21 +1442,14 @@ def render(found: Found, install: str = "docker") -> str:
             add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
+    elif logs:
+        add(actions_off_header(len(logs), mount))
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for path, fids, aid in log_folders(found):
-        first = ("the folder must be mounted into the ops API first, see \"You decide these\"" if install == "docker"
-                 else "the ops API on the host reads the folder directly, no mount is needed")
-        add(f"# Log folder {path} (a bind mount of {', '.join(fids)}). The two lines below are off until you remove their # "
-            f"({first}):")
-        add(f"#   under impact:   - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}")
-        add(f"#   under actions:  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], "
-            f"folder: {q(path)}, ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # trims rotated logs; "
-            "stays in watch until you allow it")
-    add("# To be paged on your phone or in Slack, replace the page line below with one of these two lines")
-    add("# (the env var holds your ntfy topic URL, or the Slack webhook URL):")
-    add("#   {kind: \"ntfy\", url_env: \"NTFY_URL\"}")
-    add("#   {kind: \"slack\", url_env: \"SLACK_WEBHOOK_URL\"}")
+    for ln in compress_lines(logs, bool(found.restartable), mount):
+        add(ln)
+    for ln in page_options():
+        add(ln)
     add("page: {kind: \"file\", path: \"/data/pages-sent.jsonl\"}")
     return "\n".join(L) + "\n"
 
@@ -1516,19 +1583,21 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         names = ", ".join(fids)
         if install == "host":
             L.append(f"  {n}. log folder {path} (service {names}): the ops API on the host reads it directly, no mount "
-                     "is needed; to read its disk use or trim its rotated logs, remove the # from its two lines in the file")
+                     "is needed; to read its disk use or trim its rotated logs, delete the first character (the #) of its commented "
+                     "lines in the file (the ones under impact: and under actions:)")
         else:
             line = f"- {{type: bind, source: {path}, target: {path}, read_only: true, bind: {{create_host_path: false}}}}"
             L.append(f"  {n}. log folder {path} (service {names}): to read its disk use or trim its rotated logs, first "
                      f"mount it into the ops API: add this under `opsapi:` `volumes:` in deploy/docker/compose.yml:  "
                      f"{line}  (read-only is enough to read the disk; compress_logs needs the same line writable, "
-                     "without read_only), then remove the # from its two lines in the file; until then the ops API "
+                     "without read_only), then delete the first character (the #) of its commented lines in the file (the ones "
+                     "under impact: and under actions:); until then the ops API "
                      "refuses to start on a disk it cannot see. See deploy/docker/README.md, \"Disks and log folders\"")
     n += 1
     L.append(f"  {n}. " + front_decision(found.front, any(s.health_url for s in found.services.values())))
     n += 1
-    L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
-             "(the comment above it shows the two options)")
+    L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, delete that line, then the "
+             "first character (the #) of one of the two page lines above it")
     L.append("")
     L += network_lines(found, install)
     L += snippets(found, install)
@@ -1547,11 +1616,12 @@ def front_summary(front: Optional[Front]) -> list:
             "with an impact line."]
 
 
-def front_decision(front: Optional[Front], impact_listed: bool = True, extra_impact: tuple = ()) -> str:
+def front_decision(front: Optional[Front], impact_listed: bool = True) -> str:
     if front is None:
-        return (f"readings.front_door: a commented block of {len(front_block(None, impact_listed, extra_impact))} lines; write your site's "
-                "public URL in it and delete the first character (the #) of each of those lines (or run init again with "
-                "--front-door <url>) to watch the address customers use")
+        return (f"readings.front_door: a commented block of {len(front_block(None))} lines; write your site's "
+                "public URL in it and delete the first character (the #) of each of those lines"
+                + ("" if impact_listed else " and of the `impact:` line above them")
+                + " (or run init again with --front-door <url>) to watch the address customers use")
     if front.ok:
         return "readings.front_door: written from your --front-door; nothing to decide unless the URL is not the public one"
     return (f"readings.front_door.probe: init got no 2xx from {front.url} ({front.cause}); check the URL is the public "

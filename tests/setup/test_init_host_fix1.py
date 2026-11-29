@@ -75,7 +75,10 @@ def write_load(tmp_path, tag, text):
 
 
 def marker_lines(text):
-    return [i for i, ln in enumerate(text.split("\n")) if MARK.match(ln)]
+    """The lines to switch on: not the `<service>` example (it needs a name) and not the page options (one of them, and
+    the file's own page line goes first; the shared uncomment test does those)."""
+    return [i for i, ln in enumerate(text.split("\n")) if MARK.match(ln) and "<service>" not in ln
+            and not ln.startswith("#page:")]
 
 
 def blocks(idx):

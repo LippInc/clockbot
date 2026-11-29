@@ -79,16 +79,15 @@ def test_the_host_install_needs_no_mount_line(tmp_path):
     assert "create_host_path" not in out
 
 
-def test_the_commented_lines_are_valid_when_the_owner_removes_the_hash(tmp_path):
-    """The owner switches the block on by removing the #: it must then load, in watch."""
+def test_the_commented_lines_are_valid_when_the_owner_deletes_the_first_character(tmp_path):
+    """The owner switches the block on by deleting the first character, the #, of its two lines: it must then load, in watch."""
     text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
     lines = text.splitlines()
-    impact = next(ln for ln in lines if ln.startswith("#   under impact:")).split("under impact:")[1].strip()
-    action = next(ln for ln in lines if ln.startswith("#   under actions:")).split("under actions:")[1].split("   #")[0].strip()
-    nl = chr(10)
-    live = text.replace(nl + "actions:" + nl, nl + "actions:" + nl + "  " + action + nl, 1).replace(
-        nl + "impact:", nl + "impact:" + nl + "  " + impact, 1)
-    (tmp_path / "on.yaml").write_text(live, encoding="utf-8", newline=nl)
+    at = [i for i, ln in enumerate(lines) if ln.startswith("#") and "/srv/demo/logs" in ln]
+    assert len(at) == 2 and all(lines[i].startswith("#  ") for i in at)            # the disk line and the compress line
+    for i in at:
+        lines[i] = lines[i][1:]
+    (tmp_path / "on.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     p = load(tmp_path / "on.yaml")
     a = p.actions["compress_web"]
     assert a.verb == "compress_logs" and a.folder == "/srv/demo/logs" and p.mode_table()["compress_web"] == "watch"
@@ -101,8 +100,7 @@ def test_two_folders_of_one_service_never_share_an_action_id(tmp_path):
     code, text, said, *_ = run_init(
         tmp_path, [_logs2(["/srv/a/logs", "/srv/b/logs"])], Fetch({"http://127.0.0.1:8080/": 200}))
     assert code == 0, said
-    ids = [ln.split("under actions:")[1].split(":")[0].strip().strip('"') for ln in text.splitlines()
-           if ln.startswith("#   under actions:")]
+    ids = [ln[1:].split(":")[0].strip().strip('"') for ln in text.splitlines() if ln.startswith('#  "compress_')]
     assert len(ids) == 2 and len(set(ids)) == 2, ids
 
 
@@ -115,8 +113,8 @@ def _logs2(paths):
 def test_the_host_install_comment_does_not_say_the_folder_must_be_mounted(tmp_path):
     code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
                                     Fetch({"http://127.0.0.1:8080/": 200}), args=["--install", "host"])
-    line = next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))
+    line = next(ln for ln in text.splitlines() if ln.startswith('#  - {reading: "disk.'))
     assert code == 0 and "mounted into the ops API" not in line and "on the host" in line
     code, text, said, *_ = run_init(tmp_path, app([bind("/srv/demo/logs", "/app/logs")]),
                                     Fetch({"http://127.0.0.1:8080/": 200}), args=["--force"])
-    assert "mounted into the ops API" in next(ln for ln in text.splitlines() if ln.startswith("# Log folder"))
+    assert "mounted into the ops API" in next(ln for ln in text.splitlines() if ln.startswith('#  - {reading: "disk.'))

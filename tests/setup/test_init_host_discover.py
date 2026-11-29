@@ -608,7 +608,7 @@ def test_not_root_writes_the_sudo_note_commented_health_lines_and_asks_nothing(t
     assert not [ln for ln in text.splitlines() if ln.strip().startswith("health:")]
     assert text.count("# No health URL found (init could not match ports to units without root") >= 3
     viability(tmp_path / "clockbot.yaml")
-    assert "impact: no service has a health URL yet" in text
+    assert "no service has a health URL yet" in text and "# impact:" not in text
 
 
 def test_ss_that_cannot_run_asks_nothing_and_says_so(tmp_path):
