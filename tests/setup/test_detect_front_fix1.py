@@ -9,6 +9,8 @@ from __future__ import annotations
 import os
 import re
 
+import pytest
+
 from clockbot.profile import load
 from clockbot.setup import init_docker as I
 from clockbot.setup import init_host as H
@@ -261,16 +263,24 @@ def test_how_it_works_is_not_a_default_page_but_it_works_is():
 
 
 def test_app_page_redirecting_to_the_candidate_host_counts_as_same_app():
+    """Fix 2 narrowed this (MED-A): the redirect alone accepts nothing; the page it points to, asked and compared, does."""
     cand = I.PageResult(True, 200, "https://notes.example.com/", "Notes Workspace", APP_HTML, result="answered 200")
     app = I.PageResult(False, 302, "http://127.0.0.1:8001/", "", "",
                        cause="302 with a redirect to another host name (notes.example.com)",
                        redirect_to="https://notes.example.com/login")
-    ok, _ = I.same_app_pages(cand, app, "notes-web", "http://127.0.0.1:8001/")
+    assert I.same_app_pages(cand, app, "notes-web", "http://127.0.0.1:8001/")[0] is False
+    asked: list = []
+    cmp_res, via = I.app_page_for(cand, app, lambda u, _t: asked.append(u) or I.PageResult(
+        True, 200, u, "Notes Workspace", APP_HTML, result="answered 200"))
+    assert via is True and asked == ["https://notes.example.com/login"]
+    ok, _ = I.same_app_pages(cand, cmp_res, "notes-web", "http://127.0.0.1:8001/", via_redirect=True)
     assert ok is True
     app_elsewhere = I.PageResult(False, 302, "http://127.0.0.1:8001/", "", "",
                                  cause="302 with a redirect to another host name (other.example.com)",
                                  redirect_to="https://other.example.com/login")
-    ok2, why2 = I.same_app_pages(cand, app_elsewhere, "notes-web", "http://127.0.0.1:8001/")
+    same, via2 = I.app_page_for(cand, app_elsewhere, lambda u, _t: pytest.fail("another host is never asked"))
+    assert same is app_elsewhere and via2 is False
+    ok2, why2 = I.same_app_pages(cand, same, "notes-web", "http://127.0.0.1:8001/")
     assert ok2 is False and "another host name" in why2
 
 

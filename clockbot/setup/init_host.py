@@ -1353,15 +1353,16 @@ def probe_host_front_door(d: Draft, read_file: Callable, list_dir: Optional[Call
         if app_url not in app_cache:
             app_cache[app_url] = page_ask(app_url, D.FRONT_TIMEOUT_S)
         app_res = app_cache[app_url]
-        via_redirect = (not app_res.ok and app_res.redirect_to
-                        and D._same_scheme_host(app_res.redirect_to, cand_res.final_url))
-        ok, why = D.same_app_pages(cand_res, app_res, svc.fid, app_url)
+        shown_to = D._front_shown(app_res.redirect_to) if app_res.redirect_to else ""
+        cmp_res, via_redirect = D.app_page_for(cand_res, app_res, page_ask)
+        ok, why = D.same_app_pages(cand_res, cmp_res, svc.fid, app_url, via_redirect=via_redirect)
         if ok:
             d.auto_front = D.Front(cand_url, True, cand_res.result)
-            if via_redirect:                     # same_app_pages accepted through the app's own redirect
+            if via_redirect:                     # accepted through the page the app's own redirect points to
+                where = (f", the address found in {shown_cfg}" if shown_to == cand_url
+                         else f", on the address found in {shown_cfg}")
                 d.found.front_note = (f"found {cand_url} in {shown_cfg}; it answered {cand_res.status} and "
-                                      f"{svc.fid}'s own page redirects to {app_res.redirect_to}, the address found "
-                                      f"in {shown_cfg}")
+                                      f"{svc.fid}'s own page redirects to {shown_to}{where}")
             else:
                 d.found.front_note = (f"found {cand_url} in {shown_cfg}; it answered {cand_res.status} and shows the "
                                       f"same app as {svc.fid}'s own page")

@@ -37,7 +37,7 @@ from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Callable, Optional
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 
 from clockbot.secretshape import secret_rule     # the loader's own rule, from its one home (standard library only)
 
@@ -942,7 +942,7 @@ def ask_front_door(url: str, timeout_s: float = FRONT_TIMEOUT_S) -> Front:
 @dataclass
 class PageResult:
     """Result of asking a URL and reading up to PAGE_BODY_MAX_BYTES of its body (used for the same-app check).
-    `redirect_to` is set when the page answered with a redirect to another host that was not followed."""
+    `redirect_to` is set only for a refused redirect whose Location is an absolute http(s) URL (`_absolute_location`)."""
     ok: bool
     status: Optional[int] = None
     final_url: str = ""
@@ -1024,42 +1024,88 @@ def is_default_page(title: str, body: str) -> bool:
     return False
 
 
-def _same_scheme_host(a: str, b: str) -> bool:
-    """True when two URLs share a scheme and a non-empty host (ports may differ)."""
+def same_origin(a: str, b: str) -> bool:
+    """True when `a` (a redirect's Location) and `b` (a page's URL) are both absolute http(s) URLs with no user info and
+    the same scheme, host and port, the scheme's default port standing in where none is written. Anything else (a
+    relative or unparsable value, another port, user info) is False."""
     try:
         ua, ub = urlsplit(a), urlsplit(b)
+        pa, pb = ua.port, ub.port
     except ValueError:
         return False
-    ha, hb = ua.hostname or "", ub.hostname or ""
-    return bool(ha and hb) and ua.scheme.casefold() == ub.scheme.casefold() and ha.casefold() == hb.casefold()
+    if ua.scheme.casefold() not in _DEFAULT_PORT or ub.scheme.casefold() not in _DEFAULT_PORT:
+        return False
+    if not ua.hostname or not ub.hostname or "@" in ua.netloc or "@" in ub.netloc:
+        return False
+    pa = _DEFAULT_PORT[ua.scheme] if pa is None else pa
+    pb = _DEFAULT_PORT[ub.scheme] if pb is None else pb
+    return (ua.scheme.casefold() == ub.scheme.casefold() and ua.hostname.casefold() == ub.hostname.casefold()
+            and pa == pb)
 
 
-def same_app_pages(cand: PageResult, app: PageResult, service_name: str, app_url: str) -> tuple:
+def _absolute_location(location: Optional[str]) -> str:
+    """A refused redirect's Location when it is an absolute http(s) URL with a host (the only kind that can name the
+    candidate's own address); '' for none, empty, relative or unparsable."""
+    if not location:
+        return ""
+    loc = location.strip()
+    if not re.match(r"(?i)^https?://", loc) or any(c < " " or c == "\x7f" for c in loc):
+        return ""
+    try:
+        u = urlsplit(loc)
+        _ = u.port
+    except ValueError:
+        return ""
+    return loc if u.hostname else ""
+
+
+def _title_key(title: str) -> str:
+    """A title as the generic-title lookup and the equal-title rule see it: whitespace folded, case-folded, and the
+    punctuation and ellipses trimmed off both ends ("Loading..." and "Sign in." are "loading" and "sign in")."""
+    return " ".join(title.split()).casefold().strip(" .!…?")
+
+
+def same_app_pages(cand: PageResult, app: PageResult, service_name: str, app_url: str,
+                   via_redirect: bool = False) -> tuple:
     """-> (ok, reason_if_not). The candidate must be 2xx and not a web server default page. It is the same app as the
     service's own page when the two pages share enough words (Jaccard >= SAME_APP_JACCARD_MIN over at least
     SAME_APP_MIN_WORDS words together), or when they carry the same title that is not a generic one and still overlap
-    by SAME_APP_TITLE_JACCARD_MIN — tiny pages of the same app pass, two "Sign in" shells do not. An app page that
-    redirects to exactly the candidate's scheme and host counts as the same app too."""
+    by SAME_APP_TITLE_JACCARD_MIN — tiny pages of the same app pass, two "Sign in" shells do not.
+
+    A redirect on the service's own page never accepts anything here: the caller that found the redirect pointing at the
+    candidate's own address (`app_page_for`) passes the page it asked there as `app`, with `via_redirect` True, and on
+    that path a generic page title is not accepted by the word rule either (the page could be any app's shell)."""
     if not cand.ok:
         return False, f"no 2xx: {cand.cause}"
     if is_default_page(cand.title, cand.body):
         return False, "default web-server page"
     if not app.ok:
-        if app.redirect_to and _same_scheme_host(app.redirect_to, cand.final_url):
-            return True, ""
         return False, f"{service_name}'s own page ({app_url}) returned no 2xx: {app.cause}"
-    ct = " ".join(cand.title.split()).casefold()
-    at = " ".join(app.title.split()).casefold()
+    ct = _title_key(cand.title)
+    at = _title_key(app.title)
     cw = visible_word_set(cand.body)
     aw = visible_word_set(app.body)
     union = len(cw | aw) if cw and aw else 0
     if union >= SAME_APP_MIN_WORDS and len(cw & aw) / union >= SAME_APP_JACCARD_MIN:
+        if via_redirect and (not ct or ct in GENERIC_TITLES):
+            return False, "the page has a generic title (it could be any app)"
         return True, ""
     if ct and at and ct == at and ct not in GENERIC_TITLES:
         jaccard = len(cw & aw) / union if union else 0.0
         if jaccard >= SAME_APP_TITLE_JACCARD_MIN:
             return True, ""
     return False, "different app"
+
+
+def app_page_for(cand: PageResult, app: PageResult, page_ask: Optional[Callable]) -> tuple:
+    """-> (the service's page the candidate is compared with, True when it is the page the service's own redirect points
+    to). A refused redirect on the service's own page counts only when its Location is exactly the candidate's address
+    (`same_origin`); that page is then asked like any other and compared, so a redirect alone never accepts a candidate
+    (no Location, another port, user info or a relative value leave the service's own answer as it was, cause and all)."""
+    if app.ok or not app.redirect_to or page_ask is None or not same_origin(app.redirect_to, cand.final_url):
+        return app, False
+    target = page_ask(app.redirect_to, FRONT_TIMEOUT_S)
+    return (target, True) if target.ok else (app, False)
 
 
 def _ask_front_page(url: str, deadline: float) -> PageResult:
@@ -1116,12 +1162,8 @@ def _ask_front_page(url: str, deadline: float) -> PageResult:
                                   cause=said(f"{status}: more than {FRONT_MAX_REDIRECTS} redirects are not followed"))
             target, why = front_next_hop(current, location)
             if target is None:
-                try:                             # remember where the page wanted to go (an absolute URL)
-                    next_url = urljoin(current, (location or "").strip())
-                except ValueError:
-                    next_url = ""
                 return PageResult(False, status=status, final_url=current, cause=said(f"{status} with {why}"),
-                                  redirect_to=next_url)
+                                  redirect_to=_absolute_location(location))
             tu = urlsplit(target)
             hops.append(f"{status} to " + _front_shown(f"{tu.scheme}://{tu.netloc}{tu.path or '/'}"))
             current = target
@@ -1253,8 +1295,11 @@ HOST_WRITE_FIRST = ("first let the ops API write there (`sudo systemctl edit clo
                     "`ReadWritePaths={folder}`, then `sudo systemctl restart clockbot-opsapi`), then ")
 
 
+HOST_DISK_NEEDS_NOTHING = "; reading disk use on the host needs nothing"
+
+
 def host_log_where(path: str, source: str) -> str:
-    return f"log folder {path} ({source}); reading disk use on the host needs nothing"
+    return f"log folder {path} ({source}){HOST_DISK_NEEDS_NOTHING}"
 
 
 def host_log_summary(path: str, who: str, disk_on: bool = False) -> str:
@@ -1372,7 +1417,9 @@ def split_disk_lines(logs: list, where: Callable[[str, list], str], install: str
         elif install == "host" and ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO and not disk_path_ok(path):
             note = "the ops API's user may not reach this folder: check it can, then switch the line on"
             if has_impact:
-                off_lines.append(f"{base}; {note}; to watch its disk use, delete the first character of this line (the #)")
+                # the base says reading disk use needs nothing, which this line then denies: drop that half here
+                off_lines.append(f"{base.replace(HOST_DISK_NEEDS_NOTHING, '', 1)}; {note}; to watch its disk use, delete the "
+                                 "first character of this line (the #)")
             else:
                 off_lines.append(base.replace("; to watch its disk use", f"; {note}; to watch its disk use", 1))
         else:
@@ -2030,6 +2077,9 @@ def front_summary_lines(found: Found, front: Optional[Front] = None) -> list:
 
 
 def disk_summary_lines(found: Found, install: str, front: Optional[Front] = None) -> list:
+    """One line per host log folder under DISK_AUTO_ON_MAX_RATIO, saying what the file holds: `disk_line_on`, the
+    predicate `render` wrote the line under, decides which ("written under impact:" only when the line is really ON;
+    a folder the ops API's user may not reach is "kept commented")."""
     if install != "host":
         return []
     eff = found.front if front is None else front
@@ -2039,9 +2089,12 @@ def disk_summary_lines(found: Found, install: str, front: Optional[Front] = None
     out: list = []
     for path, _fids, _aid in log_folders(found):
         ratio = found.disk_ratios.get(path)
-        if ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO:
+        if disk_line_on(install, ratio, has_impact, path):
             out.append(f"Disk {path}: {ratio:.2f} used at setup (below {DISK_AUTO_ON_MAX_RATIO}); written under "
                        f"impact: as disk.{path}.used_ratio < 0.9.")
+        elif ratio is not None and ratio < DISK_AUTO_ON_MAX_RATIO and not disk_path_ok(path):
+            out.append(f"Disk {path}: {ratio:.2f} used at setup (below {DISK_AUTO_ON_MAX_RATIO}); kept commented: the ops "
+                       "API's user may not reach this folder.")
     return out
 
 
@@ -2268,7 +2321,8 @@ def check_front_door_same_app(url: str, app_svc, app_url: Optional[str], page_as
         return ""
     cand_res = page_ask(url, FRONT_TIMEOUT_S)
     app_res = page_ask(app_url, FRONT_TIMEOUT_S)
-    ok, why = same_app_pages(cand_res, app_res, app_svc.fid, app_url)
+    app_res, via_redirect = app_page_for(cand_res, app_res, page_ask)
+    ok, why = same_app_pages(cand_res, app_res, app_svc.fid, app_url, via_redirect=via_redirect)
     if ok:
         return ""
     return f"Front door check: {url} failed the same-app test ({why}); kept because --front-door was given."
@@ -2298,7 +2352,8 @@ def probe_docker_front_door(found: Found, install: str, page_ask: Optional[Calla
             continue
         if app_res is None:
             app_res = page_ask(app_url, FRONT_TIMEOUT_S)
-        ok, why = same_app_pages(cand_res, app_res, app_svc.fid, app_url)
+        cmp_res, via_redirect = app_page_for(cand_res, app_res, page_ask)
+        ok, why = same_app_pages(cand_res, cmp_res, app_svc.fid, app_url, via_redirect=via_redirect)
         if not ok:
             rejections.append((cand_url, why))
             continue
