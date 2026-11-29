@@ -46,7 +46,7 @@ from .host import (declared_disk_paths, disk_reading_async, disk_reading_name, k
                    kit_disk_reading)
 from .logs import LOG_WINDOW_S, FileLogTail, LogBusy, log_count_value, log_text_value
 from .promql import PromqlQueries
-from .probe import probe_body, probe_health, probe_reading
+from .probe import _split, probe_body, probe_health, probe_reading
 from .ring import _OPS, POLL_S, RING_KEEP_S, Rings, TickLog
 from .runtime import RUNTIME_KEYS, runtime_readings
 from .value import OK, Value, not_checked, ok
@@ -497,12 +497,32 @@ class ReadingsSource:
             except (asyncio.TimeoutError, TimeoutError):
                 pass
 
+    def _skip_why_for_url(self, url: str | None) -> str | None:
+        if not url or not self._probe_skip:
+            return None
+        _u, host, _port = _split(url)
+        if not host:
+            return None
+        for sid, why in self._probe_skip.items():
+            svc = self.profile.services.get(sid)
+            if svc is not None and svc.health:
+                _su, svc_host, _sp = _split(svc.health)
+                if svc_host == host:
+                    return why
+        return None
+
     async def _declared_value(self, rid: str, reading, now: float) -> Value:
         if reading.kind == "promql":
             return await self.promql.read(rid, reading.promql, now)
         if reading.kind == "probe":
+            why = self._skip_why_for_url(reading.probe)
+            if why is not None:
+                return not_checked(rid, "probe", why, now)
             return await probe_reading(reading.probe, self.http, now, rid, reading)
         if reading.kind == "http_body":
+            why = self._skip_why_for_url(reading.http_body)
+            if why is not None:
+                return not_checked(rid, "http_body", why, now)
             return await probe_body(reading.http_body, self.http, now, rid)
         return await self._log_value(rid, reading, now)
 
