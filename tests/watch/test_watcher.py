@@ -1889,3 +1889,42 @@ def test_l1_a_start_read_that_is_not_proven_does_not_hold_the_group(tmp_path, mo
     rig = play(tmp_path, monkeypatch, app_doc(), state=job_restart_state, disk=failing_200_to_290, duration=420,
                jobs=lambda clock: JobLedger(clock), events=[(150, one_job)], source_cls=UntrustedChange)
     assert app_pages(rig)[0] == ("firing", 260.0)
+
+
+# ---- fix run 2 (the Opus review of 09c2236): M-1 and L-1 --------------------------------------------------------------
+def flaky_driver(at, until):
+    """job_restart_state, except web's driver raises (a DriverError's worth of nothing) for loop times in [at, until)."""
+    def state(sid, t):
+        if sid == "web" and at <= t < until:
+            raise RuntimeError("driver hiccup")
+        return job_restart_state(sid, t)
+    return state
+
+
+def test_m1_one_failed_driver_read_during_our_own_restart_job_does_not_release_the_group(tmp_path, monkeypatch):
+    # R4 (our restart job 199-206, web boots 200-290, the disk line fails 200-290: quiet), plus web's driver failing on
+    # the one tick at 280: last_change_at reads not_checked there. The start at 205 is still ours and still young (75 s),
+    # so the group stays held and the page the review found at 280 does not come.
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=flaky_driver(280, 285),
+               disk=failing_200_to_290, duration=420, jobs=lambda clock: JobLedger(clock), events=[(150, one_job)])
+    assert app_pages(rig) == [], app_pages(rig)
+
+
+def test_m1_the_kept_start_does_not_outlive_start_s(tmp_path, monkeypatch):
+    # The same failed read, but it lasts from 280 to the end of the run: the kept start (205) is 125 s old at 330, so
+    # the hold ends there and the line failing since 200 pages at 330, not never.
+    rig = play(tmp_path, monkeypatch, app_doc(), state=flaky_driver(280, 10_000), disk=violated_from_200, duration=420,
+               jobs=lambda clock: JobLedger(clock), events=[(150, one_job)])
+    assert app_pages(rig) == [("firing", 330.0)]
+
+
+def test_l1_a_clock_step_back_after_our_restart_does_not_hold_the_group_past_the_cap(tmp_path, monkeypatch):
+    # R4's job and restart, the disk line failing from 200 to the end, and the wall clock stepping back 700 s at loop
+    # 300. The track restarts and holds nothing the old era's start (205, "young" against the stepped clock) could
+    # hold: the group is not held for it and pages as the restarted track allows, at loop 360 (review: 900 without
+    # the track's hold-off in the condition).
+    rig = play(tmp_path, monkeypatch, app_doc(), health=web_boots_200_to_290, state=job_restart_state,
+               disk=lambda p, t: 0.95 if t >= 200 else 0.5, duration=1200, jobs=lambda clock: JobLedger(clock),
+               events=[(150, one_job)], offset=lambda t: -700.0 if t >= 300 else 0.0)
+    first = rig.intake.change_calls("CustomerCheckFailing", "firing")[0]
+    assert first.t == 360.0, first.t
