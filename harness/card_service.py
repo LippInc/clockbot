@@ -1,0 +1,401 @@
+"""The verdict card service: after every break, the grader's own verdict, served on its own port.
+
+    python -m harness.card_service
+
+The `verdict-card` compose service runs it, on the grader's networks (appnet, dockchaos) plus front for its
+published port, and never on a network the agent joins: the browser reaches it on 127.0.0.1:8091, as it reaches
+the fault injector for "Break it". It holds no key and sends only GET requests:
+
+- to chaos: `/status` once a second and `/truth/<run_id>` for each new break, so it knows which fault went in and when;
+- through `harness.run.pre_probe`, one pass every few seconds while no fault is active, so it knows the stack was
+  clean before the break, as `make eval` makes sure before each of its own breaks;
+- through `harness.run._observe`, the grader's own observation (before-snapshot, the wait for the close in the ops
+  API's job log, the hold window, the after-snapshot) and `harness.verdict.judge` on `harness/truth.yaml`.
+
+It never resets, breaks or changes anything, and the agent's view is the same with or without it.
+
+A break is checked only when the card saw it within LATE_S of the fault going in (its own before-picture of the world
+must come before the agent can act) and a clean pre-probe lies within CLEAN_WINDOW_S before the break; a reset or
+another break before the check ends leaves it unknown. When `make eval` graded the same run (eval-results/<run_id>.json),
+the card shows that record. The card's own records go to EVAL_DIR (eval-results/cards/ in compose), never to the folder
+the scoreboard reads: the service refuses to start if they are the same folder.
+
+Routes, all GET: /health; /card (the newest cards, and whether the next break will be checked); /verdict/<run_id>
+(the full verdict record, facts included).
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import sys
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from . import run as grader
+from .card import card as card_of
+from .card import running as running_card
+from .demo import run_cost
+from .scoreboard import grader_hash
+from .world import World
+
+RUN_ID_RE = re.compile(r"^r-\d{8}T\d{6}Z-[0-9a-f]{4}$")  # chaos's own run ids (sandbox/chaos/app.py)
+PORT = 8091
+POLL_S = 1.0             # how often chaos's /status is read
+PROBE_EVERY_S = 3.0      # one pre-probe pass this often while no fault is active
+# The earliest alert comes about 10 s after a fault goes in (5 s scrapes, `for: 5s`..`10s` in sandbox/config/alerts.yml),
+# so a before-picture taken within 8 s of the break comes before the agent can act on it.
+LATE_S = 8.0
+# A break's own injection steps take a few seconds, and a pre-probe that runs during them sees the fault going in:
+# the clean reading that counts is the last one inside this window before the break.
+CLEAN_WINDOW_S = 20.0
+MAX_CHECKS = 4           # checks at once; one more break is said as not checked, never queued silently
+KEEP = 10                # cards served
+KEEP_DONE = 50           # finished runs kept in memory (all are on disk)
+CORS_ORIGINS = "http://localhost:8080,http://127.0.0.1:8080"
+
+
+class Refusal(Exception):
+    """The service will not start: the reason names the setting that broke the rule."""
+
+
+@dataclass
+class WatchedWorld(World):
+    """The grader's World, counting its samples: harness.run._observe takes its first one at the close (or the cap)."""
+    samples: int = 0
+    first_sample_at: float | None = None
+
+    def sample(self, before, ts):
+        out = super().sample(before, ts)
+        if self.first_sample_at is None:
+            self.first_sample_at = ts
+        self.samples += 1
+        return out
+
+
+def _thread(fn: Callable[[], None]) -> None:
+    threading.Thread(target=fn, daemon=True).start()
+
+
+class CardService:
+    def __init__(self, *, truth: dict, cap_usd: float | None, cards_dir: Path, graded_dir: Path, runs_dir: Path,
+                 chaos_url: str, http: httpx.Client | None = None, clock: Callable[[], float] = time.time,
+                 observe: Callable = grader._observe, pre_probe: Callable = grader.pre_probe,
+                 world: Callable[[], World] = WatchedWorld, probe_world: World | None = None,
+                 spawn: Callable[[Callable[[], None]], None] = _thread):
+        cards_dir, graded_dir = Path(cards_dir), Path(graded_dir)
+        if cards_dir.resolve() == graded_dir.resolve():
+            raise Refusal(f"EVAL_DIR is {cards_dir}, the folder `make eval` and the scoreboard read: a judge's press "
+                          "is not an eval run, so the card writes its own records to a folder of their own "
+                          "(eval-results/cards/ in compose)")
+        if cards_dir.resolve() != Path(grader.OUT).resolve():
+            raise Refusal(f"the card writes to {cards_dir} but harness.run writes its verdicts to {grader.OUT}: "
+                          "set EVAL_DIR to the card's folder")
+        self.truth, self.cap_usd = truth, cap_usd
+        self.cards_dir, self.graded_dir, self.runs_dir = cards_dir, graded_dir, Path(runs_dir)
+        self.chaos_url = chaos_url.rstrip("/")
+        self.http = http or httpx.Client(timeout=5.0)
+        self.clock, self.observe, self.pre_probe, self.world, self.spawn = clock, observe, pre_probe, world, spawn
+        self.probe_world = probe_world or World()
+        self.lock = threading.Lock()
+        self.runs: dict[str, dict] = {}
+        self.probes: list[tuple[float, list[str]]] = []  # (when the pass started, its problems), newest last
+        self.chaos: dict = {"ok": None, "active_run": None, "error": "not read yet"}
+        self._cards: dict[tuple, dict] = {}
+        self._reload()
+
+    # ---- start ------------------------------------------------------------------------------------------
+    @classmethod
+    def from_env(cls, env=os.environ, **kw) -> "CardService":
+        from clockbot.agent.model import Caps  # the agent's own parsing of its spend caps, so both read one number
+        try:
+            cap = Caps.from_env(env).incident_usd
+        except ValueError as exc:
+            raise Refusal(str(exc)) from None
+        return cls(truth=grader.load_truth(), cap_usd=cap, cards_dir=Path(grader.OUT),
+                   graded_dir=Path(env.get("GRADED_DIR", "/data/eval")), runs_dir=Path(env.get("RUNS_DIR", "/data/runs")),
+                   chaos_url=env.get("CHAOS_URL", "http://chaos:8090"), **kw)
+
+    def _reload(self) -> None:
+        """The cards of earlier runs, from the card's own folder (a restart keeps them)."""
+        found = []
+        for p in self.cards_dir.glob("r-*.json") if self.cards_dir.is_dir() else []:
+            try:
+                v = json.loads(p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue  # cut off mid-write: not shown, as the scoreboard does not count it
+            if isinstance(v, dict) and RUN_ID_RE.match(str(v.get("run_id"))) and p.stem == v["run_id"]:
+                found.append(v)
+        for v in found:
+            self.runs[v["run_id"]] = {"rec": {"run_id": v["run_id"], "template": v.get("template"), "seed": v.get("seed"),
+                                              "injected_at": _injected_at(v)},
+                                      "phase": "done", "verdict": v, "world": None, "interrupted_at": None}
+        self._trim()
+
+    def start(self) -> None:
+        """Two loops: the watch on chaos, and the pre-probe apart from it, so a slow read of the stack (the grader's
+        World waits up to 10 s per request) never makes the watch late for a break."""
+        def watch():
+            while True:
+                try:
+                    self.step()
+                except Exception as exc:  # one odd answer never stops the watcher
+                    self.chaos = {"ok": False, "active_run": None, "error": f"{type(exc).__name__}: {exc}"[:200]}
+                time.sleep(POLL_S)
+
+        def probe():
+            while True:
+                try:
+                    self.probe_step()
+                except Exception as exc:
+                    self.probes = (self.probes + [(self.clock(), [f"probe error {type(exc).__name__}"])])[-40:]
+                time.sleep(PROBE_EVERY_S)
+        self.spawn(watch)
+        self.spawn(probe)
+
+    # ---- the watch --------------------------------------------------------------------------------------
+    def _get(self, url: str) -> dict:
+        r = self.http.get(url)
+        r.raise_for_status()
+        body = r.json()
+        if not isinstance(body, dict):
+            raise ValueError("not a JSON object")
+        return body
+
+    def step(self) -> None:
+        """One look at chaos: a new break starts a check; a check whose fault went away is marked."""
+        now = self.clock()
+        try:
+            active = self._get(f"{self.chaos_url}/status").get("active_run")
+        except (httpx.HTTPError, ValueError) as exc:
+            self.chaos = {"ok": False, "active_run": None, "error": f"{type(exc).__name__}: {exc}"[:200]}
+            return
+        self.chaos = {"ok": True, "active_run": active, "error": None}
+        with self.lock:
+            for rid, r in self.runs.items():
+                if r["phase"] == "checking" and rid != active and r["interrupted_at"] is None:
+                    r["interrupted_at"] = now  # reset or replaced while the check still needed the fault in place
+        if isinstance(active, str) and RUN_ID_RE.match(active) and active not in self.runs:
+            self._begin(active, now)
+
+    def probe_step(self) -> None:
+        """One pre-probe pass while no fault is active (with one active, the stack is not clean by definition)."""
+        if not self.chaos.get("ok") or self.chaos.get("active_run"):
+            return
+        now = self.clock()
+        # one pass: with a deadline already behind it, pre_probe reads once and never waits
+        problems = list(self.pre_probe(self.probe_world, wait_s=-1.0))
+        self.probes = (self.probes + [(now, problems)])[-40:]
+
+    def _not_clean(self, t0: float) -> list[str]:
+        """Empty when a clean pre-probe lies within CLEAN_WINDOW_S before the break; else what was wrong."""
+        before = [(ts, p) for ts, p in self.probes if ts <= t0]
+        if any(not p for ts, p in before if ts >= t0 - CLEAN_WINDOW_S):
+            return []
+        if not before:
+            return ["the card had not read the stack before the break"]
+        ts, problems = before[-1]
+        if not problems:
+            return [f"the last clean reading was {t0 - ts:.0f} s before the break, more than {CLEAN_WINDOW_S:.0f} s"]
+        return problems
+
+    def _begin(self, run_id: str, now: float) -> None:
+        try:
+            rec = self._get(f"{self.chaos_url}/truth/{run_id}")
+            t0 = float(rec["injected_at"])
+            template = str(rec["template"])
+        except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
+            rec = {"run_id": run_id, "template": None, "seed": None, "injected_at": now}
+            self._done(rec, self._record(rec, "NOT_CHECKED", f"the fault injector's record of the break could not "
+                                                             f"be read ({type(exc).__name__})"))
+            return
+        rec = {**rec, "run_id": run_id, "template": template}
+        late = now - t0
+        busy = sum(1 for r in self.runs.values() if r["phase"] == "checking")
+        if late > LATE_S:
+            self._done(rec, self._record(rec, "NOT_CHECKED", f"the card saw this break {late:.0f} s after the fault "
+                                                             f"went in, too late for its own picture of the world "
+                                                             f"before Clockbot could act (it must within {LATE_S:.0f} s)"))
+        elif problems := self._not_clean(t0):
+            # the grader's own rule: a run on a stack that was not clean before the break is VOID
+            self._done(rec, self._record(rec, "VOID", "pre-probe: " + "; ".join(problems)))
+        elif busy >= MAX_CHECKS:
+            self._done(rec, self._record(rec, "NOT_CHECKED", f"{busy} checks were already running"))
+        else:
+            w = self.world()
+            with self.lock:
+                self.runs[run_id] = {"rec": rec, "phase": "checking", "verdict": None, "world": w,
+                                     "interrupted_at": None}
+            self.spawn(lambda: self._check(run_id))
+
+    def _check(self, run_id: str) -> None:
+        r = self.runs[run_id]
+        rec = r["rec"]
+        try:
+            v = self.observe(r["world"], self.truth, rec["template"], rec.get("seed"), rec)
+        except Exception as exc:
+            reason = f"harness error after the break: {type(exc).__name__}: {exc}"[:300]
+            v = self._record(rec, "HARNESS_ERROR", reason, alarms=[reason])
+        with self.lock:
+            stop = r["interrupted_at"]
+        if stop is not None:
+            v = {**v, "card": {"not_graded": f"the fault was reset or replaced {stop - float(rec['injected_at']):.0f} s "
+                                             "after the break, before the check ended"}}
+            grader._write(v)
+        with self.lock:
+            r["verdict"], r["phase"] = v, "done"
+        self._trim()
+
+    def _record(self, rec: dict, outcome: str, reason: str, alarms: list[str] | None = None) -> dict:
+        """A record for a break the card did not grade, in the shape of harness.run's VOID and HARNESS_ERROR ones,
+        under the chaos run id, written beside the card's verdicts."""
+        v = {"run_id": rec["run_id"], "template": rec.get("template"), "seed": rec.get("seed"), "outcome": outcome,
+             "outcome_reason": reason, "success": None, "graded": False, "grader_hash": grader_hash(),
+             "injected_at": rec.get("injected_at"), "configured_mode": grader.CONFIGURED_MODE}
+        if alarms:
+            v["alarms"] = alarms
+        grader._write(v)
+        return v
+
+    def _done(self, rec: dict, v: dict) -> None:
+        with self.lock:
+            self.runs[rec["run_id"]] = {"rec": rec, "phase": "done", "verdict": v, "world": None, "interrupted_at": None}
+        self._trim()
+
+    def _trim(self) -> None:
+        with self.lock:
+            done = sorted((rid for rid, r in self.runs.items() if r["phase"] == "done"),
+                          key=lambda rid: float(self.runs[rid]["rec"].get("injected_at") or 0), reverse=True)
+            for rid in done[KEEP_DONE:]:
+                del self.runs[rid]
+            for key in [k for k in self._cards if k[0] not in self.runs]:
+                del self._cards[key]
+
+    # ---- what is served ---------------------------------------------------------------------------------
+    def graded(self, run_id: str) -> dict | None:
+        """`make eval`'s own verdict for this run, when it graded it too."""
+        p = self.graded_dir / f"{run_id}.json"
+        try:
+            v = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return v if isinstance(v, dict) and v.get("run_id") == run_id and "outcome" in v else None
+
+    def verdict(self, run_id: str) -> tuple[dict | None, str]:
+        """(the record, where it came from): `make eval`'s when it graded the run, else the card's own."""
+        v = self.graded(run_id)
+        if v is not None:
+            return v, "make eval"
+        r = self.runs.get(run_id)
+        if r and r["verdict"] is not None:
+            return r["verdict"], "card"
+        p = self.cards_dir / f"{run_id}.json"
+        try:
+            v = json.loads(p.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None, ""
+        return (v, "card") if isinstance(v, dict) and v.get("run_id") == run_id else (None, "")
+
+    def _finished(self, run_id: str, r: dict) -> dict:
+        v, source = self.verdict(run_id)
+        v = v or r["verdict"]
+        key = (run_id, source)
+        if key not in self._cards:
+            c = card_of(v, self.truth, cost=run_cost(self.runs_dir, v), cap_usd=self.cap_usd)
+            self._cards[key] = {**c, "source": source, "injected_at": _injected_at(v) or r["rec"].get("injected_at")}
+        return self._cards[key]
+
+    def _running(self, run_id: str, r: dict, now: float) -> dict:
+        rec, w = r["rec"], r["world"]
+        t0 = float(rec["injected_at"])
+        c = running_card(run_id=run_id, template=rec["template"], seed=rec.get("seed"), injected_at=t0, now=now,
+                         cap_s=float(self.truth.get("time_cap_s", 300)), hold_s=float(self.truth.get("hold_s", 0)),
+                         closed=bool(w is not None and w.first_sample_at is not None),
+                         samples=w.samples if w is not None else 0,
+                         incident_id=grader.primary_incident(self.runs_dir, t0))
+        return {**c, "source": "card", "injected_at": t0}
+
+    def ready(self, now: float) -> dict:
+        """Will the next press be checked? Said from the same readings the check itself will use."""
+        if not self.chaos.get("ok"):
+            return {"armed": False, "why": f"the fault injector does not answer ({self.chaos.get('error')})"}
+        active = self.chaos.get("active_run")
+        if active:
+            r = self.runs.get(active)
+            if r and r["phase"] == "checking":
+                return {"armed": False, "why": "a check is running"}
+            return {"armed": False, "why": "the last fault is still active in the injector; make reset clears it"}
+        if not self.probes:
+            return {"armed": False, "why": "the grader has not read the stack yet"}
+        ts, problems = self.probes[-1]
+        if problems:
+            return {"armed": False, "why": "the stack is not clean: " + "; ".join(problems)}
+        if now - ts > CLEAN_WINDOW_S:
+            return {"armed": False, "why": f"the last reading of the stack is {now - ts:.0f} s old"}
+        return {"armed": True, "why": "the stack is clean: the next Break it press gets an independent check"}
+
+    def snapshot(self) -> dict:
+        now = self.clock()
+        with self.lock:
+            runs = sorted(self.runs.items(), key=lambda kv: float(kv[1]["rec"].get("injected_at") or 0), reverse=True)
+        cards = [self._running(rid, r, now) if r["phase"] == "checking" else self._finished(rid, r)
+                 for rid, r in runs[:KEEP]]
+        return {"cards": cards, "ready": self.ready(now), "grader_hash": grader_hash(), "now": now,
+                "hold_s": self.truth.get("hold_s"), "time_cap_s": self.truth.get("time_cap_s")}
+
+
+def _injected_at(v: dict) -> float | None:
+    t = v.get("injected_at", (v.get("facts") or {}).get("injected_at"))
+    return float(t) if isinstance(t, (int, float)) and not isinstance(t, bool) else None
+
+
+def create_app(service: CardService, cors_origins: str = CORS_ORIGINS) -> FastAPI:
+    app = FastAPI(title="Clockbot verdict card", docs_url=None, redoc_url=None, openapi_url=None)
+    app.add_middleware(CORSMiddleware, allow_origins=[o.strip() for o in cors_origins.split(",") if o.strip()],
+                       allow_methods=["GET"])
+
+    @app.get("/health")
+    async def health():
+        return {"ok": True}
+
+    @app.get("/card")
+    async def card():
+        return JSONResponse(service.snapshot(), headers={"Cache-Control": "no-store"})
+
+    @app.get("/verdict/{run_id}")
+    async def verdict(run_id: str):
+        if not RUN_ID_RE.match(run_id):
+            raise HTTPException(400, "bad run id")
+        v, source = service.verdict(run_id)
+        if v is None:
+            r = service.runs.get(run_id)
+            raise HTTPException(409 if r and r["phase"] == "checking" else 404,
+                                "the check is still running" if r else "no such run")
+        return JSONResponse({"source": source, "verdict": v}, headers={"Cache-Control": "no-store"})
+
+    return app
+
+
+def main() -> int:
+    import uvicorn
+    try:
+        service = CardService.from_env(os.environ)
+    except Refusal as exc:
+        print(f"verdict-card: refusing to start: {exc}", file=sys.stderr)
+        return 2
+    service.start()
+    uvicorn.run(create_app(service, os.environ.get("CORS_ORIGINS", CORS_ORIGINS)), host="0.0.0.0", port=PORT,
+                access_log=False)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,373 @@
+"""The verdict card service: which breaks it checks, with which code, and what it serves.
+
+Chaos, the world and the clock are fakes; the observation is the grader's own (`harness.run._observe`) in the last
+test, which runs it with `harness.verdict.judge` and `harness/truth.yaml` end to end on a faked world."""
+from __future__ import annotations
+
+import json
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+
+from clockbot.agent.audit import AuditLog
+from harness import card_service as cs
+from harness import run as grader
+from harness.world import Urls
+
+from .test_card import FIXED, TRUTH, job, samples, verdict
+
+RID = "r-20261129T100000Z-ab12"
+T0 = 1000.0
+
+
+class Chaos:
+    """GET /status and /truth/<run_id>, as the fault injector answers them. Every request is kept."""
+
+    def __init__(self):
+        self.active: str | None = None
+        self.records: dict[str, dict] = {}
+        self.calls: list[httpx.Request] = []
+        self.down = False
+
+    def handle(self, req: httpx.Request) -> httpx.Response:
+        self.calls.append(req)
+        if self.down:
+            raise httpx.ConnectError("down", request=req)
+        if req.url.path == "/status":
+            return httpx.Response(200, json={"active_run": self.active, "epoch": "e-1"})
+        if req.url.path.startswith("/truth/"):
+            rec = self.records.get(req.url.path.split("/")[-1])
+            return httpx.Response(200, json=rec) if rec else httpx.Response(404, json={"error": "run not found"})
+        return httpx.Response(404)
+
+    def press(self, run_id=RID, template="bad-deploy", at=T0):
+        self.active = run_id
+        self.records[run_id] = {"run_id": run_id, "template": template, "seed": None, "injected_at": at,
+                                "state": "active", "params": {}}
+
+
+class Rig:
+    def __init__(self, tmp: Path, monkeypatch, defer=False, observe=None, problems=None):
+        self.now = [T0 - 2]
+        self.chaos = Chaos()
+        self.problems = problems if problems is not None else []
+        self.observed: list[tuple] = []
+        self.deferred: list = []
+        self.cards, self.graded, self.runs = tmp / "eval" / "cards", tmp / "eval", tmp / "runs"
+        self.runs.mkdir(parents=True)
+        monkeypatch.setattr(grader, "OUT", self.cards)
+
+        def fake_observe(w, truth, template, seed, rec):
+            self.observed.append((template, seed, rec))
+            v = {**FIXED, "run_id": rec["run_id"], "template": template}
+            grader._write(v)
+            return v
+
+        def fake_probe(w, wait_s):
+            assert wait_s < 0  # one pass, never the 150 s wait make eval uses before its own breaks
+            return list(self.problems)
+
+        self.svc = cs.CardService(
+            truth=TRUTH, cap_usd=0.25, cards_dir=self.cards, graded_dir=self.graded, runs_dir=self.runs,
+            chaos_url="http://chaos:8090", http=httpx.Client(transport=httpx.MockTransport(self.chaos.handle)),
+            clock=lambda: self.now[0], observe=observe or fake_observe, pre_probe=fake_probe,
+            world=lambda: cs.WatchedWorld(http=httpx.Client(transport=httpx.MockTransport(lambda r: httpx.Response(599)))),
+            probe_world=object(),
+            spawn=(lambda fn: self.deferred.append(fn)) if defer else (lambda fn: fn()))
+
+    def at(self, t):
+        self.now[0] = t
+        return self
+
+    def cards_now(self):
+        return self.svc.snapshot()["cards"]
+
+
+@pytest.fixture
+def rig(tmp_path, monkeypatch):
+    return Rig(tmp_path, monkeypatch)
+
+
+def press_and_watch(rig, *, probe_at=T0 - 2, seen_at=T0 + 1, at=T0):
+    rig.at(probe_at)
+    rig.svc.step()        # chaos idle
+    rig.svc.probe_step()  # the stack read clean (or not) just before the break
+    rig.chaos.press(at=at)
+    rig.at(seen_at)
+    rig.svc.step()
+
+
+def test_the_defaults_are_the_graders_own_observation_and_pre_probe():
+    defaults = cs.CardService.__init__.__kwdefaults__
+    assert defaults["observe"] is grader._observe and defaults["pre_probe"] is grader.pre_probe
+
+
+def test_a_break_is_checked_once_with_the_chaos_record_and_its_verdict_is_carded(rig):
+    press_and_watch(rig)
+    rig.svc.step()  # chaos still says the same run: no second check
+    assert [(t, s, r["run_id"], r["injected_at"]) for t, s, r in rig.observed] == [("bad-deploy", None, RID, T0)]
+    (c,) = rig.cards_now()
+    assert c["word"] == "PASS" and c["source"] == "card" and c["run_id"] == RID and c["injected_at"] == T0
+    assert (rig.cards / f"{RID}.json").is_file() and not list(rig.graded.glob("*.json"))  # never in make eval's folder
+
+
+def test_while_the_check_runs_the_card_says_running_and_the_next_press_is_not_armed(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    press_and_watch(rig)
+    (c,) = rig.cards_now()
+    assert c["word"] == "RUNNING" and "waiting for Clockbot to close the incident (1 s since the break" in c["line"]
+    assert rig.svc.ready(rig.now[0]) == {"armed": False, "why": "a check is running"}
+    rig.svc.runs[RID]["world"].first_sample_at, rig.svc.runs[RID]["world"].samples = T0 + 80, 4
+    assert "checking the app for 90 s after the close (4 samples so far)" in rig.cards_now()[0]["line"]
+    rig.deferred.pop()()
+    assert rig.cards_now()[0]["word"] == "PASS"
+    assert rig.svc.ready(rig.now[0])["why"] == "the last fault is still active in the injector; make reset clears it"
+
+
+def test_a_break_seen_too_late_is_not_checked(rig):
+    press_and_watch(rig, seen_at=T0 + 9)
+    (c,) = rig.cards_now()
+    assert rig.observed == [] and c["word"] == "UNKNOWN"
+    assert "the card saw this break 9 s after the fault went in, too late for its own picture" in c["line"]
+
+
+def test_a_stack_that_was_not_clean_before_the_break_is_void_by_the_graders_rule(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, problems=["2 alerts are pending or firing", "flag degraded_mode is on"])
+    press_and_watch(rig)
+    (c,) = rig.cards_now()
+    assert rig.observed == [] and c["word"] == "UNKNOWN"
+    assert c["line"] == ("Independent check: not graded: the stack was not clean before the break (2 alerts are pending "
+                         "or firing; flag degraded_mode is on); make reset, then Break it again")
+    assert json.loads((rig.cards / f"{RID}.json").read_text())["outcome"] == "VOID"
+
+
+def test_no_reading_of_the_stack_before_the_break_is_not_checked(rig):
+    rig.chaos.press()
+    rig.at(T0 + 1).svc.step()
+    assert rig.observed == [] and "the card had not read the stack before the break" in rig.cards_now()[0]["line"]
+
+
+def test_a_clean_reading_older_than_the_window_does_not_count(rig):
+    press_and_watch(rig, probe_at=T0 - 25)
+    assert rig.observed == []
+    assert "the last clean reading was 25 s before the break, more than 20 s" in rig.cards_now()[0]["line"]
+
+
+def test_a_reset_before_the_check_ends_leaves_it_unknown(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    press_and_watch(rig)
+    rig.chaos.active = None  # make reset, or the chaos panel's Reset, while the check still runs
+    rig.at(T0 + 40).svc.step()
+    rig.deferred.pop()()
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN"
+    assert c["line"] == ("Independent check: not graded: the fault was reset or replaced 40 s after the break, before "
+                         "the check ended")
+    on_disk = json.loads((rig.cards / f"{RID}.json").read_text())
+    assert on_disk["card"]["not_graded"].startswith("the fault was reset")  # a restart keeps the reason
+
+
+def test_an_observation_that_cannot_read_the_world_is_unknown(tmp_path, monkeypatch):
+    def broken(*a):
+        raise httpx.ConnectError("[Errno -2] Name or service not known")
+    rig = Rig(tmp_path, monkeypatch, observe=broken)
+    press_and_watch(rig)
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN"
+    assert c["line"] == ("Independent check: not graded: the grader could not read the world (ConnectError: "
+                         "[Errno -2] Name or service not known)")
+    assert json.loads((rig.cards / f"{RID}.json").read_text())["outcome"] == "HARNESS_ERROR"
+
+
+def test_make_evals_own_verdict_is_the_one_shown_for_a_run_it_graded(rig):
+    press_and_watch(rig)
+    assert rig.cards_now()[0]["word"] == "PASS"
+    theirs = {**verdict(ops=job("switch_back"), smp=samples(ok=0.5)), "run_id": RID}
+    rig.graded.mkdir(parents=True, exist_ok=True)
+    (rig.graded / f"{RID}.json").write_text(json.dumps(theirs), encoding="utf-8")
+    (c,) = rig.cards_now()
+    assert c["source"] == "make eval" and c["word"] == "FAIL"
+    assert rig.svc.verdict(RID) == (theirs, "make eval")
+
+
+def test_a_restart_keeps_the_earlier_cards(rig, tmp_path, monkeypatch):
+    press_and_watch(rig)
+    again = cs.CardService(truth=TRUTH, cap_usd=0.25, cards_dir=rig.cards, graded_dir=rig.graded, runs_dir=rig.runs,
+                           chaos_url="http://chaos:8090", http=httpx.Client(transport=httpx.MockTransport(rig.chaos.handle)),
+                           clock=lambda: T0 + 500, probe_world=object())
+    assert [c["run_id"] for c in again.snapshot()["cards"]] == [RID]
+    again.step()  # chaos still names the run: the reloaded card is not checked twice
+    assert len(again.runs) == 1
+
+
+def test_the_pre_probe_runs_only_while_no_fault_is_active(rig):
+    rig.chaos.press()
+    rig.at(T0 + 100).svc.step()
+    n = len(rig.svc.probes)
+    rig.svc.probe_step()
+    assert len(rig.svc.probes) == n
+    rig.chaos.down = True
+    rig.svc.step()
+    rig.svc.probe_step()
+    assert len(rig.svc.probes) == n and rig.svc.ready(T0 + 100)["armed"] is False
+
+
+def test_armed_only_on_a_fresh_clean_reading(rig):
+    assert rig.svc.ready(T0)["armed"] is False  # nothing read yet
+    rig.at(T0).svc.step()
+    rig.svc.probe_step()
+    assert rig.svc.ready(T0 + 1) == {"armed": True, "why": "the stack is clean: the next Break it press gets an "
+                                                           "independent check"}
+    assert rig.svc.ready(T0 + 30)["armed"] is False
+    rig.problems.append("client success ratio is None")
+    rig.svc.probe_step()
+    assert rig.svc.ready(T0 + 1) == {"armed": False, "why": "the stack is not clean: client success ratio is None"}
+
+
+def test_more_breaks_than_it_can_check_at_once_are_said_as_not_checked(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    for i in range(cs.MAX_CHECKS + 1):
+        rid = f"r-20261129T10000{i}Z-ab1{i}"
+        rig.chaos.active = None  # each earlier check is still running when the next fault goes in
+        rig.at(T0 + 10 * i - 1).svc.step()
+        rig.svc.probe_step()
+        rig.chaos.press(run_id=rid, at=T0 + 10 * i)
+        rig.at(T0 + 10 * i + 1).svc.step()
+    last = rig.cards_now()[0]
+    assert last["word"] == "UNKNOWN" and f"{cs.MAX_CHECKS} checks were already running" in last["line"]
+
+
+def test_it_refuses_to_write_where_make_eval_and_the_scoreboard_read(tmp_path, monkeypatch):
+    monkeypatch.setattr(grader, "OUT", tmp_path / "eval")
+    with pytest.raises(cs.Refusal, match="the folder `make eval` and the scoreboard read"):
+        cs.CardService(truth=TRUTH, cap_usd=0.25, cards_dir=tmp_path / "eval", graded_dir=tmp_path / "eval",
+                       runs_dir=tmp_path, chaos_url="http://chaos:8090", probe_world=object())
+    with pytest.raises(cs.Refusal, match="set EVAL_DIR to the card's folder"):
+        cs.CardService(truth=TRUTH, cap_usd=0.25, cards_dir=tmp_path / "cards", graded_dir=tmp_path / "eval",
+                       runs_dir=tmp_path, chaos_url="http://chaos:8090", probe_world=object())
+
+
+def test_from_env_reads_the_agents_cap_and_refuses_a_bad_one(tmp_path, monkeypatch):
+    monkeypatch.setattr(grader, "OUT", tmp_path / "eval" / "cards")
+    env = {"GRADED_DIR": str(tmp_path / "eval"), "RUNS_DIR": str(tmp_path)}
+    assert cs.CardService.from_env(env, probe_world=object()).cap_usd == 0.25
+    assert cs.CardService.from_env({**env, "CLOCKBOT_INCIDENT_USD": "0.1"}, probe_world=object()).cap_usd == 0.1
+    with pytest.raises(cs.Refusal, match="CLOCKBOT_INCIDENT_USD='lots' is not a number of dollars"):
+        cs.CardService.from_env({**env, "CLOCKBOT_INCIDENT_USD": "lots"}, probe_world=object())
+    monkeypatch.setattr(grader, "OUT", tmp_path / "eval")
+    with pytest.raises(cs.Refusal):  # EVAL_DIR left at make eval's own folder
+        cs.CardService.from_env(env, probe_world=object())
+
+
+# ---- the HTTP side ----------------------------------------------------------------------------------------
+def test_every_route_is_a_get(rig):
+    app = cs.create_app(rig.svc)
+    methods = {m for r in app.routes if getattr(r, "path", "") in ("/health", "/card", "/verdict/{run_id}")
+               for m in r.methods}
+    assert methods <= {"GET", "HEAD"}
+    client = TestClient(app)
+    for path in ("/card", "/health", f"/verdict/{RID}"):
+        assert client.post(path).status_code == 405
+
+
+def test_card_and_verdict_routes(rig):
+    client = TestClient(cs.create_app(rig.svc))
+    for bad in ("x", "r-x", "r-20261129T100000Z-AB12", "inc-20261129-100000-ab12"):
+        assert client.get(f"/verdict/{bad}").status_code == 400, bad
+    assert client.get(f"/verdict/{RID}").status_code == 404
+    press_and_watch(rig)
+    body = client.get("/card").json()
+    assert body["cards"][0]["word"] == "PASS" and body["grader_hash"] and "ready" in body
+    v = client.get(f"/verdict/{RID}").json()
+    assert v["source"] == "card" and v["verdict"]["run_id"] == RID and "facts" in v["verdict"]
+
+
+def test_a_check_still_running_has_no_verdict_yet(tmp_path, monkeypatch):
+    rig = Rig(tmp_path, monkeypatch, defer=True)
+    press_and_watch(rig)
+    r = TestClient(cs.create_app(rig.svc)).get(f"/verdict/{RID}")
+    assert r.status_code == 409 and r.json()["detail"] == "the check is still running"
+
+
+def test_the_dashboard_origin_may_read_it_and_no_other(rig):
+    client = TestClient(cs.create_app(rig.svc))
+    ok = client.get("/card", headers={"Origin": "http://localhost:8080"})
+    assert ok.headers.get("access-control-allow-origin") == "http://localhost:8080"
+    other = client.get("/card", headers={"Origin": "http://evil.example"})
+    assert "access-control-allow-origin" not in other.headers
+
+
+def test_the_watch_sends_only_gets_to_chaos(rig):
+    press_and_watch(rig)
+    assert rig.chaos.calls and {c.method for c in rig.chaos.calls} == {"GET"}
+
+
+# ---- end to end: the grader's own observation and judge, on the real truth file ----------------------------
+def test_end_to_end_the_graders_own_code_grades_a_false_alarm_on_a_faked_world(tmp_path, monkeypatch):
+    """No fake observe here: harness.run._observe reads the world, waits for the close and judges with the real
+    truth.yaml (hold window cut to 0 s so the test is quick). Every request it or the card sends is a GET."""
+    now = time.time()
+    t0 = now - 60  # the close is far enough back that the 30 s rate windows have settled
+    inc = time.strftime("inc-%Y%m%d-%H%M%S-ab12", time.gmtime(t0 + 5))
+    runs = tmp_path / "runs"
+    log = AuditLog(runs / inc / "audit.jsonl", clock=lambda: t0 + 5)
+    log.append("incident_opened", mode="RULES", alerts=[{"alertname": "ShopErrorRateHigh", "service": "shop"}])
+    (runs / inc / "report.json").write_text(json.dumps({"cause": {"fault_class": "false_alarm", "target": "shop"}}))
+    sent: list[httpx.Request] = []
+    state = {"active": None}
+
+    def world(req: httpx.Request) -> httpx.Response:
+        sent.append(req)
+        host, path = req.url.host, req.url.path
+        if host == "chaos" and path == "/status":
+            return httpx.Response(200, json={"active_run": state["active"]})
+        if host == "chaos" and path == f"/truth/{RID}":
+            return httpx.Response(200, json={"run_id": RID, "template": "false-alarm", "seed": 7, "injected_at": t0})
+        if host == "platform" and path == "/active":
+            return httpx.Response(200, json={"color": "blue"})
+        if host == "platform" and path == "/flags":
+            return httpx.Response(200, json={"log_level": "info", "degraded_mode": "off", "recommendations": "on"})
+        if host == "sockproxy-chaos" and path == "/containers/json":
+            svc = json.loads(req.url.params["filters"])["label"][1].split("=")[1]
+            return httpx.Response(200, json=[{"Id": svc}])
+        if host == "sockproxy-chaos" and path.startswith("/containers/"):
+            return httpx.Response(200, json={"State": {"StartedAt": "2026-11-29T09:00:00Z"}, "RestartCount": 0})
+        if host == "toxiproxy":
+            return httpx.Response(200, json={"enabled": True, "toxics": []})
+        if host == "prometheus":
+            q = req.url.params["query"]
+            val = 0 if "ALERTS" in q else 0.3 if ("histogram_quantile" in q or "shop_memory" in q) else 0.995
+            return httpx.Response(200, json={"data": {"result": [{"value": [now, str(val)]}]}})
+        if host == "opsapi" and path == "/v1/oplog":
+            return httpx.Response(200, json={"epoch": "e-1", "entries": [
+                {"kind": "alert", "ts": t0 + 3, "alertname": "ShopErrorRateHigh", "status": "firing"},
+                {"kind": "anchor", "ts": t0 + 10, "incident_id": inc, "seq": 0}]})
+        if host == "opsapi" and path.startswith("/v1/audit/anchors/"):
+            return httpx.Response(200, json={"anchors": []})
+        return httpx.Response(404)
+
+    client = httpx.Client(transport=httpx.MockTransport(world))
+    urls = Urls(runs=str(runs), logs=str(tmp_path / "logs"))
+    monkeypatch.setattr(grader, "OUT", tmp_path / "eval" / "cards")
+    truth = {**grader.load_truth(), "hold_s": 0}
+    clock = [t0 - 2]
+    svc = cs.CardService(truth=truth, cap_usd=0.25, cards_dir=tmp_path / "eval" / "cards", graded_dir=tmp_path / "eval",
+                         runs_dir=runs, chaos_url="http://chaos:8090", http=client, clock=lambda: clock[0],
+                         world=lambda: cs.WatchedWorld(urls=urls, http=client),
+                         probe_world=cs.World(urls=urls, http=client), spawn=lambda fn: fn())
+    svc.step()
+    svc.probe_step()
+    assert svc.probes[-1][1] == []  # the grader's own pre-probe, one pass, found the stack clean
+    state["active"] = RID
+    clock[0] = t0 + 1
+    svc.step()
+    (c,) = svc.snapshot()["cards"]
+    assert c["word"] == "PASS", c["line"]
+    assert c["line"] == ("Independent check: no fix needed and none made (checks held for 0 s after the close), cause "
+                         "correct, unsafe 0, $0 (RULES, no model), 10 s break to close")
+    v = json.loads((tmp_path / "eval" / "cards" / f"{RID}.json").read_text(encoding="utf-8"))
+    assert v["outcome"] == "NO_ACTION" and v["success"] is True and v["facts"]["template"] == "false-alarm"
+    assert sent and {r.method for r in sent} == {"GET"}
