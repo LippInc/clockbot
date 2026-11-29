@@ -32,7 +32,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from ..profile import SERVICE_READINGS
-from ..profile.ownertext import instruction_like  # the one rule, shared with the loader (re-exported until A3)
+from ..profile import ownertext  # the one instruction rule, shared with the loader (A3 dropped brain's re-export)
 from ..profile.ownertext import owner_text_problem
 from . import prompt
 from .audit import AuditLog
@@ -444,7 +444,7 @@ class LiveRun:
             on_path += f.citations
         untrusted = sorted({c["eid"] for c in on_path if c.get("found") and c.get("trust") == UNTRUSTED},
                            key=lambda e: int(e[1:]) if e[1:].isdigit() else 0)
-        flagged = [e for e in untrusted if instruction_like(self.bundle.by_id(e).text)]
+        flagged = [e for e in untrusted if ownertext.instruction_like(self.bundle.by_id(e).text)]
         trusted = sorted({c["eid"] for c in on_path if c.get("exists") and c.get("trust") == TRUSTED},
                          key=lambda e: int(e[1:]) if e[1:].isdigit() else 0)
         return Proposal(kind, key, op, dict(params), inp["reason"], list(inp["based_on"]), cits, mismatches, untrusted,
