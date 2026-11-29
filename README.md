@@ -49,6 +49,8 @@ Open http://localhost:8080. You see the demo shop's health, Clockbot's live view
 
 First pull and build: Clockbot's own image builds in about 20 s with no build cache (measured on a fresh clone, Windows 11, Docker Desktop, 2026-11-28). The first `docker compose up` also downloads about 225 MB of images (the Python base, Prometheus, Alertmanager, Toxiproxy and the Docker socket proxy), so allow a few minutes on a slow connection.
 
+To watch an app of your own that runs under Docker Compose, `python tools/setup.py init` drafts `clockbot.yaml` from the running app (it only reads); `--app <project>` names the Compose project when several are running, `--out <path>` sets where the draft goes, and `--force` lets it overwrite an existing file. The owner reviews the draft before using it.
+
 ### Keys and what a run costs
 
 | Key in `.env` | Needed for | Notes |

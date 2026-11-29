@@ -71,7 +71,11 @@ async def test_an_approval_is_voided_when_its_action_is_gone_after_a_reload(rig)
     assert [e["why"] for e in await _voided(rig) if e["approval_id"] == aid] == ["declaration_changed"]
 
 
-async def test_a_reload_that_changes_a_service_the_action_does_not_touch_keeps_the_approval(rig):
+async def test_a_reload_that_changes_a_service_the_action_does_not_touch_keeps_the_approval(rig, monkeypatch):  # W2: monkeypatch
+    from clockbot.actions.run import ActionRunner  # W2: a declared action runs on the action runner
+    monkeypatch.setenv("MAINT_URL", "http://web:8000/maint")  # W2: this world never set the action's URL variable
+    monkeypatch.setattr(ActionRunner, "default_client",  # W2: its call goes to this fake
+                        staticmethod(lambda: httpx.AsyncClient(transport=httpx.MockTransport(lambda q: httpx.Response(200)))))
     rig.readings.set("db.up", 0)
     await alert(rig)
     aid = await approved(rig, "maint_on")          # targets: web only

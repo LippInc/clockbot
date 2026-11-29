@@ -125,9 +125,11 @@ services:
   # ---- Clockbot ----
   opsapi:
     <<: *py
-    command: ["python", "-m", "clockbot.opsapi"]
+    command: ["python", "-m", "sandbox.demo.opsapi"]  # the launcher: the sandbox's own drivers reach the ops API (W3)
     init: true  # a reaper for grandchildren a killed job leaves behind
     environment:
+      CLOCKBOT_PROFILE: "${CLOCKBOT_PROFILE:-legacy}"  # legacy = today's built-in table; /sandbox/clockbot.yaml = the file
+      CLOCKBOT_PROFILE_SHADOW: "${CLOCKBOT_PROFILE_SHADOW:-}"  # a setup file to shadow legacy with (unset = off)
       PLATFORM_KEY: "${CLOCKBOT_PLATFORM_KEY:?run python tools/setup.py}"
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"
       APPROVAL_TOKEN: "${CLOCKBOT_APPROVAL_TOKEN:-}"
@@ -135,7 +137,7 @@ services:
       ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:?run python tools/setup.py}"
       RUNBOOK_DIR: /app/runbooks
       DOCKER_URL: http://sockproxy-ops:2375
-    volumes: ["shoplogs:/var/log/shop", "opsdata:/data"]
+    volumes: ["shoplogs:/var/log/shop", "opsdata:/data", "./sandbox/clockbot.yaml:/sandbox/clockbot.yaml:ro"]
     networks: [opsnet, appnet, dockops]
     healthcheck:
       <<: *health

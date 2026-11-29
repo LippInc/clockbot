@@ -46,7 +46,7 @@ async def test_a_last_step_that_ends_by_itself_inside_the_kill_wait_is_done_in_t
     assert j["status"] == "done", j
     assert k["result"] == "done" and k["job_status"] == "done" and k["confirmed"] is True
     assert k["killed_steps"] == [] and k["cancelled_steps"] == []
-    assert k["note"] == "the kill arrived after the step ended"
+    assert k["note"] == "the job ended by itself before the kill took effect"
     done = [e for e in await entries(rig) if e["kind"] == "kill_done"][-1]
     assert done["cancelled"]["result"] == "done" and done["cancelled"]["note"] == k["note"]
 
@@ -58,7 +58,7 @@ async def test_a_last_step_that_fails_by_itself_inside_the_kill_wait_is_failed_i
     k, j = await _kill_during(rig, fails)
     assert j["status"] == "failed"
     assert k["result"] == "failed" and k["job_status"] == "failed" and k["confirmed"] is True
-    assert "arrived after the step ended" in k["note"]
+    assert "ended by itself before the kill took effect" in k["note"]
 
 
 async def test_a_job_the_kill_stopped_still_reads_killed(rig):

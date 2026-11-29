@@ -72,10 +72,19 @@ class _Recorded:
 
 
 class FakeReadings:
+    """Follows readings 4.7 like the real `ReadingsSource`: `read` refuses a value older than 30 s,
+    `refresh(names, now)` restamps the named values at `now` (they enter `held` and `read`, never
+    `count`, `value_at` or `tick_times`), `held` answers MET / NOT_MET / not_checked, `value_at`
+    answers a Value or None. `add_sample` writes a tick sample."""
+
+    POLL_S = 10.0
+    READ_MAX_AGE_S = 30.0
+
     def __init__(self, clock: Clock):
         self.clock = clock
         self.values: dict[str, Value] = {}
-        self.ring: dict[str, list[tuple[float, float]]] = {}
+        self.ring: dict[str, list[tuple[float, float]]] = {}   # tick samples, (at, value)
+        self.fresh: dict[str, list[tuple[float, Value]]] = {}  # read-through samples from refresh
         self.disk_default: float | None = 0.95
         self.calls: list[tuple[str, tuple]] = []
 
@@ -90,40 +99,77 @@ class FakeReadings:
 
     def read(self, name: str) -> Value:
         self.calls.append(("read", (name,)))
+        now = self.clock.t
         if name in self.values:
-            return self.values[name]
+            v = self.values[name]
+            if now - v.at > self.READ_MAX_AGE_S:
+                return Value(None, "not_checked", at=now)  # stale
+            return v
         if name.startswith("disk.") and name.endswith(".used_ratio") and self.disk_default is not None:
-            return Value(self.disk_default, at=self.clock.t)
-        return Value(None, "not_checked", at=self.clock.t)
+            return Value(self.disk_default, at=now)
+        return Value(None, "not_checked", at=now)
 
-    # The four view calls of p4's ReadingsSource (lead's answer, 4.7). The ring holds (at, value) per reading;
-    # a "tick" is any time at which some reading was sampled.
-    def _samples(self, name, start, end):
-        return [(at, v) for at, v in self.ring.get(name, []) if start <= at <= end]
+    async def refresh(self, names, now: float) -> dict:
+        names = list(names)
+        self.calls.append(("refresh", (names, now)))
+        out = {}
+        for name in names:
+            if name in self.values:
+                v = self.values[name]
+                v = self.values[name] = Value(v.value, v.state, v.source, at=now, trust=v.trust)
+                self.fresh.setdefault(name, []).append((now, v))
+            out[name] = self.read(name)
+        return out
+
+    # The four view calls of p4's ReadingsSource (lead's answer, 4.7). The ring holds (at, value) tick
+    # samples per reading; a "tick" is any time at which some reading was tick-sampled.
+    def _ticks(self, name):
+        return sorted(self.ring.get(name, []), key=lambda s: s[0])
+
+    def _tick_times(self, start, end):
+        return sorted({at for pts in self.ring.values() for at, _ in pts if start < at <= end})
 
     def tick_times(self, start: float, end: float) -> list[float]:
         self.calls.append(("tick_times", (start, end)))
-        return sorted({at for pts in self.ring.values() for at, _ in pts if start <= at <= end})
+        return self._tick_times(start, end)
 
     def count(self, name: str, op: str, value: float, start: float, end: float) -> tuple[int, int]:
         self.calls.append(("count", (name, op, value, start, end)))
-        hits = sum(1 for _, v in self._samples(name, start, end) if v is not None and OPS[op](v, value))
-        ticks = len({at for pts in self.ring.values() for at, _ in pts if start <= at <= end})
-        return hits, ticks
+        hits = sum(1 for at, v in self._ticks(name)
+                   if start < at <= end and isinstance(v, (int, float)) and OPS[op](v, value))
+        return hits, len(self._tick_times(start, end))
 
     def value_at(self, name: str, t: float):
         self.calls.append(("value_at", (name, t)))
-        before = [(at, v) for at, v in self.ring.get(name, []) if at <= t]
-        return max(before)[1] if before else None
+        before = [(at, v) for at, v in self._ticks(name) if at <= t]
+        if not before or t - before[-1][0] > 2 * self.POLL_S:
+            return None
+        at, v = before[-1]
+        return Value(v, "ok" if v is not None else "not_checked", at=at)
 
-    def held(self, name: str, op: str, value: float, for_s: float, now: float) -> bool:
-        """True when the ring reaches back `for_s` and every sample in [now - for_s, now] meets the test."""
+    def held(self, name: str, op: str, value: float, for_s: float, now: float) -> str:
+        """MET when the samples cover [now - for_s, now] (one at or before the start, no gap over two
+        polls, the last within two polls of now) and every one meets the test; NOT_MET on any proven
+        violation; else not_checked."""
         self.calls.append(("held", (name, op, value, for_s, now)))
-        pts = self.ring.get(name, [])
-        if not pts or min(at for at, _ in pts) > now - for_s:
-            return False
-        window = self._samples(name, now - for_s, now)
-        return bool(window) and all(v is not None and OPS[op](v, value) for _, v in window)
+        samples = [(at, v, "ok" if v is not None else "not_checked") for at, v in self._ticks(name)]
+        samples += [(at, v.value, v.state) for at, v in self.fresh.get(name, [])]
+        samples.sort(key=lambda s: s[0])
+        start = now - for_s
+        before = [s for s in samples if s[0] <= start]
+        if not before:
+            return "not_checked"
+        span = [before[-1]] + [s for s in samples if s[0] > start]
+        times = [s[0] for s in span] + [now]
+        if any(b - a > 2 * self.POLL_S for a, b in zip(times, times[1:])):
+            return "not_checked"
+        unknown = False
+        for _, v, state in span:
+            if state == "not_checked" or not isinstance(v, (int, float)):
+                unknown = True
+            elif not OPS[op](v, value):
+                return "NOT_MET"
+        return "not_checked" if unknown else "MET"
 
     def __getattr__(self, name: str):
         if name.startswith("_"):

@@ -109,7 +109,7 @@ def verify(path: Path, anchors: list[dict] | None = None) -> VerifyResult:
     if lines and lines[-1] == "":
         lines.pop()
     for i, line in enumerate(lines, start=1):
-        if line.endswith("\r"):  # a Windows checkout may turn LF into CRLF; line endings carry no content
+        if line.endswith("\r"):  # a Windows copy of the file may have CRLF line endings; they carry no content
             line = line[:-1]
         try:
             ev = json.loads(line)

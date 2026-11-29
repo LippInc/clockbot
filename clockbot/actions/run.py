@@ -8,9 +8,11 @@ treat the runner as the driver of these two verbs. A step runs one declared comm
   KILL after 2 s, and is reaped, so a grandchild stops with its parent. Nothing the command leaves behind in its
   group survives the step.
 * http: one request, no redirects, no retries, on the runner's own client (no proxy variables, no `.netrc`; see
-  `ActionRunner.default_client`). Header values come from the env vars the file names, read when the step runs. A
-  value read from the environment (the url_env value, each header value) is replaced by `<redacted>` in the stored
-  output, and appears in no result, message or log line.
+  `ActionRunner.default_client`). Header values come from the env vars the file names (`headers_env`), read when
+  the step runs, and from `headers`, whose only value is the request's idempotency key (the registry fills
+  `{idempotency_key}` before the step is built; a raw token left in is refused). A value read from the environment
+  (the url_env value, each header value) and each `headers` value is replaced by `<redacted>` in the stored output,
+  and appears in no result, message or log line (the step result names no header at all).
 
 Each action's own `timeout_s` (the loader's 1 to 600, default 60) is the limit for that action, argv or http; the step
 result names it. Each step names its `longest_wait_s`: the worst case from a kill to the step stopping its own work
@@ -49,7 +51,7 @@ import httpx
 from clockbot.drivers.base import Check, DriverError, DriverStep
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_MET
-from clockbot.profile.schema import Action
+from clockbot.profile.schema import IDEMPOTENCY_TOKEN, Action
 
 from . import _group
 from .render import ActionRefused, is_batch_file, render
@@ -151,6 +153,12 @@ def secret_too_short(value: str) -> bool:
     if len(value) < MIN_REDACT_CHARS:
         return True
     return " " in value and len(value.split(None, 1)[1]) < MIN_REDACT_CHARS
+
+
+def _one_line_value(v) -> bool:
+    """A `headers` value fit to send: a non-empty one-line string that is not the raw `{idempotency_key}` token (the
+    registry fills that token with the request's key before the step is built; left in, the run has no key)."""
+    return isinstance(v, str) and bool(v) and v != IDEMPOTENCY_TOKEN and not any(c in v for c in ("\r", "\n", "\x00"))
 
 
 def _header_forms(value: str) -> tuple[str, ...]:
@@ -310,14 +318,18 @@ class ActionRunner:
             return [DriverStep(f"run_{aid}", fn, longest_wait_s=wait)]
         method, url, body = rendered
         headers_env = tuple(target.action.http.headers_env.items())
-        if body is not None and any(name.lower() == "content-type" for name, _ in headers_env):
+        headers_lit = tuple(target.action.http.headers.items())
+        if any(not _one_line_value(v) for _, v in headers_lit):
+            raise ActionRefused([f"action {aid} sends the request's idempotency key in a header, and this run has none "
+                                 "(or the header value is not one line)"])
+        if body is not None and any(name.lower() == "content-type" for name, _ in headers_env + headers_lit):
             raise ActionRefused([f"action {aid} sets a Content-Type header and also has a JSON body; the runner sends "
                                  "the body as application/json and will not let a header contradict it. Remove one"])
         # what came from the environment is a secret: keep it out of the stored output, even if the server echoes it
         redact = _echo_forms(url) if target.action.http.url_env is not None else ()
 
         async def hfn(token: CancelToken) -> dict:
-            return await self._run_http(aid, method, url, body, token, redact, headers_env, limit, confirm)
+            return await self._run_http(aid, method, url, body, token, redact, headers_env, limit, confirm, headers_lit)
         wait = max(HTTP_STOP_S, CONFIRM_STOP_S) if confirm else HTTP_STOP_S
         return [DriverStep(f"run_{aid}", hfn, longest_wait_s=wait)]
 
@@ -531,7 +543,8 @@ class ActionRunner:
     # ---- http -------------------------------------------------------------------------------------
     async def _run_http(self, aid: str, method: str, url: str, body: dict | None, token: CancelToken,
                         redact: tuple[str, ...] = (), headers_env: tuple[tuple[str, str], ...] = (),
-                        timeout_s: float = DEFAULT_TIMEOUT_S, confirm: _Confirm | None = None) -> dict:
+                        timeout_s: float = DEFAULT_TIMEOUT_S, confirm: _Confirm | None = None,
+                        headers_lit: tuple[tuple[str, str], ...] = ()) -> dict:
         token.check()
         started = self.clock()
         step_end = time.monotonic() + timeout_s
@@ -553,6 +566,9 @@ class ActionRunner:
                              f"{MIN_REDACT_CHARS} characters, so it could not be kept out of the output; nothing was sent")
             if any(c in value for c in ("\r", "\n", "\x00")):
                 raise failed(f"{aid}: environment variable {var} (a header value) holds a line break or NUL")
+            headers[name] = value
+            redact += _header_forms(value)
+        for name, value in headers_lit:  # the filled idempotency key: sent, kept out of the stored output like the rest
             headers[name] = value
             redact += _header_forms(value)
         redact = tuple(sorted(set(redact), key=len, reverse=True))

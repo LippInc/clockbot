@@ -4,9 +4,14 @@ import os
 import random
 import re
 import socket
+import sys
 import time
 from pathlib import Path
+from typing import Any
 
+import pytest
+
+from clockbot.intake import parse as parse_module
 from clockbot.intake.parse import (MAX_SEGMENTS, MAX_TOTAL_CHARS, ParsedDoc, Segment, _as_float,
                                    parse_bytes, parse_file)
 
@@ -1201,50 +1206,59 @@ def test_r2_09_background_order_and_shorthand():
 
 
 # --- 13: linear time on large files ------------------------------------------
-
-
-def seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
-    start = time.perf_counter()
-    doc = parse_bytes(name, data)
-    return time.perf_counter() - start, doc
-
-
-# Speed is checked as growth, so the checks hold on a slow machine as on a
-# fast one: a hostile shape is parsed at a size k and at GROWTH times k, and
-# the larger may take at most MAX_GROWTH times as long. Linear cost gives
-# about 4, quadratic about 16.
+# Speed is checked as growth on CPU time, time.process_time(), so the checks hold on a busy machine as
+# on a quiet one: other processes stretch wall time but not this process's CPU, and the parser is plain
+# code running here in the test process. A hostile shape is parsed at a size k and at GROWTH times k,
+# and the larger may cost at most MAX_GROWTH times as much CPU. Linear cost gives about 4, quadratic
+# about 16.
 GROWTH = 4
 MAX_GROWTH = 8.0
-# Under this a time is mostly noise: it is the best of three runs.
-SHORT_RUN = 0.05
-# A shape this quick at the larger size is too short to time, and cannot hang.
-TOO_QUICK_TO_TIME = 0.02
-# A hang guard only; no parse here comes near it on any machine.
-HANG_SECONDS = 30.0
+# Each side of a ratio is parsed again and again, doubling the parses each round, until the whole batch
+# has cost at least CPU_TARGET of CPU time; the reading is the batch divided by its parses. The batch is
+# sized by the CPU clock itself, never by wall time: on a loaded machine a wall estimate shrinks it to a
+# few parses, and a reading that small sits on the clock's 16 ms step (round 1 read 0.012 s there).
+# One whole clock reading covers the batch, so the step is at most a sixteenth of it.
+CPU_TARGET = 0.25
+# A parse too quick to reach CPU_TARGET within this many parses reads as noise and cannot hang: it
+# counts as linear.
+REPEATS_MAX = 5000
+# A hang guard only, on the wall clock; no parse here comes near it on any machine. 30 s was too near on a
+# Windows laptop under 21 busy processes (deep.html took 40 s of wall time for CPU it spends in about a tenth of that).
+HANG_SECONDS = 120.0
 
 
-def best_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc]:
-    secs, doc = seconds(name, data)
-    if secs < SHORT_RUN:
-        secs = min(secs, seconds(name, data)[0], seconds(name, data)[0])
-    assert secs < HANG_SECONDS, f"{name} took {secs:.1f}s"
-    return secs, doc
+def cpu_seconds(name: str, data: bytes) -> tuple[float, ParsedDoc, bool]:
+    """CPU seconds of one parse of data, its doc, and whether the reading can be trusted: the batch
+    reached CPU_TARGET inside the repeat cap."""
+    wall0 = time.perf_counter()
+    start = time.process_time()
+    cpu, parses = 0.0, 0
+    while True:
+        for _ in range(parses or 1):
+            doc = parse_bytes(name, data)
+        parses = parses * 2 or 1
+        cpu = time.process_time() - start
+        # Checked after every round, on the wall clock: a parse that waits instead of working never grows
+        # the CPU reading, so only this can end the repeats.
+        assert time.perf_counter() - wall0 < HANG_SECONDS, f"{name} took {time.perf_counter() - wall0:.1f}s"
+        if cpu >= CPU_TARGET or parses >= REPEATS_MAX:
+            break
+    return cpu / parses, doc, cpu >= CPU_TARGET
 
 
 def growth(name: str, make, k: int) -> tuple[float, ParsedDoc]:
-    """How many times longer make(GROWTH * k) takes to parse than make(k),
-    and the doc of the larger. A ratio over the bound is measured again,
-    twice at most, and the best is kept: a burst of load on the machine
-    cannot fail it, a parse that grows faster than linear fails every time.
-    A shape too quick to time counts as linear."""
+    """How many times more CPU make(GROWTH * k) costs to parse than make(k), and the doc of the larger.
+    A ratio over the bound is measured again, twice at most, and the best is kept: a burst of load on
+    the machine cannot fail it, a parse that grows faster than linear fails every time. A shape too
+    quick to time counts as linear."""
     small, large = make(k), make(GROWTH * k)
     best = float("inf")
     for _ in range(3):
-        t_small, _doc = best_seconds(name, small)
-        t_large, doc = best_seconds(name, large)
+        t_small, _doc, _ = cpu_seconds(name, small)
+        t_large, doc, timed = cpu_seconds(name, large)
         ratio = t_large / max(t_small, 1e-9)
         print(f"growth {name} {ratio:.2f} ({t_small:.3f}s, {t_large:.3f}s)")
-        if t_large < TOO_QUICK_TO_TIME:
+        if not timed:
             ratio = min(ratio, float(GROWTH))
         best = min(best, ratio)
         if best < MAX_GROWTH:
@@ -1259,46 +1273,60 @@ def assert_linear(name: str, make, k: int) -> ParsedDoc:
     return doc
 
 
-def test_r2_10_the_timer_counts_the_parse(monkeypatch):
-    # A parser that takes 0.3 s must be timed at 0.3 s or more, so a slow
-    # parser fails the speed test below.
-    import sys
-
+def test_r2_10_the_hang_guard_of_the_growth_check_counts_wall_time(monkeypatch):
+    # A parser that waits instead of working costs no CPU, so the growth check would keep repeating it
+    # for ever: only the wall clock guard can stop it. (The growth ratios themselves read CPU time, which
+    # is exactly where such a parser would otherwise hide.)
     def slow(name, data):
         time.sleep(0.3)
         return ParsedDoc(path_name=name, format="txt", ok=True)
 
-    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", slow)
-    secs, doc = seconds("slow.txt", b"x")
-    assert doc.ok and secs >= 0.3, secs
+    me = sys.modules[__name__]
+    monkeypatch.setattr(me, "parse_bytes", slow)
+    monkeypatch.setattr(me, "HANG_SECONDS", 0.5)
+    with pytest.raises(AssertionError, match="slow.txt took"):
+        cpu_seconds("slow.txt", b"x")
 
 
 def test_r2_10_the_growth_check_fails_a_parse_that_grows_faster_than_linear(monkeypatch):
-    import sys
-
-    def taking(cost):
+    def burning(cost):
+        # A fake parser whose cost is CPU, the way the real one costs: the growth check reads CPU time,
+        # so a sleeper would hide from it.
         def parse(name, data):
-            time.sleep(cost(len(data)))
+            total = 0
+            for i in range(cost(len(data))):
+                total += i * i
             return ParsedDoc(path_name=name, format="txt", ok=True)
         return parse
 
     def make(k):
         return b"x" * k
 
-    me = sys.modules[__name__]
-    # Cubic: 0.01 s at the small size, 0.64 s at four times it (64 times). A quadratic fake (16 times) once came out
-    # at 2.8 times inside a full suite run on a loaded laptop, since the small parse is the one load stretches;
-    # 64 times leaves room for that and still fails a real parse that grows faster than linear.
-    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.64 * (n / 4000) ** 3))
-    assert growth("square.txt", make, 1000)[0] > MAX_GROWTH
-    # A fixed cost, and a cost that grows with the size, both pass.
-    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.06))
-    assert growth("fixed.txt", make, 1000)[0] < MAX_GROWTH
-    monkeypatch.setattr(me, "parse_bytes", taking(lambda n: 0.1 * n / 4000))
-    assert growth("linear.txt", make, 1000)[0] < MAX_GROWTH
+    # Cubic: 64 times the CPU at four times the size, about 0.25 s at the large size and 4 ms at the
+    # small one. The ratio then stays far above the bound on a loaded machine too: the round 1 review
+    # measured the same kind of CPU-burning fake at 0.047 s in one loaded run and 0.156 s in another,
+    # and a quadratic fake, 16 times, read 6.7 and 7.0 there and passed as linear.
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", burning(lambda n: (n // 100) ** 3 * 40))
+    with pytest.raises(AssertionError, match="times as long") as caught:
+        assert_linear("cubic.txt", make, 1000)
+    print(f"the growth check failed on the plant: {caught.value}")
+    # A fixed cost, and a cost that grows with the size, both pass the real check, and both are really
+    # timed: a control too quick to time would pass through the cap for shapes that cannot hang, and
+    # the ratio would never be looked at.
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", burning(lambda n: 2_000_000))
+    assert_linear("fixed.txt", make, 1000)
+    _secs, _doc, timed = cpu_seconds("fixed.txt", make(GROWTH * 1000))
+    assert timed, "the fixed control is too quick to time, so its ratio was never checked"
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", burning(lambda n: 600 * n))
+    assert_linear("linear.txt", make, 1000)
+    _secs, _doc, timed = cpu_seconds("linear.txt", make(GROWTH * 1000))
+    assert timed, "the linear control is too quick to time, so its ratio was never checked"
 
 
 def test_r2_10_large_files_grow_linearly():
+    # Every shape here but comments.md, style.html and lt.vtt is counted again in WORK_SHAPES below,
+    # where no clock is read. Those three are timed only: each costs one compiled regex scan over the
+    # whole text, a single C call at any size, so a statement count stays flat on them.
     shapes = [
         ("deep.html", lambda k: ("<b>" * k + "</q>" * k).encode(), 50000),
         ("inputs.html", lambda k: ("<a>" * k + "<input>" * (k // 2)).encode(), 50000),
@@ -1311,6 +1339,134 @@ def test_r2_10_large_files_grow_linearly():
         assert_linear(name, make, k)
     doc = parse_bytes("nested-small.html", b"<b>" * 300 + b"mid text" + b"</b>" * 300)
     assert find(doc, "mid text").text == "mid text"
+
+
+# --- 13b: the same property, counted, so that no clock is involved --------------------------------------------
+# The growth checks read CPU time, which a loaded machine still stretches a little. These read no clock:
+# they count the Python statements the parser runs for a shape at k and at GROWTH times k. Linear work
+# costs GROWTH times the statements; a loop that walks everything read so far for each tag, line or cell
+# costs its square. A count is the same on every machine and under any load.
+# The lower bound is the counter checking itself. A shape whose whole cost is one compiled regular
+# expression scan reads nearly the same at any size, because the scan is a single C call however long:
+# for it the count says nothing, and that shape is timed above only.
+WORK_LINEAR = (3.0, 5.0)
+
+# Each shape at a size where its fixed start-up cost is small against the work that grows with the
+# input: a ratio of 3.8 to 4.0 here, in well under two seconds of tracing each. The html and stylesheet
+# shapes are the ones timed above; the others are the line and cell formats, where nothing is timed.
+WORK_SHAPES = [
+    ("deep.html", lambda k: ("<b>" * k + "</q>" * k).encode(), 1250),
+    ("inputs.html", lambda k: ("<a>" * k + "<input>" * (k // 2)).encode(), 500),
+    ("nested.html", lambda k: b"<b>" * k + b"x" * k + b"</b>" * k, 250),
+    ("many-b.html", lambda k: b'<p><b style="display:none">x<div>y</div>' * k, 50),
+    ("li.html", lambda k: ("<ul><li><ul>" + "<b>" * k + "<li></li>" * k).encode(), 125),
+    ("td.html", lambda k: ("<table><tr><td><table>" + "<b>" * k + "<td></td>" * k).encode(), 125),
+    ("at.html", lambda k: b"<style>" + b"@a{}" * k + b"</style>x", 2500),
+    ("sel.html", lambda k: ("<style>" + "a," * k + "a{" + "color:red;" * k
+                            + "}</style><p>shown</p>").encode(), 1000),
+    ("long-list.html", lambda k: ("<style>" + "a," * k + "a{" + "color:red;" * k
+                                  + "}</style><a>link text</a>").encode(), 1000),
+    ("many-decls.html", lambda k: ("<style>p{" + "color:red;" * (2 * k) + "}</style>" + "<p>" * (5 * k)
+                                   + "end").encode(), 100),
+    ("many-rules.html", lambda k: ("<style>" + "p{color:red}" * k + "</style>" + "<p>x</p>" * k).encode(), 200),
+    ("txt-lines.txt", lambda k: "".join(f"Standup note {i} about the cart page.\n" for i in range(k)).encode(),
+     2500),
+    ("csv-rows.csv", lambda k: ("id,amount,qty\n" + "".join(f"{i},{i % 97}.{i % 10},{i % 7}\n"
+                                                            for i in range(k))).encode(), 1000),
+    ("vtt-cues.vtt", lambda k: ("WEBVTT\n\n" + "".join(
+        f"\n00:{i // 60:02d}:{i % 60:02d}.000 --> 00:{i // 60:02d}:{i % 60:02d}.500\nline {i} of it\n"
+        for i in range(k))).encode(), 500),
+    ("md-paras.md", lambda k: "".join(f"Paragraph {i} with some words.\n\n" for i in range(k)).encode(), 500),
+    ("json-rows.json", lambda k: ('[{"a":1,"b":"x"},' * (k - 1) + '{"a":1,"b":"x"}]').encode(), 500),
+    ("eml-lines.eml", lambda k: ("Subject: x\n\n" + "".join(f"line {i} of the body text\n"
+                                                            for i in range(k))).encode(), 2000),
+]
+
+
+def statements(fn, *args) -> tuple[Any, int]:
+    """What fn(*args) returns, and how many Python statements ran inside it."""
+    count = 0
+
+    def trace(frame, event, arg):
+        nonlocal count
+        if event == "line":
+            count += 1
+        return trace
+    before = sys.gettrace()
+    sys.settrace(trace)
+    try:
+        got = fn(*args)
+    finally:
+        sys.settrace(before)
+    return got, count
+
+
+def work_ratio(name: str, make, k: int) -> float:
+    """How many times more statements make(GROWTH * k) costs than make(k)."""
+    small, large = make(k), make(GROWTH * k)
+    # The first parse in a process pays one-time statements (lazy imports, compiled patterns) that the later
+    # ones do not, so each input is parsed once untraced before it is counted: the count then reads the same
+    # whichever test runs first, or alone.
+    parse_bytes(name, small)
+    parse_bytes(name, large)
+    # A style text is read once per process and remembered: both sides are measured as a first read.
+    parse_module._declarations.cache_clear()
+    _doc, at_k = statements(parse_bytes, name, small)
+    parse_module._declarations.cache_clear()
+    doc, at_4k = statements(parse_bytes, name, large)
+    assert not doc.refused.startswith("parse failed"), (name, doc.refused)
+    return at_4k / at_k
+
+
+def assert_linear_work(name: str, make, k: int) -> float:
+    ratio = work_ratio(name, make, k)
+    assert WORK_LINEAR[0] <= ratio <= WORK_LINEAR[1], \
+        f"{name}: {GROWTH} times the input cost {ratio:.1f} times the statements"
+    return ratio
+
+
+def test_r2_10_the_parser_does_a_linear_amount_of_work():
+    for name, make, k in WORK_SHAPES:
+        assert_linear_work(name, make, k)
+
+
+def test_known_bad_a_parser_that_rescans_earlier_lines_fails_the_work_count(monkeypatch):
+    def rescanning(name, data):  # the fault: every line is worked through again for each line after it
+        seen, size = [], 0
+        for line in data.split(b"\n"):
+            for earlier in seen:
+                size += len(earlier)
+            size += len(line)
+            seen.append(line)
+        return ParsedDoc(path_name=name, format="txt", ok=True, meta={"size": size})
+
+    monkeypatch.setattr(sys.modules[__name__], "parse_bytes", rescanning)
+    with pytest.raises(AssertionError, match="times the statements") as caught:
+        assert_linear_work("rescan.txt", lambda k: b"line\n" * k, 500)
+    print(f"the work count failed on the plant: {caught.value}")
+
+
+def test_known_bad_the_end_tag_lookup_the_parser_had_fails_the_work_count(monkeypatch):
+    real_close = parse_module._HtmlCollector._close
+
+    def rebuilding(self, tag):  # the fault the parser had: the open tags listed again on every end tag
+        if not [frame for frame in self._stack if frame.tag == tag]:
+            return
+        real_close(self, tag)
+    monkeypatch.setattr(parse_module._HtmlCollector, "_close", rebuilding)
+    with pytest.raises(AssertionError, match="times the statements") as caught:
+        assert_linear_work("deep.html", lambda k: ("<b>" * k + "</q>" * k).encode(), 300)
+    print(f"the work count failed on the plant: {caught.value}")
+
+
+def test_known_bad_a_shape_a_count_cannot_see_is_not_passed_as_linear():
+    # The same number of calls at any size must not read as linear: that is a counter blind to the
+    # shape, not a parser that does linear work. This is why style.html is timed and never counted.
+    with pytest.raises(AssertionError, match="times the statements") as caught:
+        assert_linear_work("style.html", lambda k: b'<div style="' + b"/* " * k + b'">text</div>', 2500)
+    ratio = float(re.search(r"cost ([\d.]+) times", str(caught.value)).group(1))
+    assert ratio < WORK_LINEAR[0], str(caught.value)  # flat: far below the 4 times a linear parse costs
+    print(f"the work count failed on the plant: {caught.value}")
 
 
 def test_r2_11_stylesheet_rules_are_applied():

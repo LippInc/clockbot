@@ -13,6 +13,7 @@ import math
 import os
 import re
 import time
+import unicodedata
 from dataclasses import dataclass
 from collections.abc import Callable
 from pathlib import PurePosixPath, PureWindowsPath
@@ -28,7 +29,7 @@ from pydantic_core import ValidationError as PydanticValidationError
 from ..secretshape import (  # the secret-shape rule has one home (standard library only); every name stays importable here
     ECHO_RE, SLACK_HOOK, _CAMEL_WORD, _HEX_BLOB, _KEY_PREFIX, _MAX_RUN, _RUN, _SECRET_VALUES, _camel_name, _long_token,
     _name_in_words, _name_word, _names_only, _pieces, echo, path_part, secret_rule)
-from .ownertext import owner_text_problem
+from .ownertext import owner_text_problem, plain_text_problem, script_of
 from .verbs import VERB_ORDER
 
 ID_RE = r"^[A-Za-z][A-Za-z0-9_-]{0,63}$"          # service, action and source ids; no dot, so a reading splits cleanly
@@ -271,10 +272,10 @@ class App(BaseModel):
     description: str = Field("", max_length=300)  # owner-written, shown to the model
     hold_s: int = Field(30, **_ge_le("hold_s"))
 
-    @field_validator("description")
+    @field_validator("name", "description")
     @classmethod
-    def _description(cls, v):
-        return _owner_text(v, "description")
+    def _owner_words(cls, v, info):
+        return _owner_text(v, info.field_name)  # the name is shown to the model beside the description
 
 
 def _owner_text(v: str, what: str) -> str:
@@ -292,6 +293,14 @@ def rule_words(v):
     if isinstance(v, dict):
         return {k: ("on" if x is True else "off" if x is False else x) for k, x in v.items()}
     return v
+
+
+def _joins_non_latin(word: str, k: int) -> bool:
+    """A ZWNJ or ZWJ at word[k] sits between two letters of a script other than Latin, Cyrillic and Greek (Persian
+    `می\u200cخواهم` needs it); next to those scripts it could hide a word, and the owner-text rule refuses it there."""
+    near = word[k - 1:k] + word[k + 1:k + 2] if k > 0 else ""
+    return (0 < k < len(word) - 1 and len(near) == 2
+            and all(unicodedata.category(c)[0] in "LM" and script_of(c) not in ("LATIN", "CYRILLIC", "GREEK") for c in near))
 
 
 class Service(BaseModel):
@@ -324,9 +333,12 @@ class Service(BaseModel):
     @classmethod
     def _aka(cls, v):
         for i, word in enumerate(v):
-            if not re.fullmatch(r"[A-Za-z0-9 -]{2,40}", word):
-                raise ValueError(f"`aka` entry {i + 1} must be 2 to 40 characters of letters, digits, space and `-` "
-                                 "(at most 8 entries)")
+            plain = all(unicodedata.category(ch)[0] in "LM" or unicodedata.category(ch) == "Nd" or ch in " -"
+                        or (ch in "\u200c\u200d" and _joins_non_latin(word, k)) for k, ch in enumerate(word))
+            named = any(unicodedata.category(ch)[0] == "L" or unicodedata.category(ch) == "Nd" for ch in word)
+            if not (2 <= len(word) <= 40 and plain and named):
+                raise ValueError(f"`aka` entry {i + 1} must be 2 to 40 characters of letters (any language), digits, space and `-`, "
+                                 "with at least one letter or digit (at most 8 entries)")
             _owner_text(word, "aka")
         return v
 
@@ -790,6 +802,10 @@ class Param(BaseModel):
     def _enum(cls, v):
         if v is not None and not v:
             raise ValueError("`enum` needs at least one value")
+        for i, value in enumerate(v or ()):
+            problem = plain_text_problem(value)
+            if problem:
+                raise ValueError(f"`enum` value {i + 1} is text the agent is shown, and {problem}")
         return v
 
     @field_validator("regex")
@@ -1230,9 +1246,12 @@ OFFERED_KEY_CAP = 200  # the most keys (an action, or an action and one of its t
 
 
 def default_unit(reading_id: str) -> str:
-    """The unit a declared reading has when it names none: `_ratio` is a ratio, `_s` is seconds, anything else a count."""
+    """The unit a declared reading has when it names none: `_ratio` is a ratio, `_s` is seconds, `_bytes` is bytes,
+    anything else a count. The agent view uses this function, so the rule has one home."""
     if reading_id.endswith("_ratio"):
         return "ratio"
+    if reading_id.endswith("_bytes"):
+        return "bytes"
     if reading_id.endswith("_s"):
         return "seconds"
     return "count"
