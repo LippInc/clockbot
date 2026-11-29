@@ -91,6 +91,7 @@ HANDOVER_SETTLE_POLL_S = 1.0
 # already had, or one that began no later than this long after the earlier incident closed (it missed the settle).
 SIBLING_START_S = 30.0
 DEPENDENT_START_S = 300.0
+REOPEN_BACKOFF_S = (2.0, 5.0, 10.0, 20.0)  # retry delays when reading /v1/alerts for a held reopen (< 60 s total)
 LOCKED_REASON = "the ops API is locked down: a human must unlock it"
 NEED_ALREADY = "What I need from you: nothing new, you already have incident {id} for {services}; this one was not paged again."
 # LIVE: a NO_ACTION close by the rules table while the model was unavailable pages fyi, at most once in this window
@@ -217,6 +218,7 @@ class Incident:
     verify_joined: list[dict] = field(default_factory=list)  # the alerts that joined while the fix was verified
     mode: str | None = None          # the mode it ran in (a planted mode's rows are the harness's, not the product's)
     held_behind: list[str] = field(default_factory=list)  # earlier incident ids whose page held back this one's page
+    reopened_fps: set[str] = field(default_factory=set)   # fingerprints already released from held_behind
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -424,29 +426,40 @@ class Manager:
                 if not still_held:
                     uncovered.append(dict(a))
             if uncovered:
-                w.held_behind = []
-                t = asyncio.get_running_loop().create_task(self._reopen_if_firing(uncovered, self.generation))
+                t = asyncio.get_running_loop().create_task(self._reopen_if_firing(w, uncovered, self.generation))
                 self._reopen_tasks.add(t)
                 t.add_done_callback(self._reopen_tasks.discard)
 
-    async def _reopen_if_firing(self, alerts: list[dict], gen: int) -> None:
+    async def _reopen_if_firing(self, held: Incident, alerts: list[dict], gen: int) -> None:
+        live = None
+        for attempt, delay in enumerate((0.0, *REOPEN_BACKOFF_S), 1):
+            if delay:
+                await self.sleep(delay)
+            if self.generation != gen:
+                return
+            try:
+                live = await self.ops.alerts()
+                break
+            except Exception as exc:
+                if self.generation != gen:
+                    return
+                _append_if_it_can(held, "reopen_failed", attempt=attempt,
+                                   error=f"{type(exc).__name__}: {exc}"[:300])
+        else:
+            return
         if self.generation != gen:
             return
-        try:
-            live = await self.ops.alerts()
-        except Exception:
-            return
-        if self.generation != gen:
-            return
+        held.held_behind = []
         firing = {a.get("fingerprint"): a for a in (live or {}).get("firing", [])
                   if isinstance(a, dict) and a.get("fingerprint")}
         to_open = []
         for a in alerts:
             fp = a.get("fingerprint")
-            if not fp or fp not in firing:
+            if not fp or fp not in firing or fp in held.reopened_fps:
                 continue
             if any(i.phase != CLOSED and fp in i.fingerprints() for i in self.incidents.values()):
                 continue
+            held.reopened_fps.add(fp)
             to_open.append(dict(firing[fp]))
         if to_open:
             self.on_alerts(to_open)
