@@ -251,6 +251,32 @@ def test_it_refuses_to_write_where_make_eval_and_the_scoreboard_read(tmp_path, m
                        runs_dir=tmp_path, chaos_url="http://chaos:8090", probe_world=object())
 
 
+def test_a_folder_it_cannot_write_stops_the_start_and_names_it(tmp_path, monkeypatch):
+    blocked = tmp_path / "eval" / "cards"
+    blocked.parent.mkdir(parents=True)
+    blocked.write_text("a file where the folder should be", encoding="utf-8")
+    monkeypatch.setattr(grader, "OUT", blocked)
+    with pytest.raises(cs.Refusal, match="cannot write its records to .*cards.*tools/setup.py"):
+        cs.CardService(truth=TRUTH, cap_usd=0.25, cards_dir=blocked, graded_dir=tmp_path / "eval", runs_dir=tmp_path,
+                       chaos_url="http://chaos:8090", probe_world=object())
+
+
+@pytest.mark.parametrize("path", ["void", "observe fails"])
+def test_a_record_that_cannot_be_saved_still_ends_the_check_with_a_card(tmp_path, monkeypatch, path):
+    def broken(*a):
+        raise httpx.ConnectError("down")
+    rig = Rig(tmp_path, monkeypatch, problems=["flag degraded_mode is on"] if path == "void" else None,
+              observe=broken if path == "observe fails" else None)
+
+    def disk_full(v):
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(grader, "_write", disk_full)
+    press_and_watch(rig)
+    (c,) = rig.cards_now()
+    assert c["word"] == "UNKNOWN" and rig.svc.runs[RID]["phase"] == "done"
+    assert rig.svc.runs[RID]["verdict"]["card"]["not_saved"].startswith("OSError")
+
+
 def test_from_env_reads_the_agents_cap_and_refuses_a_bad_one(tmp_path, monkeypatch):
     monkeypatch.setattr(grader, "OUT", tmp_path / "eval" / "cards")
     env = {"GRADED_DIR": str(tmp_path / "eval"), "RUNS_DIR": str(tmp_path)}

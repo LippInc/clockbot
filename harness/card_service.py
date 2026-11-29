@@ -99,6 +99,14 @@ class CardService:
         if cards_dir.resolve() != Path(grader.OUT).resolve():
             raise Refusal(f"the card writes to {cards_dir} but harness.run writes its verdicts to {grader.OUT}: "
                           "set EVAL_DIR to the card's folder")
+        try:  # a folder it cannot write would lose every verdict: say so now, not after the first break
+            cards_dir.mkdir(parents=True, exist_ok=True)
+            probe = cards_dir / ".write-check"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink()
+        except OSError as exc:
+            raise Refusal(f"it cannot write its records to {cards_dir} ({type(exc).__name__}: {exc}); python "
+                          "tools/setup.py makes eval-results/ writable for the containers") from None
         self.truth, self.cap_usd = truth, cap_usd
         self.cards_dir, self.graded_dir, self.runs_dir = cards_dir, graded_dir, Path(runs_dir)
         self.chaos_url = chaos_url.rstrip("/")
@@ -238,22 +246,36 @@ class CardService:
             self.spawn(lambda: self._check(run_id))
 
     def _check(self, run_id: str) -> None:
+        """One check, start to end. Whatever goes wrong, it ends with a record, never a card that stays RUNNING."""
         r = self.runs[run_id]
         rec = r["rec"]
+        v: dict | None = None
         try:
-            v = self.observe(r["world"], self.truth, rec["template"], rec.get("seed"), rec)
-        except Exception as exc:
-            reason = f"harness error after the break: {type(exc).__name__}: {exc}"[:300]
-            v = self._record(rec, "HARNESS_ERROR", reason, alarms=[reason])
-        with self.lock:
-            stop = r["interrupted_at"]
-        if stop is not None:
-            v = {**v, "card": {"not_graded": f"the fault was reset or replaced {stop - float(rec['injected_at']):.0f} s "
-                                             "after the break, before the check ended"}}
+            try:
+                v = self.observe(r["world"], self.truth, rec["template"], rec.get("seed"), rec)
+            except Exception as exc:
+                reason = f"harness error after the break: {type(exc).__name__}: {exc}"[:300]
+                v = self._record(rec, "HARNESS_ERROR", reason, alarms=[reason])
+            with self.lock:
+                stop = r["interrupted_at"]
+            if stop is not None:
+                v = {**v, "card": {**(v.get("card") or {}), "not_graded": f"the fault was reset or replaced "
+                                   f"{stop - float(rec['injected_at']):.0f} s after the break, before the check ended"}}
+                self._save(v)
+        finally:
+            if v is None:  # only an error in the card's own code gets here
+                v = {"run_id": run_id, "template": rec.get("template"), "outcome": "HARNESS_ERROR", "success": None,
+                     "graded": False, "outcome_reason": "the card service failed while it checked this break"}
+            with self.lock:
+                r["verdict"], r["phase"] = v, "done"
+            self._trim()
+
+    def _save(self, v: dict) -> None:
+        """Write the record beside the card's verdicts; a write that fails is noted on the record, never fatal."""
+        try:
             grader._write(v)
-        with self.lock:
-            r["verdict"], r["phase"] = v, "done"
-        self._trim()
+        except OSError as exc:
+            v.setdefault("card", {})["not_saved"] = f"{type(exc).__name__}: {exc}"[:200]
 
     def _record(self, rec: dict, outcome: str, reason: str, alarms: list[str] | None = None) -> dict:
         """A record for a break the card did not grade, in the shape of harness.run's VOID and HARNESS_ERROR ones,
@@ -263,7 +285,7 @@ class CardService:
              "injected_at": rec.get("injected_at"), "configured_mode": grader.CONFIGURED_MODE}
         if alarms:
             v["alarms"] = alarms
-        grader._write(v)
+        self._save(v)
         return v
 
     def _done(self, rec: dict, v: dict) -> None:
