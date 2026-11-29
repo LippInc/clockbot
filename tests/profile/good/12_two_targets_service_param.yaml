@@ -1,0 +1,13 @@
+# One run_action over two targets: the service param is implicit and the declared enum param
+# is used as a whole {region} token (contract section 8, action params).
+version: 1
+app: {name: duo, description: "One command restarts either service.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: duo, service: web}, health: "http://web:8000/healthz", stateless: true}
+  api: {platform: {kind: docker, project: duo, service: api}, health: "http://api:9000/ready", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  recycle: {verb: run_action, targets: [web, api], argv: ["/usr/local/bin/recycle", "{region}"], params: {region: {enum: [eu, us]}}, when: [{reading: web.up, op: "==", value: 0}], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}

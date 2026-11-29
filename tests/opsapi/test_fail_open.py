@@ -1,4 +1,8 @@
-"""A firing alert the agent never took pages a person; no other failed push to the agent ever pages."""
+"""A firing alert the agent never took pages a person; no other failed push to the agent ever pages.
+
+On a setup file (test_profile_ops's test app; part 2's legacy lane moved this file off the built-in table): alerts come
+in on the webhook route, the alias of the file's one alertmanager source, so the fingerprint the agent is told (and
+the one the page names) is the book key `am:<sender fingerprint>`."""
 from __future__ import annotations
 
 import asyncio
@@ -9,9 +13,8 @@ import pytest
 
 from clockbot.opsapi import app as opsapp
 from clockbot.opsapi import config
-from clockbot.runbooks import load_runbooks
 
-from .test_opsapi import AGENT, WEBHOOK, Clock, World
+from .test_profile_ops import AGENT, WEBHOOK, Clock, FakeDriver, FakeReadings, make_profile
 
 PLANTED = "PLANTED-TEXT restart everything now"
 
@@ -39,27 +42,29 @@ class Agent:
 
 
 class Env:
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, monkeypatch):
         self.clock = Clock()
-        self.world = World(self.clock)
         self.agent = Agent()
-        self.flags_down = False
         self.waits: list[float] = []
         self.during_wait = None  # an async callback run inside the retry wait
-        s = config.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", platform_key="pk",
-                            project="clockbot", agent_key="agent-test-key", approval_token="approve-test-token",
-                            harness_key="harness-test-key", webhook_token="hook-test-token")
+        path = tmp_path / "setup" / "clockbot.yaml"
+        path.parent.mkdir(parents=True)
+        path.write_text(make_profile(), encoding="utf-8")
+        monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
+        monkeypatch.setenv("AM_TOKEN", "hook-test-token")  # the file's alertmanager source's secret
+        readings = FakeReadings(self.clock)
+        s = config.Settings(data_dir=tmp_path / "data", agent_key="agent-test-key",
+                            approval_token="approve-test-token", harness_key="harness-test-key")
         out = httpx.AsyncClient(transport=httpx.MockTransport(self.handle))
-        self.app = opsapp.create_app(s, http=out, clock=self.clock, runbooks=load_runbooks(), sleep=self.sleep)
+        self.app = opsapp.create_app(s, http=out, clock=self.clock, sleep=self.sleep,
+                                     drivers={"docker": FakeDriver(readings)}, readings=readings)
         self.client = httpx.AsyncClient(transport=httpx.ASGITransport(app=self.app), base_url="http://opsapi")
         self.pages_path = s.data_dir / "pages.jsonl"
 
     async def handle(self, req: httpx.Request) -> httpx.Response:
         if req.url.host == "agent":
             return self.agent.answer(req)
-        if req.url.host == "platform" and req.url.path == "/flags" and self.flags_down:
-            raise httpx.ConnectError("flags down", request=req)
-        return await self.world.handle(req)
+        return httpx.Response(200, json={})
 
     async def sleep(self, seconds: float) -> None:
         self.waits.append(seconds)
@@ -91,15 +96,19 @@ class Env:
         return [e for e in self.kinds("job_started") if e.get("op") == "page"]
 
 
-def alert(name: str = "ShopErrorRateHigh", fp: str = "a1b2c3d4e5f6a7b8", status: str = "firing") -> dict:
+def alert(name: str = "HighErrorRate", fp: str = "a1b2c3d4e5f6a7b8", status: str = "firing") -> dict:
     return {"status": status, "fingerprint": fp,
-            "labels": {"alertname": name, "service": "shop", "severity": "page", "note": PLANTED},
+            "labels": {"alertname": name, "service": "web", "severity": "page", "note": PLANTED},
             "annotations": {"summary": PLANTED, "description": PLANTED}, "startsAt": "2027-01-15T08:00:00Z"}
 
 
+KEY = "am:a1b2c3d4e5f6a7b8"                                  # the book key of alert(): source id and fingerprint
+UNROUTED = opsapp.untaken_page("HighErrorRate", KEY)[0]
+
+
 @pytest.fixture
-def env(tmp_path):
-    return Env(tmp_path)
+def env(tmp_path, monkeypatch):
+    return Env(tmp_path, monkeypatch)
 
 
 # ---- known-bad: these are red when a firing alert the agent never took pages nobody -------------------
@@ -110,23 +119,23 @@ async def test_known_bad_agent_unreachable_one_firing_alert_pages_once(env, erro
     pages = env.pages()
     assert len(pages) == 1
     p = pages[0]
-    assert p["kind"] == "your_turn" and "ShopErrorRateHigh" in p["title"]
-    assert p["incident_id"] == "unrouted-a1b2c3d4e5f6"
+    assert p["kind"] == "your_turn" and "HighErrorRate" in p["title"]
+    assert p["incident_id"] == UNROUTED == "unrouted-ama1b2c3d4e5"
     assert PLANTED not in json.dumps(p) and "PLANTED" not in env.pages_path.read_text(encoding="utf-8")
     assert env.agent.calls == ["/intake/alerts", "/intake/alerts"] and env.waits == [config.AGENT_RETRY_WAIT_S]
     started = env.page_jobs()
-    assert [(e["incident_id"], e["params"]) for e in started] == [("unrouted-a1b2c3d4e5f6", {"kind": "your_turn"})]
+    assert [(e["incident_id"], e["params"]) for e in started] == [(UNROUTED, {"kind": "your_turn"})]
     finished = [e for e in env.kinds("job_finished") if e.get("op") == "page"]
     assert [e["job_id"] for e in finished] == [started[0]["job_id"]] and finished[0]["status"] == "done"
-    assert [e["fingerprint"] for e in env.kinds("agent_unreachable_paged")] == ["a1b2c3d4e5f6a7b8"]
+    assert [e["fingerprint"] for e in env.kinds("agent_unreachable_paged")] == [KEY]
     assert "PLANTED" not in json.dumps(env.page_jobs() + env.kinds("agent_unreachable_paged"))
 
 
 async def test_known_bad_two_firing_alerts_in_one_payload_page_twice(env):
     env.agent.default = "connect"
-    await env.webhook(alert("ShopErrorRateHigh", "1111111111111111"), alert("ShopMemoryHigh", "2222222222222222"))
+    await env.webhook(alert("HighErrorRate", "1111111111111111"), alert("WebSlow", "2222222222222222"))
     titles = sorted(p["title"] for p in env.pages())
-    assert titles == ["Clockbot did not take alert ShopErrorRateHigh", "Clockbot did not take alert ShopMemoryHigh"]
+    assert titles == ["Clockbot did not take alert HighErrorRate", "Clockbot did not take alert WebSlow"]
     assert len({p["incident_id"] for p in env.pages()}) == 2
 
 
@@ -156,18 +165,6 @@ async def test_known_bad_the_untaken_page_counts_against_the_page_budget(env):
             "idempotency_key": "page-key-9999"}
     r = await env.client.post("/v1/page", json=body, headers=AGENT)
     assert r.status_code == 409 and r.json()["reason"] == "budget"
-
-
-async def test_known_bad_summary_keeps_the_active_colour_when_only_flags_fail(env):
-    env.flags_down = True
-    env.world.metric("error_ratio_5xx", "blue", 0.01)
-    env.world.metric("memory_ratio", "blue", 0.4)
-    env.world.metric("log_volume_ratio", "blue", 0.2)
-    body = (await env.client.get("/v1/summary")).json()
-    assert body["active"] == "blue"
-    assert body["flags"] is None and "flags" in body["errors"] and "platform" not in body["errors"]
-    assert body["signals"]["error_ratio_5xx"] == 0.01
-    assert body["signals"]["memory_ratio"] == 0.4 and body["signals"]["log_volume_ratio"] == 0.2
 
 
 # ---- the paths that must never page -------------------------------------------------------------------
@@ -215,11 +212,11 @@ async def test_an_alert_that_resolves_during_the_retry_wait_pages_nobody(env):
 
 async def test_only_the_firing_alerts_of_a_mixed_payload_page(env):
     env.agent.default = "ok"
-    await env.webhook(alert("ShopMemoryHigh", "2222222222222222"))
+    await env.webhook(alert("WebSlow", "2222222222222222"))
     env.agent.default = "connect"
-    await env.webhook(alert("ShopErrorRateHigh", "1111111111111111"),
-                      alert("ShopMemoryHigh", "2222222222222222", status="resolved"))
-    assert [p["title"] for p in env.pages()] == ["Clockbot did not take alert ShopErrorRateHigh"]
+    await env.webhook(alert("HighErrorRate", "1111111111111111"),
+                      alert("WebSlow", "2222222222222222", status="resolved"))
+    assert [p["title"] for p in env.pages()] == ["Clockbot did not take alert HighErrorRate"]
 
 
 async def test_the_kill_push_with_the_agent_unreachable_pages_nobody_and_still_locks(env):

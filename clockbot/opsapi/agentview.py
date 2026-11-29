@@ -57,7 +57,7 @@ SERIES_MIN_S, SERIES_MAX_S = 60, 900
 TEXT_CHARS = 2000
 STATE_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 LOG_KINDS = ("docker", "systemd")
-HEALTH_READINGS = ("up", "latency_s")      # the built-ins a health URL gives; the rest of SERVICE_READINGS are runtime
+HEALTH_READINGS = ("up", "latency_s", "tls_days")  # the built-ins a health URL gives; the rest of SERVICE_READINGS are runtime
 
 _clock: Callable[[], float] = time.time   # tests replace it
 
@@ -165,7 +165,7 @@ def _jsonable_number(v: Any) -> Any:
 
 
 def value_dict(v: Any, name: str, trust: str = "TRUSTED") -> dict:
-    """One reading's answer as `{value, state, source, at, trust[, why]}`. A value that is not a finite number
+    """One reading's answer as `{value, state, source, at, trust[, why][, basis]}`. A value that is not a finite number
     or bounded text reads not_checked: nothing here invents a number."""
     state = getattr(v, "state", None)
     val = getattr(v, "value", None)
@@ -178,6 +178,9 @@ def value_dict(v: Any, name: str, trust: str = "TRUSTED") -> dict:
     if state == "ok":
         if isinstance(val, (int, float)) and math.isfinite(val):
             out.update(value=_jsonable_number(val), state="ok")
+            basis = getattr(v, "basis", None)
+            if isinstance(basis, str) and basis:
+                out["basis"] = basis[:120]       # what the number is a fraction of, when its name does not say
         elif isinstance(val, str):
             out.update(value=mask_text(val[:MASK_READ * TEXT_CHARS])[:TEXT_CHARS], state="ok")
         elif isinstance(val, (list, tuple)) and all(isinstance(x, str) for x in val):

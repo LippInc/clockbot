@@ -255,6 +255,8 @@ def _scan_secrets(data: Any, ctx: _Ctx) -> None:
 
 # ---- shape -----------------------------------------------------------------------------------------
 _STATUS_LISTS = ("firing_values", "resolved_values", "ignored_values")
+ALIAS_GONE = ("`alias` is gone: an action answers only to its own id (the old op names went with the ops API's "
+              "built-in table); drop the line and use the action id")
 
 
 def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
@@ -290,8 +292,11 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             else:
                 msg = f"missing required field `{field}`"
         elif t == "extra_forbidden":
-            msg = f"unknown key `{path_part(field)}`" + (
-                "; it goes on the builtin source (the one in `alerts.sources` with `kind: builtin`)" if field == "free_hours" else "")
+            if field == "secret_env" and tag == "builtin":
+                msg = "the builtin source has no HTTP route, so it takes no `secret_env`"
+            else:
+                msg = f"unknown key `{path_part(field)}`" + (
+                    "; it goes on the builtin source (the one in `alerts.sources` with `kind: builtin`)" if field == "free_hours" else "")
         elif field == "free_hours":
             msg = ("`free_hours` must be the word `accept`, the only value"
                    + ("; a bare yes or true is a YAML boolean, not text (write `free_hours: accept`; quote any word YAML could read as a boolean)" if isinstance(err.get("input"), bool)
@@ -316,7 +321,9 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             msg = PROBE_WORDS[field]
         elif field in RANGES:
             msg = range_message(field)
-        elif t == "string_type" and any(x in _STATUS_LISTS + ("enum", "params_one_of", "alias") for x in loc):
+        elif base[:1] == ("actions",) and field == "alias" and len(loc) == 1:
+            msg = ALIAS_GONE
+        elif t == "string_type" and any(x in _STATUS_LISTS + ("enum", "params_one_of") for x in loc):
             msg = ("Input should be a valid string: put quotes around numbers and true/false (YAML reads NO, off "
                    "and 0 as not text), like '0' or 'NO'")
         else:
@@ -538,17 +545,21 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         return None  # (a disk name with a `..` part, or not in its normal form, is not a reading: not_a_reading says why)
 
     def unavailable(name: str) -> list[str]:
-        """Built-in readings a service cannot give: up and latency_s need a health URL; an external service has
+        """Built-in readings a service cannot give: up and latency_s need a health URL, tls_days an https one; an external service has
         no driver, so no runtime reading."""
         svc_id, _, tail = name.partition(".")
         svc = services.get(svc_id)
         if svc is None or name in readings or tail not in SERVICE_READINGS:
             return []
-        if svc.platform.kind == "external" and tail not in ("up", "latency_s"):
+        if svc.platform.kind == "external" and tail not in ("up", "latency_s", "tls_days"):
             return [f"{svc_id} is an external service, so {name} (a runtime reading) is not available; "
-                    "use up, latency_s (from its health URL) or a declared reading"]
-        if tail in ("up", "latency_s") and svc.health is None:
+                    "use up, latency_s, tls_days (from its health URL) or a declared reading"]
+        if tail in ("up", "latency_s", "tls_days") and svc.health is None:
             return [f"{svc_id} has no health, so {name} can never be checked (give the service a `health` URL)"]
+        if tail == "tls_days" and not svc.health.lower().startswith("https://"):
+            scheme = svc.health.split(":", 1)[0].lower()
+            return [f"{svc_id}'s health URL is {scheme}://, so {name} can never be checked "
+                    "(it needs an https health URL)"]
         return []
 
     def not_a_reading(name: str) -> str:
@@ -677,7 +688,6 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         trusted_lines(f"recovery {path_part(alert)}", ("recovery", alert), lines)
 
     # actions: the valid ones, then the ones that lost fields to a schema failure (what is left is still checked)
-    aliases_seen: dict[tuple, str] = {}
     todo = [(aid, a, frozenset()) for aid, a in actions.items()] + [(aid, a, d) for aid, (a, d) in partials.items()]
     for aid, act, dropped in todo:
         verb = VERBS.get(act.verb)
@@ -687,7 +697,9 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
             continue
         given = act.model_fields_set
         present = given | dropped  # a field that failed schema was written, so it is not also "missing"
-        for f in sorted(given - set(COMMON_FIELDS) - set(verb.allowed)):
+        if "alias" in given:  # written as `alias:` with no value (YAML null): refused all the same
+            ctx.add(("actions", aid, "alias"), f"{aid}: {ALIAS_GONE}")
+        for f in sorted(given - set(COMMON_FIELDS) - set(verb.allowed) - {"alias"}):
             takers = [v.name for v in VERBS.values() if f in v.allowed or f in v.required]
             ctx.add(("actions", aid, f), f"{aid}: field `{f}` is not allowed on verb {verb.name}"
                     + (f" (it is for {', '.join(takers)})" if takers else " (no verb takes it)"))
@@ -806,20 +818,6 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         # budget_scope says what a budget counts, so it needs one
         if "budget_scope" in given and act.budget is None and "budget" not in dropped:
             ctx.add(("actions", aid, "budget_scope"), f"{aid}: `budget_scope` needs `budget` (it says what one budget counts)")
-
-        # alias: sandbox only, a name no action has, one action per alias
-        if act.alias is not None and "alias" not in dropped:
-            at = ("actions", aid, "alias")
-            if not in_sandbox:
-                ctx.add(at, f"{aid}: `alias` is only allowed in a file under sandbox/ (it is the sandbox's own bridge to "
-                            "an older op name; a real app does not use it)")
-            if act.alias.op in known_actions:
-                ctx.add(at, f"{aid}: alias op {echo(act.alias.op)} is an action id; an alias op is a name no action has")
-            key = (act.alias.op, tuple(sorted(act.alias.params.items())))
-            if key in aliases_seen:
-                ctx.add(at, f"{aid}: the same alias (op and params) as `{aliases_seen[key]}`; one alias names one action")
-            else:
-                aliases_seen[key] = aid
 
         # folder: with a map, every target has one entry and nothing else is in it
         if isinstance(act.folder, dict) and "folder" not in dropped and "targets" not in dropped:
@@ -1099,9 +1097,10 @@ def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: di
                           f"{ctx.line_of(('alerts', 'sources'))}) has no builtin source; add `{{id: builtin, kind: builtin}}`, "
                           "or take the service's rules out")
         elif first is not None and rules_off(first[1].get("rules")):
-            ctx.add(base, f"{here} can never apply: the builtin source on line "
-                          f"{ctx.line_of(('alerts', 'sources', first[0]))} says `rules: off`; turn its rules on, or take "
-                          "the service's rules out")
+            entry_line = ctx.line_of(("alerts", "sources", first[0]))
+            rules_line = ctx.line_of(("alerts", "sources", first[0], "rules"))
+            ctx.add(base, f"{here} can never apply: the builtin source (line {entry_line}) says `rules: off` "
+                          f"on line {rules_line}; turn its rules on, or take the service's rules out")
 
 
 def rules_off(v: Any) -> bool:

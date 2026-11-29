@@ -93,6 +93,7 @@ class FakeDocker:
         self.containers: dict[str, dict] = {}
         self.calls: list[tuple[str, str]] = []
         self.queries: list[dict] = []
+        self.stats_params: list[dict] = []   # the query of every stats call
         self.leaky = False           # a proxy that wrongly lets the forbidden calls through (Docker then answers itself)
         self.denied_prefix = ()      # paths the proxy refuses with 403
         self.fail_all = False
@@ -159,6 +160,7 @@ class FakeDocker:
             return httpx.Response(200, json=body)
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "GET" and parts[2] == "stats":
             assert request.url.params.get("stream") == "false"
+            self.stats_params.append(dict(request.url.params))
             return httpx.Response(200, json=self.containers[parts[1]]["stats"])
         if len(parts) == 3 and parts[0] == "containers" and parts[1] in self.containers and method == "POST" and parts[2] == "restart":
             assert request.url.params.get("t") == "10"
@@ -274,6 +276,14 @@ async def test_state_reads_every_key_from_the_container_and_one_shot_stats(env):
     assert ("GET", "/containers/notes-web-1/stats") in env.docker.calls
 
 
+@pytest.mark.parametrize("memory", [0, 512 * MB])
+async def test_the_stats_call_asks_for_one_shot_so_the_daemon_does_not_wait_for_a_cpu_sample(env, memory):
+    """Without it `stats?stream=false` waits 1-2 s for a CPU sample, and every container with no limit now makes that call."""
+    env.docker.add("notes-web-1", memory=memory)
+    await env.driver.state(env.web)
+    assert env.docker.stats_params == [{"stream": "false", "one-shot": "true"}]
+
+
 async def test_memory_ratio_reads_the_old_cgroup_key_and_never_goes_below_zero(env):
     c = env.docker.add("notes-web-1", memory=100 * MB)
     c["stats"]["memory_stats"] = {"usage": 90 * MB, "limit": 100 * MB, "stats": {"total_inactive_file": 30 * MB}}
@@ -282,11 +292,26 @@ async def test_memory_ratio_reads_the_old_cgroup_key_and_never_goes_below_zero(e
     assert (await env.driver.state(env.web))["memory_ratio"] == 0.0
 
 
-async def test_no_memory_limit_means_memory_ratio_is_left_out_and_stats_are_not_even_read(env):
-    env.docker.add("notes-web-1", memory=0)
+async def test_no_memory_limit_reads_the_ratio_against_the_hosts_memory_and_says_so(env):
+    """Docker's stats `limit` of a container with no limit is the host's total memory: that is the denominator."""
+    env.docker.add("notes-web-1", memory=0)          # usage 100 MB, inactive 40 MB, stats limit 16 GB (the fake host)
     s = await env.driver.state(env.web)
-    assert "memory_ratio" not in s and s["running"] == 1
-    assert not any(p.endswith("/stats") for _, p in env.docker.calls)
+    assert s["memory_ratio"] == round(60 / (16 * 1024), 4) and s["memory_ratio_of"] == "host"
+    assert "memory_ratio_why" not in s and s["running"] == 1
+    assert ("GET", "/containers/notes-web-1/stats") in env.docker.calls
+
+
+async def test_a_set_limit_carries_no_other_denominator(env):
+    env.docker.add("notes-web-1", memory=512 * MB)
+    assert "memory_ratio_of" not in await env.driver.state(env.web)
+
+
+async def test_no_memory_limit_and_no_host_total_in_the_stats_leaves_the_ratio_out_with_a_reason(env):
+    c = env.docker.add("notes-web-1", memory=0)
+    c["stats"]["memory_stats"].pop("limit")
+    s = await env.driver.state(env.web)
+    assert "memory_ratio" not in s and "memory_ratio_of" not in s and s["running"] == 1
+    assert "no memory limit" in s["memory_ratio_why"] and "host" in s["memory_ratio_why"]
 
 
 async def test_stats_that_cannot_be_read_leave_only_memory_ratio_out(env):

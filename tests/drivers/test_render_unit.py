@@ -15,6 +15,7 @@ from clockbot.drivers.render import FORBIDDEN_CALL_DETAIL, RenderDriver
 from clockbot.opsapi.jobs import Cancelled, CancelToken
 from clockbot.profile.schema import Service
 from clockbot.opsapi.preconditions import all_met
+from clockbot.watch.freehours import decide
 
 FIX = Path(__file__).parent / "fixtures"
 SID = "srv-d0cjkelq67qs70c2pugg"
@@ -1231,3 +1232,319 @@ async def test_availability_with_a_failed_build_on_top_of_the_live_deploy_is_not
     assert (await drv.state(SVC))["previous_release_available"] == 1
     fake.deploys.insert(2, filler(6, "2"))                      # index 6: outside
     assert (await drv.state(SVC))["previous_release_available"] == 0
+
+
+# ---- plan facts (the free-hours guard; map 4.6) -------------------------------------------------------
+
+OWNER = "tea-d0aaaaaaaaaaaaaaaaaa"
+AM_SOURCE = "{id: am, kind: alertmanager, secret_env: P2C_AM_TOKEN, service_label: service}"
+
+
+def guard_doc() -> str:
+    """A minimal setup file the app's free-hours read accepts: one Render service with a probe."""
+    return ("version: 1\n"
+            "app: {name: wired}\n"
+            "services:\n"
+            f"  web: {{platform: {{kind: render, service: {SID}}}, health: \"http://web:8000/healthz\", "
+            "stateless: true}\n"
+            "actions:\n"
+            "  restart_web: {verb: restart, targets: [web], mode: auto, budget: 5/h}\n"
+            "alerts:\n"
+            "  sources:\n"
+            "    - {id: builtin, kind: builtin, rules: on}\n"
+            f"    - {AM_SOURCE}\n")
+
+
+def ws_service(sid: str, plan="free", owner: str = OWNER) -> dict:
+    """A service record of the same workspace with the plan set (`None` = the record names no plan)."""
+    row = copy.deepcopy(load("render-service.json"))
+    row["id"] = sid
+    row["ownerId"] = owner
+    if plan is None:
+        row["serviceDetails"].pop("plan")
+    else:
+        row["serviceDetails"]["plan"] = plan
+    return row
+
+
+def static_site(sid: str, owner: str = OWNER) -> dict:
+    """A real static-site record (the spec's staticSiteDetails: no compute plan, only a build plan)."""
+    row = copy.deepcopy(load("render-service.json"))
+    row["id"] = sid
+    row["ownerId"] = owner
+    row["type"] = "static_site"
+    row.pop("imagePath", None)
+    row["serviceDetails"] = {"buildCommand": "npm run build", "publishPath": "dist", "buildPlan": "starter",
+                             "url": "https://docs-site.onrender.com"}
+    return row
+
+
+async def test_a_free_web_service_reads_free_and_the_guard_probes_it():
+    fake = FakeRender()
+    fake.named = [fake.service]
+    drv = await resolved(fake)
+    facts = await drv.free_plan_facts(SVC)
+    assert facts == {"free": True, "workspace": OWNER, "free_in_workspace": 1}
+    assert fake.paths() == [f"/services/{SID}", f"/services/{SID}", "/services"]
+    assert fake.calls[-1][2] == {"ownerId": OWNER, "limit": "100"}   # the count reads the whole workspace
+    assert decide(["web"], {"web": facts}, accept=False) == {"web": True}   # alone in it: probed
+
+
+async def test_the_workspace_count_covers_every_free_service_declared_or_not():
+    fake = FakeRender()
+    fake.named = [fake.service,                                        # the declared free web service
+                  ws_service("srv-d0bbbbbbbbbbbbbbbbbb"),              # an undeclared free service
+                  ws_service("srv-d0cccccccccccccccccc", "starter"),   # paid: never counted
+                  static_site("srv-d0dddddddddddddddddd")]             # a static site: no plan, no instance hours
+    drv = await resolved(fake)
+    facts = await drv.free_plan_facts(SVC)
+    assert facts["free_in_workspace"] == 2
+    assert decide(["web"], {"web": facts}, accept=False) == {"web": False}   # a probe would starve the other
+
+
+async def test_the_count_follows_the_cursor_over_a_long_workspace():
+    fake = FakeRender()
+    base = copy.deepcopy(fake.service)
+    page1 = [{"service": {**base, "id": SID if i == 0 else f"srv-d0{i:018d}"}, "cursor": f"cur{i}"}
+             for i in range(100)]
+    page2 = [{"service": {**base, "id": "srv-d0bbbbbbbbbbbbbbbbbb"}, "cursor": "cur100"}]
+    seen = []
+
+    def listing(request):
+        cursor = request.url.params.get("cursor")
+        seen.append(cursor)
+        return httpx.Response(200, json=page1 if cursor is None else page2)
+
+    fake.dynamic[("GET", "/services")] = listing
+    drv = await resolved(fake)
+    facts = await drv.free_plan_facts(SVC)
+    assert facts["free_in_workspace"] == 101
+    assert seen == [None, "cur99"]
+    assert fake.calls[-2][2] == {"ownerId": OWNER, "limit": "100"}
+    assert fake.calls[-1][2] == {"ownerId": OWNER, "limit": "100", "cursor": "cur99"}
+
+
+@pytest.mark.parametrize("page", [0, 1])
+@pytest.mark.parametrize("answer", [
+    httpx.Response(200, json={"error": "wrapped"}), httpx.Response(200, json=None),
+    httpx.Response(200, json={}), httpx.Response(200, text="<html>gateway</html>")])
+async def test_a_list_page_that_is_not_a_list_leaves_the_count_unknown(page, answer):
+    """A 200 whose body is not an array is not "the end of the list": the count is unknown, so it raises (on
+    a later page it would otherwise stop the count at the earlier pages' total and let the probe run)."""
+    fake = FakeRender()
+    base = copy.deepcopy(fake.service)
+    paid = copy.deepcopy(base)
+    paid["serviceDetails"]["plan"] = "starter"
+    page1 = [{"service": base, "cursor": "cur0"}] + [
+        {"service": {**paid, "id": f"srv-d0{i:018d}"}, "cursor": f"cur{i}"} for i in range(1, 100)]
+    answers = iter([answer] if page == 0 else [httpx.Response(200, json=page1), answer])
+    fake.dynamic[("GET", "/services")] = lambda r: next(answers)
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="not a list"):
+        await drv.free_plan_facts(SVC)
+
+
+async def test_a_workspace_list_without_the_declared_service_leaves_the_count_unknown():
+    """The count must include the declared service itself; a list that lacks it (or shows it on another plan)
+    is not the list the record came from, so the count could read one too low."""
+    for rows in ([ws_service("srv-d0bbbbbbbbbbbbbbbbbb")],                        # only another free service
+                 [ws_service(SID, "starter"), ws_service("srv-d0bbbbbbbbbbbbbbbbbb")]):   # the plan disagrees
+        fake = FakeRender()
+        fake.named = rows
+        drv = await resolved(fake)
+        with pytest.raises(DriverError, match="not in its workspace"):
+            await drv.free_plan_facts(SVC)
+
+
+async def test_a_paid_service_is_paid_and_never_counts_the_workspace():
+    fake = FakeRender()
+    fake.service = ws_service(SID, "starter")
+    fake.named = [fake.service, ws_service("srv-d0bbbbbbbbbbbbbbbbbb")]
+    drv = await resolved(fake)
+    facts = await drv.free_plan_facts(SVC)
+    assert facts == {"free": False, "workspace": OWNER}
+    assert fake.paths() == [f"/services/{SID}", f"/services/{SID}"]   # no list: probed whatever the workspace holds
+    assert decide(["web"], {"web": facts}, accept=False) == {"web": True}
+
+
+async def test_a_record_without_a_plan_is_unknown_never_free():
+    fake = FakeRender()
+    fake.service = ws_service(SID, None)
+    with pytest.raises(DriverError, match="no compute plan"):
+        await fake.driver().free_plan_facts(SVC)
+    assert decide(["web"], {}, accept=False) == {"web": False}   # unknown: not probed, same as today
+
+
+async def test_a_web_service_row_without_a_plan_makes_the_count_unknown():
+    """Only a row that is a static site may name no plan; any other kind without one is unreadable."""
+    for strip in ("serviceDetails", "plan"):
+        fake = FakeRender()
+        row = ws_service("srv-d0bbbbbbbbbbbbbbbbbb")                 # a free web service, type web_service
+        if strip == "serviceDetails":
+            row.pop("serviceDetails")
+        else:
+            row["serviceDetails"].pop("plan")
+        fake.named = [fake.service, row]
+        drv = await resolved(fake)
+        with pytest.raises(DriverError, match="no compute plan"):
+            await drv.free_plan_facts(SVC)
+
+
+@pytest.mark.parametrize("bad", [5, {"name": "free"}, ["free"], None])
+async def test_a_plan_that_is_not_text_is_unknown_in_a_row_and_in_the_own_record(bad):
+    row = ws_service("srv-d0bbbbbbbbbbbbbbbbbb")
+    row["serviceDetails"]["plan"] = bad                              # present, but not a plan name
+    fake = FakeRender()
+    fake.named = [fake.service, row]
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="compute plan"):
+        await drv.free_plan_facts(SVC)
+    own = FakeRender()
+    own.service = ws_service(SID)
+    own.service["serviceDetails"]["plan"] = bad
+    with pytest.raises(DriverError, match="compute plan"):
+        await own.driver().free_plan_facts(SVC)
+
+
+async def test_a_declared_static_site_is_not_free_hours_and_the_guard_probes_it():
+    """A static site has no compute plan and uses no instance hours: its facts read, it is probed, and the
+    file-wide `free_hours: accept` is not the only way out."""
+    fake = FakeRender()
+    fake.service = static_site(SID)
+    facts = await fake.driver().free_plan_facts(SVC)
+    assert facts == {"free": False, "workspace": OWNER}
+    assert "/services" not in fake.paths()                           # no list read: nothing to count
+    assert decide(["web"], {"web": facts}, accept=False) == {"web": True}
+
+
+_NO_TYPE = object()
+
+
+@pytest.mark.parametrize("kind", [_NO_TYPE, None, "", 5, "private_service", "background_worker", "cron_job"])
+async def test_an_own_record_without_a_plan_is_unknown_unless_it_reads_as_a_static_site(kind):
+    """Only a record that reads `type: static_site` may name no plan and read `free: False`. A missing,
+    empty, non-text or other-kind type with no plan is unreadable: unknown, never "paid", never probed."""
+    fake = FakeRender()
+    fake.service = ws_service(SID, None)
+    if kind is _NO_TYPE:
+        fake.service.pop("type")
+    else:
+        fake.service["type"] = kind
+    with pytest.raises(DriverError, match="no compute plan"):
+        await fake.driver().free_plan_facts(SVC)
+    assert "/services" not in fake.paths()                           # it stopped at the record, no list read
+
+
+async def test_a_list_row_with_no_type_and_no_plan_makes_the_count_unknown():
+    """A row that names neither a plan nor a type is not known to be a static site: it must not drop out of
+    the count (it could be a free service), so the count is unknown."""
+    row = ws_service("srv-d0bbbbbbbbbbbbbbbbbb", None)
+    row.pop("type")
+    fake = FakeRender()
+    fake.named = [fake.service, row]
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="no compute plan"):
+        await drv.free_plan_facts(SVC)
+
+
+async def test_an_unknown_plan_value_is_unknown():
+    fake = FakeRender()
+    fake.service = ws_service(SID, "hobby")
+    with pytest.raises(DriverError, match="does not know"):
+        await fake.driver().free_plan_facts(SVC)
+
+
+async def test_an_unknown_plan_in_the_workspace_makes_the_count_unknown():
+    """A missed free service would let the probe burn the workspace's hours: refuse the count, skip instead."""
+    fake = FakeRender()
+    fake.named = [fake.service, ws_service("srv-d0bbbbbbbbbbbbbbbbbb", "hobby")]
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="does not know"):
+        await drv.free_plan_facts(SVC)
+
+
+async def test_an_http_500_leaves_the_facts_unknown():
+    fake = FakeRender()
+    fake.queue[("GET", f"/services/{SID}")] = [httpx.Response(500, json={}), httpx.Response(500, json={})]
+    with pytest.raises(DriverError, match="answered 500 twice"):
+        await fake.driver().free_plan_facts(SVC)
+    assert fake.paths() == [f"/services/{SID}", f"/services/{SID}"]   # the GET was retried once, then refused
+
+
+async def test_a_list_row_that_is_not_a_service_stays_unknown():
+    fake = FakeRender()
+    fake.dynamic[("GET", "/services")] = lambda r: httpx.Response(
+        200, json=[{"service": fake.service, "cursor": "c"}, "junk"])
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="not a service"):
+        await drv.free_plan_facts(SVC)
+
+
+async def test_previews_are_counted_the_list_asks_for_the_default_and_the_docstring_says_so():
+    """Render's list includes previews by default (`includePreviews` defaults to true); the driver sends no
+    override, so a free preview counts like any service (the safe direction), and the docstring says that."""
+    fake = FakeRender()
+    fake.named = [fake.service]
+    drv = await resolved(fake)
+    await drv.free_plan_facts(SVC)
+    assert "includePreviews" not in fake.calls[-1][2]
+    doc = RenderDriver.free_plan_facts.__doc__
+    assert "includePreviews" in doc and "stay out of the list" not in doc
+
+
+@pytest.mark.parametrize("last_cursor", ["", "c" * 201, 7, None])
+async def test_a_full_page_with_no_usable_next_cursor_leaves_the_count_unknown(last_cursor):
+    fake = FakeRender()
+    rows = [{"service": ws_service(SID if i == 0 else f"srv-d0{i:018d}"), "cursor": f"cur{i}"} for i in range(100)]
+    rows[-1]["cursor"] = last_cursor
+    fake.dynamic[("GET", "/services")] = lambda r: httpx.Response(200, json=rows)
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="could not be paged"):
+        await drv.free_plan_facts(SVC)
+    assert fake.paths().count("/services") == 1                      # it stops, never asks again
+
+
+async def test_a_workspace_that_never_ends_is_refused_not_a_hang():
+    fake = FakeRender()
+    rows = [{"service": ws_service(f"srv-d0{i:018d}"), "cursor": f"cur{i}"} for i in range(100)]
+    fake.dynamic[("GET", "/services")] = lambda r: httpx.Response(200, json=rows)
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="more than 500 services"):
+        await drv.free_plan_facts(SVC)
+    assert fake.paths().count("/services") <= 6
+
+
+async def test_a_full_last_page_with_the_declared_service_on_it_is_still_unknown():
+    """LIST_PAGES_MAX full pages with no short page: the count may be cut short, so it is unknown even when the
+    declared service is on the list and every row read cleanly (no `seen_self` shortcut at the page limit)."""
+    fake = FakeRender()
+    pages = []
+    for p in range(5):
+        pages.append([{"service": ws_service(SID if (p, i) == (0, 0) else f"srv-d0{p}{i:017d}"),
+                       "cursor": f"cur{p}-{i}"} for i in range(100)])
+    answers = iter(pages)
+    fake.dynamic[("GET", "/services")] = lambda r: httpx.Response(200, json=next(answers))
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="more than 500 services"):
+        await drv.free_plan_facts(SVC)
+    assert fake.paths().count("/services") == 5                      # exactly the five pages, no sixth ask
+
+
+async def test_the_app_reads_unknown_facts_and_logs_one_line_naming_the_service(tmp_path, monkeypatch, caplog):
+    """The consumer's unknown path end to end: the driver's failure leaves the service out (not probed) and
+    says so once, in one log line that names it (clockbot.opsapi.app._free_plan_facts)."""
+    import logging
+    from clockbot.opsapi.app import _free_plan_facts
+    from clockbot.profile import load as load_profile
+    monkeypatch.setenv("P2C_AM_TOKEN", "am-token-render-facts-0001")
+    path = tmp_path / "clockbot.yaml"
+    path.write_text(guard_doc(), encoding="utf-8", newline="\n")
+    profile = load_profile(path)
+    fake = FakeRender()
+    fake.queue[("GET", f"/services/{SID}")] = [httpx.Response(500, json={}), httpx.Response(500, json={})]
+    with caplog.at_level(logging.WARNING, logger="clockbot.opsapi.app"):
+        facts = await _free_plan_facts(profile, {"render": fake.driver()})
+    assert facts == {}
+    assert [r.getMessage() for r in caplog.records if r.name == "clockbot.opsapi.app"] \
+        == ["free-hours facts of web: DriverError"]
+    assert decide(["web"], facts, accept=False) == {"web": False}

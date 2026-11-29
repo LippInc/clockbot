@@ -25,6 +25,22 @@ actions:
   restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
 ```
 
+A full example, with every key shown once, is [`docs/examples/clockbot.yaml`](../../docs/examples/clockbot.yaml); the smallest
+useful one is [`docs/examples/one-service.yaml`](../../docs/examples/one-service.yaml) (its services are Docker ones: for a unit
+keep the `platform: {kind: systemd, unit: ...}` line above).
+
+Two keys worth adding to that file:
+
+- `impact:` (top level, beside `services:`) is what "customers are fine" means: lines like
+  `- {reading: "web.up", op: "==", value: 1}`, each with an optional `for_s`. The built-in alert CustomerCheckFailing fires
+  when a line stops holding, and the agent reads the lines to tell whether customers are affected; with none, or a reading
+  it cannot take, impact is unknown, never fine. Write one line per service that has a health URL.
+- `start_s` goes inside a service's block (`web:` above gets `start_s: 200`): the seconds it may take to boot (0 to 600,
+  default 120). After a start Clockbot sees (its own restart, a deploy, its own start) the health-probe alert for that
+  service waits for the first good probe or `start_s`, and slow-response and customer-check alerts wait `start_s`. Set it
+  above the longest normal boot when that is over 2 minutes: left too low, an alert can fire while the service is still
+  booting, and with its restart in `auto` Clockbot restarts a booting service.
+
 Every action starts in `watch` (Clockbot looks and pages, changes nothing). `platform: {kind: process, port: 9000}`
 watches something that only listens on a local port. Only the units a `restart` action targets get a sudo line.
 If the app also runs in Docker Compose, `python3 tools/setup.py init --app <project>` can draft a file from the running
@@ -32,7 +48,8 @@ containers (it needs Docker and Clockbot's Python packages); a host-only app has
 
 You do not need to check the file by hand first: step 2 loads it with the real loader, prints every reason and stops
 before it changes anything, and you can run step 2 again as often as you like. To check a file on its own, after a first
-install, run the installed copy of the loader (no extra packages needed):
+install, run the installed copy of the loader (no extra packages needed; `tools/setup.py check` and `tools/setup.py allow`
+need Clockbot's packages in a venv, see the README's "Use it on your own app", and are not what a host install uses):
 
 ```bash
 sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.profile clockbot.yaml
@@ -46,7 +63,7 @@ sudo bash deploy/host/install.sh clockbot.yaml
 
 It checks first (nothing is changed until the checks pass), then stops at the first problem and says what it is. Run it
 again after you edit the file: it changes only what changed. To move a port:
-`sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (defaults: ops API 470, agent 7100, egress
+`sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (the variable goes after `sudo`; before it, sudo drops it. A taken port stops the install and the message prints this line with your file filled in and any other port variable you set kept. Defaults: ops API 470, agent 7100, egress
 proxy 3128, dashboard 8080; all on 127.0.0.1; the ops API port must stay below 600, see below).
 
 To upgrade Clockbot to a new version (or go back while keeping your setup file, keys and incident history), see [`docs/upgrade.md`](../../docs/upgrade.md#systemd-host-install).
@@ -60,7 +77,19 @@ curl -s http://127.0.0.1:470/health             # {"ok":true}
 ```
 
 The dashboard is at <http://127.0.0.1:8080>, on this machine only: from your own computer use
-`ssh -L 8080:127.0.0.1:8080 you@server`.
+`ssh -L 8080:127.0.0.1:8080 you@server`. It shows status, the pages and pending approvals, and has the kill button.
+
+Where an incident report is: `/var/lib/clockbot-agent/runs/<incident>/` (`report.md`, `report.json`, `audit.jsonl`), read as
+root (`sudo ls /var/lib/clockbot-agent/runs`). The `oncall` command of the Docker install is not installed on a host. For
+status, the kill switch and approvals use the dashboard. To list incidents, replay one or check its audit chain, run the
+installed copy:
+
+```bash
+sudo env PYTHONPATH=/opt/clockbot/app RUNS_DIR=/var/lib/clockbot-agent/runs OPS_URL=http://127.0.0.1:470 \
+  /opt/clockbot/venv/bin/python -m clockbot.oncall incidents      # or: replay <incident>, verify <incident>
+```
+
+`oncall`'s other commands (`status`, `kill`, `unlock`, `approve`, `deny`) have not been tried against a host install.
 
 ### 4. Give the agent a model (optional) and let an action run
 

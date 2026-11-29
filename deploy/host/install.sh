@@ -10,7 +10,7 @@
 #                      user names is taken by something else; none of the four ports is in use by something else (the ops port
 #                      also needs net.ipv4.ip_unprivileged_port_start above it)
 #   1  packages        python3 (3.12 or newer) with venv, sudo (visudo), nftables: installed with apt when missing
-#   2  /opt/clockbot   stages clockbot/ and runbooks/, builds the NEW packages (a venv from the new requirements.txt, in
+#   2  /opt/clockbot   stages clockbot/, builds the NEW packages (a venv from the new requirements.txt, in
 #                      /opt/clockbot/venv.new; the old venv is reused only when its requirements stamp matches), and checks
 #                      the setup file with the new code and the new packages. A file that does not load stops the install
 #                      here: the running install is not touched. Then, on an upgrade, it keeps everything the old install
@@ -81,6 +81,7 @@ die() { echo "install: $*" >&2; exit 1; }
 
 [ "$(id -u)" -eq 0 ] || die "run as root: sudo bash deploy/host/install.sh <setup file>"
 [ "$#" -eq 1 ] || die "usage: sudo bash deploy/host/install.sh <path to your setup file (clockbot.yaml)>"
+RERUN="bash deploy/host/install.sh $(printf %q "$1")"     # shown by a port refusal, so the owner can paste it
 SETUP_SRC="$(cd "$(dirname "$1")" 2>/dev/null && pwd)/$(basename "$1")"
 [ -f "$SETUP_SRC" ] || die "$1 is not a file (write one by hand: see deploy/host/README.md step 1)"
 [ -d "$SYSTEMD_RUN" ] || die "this host is not running systemd (no /run/systemd/system)"
@@ -212,7 +213,7 @@ DASH_PORT="$(cb_getval "$stage/ports.env" CLOCKBOT_DASHBOARD_PORT)"
 out="$(cb_unprivileged_port_problem "$OPS_PORT")" || die "$out"
 for spec in "opsapi:$OPS_PORT:CLOCKBOT_OPS_PORT" "agent:$AGENT_PORT:CLOCKBOT_AGENT_PORT"             "egress:$EGRESS_PORT:CLOCKBOT_EGRESS_PORT" "dashboard:$DASH_PORT:CLOCKBOT_DASHBOARD_PORT"; do
     IFS=: read -r svc port var <<< "$spec"
-    out="$(cb_port_problem "$port" "$svc" "$var")" || die "$out"
+    out="$(cb_port_problem "$port" "$svc" "$var" "$RERUN")" || die "$out"
 done
 
 # ---- 1 packages ------------------------------------------------------------------------------------------------------------------
@@ -243,7 +244,7 @@ tree_hash() {   # tree_hash DIR: a hash of the names and contents of the files u
     (cd "$1" && find . -type f -not -name '*.pyc' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)
 }
 mkdir -p "$stage/app"
-(cd "$REPO" && tar --exclude='__pycache__' --exclude='*.pyc' -cf - clockbot runbooks requirements.txt) | tar --no-same-owner -xf - -C "$stage/app"
+(cd "$REPO" && tar --exclude='__pycache__' --exclude='*.pyc' -cf - clockbot requirements.txt) | tar --no-same-owner -xf - -C "$stage/app"
 mkdir -p "$stage/app/deploy/host"
 cp "$HERE/README.md" "$stage/app/deploy/host/README.md" 2>/dev/null || true
 

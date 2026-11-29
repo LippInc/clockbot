@@ -1,0 +1,22 @@
+# Every alert source kind except sns (deferred), with every defaulted field left out. The
+# stated answers the defaults resolve to (resolve_after_s 900, service_label service, grafana
+# signature_header X-Grafana-Alerting-Signature, max_skew_s 300 / 900 for checkly,
+# ignored_values []) are asserted in test_contract_params.py.
+version: 1
+app: {name: many, description: "One web service, every alert sender.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: many, service: web}, health: "http://web:8000/healthz", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - {id: am, kind: alertmanager, secret_env: AM_TOKEN}
+    - {id: grafana, kind: grafana, secret_env: GRAFANA_SECRET, auth: signature}
+    - {id: gen, kind: generic, secret_env: GEN_TOKEN, auth: hmac, fields: {name: n, status: s, service: svc, fingerprint: fp}, firing_values: [down, fail], resolved_values: [up, ok]}
+    - {id: uk, kind: uptime_kuma, secret_env: UK_TOKEN}
+    - {id: sentry, kind: sentry, secret_env: SENTRY_SECRET}
+    - {id: checkly, kind: checkly, secret_env: CHECKLY_SECRET}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}

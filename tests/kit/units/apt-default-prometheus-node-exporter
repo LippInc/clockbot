@@ -1,0 +1,8 @@
+# For /etc/default/prometheus-node-exporter. Clockbot never writes that file, and the kit needs no change to it: its scrape job
+# asks 127.0.0.1:9100, which works with the distro's default listen address (all interfaces) and with loopback.
+# Optional hardening, only if you want it. ADD this flag inside the quotes of the ARGS line there, and keep every flag you
+# already have:
+#   --web.listen-address=127.0.0.1:9100
+# What it does: node_exporter then listens on loopback only. It cuts off remote readers: a Prometheus, or anything on another
+# host, can no longer reach it. If another host scrapes this node_exporter, leave it out.
+# If you add it: sudo systemctl restart prometheus-node-exporter

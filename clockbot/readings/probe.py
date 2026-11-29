@@ -16,6 +16,14 @@ A failed connect also sets `Value.cause` on `up` and `latency_s`: `dns` (a name 
 resolve), `refused`, or `connect` (any other failure to connect). A timeout, an HTTP status, a TLS
 failure and any error after the connection was made leave it None. The `why` strings are unchanged.
 
+When the caller asks for `tls_days` (the `tls_name=` argument), the same handshake's peer
+certificate answers it too — days (fractional, e.g. 13.4; negative once expired) until its `notAfter` —
+read from the response's network stream, never a second connection. No TLS (an `http://` or
+`tcp://` URL), a stream with no certificate, or an unparseable `notAfter` reads not_checked
+("no tls", "no certificate" or, when the client does not verify the peer, "certificate not verified"); a timeout or transport failure leaves it not_checked with the
+same why as `latency_s`. A completed handshake answers the days even on a bad status: the
+certificate is the handshake's, not the app's answer.
+
 A declared `probe` reading may sample (contract z13): `samples` probes (default 1) `gap_s` apart
 (default 1.0), each under `timeout_s` (default 3.0); the reading is `up` 0 when at least `fail_min`
 samples failed (default 1), else 1. The keys are read from the reading object with `getattr`, so a
@@ -47,6 +55,42 @@ READ_CAP_BYTES = 64 * 1024  # health probes stop reading after this; the status 
 _open_connection = asyncio.open_connection
 # Swapped in tests so the gap between samples is recorded, not slept.
 _sleep = asyncio.sleep
+
+
+def _peercert(response) -> dict | None:
+    """The peer certificate of the handshake the response came in on, shaped as
+    `ssl.SSLSocket.getpeercert()` gives it, or None when this connection has none (a plain
+    `http://` stream has no ssl_object; a test transport has no network stream). An empty dict
+    is kept as it is: the peer sent a certificate that this client did not verify. Swapped in
+    tests, because the venv has neither cryptography nor trustme to mint a real one."""
+    try:
+        stream = response.extensions.get("network_stream")
+        get_extra = getattr(stream, "get_extra_info", None)
+        if get_extra is None:
+            return None
+        ssl_object = get_extra("ssl_object")
+        if ssl_object is None:
+            return None
+        return ssl_object.getpeercert()
+    except (ValueError, ssl.SSLError):
+        return None
+
+
+def _tls_days(name: str, now: float, cert: dict | None) -> Value:
+    """Days (fractional, e.g. 13.4; negative once expired) until the certificate's `notAfter`, or
+    not_checked when the handshake gave none or an unparseable one ("no certificate"), or an
+    empty one because this client did not verify the peer ("certificate not verified"). The
+    text is read with `ssl.cert_time_to_seconds`, which does not follow the process locale."""
+    if cert is not None and not cert:
+        return not_checked(name, "probe", "certificate not verified", now)
+    text = (cert or {}).get("notAfter")
+    try:
+        epoch = ssl.cert_time_to_seconds(text) if text else None
+    except ValueError:
+        epoch = None
+    if epoch is None:
+        return not_checked(name, "probe", "no certificate", now)
+    return ok(name, (epoch - now) / 86400.0, "probe", now)
 
 
 def _split(url: str):
@@ -106,9 +150,11 @@ def _connect_cause(exc: BaseException, tcp: bool) -> str | None:
 
 
 async def _get(url: str, http: httpx.AsyncClient, cap: int,
-               timeout_s: float | None = None) -> tuple[int, bytes]:
-    """(status, first `cap` bytes) under one total deadline: httpx's timeout is per read, so a
-    trickled body would never time out without the outer wait_for."""
+               timeout_s: float | None = None) -> tuple[int, bytes, dict | None]:
+    """(status, first `cap` bytes, the handshake's peer certificate or None) under one total
+    deadline: httpx's timeout is per read, so a trickled body would never time out without the
+    outer wait_for. The certificate is captured inside the stream context: once it closes, the
+    ssl_object is gone."""
     limit = PROBE_TIMEOUT_S if timeout_s is None else timeout_s
 
     async def go():
@@ -118,59 +164,80 @@ async def _get(url: str, http: httpx.AsyncClient, cap: int,
                 buf += chunk
                 if len(buf) >= cap:
                     break
-            return r.status_code, bytes(buf[:cap])
+            return r.status_code, bytes(buf[:cap]), _peercert(r)
     return await asyncio.wait_for(go(), limit)
 
 
 async def _http(url: str, http: httpx.AsyncClient, now: float,
-                up_name: str, latency_name: str, timeout_s: float) -> tuple[Value, Value]:
+                up_name: str, latency_name: str, timeout_s: float,
+                tls_name: str | None = None) -> tuple[Value, Value, Value | None]:
     started = time.monotonic()
     try:
-        status, _body = await _get(url, http, READ_CAP_BYTES, timeout_s)
+        status, _body, cert = await _get(url, http, READ_CAP_BYTES, timeout_s)
     except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
-        return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", "timeout", now)
+        tls = not_checked(tls_name, "probe", "timeout", now) if tls_name else None
+        return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", "timeout", now), tls
     except (httpx.HTTPError, OSError) as exc:
         cause = _connect_cause(exc, tcp=False)
+        tls = not_checked(tls_name, "probe", type(exc).__name__, now, cause=cause) if tls_name else None
         return (ok(up_name, 0, "probe", now, cause=cause),
-                not_checked(latency_name, "probe", type(exc).__name__, now, cause=cause))
+                not_checked(latency_name, "probe", type(exc).__name__, now, cause=cause), tls)
+    def tls_of() -> Value | None:
+        """The tls_days half of an http(s) probe: a plain `http://` URL has no TLS at all
+        ("no tls"); an https URL reads the certificate the handshake gave, or the lack of one."""
+        if tls_name is None:
+            return None
+        if not url.lower().startswith("https://"):
+            return not_checked(tls_name, "probe", "no tls", now)
+        return _tls_days(tls_name, now, cert)
+
     if not 200 <= status < 400:
-        return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", f"http {status}", now)
-    return ok(up_name, 1, "probe", now), ok(latency_name, time.monotonic() - started, "probe", now)
+        return (ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", f"http {status}", now),
+                tls_of())
+    return (ok(up_name, 1, "probe", now), ok(latency_name, time.monotonic() - started, "probe", now),
+            tls_of())
 
 
 async def _tcp(host: str, port: int, now: float,
-               up_name: str, latency_name: str, timeout_s: float) -> tuple[Value, Value]:
+               up_name: str, latency_name: str, timeout_s: float,
+               tls_name: str | None = None) -> tuple[Value, Value, Value | None]:
     started = time.monotonic()
     try:
         _reader, writer = await asyncio.wait_for(_open_connection(host, port), timeout_s)
     except (asyncio.TimeoutError, TimeoutError):
-        return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", "timeout", now)
+        tls = not_checked(tls_name, "probe", "timeout", now) if tls_name else None
+        return ok(up_name, 0, "probe", now), not_checked(latency_name, "probe", "timeout", now), tls
     except OSError as exc:
         cause = _connect_cause(exc, tcp=True)
+        tls = not_checked(tls_name, "probe", type(exc).__name__, now, cause=cause) if tls_name else None
         return (ok(up_name, 0, "probe", now, cause=cause),
-                not_checked(latency_name, "probe", type(exc).__name__, now, cause=cause))
+                not_checked(latency_name, "probe", type(exc).__name__, now, cause=cause), tls)
     latency = time.monotonic() - started
     writer.close()
     try:
         await writer.wait_closed()
     except OSError:
         pass
-    return ok(up_name, 1, "probe", now), ok(latency_name, latency, "probe", now)
+    return (ok(up_name, 1, "probe", now), ok(latency_name, latency, "probe", now),
+            not_checked(tls_name, "probe", "no tls", now) if tls_name else None)
 
 
 async def probe_health(url: str, http: httpx.AsyncClient, now: float,
                        up_name: str, latency_name: str,
-                       timeout_s: float | None = None) -> tuple[Value, Value]:
+                       timeout_s: float | None = None,
+                       tls_name: str | None = None) -> tuple[Value, Value, Value | None]:
     """The `up` and `latency_s` pair for one health URL, under `HEALTH_TIMEOUT_S` unless the
-    caller gives its own `timeout_s`."""
+    caller gives its own `timeout_s`; with `tls_name`, also the days until the handshake's
+    certificate expires (None on that third name when the caller does not ask for it)."""
     limit = HEALTH_TIMEOUT_S if timeout_s is None else timeout_s
     kind, host, port = _health_kind(url)
     if kind == "bad":
+        tls = not_checked(tls_name, "probe", "bad url", now) if tls_name else None
         return (not_checked(up_name, "probe", "bad url", now),
-                not_checked(latency_name, "probe", "bad url", now))
+                not_checked(latency_name, "probe", "bad url", now), tls)
     if kind == "tcp":
-        return await _tcp(host, port, now, up_name, latency_name, limit)
-    return await _http(url, http, now, up_name, latency_name, limit)
+        return await _tcp(host, port, now, up_name, latency_name, limit, tls_name)
+    return await _http(url, http, now, up_name, latency_name, limit, tls_name)
 
 
 def _sampling(reading) -> tuple[int, float, int, float]:
@@ -197,7 +264,7 @@ async def probe_reading(url: str, http: httpx.AsyncClient, now: float, name: str
     for i in range(samples):
         if i:
             await _sleep(gap_s)
-        up, _latency = await probe_health(url, http, now, name, name, timeout_s)
+        up, _latency, _tls = await probe_health(url, http, now, name, name, timeout_s)
         if up.state != OK:
             return up
         if up.value == 0:
@@ -220,7 +287,7 @@ async def probe_body(url: str, http: httpx.AsyncClient, now: float, name: str) -
     if kind != "http":
         return not_checked(name, "http_body", "bad url", now)
     try:
-        _status, raw = await _get(url, http, BODY_MAX_BYTES)
+        _status, raw, _cert = await _get(url, http, BODY_MAX_BYTES)
     except (httpx.TimeoutException, asyncio.TimeoutError, TimeoutError):
         return not_checked(name, "http_body", "timeout", now)
     except (httpx.HTTPError, OSError) as exc:

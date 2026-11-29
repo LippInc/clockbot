@@ -1,0 +1,30 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    start_s: 300
+    rules:
+      ServiceDown: {for_s: 30}
+      SlowResponses: {above_s: 3.0, for_s: 90}
+      CrashLooping: {starts: 5}
+      MemoryHigh: {above: 0.93, for_s: 180}
+      OutOfMemory: off
+  worker:
+    platform: {kind: docker, project: notes, service: worker}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+prometheus: {url: "http://prom:9090"}
+alerts:
+  sources:
+    - id: builtin
+      kind: builtin
+      rules:
+        ServiceDown: {for_s: 25}
+        CustomerCheckFailing: {for_s: 120}
+        DiskFilling: {above: 0.85, for_s: 120}
+        DiskFillingSoon: {hours: 6, above: 0.7, for_s: 1800}
+        WatcherBlind: off
+      disks: ["/var/log/notes", {path: "/", from: kit}]
+      free_hours: accept

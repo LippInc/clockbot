@@ -8,8 +8,8 @@
   * the agent's legacy reads: `OpsClient.metric/flags/ledger` (the ops API's legacy `/v1/metrics`, `/v1/flags`,
     `/v1/ledger`) and `Manager.runbooks` (the legacy alert -> runbook map, empty since part 7).
   * the runbook loader: no agent-side module imports `clockbot.runbooks` or reads `RUNBOOK_DIR`. The loader file and
-    `runbooks/*.yaml` stay only because the ops API's legacy side (`opsapi/app.py`'s runbook gate, `opsapi/config.py`)
-    still loads them; part 2's legacy lane deletes them with it (plan Q4, critic M4).
+    `runbooks/*.yaml` were deleted with the ops API's legacy side (its runbook gate) by part 2's legacy lane (plan Q4,
+    critic M4); tests/opsapi/test_p2_legacy_gone.py holds that.
 """
 from __future__ import annotations
 
@@ -20,8 +20,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 
-# The agent side: every product file but the ops API (its legacy side is part 2's) and the loader (clockbot/profile,
-# where the instruction rule is defined).
+# The agent side: every product file but the ops API (part 2's; its legacy side is deleted) and the loader
+# (clockbot/profile, where the instruction rule is defined).
 AGENT_SIDE = sorted([*(REPO / "clockbot" / "agent").glob("*.py"), *(REPO / "clockbot" / "intake").glob("*.py"),
                      *(REPO / "clockbot" / "dashboard").glob("*.py"), REPO / "clockbot" / "oncall.py"])
 

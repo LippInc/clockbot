@@ -183,8 +183,8 @@ class TestProbe:
             seen["timeout"] = request.extensions.get("timeout")
             return httpx.Response(200)
 
-        up, latency = await probe_health("http://web:8000/healthz", http_of(handler), 1000.0,
-                                         "web.up", "web.latency_s")
+        up, latency, _tls = await probe_health("http://web:8000/healthz", http_of(handler), 1000.0,
+                                               "web.up", "web.latency_s")
         assert up.value == 1 and up.state == OK
         assert up.source == "probe" and up.trust == "TRUSTED"
         assert latency.state == OK and latency.why is None
@@ -194,9 +194,9 @@ class TestProbe:
     @pytest.mark.parametrize("status,expected", [(500, 0), (399, 1), (400, 0), (503, 0)])
     async def test_status_bands(self, status, expected):
         # Latency is a number only for a working probe (200-399): a bad status has none.
-        up, latency = await probe_health(f"http://web:8000/{status}",
-                                         http_of(lambda r: httpx.Response(status)), 1000.0,
-                                         "web.up", "web.latency_s")
+        up, latency, _tls = await probe_health(f"http://web:8000/{status}",
+                                               http_of(lambda r: httpx.Response(status)), 1000.0,
+                                               "web.up", "web.latency_s")
         assert up.value == expected
         if status == 399:
             assert latency.state == OK and latency.why is None
@@ -210,8 +210,8 @@ class TestProbe:
         def timed_out(request):
             raise httpx.ReadTimeout("timed out", request=request)
 
-        up, latency = await probe_health("http://web:8000/healthz", http_of(timed_out), 1000.0,
-                                         "web.up", "web.latency_s")
+        up, latency, _tls = await probe_health("http://web:8000/healthz", http_of(timed_out), 1000.0,
+                                               "web.up", "web.latency_s")
         assert up.value == 0 and up.state == OK
         assert latency.state == NOT_CHECKED and latency.value is None and latency.why == "timeout"
 
@@ -219,8 +219,8 @@ class TestProbe:
         def boom(request):
             raise httpx.ConnectError("refused", request=request)
 
-        up, latency = await probe_health("http://web:8000/healthz", http_of(boom), 1000.0,
-                                         "web.up", "web.latency_s")
+        up, latency, _tls = await probe_health("http://web:8000/healthz", http_of(boom), 1000.0,
+                                               "web.up", "web.latency_s")
         assert up.value == 0 and up.state == OK
         assert latency.state == NOT_CHECKED and latency.value is None and latency.why == "ConnectError"
 
@@ -231,15 +231,15 @@ class TestProbe:
             seen.append(str(request.url))
             return httpx.Response(302, headers={"Location": "http://elsewhere:1/next"})
 
-        up, _ = await probe_health("http://web:8000/healthz", http_of(redirect), 1000.0,
-                                   "web.up", "web.latency_s")
+        up, _, _ = await probe_health("http://web:8000/healthz", http_of(redirect), 1000.0,
+                                      "web.up", "web.latency_s")
         assert up.value == 1  # the 302 itself is a 3xx answer
         assert len(seen) == 1  # and the Location was never fetched
 
     @pytest.mark.parametrize("url", ["http:///nohost", "ftp://x", "tcp://127.0.0.1"])
     async def test_bad_url_reads_not_checked(self, url):
-        up, latency = await probe_health(url, http_of(lambda r: httpx.Response(200)), 1000.0,
-                                         "web.up", "web.latency_s")
+        up, latency, _tls = await probe_health(url, http_of(lambda r: httpx.Response(200)), 1000.0,
+                                               "web.up", "web.latency_s")
         assert up.state == NOT_CHECKED and latency.state == NOT_CHECKED
         assert up.why == "bad url" and up.value is None
 
@@ -247,8 +247,8 @@ class TestProbe:
         server = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)  # p4 round 2 N2: 3.12 wait_closed() waits for every connection
         port = server.sockets[0].getsockname()[1]
         try:
-            up, latency = await probe_health(f"tcp://127.0.0.1:{port}", None, 1000.0,
-                                             "db.up", "db.latency_s")
+            up, latency, _tls = await probe_health(f"tcp://127.0.0.1:{port}", None, 1000.0,
+                                                   "db.up", "db.latency_s")
         finally:
             server.close()
             # A hang fails here instead of stalling the run (3.12's wait_closed() waits for every
@@ -257,8 +257,8 @@ class TestProbe:
         assert up.value == 1 and latency.state == OK and latency.value >= 0
 
     async def test_tcp_refused_is_up_0_and_latency_not_checked(self):
-        up, latency = await probe_health(f"tcp://127.0.0.1:{closed_port()}", None, 1000.0,
-                                         "db.up", "db.latency_s")
+        up, latency, _tls = await probe_health(f"tcp://127.0.0.1:{closed_port()}", None, 1000.0,
+                                               "db.up", "db.latency_s")
         assert up.value == 0 and up.state == OK
         assert latency.state == NOT_CHECKED and latency.value is None
         assert latency.why == "ConnectionRefusedError"
@@ -269,8 +269,8 @@ class TestProbe:
 
         monkeypatch.setattr(probe_mod, "_open_connection", never)
         monkeypatch.setattr(probe_mod, "HEALTH_TIMEOUT_S", 0.05)  # P5-5b: health has its own deadline
-        up, latency = await probe_health("tcp://10.255.255.1:9", None, 1000.0,
-                                         "db.up", "db.latency_s")
+        up, latency, _tls = await probe_health("tcp://10.255.255.1:9", None, 1000.0,
+                                               "db.up", "db.latency_s")
         assert up.value == 0 and up.state == OK
         assert latency.state == NOT_CHECKED and latency.why == "timeout"
 
@@ -317,8 +317,8 @@ class TestProbe:
         http = httpx.AsyncClient()
         try:
             t0 = time.monotonic()
-            up, latency = await probe_health(f"http://127.0.0.1:{port}/h", http, 1000.0,
-                                             "w.up", "w.latency_s")
+            up, latency, _tls = await probe_health(f"http://127.0.0.1:{port}/h", http, 1000.0,
+                                                   "w.up", "w.latency_s")
             took = time.monotonic() - t0
         finally:
             await http.aclose()
@@ -338,8 +338,8 @@ class TestProbe:
 
     async def test_bad_port_reads_bad_url(self):
         # The loader refuses bad-port URLs, but a caller that skips it must not crash the poll.
-        up, latency = await probe_health("http://h:99999/x", http_of(lambda r: httpx.Response(200)),
-                                         1000.0, "w.up", "w.latency_s")
+        up, latency, _tls = await probe_health("http://h:99999/x", http_of(lambda r: httpx.Response(200)),
+                                               1000.0, "w.up", "w.latency_s")
         assert up.state == NOT_CHECKED and up.why == "bad url"
         assert latency.state == NOT_CHECKED
         body = await probe_body("http://h:abc/x", http_of(lambda r: httpx.Response(200)),
@@ -923,7 +923,8 @@ class TestSource:
         assert src.read("web.bad_lines").value == 1 and src.read("web.bad_lines").trust == "TRUSTED"
         text = src.read("web.bad_text")
         assert text.value == ["ERROR x"] and text.trust == "UNTRUSTED"
-        assert [c.platform.service for c in driver.calls] == ["web", "db"]  # fix 8: Service objects
+        # fix 8: Service objects. The services are polled concurrently, so their order is not a contract.
+        assert sorted(c.platform.service for c in driver.calls) == ["db", "web"]
         assert sorted(seen_hosts) == ["edge", "edge", "prom", "web"]
 
     async def test_read_does_no_io(self, tmp_path, monkeypatch):

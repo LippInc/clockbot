@@ -2,6 +2,10 @@
 #
 #   docker compose -f deploy/docker/compose.yml up -d --build      # from the repository's root; APP_NETWORK in .env
 #
+# A second Clockbot on the same host (for another app) needs its own project name (-p <name>), its own
+# CLOCKBOT_IMAGE_TAG and its own CLOCKBOT_DASHBOARD_PORT in its .env: the image tag below is shared by every install
+# that leaves the first variable out, and the dashboard port (8080 by default) can be bound once per host.
+#
 # What joins what:
 #   app      YOUR app's Compose network (external: it must already exist). Only the ops API joins it, so it can read
 #            your health URLs and receive your alerts. Nothing else of Clockbot is on it. A request from it gets
@@ -18,17 +22,19 @@
 #
 # Files (all relative to this folder; set CLOCKBOT_FILE to use another path). The single-file mounts say
 # create_host_path: false, so a missing file stops the start instead of leaving a root-owned directory in its place.
-#   clockbot.yaml  your setup file (python tools/setup.py init --out deploy/docker/clockbot.yaml). Read-only into
-#                  opsapi and proxyconf; the agent reads it through GET /v1/profile, never from disk.
+#   clockbot.yaml  your setup file (python tools/setup.py init --app <project> writes deploy/docker/clockbot.yaml,
+#                  init's default). Read-only into opsapi and proxyconf; the agent reads it through GET /v1/profile,
+#                  never from disk.
 #   .env           keys (python tools/setup.py deploy/docker/.env). Compose reads it for the ${...} below.
 #   ops.env        optional: extra variables for the ops API only, the ones your setup file names (a page's url_env,
 #                  an alert source's secret_env, VERCEL_TOKEN, RENDER_API_KEY, ...). Never reaches the agent.
 name: clockbot-install
 
 # One image for every Python service. Only opsapi builds it (no profile, so a plain `up` always does); the rest never
-# pull it (tests/test_compose_build.py explains why). The tag is not the sandbox's, so both can live on one machine.
+# pull it (tests/test_compose_build.py explains why). The tag is not the sandbox's, and CLOCKBOT_IMAGE_TAG (default
+# `local`) keeps a second install on this host from re-tagging this one's image.
 x-py: &py
-  image: clockbot-install:local
+  image: clockbot-install:${CLOCKBOT_IMAGE_TAG:-local}
   pull_policy: never
   restart: unless-stopped
   read_only: true
@@ -94,7 +100,6 @@ services:
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py deploy/docker/.env}"
       APPROVAL_TOKEN: "${CLOCKBOT_APPROVAL_TOKEN:-}"
       ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:-}"
-      RUNBOOK_DIR: /app/runbooks
       DOCKER_URL: http://sockproxy:2375
       # From your app's network only /health and alert intake answer; everything else only on opsnet, where this
       # alias exists (clockbot/opsapi/origin.py). The ops API stops at start if the alias does not resolve.
@@ -125,7 +130,6 @@ services:
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py deploy/docker/.env}"
       OPS_URL: http://opsapi:7000
       RUNS_DIR: /data/runs
-      RUNBOOK_DIR: /app/runbooks
       CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"  # tools/setup.py sets LIVE when ANTHROPIC_API_KEY is present
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       CLOCKBOT_INCIDENT_USD: "${CLOCKBOT_INCIDENT_USD:-}"  # model spend caps in dollars; unset = $0.25 per incident, $2 per UTC day

@@ -60,7 +60,7 @@ LANE_OWNERS = {
         "clockbot/agent/" + n + ".py" for n in
         ("appview", "opsclient", "collector", "rules", "verifier", "incident", "server", "__main__",
          "audit", "smoke")
-    ] + ["clockbot/runbooks.py"],
+    ],  # (clockbot/runbooks.py was A's too; part 2's legacy lane deleted it)
     "agent-b.json": ["clockbot/agent/" + n + ".py" for n in ("brain", "prompt", "basis")],
     "agent-c.json": [
         "clockbot/agent/report.py", "clockbot/agent/cause.py", "clockbot/oncall.py",

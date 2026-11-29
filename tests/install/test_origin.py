@@ -14,6 +14,7 @@ import pytest
 
 from clockbot.opsapi import config, origin
 from clockbot.opsapi.app import create_app
+from tests.opsapi.test_profile_ops import FakeDriver, FakeReadings
 
 OPS_IP, OPS_NET = "172.30.4.3", "172.30.4.0/24"      # the ops API on Clockbot's ops network
 APP_IP, APP_PEER = "172.21.0.5", "172.21.0.9"        # the ops API on the owner's app network, and an app container
@@ -34,21 +35,44 @@ CLOSED = [("GET", "/v1/state"), ("GET", "/v1/summary"), ("GET", "/v1/oplog"), ("
           ("GET", "/v1/alerts")]
 
 
+# The ops API runs on a setup file (part 2's legacy lane): one Docker service and the alertmanager source the webhook
+# route stands for, on the bearer HOOK_TOKEN.
+SETUP = """version: 1
+app: {name: notes}
+services:
+  web: {platform: {kind: docker, project: p, service: web}, health: "http://web:8000/healthz", stateless: true}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch}
+alerts:
+  sources: [{id: am, kind: alertmanager, secret_env: ORIGIN_AM_TOKEN, service_label: service}]
+"""
+
+
+def on_a_file(tmp_path, monkeypatch) -> dict:
+    """Point CLOCKBOT_PROFILE at SETUP; the create_app arguments a file needs (a driver table, a readings source)."""
+    path = tmp_path / "setup" / "clockbot.yaml"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(SETUP, encoding="utf-8")
+    monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
+    monkeypatch.setenv("ORIGIN_AM_TOKEN", HOOK_TOKEN)
+    readings = FakeReadings(lambda: 1_800_000_000.0)
+    return {"drivers": {"docker": FakeDriver(readings)}, "readings": readings}
+
+
 def resolve_ok(name):
     assert name == "opsapi-ops"
     return [origin.ipaddress.IPv4Address(OPS_IP)]
 
 
 def guarded(tmp_path, monkeypatch, alias="opsapi-ops"):
-    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    monkeypatch.delenv("CLOCKBOT_PROFILE_SHADOW", raising=False)
+    kw = on_a_file(tmp_path, monkeypatch)
     monkeypatch.setenv(origin.ENV, alias)
     monkeypatch.setattr(origin, "_resolve_v4", resolve_ok)
     monkeypatch.setattr(origin, "_read_routes", lambda: ROUTES)
     monkeypatch.setattr(origin, "_is_local", lambda ip: True, raising=False)   # OPS_IP is this container's here
-    s = config.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", agent_key="agent-test-key",
-                        approval_token="approve-test-token", harness_key="h", webhook_token=HOOK_TOKEN, project="p")
-    return create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503))))
+    s = config.Settings(data_dir=tmp_path / "data", agent_key="agent-test-key", approval_token="approve-test-token",
+                        harness_key="h")
+    return create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(503))), **kw)
 
 
 def client(app, local, peer):
@@ -70,7 +94,7 @@ async def test_from_the_app_network_only_health_and_alert_intake_answer(tmp_path
         ok = await c.post("/v1/alerts/webhook", json=AM_BODY, headers={"Authorization": f"Bearer {HOOK_TOKEN}"})
         assert ok.status_code == 200 and ok.json()["received"] == 1
         per_source = await c.post("/v1/alerts/in/am", json=AM_BODY)
-        assert per_source.status_code == 404 and "legacy" in per_source.text   # reached the route (no file here)
+        assert per_source.status_code == 401 and per_source.json() == {"refused": "bad_signature"}  # reached the route
     # the lockdown that was refused did not happen
     async with client(app, OPS_IP, "172.30.4.7") as c:
         assert (await c.get("/v1/state")).json()["lockdown"]["locked"] is False
@@ -121,11 +145,10 @@ def test_a_name_that_does_not_resolve_stops_the_start_naming_the_setting(tmp_pat
     assert "CLOCKBOT_OPS_TRUSTED_ALIAS=web" in str(e.value)
     monkeypatch.setenv(origin.ENV, "opsapi-opz")
     monkeypatch.setattr(origin.time, "sleep", lambda s: None)
-    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    s = config.Settings(data_dir=tmp_path / "data", log_root=tmp_path / "logs", agent_key="agent-test-key",
-                        approval_token="a", harness_key="h", webhook_token="w", project="p")
+    kw = on_a_file(tmp_path, monkeypatch)
+    s = config.Settings(data_dir=tmp_path / "data", agent_key="agent-test-key", approval_token="a", harness_key="h")
     with pytest.raises(SystemExit) as e:
-        create_app(s)
+        create_app(s, **kw)
     assert "CLOCKBOT_OPS_TRUSTED_ALIAS=opsapi-opz" in str(e.value)
 
 

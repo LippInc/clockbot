@@ -22,21 +22,21 @@ Part 2 picks built here:
   `{idempotency_key}` of a declared action is filled with it.
 - B1: `budget_scope: target` counts one budget per target service; `action` (the default) one for the action.
 - L1: `<svc>.clockbot_restarts_1h` is answered here, from the ops API's own job log (TRUSTED: its own record).
-- A1 (sandbox files only; the loader refuses `alias` elsewhere): a `set_switch` with `alias: {op, params}` also
-  answers the older op name `op` with exactly those params. The job log, the budget, approvals and the verdict keys
-  use the alias op; `job_started` also names the `action`.
+
+An action answers only to its own id: the job log, the budget, approvals and the verdict keys all use it (the A1
+alias, the sandbox's bridge to the built-in table's op names, went with that table).
 """
 from __future__ import annotations
 
 import hashlib
 import inspect
 import json
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from ..alerts.book import AlertBook as FileAlertBook
 from ..profile import Profile, ProfileError, Reason, check_request
-from ..profile.schema import IDEMPOTENCY_TOKEN, TRUSTED, Action, Alertmanager
+from ..profile.schema import IDEMPOTENCY_TOKEN, TRUSTED, Action
 from . import config
 from .preconditions import MET, NOT_MET
 from .readings import Reader, Value, settle
@@ -95,30 +95,8 @@ class Entry:
         return params["service"] if len(self.targets) > 1 else self.targets[0]
 
     @property
-    def op_key(self) -> str:
-        """The name the job log, the budget and approvals use: the alias op (A1), else the action id."""
-        return self.action.alias.op if self.action.alias is not None else self.id
-
-    @property
     def runs_jobs(self) -> bool:
         return self.verb in TEMPLATES
-
-
-@dataclass(frozen=True)
-class AliasGroup:
-    """The actions that answer one alias op (A1), each to one exact set of params."""
-    op: str
-    members: tuple[Entry, ...]
-
-    def pick(self, raw: object) -> Entry:
-        """The member whose alias params equal the request's params exactly; anything else is refused."""
-        if isinstance(raw, dict) and all(isinstance(k, str) and isinstance(v, str) for k, v in raw.items()):
-            for m in self.members:
-                if dict(m.action.alias.params) == raw:
-                    return m
-        allowed = "; ".join(", ".join(f"{k}={v}" for k, v in sorted(m.action.alias.params.items())) or "(none)"
-                            for m in self.members)
-        raise ParamsRefused([f"{self.op} takes exactly one of these param sets: {allowed}"])
 
 
 def _covers(profile: Profile, service: str) -> set[str]:
@@ -133,31 +111,16 @@ class Registry:
         self.profile = profile
         self.entries = entries
         self.env = env
-        groups: dict[str, list[Entry]] = {}
-        for e in entries.values():
-            if e.action.alias is not None:
-                groups.setdefault(e.action.alias.op, []).append(e)
-        self.aliases = {op: AliasGroup(op, tuple(ms)) for op, ms in groups.items()}
 
     def get(self, action_id: str) -> Entry | None:
         return self.entries.get(action_id)
 
-    def alias(self, op: str) -> AliasGroup | None:
-        return self.aliases.get(op) if op not in self.entries else None
-
     def declaration(self, entry: Entry) -> str:
         return declaration_hash(self.profile, entry.id)
 
-    def alias_declaration(self, group: AliasGroup) -> str:
-        """One hash over every member's declaration: a change to any member voids an approval for the alias op."""
-        text = json.dumps(sorted((m.id, self.declaration(m)) for m in group.members), separators=(",", ":"))
-        return hashlib.sha256(text.encode("utf-8")).hexdigest()
-
     def declarations(self) -> dict[str, str]:
-        """op -> declaration hash, for every action of the file in force and every alias op."""
-        out = {aid: declaration_hash(self.profile, aid) for aid in self.entries}
-        out.update({op: self.alias_declaration(g) for op, g in self.aliases.items()})
-        return out
+        """action id -> declaration hash, for every action of the file in force."""
+        return {aid: declaration_hash(self.profile, aid) for aid in self.entries}
 
     async def prepare(self, entry: Entry, params: dict, key: str | None = None) -> Prepared:
         """Run the verb's template. The runbook gate and the budget are added by `gate` and `budget_checks`. `key`
@@ -181,23 +144,16 @@ class Registry:
             kw["health"] = self.profile.services[svc].health
         return driver.steps(entry.verb, prepared.target, sp, **kw)
 
-    def alert_service(self, alert: dict) -> str | None:
-        return alert_service(self.profile, alert)
-
-    def _gate_alerts(self, alerts, now: float | None) -> list[tuple[str, str | None, str]]:
-        """(alert name, the service it names, firing | resolved) for every firing and recently resolved alert, from
-        the profile-mode alert book (`clockbot.alerts.AlertBook`, Alert records) or today's book (dict records)."""
-        if isinstance(alerts, FileAlertBook):
-            t = self.env.clock() if now is None else now
-            # An alert of a source the loaded file no longer lists (a reload removed it) releases nothing: its
-            # recently resolved alerts stay in the book for ALERT_RECENT_S, and the file is the only authority.
-            listed = {src.id for src in self.profile.alerts.sources}
-            return ([(a.name, a.service, "firing") for a in alerts.firing(t) if a.source in listed]
-                    + [(a.name, a.service, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)
-                       if a.source in listed])
-        return ([(a["alertname"], self.alert_service(a), "firing") for a in alerts.firing()]
-                + [(a["alertname"], self.alert_service(a), "resolved")
-                   for a in alerts.recently_resolved(config.ALERT_RECENT_S)])
+    def _gate_alerts(self, alerts: FileAlertBook, now: float | None) -> list[tuple[str, str | None, str]]:
+        """(alert name, the service it names, firing | resolved) for every firing and recently resolved alert of the
+        alert book (`clockbot.alerts.AlertBook`, Alert records)."""
+        t = self.env.clock() if now is None else now
+        # An alert of a source the loaded file no longer lists (a reload removed it) releases nothing: its
+        # recently resolved alerts stay in the book for ALERT_RECENT_S, and the file is the only authority.
+        listed = {src.id for src in self.profile.alerts.sources}
+        return ([(a.name, a.service, "firing") for a in alerts.firing(t) if a.source in listed]
+                + [(a.name, a.service, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)
+                   if a.source in listed])
 
     def releases(self, action_id: str, alert_name: str, service: str | None, phase: str, run_on: str) -> bool:
         """Whether an alert (name, service, phase) releases this action acting on `run_on` (G1, R1, F2)."""
@@ -211,7 +167,7 @@ class Registry:
                 return run_on in _covers(self.profile, service) if own else run_on == service
         return False
 
-    def gate(self, entry: Entry, params: dict, alerts, now: float | None = None) -> RCheck:
+    def gate(self, entry: Entry, params: dict, alerts: FileAlertBook, now: float | None = None) -> RCheck:
         """`runbook_allows`: a firing alert, or one resolved inside ALERT_RECENT_S, releases this action for the
         service this run acts on (G1, R1)."""
         if not entry.targets:
@@ -233,16 +189,16 @@ class Registry:
         return RCheck("runbook_allows", NOT_MET, f"no alert releases {entry.id} on {svc}: " + ", ".join(sorted(seen)),
                       sorted(seen), source="alertmanager+setup file")
 
-    def budget_checks(self, entry: Entry, log, params: dict | None = None, legacy_log: bool = False) -> list[RCheck]:
+    def budget_checks(self, entry: Entry, log, params: dict | None = None) -> list[RCheck]:
         """The action's budget (B1: per target service with `budget_scope: target`) and the day cap, from the job
-        log. `legacy_log` counts entries today's built-in table wrote too (they carry no `verb`): shadow mode."""
+        log."""
         limit, window = parse_budget(entry.action.budget, entry.verb)
         per_target = entry.action.budget_scope == "target" and len(entry.targets) > 1 and params is not None
         svc = entry.service_of(params) if per_target else None
-        used = log.attempts(entry.op_key, window, service=svc, action=not legacy_log)
+        used = log.attempts(entry.id, window, service=svc, action=True)
         span = f"{window // 3600} h" if window < 86400 else "24 h"
         today = log.mutations_today()
-        whose = f"{entry.op_key} on {svc}" if svc else entry.op_key
+        whose = f"{entry.id} on {svc}" if svc else entry.id
         return [RCheck("budget", MET if used < limit else NOT_MET, f"{used} of {limit} {whose} in the last {span}", used,
                        limit, "ops job log"),
                 RCheck("day_cap", MET if today < config.DAY_MUTATION_CAP else NOT_MET,
@@ -311,34 +267,6 @@ def _with_key(entry: Entry, key: str | None) -> Action:
     return a.model_copy(update={"http": a.http.model_copy(update={"body": body, "headers": headers})})
 
 
-def alert_expiry_s(profile: Profile) -> float:
-    """How long a firing alert counts without the sender repeating it: the `resolve_after_s` of the file's
-    alertmanager source (the one the webhook route stands for), whatever number the loader gives it. A file with
-    no such source uses the alert package's default."""
-    for src in profile.alerts.sources:
-        if src.kind == "alertmanager":
-            return float(src.resolve_after_s)
-    # The webhook route is the alertmanager adapter whatever the file declares, so its alerts take the alertmanager
-    # kind's default (the loader's number for that kind), not the generic one.
-    return float(Alertmanager.model_fields["resolve_after_s"].default)
-
-
-def alert_service(profile: Profile, alert: dict) -> str | None:
-    """The service an alert names: the label its alertmanager source calls `service_label`, when its value is
-    a declared service id. A label that is missing in an app with exactly one service names that service. Any
-    other value names none (page only)."""
-    label = "service"
-    for src in profile.alerts.sources:
-        if src.kind == "alertmanager":
-            label = src.service_label
-            break
-    labels = alert.get("labels") or {}
-    value = labels.get(label)
-    if value is None:
-        return next(iter(profile.services)) if len(profile.services) == 1 else None
-    return value if value in profile.services else None
-
-
 def confirm_reader(reader: Reader):
     """The `reader` the action runner polls a `confirm` with (amendment (z25)): a number only when the reading is ok,
     TRUSTED and a number, else None."""
@@ -362,17 +290,6 @@ def build(profile: Profile, drivers: dict[str, Any], reader: Reader, clock, log,
                                   f"{aid}: no driver for platform kind `{missing[0]}`"
                                   + (f" (and `{'`, `'.join(missing[1:])}`)" if len(missing) > 1 else "")
                                   + f"; this ops API has drivers for: {', '.join(sorted(drivers)) or 'none'}"))
-        if a.alias is not None:
-            # An alias op runs its member with the alias's fixed params only (A1): a member that needs a `service`
-            # (two or more targets) or declares params of its own could never be told them. Refused here, loudly.
-            if len(a.targets) > 1:
-                reasons.append(Reason(f"actions.{aid}.alias", None,
-                                      f"{aid}: an alias runs one action on one service, and {aid} has more than one "
-                                      f"target ({', '.join(a.targets)}); give each target its own action and alias"))
-            if a.params:
-                reasons.append(Reason(f"actions.{aid}.alias", None,
-                                      f"{aid}: an alias passes only its own fixed params, and {aid} declares params "
-                                      f"({', '.join(sorted(a.params))}); fix them in the action, or drop the alias"))
         entries[aid] = Entry(aid, a.verb, a.mode, a, tuple(a.targets))
     if reasons:
         raise ProfileError(reasons)

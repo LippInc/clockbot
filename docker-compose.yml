@@ -128,14 +128,12 @@ services:
     command: ["python", "-m", "sandbox.demo.opsapi"]  # the launcher: the sandbox's own drivers reach the ops API (W3)
     init: true  # a reaper for grandchildren a killed job leaves behind
     environment:
-      CLOCKBOT_PROFILE: "${CLOCKBOT_PROFILE:-/sandbox/clockbot.yaml}"  # default = the sandbox setup file; CLOCKBOT_PROFILE=legacy = the old built-in table
-      CLOCKBOT_PROFILE_SHADOW: "${CLOCKBOT_PROFILE_SHADOW:-}"  # a setup file to shadow legacy with (needs CLOCKBOT_PROFILE=legacy; unset = off)
+      CLOCKBOT_PROFILE: "${CLOCKBOT_PROFILE:-/sandbox/clockbot.yaml}"  # the sandbox setup file; the ops API runs only from a setup file (unset/legacy = refused)
       PLATFORM_KEY: "${CLOCKBOT_PLATFORM_KEY:?run python tools/setup.py}"
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"
       APPROVAL_TOKEN: "${CLOCKBOT_APPROVAL_TOKEN:-}"
       HARNESS_KEY: "${HARNESS_KEY:?run python tools/setup.py}"
       ALERT_WEBHOOK_TOKEN: "${ALERT_WEBHOOK_TOKEN:?run python tools/setup.py}"
-      RUNBOOK_DIR: /app/runbooks
       DOCKER_URL: http://sockproxy-ops:2375
     volumes: ["shoplogs:/var/log/shop", "opsdata:/data", "./sandbox/clockbot.yaml:/sandbox/clockbot.yaml:ro"]
     networks: [opsnet, appnet, dockops]
@@ -162,7 +160,6 @@ services:
       AGENT_KEY: "${AGENT_KEY:?run python tools/setup.py}"
       OPS_URL: http://opsapi:7000
       RUNS_DIR: /data/runs
-      RUNBOOK_DIR: /app/runbooks
       CLOCKBOT_MODE: "${CLOCKBOT_MODE:-RULES}"  # one value for the agent and the grader; tools/setup.py sets LIVE when a key is present
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
       CLOCKBOT_INCIDENT_USD: "${CLOCKBOT_INCIDENT_USD:-}"  # model spend caps in dollars; unset = $0.25 per incident, $2 per UTC day

@@ -233,3 +233,37 @@ def test_low4_an_empty_app_network_line_still_counts_as_not_set(tmp_path, capsys
     p = tmp_path / ".env"
     run(p, "--install", text="APP_NETWORK=\n")
     assert "echo APP_NETWORK=" in capsys.readouterr().out
+
+
+# ---- what it says about the key -------------------------------------------------------------------------------------
+PLANTED = "planted-key-value-that-must-never-be-printed-0123456789"
+
+
+def said(tmp_path, capsys, text: str | None = None) -> str:
+    capsys.readouterr()
+    run(tmp_path / ".env", "--install", text=text)
+    return capsys.readouterr().out
+
+
+def test_with_no_key_it_still_says_where_to_put_one(tmp_path, capsys):
+    out = said(tmp_path, capsys)
+    assert "put your key on the ANTHROPIC_API_KEY= line" in out
+
+
+def test_with_a_key_set_it_says_the_key_is_set_and_the_mode_is_live_and_never_shows_the_key(tmp_path, capsys):
+    out = said(tmp_path, capsys, text=f"ANTHROPIC_API_KEY={PLANTED}\n")
+    assert "put your key" not in out
+    assert "ANTHROPIC_API_KEY is set" in out and "CLOCKBOT_MODE is LIVE" in out
+    assert PLANTED not in out
+    again = said(tmp_path, capsys)                    # the second run, the one a stranger does after putting the key in
+    assert "put your key" not in again and "CLOCKBOT_MODE is LIVE" in again and PLANTED not in again
+
+
+def test_a_key_with_a_mode_line_the_owner_wrote_says_that_mode(tmp_path, capsys):
+    out = said(tmp_path, capsys, text=f"ANTHROPIC_API_KEY={PLANTED}\nCLOCKBOT_MODE=RULES\n")
+    assert "ANTHROPIC_API_KEY is set" in out and "CLOCKBOT_MODE is RULES" in out and "put your key" not in out
+    assert PLANTED not in out
+
+
+def test_a_quoted_empty_key_still_says_where_to_put_one(tmp_path, capsys):
+    assert "put your key on the ANTHROPIC_API_KEY= line" in said(tmp_path, capsys, text='ANTHROPIC_API_KEY=""\n')

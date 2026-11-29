@@ -1,4 +1,4 @@
-"""The ops API's own records: the job log, the lockdown latch and the alerts it has received.
+"""The ops API's own records: the job log and the lockdown latch (the alerts are in clockbot/alerts).
 
 The job log is written by this process only. The grader and the agent's "seen before" line
 read it; the agent cannot write it. One JSONL file per epoch (an epoch starts at each harness
@@ -84,15 +84,6 @@ class OpsLog:
         return sum(1 for e in self.entries(start)
                    if e["kind"] == "job_started" and (e.get("op") != "page" or e.get("verb")))
 
-    def last_finished(self, op: str, service: str | None, within_s: float, status: str = "done") -> dict | None:
-        start = self.clock() - within_s
-        found = None
-        for e in self.entries(start):
-            if e["kind"] == "job_finished" and e.get("op") == op and e.get("status") == status:
-                if service is None or e.get("params", {}).get("service") == service:
-                    found = e
-        return found
-
 
 class Lockdown:
     """A latch: set by a kill or a lockdown call, cleared only by an unlock with the token."""
@@ -117,51 +108,3 @@ class Lockdown:
     def unlock(self, by: str) -> None:
         self.state = {"locked": False, "unlocked_by": by, "at": self.clock()}
         _atomic_write(self.path, self.state)
-
-
-class AlertBook:
-    """Alerts as Alertmanager sent them. Names, labels and times are trusted; annotation text is not.
-
-    `expire_after_s` is None in legacy mode: an alert stays firing until Alertmanager says resolved, as it always
-    has. With a setup file it is the alert source's `resolve_after_s` (the loader gives the number): a firing
-    alert the sender has not repeated for that long stops counting."""
-
-    def __init__(self, clock=time.time):
-        self.clock = clock
-        self.by_fp: dict[str, dict] = {}
-        self.expire_after_s: float | None = None
-
-    def ingest(self, payload: dict) -> list[dict]:
-        changed = []
-        for a in payload.get("alerts", []) or []:
-            fp = str(a.get("fingerprint") or "")
-            labels = {str(k): str(v) for k, v in (a.get("labels") or {}).items()}
-            name = labels.get("alertname", "")
-            if not fp or not name:
-                continue
-            status = "resolved" if a.get("status") == "resolved" else "firing"
-            prev = self.by_fp.get(fp, {})
-            rec = {
-                "fingerprint": fp, "alertname": name, "labels": labels, "status": status,
-                "starts_at": a.get("startsAt"), "ends_at": a.get("endsAt"),
-                "annotations": {str(k): str(v) for k, v in (a.get("annotations") or {}).items()},
-                "first_seen": prev.get("first_seen", self.clock()), "last_seen": self.clock(),
-                "resolved_seen": self.clock() if status == "resolved" else None,
-            }
-            if prev.get("status") != status:
-                changed.append(rec)
-            self.by_fp[fp] = rec
-        return changed
-
-    def firing(self) -> list[dict]:
-        """Firing, and (with a setup file) not yet past `expire_after_s` since the sender last said so."""
-        now = self.clock()
-        return [a for a in self.by_fp.values() if a["status"] == "firing"
-                and (self.expire_after_s is None or now - a["last_seen"] <= self.expire_after_s)]
-
-    def recently_resolved(self, within_s: float) -> list[dict]:
-        cut = self.clock() - within_s
-        return [a for a in self.by_fp.values() if a["status"] == "resolved" and (a["resolved_seen"] or 0) >= cut]
-
-    def clear(self) -> None:
-        self.by_fp.clear()

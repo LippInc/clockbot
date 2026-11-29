@@ -1,6 +1,6 @@
 """Review-fix tests for the ops API core, part 2 (lane p1-fix): failed-step output, killed steps, a kill that waits
-for the step to stop, would_run and the mode, the reader's limits and the legacy alert expiry. Each was shown red
-on the code before its fix."""
+for the step to stop, would_run and the mode, the reader's limits and the alert expiry. Each was shown red on the
+code before its fix."""
 from __future__ import annotations
 
 import asyncio
@@ -10,7 +10,6 @@ import pytest
 
 from clockbot.opsapi.jobs import Cancelled, Step, StepFailed
 from clockbot.opsapi.readings import Reader
-from tests.opsapi.test_opsapi import AGENT as L_AGENT, env, fire, op_body  # noqa: F401  (env is a fixture)
 from tests.opsapi.test_profile_ops import (AGENT, AwList, alert, build, entries, healthy, make_profile, run, states,
                                             start_held_job, web_failing)
 from tests.opsapi.test_registry_unit import Clock as UClock, Readings as UReadings
@@ -233,7 +232,7 @@ async def test_a_stale_value_never_proves_a_trigger(rig):
     assert states(r)["trigger"] == "not_checked" and rig.driver.steps_calls == []  # N2: a stale value reads not_checked, still blocks
 
 
-# (alert expiry is tested in test_p1_fix2.py: legacy never expires, a file by its source's resolve_after_s)
+# (alert expiry is tested in test_p1_fix2.py: a file's alert by its source's resolve_after_s)
 
 
 async def test_a_driver_state_without_the_acting_key_still_reads_idle(rig):

@@ -37,7 +37,7 @@ from tests.test_compose_isolation import AGENT_MUST_NOT_HOLD, _env_names, _env_v
 
 REPO = Path(__file__).resolve().parents[2]
 COMPOSE = REPO / "deploy" / "docker" / "compose.yml"
-IMAGE = "clockbot-install:local"
+IMAGE = "clockbot-install:${CLOCKBOT_IMAGE_TAG:-local}"   # F6: a second install on one host sets its own tag
 
 SERVICES = {"proxyconf", "sockproxy", "opsapi", "agent", "dashboard", "oncall", "egress"}
 APP = "app"
@@ -45,7 +45,7 @@ OPS = "opsnet"
 DOCKOPS = "dockops"
 SOCKET_HOLDER = "sockproxy"
 FILE_HOLDERS = {"opsapi", "proxyconf"}
-AGENT_ENV_ALLOWED = {"AGENT_KEY", "OPS_URL", "RUNS_DIR", "RUNBOOK_DIR", "CLOCKBOT_MODE", "ANTHROPIC_API_KEY",
+AGENT_ENV_ALLOWED = {"AGENT_KEY", "OPS_URL", "RUNS_DIR", "CLOCKBOT_MODE", "ANTHROPIC_API_KEY",
                      "CLOCKBOT_INCIDENT_USD", "CLOCKBOT_DAY_USD", "HTTPS_PROXY", "NO_PROXY", "INTAKE_DIR"}
 # what a platform driver or an alert source would read: never in the agent's environment, even by another name
 PLATFORM_NAMES = {"VERCEL_TOKEN", "VERCEL_TEAM_ID", "RENDER_API_KEY", "CLOCKBOT_K8S_API", "CLOCKBOT_K8S_TOKEN_FILE", "DOCKER_URL"}
@@ -397,8 +397,9 @@ def test_dockerfile_breaks_are_caught():
     planted = {
         "one stage, as before": "FROM python:3.12-slim\nCOPY clockbot ./clockbot\nCOPY sandbox ./sandbox\n"
                                 "COPY harness ./harness\n",
-        "sandbox in product": real.replace("COPY runbooks ./runbooks", "COPY runbooks ./runbooks\nCOPY sandbox ./sandbox", 1),
-        "truth in product": real.replace("COPY runbooks ./runbooks", "COPY runbooks harness/truth.yaml ./", 1),
+        # (anchored on the clockbot COPY: the runbooks COPY went with the runbook loader, part 2's legacy lane)
+        "sandbox in product": real.replace("COPY clockbot ./clockbot", "COPY clockbot ./clockbot\nCOPY sandbox ./sandbox", 1),
+        "truth in product": real.replace("COPY clockbot ./clockbot", "COPY clockbot harness/truth.yaml ./", 1),
         "the whole tree in product": real.replace("COPY clockbot ./clockbot", "COPY . .", 1),
         "last stage not on product": head + "FROM python:3.12-slim AS sandbox\nCOPY sandbox ./sandbox\nCOPY harness ./harness\n",
         "product is the last stage": head,

@@ -1,0 +1,12 @@
+# expect: actions.restart_service.params | service; implicit or declar
+version: 1
+app: {name: duo, description: "A small app with two services.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: duo, service: web}, health: "http://web:8000/healthz", stateless: true}
+  api: {platform: {kind: docker, project: duo, service: api}, health: "http://api:9000/ready", stateless: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_service: {verb: restart, targets: [web, api], mode: watch, budget: 2/h, params: {service: {enum: [web, api]}}}  # <-- bad
+page: {kind: ntfy, url_env: NTFY_URL}

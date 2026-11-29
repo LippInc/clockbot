@@ -494,7 +494,7 @@ def test_z11_folder_map_value_with_dotdot(tmp_path):
 
 
 # ---------------------------------------------------------------------------------------------------------
-# A1 alias, fenced to sandbox/ like `demo`
+# A1 alias: gone with the ops API's built-in table (part 2's legacy lane), refused inside sandbox/ and outside
 # ---------------------------------------------------------------------------------------------------------
 ALIAS_TPL = mk(actions=[
     '  flag_a: {verb: set_switch, targets: [web], http: {method: POST, url: "http://web:8000/f", body: {v: x}}, reversible: true, undo: flag_b, '
@@ -503,15 +503,15 @@ ALIAS_TPL = mk(actions=[
 ALIAS = "alias: {op: set_flag, params: {name: degraded_mode, value: 'on'}}, "
 
 
-def test_a1_alias_loads_inside_sandbox_and_is_refused_outside(tmp_path):
-    inside = load(write(tmp_path / "sandbox", fill(ALIAS_TPL, ALIAS)))
-    assert "flag_a" in inside.actions
-    assert_refused(tmp_path / "elsewhere", fill(ALIAS_TPL, ALIAS), "alias", "sandbox", path_prefix="actions.flag_a")
+@pytest.mark.parametrize("folder", ["sandbox", "elsewhere"])
+def test_a1_alias_is_refused_inside_sandbox_and_outside(tmp_path, folder):
+    load(write(tmp_path / f"{folder}-good", fill(ALIAS_TPL, "")))   # the same file without the alias loads
+    assert_refused(tmp_path / folder, fill(ALIAS_TPL, ALIAS), "alias", "gone", path_prefix="actions.flag_a")
 
 
-def test_a1_alias_is_for_set_switch_only(tmp_path):
+def test_a1_alias_is_refused_on_other_verbs_too(tmp_path):
     tpl = mk(actions=['  bounce: {verb: restart, targets: [web], @V@mode: watch}  ' + MARK])
-    assert_refused(tmp_path / "sandbox", fill(tpl, ALIAS), "alias", "set_switch", path_prefix="actions.bounce")
+    assert_refused(tmp_path / "sandbox", fill(tpl, ALIAS), "alias", "gone", path_prefix="actions.bounce")
     load(write(tmp_path / "sandbox2", fill(tpl, "")))
 
 

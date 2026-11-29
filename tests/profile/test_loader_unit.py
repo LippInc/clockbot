@@ -93,8 +93,9 @@ def test_exports_match_the_contract():
     seven = ("up", "latency_s", "running", "starts_10m", "oom", "memory_ratio", "last_change_at")
     eight = seven + ("clockbot_restarts_1h",)  # L1: the ops API's own job record
     nine = eight + ("rollout_at",)  # round 13: the platform's newest-rollout time, read by the track's hold-off
-    assert pkg.SERVICE_READINGS == nine
-    assert BUILTIN_READINGS == nine + ("disk.<path>.used_ratio",)
+    ten = nine + ("tls_days",)  # tls-days: days (fractional) until the health URL's certificate expires, from the probe's own handshake
+    assert pkg.SERVICE_READINGS == ten
+    assert BUILTIN_READINGS == ten + ("disk.<path>.used_ratio",)
     assert callable(pkg.check_request)
 
 
@@ -1121,7 +1122,7 @@ def test_the_sample_file_has_a_generic_source_with_fields_and_an_alertmanager_on
     ("{id: s, kind: sentry, secret_env: S_SECRET, auth: bearer}", "alerts.sources.0.auth", ("unknown key `auth`",)),
     ("{id: s, kind: sentry, secret_env: S_SECRET, service_label: x}", "alerts.sources.0.service_label", ("unknown key",)),
     ("{id: s, kind: sentry, secret_env: S_SECRET, max_skew_s: 5}", "alerts.sources.0.max_skew_s", ("unknown key",)),
-    ("{id: b, kind: builtin, secret_env: B_SECRET}", "alerts.sources.0.secret_env", ("unknown key",)),
+    ("{id: b, kind: builtin, secret_env: B_SECRET}", "alerts.sources.0.secret_env", ("no HTTP route", "secret_env")),
     ("{id: b, kind: builtin, service_label: x}", "alerts.sources.0.service_label", ("unknown key",)),
     ("{id: a, kind: alertmanager, secret_env: A_SECRET, rules: off}", "alerts.sources.0.rules", ("unknown key",)),
     ("{id: a, kind: alertmanager, secret_env: A_SECRET, auth: bearer}", "alerts.sources.0.auth", ("unknown key",)),
@@ -1623,6 +1624,18 @@ def test_the_quote_hint_reaches_params_one_of(tmp_path):
     text = plus(flag_action(extra=", params_one_of: [{flag: a, value: 1}]"))
     r = named(refused(tmp_path, text), "actions.set_flag.params_one_of.0.value")
     assert "quote" in r.message
+
+
+# ---- secret_env on a builtin source --------------------------------------------------------------------------
+def test_secret_env_on_a_builtin_source_says_why_it_takes_none(tmp_path):
+    """F4 (sealed-rerun review): a builtin source refuses `secret_env` with the reason, not only
+    "unknown key" — builtin has no HTTP route, so there is nothing to sign."""
+    text = plus("alerts:",
+                "  sources:",
+                "    - {id: builtin, kind: builtin, rules: on, secret_env: BUILTIN_TOKEN}")
+    r = named(refused(tmp_path, text), "alerts.sources.0.secret_env", line=10)
+    assert "no HTTP route" in r.message, r.message
+    assert "secret_env" in r.message, r.message
 
 
 # ---- (w) timeout_s -------------------------------------------------------------------------------------------

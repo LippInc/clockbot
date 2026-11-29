@@ -1,0 +1,15 @@
+# expect: alerts.sources | warn; firing values; resolved values
+version: 1
+app: {name: notes, description: "A small notes app.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", depends_on: [db], stateless: true}
+  db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - {id: gen, kind: generic, secret_env: GEN_TOKEN, auth: hmac, fields: {name: n, status: s, service: svc, fingerprint: fp}, firing_values: [down, warn], resolved_values: [warn, up]}  # <-- bad
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}

@@ -1,27 +1,21 @@
-"""p2-core: start-up (W1), the agentview seam, route order, the readings poll (z23), the alert routes (p5-common 14)."""
+"""p2-core: start-up (W1), the agentview seam, the read routes, the readings poll (z23), the alert routes (p5-common 14).
+
+Part 2's legacy lane removed the built-in table's halves of these tests (legacy mode's start without a readings source,
+its missing seam, router and poll, its missing per-source route, and shadow mode with a profile): starting without a
+setup file is refused now (test_p2_legacy_gone.py)."""
 from __future__ import annotations
 
 import asyncio
 
-import httpx
 import pytest
 from fastapi import APIRouter
 
 from clockbot.opsapi import app as opsapp
-from clockbot.opsapi import config, registry as reg
+from clockbot.opsapi import registry as reg
 from clockbot.profile import Profile, ProfileError
-from tests.opsapi.test_p2_core_kit import (AGENT, AM, AM_SECRET, Drv, Src47, make, profile_text)  # noqa: F401
+from tests.opsapi.test_p2_core_kit import (AGENT, AM, AM_SECRET, make, profile_text)  # noqa: F401
 
 RESTART = '  restart_web: {verb: restart, targets: [web], when: [{reading: web.up, op: "==", value: 0}], mode: auto, budget: 5/h}\n'
-
-
-def _legacy_app(tmp_path, monkeypatch, **kw):
-    monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
-    monkeypatch.delenv("CLOCKBOT_PROFILE_SHADOW", raising=False)
-    s = config.Settings(data_dir=tmp_path / "legacy", log_root=tmp_path / "logs", agent_key="agent-test-key",
-                        approval_token="approve-test-token", harness_key="h", webhook_token="hook-test-token")
-    return opsapp.create_app(s, http=httpx.AsyncClient(transport=httpx.MockTransport(lambda r: httpx.Response(200))),
-                             **kw)
 
 
 # ---- W1 ------------------------------------------------------------------------------------------------
@@ -30,24 +24,6 @@ def test_w1_profile_mode_without_a_readings_source_refuses_naming_why(make):
         make(profile_text(RESTART), with_readings=False)
     text = str(e.value)
     assert "no readings source was given" in text and "will not start" in text
-
-
-def test_w1_shadow_and_profile_together_are_refused(make, monkeypatch, tmp_path):
-    monkeypatch.setenv("CLOCKBOT_PROFILE_SHADOW", str(tmp_path / "x.yaml"))
-    rig_text = profile_text(RESTART)
-    path = tmp_path / "cfg2" / "clockbot.yaml"
-    path.parent.mkdir()
-    path.write_text(rig_text, encoding="utf-8")
-    monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
-    s = config.Settings(data_dir=tmp_path / "d", log_root=tmp_path / "l")
-    with pytest.raises(ProfileError) as e:
-        opsapp.create_app(s, http=httpx.AsyncClient(), drivers={"docker": Drv()}, readings=Src47(lambda: 0.0))
-    assert "CLOCKBOT_PROFILE=legacy" in str(e.value)
-
-
-def test_legacy_mode_needs_no_readings_source_and_runs_no_poll(tmp_path, monkeypatch):
-    app = _legacy_app(tmp_path, monkeypatch)
-    assert app is not None
 
 
 # ---- the agentview seam --------------------------------------------------------------------------------
@@ -64,11 +40,6 @@ def test_seam_in_profile_mode_names_four_things_of_documented_types(make):
     assert all(d is rig.drivers["docker"] for d in st.drivers.values())
 
 
-def test_seam_is_absent_in_legacy_mode(tmp_path, monkeypatch):
-    app = _legacy_app(tmp_path, monkeypatch)
-    assert [n for n in SEAM if hasattr(app.state, n)] == []
-
-
 async def test_seam_follows_a_reload(make):
     rig = make(profile_text(RESTART))
     before = rig.app.state.profile
@@ -79,7 +50,7 @@ async def test_seam_follows_a_reload(make):
     assert rig.app.state.registry.profile is rig.app.state.profile
 
 
-# ---- route order: the agent-view router wins over the legacy read routes in profile mode ---------------
+# ---- the read routes are the agent-view router's (the built-in table's are gone) -----------------------
 STUBBED = ("/v1/services", "/v1/logs/{service}", "/v1/summary", "/v1/probe/{service}")
 
 
@@ -92,7 +63,7 @@ def _stub_router() -> APIRouter:
     return r
 
 
-async def test_the_agentview_router_answers_before_the_legacy_read_routes(make, monkeypatch):
+async def test_the_agentview_router_answers_the_read_routes(make, monkeypatch):
     monkeypatch.setattr(opsapp, "build_router", lambda agent_key: _stub_router())
     rig = make(profile_text(RESTART))
     for url, path in (("/v1/services", STUBBED[0]), ("/v1/logs/web", STUBBED[1]), ("/v1/summary", STUBBED[2]),
@@ -101,15 +72,7 @@ async def test_the_agentview_router_answers_before_the_legacy_read_routes(make, 
         assert r.status_code == 200 and r.json() == {"stub": path}, (url, r.status_code, r.text[:200])
 
 
-async def test_legacy_mode_never_includes_the_agentview_router(tmp_path, monkeypatch):
-    monkeypatch.setattr(opsapp, "build_router", lambda agent_key: _stub_router())
-    app = _legacy_app(tmp_path, monkeypatch)
-    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://o")
-    r = await c.get("/v1/summary")
-    assert "stub" not in r.json()
-
-
-# ---- z23: the poll runs in profile mode, whatever `rules` says; never in legacy mode -------------------
+# ---- z23: the poll runs whatever `rules` says ------------------------------------------------------------
 async def test_profile_mode_runs_the_readings_poll_for_the_apps_life(make):
     rig = make(profile_text(RESTART, sources=f"{{id: builtin, kind: builtin, rules: off}}, {AM}"))
     async with rig.app.router.lifespan_context(rig.app):
@@ -118,14 +81,6 @@ async def test_profile_mode_runs_the_readings_poll_for_the_apps_life(make):
                 break
             await asyncio.sleep(0.02)
         assert rig.src.runs == 1
-
-
-async def test_legacy_mode_starts_no_poll_even_when_given_a_source(tmp_path, monkeypatch):
-    src = Src47(lambda: 0.0)
-    app = _legacy_app(tmp_path, monkeypatch, readings=src)
-    async with app.router.lifespan_context(app):
-        await asyncio.sleep(0.1)
-    assert src.runs == 0
 
 
 # ---- alert routes ----------------------------------------------------------------------------------------
@@ -166,12 +121,6 @@ async def test_the_webhook_with_zero_or_two_alertmanager_sources_is_404_naming_w
     rig = make(profile_text(RESTART, sources=sources))
     r = await rig.client.post("/v1/alerts/webhook", json={"alerts": []}, headers={"Authorization": f"Bearer {AM_SECRET}"})
     assert r.status_code == 404 and why in r.json()["detail"] and "/v1/alerts/in/" in r.json()["detail"]
-
-
-async def test_legacy_mode_has_no_per_source_route(tmp_path, monkeypatch):
-    app = _legacy_app(tmp_path, monkeypatch)
-    c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://o")
-    assert (await c.post("/v1/alerts/in/am", json={})).status_code == 404
 
 
 async def test_a_signed_body_seen_twice_is_answered_200_and_changes_nothing(make):

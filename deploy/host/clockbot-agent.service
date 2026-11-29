@@ -12,7 +12,6 @@ Group=clockbot-agent
 EnvironmentFile=/etc/clockbot/ports.env
 EnvironmentFile=/etc/clockbot/agent.env
 Environment=RUNS_DIR=/var/lib/clockbot-agent/runs
-Environment=RUNBOOK_DIR=/opt/clockbot/app/runbooks
 Environment=NO_PROXY=127.0.0.1,localhost
 Environment=PYTHONPATH=/opt/clockbot/app
 Environment=PYTHONDONTWRITEBYTECODE=1

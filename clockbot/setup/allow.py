@@ -35,11 +35,16 @@ MODE_WORDS = {
     "auto": "Clockbot runs this action on its own when the file's checks for it pass.",
 }
 
-USAGE = ("usage: python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes]\n"
+USAGE = ("usage: python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes] [-p <project>]\n"
          "  changes that one action's `mode:` in the setup file (default ./clockbot.yaml, else "
-         "deploy/docker/clockbot.yaml) after showing you the change and asking; --yes skips the question")
+         "deploy/docker/clockbot.yaml) after showing you the change and asking; --yes skips the question;\n"
+         "  -p <project> (--project) is for a Docker install that runs under its own Compose project name: the recreate "
+         "line it prints then carries `-p <project>`")
 
 COMPOSE_STEP = "up -d --force-recreate proxyconf sockproxy opsapi"
+PROJECT_NAME = re.compile(r"[a-z0-9][a-z0-9_-]*")        # what Compose accepts as a project name (the same rule as tools/setup.py)
+BAD_PROJECT = ("-p/--project needs one Compose project name (lowercase letters, digits, - and _, starting with a letter "
+               "or digit)")
 
 
 class CannotEdit(Exception):
@@ -200,17 +205,21 @@ def describe(profile, aid: str, old_mode: str, new_mode: str, shown_path: str) -
     return out
 
 
-def reload_step(path: Path) -> list:
-    """The one step that makes the running ops API read the file again."""
-    folder = path.resolve().parent
-    compose = folder / "compose.yml"
+def is_docker_install(path: Path) -> bool:
+    """The setup file sits beside the Docker install's compose.yml (the one with the `proxyconf` service)."""
+    compose = path.resolve().parent / "compose.yml"
     try:
-        docker_install = compose.is_file() and "proxyconf" in compose.read_text(encoding="utf-8", errors="replace")
+        return compose.is_file() and "proxyconf" in compose.read_text(encoding="utf-8", errors="replace")
     except OSError:
-        docker_install = False
-    if docker_install:
+        return False
+
+
+def reload_step(path: Path, project: Optional[str] = None) -> list:
+    """The one step that makes the running ops API read the file again; `-p <project>` is there when the install has its own."""
+    if is_docker_install(path):
         shown = (path.parent / "compose.yml").as_posix()
-        return [f"To make the running ops API take it, run:   docker compose -f {shown} {COMPOSE_STEP}",
+        named = f" -p {project}" if project else ""
+        return [f"To make the running ops API take it, run:   docker compose -f {shown}{named} {COMPOSE_STEP}",
                 "(from the Clockbot folder; that re-renders the proxy rule from the file and reloads it, as step 5 of "
                 "deploy/docker/README.md says)"]
     return ["To make the running ops API take it, either POST /v1/reload with your approval token, for example",
@@ -220,12 +229,19 @@ def reload_step(path: Path) -> list:
 
 # ---- the command -------------------------------------------------------------------------------------
 def _parse(argv: list):
-    pos, file, yes = [], None, False
+    pos, file, yes, project = [], None, False, None
     i = 0
     while i < len(argv):
         a = argv[i]
         if a in ("--yes", "-y"):
             yes = True
+        elif a in ("-p", "--project"):
+            if project is not None:
+                return None, f"{BAD_PROJECT}; it was given twice"
+            i += 1
+            project = argv[i] if i < len(argv) else ""
+            if not PROJECT_NAME.fullmatch(project):
+                return None, BAD_PROJECT
         elif a == "--file":
             if i + 1 >= len(argv):
                 return None, "--file needs a path"
@@ -241,7 +257,7 @@ def _parse(argv: list):
     if len(pos) != 2:
         return None, "an action id and a mode (ask, auto or watch) are needed" if len(pos) < 2 else \
             f"too many arguments (the extra one: {_short(pos[2])!r})"
-    return (pos[0], pos[1], file, yes), None
+    return (pos[0], pos[1], file, yes, project), None
 
 
 def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], str] = input) -> int:
@@ -252,7 +268,7 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
     if parsed is None:
         say(f"allow: {err}\n{USAGE}")
         return 2
-    aid, mode, file, yes = parsed
+    aid, mode, file, yes, project = parsed
     if mode not in MODES:
         say(f"allow: `{_short(mode)}` is not a mode; the modes are watch, ask and auto. Nothing was changed.\n{USAGE}")
         return 2
@@ -263,6 +279,10 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
     if not file and path.as_posix() == DOCKER_FILE:
         say(FALLBACK_NOTE)                      # every message below must be about a file the owner can identify
     shown = str(path)
+    if project and not is_docker_install(path):
+        say(f"allow: -p/--project names the Docker install's Compose project, and {shown} does not sit beside that install's "
+            "compose.yml. Nothing was changed.")
+        return 2
     try:
         data = path.read_bytes()
     except OSError as e:
@@ -334,6 +354,6 @@ def main(argv: list, say: Callable[[str], None] = print, ask: Callable[[str], st
         say(f"allow: could not write {shown}: {e.strerror or type(e).__name__}. Nothing was changed.")
         return 2
     say(f"Wrote {shown}: {aid} is now {mode}.")
-    for line in reload_step(path):
+    for line in reload_step(path, project):
         say(line)
     return 0
