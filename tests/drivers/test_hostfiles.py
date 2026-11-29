@@ -352,7 +352,7 @@ async def test_an_empty_log_is_left_alone_and_a_log_of_exactly_one_chunk_is_comp
     (folder / "b.log.2").write_bytes(b"z" * hf.CHUNK)
     assert hf.rotated_files(str(folder)) == ["b.log.2"]
     out = [await s.fn(CancelToken()) for s in steps_of(folder)]
-    assert [o["bytes_before"] for o in out] == [hf.CHUNK]
+    assert "skipped" in out[0] and "64 bytes" in out[0]["skipped"] and out[1]["bytes_before"] == hf.CHUNK, out   # a step per name; the empty one does nothing
     assert not (folder / "a.log.1.gz").exists() and (folder / "a.log.1").read_bytes() == b""
     assert gzip.decompress((folder / "b.log.2.gz").read_bytes()) == b"z" * hf.CHUNK
 
