@@ -8,9 +8,7 @@ the container restart (stop timeout plus start), stated in SAFETY.md.
 from __future__ import annotations
 
 import asyncio
-import gzip
 import os
-import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Awaitable, Callable
@@ -37,7 +35,7 @@ class StepFailed(Exception):
 
 def _is_driver_error(exc: BaseException) -> bool:
     """A `DriverError` of the drivers' shared base (contract section 6), matched by its class name: this module
-    must not import the drivers package."""
+    does not import the drivers package when it loads (`_host_compress` does, when a compress job runs)."""
     return any(c.__name__ == "DriverError" for c in type(exc).__mro__)
 
 
@@ -331,30 +329,51 @@ def restart_steps(tel: Telemetry, service: str) -> list[Step]:
     return [Step("find_container", find), Step("restart", restart), Step("wait_healthy", wait_healthy)]
 
 
-def _gzip_one(src: Path) -> dict:
-    dst = src.with_name(src.name + ".gz")
-    if dst.exists():
-        return {"file": src.name, "skipped": "compressed copy exists"}
-    tmp = src.with_name(src.name + ".gz.tmp")
-    before = src.stat().st_size
-    crc = 0
+ROTATED_TOO_FAST_REFUSALS = 3     # refused files (the app moved or deleted them while they were compressed): the least that stops a job
+
+
+def rotated_too_fast_text(refused: int, tried: int) -> str:
+    """Why a compress job stopped, in plain words and short enough (under 300 characters, a page line's cap) to reach the owner
+    whole: the agent hands over with "<what it did> did not complete (<this>)" and that line is cut at 300. The one reason: the
+    app moved or deleted `refused` of the `tried` files while they were being compressed. It says no more than that: files
+    compressed before the stop did free space, so "frees no space" would be false."""
+    return (f"the app moved or deleted {refused} of the {tried} files tried while Clockbot was compressing them, so the job "
+            f"stopped; a person should look at how the app rotates its logs")
+
+
+def _host_compress():
+    """The product driver's fd-safe compress (clockbot/drivers/hostfiles.py), imported when a job needs it: that module
+    imports this one for `CancelToken` and `StepFailed`, so a top-level import here would be a cycle."""
+    from clockbot.drivers import hostfiles
+    if not hostfiles.fd_ops():
+        raise StepFailed("compress_logs needs directory file descriptors (a Linux host); this host has none")
+    return hostfiles
+
+
+def _folder_ident(root: str) -> tuple[int, int]:
+    hf = _host_compress()
     try:
-        with src.open("rb") as fin, gzip.open(tmp, "wb", compresslevel=6) as fout:
-            while chunk := fin.read(256 * 1024):
-                crc = zlib.crc32(chunk, crc)
-                fout.write(chunk)
-        check = 0
-        with gzip.open(tmp, "rb") as fchk:
-            while chunk := fchk.read(256 * 1024):
-                check = zlib.crc32(chunk, check)
-        if check != crc:
-            raise StepFailed(f"{src.name}: compressed copy does not match")
-        os.replace(tmp, dst)
-        src.unlink()
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
-    return {"file": src.name, "bytes_before": before, "bytes_after": dst.stat().st_size}
+        fd = os.open(root, os.O_RDONLY | hf._O_DIRECTORY | hf._O_NOFOLLOW | hf._O_CLOEXEC)
+    except OSError:
+        raise StepFailed(f"compress_logs: the declared folder {root!r} is not a directory") from None
+    try:
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino)
+    finally:
+        os.close(fd)
+
+
+def _gzip_one(src: Path, stop=lambda: False, ident: tuple[int, int] | None = None) -> dict:
+    """Compress one rotated log of an allowlisted folder. The legacy arm has no file code of its own: this is the product
+    driver's `hostfiles.compress_one`, so the same rules hold in both homes. The log is opened through the folder's
+    descriptor without following a symlink; the temp copy is made exclusively (a symlink or leftover at its name fails the
+    file, nothing is written through it); the copy is published by a hard link that never overwrites; and the original is
+    deleted only if its name still leads to the very file that was read (an app that rotates by renaming cannot make the
+    delete take the next log). A `.gz` already there follows gzname's rule: a byte-exact complete copy finishes an earlier
+    compress, any other is left alone and the log goes to `<name>.<UTC stamp>[-2..-9].gz`. The result is the driver's."""
+    hf = _host_compress()
+    root = os.path.realpath(src.parent)
+    return hf.compress_one(root, ident if ident is not None else _folder_ident(root), src.name, stop)
 
 
 def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
@@ -362,14 +381,42 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
     allowed = {p.name for p in rotated_files(folder)} & set(plan["files"])
 
     async def compress(token: CancelToken) -> dict:
-        done = []
-        for p in rotated_files(folder):  # re-listed: only files still present and still allowlisted
-            if p.name not in allowed:
-                continue
-            token.check()
-            done.append(await asyncio.to_thread(_gzip_one, p))
-        freed = sum(d.get("bytes_before", 0) - d.get("bytes_after", 0) for d in done)
-        return {"files": done, "bytes_freed": freed}
+        done: list[dict] = []
+
+        def total() -> dict:
+            freed = sum(d["bytes_freed"] if "bytes_freed" in d else d.get("bytes_before", 0) - d.get("bytes_after", 0)
+                        for d in done)
+            return {"files": done, "bytes_freed": freed}
+
+        todo = [p for p in rotated_files(folder) if p.name in allowed]   # re-listed: only files still present and allowlisted
+        if not todo:
+            return total()
+        ident = await asyncio.to_thread(_folder_ident, os.path.realpath(folder))
+        def acted(d: dict) -> bool:
+            return "bytes_before" in d or "finished" in d
+
+        def stopped():
+            # a kill that changed nothing says so; one that came after a file was done keeps what was done
+            if any(acted(d) for d in done):
+                return Cancelled("kill seen during compress", result=total())
+            return Cancelled("kill seen during compress: nothing changed")
+
+        for p in todo:
+            if token.cancelled:
+                raise stopped()
+            res = await asyncio.to_thread(_gzip_one, p, lambda: token.cancelled, ident)
+            if "cancelled" in res:        # the kill was seen inside this file: it was left as it was
+                raise stopped()
+            done.append(res)
+            refused = sum(1 for d in done if "refused" in d)
+            worked = sum(1 for d in done if acted(d))
+            # a refused file costs nothing (our copy is removed), so refusals alone free nothing; the job gives up only when
+            # they are at least three AND at least as many as the files that did compress
+            if refused >= ROTATED_TOO_FAST_REFUSALS and refused >= worked:
+                stop = StepFailed(rotated_too_fast_text(refused, len(done)))
+                stop.result = total()         # the record keeps every file tried and which of them compressed (like a kill after some were done)
+                raise stop
+        return total()
 
     async def measure(token: CancelToken) -> dict:
         d = tel.disk()
