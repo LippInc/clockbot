@@ -82,10 +82,10 @@ sudo bash deploy/host/install.sh /path/to/clockbot.yaml
 
 - **Automatic rollback.** Before it changes anything that runs, `install.sh` keeps what the old install runs on:
   - `/opt/clockbot/app.old` (the code), `/opt/clockbot/venv.old` (the packages, when the new version needs new ones) and `/opt/clockbot/bin.old`;
-  - `/opt/clockbot/etc.old`: copies, with their modes and owners, of `/etc/clockbot/clockbot.yaml`, `ports.env`, `agent.env`, `firewall.nft`, `/etc/sudoers.d/clockbot-ops` and the unit files in `/etc/systemd/system`.
+  - `/opt/clockbot/etc.old`: copies, with their modes and owners, of `/etc/clockbot/clockbot.yaml`, `ports.env`, `agent.env`, `firewall.nft`, `ops-egress.allow` (the ops egress proxy's host list, which step 6 renders from the new setup file), `/etc/sudoers.d/clockbot-ops` and the unit files in `/etc/systemd/system`.
 
   If anything fails after that (the sudoers check, a unit that does not start, step 7's checks, or a signal such as your ssh session dropping), `install.sh` puts all of it back, runs `systemctl daemon-reload`, restarts every Clockbot unit only if the upgrade had already restarted them, runs step 7's checks again (file modes, `agent.env`, `sudo -n -l`, `/health` on ops API, agent and dashboard, `systemctl is-active`) and prints which step failed and exactly one of `rolled back and healthy` or `rolled back but NOT healthy: <reasons>`. It exits `1` (or `130`, `143`, or `129` after Ctrl-C, `TERM`, or `HUP`). Once step 7 passes, the kept copies are deleted.
-- **Not rolled back:** `/etc/clockbot/ops.env` (an upgrade only adds keys that are missing), `/etc/clockbot/ops-egress.allow` (the ops egress proxy's host list, which step 6 renders from the new setup file), the system users and the journal group membership, apt packages, and the state folders (`/var/lib/clockbot-ops`, `/var/lib/clockbot-agent`), which install.sh never touches.
+- **Not rolled back:** `/etc/clockbot/ops.env` (an upgrade only adds keys that are missing), the system users and the journal group membership, apt packages, and the state folders (`/var/lib/clockbot-ops`, `/var/lib/clockbot-agent`), which install.sh never touches.
 - **A run that was killed outright** (`kill -9`, power loss) leaves the kept copies. The next run puts `app.old` back as `app` if `app` is missing (and says so), keeps any `.old` copy next to a live folder as the copy to go back to, and never deletes one before step 7 passes.
 - **Manual downgrade:** check out the old version (`git checkout <old-ref>`) and run the same command:
 

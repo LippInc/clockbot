@@ -1953,3 +1953,59 @@ def test_fix1_a_term_signal_during_an_upgrade_puts_the_old_install_back(tmp_path
     assert proc.returncode == 143, (proc.returncode, out, err)
     assert _host_state(tmp_path) == state
     assert not (opt / "venv.new").exists() and not (opt / "stage").exists()
+
+
+# ---- train9b: a rolled-back upgrade puts the ops egress allow list back too (train 9 decision 5) ----------------------
+ALLOW_KEEP = 'cb_keep_file "$ETC/ops-egress.allow" "$k" ops-egress.allow'
+ALLOW_RESTORE = 'cb_restore_file "$ETC/ops-egress.allow" "$k" ops-egress.allow'
+
+
+def allow_list_rollback_problems(install_text: str) -> list:
+    """/etc/clockbot/ops-egress.allow is in the keep-the-old-copy set: kept into etc.old with the other files before the
+    move, and put back by rollback_upgrade with them. Without it the old ops egress proxy reads the host list step 6
+    rendered from the NEW setup file."""
+    out = []
+    keep_at = install_text.find('cb_keep_file "$SETUP_DST" "$k" clockbot.yaml')
+    if ALLOW_KEEP not in install_text or keep_at < 0 \
+            or not 0 <= install_text.index(ALLOW_KEEP) - keep_at < 600:
+        out.append("ops-egress.allow must be kept into etc.old with the setup file, ports.env, agent.env, firewall.nft and sudoers")
+    rb = install_text.find("rollback_upgrade() {")
+    rb_end = install_text.find("\n}\n", rb)
+    if rb < 0 or ALLOW_RESTORE not in install_text[rb:rb_end]:
+        out.append("rollback_upgrade must put ops-egress.allow back with the rest of etc.old")
+    return out
+
+
+def test_train9b_the_keep_and_put_back_set_holds_the_ops_egress_allow_list():
+    assert allow_list_rollback_problems((HOST / "install.sh").read_text(encoding="utf-8")) == []
+
+
+def test_train9b_known_bad_an_install_that_does_not_keep_or_restore_the_allow_list_is_caught():
+    good = (HOST / "install.sh").read_text(encoding="utf-8")
+    assert len(allow_list_rollback_problems(good.replace(ALLOW_KEEP, ":"))) == 1
+    assert len(allow_list_rollback_problems(good.replace(ALLOW_RESTORE, ":"))) == 1
+
+
+@posix_only
+def test_train9b_a_failed_upgrade_puts_back_the_old_ops_egress_allow_list(tmp_path):
+    """The owner adds a page to an outside host in the new setup file (its URL in ops.env, which an upgrade never rolls
+    back), the new code fails step 7. The old install's ops egress proxy must read the old host list, byte for byte and
+    mode for mode, not the one step 6 rendered from the new file. Known-bad, same run: the same file with step 7 passing
+    really renders a different list."""
+    repo, env, _ = _make_fake_host(tmp_path)
+    etc = Path(env["CB_ETC"])
+    assert _run_install(repo, env, _setup(tmp_path)).returncode == 0
+    allow = etc / "ops-egress.allow"
+    v1 = (allow.read_bytes(), allow.stat().st_mode & 0o7777)
+    with (etc / "ops.env").open("a", encoding="utf-8", newline="\n") as f:
+        f.write("NTFY_URL=https://ntfy.example.com/a-long-random-topic-for-the-test\n")
+    paged = _setup(tmp_path, SETUP + "page: {kind: ntfy, url_env: NTFY_URL}\n", "clockbot-paged.yaml")
+    (repo / V2_MARK).write_text("VERSION = 2\n", encoding="utf-8")
+    r = _run_install(repo, env, paged, CB_TEST_BROKEN_MARKER=V2_MARK)
+    assert r.returncode != 0
+    assert "rolled back and healthy" in r.stderr and "NOT healthy" not in r.stderr, r.stderr
+    assert (allow.read_bytes(), allow.stat().st_mode & 0o7777) == v1, allow.read_text(encoding="utf-8")
+    assert not (Path(env["CB_OPT"]) / "etc.old").exists()
+    r_ok = _run_install(repo, env, paged)                       # the known-bad: this file does change the list
+    assert r_ok.returncode == 0, r_ok.stdout + r_ok.stderr
+    assert allow.read_bytes() != v1[0] and b"ntfy.example.com" in allow.read_bytes(), allow.read_text(encoding="utf-8")

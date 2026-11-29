@@ -15,7 +15,7 @@
 #                      the setup file with the new code and the new packages. A file that does not load stops the install
 #                      here: the running install is not touched. Then, on an upgrade, it keeps everything the old install
 #                      runs on (app.old, venv.old, bin.old and etc.old: the old setup file, ports.env, agent.env,
-#                      firewall.nft, sudoers file and units) and moves the new code in by renames
+#                      firewall.nft, ops-egress.allow, sudoers file and units) and moves the new code in by renames
 #   3  (the setup file is checked in step 2, with the new packages)
 #   4  sudoers         rendered by `python -m clockbot.drivers.sudoers`, shape-checked, `visudo -cf` checked, all on a file
 #                      sudo ignores; a failure stops the install before any user, key or unit is made
@@ -157,6 +157,7 @@ rollback_upgrade() {   # put back everything the old install ran on, restart it,
         cb_restore_file "$ETC/ports.env" "$k" ports.env || true
         cb_restore_file "$ETC/agent.env" "$k" agent.env || true
         cb_restore_file "$ETC/firewall.nft" "$k" firewall.nft || true
+        cb_restore_file "$ETC/ops-egress.allow" "$k" ops-egress.allow || true
         cb_restore_file "$SUDOERS_FILE" "$k" sudoers || true
         rm -rf -- "$k"
     fi
@@ -305,6 +306,7 @@ if [ "$UPGRADE" = 1 ]; then
         cb_keep_file "$ETC/ports.env" "$k" ports.env
         cb_keep_file "$ETC/agent.env" "$k" agent.env
         cb_keep_file "$ETC/firewall.nft" "$k" firewall.nft
+        cb_keep_file "$ETC/ops-egress.allow" "$k" ops-egress.allow     # step 6 renders it from the NEW setup file
         cb_keep_file "$SUDOERS_FILE" "$k" sudoers
         for u in $CB_UNITS; do cb_keep_file "$UNIT_DIR/$u" "$k" "$u"; done
         mv "$k" "$OPT/etc.old"
