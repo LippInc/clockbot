@@ -1,4 +1,4 @@
-"""Install polish fix 2, the follow-ups of the re-review (F-a, F-d here; F-b in test_allow, F-c in tests/install)."""
+"""Install polish fix 2, the follow-ups (F-a, F-d here; F-b in test_allow, F-c in tests/install)."""
 from __future__ import annotations
 
 import importlib.util

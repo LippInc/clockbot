@@ -1,4 +1,4 @@
-"""Install polish fix 2: the two gating LOWs of the re-review.
+"""Install polish fix 2: the two gating items (G1, G2).
 
 G1: a chmod the file system refuses prints one line naming the path and the run goes on, for the folders too.
 G2: after the chmod, a file that is still readable by group or others (a file system that ignores chmod, such as WSL's
