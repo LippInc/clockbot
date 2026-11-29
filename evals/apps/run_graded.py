@@ -963,7 +963,10 @@ def main(argv=None, *, shell=None, clock: Callable[[], float] = time.time, sleep
     out_stream = stdout or sys.stdout
 
     def say(msg: str) -> None:
-        print(msg, file=out_stream, flush=True)
+        try:
+            print(msg, file=out_stream, flush=True)
+        except (OSError, ValueError):  # a dead terminal (ssh gone: SIGHUP, then EIO) never stops the cleanup
+            pass
 
     def log(msg: str) -> None:
         say(f"[{_utc(clock())}] {msg}")
