@@ -63,7 +63,7 @@ sudo bash deploy/host/install.sh clockbot.yaml
 
 It checks first (nothing is changed until the checks pass), then stops at the first problem and says what it is. Run it
 again after you edit the file: it changes only what changed. To move a port:
-`sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (the variable goes after `sudo`; before it, sudo drops it. A taken port stops the install and the message prints this line with your file filled in. Defaults: ops API 470, agent 7100, egress
+`sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (the variable goes after `sudo`; before it, sudo drops it. A taken port stops the install and the message prints this line with your file filled in and any other port variable you set kept. Defaults: ops API 470, agent 7100, egress
 proxy 3128, dashboard 8080; all on 127.0.0.1; the ops API port must stay below 600, see below).
 
 ### 3. Look
