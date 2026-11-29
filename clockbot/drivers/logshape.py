@@ -6,14 +6,13 @@ The secret rule itself lives in `clockbot.secretshape` and is not repeated here.
 from __future__ import annotations
 
 from clockbot import secretshape
-from clockbot.pages.clean import ANSI, CONTROLS
+from clockbot.pages.clean import ANSI, CONTROLS, cut_at_word
 
 TAIL_MAX = 500                    # most lines `logs(service, tail)` ever returns
 LINE_CHARS = 2000                 # one line, after masking (the readings layer cuts at the same length)
 WINDOW_MAX_LINES = 10_000         # the window read for a log reading: same caps as `FileLogTail`
 WINDOW_MAX_BYTES = 1024 * 1024
 # a terminal escape: CSI, OSC or a two-byte escape (`clockbot.pages.clean.ANSI`, one home)
-_DELIMS = " \t\"'`,;(){}[]<>|"
 
 
 def clamp_tail(tail) -> int:
@@ -24,15 +23,9 @@ def clamp_tail(tail) -> int:
 
 
 def cap_line(line: str) -> str:
-    """`line` cut to `LINE_CHARS` at a word boundary when there is one in its last 64 characters (a word is never left
-    half-cut when it could be a credential's front half); otherwise cut hard."""
-    if len(line) <= LINE_CHARS:
-        return line
-    cut = line[:LINE_CHARS]
-    for i in range(len(cut) - 1, LINE_CHARS - 65, -1):
-        if cut[i] in _DELIMS:
-            return cut[:i]
-    return cut
+    """`line` cut to `LINE_CHARS` by `clockbot.pages.clean.cut_at_word`: at a word boundary when there is one in its last
+    64 characters (a word is never left half-cut when it could be a credential's front half); otherwise cut hard."""
+    return cut_at_word(line, LINE_CHARS)
 
 
 def clean_line(line: str) -> str:

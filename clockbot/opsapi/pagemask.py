@@ -10,6 +10,10 @@ This text now leaves the machine (ntfy, Slack, a webhook), so a key in it must n
    two halves of a secret back together (a tab inside a token once did exactly that);
 1. every secret the ops API holds is replaced wherever it appears, whatever it looks like (`known_secrets` lists them);
 2. `secretshape.mask_lines` masks what has the shape of a credential: a key, a header, `password=...`, a private key block.
+
+A line is cut to `clean.LINE_CHARS_MAX` characters between steps 1 and 2 (`clean.cap_chars`: at a word boundary when there is one near
+the cut, and the rest replaced by a note of how many characters went), so one huge page cannot hold the ops API's event loop
+while the shape rule reads it. The cut comes after step 1, so a secret it holds is never cut in half.
 """
 from __future__ import annotations
 
@@ -20,7 +24,7 @@ from typing import Any
 
 from clockbot import secretshape
 from clockbot.drivers import k8s
-from clockbot.pages.clean import clean_chars
+from clockbot.pages.clean import cap_chars, clean_chars
 
 MASK = secretshape.MASK
 # A value shorter than this is not a credible secret, and replacing it would wreck plain text ("1", "on", "8000").
@@ -85,10 +89,11 @@ def known_secrets(settings: Any, profile: Any, source_secrets: Mapping[str, str]
 
 
 def mask_page(title: str, lines: list[str], secrets: list[str]) -> tuple[str, list[str]]:
-    """(title, lines) cleaned, then with every known secret replaced, then the credential shapes masked. The title is one
-    line (a line break in it is dropped, as the senders do) and a line holding line breaks is masked piece by piece, so a
-    private key in one line is still seen as a key. The number of lines does not change. What comes out is what every sink
-    sends: a sender's `clean_page` finds nothing left to drop in it."""
+    """(title, lines) cleaned, then with every known secret replaced, each line then cut to `LINE_CHARS_MAX` characters,
+    then the credential shapes masked. The title is one line (a line break in it is dropped, as the senders do; the model
+    holds it to 200 characters) and a line holding line breaks is masked piece by piece, so a private key in one line is
+    still seen as a key. The number of lines does not change. What comes out is what every sink sends: a sender's
+    `clean_page` finds nothing left to drop in it."""
     def hide(text: str, single_line: bool = False) -> str:
         text = clean_chars(text, single_line=single_line)   # the senders' cleaning, first: nothing joins a secret back after this
         for secret in secrets:
@@ -98,7 +103,7 @@ def mask_page(title: str, lines: list[str], secrets: list[str]) -> tuple[str, li
     pieces: list[str] = [hide(title, single_line=True)]
     counts: list[int] = []
     for line in lines:
-        parts = [hide(p) for p in clean_chars(line).split("\n")]
+        parts = cap_chars(hide(line)).split("\n")
         counts.append(len(parts))
         pieces += parts
     masked = secretshape.mask_lines(pieces)

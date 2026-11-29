@@ -10,11 +10,14 @@ every plant found in the receiver's body: sk-ant key, approval token, agent key,
 from __future__ import annotations
 
 import json
+import re
+import time
 
 import pytest
 
 from clockbot.opsapi import outbound, pagemask
 from clockbot.pages import clean_page
+from clockbot.pages.clean import LINE_CHARS_MAX
 from clockbot.secretshape import MASK
 from tests.pages._receiver import Receiver
 
@@ -258,3 +261,56 @@ def test_a_tab_inside_a_key_word_or_a_url_password_cannot_keep_the_value_readabl
     password before the @); the sender then dropped the tab, and the sink read `password=...` and `user:pass@`."""
     _, lines = pagemask.mask_page("t", [f"pass{TAB}word={PASSWORD}", f"https://user:pa{TAB}ss@host.example/x"], [])
     assert lines == [f"password={MASK}", f"https://user:{MASK}@host.example/x"]
+
+
+# ---- LOW-A: one huge page cannot hold the event loop --------------------------------------------------------------
+# Known-bad (run on the code before the cap): the shape rule read the whole of every line on the event loop, and this page
+# (80 lines of 100,000 characters) took about 12 s to answer, so /health and the kill switch waited that long.
+
+LONG = "a=b " * 25_000  # 100,000 characters
+CUT_CHARS = re.compile(r" \(cut: (\d+) characters\)$")
+
+
+async def test_a_page_of_80_lines_of_100_000_characters_is_answered_at_once_cut_and_masked(tmp_path, monkeypatch):
+    r = build(tmp_path, monkeypatch, text=profile_text(None))
+    held_across = LONG[:988] + APPROVAL + LONG[988:]     # a held secret across the 1,000th character
+    hex_across = LONG[:980] + HEX40 + LONG[1020:]        # a 40-hex run across the 1,000th character
+    lines = [held_across, hex_across, LONG[:600] + PLANT + LONG[653:]] + [LONG] * 77
+    t0 = time.perf_counter()
+    resp = await r.client.post("/v1/page", json={**page_body(), "lines": lines}, headers=AGENT)
+    took = time.perf_counter() - t0
+    assert resp.status_code == 200, resp.text[:200]
+    assert took < 1.0, f"the page held the event loop for {took:.2f}s"
+    rec = page_lines(r)[-1]
+    assert rec["lines"] == resp.json()["page"]["lines"] and len(rec["lines"]) == 80
+    text = "\n".join(rec["lines"])
+    for line in rec["lines"]:
+        m = CUT_CHARS.search(line)
+        assert m and int(m.group(1)) >= 98_000, line[-60:]
+        assert len(line) <= LINE_CHARS_MAX + len(m.group()), len(line)
+    for what, value in (("approval token", APPROVAL), ("its first half", APPROVAL[:10]), ("sk-ant key", PLANT),
+                        ("40-hex run", HEX40), ("its first half", HEX40[:20])):
+        assert value not in text, f"{what} reached the store"
+    assert MASK in rec["lines"][2]  # the plant inside the kept part was masked by its shape
+
+
+def test_a_line_over_the_cap_is_cut_at_a_word_boundary_and_says_how_much_was_cut():
+    line = "a=b " * 245 + HEX40 + " tail"  # the hex run sits across the 1,000th character
+    _, lines = pagemask.mask_page("t", [line], [])
+    assert lines == ["a=b " * 244 + "a=b (cut: 46 characters)"]  # cut back to the space before the run: nothing of it left
+
+
+def test_a_line_with_no_word_boundary_near_the_cap_is_cut_hard():
+    _, lines = pagemask.mask_page("t", ["q" * 1000 + HEX40[:20]], [])
+    assert lines == ["q" * 1000 + " (cut: 20 characters)"]
+
+
+def test_a_held_secret_across_the_cap_is_masked_whole_before_the_cut():
+    _, lines = pagemask.mask_page("t", ["x" * 988 + APPROVAL + "y" * 5000], [APPROVAL])
+    # replaced by value first, so the cut takes no half of the secret: it lands inside the mask's own words, at a space
+    assert lines == ["x" * 988 + "[secret (cut: 5008 characters)"]
+
+
+def test_a_line_within_the_cap_is_left_alone():
+    assert pagemask.mask_page("t", ["x" * 500, "y" * LINE_CHARS_MAX], []) == ("t", ["x" * 500, "y" * 1000])
+    assert pagemask.mask_page("t", ["z" * 1001], []) == ("t", ["z" * 1000 + " (cut: 1 character)"])
