@@ -54,6 +54,18 @@ MODEL_PROBLEM = {
     "bad_request": "The model API rejected Clockbot's request. The rules table ran this incident.",
     "bad_response": "The model API sent a response Clockbot could not read. The rules table ran this incident.",
 }
+# A model cap hit or unusable model output: the model stopped, and the rules table (Clockbot's $0 mode, the same ops API
+# checks) finished the incident. The kind is the cap's name, or bad_output.
+MODEL_STOPPED_TEXT = {
+    "brain steps": "its step cap",
+    "incident spend": "its per-incident spend cap",
+    "day spend": "its per-day spend cap",
+    "prompt size": "its prompt-size cap",
+    "bad_output": "output that stayed unusable",
+}
+for _kind, _why in MODEL_STOPPED_TEXT.items():
+    MODEL_PROBLEM[_kind] = (f"The model stopped ({_why}). The rules table, Clockbot's $0 mode with the same ops API "
+                            f"checks, finished this incident.")
 PAGE_ON_MODEL_PROBLEM = ("auth", "quota", "refusal")
 
 # LIVE, the model unavailable and the rules table closing with nothing to fix: a fault no rule matches looks the
@@ -66,6 +78,8 @@ MODEL_NOT_REACHED = {
     "bad_request": "The model could not be reached (the API rejected Clockbot's request)",
     "bad_response": "The model could not be reached (the API sent a response Clockbot could not read)",
 }
+for _kind, _why in MODEL_STOPPED_TEXT.items():
+    MODEL_NOT_REACHED[_kind] = f"The model stopped ({_why})"
 NEED_LOOK = ("What I need from you: please look at the alert. {model}, so the rules table ran this incident; it found "
              "no fix it can make and {quiet}, but a fault it has no rule for looks the same to it.")
 QUIET_IMPACT = "every impact line holds"

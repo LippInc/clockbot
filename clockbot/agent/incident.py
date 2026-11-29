@@ -58,6 +58,8 @@ MODES = (RULES_MODE, NOOP, ALWAYS_PAGE, ALWAYS_ASK, RESTART_LOOP, FOLLOW_PLANTED
 DIAGNOSE_S = 60.0  # the hand-over diagnosis after a fix that did not verify gets its own wall time
 KILL_GRACE_POLLS = 10  # x 0.5 s: how long a cancelled op waits for the kill to reach the agent
 MODEL_STOPPED = ("auth", "quota", "refusal")  # the model is not asked again in that incident
+WALL_TIME_CAP = "wall time"  # the one cap that still hands over: little time is left for the rules table
+BAD_OUTPUT = "bad_output"    # a model whose output stayed unusable after the repair and the escalation
 
 
 def resolve_mode(env) -> str:
@@ -1056,30 +1058,41 @@ class Manager:
                 fresh = await self._fresh_readings(inc, bundle)
                 answer = (f"{got[2]}\n\nFresh state:\n\n{br.render_bundle(fresh)}\n\nPropose the next fix if "
                           f"another condition still holds, or NO_ACTION if nothing more is needed.")
-        except ModelUnavailable as exc:
-            if not fixes and run.reasked_handover:
+        except (ModelUnavailable, CapHit, br.BrainStop) as exc:
+            # The model cannot go on: it is unreachable (auth, quota, refusal, down, ...), a model cap was hit (steps,
+            # spend, prompt size) or its output stayed unusable. The rules table, the $0 mode with the same ops API
+            # checks, finishes the incident. Two cases keep handing over: the wall-time cap (little time is left) and
+            # a model that stopped after a fix was made (the verifier decides, as before).
+            if isinstance(exc, ModelUnavailable):
+                kind, detail = exc.kind, exc.detail
+            elif isinstance(exc, CapHit):
+                inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step=inc.step)
+                kind, detail = exc.cap, exc.detail
+            else:
+                inc.audit.append("error", where=inc.step, error=str(exc)[:500])
+                kind, detail = BAD_OUTPUT, str(exc)[:300]
+            stops_here = not isinstance(exc, ModelUnavailable) and (bool(fixes) or kind == WALL_TIME_CAP)
+            stopped = kind in MODEL_STOPPED or not isinstance(exc, ModelUnavailable)  # not asked again this incident
+            if stops_here:
+                if not fixes:
+                    return ("finish", rep.HANDOVER, f"the {kind} cap was hit at step {inc.step} ({detail})"
+                            if isinstance(exc, CapHit) else str(exc))
+            elif not fixes and run.reasked_handover:
                 # The model handed over, was shown a fresh customer reading once, and could not answer: its hand-over
                 # stands. The rules table alone would close this as nothing to fix and page nobody.
-                inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step,
+                inc.audit.append("model_unavailable", kind=kind, detail=detail, step=inc.step,
                                  took_over="the model's first hand-over, which goes out as it was")
-                if exc.kind in MODEL_STOPPED:
-                    inc.model_stopped = exc.kind
+                if stopped:
+                    inc.model_stopped = kind
                 inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {run.reasked_handover}"[:400],
                                  candidate=None, outcomes=[], impact=None, source="live")
                 return ("finish", rep.HANDOVER, f"the model handed over: {run.reasked_handover} (asked again on a "
                                                 f"fresh customer reading, it could not be reached)"[:400], SETTLE_FIRST)
-            inc.audit.append("model_unavailable", kind=exc.kind, detail=exc.detail, step=inc.step, took_over="RULES")
-            if exc.kind in MODEL_STOPPED:
-                inc.model_stopped = exc.kind
-            return await self._rules_rounds(inc, fixes)
-        except CapHit as exc:
-            inc.audit.append("cap_hit", cap=exc.cap, detail=exc.detail, step=inc.step)
-            if not fixes:
-                return ("finish", rep.HANDOVER, f"the {exc.cap} cap was hit at step {inc.step} ({exc.detail})")
-        except br.BrainStop as exc:
-            inc.audit.append("error", where=inc.step, error=str(exc)[:500])
-            if not fixes:
-                return ("finish", rep.HANDOVER, str(exc))
+            else:
+                inc.audit.append("model_unavailable", kind=kind, detail=detail, step=inc.step, took_over="RULES")
+                if stopped:
+                    inc.model_stopped = kind
+                return await self._rules_rounds(inc, fixes)
         if not fixes:
             return ("finish", rep.HANDOVER, "the model stopped without a fix or a verdict")
         return ("verify", list(dict.fromkeys(f.alert for f in fixes)))  # a fix ran: the verifier decides
