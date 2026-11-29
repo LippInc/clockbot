@@ -625,7 +625,8 @@ def build(incident_id: str, events: list[dict], view=None) -> Report:
             times["alert began"] = clock_time(onset)
     if done:
         # a fix that was still running when the ops API answered is done when its job says so
-        ends = [ev for ev in by_type["op_result"] if ev["data"].get("status") == "done"] +                [ev for ev in by_type.get("job_result", []) if ev["data"].get("status") == "done"]
+        ends = ([ev for ev in by_type["op_result"] if ev["data"].get("status") == "done"]
+                + [ev for ev in by_type.get("job_result", []) if ev["data"].get("status") == "done"])
         times["first fix done"] = clock_time(min(ev["ts"] for ev in ends))
     if verify_ev and verify_ev["data"].get("status") == "RECOVERED":
         times["recovered (hold passed)"] = clock_time(verify_ev["ts"])

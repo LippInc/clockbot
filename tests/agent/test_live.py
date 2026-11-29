@@ -661,6 +661,23 @@ async def test_a_hand_over_whose_re_ask_cannot_reach_the_model_still_goes_out(tm
     assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
 
 
+async def test_a_hand_over_whose_re_ask_gets_unusable_output_says_the_model_stopped_not_that_it_could_not_be_reached(
+        tmp_path):
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    _quiet_rules(ops)
+    script.brain += [_hand_over_citing(ops, 0.95, "client.success_ratio 0.95")]
+    script.brain += [message(text("Thinking."), stop="end_turn")] * 4   # the re-ask: repair, escalation, then BrainStop
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    [u] = of_type(evs, "model_unavailable")
+    assert u["kind"] == "bad_output" and "hand-over" in u["took_over"]
+    [(outcome, reason)] = [(e["data"]["outcome"], e["data"]["reason"]) for e in evs if e["type"] == "outcome"]
+    assert outcome == rep.HANDOVER and "it stopped: bad_output" in reason and "could not be reached" not in reason
+    assert ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
+
+
 async def test_a_hand_over_for_something_no_fix_covers_is_not_asked_again(tmp_path):
     # profiler-dump: a capture file fills the log volume, no fix removes it, customers are fine. The hand-over is
     # right (harness/truth.yaml expects a your_turn page) and rests on no customer reading outside the SLO.

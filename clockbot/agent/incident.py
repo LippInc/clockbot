@@ -1088,8 +1088,10 @@ class Manager:
                     inc.model_stopped = kind
                 inc.audit.append("decision", kind=rules.HANDOVER, reason=f"the model: {run.reasked_handover}"[:400],
                                  candidate=None, outcomes=[], impact=None, source="live")
+                why_not = ("it could not be reached" if isinstance(exc, ModelUnavailable)
+                           else f"it stopped: {kind}")   # a cap or unusable output: the model was reached
                 return ("finish", rep.HANDOVER, f"the model handed over: {run.reasked_handover} (asked again on a "
-                                                f"fresh customer reading, it could not be reached)"[:400], SETTLE_FIRST)
+                                                f"fresh customer reading, {why_not})"[:400], SETTLE_FIRST)
             else:
                 inc.audit.append("model_unavailable", kind=kind, detail=detail, step=inc.step, took_over="RULES")
                 if stopped:
@@ -1592,7 +1594,7 @@ class Manager:
         inc.audit.append("evidence", fresh_after_fix=True, resolved=dict(run.bundle.resolved),
                          called=[e.source for e in new], items=[e.as_audit() for e in new])
         if inc.model_stopped:
-            return  # an auth, quota or refusal stop already handed this incident to the rules table
+            return  # the model stopped (auth, quota, refusal, down, a cap or unusable output): the rules table has it
         inc.step = "diagnosis"
         run.session.deadline = self.clock() + DIAGNOSE_S
         try:
