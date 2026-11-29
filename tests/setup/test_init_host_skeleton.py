@@ -108,7 +108,7 @@ def test_the_skeleton_output_has_nothing_docker_only_and_the_venv_check_line(tmp
         assert word not in out + text, word
     assert f"{VENV_CHECK} {tmp_path / 'clockbot.yaml'}" in out
     assert "  python tools/setup.py check" not in out and "\npython tools/setup.py check" not in out
-    assert 'the "Install on a host (systemd)" section of README.md' in out
+    assert "follow deploy/host/README.md" in out
 
 
 def test_a_compose_app_on_a_host_install_keeps_todays_read(tmp_path):
