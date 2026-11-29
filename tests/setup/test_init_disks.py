@@ -147,3 +147,30 @@ def test_host_log_folder_wording_names_the_dropin_for_compress_and_nothing_for_d
         assert "reading disk use on the host needs nothing" in htext and "reading disk use on the host needs nothing" in hsaid
         assert f"ReadWritePaths={path}" in hsaid
         assert "sudo systemctl edit clockbot-opsapi" in htext and "sudo systemctl restart clockbot-opsapi" in htext
+
+
+def test_log_folder_disk_lines_carry_for_s_only_with_two_or_more_services(tmp_path):
+    from clockbot.setup.check import impact_warnings
+    from tests.setup import test_init_host_fix1 as HF
+    # 1) Docker 2 services -> for_s: 120 and no check warnings when switched on
+    text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
+    disk_ln = next(ln for ln in text.splitlines() if "disk./srv/demo/logs.used_ratio" in ln)
+    assert "for_s: 120" in disk_ln
+    # 2) Docker 1 service -> no for_s
+    one = [mk("demo-web-1", "web", exposed=[8000], published={8000: 8080})]
+    one[0]["Mounts"] = [bind("/srv/demo/logs", "/app/logs")]
+    code, text1, _said1, *_ = run_init(tmp_path, one, Fetch({"http://127.0.0.1:8080/": 200}), out_name="one.yaml")
+    assert code == 0
+    disk_ln1 = next(ln for ln in text1.splitlines() if "disk./srv/demo/logs.used_ratio" in ln)
+    assert "for_s" not in disk_ln1
+    # 3) systemd 1 service (db-only) -> no for_s
+    db_text = HF.build("db-only-no-impact-no-actions")
+    db_disk = next(ln for ln in db_text.splitlines() if "disk./var/log/mariadb.used_ratio" in ln)
+    assert "for_s" not in db_disk
+    # 4) systemd 2+ services (live-shaped) -> for_s: 120 and no check warnings when all-on
+    live_text = HF.build("live-shaped")
+    live_disk = next(ln for ln in live_text.splitlines() if "disk./var/log/blog-web.used_ratio" in ln)
+    assert "for_s: 120" in live_disk
+    on = HF.turn_on(live_text, HF.marker_lines(live_text))
+    p = HF.write_load(tmp_path, "live_on", on)
+    assert impact_warnings(p) == []

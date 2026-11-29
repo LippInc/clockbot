@@ -903,8 +903,8 @@ def log_where(path: str, fids: list) -> str:
     return D.host_log_where(path, f"LogsDirectory= of {', '.join(fids)}")
 
 
-def disk_extra(withhealth: list, front, logs: list) -> tuple:
-    return D.disk_extra(withhealth, front, logs, log_where)
+def disk_extra(withhealth: list, front, logs: list, for_s: Optional[int] = None) -> tuple:
+    return D.disk_extra(withhealth, front, logs, log_where, for_s=for_s)
 
 
 def render(d: Draft, front: Optional[D.Front] = None) -> str:
@@ -979,9 +979,9 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
         if front is not None:
             add("  - " + D.front_impact(for_s))
-        for line in D.disk_impact_lines(logs, log_where):
+        for line in D.disk_impact_lines(logs, log_where, for_s=for_s):
             add(D.off(line + "; to watch its disk use, delete the first character of this line (the #)"))
-    for ln in D.front_readings(front, for_s, bool(withhealth), disk_extra(withhealth, front, logs)):
+    for ln in D.front_readings(front, for_s, bool(withhealth), disk_extra(withhealth, front, logs, for_s=for_s)):
         add(ln)
     if d.prom is not None:
         unit, addr, port = d.prom

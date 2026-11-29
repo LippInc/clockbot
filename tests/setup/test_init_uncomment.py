@@ -422,6 +422,20 @@ def test_every_switch_on_line_of_every_draft_on_at_once_loads(tmp_path):
             raise AssertionError(f"{shape}: {exc}") from exc
 
 
+def test_every_all_on_draft_with_log_folders_has_no_impact_warnings(tmp_path):
+    """Switching on every line (including log-folder disk lines) of a 2+-service Docker or systemd draft gives no
+    app-wide `for_s` warning from `check`."""
+    from clockbot.setup.check import impact_warnings
+    for shape, (text, _said) in built(tmp_path).items():
+        lines = text.split("\n")
+        pages = [i for i in candidates(lines) if PAGE.match(lines[i])]
+        at = [i for i in candidates(lines) if not PAGE.match(lines[i])] + pages[:1]
+        path = tmp_path / "all_on_warn.yaml"
+        path.write_text(switch_on(lines, at), encoding="utf-8", newline="\n")
+        prof = load(path)
+        assert impact_warnings(prof) == [], shape
+
+
 # ---- LOW-6: the summary names how many lines to switch on, the same number as the block -----------------
 def front_note_count(text: str) -> int:
     return int(re.search(r"each of the (\d+) lines directly below this one", text).group(1))

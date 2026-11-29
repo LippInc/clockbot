@@ -1004,19 +1004,24 @@ def log_where(install: str) -> Callable[[str, list], str]:
     return lambda path, fids: host_log_where(path, f"a bind mount of {', '.join(fids)}")
 
 
-def disk_impact_lines(logs: list, where: Callable[[str, list], str], header_off: bool = False) -> list:
+def disk_impact_lines(logs: list, where: Callable[[str, list], str], header_off: bool = False,
+                      for_s: Optional[int] = None) -> list:
     """The impact line of each log folder, as the file needs it (`  - {...}` with its note), to be written commented.
-    `header_off`: the file's `impact:` line is itself a comment, so the line names it as the one to switch on too."""
+    `header_off`: the file's `impact:` line is itself a comment, so the line names it as the one to switch on too.
+    `for_s`: when the file has 2 or more services, the longest `start_s` (`front_for_s`), so switching the line on does
+    not trigger `check`'s app-wide `for_s` warning."""
     more = ("; to watch its disk use, delete the first character (the #) of this line and of the `impact:` line above"
             if header_off else "")
-    return [f"  - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}   # <- {where(path, fids)}{more}"
+    tail = "" if for_s is None else f", for_s: {for_s}"
+    return [f"  - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9{tail}}}   # <- {where(path, fids)}{more}"
             for path, fids, _aid in logs]
 
 
-def disk_extra(withhealth: list, front: Optional[Front], logs: list, where: Callable[[str, list], str]) -> tuple:
+def disk_extra(withhealth: list, front: Optional[Front], logs: list, where: Callable[[str, list], str],
+               for_s: Optional[int] = None) -> tuple:
     """The disk lines that go right after the commented `impact:` line: only when the file has no `impact:` list at all
     (no health URL, no --front-door), so there is one `#impact:` header and not one per writer."""
-    return tuple(disk_impact_lines(logs, where, True)) if not withhealth and front is None else ()
+    return tuple(disk_impact_lines(logs, where, True, for_s=for_s)) if not withhealth and front is None else ()
 
 
 def actions_off_header(n: int, mount: str = "") -> str:
@@ -1407,16 +1412,17 @@ def render(found: Found, install: str = "docker") -> str:
     logs = log_folders(found)
     where = log_where(install)
     mount = MOUNT_FIRST if install == "docker" else HOST_WRITE_FIRST
+    for_s = front_for_s(list(found.services.values()))
     if withhealth or found.front is not None:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
         if found.front is not None:
-            add("  - " + front_impact(front_for_s(list(found.services.values()))))
-        for line in disk_impact_lines(logs, where):
+            add("  - " + front_impact(for_s))
+        for line in disk_impact_lines(logs, where, for_s=for_s):
             add(off(line + "; to watch its disk use, delete the first character of this line (the #)"))
-    for ln in front_readings(found.front, front_for_s(list(found.services.values())), bool(withhealth),
-                             disk_extra(withhealth, found.front, logs, where)):
+    for ln in front_readings(found.front, for_s, bool(withhealth),
+                             disk_extra(withhealth, found.front, logs, where, for_s=for_s)):
         add(ln)
     if found.prometheus is not None:
         p = found.prometheus
