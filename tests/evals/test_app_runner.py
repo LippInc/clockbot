@@ -2164,7 +2164,7 @@ def test_low5_no_doc_says_fault_still_present_is_never_read():
                  encoding="utf-8")}
     for name, text in texts.items():
         flat = " ".join(x.lstrip("# ") for x in text.splitlines())
-        for sentence in re.split(r"(?<=[.;])\s", flat):
+        for sentence in re.split(r"(?<=\.)\s", flat):  # whole sentences: a clause after ";" counts too
             if "never read" in sentence:
                 assert "fault_still_present" not in sentence, (name, sentence)
     assert "fault_still_present is read by the verdict" in " ".join(RG.__doc__.split())
@@ -2209,3 +2209,27 @@ def test_low7_a_signal_at_the_revert_shield_line_still_reverts(tmp_path, path):
     assert fired and rc == RG.EXIT_INTERRUPTED
     assert (tmp_path / "f1.reverted").exists()  # the revert ran
     assert "nothing to restore" in (tmp_path / "out" / "RESTORE.sh").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("kind", ["docker", "host"])
+@pytest.mark.parametrize("works", [True, False])
+def test_low4_restore_sh_with_a_mode_line_is_done_only_when_the_mode_line_works(tmp_path, kind, works):
+    # the mode line's own command is `true` or `false` here (docker / systemctl stand-ins): a failed set-back keeps
+    # the file, a good one rewrites it
+    w = World(tmp_path)
+    tool = "true" if works else "false"
+    if kind == "docker":
+        inst = RG.DockerInstall(w.install, None, w, w.clock, w.sleep, lambda m: None, docker=tool)
+    else:
+        inst = RG.HostInstall(w, w.clock, w.sleep, lambda m: None, systemctl=tool, dropin_root=str(tmp_path / "run"))
+    r = RG.Restore(tmp_path / "out", inst, w.clock, lambda m: None, str(tmp_path))
+    r.mode = "RULES"
+    r.write()
+    before = r.path.read_text(encoding="utf-8")
+    assert "nothing to restore" not in before and f"{tool} " in before
+    res = RG.Shell().run(f"sh {RG.shlex.quote(r.path.as_posix())}", 30)
+    after = r.path.read_text(encoding="utf-8")
+    if works:
+        assert res.ok and "nothing to restore" in after
+    else:
+        assert res.rc == 1 and after == before
