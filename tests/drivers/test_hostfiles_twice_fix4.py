@@ -248,7 +248,14 @@ def test_a_second_real_rollover_while_the_not_ours_file_is_away_from_its_name_lo
               "stamped": {"app.log": B, "app.log.1": A, "app.log.1.gz": gzip.compress(b"an older round")},
               "finish": {"app.log": B, "app.log.1": A, "app.log.1.gz": gzip.compress(A)}}
     d = folder_of(tmp_path, shapes[path])
-    h = logging.handlers.RotatingFileHandler(d / "app.log", maxBytes=1, backupCount=10, delay=True)
+    class Counting(logging.handlers.RotatingFileHandler):        # counts the rollovers CPython's code really did
+        rolls = 0
+
+        def doRollover(self):
+            type(self).rolls += 1
+            return super().doRollover()
+
+    h = Counting(d / "app.log", maxBytes=1, backupCount=10, delay=True)
     real_rename, real_stat, state = os.rename, os.stat, {"r1": 0, "r2": 0}
 
     def our_rename(src, dst, *a, **k):
@@ -271,7 +278,7 @@ def test_a_second_real_rollover_while_the_not_ours_file_is_away_from_its_name_lo
     finally:
         monkeypatch.setattr(os, "stat", real_stat)
         h.close()
-    assert state["r1"] == 1 and state["r2"] == 1, state            # both forced steps ran
+    assert state["r1"] == 1 and state["r2"] == 1 and Counting.rolls == 2, (state, Counting.rolls)    # both forced steps really ran
     for label, body in (("A", A), ("B", B), ("C", C)):
         assert holds(tmp_path, body), (path, label, got, sorted(p.name for p in d.iterdir()))
     assert got["kept_as"].startswith("app.log.1.clockbot-kept-") and (d / got["kept_as"]).read_bytes() == B
