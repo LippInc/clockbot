@@ -34,10 +34,11 @@ from typing import Any
 
 import httpx
 
+from clockbot.opsapi import folders
 from clockbot.opsapi.app import create_app, profile_path
 from clockbot.opsapi.registry import PLATFORM_VERBS
 from clockbot.profile import Profile, ProfileError, Reason, load
-from clockbot.readings import ReadingsSource, log_tail_for
+from clockbot.readings import ReadingsSource, log_tail_for, mounts
 
 PORT = 7000
 HOST_FLAG = "CLOCKBOT_HOST_DRIVERS"
@@ -155,16 +156,43 @@ def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: htt
     return out
 
 
+def _check_folders(profile: Profile, env: Mapping[str, str], path: str,
+                   view: mounts.ContainerView | None) -> list[Reason]:
+    """The container install only (ops API not on the host): load the container's mount view and make it the one the
+    readings ask, whether or not the file has a disk line yet (a line added later and applied with /v1/reload meets it).
+    Every declared disk path and compress_logs folder must be inside a mount the owner added to this container, a
+    compress folder on a writable one. The host install reads its own disks: no view, no reasons."""
+    if _on_host(env):
+        mounts.activate(None)
+        return []
+    unreadable = ""
+    if view is None:
+        try:
+            view = mounts.load_view(own=mounts.own_mounts(env, path))
+        except OSError as exc:
+            view, unreadable = mounts.ContainerView([]), f"{type(exc).__name__}: {exc}"
+    mounts.activate(view, unreadable)
+    return folders.reasons(profile, view, unreadable)
+
+
 def build(env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = None, clock: Any = None,
-          create: Any = create_app, say: Callable[[str], None] | None = None):
-    """The app this launcher serves: the file named by env CLOCKBOT_PROFILE, its drivers, its readings source."""
+          create: Any = create_app, say: Callable[[str], None] | None = None,
+          view: mounts.ContainerView | None = None):
+    """The app this launcher serves: the file named by env CLOCKBOT_PROFILE, its drivers, its readings source.
+    `view` is the container's mounts (default: this process's /proc/self/mountinfo)."""
     path = profile_path(env.get("CLOCKBOT_PROFILE"))   # unset or `legacy`: one line naming the file, exit 2
     if create is create_app and os.environ.get("CLOCKBOT_PROFILE", "").strip() != path:
         # create_app reads CLOCKBOT_PROFILE from the process environment; a different `env` would load another file
         # than the one these drivers were built for.
         raise ProfileError([Reason("", None, "CLOCKBOT_PROFILE must be set in the process environment")])
     profile = load(path)
-    drivers = drivers_for(profile, env, http=http, clock=clock, say=say)
+    folder_reasons = _check_folders(profile, env, path, view)
+    try:
+        drivers = drivers_for(profile, env, http=http, clock=clock, say=say)
+    except ProfileError as exc:
+        raise ProfileError(exc.reasons + folder_reasons) from None
+    if folder_reasons:
+        raise ProfileError(folder_reasons)
     readings = ReadingsSource(profile, drivers, http if http is not None else httpx.AsyncClient(),
                               log_tail=log_tail_for(profile, drivers))
     return create(drivers=drivers, readings=readings)

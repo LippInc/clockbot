@@ -42,6 +42,7 @@ from .. import secretshape
 from ..drivers import logshape
 from ..profile import VERB_ORDER
 from ..profile.schema import DISK_READING_RE, SERVICE_READINGS, default_unit
+from ..readings import mounts
 from ..readings.host import declared_disk_paths, disk_reading_name
 
 DRIVER_TIMEOUT_S = 5.0        # one driver call (state, resolve, logs)
@@ -312,6 +313,9 @@ def _scan_folder(path: str) -> dict:
 
     out: dict = {"size_bytes": None, "used_ratio": None, "files": [], "more_files": 0, "more_bytes": 0,
                  "truncated": False, "error": None}
+    if mounts.refusal(path) is not None:     # the Docker install: a folder the owner did not mount is the container's own
+        out["error"] = "not a mounted folder"
+        return out
     try:
         usage = shutil.disk_usage(path)
         if usage.total > 0:
