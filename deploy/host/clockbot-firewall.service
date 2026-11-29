@@ -1,0 +1,22 @@
+[Unit]
+Description=Clockbot firewall: the agent user may connect to the ops API and the egress proxy only
+Documentation=file:///opt/clockbot/app/deploy/host/README.md
+# The agent unit Requires= this one: if the rule cannot be loaded, the agent does not start.
+Before=clockbot-agent.service
+# The owner's own firewall (nftables.service, whose stock config starts with `flush ruleset`) wipes this table when it is
+# restarted or stopped. PartOf= makes a restart of nftables restart this unit (the table comes back, after nftables has
+# loaded) and a stop of nftables stop it, which stops the agent: fail closed. A flush by hand, or `nft -f` of an
+# owner's file, is not seen by systemd: clockbot-firewall-watch.timer looks every 15 s and re-applies, or stops the agent.
+After=nftables.service
+PartOf=nftables.service
+
+[Service]
+# The one unit that runs as root: loading an nftables rule needs it. It runs two fixed commands and holds no secret.
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/clockbot/firewall.nft
+# the dash: after a flush the table is already gone, and that must not make the stop (and a restart) fail
+ExecStop=-/usr/sbin/nft delete table inet clockbot
+
+[Install]
+WantedBy=multi-user.target

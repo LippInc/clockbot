@@ -1,0 +1,31 @@
+[Unit]
+Description=Clockbot dashboard (holds no key and no token; reads the ops API and the agent, 127.0.0.1 only)
+After=network.target clockbot-opsapi.service clockbot-agent.service
+Wants=clockbot-opsapi.service clockbot-agent.service
+
+[Service]
+Type=simple
+User=clockbot-dash
+Group=clockbot-dash
+EnvironmentFile=/etc/clockbot/ports.env
+Environment=PYTHONPATH=/opt/clockbot/app
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/opt/clockbot/venv/bin/python /opt/clockbot/bin/serve.py dashboard
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+CapabilityBoundingSet=
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1/32
+RestrictAddressFamilies=AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

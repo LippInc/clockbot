@@ -1,0 +1,24 @@
+# The agent's network limit. install.sh fills in the two ports (/etc/clockbot/firewall.nft) and
+# clockbot-firewall.service loads it; the agent unit requires that unit, so the agent never runs without it.
+#
+# Why nftables and not systemd's IPAddressAllow= alone: IPAddressAllow= filters by ADDRESS, never by port. An app that
+# listens on 0.0.0.0:<port> answers on 127.0.0.1 and on every other address of this host, so any address the agent may
+# reach also reaches that app. A rule on the agent's USER that names address AND port can say "the ops API's port and
+# the egress proxy's port, nothing else": a connect to the app's port is refused whatever address the app listens on.
+# (The agent unit also sets IPAddressDeny=any, IPAddressAllow=127.0.0.1/32: a second wall that keeps the internet out
+# even if this table were missing. It does not keep a loopback app out; this rule does.)
+#
+# The first two lines make a reload safe: add the table if absent, delete it, create it again.
+table inet clockbot
+delete table inet clockbot
+table inet clockbot {
+  chain agent_out {
+    type filter hook output priority 0; policy accept;
+    # answers on connections the agent accepted (the ops API calls it, the dashboard reads it) and on the ones below
+    meta skuid "clockbot-agent" ct state established,related accept
+    # the ops API and the egress proxy, on loopback; the egress proxy is the agent's one way out
+    meta skuid "clockbot-agent" ip daddr 127.0.0.1 tcp dport { @OPS_PORT@, @EGRESS_PORT@ } accept
+    # everything else from the agent's user is refused: any other port, any other address, UDP, IPv6
+    meta skuid "clockbot-agent" reject
+  }
+}
