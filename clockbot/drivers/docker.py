@@ -427,9 +427,12 @@ class DockerDriver:
         """`health` is the service's declared health address (Service.health), passed by the caller: a request param can
         never name it. With it, restart has a third step that waits until the service answers healthy."""
         if verb == "compress_logs":
+            # The registry never asks a driver for this verb: the ops API compresses the declared folder itself
+            # (`hostfiles.compress_steps`), so this is only a guard for a caller that does.
             raise DriverRefused(
-                "compress_logs is not done on a docker service: its log files live in Docker's own storage, which Clockbot "
-                "never touches. Declare a folder on a bind mount and use the systemd/host path for it, or declare a run_action")
+                "the docker driver does not compress logs: the ops API compresses the action's folder itself, so the folder "
+                "must be mounted into the ops API container writable (see deploy/docker/README.md, \"Disks and log folders\"); "
+                "a container's own log files in Docker's storage are never touched")
         if verb != "restart":
             raise DriverRefused(f"the docker driver does not do the verb {verb!r}; it does restart only")
         if health is not None:

@@ -46,6 +46,7 @@ from typing import Any
 
 from ..profile.rules import RULES
 from ..profile.schema import DISK_READING_RE, IDEMPOTENCY_TOKEN, SERVICE_READINGS, SERVICE_TOKEN
+from ..readings import mounts
 from ..readings.host import kit_disk_paths
 from ..watch import triggers as rule_tests
 from . import config
@@ -647,8 +648,17 @@ async def compress_logs(env: Env, entry, params: dict, key: str | None = None) -
     from ..drivers.hostfiles import rotated_files
     svc = entry.service_of(params)
     a = entry.action
-    target, resolved = await _resolve(env, svc)
     folder = a.folder_for(svc)
+    if env.profile.services[svc].platform.kind == "docker":
+        # The ops API compresses the folder itself (rotated files are not open), so the fix needs the folder, never a
+        # running container: a disk fill that stopped the app must not block it. The folder must be one the ops API
+        # truly sees and can write (`readings.mounts`).
+        target, why = None, mounts.folder_problem(folder)
+        resolved = RCheck("folder_writable", MET if why is None else NOT_MET,
+                          f"{folder} is a folder the ops API can write" if why is None else f"{folder} is {why}",
+                          source="host")
+    else:
+        target, resolved = await _resolve(env, svc)
     disk = f"disk.{folder}.used_ratio"
     await env.reader.refresh([disk])
     used = await env.reader.get(disk)

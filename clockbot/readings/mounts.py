@@ -172,6 +172,19 @@ def active() -> ContainerView | None:
     return _active
 
 
+def folder_problem(path: str) -> str | None:
+    """Why `path` is not a folder this process can compress logs in (None: it can). In the container install the folder
+    must be inside a writable mount of the owner's that the ops API's user can write; on the host it must be a folder
+    this user can write."""
+    view = _active
+    if view is not None:
+        v = view.verdict(path, True)
+        return None if v.ok else v.why
+    if not os.path.isdir(path):
+        return "not a folder here"
+    return None if _own_writable(path) else "not writable by the ops API's user (writable is needed)"
+
+
 def refusal(path: str, writable: bool = False) -> str | None:
     """Why the active view does not see `path` (None: seen, or no view is active)."""
     view = _active

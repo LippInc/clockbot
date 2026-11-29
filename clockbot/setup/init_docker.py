@@ -176,6 +176,7 @@ class Svc:
     dropped_deps: list = field(default_factory=list)  # Compose depends_on targets that have no health line (file ids)
     containers: int = 0
     inspect: list = field(default_factory=list)       # raw inspect dicts, used for the Alertmanager config only
+    log_mounts: list = field(default_factory=list)    # host paths of its bind mounts that look like log folders
 
 
 @dataclass
@@ -430,6 +431,52 @@ def group_projects(infos: list, skipped: list, refused: Optional[list] = None) -
     return {p: cs for p, cs in projects.items() if any(_get(c, "State", "Running") is True for c in cs)}
 
 
+SAFE_FOLDER = re.compile(r"/[A-Za-z0-9_.@+-]+(?:/[A-Za-z0-9_.@+-]+)*")
+FOLDER_MAX = 200
+
+
+def log_mounts_of(inspects: list):
+    """(host paths, number skipped) of the bind mounts of a service whose host path or target says `log`. A named
+    volume is never one (its host path is Docker's). A path init could not write into the file as plain text (spaces,
+    quotes, `..`, a secret-shaped name) is counted, never echoed."""
+    found: list = []
+    unsafe = 0
+    for ins in inspects:
+        ms = ins.get("Mounts")
+        for m in (ms if isinstance(ms, list) else []):
+            if not (isinstance(m, dict) and m.get("Type") == "bind"):
+                continue
+            src, dest = m.get("Source"), m.get("Destination")
+            if not (isinstance(src, str) and isinstance(dest, str)):
+                continue
+            if "log" not in src.lower() and "log" not in dest.lower():
+                continue
+            if (len(src) > FOLDER_MAX or not SAFE_FOLDER.fullmatch(src) or posixpath.normpath(src) != src
+                    or ".." in src.split("/") or secret_rule(src)):
+                unsafe += 1
+                continue
+            if src not in found:
+                found.append(src)
+    return found, unsafe
+
+
+def log_folders(found: "Found") -> list:
+    """[(host path, [service ids], action id)] in service order, one row per folder."""
+    rows: dict = {}
+    for s in found.services.values():
+        for path in s.log_mounts:
+            rows.setdefault(path, []).append(s.fid)
+    out: list = []
+    taken: set = set()
+    for i, (path, fids) in enumerate(rows.items(), 1):
+        aid = f"compress_{fids[0]}"
+        if len(aid) > ACTION_ID_MAX or secret_rule(aid) or aid in taken:
+            aid = f"compress_logs_{i}"
+        taken.add(aid)
+        out.append((path, fids, aid))
+    return out
+
+
 def build_services(infos: list, skipped: list, notes: list) -> dict:
     services: dict = {}
     for ins in infos:
@@ -475,6 +522,10 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
                 s.depends_on.append(d)
     for s in services.values():
         s.kind = classify(s.image_raw, s.exposed) if s.image_raw else None
+        s.log_mounts, unsafe = log_mounts_of(s.inspect)
+        if unsafe:
+            notes.append(f"service {s.name}: {unsafe} bind mount(s) that look like log folders have a path init cannot "
+                         "write safely, so no disk or compress_logs lines are drafted for them")
     ids = assign_file_ids(sorted(services))
     for name in sorted(services):
         if ids[name] is None:
@@ -930,6 +981,13 @@ def render(found: Found, install: str = "docker") -> str:
                 "budget: \"2/h\"}")
     else:
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
+    for path, fids, aid in log_folders(found):
+        add(f"# Log folder {path} (a bind mount of {', '.join(fids)}). The two lines below are off until you remove their # "
+            "(see \"You decide these\": the folder must be mounted into the ops API first):")
+        add(f"#   under impact:   - {{reading: {q('disk.' + path + '.used_ratio')}, op: \"<\", value: 0.9}}")
+        add(f"#   under actions:  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], "
+            f"folder: {q(path)}, ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # trims rotated logs; "
+            "stays in watch until you allow it")
     add("# To be paged on your phone or in Slack, replace the page line below with one of these two lines")
     add("# (the env var holds your ntfy topic URL, or the Slack webhook URL):")
     add("#   {kind: \"ntfy\", url_env: \"NTFY_URL\"}")
@@ -1061,6 +1119,19 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
                          f"own {AM_DEFAULT_REPEAT_S} s (4 h) counts, + {RESOLVE_PAD_S} s")
             else:
                 L.append(f"     resolve_after_s is {secs} (its largest repeat_interval + {RESOLVE_PAD_S} s)")
+    for path, fids, aid in log_folders(found):
+        n += 1
+        names = ", ".join(fids)
+        if install == "host":
+            L.append(f"  {n}. log folder {path} (service {names}): the ops API on the host reads it directly, no mount "
+                     "is needed; to read its disk use or trim its rotated logs, remove the # from its two lines in the file")
+        else:
+            line = f"- {{type: bind, source: {path}, target: {path}, read_only: true, bind: {{create_host_path: false}}}}"
+            L.append(f"  {n}. log folder {path} (service {names}): to read its disk use or trim its rotated logs, first "
+                     f"mount it into the ops API: add this under `opsapi:` `volumes:` in deploy/docker/compose.yml:  "
+                     f"{line}  (read-only is enough to read the disk; compress_logs needs the same line writable, "
+                     "without read_only), then remove the # from its two lines in the file; until then the ops API "
+                     "refuses to start on a disk it cannot see. See deploy/docker/README.md, \"Disks and log folders\"")
     n += 1
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
              "(the comment above it shows the two options)")
