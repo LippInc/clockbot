@@ -64,18 +64,27 @@ async def test_public_demo_reads_still_work(monkeypatch):
     assert (await c.get("/api/stream")).status_code == 200
 
 
-def _run_dashboard_dom(config_payload: dict | None, wait_config: bool = False) -> dict:
-    """Execute static/index.html + static/app.js in Node vm and inspect rendered DOM state."""
+def _run_dashboard_dom(config_payload: dict | None, wait_config: bool = False, world: dict | None = None,
+                       script: list | None = None) -> dict:
+    """Execute static/index.html + static/app.js in Node vm and inspect rendered DOM state.
+
+    `world` serves realistic payloads (ops /api/status, /api/incidents list + per-id details, chaos
+    scenarios/status, the POST /break answer, the grader's card). `script` drives steps
+    ({click}, {emit}, {wait}, {snap}) and returns {name: snapshot, ..., final: snapshot};
+    without it a single flat snapshot comes back (as before).
+    """
     node = shutil.which("node")
     if node is None:
         pytest.skip("node not installed")
-    script = r"""
+    harness_js = r"""
 const fs = require("fs");
 const vm = require("vm");
 const path = require("path");
 
 const staticDir = process.argv[1];
-const mode = JSON.parse(process.argv[2]); // { configPayload, waitConfig }
+let mode = null; // { configPayload, waitConfig, world, script } — read from stdin (argv breaches the Win32 command-line length limit)
+let modeResolve = null;
+const modeReady = new Promise((res) => { modeResolve = res; });
 
 class El {
   constructor(tag) {
@@ -91,7 +100,7 @@ class El {
     this._text = "";
     this.title = "";
     this.role = "";
-    this.style = {};
+    this.style = { setProperty(k, v) { this[k] = v; } };
     this.scrollTop = 0;
     this.scrollHeight = 0;
     this.clientHeight = 100;
@@ -199,6 +208,11 @@ class El {
   }
   focus() {}
   scrollTo() {}
+  contains(node) {
+    if (node === this) return true;
+    for (const c of this.children) if (c.contains(node)) return true;
+    return false;
+  }
   _matchesSimple(sel) {
     const s = sel.trim();
     if (!s) return false;
@@ -298,29 +312,63 @@ const statusPayload = {
   headline: { quiet: false, text: "Needs a look", reasons: [] },
 };
 
+let esInst = null;
 const windowObj = {
   document: documentObj,
   Node: El,
   AbortController: class { constructor() { this.signal = {}; } abort() {} },
-  EventSource: class { addEventListener() {} close() {} },
+  EventSource: class {
+    constructor() { esInst = this; this._ls = new Map(); }
+    addEventListener(ev, fn) { if (!this._ls.has(ev)) this._ls.set(ev, []); this._ls.get(ev).push(fn); }
+    close() {}
+  },
   IntersectionObserver: class { observe() {} unobserve() {} },
   matchMedia: () => ({ matches: true }),
   setTimeout(fn, ms) { pendingTimers.push([fn, ms]); return pendingTimers.length; },
   clearTimeout() {},
   setInterval() { return 1; },
-  fetch(url) {
+  fetch(url, opts) {
+    return modeReady.then(() => windowObj._fetchImpl(url, opts));
+  },
+  _fetchImpl(url, opts) {
     const u = String(url);
-    const jsonResp = (obj) => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(obj) });
+    const method = String((opts && opts.method) || "GET").toUpperCase();
+    const world = mode.world || null;
+    const jsonResp = (obj, ok = true, status = 200) => Promise.resolve({ ok, status, json: () => Promise.resolve(obj) });
     if (u.startsWith("/api/config")) {
       if (mode.waitConfig) {
         return new Promise((resolve) => { pendingConfigResolve = () => resolve(jsonResp(mode.configPayload)); });
       }
       return jsonResp(mode.configPayload);
     }
-    if (u.startsWith("/api/status")) return jsonResp(statusPayload);
-    if (u.startsWith("/api/incidents")) return jsonResp({ mode: "RULES", incidents: [] });
-    if (u.endsWith("/scenarios")) return jsonResp({ scenarios: [{ name: "bad-deploy", title: "Bad deploy" }] });
-    if (u.endsWith("/status")) return jsonResp({ active_run: null });
+    if (u.startsWith("/api/status")) return jsonResp(world && world.status ? world.status : statusPayload);
+    if (u.startsWith("/api/incidents/")) {
+      const id = decodeURIComponent(u.slice("/api/incidents/".length));
+      const d = world && world.details ? world.details[id] : null;
+      return d ? jsonResp(d) : jsonResp({ detail: "unknown incident" }, false, 404);
+    }
+    if (u.startsWith("/api/incidents")) {
+      return jsonResp(world && world.incidents ? { mode: "LIVE", incidents: world.incidents } : { mode: "RULES", incidents: [] });
+    }
+    const chaos = mode.configPayload && mode.configPayload.chaos_url ? String(mode.configPayload.chaos_url).replace(/\/+$/, "") : null;
+    const card = mode.configPayload && mode.configPayload.card_url ? String(mode.configPayload.card_url).replace(/\/+$/, "") : null;
+    if (chaos && u.startsWith(chaos + "/")) {
+      const p = u.slice(chaos.length);
+      if (p === "/scenarios") {
+        return jsonResp(world && world.scenarios ? world.scenarios : { scenarios: [{ name: "bad-deploy", title: "Bad deploy" }] });
+      }
+      if (p === "/status") return jsonResp(world && world.chaosStatus ? world.chaosStatus : { active_run: null });
+      if (p.startsWith("/break/") && method === "POST") {
+        if (world && world.break) return jsonResp(world.break);
+        return jsonResp({ detail: "no such route" }, false, 404);
+      }
+      return jsonResp({ detail: "no such route" }, false, 404);
+    }
+    if (card && u.startsWith(card + "/")) {
+      const p = u.slice(card.length);
+      if (p === "/card") return jsonResp(world && world.cards ? world.cards : { cards: [] });
+      return jsonResp({ detail: "no such route" }, false, 404);
+    }
     return jsonResp({});
   },
 };
@@ -336,8 +384,16 @@ function snapshot() {
   const unlock = root.querySelector("#unlock");
   const banner = root.querySelector("#public-banner");
   const brk = root.querySelector("#break");
+  const legs = root.querySelectorAll(".leg");
+  const honest = root.querySelector("#relay-honest");
+  const honestLink = honest ? honest.querySelector("a") : null;
+  const txt = (sel) => { const e = root.querySelector(sel); return e ? e.textContent : null; };
+  const apTile = root.querySelector("#ap-tile");
+  const inLeg = (i, sel) => { const l = legs[i]; const e = root.querySelector(sel); return l && e ? l.contains(e) : null; };
   return {
     isPublicClass: body.classList.contains("is-public"),
+    bodyRelay: body.classList.contains("relay"),
+    bodyPage: body.getAttribute("data-page"),
     bannerText: banner ? banner.textContent : null,
     killboxHidden: elHidden(".killbox"),
     lockFormHidden: elHidden(".lock-form"),
@@ -347,22 +403,99 @@ function snapshot() {
     breakHidden: brk ? !!brk.hidden : null,
     apCardCount: root.querySelectorAll(".ap-card").length,
     apDecisionButtons: visibleBtns,
+    hasRelay: !!root.querySelector("#relay"),
+    legCount: legs.length,
+    legTitles: legs.map((l) => { const t = l.querySelector(".leg-t"); return t ? t.textContent : null; }),
+    legClasses: legs.map((l) => l.className),
+    honestText: honest ? honest.textContent : null,
+    honestHref: honestLink ? honestLink.getAttribute("href") : null,
+    barTime: txt(".bar-t"),
+    litCells: root.querySelectorAll(".cells i.is-lit").length,
+    nowCells: root.querySelectorAll(".cells i.is-now").length,
+    okCells: root.querySelectorAll(".cells i.is-ok").length,
+    faultCount: root.querySelectorAll("#break button.brk").length,
+    faultTitles: root.querySelectorAll("#break .brk-t").map((e) => e.textContent),
+    breakNote: txt("#break-note"),
+    breakMsg: txt("#break-msg"),
+    receiptText: txt(".receipt"),
+    lastRunLine: txt(".last-run"),
+    botWaitText: txt(".bot-wait"),
+    doneLine: txt(".bot-done-txt"),
+    graderWord: txt(".vc-word"),
+    graderLine: txt(".vc-line"),
+    timelineRows: (() => {
+      const tl = root.querySelector("#timeline");
+      return tl ? tl.children.filter((c) => c.tagName === "LI").length : 0;
+    })(),
+    apTileOpen: apTile ? !!apTile.open : null,
+    timelineInBot: inLeg(1, "#timeline"),
+    cardInGrd: inLeg(2, "#card"),
+    breakInYou: inLeg(0, "#break"),
+    youText: legs[0] ? legs[0].textContent : null,
+    botText: legs[1] ? legs[1].textContent : null,
+    grdText: legs[2] ? legs[2].textContent : null,
   };
 }
 
-(async () => {
-  for (let i = 0; i < 8; i++) await Promise.resolve();
-  const snap = snapshot();
-  process.stdout.write(JSON.stringify(snap));
-})();
+async function drain(rounds) {
+  for (let i = 0; i < rounds; i++) {
+    const batch = pendingTimers.splice(0, pendingTimers.length);
+    for (const [fn] of batch) {
+      try { const p = fn(); if (p && typeof p.catch === "function") p.catch(() => {}); } catch (err) {}
+    }
+    await new Promise((r) => setTimeout(r, 0));
+    for (let k = 0; k < 4; k++) await Promise.resolve();
+  }
+}
+function clickEl(sel) {
+  const el = root.querySelector(sel);
+  if (!el) throw new Error("no element for " + sel);
+  const ls = (el._listeners.get("click") || []).slice();
+  if (!ls.length) throw new Error("no click listener on " + sel);
+  for (const fn of ls) fn({ preventDefault() {}, stopPropagation() {}, target: el, currentTarget: el });
+}
+function emitEv(ev, data) {
+  const ls = (esInst && esInst._ls.get(ev)) || [];
+  if (!ls.length) throw new Error("no listener for " + ev);
+  for (const fn of ls) fn({ data: JSON.stringify(data) });
+}
+async function main() {
+  const snaps = {};
+  try {
+    await drain(4);
+    if (mode.script && mode.script.length) {
+      for (const step of mode.script) {
+        if (step.click) { clickEl(step.click); await drain(step.drain || 8); }
+        else if (step.emit) { emitEv(step.emit.event, step.emit.data); await drain(step.drain || 4); }
+        else if (step.wait) { await drain(step.wait); }
+        else if (step.snap) { snaps[step.snap] = snapshot(); }
+      }
+      snaps.final = snapshot();
+    } else {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+      Object.assign(snaps, snapshot());
+    }
+  } catch (err) {
+    snaps.error = String((err && err.stack) || err);
+  }
+  process.stdout.write(JSON.stringify(snaps));
+}
+let stdinBuf = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (d) => { stdinBuf += d; });
+process.stdin.on("end", () => { mode = JSON.parse(stdinBuf); modeResolve(); main(); });
 """
-    payload = json.dumps({"configPayload": config_payload, "waitConfig": wait_config})
+    payload = json.dumps({"configPayload": config_payload, "waitConfig": wait_config,
+                          "world": world, "script": script})
     r = subprocess.run(
-        [node, "-e", script, str(STATIC), payload],
-        capture_output=True, text=True, timeout=30,
+        [node, "-e", harness_js, str(STATIC)],
+        input=payload, capture_output=True, text=True, timeout=30,
     )
     assert r.returncode == 0, f"node failed:\n{r.stderr}"
-    return json.loads(r.stdout)
+    out = json.loads(r.stdout)
+    if isinstance(out, dict) and out.get("error"):
+        raise AssertionError(f"node harness error:\n{out['error']}")
+    return out
 
 
 def test_public_demo_static_banner_and_control_hiding():

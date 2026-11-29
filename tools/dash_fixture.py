@@ -485,6 +485,30 @@ def _make_handler(role: str, data: dict[str, Any]):
                 self._send_json(404, {"detail": "no such route"}, cors=True)
                 return
 
+        def do_POST(self) -> None:  # noqa: N802
+            path = urlparse(self.path).path
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            if role != "chaos" or not path.startswith("/break/"):
+                self._send_json(404, {"detail": "no such route"}, cors=True)
+                return
+            name = path[len("/break/"):]
+            now = round(time.time(), 3)
+            run = {
+                "run_id": "r-fixture-0001",
+                "template": name,
+                "injected_at": round(now - 95.0, 3),  # before the fixture incident's onset: same run
+                "epoch": now,
+                "state": "breaking",
+                "seed": 7,
+                "params": {},
+                "expires_at": round(now + 3600.0, 3),
+            }
+            data["chaos"]["_last_break"] = run
+            data["chaos"]["/status"] = {"active_run": run["run_id"]}
+            self._send_json(200, run, cors=True)
+
     return Handler
 
 

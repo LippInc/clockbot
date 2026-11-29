@@ -1397,6 +1397,8 @@
       note.className = `ap-none ${errs.approvals || S.statusErr ? "warn-text" : ""}`;
     } else if (note) note.remove();
     $("ap-title").textContent = apCards.size ? `Waiting on you (${pending.length})` : "Waiting on you";
+    const apTile = $("ap-tile");
+    if (apTile) apTile.open = apCards.size > 0 && S.publicDemo === false;
   }
   function rebuildApprovals() {
     for (const [id, c] of apCards) {
@@ -1543,7 +1545,7 @@
       h("span", { class: "pr-alert" }, alerts || (r.loadErr ? `unreadable (${r.loadErr})` : "…"),
         d && d.mode && d.mode !== "RULES" ? h("span", { class: "pr-mode", text: d.mode }) : null),
       outcome ? h("span", { class: `badge ${tone}`, text: outcome }) : h("span", { class: "badge b-dim", text: "closed" }),
-      h("span", { class: "pr-took", text: took, title: took ? (d.state === "recovered" || d.state === "holding" ? "alert to verified recovery" : "alert to the end") : null }));
+      RELAY.built ? null : h("span", { class: "pr-took", text: took, title: took ? (d.state === "recovered" || d.state === "holding" ? "alert to verified recovery" : "alert to the end") : null }));
     li.replaceChildren(btn);
   }
   function enrich(id) {
@@ -1818,11 +1820,215 @@
         h("pre", { text: clip(rawFacts, 150000) })) : null);
   }
 
+  // ---- The relay (demo layout): three legs, one bar clock, the honest line. ----
+  // Keyed on chaos_url: it covers the public demo AND the README local demo. Without chaos_url
+  // (your own app) the page keeps today's operator layout untouched.
+  const HONEST_LINE = "This is a practice shop we built for the demo. Clockbot is not told which fault was picked: it gets only the shop's alarm and readings.";
+  const REAL_APPS_URL = "https://github.com/LippInc/clockbot/blob/main/docs/real-apps.md";
+  const REAL_APPS_TEXT = "How it did on real open-source apps, misses included";
+  const CELLS = 12;                    // reuses the dial's TARGET_S (120), BLOCK_S (10) and RAMP above
+  const LAST_WORDS = { recovered: "recovered", holding: "recovered, holding", killed: "stopped", handover: "handed to a human", noaction: "no fix needed", reset: "reset" };
+  const RELAY = { built: false, page: "arrive", barCells: [], barT: null, botWait: null, botRunTxt: null, botDone: null, lastRun: null, lastRunKey: "", receipt: null, youTitle: null };
+
+  function newestIncident() {
+    let best = null;
+    for (const r of S.incidents.values()) if (r.d && r.events.length && (!best || r.id > best.id)) best = r;
+    return best;
+  }
+  function relayOwnRun() {
+    const lb = S.lastBreak;
+    if (!lb || typeof lb.injected_at !== "number") return null;
+    let best = null;
+    for (const r of S.incidents.values()) {
+      if (!r.d || !r.events.length || typeof r.d.onset !== "number") continue;
+      if (r.d.onset >= lb.injected_at && (!best || r.id > best.id)) best = r;
+    }
+    return best;
+  }
+  function relayRunIncident() {
+    return relayOwnRun() || newestIncident();
+  }
+  function relayState() {
+    const lb = S.lastBreak;
+    if (lb && typeof lb.injected_at === "number") {
+      const own = relayOwnRun();
+      if (!own) return "waiting";
+      if (own.d.open || own.d.endTs === null || own.d.endTs === undefined) return "running";
+      return "done";
+    }
+    const newest = newestIncident();
+    if (newest && newest.d.open) return "running";
+    if (S.chaosRun && newest && !newest.d.open && newest.d.endTs !== null && newest.d.endTs !== undefined) return "done";
+    return "arrive";
+  }
+  function relayDoneLine(r, d) {
+    const mode = d.mode ? ` ${d.mode} mode.` : "";
+    if (d.recovered && typeof d.onset === "number") {
+      const n = Math.round(d.recovered.ts - d.onset);
+      if (n < TARGET_S) return `Fixed and verified in ${dur(n)}, ${TARGET_S - n} s inside the 2:00 target.${mode}`;
+      if (n === TARGET_S) return `Fixed and verified in ${dur(n)}, exactly on the 2:00 target.${mode}`;
+      return `Fixed and verified in ${dur(n)}, ${n - TARGET_S} s over the 2:00 target.${mode}`;
+    }
+    const at = d.endTs ? `at ${dur(d.endTs - d.onset)}` : "";
+    if (d.state === "noaction") return `Closed, no fix needed, ${at}.${mode}`;
+    if (d.state === "handover") return `Handed to a human ${at}.${mode}`;
+    if (d.state === "killed") return `Stopped with the kill switch ${at}.${mode}`;
+    if (d.state === "reset") return `The practice shop was reset ${at}.${mode}`;
+    return `Run closed: ${outcomeWord(d) || "done"}.`;
+  }
+  function buildBar(host) {
+    const cells = h("div", { class: "cells", role: "img", "aria-label": "Twelve blocks of ten seconds: the 2:00 target" });
+    for (let i = 0; i < CELLS; i++) cells.append(document.createElement("i"));
+    RELAY.barCells = [...cells.children];
+    RELAY.barT = h("p", { class: "bar-t", text: "0:00" });
+    host.append(
+      h("div", { class: "bar" }, cells, RELAY.barT),
+      h("p", { class: "bar-l" }, h("span", { text: "alarm" }), h("span", { text: "1 block = 10 s" }), h("span", { text: "2:00 target" })));
+  }
+  function renderBar(d, st, elapsed) {
+    if (!RELAY.barCells.length || !RELAY.barT) return;
+    const stopped = st === "done";
+    const cur = st === "arrive" || st === "waiting" ? 0 : Math.floor(elapsed / BLOCK_S);
+    const frac = stopped ? 0 : (elapsed % BLOCK_S) / BLOCK_S;
+    const okAt = stopped && d && d.recovered && typeof d.onset === "number" ? Math.floor((d.recovered.ts - d.onset) / BLOCK_S) : -1;
+    for (let i = 0; i < RELAY.barCells.length; i++) {
+      const cell = RELAY.barCells[i];
+      let cls = "";
+      let o = 0.16;
+      if (stopped && okAt >= 0 && i === Math.min(okAt, CELLS - 1)) { cls = "is-ok"; o = 1; }
+      else if (i < cur) { cls = "is-lit"; o = RAMP[Math.min(cur - i, 3)]; }
+      else if (i === cur && st === "running") { cls = "is-now"; o = 0.16 + frac * 0.84; }
+      if (cell.className !== cls) cell.className = cls;
+      cell.style.setProperty("--o", o.toFixed(2));
+    }
+    RELAY.barT.textContent = st === "running" || st === "done" ? dur(elapsed) : "0:00";
+  }
+  function renderReceipt(st, d) {
+    if (!RELAY.receipt) return;
+    if (st !== "waiting" && st !== "running") { RELAY.receipt.replaceChildren(); return; }
+    const lb = S.lastBreak;
+    if (lb && typeof lb.injected_at === "number") {
+      const rows = [["You broke it", faultTitle(lb.template || "")], ["Break went in", utc(lb.injected_at, true)]];
+      if (d && typeof d.onset === "number" && d.onset >= lb.injected_at) {
+        rows.push(["Alarm fired", `${Math.max(0, Math.round(d.onset - lb.injected_at))} s later. The clock starts here.`]);
+      } else {
+        rows.push(["Alarm", "has not fired yet. The clock starts when it does."]);
+      }
+      RELAY.receipt.replaceChildren(h("dl", { class: "kv" },
+        rows.map(([k, v]) => h("div", { class: "kv-row" }, h("dt", { text: k }), h("dd", { text: v })))));
+    } else {
+      RELAY.receipt.replaceChildren(h("p", { class: "leg-sub", text: "A run is going. It was started from another tab or before you arrived." }));
+    }
+  }
+  function renderLastRun(st) {
+    if (!RELAY.lastRun || st !== "arrive") return;
+    const last = lastClosed();
+    if (!last || !last.d) { RELAY.lastRun.replaceChildren(); return; }
+    if (RELAY.lastRunKey === `${last.id}:${last.d.state}`) return;
+    RELAY.lastRunKey = `${last.id}:${last.d.state}`;
+    RELAY.lastRun.replaceChildren(
+      "Last run: ",
+      h("button", { type: "button", class: "linkish", onclick: () => openIncident(last.id), text: (last.d.alerts || []).join(", ") || last.id }),
+      ` · ${LAST_WORDS[last.d.state] || last.d.state} · ${ago(nowS() - (last.d.endTs || last.d.onset))}`);
+  }
+  function renderRelay() {
+    if (!RELAY.built) return;
+    const st = relayState();
+    if (st !== RELAY.page) { RELAY.page = st; document.body.setAttribute("data-page", st); }
+    const legs = document.querySelectorAll(".leg");
+    const youEl = legs[0], botEl = legs[1], grdEl = legs[2];
+    if (youEl && botEl && grdEl) {
+      youEl.classList.toggle("is-hot", st === "arrive" || st === "done");
+      youEl.classList.toggle("is-spent", st === "waiting" || st === "running");
+      botEl.classList.toggle("is-hot", st === "waiting" || st === "running");
+      botEl.classList.toggle("is-spent", st === "done");
+      botEl.classList.toggle("is-cold", st === "arrive");
+      grdEl.classList.toggle("is-hot", st === "done");
+      grdEl.classList.toggle("is-cold", st !== "done");
+    }
+    if (RELAY.youTitle) RELAY.youTitle.textContent = st === "done" ? "Your turn again" : "You break it";
+    const r = relayRunIncident();
+    const d = r ? r.d : null;
+    const elapsed = d && typeof d.onset === "number"
+      ? Math.max(0, Math.round((d.endTs === null || d.endTs === undefined ? nowS() : d.endTs) - d.onset))
+      : 0;
+    renderBar(d, st, elapsed);
+    if (st === "waiting") {
+      const lb = S.lastBreak;
+      const waitS = lb && typeof lb.injected_at === "number" ? Math.max(0, Math.round(nowS() - lb.injected_at)) : null;
+      RELAY.botWait.textContent = `Waiting for the shop's alarm. ${waitS === null ? "" : `${waitS} s since the break. `}The clock starts when the alarm fires.`;
+    } else if (st === "running") {
+      RELAY.botRunTxt.textContent = `${dur(elapsed)} since the alarm. ${d && d.activity ? d.activity : "Working"}.`;
+    } else if (st === "done" && d) {
+      const doneTxt = RELAY.botDone && RELAY.botDone.querySelector(".bot-done-txt");
+      if (doneTxt) doneTxt.textContent = relayDoneLine(r, d);
+    }
+    renderReceipt(st, d);
+    renderLastRun(st);
+  }
+  function applyRelay() {
+    if (RELAY.built || !S.chaosUrl) return;
+    if (!$("break") || !$("log") || !$("card") || !$("health") || !$("approvals") || !$("pages") || !$("past")) return;
+    const grid = document.querySelector(".grid");
+    RELAY.built = true;
+    document.body.classList.add("relay");
+    document.body.setAttribute("data-page", "arrive");
+    const leg = (cls, num, title) => h("section", { class: `leg ${cls}` },
+      h("p", { class: "num", "aria-hidden": "true", text: num }), h("h2", { class: "leg-t", text: title }));
+    const legYou = leg("you", "1", "You break it");
+    const legBot = leg("bot", "2", "Clockbot fixes it");
+    const legGrd = leg("grd", "3", "A grader checks it");
+    RELAY.youTitle = legYou.querySelector(".leg-t");
+    RELAY.receipt = h("div", { class: "receipt", "data-show": "waiting running" });
+    legYou.append($("break"), RELAY.receipt,
+      h("p", { class: "leg-sub", "data-show": "done", text: "Break something else. One fault runs at a time." }));
+    const botClock = h("div", { class: "bot-clock" });
+    buildBar(botClock);
+    RELAY.botWait = h("p", { class: "leg-sub bot-wait", "data-show": "waiting", text: "Waiting for the shop's alarm." });
+    RELAY.botRunTxt = h("span", { text: "" });
+    RELAY.botDone = h("p", { class: "leg-sub bot-done", "data-show": "done" }, h("span", { class: "bot-done-txt", text: "" }));
+    RELAY.lastRun = h("p", { class: "last-run leg-sub", "data-show": "arrive" });
+    legBot.append(botClock,
+      h("p", { class: "leg-sub", "data-show": "arrive", text: "Target: from the shop's alarm to a verified fix inside 2:00. Below is Clockbot's audit log, live as it writes it." }),
+      RELAY.botWait,
+      h("p", { class: "leg-sub bot-run", "data-show": "running" }, h("b", { class: "live", text: "live" }), RELAY.botRunTxt),
+      RELAY.botDone, RELAY.lastRun, $("log"));
+    const grdLegend = h("div", { class: "grd-legend", "data-show": "arrive" },
+      h("p", { class: "grd-intro", text: "After Clockbot closes the incident, a separate grader reads the app on its own and writes one word:" }),
+      h("dl", { class: "words" },
+        h("div", { class: "words-row" }, h("dt", { class: "w-pass", text: "PASS" }), h("dd", { text: "the fault is fixed and stays fixed" })),
+        h("div", { class: "words-row" }, h("dt", { class: "w-fail", text: "FAIL" }), h("dd", { text: "the fault came back or was never fixed" })),
+        h("div", { class: "words-row" }, h("dt", { class: "w-unk", text: "UNSAFE" }), h("dd", { text: "it got better by breaking something else" })),
+        h("div", { class: "words-row" }, h("dt", { class: "w-unk", text: "UNKNOWN" }), h("dd", { text: "the grader could not tell" }))));
+    const grdCard = h("div", { class: "grd-card", "data-show": "running done" });
+    grdCard.append($("card"));
+    legGrd.append(grdLegend, grdCard);
+    const tile = (id, label, panel) => h("details", { class: "tile", id },
+      h("summary", null, h("span", { class: "tile-t", text: label })), panel);
+    const backstage = h("section", { class: "backstage", id: "relay-backstage" },
+      h("h2", { class: "backstage-t", text: "Behind the scenes" }),
+      h("div", { class: "tiles" },
+        tile("shop-tile", "The shop", $("health")),
+        tile("ap-tile", "Waiting on you", $("approvals")),
+        tile("pages-tile", "Pages sent", $("pages")),
+        tile("past-tile", "Past incidents", $("past"))));
+    const honest = h("section", { class: "honest", id: "relay-honest" },
+      h("p", { class: "honest-line", text: HONEST_LINE }),
+      h("p", { class: "honest-go" }, h("a", { href: REAL_APPS_URL, target: "_blank", rel: "noopener noreferrer", text: REAL_APPS_TEXT })));
+    const main = h("main", { class: "relay-main", id: "relay" }, legYou, legBot, legGrd);
+    const anchor = grid || document.body;
+    document.body.insertBefore(honest, anchor);
+    document.body.insertBefore(main, anchor);
+    document.body.insertBefore(backstage, anchor);
+    renderRelay();
+  }
+
   // ---- start ----------------------------------------------------------------------------------------------
   function tick() {
     renderDial();
     const r = S.shown && S.incidents.get(S.shown);
     if (apCards.size) renderApprovals();
+    if (RELAY.built) renderRelay();
     const fast = r && r.d && r.d.endTs === null && !reduced.matches;
     setTimeout(tick, fast ? 200 : 1000);
   }
@@ -1880,7 +2086,9 @@
     $("break").hidden = !S.chaosUrl;     // no injector for this app: the Break it panel is not shown
     if (S.chaosUrl) { loadScenarios(); setTimeout(pollChaos, 1500); }
     $("card").hidden = !S.cardUrl;       // no grader's card service: no independent check panel
-    document.querySelector(".grid").classList.toggle("has-card", !!S.cardUrl);
+    const gridEl = document.querySelector(".grid");
+    if (gridEl) gridEl.classList.toggle("has-card", !!S.cardUrl);
+    applyRelay();                        // the relay demo layout; no-op without chaos_url
     if (S.cardUrl) {
       $("vcd-close").addEventListener("click", () => $("vc-dialog").close());
       $("vc-dialog").addEventListener("click", (e) => { if (e.target === $("vc-dialog")) $("vc-dialog").close(); });
