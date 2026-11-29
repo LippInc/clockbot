@@ -29,6 +29,8 @@ The calls (all sync; time comes in through `now`):
   target); one `alert_withdrawn` line with `why`; no resolve is made, nothing showed it cleared. A key the book
   never held is a no-op, logged once with `held: false`.
 - `sweep(now)`: the book expires the firing alerts nobody repeated; one `alert_expired` line each.
+- `expire_stale(line)`: a restart found a firing line whose last evidence is older than its expiry: one `alert_expired`
+  line (the sweep's fields), and the alert is not restored (the watcher's restore calls this before the gate can read it).
 
 If the log refuses a line (the call raises), the book is left as it was for that line: log first, then keep.
 """
@@ -100,6 +102,13 @@ class AlertIntake:
             if self.book.expire_key(a.key) is not None:
                 expired.append(a)
         return expired
+
+    def expire_stale(self, line: dict) -> None:
+        """A restart finds a firing alert whose last evidence is older than its expiry: it is expired, not restored.
+        One `alert_expired` line (the sweep's fields, copied from the alert's own firing line); the book never holds it."""
+        keep = ("alertname", "name", "status", "fingerprint", "service", "source", "key", "id", "severity",
+                "starts_at", "ends_at")
+        self.log.append("alert_expired", **{k: line[k] for k in keep if k in line})
 
     # ---- inside -----------------------------------------------------------------------------
 

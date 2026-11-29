@@ -1327,3 +1327,126 @@ async def test_a_signed_generic_body_with_a_normal_time_keeps_it(rig):
     headers = {"X-Clockbot-Signature": f"sha256={sig}", "X-Clockbot-Timestamp": ts, "Content-Type": "application/json"}
     assert (await r.client.post("/v1/alerts/in/hook", content=raw, headers=headers)).status_code == 200
     assert (await r.alerts())["firing"][0]["starts_at"] == agent_view(mk(t=1799999000.0))["starts_at"]
+
+
+# ======================================================================================================
+# 13. Fix run 2: a restart does not restore a firing alert whose last evidence is older than its expiry
+# ======================================================================================================
+RESTART_NO_WHEN = '  restart_web: {verb: restart, targets: [web], mode: auto, budget: 5/h}\n'
+EXPIRY_120 = ", resolve_after_s: 120"
+WEB_KEY = "builtin:builtin/ServiceDown/web"
+
+
+async def refused_expiry_story(rig, gap_s: float):
+    """r1: ServiceDown on web fires (expiry 120 s) and nobody re-asserts it for `gap_s`; the sweep's `alert_expired`
+    line is refused, so the log's last word on the key is still `firing`. Then Clockbot restarts (r2)."""
+    text = doc(actions=RESTART_NO_WHEN, builtin_extra=EXPIRY_120)
+    r1 = rig(text)
+    await kill_web(r1)
+    assert await r1.gate() == "met"
+    r1.clock.t += gap_s
+    log, real = r1.app.state.log, r1.app.state.log.append
+
+    def refuse(kind, **fields):
+        if kind == "alert_expired":
+            raise OSError("the disk is full")
+        return real(kind, **fields)
+    log.append = refuse
+    try:
+        r1.app.state.intake.sweep(r1.clock.t)
+    except OSError:
+        pass
+    log.append = real
+    assert not r1.log_lines("alert_expired")
+    return text, r1, rig(text, clock=Clock(r1.clock.t + 5.0))
+
+
+async def test_a_restart_before_the_next_sweep_expires_a_stale_firing_alert_and_a_fix_that_needs_it_is_not_released(rig):
+    """(a) the review's case: the refused line, then a restart before any sweep retried it."""
+    text, r1, r2 = await refused_expiry_story(rig, 200.0)
+    assert [e["key"] for e in r2.log_lines("alert_expired")] == [WEB_KEY]
+    assert r2.log_lines("alert_restored") == [], "it must not come back firing"
+    assert r2.book().status(WEB_KEY) is None and r2.book().firing(r2.clock.t) == []
+    r2.down.add("web")                            # still down: the action's own trigger reads it
+    await r2.settle()
+    assert await r2.gate() == "not_met"
+    body = await r2.check("restart_web")
+    assert body["would_run"] is False
+    assert [c["name"] for c in body["checks"] if c["state"] != "met"] == ["runbook_allows"], "the alert was the only reason"
+    resp = await r2.run(wait_s=5.0)
+    assert resp.status_code == 409 and resp.json().get("reason") == "precondition_not_met", resp.text
+    exp = r2.log_lines("alert_expired")[0]       # the sweep's own line: the same fields
+    assert {k: exp[k] for k in ("alertname", "status", "fingerprint", "service", "source", "key", "id")} == {
+        "alertname": "ServiceDown", "status": "firing", "fingerprint": "builtin/ServiceDown/web", "service": "web",
+        "source": "builtin", "key": WEB_KEY, "id": r1.book().entry(WEB_KEY)["alert"].id}
+
+
+async def test_control_a_firing_alert_still_inside_its_expiry_is_restored_firing_and_still_releases(rig):
+    """(b) 60 s of silence against a 120 s expiry: restored as today, the gate reads it, the fix runs."""
+    text = doc(actions=RESTART_NO_WHEN, builtin_extra=EXPIRY_120)
+    r1 = rig(text)
+    await kill_web(r1)
+    r1.clock.t += 60.0
+    r2 = rig(text, clock=Clock(r1.clock.t + 5.0))
+    assert len(r2.log_lines("alert_restored")) == 1 and not r2.log_lines("alert_expired")
+    assert r2.book().status(WEB_KEY) == "firing"
+    r2.down.add("web")                            # still down: the action's own trigger reads it
+    await r2.settle()
+    assert await r2.gate() == "met"
+    body = await r2.check("restart_web")
+    assert body["would_run"] is True, [(c["name"], c["state"]) for c in body["checks"] if c["state"] != "met"]
+    resp = await r2.run(wait_s=5.0)
+    assert resp.status_code == 200 and resp.json()["status"] == "done", resp.text
+
+
+async def test_the_restore_writes_one_alert_expired_line_per_stale_key_and_none_again_on_the_next_restart(rig):
+    """(c) the line is the log's word that ends the key: a second restart finds nothing to expire."""
+    text, r1, r2 = await refused_expiry_story(rig, 200.0)
+    assert len(r2.log_lines("alert_expired")) == 1
+    r3 = rig(text, clock=Clock(r2.clock.t + 5.0))
+    assert len(r3.log_lines("alert_expired")) == 1, "written once, not again by the second restart"
+    assert r3.log_lines("alert_restored") == [] and await r3.gate() == "not_met"
+    r4 = rig(text, clock=Clock(r3.clock.t + 5.0))
+    assert len(r4.log_lines("alert_expired")) == 1 and r4.book().status(WEB_KEY) is None
+
+
+async def test_a_stale_alert_that_fires_again_on_fresh_samples_is_a_new_episode(rig):
+    text, r1, r2 = await refused_expiry_story(rig, 200.0)
+    r2.down.add("web")
+    assert await r2.until(lambda: r2.book().firing(r2.clock.t), limit=40)
+    new = r2.book().firing(r2.clock.t)[0]
+    assert new.id != r1.book().entry(WEB_KEY)["alert"].id and await r2.gate() == "met"
+
+
+# ---- extra-review leads of fix run 1 (probes: both NOT REAL, pinned as tests) -------------------------------------
+def test_an_alert_exactly_at_its_deadline_is_neither_due_nor_expired_and_one_tick_past_it_both_agree():
+    """due(), expire(), firing() and status() use one boundary: past the deadline means strictly more than it."""
+    for now, past in ((100.0, False), (100.5, True)):
+        book = AlertBook({"builtin": 100})
+        a = mk()
+        book.ingest([a], 0.0)
+        assert (book.due(now) == [a]) is past
+        assert (book.firing(now) == []) is past
+        assert (book.status(a.key, now) == "expired") is past
+        assert (book.expire(now) == [a]) is past
+    book = AlertBook({"builtin": 100})
+    book.ingest([mk()], 0.0)
+    assert [x.key for x in book.due(101.0)] == [x.key for x in book.expire(101.0)]
+    assert book.due(101.0) == [] and book.expire(101.0) == [], "nothing is listed twice"
+
+
+@pytest.mark.parametrize("t_text", ['"1e400"', '"inf"', '"-inf"', '"NaN"', '"Infinity"', '"1e999999999"', '""'])
+async def test_a_signed_generic_body_whose_time_is_a_string_that_reads_as_no_number_starts_at_the_receive_time(rig, t_text):
+    import hashlib
+    import hmac
+    r = rig(doc(sources_extra=GENERIC_HOOK))
+    await r.healthy()
+    raw = ('{"n": "Down", "s": "down", "svc": "web", "f": "g3", "t": ' + t_text + '}').encode()
+    ts = str(int(r.clock.t))
+    sig = hmac.new(AM_SECRET.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
+    headers = {"X-Clockbot-Signature": f"sha256={sig}", "X-Clockbot-Timestamp": ts, "Content-Type": "application/json"}
+    resp = await r.client.post("/v1/alerts/in/hook", content=raw, headers=headers)
+    assert resp.status_code == 200, resp.text
+    firing = (await r.alerts())["firing"]
+    assert [a["key"] for a in firing] == ["hook:g3"]
+    assert firing[0]["starts_at"] == agent_view(mk(t=r.clock.t))["starts_at"], "the receive time, not inf and not a 500"

@@ -210,6 +210,7 @@ class Watcher:
         self._targets: list[Target] = []
         self._source_id: str | None = None
         self.tracker: Tracker | None = None
+        self._resolve_after_s = DEFAULT_RESOLVE_AFTER_S
         self._apply(profile, now=None)
 
     # ---- the file ---------------------------------------------------------------------------
@@ -222,6 +223,7 @@ class Watcher:
         self._rules_on = builtin is not None and builtin.rules != "off"
         source_id = builtin.id if builtin is not None else "builtin"
         resolve_after_s = float(builtin.resolve_after_s) if builtin is not None else DEFAULT_RESOLVE_AFTER_S
+        self._resolve_after_s = resolve_after_s
         withdrawn: list[tuple[str, str]] = []
         if self.tracker is not None and source_id != self._source_id:
             # The source id (the keys' prefix) changed: the old tracker's open alerts are withdrawn
@@ -441,12 +443,38 @@ class Watcher:
         """A Clockbot restart (4.4): put back the log's firing builtin alerts (no forward), withdraw
         the ones whose target the file no longer has. Returns the tracker's `Restored`."""
         now = self._now(now)
-        restored = self.tracker.restore(entries, now)
+        entries = list(entries)
+        # A firing line is the last evidence the log holds that the alert was still asserted (a re-assert writes no
+        # line). One older than the expiry is not restored firing, it would open the gate for a whole new expiry: it
+        # is expired now, its `alert_expired` line written first (the sweep's line), and the tracker is told it ended.
+        stale = self._stale(entries, now)
+        for line in stale.values():
+            self.intake.expire_stale(line)
+        restored = self.tracker.restore(entries + [{"kind": "alert_expired", "key": k} for k in stale], now)
         if restored.alerts:
             self.intake.restore(restored.alerts, now)
         for key, why in restored.withdrawn:
             self.intake.withdraw(key, why, now)
         return restored
+
+    def _stale(self, entries: list, now: float) -> dict[str, dict]:
+        """The builtin keys whose latest line says firing and whose newest firing evidence (the firing line, a
+        restore or a re-forward line) is older than the expiry: key -> the firing line to copy the expiry line from."""
+        source = self.tracker.source_id
+        line: dict[str, dict] = {}
+        seen: dict[str, float] = {}
+        for e in entries:
+            kind, key = e.get("kind"), e.get("key")
+            if kind == "alert" and e.get("source") == source and key is not None:
+                if e.get("status") == "firing":
+                    line[key], seen[key] = e, float(e.get("ts", now))
+                else:
+                    line.pop(key, None)
+            elif kind in ("alert_restored", "alert_reforwarded") and key in line:
+                seen[key] = float(e.get("ts", seen[key]))
+            elif kind in ("alert_withdrawn", "alert_expired"):
+                line.pop(key, None)
+        return {k: v for k, v in line.items() if now - seen[k] > self._resolve_after_s}
 
     def reload(self, profile, now: float | None = None) -> ReadingsSource:
         """Apply a new file (4.5). Returns the readings source to run from now on."""
