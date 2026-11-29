@@ -45,6 +45,8 @@ services:
   chaos:
     restart: unless-stopped
     logging: *log-json
+    environment:
+      FAULT_TTL_S: "240"
 
   sockproxy-chaos:
     restart: unless-stopped

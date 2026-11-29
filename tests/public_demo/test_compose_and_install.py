@@ -112,6 +112,10 @@ def compose_problems(doc: dict) -> list[str]:
     if dash_env.get("CHAOS_PUBLIC_URL") != "https://demo.example.com/chaos":
         problems.append(f"dashboard CHAOS_PUBLIC_URL={dash_env.get('CHAOS_PUBLIC_URL')!r}")
 
+    chaos_env = (services.get("chaos") or {}).get("environment") or {}
+    if str(chaos_env.get("FAULT_TTL_S")) != "240":
+        problems.append(f"chaos FAULT_TTL_S={chaos_env.get('FAULT_TTL_S')!r}, expected '240'")
+
     for name in ("caddy", "gate", "watchdog"):
         nets = set((services.get(name) or {}).get("networks") or {})
         if nets != {"front"}:
