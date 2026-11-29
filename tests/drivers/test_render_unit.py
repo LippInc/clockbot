@@ -1305,7 +1305,8 @@ async def test_the_workspace_count_covers_every_free_service_declared_or_not():
 async def test_the_count_follows_the_cursor_over_a_long_workspace():
     fake = FakeRender()
     base = copy.deepcopy(fake.service)
-    page1 = [{"service": {**base, "id": f"srv-d0{i:018d}"}, "cursor": f"cur{i}"} for i in range(100)]
+    page1 = [{"service": {**base, "id": SID if i == 0 else f"srv-d0{i:018d}"}, "cursor": f"cur{i}"}
+             for i in range(100)]
     page2 = [{"service": {**base, "id": "srv-d0bbbbbbbbbbbbbbbbbb"}, "cursor": "cur100"}]
     seen = []
 
@@ -1341,6 +1342,18 @@ async def test_a_list_page_that_is_not_a_list_leaves_the_count_unknown(page, ans
     drv = await resolved(fake)
     with pytest.raises(DriverError, match="not a list"):
         await drv.free_plan_facts(SVC)
+
+
+async def test_a_workspace_list_without_the_declared_service_leaves_the_count_unknown():
+    """The count must include the declared service itself; a list that lacks it (or shows it on another plan)
+    is not the list the record came from, so the count could read one too low."""
+    for rows in ([ws_service("srv-d0bbbbbbbbbbbbbbbbbb")],                        # only another free service
+                 [ws_service(SID, "starter"), ws_service("srv-d0bbbbbbbbbbbbbbbbbb")]):   # the plan disagrees
+        fake = FakeRender()
+        fake.named = rows
+        drv = await resolved(fake)
+        with pytest.raises(DriverError, match="not in its workspace"):
+            await drv.free_plan_facts(SVC)
 
 
 async def test_a_paid_service_is_paid_and_never_counts_the_workspace():

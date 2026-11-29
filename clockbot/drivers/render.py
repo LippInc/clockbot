@@ -366,18 +366,20 @@ class RenderDriver:
             raise DriverError(f"Render answered no compute plan for {sid}; the free-hours count stays unknown")
         if plan == "free":
             return {"free": True, "workspace": owner,
-                    "free_in_workspace": await self._free_in_workspace(owner)}
+                    "free_in_workspace": await self._free_in_workspace(owner, sid)}
         if plan not in PAID_PLANS:
             raise DriverError(f"Render reports a compute plan Clockbot does not know for {sid}; "
                               f"the free-hours count stays unknown")
         # A paid service is probed whatever its workspace holds, so its count is never read.
         return {"free": False, "workspace": owner}
 
-    async def _free_in_workspace(self, owner: str) -> int:
+    async def _free_in_workspace(self, owner: str, sid: str) -> int:
         """Free-plan services in the workspace, counted over the whole list (paginated like `resolve`). A row
         whose plan sits outside the spec's enum makes the count untrustworthy (a missed free service would let
-        the probe burn the workspace's hours): DriverError, never a guess."""
+        the probe burn the workspace's hours): DriverError, never a guess. The declared service `sid` must be in
+        the list on the free plan; a list that lacks it is not the list its record came from."""
         count = 0
+        seen_self = False
         cursor: str | None = None
         for _page in range(LIST_PAGES_MAX):
             params: dict = {"ownerId": owner, "limit": str(LIST_PAGE)}
@@ -401,10 +403,14 @@ class RenderDriver:
                                       f"the free-hours count stays unknown")
                 if plan == "free":
                     count += 1
+                    seen_self = seen_self or other.get("id") == sid
                 elif plan not in PAID_PLANS:
                     raise DriverError(f"a service in workspace {_safe_word(owner)} reports a compute plan "
                                       f"Clockbot does not know; the free-hours count stays unknown")
             if len(rows) < LIST_PAGE:
+                if not seen_self:
+                    raise DriverError(f"{sid} is not in its workspace's service list as a free service; "
+                                      f"the free-hours count stays unknown")
                 return count
             last = rows[-1].get("cursor") if isinstance(rows[-1], dict) else None
             if not isinstance(last, str) or not last or len(last) > 200:
