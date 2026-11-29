@@ -1,8 +1,7 @@
 """Page delivery (contract section 3, amendment z9): the ops API keeps the pages.jsonl
 record of truth; this package cleans a page and delivers a copy to the sink the owner's
-setup file names (`page: {kind: file|ntfy|slack|webhook, ...}`). Wiring into the ops API
-is not part of this package: a caller builds one sender with `make_sender` and awaits
-`send(record)` per page."""
+setup file names (`page: {kind: file|ntfy|slack|webhook, ...}`). The ops API's `/v1/page`
+builds one sender with `make_sender` and awaits `send(record)` per page."""
 from __future__ import annotations
 
 from .clean import (MESSAGE_MAX, MAX_LINES, LINE_MAX, TITLE_MAX, clean_page, clean_text,

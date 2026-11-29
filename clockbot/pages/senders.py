@@ -10,7 +10,8 @@ request exists; redirects are never followed; each attempt gets a 10 s deadline 
 the whole request (httpx times each phase, not the request: its read timeout resets per
 read, so a response body dripping one byte every 2 s reads for 40 s unbounced — measured
 2026-11-28), a send retries once after
-429, 5xx, a connect error or a timeout, and never takes over 25 s in total; and no URL,
+429, 5xx, a connect error or a timeout (never after the egress proxy refused the host), and never takes over 25 s
+in total; and no URL,
 query, secret, header value or response body ever appears in a SendResult, an exception
 message or a log line — the sink is named by kind only.
 
@@ -22,8 +23,9 @@ A `url_env` value is stripped of surrounding whitespace; any other bad URL (bad 
 (naming the env var) without sending, for a setup-file doctor. One sender serves one
 event loop: its client and pool belong to the loop that first used it.
 
-Wiring (not this package's job, z29): the ops API passes its own httpx client, routed
-through the egress proxy, as `http=`; a sender uses the client it is given and never
+Wiring (z29): the ops API's `/v1/page` builds one sender from the setup file's `page:` block and passes its own
+httpx client, routed through the ops egress proxy (`clockbot/opsapi/outbound.py`), as `http=`; a sender uses the
+client it is given and never
 adds proxy settings of its own (the client it builds when given none has `trust_env`
 off, so it ignores proxy variables). Logging (z27): httpx logs each request line (URL,
 query included) at INFO on its own `httpx` logger, so every sender built here sets the
@@ -76,6 +78,7 @@ ENV_WHY = "env {name} not set"
 BAD_URL_WHY = "bad url in env {name}"
 ERROR_WHY = "error {cls}"
 URL_WHY = "http only to loopback, private-network, single-label or reserved-internal hosts"
+PROXY_WHY = "refused by the egress proxy (the host is not on its allow list)"
 BODY_READ_MAX = 65536  # a 2xx reply body is drained up to this many bytes, then dropped
 BODY_GRACE_S = 1.0     # ...for at most this long (and never past the 25 s total)
 NTFY_MESSAGE_MAX_BYTES = 4096  # ntfy: "Each message can be up to 4,096 bytes long."
@@ -383,6 +386,9 @@ class _Sink:
             except TimeoutError:  # our asyncio.timeout: the whole-request deadline
                 why = "timeout"   # (not an httpx error; asyncio.TimeoutError == TimeoutError)
                 continue
+            except httpx.ProxyError:  # the ops egress proxy refused the tunnel: this host is not on its allow
+                # list (clockbot.opsapi.outbound). A second try gets the same answer, so it is not retried.
+                return self._result("failed", started, attempt, why=PROXY_WHY)
             except httpx.TransportError:  # the wire broke mid-request; the vocabulary has
                 why = "connect failed"    # no other name for a dead transport
                 continue
