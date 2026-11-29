@@ -127,3 +127,20 @@ def test_low11_known_bad_a_line_that_is_not_quoted_stays_live_and_a_later_plain_
     assert got and all(c.live for c in got)
     mixed = classify("> Hi team. nothing here.\ngrafana is down!\n", pview).claims
     assert mixed and all(c.live for c in mixed)
+
+
+# ---- fix run 2: MED-6 (a live sentence after a quoted line) and LOW-11 per line, through the mail parser ---------------
+def mail(body: str) -> str:
+    return "From: a@b.example\nSubject: note\n\n" + body
+
+
+def live_of(t):
+    return sorted((c.service, c.live) for c in t.claims)
+
+
+def test_med6_a_live_claim_after_a_quoted_line_in_a_mail_stays_live(pview):
+    for body in ("> grafana was down yesterday.\nGrafana is down again right now.\n",
+                 "> grafana was down yesterday.\n\nGrafana is down again right now.\n"):
+        t = classify(mail(body), pview, "m.eml")
+        assert ("grafana", True) in live_of(t) and t.kind == tr.INCIDENT, (body, live_of(t), t.kind)
+        assert ("grafana", False) in live_of(t)            # the quoted line itself is still not live
