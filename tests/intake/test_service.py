@@ -419,3 +419,48 @@ async def test_broken_data_keeps_its_quote_verbatim_and_a_control_is_not_masked(
     broken = text.split("## Broken data", 1)[1].split("## ", 1)[0]
     assert "AGW-CANARY-TEST-0006" in broken  # a marker in a report is fine; the record is shown as it is
     assert "(code withheld)" not in (s.runs_dir / meeting / "report.md").read_text(encoding="utf-8")
+
+
+# ---- addition 1: a setup-file reload while intake runs ----------------------------------------------------------
+def _reloaded(ops, **aka):
+    import copy
+    new = copy.deepcopy(ops.view)
+    new["sha256"] = "e" * 64
+    for sid, words in aka.items():
+        new["services"][sid]["aka"] = list(words)
+    ops.reload(new)
+    return new
+
+
+async def test_a_reload_of_the_setup_file_is_used_by_the_next_item(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    mail = b"From: a@b.example\nSubject: vault\n\nThe card vault is down right now.\n"
+    [before] = await drop(s, "vault1.eml", mail)
+    assert report(s, before)["outcome"] == "closed"            # the old file has no such name for anything
+    _reloaded(ops, payments=["card vault"])
+    [after] = await drop(s, "vault2.eml", mail.replace(b"vault", b"vault two", 1))
+    r = report(s, after)
+    assert r["outcome"] == "claim_not_confirmed" and "payments" in json.dumps(r["check"])   # payments read, it is fine
+    assert s.view.sha256 == "e" * 64
+
+
+async def test_known_bad_no_reload_keeps_the_view_and_the_item_stays_closed(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    mail = b"From: a@b.example\nSubject: vault\n\nThe card vault is down right now.\n"
+    old = s.view.sha256
+    [a] = await drop(s, "v1.eml", mail)
+    [b] = await drop(s, "v2.eml", mail.replace(b"vault", b"vault two", 1))
+    assert report(s, a)["outcome"] == report(s, b)["outcome"] == "closed" and s.view.sha256 == old
+
+
+async def test_a_reloaded_file_that_cannot_be_used_hands_over_naming_the_reload(tmp_path):
+    clock, ops, m, s = world(tmp_path)
+    bad = _reloaded(ops)
+    bad["actions"]["restart_ghost"] = {**next(iter(bad["actions"].values())), "targets": ["ghost"]}  # names no service
+    ops.reload(bad)
+    [iid] = await drop(s, "checkout-down.eml")
+    r = report(s, iid)
+    assert r["outcome"] == "error" and "setup file was reloaded" in json.dumps(r["not_checked"])
+    events = read_events(s.runs_dir / iid / "audit.jsonl")
+    reload_ev = [e for e in events if e["type"] == "profile_reloaded"]
+    assert reload_ev and reload_ev[0]["data"]["usable"] is False

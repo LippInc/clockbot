@@ -87,6 +87,7 @@ class IntakeService:
         self.manager = manager
         # The app view (the setup file as the ops API shows it): which services are the app's, and their readings.
         self.view = view if view is not None else getattr(manager, "view", None)
+        self._follow_view = view is None and self.view is not None   # the manager's file is followed through a reload
         self.intake_dir = Path(intake_dir) if intake_dir else None
         self.runs_dir = Path(runs_dir) if runs_dir else manager.runs_dir
         self.classifier = classifier or tr.RulesClassifier(view=self.view)
@@ -352,8 +353,34 @@ class IntakeService:
                   for n in ("up", "running")]
         return [w for w in words if w]
 
+    async def _refresh_view(self, audit: AuditLog) -> None:
+        """A setup-file reload since the last item: read the file again, as the incident flow does at its next
+        incident, and rebuild what was made from the old one (the classifier's words, the page vocabulary). A file
+        that cannot be used is an error in this item (a hand-over naming the reload), never the old picture."""
+        if not self._follow_view or not hasattr(self.view, "current"):
+            return
+        try:
+            sha = await self.view.reloaded(self.manager.ops)
+        except Exception:
+            return
+        if sha is None:
+            return
+        try:
+            fresh = await self.view.current(self.manager.ops)
+        except Exception as exc:
+            audit.append("profile_reloaded", was=self.view.sha256, now=sha, usable=False)
+            audit.append("error", where="view", error=f"the setup file was reloaded and cannot be used by Clockbot "
+                                                      f"({type(exc).__name__}); nothing was read against the old file")
+            raise RuntimeError("reloaded setup file not usable") from exc
+        audit.append("profile_reloaded", was=self.view.sha256, now=fresh.sha256, usable=True)
+        self.view = fresh
+        if type(self.classifier) is tr.RulesClassifier:
+            self.classifier = tr.RulesClassifier(view=fresh)
+        ob.own_words(self.own_words())
+
     async def _handle(self, item_id: str, audit: AuditLog, name: str, rel: str, data: bytes | None, sha: str,
                       refused: str) -> None:
+        await self._refresh_view(audit)
         if refused:
             ext = Path(name).suffix.lower()
             doc = ParsedDoc(path_name=name, format=ext, ok=False, refused=refused, sha256=sha)
