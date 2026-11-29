@@ -44,3 +44,17 @@ def test_n2_the_old_surprise_reveal_is_not_shown_next_to_another_visitors_run():
     a = s["a"]
     assert a["botRevealHidden"] is True and not a["botRevealText"], (a["botRevealText"], a["botRevealHidden"])
     assert a["sessionSurprise"] is None, a["sessionSurprise"]
+
+
+# ---- N1: the named buttons are one full-width row each inside the leg ------------------------------------------------
+def test_n1_the_named_fault_buttons_are_one_column_on_the_relay_page_at_any_width():
+    import re
+    from .test_public_demo import STATIC
+    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    m = re.search(r"body\.relay \.break-grid,\s*body\.relay \.grid\.has-card \.break-grid\s*\{([^}]*)\}", css)
+    assert m, "no relay rule for .break-grid"
+    assert "grid-template-columns:1fr" in m.group(1).replace(" ", ""), m.group(1)
+    # it comes after every rule that sets the operator page's multi-column grid; its specificity (0,2,1 and 0,4,1) beats
+    # `.grid.has-card .break-grid` (0,3,0) and the plain `.break-grid` rules in the media queries (0,1,0)
+    last_multi = max(x.start() for x in re.finditer(r"\.break-grid\s*\{\s*grid-template-columns:\s*repeat", css))
+    assert m.start() > last_multi

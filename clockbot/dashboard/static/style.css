@@ -870,3 +870,6 @@ body.relay .bot-reveal { font-weight:600; color:var(--r-ink); }
 body.relay .pick-own { margin-top:10px; }
 body.relay .pick-own > summary { cursor:pointer; color:var(--r-ink-2); font-size:13px; font-weight:600; }
 body.relay .pick-own[open] > summary { margin-bottom:10px; }
+/* the named-fault buttons sit in the ~330px leg: one full-width row each (the operator page's six-column grid, and its
+   media rules, must not squeeze them to 45px; each .brk brings its own bottom margin as the row gap) */
+body.relay .break-grid, body.relay .grid.has-card .break-grid { grid-template-columns:1fr; gap:0; }
