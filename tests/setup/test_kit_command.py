@@ -344,25 +344,6 @@ def test_kit_help_prints_the_options(tmp_path):
     assert code == 0 and "--ebpf" in out and "--disk" in out and "--host" in out
 
 
-def test_host_says_plainly_it_is_not_there_yet_and_writes_nothing(tmp_path):
-    root = tmp_path / "repo"
-    (root / "tools").mkdir(parents=True)
-    code, out = run(["--host"], root=root)
-    assert code == 2
-    assert "tools/kit_install.py does not exist here" in out and "Nothing was written" in out
-    assert [p.name for p in root.iterdir()] == ["tools"] and list((root / "tools").iterdir()) == []
-
-
-def test_host_calls_kit_install_once_it_exists_and_passes_its_arguments_on(tmp_path):
-    root = tmp_path / "repo"
-    (root / "tools").mkdir(parents=True)
-    (root / "tools" / "kit_install.py").write_text(
-        "import sys, pathlib\npathlib.Path('argv.txt').write_text(' '.join(sys.argv[1:]))\nsys.exit(7)\n", encoding="utf-8")
-    code, _ = run(["--host", "--ebpf", "--open-ports", "80,443", "--write"], root=root)
-    assert code == 7
-    assert (root / "argv.txt").read_text(encoding="utf-8") == "--ebpf --ports 80,443 --write"
-
-
 # ---- fix run 1: the review of lane kit-route (MED-1..MED-4, LOW-1, LOW-3, LOW-5, LOW-11) ------------------------
 @pytest.fixture
 def verify_refuses_the_file_as_written(monkeypatch):
@@ -529,3 +510,68 @@ def test_safety_cites_the_tests_that_hold_the_six_capabilities():  # LOW-2
         assert cite in s and (REPO / cite).is_file(), cite
     assert '"obi capability"' in (REPO / "tests/kit/test_verify.py").read_text(encoding="utf-8")
     assert "cap_sysadmin_obi" in (REPO / "tests/kit/test_lookalikes.py").read_text(encoding="utf-8")
+
+
+# ---- fix run 1: `kit --host` is wired to tools/kit_install.py -------------------------------------------------------
+def host_run(monkeypatch, capsys, tmp_path, *args):
+    """`kit --host` in-process against the real tools/kit_install.py, with every folder it could touch under tmp_path."""
+    monkeypatch.chdir(tmp_path)
+    code = K.main(["--host", *args, "--root", str(tmp_path / "root")], root=REPO)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
+def test_host_dry_runs_through_kit_install_and_writes_nothing(tmp_path, monkeypatch, capsys):
+    code, out, err = host_run(monkeypatch, capsys, tmp_path)
+    assert code == 0, err
+    assert "Clockbot kit, host install. This is a dry run: nothing is downloaded, written or started" in out
+    assert "tools/kit_install.py does not exist" not in out + err
+    assert list(tmp_path.iterdir()) == [], "a --host dry run must leave no file or folder behind"
+
+
+def test_host_maps_open_ports_to_ports_in_both_spellings(tmp_path, monkeypatch, capsys):
+    # the extra-review lead L263: `--open-ports=80,443` was passed through untranslated and kit_install refused it
+    for spelling in (["--open-ports", "80,443"], ["--open-ports=80,443"], ["--ports=80,443"]):
+        code, out, err = host_run(monkeypatch, capsys, tmp_path, "--ebpf", *spelling)
+        assert code == 0, (spelling, err)
+        assert "Environment=OTEL_EBPF_OPEN_PORT=80,443" in out, spelling
+        assert "--open-ports" not in out, spelling          # the sudo line it prints names kit_install's own flag
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_host_without_the_clockbot_packages_prints_the_sudo_hint_and_exits_2(tmp_path, monkeypatch, capsys):
+    real = K.importlib.import_module
+
+    def missing(name, *a, **k):
+        if name == "tools.kit_install":
+            raise ModuleNotFoundError("No module named 'yaml'", name="yaml")
+        return real(name, *a, **k)
+    monkeypatch.setattr(K.importlib, "import_module", missing)
+    code = K.main(["--host", "--ebpf", "--open-ports=80,443"], root=REPO)
+    err = capsys.readouterr().err
+    assert code == 2
+    assert "cannot import the Clockbot packages (No module named 'yaml')" in err
+    assert "Python of Clockbot's virtualenv" in err
+    assert "  sudo " in err and "kit_install.py --ebpf --ports=80,443" in err
+    assert "Traceback" not in err
+
+
+def test_setup_py_host_under_a_python_with_no_packages_prints_the_hint_not_a_traceback(tmp_path):
+    # `-I -S`: no site-packages, so `import yaml` fails inside clockbot.kit, as it does under a bare system Python
+    r = subprocess.run([sys.executable, "-I", "-S", str(TOOL), "kit", "--host", "--ebpf", "--open-ports", "80"],
+                       cwd=tmp_path, capture_output=True, text=True, timeout=120)
+    assert r.returncode == 2, (r.stdout, r.stderr)
+    assert "cannot import the Clockbot packages" in r.stderr and "  sudo " in r.stderr and "--ports 80" in r.stderr
+    assert "Traceback" not in r.stderr + r.stdout
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_setup_py_usage_lists_the_host_kit(tmp_path):
+    r = subprocess.run([sys.executable, str(TOOL), "-h"], cwd=tmp_path, capture_output=True, text=True, timeout=60)
+    assert "python tools/setup.py kit --host" in r.stdout
+
+
+def test_readme_says_how_to_run_the_host_kit():
+    s = readme_kit_section()
+    assert "python tools/setup.py kit --host" in s
+    assert "run it with the virtualenv's Python under sudo, from a copy only root can write" in s
