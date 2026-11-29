@@ -13,18 +13,19 @@ files come from `clockbot.kit.generate.kit_files`; this command is the way an ow
 Besides the kit's two files it writes `clockbot-join.yml`, a small Compose override that puts the ops API on the kit's
 network, because the kit's network is internal and nothing else could ask Prometheus.
 
-`--host` is the no-Docker kit (systemd units): it calls `tools/kit_install.py` once that file exists, and says so plainly
-until then. Like `check`, this runs in Clockbot's own Python environment (the loader needs pydantic and PyYAML).
+`--host` is the no-Docker kit (systemd units, or the distro's packages): it calls `tools/kit_install.py`'s `main`, which is a
+dry run unless `--write` is given. Like `check`, this runs in Clockbot's own Python environment (the loader needs pydantic and
+PyYAML); where it cannot import them, `--host` prints the sudo command with the virtualenv's Python and exits 2.
 """
 from __future__ import annotations
 
 import argparse
 import difflib
+import importlib
 import json
 import re
 import shlex
 import shutil
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -40,7 +41,8 @@ DIFF_LINES = 40                                    # per file; the rest is count
 _PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 
 USAGE = """usage: python tools/setup.py kit [folder] [--write] [--ebpf --open-ports 80,443] [--disk PATH]... [--project NAME]
-       python tools/setup.py kit --host [options of tools/kit_install.py]
+       python tools/setup.py kit --host [--apt] [--ebpf --open-ports 80,443] [--systemd-collector] [--write]
+                                       (dry run unless --write; the options are those of tools/kit_install.py)
   folder         where the kit's files go (default deploy/docker/kit, beside the Docker install)
   --write        write the files; without it this is a dry run that writes nothing
   --ebpf         also add the eBPF tier (OBI), off unless you ask; it needs --open-ports
@@ -208,16 +210,41 @@ def _normalized_line(compose_path: Path, expected_text: str | None) -> str:
 # ---- the command ----------------------------------------------------------------------------------------------
 
 
+def host_args(argv: list[str]) -> list[str]:
+    """The words after `--host`, in the names tools/kit_install.py takes: `--open-ports` is its `--ports`, in both spellings
+    (`--open-ports 80,443` and `--open-ports=80,443`)."""
+    out = []
+    for a in argv:
+        if a == "--open-ports":
+            a = "--ports"
+        elif a.startswith("--open-ports="):
+            a = "--ports=" + a.split("=", 1)[1]
+        out.append(a)
+    return out
+
+
+def _venv_python(root: Path) -> str:
+    return next((str(c) for c in (root / ".venv" / "bin" / "python", root / "venv" / "bin" / "python",
+                                  root / ".venv" / "Scripts" / "python.exe") if c.exists()),
+                "<path to Clockbot's virtualenv>/bin/python")
+
+
 def run_host(argv: list[str], root: Path, say: Callable[[str], None]) -> int:
-    """The seam for `--host`: hand the rest of the command line to tools/kit_install.py once that file exists.
-    `--open-ports` is that tool's `--ports`. Until the file exists this says so and does nothing."""
-    tool = root / HOST_TOOL
-    if not tool.is_file():
-        say("kit --host: the kit without Docker (systemd units) is not in this build yet: tools/kit_install.py does not "
-            "exist here. Nothing was written. The Docker kit is `python tools/setup.py kit`.")
+    """`--host`: hand the rest of the command line to `tools/kit_install.py` (the kit without Docker: systemd units, or the
+    distro's own packages with `--apt`), which is a dry run unless it is given `--write`. Where this Python cannot import
+    the Clockbot packages, say so with the one command that will work (the venv's Python under sudo), as that tool does."""
+    rest = host_args(argv)
+    if str(root) not in sys.path:
+        sys.path.insert(0, str(root))
+    try:
+        tool = importlib.import_module("tools.kit_install")
+    except ImportError as missing:
+        tool_path = root / HOST_TOOL
+        print(f"kit_install.py: this Python ({sys.executable}) cannot import the Clockbot packages ({missing}). "
+              "Run the installer with the Python of Clockbot's virtualenv, where its requirements are installed:\n"
+              f"  sudo {_venv_python(root)} {tool_path} {' '.join(shlex.quote(a) for a in rest)}", file=sys.stderr)
         return 2
-    rest = ["--ports" if a == "--open-ports" else a for a in argv]
-    return subprocess.run([sys.executable, str(tool), *rest], cwd=root).returncode
+    return tool.main(rest)
 
 
 def main(argv: list[str], say: Callable[[str], None] = print, root: Path | None = None) -> int:

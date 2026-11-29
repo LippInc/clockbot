@@ -68,6 +68,8 @@ USAGE = """usage: python tools/setup.py                      write the stack's k
                                                    change one action's mode in the setup file, after you say yes
        python tools/setup.py kit [folder] [--write] [--ebpf --open-ports 80,443] [--disk PATH]
                                                    no monitoring yet? write the monitoring kit (a dry run without --write)
+       python tools/setup.py kit --host [--apt] [--ebpf --open-ports 80,443] [--systemd-collector] [--write]
+                                                   the same kit without Docker (systemd units; a dry run without --write)
        python tools/setup.py -h | --help           this text"""
 
 
