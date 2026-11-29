@@ -1276,7 +1276,8 @@ class Manager:
                     self._log_bundle(inc, fresh, fresh_after_fix=True)
                 except Exception as exc:
                     inc.audit.append("error", where="fresh evidence", error=f"{type(exc).__name__}: {exc}"[:300])
-            await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}")
+            moved = await self._reloaded(inc)  # a reload while it verified: the hand-over says so too
+            await self._finish(inc, rep.HANDOVER, f"the fix did not verify: {v.reason}" + (f"; {moved[2]}" if moved else ""))
             return
         pairs = self._holding(inc)
         if not pairs:

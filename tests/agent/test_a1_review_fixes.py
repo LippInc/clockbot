@@ -286,3 +286,27 @@ async def test_a2rv_l1_a_held_back_hand_over_pages_once_even_when_its_rebuilt_re
     assert [p["incident_id"] for p in ops.pages] == [a]       # one page for the fault, not two
     evs_b = [e["type"] for e in events(m, b)]
     assert "page_held_back" in evs_b and "page" not in evs_b
+
+
+# ---- A2 review L2: a reload during a verify that fails is named in the hand-over --------------------------------------
+async def test_a2rv_l2_a_reload_during_a_failed_verify_is_named_in_the_hand_over(tmp_path):
+    clock, ops, m = bad_deploy(tmp_path, verify_max_s=20)
+    ops.set(**{"client.success_ratio": 0.5})        # the fix does not help
+    ran_at: list[float] = []
+    ops.on_run["switch_back"] = lambda p: ran_at.append(clock())
+    real = ops.readings
+    new = reloaded_view(ops)
+
+    async def readings(names):
+        if ran_at and clock() >= ran_at[0] + 4 and ops.state_sha != NEW_SHA:
+            ops.reload(new)
+        return await real(names)
+    ops.readings = readings
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events(m)
+    assert [e["data"]["status"] for e in evs if e["type"] == "verify_result"] != ["RECOVERED"]
+    [(outcome, reason)] = outcomes(evs)
+    assert outcome == rep.HANDOVER and reason.startswith("the fix did not verify")
+    assert "reloaded" in reason and NEW_SHA[:12] in reason
+    assert any(e["type"] == "profile_reloaded" for e in evs)
