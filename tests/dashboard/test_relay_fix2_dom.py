@@ -137,3 +137,30 @@ def test_n2_a_stale_tab_shows_its_own_run_by_the_grader_cards_incident_link_not_
     a = run(world=w, script=[{"click": "#surprise-btn"}, {"wait": 12}, {"snap": "a"}])["a"]
     assert a["bodyPage"] == "done" and "in 1:01" in (a["doneLine"] or ""), a["doneLine"]
     assert a["botRevealText"] == "The fault was: Disk filling: debug logging left on."
+
+
+# ---- N6: a dead card service must not keep the buttons shut with a false message --------------------------------------
+def test_n6_buttons_open_again_when_the_card_service_stops_answering_mid_check():
+    onset = time.time() - 80
+    iid_ = mk_iid(onset, "9601")
+    w = make_world(incidents=[row_closed(iid_)],
+                   details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": None}, cards=cards_payload([running_card(iid_, onset)]),
+                   cards_fail_after=1)
+    s = run(world=w, script=[{"wait": 12}, {"snap": "a"}])
+    a = s["a"]
+    assert a["breakDisabled"] is False and a["surpriseBtn"]["disabled"] is False, a["breakMsg"]
+    assert "The grader is still checking" not in (a["breakMsg"] or ""), a["breakMsg"]
+
+
+# ---- N13: the report's "unknown on unknown" fallback is not a stated cause --------------------------------------------
+def test_n13_an_empty_reports_cause_line_is_not_shown_as_a_stated_cause():
+    onset = time.time() - 3600
+    iid_ = mk_iid(onset, "9701")
+    rep = report_for(iid_, onset, 61)
+    rep["cause_line"] = "unknown on unknown"
+    w = make_world(incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, 61), rep)},
+                   brk=break_resp("disk-fill", onset - 20), chaos_status={"active_run": "r-fixture-0001"})
+    d = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])["done"]
+    assert d["bodyPage"] == "done"
+    assert not d["botCauseText"], d["botCauseText"]  # no stated-cause line at all, not "unknown on unknown"

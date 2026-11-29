@@ -374,12 +374,17 @@ const windowObj = {
     }
     if (card && u.startsWith(card + "/")) {
       const p = u.slice(card.length);
-      if (p === "/card") return jsonResp(world && world.cards ? world.cards : { cards: [] });
+      if (p === "/card") {
+        cardCalls += 1;  // a world may say the card service dies after N answers (world.cardsFailAfter)
+        if (world && typeof world.cardsFailAfter === "number" && cardCalls > world.cardsFailAfter) return jsonResp({ detail: "down" }, false, 503);
+        return jsonResp(world && world.cards ? world.cards : { cards: [] });
+      }
       return jsonResp({ detail: "no such route" }, false, 404);
     }
     return jsonResp({});
   },
 };
+let cardCalls = 0;
 let sessionData = null;  // seeded from mode.session on first use (mode arrives on stdin after this script starts)
 const sess = () => (sessionData = sessionData || new Map(Object.entries((mode && mode.session) || {})));
 windowObj.sessionStorage = {

@@ -100,7 +100,7 @@ def mk_iid(ts, tag="9001"):
 
 
 def make_world(status=None, incidents=(), details=None, scenarios=None, chaos_status=None, brk=None, cards=None,
-               surprise=None, reveal=None):
+               surprise=None, reveal=None, cards_fail_after=None):
     return {
         "status": status or world_status(),
         "incidents": list(incidents),
@@ -114,6 +114,7 @@ def make_world(status=None, incidents=(), details=None, scenarios=None, chaos_st
         "cards": cards,
         "surprise": surprise,
         "reveal": reveal,
+        "cardsFailAfter": cards_fail_after,
     }
 
 

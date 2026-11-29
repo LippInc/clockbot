@@ -1640,7 +1640,7 @@
   function graderBusy() {
     // the gate frees the buttons at the close, but the grader reads the app for 90 s more: a press then is refused
     const c0 = S.card && Array.isArray(S.card.cards) ? S.card.cards[0] : null;
-    return !!(c0 && c0.state === "running");
+    return !S.cardErr && !!(c0 && c0.state === "running");  // a card service that stopped answering says nothing about the grader
   }
   function renderBreakState() {
     const note = $("break-note");
@@ -2006,6 +2006,7 @@
   function statedCause(r) {
     // Clockbot's own words, quoted, never composed: the report's cause line, else the reason on its last ACT decision
     const cl = r && r.report && typeof r.report.cause_line === "string" ? r.report.cause_line.trim() : "";
+    if (/^unknown on unknown/i.test(cl)) return "";  // the report's own "nothing found" fallback (report.cause_line): no cause stated
     if (cl) return cl.replace(/\.$/, "");
     let cause = "";
     for (const e of (r && r.events) || []) {
