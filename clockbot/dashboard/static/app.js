@@ -32,7 +32,7 @@
   // ---- state ----------------------------------------------------------------------------------------------
   const S = {
     chaosUrl: null,
-    publicDemo: false,
+    publicDemo: null,
     app: "", readings: [],      // the app's name and the readings it lists, from /api/config
     words: new Map(),           // "<action id>|<target>" -> the words an op_result gave for it
     status: null, statusErr: null, statusAt: 0,
@@ -1395,11 +1395,18 @@
     } else if (note) note.remove();
     $("ap-title").textContent = apCards.size ? `Waiting on you (${pending.length})` : "Waiting on you";
   }
+  function rebuildApprovals() {
+    for (const [id, c] of apCards) {
+      if (!c.keep) { c.el.remove(); apCards.delete(id); }
+    }
+    renderApprovals();
+  }
   function apCard(a) {
     const msg = h("p", { class: "ap-msg", role: "status" });
     const timer = h("span", { class: "ap-timer" });
     const approve = h("button", { type: "button", class: "btn approve", text: "Approve" });
     const deny = h("button", { type: "button", class: "btn deny", text: "Deny" });
+    const canDecide = S.publicDemo === false;
     const el = h("article", { class: "ap-card", "aria-label": `Approval ${a.id}` },
       h("p", { class: "ap-q", text: a.question || `May Clockbot ${opWords(a.op, a.params, a.words)}?` }),
       a.pick ? h("p", { class: "ap-pick", text: a.pick }) : null,
@@ -1408,9 +1415,10 @@
         h("dt", { text: "incident" }), h("dd", null, h("button", { type: "button", class: "linkish mono", onclick: () => openIncident(a.incident_id), text: a.incident_id })),
         h("dt", { text: "asked" }), h("dd", { text: typeof a.created_at === "number" ? `${utc(a.created_at, true)} · ${a.id}` : a.id })),
       Array.isArray(a.readings) && a.readings.length ? h("ul", { class: "plain" }, a.readings.map((x) => h("li", { text: clip(str(x), 160) }))) : null,
-      h("div", { class: "ap-actions" }, S.publicDemo ? null : approve, S.publicDemo ? null : deny, timer), msg);
+      h("div", { class: "ap-actions" }, canDecide ? approve : null, canDecide ? deny : null, timer), msg);
     const c = { el, msg, timer, keep: false };
     const decide = async (decision) => {
+      if (S.publicDemo !== false) return;
       syncToken($("ap-token").value);
       if (!S.token) { msg.textContent = "Type the approval token above first."; $("ap-token").focus(); return; }
       approve.disabled = deny.disabled = true;
@@ -1668,6 +1676,7 @@
       const top = document.querySelector("header.top");
       if (top) top.insertAdjacentElement("afterend", banner);
     }
+    rebuildApprovals();
   }
 
   async function start() {
@@ -1689,10 +1698,13 @@
     try {
       const res = await getJSON("/api/config");
       S.chaosUrl = res.ok && res.body && typeof res.body.chaos_url === "string" ? res.body.chaos_url.replace(/\/+$/, "") : null;
-      S.publicDemo = !!(res.ok && res.body && res.body.public_demo === true);
       S.app = res.ok && res.body && typeof res.body.app === "string" ? res.body.app : "";
       S.readings = res.ok && res.body && Array.isArray(res.body.readings) ? res.body.readings : [];
-      if (S.publicDemo) applyPublicDemo();
+      if (res.ok && res.body) {
+        S.publicDemo = res.body.public_demo === true;
+        if (S.publicDemo) applyPublicDemo();
+        else rebuildApprovals();
+      }
       renderHealth();
     } catch (e) { S.chaosUrl = null; }
     $("break").hidden = !S.chaosUrl;     // no injector for this app: the Break it panel is not shown
