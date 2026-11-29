@@ -2,9 +2,13 @@
 from __future__ import annotations
 
 import ast
+import shlex
 import subprocess
 import sys
 from pathlib import Path
+
+from clockbot.setup import allow as A
+from clockbot.setup import shellword as sw
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -37,3 +41,48 @@ def test_item1_shellword_imports_only_stdlib_in_isolated_python():
             assert node.level == 0 and node.module
             roots.add(node.module.split(".")[0])
     assert roots <= set(sys.stdlib_module_names), roots - set(sys.stdlib_module_names)
+
+
+def _docker_install(folder: Path) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "compose.yml").write_text("services:\n  proxyconf: {}\n  opsapi: {}\n", encoding="utf-8")
+    p = folder / "clockbot.yaml"
+    p.write_text("version: 1\n", encoding="utf-8")
+    return p
+
+
+def test_low2_reload_step_quotes_compose_path_with_space_on_posix_and_windows(tmp_path, monkeypatch):
+    p = _docker_install(tmp_path / "my dir" / "deploy" / "docker")
+    compose = (p.parent / "compose.yml").as_posix()
+
+    monkeypatch.setattr(sw, "_POSIX", True)
+    lines = A.reload_step(p, "cbp")
+    cmd = lines[0].split("run:   ", 1)[1]
+    assert shlex.split(cmd) == ["docker", "compose", "-f", compose, "-p", "cbp",
+                                "up", "-d", "--force-recreate", "proxyconf", "sockproxy", "opsapi"], lines
+    assert sw.QUOTE_NOTE not in lines
+
+    monkeypatch.setattr(sw, "_POSIX", False)
+    lines = A.reload_step(p, "cbp")
+    cmd = lines[0].split("run:   ", 1)[1]
+    assert cmd == f'docker compose -f "{compose}" -p cbp up -d --force-recreate proxyconf sockproxy opsapi', lines
+    assert sw.QUOTE_NOTE not in lines
+
+
+def test_low2_reload_step_single_quotes_dollar_path_on_windows_and_adds_quote_note(tmp_path, monkeypatch):
+    monkeypatch.setattr(sw, "_POSIX", False)
+    p = _docker_install(tmp_path / "w $HOME `b" / "deploy" / "docker")
+    compose = (p.parent / "compose.yml").as_posix()
+    lines = A.reload_step(p, "cbp")
+    cmd = lines[0].split("run:   ", 1)[1]
+    assert cmd == f"docker compose -f '{compose}' -p cbp up -d --force-recreate proxyconf sockproxy opsapi", lines
+    assert lines[1] == sw.QUOTE_NOTE
+
+
+def test_low2_reload_step_leaves_plain_path_unquoted(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    p = _docker_install(tmp_path / "deploy" / "docker")
+    lines = A.reload_step(Path("deploy/docker/clockbot.yaml"), "cbp")
+    cmd = lines[0].split("run:   ", 1)[1]
+    assert cmd == "docker compose -f deploy/docker/compose.yml -p cbp up -d --force-recreate proxyconf sockproxy opsapi"
+    assert sw.QUOTE_NOTE not in lines
