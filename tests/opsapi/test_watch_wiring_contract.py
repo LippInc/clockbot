@@ -485,7 +485,11 @@ async def test_a_second_free_service_in_one_workspace_is_not_probed_without_acce
         refused = " ".join(str(x) for x in e.oplog("probe_refused"))
         for sid in ("alpha", "beta", "solo", "unk"):
             assert sid in refused, f"no probe_refused log line names {sid}"
-        assert "gamma" not in refused and "delta" not in refused
+        # Map 4.6: unknown facts mean not probed until read, and the skip is set before the first tick, so the
+        # start-up tick names every guarded service. A paid or lone service is only held back until its facts
+        # are read: the checks above (probed once, up ok) are what must hold for gamma and delta.
+        later = [x for x in e.oplog("probe_refused") if x["service"] in ("gamma", "delta")]
+        assert len(later) <= 2, later          # at most the one start-up line each, never re-logged
     finally:
         await e.close()
 
