@@ -1171,15 +1171,46 @@ def test_l1_a_fix_that_does_not_hold_is_not_credited(tmp_path):
     assert rec["healthy_before_revert"] is False and rec["verdict"]["pass"] is False
 
 
-def test_l1_the_hold_is_cut_at_max_s(tmp_path):
+def test_low6_a_hold_under_way_at_max_s_runs_in_full(tmp_path):
+    # the incident closes at +60 and --max-s is 80: the observation goes on until the fix has held HOLD_S
     w = World(tmp_path)
     row = flag_row(w)
     _resolved_world(w, row, "inc-20270115-080030-l1l2")
     rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
     run(w, rp, op_, "--max-s", "80")
     rec = record(w)
-    assert 80 <= rec["observed_s"] < 60 + RG.HOLD_S and rec["observe_end"] == "closed"
+    assert rec["observed_s"] >= 60 + RG.HOLD_S and rec["hold_s"] >= RG.HOLD_S and rec["observe_end"] == "closed"
     assert rec["verdict"]["pass"] is True
+
+
+def test_low6_a_fix_that_breaks_in_the_extended_hold_is_not_credited(tmp_path):
+    # closes at +60 with --max-s 80; the fault is back at +100, inside the hold the old runner cut at +80
+    w = World(tmp_path)
+    row = flag_row(w)
+    flag = _resolved_world(w, row, "inc-20270115-080030-l6aa")
+    w.on_inject[row["inject"]] = (lambda go: lambda t0: (go(t0), w.at(t0 + 100, lambda: flag.touch())))(
+        w.on_inject[row["inject"]])
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_, "--max-s", "80")
+    rec = record(w)
+    assert rec["observed_s"] >= 100 and rec["fault_still_present"] is True
+    assert rec["verdict"]["pass"] is False
+
+
+def test_low6_a_new_incident_after_max_s_ends_the_observation_as_max_s(tmp_path):
+    w = World(tmp_path)
+    row = flag_row(w)
+    flag = Path(row["broken_check"].split()[-1])
+
+    def go(t0):
+        w.incident("inc-20270115-080030-l6bb", t0 + 30, t0 + 60, ops=(("restart_vm", "done", True),),
+                   fix=lambda: flag.unlink(missing_ok=True))
+        w.at(t0 + 94, lambda: w.incident("inc-20270115-080135-l6cc", t0 + 95, None))  # opens in the extension
+    w.on_inject[row["inject"]] = go
+    rp, op_ = write_inputs(w, {"f1": row}, {"f1": RESOLVED_P})
+    run(w, rp, op_, "--max-s", "80")
+    rec = record(w)
+    assert rec["observe_end"] == "max_s" and 95 <= rec["observed_s"] < 60 + RG.HOLD_S and rec["hold_s"] is None
 
 
 # ---- M-D: one test per mutant that survived the review --------------------------------------------------------------

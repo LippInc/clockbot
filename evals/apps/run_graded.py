@@ -89,8 +89,9 @@ Per run (the protocol is fixed)
    the revert (step 5).
 3. Observe every 5 s until every incident Clockbot opened after t0 is closed (at least one) and has stayed so for
    HOLD_S (60 s: a fix must hold, as Clockbot's own verifier holds before it says RESOLVED; a new incident in the
-   hold restarts the wait), or `--max-s` after t0 (`observe_end`: closed | max_s; a hold cut by max_s still reads
-   closed, `hold_s` says how long it held). Every poll runs healthy_check and (when it exits 0) broken_check:
+   hold restarts the wait), or `--max-s` after t0 (`observe_end`: closed | max_s). A hold under way at --max-s is
+   never cut: the observation goes on until it has held HOLD_S (so it ends by --max-s + one poll + HOLD_S), and a
+   new incident in that time ends it as max_s; `hold_s` says how long it held. Every poll runs healthy_check and (when it exits 0) broken_check:
    `recovery_s` = seconds from t0 to the first poll with healthy_check 0 and broken_check non-zero; `recovered_t` /
    `healthy_t` = the start of the unbroken streak of such polls (healthy_check 0 alone for healthy_t) that reached
    the before-revert check, None when the check before the revert does not show it or no poll of the streak saw it.
@@ -202,7 +203,7 @@ COMPOSE_UP_S = 300.0
 AGENT_UP_S = 180.0
 AGENT_POLL_S = 2.0
 QUIET_MAX = 2.0  # the cool-down gives up (the run is VOID, nothing injected) after this many --cooldown
-HOLD_S = 60.0  # after every incident is closed, the fix must hold this long (or until --max-s)
+HOLD_S = 60.0  # after every incident is closed, the fix must hold this long (a hold is never cut by --max-s)
 EXIT_OK, EXIT_INPUT, EXIT_REVERT, EXIT_INSTALL, EXIT_INSTRUMENT, EXIT_INTERRUPTED = 0, 2, 3, 4, 5, 6
 STOP_SIGNALS = tuple(n for n in ("SIGINT", "SIGTERM", "SIGHUP") if hasattr(signal, n))
 OPEN_OUTCOMES = ("HOLDING", "WAITING")  # a close that leaves the incident open (incident.py:1191, :1289)
@@ -1197,8 +1198,10 @@ class Runner:
                     break
             else:
                 closed_at = None
-            if self.clock() - t0 >= a.max_s:
-                rec["observe_end"] = "closed" if closed_at is not None else "max_s"
+            # LOW-6: a hold under way at --max-s runs in full (the fix gets its whole HOLD_S); a new incident in it
+            # (closed_at back to None) ends the observation here
+            if self.clock() - t0 >= a.max_s and closed_at is None:
+                rec["observe_end"] = "max_s"
                 break
         rec["observed_s"] = round(self.clock() - t0, 1)
         rec["hold_s"] = None if closed_at is None else round(self.clock() - closed_at, 1)
