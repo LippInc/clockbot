@@ -551,3 +551,28 @@ def test_folders_are_0755_under_umask_077(world, tmp_path, capsys):
         os.umask(old)
     for folder in ("opt/clockbot-kit", "opt/clockbot-kit/prometheus-9.1.0", "etc/clockbot-kit"):
         assert (root / folder).stat().st_mode & 0o777 == 0o755, folder
+
+
+# ---- fix run 1, MED-2: the OBI fence needs cgroup v2 ----------------------------------------------------------
+
+def test_ebpf_needs_cgroup_v2_so_the_loopback_fence_is_real(world, tmp_path, capsys):
+    root = tmp_path / "root"
+    code, _, err = run(["--write", "--ebpf", "--ports", "80"], world.env(cgroup2=False), root, capsys)
+    assert code == 2 and "cgroup v2" in err and "/sys/fs/cgroup/cgroup.controllers" in err
+    assert "loopback" in err and tree(root) == [] and world.calls == []
+
+
+def test_tier1_does_not_need_cgroup_v2(world, tmp_path, capsys):
+    assert run(["--write"], world.env(cgroup2=False), tmp_path / "root", capsys)[0] == 0
+
+
+def test_the_default_environment_reads_cgroup_v2_and_btf_from_the_system_root_it_is_given(tmp_path):
+    sys_root = tmp_path / "fake-system"
+    assert kit_install.default_env(sys_root).cgroup2 is False
+    (sys_root / "sys/fs/cgroup").mkdir(parents=True)
+    (sys_root / "sys/fs/cgroup/cgroup.controllers").write_text("cpu memory\n", encoding="utf-8")
+    assert kit_install.default_env(sys_root).cgroup2 is True
+    assert kit_install.default_env(sys_root).btf_present is False
+    (sys_root / "sys/kernel/btf").mkdir(parents=True)
+    (sys_root / "sys/kernel/btf/vmlinux").write_bytes(b"x")
+    assert kit_install.default_env(sys_root).btf_present is True
