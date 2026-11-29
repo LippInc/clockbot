@@ -114,6 +114,8 @@ python tools/setup.py kit --write       # without --write it is a dry run: it pr
 
 Alerts come from Clockbot's own checks (on by default: a service that stops answering its health probe) or are posted to the ops API by Alertmanager, Grafana, Sentry, Checkly, Uptime Kuma, or any sender you map with a `generic` source (`POST /v1/alerts/in/<source id>`).
 
+Pages: every page is in the dashboard; the file's `page:` line sends a copy to ntfy (`{kind: ntfy, url_env: NTFY_URL}`, the topic URL in `NTFY_URL`), Slack (`{kind: slack, url_env: SLACK_WEBHOOK_URL}`, an incoming webhook URL), your own service (`{kind: webhook, url_env: PAGE_WEBHOOK_URL, secret_env: PAGE_WEBHOOK_SECRET}`, signed JSON) or a file (`init` writes a file page and these lines above it). The URL and secret go where the ops API alone reads them (`deploy/docker/ops.env`, or `/etc/clockbot/ops.env` on a host), and a page leaves only through the ops API's own egress proxy, whose host list is rendered from your file; the agent cannot reach it. `python -m clockbot.pages.testpage`, run where the ops API runs, sends one test page and prints what the sink did (the exact command for each install is in its [Pages](deploy/docker/README.md#pages) section). A send that fails stays in the dashboard, and its card says "Not delivered via <sink>" with the reason. A page's title and lines are masked before they are stored or sent: anything shaped like a key, a token or a `password=` value, and the ops API's own secrets by value. So the dashboard card and the sent copy are the same masked text (a sink may cut a long page shorter and says so; every line is first cut to 1,000 characters). What it does not cover is listed in [SAFETY.md](SAFETY.md).
+
 Every fix starts in `watch`: Clockbot says what it would do and does nothing. On a Docker Compose install, `python tools/setup.py allow <action> ask` shows what will change, asks `[y/N]`, checks the new file with the real loader and only then writes it; on a host install, change the action's `mode:` in your file and run `sudo bash deploy/host/install.sh clockbot.yaml` again. With `ask` Clockbot proposes that fix and waits for your yes. `auto` lets it run the fix itself, and is refused unless the file also says the service is safe for it (for example `stateless: true` for a restart).
 
 Other platforms: the setup file can also name Kubernetes (`k8s`, a service account token mounted into the ops API) and Vercel (`VERCEL_TOKEN`) services; each driver has been run by its own test script against a real kind cluster and a real Vercel project. Render (`RENDER_API_KEY`) is built the same way; its driver was run against Render's API by its own script. Railway, Netlify, Cloudflare, Fly and Heroku can be named, read through their health URL, and have no driver.
@@ -129,7 +131,7 @@ Other platforms: the setup file can also name Kubernetes (`k8s`, a service accou
 | S5 | False alarm | Verifies there is no customer impact, takes no action, resolves with a tuning note | No |
 | S6 | Shop latency alert caused by a slow dependency | Does not restart the shop; finds the slow dependency, switches on degraded mode, pages | Informed |
 
-Pages go to a local on-call inbox in the dashboard. Clockbot never messages a real person.
+In the sandbox, pages go to a local on-call inbox in the dashboard (its setup file has no `page:` line), so Clockbot never messages a real person there.
 
 ## Run the Trap Pack yourself
 

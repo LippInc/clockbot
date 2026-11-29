@@ -921,7 +921,9 @@ def test_the_stateless_line_uncommented_is_a_valid_word_that_lifts_nothing_else(
 
 
 @pytest.mark.parametrize("option,kind", [('{kind: "ntfy", url_env: "NTFY_URL"}', "ntfy"),
-                                          ('{kind: "slack", url_env: "SLACK_WEBHOOK_URL"}', "slack")])
+                                          ('{kind: "slack", url_env: "SLACK_WEBHOOK_URL"}', "slack"),
+                                          ('{kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}',
+                                           "webhook")])
 def test_replacing_the_page_line_with_one_of_the_offered_options_loads(tmp_path, option, kind):
     from clockbot.profile import load
     text, _ = notes_draft(tmp_path)
@@ -1533,3 +1535,27 @@ def test_r5_the_depends_on_summary_item_names_each_target_and_uses_the_right_num
     api = next(ln for ln in items if "services.api.depends_on" in ln)
     assert "depends on db1, db2, cache, which have no health line, so they are not written" in web
     assert "depends on db1, which has no health line, so it is not written" in api
+
+
+def test_the_page_block_says_where_each_value_goes_how_to_apply_it_and_the_test_per_install():
+    from clockbot.setup import init_docker as I
+    docker, host = "\n".join(I.page_block("docker")), "\n".join(I.page_block("host"))
+    for text in (docker, host):
+        for name in ("NTFY_URL=", "SLACK_WEBHOOK_URL=", "PAGE_WEBHOOK_URL=", "PAGE_WEBHOOK_SECRET=", "X-Clockbot-Signature"):
+            assert name in text, name
+        assert "python -m clockbot.pages.testpage" in text
+    assert "deploy/docker/ops.env" in docker and "up -d --force-recreate opsegressconf opsegress opsapi" in docker
+    assert 'page: {kind: "file", path: "/data/pages-sent.jsonl"}' in docker
+    assert "/etc/clockbot/ops.env" in host and "sudo bash deploy/host/install.sh" in host
+    # the host ops API's data folder (its unit: DATA_DIR=/var/lib/clockbot-ops, StateDirectory); /data is not there
+    assert 'page: {kind: "file", path: "/var/lib/clockbot-ops/pages-sent.jsonl"}' in host
+    unit = (Path(__file__).resolve().parents[2] / "deploy" / "host" / "clockbot-opsapi.service").read_text(encoding="utf-8")
+    assert "DATA_DIR=/var/lib/clockbot-ops" in unit
+
+
+def test_the_host_skeleton_carries_the_page_block_and_loads(tmp_path):
+    from clockbot.profile import load
+    from clockbot.setup import init_docker as I
+    f = tmp_path / "skel.yaml"
+    f.write_text(I.render_skeleton(), encoding="utf-8")
+    assert load(f).page.path == "/var/lib/clockbot-ops/pages-sent.jsonl"

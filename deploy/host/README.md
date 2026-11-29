@@ -1,7 +1,7 @@
 ## Install on a host (systemd)
 
 From an app that runs as plain processes under systemd (no Docker) to Clockbot watching it. Clockbot installs beside the
-app, on the same Linux server, as four services of its own. Run every command from the Clockbot folder (the repository's
+app, on the same Linux server, as five services of its own. Run every command from the Clockbot folder (the repository's
 root), as a user that can `sudo`. Do not clone Clockbot into `/opt/clockbot` or `/etc/clockbot` (install refuses: those two
 folders belong to the install, and uninstall empties what install made there); `/srv/clockbot` or your home folder is fine.
 The host needs systemd, Python 3.12 or newer (`python3 --version`) and network access for the first install (pip and
@@ -64,12 +64,13 @@ sudo bash deploy/host/install.sh clockbot.yaml
 It checks first (nothing is changed until the checks pass), then stops at the first problem and says what it is. Run it
 again after you edit the file: it changes only what changed. To move a port:
 `sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (the variable goes after `sudo`; before it, sudo drops it. A taken port stops the install and the message prints this line with your file filled in and any other port variable you set kept. Defaults: ops API 470, agent 7100, egress
-proxy 3128, dashboard 8080; all on 127.0.0.1; the ops API port must stay below 600, see below).
+proxy 3128, ops egress proxy 3129 (`CLOCKBOT_OPS_EGRESS_PORT`), dashboard 8080; all on 127.0.0.1; the ops API port must
+stay below 600, see below).
 
 ### 3. Look
 
 ```bash
-systemctl status clockbot-opsapi clockbot-agent clockbot-egress clockbot-dashboard clockbot-firewall
+systemctl status clockbot-opsapi clockbot-agent clockbot-egress clockbot-opsegress clockbot-dashboard clockbot-firewall
 journalctl -u clockbot-opsapi -n 30            # also -u clockbot-agent, -u clockbot-egress
 curl -s http://127.0.0.1:470/health             # {"ok":true}
 ```
@@ -98,6 +99,27 @@ of `/etc/clockbot/agent.env` (as root), then `sudo systemctl restart clockbot-ag
 source's `secret_env`, `VERCEL_TOKEN`, `RENDER_API_KEY`) goes in `/etc/clockbot/ops.env`, one `NAME=value` per line, edited as root: it
 reaches the ops API only. Install keeps those lines.
 
+### Pages
+
+Every page is in the dashboard and the ops API's job log; the `page:` line says where a copy goes too. Add one of these
+to your file, put the value in `/etc/clockbot/ops.env` (as root), then run `sudo bash deploy/host/install.sh clockbot.yaml`
+again (it renders the ops egress proxy's list from the URL and restarts what changed):
+
+| Sink | `page:` line | In `/etc/clockbot/ops.env` |
+|---|---|---|
+| file | `{kind: file, path: /var/lib/clockbot-ops/pages-sent.jsonl}` | nothing (the ops API's own data folder; another folder needs a `ReadWritePaths=` drop-in) |
+| ntfy | `{kind: ntfy, url_env: NTFY_URL}` | `NTFY_URL=https://ntfy.sh/<a long random topic>` (a token as `?auth=<token>` rides along) |
+| Slack | `{kind: slack, url_env: SLACK_WEBHOOK_URL}` | `SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...` (the URL is the secret) |
+| webhook | `{kind: webhook, url_env: PAGE_WEBHOOK_URL, secret_env: PAGE_WEBHOOK_SECRET}` | `PAGE_WEBHOOK_URL=https://...` and `PAGE_WEBHOOK_SECRET=<32 or more random characters>` |
+
+The webhook body, its signature, the http rule and what a failed send does are as in the Docker install's
+[Pages](../docker/README.md#pages) section. Without a value for the env var, install stops and names it. Send one test page
+through the running ops API (it prints `sent: ...` or `failed: <reason>`, refuses without sending anything when your file has no `page:` line, and exits 1 with `local only, no page was sent` when the ops API is still running an older copy of the file: restart it, then run this again):
+
+```bash
+sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.pages.testpage --env-file /etc/clockbot/ports.env --env-file /etc/clockbot/ops.env
+```
+
 An alert source on this machine posts to `http://127.0.0.1:470/v1/alerts/in/<source id>` with
 `Authorization: Bearer <ALERT_WEBHOOK_TOKEN>` (the token is in `/etc/clockbot/ops.env`; the ops API listens on
 127.0.0.1 only).
@@ -122,8 +144,15 @@ touches your app.
 | ops API `clockbot-opsapi` | `clockbot-ops` | its keys come from `/etc/clockbot/ops.env` (root:root 0600, read by systemd): `AGENT_KEY`, `APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, your platform tokens; the setup file (`/etc/clockbot/clockbot.yaml`, root:clockbot-ops 0640) | your health URLs; `sudo` for the restart lines below |
 | agent `clockbot-agent` | `clockbot-agent` | `/etc/clockbot/agent.env` (root:root 0600, read by systemd): `AGENT_KEY`, `ANTHROPIC_API_KEY`, `HTTPS_PROXY` and nothing else | TCP to the ops API port and the egress proxy port on 127.0.0.1, nothing else (no unix socket, no D-Bus) |
 | egress proxy `clockbot-egress` | `clockbot-egress` | nothing | CONNECT to `api.anthropic.com:443` only |
+| ops egress proxy `clockbot-opsegress` | `clockbot-egress` | nothing (its list, `/etc/clockbot/ops-egress.allow`, is host:port only) | CONNECT to the hosts install rendered from your file: the page sink's host and port, `api.vercel.com:443` or `api.render.com:443` for a service there |
 | dashboard `clockbot-dashboard` | `clockbot-dash` | nothing | loopback only |
 
+- **Pages leave through their own proxy.** The ops API sends a page through `clockbot-opsegress` (127.0.0.1:3129) and
+  nothing else; its probes of your health URLs do not go through it. A firewall rule on the ops API's user cannot do
+  this job: nftables matches addresses, not host names (a name in a rule is looked up once, when the rule loads, and a
+  page sink's addresses change), and the ops API's user must still reach your health URLs. So the narrowest boundary
+  here is the proxy's exact host:port list, rendered by install from your file and `ops.env`. The agent's rule does
+  not name that port, so the agent cannot use it. The ops API's user itself is not network-limited.
 - **The journal.** Install adds `clockbot-ops` (and only it) to the group `systemd-journal`, when the host has that group, so
   `logs: systemd` can read the journal of the services your file lists (lines are masked and capped before the agent sees
   them); `clockbot-agent` gets no journal access, and a host without the group prints a line saying `logs: systemd` will read nothing.
@@ -156,9 +185,11 @@ touches your app.
   refuses to go on when it is at or below the ops port, and it refuses an ops port of 600 or more. 600 because Linux RPC and
   NFS daemons take reserved ports from 600 (libtirpc) and 665 (the kernel's `sunrpc` client) up to 1023 at boot, and one of
   them could hold the port before the ops API starts. 470 is not a named service in `/etc/services`. Install also stops
-  when any of the four ports is already bound, and names the process when `ss` can. The egress proxy port (3128) is not
+  when any of the five ports is already bound, and names the process when `ss` can. The egress proxy port (3128) is not
   protected the same way: a stand-in there would only see CONNECT lines (the model's TLS session is end to end), but it
-  could refuse them.
+  could refuse them. Nor is the ops egress proxy's port (3129): a stand-in there would see the page sink's host and port,
+  could refuse the page, and would read the page itself when the sink is a plain `http` one (an `https` sink's TLS
+  session is end to end).
 - **Hardening.** The agent, egress and dashboard units set `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`
   and `PrivateTmp=yes`. The ops API unit does not set `NoNewPrivileges`: `sudo` is setuid, and the restart is a
   `sudo -n systemctl restart`. It keeps `ProtectSystem=strict`; a `compress_logs` folder needs a drop-in
@@ -168,7 +199,7 @@ touches your app.
 - **Listening.** Everything binds `127.0.0.1` (`deploy/host/serve.py` fixes the address; no setting changes it).
 
 Limits to know: a unit your file declares is restartable by the ops API user, which is the point; the agent cannot ask for
-any other. The egress proxy's own user is not network-limited (it must reach the internet). The firewall rule matches the
+any other. The egress proxy's own user is not network-limited (it must reach the internet); both proxies run as it. The firewall rule matches the
 agent's user, so anything else you run as that user is limited too.
 
 `tests/install/test_host_units.py` checks each of these in the files; `tools/install/host_live.sh` checks them on a running

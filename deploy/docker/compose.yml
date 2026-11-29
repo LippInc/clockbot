@@ -14,6 +14,11 @@
 #   dockops  internal. The ops API and the Docker socket proxy, nobody else.
 #   front    the dashboard's published port (127.0.0.1 only).
 #   egressnet the egress proxy's way out; the agent has no route but through it, and it allows api.anthropic.com:443.
+#   opsout   internal. The ops API and its own egress proxy (opsegress), nobody else: a page to your ntfy, Slack or
+#            webhook leaves through it (clockbot/opsapi/outbound.py). The agent is not on it and cannot reach it.
+#   opsegressnet the ops egress proxy's way out. Its allow list is rendered from YOUR setup file by `opsegressconf` at
+#            each start (clockbot.opsapi.egressallow): the page sink's host and port from the URL in its env var, and
+#            the API host of a declared managed platform. If it does not render, the ops API does not start.
 #
 # The Docker socket is mounted into the socket proxy only (read-only, which does not stop a POST: the rule is the
 # boundary). The proxy's rule is rendered from YOUR setup file
@@ -27,7 +32,8 @@
 #                  never from disk.
 #   .env           keys (python tools/setup.py deploy/docker/.env). Compose reads it for the ${...} below.
 #   ops.env        optional: extra variables for the ops API only, the ones your setup file names (a page's url_env,
-#                  an alert source's secret_env, VERCEL_TOKEN, RENDER_API_KEY, ...). Never reaches the agent.
+#                  an alert source's secret_env, VERCEL_TOKEN, RENDER_API_KEY, ...). Never reaches the agent. opsegressconf
+#                  reads it too (no network, a one-shot) to find the page sink's host; it prints only host:port.
 name: clockbot-install
 
 # One image for every Python service. Only opsapi builds it (no profile, so a plain `up` always does); the rest never
@@ -83,6 +89,37 @@ services:
     depends_on:
       proxyconf: {condition: service_completed_successfully}
 
+  # ---- the ops API's own way out, for pages (and the managed platforms' API hosts): a second egress proxy ----
+  # The allow list, rendered from your setup file and ops.env each time the stack starts. Like proxyconf: root only to
+  # write a fresh named volume, no capability, no network, a read-only root; a render failure (the page's env var
+  # unset, a URL the page senders refuse) exits non-zero, naming the setting, and nothing that waits for it starts.
+  opsegressconf:
+    <<: *py
+    restart: "no"
+    user: "0:0"
+    network_mode: none
+    env_file:
+      - path: ${CLOCKBOT_OPS_ENV:-./ops.env}
+        required: false
+    command:
+      - sh
+      - -c
+      - rm -f /allow/ops-egress.allow && python -m clockbot.opsapi.egressallow /etc/clockbot/clockbot.yaml > /allow/ops-egress.allow.new && mv /allow/ops-egress.allow.new /allow/ops-egress.allow
+    volumes:
+      - opsallow:/allow
+      - {type: bind, source: "${CLOCKBOT_FILE:-./clockbot.yaml}", target: /etc/clockbot/clockbot.yaml, read_only: true,
+         bind: {create_host_path: false}}
+
+  # CONNECT only, to the rendered host:port list only; it holds no key. Only the ops API can reach it (opsout).
+  opsegress:
+    <<: *py
+    command: ["python", "-m", "clockbot.egress"]
+    environment: {EGRESS_ALLOW_FILE: /allow/ops-egress.allow}
+    volumes: ["opsallow:/allow:ro"]
+    networks: [opsout, opsegressnet]
+    depends_on:
+      opsegressconf: {condition: service_completed_successfully}
+
   # ---- Clockbot ----
   opsapi:
     <<: *py
@@ -104,6 +141,9 @@ services:
       # From your app's network only /health and alert intake answer; everything else only on opsnet, where this
       # alias exists (clockbot/opsapi/origin.py). The ops API stops at start if the alias does not resolve.
       CLOCKBOT_OPS_TRUSTED_ALIAS: opsapi-ops
+      # A page's outside send goes through the ops egress proxy, and nothing else does: the probes of your health
+      # URLs and the agent calls never use it (clockbot/opsapi/outbound.py)
+      CLOCKBOT_OPS_EGRESS: http://opsegress:3128
     volumes:
       - opsdata:/data
       - {type: bind, source: "${CLOCKBOT_FILE:-./clockbot.yaml}", target: /etc/clockbot/clockbot.yaml, read_only: true,
@@ -116,8 +156,10 @@ services:
       opsnet: {aliases: [opsapi-ops]}
       app: {}
       dockops: {}
+      opsout: {}
     depends_on:
       sockproxy: {condition: service_started}
+      opsegress: {condition: service_started}
     healthcheck:
       <<: *health
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:7000/health', timeout=2)"]
@@ -186,11 +228,14 @@ networks:
     name: "${APP_NETWORK:?set APP_NETWORK to your app's Compose network, e.g. myapp_default}"
   front: {}
   egressnet: {}
+  opsegressnet: {}
   # internal, and the host holds no address on them (inhibit_ipv4): otherwise Docker gives the bridge's gateway
   # address to the host, and the agent could reach any host process that listens on all interfaces
   opsnet: {internal: true, driver_opts: {com.docker.network.bridge.inhibit_ipv4: "true"}}
   dockops: {internal: true, driver_opts: {com.docker.network.bridge.inhibit_ipv4: "true"}}
+  opsout: {internal: true, driver_opts: {com.docker.network.bridge.inhibit_ipv4: "true"}}
 
 volumes:
   rules: {}
+  opsallow: {}
   opsdata: {}

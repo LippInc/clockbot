@@ -19,6 +19,11 @@ must be caught (the same approach as tests/test_compose_isolation.py, which guar
 12 (LOW-1) the install builds the Dockerfile's `product` target, which holds neither sandbox/ nor harness/.
 14 (LOW-7) every service, sockproxy too, has a read-only root, drops all capabilities and sets no-new-privileges.
 13 (LOW-5) single-file bind mounts (the setup file, the socket) use the long syntax with bind.create_host_path false.
+15 the ops API's own egress proxy (opsegress): on an internal network (opsout) that only it and the ops API join, and
+  its own way out (opsegressnet) that nothing else joins; its allow list is the one opsegressconf renders from the setup
+  file into a volume it reads read-only (no EGRESS_ALLOW of its own); opsegressconf has no network (it reads ops.env to
+  find the page sink's host); the ops API's page client is pointed at it. The agent's egress proxy keeps
+  api.anthropic.com:443 only, from EGRESS_ALLOW, and never reads a rendered list.
 """
 from __future__ import annotations
 
@@ -39,12 +44,15 @@ REPO = Path(__file__).resolve().parents[2]
 COMPOSE = REPO / "deploy" / "docker" / "compose.yml"
 IMAGE = "clockbot-install:${CLOCKBOT_IMAGE_TAG:-local}"   # F6: a second install on one host sets its own tag
 
-SERVICES = {"proxyconf", "sockproxy", "opsapi", "agent", "dashboard", "oncall", "egress"}
+SERVICES = {"proxyconf", "sockproxy", "opsapi", "agent", "dashboard", "oncall", "egress", "opsegressconf", "opsegress"}
 APP = "app"
 OPS = "opsnet"
 DOCKOPS = "dockops"
 SOCKET_HOLDER = "sockproxy"
-FILE_HOLDERS = {"opsapi", "proxyconf"}
+FILE_HOLDERS = {"opsapi", "proxyconf", "opsegressconf"}
+OPSOUT = "opsout"
+OPSEGRESSNET = "opsegressnet"
+OPS_EGRESS_URL = "http://opsegress:3128"
 AGENT_ENV_ALLOWED = {"AGENT_KEY", "OPS_URL", "RUNS_DIR", "CLOCKBOT_MODE", "ANTHROPIC_API_KEY",
                      "CLOCKBOT_INCIDENT_USD", "CLOCKBOT_DAY_USD", "HTTPS_PROXY", "NO_PROXY", "INTAKE_DIR"}
 # what a platform driver or an alert source would read: never in the agent's environment, even by another name
@@ -179,7 +187,7 @@ def install_problems(compose) -> list[str]:
     if on_app != {"opsapi"}:
         out.append(f"services on the app network: {sorted(on_app)}, expected only opsapi")
     for n, s in services.items():
-        if s.get("network_mode") and not (n == "proxyconf" and s["network_mode"] == "none"):
+        if s.get("network_mode") and not (n in ("proxyconf", "opsegressconf") and s["network_mode"] == "none"):
             out.append(f"{n} sets network_mode {s['network_mode']}")
         if s.get("privileged"):
             out.append(f"{n} is privileged")
@@ -274,11 +282,54 @@ def install_problems(compose) -> list[str]:
         for secret in AGENT_MUST_NOT_HOLD | PLATFORM_NAMES:
             if "${" + secret in v:
                 out.append(f"agent reads {secret} through another variable")
-    for n in ("dashboard", "oncall", "egress"):
+    for n in ("dashboard", "oncall", "egress", "opsegress"):
         if _env_names(services.get(n) or {}) & (AGENT_MUST_NOT_HOLD | PLATFORM_NAMES | {"AGENT_KEY"}):
             out.append(f"{n} holds a key or token")
         if (services.get(n) or {}).get("env_file"):
             out.append(f"{n} reads an env_file")
+
+    # 15: the ops API's own egress proxy, out of the agent's reach, on the rendered list
+    oe = services.get("opsegress") or {}
+    oc = services.get("opsegressconf") or {}
+    if _nets(oe) != {OPSOUT, OPSEGRESSNET}:
+        out.append(f"opsegress networks are {sorted(_nets(oe))}, expected {OPSOUT} and {OPSEGRESSNET}")
+    if not (networks.get(OPSOUT) or {}).get("internal"):
+        out.append(f"{OPSOUT} is not internal")
+    if not inhibits_ipv4(networks.get(OPSOUT)):
+        out.append(f"{OPSOUT} gives the host a gateway address")
+    on_opsout = {n for n, s in services.items() if OPSOUT in _nets(s)}
+    if on_opsout != {"opsapi", "opsegress"}:
+        out.append(f"services on {OPSOUT}: {sorted(on_opsout)}, expected opsapi and opsegress")
+    on_opsegressnet = {n for n, s in services.items() if OPSEGRESSNET in _nets(s)}
+    if on_opsegressnet != {"opsegress"}:
+        out.append(f"services on {OPSEGRESSNET}: {sorted(on_opsegressnet)}, expected only opsegress")
+    oe_env = oe.get("environment") or {}
+    allow_file = str(oe_env.get("EGRESS_ALLOW_FILE") or "")
+    oe_allow = [v for v in _mounts(oe) if _source(v) == "opsallow"]
+    if "EGRESS_ALLOW" in oe_env or not allow_file:
+        out.append("opsegress does not read the rendered allow list (EGRESS_ALLOW_FILE), or has a list of its own")
+    elif len(oe_allow) != 1 or not oe_allow[0].endswith(":ro") or not allow_file.startswith(
+            oe_allow[0].split(":")[1].rstrip("/") + "/"):
+        out.append("opsegress does not read its allow list from the opsallow volume, read-only")
+    oc_cmd = " ".join(str(c) for c in (oc.get("command") or []))
+    if "clockbot.opsapi.egressallow" not in oc_cmd or not allow_file or allow_file not in oc_cmd:
+        out.append("opsegressconf does not render the allow list into the file opsegress reads")
+    if oc.get("network_mode") != "none" or oc.get("networks"):
+        out.append("opsegressconf has a network (it holds ops.env while it renders)")
+    if oc.get("restart") not in ("no", False):
+        out.append("opsegressconf restarts (it is a one-shot)")
+    if (oe.get("depends_on") or {}).get("opsegressconf", {}).get("condition") != "service_completed_successfully":
+        out.append("opsegress does not wait for opsegressconf to finish successfully")
+    if "opsegress" not in ((services.get("opsapi") or {}).get("depends_on") or {}):
+        out.append("opsapi does not wait for opsegress")
+    if ((services.get("opsapi") or {}).get("environment") or {}).get("CLOCKBOT_OPS_EGRESS") != OPS_EGRESS_URL:
+        out.append(f"opsapi's page client is not pointed at the ops egress proxy (CLOCKBOT_OPS_EGRESS {OPS_EGRESS_URL})")
+    if "EGRESS_ALLOW_FILE" in (egress.get("environment") or {}) or any(
+            _source(v) == "opsallow" for v in _mounts(egress)):
+        out.append("the agent's egress proxy reads the rendered list (the page and platform hosts would let the agent out)")
+    for n, s in services.items():
+        if n not in ("opsegressconf", "opsegress") and any(_source(v) == "opsallow" for v in _mounts(s)):
+            out.append(f"{n} mounts the ops egress allow list")
 
     # 12 (LOW-1): the product image, without the sandbox's world and the grader
     build = (services.get("opsapi") or {}).get("build")
@@ -423,6 +474,34 @@ def test_planted_breaks_are_caught():
         "agent writable": lambda c: s(c)["agent"].update({"read_only": False}),
         "agent host net": lambda c: s(c)["agent"].update({"network_mode": "host"}),
         "dashboard gets the agent key": lambda c: s(c)["dashboard"]["environment"].update({"AGENT_KEY": "x"}),
+        # 15: the ops egress proxy, and an allow list that would also let the agent out
+        "agent on opsout": lambda c: s(c)["agent"]["networks"].append("opsout"),
+        "agent on opsegressnet": lambda c: s(c)["agent"]["networks"].append("opsegressnet"),
+        "opsegress on opsnet": lambda c: s(c)["opsegress"]["networks"].append("opsnet"),
+        "agent's egress proxy on opsout": lambda c: s(c)["egress"]["networks"].append("opsout"),
+        "agent's egress proxy reads the rendered list": lambda c: s(c)["egress"]["environment"].update(
+            {"EGRESS_ALLOW_FILE": "/allow/ops-egress.allow"}),
+        "agent's egress proxy mounts the rendered list": lambda c: s(c)["egress"].update(
+            {"volumes": ["opsallow:/allow:ro"]}),
+        "agent's egress proxy also lists the page host": lambda c: s(c)["egress"]["environment"].update(
+            {"EGRESS_ALLOW": "api.anthropic.com:443,ntfy.sh:443"}),
+        "opsout not internal": lambda c: c["networks"]["opsout"].pop("internal"),
+        "opsout gives the host a gateway": lambda c: c["networks"]["opsout"].pop("driver_opts"),
+        "dashboard on opsout": lambda c: s(c)["dashboard"]["networks"].append("opsout"),
+        "opsegress has a list of its own": lambda c: s(c)["opsegress"]["environment"].update({"EGRESS_ALLOW": "*:443"}),
+        "opsegress reads no rendered list": lambda c: s(c)["opsegress"]["environment"].pop("EGRESS_ALLOW_FILE"),
+        "opsegress list writable": lambda c: s(c)["opsegress"].update({"volumes": ["opsallow:/allow"]}),
+        "opsegressconf does not render": lambda c: s(c)["opsegressconf"].update({"command": ["true"]}),
+        "opsegressconf on a network": lambda c: (s(c)["opsegressconf"].pop("network_mode"),
+                                                 s(c)["opsegressconf"].update({"networks": ["opsegressnet"]})),
+        "opsegressconf restarts": lambda c: s(c)["opsegressconf"].update({"restart": "unless-stopped"}),
+        "opsegress does not wait for its list": lambda c: s(c)["opsegress"].pop("depends_on"),
+        "opsapi does not wait for opsegress": lambda c: s(c)["opsapi"]["depends_on"].pop("opsegress"),
+        "opsapi pages go direct": lambda c: s(c)["opsapi"]["environment"].pop("CLOCKBOT_OPS_EGRESS"),
+        "opsapi pages through the agent's proxy": lambda c: s(c)["opsapi"]["environment"].update(
+            {"CLOCKBOT_OPS_EGRESS": "http://egress:3128"}),
+        "opsegress gets the agent key": lambda c: s(c)["opsegress"]["environment"].update({"AGENT_KEY": "x"}),
+        "opsegress reads ops.env": lambda c: s(c)["opsegress"].update({"env_file": ["./ops.env"]}),
         # 12
         "the full image": lambda c: s(c)["opsapi"]["build"].pop("target"),
         "the sandbox target": lambda c: s(c)["opsapi"]["build"].update({"target": "sandbox"}),
@@ -486,6 +565,10 @@ def test_each_planted_break_is_named_by_a_problem_about_it():
         "chaos service": (lambda c: s(c).update({"chaos": {"image": "x"}}), "chaos"),
         "no trusted alias": (lambda c: s(c)["opsapi"]["environment"].pop("CLOCKBOT_OPS_TRUSTED_ALIAS"),
                              "CLOCKBOT_OPS_TRUSTED_ALIAS"),
+        "agent on opsout": (lambda c: s(c)["agent"]["networks"].append("opsout"), "services on opsout"),
+        "agent's egress proxy reads the rendered list": (lambda c: s(c)["egress"]["environment"].update(
+            {"EGRESS_ALLOW_FILE": "/allow/ops-egress.allow"}), "would let the agent out"),
+        "opsegress on opsnet": (lambda c: s(c)["opsegress"]["networks"].append("opsnet"), "opsegress networks"),
     }
     for name, (mutate, word) in cases.items():
         assert any(word in p for p in _break(mutate)), (name, _break(mutate))
@@ -545,5 +628,7 @@ def test_resolved_config_keeps_the_same_shape():
     assert {n for n, s in sv.items() if "app" in (s.get("networks") or {})} == {"opsapi"}
     assert {n for n, s in sv.items() if any("docker.sock" in v["source"] for v in s.get("volumes") or [])} == {"sockproxy"}
     assert set(sv["agent"]["networks"]) == {"opsnet"}
+    assert {n for n, s in sv.items() if "opsout" in (s.get("networks") or {})} == {"opsapi", "opsegress"}
+    assert sv["egress"]["environment"]["EGRESS_ALLOW"] == "api.anthropic.com:443"
     assert not any("sandbox" in str(v) for v in sv.values())
     assert re.fullmatch(r"[a-z0-9_-]+", doc["name"])

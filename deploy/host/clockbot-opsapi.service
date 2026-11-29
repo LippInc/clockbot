@@ -1,7 +1,7 @@
 [Unit]
 Description=Clockbot ops API (holds the keys; the only Clockbot process that may restart a unit)
-After=network.target
-Wants=clockbot-agent.service
+After=network.target clockbot-opsegress.service
+Wants=clockbot-agent.service clockbot-opsegress.service
 
 [Service]
 Type=simple
@@ -12,6 +12,8 @@ EnvironmentFile=/etc/clockbot/ops.env
 Environment=CLOCKBOT_PROFILE=/etc/clockbot/clockbot.yaml
 # builds the systemd and process drivers, which a container cannot (clockbot/opsapi/launch.py)
 Environment=CLOCKBOT_HOST_DRIVERS=1
+# A page's outside send goes through the ops egress proxy (clockbot-opsegress.service): serve.py points the page client
+# at 127.0.0.1:$CLOCKBOT_OPS_EGRESS_PORT. The probes of your health URLs never go through it.
 Environment=DATA_DIR=/var/lib/clockbot-ops
 Environment=PYTHONPATH=/opt/clockbot/app
 Environment=PYTHONDONTWRITEBYTECODE=1

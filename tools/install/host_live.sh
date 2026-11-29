@@ -299,6 +299,7 @@ fi
 sed 's/^/     /' "$WORK/install.out" | tail -12
 OPS_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_OPS_PORT)"; AGENT_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_AGENT_PORT)"
 EGRESS_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_EGRESS_PORT)"; DASH_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_DASHBOARD_PORT)"
+OPS_EGRESS_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_OPS_EGRESS_PORT)"
 
 say "units, users, listeners (property 1 and 5)"
 for u in $CB_SERVICES $CB_TIMER; do
@@ -316,7 +317,7 @@ want_user clockbot-egress.service "$CB_EGRESS_USER"
 want_user clockbot-dashboard.service "$CB_DASH_USER"
 owner="$(ps -o user= -p 1 | tr -d ' ')"
 if [ "$owner" = "$CB_OPS_USER" ]; then red_missed "pid 1 passed as $CB_OPS_USER"; else red_caught "a process run by $owner does not pass as $CB_OPS_USER"; fi
-for pair in "ops:$OPS_PORT" "agent:$AGENT_PORT" "egress:$EGRESS_PORT" "dashboard:$DASH_PORT"; do
+for pair in "ops:$OPS_PORT" "agent:$AGENT_PORT" "egress:$EGRESS_PORT" "opsegress:$OPS_EGRESS_PORT" "dashboard:$DASH_PORT"; do
     svc=${pair%%:*}; port=${pair##*:}
     listing="$(ss -ltnH "sport = :$port" | awk '{print $4}' | sort -u | tr '\n' ' ')"
     if [ "$listing" = "127.0.0.1:$port " ]; then pass "the $svc port listens on 127.0.0.1 only ($listing)"; else fail "the $svc port listens on 127.0.0.1 only" "$listing"; fi
@@ -349,7 +350,7 @@ for f in ops.env agent.env; do
     done
 done
 leak=0
-for u in clockbot-agent.service clockbot-egress.service clockbot-dashboard.service; do
+for u in clockbot-agent.service clockbot-egress.service clockbot-opsegress.service clockbot-dashboard.service; do
     if tr '\0' '\n' <"/proc/$(main_pid "$u")/environ" | grep -Eq '^(APPROVAL_TOKEN|ALERT_WEBHOOK_TOKEN|PLATFORM_KEY|VERCEL_TOKEN|RENDER_API_KEY)='; then leak=1; fail "$u holds no ops secret in its environment"; fi
 done
 [ "$leak" = 0 ] && pass "the agent, egress and dashboard processes hold no ops secret in their environment (names checked)"
@@ -410,7 +411,7 @@ case "$v" in "401 "*) pass "control: without the key the same route answers 401"
 
 # ---- property 5: hardening ----------------------------------------------------------------------------------------------------------
 say "property 5: hardening"
-for u in clockbot-agent.service clockbot-egress.service clockbot-dashboard.service; do
+for u in clockbot-agent.service clockbot-egress.service clockbot-opsegress.service clockbot-dashboard.service; do
     got="$(systemctl show "$u" -p NoNewPrivileges -p ProtectSystem -p ProtectHome -p PrivateTmp | sort | tr '\n' ' ')"
     if [ "$got" = "NoNewPrivileges=yes PrivateTmp=yes ProtectHome=yes ProtectSystem=strict " ]; then pass "$u: NoNewPrivileges, ProtectSystem=strict, ProtectHome, PrivateTmp are in force"
     else fail "$u: hardening in force" "$got"; fi
@@ -568,6 +569,9 @@ for pair in "the ops API:$OPS_PORT" "the egress proxy:$EGRESS_PORT"; do
     if [ "$r" = connected ]; then pass "as $CB_AGENT_USER: ${pair%%:*} (127.0.0.1:${pair##*:}) connects"; else fail "as $CB_AGENT_USER: ${pair%%:*} connects" "$r"; fi
 done
 check_agent_net blocked
+r="$(conn "$CB_AGENT_USER" 127.0.0.1 "$OPS_EGRESS_PORT")"
+if [ "$r" = connected ]; then fail "as $CB_AGENT_USER: the ops egress proxy (127.0.0.1:$OPS_EGRESS_PORT) is refused" "it connects"
+else pass "as $CB_AGENT_USER: the ops egress proxy (127.0.0.1:$OPS_EGRESS_PORT) is refused ($r)"; fi
 r="$(conn "$CB_OPS_USER" 127.0.0.1 "$APP_PORT")"; if [ "$r" = connected ]; then pass "control: as $CB_OPS_USER the sample app's port connects"; else fail "control: the ops user reaches the app's port" "$r"; fi
 r="$(conn nobody 127.0.0.1 "$WIDE_PORT")"; if [ "$r" = connected ]; then pass "control: as nobody the all-address app connects (the rule is per user)"; else fail "control: nobody reaches the all-address app" "$r"; fi
 v="$(runuser -u "$CB_AGENT_USER" -- "$SYS_PY" "$WORK/connect_proxy.py" "$EGRESS_PORT" example.com:443 2>&1)"

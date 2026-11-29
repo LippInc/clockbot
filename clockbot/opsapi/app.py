@@ -50,12 +50,14 @@ from ..alerts.book import AlertBook as FileAlertBook
 from ..alerts.intake import AlertIntake
 from ..alerts.replay import ReplayGuard
 from ..alerts.views import agent_view
+from ..pages import PageRecord, SendResult, make_sender
+from ..pages.record import SIGNATURE_LINE
 from ..profile import Profile, ProfileError, Reason, load as load_profile
 from ..readings import ReadingsSource, mounts
 from ..readings.runtime import SourceBusy, run_sync
 from ..watch import freehours
 from ..watch.watcher import JobLedger, Watcher
-from . import config, folders, jobs, preconditions as pre, registry as reg
+from . import config, folders, jobs, outbound, pagemask, preconditions as pre, registry as reg
 from .approvals import Approvals
 from .oplog import Lockdown, OpsLog
 from .origin import install as guard_origin
@@ -190,7 +192,8 @@ def untaken_page(alertname: str, fingerprint: str) -> tuple[str, str, list[str]]
     short = "".join(c for c in fp.lower() if c.isascii() and c.isalnum())[:12] or "unknown"
     title = f"Clockbot did not take alert {name}"
     lines = ["The agent could not be reached, so nothing was done. Look at this alert yourself.",
-             f"Alert {name}, fingerprint {fp}. The ops API tried twice, {config.AGENT_RETRY_WAIT_S:g} s apart."]
+             f"Alert {name}, fingerprint {fp}. The ops API tried twice, {config.AGENT_RETRY_WAIT_S:g} s apart.",
+             SIGNATURE_LINE]
     return f"unrouted-{short}", title, lines
 
 
@@ -360,12 +363,19 @@ def _load_file(path: Path) -> Profile:
 
 def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient | None = None,
                clock=time.time, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
-               drivers: dict | None = None, readings: Any = None, actions: Any = None) -> FastAPI:
+               drivers: dict | None = None, readings: Any = None, actions: Any = None,
+               page_http: httpx.AsyncClient | None = None) -> FastAPI:
     """The app on the setup file CLOCKBOT_PROFILE names (without one: a ProfileError before anything else).
     `readings` is the readings source (contract section 5; required, W1). `actions` replaces the action runner the
-    registry would build (tests); production leaves it None."""
+    registry would build (tests); production leaves it None. `page_http` is the client a page's outside send uses;
+    None builds it from CLOCKBOT_OPS_EGRESS (`outbound.page_client`: through the ops egress proxy when that is set).
+    `http`, the client of the probes and the agent calls, never carries a page."""
     path = Path(profile_path(os.environ.get("CLOCKBOT_PROFILE")))
     s = settings or config.Settings.from_env()
+    try:
+        page_client = page_http if page_http is not None else outbound.page_client(os.environ)
+    except outbound.EgressSettingError as exc:
+        raise ProfileError([Reason("", None, str(exc))]) from None
     # httpx and httpcore log every request's URL (query string included) at INFO: nothing of the kind may reach
     # a log (contract z27), whatever the root level is.
     for noisy in ("httpx", "httpcore"):
@@ -377,6 +387,12 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     approvals = Approvals(s.data_dir, clock)
     runner = jobs.JobRunner(log, lockdown)
     driver_table = drivers if drivers is not None else reg.default_drivers()
+
+    def page_sender(profile: Profile):
+        """The sender for the file's `page:` block (env values are read at each send), None for local only."""
+        cfg = getattr(profile, "page", None)
+        return make_sender(cfg, os.environ, http=page_client) if cfg is not None else None
+
     # The setup file in force. A broken or missing file raises ProfileError here, before the app exists.
     profile = _load_file(path)
     if readings is None:
@@ -384,7 +400,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     reader = Reader(readings, clock)
     cur: dict[str, Any] = {"path": path, "profile": profile,
                            "registry": reg.build(profile, driver_table, reader, clock, log, runner=actions),
-                           "secrets": _source_secrets(profile)}
+                           "secrets": _source_secrets(profile), "sender": page_sender(profile)}
     book = FileAlertBook(_resolve_after(profile))  # the alert book (clockbot.alerts): per-source expiry, Alert records
     replay = ReplayGuard(_replay_window_s(profile))
     log.append("config_loaded", sha256=profile.sha256, mode_table=profile.mode_table(), why="start", name=path.name)
@@ -472,6 +488,8 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 t.cancel()
             await stop_poll()
             await asyncio.wait(extra, timeout=1.0)
+            if page_http is None:
+                await page_client.aclose()
 
     app = FastAPI(title="Clockbot ops API", docs_url=None, redoc_url=None, lifespan=lifespan)
     guard_origin(app)  # CLOCKBOT_OPS_TRUSTED_ALIAS: the app network gets /health and alert intake only (origin.py)
@@ -528,7 +546,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                     await sleep(config.AGENT_RETRY_WAIT_S)
                     continue
                 log.append("agent_unreachable", path=path)
-                page_untaken(changed)
+                await page_untaken(changed)
             except httpx.HTTPError:
                 log.append("agent_unreachable", path=path)  # it is there; it will see the alert's next change
                 return
@@ -538,7 +556,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
     def still_firing(a: dict) -> bool:
         return book.status(a.get("key", ""), clock()) == "firing"  # the same source and fingerprint, firing now
 
-    def page_untaken(changed: list[dict]) -> None:
+    async def page_untaken(changed: list[dict]) -> None:
         for a in changed:
             fp = a["fingerprint"]
             if a["status"] != "firing" or not still_firing(a):
@@ -550,8 +568,9 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             if used >= limit:
                 continue  # the failed delivery is already logged as agent_unreachable
             incident_id, title, lines = untaken_page(a["alertname"], fp)
-            write_page(incident_id, "your_turn", title, lines, f"{incident_id}-{int(clock())}", "incident")
+            started = begin_page(incident_id, "your_turn", title, lines, f"{incident_id}-{int(clock())}", "incident")
             untaken_paged[fp] = clock()
+            await finish_page(started)
             log.append("agent_unreachable_paged", fingerprint=fp, alertname=a["alertname"],
                        incident_id=incident_id)
 
@@ -782,29 +801,85 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         limit, window = s.budgets.get(budget, config.BUDGETS[budget])
         return pages_sent(source, window), limit
 
-    def write_page(incident_id: str, kind: str, title: str, lines: list[str], key: str, source: str) -> dict:
-        """The one page sink: the job log entries and the page record. The caller checks the budget."""
+    def write_record(record: dict) -> None:
+        with pages_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record) + "\n")
+
+    def begin_page(incident_id: str, kind: str, title: str, lines: list[str], key: str, source: str) -> dict:
+        """The part of a page that can never fail on the network: the `job_started` line (what the budget counts) and
+        the local record in pages.jsonl, which the dashboard shows from now on. No await: a caller checks the budget
+        and calls this with nothing in between. The caller then awaits `finish_page` with what this returns.
+        The title and lines are cleaned and masked here, before the record is stored: the dashboard copy and the copy that is
+        sent are the same masked text (`pagemask`: the senders' cleaning, the ops API's own secrets by value, then the shapes)."""
+        title, lines = pagemask.mask_page(
+            title, lines, pagemask.known_secrets(s, cur["profile"], cur["secrets"]))
         params = {"kind": kind, "source": "intake"} if source == "intake" else {"kind": kind}
         entry = log.append("job_started", op="page", job_id=f"page-{secrets.token_hex(4)}",
                            incident_id=incident_id, params=params, idempotency_key=key)
         record = {"ts": entry["ts"], "incident_id": incident_id, "kind": kind, "title": title,
                   "lines": lines, "sink": "local on-call sink", "signed": "Clockbot (an AI agent)"}
-        with pages_path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(record) + "\n")
-        log.append("job_finished", op="page", job_id=entry["job_id"], status="done", params={"kind": kind})
-        return record
+        sender = cur["sender"]
+        if sender is None:  # no `page:` block: the local sink is the whole page
+            record["delivery"] = {"status": "local_only", "sink": None}
+        else:
+            record["delivery"] = {"status": "sending", "sink": sender.kind}
+        write_record(record)
+        return {"entry": entry, "record": record, "sender": sender, "key": key, "source": source}
+
+    async def finish_page(started: dict) -> dict:
+        """The outside send (the file's sink, bounded by the senders' own deadlines: 10 s an attempt, 25 s in all,
+        one retry at most), then the final record and the `job_finished` line, whose status follows it: `done` when
+        the sink took the page or there is none, `failed` with the sender's reason. Returns the `/v1/page` answer.
+        A send that is cancelled still writes its final record (`failed`, `cancelled`)."""
+        entry, record, sender = started["entry"], started["record"], started["sender"]
+        result: SendResult | None = None
+        if sender is not None:
+            try:
+                result = await sender.send(PageRecord(
+                    incident_id=record["incident_id"], kind=record["kind"], title=record["title"],
+                    lines=tuple(record["lines"]), key=started["key"], source=started["source"], at=record["ts"]))
+            finally:
+                if result is None:  # cancelled mid-send (the app is stopping)
+                    result = SendResult(status="failed", sink=sender.kind, why="cancelled")
+                delivery = {"status": result.status, "sink": result.sink, "why": result.why,
+                            "http_status": result.http_status, "attempts": result.attempts,
+                            "took_s": round(result.took_s, 3)}
+                record = {**record, "delivery": delivery}
+                write_record(record)  # the same incident's line again: /v1/pages shows the latest one
+        delivery = record["delivery"]
+        failed = delivery["status"] == "failed"
+        log.append("job_finished", op="page", job_id=entry["job_id"], status="failed" if failed else "done",
+                   params={"kind": record["kind"]}, sink=delivery["sink"], delivery=delivery["status"],
+                   **({"why": delivery["why"]} if failed else {}))
+        # "sent": a person was reached through the file's sink, or the local sink is the only one (no `page:` block).
+        # "send_failed": the page is in the local record and the dashboard, but the sink did not take it; the agent
+        # does not count it as a page the human has (its repeat-page backstop), so a later hand-over pages again.
+        return {"status": "send_failed" if failed else "sent", "page": record, "delivery": delivery}
+
+    sending: dict[str, asyncio.Task] = {}  # idempotency key -> the send still running for it
 
     @app.post("/v1/page", dependencies=[Depends(agent_key)])
     async def page(req: PageRequest):
         if req.idempotency_key in idem:
             return idem[req.idempotency_key]
+        if req.idempotency_key in sending:  # a repeat while the first is still sending: its answer, never a second send
+            return await asyncio.shield(sending[req.idempotency_key])
         used, limit = page_budget(req.source)
         if used >= limit:
             words = "intake pages" if req.source == "intake" else "pages"
             return refuse("page", "budget", f"{used} {words} in the last hour", 409, incident_id=req.incident_id)
-        record = write_page(req.incident_id, req.kind, req.title, req.lines, req.idempotency_key, req.source)
-        idem[req.idempotency_key] = {"status": "sent", "page": record}
-        return idem[req.idempotency_key]
+        started = begin_page(req.incident_id, req.kind, req.title, req.lines, req.idempotency_key, req.source)
+        key = req.idempotency_key
+        task = asyncio.create_task(finish_page(started))
+        sending[key] = task
+
+        def done(t: asyncio.Task) -> None:
+            sending.pop(key, None)
+            if not t.cancelled() and t.exception() is None:
+                idem[key] = t.result()
+        task.add_done_callback(done)
+        # shielded: a caller that goes away (or times out) does not cut the send short; the key then answers its result
+        return await asyncio.shield(task)
 
     @app.get("/v1/pages")
     async def pages():
@@ -926,12 +1001,13 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                     if bad:
                         raise ProfileError(bad)
                 registry = reg.build(profile, driver_table, reader, clock, log, runner=actions)
+                sender = page_sender(profile)
             except ProfileError as exc:
                 rows = [{"path": r.path, "line": r.line, "message": r.message} for r in exc.reasons]
                 log.append("config_reload_refused", reasons=rows, name=cur["path"].name)
                 return JSONResponse({"reason": "profile_invalid", "reasons": rows}, 422)
             previous = cur["profile"].sha256
-            cur.update(profile=profile, registry=registry, secrets=_source_secrets(profile))
+            cur.update(profile=profile, registry=registry, secrets=_source_secrets(profile), sender=sender)
             book.set_resolve_after(_resolve_after(profile))  # the book (and its alerts) stays; each source's expiry follows the file
             watch_error = None
             if watcher is not None:

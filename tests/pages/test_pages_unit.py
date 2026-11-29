@@ -390,7 +390,7 @@ async def test_the_webhook_body_and_signature_match_the_generic_source_verifier(
     assert payload == {"version": 1, "incident_id": "inc-abc123", "kind": "decision",
                        "title": "High error rate", "lines": ["web errors at 12%",
                        "runbook: restart_web"], "key": "idem-key-12345", "source": "incident",
-                       "at": 1764320000.0}
+                       "at": 1764320000.0, "signed": "Clockbot (an AI agent)"}
     headers = {name.lower(): value for name, value in calls[0].headers.items()}
     assert headers["x-clockbot-timestamp"] == str(wall)
     # the same verifier the generic alert source uses must accept what we send

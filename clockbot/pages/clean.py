@@ -6,6 +6,10 @@ field is capped: one runaway page can flood a phone or a webhook consumer, and a
 that kept a newline could split into a forged header on a sink that uses the header form.
 When content is dropped the page says so (` (cut)`, and for lines the count plus where
 the full page lives), so nobody mistakes a trimmed copy for the whole page.
+
+The character cleaning (`clean_chars`) is also the first step of the ops API's page masking
+(`clockbot.opsapi.pagemask`): what a sink would drop is dropped before the masking runs, so
+no sender can join two halves of a secret back together by dropping a character after it.
 """
 from __future__ import annotations
 
@@ -16,9 +20,23 @@ TITLE_MAX = 200
 LINE_MAX = 300
 MAX_LINES = 30
 MESSAGE_MAX = 3500
+# A page line before the ops API masks it (`clockbot.opsapi.pagemask`), in characters. The agent sends 500 at most
+# (`opsclient.page`); the shape rule reads no more than this of one line, so a runaway line cannot hold the event loop.
+LINE_CHARS_MAX = 1000
 
 CUT = " (cut)"
 CUT_NOTE = " (cut: {n} more lines, full page in the dashboard)"
+CUT_CHARS_NOTE = " (cut: {n} character{s})"
+
+# A terminal escape: CSI (`ESC [` or the one-byte C1 form, parameters, a final byte), OSC (up to BEL or ST), or a
+# two-byte escape. Dropped whole: `CONTROLS` below would take only the ESC and leave the rest of the sequence.
+# `clockbot.drivers.logshape` strips the same sequences from log lines (one home).
+ANSI = re.compile(
+    "\x1b\\[[0-?]*[ -/]*[@-~]"                # CSI
+    "|\x9b[0-?]*[ -/]*[@-~]"                  # CSI, the one-byte C1 form
+    "|\x1b\\][^\x07\x1b\x9c]*(?:\x07|\x1b\\\\|\x9c)"   # OSC, ended by BEL or ST
+    "|\x1b[@-Z\\\\-_]"                        # any other two-byte escape
+)
 
 # Every C0/C1 control except \n — tab (\x09) and \r included: pages ride inside headers
 # and one-line JSON payloads, where only \n is ever wanted (and never in a title).
@@ -40,17 +58,53 @@ CONTROLS = _CONTROLS  # the public name: clockbot.drivers.logshape strips the sa
 _SURROGATES = re.compile("[\ud800-\udfff]")
 
 
-def clean_text(s: str, max_len: int, *, single_line: bool = False) -> str:
-    """Drop control characters (\\n kept unless `single_line`, which titles use), replace
-    lone surrogates with U+FFFD, and cut to `max_len` with ` (cut)`."""
-    text = _CONTROLS.sub("", s)
+def clean_chars(s: str, *, single_line: bool = False) -> str:
+    """`s` without the characters a page may not carry: terminal escapes, every control character but `\\n` (a tab and
+    `\\r` included), the invisible and bidi characters of `CONTROLS`; a line break too when `single_line` (titles). A
+    lone surrogate becomes U+FFFD. Nothing else changes, and the result cleaned again is itself: this is what the ops API
+    runs before it masks a page (`pagemask.mask_page`), so a sender's `clean_page` finds nothing left to drop."""
+    text = ANSI.sub("", s)
+    text = _CONTROLS.sub("", text)
     if single_line:
         text = text.replace("\n", "")
-    text = _SURROGATES.sub("�", text)
+    return _SURROGATES.sub("�", text)
+
+
+def clean_text(s: str, max_len: int, *, single_line: bool = False) -> str:
+    """`clean_chars`, then cut to `max_len` with ` (cut)`."""
+    text = clean_chars(s, single_line=single_line)
     if len(text) > max_len:
         keep = max_len - len(CUT)
         text = (text[:keep] + CUT) if keep > 0 else text[:max_len]
     return text
+
+
+# Where a cut may land: at a word boundary when there is one among the last 64 characters before the cap (a word is never
+# left half-cut when it could be a credential's front half), else hard at the cap. `clockbot.drivers.logshape` cuts log
+# lines by the same rule.
+WORD_DELIMS = " \t\"'`,;(){}[]<>|"
+
+
+def cut_at_word(text: str, max_chars: int) -> str:
+    """`text` cut to at most `max_chars` characters: before the last word boundary among its last 64 characters when there
+    is one, else hard at `max_chars`. Nothing else changes."""
+    if len(text) <= max_chars:
+        return text
+    cut = text[:max_chars]
+    for i in range(len(cut) - 1, max_chars - 65, -1):
+        if cut[i] in WORD_DELIMS:
+            return cut[:i]
+    return cut
+
+
+def cap_chars(text: str, max_chars: int = LINE_CHARS_MAX) -> str:
+    """`text` cut to `max_chars` by `cut_at_word`, then a note of how many characters were cut. The ops API runs this on
+    a page line after the secrets it holds were replaced and before the shape rule (`pagemask.mask_page`)."""
+    if len(text) <= max_chars:
+        return text
+    kept = cut_at_word(text, max_chars)
+    n = len(text) - len(kept)
+    return kept + CUT_CHARS_NOTE.format(n=n, s="" if n == 1 else "s")
 
 
 def clean_page(title: str, lines: Iterable[str]) -> tuple[str, list[str], int]:

@@ -4,13 +4,18 @@ No root and no systemd needed. The real files must give no problem; every plante
 same approach as tests/install/test_docker_install.py). The same properties are checked on a running host by
 tools/install/host_live.sh.
 
-1 the ops API, the agent, the egress proxy and the dashboard run as four different users, none root; the ops secrets
+1 the ops API, the agent, the egress proxy and the dashboard run as four different users, none root (the ops API's
+  egress proxy shares the agent proxy's user: both hold nothing); the ops secrets
   file is 0600 for the ops user; the agent's file holds only AGENT_KEY, the model key and the proxy address and none of
   the ops secrets; `sudo -n -l` as the agent is checked at the end of install.
 2 the sudoers file holds exactly the lines `python -m clockbot.drivers.sudoers <setup file>` renders; every line passes
   the shape gate, then `visudo -cf`, before the file is moved into place, and install stops when either fails.
 3 the agent process can open TCP only to the ops API's port and the egress proxy's port: a nftables rule matching its
   user (reject for everything else), loaded by a unit the agent unit requires; every service binds 127.0.0.1.
+8 the ops API's page sends leave through its own egress proxy (clockbot-opsegress.service): its allow list is the file
+  install.sh renders from the setup file (never EGRESS_ALLOW, never ops.env in the proxy's unit), the agent's proxy keeps
+  api.anthropic.com:443, the firewall gives the agent no way to the ops proxy's port, and serve.py points the ops API's
+  page client at it.
 4 the setup file is root:<ops group> 0640, so only the ops user and root read it; no other unit names it.
 5 agent, egress and dashboard carry NoNewPrivileges, ProtectSystem=strict, ProtectHome, PrivateTmp; the ops API does not
   (sudo is setuid) and says so in a comment; the dashboard listens on 127.0.0.1 only.
@@ -48,11 +53,13 @@ UNITS = {
     "agent": "clockbot-agent.service",
     "egress": "clockbot-egress.service",
     "dash": "clockbot-dashboard.service",
+    "opsegress": "clockbot-opsegress.service",
 }
 FIREWALL_UNIT = "clockbot-firewall.service"
 WATCH_SERVICE, WATCH_TIMER = "clockbot-firewall-watch.service", "clockbot-firewall-watch.timer"
 WATCH_SERVICE, WATCH_TIMER = "clockbot-firewall-watch.service", "clockbot-firewall-watch.timer"
-USERS = {"ops": "clockbot-ops", "agent": "clockbot-agent", "egress": "clockbot-egress", "dash": "clockbot-dash"}
+USERS = {"ops": "clockbot-ops", "agent": "clockbot-agent", "egress": "clockbot-egress", "dash": "clockbot-dash",
+         "opsegress": "clockbot-egress"}
 OPS_PORT, EGRESS_PORT = 470, 3128
 HARDENING = ("NoNewPrivileges=yes", "ProtectSystem=strict", "ProtectHome=yes", "PrivateTmp=yes")
 AGENT_ENV_NAMES = {"AGENT_KEY", "ANTHROPIC_API_KEY", "HTTPS_PROXY"}
@@ -243,7 +250,7 @@ def test_p1_each_unit_runs_as_its_own_user(role):
 
 
 def test_p1_the_four_users_differ():
-    got = [(parse_unit(unit_text(n))["Service"]["User"][0]) for n in UNITS.values()]
+    got = [(parse_unit(unit_text(n))["Service"]["User"][0]) for r, n in UNITS.items() if r != "opsegress"]
     assert len(set(got)) == 4 and "root" not in got
 
 
@@ -494,7 +501,7 @@ def test_p3_serve_refuses_an_unknown_service(capsys):
         assert mod.main(["serve.py"]) == 2
     finally:
         sys.path.remove(str(HOST))
-    assert "ops, agent, dashboard, egress" in capsys.readouterr().err
+    assert "ops, agent, dashboard, egress, opsegress" in capsys.readouterr().err
 
 
 # ---- property 4: the setup file ---------------------------------------------------------------------------------------------
@@ -526,7 +533,7 @@ def test_p4_only_the_ops_unit_names_the_setup_file():
 
 
 # ---- property 5: hardening, loopback dashboard -------------------------------------------------------------------------------
-@pytest.mark.parametrize("role", ["agent", "egress", "dash"])
+@pytest.mark.parametrize("role", ["agent", "egress", "dash", "opsegress"])
 @pytest.mark.parametrize("directive", HARDENING)
 def test_p5_known_bad_a_missing_hardening_line_is_caught(role, directive):
     text = unit_text(UNITS[role])
@@ -1210,3 +1217,85 @@ def test_hj_readme_and_the_driver_doc_say_the_install_does_it():
     assert "systemd-journal" in README.read_text(encoding="utf-8")
     doc = (REPO / "docs" / "systemd-driver.md").read_text(encoding="utf-8")
     assert "The host install" in doc and "clockbot-ops" in doc
+
+
+# ---- property 8: the ops API's own egress proxy --------------------------------------------------------------------------
+def opsegress_problems(ops_unit: str, opsegress_unit: str, egress_unit: str, serve: str, nft: str, install: str) -> list[str]:
+    out = []
+    oe = parse_unit(opsegress_unit).get("Service", {})
+    env = oe.get("Environment", [])
+    if "EGRESS_ALLOW_FILE=/etc/clockbot/ops-egress.allow" not in env:
+        out.append("opsegress: it must read the rendered list, EGRESS_ALLOW_FILE=/etc/clockbot/ops-egress.allow")
+    if any(e.startswith("EGRESS_ALLOW=") for e in env):
+        out.append("opsegress: a list of its own (EGRESS_ALLOW) beside the rendered one")
+    if any(f.endswith("ops.env") for f in oe.get("EnvironmentFile", [])):
+        out.append("opsegress: it reads the ops secrets file")
+    if (oe.get("ExecStart") or [""])[0].split()[-1:] != ["opsegress"]:
+        out.append("opsegress: it does not start `serve.py opsegress`")
+    eg = parse_unit(egress_unit).get("Service", {}).get("Environment", [])
+    if "EGRESS_ALLOW=api.anthropic.com:443" not in eg or any(e.startswith("EGRESS_ALLOW_FILE=") for e in eg):
+        out.append("egress: the agent's proxy must keep EGRESS_ALLOW=api.anthropic.com:443 and read no rendered list")
+    ops = parse_unit(ops_unit).get("Unit", {})
+    if not any("clockbot-opsegress.service" in w for w in ops.get("Wants", [])):
+        out.append("ops: it must want clockbot-opsegress.service")
+    if ("page_proxy = f\"http://{HOST}:{port_of('opsegress')}\"" not in serve
+            or 'os.environ.setdefault("CLOCKBOT_OPS_EGRESS", page_proxy)' not in serve):
+        out.append("serve.py: the ops API's page client is not pointed at the ops egress proxy")
+    if "OPS_EGRESS" in nft or "3129" in nft:
+        out.append("firewall: the agent's rule names the ops egress proxy's port")
+    if "clockbot.opsapi.egressallow" not in install or "ops-egress.allow" not in install:
+        out.append("install: it does not render the ops egress allow list")
+    return out
+
+
+def _p8(**change):
+    files = {"ops_unit": unit_text(UNITS["ops"]), "opsegress_unit": unit_text(UNITS["opsegress"]),
+             "egress_unit": unit_text(UNITS["egress"]), "serve": SERVE.read_text(encoding="utf-8"),
+             "nft": NFT.read_text(encoding="utf-8"), "install": INSTALL.read_text(encoding="utf-8")}
+    for k, (old, new) in change.items():
+        assert old in files[k], (k, old)
+        files[k] = files[k].replace(old, new)
+    return opsegress_problems(**files)
+
+
+def test_p8_the_ops_egress_proxy_reads_the_rendered_list_and_the_agent_cannot_reach_it():
+    assert _p8() == []
+
+
+@pytest.mark.parametrize("name, change", [
+    ("a list of its own", {"opsegress_unit": ("Environment=EGRESS_ALLOW_FILE=/etc/clockbot/ops-egress.allow",
+                                              "Environment=EGRESS_ALLOW=*:443")}),
+    ("reads ops.env", {"opsegress_unit": ("EnvironmentFile=/etc/clockbot/ports.env",
+                                          "EnvironmentFile=/etc/clockbot/ports.env\nEnvironmentFile=/etc/clockbot/ops.env")}),
+    ("the agent's proxy gets the page host", {"egress_unit": ("EGRESS_ALLOW=api.anthropic.com:443",
+                                                              "EGRESS_ALLOW=api.anthropic.com:443,ntfy.sh:443")}),
+    ("the agent's proxy reads the rendered list", {"egress_unit": ("Environment=EGRESS_ALLOW=api.anthropic.com:443",
+                                                                   "Environment=EGRESS_ALLOW_FILE=/etc/clockbot/ops-egress.allow")}),
+    ("the agent may reach the ops proxy", {"nft": ("@OPS_PORT@, @EGRESS_PORT@ }", "@OPS_PORT@, @EGRESS_PORT@, @OPS_EGRESS_PORT@ }")}),
+    ("pages go direct", {"serve": ('os.environ.setdefault("CLOCKBOT_OPS_EGRESS"', 'os.environ.get("CLOCKBOT_OPS_EGRESS"')}),
+    ("the ops unit does not want it", {"ops_unit": ("Wants=clockbot-agent.service clockbot-opsegress.service",
+                                                    "Wants=clockbot-agent.service")}),
+])
+def test_p8_known_bad_a_widened_or_skipped_ops_proxy_is_caught(name, change):
+    assert _p8(**change), name
+
+
+@needs_bash
+def test_p8_the_ports_file_carries_the_ops_egress_port(tmp_path):
+    f = tmp_path / "ports.env"
+    r = sh('cb_write_ports_env "$1"', str(f))
+    assert r.returncode == 0, r.stderr
+    assert "CLOCKBOT_OPS_EGRESS_PORT=3129" in f.read_text(encoding="utf-8")
+    r = sh('cb_write_ports_env "$1"', str(f), env={"CLOCKBOT_OPS_EGRESS_PORT": "x1"})
+    assert r.returncode != 0 and "not a port number" in r.stderr
+
+
+def test_p8_serve_points_the_ops_api_at_the_ops_egress_port(monkeypatch):
+    sys.path.insert(0, str(HOST))
+    try:
+        import importlib
+        mod = importlib.import_module("serve")
+        monkeypatch.setenv("CLOCKBOT_OPS_EGRESS_PORT", "3999")
+        assert mod.port_of("opsegress") == 3999 and mod.DEFAULT_PORTS["opsegress"] == 3129
+    finally:
+        sys.path.remove(str(HOST))

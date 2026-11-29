@@ -9,7 +9,7 @@ CB_AGENT_USER=clockbot-agent
 CB_EGRESS_USER=clockbot-egress
 CB_DASH_USER=clockbot-dash
 CB_USER_COMMENT="Clockbot (made by install.sh)"
-CB_SERVICES="clockbot-firewall.service clockbot-egress.service clockbot-opsapi.service clockbot-agent.service clockbot-dashboard.service"
+CB_SERVICES="clockbot-firewall.service clockbot-egress.service clockbot-opsegress.service clockbot-opsapi.service clockbot-agent.service clockbot-dashboard.service"
 CB_TIMER=clockbot-firewall-watch.timer
 # every unit file install.sh puts in /etc/systemd/system
 CB_UNITS="$CB_SERVICES clockbot-firewall-watch.service $CB_TIMER"
@@ -239,20 +239,22 @@ cb_agent_env_problems() {
     [ "$n" -eq 0 ]
 }
 
-# cb_write_ports_env FILE: the addresses of the four services. Non-secret, 0644. A value already in the file is kept; an
-# environment variable (CLOCKBOT_OPS_PORT, CLOCKBOT_AGENT_PORT, CLOCKBOT_EGRESS_PORT, CLOCKBOT_DASHBOARD_PORT) replaces it.
+# cb_write_ports_env FILE: the addresses of the five services. Non-secret, 0644. A value already in the file is kept; an
+# environment variable (CLOCKBOT_OPS_PORT, CLOCKBOT_AGENT_PORT, CLOCKBOT_EGRESS_PORT, CLOCKBOT_OPS_EGRESS_PORT,
+# CLOCKBOT_DASHBOARD_PORT) replaces it.
 # The ops API's port must be below 600, and below the kernel's net.ipv4.ip_unprivileged_port_start (install checks that too):
 # only its unit holds CAP_NET_BIND_SERVICE, so while that service is down no other local user can bind the port and answer the
 # agent in its place. Below 600 because Linux RPC/NFS daemons take reserved ports from 600 (libtirpc's bindresvport) and
 # 665 (the kernel sunrpc client's min_resvport) up to 1023, and one of them may hold the port at boot before the ops API starts.
 cb_write_ports_env() {
-    local f=$1 tmp ops agent egress dash
+    local f=$1 tmp ops agent egress opsegress dash
     ops=${CLOCKBOT_OPS_PORT:-$(cb_getval "$f" CLOCKBOT_OPS_PORT)};             ops=${ops:-470}
     agent=${CLOCKBOT_AGENT_PORT:-$(cb_getval "$f" CLOCKBOT_AGENT_PORT)};       agent=${agent:-7100}
     egress=${CLOCKBOT_EGRESS_PORT:-$(cb_getval "$f" CLOCKBOT_EGRESS_PORT)};    egress=${egress:-3128}
+    opsegress=${CLOCKBOT_OPS_EGRESS_PORT:-$(cb_getval "$f" CLOCKBOT_OPS_EGRESS_PORT)}; opsegress=${opsegress:-3129}
     dash=${CLOCKBOT_DASHBOARD_PORT:-$(cb_getval "$f" CLOCKBOT_DASHBOARD_PORT)}; dash=${dash:-8080}
     local p
-    for p in "$ops" "$agent" "$egress" "$dash"; do
+    for p in "$ops" "$agent" "$egress" "$opsegress" "$dash"; do
         case "$p" in ''|*[!0-9]*) echo "cb_write_ports_env: '$p' is not a port number" >&2; return 1 ;; esac
         if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then echo "cb_write_ports_env: $p is not a port number" >&2; return 1; fi
     done
@@ -267,6 +269,7 @@ cb_write_ports_env() {
 CLOCKBOT_OPS_PORT=$ops
 CLOCKBOT_AGENT_PORT=$agent
 CLOCKBOT_EGRESS_PORT=$egress
+CLOCKBOT_OPS_EGRESS_PORT=$opsegress
 CLOCKBOT_DASHBOARD_PORT=$dash
 OPS_URL=http://127.0.0.1:$ops
 AGENT_URL=http://127.0.0.1:$agent

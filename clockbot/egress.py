@@ -3,10 +3,20 @@
 The on-call agent reaches the internet only through this proxy. Only
 CONNECT to an allowed host:port is forwarded; everything else is denied.
 Standard library only.
+
+Two of them run in an install, each with its own list and on its own network:
+the agent's (EGRESS_ALLOW, api.anthropic.com:443) and the ops API's (the page
+sink and the managed platforms' API hosts). The ops API's list is rendered from
+the setup file at start (clockbot.opsapi.egressallow) and read from the file
+EGRESS_ALLOW_FILE names; with that variable set, EGRESS_ALLOW is ignored and a
+file that cannot be read stops the start (exit 2, naming the file). An empty
+file allows nothing; there is no default list in that mode.
 """
 
 import asyncio
 import os
+import re
+import sys
 
 READ_LIMIT = 8192
 HEAD_TIMEOUT = 10.0
@@ -120,10 +130,28 @@ async def serve(host: str, port: int, allow: list[str]) -> asyncio.AbstractServe
     )
 
 
+def allow_from_env(env=os.environ) -> list[str]:
+    """The allow list: from the file EGRESS_ALLOW_FILE names (entries split on
+    commas and white space), else EGRESS_ALLOW (default api.anthropic.com:443).
+    Raises SystemExit(2) with a line on stderr when the file cannot be read."""
+    path = str(env.get("EGRESS_ALLOW_FILE", "") or "").strip()
+    if path:
+        try:
+            with open(path, encoding="ascii") as f:
+                raw = f.read()
+        except (OSError, UnicodeDecodeError) as exc:
+            print(f"egress: cannot read the allow list {path}: {getattr(exc, 'strerror', None) or type(exc).__name__}",
+                  file=sys.stderr, flush=True)
+            raise SystemExit(2)
+        return [entry for entry in re.split(r"[,\s]+", raw) if entry]
+    raw = env.get("EGRESS_ALLOW", DEFAULT_ALLOW)
+    return [entry.strip() for entry in raw.split(",") if entry.strip()]
+
+
 def main() -> None:
-    raw = os.environ.get("EGRESS_ALLOW", DEFAULT_ALLOW)
-    allow = [entry.strip() for entry in raw.split(",") if entry.strip()]
+    allow = allow_from_env()
     port = int(os.environ.get("EGRESS_PORT", str(DEFAULT_PORT)))
+    log("allow list: " + (", ".join(allow) if allow else "empty (every CONNECT is refused)"))
 
     async def run() -> None:
         server = await serve("0.0.0.0", port, allow)

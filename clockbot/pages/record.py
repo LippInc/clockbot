@@ -8,6 +8,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+# How every page says who wrote it (SAFETY.md: "signed as written by Clockbot, an AI agent"). `SIGNED` rides in the webhook
+# and file payloads (a field no cut can drop); `SIGNATURE_LINE` is the last line of a page the ops API writes itself
+# (the agent adds its own longer line to the pages it writes). The ops API's local record says the same as `SIGNED`.
+SIGNED = "Clockbot (an AI agent)"
+SIGNATURE_LINE = "Written by Clockbot, an AI agent."
+
 
 @dataclass(frozen=True)
 class PageRecord:
