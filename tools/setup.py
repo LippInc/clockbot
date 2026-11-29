@@ -139,8 +139,13 @@ def write_install_env(path: Path) -> int:
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
         print(f"Next: echo APP_NETWORK=<your app's network> >> {path}      (docker network ls lists the networks)")
-    print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
-          "CLOCKBOT_MODE then follows it.")
+    if values["ANTHROPIC_API_KEY"].strip("\"' "):          # the key is in the file: say what the file now sets, and how to apply it
+        now = lines[at].partition("=")[2].strip() if at is not None else mode
+        print(f"CLOCKBOT_MODE is {now} in {path}. A running agent keeps its old mode until you apply the file with:")
+        print(f"  docker compose -f {path.parent.as_posix()}/compose.yml up -d --build")
+    else:
+        print("To let the agent use the model, put your key on the ANTHROPIC_API_KEY= line and run this command again: "
+              "CLOCKBOT_MODE then follows it.")
     return 0
 
 

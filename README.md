@@ -74,6 +74,8 @@ Clockbot carries no code for any one app. Everything it knows about yours is in 
 | Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads) |
 | systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | written by hand: copy the short example in that page's step 1 and change the unit name and health URL |
 
+A change to `deploy/docker/.env` takes effect at the next `docker compose -f deploy/docker/compose.yml up -d --build`, not before; the setup script prints that line when you re-run it with your key in the file.
+
 Health probes and container or unit state need no monitoring stack of your own. Log tails come from Docker (`logs: docker`) or from the systemd journal (`logs: systemd`; the host install lets Clockbot's ops user read the journal). Disk use is read on the machine the ops API runs on, for the paths your file names: on a host install that is the host's disk; in the Docker install it is the container's own, so read the host's disk through Prometheus with node_exporter (`from: kit`). If you already run Prometheus, a `promql:` reading uses it.
 
 Alerts come from Clockbot's own checks (on by default: a service that stops answering its health probe) or are posted to the ops API by Alertmanager, Grafana, Sentry, Checkly, Uptime Kuma, or any sender you map with a `generic` source (`POST /v1/alerts/in/<source id>`).
