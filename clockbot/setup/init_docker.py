@@ -36,6 +36,7 @@ from typing import Callable, Optional
 from urllib.parse import urlsplit
 
 from clockbot.secretshape import secret_rule     # the loader's own rule, from its one home (standard library only)
+from clockbot.setup import unwatched              # the Not watched list at the end of init's summary (stdlib only)
 
 ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,63}")
 # The setup file's own limits are tighter than the shared identifier shape. A platform project or service name
@@ -1624,6 +1625,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
     if note:
         L.append(note)
     L += next_steps(found, out_path, install)
+    L += unwatched.init_lines(found, found.front)   # the Not watched list ends the summary
     return L
 
 
