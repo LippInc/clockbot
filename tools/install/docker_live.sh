@@ -44,7 +44,7 @@ MADE_ENV=0
 EXTRA=()
 if [ -n "${INSTALL_IMAGE:-}" ]; then
   echo 'services:' >"$WORK/image.yml"
-  for s in proxyconf opsapi agent dashboard oncall egress; do echo "  $s: {image: \"$INSTALL_IMAGE\"}" >>"$WORK/image.yml"; done
+  for s in proxyconf opsapi agent dashboard oncall egress opsegressconf opsegress; do echo "  $s: {image: \"$INSTALL_IMAGE\"}" >>"$WORK/image.yml"; done
   EXTRA=(-f "$WORK/image.yml")
 fi
 
@@ -333,13 +333,13 @@ agent_nets="$(docker inspect "$(dc ps -q agent)" --format '{{range $k, $v := .Ne
 [ "$agent_nets" = "${CB_PROJECT}_opsnet " ] && pass "the agent is on ${CB_PROJECT}_opsnet and nothing else" || fail "the agent is on the ops network alone" "$agent_nets"
 on_app="$(docker network inspect "$APP_NETWORK" --format '{{range .Containers}}{{.Name}} {{end}}')"
 case " $on_app " in *" ${CB_PROJECT}-opsapi-1 "*) ok_a=1;; *) ok_a=0;; esac
-if [ "$ok_a" = 1 ] && ! echo " $on_app " | grep -Eq " ${CB_PROJECT}-(agent|dashboard|egress|sockproxy|proxyconf|oncall)"; then
+if [ "$ok_a" = 1 ] && ! echo " $on_app " | grep -Eq " ${CB_PROJECT}-(agent|dashboard|egress|sockproxy|proxyconf|oncall|opsegress|opsegressconf)"; then
   pass "only the ops API is on the app network ($on_app)"
 else
   fail "only the ops API is on the app network" "$on_app"
 fi
 socks=""
-for s in proxyconf sockproxy opsapi agent dashboard egress; do
+for s in proxyconf sockproxy opsapi agent dashboard egress opsegressconf opsegress; do
   id="$(dc ps -aq "$s" 2>/dev/null)"; [ -n "$id" ] || continue
   if docker inspect "$id" --format '{{range .Mounts}}{{.Source}} {{end}}' | grep -q docker.sock; then socks="$socks $s"; fi
 done
@@ -351,6 +351,7 @@ hard="$(docker inspect "$(dc ps -q sockproxy)" --format '{{.HostConfig.ReadonlyR
 if reach agent "http://opsapi:7000/health"; then pass "control: the agent reaches the ops API"; else fail "control: the agent reaches the ops API"; fi
 if reach agent "http://web:80/"; then fail "the agent cannot reach nginx (web:80)" "it connected"; else pass "the agent cannot reach nginx (web:80)"; fi
 if reach agent "http://sockproxy:2375/_ping"; then fail "the agent cannot reach the proxy" "it connected"; else pass "the agent cannot reach the proxy"; fi
+if reach agent "http://opsegress:3128/"; then fail "the agent cannot reach the ops egress proxy" "it connected"; else pass "the agent cannot reach the ops egress proxy (opsegress:3128)"; fi
 if reach agent "https://example.com/"; then fail "the agent has no direct route out" "it connected"; else pass "the agent has no direct route out (example.com)"; fi
 # By IP, no proxy: Docker gives an internal bridge's gateway address to the host, so without inhibit_ipv4 the agent
 # reaches any host process that listens on all interfaces (sshd, a database, ...). A listener this script starts on
