@@ -12,6 +12,13 @@ CB_USER_COMMENT="Clockbot (made by install.sh)"
 CB_UNITS="clockbot-opsapi.service clockbot-agent.service clockbot-egress.service clockbot-dashboard.service clockbot-firewall.service"
 CB_CHANGED=0                      # set to 1 by cb_put and the writers below when they change something
 
+# cb_chown FILE OWNER GROUP: only when running as root. CB_NO_CHOWN=1 skips it (the tests run as root on a machine
+# where the Clockbot users do not exist; install.sh never sets it).
+cb_chown() {
+    if [ "$(id -u)" -eq 0 ] && [ "${CB_NO_CHOWN:-0}" != 1 ]; then chown "$2:$3" "$1"; fi
+    return 0
+}
+
 cb_token() {                      # a random URL-safe token of 32 characters
     head -c 24 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n'
 }
@@ -43,7 +50,7 @@ cb_put() {
     local tmp="$dst.new.$$"
     ( umask 077; cat "$src" > "$tmp" ) || return 1
     chmod "$mode" "$tmp"
-    if [ "$(id -u)" -eq 0 ]; then chown "$owner:$group" "$tmp"; fi
+    cb_chown "$tmp" "$owner" "$group"
     mv -f "$tmp" "$dst"
     CB_CHANGED=1
 }
@@ -60,7 +67,7 @@ cb_write_ops_env() {
             made=1
         fi
     done
-    if [ "$(id -u)" -eq 0 ]; then chown "$CB_OPS_USER:$CB_OPS_USER" "$f"; fi
+    cb_chown "$f" "$CB_OPS_USER" "$CB_OPS_USER"
     [ "$made" = 0 ] || CB_CHANGED=1
 }
 
@@ -82,7 +89,7 @@ cb_write_agent_env() {
         CB_CHANGED=1
     fi
     chmod 600 "$f"
-    if [ "$(id -u)" -eq 0 ]; then chown "$CB_AGENT_USER:$CB_AGENT_USER" "$f"; fi
+    cb_chown "$f" "$CB_AGENT_USER" "$CB_AGENT_USER"
 }
 
 # cb_agent_env_problems AGENT_FILE [OPS_FILE]: one line per problem; exit 1 when there is any. The agent's file holds
