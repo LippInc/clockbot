@@ -467,3 +467,24 @@ def test_the_word_is_the_same_whatever_clockbots_own_report_says_it_cost(tmp_pat
     assert w1["word"] == w2["word"] == "PASS"
     assert [p["text"] for p in w1["parts"] if p["k"] == "cost"] == ["cost per Clockbot's own report: $0.900, over its $0.250 budget"]
     assert [p["text"] for p in w2["parts"] if p["k"] == "cost"] == ["cost per Clockbot's own report: $0.004"]
+
+
+def test_the_dashboard_origin_the_card_answers_is_a_setting_with_todays_value_as_its_default(rig):
+    """M2: a bench dashboard on another port is read by the browser panel only when the card answers its origin."""
+    assert cs.cors_origins({}) == "http://localhost:8080,http://127.0.0.1:8080"
+    bench = cs.cors_origins({"CORS_ORIGINS": "http://localhost:9080"})
+    client = TestClient(cs.create_app(rig.svc, bench))
+    assert client.get("/card", headers={"Origin": "http://localhost:9080"}).headers["access-control-allow-origin"] == "http://localhost:9080"
+    assert "access-control-allow-origin" not in client.get("/card", headers={"Origin": "http://localhost:8080"}).headers
+
+
+def test_the_stack_project_the_card_reads_containers_of_is_a_setting():
+    import subprocess
+    import sys
+    root = Path(__file__).resolve().parents[2]
+    code = "from harness.world import Urls; print(Urls().project)"
+    run = lambda extra: subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True,
+                                       env={**__import__("os").environ, **extra}).stdout.strip()
+    assert run({"STACK_PROJECT": "b"}) == "b"
+    env = {k: v for k, v in __import__("os").environ.items() if k != "STACK_PROJECT"}
+    assert subprocess.run([sys.executable, "-c", code], cwd=root, capture_output=True, text=True, env=env).stdout.strip() == "clockbot"

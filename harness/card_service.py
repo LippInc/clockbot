@@ -63,6 +63,12 @@ KEEP_DONE = 50           # finished runs kept in memory (all are on disk)
 CORS_ORIGINS = "http://localhost:8080,http://127.0.0.1:8080"
 
 
+def cors_origins(env=os.environ) -> str:
+    """The dashboard origins whose page may read the card: CORS_ORIGINS (compose: CARD_CORS_ORIGINS), else the
+    default stack's dashboard on localhost:8080."""
+    return env.get("CORS_ORIGINS") or CORS_ORIGINS
+
+
 class Refusal(Exception):
     """The service will not start: the reason names the setting that broke the rule."""
 
@@ -426,7 +432,7 @@ def main() -> int:
         print(f"verdict-card: refusing to start: {exc}", file=sys.stderr)
         return 2
     service.start()
-    uvicorn.run(create_app(service, os.environ.get("CORS_ORIGINS", CORS_ORIGINS)), host="0.0.0.0", port=PORT,
+    uvicorn.run(create_app(service, cors_origins(os.environ)), host="0.0.0.0", port=PORT,
                 access_log=False)
     return 0
 

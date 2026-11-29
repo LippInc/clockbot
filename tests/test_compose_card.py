@@ -14,6 +14,7 @@ record, so a service Clockbot controls that could write there could write the ca
 card_problems() returns every broken rule as text; the real file must give none, and each planted break must be caught.
 """
 import copy
+import re
 from pathlib import Path
 
 import yaml
@@ -57,7 +58,13 @@ def _reaches_eval_results(source):
     return norm in (".", "..", "/") or "eval-results" in norm.split("/")
 
 
-def card_problems(compose):
+def resolve(value, env=None):
+    """Compose's own `${NAME:-default}` / `${NAME}` interpolation, for the strings the rules below read."""
+    env = env or {}
+    return re.sub(r"\$\{([A-Z_][A-Z0-9_]*)(?::?-([^}]*))?\}", lambda m: env.get(m.group(1)) or m.group(2) or "", str(value))
+
+
+def card_problems(compose, settings=None):
     out = []
     services = compose.get("services") or {}
     card, agent = services.get(CARD), services.get(AGENT)
@@ -74,7 +81,7 @@ def card_problems(compose):
         out.append(f"{CARD} is on opsnet")
     if card.get("network_mode"):
         out.append(f"{CARD} sets network_mode")
-    ports = [str(p) for p in card.get("ports") or []]
+    ports = [resolve(p, settings) for p in card.get("ports") or []]
     if len(ports) != 1:
         out.append(f"{CARD} publishes {len(ports)} ports; it serves one")
     for p in ports:
@@ -114,7 +121,7 @@ def card_problems(compose):
 
     host_port = ports[0].split(":")[1] if ports and ports[0].count(":") == 2 else None
     want = f"http://localhost:{host_port}"
-    if _env(services.get(DASHBOARD) or {}).get("CARD_PUBLIC_URL") != want:
+    if resolve(_env(services.get(DASHBOARD) or {}).get("CARD_PUBLIC_URL"), settings) != want:
         out.append(f"the dashboard is not given CARD_PUBLIC_URL={want}")
     for name, svc in services.items():
         if not (_nets(svc) & _nets(agent)):
@@ -123,6 +130,37 @@ def card_problems(compose):
             if CARD in v or (host_port and f":{host_port}" in v and name != DASHBOARD) or (name == AGENT and k == "CARD_PUBLIC_URL"):
                 out.append(f"{name}, on the agent's network, names the card service ({k}={v})")
     return out
+
+
+# M2: the stack name, the card's host port and the dashboard origin it answers are settings, today's values their defaults
+BENCH = {"STACK_PROJECT": "b", "CARD_PORT": "9091", "CARD_CORS_ORIGINS": "http://localhost:9080,http://127.0.0.1:9080"}
+
+
+def test_a_bench_stack_under_another_name_and_port_gets_its_own_project_port_and_origin():
+    compose = load()
+    card, dash = compose["services"][CARD], compose["services"][DASHBOARD]
+    env = {k: resolve(v, BENCH) for k, v in _env(card).items()}
+    assert env["STACK_PROJECT"] == "b"                       # it reads the shop containers of its own project
+    assert env["CORS_ORIGINS"] == BENCH["CARD_CORS_ORIGINS"]  # and answers its own dashboard's origin
+    assert [resolve(p, BENCH) for p in card["ports"]] == ["127.0.0.1:9091:8091"]
+    assert resolve(_env(dash)["CARD_PUBLIC_URL"], BENCH) == "http://localhost:9091"   # the page reads the card where it is
+    assert card_problems(compose, BENCH) == []
+
+
+def test_with_no_settings_the_values_are_the_ones_the_card_always_had():
+    compose = load()
+    card = compose["services"][CARD]
+    env = {k: resolve(v) for k, v in _env(card).items()}
+    assert env["STACK_PROJECT"] == "clockbot" and env["CORS_ORIGINS"] == "http://localhost:8080,http://127.0.0.1:8080"
+    assert [resolve(p) for p in card["ports"]] == ["127.0.0.1:8091:8091"]
+    assert resolve(_env(compose["services"][DASHBOARD])["CARD_PUBLIC_URL"]) == "http://localhost:8091"
+    assert load()["name"] == "clockbot"
+
+
+def test_a_dashboard_that_ignores_the_card_port_setting_is_caught():
+    c = copy.deepcopy(load())
+    c["services"][DASHBOARD]["environment"]["CARD_PUBLIC_URL"] = "http://localhost:8091"
+    assert card_problems(c, BENCH) and card_problems(c) == []
 
 
 def test_real_compose_keeps_the_card_out_of_the_agents_reach():
