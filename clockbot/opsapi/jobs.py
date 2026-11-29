@@ -433,7 +433,12 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
         for p in todo:
             if token.cancelled:
                 raise stopped()
-            res = await asyncio.to_thread(_gzip_one, p, lambda: token.cancelled, ident)
+            try:
+                res = await asyncio.to_thread(_gzip_one, p, lambda: token.cancelled, ident)
+            except StepFailed as exc:
+                if tally.done:                # a file that fails midway keeps the record of the files already done
+                    exc.result = tally.total()
+                raise
             if "cancelled" in res:        # the kill was seen inside this file: it was left as it was
                 raise stopped()
             tally.add(res)

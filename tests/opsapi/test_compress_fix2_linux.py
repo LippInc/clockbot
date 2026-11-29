@@ -3,7 +3,7 @@
 - MED-1: a compress job built from a setup file (the profile route: `hostfiles.compress_steps`, one step per file, run by the
   real JobRunner) stops with the same text as the built-in table's job when the app moves or deletes the files under it, and a job
   where every file is refused never ends as plain `done`;
-(the LOW-1 tests of this file are added with their fix.)"""
+- LOW-1: a built-in-table job that fails partway keeps the record of the files it already compressed."""
 from __future__ import annotations
 
 import asyncio
@@ -78,3 +78,32 @@ async def test_both_routes_give_the_same_error_for_the_same_app(tmp_path, monkey
     assert s1["status"] == s2["status"] == "failed" and s1["error"] == s2["error"], (s1["error"], s2["error"])
 
 
+# ---- LOW-1 ------------------------------------------------------------------------------------------------------------------
+def deny_open(monkeypatch, name):
+    real = os.open
+
+    def deny(path, flags, *a, **k):          # `name` cannot be opened: that file fails the job
+        if path == name and "dir_fd" in k:
+            raise PermissionError(errno.EACCES, "Permission denied")
+        return real(path, flags, *a, **k)
+
+    monkeypatch.setattr(os, "open", deny)
+
+
+async def test_a_legacy_job_that_fails_partway_keeps_the_record_of_the_files_it_compressed(tmp_path, monkeypatch):
+    d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 9)})
+    deny_open(monkeypatch, "app.log.6")                                       # after 8 and 7 were done
+    state = await run_job(tmp_path, jobs.compress_steps(Tel(), plan(d)))
+    assert state["status"] == "failed" and "app.log.6: cannot be opened" in state["error"], state
+    rec = state["steps"][0]
+    assert rec["step"] == "compress" and rec["ok"] is False, rec
+    assert [f["file"] for f in rec["files"] if "bytes_before" in f] == ["app.log.8", "app.log.7"], rec
+    assert rec["bytes_freed"] > 0
+    assert not (d / "app.log.8").exists() and (d / "app.log.8.gz").exists() and (d / "app.log.6").exists()
+
+
+async def test_a_legacy_job_whose_first_file_fails_keeps_the_plain_record(tmp_path, monkeypatch):
+    d = folder_of(tmp_path, {f"app.log.{k}": A for k in range(1, 4)})
+    deny_open(monkeypatch, "app.log.3")
+    state = await run_job(tmp_path, jobs.compress_steps(Tel(), plan(d)))
+    assert state["status"] == "failed" and state["steps"][0] == {"step": "compress", "ok": False}, state["steps"]
