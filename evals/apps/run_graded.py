@@ -7,7 +7,8 @@
 Stop a run with `kill -INT <pid>` (or Ctrl-C, or SIGTERM / SIGHUP): the fault in progress is reverted and the agent's
 mode set back before it exits (exit 6). A second signal during that cleanup is deferred, never obeyed. Only
 `kill -9`, an OOM kill or a reboot skip the cleanup: then run <out>/RESTORE.sh, which always holds what is left to
-undo (the revert of the fault injected now, the mode line), or "nothing to restore".
+undo (the revert of the fault injected now, the mode line), or "nothing to restore". A run into an --out whose
+RESTORE.sh still holds something to undo stops before anything (exit 4) and leaves it as it is.
 
 Run it on the server, as root, from the root of a Clockbot checkout (stdlib + PyYAML; it imports only
 clockbot/agent/audit.py from the product, to check each incident's hash chain). `--install` is the folder that holds
@@ -1041,6 +1042,14 @@ def _series(a, rows, outcomes, order, shell, install: Install, clock, sleep, jud
                 records.append({"id": x, "mode": a.mode, "status": verdict.NOT_MAPPED, "expected": None,
                                 "verdict": None, "void_reason": None, "recovery_s": None})
 
+    left = out / "RESTORE.sh"
+    if left.is_file() and "nothing to restore" not in left.read_text(encoding="utf-8", errors="replace"):
+        # an earlier run into this --out died without its cleanup: never overwrite what it left to undo
+        alarms.append(f"RESTORE.sh NOT RUN: {left} holds what an earlier run left undone (a revert or a mode line): "
+                      f"run it (or check it and remove it), then start again")
+        not_run_rest()
+        finish()
+        return EXIT_INSTALL
     where = install.locate()
     notes.append(f"runs folder: {where['runs']} ({where['runs_from']}); ops data: {where['opsdata']}; setup file: "
                  f"{where['setup']} ({where['setup_from']})")
