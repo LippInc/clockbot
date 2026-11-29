@@ -84,13 +84,23 @@ def test_known_bad_an_entry_duplicated_into_two_lane_files_is_refused(tmp_path):
         names.load_allowlist(folder)
 
 
+def _first_pinned(folder):
+    """(lane file, product file) of the first pinned entry in the folder: a lane file that its lane emptied (part 7's
+    agent files) has none, so the known-bad takes whichever lane file still pins a name."""
+    for lane in names.LANE_FILES:
+        for rel, pins in sorted(_load(folder, lane).items()):
+            if rel != names.EXCLUSIONS_KEY and isinstance(pins, dict) and pins:
+                return lane, rel
+    raise AssertionError("no lane file pins any name: nothing left to raise")
+
+
 def test_known_bad_a_count_raised_in_one_file_goes_red(tmp_path):
     folder = _copy_folder(tmp_path)
-    data = _load(folder, "agent-a.json")
-    rel = sorted(data)[0] if sorted(data)[0] != names.EXCLUSIONS_KEY else sorted(data)[1]
+    lane, rel = _first_pinned(folder)
+    data = _load(folder, lane)
     name = sorted(data[rel])[0]
     data[rel][name] += 1
-    _save(folder, "agent-a.json", data)
+    _save(folder, lane, data)
     pinned, _, exclusions = names.load_allowlist(folder)
     counts, lines, _ = names.scan(names.NAMES, exclusions)
     text = "\n".join(names.compare(counts, lines, pinned))
