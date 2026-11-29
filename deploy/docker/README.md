@@ -39,7 +39,7 @@ python tools/setup.py deploy/docker/.env      # random keys; existing values are
 It writes the install's five keys (`AGENT_KEY`, `CLOCKBOT_APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, `ANTHROPIC_API_KEY`,
 `CLOCKBOT_MODE`) and makes the `runs` and `intake` folders. To let the agent use the model, put your key on the
 `ANTHROPIC_API_KEY=` line and run the same command again: `CLOCKBOT_MODE` follows it (`LIVE` with a key, `RULES`
-without), and it prints the line that applies it: a change to `deploy/docker/.env` takes effect at the next `docker compose -f deploy/docker/compose.yml up -d --build` (step 4), not before. On Linux and macOS the script writes `.env` with mode 0600 (readable by you only, because it holds your keys) and tightens an older file the next time it runs. A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
+without), and prints the line that applies it (step 4). On Linux and macOS the script writes `.env` with mode 0600 (readable by you only, because it holds your keys) and tightens an older file the next time it runs. A `CLOCKBOT_MODE` line you write yourself (delete the comment line above it) is never changed. The agent is
 the only service that gets the key; without it Clockbot runs on rules, at no cost. Anything else your setup file names (a page's `url_env`, an alert
 source's `secret_env` other than `ALERT_WEBHOOK_TOKEN`, a `VERCEL_TOKEN`, a `RENDER_API_KEY`) goes in `deploy/docker/ops.env`, one
 `NAME=value` per line: it reaches the ops API only.
@@ -63,7 +63,7 @@ docker compose -f deploy/docker/compose.yml ps     # opsapi, agent, dashboard he
 
 The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes the port; it never binds beyond
 localhost). `docker compose -f deploy/docker/compose.yml run --rm oncall --help` is the command line. Runs and traces
-land in `deploy/docker/runs`. A second install on the same host sets its own `CLOCKBOT_IMAGE_TAG` in its `.env` (and runs under its own `-p <name>`), so its `--build` does not re-tag the first install's image.
+land in `deploy/docker/runs`. A change to `deploy/docker/.env` takes effect at the next `docker compose -f deploy/docker/compose.yml up -d --build`, not before (the second run of step 2 prints that line once your key is in the file). A second install on the same host sets its own `CLOCKBOT_IMAGE_TAG` in its `.env` (and runs under its own `-p <name>`), so its `--build` does not re-tag the first install's image.
 
 If `proxyconf` fails, the file did not render a proxy rule and nothing else starts:
 `docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
