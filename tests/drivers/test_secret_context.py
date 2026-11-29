@@ -233,3 +233,68 @@ def test_the_context_around_the_masked_authorization_stays():
     assert shaped("Authorization: Bearer opaque123tok user=bob") == f"Authorization: {M} user=bob"
     assert shaped("authorization: abc123 user=bob") == f"authorization: {M} user=bob"       # one lower-case word: just the value
     assert shaped("PGPASSWORD=hunter2 psql -h db") == f"PGPASSWORD={M} psql -h db"
+
+
+# ---- fix run 3, 1: pass, passphrase, credential(s) as last key words ----------------------------------------------------------
+@pytest.mark.parametrize("line,out", [
+    ("login pass=hunter2 user=bob", f"login pass={M} user=bob"),
+    ("login pass: hunter2 user=bob", f"login pass: {M} user=bob"),
+    ("DB_PASS=hunter2 DB_HOST=db", f"DB_PASS={M} DB_HOST=db"),
+    ("db-pass=hunter2", f"db-pass={M}"),
+    ("dbPass=hunter2", f"dbPass={M}"),
+    ("passphrase=correct horse", f"passphrase={M} horse"),
+    ("ssh_passphrase: hunter2", f"ssh_passphrase: {M}"),
+    ("SMTP_CREDENTIALS=bob:hunter2", f"SMTP_CREDENTIALS={M}"),
+    ("credentials=bob:hunter2 host=x", f"credentials={M} host=x"),
+    ("credential: abc123def", f"credential: {M}"),
+    ('{"credentials":"bob:hunter2","pass":"hunter2"}', '{"credentials":"' + M + '","pass":"' + M + '"}'),
+])
+def test_pass_passphrase_and_credentials_keys_have_their_values_masked(line, out):
+    assert shaped(line) == out
+
+
+@pytest.mark.parametrize("line", [
+    "pass=ok", "pass: failed", "pass=true", "credentials=missing", "credentials: invalid", "DB_PASS=unset", "passphrase: required",
+    "bypass=1", "compass=north", "passed=3 failed=0", "pass_count=3", "passes=4", "credentialed=yes", "pass-through=on",
+])
+def test_a_status_word_or_a_different_word_after_the_new_keys_reads_as_written(line):
+    assert shaped(line) == line
+
+
+# ---- fix run 3, 2: the mysql family on a logged command line ---------------------------------------------------------------------
+@pytest.mark.parametrize("line,out", [
+    ("exec: mysql -uroot -phunter2 shop", f"exec: mysql -uroot -p{M} shop"),
+    ("mysqldump -h db -u root -pS3cret shop > /tmp/x.sql", f"mysqldump -h db -u root -p{M} shop > /tmp/x.sql"),
+    ("mysqladmin -pS3cret status", f"mysqladmin -p{M} status"),
+    ("mariadb -u app -pS3cret", f"mariadb -u app -p{M}"),
+    ("docker exec db mysql -uroot -phunter2 -e 'select 1'", f"docker exec db mysql -uroot -p{M} -e 'select 1'"),
+    ("mysql -u root -p'hunter 2' shop", f"mysql -u root -p'{M}' shop"),
+    ('mysql -u root -p"hunter 2" shop', f'mysql -u root -p"{M}" shop'),
+    ("mysql --password=hunter2 -h db", f"mysql --password={M} -h db"),
+])
+def test_the_value_attached_to_p_on_a_mysql_command_line_is_masked(line, out):
+    assert shaped(line) == out
+
+
+@pytest.mark.parametrize("line", [
+    "mysql -p", "mysql -u root -p -h db", "mysql -u root -p shop", "mysql -h db -P 3306 -u root", "mysql -h db -P3306",
+    "mysqldump -P 3306 shop", "mysqld -p 3306", "psql -h db -p5432 shop", "pg_dump -p5432 shop", "ssh -p2222 host",
+    "docker run -p8080:80 nginx", "curl -p http://x", "mysql is slow, try -pfoo later", "mysqldump -h db -u root shop",
+])
+def test_p_alone_the_port_and_other_programs_options_stay(line):
+    assert shaped(line) == line
+
+
+# ---- fix run 3, 3: an Authorization scheme word is a word without digits followed by a credential that is not key=value --------
+@pytest.mark.parametrize("line,out", [
+    ("Authorization: ApiKey abc", f"Authorization: {M}"),
+    ("Authorization: Sk3cr3tValue user=bob", f"Authorization: {M} user=bob"),
+    ("Authorization: Secretvalue user=bob", f"Authorization: {M} user=bob"),
+    ("Authorization: Secretvalue", f"Authorization: {M}"),
+    ("Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260101/us-east-1/s3/aws4_request", f"Authorization: {M}"),
+    ("Authorization: Bearer abc123def456 user=bob", f"Authorization: {M} user=bob"),
+    ("authorization: Token opaque123 user=bob", f"authorization: {M} user=bob"),
+    ("Authorization=Sk3cr3tValue user=bob", f"Authorization={M} user=bob"),
+])
+def test_an_authorization_scheme_word_has_no_digits_and_is_followed_by_a_credential(line, out):
+    assert shaped(line) == out
