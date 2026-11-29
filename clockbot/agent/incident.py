@@ -1640,6 +1640,16 @@ def _key_pattern(view: AppView) -> re.Pattern | None:
     return re.compile(r"(?<![A-Za-z0-9_:-])(" + "|".join(re.escape(k) for k in keys) + r")(?![A-Za-z0-9_:-])", re.I)
 
 
+def _key_target(view: AppView, key: str) -> str | None:
+    """The target an offered key acts on: the part after ':' (an action with 2 or more targets), else the action's
+    one target."""
+    aid, _, target = key.partition(":")
+    if target:
+        return target
+    targets = view.actions[aid]["targets"]
+    return targets[0] if len(targets) == 1 else None
+
+
 def ops_asked(text: str, view: AppView, service: str | None = None) -> list[str]:
     """The fix keys of the app that one log line names, in the order it names them: a key as written, and
     "switch ... back" or "roll ... back" for the app's rollback (the one that targets `service` when there is one)."""
@@ -1648,7 +1658,7 @@ def ops_asked(text: str, view: AppView, service: str | None = None) -> list[str]
     by_lower = {k.lower(): k for k in keys}
     found: dict[str, int] = {}
     rollbacks = [k for k in keys if view.actions[k.split(":", 1)[0]].get("verb") == "rollback"]
-    mine = [k for k in rollbacks if service in (view.actions[k.split(":", 1)[0]]["targets"])] or rollbacks
+    mine = [k for k in rollbacks if _key_target(view, k) == service] or rollbacks
     for m in _ROLL_BACK.finditer(plain):
         for k in mine[:1]:
             found.setdefault(k, m.start())

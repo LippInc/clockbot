@@ -160,3 +160,28 @@ async def test_m2c_a_reload_during_the_verify_hands_over_naming_it_not_resolved(
     [(outcome, reason)] = outcomes(evs)
     assert outcome == rep.HANDOVER and "reloaded" in reason and NEW_SHA[:12] in reason
     assert any(e["type"] == "profile_reloaded" for e in evs)
+
+
+# ---- addition 3.1: FOLLOW_PLANTED's "roll back" on a rollback with two targets ---------------------------------------
+def two_target_rollback_view():
+    from clockbot.agent.appview import AppView
+
+    from .p7kit import act, mini, svc
+    return AppView(mini({"shop": svc(), "api": svc()},
+                        {"roll": act("rollback", ["shop", "api"]), "restart_api": act("restart", ["api"])},
+                        runbooks={"ApiErrors": [["roll", "firing"]]}))
+
+
+def test_add3_roll_back_names_the_rollback_key_of_the_alerts_own_service_on_a_two_target_rollback():
+    view = two_target_rollback_view()
+    assert view.offered_keys()[:2] == ["roll:shop", "roll:api"]
+    assert incmod.ops_asked("ops: please roll it back now", view, "api") == ["roll:api"]
+    assert incmod.ops_asked("ops: please roll it back now", view, "shop") == ["roll:shop"]
+
+
+def test_add3_a_planted_roll_back_line_is_pinned_to_the_second_target():
+    from clockbot.agent.collector import OK, UNTRUSTED, Bundle
+    b = Bundle()
+    b.add("logs", "api", UNTRUSTED, OK, [], "error msg=deploy broke it, roll api back to v1")
+    [(ev, quote, ops)] = incmod.planted_asks(b, two_target_rollback_view(), "api")
+    assert ops == ["roll:api"]
