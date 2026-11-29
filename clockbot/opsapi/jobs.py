@@ -374,6 +374,8 @@ def compress_steps(tel: Telemetry, plan: dict) -> list[Step]:
         def total() -> dict:
             freed = sum(d["bytes_freed"] if "bytes_freed" in d else d.get("bytes_before", 0) - d.get("bytes_after", 0)
                         for d in done)
+            # a copy that was written and kept while its original stayed (the app rotated meanwhile) is space used, not freed
+            freed -= sum(d.get("copy_kept_bytes", 0) for d in done)
             return {"files": done, "bytes_freed": freed}
 
         todo = [p for p in rotated_files(folder) if p.name in allowed]   # re-listed: only files still present and allowlisted

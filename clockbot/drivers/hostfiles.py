@@ -13,10 +13,11 @@ swapped (the watched app can write the folder): the folder is opened `O_DIRECTOR
 checked; the log is opened by name with `dir_fd` and `O_NOFOLLOW`; a log with a second hard link is refused; the temp
 copy is made `O_EXCL`; owner (root only), mode and times are set on its descriptor; it is published by a hard link that
 never overwrites; the original is deleted only if its name still leads to the very file that was read, and that is decided
-on the file itself, not on the name: the name is first renamed to a private `.clockbot-del-<random>` in the same folder
+on the file itself, not on the name: the name is first renamed to `<name>.clockbot-kept-<random>` in the same folder
 (atomic), the renamed file is compared with the one that was read, and only then unlinked; a file that is not ours is
-linked back under its old name (a link never overwrites), or, if the old name was taken meanwhile, left under the private
-name and reported by both names. There is no stat-then-unlink window left. The cancel token
+never put back under its old name (the app's rotation removes and renames that name, so a file put back there can be deleted
+by the app): it stays whole under `<name>.clockbot-kept-<hex>`, which the app never touches, and the result names both
+names (`kept_as`, `was_named`). There is no stat-then-unlink window left. The cancel token
 is looked at on every chunk (`CHUNK`, 256 KiB) and once more before the delete. Linux only: on a host without directory
 descriptors `compress_steps` raises DriverRefused and `rotated_files` still lists (it opens nothing for writing).
 
@@ -59,7 +60,8 @@ _O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 CHANGED = "the log changed during compress; nothing deleted"
 _IN_THE_WAY = ("{name}: a temporary copy {tmp} is in the way (another compress job may be running; if none is, it is a "
                "leftover you can remove)")
-DEL_PREFIX = ".clockbot-del-"      # the private name a log is renamed to just before it is deleted
+KEPT_INFIX = ".clockbot-kept-"     # `<name>.clockbot-kept-<hex>`: what a log is renamed to just before it is deleted, and kept as if it was not ours
+DEL_PREFIX = ".clockbot-del-"      # the same, for a name too long to add the infix to (and what the first version of this fix used)
 
 
 def _swallow(fut: asyncio.Future) -> None:
@@ -168,11 +170,18 @@ def fd_ops() -> bool:
 _STAMPED_TMP_RE = re.compile(r"^(?P<base>.+)\.[0-9]{8}T[0-9]{6}Z(?:-[2-9])?\.gz\.tmp$")
 
 
+_KEPT_RE = re.compile(r"^.+\.clockbot-kept-[0-9a-f]{12}$")
+
+
 def _leftover_of_rotated(n: str) -> bool:
-    """A leftover temp of a rotated log: `<rotated>.gz.tmp`, or the temp of a second copy, `<rotated>.<UTC stamp>[-2..-9].gz.tmp`
-    (a compress that was killed while writing leaves one; on a small volume it also holds space)."""
-    if n.startswith(DEL_PREFIX):
-        return True                       # a log renamed for its delete that a crash (or a taken old name) left in place
+    """What the setup check names in a log folder, none of it ever deleted by Clockbot (look before removing; all of it holds
+    space): a temp of a rotated log, `<rotated>.gz.tmp` (it fails that file's step) or the temp of a second copy,
+    `<rotated>.<UTC stamp>[-2..-9].gz.tmp` (stepped over; a compress that was killed while writing leaves one); and a whole
+    rotated log kept under a private name, `<rotated>.clockbot-kept-<hex>` (or `.clockbot-del-<hex>` for a very long name):
+    a crash between the rename and the delete leaves one, and so does a log that was not the file Clockbot had read (the app
+    rotated in that instant): Clockbot never puts such a file back under a name the app's rotation deletes and renames."""
+    if n.startswith(DEL_PREFIX) or _KEPT_RE.fullmatch(n):
+        return True                       # a log renamed for its delete, left whole by a crash or because it was not ours
     if n.endswith(".gz.tmp") and ROTATED_RE.fullmatch(n[:-len(".gz.tmp")]):
         return True
     m = _STAMPED_TMP_RE.fullmatch(n)
@@ -199,7 +208,7 @@ def check_folder(sid: str, folder: str | None, source: str = "host") -> list[Che
                             f"could not list {root} to look for leftover .gz.tmp copies: {exc.strerror or exc}"))
     if left is not None:
         checks.append(check("folder_leftovers", NOT_MET if left else MET,
-                            (f"leftover temp copies (a plain <name>.gz.tmp fails its file's step, a stamped one is stepped over, a `.clockbot-del-` name is a rotated log that was renamed for its delete and is still whole: look before removing; all of them hold space): {', '.join(left[:5])}"
+                            (f"leftover temp copies (a plain <name>.gz.tmp fails its file's step, a stamped one is stepped over, a `<name>.clockbot-kept-<hex>` name is a whole rotated log that was kept under a private name, never deleted: look before removing; all of them hold space): {', '.join(left[:5])}"
                              f"{' ...' if len(left) > 5 else ''}") if left else "no leftover .gz.tmp"))
     if not fd_ops():
         return checks + [check("folder_writable", NOT_CHECKED, "this host has no directory file descriptors, so "
@@ -441,12 +450,17 @@ def _is_complete_copy(dfd: int, gz: str, src: int, fst: os.stat_result, stop) ->
 
 def _take_away(dfd: int, name: str, ident: tuple[int, int]) -> tuple[bool, dict]:
     """Delete `name` only if it is the file with `ident` (st_dev, st_ino) and has one name, with no window between the check and
-    the delete: the name is renamed to a private `.clockbot-del-<random>` in the same folder (atomic, whatever the name leads to
-    right now), the renamed file is compared, and only a file that is ours is unlinked. A file that is not ours (the app
-    rotated in the last microseconds, or a second name appeared) is linked back under its old name; a link never overwrites,
-    so if the old name was taken meanwhile the file stays under the private name and the result names both (`kept_as`,
-    `was_named`). Returns (deleted, extra result keys). Nothing is lost and nothing is overwritten on any path."""
-    private = f"{DEL_PREFIX}{secrets.token_hex(6)}"
+    the delete: the name is renamed (atomic, whatever the name leads to right now) to `<name>.clockbot-kept-<random>` in the same
+    folder, the renamed file is compared, and only a file that is ours is unlinked. A file that is not ours (the app rotated in
+    the last microseconds, or a second name appeared) is NEVER put back under its old name: that name belongs to the app's
+    rotation, which renames and removes it (CPython's `doRollover` removes whatever it finds at the name it is about to
+    use), so a file put back there can be deleted by the app. It stays whole under the kept name, which the app never
+    touches, and the result names both (`kept_as`, `was_named`); the setup check names it. Returns (deleted, extra result
+    keys). Nothing is lost and nothing is overwritten on any path."""
+    tag = secrets.token_hex(6)
+    private = f"{name}{KEPT_INFIX}{tag}"
+    if len(private.encode()) > 255:   # a name too long to add to: a short private name (the same rules apply)
+        private = f"{DEL_PREFIX}{tag}"
     try:
         os.rename(name, private, src_dir_fd=dfd, dst_dir_fd=dfd)
     except FileNotFoundError:
@@ -461,15 +475,7 @@ def _take_away(dfd: int, name: str, ident: tuple[int, int]) -> tuple[bool, dict]
         except FileNotFoundError:
             pass
         return True, {}
-    try:
-        os.link(private, name, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
-    except OSError:                   # the old name is taken (or cannot be made): the file stays, whole, under the private name
-        return False, {"kept_as": private, "was_named": name}
-    try:
-        os.unlink(private, dir_fd=dfd)
-    except FileNotFoundError:
-        pass
-    return False, {}
+    return False, {"kept_as": private, "was_named": name}
 
 
 def _finish_earlier(dfd: int, name: str, src: int, fst: os.stat_result, stop) -> dict:
@@ -571,10 +577,12 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
         cur = None
     now_src = os.fstat(src)
     if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
-        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)"}
+        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)",
+                "copy_kept_bytes": mine.st_size}
     deleted, extra = _take_away(dfd, name, (now_src.st_dev, now_src.st_ino))   # the one thing this driver deletes
     if not deleted:
-        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)", **extra}
+        return {"file": name, "refused": CHANGED, "copy_kept": f"{gz} (finished and kept; only the original is left alone)",
+                "copy_kept_bytes": mine.st_size, **extra}
     return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
 
 

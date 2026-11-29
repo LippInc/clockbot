@@ -76,9 +76,11 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   more than one hard link, writes a temp copy it created exclusively, sets mode, times and (as root) owner on that open
   file, publishes by a hard link that never overwrites an existing `.gz`, and deletes the original only if its name still
   leads to the very file it read. If the log was rotated or replaced meanwhile, nothing is deleted and the step says so. The
-  delete has no check-then-delete window: the name is first renamed to a private `.clockbot-del-<random>` in the same folder,
-  that file is compared with the one that was read, and only then unlinked; a file that is not ours is linked back under its old
-  name (a link never overwrites), or, if the old name was taken meanwhile, left under the private name and reported by both names.
+  delete has no check-then-delete window: the name is first renamed to `<name>.clockbot-kept-<random>` in the same folder,
+  that file is compared with the one that was read, and only then unlinked; a file that is not ours is never put back under its
+  old name (the app's rotation removes and renames that name, so it could delete it): it stays whole under the kept name and the
+  step result reports both (`kept_as`, `was_named`). The job's `bytes_freed` subtracts a published copy that was kept beside
+  an original that stayed (`copy_kept_bytes`), so it never counts it as freed.
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
 - An app that rotates by renaming makes the same names again, so an earlier `.gz` can sit beside a new `app.log.1`. The rule
@@ -92,8 +94,8 @@ and holds `oom` at 1 for 600 s from the entry's own time.
 - Temporary copies are never deleted by Clockbot unless it made them in this step. A plain `<name>.gz.tmp` in the way fails that
   file's step (it may be another compress job's live temp, or a leftover you can remove) and the count of rotated files leaves
   the file out. A stamped `<name>.<stamp>[-k].gz.tmp` is stepped over (the next free name is used) and the file stays counted;
-  it still holds space. A `.clockbot-del-<random>` file is a rotated log that was renamed just before its delete (see above) and
-  is still whole: a crash, or an app that took the old name meanwhile, leaves it. The setup check (`folder_leftovers:<service>`)
+  it still holds space. A `<name>.clockbot-kept-<hex>` file is a rotated log that was renamed just before its delete (see above) and
+  is still whole, never deleted: a crash leaves one, and so does a log that was not the file Clockbot had read. The setup check (`folder_leftovers:<service>`)
   names all three kinds; look before removing any of them.
 - `check()` creates and removes a `.clockbot-check-<random>` file in the folder to prove this user can write there, and
   makes a symlink named like a rotated log to prove it is refused. Run it as the user Clockbot runs as; it says which uid.
