@@ -11,8 +11,9 @@ file (legacy mode: 409 `no_profile`).
                              each declared command or HTTP call, a driver check for every service no action covers, each
                              health probe, each declared reading's first read (and every reading an impact or `when` line
                              names), each alert source's secret variable (set or not; never its value), the page
-                             target's setup, and the month's probe-hours of every free-plan service whose driver reports
-                             its plan. One row per item: `{item, state, detail, fix, source}`, state `ok` | `problem` |
+                             target's setup, and the month's probe-hours of every free-plan service the free-hours
+                             guard covers (a service whose plan no driver can read is named, not hidden). One row per
+                             item: `{item, state, detail, fix, source}`, state `ok` | `problem` |
                              `not_checked` | `accepted` (a wide platform key the file accepts with `accept_wide_key: true`:
                              never `ok`). It never runs a step, never calls a driver's `steps()`, never starts a job.
                              One check at a time, and one per CHECK_GAP_S (429 naming the wait): it cannot be used to
@@ -308,7 +309,7 @@ def in_container() -> bool:
     return os.path.exists("/.dockerenv")
 
 
-def reading_rows(profile, got: dict) -> list[Row]:
+def reading_rows(profile, got: dict, facts: dict) -> list[Row]:
     rows: list[Row] = []
     done: set[str] = set()
     for sid, svc in profile.services.items():
@@ -319,6 +320,14 @@ def reading_rows(profile, got: dict) -> list[Row]:
         item = f"{sid}: health probe"
         if up is None or getattr(up, "state", None) != "ok":
             why = getattr(up, "why", None) or "no answer"
+            if why == "free_hours" and _unreadable_fact(facts, sid):
+                # The guard skips the probe and no driver can say the service's plan: that is a setup problem, not
+                # an unknown (HIGH-1) — the service is never probed until the file says `free_hours: accept`.
+                rows.append(Row(item, PROBLEM, f"{sid} on {svc.platform.kind.capitalize()}: its plan could not be "
+                                "read, so its health is not probed",
+                                "add `free_hours: accept` to the service if you accept the probe hours it uses, or "
+                                "see the probe-hours line", "probe"))
+                continue
             fix = ("the free-hours guard does not let Clockbot probe this service (see the probe-hours line)"
                    if why == "free_hours" else HEALTH_FIX)
             rows.append(Row(item, NOT_CHECKED, f"the probe did not answer: {why}", fix, "probe"))
@@ -404,9 +413,11 @@ def probe_hours_rows(profile, facts: dict, now: float) -> list[Row]:
     rows: list[Row] = []
     for sid in declared:
         f = facts.get(sid)
-        if not isinstance(f, dict) or not isinstance(f.get("free"), bool):
-            rows.append(Row(f"{sid}: probe-hours", NOT_CHECKED, "the driver could not read this service's plan, so the "
-                            "poll does not probe it until it can", "", "free-hours guard"))
+        if _unreadable_fact(facts, sid):
+            words = ("this service's plan could not be read, so the free-hours guard skips its probe: a service whose "
+                     "plan cannot be read is not probed unless it says `free_hours: accept`"
+                     + ("; the file says it, so the poll probes it" if accept else ""))
+            rows.append(Row(f"{sid}: probe-hours", NOT_CHECKED, words, "", "free-hours guard"))
             continue
         if f["free"]:
             by_ws.setdefault(str(f.get("workspace") or "?"), []).append(sid)
@@ -425,17 +436,29 @@ def probe_hours_rows(profile, facts: dict, now: float) -> list[Row]:
 
 
 async def free_plan_facts(profile, drivers: dict) -> dict:
-    """service id -> its driver's `free_plan_facts(service)`, for every service with a health URL whose driver has it."""
+    """service id -> its driver's `free_plan_facts(service)`, for every service the free-hours guard covers: one with a
+    health URL whose driver has `free_plan_facts`, and every render service (the guard skips a render service's probe
+    even while no driver can say its plan, so the check must name it, not hide it). A plan that cannot be read is
+    `None`; the rows say so."""
     out: dict = {}
     for sid, svc in profile.services.items():
         fn = getattr(drivers.get(svc.platform.kind), "free_plan_facts", None)
-        if not svc.health or not callable(fn):
+        if not svc.health or (svc.platform.kind != "render" and not callable(fn)):
+            continue
+        if not callable(fn):
+            out[sid] = None
             continue
         try:
             out[sid] = await _call(fn, svc)
         except Exception:  # noqa: BLE001  (unknown: the row says so)
             out[sid] = None
     return out
+
+
+def _unreadable_fact(facts: dict, sid: str) -> bool:
+    """The guard has no usable plan facts for this service: absent, `None`, or not the `{free: bool}` shape."""
+    f = facts.get(sid)
+    return not isinstance(f, dict) or not isinstance(f.get("free"), bool)
 
 
 # ---- the routes -------------------------------------------------------------------------------------------------
@@ -478,11 +501,12 @@ def install(app, token: Callable) -> None:
             runner = getattr(env, "runner", None)
             now = env.clock() if env is not None else time.time()
             rows = await driver_rows(profile, drivers, runner)
+            facts = await free_plan_facts(profile, drivers)
             rows += reading_rows(profile, await read_all(getattr(st, "readings", None), registry,
-                                                        reading_names(profile), now))
+                                                        reading_names(profile), now), facts)
             rows += source_rows(profile)
             rows += page_rows(profile)
-            rows += probe_hours_rows(profile, await free_plan_facts(profile, drivers), now)
+            rows += probe_hours_rows(profile, facts, now)
         finally:
             state["busy"] = False
         counts = {s: sum(1 for r in rows if r.state == s) for s in (OK, PROBLEM, NOT_CHECKED, ACCEPTED)}

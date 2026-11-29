@@ -93,6 +93,17 @@ class Planted:
         return out
 
 
+RENDER_FILE = """version: 1
+app: {name: demoapp}
+services:
+  api: {platform: {kind: render, service: srv-abc123}, health: "http://api:8000/healthz"}
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: "off"}
+page: {kind: file, path: "PAGES"}
+"""
+
+
 class Src:
     """A readings source with the read-through; `values` is what a fresh read gives."""
 
@@ -113,24 +124,34 @@ class Src:
         return out
 
 
+class FreeHoursSrc(Src):
+    """What production's free-hours guard answers for a probe it skips (`clockbot/opsapi/app.py`): not_checked,
+    why `free_hours`."""
+
+    def refresh(self, names, now):
+        self.refreshed.append(list(names))
+        return {n: not_checked(n, "probe", "free_hours", now) for n in names}
+
+
 class Rig:
     def __init__(self, app, client, driver, src, clock, posted):
         self.app, self.client, self.driver, self.src, self.clock, self.posted = app, client, driver, src, clock, posted
 
 
-def build(tmp_path: Path, monkeypatch, legacy: bool = False, missing: set[str] | None = None) -> Rig:
+def build(tmp_path: Path, monkeypatch, legacy: bool = False, missing: set[str] | None = None,
+          text: str = FILE, src_cls=Src) -> Rig:
     monkeypatch.delenv("CLOCKBOT_PROFILE_SHADOW", raising=False)
     monkeypatch.setenv("CL_AM_SECRET", AM_SECRET)
     monkeypatch.delenv("CL_UNSET_SECRET", raising=False)
     path = tmp_path / "clockbot.yaml"
-    path.write_text(FILE.replace("PAGES", (tmp_path / "pages.jsonl").as_posix()), encoding="utf-8")
+    path.write_text(text.replace("PAGES", (tmp_path / "pages.jsonl").as_posix()), encoding="utf-8")
     if legacy:
         monkeypatch.delenv("CLOCKBOT_PROFILE", raising=False)
     else:
         monkeypatch.setenv("CLOCKBOT_PROFILE", str(path))
     clock = Clock()
     driver = Planted(missing)
-    src = Src(clock)
+    src = src_cls(clock)
     posted: list = []
 
     def agent(request: httpx.Request) -> httpx.Response:
@@ -201,6 +222,18 @@ async def test_health_probes_and_first_reads_are_rows(rig):
     bad = rows["outside: health probe"]
     assert bad["state"] == "problem" and "localhost" in bad["fix"]
     assert any("web.up" in names for names in rig.src.refreshed), "read through the source's refresh"
+
+
+async def test_a_render_service_whose_plan_cannot_be_read_is_a_problem_naming_free_hours_accept(tmp_path, monkeypatch):
+    rig = build(tmp_path, monkeypatch, text=RENDER_FILE, src_cls=FreeHoursSrc)
+    body = (await rig.client.post("/v1/setup/check", headers=TOKEN)).json()
+    rows = rows_of(body)
+    row = rows["api: health probe"]
+    assert row["state"] == "problem", row
+    assert "its plan could not be read, so its health is not probed" in row["detail"], row
+    assert "free_hours: accept" in row["fix"] and "probe-hours" in row["fix"], row
+    assert "free_hours: accept" in rows["api: probe-hours"]["detail"], body
+    assert body["counts"]["problem"] >= 1, f"the run must not exit 0 on this line alone: {body['counts']}"
 
 
 async def test_alert_source_secrets_are_named_never_shown(rig):
