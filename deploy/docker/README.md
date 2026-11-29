@@ -12,7 +12,8 @@ python tools/setup.py init --app myapp     # --app: the Compose project name; wr
 ```
 
 `init` only reads that project's containers, running or stopped (`docker ps -a` filtered by its Compose project
-label, then `docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
+label, then `docker inspect` of those, and `docker stats --no-stream` for the memory of those with a memory limit); it
+starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
 pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing). Then:
@@ -64,6 +65,14 @@ docker compose -f deploy/docker/compose.yml ps     # opsapi, agent, dashboard he
 The dashboard is at <http://127.0.0.1:8080> (`CLOCKBOT_DASHBOARD_PORT` changes the port; it never binds beyond
 localhost). `docker compose -f deploy/docker/compose.yml run --rm oncall --help` is the command line. Runs and traces
 land in `deploy/docker/runs`.
+
+Then prove the setup against the running stack (both ask for the approval token, `CLOCKBOT_APPROVAL_TOKEN` in
+`deploy/docker/.env`; what a good result looks like is in the main README, "Use it on your own app"):
+
+```bash
+docker compose -f deploy/docker/compose.yml run --rm oncall check --live              # every container, URL, reading, key
+docker compose -f deploy/docker/compose.yml run --rm oncall check --test-alert web    # one marked test alert, its report
+```
 
 If `proxyconf` fails, the file did not render a proxy rule and nothing else starts:
 `docker compose -f deploy/docker/compose.yml logs proxyconf` prints the reasons.
