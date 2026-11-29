@@ -260,7 +260,7 @@ def test_a_second_listen_address_on_a_public_interface_is_refused_by_name():
 
 @pytest.mark.parametrize("change", [
     ("IPAddressDeny=any\n", ""),
-    ("IPAddressAllow=localhost", "IPAddressAllow=any"),
+    ("IPAddressAllow=localhost", "IPAddressAllow=localhost 0.0.0.0/0"),
     ("IPAddressAllow=localhost\n", ""),
     ("IPAddressDeny=any", "IPAddressDeny=10.0.0.0/8"),
 ], ids=["no deny", "allow any", "allow everything too", "deny only one block"])
