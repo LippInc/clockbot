@@ -90,24 +90,19 @@ def _platform(service: Any) -> tuple[str, str]:
 LABEL_PROJECT, LABEL_SERVICE = "com.docker.compose.project", "com.docker.compose.service"
 
 
-def label_mismatch(info: Any, name: str, declared: tuple[str, str] | None) -> str | None:
+def label_mismatch(info: Any, name: str, declared: tuple[str, str]) -> str | None:
     """Why this inspect record is not the declared service's container, or None when it is.
 
     The proxy's name rule (`<project>-<service>-<n>`) lets any container with such a name through, also a plain
-    `docker run --name` one. The labels are what Compose put there, so they must say the declared project and service
-    (with no declaration known, the name itself must be `<labelled project>-<labelled service>-<n>`). A record with no
-    labels is refused. The answer names both sides, never anything else from the record."""
+    `docker run --name` one. The labels are what Compose put there, so they must say the declared project and service.
+    A record with no labels is refused. The answer names both sides, never anything else from the record. (There is no
+    check against the name alone: `a-b-c-1` is project `a-b` service `c` and project `a` service `b-c` alike.)"""
     config = info.get("Config") if isinstance(info, dict) and isinstance(info.get("Config"), dict) else {}
     labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
     got = (labels.get(LABEL_PROJECT), labels.get(LABEL_SERVICE))
-    if declared is not None:
-        if got == declared:
-            return None
-        want = f"project={declared[0]!r} service={declared[1]!r}"
-    else:
-        if all(isinstance(g, str) and g for g in got) and container_name_re(*got).fullmatch(name):
-            return None
-        want = "a name of the form <project>-<service>-<number> for its own labels"
+    if got == declared:
+        return None
+    want = f"project={declared[0]!r} service={declared[1]!r}"
     return (f"container {name} carries {LABEL_PROJECT}={got[0]!r} and {LABEL_SERVICE}={got[1]!r}, which is not {want}; "
             f"it is not that service's container, so it is refused")
 
@@ -477,8 +472,13 @@ class DockerDriver:
 
         async def restart(token: CancelToken) -> dict:
             token.check()
+            declared = self._key_of.get(name)
+            if declared is None:
+                raise StepFailed(f"resolve first: {name} was not found by this driver as the declared service's container "
+                                 f"(`resolve` or `state` records which declared service it belongs to), so its labels cannot "
+                                 f"be checked and no restart is sent")
             info = await self._inspect(name)
-            why = label_mismatch(info, name, self._key_of.get(name))
+            why = label_mismatch(info, name, declared)
             if why:
                 raise StepFailed(f"{why} ({get_call})")
             before = info["State"]

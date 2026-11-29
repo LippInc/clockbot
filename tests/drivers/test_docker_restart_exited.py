@@ -13,7 +13,7 @@ from clockbot.drivers.docker import DockerDriver
 from clockbot.opsapi.jobs import CancelToken, StepFailed
 from clockbot.profile import load
 
-from .test_docker_unit import PROFILE, T0, FakeClock, FakeDocker, _write, iso, run_steps
+from .test_docker_unit import PROFILE, T0, FakeClock, FakeDocker, _write, declared, iso, run_steps
 
 
 class StatefulDocker(FakeDocker):
@@ -42,7 +42,7 @@ def env(monkeypatch):
 
     monkeypatch.setattr(CancelToken, "sleep", token_sleep)
     docker = StatefulDocker(clock)
-    driver = DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(docker.handler)), clock)
+    driver = declared(DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(docker.handler)), clock))
     profile = load(_write(PROFILE))
     return type("Env", (), {"clock": clock, "docker": docker, "driver": driver, "profile": profile,
                             "web": profile.services["web"]})

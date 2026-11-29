@@ -52,6 +52,25 @@ INSPECT_OK = {"State": {"StartedAt": iso(T0), "Running": True},
               "Config": {"Labels": {"com.docker.compose.project": "notes", "com.docker.compose.service": "web"}}}
 
 
+class Declared(dict):
+    """Stands in for `resolve` having run for each docker service of PROFILE: the driver's record of which declared service
+    a container name belongs to (a restart step is refused without one)."""
+    PAIRS = (("notes", "web"), ("notes", "db"), ("a", "b-c"))
+
+    def get(self, name, default=None):
+        if dict.__contains__(self, name):
+            return dict.__getitem__(self, name)
+        for project, service in self.PAIRS:
+            if container_name_re(project, service).fullmatch(name):
+                return (project, service)
+        return default
+
+
+def declared(driver):
+    driver._key_of = Declared(driver._key_of)
+    return driver
+
+
 class FakeClock:
     def __init__(self, start: float = T0):
         self.t = start
@@ -169,7 +188,7 @@ def env(monkeypatch):
     monkeypatch.setattr(CancelToken, "sleep", token_sleep)
     docker = FakeDocker(clock)
     http = httpx.AsyncClient(transport=httpx.MockTransport(docker.handler))
-    driver = DockerDriver("http://dockguard:2375", http, clock)
+    driver = declared(DockerDriver("http://dockguard:2375", http, clock))
     profile = load(_write(PROFILE))
     return type("Env", (), {"clock": clock, "docker": docker, "driver": driver, "profile": profile,
                             "web": profile.services["web"], "db": profile.services["db"]})
@@ -476,7 +495,7 @@ async def test_a_restart_that_times_out_on_the_wire_fails_loudly():
             raise httpx.ReadTimeout("slow", request=request)
         return httpx.Response(200, json=INSPECT_OK)
 
-    driver = DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(hang)), clock)
+    driver = declared(DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(hang)), clock))
     with pytest.raises(StepFailed, match="restart of notes-web-1: ReadTimeout"):
         await driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
 
@@ -1010,7 +1029,7 @@ async def test_a_restart_that_times_out_on_the_wire_names_its_calls():
             raise httpx.ReadTimeout("slow", request=request)
         return httpx.Response(200, json=INSPECT_OK)
 
-    driver = DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(hang)), clock)
+    driver = declared(DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(hang)), clock))
     with pytest.raises(StepFailed, match=r"ReadTimeout.*GET /containers/notes-web-1/json.*POST /containers/notes-web-1/restart"):
         await driver.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
 
@@ -1047,7 +1066,7 @@ def slow(monkeypatch):
         await asyncio.sleep(3)
         return httpx.Response(200, json=[])
 
-    return DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(dribble)), FakeClock())
+    return declared(DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(dribble)), FakeClock()))
 
 
 async def test_a_read_that_dribbles_is_cut_at_the_limit_as_a_whole(slow):
