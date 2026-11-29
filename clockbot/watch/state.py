@@ -179,6 +179,8 @@ class Tracker:
             # allows) still resolves it with its own id.
             st.expired, st.alert = st.alert, None
             st.forward_due = False
+            # A silent end is an end: later starts floor at it, so ids do not come round again.
+            st.last_end = now if st.last_end is None else max(st.last_end, now)
         if st.alert is None:
             if fire == MET:
                 if self._held_off(target, now, blocked):
@@ -341,12 +343,12 @@ def _hold_s(target) -> float:
 
 
 def _new_starts_at(starts_at: float, now: float, st: _State) -> float:
-    """A new episode starts after the last one ended and never at the last one's start, so its
-    id (`make_id` of the start, in milliseconds) is never the last episode's. It never starts
-    after `now`, whatever the clock did: the floor is capped at `now`, and an id nudge that
-    would pass `now` goes the other way. After a clock step back the start can sit below the
-    last end, and an exact-millisecond match with an OLDER episode's start is not guarded
-    (LOW, accepted by the lead)."""
+    """A new episode starts after the last one ended (a resolve or a silent end) and never at
+    the last one's start, so on a clock that only moves forward its id (`make_id` of the start,
+    in milliseconds) is never an old episode's. It never starts after `now`, whatever the clock
+    did: the floor is capped at `now`, and an id nudge that would pass `now` goes the other way.
+    After a clock step back the start can sit below the last end, and an exact-millisecond match
+    with an OLDER episode's start is not guarded (LOW, accepted by the lead)."""
     if st.last_end is not None:
         starts_at = max(starts_at, min(st.last_end, now))
     if st.last_start is not None and round(starts_at, 3) == round(st.last_start, 3):

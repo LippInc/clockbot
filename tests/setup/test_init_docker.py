@@ -91,7 +91,9 @@ def mk(name, service, image="acme/app:1", project="demo", exposed=(), published=
     if healthcheck:
         cfg["Healthcheck"] = healthcheck
     return {"Id": cid, "Name": "/" + name, "Config": cfg, "Args": [], "Mounts": [], "State": {"Running": running},
-            "HostConfig": {"RestartPolicy": {"Name": "no"}}, "NetworkSettings": {"Ports": ports}}
+            "HostConfig": {"RestartPolicy": {"Name": "no"}},
+            "NetworkSettings": {"Ports": ports, "Networks": ({f"{project}_default": {"Aliases": [service]}}
+                                                            if project else {})}}
 
 
 def run_init(tmp_path, containers, fetch=None, files=None, args=(), out_name="clockbot.yaml", clock=None):
@@ -420,12 +422,12 @@ def test_known_bad_the_draft_never_writes_a_word_only_a_human_may_write(tmp_path
             assert word not in said, (name, word)
         assert "mode: \"watch\"" in text
         n_actions = len(re.findall(r'^  "restart_', text, re.M))
-        assert text.count("    # stateless: true   # <- only you can say this; until then restart stops at ask") == n_actions
+        assert text.count("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == n_actions
 
 
 def test_every_restart_action_comes_with_the_stateless_comment_and_watch_mode(tmp_path):
     text, _ = notes_draft(tmp_path)
-    assert text.count("    # stateless: true   # <- only you can say this; until then restart stops at ask") == 1
+    assert text.count("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == 1
     assert '"restart_web": {verb: "restart", targets: ["web"], mode: "watch", budget: "2/h"}' in text
 
 
@@ -678,16 +680,25 @@ def test_the_summary_for_the_monitoring_app_names_the_alert_sources_to_switch_on
 
 
 # ---- standard library only ----------------------------------------------------------------------------
-def test_the_module_imports_only_the_standard_library():
-    tree = ast.parse((REPO / "clockbot" / "setup" / "init_docker.py").read_text(encoding="utf-8"))
-    roots = set()
+def _import_names(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    names = set()
     for n in ast.walk(tree):
         if isinstance(n, ast.Import):
-            roots |= {a.name.split(".")[0] for a in n.names}
+            names |= {a.name for a in n.names}
         elif isinstance(n, ast.ImportFrom):
             assert n.level == 0 and n.module, "a relative import would pull in a package that may not be there"
-            roots.add(n.module.split(".")[0])
-    assert roots <= set(sys.stdlib_module_names), roots - set(sys.stdlib_module_names)
+            names.add(n.module)
+    return names
+
+
+def test_the_module_imports_only_the_standard_library_and_the_loaders_one_rule_module():
+    names = _import_names(REPO / "clockbot" / "setup" / "init_docker.py")
+    others = {n for n in names if n.split(".")[0] not in sys.stdlib_module_names}
+    assert others == {"clockbot.secretshape"}, others
+    # the rule's own home must be standard library only too, or init would drag pydantic or yaml in
+    rule_roots = {n.split(".")[0] for n in _import_names(REPO / "clockbot" / "secretshape.py")}
+    assert rule_roots <= set(sys.stdlib_module_names), rule_roots - set(sys.stdlib_module_names)
     init_roots = {a.name.split(".")[0] for n in ast.walk(ast.parse((REPO / "clockbot" / "setup" / "__init__.py").read_text(encoding="utf-8")))
                   if isinstance(n, ast.Import) for a in n.names}
     assert not init_roots
@@ -857,7 +868,7 @@ def test_every_commented_setting_line_loads_once_it_is_uncommented(tmp_path):
 def test_the_stateless_line_uncommented_is_a_valid_word_that_lifts_nothing_else(tmp_path):
     from clockbot.profile import load
     text, _ = notes_draft(tmp_path)
-    edited = text.replace("    # stateless: true   # <- only", "    stateless: true   # <- only", 1)
+    edited = text.replace("    # stateless: true   # <- lets", "    stateless: true   # <- lets", 1)
     assert edited != text
     (tmp_path / "e.yaml").write_text(edited, encoding="utf-8")
     p = load(tmp_path / "e.yaml")
@@ -1337,56 +1348,143 @@ def test_r4_once_the_owner_gives_the_database_a_health_line_the_dependency_loads
     assert tuple(load(tmp_path / "e.yaml").services["web"].depends_on) == ("db",)
 
 
-# ---- a name that the loader would read as a secret is refused at init ----------------------------------------
-LIMIT_WORDS = "32 or more characters"
-
-
-@pytest.mark.parametrize("name", ["a" * 40, "x1" * 20, "deadbeef" * 5, "0123456789" * 4, "Web9" * 10,
-                                  "worker-" + "9" * 30, "inventory-sync-job-abc1234-extra-1"])
-def test_r4_a_service_name_the_loader_reads_as_a_secret_is_skipped_naming_the_limit(tmp_path, name):
-    from clockbot.profile import load
-    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
-    assert code == 0 and name not in text and '"web":' in text
-    out = "\n".join(said)
-    assert LIMIT_WORDS in out and "the setup file reads" in out
-    load(tmp_path / "clockbot.yaml")
-
-
-@pytest.mark.parametrize("name", ["notification-dispatcher-worker", "a" * 23, "svc-" + "z" * 27])
-def test_r4_long_names_made_of_plain_words_still_load(tmp_path, name):
-    from clockbot.profile import load
-    code, text, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
-    assert code == 0
-    assert name in load(tmp_path / "clockbot.yaml").services
-
-
-def test_r4_a_restart_action_id_that_would_be_read_as_a_secret_is_not_written(tmp_path):
-    from clockbot.profile import load
-    name = "inventory-sync-job-abc1234"          # 26 characters: fine as a key; "restart_" + it is 34 and has digits
-    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
-    assert code == 0 and f"restart_{name}" not in text and "# stateless: true" in text
-    p = load(tmp_path / "clockbot.yaml")
-    assert name in p.services and set(p.actions) == {"restart_web"}
-    assert LIMIT_WORDS in "\n".join(said)
-
-
-def test_r4_a_project_name_the_loader_reads_as_a_secret_is_refused_at_init(tmp_path):
-    proj = "p9" * 20
-    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project=proj)])
-    assert code == 2 and text is None and proj not in "\n".join(said)
-    assert LIMIT_WORDS in "\n".join(said)
-    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project="demo")], args=[f"--app={proj}"])
-    assert code == 2 and LIMIT_WORDS in said[0]
-
-
-def test_r4_init_agrees_with_the_loaders_own_secret_rule_on_every_name_it_accepts(tmp_path):
-    # drift guard: whatever the loader's rule becomes, a name init accepts must not be one it reads as a secret
+# ---- a name the setup file's own rule reads as a secret is refused at init; every other name is kept -----------
+# Round 5: init uses the loader's rule itself (one home), so these tests compare init with the real loader.
+def loader_rule(text):
     from clockbot.profile.schema import secret_rule
-    pool = ["a" * 31, "a" * 32, "a" * 40, "x1" * 16, "Web9" * 8, "deadbeef" * 4, "0123456789" * 3 + "ab",
-            "notification-dispatcher-worker", "inventory-sync-job-abc1234", "svc-" + "z" * 27, "worker-" + "9" * 30,
-            "a-b-c-d-e-f-g-h-i-j-k-l-m-n-o-p", "ab12cd34-ef56ab78-cd90ef12-ab34cd56", "Ab" * 20, "a_b" * 12]
-    for n in pool:
-        for text in (n, f"restart_{n}"):
-            if I.name_is_safe(text):
-                assert secret_rule(text) is None, text
-    assert not I.name_is_safe("a" * 32) and I.name_is_safe("a" * 31) and I.name_is_safe("notification-dispatcher-worker")
+    return secret_rule(text)
+
+
+REVIEW_NAMES = [
+    "worker2-queue-consumer-v2-production", "api-gateway-k8s-ingress-controller",
+    "s3-uploader-for-customer-attachments", "kafka-consumer-orders-topic-partition-12",
+    "app.v2.payments.reconciliation.worker", "Legacy-Billing-Export-Service-Job",
+    "OrderServiceNotificationDispatcher", "restart_payment-gateway-adapter-v2", "notification-dispatcher-worker",
+    "postgres-db01-replica-europe-west", "my-company-platform-backend-2024", "inventory-sync-job-abc1234",
+    "inventory-sync-job-abc1234-extra-1", "svc-" + "z" * 27, "worker-" + "9" * 30, "a" * 31, "a" * 32, "x1" * 20,
+    "deadbeef" * 5, "0123456789" * 4, "Web9" * 10, "ab12cd34-ef56ab78-cd90ef12-ab34cd56",
+]
+
+
+def _generated_names(n=40, seed=20261201):
+    import random
+    rng = random.Random(seed)
+    words = ["api", "web", "worker", "queue", "consumer", "gateway", "ingress", "s3", "k8s", "v2", "db01", "europe",
+             "west", "cache", "redis", "sync", "job", "orders", "topic", "partition", "12", "2024", "prod", "staging",
+             "a1b2", "c3d4", "deadbeef", "cafe", "1f3a", "uploader", "attachments", "notification", "dispatcher",
+             "billing", "export", "reports", "scheduler", "ml", "gpu", "edge", "Prod", "EU", "Svc9"]
+    out = []
+    while len(out) < n:
+        parts = [rng.choice(words) for _ in range(rng.randint(3, 8))]
+        seps = [rng.choice("-_.") for _ in parts[1:]]
+        name = parts[0] + "".join(s + p for s, p in zip(seps, parts[1:]))
+        if len(name) <= 63 and name not in out and name[-1].isalnum():
+            out.append(name)
+    return out
+
+
+POOL = list(dict.fromkeys(REVIEW_NAMES + [n for names in CORPUS for n in names] + _generated_names()))
+
+
+def test_r5_the_pool_really_holds_both_kinds_of_name():
+    flagged = [n for n in POOL if loader_rule(n) or loader_rule("restart_" + n)]
+    assert len(POOL) >= 70 and len(flagged) >= 10 and len(POOL) - len(flagged) >= 20
+
+
+def test_r5_init_uses_the_loaders_secret_rule_itself():
+    from clockbot.profile import schema
+    assert I.secret_rule is schema.secret_rule                       # one home, no copy to drift
+    assert not hasattr(I, "name_is_safe")
+    for n in POOL:
+        for text in (n, "restart_" + n):
+            assert I.secret_rule(text) == loader_rule(text), text
+
+
+@pytest.mark.parametrize("name", POOL)
+def test_r5_init_keeps_a_service_and_its_restart_action_exactly_when_the_loader_accepts_them(tmp_path, name):
+    from clockbot.profile import load
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
+    assert code == 0
+    p = load(tmp_path / "clockbot.yaml")                             # whatever init kept, the real loader loads
+    fid = I.assign_file_ids(["web", name])[name]
+    keep = fid is not None and loader_rule(name) is None and loader_rule(fid) is None
+    assert (fid in p.services) == keep, (name, said)
+    want_action = keep and loader_rule("restart_" + fid) is None and len("restart_" + fid) <= 64
+    assert (("restart_" + fid) in p.actions) == bool(want_action), name
+
+
+@pytest.mark.parametrize("proj", ["shop", "my-company-platform-backend-2024"])
+def test_r5_a_realistic_six_service_app_drafts_all_six_services_and_loads(tmp_path, proj):
+    from clockbot.profile import load
+    svcs = ["web", "worker2-queue-consumer-v2-production", "api-gateway-k8s-ingress-controller",
+            "notification-dispatcher-worker", "s3-uploader-for-customer-attachments", "postgres"]
+    cs = [mk(f"{proj}-{s}-1", s, project=proj, image="postgres:16" if s == "postgres" else "acme/app:1") for s in svcs]
+    code, text, said, *_ = run_init(tmp_path, cs)
+    assert code == 0, said
+    p = load(tmp_path / "clockbot.yaml")
+    assert set(p.services) == set(svcs)
+    assert set(p.actions) == {"restart_" + s for s in svcs if s != "postgres"}
+
+
+# ---- refusal messages: a reason that is true, the name when it is safe to show, and how to fix it ---------------
+PROJECT_FIX = ("`name:` in the compose file", "the folder name", "`COMPOSE_PROJECT_NAME`", "`docker compose -p")
+
+
+def test_r5_a_refused_project_says_it_found_the_app_and_how_to_rename_the_project(tmp_path):
+    proj = "deadbeef" * 5
+    assert loader_rule(proj)
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project=proj)])
+    out = "\n".join(said)
+    assert code == 2 and text is None and proj not in out
+    assert "no Compose app found" not in out
+    assert "found a Compose app" in out and "project name looks like a secret to the setup file" in out
+    assert "32 or more characters" in out
+    assert all(w in out for w in PROJECT_FIX)
+
+
+def test_r5_a_refused_project_next_to_a_good_one_is_listed_with_the_fix(tmp_path):
+    proj = "deadbeef" * 5
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project=proj), mk("b-1", "web", project="demo")])
+    out = "\n".join(said)
+    assert code == 0 and 'name: "demo"' in text and proj not in out
+    assert "project name looks like a secret to the setup file" in out and "`COMPOSE_PROJECT_NAME`" in out
+
+
+def test_r5_a_refused_app_option_says_why_and_how_to_fix(tmp_path):
+    proj = "deadbeef" * 5
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "web", project="demo")], args=[f"--app={proj}"])
+    assert code == 2 and proj not in said[0] and "looks like a secret to the setup file" in said[0]
+    assert all(w in said[0] for w in PROJECT_FIX)
+
+
+def test_r5_a_refused_service_name_states_the_loaders_reason_and_never_echoes_the_name(tmp_path):
+    name = "deadbeef" * 5
+    assert loader_rule(name)
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
+    out = "\n".join(said)
+    assert code == 0 and name not in out + text
+    assert "its Compose service name looks like a secret to the setup file (it holds 32 or more characters" in out
+    assert "rename the service in the compose file" in out
+
+
+def test_r5_a_name_that_is_safe_to_show_is_echoed_when_only_its_action_id_is_refused(tmp_path):
+    name = "a1" * 12                                       # 24 characters: fine as a key; "restart_" + it is a run of 32
+    assert loader_rule(name) is None and loader_rule("restart_" + name)
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", name), mk("a-2", "web")])
+    out = "\n".join(said)
+    assert code == 0 and f"service `{name}`: no restart action: skipped" in out
+    assert "looks like a secret to the setup file (it holds 32 or more characters" in out
+    assert "restart_" + name not in out + text
+
+
+# ---- the summary names every dependency that is left out, with the right number ---------------------------
+def test_r5_the_depends_on_summary_item_names_each_target_and_uses_the_right_number(tmp_path):
+    cs = [mk("a-1", "web", depends="db1:x:y,db2:x:y,cache:x:y"), mk("a-2", "db1", image="postgres:16"),
+          mk("a-3", "db2", image="postgres:16"), mk("a-4", "cache", image="redis:7"),
+          mk("a-5", "api", depends="db1:x:y"), mk("a-6", "dbx", image="postgres:16")]
+    code, text, said, *_ = run_init(tmp_path, cs)
+    items = [ln for ln in said if "depends_on: Compose says it depends on" in ln]
+    web = next(ln for ln in items if "services.web.depends_on" in ln)
+    api = next(ln for ln in items if "services.api.depends_on" in ln)
+    assert "depends on db1, db2, cache, which have no health line, so they are not written" in web
+    assert "depends on db1, which has no health line, so it is not written" in api

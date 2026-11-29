@@ -1,0 +1,5 @@
+services:
+  evil:
+    image: busybox
+    privileged: true
+    pid: host

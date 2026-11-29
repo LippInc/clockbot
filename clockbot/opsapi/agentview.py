@@ -15,11 +15,13 @@ Routes
   GET /v1/logs/{service}          the tail of a service declared `logs: docker|systemd`; every other service 404.
   GET /v1/probe/{service}         the health reading of a service that declares a health URL; others 404.
   GET /v1/folders                 TRUSTED largest-files listing of each compress folder and declared disk.
-  GET /v1/summary                 impact lines, then each service's liveness, the `already` switches (no key,
-                                  like the dashboard's read of the built-in table was).
+  GET /v1/summary                 the app's name, impact lines, then each service's liveness, the `already`
+                                  switches, and `errors` (reading id -> a short word, for each reading that did not
+                                  answer). No key, like the dashboard's read of the built-in table was; it carries no
+                                  owner prose but the name and the reading labels.
 
 The seam (set by the app in profile mode): `app.state.profile` (a loaded `Profile`), `app.state.readings` (an
-object with `read(name) -> Value`, sync or async), `app.state.drivers` (platform kind -> driver). Optional:
+object with `read(name) -> Value`, sync or async), `app.state.drivers` (service id -> that service's driver). Optional:
 `app.state.lockdown` (its `.state` is echoed by the summary). `app.state.registry` is not read here.
 """
 from __future__ import annotations
@@ -36,8 +38,9 @@ from typing import Any, Callable
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 
+from .. import secretshape
 from ..profile import VERB_ORDER
-from ..profile.schema import DISK_READING_RE, SERVICE_READINGS
+from ..profile.schema import DISK_READING_RE, SERVICE_READINGS, default_unit
 from ..readings.host import declared_disk_paths, disk_reading_name
 
 DRIVER_TIMEOUT_S = 5.0        # one driver call (state, resolve, logs)
@@ -52,8 +55,48 @@ SERIES_MIN_S, SERIES_MAX_S = 60, 900
 TEXT_CHARS = 2000
 STATE_KEY_RE = re.compile(r"[a-z][a-z0-9_]{0,47}")
 LOG_KINDS = ("docker", "systemd")
+HEALTH_READINGS = ("up", "latency_s")      # the built-ins a health URL gives; the rest of SERVICE_READINGS are runtime
 
 _clock: Callable[[], float] = time.time   # tests replace it
+
+
+# ---- secrets in text that is served -------------------------------------------------------------------------
+# Log lines and text readings are an app's own words: a key can sit in them. They go through the repo's one rule
+# (`secretshape.secret_rule`) before they are served. The mask and the word split are the ones the drivers use for
+# their log tails, so a line masked there is unchanged here: masking twice gives what masking once gives.
+MASK = "[secret masked]"
+# Served text is cut to MASK_READ times its served length BEFORE masking, then masked, then cut to length: masking a
+# whole 5 MB line ran 3.2 s on the event loop (review LOW-6), and a secret that crosses the final cut is still whole
+# (or at least as long as the served line) when the rule reads it.
+MASK_READ = 2
+_WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
+_PEM_END = re.compile(r"-----END")
+
+
+def mask_secrets(line: str) -> str:
+    """`line` with every word `secret_rule` calls secret-shaped replaced by `[secret masked]`; the rest is untouched."""
+    return _WORD.sub(lambda m: MASK if secretshape.secret_rule(m.group()) is not None else m.group(), line)
+
+
+def mask_lines(lines: list[str]) -> list[str]:
+    """`mask_secrets` on each line; every line from a `-----BEGIN` line to its `-----END` line (a private key's body,
+    which no one line need look secret) is masked whole."""
+    out: list[str] = []
+    in_key = False
+    for line in lines:
+        if in_key:
+            out.append(MASK)
+            in_key = _PEM_END.search(line) is None
+            continue
+        out.append(mask_secrets(line))
+        if "-----BEGIN" in line and _PEM_END.search(line) is None:
+            in_key = True
+    return out
+
+
+def mask_text(text: str) -> str:
+    """A served string, line by line (a line break stays a line break)."""
+    return "\n".join(mask_lines(text.split("\n")))
 
 
 # ---- the view of the setup file -----------------------------------------------------------------------------
@@ -64,9 +107,10 @@ def _cond(c: Any, with_for: bool = True) -> dict:
     return out
 
 
-def _logs_kind(logs: str | None) -> str:
+def _logs_kind(logs: str | None) -> str | None:
+    """`docker`, `systemd` or `file`; None when the file declares no log source."""
     if logs is None:
-        return "none"
+        return None
     return "file" if logs.startswith("file:") else logs      # a file path is never shown
 
 
@@ -89,14 +133,20 @@ def _action_view(a: Any) -> dict:
     return out
 
 
-def _reading_view(r: Any) -> dict:
-    return {"kind": r.kind, "trust": r.trust, "service": r.service, "label": r.label, "unit": r.unit}
+def _reading_view(rid: str, r: Any) -> dict:
+    prefix = rid.partition(".")[0] if "." in rid else None
+    return {"kind": r.kind, "trust": r.trust, "service": r.service or prefix, "label": r.label, "unit": r.unit}
 
 
 def profile_view(profile: Any) -> dict:
     """What `GET /v1/profile` answers: the setup file as the agent may know it. Pure; a function of the profile.
     It names ids, verbs, modes, enum lists, runbooks, readings and owner prose, and never carries a URL, an
-    argv, a request body, a header, a folder path or an environment variable name."""
+    argv, a request body, a header, a folder path or an environment variable name.
+
+    A reading's `service` is its declared service, or else the id's prefix (the part before the first `.`). It names
+    the reading's subject and may be a group that is not a service (`client.success_ratio` -> `client`): a consumer
+    checks `services` before treating it as one. A service's `logs` is `docker`, `systemd` or `file`, and null when
+    the file declares none."""
     out: dict = {
         "sha256": profile.sha256,
         "app": {"name": profile.app.name, "description": profile.app.description, "hold_s": profile.app.hold_s},
@@ -108,7 +158,7 @@ def profile_view(profile: Any) -> dict:
         "impact": [_cond(c) for c in profile.impact],
         "recovery": {alert: [_cond(c) for c in conds] for alert, conds in profile.recovery.items()},
     }
-    out["readings"] = {rid: _reading_view(r) for rid, r in profile.readings.items()}
+    out["readings"] = {rid: _reading_view(rid, r) for rid, r in profile.readings.items()}
     out["verb_order"] = list(VERB_ORDER)
     return out
 
@@ -121,13 +171,7 @@ def _unit(name: str, reading: Any = None) -> str:
     tail = name.rsplit(".", 1)[-1]
     if tail in ("up", "running", "oom"):
         return "flag"
-    if tail.endswith("_ratio"):
-        return "ratio"
-    if tail.endswith("_s"):
-        return "seconds"
-    if tail.endswith("_bytes"):
-        return "bytes"
-    return "count"
+    return default_unit(name)   # the suffix rule (`_ratio`, `_s`, `_bytes`, else a count) has one home: the loader
 
 
 def _jsonable_number(v: Any) -> Any:
@@ -149,9 +193,9 @@ def value_dict(v: Any, name: str, trust: str = "TRUSTED") -> dict:
         if isinstance(val, (int, float)) and math.isfinite(val):
             out.update(value=_jsonable_number(val), state="ok")
         elif isinstance(val, str):
-            out.update(value=val[:TEXT_CHARS], state="ok")
+            out.update(value=mask_text(val[:MASK_READ * TEXT_CHARS])[:TEXT_CHARS], state="ok")
         elif isinstance(val, (list, tuple)) and all(isinstance(x, str) for x in val):
-            out.update(value=[x[:500] for x in val[:20]], state="ok")
+            out.update(value=[x[:500] for x in mask_lines([x[:MASK_READ * 500] for x in val[:20]])], state="ok")
         else:
             why = "not a number or text"
     elif why is None:
@@ -173,6 +217,16 @@ async def _read(readings: Any, name: str, trust: str = "TRUSTED") -> dict:
                 "why": type(exc).__name__}
 
 
+_ERROR_WORD = re.compile(r"[A-Za-z][A-Za-z0-9]{0,39}")
+
+
+def _error_kind(vd: dict) -> str:
+    """The short word for a reading that did not answer: the exception class name when the source raised (the
+    `why` of such an answer), else `not_checked`. Never a sentence, never a message."""
+    why = vd.get("why")
+    return why if isinstance(why, str) and _ERROR_WORD.fullmatch(why) else "not_checked"
+
+
 def trusted_number(vd: dict) -> float | int | None:
     """The number of a TRUSTED, answered, numeric reading; None for anything else."""
     v = vd.get("value")
@@ -190,7 +244,11 @@ def known_reading(profile: Any, name: str) -> tuple[bool, Any, str]:
         return True, r, r.trust
     svc, sep, tail = name.partition(".")
     if sep and svc in profile.services and tail in SERVICE_READINGS:
-        return True, None, "TRUSTED"
+        s = profile.services[svc]
+        # the same two rules as the view's own: probe readings need a health URL, runtime readings a platform
+        if (s.health is not None) if tail in HEALTH_READINGS else (s.platform.kind != "external"):
+            return True, None, "TRUSTED"
+        return False, None, "TRUSTED"
     m = DISK_READING_RE.fullmatch(name)
     if m and m.group(1) in declared_disk_paths(profile):
         return True, None, "TRUSTED"
@@ -295,10 +353,14 @@ def _scan_folder(path: str) -> dict:
     except OSError as exc:
         out["error"] = out["error"] or type(exc).__name__
         return out
+    # A name the secret rule calls secret-shaped (a long hex run, a key prefix) is never shown, whatever `safe_name`
+    # makes of it: the file is counted with the rest, with no name.
+    hidden = [r for r in rows if secretshape.secret_rule(r[0]) is not None]
+    rows = [r for r in rows if secretshape.secret_rule(r[0]) is None]
     rows.sort(key=lambda r: (-r[1], r[0]))
     out["files"] = [{"name": safe_name(n), "bytes": b, "rotated": n in rotated} for n, b in rows[:FOLDER_FILES_SHOWN]]
-    out["more_files"] = max(len(rows) - FOLDER_FILES_SHOWN, 0)
-    out["more_bytes"] = sum(b for _, b in rows[FOLDER_FILES_SHOWN:])
+    out["more_files"] = max(len(rows) - FOLDER_FILES_SHOWN, 0) + len(hidden)
+    out["more_bytes"] = sum(b for _, b in rows[FOLDER_FILES_SHOWN:]) + sum(b for _, b in hidden)
     return out
 
 
@@ -370,7 +432,7 @@ def build_router(agent_key: Callable) -> APIRouter:
 
         async def row(sid: str, svc: Any) -> dict:
             kind = svc.platform.kind
-            driver = drivers.get(kind)
+            driver = drivers.get(sid)       # the app keys its drivers by service id
             out = {"service": sid, "kind": kind, "state": {}, "probe": None, "resolved": None, "error": None}
             if svc.health is not None:
                 out["probe"] = {"up": await read(readings, f"{sid}.up"),
@@ -399,14 +461,15 @@ def build_router(agent_key: Callable) -> APIRouter:
         if svc is None or svc.logs not in LOG_KINDS:
             raise HTTPException(404, "unknown service")
         tail = max(1, min(tail, LOG_TAIL_MAX))
-        fn = getattr(drivers.get(svc.platform.kind), "logs", None)
+        fn = getattr(drivers.get(service), "logs", None)
         if fn is None:
             raise HTTPException(503, "logs_unavailable")
         try:
             lines = await _call(fn, svc, tail)
         except Exception as exc:
             raise HTTPException(503, f"logs_unavailable: {_error_word(exc)}")
-        lines = [str(x)[:LOG_LINE_CHARS] for x in (lines if isinstance(lines, (list, tuple)) else [])][-tail:]
+        lines = [str(x) for x in (lines if isinstance(lines, (list, tuple)) else [])][-tail:]
+        lines = [x[:LOG_LINE_CHARS] for x in mask_lines([x[:MASK_READ * LOG_LINE_CHARS] for x in lines])]
         return {"service": service, "lines": lines}
 
     @router.get("/v1/probe/{service}", dependencies=keyed)
@@ -445,6 +508,7 @@ def build_router(agent_key: Callable) -> APIRouter:
         profile, readings, drivers = state_of(request)
         signals: list[dict] = []
         seen: set[str] = set()
+        errors: dict[str, str] = {}     # reading id -> a short word, for each reading that did not answer
 
         async def signal(name: str, limit: dict | None) -> None:
             if name in seen:
@@ -452,6 +516,8 @@ def build_router(agent_key: Callable) -> APIRouter:
             seen.add(name)
             _, decl, trust = known_reading(profile, name)
             vd = await read(readings, name, trust)
+            if vd.get("state") != "ok":
+                errors[name] = _error_kind(vd)
             num = trusted_number(vd)
             holds = None if num is None or limit is None else _holds(limit["op"], num, limit["value"])
             label = getattr(decl, "label", None) or name
@@ -469,16 +535,19 @@ def build_router(agent_key: Callable) -> APIRouter:
         for aid, a in profile.actions.items():
             if a.already is not None:
                 known, decl, trust = known_reading(profile, a.already.reading)
-                switches[aid] = trusted_number(await read(readings, a.already.reading, trust)) if known else None
+                vd = await read(readings, a.already.reading, trust) if known else None
+                if vd is not None and vd.get("state") != "ok":
+                    errors.setdefault(a.already.reading, _error_kind(vd))
+                switches[aid] = trusted_number(vd) if vd is not None else None
 
         async def resolve(sid: str, svc: Any) -> tuple[str, str | None]:
-            member, _ = await _resolved_member(drivers.get(svc.platform.kind), svc)
+            member, _ = await _resolved_member(drivers.get(sid), svc)
             return sid, member
 
         pairs = await asyncio.gather(*(resolve(sid, s) for sid, s in profile.services.items() if s.members))
         lock = getattr(getattr(request.app.state, "lockdown", None), "state", None)
-        return {"at": _clock(), "lockdown": lock, "signals": signals, "switches": switches,
-                "resolved": {sid: m for sid, m in pairs if m is not None}}
+        return {"app": profile.app.name, "at": _clock(), "lockdown": lock, "errors": errors, "signals": signals,
+                "switches": switches, "resolved": {sid: m for sid, m in pairs if m is not None}}
 
     return router
 
@@ -499,6 +568,6 @@ def _series(readings: Any, name: str, span_s: int) -> list | None:
         if n is not None:
             pts.append([at, n])
     if len(pts) > SERIES_POINTS:
-        step = len(pts) / SERIES_POINTS
-        pts = [pts[int(i * step)] for i in range(SERIES_POINTS)]
+        last = len(pts) - 1       # first and newest sample kept, the rest evenly spread
+        pts = [pts[round(i * last / (SERIES_POINTS - 1))] for i in range(SERIES_POINTS)]
     return pts

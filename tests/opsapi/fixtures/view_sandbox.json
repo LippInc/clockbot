@@ -9,7 +9,7 @@
   "shop": {
    "kind": "demo",
    "health": false,
-   "logs": "none",
+   "logs": null,
    "depends_on": [
     "payments"
    ],
@@ -23,7 +23,7 @@
   "shop-blue": {
    "kind": "docker",
    "health": true,
-   "logs": "none",
+   "logs": null,
    "depends_on": [],
    "members": [],
    "external": false,
@@ -32,7 +32,7 @@
   "shop-green": {
    "kind": "docker",
    "health": true,
-   "logs": "none",
+   "logs": null,
    "depends_on": [],
    "members": [],
    "external": false,
@@ -41,7 +41,7 @@
   "payments": {
    "kind": "external",
    "health": true,
-   "logs": "none",
+   "logs": null,
    "depends_on": [],
    "members": [],
    "external": true,
@@ -388,77 +388,77 @@
   "shop.error_ratio_5xx": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "shop",
    "label": null,
    "unit": "count"
   },
   "shop-blue.memory_high": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "shop-blue",
    "label": null,
    "unit": "count"
   },
   "shop-green.memory_high": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "shop-green",
    "label": null,
    "unit": "count"
   },
   "shop.memory_high": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "shop",
    "label": null,
    "unit": "count"
   },
   "shop.flag_log_level_info": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "shop",
    "label": null,
    "unit": "count"
   },
   "shop.flag_degraded_mode_on": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "shop",
    "label": null,
    "unit": "count"
   },
   "shop.flag_recommendations_off": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "shop",
    "label": null,
    "unit": "count"
   },
   "payments.up_min_1m": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "payments",
    "label": null,
    "unit": "count"
   },
   "payments.probe_1s": {
    "kind": "probe",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "payments",
    "label": null,
    "unit": "count"
   },
   "client.success_ratio": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "client",
    "label": null,
    "unit": "ratio"
   },
   "client.checkout_p95_s": {
    "kind": "promql",
    "trust": "TRUSTED",
-   "service": null,
+   "service": "client",
    "label": null,
    "unit": "seconds"
   }

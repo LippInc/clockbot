@@ -186,11 +186,12 @@ async def test_a_file_with_no_alertmanager_source_expires_webhook_alerts_after_t
     assert not [s for s in p.alerts.sources if s.kind == "alertmanager"]
     expected = float(load(_with_am(tmp_path)).alerts.sources[0].resolve_after_s)   # what the loader gives that kind
     assert expected == 15300
-    await alert(r)
-    r.clock.t += expected - 1
-    assert [a["fingerprint"] for a in (await r.client.get("/v1/alerts", headers=AGENT)).json()["firing"]]
-    r.clock.t += 2
-    assert (await r.client.get("/v1/alerts", headers=AGENT)).json()["firing"] == []
+    resp = await r.client.post("/v1/alerts/webhook", headers={"Authorization": "Bearer hook-test-token"}, json={  # point 14
+        "alerts": [{"status": "firing", "fingerprint": "fp-1", "labels": {"alertname": "HighErrorRate", "service": "web"},
+                    "startsAt": "2027-01-15T08:00:00Z"}]})
+    assert resp.status_code == 404, resp.text  # point 14: the alias needs exactly one alertmanager source
+    assert "no alertmanager source" in resp.json()["detail"]  # point 14: the 404 names why
+    assert (await r.client.get("/v1/alerts", headers=AGENT)).json()["firing"] == []  # point 14: nothing landed
 
 
 def _with_am(tmp_path) -> Path:

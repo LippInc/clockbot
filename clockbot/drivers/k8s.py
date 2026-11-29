@@ -415,13 +415,9 @@ class K8sDriver:
                         if any(_d(o).get("kind") == "ReplicaSet" and _d(o).get("uid") in uids
                                for o in _l(_d(_d(p).get("metadata")).get("ownerReferences")))]
 
-        times: list[float] = []
-        for c in _l(st.get("conditions")):
-            t = parse_time(_d(c).get("lastTransitionTime"))
-            if t is not None:
-                times.append(t)
+        times: list[float] = []      # container start times of this deployment's own pods (last_change_at)
         if owned is not None:
-            self._release_readings(out, owned, times)
+            self._release_readings(out, owned)
         if pods is not None:
             self._pod_readings(out, target, pods, now, times)
             await self._memory_ratio(out, ns, pods, dep)
@@ -429,11 +425,14 @@ class K8sDriver:
             out["last_change_at"] = max(times)
         return out
 
-    def _release_readings(self, out: dict, owned: list[dict], times: list[float]) -> None:
-        for rs in owned:
-            t = parse_time(_d(_d(rs).get("metadata")).get("creationTimestamp"))
-            if t is not None:
-                times.append(t)
+    def _release_readings(self, out: dict, owned: list[dict]) -> None:
+        # rollout_at: when the newest ReplicaSet of ANY kind was created, a `restartedAt`-only one (an operator's or
+        # Clockbot's restart) included. release_at keeps its meaning for rollback (a restart is not a release); this is the
+        # field a start-watching track holds off on, together with `acting`, because a restart replaces every pod.
+        created = [parse_time(_d(_d(rs).get("metadata")).get("creationTimestamp")) for rs in owned]
+        created = [t for t in created if t is not None]
+        if created:
+            out["rollout_at"] = max(created)
         groups = self._release_groups(owned)
         if not groups:
             return
@@ -499,10 +498,11 @@ class K8sDriver:
             uid = meta.get("uid") or meta.get("name")
             t0 = parse_time(status.get("startTime")) or parse_time(meta.get("creationTimestamp"))
             if t0 is not None:
-                times.append(t0)
                 if 0 <= now - t0 <= WINDOW_S:
                     young.add(uid)
             pod_keys.setdefault(uid, [])
+            pod_firsts: list[float] = []      # starts of containers that never restarted: the pod's first run
+            pod_restarts: list[float] = []    # current starts of containers the platform restarted
             for group in ("initContainerStatuses", "containerStatuses"):
                 for cs in _l(status.get(group)):
                     cs = _d(cs)
@@ -524,6 +524,15 @@ class K8sDriver:
                               parse_time(term.get("startedAt")), parse_time(term.get("finishedAt"))]
                     stamps = [x for x in stamps if x is not None]
                     last_start = max(stamps) if stamps else None
+                    # last_change_at: when a container of this deployment last STARTED (the current run's start, or the last
+                    # run's start while it waits in back-off); never an exit time, a condition flip or a pod or ReplicaSet
+                    # creation. A pod's first run is ONE start (its earliest container start, an init container included);
+                    # after that only a container restart (restartCount above 0) moves it.
+                    cstarts = [x for x in (parse_time(_d(st_.get("running")).get("startedAt")),
+                                           parse_time(_d(st_.get("terminated")).get("startedAt")),
+                                           parse_time(term.get("startedAt"))) if x is not None]
+                    if cstarts:
+                        (pod_restarts if count > 0 else pod_firsts).append(max(cstarts))
                     fin = parse_time(term.get("finishedAt"))
                     if term.get("reason") == "OOMKilled" and fin is not None and 0 <= now - fin <= WINDOW_S:
                         oom = 1
@@ -542,6 +551,9 @@ class K8sDriver:
                     else:
                         early_until, early_count = 0.0, 0
                     sample[key] = (count, unknown_until, early_until, early_count)
+            if pod_firsts or pod_restarts:
+                times.append(max(min(pod_firsts) if pod_firsts else float("-inf"),
+                                 max(pod_restarts) if pod_restarts else float("-inf")))
 
         def restarts(key) -> int:
             """Restarts of one container inside the window: the steps of its counts, a drop adding the new count."""

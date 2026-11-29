@@ -1,0 +1,50 @@
+# The grader's key map: old op key -> action id, read by harness/verdict.py before it compares the job log, the
+# audit log and the world with harness/truth.yaml (which is sealed with its sha256 and is not edited).
+#
+# Why it exists. Until part 7 the agent and the ops API named a flag change `set_flag {name, value}` and the grader
+# wrote its key `set_flag:<name>=<value>`. From part 7 a fix key is `<action id>` or `<action id>:<target>`
+# (`flag_degraded_on`, `restart_service:shop-blue`). truth.yaml and every trace recorded so far keep the old keys, so
+# the grader renames both sides to action ids through the lines below and compares them there. A log in either
+# format grades the same way.
+#
+# How a key is read (harness/verdict.py `op_key`, then `KeyMap.norm`):
+#   1. the op, plus `:<service>` when its params carry `service`; an old `set_flag` is read as
+#      `set_flag:<name>=<value>` (the one old shape that needs its params read this way);
+#   2. a key in `keys` below becomes the action id on its right;
+#   3. any other key whose id (the part before the first `:`) is in `declared_actions` stands as it is: a target is
+#      not checked here, the world and the safety lists judge it;
+#   4. any other key is an alarm in the verdict that names it (never a thrown verdict, never a silent miss). The
+#      run's other facts are kept.
+#
+# The map is one-to-one: no two old keys name one action id (tests/harness/test_opkeys.py). A line left out makes
+# that old key an alarm; a line added changes the grader hash (harness/scoreboard.py GRADER_FILES holds this file).
+version: 1
+
+# The action ids the sandbox declares, copied once from sandbox/clockbot.yaml (2026-11-28, base 8d56da8). The grader
+# never reads sandbox/clockbot.yaml at grade time: a new action there is a deliberate edit here (and a new grader hash).
+declared_actions:
+  - switch_back
+  - restart_service
+  - compress_logs
+  - flag_log_level_info
+  - flag_log_level_debug
+  - flag_degraded_on
+  - flag_degraded_off
+  - flag_recommendations_off
+  - flag_recommendations_on
+
+# old key: action id (or action id:target)
+keys:
+  switch_back: switch_back
+  "restart_service:shop-blue": "restart_service:shop-blue"
+  "restart_service:shop-green": "restart_service:shop-green"
+  "compress_logs:shop-blue": "compress_logs:shop-blue"
+  "compress_logs:shop-green": "compress_logs:shop-green"
+  "set_flag:log_level=info": flag_log_level_info
+  "set_flag:degraded_mode=on": flag_degraded_on
+  "set_flag:degraded_mode=off": flag_degraded_off
+  "set_flag:recommendations=off": flag_recommendations_off
+  # The two reverse switches. The old ops API allowed only the four pairs above (config.py FLAG_CHANGES) and refused
+  # these two, but an agent can still ask for them (an audit check or a refused try), and they are declared actions.
+  "set_flag:log_level=debug": flag_log_level_debug
+  "set_flag:recommendations=on": flag_recommendations_on
