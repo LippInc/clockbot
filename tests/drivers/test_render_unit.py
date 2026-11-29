@@ -1674,7 +1674,7 @@ async def test_crashed_free_service_reads_running_zero():
         assert st["running"] == 0
 
 
-async def test_crashed_free_service_with_skipped_probe_fires_servicedown(tmp_path):
+async def _run_crashed_watcher(tmp_path, steps: int) -> list[tuple[str, str]]:
     from clockbot.profile import load as load_profile
     from clockbot.readings import ReadingsSource
     from clockbot.watch.watcher import Watcher
@@ -1722,12 +1722,109 @@ async def test_crashed_free_service_with_skipped_probe_fires_servicedown(tmp_pat
     await src.tick(now[0])
     assert intake.changes == []
 
-    # Service crashes: instance list empties and a server_failed event lands in the 10 min window.
     fake.instances = []
     fake.events.insert(0, {"event": {"id": "evt-d0crash0002", "timestamp": "2026-11-28T12:05:05Z",
                                      "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c"})
-    for step in range(1, 16):
+    for step in range(1, steps):
         now[0] = NOW + step * 10.0
         fake.clock._now = now[0]
         await src.tick(now[0])
-    assert ("ServiceDown", "firing") in intake.changes
+    return intake.changes
+
+
+async def test_crashed_free_service_with_skipped_probe_fires_servicedown(tmp_path):
+    changes = await _run_crashed_watcher(tmp_path, 16)
+    assert ("ServiceDown", "firing") in changes
+
+
+# ---- fix run 1, MED-1: newest server event decides, however old ------------------------------------
+
+async def test_med1_e1_failure_601s_ago_stays_crashed_not_asleep():
+    for kind in ("server_failed", "server_hardware_failure"):
+        fake = FakeRender()
+        fake.instances = []
+        fake.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T11:30:00Z"   # 35 min before NOW (12:05:00Z)
+        fake.events = [
+            {"event": {"id": "evt-d0oldfail601", "timestamp": "2026-11-28T11:54:59Z",
+                       "serviceId": SID, "type": kind, "details": {}}, "cursor": "c1"},
+        ]
+        st = await (await resolved(fake)).state(SVC)
+        assert st["asleep"] == 0
+        assert st["running"] == 0
+
+
+async def test_med1_e2_watcher_keeps_servicedown_firing_past_600s_while_instances_empty(tmp_path):
+    changes = await _run_crashed_watcher(tmp_path, 75)
+    assert ("ServiceDown", "firing") in changes
+    assert ("ServiceDown", "resolved") not in changes
+
+
+async def test_med1_e5_failure_then_server_available_reads_asleep_one():
+    for recovery in ("server_available", "server_restarted"):
+        fake = FakeRender()
+        fake.instances = []
+        fake.events = [
+            {"event": {"id": "evt-d0rec00001", "timestamp": "2026-11-28T12:02:00Z",
+                       "serviceId": SID, "type": recovery, "details": {}}, "cursor": "c1"},
+            {"event": {"id": "evt-d0fail0001", "timestamp": "2026-11-28T11:58:00Z",
+                       "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "c2"},
+        ]
+        st = await (await resolved(fake)).state(SVC)
+        assert st["asleep"] == 1
+        assert st["running"] == 1
+
+
+async def test_med1_e3_deploy_finished_5min_ago_leaves_asleep_out():
+    from clockbot.readings import NOT_CHECKED, runtime_readings
+
+    fake = FakeRender()
+    fake.instances = []
+    fake.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T12:00:00Z"   # 5 min before NOW
+    fake.events = [
+        {"event": {"id": "evt-d0dep00001", "timestamp": "2026-11-28T12:00:00Z",
+                   "serviceId": SID, "type": "deploy_ended", "details": {}}, "cursor": "c1"},
+    ]
+    drv = await resolved(fake)
+    st = await drv.state(SVC)
+    assert "asleep" not in st
+    vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+    assert vals["web.asleep"].state == NOT_CHECKED
+    assert vals["web.asleep"].why == "driver does not report it"
+
+
+async def test_med1_events_paged_and_page_limit_hit_leaves_asleep_out():
+    from clockbot.readings import NOT_CHECKED, runtime_readings
+
+    # 5 full pages of non-server events -> page limit hit -> asleep left out
+    fake = FakeRender()
+    fake.instances = []
+    fake.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T11:00:00Z"
+    page = [{"event": {"id": f"evt-d0p{i:05d}", "timestamp": "2026-11-28T12:04:00Z",
+                       "serviceId": SID, "type": "deploy_ended", "details": {}}, "cursor": f"cur{i}"}
+            for i in range(100)]
+    fake.dynamic[("GET", f"/services/{SID}/events")] = lambda r: httpx.Response(200, json=page)
+    drv = await resolved(fake)
+    st = await drv.state(SVC)
+    assert "asleep" not in st
+    assert fake.paths().count(f"/services/{SID}/events") == 5
+    vals = {v.name: v for v in await runtime_readings("web", drv, NOW, svc=SVC)}
+    assert vals["web.asleep"].state == NOT_CHECKED
+    assert vals["web.asleep"].why == "driver does not report it"
+
+    # Server failure on page 2 (under the 5-page limit) IS found via cursor paging -> crashed
+    fake2 = FakeRender()
+    fake2.instances = []
+    fake2.deploys[0]["deploy"]["finishedAt"] = "2026-11-28T11:00:00Z"
+    seen: list[str | None] = []
+    page2 = [{"event": {"id": "evt-d0p2fail", "timestamp": "2026-11-28T11:20:00Z",
+                        "serviceId": SID, "type": "server_failed", "details": {}}, "cursor": "last"}]
+
+    def paged(request):
+        c = request.url.params.get("cursor")
+        seen.append(c)
+        return httpx.Response(200, json=page if c is None else page2)
+
+    fake2.dynamic[("GET", f"/services/{SID}/events")] = paged
+    st2 = await (await resolved(fake2)).state(SVC)
+    assert seen == [None, "cur99"]
+    assert st2["asleep"] == 0 and st2["running"] == 0

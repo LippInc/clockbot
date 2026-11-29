@@ -53,6 +53,7 @@ RETRY_CAP_S = 30.0
 HTTP_TIMEOUT_S = 15.0
 STARTS_WINDOW_S = 600
 MEMORY_WINDOW_S = 600
+FREE_IDLE_SLEEP_S = 900     # free services sleep after 15 idle minutes (https://render.com/docs/free.md)
 LIST_PAGE = 100
 LIST_PAGES_MAX = 5
 
@@ -61,6 +62,7 @@ LIST_PAGES_MAX = 5
 # server_hardware_failure).
 START_EVENTS = frozenset({"server_restarted", "server_failed", "server_hardware_failure"})
 FAILURE_EVENTS = frozenset({"server_failed", "server_hardware_failure"})
+SERVER_EVENTS = frozenset({"server_failed", "server_hardware_failure", "server_available", "server_restarted"})
 
 # How many deploys back a rollback can reach. The count runs over the deploys list newest first, every
 # status counted, failed and newer-than-live ones included (the stricter reading; Render does not say how it
@@ -509,17 +511,49 @@ class RenderDriver:
             return PAID_PLAN_ROLLBACK_DEPTH
         return None
 
+    async def _events_paged(self, sid: str, since: float, token: CancelToken | None = None,
+                            budget: tuple[float, int] | None = None) -> tuple[list[dict], bool]:
+        """Read up to LIST_PAGES_MAX pages of events since `since`. Returns (events, truncated)."""
+        out: list[dict] = []
+        cursor: str | None = None
+        for page in range(LIST_PAGES_MAX):
+            params: dict[str, str] = {"startTime": _iso(since), "limit": str(LIST_PAGE)}
+            if cursor is not None:
+                params["cursor"] = cursor
+            resp = await self._call("GET", f"/services/{sid}/events", params=params, token=token, budget=budget)
+            body = self._json(resp)
+            rows = body if isinstance(body, list) else []
+            for row in rows:
+                ev = row.get("event") if isinstance(row, dict) else None
+                if isinstance(ev, dict) and isinstance(ev.get("id"), str) and isinstance(ev.get("type"), str):
+                    out.append(ev)
+            if len(rows) < LIST_PAGE:
+                return out, False
+            if page + 1 >= LIST_PAGES_MAX:
+                return out, True
+            last = rows[-1].get("cursor") if isinstance(rows[-1], dict) else None
+            if not isinstance(last, str) or not last or len(last) > 200:
+                raise DriverError("Render's event list could not be paged")
+            cursor = last
+        return out, True
+
     async def _events(self, sid: str, since: float, token: CancelToken | None = None,
                       budget: tuple[float, int] | None = None) -> list[dict]:
-        resp = await self._call("GET", f"/services/{sid}/events",
-                                params={"startTime": _iso(since), "limit": "100"}, token=token, budget=budget)
-        body = self._json(resp)
-        out = []
-        for row in body if isinstance(body, list) else []:
-            ev = row.get("event") if isinstance(row, dict) else None
-            if isinstance(ev, dict) and isinstance(ev.get("id"), str) and isinstance(ev.get("type"), str):
-                out.append(ev)
-        return out
+        events, _truncated = await self._events_paged(sid, since, token=token, budget=budget)
+        return events
+
+    @staticmethod
+    def _newest_server_event(events: list[dict], since: float) -> dict | None:
+        """Newest server event in SERVER_EVENTS at or after `since` (ties keep the API's newest-first order)."""
+        newest: dict | None = None
+        newest_ts = -math.inf
+        for e in events:
+            if e.get("type") in SERVER_EVENTS:
+                t = _ts(e.get("timestamp"))
+                if t is not None and t >= since and t > newest_ts:
+                    newest_ts = t
+                    newest = e
+        return newest
 
     async def _memory_ratio(self, sid: str, now: float) -> float | None:
         params = {"resource": sid, "startTime": _iso(now - MEMORY_WINDOW_S), "endTime": _iso(now),
@@ -569,7 +603,9 @@ class RenderDriver:
         except DriverError:
             deploys = []
             deploys_ok = False
-        has_live = any(d.get("status") == "live" for d in deploys)
+        live_deploy = next((d for d in deploys if d.get("status") == "live"), None)
+        has_live = live_deploy is not None
+        live_at = self._became_live(live_deploy) if live_deploy is not None else None
         last_change: list[float] = []
         if deploys:
             # serving = not suspended and some deploy is live (a newer deploy that is building or failed does not
@@ -581,15 +617,16 @@ class RenderDriver:
             out.update(self._release_readings(deploys, self._depth(svc)))
         elif suspended:
             out["running"] = 0
+        events_since = min(now - STARTS_WINDOW_S, live_at) if live_at is not None else now - STARTS_WINDOW_S
         events_ok = False
-        has_failure = False
+        events_truncated = False
+        events: list[dict] = []
         try:
-            events = await self._events(sid, now - STARTS_WINDOW_S)
+            events, events_truncated = await self._events_paged(sid, events_since)
             events_ok = True
             counted = [e for e in events if e["type"] in START_EVENTS
                        and (_ts(e.get("timestamp")) or 0) >= now - STARTS_WINDOW_S]
             out["starts_10m"] = len(counted)
-            has_failure = any(e["type"] in FAILURE_EVENTS for e in counted)
             for e in events:
                 if e["type"] in START_EVENTS:
                     t = _ts(e.get("timestamp"))
@@ -611,11 +648,15 @@ class RenderDriver:
             if instances is not None:
                 if instances:
                     out["asleep"] = 0
-                elif events_ok:
-                    if has_failure:
-                        out["asleep"] = 0
-                        out["running"] = 0
-                    else:
+                elif events_ok and live_at is not None:
+                    newest_server = self._newest_server_event(events, live_at)
+                    if newest_server is not None:
+                        if newest_server["type"] in FAILURE_EVENTS:
+                            out["asleep"] = 0
+                            out["running"] = 0
+                        elif now - live_at >= FREE_IDLE_SLEEP_S:
+                            out["asleep"] = 1
+                    elif not events_truncated and now - live_at >= FREE_IDLE_SLEEP_S:
                         out["asleep"] = 1
         if last_change:
             out["last_change_at"] = max(last_change)
