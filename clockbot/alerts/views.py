@@ -22,9 +22,11 @@ from .record import Alert
 
 def rfc3339(t: float | None) -> str | None:
     """Unix seconds as RFC 3339 text in UTC (`2027-01-15T08:00:00Z`), None for None or a time that is not a date."""
-    if t is None or isinstance(t, bool) or not isinstance(t, (int, float)) or not math.isfinite(t):
+    if t is None or isinstance(t, bool) or not isinstance(t, (int, float)):
         return None
     try:
+        if not math.isfinite(t):  # inside the try: an int too big for a float raises OverflowError here
+            return None
         return datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
     except (OverflowError, OSError, ValueError):
         return None

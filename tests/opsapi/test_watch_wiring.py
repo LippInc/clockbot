@@ -1282,3 +1282,12 @@ def test_a_firing_for_an_expired_key_alone_and_a_resolved_after_a_resolved_are_n
     ik.accept([mk(t=600.0)], 600.0)                      # expired -> firing: a new episode
     ik.accept([mk(status="resolved", t=600.0)], 610.0)   # firing -> resolved: a normal resolve
     assert ["late" in r for r in log.rows if r["kind"] == "alert"] == [False, False, False]
+
+
+def test_rfc3339_of_an_integer_too_big_for_a_float_is_none_not_an_error():
+    """L272: `math.isfinite(10**400)` raises OverflowError; it sits inside the `try` with the date conversion."""
+    from clockbot.alerts.views import rfc3339
+    assert rfc3339(10**400) is None and rfc3339(-(10**400)) is None
+    assert rfc3339(float("inf")) is None and rfc3339(float("nan")) is None and rfc3339(None) is None
+    assert rfc3339(True) is None and rfc3339("1") is None
+    assert rfc3339(1_800_000_000) == "2027-01-15T08:00:00Z"
