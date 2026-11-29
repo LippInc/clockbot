@@ -287,19 +287,58 @@ def symlink_tarball(top: str) -> bytes:
     return buffer.getvalue()
 
 
-@pytest.mark.parametrize("label, data", [
-    ("the binary is missing", tarball({"prometheus-9.1.0.linux-amd64/other": b"x"})),
-    ("the binary is under another folder", tarball({"../prometheus-9.1.0.linux-amd64/prometheus": b"x"})),
-    ("the binary is a symlink", symlink_tarball("prometheus-9.1.0.linux-amd64")),
-    ("not a gzip tarball", b"this is not a tar file"),
-    ("the binary is empty", tarball({"prometheus-9.1.0.linux-amd64/prometheus": b""})),
-], ids=lambda v: v if isinstance(v, str) else "")
-def test_a_tarball_that_is_not_what_the_pin_names_is_refused_and_nothing_is_written(world, tmp_path, capsys, label, data):
+def special_tarball(top: str, kind: bytes, linkname: str = "") -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        info = tarfile.TarInfo(f"{top}/prometheus")
+        info.type = kind
+        info.linkname = linkname
+        tar.addfile(info)
+    return buffer.getvalue()
+
+
+TOP = "prometheus-9.1.0.linux-amd64"
+
+
+@pytest.fixture(autouse=True)
+def nothing_extracts_to_disk(monkeypatch):
+    """The installer reads the one binary it wants into a staging file by its exact name. It never calls
+    TarFile.extract / extractall (which honour the names inside a tarball) or makelink: a regression to those would
+    write wherever a hostile member name says (tar-slip), and this fails the test the moment it is called."""
+    def forbidden(*args, **kwargs):
+        pytest.fail("the installer extracted a tar member to disk by the name inside the tarball")
+    for name in ("extract", "extractall", "_extract_member", "makelink"):
+        monkeypatch.setattr(tarfile.TarFile, name, forbidden)
+
+
+@pytest.mark.parametrize("label, data, reason", [
+    ("the binary is missing", tarball({f"{TOP}/other": b"x"}), "holds no"),
+    ("the binary is under another folder", tarball({f"../{TOP}/prometheus": b"x"}), "holds no"),
+    ("the binary is a symlink to a system file", special_tarball(TOP, tarfile.SYMTYPE, "/etc/shadow"), "not a plain file"),
+    ("the binary is a hard link", special_tarball(TOP, tarfile.LNKTYPE, f"{TOP}/other"), "not a plain file"),
+    ("the binary is a directory", special_tarball(TOP, tarfile.DIRTYPE), "not a plain file"),
+    ("not a gzip tarball", b"this is not a tar file", "not a gzip"),
+    ("the binary is empty", tarball({f"{TOP}/prometheus": b""}), "empty"),
+], ids=lambda v: v if isinstance(v, str) and " " in v and len(v) > 12 else "")
+def test_a_tarball_that_is_not_what_the_pin_names_is_refused_for_its_reason_and_nothing_is_written(
+        world, tmp_path, capsys, label, data, reason):
     pinned_world_with(world, "prometheus", data)
     root = tmp_path / "root"
     code, _, err = run(["--write"], world.env(), root, capsys)
     assert code == 2, label
-    assert "prometheus" in err and tree(root) == []
+    assert "prometheus" in err and reason in err, (label, err)
+    assert list(tmp_path.rglob("*")) == [], f"{label}: something was written under the test folder"
+
+
+def test_members_that_try_to_escape_are_ignored_and_only_the_binary_is_written(world, tmp_path, capsys):
+    data = tarball({"../../escaped.txt": b"x", "/abs-escaped.txt": b"x", f"{TOP}/prometheus": b"#!real\n"})
+    pinned_world_with(world, "prometheus", data)
+    root = tmp_path / "root"
+    code, _, err = run(["--write"], world.env(), root, capsys)
+    assert code == 0, err
+    assert not [p for p in tmp_path.rglob("*") if "escaped" in p.name]
+    assert (root / "opt/clockbot-kit/prometheus-9.1.0/prometheus").read_bytes() == b"#!real\n"
+    assert all(p.is_relative_to(root) for p in tmp_path.rglob("*") if p != root)
 
 
 def test_a_binary_over_the_size_limit_is_refused(world, tmp_path, capsys, monkeypatch):
