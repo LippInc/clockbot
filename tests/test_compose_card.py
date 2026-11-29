@@ -8,6 +8,9 @@ no key or token, mounts the runs folder read-only and no Docker socket, writes i
 reads the agent's own mode and spend caps. The dashboard learns its URL from CARD_PUBLIC_URL; the agent is never told
 it, and no proxy the agent can use lets it through.
 
+Only the grader and the card may mount ./eval-results (M1): the card shows any eval-results/<run>.json as make eval's own
+record, so a service Clockbot controls that could write there could write the card's verdict.
+
 card_problems() returns every broken rule as text; the real file must give none, and each planted break must be caught.
 """
 import copy
@@ -20,6 +23,7 @@ CARD, AGENT, DASHBOARD = "verdict-card", "agent", "dashboard"
 FULL = "clockbot-py:dev"
 SECRETS = {"HARNESS_KEY", "PLATFORM_KEY", "CHAOS_PLATFORM_KEY", "CLOCKBOT_PLATFORM_KEY", "AGENT_KEY", "APPROVAL_TOKEN",
            "CLOCKBOT_APPROVAL_TOKEN", "ALERT_WEBHOOK_TOKEN", "ANTHROPIC_API_KEY"}
+EVAL_WRITERS = {"grader", CARD}  # the only services that may mount eval-results/ (make eval's records)
 SAME_AS_AGENT = ("CLOCKBOT_MODE", "CLOCKBOT_INCIDENT_USD", "CLOCKBOT_DAY_USD")
 
 
@@ -37,6 +41,20 @@ def _env(svc):
     if isinstance(env, dict):
         return {k: "" if v is None else str(v) for k, v in env.items()}
     return {e.split("=", 1)[0]: e.split("=", 1)[1] if "=" in e else "" for e in env}
+
+
+def _sources(svc):
+    """The host side of every volume the service mounts (short or long syntax)."""
+    out = []
+    for v in svc.get("volumes") or []:
+        out.append(str(v.get("source", "")) if isinstance(v, dict) else str(v).split(":")[0])
+    return out
+
+
+def _reaches_eval_results(source):
+    """eval-results itself, a folder inside it, or a folder that holds it (the whole repo, or its parent)."""
+    norm = source.replace("\\", "/").rstrip("/") or "/"
+    return norm in (".", "..", "/") or "eval-results" in norm.split("/")
 
 
 def card_problems(compose):
@@ -89,6 +107,11 @@ def card_problems(compose):
         if v.split(":")[0] in ("./runs", "runs") and not v.endswith(":ro"):
             out.append(f"{CARD} mounts the runs folder writable ({v})")
 
+    for name, svc in services.items():
+        if name not in EVAL_WRITERS and any(_reaches_eval_results(src) for src in _sources(svc)):
+            out.append(f"{name} mounts eval-results/, which only the grader and {CARD} may write: the card shows a "
+                       f"record there as make eval's own")
+
     host_port = ports[0].split(":")[1] if ports and ports[0].count(":") == 2 else None
     want = f"http://localhost:{host_port}"
     if _env(services.get(DASHBOARD) or {}).get("CARD_PUBLIC_URL") != want:
@@ -137,6 +160,13 @@ def test_planted_breaks_are_caught():
         "agent told the card's url": lambda c: s(c)[AGENT]["environment"].update({"CARD_PUBLIC_URL": "http://localhost:8091"}),
         "egress lets the card's port through": lambda c: s(c)["egress"]["environment"].update(
             {"EGRESS_ALLOW": "api.anthropic.com:443,host.docker.internal:8091"}),
+        "agent mounts eval-results": lambda c: s(c)[AGENT]["volumes"].append("./eval-results:/data/eval"),
+        "ops api mounts eval-results": lambda c: s(c)["opsapi"]["volumes"].append("./eval-results:/data/eval:ro"),
+        "dashboard mounts a folder inside eval-results": lambda c: s(c)[DASHBOARD].update(
+            {"volumes": ["./eval-results/cards:/x"]}),
+        "oncall mounts the whole repo": lambda c: s(c)["oncall"].update({"volumes": [".:/repo"]}),
+        "agent mounts it in the long syntax": lambda c: s(c)[AGENT]["volumes"].append(
+            {"type": "bind", "source": "./eval-results", "target": "/data/eval"}),
         "no card service": lambda c: s(c).pop(CARD),
     }
     missed = [name for name, m in planted.items() if not _break(m)]
