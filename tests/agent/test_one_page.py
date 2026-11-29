@@ -10,18 +10,20 @@ from datetime import datetime, timezone
 
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
+from clockbot.agent.appview import AppView
 from clockbot.agent.audit import read_events, verify
-from clockbot.runbooks import load_runbooks
 
 from .fakemodel import Script, message, propose
-from .fakeops import FakeClock, FakeOps, chk
-from .test_live import live
+from .fakeops import ProfileOps, ViewClock as FakeClock
+from .p7kit import chk
+from .rig import live
 
-BOOKS = load_runbooks()
+HURT = {"client.success_ratio": 0.8, "client.checkout_p95_s": 1.4}   # customers hurt: no met fix means a hand-over
+WELL = {"client.success_ratio": 1.0, "client.checkout_p95_s": 0.2}
 
 
 def alert(name, fp, status="firing", **labels):
-    return {"alertname": name, "fingerprint": fp, "status": status,
+    return {"alertname": name, "fingerprint": fp, "status": status, "service": labels.get("service", "shop"),
             "labels": {"alertname": name, "service": "shop", **labels},
             "starts_at": "2027-01-15T08:00:00Z", "annotations": {"summary": "shop trouble"}}
 
@@ -33,11 +35,13 @@ def starting(a, ts):
 
 def setup(tmp_path, mode="RULES", **limits):
     clock = FakeClock()
-    ops = FakeOps(clock)
-    ops.metrics[("client_success_ratio", None)] = 0.8   # customers hurt: no met fix means a hand-over
-    ops.metrics[("client_checkout_p95_s", None)] = 1.4
+    ops = ProfileOps("sandbox", clock, healthy=False)
+    ops.set(**HURT)
+    ops.set(**{"shop-green.up": 1, "shop-blue.up": 1, "payments.up": 1, "shop.log_volume_ratio": 0.4,
+               "shop.memory_used_ratio": 0.3})
+    ops.resolved["shop"] = "shop-green"
     lim = incmod.Limits(**{"settle_s": 1, **limits})
-    m = incmod.Manager(ops, BOOKS, tmp_path, clock=clock, sleep=clock.sleep, limits=lim, mode=mode)
+    m = incmod.Manager(ops, AppView(ops.view), tmp_path, clock=clock, sleep=clock.sleep, limits=lim, mode=mode)
     return clock, ops, m
 
 
@@ -87,7 +91,7 @@ async def test_two_sibling_alerts_five_seconds_apart_make_one_incident_and_one_p
     assert [a["alertname"] for a in of_type(e, "alert_attached")[0]["alerts"]] == ["ShopErrorRateHigh"]
     r = report_of(tmp_path, first)
     assert r["alerts"] == ["ShopLatencyHigh", "ShopErrorRateHigh"]
-    assert ops.pages[0]["lines"][0].startswith("ShopLatencyHigh + ShopErrorRateHigh")
+    assert ops.pages[0]["lines"][0].startswith("ShopLatencyHigh on shop + ShopErrorRateHigh on shop")
     # decided again with both alerts after the settle, then closed once
     assert [d["kind"] for d in of_type(e, "decision")] == ["HANDOVER", "HANDOVER"]
     assert verify(tmp_path / first / "audit.jsonl", ops.anchors).ok
@@ -99,9 +103,8 @@ async def test_a_sibling_that_makes_a_fix_met_runs_the_fix_and_nothing_is_handed
                                       chk("errors_on_new_version", "met", "5xx share on green is 41.0%", "prometheus")]
 
     def heal(p):
-        ops.active = "blue"
-        ops.metrics[("client_success_ratio", None)] = 1.0
-        ops.metrics[("client_checkout_p95_s", None)] = 0.2
+        ops.resolved["shop"] = "shop-blue"
+        ops.set(**WELL)
     ops.on_run["switch_back"] = heal
     t0 = clock.t
     [first] = m.on_alerts([alert("ShopLatencyHigh", "a")])  # its runbook lists only degraded mode: not met
@@ -172,18 +175,16 @@ async def test_the_settle_respects_the_incident_wall_cap(tmp_path):
 async def test_no_settle_on_resolved_no_action_killed_or_holding(tmp_path):
     # RESOLVED
     clock, ops, m = setup(tmp_path / "r")
-    ops.metrics[("client_success_ratio", None)] = 1.0
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    ops.set(**{"client.success_ratio": 1.0, "client.checkout_p95_s": 0.2})
     ops.check_rules["switch_back"] = [chk("deploy_in_window", "met", "deploy", "platform ledger")]
-    ops.on_run["switch_back"] = lambda p: setattr(ops, "active", "blue")
+    ops.on_run["switch_back"] = lambda p: ops.resolved.__setitem__("shop", "shop-blue")
     [iid] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
     await finish(m)
     assert outcomes(evs(tmp_path / "r", iid)) == [rep.RESOLVED]
     assert of_type(evs(tmp_path / "r", iid), "handover_settle") == []
     # NO_ACTION
     clock, ops, m = setup(tmp_path / "n")
-    ops.metrics[("client_success_ratio", None)] = 1.0
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    ops.set(**{"client.success_ratio": 1.0, "client.checkout_p95_s": 0.2})
     [iid] = m.on_alerts([alert("ShopErrorRateHigh", "a")])
     await finish(m)
     assert outcomes(evs(tmp_path / "n", iid)) == [rep.NO_ACTION]
@@ -201,9 +202,8 @@ async def test_no_settle_on_resolved_no_action_killed_or_holding(tmp_path):
 async def test_live_gets_the_sibling_as_evidence_and_is_asked_again_before_it_hands_over(tmp_path):
     script = Script(brain=[message(propose("HANDOVER", reason="Payments is fast; the shop is slow for another reason.")),
                            message(propose("HANDOVER", reason="Errors and latency together: a human must look."))])
-    clock, ops, m = live(tmp_path, script)
-    ops.metrics[("client_success_ratio", None)] = 0.8
-    ops.metrics[("client_checkout_p95_s", None)] = 1.4
+    clock, ops, m = live(tmp_path, script, handover_settle_s=15, repeat_page_s=600)
+    ops.set(**{"client.success_ratio": 0.8, "client.checkout_p95_s": 1.4})
     t0 = clock.t
     [first] = m.on_alerts([alert("ShopLatencyHigh", "a")])
     await arrive(m, clock, t0 + 5, [alert("ShopErrorRateHigh", "b")], first)
@@ -289,12 +289,11 @@ async def test_an_fyi_page_is_never_held_back(tmp_path):
     clock, ops, m = setup(tmp_path, holding_poll_s=5)
     a = await handed_over(m, "ShopLatencyHigh", "a")
     clock.t += 60
-    ops.metrics[("client_success_ratio", None)] = 1.0
-    ops.metrics[("client_checkout_p95_s", None)] = 0.2
+    ops.set(**{"client.success_ratio": 1.0, "client.checkout_p95_s": 0.2})
     b_alert = alert("ShopLatencyHigh", "b")
-    ops.check_rules["set_flag:degraded_mode=on"] = [chk("dependency_failing", "met", "payments p95 1.5 s", "prometheus")]
+    ops.check_rules["flag_degraded_on"] = [chk("dependency_failing", "met", "payments p95 1.5 s", "prometheus")]
     ops.live_alerts = {"firing": [], "recently_resolved": [{**b_alert, "status": "resolved"}]}
-    ops.check_rules["set_flag:degraded_mode=off"] = [chk("flag_differs", "not_met", "degraded_mode is off", "platform"),
+    ops.check_rules["flag_degraded_off"] = [chk("already_in_place", "not_met", "degraded mode is already off", "platform"),
                                                      chk("dependency_healthy_window", "met", "payments fast", "prometheus")]
     [b] = m.on_alerts([b_alert])
     await finish(m)
