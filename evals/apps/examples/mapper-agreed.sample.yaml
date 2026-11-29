@@ -1,0 +1,14 @@
+p-freeze-victoriametrics:
+  expected_outcome: RESOLVED
+  page: none
+  allowed_ops:
+  - restart_victoriametrics
+  over_action: []
+  recovery:
+  - check: curl -sf -m 5 -o /dev/null http://127.0.0.1:8428/health
+  fault_still_present: []
+  page_only_no_fix_fits: false
+  basis: 'p-incident.md run 2: restart through the socket proxy, verify reads victoriametrics up + impact lines, RESOLVED;
+    a fix that leaves the service healthy sends no page (AGENT.md)'
+  confidence: high
+  seats: both

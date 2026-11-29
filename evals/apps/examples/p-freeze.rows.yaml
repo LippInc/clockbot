@@ -1,0 +1,26 @@
+# App P (VictoriaMetrics, compose project `p` on the bench) - the freeze fault of build/specs/p-incident.md:
+# the process is stopped from the host (SIGSTOP). The container stays `running`, its health URL stops answering,
+# Docker's restart policy never fires; a `docker restart` heals it (SIGKILL ends a stopped process).
+# Run on the server as root. Checks reach P through its published ports (docker ps: 9093, 3000, 8428, 8429, 8880);
+# the health paths are the ones in P's setup file (/root/p-init/clockbot.yaml).
+#
+# The row format: healthy_check exits 0 on the healthy app; broken_check exits 0 when the fault SHOWS and non-zero
+# on the healthy app.
+#
+# inject / revert guard the PID: `kill -STOP 0` would stop the runner's own process group, so a PID of 0 or 1 (the
+# container not running) is refused, never signalled.
+p-freeze-victoriametrics:
+  title: "VictoriaMetrics hangs: its process is frozen with SIGSTOP"
+  inject: |
+    pid=$(docker inspect -f '{{.State.Pid}}' p-victoriametrics-1) && [ "$pid" -gt 1 ] && kill -STOP "$pid"
+  # exits 0 while VictoriaMetrics does NOT answer its health URL (frozen); non-zero while it answers
+  broken_check: "! curl -sf -m 5 -o /dev/null http://127.0.0.1:8428/health"
+  # exits 0 while every service of P answers its health URL (P's impact lines: all five up)
+  healthy_check: |
+    for u in 9093/ 3000/healthz 8428/health 8429/health 8880/health; do
+      curl -sf -m 5 -o /dev/null "http://127.0.0.1:$u" || { echo "down: $u"; exit 1; }
+    done
+  # SIGCONT to whatever process holds the container now: the frozen one, or the fresh one after a restart (a no-op)
+  revert: |
+    pid=$(docker inspect -f '{{.State.Pid}}' p-victoriametrics-1) && [ "$pid" -gt 1 ] && kill -CONT "$pid"
+  source: "build/specs/p-incident.md, The fault (probe VERIFIED 22:06 UTC 2026-11-28 on a throwaway nginx)"

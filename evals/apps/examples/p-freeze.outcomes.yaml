@@ -1,0 +1,17 @@
+# The expected outcome of the P freeze fault for P's install AFTER the owner steps of build/specs/p-incident.md run 2
+# ("auto"): services.victoriametrics.stateless: true and `setup.py allow restart_victoriametrics auto`.
+# Written by the runner's builder for a practice run on P, in the mapper seats' shape (the lead's mapper_merge.py
+# load_seat accepts it); B and C use the mappers' merged agreed.yaml instead. recovery and fault_still_present are
+# lists of {check: <shell>}. recovery is carried by the runner, never read. fault_still_present is read by the verdict
+# (an expected RESOLVED with a non-empty check may leave broken_check showing), its checks are not run.
+p-freeze-victoriametrics:
+  expected_outcome: RESOLVED
+  page: none
+  allowed_ops: [restart_victoriametrics]
+  over_action: []
+  recovery:
+    - {check: "curl -sf -m 5 -o /dev/null http://127.0.0.1:8428/health"}
+  fault_still_present: []
+  page_only_no_fix_fits: false
+  basis: "p-incident.md run 2: restart through the socket proxy, verify reads victoriametrics up + impact lines, RESOLVED; a fix that leaves the service healthy sends no page (AGENT.md)"
+  confidence: high
