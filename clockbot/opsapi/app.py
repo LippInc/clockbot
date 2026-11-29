@@ -52,11 +52,11 @@ from ..alerts.intake import AlertIntake
 from ..alerts.replay import ReplayGuard
 from ..alerts.views import agent_view
 from ..profile import Profile, ProfileError, Reason, load as load_profile
-from ..readings import ReadingsSource
+from ..readings import ReadingsSource, mounts
 from ..runbooks import load_runbooks
 from ..watch import freehours
 from ..watch.watcher import JobLedger, Watcher
-from . import config, jobs, preconditions as pre, registry as reg, shadow as shadow_mod
+from . import config, folders, jobs, preconditions as pre, registry as reg, shadow as shadow_mod
 from .approvals import Approvals
 from .oplog import AlertBook, Lockdown, OpsLog
 from .origin import install as guard_origin
@@ -317,6 +317,7 @@ def _service_drivers(profile: Profile, drivers: dict) -> dict:
     return {sid: drivers[svc.platform.kind] for sid, svc in profile.services.items() if svc.platform.kind in drivers}
 
 
+FOLDER_CHECK_S = 10.0    # a reload's check of the new file's disks and folders (container install)
 SWEEP_S = 15.0           # how often the file's alert book is swept for alerts nobody repeated (rules on or off)
 FREE_HOURS_EVERY_S = 600.0  # the free-hours guard reads the plan facts at start and every 10 minutes (map 4.6)
 FACTS_TIMEOUT_S = 5.0
@@ -1143,6 +1144,16 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             try:
                 profile = _load_file(cur["path"])
                 registry = reg.build(profile, driver_table, reader, clock, log, runner=actions)
+                # The container install: the same folder check as the start, so a disk line added later never reads
+                # the container's own disk (on a thread under a deadline: a dead mount hangs a stat)
+                view = mounts.active()
+                if view is not None:
+                    try:
+                        bad = await asyncio.wait_for(asyncio.to_thread(folders.reasons, profile, view), FOLDER_CHECK_S)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        bad = [Reason("", None, f"the folders of the new file did not answer in {FOLDER_CHECK_S:g} s")]
+                    if bad:
+                        raise ProfileError(bad)
             except ProfileError as exc:
                 rows = [{"path": r.path, "line": r.line, "message": r.message} for r in exc.reasons]
                 log.append("config_reload_refused", reasons=rows, name=cur["path"].name)

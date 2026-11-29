@@ -6,12 +6,13 @@ therefore counts only when it lies inside a bind or volume mount the owner added
 else is refused at start (`clockbot.opsapi.launch`) and read as not_checked afterwards, never as a number.
 
 The mount table is `/proc/self/mountinfo` (`parse_mountinfo` is a pure parser, no shell-out). A path is judged by
-the mount that serves it: the one with the longest mount point that holds the path (the last listed wins a tie).
+the mount that serves it: the last one listed that holds the path (a mount made later hides an earlier one at the
+same mount point or above it).
 That mount is the owner's unless it is
   - the root (`/`: the image's overlay, or whatever graph driver Docker uses),
   - a pseudo or memory filesystem (tmpfs, proc, sysfs, devpts, cgroup, ...: `/tmp` is one),
   - under `/proc`, `/sys` or `/dev`,
-  - a file Docker puts in every container (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`),
+  - a file Docker puts in every container (`/etc/hosts`, `/etc/hostname`, `/etc/resolv.conf`, `/sbin/docker-init`),
   - or Clockbot's own: the data volume and the setup file (`own`).
 
 The host install does not use any of this: the ops API is on the host, and no view is active.
@@ -25,7 +26,9 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
 MOUNTINFO = "/proc/self/mountinfo"
-DOCKER_FILES = ("/etc/hosts", "/etc/hostname", "/etc/resolv.conf")
+# Files Docker puts in every container: the resolver files, and (compose `init: true`) the host's docker-init binary.
+DOCKER_FILES = ("/etc/hosts", "/etc/hostname", "/etc/resolv.conf", "/sbin/docker-init", "/usr/sbin/docker-init")
+MEMORY_FS = frozenset({"tmpfs", "ramfs"})
 SYSTEM_TREES = ("/proc", "/sys", "/dev")
 NOT_FOLDER_FS = frozenset({
     "overlay", "overlayfs", "aufs", "tmpfs", "ramfs", "rootfs", "proc", "sysfs", "devtmpfs", "devpts", "mqueue",
@@ -75,7 +78,7 @@ def parse_mountinfo(text: str) -> list[Mount]:
 @dataclass(frozen=True)
 class Verdict:
     ok: bool
-    code: str      # ok | not_mounted | read_only | not_writable | not_readable | relative
+    code: str      # ok | not_mounted | memory_fs | missing | read_only | not_writable | not_readable | relative
     why: str
 
 
@@ -100,11 +103,14 @@ class ContainerView:
 
     def __init__(self, table: Iterable[Mount], own: Iterable[str] = ("/data",),
                  realpath: Callable[[str], str] | None = None,
-                 access: Callable[[str, bool], bool] | None = None):
+                 access: Callable[[str, bool], bool] | None = None,
+                 exists: Callable[[str], bool] | None = None):
         self.table = list(table)
         self.own = frozenset(posixpath.normpath(p) for p in own if p)
         self.realpath = realpath or _resolve
         self.access = access or _can
+        # a caller that fakes `access` fakes the file system too: its paths are not on this machine
+        self.exists = exists or (os.path.exists if access is None else (lambda _p: True))
 
     def _owners(self, m: Mount) -> bool:
         mp = m.mountpoint
@@ -115,12 +121,12 @@ class ContainerView:
         return m.fstype not in NOT_FOLDER_FS
 
     def serving(self, path: str) -> Mount | None:
-        """The mount that serves an absolute, resolved path: the longest mount point holding it, the last listed on a tie."""
+        """The mount that serves an absolute, resolved path: the last one listed that holds it (a later mount at the
+        same mount point, or above it, hides an earlier one: `mountinfo` lists mounts in the order they were made)."""
         best: Mount | None = None
         for m in self.table:
             mp = m.mountpoint
-            holds = mp == "/" or path == mp or path.startswith(mp.rstrip("/") + "/")
-            if holds and (best is None or len(mp) >= len(best.mountpoint)):
+            if mp == "/" or path == mp or path.startswith(mp.rstrip("/") + "/"):
                 best = m
         return best
 
@@ -132,9 +138,17 @@ class ContainerView:
         except (OSError, ValueError):
             return Verdict(False, "not_mounted", "cannot be resolved in this container")
         m = self.serving(real)
+        if (m is not None and m.fstype in MEMORY_FS and m.mountpoint not in self.own and m.mountpoint not in DOCKER_FILES
+                and not any(m.mountpoint == t or m.mountpoint.startswith(t + "/") for t in SYSTEM_TREES)):
+            return Verdict(False, "memory_fs", "on a memory filesystem (tmpfs, the container's own or a host one you "
+                                               "bound): that is not read as a disk and compress_logs does not work "
+                                               "in it, so use a folder on a real disk")
         if m is None or not self._owners(m):
             return Verdict(False, "not_mounted",
                            "not a folder mounted into this container, so it would read the container's own disk")
+        if not self.exists(real):
+            return Verdict(False, "missing", "does not exist in this container (it is not under the mount's folder: "
+                                             "create it on the host, or fix the path)")
         if writable:
             if not m.writable:
                 return Verdict(False, "read_only", "on a read-only mount, and this needs a folder the ops API can "
@@ -171,11 +185,18 @@ def compose_line(path: str, writable: bool) -> str:
 
 # ---- the one view the running ops API asks (set by the launcher; None = the ops API is on the host) ------------
 _active: ContainerView | None = None
+_unreadable: str = ""
 
 
-def activate(view: ContainerView | None) -> None:
-    global _active
-    _active = view
+def activate(view: ContainerView | None, unreadable: str = "") -> None:
+    """Set the view (None: the ops API is on the host). `unreadable` says why the mount table could not be read; the
+    view is then empty and refuses everything."""
+    global _active, _unreadable
+    _active, _unreadable = view, unreadable
+
+
+def unreadable() -> str:
+    return _unreadable
 
 
 def active() -> ContainerView | None:

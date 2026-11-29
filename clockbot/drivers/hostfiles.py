@@ -92,6 +92,21 @@ def rotated_files(folder: str, include_links: bool = False) -> list[str]:
         raise DriverError(f"the folder {folder!r} is not a directory this process can list") from None
 
 
+def _judge_opened(dfd: int, folder: str) -> None:
+    """In the container install (a mount view is active), judge the folder this descriptor really is, not the path it
+    was reached by: a symlink swapped in after the start's check must never send compress into `/data` or `/tmp`."""
+    from ..readings import mounts          # lazily: the readings package imports this one
+    if mounts.active() is None:
+        return
+    try:
+        real = os.readlink(f"/proc/self/fd/{dfd}")
+    except OSError:
+        raise DriverRefused(f"compress_logs: cannot tell where the declared folder {folder!r} really is; nothing done") from None
+    why = mounts.folder_problem(real)
+    if why is not None:
+        raise DriverRefused(f"compress_logs: the declared folder {folder!r} opens at {real}, which is {why}; nothing done")
+
+
 def compress_steps(folder: str) -> list[DriverStep]:
     """One step per rotated file of the declared folder. `folder` is the action's declared folder, never a request value."""
     if not fd_ops():
@@ -102,6 +117,7 @@ def compress_steps(folder: str) -> list[DriverStep]:
     except OSError:
         raise DriverError(f"compress_logs: the declared folder {folder!r} is not a directory") from None
     try:
+        _judge_opened(dfd, folder)
         st = os.fstat(dfd)
         ident = (st.st_dev, st.st_ino)
         names = sorted(e.name for e in os.scandir(dfd)

@@ -32,11 +32,11 @@ from typing import Any
 
 import httpx
 
+from clockbot.opsapi import folders
 from clockbot.opsapi.app import create_app
 from clockbot.opsapi.registry import PLATFORM_VERBS
 from clockbot.profile import Profile, ProfileError, Reason, load
 from clockbot.readings import ReadingsSource, log_tail_for, mounts
-from clockbot.readings.host import _compress_folders, declared_disk_paths
 
 PORT = 7000
 HOST_FLAG = "CLOCKBOT_HOST_DRIVERS"
@@ -145,38 +145,13 @@ def drivers_for(profile: Profile, env: Mapping[str, str] = os.environ, http: htt
     return out
 
 
-def _folder_reason(where: str, path: str, writable: bool, verdict: mounts.Verdict) -> Reason:
-    line = mounts.compose_line(path, writable)
-    if verdict.code == "relative":
-        return Reason(where, None, f"{path} must be an absolute path (the same path inside the ops API container as on "
-                                   f"the host); see {mounts.DOCS}")
-    if verdict.code in ("not_writable", "not_readable"):
-        return Reason(where, None, f"{path} is {verdict.why}. See {mounts.DOCS}")
-    if verdict.code == "read_only":
-        return Reason(where, None, f"{path} is on a read-only mount, and compress_logs needs the folder writable: make "
-                                   f"its volumes line under `opsapi:` in deploy/docker/compose.yml writable (no "
-                                   f"read_only), as {line} ; see {mounts.DOCS}")
-    what = "compress_logs needs it writable" if writable else "a disk reading needs it read-only, no more"
-    return Reason(where, None, f"{path} is not a folder the ops API container can see (it would read the container's "
-                               f"own disk, not yours); {what}. Add under `opsapi:` `volumes:` in "
-                               f"deploy/docker/compose.yml: {line} ; see {mounts.DOCS}")
-
-
 def _check_folders(profile: Profile, env: Mapping[str, str], path: str,
                    view: mounts.ContainerView | None) -> list[Reason]:
-    """The container install only (ops API not on the host): every declared disk path and compress_logs folder must be
-    inside a mount the owner added to this container, a compress folder on a writable one. Sets the view the readings
-    ask afterwards (`mounts.activate`). The host install reads its own disks: no view, no reasons."""
+    """The container install only (ops API not on the host): load the container's mount view and make it the one the
+    readings ask, whether or not the file has a disk line yet (a line added later and applied with /v1/reload meets it).
+    Every declared disk path and compress_logs folder must be inside a mount the owner added to this container, a
+    compress folder on a writable one. The host install reads its own disks: no view, no reasons."""
     if _on_host(env):
-        mounts.activate(None)
-        return []
-    needs: dict[str, tuple[str, bool]] = {}
-    for aid, action in profile.actions.items():
-        for folder in _compress_folders(action):
-            needs[folder] = (f"actions.{aid}.folder", True)
-    for disk in declared_disk_paths(profile):
-        needs.setdefault(disk, (f"disk.{disk}.used_ratio", False))
-    if not needs:
         mounts.activate(None)
         return []
     unreadable = ""
@@ -185,18 +160,8 @@ def _check_folders(profile: Profile, env: Mapping[str, str], path: str,
             view = mounts.load_view(own=mounts.own_mounts(env, path))
         except OSError as exc:
             view, unreadable = mounts.ContainerView([]), f"{type(exc).__name__}: {exc}"
-    mounts.activate(view)
-    reasons: list[Reason] = []
-    for folder, (where, writable) in needs.items():
-        if unreadable:
-            reasons.append(Reason(where, None, f"cannot check that this container sees {folder}: "
-                                               f"{mounts.MOUNTINFO} is unreadable ({unreadable}); if this ops API runs "
-                                               f"on the host, not in a container, it is started with {HOST_FLAG}=1"))
-            continue
-        verdict = view.verdict(folder, writable)
-        if not verdict.ok:
-            reasons.append(_folder_reason(where, folder, writable, verdict))
-    return reasons
+    mounts.activate(view, unreadable)
+    return folders.reasons(profile, view, unreadable)
 
 
 def build(env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = None, clock: Any = None,

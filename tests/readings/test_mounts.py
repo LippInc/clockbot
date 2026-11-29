@@ -35,6 +35,15 @@ SAMPLE = r"""
 1519 1500 8:17 /srv/with\040space /srv/with\040space rw,relatime - ext4 /dev/sdb1 rw
 1520 1500 0:132 / /scratch rw,relatime - tmpfs tmpfs rw
 1521 1500 8:17 /srv/app/uploads/inner /srv/app/uploads/inner ro,relatime - ext4 /dev/sdb1 rw
+1522 1500 8:17 /srv/h/child /srv/hidden/child rw,relatime shared:1 master:2 - ext4 /dev/sdb1 rw
+1523 1500 0:133 / /srv/hidden rw,relatime - tmpfs tmpfs rw
+1524 1500 8:1 /usr/bin/docker-init /sbin/docker-init ro,relatime - ext4 /dev/sda1 rw,discard
+1525 1500 8:17 /srv/tab\011name /srv/tab\011name rw,relatime shared:3 master:4 propagate_from:5 - ext4 /dev/sdb1 rw
+1526 1500 8:17 /srv/nl\012x /srv/nl\012x rw,relatime - ext4 /dev/sdb1 rw
+1527 1500 8:17 /srv/back\134slash /srv/back\134slash rw,relatime - ext4 /dev/sdb1 rw
+1528 1500 0:134 / /mnt/membind rw,relatime - tmpfs tmpfs rw
+1529 1500 8:17 /srv/dup /srv/dup rw,relatime - ext4 /dev/sdb1 rw
+1530 1500 0:135 / /srv/dup rw,relatime - tmpfs tmpfs rw
 """
 
 
@@ -64,7 +73,7 @@ def test_parser_skips_a_line_it_cannot_read():
 def test_not_the_owners_mounts_are_not_visible(view, path):
     # the overlay root, tmpfs, pseudo filesystems, Docker's file mounts and Clockbot's own are not the owner's folders
     assert view.verdict(path).ok is False
-    assert view.verdict(path).code == "not_mounted"
+    assert view.verdict(path).code == ("memory_fs" if path in ("/tmp", "/tmp/x", "/scratch") else "not_mounted")
 
 
 @pytest.mark.parametrize("path", ["/srv/app/logs", "/srv/app/logs/sub", "/srv/app/uploads", "/var/log/app",
@@ -157,3 +166,5 @@ def test_can_enters_a_folder_and_reads_a_plain_file(tmp_path):
     assert mounts._can(str(d), False) and mounts._can(str(f), False)
     assert mounts._can(str(d), True)
     assert not mounts._can(str(tmp_path / "missing"), False)
+
+

@@ -41,9 +41,9 @@ def compress(folder):
     return COMPRESS.replace("FOLDER", folder)
 
 
-def view(access=lambda p, w: True):
+def view(access=lambda p, w: True, exists=None):
     return mounts.ContainerView(mounts.parse_mountinfo(SAMPLE), own=("/data", "/etc/clockbot/clockbot.yaml"),
-                                realpath=posixpath.normpath, access=access)
+                                realpath=posixpath.normpath, access=access, exists=exists)
 
 
 @pytest.fixture(autouse=True)
@@ -133,12 +133,35 @@ def test_every_bad_path_is_named_in_one_start(tmp_path):
     assert len(r) == 2 and any("/opt/applogs" in x for x in r) and any("target: /var/log," in x for x in r)
 
 
-def test_no_declared_disk_starts_without_asking_the_mount_table(tmp_path, monkeypatch):
-    def boom(*a, **k):
-        raise AssertionError("mountinfo read with nothing to check")
-    monkeypatch.setattr(launch.mounts, "load_view", boom)
+def test_no_declared_disk_still_loads_and_activates_the_view(tmp_path, monkeypatch):
+    # M1: a disk line added later (and applied with /v1/reload) must meet a view, never the container's own overlay
+    seen = []
+    monkeypatch.setattr(launch.mounts, "load_view", lambda *a, **k: seen.append(1) or view())
     path = write(tmp_path, DISK_FILE.split("impact:")[0])
     launch.build(env_for(path), http=httpx.AsyncClient(), create=lambda **kw: "app")
+    assert seen == [1] and mounts.active() is not None
+    assert "mounted" in mounts.refusal("/var/log") and mounts.refusal("/srv/app/logs") is None
+
+
+def test_no_declared_disk_and_an_unreadable_mount_table_starts_with_a_view_that_sees_nothing(tmp_path, monkeypatch):
+    def gone(*a, **k):
+        raise OSError("no /proc")
+    monkeypatch.setattr(launch.mounts, "load_view", gone)
+    path = write(tmp_path, DISK_FILE.split("impact:")[0])
+    launch.build(env_for(path), http=httpx.AsyncClient(), create=lambda **kw: "app")
+    assert mounts.active() is not None and mounts.refusal("/srv/app/logs") is not None
+    assert "no /proc" in mounts.unreadable()
+
+
+def test_a_missing_folder_is_told_as_missing_not_as_permissions(tmp_path):
+    r = refused(tmp_path, MOUNTED_DISK, view(exists=lambda p: False))
+    assert len(r) == 1 and "does not exist" in r[0] and "permission" not in r[0] and "Add under" not in r[0]
+
+
+def test_a_memory_filesystem_is_not_told_to_add_a_line_that_is_there(tmp_path):
+    text = DISK_FILE.replace("/var/log.used_ratio", "/mnt/membind.used_ratio")
+    r = refused(tmp_path, text)
+    assert len(r) == 1 and "tmpfs" in r[0] and "Add under" not in r[0] and "source: /mnt/membind" not in r[0]
 
 
 def test_an_unreadable_mount_table_refuses_the_disks_it_cannot_check(tmp_path, monkeypatch):

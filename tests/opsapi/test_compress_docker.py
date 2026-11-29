@@ -93,3 +93,31 @@ async def test_the_docker_driver_still_refuses_compress_and_says_what_really_hap
     msg = str(e.value)
     assert "ops API" in msg and "folder" in msg and "writable" in msg
     assert "Docker's own storage, which Clockbot never touches" not in msg and "systemd/host path" not in msg
+
+
+# ---- fix run 1, M2: the folder check never blocks the event loop -------------------------------------------------
+async def test_a_hanging_folder_check_is_not_checked_and_the_loop_keeps_running(make, tmp_path, monkeypatch):
+    """A dead network mount hangs `realpath`/`access`: the check runs on the readings pool under a deadline, so the
+    answer is not_checked, quickly, and the event loop keeps ticking (the kill switch still answers)."""
+    import asyncio
+    import time
+
+    from clockbot.opsapi import verbs
+    rig, _ = await ready(make, tmp_path)
+    monkeypatch.setattr(verbs, "FOLDER_TIMEOUT_S", 0.2)
+    monkeypatch.setattr(mounts, "folder_problem", lambda folder: time.sleep(1.5))      # the planted slow call
+    ticks = []
+
+    async def ticker():
+        while True:
+            ticks.append(time.monotonic())
+            await asyncio.sleep(0.02)
+    t = asyncio.create_task(ticker())
+    t0 = time.monotonic()
+    res = await rig.check("squeeze")
+    took = time.monotonic() - t0
+    t.cancel()
+    c = named(res, "folder_writable")
+    assert c["state"] == "not_checked" and res["would_run"] is False
+    assert took < 1.0, f"the check waited for the hung call ({took:.2f} s)"
+    assert len(ticks) >= 5 and max(b - a for a, b in zip(ticks, ticks[1:])) < 0.5, "the event loop was blocked"
