@@ -171,3 +171,30 @@ async def test_a_restart_pages_a_hand_over_whose_page_the_ops_api_did_not_send(t
     m2 = restarted(ops, clock, tmp_path, m)
     assert await m2.recover() == ([iid] if repaged else [])
     assert [(p["incident_id"], p["kind"]) for p in ops.pages] == ([(iid, "your_turn")] if repaged else [])
+
+
+# ---- follow-up 5 item 3: the audit log is on the same full disk ---------------------------------------------------
+async def test_when_the_report_and_the_audit_log_are_both_refused_the_page_still_goes_out_once(tmp_path, monkeypatch):
+    clock, ops, m = setup(tmp_path)
+    refused_switch(ops)
+    full = {"disk": False}
+
+    def full_disk(report, folder):
+        full["disk"] = True                  # from here on the disk refuses every write
+        raise OSError(28, "No space left on device")
+    monkeypatch.setattr(rep, "write", full_disk)
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "fpD")])
+    inc = m.incidents[iid]
+    real_append = inc.audit.append
+
+    def append(type_, **data):
+        if full["disk"]:
+            raise OSError(28, "No space left on device")
+        return real_append(type_, **data)
+    monkeypatch.setattr(inc.audit, "append", append)
+    await finish(m)
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(iid, "your_turn")]   # once, not twice
+    assert any("could not write its full report" in ln for ln in ops.pages[0]["lines"])
+    assert inc.phase == incmod.CLOSED and inc.outcome == rep.HANDOVER
+    outcomes = [e["data"]["outcome"] for e in read_events(tmp_path / iid / "audit.jsonl") if e["type"] == "outcome"]
+    assert outcomes == [rep.HANDOVER]        # logged before the disk filled; the close is not made twice
