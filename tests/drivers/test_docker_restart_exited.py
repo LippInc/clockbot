@@ -227,17 +227,54 @@ async def test_the_refusal_names_both_labels_and_the_declared_pair(env):
     assert "project='notes' service='web'" in msg
 
 
-async def test_without_a_declaration_the_name_must_agree_with_its_own_labels(env):
-    env.docker.add("idrapp-web-9", project="idrapp", service="web")         # a name that passes the proxy rule of project idrapp
-    _relabel(env, "idrapp-web-9", project="elsewhere")                      # ... but Compose never made it for that project
-    fresh = DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(env.docker.handler)), env.clock)
-    with pytest.raises(StepFailed, match="name of the form <project>-<service>-<number> for its own labels"):
-        await fresh.steps("restart", "idrapp-web-9", {})[0].fn(CancelToken())
-    assert not [c for c in env.docker.calls if c[0] == "POST"]
-
-
 async def test_state_reads_nothing_from_a_container_with_the_wrong_labels(env):
     env.docker.add("notes-web-1")
     assert (await env.driver.state(env.web))["running"] == 1
     _relabel(env, "notes-web-1", project="idrapp")
     assert await env.driver.state(env.web) == {}
+
+
+# ---- fix run 1, LOW-3: no recorded declaration, no restart ("resolve first") -------------------------------------------------
+def fresh_driver(env):
+    return DockerDriver("http://dockguard:2375", httpx.AsyncClient(transport=httpx.MockTransport(env.docker.handler)), env.clock)
+
+
+async def test_a_restart_step_for_a_container_nobody_resolved_is_refused_with_resolve_first_and_sends_nothing(env):
+    env.docker.add("notes-web-1")
+    with pytest.raises(StepFailed, match="resolve first"):
+        await fresh_driver(env).steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+    assert env.docker.calls == [], "not even the inspect is sent"
+
+
+async def test_the_hyphen_split_cannot_fool_the_label_check(env):
+    # declared project `a`, service `b-c`; a container of project `a-b`, service `c` carries the name `a-b-c-1`, which is
+    # also `a` + `b-c` + `-1` to the proxy's name rule. Its own labels are consistent with its name, so only the declaration
+    # (which nobody recorded for this instance) can tell it is not the declared service's.
+    env.docker.add("a-b-c-1", project="a-b", service="c")
+    with pytest.raises(StepFailed, match="resolve first"):
+        await fresh_driver(env).steps("restart", "a-b-c-1", {})[0].fn(CancelToken())
+    assert [c for c in env.docker.calls if c[0] == "POST"] == []
+
+
+async def test_after_a_resolve_of_the_declared_service_the_same_step_runs(env):
+    env.docker.add("notes-web-1")
+    drv = fresh_driver(env)
+    assert await drv.resolve(env.web, verb="restart") == "notes-web-1"
+    out = await drv.steps("restart", "notes-web-1", {})[0].fn(CancelToken())
+    assert out["container"] == "notes-web-1" and [c for c in env.docker.calls if c[0] == "POST"]
+
+
+async def test_a_resolve_of_one_service_does_not_declare_another_container(env):
+    env.docker.add("notes-web-1")
+    env.docker.add("a-b-c-1", project="a-b", service="c")
+    drv = fresh_driver(env)
+    await drv.resolve(env.web, verb="restart")
+    with pytest.raises(StepFailed, match="resolve first"):
+        await drv.steps("restart", "a-b-c-1", {})[0].fn(CancelToken())
+
+
+async def test_state_records_the_declaration_as_well(env):
+    env.docker.add("notes-web-1")
+    drv = fresh_driver(env)
+    await drv.state(env.web)
+    assert (await drv.steps("restart", "notes-web-1", {})[0].fn(CancelToken()))["container"] == "notes-web-1"
