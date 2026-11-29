@@ -271,14 +271,14 @@ actions:
     reversible: true                           # sandbox-only: critic F11; the way back is flag_recommendations_off (the platform takes any listed value back: sandbox/platform/app.py:21-25)
     undo: flag_recommendations_off
 
-# The shop's runbooks (runbooks/*.yaml), in today's try order: the file's own order, except where
-# clockbot/agent/rules.py:32-35 PRIORITY reorders (log level before compress; the feature off before a restart).
+# The shop's runbooks (runbooks/*.yaml), in today's try order: the agent tries each alert's entries in the order
+# listed here (rules.candidates; log level before compress, the feature off before a restart).
 # Every entry names its phase (amendment R1): `ops:` entries are {action, on: firing}, `on_resolve:` entries are
 # {action, on: resolved}. A plain id would be released by a firing OR a recently resolved alert.
 runbooks:
   ShopErrorRateHigh:   [{action: switch_back, on: firing}, {action: flag_degraded_on, on: firing}]               # runbooks/ShopErrorRateHigh.yaml:11-16
   ShopLatencyHigh:     [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]       # runbooks/ShopLatencyHigh.yaml:10-17
-  ShopLogVolumeFull:   [{action: flag_log_level_info, on: firing}, {action: compress_logs, on: firing}]          # runbooks/ShopLogVolumeFull.yaml:9-14, rules.py:33
-  ShopMemoryHigh:      [{action: flag_recommendations_off, on: firing}, {action: restart_service, on: firing}]   # runbooks/ShopMemoryHigh.yaml:9-14, rules.py:34
+  ShopLogVolumeFull:   [{action: flag_log_level_info, on: firing}, {action: compress_logs, on: firing}]          # runbooks/ShopLogVolumeFull.yaml:9-14, listed order
+  ShopMemoryHigh:      [{action: flag_recommendations_off, on: firing}, {action: restart_service, on: firing}]   # runbooks/ShopMemoryHigh.yaml:9-14, listed order
   PaymentsUnreachable: [{action: flag_degraded_on, on: firing}, {action: flag_degraded_off, on: resolved}]      # runbooks/PaymentsUnreachable.yaml:10-17
 runbook_fallback: none   # sandbox-only: an alert with no runbook of its own releases nothing (today: runbook_gate, preconditions.py:58-61)

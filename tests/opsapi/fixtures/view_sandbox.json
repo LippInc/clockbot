@@ -1,5 +1,5 @@
 {
- "sha256": "29b08b6de1c5220554e216b5c0aeedbace1e30d5a4a6b2971f0258c56027abb2",
+ "sha256": "835adee2c2685771979e83b2736d0dceed355ecf323fc66d04fcf62c8b6a823f",
  "app": {
   "name": "shop",
   "description": "A small web shop. The shop runs in two colors, shop-blue and shop-green, behind a router that sends traffic to one of them (the active color); it depends on a payments service it does not run, and it writes logs to a shared log volume.",
