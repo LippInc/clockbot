@@ -41,13 +41,26 @@ _chmod = os.chmod                # a seam: tests record the call, so the mode-se
 
 
 def make_private(path: Path, posix: bool | None = None, chmod=None) -> None:
-    """The install's .env holds the agent key, the approval token and the Anthropic key: owner read/write only (0600)."""
+    """The install's .env holds the agent key, the approval token and the Anthropic key: owner read/write only (0600).
+    Says one line, and goes on, when the mode could not be set."""
     if _POSIX if posix is None else posix:
         try:
             (chmod or _chmod)(path, 0o600)
         except OSError as e:     # e.g. a file owned by another user, or a mount that refuses chmod: say so, finish the run
             print(f"setup.py: could not set mode 0600 on {path} ({e.strerror or e}); the file keeps the mode it has. "
                   "Check it with ls -l: it holds your keys.", file=sys.stderr)
+
+
+def set_dir_mode(path: Path, bits: int, posix: bool | None = None, chmod=None) -> None:
+    """Give a folder the mode the containers need. A mode the file system refuses is one line, and the run goes on."""
+    try:
+        if _POSIX if posix is None else posix:
+            (chmod or _chmod)(path, bits)
+        else:
+            path.chmod(bits)
+    except OSError as e:
+        print(f"setup.py: could not set mode {bits:04o} on {path} ({e.strerror or e}); the folder keeps the mode it has. "
+              "If the containers cannot write there, make it writable for uid 10001 yourself.", file=sys.stderr)
 
 
 def write_private(path: Path, text: str) -> None:
@@ -201,7 +214,7 @@ def write_install_env(path: Path, project: str | None = None) -> int:
     for name, bits in INSTALL_DIRS.items():
         d = path.parent / name
         d.mkdir(parents=True, exist_ok=True)
-        d.chmod(bits)
+        set_dir_mode(d, bits)
     print(f"{', '.join(INSTALL_DIRS)}: ready for the containers ({path.parent})")
     if not values.get("APP_NETWORK", "").strip("\"' "):      # once it is set, saying "echo ... >>" again would append a second line
         print(f"Next: echo APP_NETWORK=<your app's network> >> {path}      (docker network ls lists the networks)")
@@ -245,7 +258,7 @@ def write_env(path: Path, install: bool, project: str | None = None) -> int:
     for name in BIND_DIRS:
         d = path.parent / name
         d.mkdir(parents=True, exist_ok=True)
-        d.chmod(0o777)
+        set_dir_mode(d, 0o777)
     print(f"{', '.join(BIND_DIRS)}: ready for the containers to write")
     return 0
 
