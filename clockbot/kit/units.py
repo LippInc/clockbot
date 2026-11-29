@@ -366,28 +366,47 @@ def _apt_scrape_jobs() -> str:
 
 
 def apt_files(systemd_collector: bool = False) -> dict[str, str]:
-    """What the apt path prints (and, with --write, saves under /etc/clockbot-kit/apt/): the scrape jobs to add,
-    and the flags to ADD to the ARGS line of the distro's two /etc/default files. The owner keeps every flag already
-    there; no retention flag is ever suggested, because a shorter retention deletes the owner's older data (the
-    kit needs 2 days, Prometheus keeps 15 by default). Clockbot writes none of the distro's own files."""
-    node_flags = " ".join([f"--web.listen-address={NODE_EXPORTER_LISTEN}"] + (["--collector.systemd"] if systemd_collector else []))
+    """What the apt path prints (and, with --write, saves under /etc/clockbot-kit/apt/): the scrape jobs to add, and a text
+    for each of the distro's two /etc/default files. The kit needs no change to either: it asks 127.0.0.1, which the distro's
+    default listen address (all interfaces) and loopback both answer. The one flag the kit does need is the systemd collector,
+    and only when the owner asked for it. Loopback is an optional hardening line that says what it cuts off: the owner's own
+    setup is not changed to suit Clockbot. The owner keeps every flag already there; no retention flag is ever suggested,
+    because a shorter retention deletes the owner's older data (the kit needs 2 days, Prometheus keeps 15 by default).
+    Clockbot writes none of the distro's own files."""
+    if systemd_collector:
+        node_head = (
+            "# For /etc/default/prometheus-node-exporter. Clockbot never writes that file. You asked for the systemd collector, so ADD this\n"
+            "# flag inside the quotes of the ARGS line there, and keep every flag you already have:\n"
+            "#   --collector.systemd\n"
+            "# Then: sudo systemctl restart prometheus-node-exporter\n"
+            "# Optional hardening, only if you want it. ADD this flag too, inside the same quotes:\n"
+        )
+    else:
+        node_head = (
+            "# For /etc/default/prometheus-node-exporter. Clockbot never writes that file, and the kit needs no change to it: its scrape job\n"
+            "# asks 127.0.0.1:9100, which works with the distro's default listen address (all interfaces) and with loopback.\n"
+            "# Optional hardening, only if you want it. ADD this flag inside the quotes of the ARGS line there, and keep every flag you\n"
+            "# already have:\n"
+        )
     return {
         "scrape-jobs.yml": _apt_scrape_jobs(),
         "etc-default-prometheus": (
-            "# For /etc/default/prometheus. Clockbot never writes that file. ADD this flag inside the quotes of the ARGS line there,\n"
-            "# and keep every flag you already have:\n"
-            f"#   --web.listen-address={PROMETHEUS_LISTEN}\n"
-            "# It makes Prometheus listen on loopback only, so a reader on another host (Grafana, say) can no longer reach it.\n"
-            "# The kit needs at least 2 days of history, and Prometheus keeps 15 days by default. Keep your own retention flags and\n"
+            "# For /etc/default/prometheus. Clockbot never writes that file, and the kit needs no change to it: it reads Prometheus at\n"
+            "# 127.0.0.1:9090, which works with the distro's default listen address (all interfaces) and with loopback.\n"
+            "# History: the kit needs at least 2 days of history, and Prometheus keeps 15 days by default. Keep your own retention flags and\n"
             "# never set a shorter one: a shorter value deletes older data at the next retention run.\n"
-            "# Then: promtool check config /etc/prometheus/prometheus.yml && sudo systemctl restart prometheus\n"
+            "# Optional hardening, only if you want it. ADD this flag inside the quotes of the ARGS line there, and keep every flag you\n"
+            "# already have:\n"
+            f"#   --web.listen-address={PROMETHEUS_LISTEN}\n"
+            "# What it does: Prometheus then listens on loopback only. It cuts off remote readers: a Grafana, or anything on another host,\n"
+            "# can no longer reach it. If anything on another host reads your Prometheus, leave it out.\n"
+            "# If you add it: promtool check config /etc/prometheus/prometheus.yml && sudo systemctl restart prometheus\n"
         ),
         "etc-default-prometheus-node-exporter": (
-            "# For /etc/default/prometheus-node-exporter. Clockbot never writes that file. "
-            f"ADD {'these flags' if systemd_collector else 'this flag'} inside the quotes of the ARGS\n"
-            "# line there, and keep every flag you already have:\n"
-            f"#   {node_flags}\n"
-            "# It makes node_exporter listen on loopback only, so a reader on another host can no longer reach it.\n"
-            "# Then: sudo systemctl restart prometheus-node-exporter\n"
+            node_head
+            + f"#   --web.listen-address={NODE_EXPORTER_LISTEN}\n"
+            "# What it does: node_exporter then listens on loopback only. It cuts off remote readers: a Prometheus, or anything on another\n"
+            "# host, can no longer reach it. If another host scrapes this node_exporter, leave it out.\n"
+            "# If you add it: sudo systemctl restart prometheus-node-exporter\n"
         ),
     }

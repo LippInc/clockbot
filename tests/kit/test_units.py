@@ -487,7 +487,7 @@ def test_the_apt_text_never_suggests_a_retention_flag_so_it_cannot_shorten_histo
 
 
 def test_the_apt_text_says_add_keep_and_what_a_shorter_retention_does():
-    prom = units.apt_files()["etc-default-prometheus"]
+    prom = units.apt_files()["etc-default-prometheus"].replace("\n# ", " ")       # a sentence may wrap onto the next comment line
     assert "ADD this flag" in prom and "keep every flag you already have" in prom
     assert "never set a shorter one" in prom and "deletes older data" in prom and "loopback" in prom
 
@@ -570,6 +570,6 @@ def test_the_kits_own_scrape_of_localhost_works_whatever_address_the_distro_list
 
 
 def test_a_required_flag_stays_required_the_systemd_collector_is_asked_for():
-    text = units.apt_files(systemd_collector=True)["etc-default-prometheus-node-exporter"]
+    text = units.apt_files(systemd_collector=True)["etc-default-prometheus-node-exporter"].replace("\n# ", " ")
     assert "You asked for the systemd collector, so ADD this flag" in text
     assert text.index("--collector.systemd") < text.index("Optional hardening")

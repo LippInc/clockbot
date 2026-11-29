@@ -423,7 +423,8 @@ def show_plan(plan: Plan, write: bool) -> None:
             args = _current_args(plan.root, name)
             _say(f"     Your current ARGS in /etc/default/{name} (read-only, never changed): "
                  + (args if args else f"no /etc/default/{name} found"))
-        _say("2. Copy these into your own files. This tool never writes the distro's files "
+        _say("2. Copy the scrape job into your own file; the /etc/default texts are optional (read each: it says what to add, "
+             "and why it is optional). This tool never writes the distro's files "
              "(/etc/prometheus/prometheus.yml, /etc/default/prometheus, /etc/default/prometheus-node-exporter):")
     else:
         _say("Downloads (each file's sha256 must equal the value pinned in this kit, or nothing is written):")
@@ -455,7 +456,7 @@ def show_plan(plan: Plan, write: bool) -> None:
 
 def show_next_steps(plan: Plan) -> None:
     if plan.apt:
-        _say("3. Check your config, then restart the two services so the added flags and jobs take effect:")
+        _say("3. Check your config, then restart the two services so the added jobs, and any flag you chose to add, take effect:")
         _say("     promtool check config /etc/prometheus/prometheus.yml")
         _say("     sudo systemctl restart prometheus prometheus-node-exporter")
         _say('4. In clockbot.yaml: prometheus: {url: "http://127.0.0.1:9090"}')
