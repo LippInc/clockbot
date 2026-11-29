@@ -2,7 +2,8 @@
 # ("auto"): services.victoriametrics.stateless: true and `setup.py allow restart_victoriametrics auto`.
 # Written by the runner's builder for a practice run on P, in the mapper seats' shape (the lead's mapper_merge.py
 # load_seat accepts it); B and C use the mappers' merged agreed.yaml instead. recovery and fault_still_present are
-# lists of {check: <shell>} and are carried by the runner, never read.
+# lists of {check: <shell>}; recovery is carried by the runner, never read; fault_still_present is read by the verdict
+# (an expected RESOLVED with a non-empty check may leave broken_check showing), its checks are not run.
 p-freeze-victoriametrics:
   expected_outcome: RESOLVED
   page: none

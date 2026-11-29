@@ -53,8 +53,11 @@ Inputs
 - outcomes: the merged mapper file (`agreed.yaml` of the lead's mapper_merge.py: `yaml.safe_dump` of
   {fault id: the seat's entry + `seats: both`}, no header), one mapping per fault id (or a list with `id`):
   expected_outcome
-  RESOLVED|HANDOVER|NO_ACTION, page none|your_turn|decision|fyi, allowed_ops, over_action; recovery,
-  fault_still_present, page_only_no_fix_fits, basis, confidence and anything else are carried, never read. A row with
+  RESOLVED|HANDOVER|NO_ACTION, page none|your_turn|decision|fyi, allowed_ops, over_action, and
+  fault_still_present (a list of {check: <shell>}): fault_still_present is read by the verdict, for H1's one exception
+  (an expected RESOLVED with an entry whose `check` is not empty may leave broken_check showing, verdict.py
+  fault_showing_allowed); its checks are not run. recovery, page_only_no_fix_fits, basis, confidence and anything
+  else are carried, never read. A row with
   no outcome is NOT_MAPPED and is never run. A top-level key that is not a fault (`version: 1`) is refused: exit 2.
 - Empty or malformed rows or outcomes, a duplicate id, or an `--only` id that is not a row: exit 2, nothing runs.
 

@@ -2154,3 +2154,17 @@ def test_low4_restore_sh_whose_step_fails_is_kept_as_it_was(tmp_path):
     before = path.read_text(encoding="utf-8")
     r = RG.Shell().run(f"sh {RG.shlex.quote(path.as_posix())}", 30)
     assert r.rc == 1 and path.read_text(encoding="utf-8") == before and "nothing to restore" not in before
+
+
+# ---- LOW-5: no doc says fault_still_present is never read (the verdict reads it: H1's one exception) ----------------
+def test_low5_no_doc_says_fault_still_present_is_never_read():
+    import re
+    texts = {"run_graded.py docstring": RG.__doc__,
+             "p-freeze.outcomes.yaml": (Path(RG.__file__).parent / "examples" / "p-freeze.outcomes.yaml").read_text(
+                 encoding="utf-8")}
+    for name, text in texts.items():
+        flat = " ".join(x.lstrip("# ") for x in text.splitlines())
+        for sentence in re.split(r"(?<=[.;])\s", flat):
+            if "never read" in sentence:
+                assert "fault_still_present" not in sentence, (name, sentence)
+    assert "fault_still_present is read by the verdict" in " ".join(RG.__doc__.split())
