@@ -461,7 +461,7 @@ def _make_handler(role: str, data: dict[str, Any]):
                     try:
                         self.wfile.write(msg)
                         self.wfile.flush()
-                        for _ in range(120):
+                        while not getattr(self.server, "_stop_flag", False):
                             time.sleep(5)
                             self.wfile.write(b": ping\n\n")
                             self.wfile.flush()
@@ -488,6 +488,16 @@ def _make_handler(role: str, data: dict[str, Any]):
     return Handler
 
 
+class _QuietServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="Fake upstream fixture server for Clockbot dashboard testing.")
     ap.add_argument("--state", choices=STATES, default="incident")
@@ -499,7 +509,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     data = build_fixture_data(args.state)
-    servers: list[ThreadingHTTPServer] = []
+    servers: list[_QuietServer] = []
     specs = [("ops", args.ops_port), ("agent", args.agent_port)]
     if args.chaos_port:
         specs.append(("chaos", args.chaos_port))
@@ -507,8 +517,8 @@ def main(argv: list[str] | None = None) -> int:
         specs.append(("card", args.card_port))
 
     for role, port in specs:
-        srv = ThreadingHTTPServer((args.host, port), _make_handler(role, data))
-        srv.daemon_threads = True
+        srv = _QuietServer((args.host, port), _make_handler(role, data))
+        srv._stop_flag = False
         servers.append(srv)
         threading.Thread(target=srv.serve_forever, daemon=True).start()
         print(f"dash_fixture [{args.state}] {role} listening on http://{args.host}:{port}", flush=True)
@@ -521,6 +531,7 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(0.5)
     finally:
         for srv in servers:
+            srv._stop_flag = True
             srv.shutdown()
             srv.server_close()
     return 0
