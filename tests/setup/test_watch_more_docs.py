@@ -89,10 +89,17 @@ def test_every_error_count_line_holds_at_zero_errors(block, tmp_path):
     if re.search(r"^\s+writable:", block, re.MULTILINE) and not {"writable", "user"} <= set(Reading.model_fields):
         pytest.skip("the writable reading is not on this branch yet (detect-write adds it)")
     profile = _load_block(block, tmp_path)
+    from clockbot.watch.triggers import _OPPOSITE
     for ln in profile.impact or ():
         r = profile.readings.get(ln.reading)
         if r is not None and getattr(r, "kind", None) == "log_count":
             assert OPS[ln.op](0, ln.value), f"{ln.reading} {ln.op} {ln.value} fails at 0 error lines"
+            # LOW-C (fix run 2): CustomerCheckFailing fires when the opposite comparison holds (watch/triggers.py),
+            # so the line must also fire once the count passes `value:` - a line that can never fire
+            # (`op: ">=", value: 0`) holds at 0 forever and must go RED here too.
+            fire = OPS[_OPPOSITE[ln.op]]
+            assert fire(ln.value + 1, ln.value), \
+                f"{ln.reading} {ln.op} {ln.value}: never pages, not even above the owner's number"
 
 
 def test_the_recipe_counts_a_normal_minute_and_says_paging_needs_the_line_to_keep_failing():

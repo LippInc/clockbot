@@ -343,7 +343,7 @@ readings:
   web.data_writes: {writable: "/data", user: "root"}
 impact:
   - {reading: front_door, op: "==", value: 1}
-  - {reading: web.log_errors, op: ">", value: 20, for_s: 300}
+  - {reading: web.log_errors, op: "<", value: 20, for_s: 300}
   - {reading: web.data_writes, op: "==", value: 1}
 """
 
