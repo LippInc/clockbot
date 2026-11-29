@@ -50,3 +50,37 @@ async def test_a_folder_with_no_rotated_file_at_all_keeps_its_own_words(make, tm
     rot = named(res, "rotated_files_present")
     assert rot["state"] == "not_met"
     assert rot["detail"] == "no rotated file to compress in web's folder", rot["detail"]
+
+
+NO_FILE_WORDS = "no rotated file to compress in web's folder"
+
+
+async def test_a_tiny_file_beside_a_bigger_one_with_a_leftover_tmp_keeps_the_old_words(make, tmp_path):
+    rig, folder = await ready(make, tmp_path)
+    (folder / "app.log.1").write_text("x" * 10, encoding="utf-8")
+    (folder / "app.log.2").write_text("y" * 100, encoding="utf-8")
+    (folder / "app.log.2.gz.tmp").write_text("z", encoding="utf-8")   # the 100 B file is not counted: a copy is in the way
+    res = await rig.check("squeeze")
+    rot = named(res, "rotated_files_present")
+    assert rot["state"] == "not_met"
+    assert rot["detail"] == NO_FILE_WORDS, rot["detail"]              # not every rotated file is tiny: no size reason
+
+
+async def test_a_tiny_file_beside_a_rotated_name_that_is_a_folder_keeps_the_old_words(make, tmp_path):
+    rig, folder = await ready(make, tmp_path)
+    (folder / "app.log.1").write_text("x" * 10, encoding="utf-8")
+    (folder / "archive.1").mkdir()                                    # matches the rotation pattern, is not a regular file
+    res = await rig.check("squeeze")
+    rot = named(res, "rotated_files_present")
+    assert rot["state"] == "not_met"
+    assert rot["detail"] == NO_FILE_WORDS, rot["detail"]
+
+
+async def test_a_tiny_rotated_file_beside_a_big_live_log_still_says_why(make, tmp_path):
+    rig, folder = await ready(make, tmp_path)
+    (folder / "app.log.1").write_text("x" * 10, encoding="utf-8")
+    (folder / "app.log").write_text("l" * 200, encoding="utf-8")      # the live log is not a rotated file: it does not count
+    res = await rig.check("squeeze")
+    rot = named(res, "rotated_files_present")
+    assert rot["state"] == "not_met"
+    assert rot["detail"] == TINY_WORDS, rot["detail"]
