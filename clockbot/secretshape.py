@@ -123,7 +123,6 @@ MASK = "[secret masked]"
 # A word of a log line: a run with no space, quote, comma, semicolon, bracket, brace or pipe in it. `=`, `:`, `/`, `?` and
 # `&` stay inside, because the rules above read `key=value` and URL pieces.
 _WORD = re.compile(r"[^\s\"'`,;(){}\[\]<>|]+")
-_PEM_END = re.compile(r"-----END")
 
 
 def mask_secrets(line: str) -> str:
@@ -132,19 +131,52 @@ def mask_secrets(line: str) -> str:
     return _WORD.sub(lambda m: MASK if secret_rule(m.group()) is not None else m.group(), line)
 
 
+_STAMP_PREFIX = re.compile(r"\d{4}-\d\d-\d\dT[0-9:.]+(?:Z|[+-]\d\d:\d\d) ")
+_PEM_HEADER = re.compile(r"-----BEGIN [A-Z0-9 ]+-----\s*")
+_PEM_FOOTER = re.compile(r"-----END [A-Z0-9 ]+-----\s*")
+_PEM_BODY = re.compile(r"[A-Za-z0-9+/=]{1,76}\s*")
+
+
+def _prefix_and_text(line: str) -> list[tuple[str, str]]:
+    """The ways to read `line` as (prefix, text): after the time stamp a driver puts in front of it, else the whole line,
+    else after its first word (a source label). A PEM line is a line whose text, read any of these ways, is one."""
+    m = _STAMP_PREFIX.match(line)
+    if m:
+        return [(m.group(), line[m.end():])]
+    word, sep, rest = line.partition(" ")
+    return [("", line)] + ([(word + sep, rest)] if sep else [])
+
+
+def _pem_line(line: str, shape: re.Pattern) -> str | None:
+    """The prefix to keep when `line` is, apart from its prefix, exactly one line of the PEM kind `shape`; else None."""
+    for prefix, text in _prefix_and_text(line):
+        if shape.fullmatch(text):
+            return prefix
+    return None
+
+
 def mask_lines(lines: list[str]) -> list[str]:
-    """`mask_secrets` on each line, and every line between a `-----BEGIN` line and its `-----END` line (a private key's
-    body, which no single line need look secret) is masked whole. A key whose BEGIN is before the first line given is
-    only masked as far as its lines look secret-shaped one by one."""
+    """`mask_secrets` on each line, and a private key's lines masked whole: from a line that is a PEM header
+    (`-----BEGIN <WORDS>-----` and nothing else, after the time stamp) through the lines that look like a PEM body
+    (base64, up to 76 characters), ending with the `-----END` line. Key mode ends at the first line that is not a body
+    line, so a header in running text or a request path (`GET /-----BEGIN`) never hides the lines after it. A masked
+    line keeps its time stamp. A key whose header is before the first line given is only masked as far as its lines
+    look secret-shaped one by one."""
     out: list[str] = []
     in_key = False
     for line in lines:
         if in_key:
-            out.append(MASK)
-            in_key = _PEM_END.search(line) is None
-            continue
-        masked = mask_secrets(line)
-        out.append(masked)
-        if "-----BEGIN" in line and _PEM_END.search(line) is None:
+            footer = _pem_line(line, _PEM_FOOTER)
+            prefix = footer if footer is not None else _pem_line(line, _PEM_BODY)
+            if prefix is not None:
+                out.append(prefix + MASK)
+                in_key = footer is None
+                continue
+            in_key = False
+        header = _pem_line(line, _PEM_HEADER)
+        if header is not None:
+            out.append(header + MASK)
             in_key = True
+            continue
+        out.append(mask_secrets(line))
     return out
