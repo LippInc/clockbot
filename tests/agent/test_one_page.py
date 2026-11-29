@@ -46,7 +46,10 @@ def setup(tmp_path, mode="RULES", **limits):
 
 
 async def finish(m, timeout=10.0):
-    for _ in range(3):  # an incident opened meanwhile is waited for too
+    for _ in range(4):  # an incident (or reopen task) opened meanwhile is waited for too
+        reopen = list(getattr(m, "_reopen_tasks", ()) or ())
+        if reopen:
+            await asyncio.wait_for(asyncio.gather(*reopen, return_exceptions=True), timeout)
         tasks = [i.task for i in m.incidents.values() if i.task]
         await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout)
 
@@ -566,3 +569,109 @@ async def test_dependent_alert_known_bads_still_page(tmp_path):
     [db_id] = m.on_alerts([starting(alert("ServiceDown", "fp-db", service="db"), mark + 20)])
     await finish(m)
     assert [p["incident_id"] for p in ops.pages] == [web_id, db_id]
+
+
+# ---- item 2: still down after dependency recovers = a page -------------------------------------------------
+class _NullLog:
+    def append(self, *args, **kwargs):
+        return {}
+
+
+def _wire_intake(services, tmp_path):
+    from clockbot.alerts.book import AlertBook
+    from clockbot.alerts.intake import AlertIntake
+    from clockbot.alerts.views import agent_view
+    clock, ops, m = dep_setup(tmp_path, services)
+    book = AlertBook({"am": 900.0})
+    ik = AlertIntake(book, _NullLog(), lambda views: m.on_alerts(views))
+
+    async def book_alerts():
+        return {"firing": [agent_view(a, book.entry(a.key)) for a in book.firing(clock())],
+                "recently_resolved": [agent_view(a, book.entry(a.key)) for a in book.recently_resolved(900.0, clock())]}
+    ops.alerts = book_alerts
+    return clock, ops, m, ik
+
+
+def _am_alert(name, fp, service, starts_at, status="firing"):
+    from clockbot.alerts.record import Alert, make_id
+    return Alert(id=make_id("am", fp, starts_at), source="am", name=name, status=status, severity="critical",
+                 fingerprint=fp, service=service, starts_at=starts_at, ends_at=None,
+                 labels={"alertname": name, "service": service}, annotations={"summary": "down"})
+
+
+async def test_still_down_after_dependency_recovers_pages_within_next_delivery(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+    }
+    clock, ops, m, ik = _wire_intake(services, tmp_path)
+    t0 = clock.t
+    db_firing = _am_alert("ServiceDown", "fp-db", "db", t0)
+    ik.accept([db_firing], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 1
+    db_inc = ops.pages[0]["incident_id"]
+
+    clock.t += 50
+    web_firing = _am_alert("ServiceDown", "fp-web", "web", clock.t)
+    ik.accept([web_firing], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 1  # held back behind db
+    held_inc = next(iid for iid in m.incidents if iid != db_inc)
+    assert of_type(evs(tmp_path, held_inc), "page_held_back")[0]["already_paged"] == db_inc
+
+    # db recovers and resolves while web keeps firing (group webhook + resend / probe reassert)
+    clock.t += 70
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"), web_firing], clock.t)
+    clock.t += 10
+    ik.accept([web_firing], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 2, f"expected web to page after db resolved, got {ops.pages}"
+    assert ops.pages[1]["kind"] == "your_turn" and "web" in ops.pages[1]["title"]
+
+
+async def test_known_bad_when_web_also_resolves_with_db_no_page_is_sent(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+    }
+    clock, ops, m, ik = _wire_intake(services, tmp_path)
+    t0 = clock.t
+    ik.accept([_am_alert("ServiceDown", "fp-db", "db", t0)], clock.t)
+    await finish(m)
+    clock.t += 50
+    t_web = clock.t
+    ik.accept([_am_alert("ServiceDown", "fp-web", "web", t_web)], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 1
+    clock.t += 70
+    ik.accept([
+        _am_alert("ServiceDown", "fp-db", "db", t0, status="resolved"),
+        _am_alert("ServiceDown", "fp-web", "web", t_web, status="resolved"),
+    ], clock.t)
+    await finish(m)
+    assert len(ops.pages) == 1
+
+
+async def test_still_down_after_dependency_recovers_direct_manager_delivery(tmp_path):
+    from .p7kit import svc
+    services = {
+        "web": svc(health=True, depends_on=["db"]),
+        "db": svc(kind="external", health=True),
+    }
+    clock, ops, m = dep_setup(tmp_path, services)
+    db_id = await handed_over(m, "ServiceDown", "fp-db", service="db")
+    mark = m.incidents[db_id].closed_at
+    clock.t = mark + 50
+    [web_id] = m.on_alerts([starting(alert("ServiceDown", "fp-web", service="web"), mark + 40)])
+    await finish(m)
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(db_id, "your_turn")]
+    assert of_type(evs(tmp_path, web_id), "page_held_back")[0]["already_paged"] == db_id
+
+    clock.t = mark + 120
+    m.on_alerts([alert("ServiceDown", "fp-db", status="resolved", service="db")])
+    [web_2] = m.on_alerts([starting(alert("ServiceDown", "fp-web", service="web"), mark + 40)])
+    await finish(m)
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == [(db_id, "your_turn"), (web_2, "your_turn")]

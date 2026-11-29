@@ -216,6 +216,7 @@ class Incident:
     verify_open: bool = False        # VERIFYING and the verify result is not in yet: a new alert may still join
     verify_joined: list[dict] = field(default_factory=list)  # the alerts that joined while the fix was verified
     mode: str | None = None          # the mode it ran in (a planted mode's rows are the harness's, not the product's)
+    held_behind: list[str] = field(default_factory=list)  # earlier incident ids whose page held back this one's page
 
     def fingerprints(self) -> set[str]:
         return {a.get("fingerprint", "") for a in self.alerts}
@@ -316,6 +317,7 @@ class Manager:
         self.model_down_page: tuple[str, float] | None = None  # (incident, when) of the last such fyi page
         self.generation = 0          # bumped by reset: a kill that started before a reset stops writing
         self._killing: set[str] = set()
+        self._reopen_tasks: set[asyncio.Task] = set()
         self.listeners: list[Callable[[str, dict], None]] = []
         self._subs: set[Subscriber] = set()
         self.listeners.append(self._dispatch)  # the live stream (dashboard); never blocks an incident
@@ -349,6 +351,7 @@ class Manager:
         """Called with the alerts whose state changed. Synchronous on purpose: no await between looking for
         the open incident and registering a new one, so two webhooks can never open two incidents."""
         touched = []
+        resolved_incs: set[str] = set()
         for a in alerts:
             if not isinstance(a, dict) or not a.get("alertname") or not a.get("fingerprint"):
                 continue
@@ -362,12 +365,14 @@ class Manager:
                             if mine.get("fingerprint") == a["fingerprint"] and mine.get("status") != "resolved":
                                 mine["status"], hit = "resolved", True
                         if hit:
+                            resolved_incs.add(inc.id)
                             self._save_row(inc)
                         continue
                     if a["fingerprint"] in inc.fingerprints():
                         for mine in inc.alerts:
-                            if mine.get("fingerprint") == a["fingerprint"]:
+                            if mine.get("fingerprint") == a["fingerprint"] and mine.get("status") != "resolved":
                                 mine["status"] = "resolved"
+                                resolved_incs.add(inc.id)
                         inc.audit.append("resolved_alert", alertname=a["alertname"], fingerprint=a["fingerprint"])
                         touched.append(inc.id)
                 self._resolve_stored(str(a["fingerprint"]))
@@ -397,7 +402,54 @@ class Manager:
                 continue
             inc = self._open([dict(a)])
             touched.append(inc.id)
+        if resolved_incs:
+            self._schedule_held_reopen(resolved_incs)
         return touched
+
+    def _schedule_held_reopen(self, resolved_incs: set[str]) -> None:
+        """When an earlier incident resolves, any closed incident whose page was held behind it may have
+        still-firing alerts that AlertIntake will not forward again on status-unchanged repeats; re-open
+        any that are still firing on the ops API."""
+        for w in list(self.incidents.values()):
+            if w.phase != CLOSED or not w.held_behind or not (set(w.held_behind) & resolved_incs):
+                continue
+            uncovered = []
+            for a in w.alerts:
+                if a.get("status") == "resolved":
+                    continue
+                still_held = any(
+                    o is not None and any(x.get("status") != "resolved" for x in o.alerts) and self._sibling_of(a, o)
+                    for o in (self.incidents.get(oid) for oid in w.held_behind)
+                )
+                if not still_held:
+                    uncovered.append(dict(a))
+            if uncovered:
+                w.held_behind = []
+                t = asyncio.get_running_loop().create_task(self._reopen_if_firing(uncovered, self.generation))
+                self._reopen_tasks.add(t)
+                t.add_done_callback(self._reopen_tasks.discard)
+
+    async def _reopen_if_firing(self, alerts: list[dict], gen: int) -> None:
+        if self.generation != gen:
+            return
+        try:
+            live = await self.ops.alerts()
+        except Exception:
+            return
+        if self.generation != gen:
+            return
+        firing = {a.get("fingerprint"): a for a in (live or {}).get("firing", [])
+                  if isinstance(a, dict) and a.get("fingerprint")}
+        to_open = []
+        for a in alerts:
+            fp = a.get("fingerprint")
+            if not fp or fp not in firing:
+                continue
+            if any(i.phase != CLOSED and fp in i.fingerprints() for i in self.incidents.values()):
+                continue
+            to_open.append(dict(firing[fp]))
+        if to_open:
+            self.on_alerts(to_open)
 
     # ---- the incident rows (/v1/incidents) ---------------------------------------------------------------
     def _folders(self) -> list[Path]:
@@ -1445,6 +1497,7 @@ class Manager:
                 # The backstop: the human already has this service's hand-over. Same outcome, no second page;
                 # the audit counts it and the report links the incident they have.
                 svcs = sorted(self._services(inc) or [])
+                inc.held_behind = [o.id for o in have]
                 inc.audit.append("page_held_back", kind="your_turn", already_paged=have[0].id,
                                  also=[o.id for o in have[1:]], services=svcs,
                                  paged_ago_s=round(self.clock() - (self._paged_mark(have[0]) or 0.0), 1),
@@ -1566,6 +1619,10 @@ class Manager:
     async def reset(self, epoch: str) -> int:
         """Harness reset between evaluation runs: stop everything, forget open incidents (their logs stay)."""
         self.generation += 1
+        for t in list(self._reopen_tasks):
+            if not t.done():
+                t.cancel()
+        self._reopen_tasks.clear()
         n = 0
         for inc in list(self.incidents.values()):
             if inc.task and not inc.task.done():
