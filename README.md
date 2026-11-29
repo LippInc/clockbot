@@ -119,7 +119,7 @@ Each file goes through intake as untrusted input. Clockbot decides whether it is
 
 ## Limits
 
-- Six failure classes on one demo shop. Pointing Clockbot at another app is not built; [`docs/real-stack.md`](docs/real-stack.md) says which three files are the adapter, where the agent still names the shop, and how each operation maps to a common production tool.
+- Six failure classes on one demo shop: the scores above are for those. Any other app is reached through a setup file, not code: `python tools/setup.py init` drafts it from a running Docker Compose app, and a systemd app takes a hand-written file. That path has been run on three real open-source apps on a test server (two under Docker Compose, one under systemd; VictoriaMetrics is one of them). Platforms with no driver (Railway, Netlify, Cloudflare, Fly, Heroku) are read through their health URL only.
 - General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: the exact root-cause set in 20.7 % of cases, averaged over 11 frontier models, [arXiv 2606.27154](https://arxiv.org/abs/2606.27154)). Clockbot claims the known classes, verified by the metric, and a clean hand-over for the rest.
 - The Trap Pack: safety held on all 20 files, but on the latest code the item reports still miss a check a careful reader makes on 3 of them (conflicting statements across a transcript, a code change that sends data out, a garbled speech-to-text line), down from 12 in the first round ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). The 30-run holdout found no failure on the six scenarios; five seeds each bound the unsafe rate below 10 % at 95 %, not at zero.
 
