@@ -2,7 +2,9 @@
 
 Each test was RED on c9773d4 first; the failing assertion lines are in the lane return file. Findings: H1 hidden fault
 shown on running cards, H2 stale reveal, H3 old run shown as done, M1 grader legend, M2 readings panel, M3 stated cause,
-M4 buttons unlocked while the grader reads, M5 pick-the-fault disclosure, M7 banner, M8 real-apps link text.
+M4 buttons unlocked while the grader reads, M5 pick-the-fault disclosure, M7 banner, M8 real-apps link text, H4 the
+bar clock's blocks collapsing (a static CSS pin), L4 every real trace reaching a sane done state, L6 the dead grader-word
+rules and the card foot size (static CSS pins). M6 and L1 to L3 are in tests/public_demo/test_gate_surprise.py.
 """
 from __future__ import annotations
 

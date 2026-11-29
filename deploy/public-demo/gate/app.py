@@ -489,6 +489,8 @@ class BreakGate:
         names = sorted(self.allowed_scenarios or set())
         if not names:
             return JSONResponse({"detail": "no faults to pick from right now"}, status_code=503)
+        # read outside the lock: two presses at the same moment may pick the same name, but handle_break serializes them
+        # and refuses the second as busy (409), so no fault ever runs twice in a row
         if len(names) > 1 and self.last_surprise in names:
             names = [n for n in names if n != self.last_surprise]  # never the same fault twice in a row
         name = secrets.choice(names)

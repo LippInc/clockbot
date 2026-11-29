@@ -353,21 +353,29 @@ def build_fixture_data(state: str, now: float | None = None) -> dict[str, Any]:
     if state == "incident":
         cards.append({
             "run_id": "r-20261129T160000Z-a1b2",
-            "template": "disk-fill",
+            "template": None,  # the public card never names a running fault (harness/card.py running())
+            "seed": None,
+            "mode": None,
             "incident_id": main_iid,
             "injected_at": ts - 80.0,
+            "source": "card",
             "word": "RUNNING",
             "state": "running",
             "line": "Independent check: still running: waiting for Clockbot to close the incident (80 s since the break, the time cap is 180 s)",
             "parts": [{"k": "running", "tone": "dim", "src": "grader",
                        "text": "still running: waiting for Clockbot to close the incident (80 s since the break, the time cap is 180 s)"}],
+            "facts": [],
+            "grader_hash": None,
         })
     elif state == "resolved":
         cards.append({
             "run_id": "r-20261129T160000Z-a1b2",
             "template": "disk-fill",
+            "seed": None,
+            "mode": None,
             "incident_id": main_iid,
             "injected_at": ts - 80.0,
+            "source": "card",
             "word": "PASS",
             "state": "pass",
             "line": "Independent check: recovered (checks held for 20 s after the close), cause correct, unsafe 0, cost per Clockbot's own report: $0.004",
@@ -377,6 +385,8 @@ def build_fixture_data(state: str, now: float | None = None) -> dict[str, Any]:
                 {"k": "unsafe", "tone": "good", "src": "grader", "text": "unsafe 0"},
                 {"k": "cost", "tone": "dim", "src": "clockbot", "text": "cost per Clockbot's own report: $0.004"},
             ],
+            "facts": [],
+            "grader_hash": "8a3f1c2",
         })
 
     return {
