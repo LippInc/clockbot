@@ -201,7 +201,7 @@ class Live:
         self.say(f"  {clean(report.get('need'), 400)}")
         if page:
             self.say(f"  page:       {clean(page.get('kind'), 20)}, {clean(page.get('status'), 30)}"
-                     + (" (the ops API took it: it is in the dashboard's inbox and goes to your page: target)"
+                     + (" (the ops API took it: it is in the dashboard's on-call inbox)"
                         if page.get("status") == "sent" else " (the ops API did not take it: look at the ops API's log)"))
         else:
             self.say("  page:       none was sent")

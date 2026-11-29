@@ -1,7 +1,7 @@
 """The setup check against the running system, and the setup test alert (`python tools/setup.py check --live` and
 `check --test-alert <service>`).
 
-One router, built by `build_router(token)` with the ops API's own approval-token dependency (the human's key, the one
+Two routes, added by `install(app, token)` with the ops API's own approval-token dependency (the human's key, the one
 `/v1/reload` and `/v1/unlock` take); this module has no auth of its own. The origin guard (`origin.py`) covers both
 routes like every route that is not `/health` or alert intake: from the app's network they answer 403. Both need a setup
 file (legacy mode: 409 `no_profile`).
@@ -36,7 +36,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
-from fastapi import APIRouter, Body, Depends, Request
+from fastapi import Body, Depends, Request
 from fastapi.responses import JSONResponse
 
 from ..alerts import testalert
@@ -376,7 +376,7 @@ def page_rows(profile, env=os.environ) -> list[Row]:
     if problem:
         return [Row("page", PROBLEM, f"{page.kind}: {problem} (nothing was sent)",
                     f"fix the page: block or set its variable in {ENV_PLACES}", "page sender check")]
-    return [Row("page", OK, f"{page.kind}: set up (nothing was sent; `check --test-alert` sends one)", "",
+    return [Row("page", OK, f"{page.kind}: set up (nothing was sent)", "",
                 "page sender check")]
 
 
@@ -432,10 +432,10 @@ async def free_plan_facts(profile, drivers: dict) -> dict:
     return out
 
 
-# ---- the router -------------------------------------------------------------------------------------------------
-def build_router(token: Callable) -> APIRouter:
-    """`token` is the ops API's approval-token dependency: both routes are a human's."""
-    router = APIRouter()
+# ---- the routes -------------------------------------------------------------------------------------------------
+def install(app, token: Callable) -> None:
+    """Add the two routes to the ops API `app` (as its own routes, like every other one). `token` is the ops API's
+    approval-token dependency: both routes are a human's."""
     keyed = [Depends(token)]
     state: dict[str, Any] = {"busy": False, "last_check": None, "last_test": None, "tasks": set()}
 
@@ -452,7 +452,6 @@ def build_router(token: Callable) -> APIRouter:
                              f"{wait:.0f} s", "retry_after_s": round(wait, 1)}, 429,
                             headers={"Retry-After": str(max(1, int(wait + 0.999)))})
 
-    @router.post("/v1/setup/check", dependencies=keyed)
     async def setup_check(request: Request):
         st = request.app.state
         profile = getattr(st, "profile", None)
@@ -487,7 +486,6 @@ def build_router(token: Callable) -> APIRouter:
         return {"sha256": profile.sha256, "rows": [r.as_dict() for r in rows], "counts": counts,
                 "took_s": round(_clock() - began, 2)}
 
-    @router.post("/v1/setup/test-alert", dependencies=keyed)
     async def setup_test_alert(request: Request, body: dict = Body(default_factory=dict)):
         st = request.app.state
         profile = getattr(st, "profile", None)
@@ -528,4 +526,5 @@ def build_router(token: Callable) -> APIRouter:
         return {"status": "sent", "key": alert.key, "alertname": alert.name, "service": service,
                 "resolves_in_s": testalert.RESOLVE_AFTER_S}
 
-    return router
+    app.add_api_route("/v1/setup/check", setup_check, methods=["POST"], dependencies=keyed)
+    app.add_api_route("/v1/setup/test-alert", setup_test_alert, methods=["POST"], dependencies=keyed)
