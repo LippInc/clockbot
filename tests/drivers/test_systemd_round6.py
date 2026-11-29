@@ -162,9 +162,11 @@ def test_the_cli_goes_through_grant_systemctl_and_writes_what_it_returns(monkeyp
 
 
 linux_root = pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() != 0, reason="needs root: ownership checks")
+needs_systemctl = pytest.mark.skipif(not os.path.exists("/usr/bin/systemctl"), reason="no /usr/bin/systemctl on this host (a slim container)")
 
 
 @linux_root
+@needs_systemctl
 def test_grant_systemctl_on_the_real_one_returns_its_real_path_and_a_cbops_owned_folder_is_refused():
     import shutil
     import tempfile
