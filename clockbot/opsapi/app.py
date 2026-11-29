@@ -50,10 +50,7 @@ from .readings import NoReadings, Reader, settle
 from .telemetry import QUERIES, SourceError, Telemetry
 from .verbs import RCheck
 
-try:  # the agent's read side in profile mode, built by its own lane; a base without it still starts
-    from .agentview import router as agentview_router
-except ImportError:
-    agentview_router = None
+from .agentview import build_router
 
 
 class _Strict(BaseModel):
@@ -422,10 +419,16 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
         app.state.readings = readings
         app.state.drivers = _service_drivers(cur["profile"], driver_table)
 
+    def agent_key(x_agent_key: str = Header(default="")) -> None:
+        if not _same(x_agent_key, s.agent_key):
+            raise HTTPException(401, "agent key required")
+
     if cur["profile"] is not None:
         seam()
-        if agentview_router is not None:
-            app.include_router(agentview_router)
+        # The agent's read side (agentview.py): a hard import, so a base without it does not start, and included
+        # here, before the legacy routes below, so that its routes answer every path both define (the first route
+        # registered for a path answers it): /v1/services, /v1/logs/{service}, /v1/probe/{service}.
+        app.include_router(build_router(agent_key))
 
     def fire_and_forget(coro) -> None:
         t = asyncio.create_task(coro)
@@ -484,10 +487,6 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                        incident_id=incident_id)
 
     # ---- auth -----------------------------------------------------------------------------
-    def agent_key(x_agent_key: str = Header(default="")) -> None:
-        if not _same(x_agent_key, s.agent_key):
-            raise HTTPException(401, "agent key required")
-
     def approval_token(x_approval_token: str = Header(default="")) -> None:
         if not _same(x_approval_token, s.approval_token):
             raise HTTPException(401, "approval token required")

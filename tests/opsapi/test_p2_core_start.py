@@ -93,7 +93,7 @@ def _stub_router() -> APIRouter:
 
 
 async def test_the_agentview_router_answers_before_the_legacy_read_routes(make, monkeypatch):
-    monkeypatch.setattr(opsapp, "agentview_router", _stub_router())
+    monkeypatch.setattr(opsapp, "build_router", lambda agent_key: _stub_router())
     rig = make(profile_text(RESTART))
     for url, path in (("/v1/services", STUBBED[0]), ("/v1/logs/web", STUBBED[1]), ("/v1/summary", STUBBED[2]),
                       ("/v1/probe/web", STUBBED[3])):
@@ -102,7 +102,7 @@ async def test_the_agentview_router_answers_before_the_legacy_read_routes(make, 
 
 
 async def test_legacy_mode_never_includes_the_agentview_router(tmp_path, monkeypatch):
-    monkeypatch.setattr(opsapp, "agentview_router", _stub_router())
+    monkeypatch.setattr(opsapp, "build_router", lambda agent_key: _stub_router())
     app = _legacy_app(tmp_path, monkeypatch)
     c = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://o")
     r = await c.get("/v1/summary")
