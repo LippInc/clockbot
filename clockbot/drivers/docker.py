@@ -20,7 +20,9 @@ from typing import Any
 
 import httpx
 
+from clockbot.drivers import logshape
 from clockbot.drivers.base import Check, DriverError, DriverRefused, DriverStep, SystemClock
+from clockbot.drivers.dockerlogs import Keeper, LogStreamError, LogStreamParser
 from clockbot.opsapi.jobs import CancelToken, Step, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 
@@ -34,6 +36,16 @@ STARTS_WINDOW_S = 600             # `starts_10m`
 READ_TIMEOUT_S = 10.0             # one GET: step 2's longest wait (each poll is one GET)
 STATS_TIMEOUT_S = 4.0             # one-shot stats: inside the readings package's 5 s state() deadline
 ACTING_STATUSES = ("restarting", "removing", "created")
+LOG_TIMEOUT_S = 10.0              # one logs read, whole: the status line, every chunk of the body and the parse
+# `resolve(service, verb="restart")` takes a container in one of these states; any other state is refused by name, with why
+RESTARTABLE_STATES = ("running", "exited")
+REFUSED_STATES = {
+    "paused": "unpause it first (Clockbot never unpauses a container)",
+    "created": "it was created and never started, so there is nothing that crashed to restart",
+    "dead": "Docker marks it dead (it cannot be restarted, only removed)",
+    "removing": "Docker is removing it",
+    "restarting": "Docker's restart policy is already bringing it back; wait for it",
+}
 
 # What `check` sends to prove the proxy refuses: a container name no declared service can have, and a create.
 # Every declared name is `<project>-<service>-<number>` (`container_name_re`), so a name that does not end in `-<digits>`
@@ -73,6 +85,26 @@ def _platform(service: Any) -> tuple[str, str]:
     if getattr(plat, "kind", None) != "docker":
         raise DriverError(f"the docker driver needs a service whose platform is docker, got {getattr(plat, 'kind', None)!r}")
     return plat.project, plat.service
+
+
+LABEL_PROJECT, LABEL_SERVICE = "com.docker.compose.project", "com.docker.compose.service"
+
+
+def label_mismatch(info: Any, name: str, declared: tuple[str, str]) -> str | None:
+    """Why this inspect record is not the declared service's container, or None when it is.
+
+    The proxy's name rule (`<project>-<service>-<n>`) lets any container with such a name through, also a plain
+    `docker run --name` one. The labels are what Compose put there, so they must say the declared project and service.
+    A record with no labels is refused. The answer names both sides, never anything else from the record. (There is no
+    check against the name alone: `a-b-c-1` is project `a-b` service `c` and project `a` service `b-c` alike.)"""
+    config = info.get("Config") if isinstance(info, dict) and isinstance(info.get("Config"), dict) else {}
+    labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
+    got = (labels.get(LABEL_PROJECT), labels.get(LABEL_SERVICE))
+    if got == declared:
+        return None
+    want = f"project={declared[0]!r} service={declared[1]!r}"
+    return (f"container {name} carries {LABEL_PROJECT}={got[0]!r} and {LABEL_SERVICE}={got[1]!r}, which is not {want}; "
+            f"it is not that service's container, so it is refused")
 
 
 class TotalTimeout(httpx.TimeoutException):
@@ -128,8 +160,8 @@ class DockerDriver:
         except ValueError as exc:
             raise DriverError(f"docker GET {path}: the answer is not JSON") from exc
 
-    async def _containers(self, project: str, service: str, all_: bool) -> list[tuple[str, str, bool]]:
-        """(name, id, running) of every container carrying this project and service label."""
+    async def _containers(self, project: str, service: str, all_: bool) -> list[tuple[str, str, bool, str]]:
+        """(name, id, running, state) of every container carrying this project and service label."""
         filt = json.dumps({"label": [f"com.docker.compose.project={project}",
                                      f"com.docker.compose.service={service}",
                                      "com.docker.compose.oneoff=False"]}, separators=(",", ":"))   # not a `docker compose run` one
@@ -142,7 +174,8 @@ class DockerDriver:
         out = []
         for item in items:
             name = self._name_of(item, project, service)
-            out.append((name, str(item.get("Id", "")), item.get("State") == "running"))
+            state = str(item.get("State", "")).lower()
+            out.append((name, str(item.get("Id", "")), state == "running", state))
         return out
 
     @staticmethod
@@ -158,13 +191,99 @@ class DockerDriver:
             f"the proxy rule only allows that name, so drop container_name for it or the driver cannot manage it")
 
     # ---- resolve ----------------------------------------------------------------------------------------------
-    async def resolve(self, service: Any) -> str:
-        """The one running container's name. None or several is an error naming the count, never a guess."""
+    async def resolve(self, service: Any, verb: str | None = None) -> str:
+        """The one running container's name. None or several is an error naming the count, never a guess.
+
+        For `verb="restart"` only, a crashed container can be the one: when none is running, exactly one container of the
+        declared project and service, in state `exited`, is accepted (Docker's restart starts a stopped container). A
+        running container still wins over leftovers that are not running, as `state()` also reads it. `created`, `dead`,
+        `removing`, `paused` and `restarting` are refused with the state named. The project and service labels are asked
+        in the list query and the name is checked against Compose's `<project>-<service>-<n>`, so a container of another
+        project or service never gets here."""
         project, svc = _platform(service)
-        running = [c for c in await self._containers(project, svc, all_=False) if c[2]]
-        if len(running) != 1:
+        if verb != "restart":
+            running = [c for c in await self._containers(project, svc, all_=False) if c[2]]
+            if len(running) != 1:
+                raise DriverError(f"{len(running)} running containers match project {project} service {svc} (need exactly 1)")
+            self._key_of[running[0][0]] = (project, svc)
+            return running[0][0]
+        found = await self._containers(project, svc, all_=True)
+        running = [c for c in found if c[2]]
+        if len(running) > 1:
             raise DriverError(f"{len(running)} running containers match project {project} service {svc} (need exactly 1)")
-        return running[0][0]
+        if running:
+            self._key_of[running[0][0]] = (project, svc)
+            return running[0][0]
+        if not found:
+            raise DriverError(f"0 running containers match project {project} service {svc} (need exactly 1)")
+        if len(found) > 1:
+            raise DriverError(f"{len(found)} containers (none of them running) match project {project} service {svc} "
+                              f"(need exactly 1 to restart)")
+        name, state = found[0][0], found[0][3]
+        if state not in RESTARTABLE_STATES:
+            raise DriverError(f"container {name} of {project}/{svc} is {state or 'in no known state'}, so it is not restarted: "
+                              + REFUSED_STATES.get(state, "only a container that is running or exited is restarted"))
+        self._key_of[name] = (project, svc)
+        return name
+
+    # ---- logs (read-only; UNTRUSTED text) ---------------------------------------------------------------------
+    async def logs(self, service: Any, tail: int = 200) -> list[str]:
+        """The last `tail` log lines (1 to 500) of the service's container, oldest first, each cut at 2,000 characters with
+        secret-shaped words masked. The container is found the way `state()` finds it (the running one, else the one that
+        exited); none or several, a refused or failed read, and a stream that is not Docker's all raise `DriverError`:
+        a read that failed is never an empty list."""
+        want = logshape.clamp_tail(tail)
+        lines, _cut = await self.logs_window(service, tail=want, max_lines=want)
+        return lines
+
+    async def logs_window(self, service: Any, *, tail: int, max_lines: int, since: float | None = None,
+                          max_bytes: int = logshape.WINDOW_MAX_BYTES) -> tuple[list[str], bool]:
+        """(lines, cut): the newest lines the request returned, oldest first, shaped (`logshape.shape_lines`), and whether
+        older ones were dropped to stay inside `max_lines` and `max_bytes`. `GET /containers/<name>/logs` with
+        `stdout=1&stderr=1&timestamps=1&tail=<tail>` (and `since=<unix seconds>`), the one call the proxy allows only for a
+        service that declares `logs: docker`. The name is the one `_containers` found from the setup file's project and
+        service; nothing a caller sends is ever put in the path."""
+        project, svc = _platform(service)
+        declared = getattr(service, "logs", "docker")
+        if declared != "docker":
+            raise DriverError(f"{project}/{svc} does not declare `logs: docker` in the setup file, so its logs are not read")
+        found = await self._containers(project, svc, all_=True)
+        live = [c for c in found if c[2]]
+        pick = live if live else found
+        if len(pick) != 1:
+            raise DriverError(f"{len(pick)} containers match project {project} service {svc} (need exactly 1 to read its logs)")
+        name = pick[0][0]
+        info = await self._get_json(f"/containers/{name}/json")
+        why = label_mismatch(info, name, (project, svc))
+        if why:
+            raise DriverError(why)
+        params = {"stdout": "1", "stderr": "1", "timestamps": "1", "tail": str(tail)}
+        if since is not None:
+            params["since"] = str(max(0, int(since)))
+        path = f"/containers/{name}/logs"
+        parser, keeper = LogStreamParser(), Keeper(max_lines, max_bytes)
+
+        async def read() -> None:
+            async with self.http.stream("GET", self.base_url + path, params=params, timeout=LOG_TIMEOUT_S) as r:
+                if r.status_code == 404:
+                    raise DriverError(f"docker GET {path}: status 404 (the container is gone)")
+                if r.status_code != 200:
+                    raise DriverError(f"docker GET {path}: status {r.status_code}")
+                async for chunk in r.aiter_bytes():
+                    for line in parser.feed(chunk):
+                        keeper.add(line)
+            for line in parser.close():
+                keeper.add(line)
+
+        try:
+            await asyncio.wait_for(read(), LOG_TIMEOUT_S)
+        except asyncio.TimeoutError as exc:
+            raise DriverError(f"docker GET {path}: no complete answer in {LOG_TIMEOUT_S:g} s") from exc
+        except httpx.HTTPError as exc:
+            raise DriverError(f"docker GET {path}: {type(exc).__name__}") from exc
+        except LogStreamError as exc:
+            raise DriverError(f"docker GET {path}: {exc}") from exc
+        return logshape.shape_lines(list(keeper.lines)), keeper.dropped > 0
 
     # ---- state (TRUSTED runtime readings) ---------------------------------------------------------------------
     async def state(self, service: Any) -> dict:
@@ -179,7 +298,7 @@ class DockerDriver:
             info = await self._get_json(f"/containers/{name}/json")
         except DriverError:
             return {}
-        if not isinstance(info, dict):
+        if not isinstance(info, dict) or label_mismatch(info, name, (project, svc)):
             return {}
         st = info.get("State") if isinstance(info.get("State"), dict) else {}
         out: dict = {}
@@ -353,7 +472,20 @@ class DockerDriver:
 
         async def restart(token: CancelToken) -> dict:
             token.check()
-            before = await self._inspect_state(name)
+            declared = self._key_of.get(name)
+            if declared is None:
+                raise StepFailed(f"resolve first: {name} was not found by this driver as the declared service's container "
+                                 f"(`resolve` or `state` records which declared service it belongs to), so its labels cannot "
+                                 f"be checked and no restart is sent")
+            info = await self._inspect(name)
+            why = label_mismatch(info, name, declared)
+            if why:
+                raise StepFailed(f"{why} ({get_call})")
+            before = info["State"]
+            status = str(before.get("Status", "")).lower()
+            if before.get("Paused") is True or (status in REFUSED_STATES and status != "restarting"):   # it changed since the resolve
+                shown = "paused" if before.get("Paused") is True else status
+                raise StepFailed(f"{name} is {shown}, so it is not restarted: {REFUSED_STATES[shown]} ({get_call})")
             box["before"] = before.get("StartedAt")
             token.check()   # a kill that landed during the read never sends the restart
             try:
@@ -415,6 +547,9 @@ class DockerDriver:
             self._history[key].restart_count = 0
 
     async def _inspect_state(self, name: str) -> dict:
+        return (await self._inspect(name))["State"]
+
+    async def _inspect(self, name: str) -> dict:
         call = f"GET /containers/{name}/json"
         try:
             r = await self._send("GET", f"/containers/{name}/json", None, READ_TIMEOUT_S)
@@ -423,12 +558,13 @@ class DockerDriver:
         if r.status_code != 200:
             raise StepFailed(f"reading {name}: status {r.status_code} ({call})")
         try:
-            st = r.json().get("State")
+            info = r.json()
+            st = info.get("State")
         except (ValueError, AttributeError) as exc:
             raise StepFailed(f"reading {name}: the answer is not a container record ({call})") from exc
         if not isinstance(st, dict):
             raise StepFailed(f"reading {name}: the answer has no State ({call})")
-        return st
+        return info
 
     # ---- check (read-only probes; the two forbidden calls must be refused) --------------------------------------
     async def check(self, action: Any, services: dict) -> list[Check]:
@@ -443,7 +579,7 @@ class DockerDriver:
         listing = await self._all_containers()
         for t in targets:
             try:
-                name = await self.resolve(services[t])
+                name = await self.resolve(services[t], verb=getattr(action, "verb", None))
             except DriverError as exc:
                 checks.append(Check(f"target_resolves:{t}", NOT_MET, str(exc), source="docker"))
                 checks.append(Check(f"inspect_allowed:{t}", NOT_CHECKED, "no container to read", source="docker"))

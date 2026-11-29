@@ -8,8 +8,8 @@ a number.
 from .blind import CONNECT_CAUSES, judge
 from .host import (declared_disk_paths, disk_reading, disk_reading_async, disk_reading_name,
                    kit_disk_paths, kit_disk_reading, kit_disk_used_query)
-from .logs import (LOG_WINDOW_S, REGEX_BUDGET_S, FileLogTail, LogTail, log_count_value,
-                   log_text_value, match_lines)
+from .logs import (LOG_WINDOW_S, REGEX_BUDGET_S, DriverLogTail, FileLogTail, LogTail, RoutedLogTail,
+                   log_count_value, log_tail_for, log_text_value, match_lines)
 from .promql import PromqlQueries, QUERY_TIMEOUT_S
 from .probe import (BODY_MAX_BYTES, HEALTH_TIMEOUT_S, PROBE_TIMEOUT_S, probe_body, probe_health,
                     probe_reading)
@@ -29,6 +29,6 @@ __all__ = [
     "PromqlQueries", "QUERY_TIMEOUT_S",
     "RUNTIME_KEYS", "runtime_readings",
     "declared_disk_paths", "disk_reading", "disk_reading_name",
-    "LogTail", "FileLogTail", "match_lines", "log_count_value", "log_text_value",
+    "LogTail", "FileLogTail", "DriverLogTail", "RoutedLogTail", "log_tail_for", "match_lines", "log_count_value", "log_text_value",
     "LOG_WINDOW_S", "REGEX_BUDGET_S",
 ]

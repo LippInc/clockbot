@@ -33,6 +33,7 @@ CUT_NOTE = " (cut: {n} more lines, full page in the dashboard)"
 # escapes on purpose: a raw invisible character in a source file breaks readers, and
 # U+2028 splits the line in some tools.)
 _CONTROLS = re.compile("[\x00-\x09\x0b-\x1f\x7f-\x9f\u00ad\u200b\u2028-\u2029\u202a-\u202e\u2060-\u2064\u2066-\u2069\u3164\ufeff\U000e0000-\U000e007f]")
+CONTROLS = _CONTROLS  # the public name: clockbot.drivers.logshape strips the same set from log lines (one home)
 
 # Lone surrogates (unpaired UTF-16 code units, e.g. from a bad decode upstream) cannot
 # encode to UTF-8; they become the canonical replacement character, not '?'.

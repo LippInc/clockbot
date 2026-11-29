@@ -15,11 +15,15 @@ from __future__ import annotations
 
 import functools
 import os
+import re
 import time
+from datetime import datetime, timezone
 from collections import deque
 from typing import Protocol
 
 from pydantic_core import SchemaError, SchemaValidator, ValidationError, core_schema
+
+from clockbot.drivers import logshape
 
 from .runtime import SourceBusy, run_sync
 from .value import Value, not_checked, ok
@@ -216,3 +220,106 @@ class FileLogTail:
         recent = self._recent.setdefault(service, deque())
         for line in data.decode("utf-8", "replace").splitlines():
             recent.append((now, line))
+
+
+_STAMP = re.compile(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d) ")
+
+
+def _line_time(line: str) -> float | None:
+    """The RFC 3339 time a driver puts in front of a log line (Docker's `timestamps=1`, the journal's own stamp), as unix
+    seconds, or None when the line has none."""
+    m = _STAMP.match(line)
+    if not m:
+        return None
+    base, frac, tz = m.groups()
+    try:
+        dt = datetime.fromisoformat(f"{base}.{(frac or '0')[:6].ljust(6, '0')}{'+00:00' if tz == 'Z' else tz}")
+        return dt.astimezone(timezone.utc).timestamp()
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+class DriverLogTail:
+    """`LogTail` for services with `logs: "docker"` or `logs: "systemd"`: the driver is asked for the window each time.
+
+    `sources` maps a service id to (driver, profile Service). The driver's `logs_window` does the read: Docker with
+    `since=<unix>`, systemd with `--since=@<unix>`, the container or unit taken from the setup file and never from the
+    caller. The same honesty as `FileLogTail`: a window that did not fit the caps (1 MiB, 10,000 lines) raises
+    `LogIncomplete` (older lines inside the window were dropped, so a count would be a guess); a source that cannot be read
+    (no container, a refused or failed read, a journal this user cannot read) raises `LogSourceMissing`; a service with no
+    source raises `LogSourceMissing`. The caller turns every raise into a not_checked value, so silence never reads as
+    "no errors". Lines come back masked and capped by the driver."""
+
+    MAX_LINES = logshape.WINDOW_MAX_LINES
+    MAX_BYTES = logshape.WINDOW_MAX_BYTES
+
+    def __init__(self, sources: dict, clock=time.time):
+        self.sources = dict(sources)
+        self.clock = clock
+
+    async def lines(self, service: str, since: float) -> list[str]:
+        from clockbot.drivers.base import DriverError   # drivers import the ops API; the readings layer must not need them to load
+        src = self.sources.get(service)
+        if src is None:
+            raise LogSourceMissing(f"{service} has no docker or systemd log source")
+        driver, svc = src
+        try:
+            # one more than the cap: when it comes back full, older lines inside the window were left out
+            found, cut = await driver.logs_window(svc, tail=self.MAX_LINES + 1, max_lines=self.MAX_LINES,
+                                                  since=since, max_bytes=self.MAX_BYTES)
+        except DriverError as exc:
+            raise LogSourceMissing(str(exc)) from None
+        if cut:
+            raise LogIncomplete("lines inside the window did not fit the read cap")
+        out = []
+        for line in found:
+            at = _line_time(line)
+            if at is None or at >= since:
+                out.append(line)
+        return out
+
+    alines = lines
+
+
+class RoutedLogTail:
+    """One `LogTail` for a whole profile: each service goes to the tail that reads its `logs:` source."""
+
+    def __init__(self, kinds: dict[str, str], why: dict[str, str], file_tail: FileLogTail, driver_tail: DriverLogTail):
+        self.kinds, self.why = dict(kinds), dict(why)
+        self.file_tail, self.driver_tail = file_tail, driver_tail
+
+    async def lines(self, service: str, since: float) -> list[str]:
+        kind = self.kinds.get(service)
+        if kind == "file":
+            return await self.file_tail.alines(service, since)   # on the readings pool, under its own deadline
+        if kind in ("docker", "systemd"):
+            return await self.driver_tail.lines(service, since)
+        raise LogSourceMissing(self.why.get(service, f"{service} has no log source"))
+
+    alines = lines
+
+
+def log_tail_for(profile, drivers: dict, clock=time.time) -> RoutedLogTail:
+    """The `LogTail` for a profile: `file:<path>` services are read from the file, `docker` and `systemd` ones through the
+    driver of that kind in `drivers` (a map of kind to driver, e.g. `{"docker": DockerDriver(...)}`), `none` and unset ones
+    not at all (reads raise `LogSourceMissing`). A service that says `docker` but whose platform is not docker, or whose
+    kind has no driver, is never guessed at: it too raises `LogSourceMissing`, naming why."""
+    kinds: dict[str, str] = {}
+    why: dict[str, str] = {}
+    sources: dict = {}
+    for sid, svc in profile.services.items():
+        logs = svc.logs
+        if isinstance(logs, str) and logs.startswith("file:"):
+            kinds[sid] = "file"
+        elif logs in ("docker", "systemd"):
+            platform = getattr(getattr(svc, "platform", None), "kind", None)
+            if platform != logs:
+                why[sid] = f"{sid} says `logs: {logs}` but its platform is {platform}"
+            elif drivers.get(logs) is None:
+                why[sid] = f"no {logs} driver was given to read {sid}'s logs"
+            else:
+                kinds[sid] = logs
+                sources[sid] = (drivers[logs], svc)
+        else:
+            why[sid] = f"{sid} has no log source (logs: {logs or 'not set'})"
+    return RoutedLogTail(kinds, why, FileLogTail.from_profile(profile, clock=clock), DriverLogTail(sources, clock=clock))

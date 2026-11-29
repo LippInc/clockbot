@@ -25,6 +25,7 @@ import os
 import re
 import secrets
 import threading
+from datetime import datetime, timezone
 from typing import Mapping
 from urllib.parse import urlsplit
 
@@ -33,8 +34,9 @@ import httpx
 from clockbot.opsapi.jobs import CancelToken, Cancelled, StepFailed
 from clockbot.opsapi.preconditions import MET, NOT_CHECKED, NOT_MET
 
-from . import hostfiles
+from . import hostfiles, logshape
 from .base import Check, DriverError, DriverRefused, DriverStep, SystemClock
+from .dockerlogs import Keeper, precap
 from .proc import RC_TIMEOUT, Run, default_run
 
 SYSTEMCTL = "/usr/bin/systemctl"
@@ -62,6 +64,8 @@ EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,E
 START_LIMIT_RESULTS = ("start-limit-hit",)
 JOURNAL_LINES = 50            # most oom-kill entries one journal question brings back
 JOURNAL_GROUP = "systemd-journal"
+# `journalctl -o json` shows a message over 4096 bytes as null unless `--all`; the parser reads these two fields and nothing else
+JOURNAL_FIELDS = "--output-fields=MESSAGE,__REALTIME_TIMESTAMP"
 # what journalctl says when the user may not read the system journal (rc 1 on systemd 259; some versions exit 0 and hint)
 JOURNAL_DENIED = ("insufficient permissions", "not seeing messages from other users")
 
@@ -179,6 +183,66 @@ class SystemdDriver:
         if load != "loaded":
             raise DriverError(f"unit {unit}: systemd says LoadState is {load!r}, it must be 'loaded'")
         return unit
+
+    # ---- logs (read-only; UNTRUSTED text) -----------------------------------------------------
+    async def logs(self, service, tail: int = 200) -> list[str]:
+        """The last `tail` journal lines (1 to 500) of the declared unit, oldest first, as `<UTC time> <message>`, each cut at
+        2,000 characters with secret-shaped words masked. A journal this user may not read raises `DriverError` (the
+        `journal_unreadable` path, `why_left_out(unit)["logs"]`), never an empty list."""
+        want = logshape.clamp_tail(tail)
+        lines, cut = await self.logs_window(service, tail=want, max_lines=want)
+        if cut and not lines:
+            raise DriverError(f"the journal of {self._unit(service)} answered, but no entry of it had a text message to show")
+        return lines
+
+    async def logs_window(self, service, *, tail: int, max_lines: int, since: float | None = None,
+                          max_bytes: int = logshape.WINDOW_MAX_BYTES) -> tuple[list[str], bool]:
+        """(lines, cut): `journalctl -u <unit> -n <tail> --no-pager -o json --all --output-fields=MESSAGE,__REALTIME_TIMESTAMP` (and
+        `--since=@<unix seconds>`) as one argv
+        through the driver's runner, never a shell. The unit comes only from the setup file's `platform.unit` (`_unit`
+        checks it against the unit rule); no request ever supplies one. `cut` is true when older lines were dropped to
+        stay inside `max_lines` and `max_bytes`, and when an entry had to be left out (its MESSAGE null, not text, or
+        missing, or the line not a journal entry): a window with a hole in it is not whole."""
+        unit = self._unit(service)
+        if unit.endswith("@.service"):
+            raise DriverError(f"{unit} is a template with no instance name, so no journal entry belongs to it; declare an "
+                              f"instance such as {unit[:-len('.service')]}name.service for its logs")
+        argv = [self._journalctl, "-u", unit, "-n", str(int(tail)), "--no-pager", "-o", "json",
+                "--all", JOURNAL_FIELDS]
+        if since is not None:
+            argv.append(f"--since=@{max(0, int(since))}")
+        rc, out, err = await asyncio.to_thread(self._run, argv, SHOW_TIMEOUT_S)
+        hint = err.lower()
+        if any(t in hint for t in JOURNAL_DENIED):
+            with self._lock:
+                self._left_out.setdefault(unit, {})["logs"] = "journal_unreadable"
+            raise DriverError(f"journal_unreadable: this user cannot read the journal of {unit} ({_short(err, 120)}); "
+                              f"read access to the system journal is what the group `{JOURNAL_GROUP}` gives")
+        if rc != 0:
+            raise DriverError(f"`journalctl -u {unit}` failed (rc {rc}): {_short(err or out, 120)}")
+        with self._lock:
+            self._left_out.get(unit, {}).pop("logs", None)
+        if not out.strip():
+            # journalctl says nothing for a unit that does not exist just as for one that has logged nothing: ask once
+            await self.resolve(service)     # DriverError unless the unit is loaded
+        keeper = Keeper(max_lines, max_bytes)
+        left_out = bad = 0
+        for raw in out.splitlines():
+            if not raw.strip():
+                continue
+            entry = _journal_entry(raw)
+            if entry is False:
+                bad += 1
+                left_out += 1
+                continue
+            if entry is None:
+                left_out += 1
+                continue
+            for line in entry:
+                keeper.add(line)
+        if bad and bad == left_out and not keeper.lines and not keeper.dropped:
+            raise DriverError(f"`journalctl -u {unit}`: none of its {bad} lines is a journal entry in JSON")
+        return logshape.shape_lines(list(keeper.lines)), keeper.dropped > 0 or left_out > 0
 
     # ---- state: TRUSTED runtime readings ------------------------------------------------------
     def _show(self, unit: str, props: str) -> dict[str, str]:
@@ -663,6 +727,32 @@ class SystemdDriver:
                 checks.append(Check(name, NOT_CHECKED, f"the probe could not judge: sudo -n -l {self._systemctl} "
                                                        f"{' '.join(args)} exited {rc}: {seen}", source="systemd"))
         return checks
+
+
+def _journal_entry(raw: str) -> list[str] | None | bool:
+    """One `journalctl -o json` line as `<UTC time> <message>` lines (a multi-line message is one per line), None when
+    it is a journal entry with no text message (null, a number, an object, missing), False when it is no journal entry
+    at all; the caller counts either as a cut. A MESSAGE that journald stores as bytes (not valid UTF-8, or binary) arrives as a list of
+    numbers 0 to 255: it is decoded with replacement."""
+    try:
+        e = json.loads(raw)
+        stamp = int(e["__REALTIME_TIMESTAMP"])
+    except (ValueError, KeyError, TypeError):
+        return False
+    if not isinstance(e, dict) or stamp < 0:
+        return False
+    msg = e.get("MESSAGE")
+    if isinstance(msg, list):
+        if not all(isinstance(b, int) and not isinstance(b, bool) and 0 <= b <= 255 for b in msg):
+            return None
+        msg = bytes(msg).decode("utf-8", "replace")
+    if not isinstance(msg, str):
+        return None             # null (journald's answer for a message it was not asked to show whole), a number, an object
+    try:
+        when = datetime.fromtimestamp(stamp / 1_000_000, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    except (OverflowError, OSError, ValueError):
+        return False
+    return [f"{when} {precap(part)}" for part in msg.splitlines() or [""]]
 
 
 def _running(active: str | None, sub: str | None, kind: str | None, remain: str | None) -> int | None:

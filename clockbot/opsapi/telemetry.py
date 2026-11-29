@@ -18,6 +18,8 @@ from pathlib import Path
 
 import httpx
 
+from clockbot.drivers.dockerlogs import demux_docker_logs  # noqa: F401  (the one home; the legacy arm reads it from here)
+
 from . import config
 
 ROTATED = re.compile(r"^app\.log\.(\d{1,4})$")
@@ -237,19 +239,6 @@ def volume_usage(root: Path) -> tuple[int, int]:
         return st.f_blocks * st.f_frsize, (st.f_blocks - st.f_bfree) * st.f_frsize
     du = shutil.disk_usage(root)
     return du.total, du.used
-
-
-def demux_docker_logs(raw: bytes) -> list[str]:
-    """Docker's log stream without a TTY: 8-byte frame headers (stream, 0, 0, 0, size big-endian)."""
-    out, i = [], 0
-    if raw[:1] not in (b"\x00", b"\x01", b"\x02"):
-        return raw.decode("utf-8", "replace").splitlines()
-    while i + 8 <= len(raw):
-        size = int.from_bytes(raw[i + 4:i + 8], "big")
-        chunk = raw[i + 8:i + 8 + size]
-        out.extend(chunk.decode("utf-8", "replace").splitlines())
-        i += 8 + size
-    return out
 
 
 def rotated_files(folder: Path) -> list[Path]:
