@@ -118,3 +118,25 @@ def test_the_doc_shows_how_to_add_a_health_url():
     assert re.search(r"^## .*(health page|health URL)", text, re.MULTILINE), "no health section"
     assert 'health: "http://web:8000/healthz"' in text, "no health: line example"
     assert any("reading: web.up" in b for b in _blocks(text)), "no impact line for the service's health page"
+
+
+def test_the_zero_errors_check_is_not_vacuous(tmp_path):
+    # guard for the HIGH-1 test above: it must meet at least one error-count impact line in the doc, else it checks nothing
+    seen = 0
+    for block in BLOCKS:
+        if re.search(r"^\s+writable:", block, re.MULTILINE):
+            continue
+        profile = _load_block(block, tmp_path)
+        seen += sum(1 for ln in profile.impact or ()
+                    if getattr(profile.readings.get(ln.reading), "kind", None) == "log_count")
+    assert seen >= 2, f"the doc has {seen} error-count impact lines, expected the log and the 5xx ones"
+
+
+def test_the_front_door_impact_line_carries_for_s(tmp_path):
+    # the front-door line gets room to be wrong while services start (check warns when an impact line waits too little)
+    blocks = [b for b in BLOCKS if "front_door" in b and "impact:" in b]
+    assert blocks, "no front-door block with an impact line"
+    for b in blocks:
+        profile = _load_block(b, tmp_path)
+        lines = [ln for ln in profile.impact if ln.reading == "front_door"]
+        assert lines and all(ln.for_s for ln in lines), "the front-door impact line has no for_s"
