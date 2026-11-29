@@ -1168,6 +1168,15 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
                 except Exception as exc:  # noqa: BLE001  (the file is in force; the rules may be half-applied)
                     watch_error = type(exc).__name__
                     log.append("watch_reload_failed", error=watch_error)
+            # A source the new file no longer lists answers 404 from now on, so its open alerts can never resolve:
+            # each is withdrawn at once (the line first, then the book), not left to release a fix until it expires.
+            # (A removed built-in source was withdrawn above by the watcher, with its own reason.)
+            kept_sources = {src.id for src in profile.alerts.sources}
+            for gone in [a for a in book.firing(clock()) if a.source not in kept_sources]:
+                try:
+                    intake.withdraw(gone.key, "source_gone", clock())
+                except Exception as exc:  # noqa: BLE001  (the file is in force; the sweep still expires it)
+                    logging.getLogger(__name__).warning("source_gone withdraw: %s", type(exc).__name__)
             seam()
             log.append("config_loaded", sha256=profile.sha256, previous_sha256=previous,
                        mode_table=profile.mode_table(), why="reload", name=cur["path"].name)

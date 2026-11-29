@@ -1198,3 +1198,45 @@ def test_sweep_writes_each_alert_expired_line_before_it_expires_that_key():
     assert [x.key for x in ik.sweep(100.0)] == [a.key, b.key]
     assert seen == [(a.key, "firing"), (b.key, "firing")]
     assert book.status(a.key) == "expired" and book.status(b.key) == "expired"
+
+
+async def test_a_reload_that_removes_an_alert_source_withdraws_its_open_alerts_with_source_gone(rig):
+    """L-1: the removed source's route answers 404 from then on, so its open alert can never resolve; it must not keep
+    releasing a fix for the rest of its expiry."""
+    r = rig()
+    await r.healthy()
+    assert (await r.am_alert(name="Down", service="web")).status_code == 200
+    assert await r.gate() == "met", "an open alert of the am source releases restart_web"
+    text = doc().replace(f"    - {AM}\n", "")
+    assert "alertmanager" not in text
+    resp = await r.reload(text)
+    assert resp.status_code == 200, resp.text
+    assert await r.gate() == "not_met"
+    rows = r.log_lines("alert_withdrawn")
+    assert [(e["key"], e["why"], e["held"]) for e in rows] == [("am:fp-am", "source_gone", True)]
+    assert r.book().status("am:fp-am") == "expired" and not r.log_lines("alert_resolved")
+
+
+async def test_a_reload_that_keeps_every_alert_source_withdraws_nothing_for_source_gone(rig):
+    r = rig()
+    await r.healthy()
+    await r.am_alert(name="Down", service="web")
+    resp = await r.reload(doc(builtin_extra=", resolve_after_s: 600"))
+    assert resp.status_code == 200
+    assert not [e for e in r.log_lines("alert_withdrawn") if e["why"] == "source_gone"]
+    assert await r.gate() == "met"
+
+
+async def test_the_source_gone_withdrawal_writes_its_line_before_the_book_changes(rig):
+    r = rig()
+    await r.healthy()
+    await r.am_alert(name="Down", service="web")
+    log, real, at_line = r.app.state.log, r.app.state.log.append, []
+
+    def spy(kind, **fields):
+        if kind == "alert_withdrawn" and fields.get("why") == "source_gone":
+            at_line.append(r.book().status(fields["key"]))
+        return real(kind, **fields)
+    log.append = spy
+    assert (await r.reload(doc().replace(f"    - {AM}\n", ""))).status_code == 200
+    assert at_line == ["firing"], "the book held the alert when the line was written"
