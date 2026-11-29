@@ -489,9 +489,12 @@ async def test_compress_logs_needs_the_disk_over_the_ratio(tmp_path, monkeypatch
     w = world(tmp_path)
     from clockbot.drivers import hostfiles  # z11: rotated_files_present reads the host folder
     monkeypatch.setattr(hostfiles, "rotated_files", lambda folder: ["notes.log.1"])  # z11: one rotated file there
+    from clockbot.readings import mounts
+    monkeypatch.setattr(mounts, "folder_problem", lambda folder: None)  # the folder is one the ops API can write
     w.set(**{"disk./var/log/notes.used_ratio": 0.9})
     checks, p = await w.prepare("squeeze")
     assert set(states(checks).values()) == {MET}
+    assert "folder_writable" in checks and "target_resolves" not in checks
     assert p.step_params["_action"]["folder"] == "/var/log/notes"
     w.set(**{"disk./var/log/notes.used_ratio": 0.8})  # not over
     checks, _ = await w.prepare("squeeze")
