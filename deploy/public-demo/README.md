@@ -28,7 +28,7 @@ For a bare server IP `a.b.c.d`, pass `a-b-c-d.sslip.io` as `<DEMO_HOST>` so Cadd
 - Daily gate cap: `150` breaks / UTC day.
 - Measured median model cost per incident on Haiku 5.5 in the root README: `$0.003` for S1, S3, S4, S5, S6 and `$0.004` for S2 ([`README.md:13-18`](../../README.md#L13-L18); all six scenarios together cost about `$0.02` at [`README.md:24`](../../README.md#L24)).
 - **Daily cost at the measured median**: `150 × $0.004 = $0.60 / day` (or `$0.45 / day` at `$0.003`; over an 11-day judging window, `$4.95–$6.60`).
-- **Ceiling (code hard stop)**: `CLOCKBOT_DAY_USD` defaults to `$2.00 / UTC day` and `CLOCKBOT_INCIDENT_USD` defaults to `$0.25 / incident` (`clockbot/agent/model.py:99`, [`README.md:59`](../../README.md#L59)).
+- **Ceiling (code hard stop)**: `CLOCKBOT_DAY_USD` defaults to `$2.00 / UTC day` and `CLOCKBOT_INCIDENT_USD` defaults to `$0.25 / incident` (`clockbot/agent/model.py:99`, [README.md, "Keys and what a run costs"](../../README.md#keys-and-what-a-run-costs)).
 
 ## How to stop it
 
