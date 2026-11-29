@@ -140,11 +140,17 @@ class Limits:
 
 
 def _ts(iso: Any) -> float | None:
+    """An alert time as unix seconds: RFC 3339 text, or unix seconds already (a number). Anything else, a
+    non-finite number or a time before 1970 reads None."""
+    if isinstance(iso, bool):
+        return None
+    if isinstance(iso, (int, float)):
+        return float(iso) if 0 < iso < float("inf") else None
     if not iso or not isinstance(iso, str):
         return None
     try:
         return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
-    except ValueError:
+    except (ValueError, OverflowError, OSError):
         return None
 
 
