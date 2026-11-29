@@ -8,8 +8,9 @@ It posts one `fyi` page ("Clockbot test page") to the ops API's `POST /v1/page` 
 environment (AGENT_KEY; the host install's key file holds it), at OPS_URL (default http://127.0.0.1:7000, the ops API
 inside its own container; the host install's ports.env sets OPS_URL). So the page takes the real path: the page
 budget, the local record and the dashboard, the setup file's `page:` sink, the ops egress proxy. It uses one page of
-the hour's budget. It prints one line and exits 0 when the sink took the page, 1 when the send failed (the line gives
-the sender's reason) or the ops API refused.
+the hour's budget. It prints one line and exits 0 only when the sink took the page. Exit 1: the send failed (the line gives
+the sender's reason), the ops API refused, or the ops API answered "local only" (no page was sent: it runs a setup file
+older than the one on disk, without the `page:` line, and must be restarted). Exit 2: no key or a bad argument.
 
 It first reads the setup file the ops API runs with (CLOCKBOT_PROFILE, else /etc/clockbot/clockbot.yaml) and, when that
 file has no `page:` line, refuses before any request: exit 1 and one line naming the `page:` line to add. A test page
@@ -83,7 +84,10 @@ def describe(status: int, body: dict) -> tuple[int, str]:
         return 1, f"refused: the ops API answered {status} ({body.get('reason') or body.get('detail') or 'no reason'})"
     d = body.get("delivery") or {}
     if d.get("status") == "local_only":
-        return 0, "local only: the setup file has no page: line, so the page is in the dashboard and nowhere else"
+        # The file on disk has a `page:` line (`no_sink` passed), so the ops API is running an older copy of it.
+        return 1, ("local only, no page was sent: the ops API is still running the old setup file, read before the page: line "
+                   "was added, so the test page is in the dashboard and nowhere else; restart the ops API so it loads "
+                   "the file's page: line, then run this again")
     if d.get("status") == "sent":
         extra = f", http {d['http_status']}" if d.get("http_status") else ""
         return 0, f"sent: the {d.get('sink')} sink took the page ({d.get('attempts')} attempt(s){extra})"

@@ -125,7 +125,7 @@ which is not on your app's network, so a sink that runs as one of your app's con
 container name.
 
 Apply, then send one test page through the running ops API (the real path: the budget, the dashboard, the sink, the
-egress proxy); it prints `sent: ...` or `failed: <reason>`, and refuses without sending anything (`refused: ... no page: line ...`) when your file has no `page:` line:
+egress proxy); it prints `sent: ...` or `failed: <reason>`, refuses without sending anything (`refused: ... no page: line ...`) when your file has no `page:` line, and exits 1 with `local only, no page was sent` when the ops API is still running an older copy of the file (restart it, then run this again):
 
 ```bash
 docker compose -f deploy/docker/compose.yml up -d --force-recreate opsegressconf opsegress opsapi

@@ -85,7 +85,7 @@ again (it renders the ops egress proxy's list from the URL and restarts what cha
 
 The webhook body, its signature, the http rule and what a failed send does are as in the Docker install's
 [Pages](../docker/README.md#pages) section. Without a value for the env var, install stops and names it. Send one test page
-through the running ops API (it prints `sent: ...` or `failed: <reason>`, and refuses without sending anything when your file has no `page:` line):
+through the running ops API (it prints `sent: ...` or `failed: <reason>`, refuses without sending anything when your file has no `page:` line, and exits 1 with `local only, no page was sent` when the ops API is still running an older copy of the file: restart it, then run this again):
 
 ```bash
 sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.pages.testpage --env-file /etc/clockbot/ports.env --env-file /etc/clockbot/ops.env

@@ -59,8 +59,16 @@ def test_budget_and_a_wrong_key_each_say_so(capsys):
     assert code == 1 and "agent key" in text and KEY not in text
 
 
-def test_an_answer_of_local_only_still_exits_0_when_the_file_was_edited_after_the_ops_api_started(capsys):
-    assert run((200, {"status": "sent", "delivery": {"status": "local_only", "sink": None}}), capsys)[0] == 0
+# Known-bad (the code before this change): the setup file on disk had a `page:` line (the check passed), the running ops API
+# had loaded an older file without one and answered `local_only`; the command printed "the setup file has no page: line"
+# (false: the file has one) and exited 0, though no page had been sent.
+def test_an_answer_of_local_only_says_the_ops_api_runs_the_old_file_and_exits_1(capsys):
+    code, text, seen = run((200, {"status": "sent", "delivery": {"status": "local_only", "sink": None}}), capsys)
+    assert len(seen) == 1  # the request went: the check on the file passed, the ops API is what answered
+    assert code == 1, "no page was sent, so the command must not exit 0"
+    assert len(text.strip().splitlines()) == 1, text
+    assert "still running" in text and "old" in text and "restart" in text and "no page was sent" in text
+    assert "has no page: line" not in text and KEY not in text
 
 
 def test_env_files_give_the_key_and_the_ops_url(tmp_path, capsys):
