@@ -538,7 +538,7 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
         return None  # (a disk name with a `..` part, or not in its normal form, is not a reading: not_a_reading says why)
 
     def unavailable(name: str) -> list[str]:
-        """Built-in readings a service cannot give: up and latency_s need a health URL; an external service has
+        """Built-in readings a service cannot give: up and latency_s need a health URL, tls_days an https one; an external service has
         no driver, so no runtime reading."""
         svc_id, _, tail = name.partition(".")
         svc = services.get(svc_id)
@@ -549,6 +549,10 @@ def _cross_check(ctx: _Ctx, services: dict[str, Service], failed_services: set[s
                     "use up, latency_s, tls_days (from its health URL) or a declared reading"]
         if tail in ("up", "latency_s", "tls_days") and svc.health is None:
             return [f"{svc_id} has no health, so {name} can never be checked (give the service a `health` URL)"]
+        if tail == "tls_days" and not svc.health.lower().startswith("https://"):
+            scheme = svc.health.split(":", 1)[0].lower()
+            return [f"{svc_id}'s health URL is {scheme}://, so {name} can never be checked "
+                    "(it needs an https health URL)"]
         return []
 
     def not_a_reading(name: str) -> str:

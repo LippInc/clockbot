@@ -1,6 +1,6 @@
 """The built-in reading `<service>.tls_days` in the setup file: an owner may name it in an
-`impact:` line or a `when:` line (a service with a health URL, external included); a service with
-no health URL can never give it; a near-miss of the name is refused with the usual unknown-reading
+`impact:` line or a `when:` line (a service with an https health URL, external included); a service with
+no https health URL (none, `http://` or `tcp://`) can never give it and is refused at load; a near-miss of the name is refused with the usual unknown-reading
 message, which now lists `tls_days` among the real built-ins."""
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ GOOD = """\
 version: 1
 app: {name: notes}
 services:
-  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", stateless: true}
+  web: {platform: {kind: docker, project: notes, service: web}, health: "https://web:8000/healthz", stateless: true}
   db: {platform: {kind: docker, project: notes, service: db}, health: "tcp://db:5432", stateful: true}
 actions:
   restart_web: {verb: restart, targets: [web], mode: watch}
@@ -64,7 +64,7 @@ def test_tls_days_loads_on_an_external_service_with_a_health_url(tmp_path):
 version: 1
 app: {name: notes}
 services:
-  web: {platform: {kind: docker, project: notes, service: web}, health: "http://web:8000/healthz", stateless: true}
+  web: {platform: {kind: docker, project: notes, service: web}, health: "https://web:8000/healthz", stateless: true}
   pay: {platform: {kind: external}, health: "https://pay.example.com/h"}
 actions:
   m: {verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{reading: pay.tls_days, op: "<", value: 14}]}
@@ -84,6 +84,25 @@ actions:
 """
     named(refused(tmp_path, text), "actions.m.when.0.reading", "web", "tls_days", "has no health",
           "`health` URL")
+
+
+def test_tls_days_on_an_http_health_url_is_refused_and_names_the_fix(tmp_path):
+    text = GOOD.replace("https://web:8000", "http://web:8000") + (
+        '  m: {verb: run_action, targets: [web], argv: [/usr/bin/true], when: [{reading: web.tls_days, op: "<", value: 14}]}\n')
+    r = named(refused(tmp_path, text), "actions.m.when.0.reading", "web", "http://", "web.tls_days",
+              "can never be checked", "needs an https health URL")
+    assert "web's health URL is http://, so web.tls_days can never be checked" in r.message
+
+
+def test_tls_days_on_a_tcp_health_url_is_refused_in_an_impact_line_too(tmp_path):
+    text = GOOD + 'impact:\n  - {reading: db.tls_days, op: ">=", value: 14}\n'
+    r = named(refused(tmp_path, text), "impact.0.reading", "db", "tcp://", "db.tls_days", "needs an https health URL")
+    assert "db's health URL is tcp://, so db.tls_days can never be checked" in r.message
+
+
+def test_tls_days_on_an_https_health_url_still_loads_in_an_impact_line(tmp_path):
+    text = GOOD + 'impact:\n  - {reading: web.tls_days, op: ">=", value: 14}\n'
+    assert load(write(tmp_path, text)).impact[0].reading == "web.tls_days"
 
 
 def test_a_near_miss_of_tls_days_is_refused_and_the_refusal_lists_the_real_one(tmp_path):
