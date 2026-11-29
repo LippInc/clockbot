@@ -1437,7 +1437,6 @@ def _make_fake_host(tmp_path: Path) -> tuple[Path, dict[str, str], Path]:
         pytest.skip("no /usr/bin/systemctl on this host: the sudoers driver wants a root-owned program named systemctl")
     repo = tmp_path / "repo"
     shutil.copytree(REPO / "clockbot", repo / "clockbot", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
-    shutil.copytree(REPO / "runbooks", repo / "runbooks")
     shutil.copy2(REPO / "requirements.txt", repo / "requirements.txt")
     shutil.copytree(HOST, repo / "deploy" / "host")
 
