@@ -167,9 +167,20 @@ async def _driver_state(env: Env, service: str) -> dict | None:
     return dict(st) if isinstance(st, dict) else None
 
 
-async def _resolve(env: Env, service: str) -> tuple[Any, Check]:
+def _takes_verb(fn) -> bool:
     try:
-        target = await call_driver(env.driver_for(service).resolve, env.profile.services[service])
+        return "verb" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+async def _resolve(env: Env, service: str, verb: str | None = None) -> tuple[Any, Check]:
+    """The driver's target for `service`. `verb` is passed only to a driver whose `resolve` takes it (the Docker driver
+    accepts a crashed container for `restart` and records the declaration the restart step checks)."""
+    try:
+        fn = env.driver_for(service).resolve
+        args = (verb,) if verb is not None and _takes_verb(fn) else ()
+        target = await call_driver(fn, env.profile.services[service], *args)
     except Exception as exc:
         target = exc
     if target is None or isinstance(target, Exception):
@@ -341,7 +352,7 @@ def _crash_starts(env: Env, svc: str) -> int:
 # ---- restart -------------------------------------------------------------------------------------------
 async def restart(env: Env, entry, params: dict, key: str | None = None) -> Prepared:
     svc = entry.service_of(params)
-    target, resolved = await _resolve(env, svc)
+    target, resolved = await _resolve(env, svc, "restart")
     deps = list(env.profile.services[svc].depends_on)
     names = (_when_names(entry, svc) if entry.action.when
              else [down_reading(env, svc)] + [f"{svc}.{k}" for k in ("latency_s", "oom", "memory_ratio")])

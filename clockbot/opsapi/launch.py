@@ -33,7 +33,7 @@ import httpx
 from clockbot.opsapi.app import create_app
 from clockbot.opsapi.registry import PLATFORM_VERBS
 from clockbot.profile import Profile, ProfileError, Reason, load
-from clockbot.readings import ReadingsSource
+from clockbot.readings import ReadingsSource, log_tail_for
 
 PORT = 7000
 HOST_ONLY = ("{kind} services run on the host (systemctl and sudo, or a port on the host's loopback); this ops API "
@@ -133,7 +133,8 @@ def build(env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = 
         raise ProfileError([Reason("", None, "CLOCKBOT_PROFILE must be set in the process environment")])
     profile = load(path)
     drivers = drivers_for(profile, env, http=http, clock=clock, say=say)
-    readings = ReadingsSource(profile, drivers, http if http is not None else httpx.AsyncClient())
+    readings = ReadingsSource(profile, drivers, http if http is not None else httpx.AsyncClient(),
+                              log_tail=log_tail_for(profile, drivers))
     return create(drivers=drivers, readings=readings)
 
 

@@ -27,7 +27,7 @@ import httpx
 from clockbot.drivers.docker import DockerDriver
 from clockbot.opsapi.app import create_app
 from clockbot.profile import Profile, ProfileError, Reason, load
-from clockbot.readings import ReadingsSource
+from clockbot.readings import ReadingsSource, log_tail_for
 
 from .driver import Driver as DemoDriver
 
@@ -69,7 +69,8 @@ def build(env: Mapping[str, str] = os.environ, http: httpx.AsyncClient | None = 
         return create()
     profile = load(path)
     drivers = drivers_for(profile, env, http=http, clock=clock)
-    readings = ReadingsSource(profile, drivers, http if http is not None else httpx.AsyncClient())
+    readings = ReadingsSource(profile, drivers, http if http is not None else httpx.AsyncClient(),
+                              log_tail=log_tail_for(profile, drivers))
     return create(drivers=drivers, readings=readings)
 
 
