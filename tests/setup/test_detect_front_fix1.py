@@ -391,3 +391,184 @@ def test_a_failed_candidate_does_not_ask_the_app_page(tmp_path):
     assert code == 0
     assert asked == [cand_url]                              # the app's own page was never asked
     assert "no 2xx: http 502" in "\n".join(said)
+
+
+# ---- LOW-9: the whole --front-door output is pinned (stdout + file), timings and ports normalised -------------------
+def _pin_norm(text, tmp_path, port):
+    text = text.replace(str(tmp_path), "<tmp>").replace("\\clockbot.yaml", "/clockbot.yaml")
+    text = text.replace(str(port), "PORT")
+    text = re.sub(r"\d+ ms", "N ms", text)
+    text = re.sub(r"127\.0\.0\.1:\d+", "127.0.0.1:PORT", text)
+    return text
+
+
+EXPECTED_DOCKER_SAID = """asking web for a health URL (1 port(s), up to 7 paths each) ...
+asking the front door http://127.0.0.1:PORT/ once, following its redirects ...
+Found Compose app demo: 1 service(s).
+  web: image notes; ports 8000; published PORT; health http://web:8000/ (N ms); restart policy no
+Front door: http://127.0.0.1:PORT/ asked once from this machine (answered 200); written as the reading front_door with an impact line.
+
+You decide these (each is a commented line, or an empty value, in the file):
+  1. app.description: write what the app is for (shown to the model, 300 characters at most)
+  2. services.<name>.stateless, for web: only you can say a service is safe to restart without losing data; until then its restart action stops at ask
+  3. readings.front_door: written from your --front-door; nothing to decide unless the URL is not the public one
+  4. page: a file page is written; to be paged on your phone or in Slack, delete that line, then the first character (the #) of one of the two page lines above it
+
+The app's services sit on the network `demo_default`; the ops API joins it so the health URLs resolve (step 4 below names it in deploy/docker/.env).
+
+Wrote <tmp>/clockbot.yaml.
+Next steps (Docker install: the commands of deploy/docker/README.md, in order; run them all from the Clockbot folder, the repository's root):
+  1. Answer the lines above in <tmp>/clockbot.yaml, then put it where compose.yml reads it:
+       cp <tmp>/clockbot.yaml deploy/docker/clockbot.yaml
+  2. python tools/setup.py check deploy/docker/clockbot.yaml   (run it in Clockbot's Python environment: it loads the file with the real loader, then lists each service's built-in alert rules and each action's mode)
+       chmod 644 deploy/docker/clockbot.yaml      (the containers run as an unprivileged user)
+  3. python tools/setup.py deploy/docker/.env      (random keys; existing values are kept)
+  4. echo APP_NETWORK=demo_default >> deploy/docker/.env
+  5. docker compose -f deploy/docker/compose.yml up -d --build
+       docker compose -f deploy/docker/compose.yml ps      (opsapi, agent and dashboard healthy; proxyconf exited 0)"""
+
+EXPECTED_DOCKER_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.
+# init only read. A line starting with # is something it could not read: you decide it.
+# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).
+version: 1
+app:
+  name: "demo"
+  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.
+  description: ""
+services:
+  # The health URLs below are Compose service names: they resolve only on the app's Compose network `demo_default`; the ops API must join it.
+  "web":
+    # found: image notes; ports 8000; restart policy no
+    platform: {kind: "docker", project: "demo", service: "web"}
+    health: "http://web:8000/"
+#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
+    logs: "docker"
+impact:     # "customers are fine" when these hold; a missing value is unknown, never fine
+  - {reading: "web.up", op: "==", value: 1}
+  - {reading: front_door, op: "==", value: 1}
+readings:
+  # the front door, from --front-door. init asked it once from this machine: answered 200
+  front_door: {probe: "http://127.0.0.1:PORT/", follow: true, samples: 2, fail_min: 2, label: "the site as a customer reaches it"}
+alerts:
+  sources:
+    - {id: "builtin", kind: "builtin", rules: "on"}
+actions:
+  # restart stops at ask until service web says stateless: true (the commented line above)
+  "restart_web": {verb: "restart", targets: ["web"], mode: "watch", budget: "2/h"}
+# To be paged on your phone or in Slack: delete the page line below, then the first character (the #) of one of these two lines
+# (the env var holds your ntfy topic URL, or the Slack webhook URL; switching on both is refused: one page line):
+#page: {kind: "ntfy", url_env: "NTFY_URL"}
+#page: {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}
+page: {kind: "file", path: "/data/pages-sent.jsonl"}
+"""
+
+
+def test_whole_docker_front_door_output_is_pinned(tmp_path, page_server):
+    front = page_server(lambda _p: (200, {"Content-Type": "text/html"}, APP_HTML))
+    cs = [TD.mk("demo-web-1", "web", image="acme/notes:1", exposed=[8000], published={8000: front.port})]
+    said: list = []
+    code = I.main(["--front-door", front.url(), "--out", str(tmp_path / "clockbot.yaml")], run=TD.Docker(cs),
+                  fetch=TD.Fetch({f"http://127.0.0.1:{front.port}/": 200}), read_file=lambda _p: None,
+                  say=said.append, page_ask=I.ask_page)
+    assert code == 0
+    out = tmp_path / "clockbot.yaml"
+    assert _pin_norm("\n".join(said), tmp_path, front.port) == EXPECTED_DOCKER_SAID
+    assert _pin_norm(out.read_text(encoding="utf-8"), tmp_path, front.port) == EXPECTED_DOCKER_FILE
+    assert "front_door" in load(out).readings
+
+
+EXPECTED_HOST_SAID = """asking nginx.service for a health URL (1 port(s), up to 7 paths each) ...
+asking notes-web.service for a health URL (1 port(s), up to 7 paths each) ...
+asking the front door http://127.0.0.1:PORT/ once, following its redirects ...
+Read the running systemd units: 2 running, 2 written to the draft.
+  nginx.service: a web front from an OS package; program nginx; ports PORT; health: not found; Restart=on-failure
+  notes-web.service: an app unit (its unit file is not from an OS package); program node; ports 3000; health http://127.0.0.1:PORT/health (N ms); Restart=on-failure
+Front door: http://127.0.0.1:PORT/ asked once from this machine (answered 200); written as the reading front_door with an impact line.
+Front door check: http://127.0.0.1:PORT/ failed the same-app test (notes-web's own page (http://127.0.0.1:PORT/) returned no 2xx: connect refused); kept because --front-door was given.
+
+You decide these (each is a commented line, or an empty value, in the file):
+  1. app.description: write what the app is for (shown to the model, 300 characters at most)
+  2. app.name: notes is init's guess from the unit names; write your app's name
+  3. services.<name>.stateless, for nginx, notes-web: only you can say a service is safe to restart without losing data; until then its restart action stops at ask
+  4. services.nginx.health: not found (none of the 7 usual paths (/health /healthz /livez /readyz /actuator/health /status /) answered 2xx); write the address Clockbot should ask
+  5. log folder /var/log/notes-web (unit notes-web): reading disk use on the host needs nothing; to trim its rotated logs, first let the ops API write there: run `sudo systemctl edit clockbot-opsapi`, add `[Service]` and `ReadWritePaths=/var/log/notes-web`, then `sudo systemctl restart clockbot-opsapi` (see deploy/host/README.md). Then delete the first character (the #) of its commented lines in the file (the ones under impact: and under actions:)
+  6. readings.front_door: written from your --front-door; nothing to decide unless the URL is not the public one
+  7. page: a file page is written (/var/lib/clockbot-ops/pages-sent.jsonl); to be paged on your phone or in Slack, delete that line, then the first character (the #) of one of the two page lines above it
+
+Wrote <tmp>/clockbot.yaml.
+Next (host install): follow deploy/host/README.md. Check the file first; this works before Clockbot is installed (run it from the Clockbot folder; it needs python3 with venv):
+  python3 -m venv .venv && .venv/bin/pip install -r requirements.txt && .venv/bin/python tools/setup.py check <tmp>/clockbot.yaml"""
+
+EXPECTED_HOST_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.
+# init only read. A line starting with # is something it could not read: you decide it.
+# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).
+version: 1
+app:
+  name: "notes"   # <- init's guess from the unit names; change it to your app's name
+  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.
+  description: ""
+services:
+  "nginx":
+    # found: program nginx; ports PORT; Restart=on-failure; no memory limit
+    platform: {kind: "systemd", unit: "nginx.service"}
+    # No health URL found (none of the 7 usual paths (/health /healthz /livez /readyz /actuator/health /status /) answered 2xx). To add one, write a line  health: "http://127.0.0.1:PORT/<your path>"  here (the address the unit listens on).
+#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
+    logs: "systemd"
+  "notes-web":
+    # found: program node; ports 3000; Restart=on-failure; no memory limit
+    platform: {kind: "systemd", unit: "notes-web.service"}
+    health: "http://127.0.0.1:PORT/health"
+#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
+    logs: "systemd"
+impact:     # "customers are fine" when these hold; a missing value is unknown, never fine
+  - {reading: "notes-web.up", op: "==", value: 1}
+  - {reading: front_door, op: "==", value: 1, for_s: 120}
+#  - {reading: "disk./var/log/notes-web.used_ratio", op: "<", value: 0.9, for_s: 120}   # <- log folder /var/log/notes-web (LogsDirectory= of notes-web); reading disk use on the host needs nothing; to watch its disk use, delete the first character of this line (the #)
+readings:
+  # the front door, from --front-door. init asked it once from this machine: answered 200
+  front_door: {probe: "http://127.0.0.1:PORT/", follow: true, samples: 2, fail_min: 2, label: "the site as a customer reaches it"}
+alerts:
+  sources:
+    - {id: "builtin", kind: "builtin", rules: "on"}
+actions:
+  # restart stops at ask until service nginx says stateless: true (the commented line above)
+  "restart_nginx": {verb: "restart", targets: ["nginx"], mode: "watch", budget: "2/h"}
+  # restart stops at ask until service notes-web says stateless: true (the commented line above)
+  "restart_notes-web": {verb: "restart", targets: ["notes-web"], mode: "watch", budget: "2/h"}
+#  "compress_notes-web": {verb: "compress_logs", targets: ["notes-web"], folder: "/var/log/notes-web", ratio: 0.85, mode: "watch", budget: "2/h"}   # <- log folder /var/log/notes-web; it stays in watch until you allow it; to trim its rotated logs, first let the ops API write there (`sudo systemctl edit clockbot-opsapi`, add `[Service]` and `ReadWritePaths=/var/log/notes-web`, then `sudo systemctl restart clockbot-opsapi`), then delete the first character of this line (the #)
+# To be paged on your phone or in Slack: delete the page line below, then the first character (the #) of one of these two lines
+# (the env var holds your ntfy topic URL, or the Slack webhook URL; switching on both is refused: one page line):
+#page: {kind: "ntfy", url_env: "NTFY_URL"}
+#page: {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}
+page: {kind: "file", path: "/var/lib/clockbot-ops/pages-sent.jsonl"}
+"""
+
+
+def test_whole_host_front_door_output_is_pinned(tmp_path, page_server):
+    front = page_server(lambda _p: (200, {"Content-Type": "text/html"}, APP_HTML))
+    host = HD.FakeHost(units=[], extra=[
+        HF.unit("notes-web.service", 3000, 9101, logs="notes-web"),
+        HF.unit("nginx.service", front.port, 9102, fragment="/usr/lib/systemd/system/nginx.service",
+                owner="/lib/systemd/system/nginx.service", exe="/usr/sbin/nginx"),
+    ])
+    conf = (f"server {{\n  listen {front.port};\n  server_name _;\n"
+            f"  location / {{ proxy_pass http://127.0.0.1:3000; }}\n}}\n")
+    said: list = []
+    keep = H._euid
+    H._euid = euid0()
+    try:
+        code = I.main(["--install", "host", "--front-door", front.url(), "--out",
+                       str(tmp_path / "clockbot.yaml")],
+                      run=HD.Both(host, ()),
+                      fetch=TD.Fetch({"http://127.0.0.1:3000/health": 200}),
+                      read_file=lambda p: conf if p == "/etc/nginx/sites-enabled/s.conf" else host.read_file(p),
+                      say=said.append,
+                      list_dir=lambda d: ["s.conf"] if d == "/etc/nginx/sites-enabled" else [],
+                      page_ask=I.ask_page)
+    finally:
+        H._euid = keep
+    assert code == 0
+    out = tmp_path / "clockbot.yaml"
+    assert _pin_norm("\n".join(said), tmp_path, front.port) == EXPECTED_HOST_SAID
+    assert _pin_norm(out.read_text(encoding="utf-8"), tmp_path, front.port) == EXPECTED_HOST_FILE
+    assert "front_door" in load(out).readings
