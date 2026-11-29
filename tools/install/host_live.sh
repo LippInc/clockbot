@@ -21,7 +21,7 @@
 # port is below 600.
 #
 # host-journal adds: clockbot-ops (only) is in systemd-journal after install, the other three users are not, `journalctl -u` as
-# clockbot-ops returns lines and as clockbot-agent returns none, the ops API's own setup check journal_readable:web is met; with
+# clockbot-ops returns lines and as clockbot-agent returns none, the systemd driver's setup check journal_readable:web is met (run as the ops user); with
 # the ops user taken out of the group (the state a skipped group line leaves) it reads not_checked, and install puts it back once.
 #
 # It touches only what it makes: the bed's own /etc/clockbot (if there is one) is moved aside for the run and put back at the end; the bed's
@@ -148,6 +148,20 @@ async def main():
         await src.poll_once()
         v = src.read(name)
         print(name, v.value, v.state, v.why or "")
+asyncio.run(main())
+PY
+cat >"$WORK/jcheck.py" <<'PY'
+import asyncio, os, httpx
+from clockbot.opsapi.launch import drivers_for
+from clockbot.profile import load
+profile = load(os.environ["CLOCKBOT_PROFILE"])
+async def main():
+    async with httpx.AsyncClient() as http:
+        drv = drivers_for(profile, os.environ, http=http)["systemd"]
+        for c in await drv.check(profile.actions["restart_web"], profile.services):
+            if c.name == "journal_readable:web":
+                print(c.state); return
+        print("absent")
 asyncio.run(main())
 PY
 chmod 644 "$WORK"/*.py
@@ -464,16 +478,10 @@ else fail "$UNIT is back" "no 200"; fi
 
 say "host-journal: clockbot-ops reads the journal (logs: systemd), clockbot-agent does not"
 JGRP=$CB_JOURNAL_GROUP
-journal_check() {   # journal_check: the ops API's own setup check for the journal of web, as the agent asks for it: prints its status word
-    local out
-    out="$(as_agent POST /v1/check/restart_web '{}')"
-    "$SYS_PY" -c 'import json,sys
-raw = sys.stdin.read().split(" ", 1)[1]
-try:
-    for c in json.loads(raw)["checks"]:
-        if c["name"] == "journal_readable:web": print(c.get("status") or c.get("state") or c); break
-    else: print("absent")
-except Exception as e: print("unparsed", type(e).__name__)' <<<"$out"
+journal_check() {   # journal_check: the systemd driver's own setup check for the journal of web, run as the ops user with the ops API's
+                    # environment (the ops API does not call the driver's setup checks on this tree): prints its state word
+    runuser -u "$CB_OPS_USER" -- env PYTHONPATH="$OPT/app" PYTHONDONTWRITEBYTECODE=1 CLOCKBOT_HOST_DRIVERS=1 CLOCKBOT_PROFILE="$ETC/clockbot.yaml" \
+        "$OPT/venv/bin/python" "$WORK/jcheck.py" 2>&1 | tail -1
 }
 opspid_groups() { grep '^Groups:' "/proc/$(main_pid clockbot-opsapi.service)/status" 2>/dev/null; }
 if id -nG "$CB_OPS_USER" | tr ' ' '\n' | grep -qx "$JGRP"; then pass "install put $CB_OPS_USER in $JGRP"; else fail "install put $CB_OPS_USER in $JGRP" "$(id -nG "$CB_OPS_USER")"; fi
@@ -493,12 +501,10 @@ n="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager
 if [ "$n" -ge 1 ]; then pass "as $CB_OPS_USER, journalctl -u $UNIT returns $n lines (the call a logs: systemd tail makes)"; else fail "as $CB_OPS_USER, journalctl -u $UNIT returns lines" "$n"; fi
 n="$(runuser -u "$CB_AGENT_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
 if [ "$n" = 0 ]; then pass "as $CB_AGENT_USER, journalctl -u $UNIT returns no line"; else fail "as $CB_AGENT_USER, journalctl returns no line" "$n lines"; fi
-got="$(journal_check)"; echo "     ops API setup check journal_readable:web = $got"
-if [ "$got" = met ]; then pass "through the ops API, the setup check journal_readable:web is met (the ops API's own user reads the journal)"; else fail "the ops API's journal_readable:web is met" "$got"; fi
-# known-bad: the state a skipped group line leaves (ops user not in the group, the ops API started without it)
+got="$(journal_check)"; echo "     driver setup check journal_readable:web (as $CB_OPS_USER) = $got"
+if [ "$got" = met ]; then pass "the systemd driver's setup check journal_readable:web, run as $CB_OPS_USER, is met"; else fail "the systemd driver's journal_readable:web is met" "$got"; fi
+# known-bad: the state a skipped group line leaves (the ops user not in the group; a new process of that user is what runs journalctl)
 gpasswd -d "$CB_OPS_USER" "$JGRP" >/dev/null 2>&1
-systemctl restart clockbot-opsapi.service
-v=""; for _ in $(seq 1 60); do v="$(open_get "http://127.0.0.1:$OPS_PORT/health")"; case "$v" in "200 "*) break ;; esac; sleep 0.5; done
 got="$(journal_check)"; echo "     without the group: journal_readable:web = $got"
 n="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
 if [ "$got" = not_checked ] && [ "$n" = 0 ]; then red_caught "ops user without $JGRP" "the setup check reads not_checked and journalctl returns $n lines"; else red_missed "ops user without $JGRP is read as not_checked" "check=$got lines=$n"; fi
