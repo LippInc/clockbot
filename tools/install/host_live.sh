@@ -37,6 +37,7 @@ SUDOERS=/etc/sudoers.d/clockbot-ops
 UNIT_DIR=/etc/systemd/system
 ASIDE="/etc/clockbot.bed-save.$$"
 NS="cbwatch$$"
+NS2="cbsys$$"
 SYS_PY=python3
 export COLUMNS=200
 
@@ -71,6 +72,8 @@ HAD_BED_ETC=0
 cleanup() {
     [ -z "$LISTENER" ] || kill "$LISTENER" 2>/dev/null
     ip netns delete "$NS" >/dev/null 2>&1
+    ip netns delete "$NS2" >/dev/null 2>&1
+    [ -z "${TAKER:-}" ] || kill "$TAKER" 2>/dev/null
     local pid
     pid="$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null)"
     { [ -z "$pid" ] || [ "$pid" = 0 ]; } || kill -CONT "$pid" 2>/dev/null
@@ -226,6 +229,42 @@ elif grep -q "is inside $ETC" "$WORK/refuse3.out" && [ -f "$ETC/myapp.yaml" ] &&
 else red_missed "a setup file inside $ETC" "$(tail -2 "$WORK/refuse3.out" | tr '
 ' '|')"; fi
 rm -rf "$ETC"                       # made by this script a moment ago
+# N3: a port that is already bound stops install before it changes anything, and names the process
+"$SYS_PY" -m http.server 470 --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
+TAKER=$!
+sleep 1
+if bash "$HOSTDIR/install.sh" "$WORK/clockbot.yaml" >"$WORK/refuse4.out" 2>&1; then red_missed "install onto a taken ops port"
+elif grep -q "port 470 (opsapi) is already in use by python3 (pid $TAKER)" "$WORK/refuse4.out" && no_trace && [ ! -e "$ETC" ] && [ ! -e "$OPT" ]; then
+    red_caught "the ops port 470 is already bound" "refused naming the process: $(grep -o 'port 470.*' "$WORK/refuse4.out" | head -c 110); nothing made"
+else red_missed "install onto a taken ops port" "$(tail -2 "$WORK/refuse4.out" | tr '\n' '|')"; fi
+kill "$TAKER" 2>/dev/null; wait "$TAKER" 2>/dev/null
+
+# N2: the unprivileged-port start decides whether the ops port is protected. It is a per-namespace sysctl, so it is
+# changed only inside a network namespace of its own ($NS2), never on the host.
+if ip netns add "$NS2" 2>/dev/null; then
+    start_host="$(sysctl -n net.ipv4.ip_unprivileged_port_start)"
+    for v in 1024 471 470 0; do
+        ip netns exec "$NS2" sysctl -qw net.ipv4.ip_unprivileged_port_start="$v" >/dev/null 2>&1
+        out="$(ip netns exec "$NS2" bash -c ". '$HOSTDIR/lib.sh'; cb_unprivileged_port_problem 470")"; rc=$?
+        if [ "$v" -gt 470 ]; then
+            if [ "$rc" = 0 ]; then pass "ip_unprivileged_port_start=$v (above 470): the ops port check passes"; else fail "start=$v passes" "$out"; fi
+        else
+            if [ "$rc" != 0 ]; then red_caught "ip_unprivileged_port_start=$v (at or below the ops port 470)" "$(echo "$out" | head -c 100)"; else red_missed "start=$v"; fi
+        fi
+    done
+    ip netns exec "$NS2" sysctl -qw net.ipv4.ip_unprivileged_port_start=470 >/dev/null 2>&1
+    if bash -c ". '$HOSTDIR/lib.sh'; cb_unprivileged_port_problem 470" >/dev/null 2>&1; then pass "the host's own value ($start_host) is untouched by the namespace probes"; else fail "the host's own sysctl is untouched" "$(sysctl -n net.ipv4.ip_unprivileged_port_start)"; fi
+    ip netns delete "$NS2"
+else
+    echo "NOTE  ip netns is not available here: the sysctl probes were skipped (they never change the host's own sysctl)"
+fi
+# N3: what the port choice rests on, read on this host
+minres="$(cat /proc/sys/sunrpc/min_resvport 2>/dev/null)"
+if [ -n "$minres" ] && [ 470 -lt "$minres" ]; then pass "the ops port 470 is below the kernel's sunrpc min_resvport ($minres)"
+elif [ -z "$minres" ]; then echo "NOTE  no /proc/sys/sunrpc/min_resvport here (sunrpc not loaded); the documented default is 665"
+else fail "the ops port is below sunrpc min_resvport" "$minres"; fi
+if [ -r /etc/services ] && awk '!/^#/ && $2 ~ /^470\// {found=1} END {exit !found}' /etc/services; then fail "470 is not a named service in /etc/services" "$(grep -E '[[:space:]]470/' /etc/services | head -1)"
+else pass "470 is not named in /etc/services"; fi
 [ ! -e "$ETC" ] && [ ! -e "$OPT" ] && pass "after the refusals $ETC and $OPT are gone again (the script's own copies), no user, unit or sudoers file was made" || fail "after the refusals the host is as it was"
 
 # ================================================================================================ install
