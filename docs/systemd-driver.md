@@ -79,8 +79,12 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   delete has no check-then-delete window: the name is first renamed to `<name>.clockbot-kept-<random>` in the same folder,
   that file is compared with the one that was read, and only then unlinked; a file that is not ours is never put back under its
   old name (the app's rotation removes and renames that name, so it could delete it): it stays whole under the kept name and the
-  step result reports both (`kept_as`, `was_named`). The job's `bytes_freed` subtracts a published copy that was kept beside
-  an original that stayed (`copy_kept_bytes`), so it never counts it as freed.
+  step result reports both (`kept_as`, `was_named`). When the delete is refused because the name changed, our finished `.gz` is removed again while the file that was read still
+  exists (the app only renamed it), so a refused file costs nothing; the `.gz` is kept, and counted in `copy_kept_bytes`, only when
+  the app has already deleted that file (then it is the only copy). The job's `bytes_freed` subtracts kept copies, so it never
+  counts them as freed, and the job stops, as a failed job whose error says the app rotates its logs faster than compressing can
+  free space, after 3 refused files or as soon as kept copies make its net not positive: the agent then hands over (it pages)
+  instead of retrying. A rotated name that is not valid UTF-8 is handled as the filesystem sees it (bytes).
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
 - An app that rotates by renaming makes the same names again, so an earlier `.gz` can sit beside a new `app.log.1`. The rule
