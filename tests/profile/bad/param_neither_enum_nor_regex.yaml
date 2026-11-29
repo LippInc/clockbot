@@ -1,4 +1,4 @@
-# expect: actions.fix_it.params | level; enum or regex
+# expect: actions.fix_it.params.level | enum or regex
 version: 1
 app: {name: notes, description: "A small notes app.", hold_s: 30}
 services:

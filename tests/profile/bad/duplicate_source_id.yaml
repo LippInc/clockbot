@@ -1,4 +1,4 @@
-# expect: alerts.sources | src1; duplicate
+# expect: alerts.sources | src1; duplicate or twice
 version: 1
 app: {name: notes, description: "A small notes app.", hold_s: 30}
 services:
