@@ -1256,8 +1256,7 @@ def guard_doc() -> str:
 
 
 def ws_service(sid: str, plan="free", owner: str = OWNER) -> dict:
-    """A service record of the same workspace with the plan set (`None` = the record names no plan,
-    the way a static site's record does)."""
+    """A service record of the same workspace with the plan set (`None` = the record names no plan)."""
     row = copy.deepcopy(load("render-service.json"))
     row["id"] = sid
     row["ownerId"] = owner
@@ -1265,6 +1264,18 @@ def ws_service(sid: str, plan="free", owner: str = OWNER) -> dict:
         row["serviceDetails"].pop("plan")
     else:
         row["serviceDetails"]["plan"] = plan
+    return row
+
+
+def static_site(sid: str, owner: str = OWNER) -> dict:
+    """A real static-site record (the spec's staticSiteDetails: no compute plan, only a build plan)."""
+    row = copy.deepcopy(load("render-service.json"))
+    row["id"] = sid
+    row["ownerId"] = owner
+    row["type"] = "static_site"
+    row.pop("imagePath", None)
+    row["serviceDetails"] = {"buildCommand": "npm run build", "publishPath": "dist", "buildPlan": "starter",
+                             "url": "https://docs-site.onrender.com"}
     return row
 
 
@@ -1284,7 +1295,7 @@ async def test_the_workspace_count_covers_every_free_service_declared_or_not():
     fake.named = [fake.service,                                        # the declared free web service
                   ws_service("srv-d0bbbbbbbbbbbbbbbbbb"),              # an undeclared free service
                   ws_service("srv-d0cccccccccccccccccc", "starter"),   # paid: never counted
-                  ws_service("srv-d0dddddddddddddddddd", None)]        # a static site: no plan, no instance hours
+                  static_site("srv-d0dddddddddddddddddd")]             # a static site: no plan, no instance hours
     drv = await resolved(fake)
     facts = await drv.free_plan_facts(SVC)
     assert facts["free_in_workspace"] == 2
@@ -1329,6 +1340,37 @@ async def test_a_record_without_a_plan_is_unknown_never_free():
     with pytest.raises(DriverError, match="no compute plan"):
         await fake.driver().free_plan_facts(SVC)
     assert decide(["web"], {}, accept=False) == {"web": False}   # unknown: not probed, same as today
+
+
+async def test_a_web_service_row_without_a_plan_makes_the_count_unknown():
+    """Only a row that is a static site may name no plan; any other kind without one is unreadable."""
+    for strip in ("serviceDetails", "plan"):
+        fake = FakeRender()
+        row = ws_service("srv-d0bbbbbbbbbbbbbbbbbb")                 # a free web service, type web_service
+        if strip == "serviceDetails":
+            row.pop("serviceDetails")
+        else:
+            row["serviceDetails"].pop("plan")
+        fake.named = [fake.service, row]
+        drv = await resolved(fake)
+        with pytest.raises(DriverError, match="no compute plan"):
+            await drv.free_plan_facts(SVC)
+
+
+@pytest.mark.parametrize("bad", [5, {"name": "free"}, ["free"], None])
+async def test_a_plan_that_is_not_text_is_unknown_in_a_row_and_in_the_own_record(bad):
+    row = ws_service("srv-d0bbbbbbbbbbbbbbbbbb")
+    row["serviceDetails"]["plan"] = bad                              # present, but not a plan name
+    fake = FakeRender()
+    fake.named = [fake.service, row]
+    drv = await resolved(fake)
+    with pytest.raises(DriverError, match="compute plan"):
+        await drv.free_plan_facts(SVC)
+    own = FakeRender()
+    own.service = ws_service(SID)
+    own.service["serviceDetails"]["plan"] = bad
+    with pytest.raises(DriverError, match="compute plan"):
+        await own.driver().free_plan_facts(SVC)
 
 
 async def test_an_unknown_plan_value_is_unknown():

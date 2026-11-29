@@ -325,10 +325,15 @@ class RenderDriver:
     @staticmethod
     def _plan(svc: dict) -> str | None:
         """The compute plan of a service record (`serviceDetails.plan`, the spec's plan enum), or None when the
-        details name none (a static site has no plan field)."""
+        record names none (a static site has no plan field; any other kind without one is the caller's to
+        refuse). A plan that is present but not text is unreadable: DriverError, never read as "no plan"."""
         details = svc.get("serviceDetails")
-        plan = details.get("plan") if isinstance(details, dict) else None
-        return plan if isinstance(plan, str) else None
+        if not isinstance(details, dict) or "plan" not in details:
+            return None
+        plan = details["plan"]
+        if not isinstance(plan, str):
+            raise DriverError("Render answered a compute plan that is not text; the free-hours count stays unknown")
+        return plan
 
     async def free_plan_facts(self, service: Any) -> dict:
         """The free-hours guard's facts for one declared service (`clockbot.opsapi.app` reads them at start and
@@ -380,9 +385,14 @@ class RenderDriver:
                     raise DriverError(f"Render's list of workspace {_safe_word(owner)} named a row that is "
                                       f"not a service; the free-hours count stays unknown")
                 plan = self._plan(other)
+                if plan is None:
+                    if other.get("type") == "static_site":
+                        continue                    # a static site has no compute plan and no instance hours
+                    raise DriverError(f"a service in workspace {_safe_word(owner)} names no compute plan; "
+                                      f"the free-hours count stays unknown")
                 if plan == "free":
                     count += 1
-                elif plan is not None and plan not in PAID_PLANS:
+                elif plan not in PAID_PLANS:
                     raise DriverError(f"a service in workspace {_safe_word(owner)} reports a compute plan "
                                       f"Clockbot does not know; the free-hours count stays unknown")
             if len(rows) < LIST_PAGE:
