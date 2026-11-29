@@ -118,3 +118,51 @@ def test_a_header_with_other_words_on_the_line_is_not_a_header():
 def test_a_line_longer_than_a_pem_body_line_ends_key_mode():
     out = logshape.shape_lines([STAMP + HEADER, STAMP + "A" * 77, STAMP + "ERROR z"])
     assert out[2] == STAMP + "ERROR z"
+
+
+# ---- fix run 1, LOW-1: terminal escapes, controls, bidi and zero-width characters go before masking ---------------------------
+import pytest  # noqa: E402,F811
+
+ESC = "\x1b"
+
+
+@pytest.mark.parametrize("line", [
+    "t " + ESC + "[33msk-abcd1234efgh" + ESC + "[0m",
+    "t " + ESC + "[1;31mghp_abcd1234" + ESC + "[0m",
+    "t " + ESC + "[33;1m" + "ghp_" + "Ab3dE6gH9jK2mN5pQ8sT1vW4yZ7bC0eF3hJ6" + ESC + "[m",
+    "t " + ESC + "]0;title" + "\x07" + "sk-abcd1234efgh",
+    "t " + ESC + "]8;;http://x" + ESC + "\\" + "sk-abcd1234efgh" + ESC + "]8;;" + ESC + "\\",
+    "t \x9b33msk-abcd1234efgh",
+    "t sk-abcd\u200b1234efgh",
+    "t s\u202ek-abcd1234efgh",
+    "t \u2066sk-abcd1234efgh\u2069",
+    "t sk\x00-abcd1234efgh",
+])
+def test_a_secret_wrapped_in_escapes_or_hidden_characters_is_still_masked(line):
+    out = logshape.shape_lines([line])[0]
+    assert "[secret masked]" in out and "abcd1234efgh" not in out and "abcd" not in out.replace("[secret masked]", "")
+
+
+@pytest.mark.parametrize("bad", [ESC, "\x07", "\x00", "\x08", "\x7f", "\x85", "\u202e", "\u2066", "\u200b", "\ufeff", "\u2028"])
+def test_no_control_bidi_or_zero_width_character_leaves(bad):
+    out = logshape.shape_lines(["a" + bad + "b " + ESC + "[31mred" + ESC + "[0m"])[0]
+    assert bad not in out and ESC not in out and out == "ab red"
+
+
+def test_a_tab_stays_and_so_do_stamps_words_and_text_in_other_scripts():
+    lines = ["2026-11-29T10:00:00.5Z info\tserver.go:64\tstarted at 0.0.0.0:8428", "t \u00fcber caf\u00e9 \u65e5\u672c\u8a9e \U0001F600"]
+    assert logshape.shape_lines(lines) == lines
+
+
+def test_a_colour_coded_log_reads_plain():
+    assert logshape.shape_lines(["t " + ESC + "[32mINFO" + ESC + "[0m started"]) == ["t INFO started"]
+
+
+def test_the_character_set_is_the_one_in_pages_clean():
+    from clockbot.pages import clean
+    assert logshape.CONTROLS is clean.CONTROLS is clean._CONTROLS
+
+
+def test_the_pem_header_is_found_after_escapes_are_stripped():
+    out = logshape.shape_lines(["t " + ESC + "[0m" + HEADER, "t " + BODY, "t " + FOOTER, "t ERROR x"])
+    assert out == ["t [secret masked]"] * 3 + ["t ERROR x"]
