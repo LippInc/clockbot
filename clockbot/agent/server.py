@@ -162,12 +162,9 @@ def create_app(manager: Manager | None = None, agent_key: str | None = None, vie
 
     @app.get("/v1/incidents")
     async def incidents():
-        live = {i.id: i.summary() for i in manager.incidents.values()}
-        rows = []
-        if manager.runs_dir.exists():
-            for folder in sorted(manager.runs_dir.glob("inc-*"), reverse=True)[:100]:
-                rows.append(live.get(folder.name) or {"id": folder.name, "phase": "closed"})
-        return {"mode": manager.mode, "incidents": rows}
+        # Newest first. Every row carries its outcome, mode and alerts (service, status now), closed ones too: the
+        # dashboard keeps a hand-over open until its alerts resolve (Manager.rows).
+        return {"mode": manager.mode, "incidents": manager.rows()}
 
     @app.get("/v1/incidents/{iid}")
     async def incident(iid: str):
