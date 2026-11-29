@@ -46,7 +46,7 @@ class LoginishPath(NamedTuple):
 
     def match(self, path: str) -> Optional[str]:
         low = (path or "").lower()
-        if any(_is_health_word(seg) for seg in low.split("/")):
+        if any(_is_health_word(seg) for seg in low.replace(".", "/").split("/")):   # a "." ends a segment here too
             return None
         for frag in self.fragments:
             start = 0

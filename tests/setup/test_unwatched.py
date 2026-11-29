@@ -141,6 +141,13 @@ def test_plain_health_pages_do_not_warn(url):
     assert unwatched.health_warnings({"web": url}) == []
 
 
+@pytest.mark.parametrize("url", ["http://web:8000/api/status.json", "http://web:8000/api/health.json",
+                                 "http://web:8000/admin/ping.php"])
+def test_a_health_word_before_a_file_extension_is_a_health_page(url):
+    # lead, xr L53: a '.' ends a segment for the health words too, the same rule the fragments use
+    assert unwatched.health_warnings({"web": url}) == []
+
+
 @pytest.mark.parametrize("url", ["http://web:8000/login/", "http://web:8000/Admin/", "http://web:8000/wp-login.php",
                                  "http://web:8000/users/sign-in", "http://web:8000/users/sign_in",
                                  "http://web:8000/session/new", "http://web:8000/log_in"])
