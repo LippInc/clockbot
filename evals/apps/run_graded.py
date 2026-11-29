@@ -1325,7 +1325,12 @@ class Runner:
 
 # ---- the series ------------------------------------------------------------------------------------------------
 def parse(argv) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="python -m evals.apps.run_graded", description=__doc__.split("\n")[0])
+    p = argparse.ArgumentParser(
+        prog="python -m evals.apps.run_graded", description=__doc__.split("\n")[0],
+        epilog="Run it as root, --dry-run first, then under nohup (nohup python3 -m evals.apps.run_graded ... > "
+               "<out>.log 2>&1 &): a series takes hours, and a closed ssh session then cannot stop it (a SIGHUP is "
+               "cleaned up: the fault reverted, the mode set back, exit 6). Stop it with kill -INT <pid>. The full "
+               "commands for a Docker Compose app and for a host (systemd) app are in the module docstring.")
     p.add_argument("--rows", required=True)
     p.add_argument("--outcomes", required=True)
     p.add_argument("--install-kind", dest="install_kind", choices=("docker", "host"), default="docker",
