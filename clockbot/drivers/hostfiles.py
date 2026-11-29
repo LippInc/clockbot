@@ -490,6 +490,16 @@ def _is_complete_copy(dfd: int, gz: str, src: int, fst: os.stat_result, stop) ->
         os.close(gfd)
 
 
+def _private_name(name: str) -> str:
+    """`<name>.clockbot-kept-<hex>`, the name a file is renamed to just before it may be deleted; a short private name when `name`
+    is too long to add to (the same rules apply)."""
+    tag = secrets.token_hex(6)
+    private = f"{name}{KEPT_INFIX}{tag}"
+    if len(os.fsencode(private)) > 255:
+        private = f"{DEL_PREFIX}{tag}"
+    return private
+
+
 def _take_away(dfd: int, name: str, ident: tuple[int, int]) -> tuple[bool, dict]:
     """Delete `name` only if it is the file with `ident` (st_dev, st_ino) and has one name, with no window between the check and
     the delete: the name is renamed (atomic, whatever the name leads to right now) to `<name>.clockbot-kept-<random>` in the same
@@ -499,10 +509,7 @@ def _take_away(dfd: int, name: str, ident: tuple[int, int]) -> tuple[bool, dict]
     use), so a file put back there can be deleted by the app. It stays whole under the kept name, which the app never
     touches, and the result names both (`kept_as`, `was_named`); the setup check names it. Returns (deleted, extra result
     keys). Nothing is lost and nothing is overwritten on any path."""
-    tag = secrets.token_hex(6)
-    private = f"{name}{KEPT_INFIX}{tag}"
-    if len(os.fsencode(private)) > 255:   # a name too long to add to: a short private name (the same rules apply)
-        private = f"{DEL_PREFIX}{tag}"
+    private = _private_name(name)
     try:
         os.rename(name, private, src_dir_fd=dfd, dst_dir_fd=dfd)
     except FileNotFoundError:
@@ -611,31 +618,46 @@ def _copy_and_publish(dfd: int, name: str, gz: str, tmp: str, src: int, fst: os.
     _fsync_dir(dfd)
     # 5. one more look right before the delete, and the name must still lead to the file that was read
     if stop():
-        _remove_published(dfd, gz, mine)
-        return {"file": name, "cancelled": "kill seen: original kept, the published copy removed"}
+        extra = _remove_published(dfd, gz, mine)
+        return {"file": name, "cancelled": "kill seen: original kept, the published copy removed", **extra}
     try:
         cur = os.stat(name, dir_fd=dfd, follow_symlinks=False)
     except FileNotFoundError:
         cur = None
     now_src = os.fstat(src)
     if cur is None or (cur.st_dev, cur.st_ino) != (now_src.st_dev, now_src.st_ino) or cur.st_nlink != 1:
-        _remove_published(dfd, gz, mine)
-        return {"file": name, "refused": CHANGED}
+        return {"file": name, "refused": CHANGED, **_remove_published(dfd, gz, mine)}
     deleted, extra = _take_away(dfd, name, (now_src.st_dev, now_src.st_ino))   # the one thing this driver deletes
     if not deleted:
-        _remove_published(dfd, gz, mine)
-        return {"file": name, "refused": CHANGED, **extra}
+        return {"file": name, "refused": CHANGED, **extra, **_remove_published(dfd, gz, mine)}
     return {"file": name, "bytes_before": n_in, "bytes_after": mine.st_size}
 
 
-def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> None:
+def _remove_published(dfd: int, gz: str, mine: os.stat_result) -> dict:
     """Remove our published copy `gz` if it is still the file we made. Used for every refusal, also when the app has already
     deleted the original (its own pruning): the log was the app's to lose, a copy kept of it would be space used for nothing, and
     repeated jobs under fast rotation would pile such copies up (one rotation at `backupCount` is enough to make one). So a
-    refused file costs nothing, the same as not having compressed it, and no result says "kept"."""
+    refused file costs nothing, the same as not having compressed it, and no result says "kept".
+    Like the original's delete (`_take_away`) there is no check-then-delete window: `gz` is first renamed (atomic, whatever the
+    name leads to right now) to a private name, the renamed file is compared with the one we made, and only ours is unlinked. A
+    file another process put at that name in the meantime is not ours: it is linked back under its name (a link never
+    overwrites; if the name is taken again it stays whole under the private name) and is never deleted. Returns the extra result
+    keys: empty, or `kept_as` and `was_named` for a file that could not be put back."""
+    private = _private_name(gz)
     try:
-        cur = os.stat(gz, dir_fd=dfd, follow_symlinks=False)
+        os.rename(gz, private, src_dir_fd=dfd, dst_dir_fd=dfd)
     except FileNotFoundError:
-        return
+        return {}
+    try:
+        cur = os.stat(private, dir_fd=dfd, follow_symlinks=False)
+    except FileNotFoundError:
+        return {}
     if os.path.samestat(mine, cur):
-        _unlink_quiet(dfd, gz)
+        _unlink_quiet(dfd, private)
+        return {}
+    try:
+        os.link(private, gz, src_dir_fd=dfd, dst_dir_fd=dfd, follow_symlinks=False)
+    except OSError:
+        return {"kept_as": private, "was_named": gz}      # the name was taken again (or cannot be linked): it stays whole, named
+    _unlink_quiet(dfd, private)
+    return {}
