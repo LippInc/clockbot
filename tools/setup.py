@@ -1,7 +1,8 @@
 """Write the stack's keys into .env (run once before `docker compose up`), or draft clockbot.yaml.
 
-`python tools/setup.py` writes .env as before. `python tools/setup.py init [--app <project>] [--out <path>] [--force]`
-reads the Docker Compose app that is running here and writes a first clockbot.yaml (it only reads).
+`python tools/setup.py` writes .env as before. `python tools/setup.py init [--app <project>] [--out <path>] [--force] [--front-door <url>]`
+reads the Docker Compose app that is running here and writes a first clockbot.yaml (it only reads; `--front-door` also asks
+the site's public URL once, following its redirects).
 
 Existing values are kept, so running it again never rotates a key you already use.
 ANTHROPIC_API_KEY is optional: without it Clockbot runs in RULES mode at no cost.
@@ -61,8 +62,9 @@ USAGE = """usage: python tools/setup.py                      write the stack's k
        python tools/setup.py <path>.env            the same, into that .env file
        python tools/setup.py <path>.env --install  only the Docker install's keys and folders (no path: deploy/docker/.env);
                                                    also chosen when <path>.env sits beside the install's compose.yml
-       python tools/setup.py init [--app <project>] [--out <path>] [--force]
-                                                   read the Docker Compose app running here, draft clockbot.yaml
+       python tools/setup.py init [--app <project>] [--out <path>] [--force] [--front-door <url>]
+                                                   read the Docker Compose app running here, draft clockbot.yaml;
+                                                   --front-door: your site's public URL, watched as a customer reaches it
        python tools/setup.py check [file]          prove a setup file loads, list its alert rules and action modes
        python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes]
                                                    change one action's mode in the setup file, after you say yes

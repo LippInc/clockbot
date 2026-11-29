@@ -17,6 +17,7 @@ Three injectable seams keep it testable without Docker or a network:
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
 import json
 import math
@@ -24,12 +25,15 @@ import os
 import posixpath
 import re
 import socket
+import ssl
 import subprocess
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+from urllib.parse import urlsplit
 
 from clockbot.secretshape import secret_rule     # the loader's own rule, from its one home (standard library only)
 
@@ -44,6 +48,9 @@ PORT_RE = re.compile(r"[0-9]{1,5}")
 
 HEALTH_PATHS = ("/health", "/healthz", "/livez", "/readyz", "/actuator/health", "/status", "/")
 FETCH_TIMEOUT_S = 2.0
+START_S_DEFAULT = 120        # the setup file's own default for a service's `start_s` (schema.py)
+START_S_MAX = 600            # the setup file's limit for `start_s`
+HEADER_MAX_BYTES = 8192      # the status line and header block a fetch reads (never a body)
 RUN_TIMEOUT_S = 20
 MAX_PORTS_TRIED = 6          # container ports asked per service (7 paths each)
 PROBE_BUDGET_S = 60          # the whole health-probing phase; services not reached are listed as not asked
@@ -113,9 +120,28 @@ def default_run(argv: list) -> tuple:
     return p.returncode, p.stdout
 
 
+class Answer(tuple):
+    """What a fetch answers: `(status, elapsed_s)`, so a caller that unpacks two values still works, and `.location`, the
+    `Location` header a 3xx answer carried (None when it carried none, or the fake gave none)."""
+
+    def __new__(cls, pair, location=None):
+        self = super().__new__(cls, pair)
+        self.location = location
+        return self
+
+
+def location_of(answer) -> Optional[str]:
+    """The `Location` of a fetch answer: the attribute of an `Answer`, or the third item of a plain 3-tuple."""
+    loc = getattr(answer, "location", None)
+    if loc is None and isinstance(answer, tuple) and len(answer) > 2:
+        loc = answer[2]
+    return loc if isinstance(loc, str) else None
+
+
 def default_fetch(url: str, timeout_s: float):
-    """One GET with ONE deadline for the whole exchange (connect, send, the status line). No redirects, no body,
-    no header read: it reads up to the first line break (1 KB at most) and takes the status code from it."""
+    """One GET with ONE deadline for the whole exchange (connect, send, the status line and the header block). No
+    redirect is followed and no body is read: it takes the status code from the first line and, when the header block
+    arrives within the deadline (8 KB at most), the `Location` header. -> Answer((status, elapsed_s), location) or None."""
     m = re.fullmatch(r"http://([0-9.]+):([0-9]{1,5})(/[A-Za-z0-9_./-]*)", url)
     if not m:
         return None
@@ -128,21 +154,31 @@ def default_fetch(url: str, timeout_s: float):
             sock.settimeout(max(deadline - time.monotonic(), 0.001))
             sock.sendall(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: clockbot-init\r\n"
                          "Connection: close\r\n\r\n".encode("ascii"))
-            while b"\r\n" not in buf and len(buf) < 1024:
+            while b"\r\n\r\n" not in buf and len(buf) < HEADER_MAX_BYTES:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return None
+                    break
                 sock.settimeout(remaining)
-                chunk = sock.recv(1024 - len(buf))
+                try:
+                    chunk = sock.recv(HEADER_MAX_BYTES - len(buf))
+                except socket.timeout:
+                    break
                 if not chunk:
                     break
                 buf += chunk
     except OSError:
         return None
-    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", buf.split(b"\r\n", 1)[0])
+    head = buf.split(b"\r\n", 1)
+    sm = re.fullmatch(rb"HTTP/1\.[01] ([0-9]{3})(?: [^\r\n]*)?", head[0])
     if not sm:
         return None
-    return int(sm.group(1)), time.monotonic() - t0
+    location = None
+    for line in (head[1].split(b"\r\n") if len(head) == 2 else []):
+        name, _, value = line.partition(b":")
+        if name.strip().lower() == b"location":
+            location = value.strip()[:1024].decode("latin-1")
+            break
+    return Answer((int(sm.group(1)), time.monotonic() - t0), location)
 
 
 def default_read_file(path: str) -> Optional[str]:
@@ -173,6 +209,8 @@ class Svc:
     health_url: Optional[str] = None       # the in-network URL
     health_note: str = ""
     health_elapsed_s: Optional[float] = None
+    path_notes: list = field(default_factory=list)    # what the usual health paths answered that is not 2xx (init's own words)
+    start_period_s: Optional[float] = None            # the largest Docker healthcheck StartPeriod of its containers, seconds
     dropped_deps: list = field(default_factory=list)  # Compose depends_on targets that have no health line (file ids)
     containers: int = 0
     inspect: list = field(default_factory=list)       # raw inspect dicts, used for the Alertmanager config only
@@ -193,6 +231,7 @@ class Found:
     am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
+    front: Optional["Front"] = None                   # the owner's --front-door and what asking it gave
 
 
 def _is_id(v) -> bool:
@@ -467,6 +506,9 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
         test = _get(hc, "Test")
         if isinstance(hc, dict) and not (isinstance(test, list) and test[:1] == ["NONE"]):
             s.has_healthcheck = True
+            sp = hc.get("StartPeriod")            # nanoseconds, as `docker inspect` prints them
+            if isinstance(sp, (int, float)) and not isinstance(sp, bool) and sp > 0:
+                s.start_period_s = max(s.start_period_s or 0.0, sp / 1e9)
         rp = _get(ins, "HostConfig", "RestartPolicy", "Name")
         if s.restart_policy is None and isinstance(rp, str) and _is_id(rp):
             s.restart_policy = rp
@@ -497,9 +539,46 @@ def build_services(infos: list, skipped: list, notes: list) -> dict:
     return dict(sorted(services.items()))
 
 
+HEALTH_PATH_RE = re.compile(r"/[A-Za-z0-9_./-]*")     # the paths init copies into the file, from a Location too
+MAX_PATH_NOTES = 4
+LOGIN_CODES = (401, 403)
+
+
+def same_host_path(location: str, svc: Svc, ip: str, hp: int, cp: int) -> Optional[str]:
+    """The path (no query, no fragment) that a redirect from this service's published port asks for on the SAME host,
+    else None. Taken: a path URL (one leading `/`), or an absolute http URL whose host is the address init asked or the
+    service's own name and whose port is the one init asked or the container port. Not taken: another host name, another
+    scheme, another port, and any path that is not plain (letters, digits, `_` `.` `/` `-`, no `..`, nothing that looks
+    like a secret): such a path is app text and init copies only what it can name."""
+    loc = location.strip()
+    if loc.startswith("/") and not loc.startswith("//"):
+        raw = loc
+    else:
+        try:
+            u = urlsplit(loc)
+            port = u.port
+        except ValueError:
+            return None
+        if u.scheme.lower() != "http" or not u.hostname or "@" in u.netloc:
+            return None
+        if u.hostname.lower() not in (ip, svc.name.lower()):
+            return None
+        if port not in (hp, cp) and not (port is None and hp == 80):
+            return None
+        raw = u.path or "/"
+    path = urlsplit(raw).path
+    if not HEALTH_PATH_RE.fullmatch(path) or ".." in path or "//" in path or secret_rule(path):
+        return None
+    return path
+
+
 def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: float,
                  progress: Callable[[str], None]) -> bool:
-    """Ask a service's published ports for a health URL. -> False when the run's probing budget ended it."""
+    """Ask a service's published ports for a health URL. -> False when the run's probing budget ended it.
+
+    A usual path that answers 2xx is the health URL. Only when none does, a path that answered 3xx with a `Location` on
+    the same host is followed ONCE: if the target answers 2xx it is the health URL (`/` answered 302 to `/login/`,
+    which answered 200). A 401 or 403 is never taken (the runtime reads it as down); the path is named in the notes."""
     if svc.kind == "database":
         svc.health_note = "a database or cache does not answer HTTP; init did not poke it"
         return True
@@ -519,24 +598,257 @@ def probe_health(svc: Svc, fetch: Fetch, clock: Callable[[], float], deadline: f
     ports = sorted(by_port.items())
     tried = ports[:MAX_PORTS_TRIED]
     note = f"only the first {MAX_PORTS_TRIED} container ports were tried; " if len(ports) > len(tried) else ""
+    said: list = []                                  # what the usual paths answered that is not 2xx, for the owner
+    redirects: list = []                             # (container port, ip, host port, path, status, target path)
+
+    def tell(text: str) -> None:
+        text = (f"port {cp}: " if len(tried) > 1 else "") + text
+        if text not in said:
+            said.append(text)
+
+    def stopped() -> bool:
+        svc.health_note = note + f"health probing stopped at the {PROBE_BUDGET_S} s limit before it was asked"
+        return False
+
     progress(f"asking {svc.name} for a health URL ({len(tried)} port(s), up to {len(HEALTH_PATHS)} paths each) ...")
     for cp, (ip, hp) in tried:
         for path in HEALTH_PATHS:
             if clock() >= deadline:
-                svc.health_note = note + f"health probing stopped at the {PROBE_BUDGET_S} s limit before it was asked"
-                return False
+                return stopped()
             t0 = clock()
             r = fetch(f"http://{ip}:{hp}{path}", FETCH_TIMEOUT_S)
             if r is not None and 200 <= r[0] < 300:
                 svc.health_url = f"http://{svc.name}:{cp}{path}"
                 svc.health_elapsed_s = r[1]
                 svc.health_note = ""
+                svc.path_notes = said[:MAX_PATH_NOTES]
                 return True
+            if r is not None and r[0] in LOGIN_CODES:
+                tell(f"{path} answered {r[0]}: it needs a login")
+            elif r is not None and 300 <= r[0] < 400 and location_of(r):
+                target = same_host_path(location_of(r), svc, ip, hp, cp)
+                if target is None:
+                    tell(f"{path} answered {r[0]} to another host, another port or a path init does not copy: "
+                         "not followed")
+                elif target != path:
+                    redirects.append((cp, ip, hp, path, r[0], target))
             if r is None and clock() - t0 >= 0.9 * FETCH_TIMEOUT_S:
                 break                                # it timed out: the port is not answering, skip its other paths
+    asked: set = set()
+    for cp, ip, hp, path, status, target in redirects:
+        if (ip, hp, target) in asked:
+            continue
+        asked.add((ip, hp, target))
+        if clock() >= deadline:
+            return stopped()
+        r = fetch(f"http://{ip}:{hp}{target}", FETCH_TIMEOUT_S)
+        head = f"{path} answered {status} to {target}, which "
+        if r is not None and 200 <= r[0] < 300:
+            svc.health_url = f"http://{svc.name}:{cp}{target}"
+            svc.health_elapsed_s = r[1]
+            svc.health_note = ""
+            svc.path_notes = [head + f"answered {r[0]}"] + said[:MAX_PATH_NOTES - 1]
+            return True
+        if r is None:
+            tell(head + "did not answer")
+        else:
+            tell(head + f"answered {r[0]}" + (": it needs a login" if r[0] in LOGIN_CODES else ""))
+    extra = f" ({'; '.join(said[:MAX_PATH_NOTES])}{'; and more' if len(said) > MAX_PATH_NOTES else ''})" if said else ""
     svc.health_note = note + ("none of the 7 usual paths (/health /healthz /livez /readyz /actuator/health /status /) "
-                              "answered 2xx")
+                              "answered 2xx" + extra)
     return True
+
+
+# ---- the front door ----------------------------------------------------------------------------------
+FRONT_TIMEOUT_S = 3.0        # the reading's own default `timeout_s`: init asks the front door under the same deadline
+FRONT_MAX_REDIRECTS = 5      # contract z33
+FRONT_URL_MAX = 2000
+FRONT_LABEL = "the site as a customer reaches it"
+_DEFAULT_PORT = {"http": 80, "https": 443}
+
+
+@dataclass
+class Front:
+    url: str
+    ok: bool           # the one question init asked got a 2xx
+    result: str        # `answered 200 after 1 redirect` / `did not answer: <cause>; check the URL`
+    cause: str = ""    # the words of the failure, when there was one
+
+
+def front_door_url(url: str) -> str:
+    """The `--front-door` URL when it is usable, else a Refusal that names why. Usable: http or https, a host, no user
+    info, no whitespace, at most 2000 characters, and no part the loader would refuse as a secret (`secret_rule`, the
+    loader's one rule, from its one home)."""
+    if not isinstance(url, str) or not url:
+        raise Refusal("--front-door needs the public URL of the site, for example https://www.example.com/")
+    if len(url) > FRONT_URL_MAX:
+        raise Refusal(f"--front-door: the URL is {len(url)} characters; the limit is {FRONT_URL_MAX}")
+    if re.search(r"[\s\x00-\x1f\x7f]", url):
+        raise Refusal("--front-door: a URL holds no spaces or control characters")
+    try:
+        u = urlsplit(url)
+        u.port
+    except ValueError:
+        raise Refusal("--front-door: not a valid URL (check the port)") from None
+    if u.scheme.lower() not in ("http", "https"):
+        raise Refusal("--front-door: the scheme must be http or https (a customer reaches the site by one of them)")
+    if not u.hostname:
+        raise Refusal("--front-door: the URL has no host name")
+    if "@" in u.netloc:
+        raise Refusal("--front-door: the URL carries user info (name:password@); a URL in the setup file never carries "
+                      "a credential. Give the public address without it")
+    for part in (url, u.hostname, u.path, u.query, u.fragment):
+        why = secret_rule(part)
+        if why:
+            raise Refusal(f"--front-door: a part of the URL looks like a secret to the setup file ({why}); the front "
+                          "door is a public address, so give it without the token")
+    return url
+
+
+def _front_shown(text: str, limit: int = 80) -> str:
+    clean = "".join(c if " " < c < "\x7f" else "?" for c in text)
+    return clean if len(clean) <= limit else clean[:limit] + "..."
+
+
+def front_next_hop(current: str, location: Optional[str]):
+    """(next URL, None) when a redirect from `current` to `location` may be followed, else (None, why): the same rule as
+    the reading's `follow` (clockbot/readings/probe.py `_next_hop`; init may not import it, it needs httpx). Same host name,
+    an absolute http(s) URL or a path URL, no user info, http may go to https, a port that is the scheme's default or the
+    one the hop had."""
+    here = urlsplit(current)
+    if location is None or not location.strip():
+        return None, "a redirect with no Location"
+    loc = location.strip()
+    if any(c < " " or c == "\x7f" for c in loc):
+        return None, "a Location that is not an absolute or path URL"
+    try:
+        if loc.startswith("/") and not loc.startswith("//"):
+            target = urlsplit(f"{here.scheme}://{here.netloc}{loc}")
+        else:
+            target = urlsplit(loc)
+            if target.scheme.lower() not in ("http", "https") or not target.netloc or target.hostname is None:
+                return None, "a Location that is not an absolute or path URL"
+        port = target.port
+        here_port = here.port
+    except ValueError:
+        return None, "a Location that is not an absolute or path URL"
+    scheme = target.scheme.lower()
+    if "@" in target.netloc:
+        return None, "a Location with user info"
+    if target.hostname != here.hostname:
+        return None, f"a redirect to another host name ({_front_shown(target.hostname, 60)})"
+    if here.scheme == "https" and scheme == "http":
+        return None, "a redirect from https down to http"
+    effective = _DEFAULT_PORT[here.scheme] if here_port is None else here_port
+    wanted = _DEFAULT_PORT[scheme] if port is None else port
+    if wanted != _DEFAULT_PORT[scheme] and wanted != effective:
+        return None, f"a redirect to another port ({wanted})"
+    host = f"[{target.hostname}]" if ":" in target.hostname else target.hostname
+    netloc = host + ("" if port is None else f":{port}")
+    return f"{scheme}://{netloc}{target.path or '/'}" + (f"?{target.query}" if target.query else ""), None
+
+
+def _front_failure(exc: BaseException):
+    """Words for a hop that raised."""
+    if isinstance(exc, (socket.timeout, TimeoutError)):
+        return "timeout"
+    chain, cur = [], exc
+    while cur is not None and len(chain) < 10:
+        chain.append(cur)
+        cur = cur.__cause__ or cur.__context__
+    if any(isinstance(e, ssl.SSLError) for e in chain):
+        return "the certificate or TLS handshake failed"
+    if any(isinstance(e, socket.gaierror) for e in chain):
+        return "the name did not resolve"
+    if any(isinstance(e, ConnectionRefusedError) for e in chain):
+        return "connect refused"
+    if isinstance(exc, OSError):
+        return "connect failed"
+    return type(exc).__name__
+
+
+def _ask_front(url: str, deadline: float) -> tuple:
+    """(ok, words): the front door under the `follow` rule (z33): at most 5 redirects to the same host name, one deadline for
+    all hops, TLS verified, up only on a 2xx."""
+    hops: list = []
+    current = url
+
+    def said(tail: str) -> str:
+        return " then ".join(hops + [tail])
+
+    for n in range(FRONT_MAX_REDIRECTS + 1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False, said("timeout")
+        u = urlsplit(current)
+        conn = (http.client.HTTPSConnection(u.hostname, u.port, timeout=remaining, context=ssl.create_default_context())
+                if u.scheme.lower() == "https" else http.client.HTTPConnection(u.hostname, u.port, timeout=remaining))
+        try:
+            conn.request("GET", (u.path or "/") + (f"?{u.query}" if u.query else ""),
+                         headers={"User-Agent": "clockbot-init", "Connection": "close"})
+            resp = conn.getresponse()
+            status, location = resp.status, resp.getheader("Location")
+        except (OSError, http.client.HTTPException) as exc:
+            return False, said(_front_failure(exc))
+        finally:
+            conn.close()
+        if 200 <= status < 300:
+            return True, f"answered {status}" + (f" after {n} redirect{'s' if n != 1 else ''}" if n else "")
+        if status in (301, 302, 303, 307, 308):
+            if n == FRONT_MAX_REDIRECTS:
+                return False, said(f"{status}: more than {FRONT_MAX_REDIRECTS} redirects are not followed")
+            target, why = front_next_hop(current, location)
+            if target is None:
+                return False, said(f"{status} with {why}")
+            tu = urlsplit(target)
+            hops.append(f"{status} to " + _front_shown(f"{tu.scheme}://{tu.netloc}{tu.path or '/'}"))
+            current = target
+            continue
+        if 300 <= status < 400:
+            return False, said(f"ended on {status}")
+        return False, said(f"http {status}")
+    return False, said("too many redirects")
+
+
+def ask_front_door(url: str, timeout_s: float = FRONT_TIMEOUT_S) -> Front:
+    """Ask the front door once, from this machine, under one deadline. Never raises: a failure is the answer."""
+    box: list = []
+
+    def work():
+        try:
+            box.append(_ask_front(url, time.monotonic() + timeout_s))
+        except Exception as exc:                                  # a note, never a stop
+            box.append((False, type(exc).__name__))
+
+    t = threading.Thread(target=work, daemon=True)
+    t.start()
+    t.join(timeout_s + 0.25)
+    ok, words = box[0] if box else (False, "timeout")
+    return Front(url, ok, words if ok else f"did not answer: {words}; check the URL", "" if ok else words)
+
+
+FRONT_IMPACT = '{reading: front_door, op: "==", value: 1}'          # contract z33, word for word
+
+
+def front_probe_line(url: str) -> str:
+    return (f"front_door: {{probe: {q(url)}, follow: true, samples: 2, fail_min: 2, "
+            f"label: {q(FRONT_LABEL)}}}")
+
+
+def front_readings(front: Optional[Front]) -> list:
+    """The `readings:` block of the front door: written when the owner gave a URL, else the same block commented out
+    with the note that only the services' own health URLs are watched."""
+    if front is not None:
+        return ["readings:",
+                f"  # the front door, from --front-door. init asked it once from this machine: {front.result}",
+                "  " + front_probe_line(front.url)]
+    return ["# Front door: nothing here watches the address your customers use; only the services' own health URLs above are",
+            "# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.",
+            "# To watch it: write your public URL in the second line, remove the first # of the two `readings` lines, and add",
+            "# the impact line to the `impact:` list above (or run init again with --front-door <url>, which writes all three).",
+            "# readings:",
+            "#   " + front_probe_line("https://<your site>/"),
+            "# impact line:   - " + FRONT_IMPACT]
 
 
 # ---- the Alertmanager config -------------------------------------------------------------------------
@@ -746,6 +1058,12 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
     for s in services.values():
         s.dropped_deps = [services[d].fid for d in s.depends_on if not services[d].health_url]
         s.depends_on = [d for d in s.depends_on if services[d].health_url]
+    for s in services.values():
+        for line in s.path_notes:
+            notes.append(f"service {s.name}: {line}")
+        if s.start_period_s is not None and start_s_from_healthcheck(s.start_period_s) is None:
+            notes.append(f"service {s.name}: its Docker healthcheck start_period is {s.start_period_s:g} s; the "
+                         f"{START_S_DEFAULT} s default for start_s covers it, so no start_s is written")
     stopped = [s.name for s in services.values() if not s.running]
     if stopped:
         notes.append("not running now (kept in the draft, not asked for health): " + ", ".join(stopped))
@@ -787,6 +1105,14 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
 def q(value: str) -> str:
     """A YAML double-quoted scalar."""
     return json.dumps(value, ensure_ascii=True)
+
+
+def start_s_from_healthcheck(start_period_s: Optional[float]) -> Optional[int]:
+    """The `start_s` to write for a Docker healthcheck `start_period`, or None to leave the key out: nothing at or below
+    the setup file's 120 s default; above it, the period rounded up to a multiple of 10 s, 600 s at most (the file's limit)."""
+    if start_period_s is None or start_period_s <= START_S_DEFAULT:
+        return None
+    return min(START_S_MAX, int(math.ceil(start_period_s / 10.0)) * 10)
 
 
 def resolve_after(found: Found):
@@ -882,14 +1208,28 @@ def render(found: Found, install: str = "docker") -> str:
             add("    # stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
                 "stopping at ask; say it only if a restart loses nothing")
         add('    logs: "docker"')
+        sv = start_s_from_healthcheck(s.start_period_s)
+        if sv is not None:
+            over = (f"; its start_period is {s.start_period_s:g} s, over the file's limit of {START_S_MAX} s"
+                    if s.start_period_s > START_S_MAX else f" ({s.start_period_s:g} s)")
+            add(f"    start_s: {sv}   # from its Docker healthcheck start_period{over}")
     withhealth = [s for s in found.services.values() if s.health_url]
-    if withhealth:
+    if withhealth or found.front is not None:
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
             add(f"  - {{reading: {q(s.fid + '.up')}, op: \"==\", value: 1}}")
+        if found.front is not None:
+            if len(found.services) > 1:
+                longest = max([start_s_from_healthcheck(s.start_period_s) or START_S_DEFAULT
+                               for s in found.services.values()])
+                add(f"  # `check` will warn that this line waits 60 s (the rule's own) while a service may take start_s "
+                    f"{longest} s to start; add  for_s: {longest}  to the line to silence it")
+            add("  - " + FRONT_IMPACT)
     else:
         add("# impact: no service has a health URL yet. Once one has, add a line like")
         add("#   - {reading: \"<service>.up\", op: \"==\", value: 1}")
+    for ln in front_readings(found.front):
+        add(ln)
     if found.prometheus is not None:
         p = found.prometheus
         port = _container_port(p)
@@ -1023,6 +1363,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
     if found.skipped:
         L.append("Skipped:")
         L += [f"  {x}" for x in found.skipped]
+    L += front_summary(found.front)
     L.append("")
     L.append("You decide these (each is a commented line, or an empty value, in the file):")
     n = 1
@@ -1062,6 +1403,8 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
             else:
                 L.append(f"     resolve_after_s is {secs} (its largest repeat_interval + {RESOLVE_PAD_S} s)")
     n += 1
+    L.append(f"  {n}. " + front_decision(found.front))
+    n += 1
     L.append(f"  {n}. page: a file page is written; to be paged on your phone or in Slack, replace that line "
              "(the comment above it shows the two options)")
     L.append("")
@@ -1072,6 +1415,24 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         L.append(note)
     L += next_steps(found, out_path, install)
     return L
+
+
+def front_summary(front: Optional[Front]) -> list:
+    if front is None:
+        return ["Front door: none written. Only the services' own health URLs are watched, and a service's own port can "
+                "answer 200 while the address your customers use redirects somewhere that does not work."]
+    return [f"Front door: {front.url} asked once from this machine ({front.result}); written as the reading front_door "
+            "with an impact line."]
+
+
+def front_decision(front: Optional[Front]) -> str:
+    if front is None:
+        return ("readings.front_door: a commented block; write your site's public URL in it and remove the # (or run init "
+                "again with --front-door <url>) to watch the address customers use")
+    if front.ok:
+        return "readings.front_door: written from your --front-door; nothing to decide unless the URL is not the public one"
+    return (f"readings.front_door.probe: init got no 2xx from {front.url} ({front.cause}); check the URL is the public "
+            "one before you rely on it")
 
 
 DOCKER_DIR = "deploy/docker"
@@ -1151,7 +1512,7 @@ def next_steps(found: Found, out_path: str, install: str) -> list:
 SKELETON_APP = "myapp"
 
 
-def render_skeleton() -> str:
+def render_skeleton(front: Optional[Front] = None) -> str:
     """The host install's file when there is no Compose app to read: one placeholder service, every word a human writes
     left as a comment. It loads with the real loader and every action is in watch."""
     return "\n".join([
@@ -1174,15 +1535,19 @@ def render_skeleton() -> str:
         "actions:",
         f'  # Restart `{SKELETON_APP}`: starts in watch. Rename it together with the service above.',
         f'  "restart_{SKELETON_APP}": {{verb: "restart", targets: ["{SKELETON_APP}"], mode: "watch", budget: "2/h"}}',
+        *(["impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine",
+           "  - " + FRONT_IMPACT] if front is not None else []),
+        *front_readings(front),
         "",
     ])
 
 
-def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "") -> list:
+def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "", front: Optional[Front] = None) -> list:
     L = [f"No Compose app was read: {reason}. A host install does not need one.",
          wrote, ]
     if note:
         L.append(note)
+    L += front_summary(front)
     L += ["The file is a skeleton: the service, its systemd unit, health address and logs are placeholders that are "
           "filled in by hand.",
           "You fill in:",
@@ -1192,14 +1557,27 @@ def skeleton_summary(reason: str, out_path: str, wrote: str, note: str = "") -> 
           "  3. health (a commented line): the address Clockbot asks; without it the service is not probed",
           "  4. stateless: only you can say a service is safe to restart without losing data; until then its restart "
           "action stops at ask",
-          "  5. impact, alerts and page: add them when you want them (see the host section of the README)", ""]
+          "  5. impact, alerts and page: add them when you want them (see the host section of the README)",
+          "  6. " + front_decision(front), ""]
     L += next_steps(None, out_path, "host")
     return L
 
 
 # ---- the command -------------------------------------------------------------------------------------
+def asked(url: Optional[str], ask_front: Callable[[str], Front], say: Callable[[str], None]) -> Optional[Front]:
+    """Ask the owner's front door once; a failure is a note in the file and the summary, never a stop."""
+    if url is None:
+        return None
+    say(f"asking the front door {url} once, following its redirects ...")
+    try:
+        return ask_front(url)
+    except Exception as exc:                       # the seam may be anything; init goes on
+        return Front(url, False, f"did not answer: {type(exc).__name__}; check the URL", type(exc).__name__)
+
+
 def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_file: ReadFile = default_read_file,
-         say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic) -> int:
+         say: Callable[[str], None] = print, clock: Callable[[], float] = time.monotonic,
+         ask_front: Callable[[str], Front] = ask_front_door) -> int:
     ap = argparse.ArgumentParser(prog="setup.py init", description="Draft clockbot.yaml from a running Docker "
                                  "Compose app. Reads only; changes nothing.")
     ap.add_argument("--app", help="the Compose project name (needed when several are running)")
@@ -1208,20 +1586,27 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
     ap.add_argument("--install", choices=("docker", "host"), default="docker",
                     help="which Clockbot install the printed next steps are for (default docker)")
     ap.add_argument("--force", action="store_true", help="overwrite --out if it exists")
+    ap.add_argument("--front-door", metavar="URL", default=None,
+                    help="the public URL of the site, as a customer types it (http or https, no user info, no token): "
+                    "init asks it once, follows its redirects, and writes a front_door reading and impact line")
     try:
         args = ap.parse_args(argv)
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
-    found, skeleton_reason = None, None
+    found, skeleton_reason, front = None, None, None
     try:
+        front_url = front_door_url(args.front_door) if args.front_door is not None else None
         try:
             found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
+            front = asked(front_url, ask_front, say)
+            found.front = front
             text = render(found, args.install)
         except NoApp as e:
             if args.install != "host":
                 raise
             skeleton_reason = e.short            # a host install needs no Docker: write the skeleton, say why
-            text = render_skeleton()
+            front = asked(front_url, ask_front, say)
+            text = render_skeleton(front)
     except Refusal as e:
         say(f"init: {e}")
         return 2
@@ -1256,7 +1641,7 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
     wrote = f"Wrote {target}" + (" (identical to the draft already there)." if replaced and target != out else
                                  " (replacing the earlier file of that name)." if replaced else ".")
     if found is None:
-        lines = skeleton_summary(skeleton_reason, str(target), wrote, note)
+        lines = skeleton_summary(skeleton_reason, str(target), wrote, note, front)
     else:
         lines = summary(found, str(target), wrote, note, args.install)
     for line in lines:
