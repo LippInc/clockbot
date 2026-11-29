@@ -20,6 +20,10 @@
 # host's: this script never restarts, reloads or flushes nftables outside it), the agent has no unix sockets, and the ops
 # port is below 600.
 #
+# host-journal adds: clockbot-ops (only) is in systemd-journal after install, the other three users are not, `journalctl -u` as
+# clockbot-ops returns lines and as clockbot-agent returns none, the ops API's own setup check journal_readable:web is met; with
+# the ops user taken out of the group (the state a skipped group line leaves) it reads not_checked, and install puts it back once.
+#
 # It touches only what it makes: the bed's own /etc/clockbot (if there is one) is moved aside for the run and put back at the end; the bed's
 # /etc/sudoers.d/clockbot, users and sample unit are never edited (the sample unit is restarted through the ops API, which is
 # the point). LIVE_DASH_PORT (default 28087) moves the dashboard off 8080; LIVE_WIDE_PORT (28190) is the stand-in app's port.
@@ -458,6 +462,53 @@ if wait_app; then
     if [ -n "$after" ] && [ "$after" != "$before" ]; then pass "$UNIT is back: answers 200, new main pid ($before -> $after)"; else fail "$UNIT is back with a new main pid" "$before -> $after"; fi
 else fail "$UNIT is back" "no 200"; fi
 
+say "host-journal: clockbot-ops reads the journal (logs: systemd), clockbot-agent does not"
+JGRP=$CB_JOURNAL_GROUP
+journal_check() {   # journal_check: the ops API's own setup check for the journal of web, as the agent asks for it: prints its status word
+    local out
+    out="$(as_agent POST /v1/check/restart_web '{}')"
+    "$SYS_PY" -c 'import json,sys
+raw = sys.stdin.read().split(" ", 1)[1]
+try:
+    for c in json.loads(raw)["checks"]:
+        if c["name"] == "journal_readable:web": print(c.get("status") or c.get("state") or c); break
+    else: print("absent")
+except Exception as e: print("unparsed", type(e).__name__)' <<<"$out"
+}
+opspid_groups() { grep '^Groups:' "/proc/$(main_pid clockbot-opsapi.service)/status" 2>/dev/null; }
+if id -nG "$CB_OPS_USER" | tr ' ' '\n' | grep -qx "$JGRP"; then pass "install put $CB_OPS_USER in $JGRP"; else fail "install put $CB_OPS_USER in $JGRP" "$(id -nG "$CB_OPS_USER")"; fi
+for u in $CB_AGENT_USER $CB_EGRESS_USER $CB_DASH_USER; do
+    if id -nG "$u" | tr ' ' '\n' | grep -qx "$JGRP"; then fail "$u is not in $JGRP" "$(id -nG "$u")"; else pass "$u is not in $JGRP"; fi
+done
+members="$(getent group "$JGRP" | cut -d: -f4)"
+echo "     members of $JGRP: $members"
+case ",$members," in *,clockbot-agent,*|*,clockbot-egress,*|*,clockbot-dash,*) fail "only the ops user of the four was added to $JGRP" "$members" ;; *) pass "only the ops user of the four was added to $JGRP" ;; esac
+if grep -q "adding $CB_OPS_USER to the group $JGRP" "$WORK/install.out"; then pass "the first install printed the line that says why: $(grep "adding $CB_OPS_USER" "$WORK/install.out" | cut -c1-120)..."; else fail "the first install printed the line that says why"; fi
+if grep -q "adding $CB_OPS_USER" "$WORK/install2.out" 2>/dev/null; then fail "the second install said nothing about the group"; else pass "the second install said nothing about the group and changed nothing there"; fi
+echo "     ops API process $(opspid_groups) (gid of $JGRP: $(getent group "$JGRP" | cut -d: -f3))"
+case " $(opspid_groups) " in *" $(getent group "$JGRP" | cut -d: -f3) "*) pass "the running ops API process holds the gid of $JGRP" ;; *) fail "the running ops API process holds the gid of $JGRP" "$(opspid_groups)" ;; esac
+out="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>&1 | cut -c1-110)"
+echo "$out" | sed 's/^/     ops: /'
+n="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
+if [ "$n" -ge 1 ]; then pass "as $CB_OPS_USER, journalctl -u $UNIT returns $n lines (the call a logs: systemd tail makes)"; else fail "as $CB_OPS_USER, journalctl -u $UNIT returns lines" "$n"; fi
+n="$(runuser -u "$CB_AGENT_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
+if [ "$n" = 0 ]; then pass "as $CB_AGENT_USER, journalctl -u $UNIT returns no line"; else fail "as $CB_AGENT_USER, journalctl returns no line" "$n lines"; fi
+got="$(journal_check)"; echo "     ops API setup check journal_readable:web = $got"
+if [ "$got" = met ]; then pass "through the ops API, the setup check journal_readable:web is met (the ops API's own user reads the journal)"; else fail "the ops API's journal_readable:web is met" "$got"; fi
+# known-bad: the state a skipped group line leaves (ops user not in the group, the ops API started without it)
+gpasswd -d "$CB_OPS_USER" "$JGRP" >/dev/null 2>&1
+systemctl restart clockbot-opsapi.service
+v=""; for _ in $(seq 1 60); do v="$(open_get "http://127.0.0.1:$OPS_PORT/health")"; case "$v" in "200 "*) break ;; esac; sleep 0.5; done
+got="$(journal_check)"; echo "     without the group: journal_readable:web = $got"
+n="$(runuser -u "$CB_OPS_USER" -- /usr/bin/journalctl -u "$UNIT" -n 5 --no-pager -o json 2>/dev/null | grep -c '^{')"
+if [ "$got" = not_checked ] && [ "$n" = 0 ]; then red_caught "ops user without $JGRP" "the setup check reads not_checked and journalctl returns $n lines"; else red_missed "ops user without $JGRP is read as not_checked" "check=$got lines=$n"; fi
+# the same install again puts it back, once, and the ops API (restarted by it) reads the journal again
+bash "$HOSTDIR/install.sh" "$WORK/clockbot.yaml" >"$WORK/install3.out" 2>&1 || fail "the install after the planted removal ran to the end" "$(tail -3 "$WORK/install3.out" | tr '\n' '|')"
+if [ "$(grep -c "adding $CB_OPS_USER to the group $JGRP" "$WORK/install3.out")" = 1 ]; then pass "install put the ops user back, with one line"; else fail "install put the ops user back, with one line" "$(grep -c 'adding' "$WORK/install3.out")"; fi
+v=""; for _ in $(seq 1 60); do v="$(open_get "http://127.0.0.1:$OPS_PORT/health")"; case "$v" in "200 "*) break ;; esac; sleep 0.5; done
+got="$(journal_check)"; echo "     after install again: journal_readable:web = $got"
+if [ "$got" = met ]; then pass "after install again the setup check journal_readable:web is met"; else fail "after install again journal_readable:web is met" "$got"; fi
+
 say "the same action in watch"
 write_setup watch
 if bash "$HOSTDIR/install.sh" "$WORK/clockbot.yaml" >"$WORK/install4.out" 2>&1; then pass "install.sh took the changed file (restart_web watch)"; else fail "install.sh took the changed file" "$(tail -3 "$WORK/install4.out" | tr '\n' '|')"; fi
@@ -669,6 +720,7 @@ for u in $CB_OPS_USER $CB_AGENT_USER $CB_EGRESS_USER $CB_DASH_USER; do
     ! id -u "$u" >/dev/null 2>&1 || left="$left user:$u"
     ! getent group "$u" >/dev/null || left="$left group:$u"
 done
+case "$(getent group "$CB_JOURNAL_GROUP" | cut -d: -f4)" in *clockbot*) left="$left member-of-$CB_JOURNAL_GROUP" ;; esac
 ! nft list table inet clockbot >/dev/null 2>&1 || left="$left nft-table"
 for u in $CB_UNITS; do [ "$(systemctl show -p LoadState --value "$u")" != loaded ] || left="$left loaded:$u"; done
 for port in "$OPS_PORT" "$AGENT_PORT" "$EGRESS_PORT" "$DASH_PORT"; do ss -ltnH "sport = :$port" | grep -q . && left="$left listening:$port"; done
