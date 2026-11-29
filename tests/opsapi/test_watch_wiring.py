@@ -1450,3 +1450,25 @@ async def test_a_signed_generic_body_whose_time_is_a_string_that_reads_as_no_num
     firing = (await r.alerts())["firing"]
     assert [a["key"] for a in firing] == ["hook:g3"]
     assert firing[0]["starts_at"] == agent_view(mk(t=r.clock.t))["starts_at"], "the receive time, not inf and not a 500"
+
+
+async def test_a_reload_that_removes_the_builtin_source_withdraws_its_alert_once_not_twice(rig):
+    """Extra-review lead L117: the watcher withdraws the built-in key (`target_gone`); the source_gone loop reads
+    `book.firing`, which no longer lists it, so no second line is written."""
+    r = rig()
+    await kill_web(r)
+    text = doc().replace("    - {id: builtin, kind: builtin, rules: on}\n", "")
+    assert "kind: builtin" not in text
+    assert (await r.reload(text)).status_code == 200
+    rows = [(e["key"], e["why"], e["held"]) for e in r.log_lines("alert_withdrawn")]
+    assert rows == [(WEB_KEY, "target_gone", True)], rows
+    assert await r.gate() == "not_met"
+
+
+def test_withdraw_is_idempotent_the_second_call_finds_nothing_firing_and_changes_nothing():
+    ik, book, log, sent = intake_of()
+    a = mk()
+    ik.accept([a], 0.0)
+    assert ik.withdraw(a.key, "source_gone", 1.0) is True
+    assert ik.withdraw(a.key, "source_gone", 2.0) is False
+    assert book.status(a.key) == "expired" and [r["held"] for r in log.rows if r["kind"] == "alert_withdrawn"] == [True, False]
