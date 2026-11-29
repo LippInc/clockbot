@@ -291,6 +291,8 @@ def test_p_alone_the_port_and_other_programs_options_stay(line):
     ("Authorization: Sk3cr3tValue user=bob", f"Authorization: {M} user=bob"),
     ("Authorization: Secretvalue user=bob", f"Authorization: {M} user=bob"),
     ("Authorization: Secretvalue", f"Authorization: {M}"),
+    ("Authorization: Sk3cr3tValue next", f"Authorization: {M} next"),
+    ("Authorization: S3cr3t-Value then", f"Authorization: {M} then"),
     ("Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260101/us-east-1/s3/aws4_request", f"Authorization: {M}"),
     ("Authorization: Bearer abc123def456 user=bob", f"Authorization: {M} user=bob"),
     ("authorization: Token opaque123 user=bob", f"authorization: {M} user=bob"),
