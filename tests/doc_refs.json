@@ -104,5 +104,6 @@
  "clockbot/opsapi/verbs.py:460": "async def rollback(env: Env, entry, params: dict, key: str | None = None) -> Prepared:",
  "clockbot/profile/load.py:853": "elif verb.ceiling == CEILING_SERVICE_WORD:",
  "clockbot/profile/load.py:858": "elif verb.ceiling == CEILING_ACTION_WORDS:",
- "clockbot/profile/verbs.py:41": "VERBS: dict[str, Verb] = {"
+ "clockbot/profile/verbs.py:41": "VERBS: dict[str, Verb] = {",
+ "clockbot/opsapi/registry.py:170": "def gate(self, entry: Entry, params: dict, alerts: FileAlertBook, now: float | None = None) -> RCheck:"
 }
