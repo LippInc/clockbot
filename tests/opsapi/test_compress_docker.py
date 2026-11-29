@@ -34,7 +34,7 @@ def stop_container(rig):
 async def ready(make, tmp_path):
     folder = tmp_path / "applogs"
     folder.mkdir()
-    (folder / "app.log.1").write_text("old", encoding="utf-8")
+    (folder / "app.log.1").write_text("old " * 16, encoding="utf-8")
     rig = make(profile_text(squeeze(folder)))
     rig.up("web", "worker", "db")
     rig.src.set(f"disk.{folder.as_posix()}.used_ratio", 0.9)

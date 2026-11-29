@@ -170,7 +170,7 @@ async def test_compress_steps_come_from_hostfiles_for_this_targets_folder(make, 
     a, b = tmp_path / "la", tmp_path / "lb"
     for d in (a, b):
         d.mkdir()
-    (a / "app.log.1").write_text("x", encoding="utf-8")
+    (a / "app.log.1").write_text("x" * 64, encoding="utf-8")
     acts = (f'  trim: {{verb: compress_logs, targets: [web, worker], folder: {{web: "{a.as_posix()}", '
             f'worker: "{b.as_posix()}"}}, ratio: 0.5, mode: auto}}\n')
     rig = make(profile_text(acts))
