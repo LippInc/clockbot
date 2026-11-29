@@ -116,7 +116,8 @@ async def test_the_byte_cut_keeps_the_full_page_in_the_dashboard_note():
                          {"NTFY_URL": "https://ntfy.sh/t"}, http=client)
     await sender.send(record(lines=lines))
     message = json.loads(calls[0].read())["message"]
-    assert message.endswith("(cut: 10 more lines, full page in the dashboard)")
+    note = "(cut: 10 more lines, full page in the dashboard)"
+    assert message.endswith(note + "\nWritten by Clockbot, an AI agent.")  # the note still survives the byte cut; the signature rides after it
     assert " (cut) (cut: 10 more lines" in message  # the body cut, then the note
     assert len(message.encode("utf-8")) <= 4096
 
