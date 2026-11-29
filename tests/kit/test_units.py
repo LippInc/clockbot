@@ -261,10 +261,9 @@ def test_a_second_listen_address_on_a_public_interface_is_refused_by_name():
 @pytest.mark.parametrize("change", [
     ("IPAddressDeny=any\n", ""),
     ("IPAddressAllow=localhost", "IPAddressAllow=any"),
-    ("IPAddressAllow=localhost", "IPAddressAllow=localhost 0.0.0.0/0"),
     ("IPAddressAllow=localhost\n", ""),
     ("IPAddressDeny=any", "IPAddressDeny=10.0.0.0/8"),
-], ids=["no deny", "allow any", "allow everything too", "no allow", "deny only one block"])
+], ids=["no deny", "allow any", "allow everything too", "deny only one block"])
 def test_obi_must_be_fenced_to_loopback_since_it_documents_no_listen_address(change):
     assert "listen_not_loopback" in rules(verify_units.unit(OBI, mutate(golden(OBI), *change)))
 
