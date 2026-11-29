@@ -156,3 +156,53 @@ async def test_c2_passed_on_alert_after_restart_with_no_row_file(tmp_path):
     (tmp_path / a / incmod.ROW_FILE).unlink()
     m2 = incmod.Manager(ops, VIEW, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
     assert [x["fingerprint"] for x in row_of(m2, a)["alerts"]] == ["a"]         # read back from the log
+
+
+async def test_a_recovered_hand_over_holds_back_a_repeat_page_after_a_restart(tmp_path):
+    """Addition 6: after an agent restart, the hand-over the restart made for an incident the crash left open is one the
+    repeat-page backstop sees: a new alert on the same service within repeat_page_s pages nobody a second time."""
+    clock, ops, m = setup(tmp_path, repeat_page_s=600, handover_settle_s=0)
+    gate = asyncio.Event()
+
+    async def never(*a, **k):
+        await gate.wait()
+    real_services = ops.services
+    ops.services = never                # it hangs while the evidence is read
+    [iid] = m.on_alerts([alert("NoSuchAlert", "fpR")])
+    for _ in range(50):
+        await asyncio.sleep(0)
+    assert m.incidents[iid].step == "collect"
+    m.incidents[iid].task.cancel()      # the process dies mid-incident
+    await asyncio.gather(m.incidents[iid].task, return_exceptions=True)
+    ops.services = real_services
+    assert ops.pages == []
+    m2 = incmod.Manager(ops, VIEW, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
+    assert await m2.recover() == [iid]
+    assert [p["incident_id"] for p in ops.pages] == [iid] and ops.pages[0]["kind"] == "your_turn"
+    clock.t += 5
+    [new] = m2.on_alerts([alert("NoSuchAlert", "fpS")])
+    await finish(m2)
+    assert [p["incident_id"] for p in ops.pages] == [iid]           # one page, not two
+    held = [e["data"] for e in read_events(tmp_path / new / "audit.jsonl") if e["type"] == "page_held_back"]
+    assert held and held[0]["already_paged"] == iid
+    # the recovered incident is only a record: closed, no task, and a second recover finds nothing to do
+    assert m2.incidents[iid].phase == incmod.CLOSED and m2.incidents[iid].task is None
+    assert await m2.recover() == []
+
+
+async def test_a_recovered_intake_incident_never_holds_back_a_real_page(tmp_path):
+    from clockbot.agent.audit import AuditLog
+
+    clock, ops, m = setup(tmp_path, repeat_page_s=600, handover_settle_s=0)
+    folder = tmp_path / "inc-20270115-075959-aaaa"
+    log = AuditLog(folder / "audit.jsonl", clock=clock)
+    claim = {"alertname": "NoSuchAlert", "fingerprint": "fpI", "status": "firing", "service": "shop",
+             "labels": {"alertname": "NoSuchAlert", "service": "shop", "source": "intake"}}
+    log.append("incident_opened", alerts=[claim], mode="RULES", onset_ts=None, source="intake", read_only=True)
+    log.append("outcome", outcome=rep.WAITING, reason="intake")
+    m2 = incmod.Manager(ops, VIEW, tmp_path, clock=clock, sleep=clock.sleep, limits=m.limits, mode="RULES")
+    assert await m2.recover() == [folder.name]
+    clock.t += 5
+    [new] = m2.on_alerts([alert("NoSuchAlert", "fpT")])
+    await finish(m2)
+    assert new in [p["incident_id"] for p in ops.pages]             # the real alert still pages

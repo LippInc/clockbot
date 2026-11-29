@@ -1564,8 +1564,12 @@ class Manager:
         return n
 
     async def recover(self) -> list[str]:
-        """On start, every incident a crash left open is handed to a human with the audit so far."""
-        out = []
+        """On start, every incident a crash left open is handed to a human with the audit so far. Once every one is
+        closed, the hand-overs it made are kept as closed records (no task) where the repeat-page backstop looks, so a
+        new alert on the same service soon after the restart does not page that person a second time. One an outside
+        file opened (intake) is never kept: nothing read from outside may hold back a real alert's page."""
+        out: list[str] = []
+        kept: list[Incident] = []
         if not self.runs_dir.exists():
             return out
         for folder in sorted(self.runs_dir.glob("inc-*")):
@@ -1602,6 +1606,11 @@ class Manager:
             except Exception:  # one broken folder must not leave the other open incidents unannounced
                 continue
             out.append(inc.id)
+            opened = next((e for e in events if e["type"] == "incident_opened"), None)
+            if inc.phase == CLOSED and ((opened or {}).get("data") or {}).get("source") != "intake":
+                kept.append(inc)
+        for inc in kept:  # after the loop: the recovery pages themselves are judged as before
+            self.incidents.setdefault(inc.id, inc)
         return out
 
 
