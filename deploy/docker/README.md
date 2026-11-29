@@ -169,8 +169,8 @@ setfacl -m u:10001:r /srv/myapp/logs/app.log.*    # the rotated files that are a
 
 Then `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`. `compress_logs` gzips rotated files
 (`app.log.1`, never the live one) in that folder only, keeps the content, and works even when the app's container is
-stopped. The action `init` drafts is in `watch`, and stays there until you `allow` it (section 5); one you write with
-`mode: auto` runs on its own. A folder on a memory filesystem (tmpfs, including a host tmpfs you bind) is not read as a
+stopped. The `compress_logs` line `init` drafts is `mode: auto`, commented out until you allow writes to the folder; delete
+its `#` and it runs on its own. A folder on a memory filesystem (tmpfs, including a host tmpfs you bind) is not read as a
 disk and the start refuses it. Only mount what you want Clockbot to read or compress: a folder you do not mount is
 never touched.
 
