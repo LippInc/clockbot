@@ -12,9 +12,12 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
 from clockbot.agent.audit import read_events
+from clockbot.agent.opsclient import OpResult
 
 from .p7kit import chk
 from .test_incident import VIEW, alert, finish, setup
@@ -144,3 +147,27 @@ async def test_control_a_hand_over_that_was_paged_or_held_back_is_never_paged_ag
     assert "page_held_back" in types(tmp_path / second / "audit.jsonl")
     m2 = restarted(ops, clock, tmp_path, m)
     assert await m2.recover() == [] and [p["incident_id"] for p in ops.pages] == [first]
+
+
+# ---- follow-up 5: only a page the ops API sent counts as paged ----------------------------------------------------
+@pytest.mark.parametrize("answer,repaged", [
+    (OpResult(409, {"status": "refused", "detail": "page budget used up"}), True),   # the ops API did not send it
+    (OpResult(500, {"detail": "internal error"}), True),                              # no status at all
+    (OpResult(200, {"status": "sent"}), False),                                       # control: it went out
+], ids=["refused", "http_500", "sent"])
+async def test_a_restart_pages_a_hand_over_whose_page_the_ops_api_did_not_send(tmp_path, answer, repaged):
+    clock, ops, m = setup(tmp_path)
+    refused_switch(ops)
+    real_page = ops.page
+
+    async def first_page(*a, **k):
+        return answer
+    ops.page = first_page
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh", "fpQ")])
+    await finish(m)
+    [ev] = [e["data"] for e in read_events(tmp_path / iid / "audit.jsonl") if e["type"] == "page"]
+    assert ev["status"] == answer.body.get("status") and ev["http"] == answer.status_code
+    ops.page = real_page
+    m2 = restarted(ops, clock, tmp_path, m)
+    assert await m2.recover() == ([iid] if repaged else [])
+    assert [(p["incident_id"], p["kind"]) for p in ops.pages] == ([(iid, "your_turn")] if repaged else [])

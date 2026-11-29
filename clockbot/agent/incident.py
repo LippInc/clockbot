@@ -1635,12 +1635,15 @@ class Manager:
 
 
 def _handover_unpaged(events: list[dict], outcome: dict) -> bool:
-    """A HANDOVER close with no page after it and none held back: the process stopped between the logged outcome
-    and the page (or the page call failed). A restart hands it over again so the person is paged."""
+    """A HANDOVER close that no page reached and none was held back for: after the logged outcome there is neither a
+    `page` event whose status is "sent" (the ops API took it) nor a `page_held_back`. That covers a process that
+    stopped before the page call, and a page the ops API refused (a budget 409) or failed (an HTTP error, no status):
+    `_close` logs a `page` event for those too. A restart hands it over again so the person is paged."""
     if outcome["data"].get("outcome") != rep.HANDOVER:
         return False
     after = events[next(i for i, e in enumerate(events) if e is outcome) + 1:]
-    return not any(e["type"] in ("page", "page_held_back") for e in after)
+    return not any(e["type"] == "page_held_back"
+                   or (e["type"] == "page" and (e.get("data") or {}).get("status") == "sent") for e in after)
 
 
 def _alert_view(a: dict) -> dict:
