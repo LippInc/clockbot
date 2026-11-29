@@ -71,15 +71,37 @@ and holds `oom` at 1 for 600 s from the entry's own time.
 
 - The code is `clockbot/drivers/hostfiles.py`, one helper for any host folder (`rotated_files(folder)` counts the rotated
   files, `compress_steps(folder)` builds the steps); the ops API calls it whatever the service's kind.
-- Rotated files only (`<name>.1` to `.9`, `<name>.log.<n>`); the live `<name>.log` is never touched.
+- Rotated files only (`<name>.1` to `.9`, `<name>.log.<n>`); the live `<name>.log` is never touched. A rotated file under 64 bytes is left alone (gzip adds 18 bytes of its own and
+  both files take a disk block, so compressing it frees no real space); the count (`rotated_files`, one rule `verdict`) leaves it out and the job skips it.
 - The driver works through the folder's file descriptor: it opens the log without following a symlink, refuses a log with
   more than one hard link, writes a temp copy it created exclusively, sets mode, times and (as root) owner on that open
   file, publishes by a hard link that never overwrites an existing `.gz`, and deletes the original only if its name still
-  leads to the very file it read. If the log was rotated or replaced meanwhile, nothing is deleted and the step says so.
+  leads to the very file it read. If the log was rotated or replaced meanwhile, nothing is deleted and the step says so. The
+  delete has no check-then-delete window: the name is first renamed to `<name>.clockbot-kept-<random>` in the same folder,
+  that file is compared with the one that was read, and only then unlinked; a file that is not ours is never put back under its
+  old name (the app's rotation removes and renames that name, so it could delete it): it stays whole under the kept name and the
+  step result reports both (`kept_as`, `was_named`). When the delete is refused because the name changed, our finished `.gz` is
+  always removed again, also when the app has already deleted the file that was read (its own pruning): a refused file costs
+  nothing, the same as not having compressed it, and no copy is kept or counted. The job stops, as a failed job, only when at least 3 files were
+  refused AND at least as many as the files that did compress; its error says: the app moved or deleted N of the M files tried while Clockbot was compressing
+  them, so the job stopped; a person should look at how the app rotates its logs (under 300 characters, so the page keeps
+  it whole), and the record keeps every file tried and which of them compressed. The agent then hands over (it pages) instead of retrying. A rotated name that is not valid UTF-8 is handled as the filesystem sees it (bytes).
 - The new `.gz` belongs to the user Clockbot runs as. If the application must read its rotated logs, put the application's
   user in the log folder's group and make the folder setgid, or give Clockbot's user the application's group.
-- Leftover `*.gz.tmp` files are never deleted by Clockbot: the step fails and names the file; the count of rotated files
-  leaves that file out and the setup check (`folder_leftovers:<service>`) names it.
+- An app that rotates by renaming makes the same names again, so an earlier `.gz` can sit beside a new `app.log.1`. The rule
+  (`clockbot/opsapi/gzname.py`; the legacy arm in `opsapi/jobs.py` follows it too): if that `.gz` reads back, whole, to the
+  same bytes as the file (compared byte for byte; the check stops at the first difference or when the `.gz` would inflate past the file's length), an earlier compress was cut off before it deleted the original, and
+  this one deletes it (`finished an earlier compress`); otherwise the file is compressed to `<name>.<UTC yyyymmddTHHMMSSZ>.gz`
+  (`-2` to `-9` if that name is taken, then the file is skipped with a reason). An existing `.gz` is never overwritten,
+  appended to or deleted, and the count of rotated files counts such a file because the job acts on it.
+- The legacy ops API compress (`opsapi/jobs.py`, what the demo stack runs) has no file code of its own: it calls this same
+  `compress_one`, so the rules in this section hold there too (Linux only).
+- Temporary copies are never deleted by Clockbot unless it made them in this step. A plain `<name>.gz.tmp` in the way fails that
+  file's step (it may be another compress job's live temp, or a leftover you can remove) and the count of rotated files leaves
+  the file out. A stamped `<name>.<stamp>[-k].gz.tmp` is stepped over (the next free name is used) and the file stays counted;
+  it still holds space. A `<name>.clockbot-kept-<hex>` file is a rotated log that was renamed just before its delete (see above) and
+  is still whole, never deleted: a crash leaves one, and so does a log that was not the file Clockbot had read. The setup check (`folder_leftovers:<service>`)
+  names all three kinds; look before removing any of them.
 - `check()` creates and removes a `.clockbot-check-<random>` file in the folder to prove this user can write there, and
   makes a symlink named like a rotated log to prove it is refused. Run it as the user Clockbot runs as; it says which uid.
 
