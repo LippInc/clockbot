@@ -1291,3 +1291,39 @@ def test_rfc3339_of_an_integer_too_big_for_a_float_is_none_not_an_error():
     assert rfc3339(float("inf")) is None and rfc3339(float("nan")) is None and rfc3339(None) is None
     assert rfc3339(True) is None and rfc3339("1") is None
     assert rfc3339(1_800_000_000) == "2027-01-15T08:00:00Z"
+
+
+GENERIC_HOOK = ("{id: hook, kind: generic, secret_env: P2C_AM_TOKEN, auth: hmac, firing_values: [down], "
+                "resolved_values: [up], fields: {name: n, status: s, service: svc, fingerprint: f, starts_at: t}}")
+
+
+@pytest.mark.parametrize("t_text", ["1" + "0" * 400, "-1" + "0" * 400, "1e400", "-1e400", "NaN"])
+async def test_a_signed_generic_body_whose_time_is_not_a_finite_number_is_accepted_and_starts_at_the_receive_time(rig, t_text):
+    """The adapter's own rule: a sender's time format must never block an alert; one that is not read falls back to now.
+    A huge int made `float()` raise OverflowError, which ended the request as an unhandled 500."""
+    import hashlib
+    import hmac
+    r = rig(doc(sources_extra=GENERIC_HOOK))
+    await r.healthy()
+    raw = ('{"n": "Down", "s": "down", "svc": "web", "f": "g1", "t": ' + t_text + '}').encode()
+    ts = str(int(r.clock.t))
+    sig = hmac.new(AM_SECRET.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
+    headers = {"X-Clockbot-Signature": f"sha256={sig}", "X-Clockbot-Timestamp": ts, "Content-Type": "application/json"}
+    resp = await r.client.post("/v1/alerts/in/hook", content=raw, headers=headers)
+    assert resp.status_code == 200, resp.text
+    firing = (await r.alerts())["firing"]
+    assert [a["key"] for a in firing] == ["hook:g1"]
+    assert firing[0]["starts_at"] == agent_view(mk(t=r.clock.t))["starts_at"], "the receive time"
+
+
+async def test_a_signed_generic_body_with_a_normal_time_keeps_it(rig):
+    import hashlib
+    import hmac
+    r = rig(doc(sources_extra=GENERIC_HOOK))
+    await r.healthy()
+    raw = b'{"n": "Down", "s": "down", "svc": "web", "f": "g2", "t": 1799999000}'
+    ts = str(int(r.clock.t))
+    sig = hmac.new(AM_SECRET.encode(), f"{ts}.".encode() + raw, hashlib.sha256).hexdigest()
+    headers = {"X-Clockbot-Signature": f"sha256={sig}", "X-Clockbot-Timestamp": ts, "Content-Type": "application/json"}
+    assert (await r.client.post("/v1/alerts/in/hook", content=raw, headers=headers)).status_code == 200
+    assert (await r.alerts())["firing"][0]["starts_at"] == agent_view(mk(t=1799999000.0))["starts_at"]

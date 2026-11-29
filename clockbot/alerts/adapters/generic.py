@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import math
 from typing import Mapping
 
 from ..record import Alert, make_id
@@ -80,7 +81,11 @@ def _starts_at(value, now: float) -> float:
     if isinstance(value, bool):
         return now
     if isinstance(value, (int, float)):
-        return float(value)
+        try:
+            seconds = float(value)  # an int too big for a float raises OverflowError
+        except OverflowError:
+            return now
+        return seconds if math.isfinite(seconds) else now  # 1e400 reads as inf, NaN as nan: no time at all
     if isinstance(value, str):
         parsed = _ts(value)
         if parsed is not None:
