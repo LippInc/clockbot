@@ -2,8 +2,9 @@
 #
 #   docker compose -f deploy/docker/compose.yml up -d --build      # from the repository's root; APP_NETWORK in .env
 #
-# A second Clockbot on the same host (for another app) needs its own project name (-p <name>) and its own
-# CLOCKBOT_IMAGE_TAG in its .env: the image tag below is shared by every install that leaves that variable out.
+# A second Clockbot on the same host (for another app) needs its own project name (-p <name>), its own
+# CLOCKBOT_IMAGE_TAG and its own CLOCKBOT_DASHBOARD_PORT in its .env: the image tag below is shared by every install
+# that leaves the first variable out, and the dashboard port (8080 by default) can be bound once per host.
 #
 # What joins what:
 #   app      YOUR app's Compose network (external: it must already exist). Only the ops API joins it, so it can read

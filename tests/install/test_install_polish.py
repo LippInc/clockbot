@@ -71,6 +71,15 @@ def test_f6_the_deploy_readme_tells_a_second_install_to_set_its_own_tag():
     assert re.search(r"second install on the same host sets its own `CLOCKBOT_IMAGE_TAG` in its `\.env`", text), text[:200]
 
 
+def test_l1_the_second_install_advice_also_names_its_own_dashboard_port():
+    """Both installs publish 127.0.0.1:${CLOCKBOT_DASHBOARD_PORT:-8080}, so a second one must set its own port too."""
+    header = compose_text().split("x-health-http")[0].split("x-py")[0]
+    assert "CLOCKBOT_DASHBOARD_PORT" in header, "the compose header's second-install advice leaves out the dashboard port"
+    text = README.read_text(encoding="utf-8").replace(chr(10), " ")
+    after = text.split("A second install on the same host", 1)[1].split("If `proxyconf` fails", 1)[0]
+    assert "CLOCKBOT_DASHBOARD_PORT" in after, "the README's second-install sentence leaves out the dashboard port"
+
+
 @pytest.mark.skipif(shutil.which("docker") is None or sys.platform == "win32",
                     reason="runs `docker compose config`: not run on the Windows machine; the YAML text tests above cover it")
 def test_f6_compose_config_resolves_the_tag():
