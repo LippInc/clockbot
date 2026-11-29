@@ -1,0 +1,23 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+    start_s: 0
+    rules:
+      ServiceDown: {for_s: 0}
+      SlowResponses: {above_s: 0.001, for_s: 0}
+      CrashLooping: {starts: 2}
+      MemoryHigh: {above: 0.001, for_s: 0}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+alerts:
+  sources:
+    - id: builtin
+      kind: builtin
+      rules:
+        CustomerCheckFailing: {for_s: 0}
+        DiskFilling: {above: 0.001, for_s: 0}
+        DiskFillingSoon: {hours: 1, above: 0.001, for_s: 600}
+      disks: ["/var/log/notes"]

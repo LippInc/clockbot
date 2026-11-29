@@ -292,8 +292,11 @@ def _pyd_reasons(ctx: _Ctx, base: tuple, exc: ValidationError) -> None:
             else:
                 msg = f"missing required field `{field}`"
         elif t == "extra_forbidden":
-            msg = f"unknown key `{path_part(field)}`" + (
-                "; it goes on the builtin source (the one in `alerts.sources` with `kind: builtin`)" if field == "free_hours" else "")
+            if field == "secret_env" and tag == "builtin":
+                msg = "the builtin source has no HTTP route, so it takes no `secret_env`"
+            else:
+                msg = f"unknown key `{path_part(field)}`" + (
+                    "; it goes on the builtin source (the one in `alerts.sources` with `kind: builtin`)" if field == "free_hours" else "")
         elif field == "free_hours":
             msg = ("`free_hours` must be the word `accept`, the only value"
                    + ("; a bare yes or true is a YAML boolean, not text (write `free_hours: accept`; quote any word YAML could read as a boolean)" if isinstance(err.get("input"), bool)
@@ -1090,9 +1093,10 @@ def _rule_checks(ctx: _Ctx, raw: dict, services: dict[str, Service], actions: di
                           f"{ctx.line_of(('alerts', 'sources'))}) has no builtin source; add `{{id: builtin, kind: builtin}}`, "
                           "or take the service's rules out")
         elif first is not None and rules_off(first[1].get("rules")):
-            ctx.add(base, f"{here} can never apply: the builtin source on line "
-                          f"{ctx.line_of(('alerts', 'sources', first[0]))} says `rules: off`; turn its rules on, or take "
-                          "the service's rules out")
+            entry_line = ctx.line_of(("alerts", "sources", first[0]))
+            rules_line = ctx.line_of(("alerts", "sources", first[0], "rules"))
+            ctx.add(base, f"{here} can never apply: the builtin source (line {entry_line}) says `rules: off` "
+                          f"on line {rules_line}; turn its rules on, or take the service's rules out")
 
 
 def rules_off(v: Any) -> bool:

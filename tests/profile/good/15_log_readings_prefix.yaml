@@ -1,0 +1,17 @@
+# Log readings without service:: the id prefix before the first dot is the declared service
+# (contract section 8, readings; amendment 12:50 (a)).
+version: 1
+app: {name: logs, description: "Log counts named by service prefix.", hold_s: 30}
+services:
+  web: {platform: {kind: docker, project: logs, service: web}, health: "http://web:8000/healthz", stateless: true, logs: docker}
+  api: {platform: {kind: docker, project: logs, service: api}, health: "http://api:9000/ready", stateless: true, logs: docker}
+impact:
+  - {reading: web.up, op: "==", value: 1}
+readings:
+  web.error_lines: {log_count: "ERROR"}
+  api.slow_lines: {log_text: "timeout"}
+alerts: {sources: [{id: builtin, kind: builtin, rules: on}]}
+actions:
+  restart_web: {verb: restart, targets: [web], mode: watch, budget: 2/h}
+  drain: {verb: run_action, targets: [web], argv: [/usr/local/bin/drain], when: [{reading: web.error_lines, op: ">", value: 5}, {reading: web.up, op: "==", value: 1}], mode: watch, budget: 2/h}
+page: {kind: ntfy, url_env: NTFY_URL}

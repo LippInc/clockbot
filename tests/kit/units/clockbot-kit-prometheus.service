@@ -1,0 +1,23 @@
+# Clockbot monitoring kit, host install (clockbot.kit.units; written by tools/kit_install.py).
+# Prometheus, the kit's metrics store: loopback only, no capabilities, not root. clockbot check verifies this unit.
+[Unit]
+Description=Clockbot kit: Prometheus (metrics store, read-only to Clockbot)
+After=network.target
+
+[Service]
+Type=simple
+User=clockbot-kit
+Group=clockbot-kit
+ExecStart=/opt/clockbot-kit/prometheus-3.16.0/prometheus --config.file=/etc/clockbot-kit/prometheus.yml --storage.tsdb.path=/var/lib/clockbot-kit/prometheus --storage.tsdb.retention.time=2d --storage.tsdb.retention.size=1GB --web.listen-address=127.0.0.1:9090
+StateDirectory=clockbot-kit
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

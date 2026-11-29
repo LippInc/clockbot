@@ -1,0 +1,15 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+  ext:
+    platform: {kind: external}
+    rules:
+      OutOfMemory: {}
+alerts:
+  sources:
+    - id: builtin
+      kind: builtin
+      rules: on

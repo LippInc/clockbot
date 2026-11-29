@@ -1,0 +1,12 @@
+version: 1
+app: {name: notes}
+services:
+  web:
+    platform: {kind: docker, project: notes, service: web}
+    health: "http://web:8000/healthz"
+alerts:
+  sources:
+    - id: builtin
+      kind: builtin
+      rules: on
+      disks: ["/data/d0", "/data/d1", "/data/d2", "/data/d3", "/data/d4", "/data/d5", "/data/d6", "/data/d7", "/data/d8", "/data/d9", "/data/d10", "/data/d11", "/data/d12", "/data/d13", "/data/d14", "/data/d15", "/data/d16"]

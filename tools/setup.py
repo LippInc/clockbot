@@ -66,6 +66,10 @@ USAGE = """usage: python tools/setup.py                      write the stack's k
        python tools/setup.py check [file]          prove a setup file loads, list its alert rules and action modes
        python tools/setup.py allow <action id> <ask|auto|watch> [--file <path>] [--yes]
                                                    change one action's mode in the setup file, after you say yes
+       python tools/setup.py kit [folder] [--write] [--ebpf --open-ports 80,443] [--disk PATH]
+                                                   no monitoring yet? write the monitoring kit (a dry run without --write)
+       python tools/setup.py kit --host [--apt] [--ebpf --open-ports 80,443] [--systemd-collector] [--write]
+                                                   the same kit without Docker (systemd units; a dry run without --write)
        python tools/setup.py -h | --help           this text"""
 
 
@@ -79,7 +83,7 @@ def main(argv: list[str]) -> int:
     if len(argv) > 1 and argv[1] in ("-h", "--help"):
         print(USAGE)
         return 0
-    if len(argv) > 1 and argv[1] in ("init", "check", "allow"):
+    if len(argv) > 1 and argv[1] in ("init", "check", "allow", "kit"):
         # none touches .env. The repo root goes on the path so `clockbot` imports from a checkout.
         sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
         if argv[1] == "init":
@@ -88,6 +92,9 @@ def main(argv: list[str]) -> int:
         if argv[1] == "allow":
             from clockbot.setup import allow
             return allow.main(argv[2:])
+        if argv[1] == "kit":
+            from clockbot.setup import kit
+            return kit.main(argv[2:])
         from clockbot.setup import check
         return check.main(argv[2:])
     install = "--install" in argv[1:]
@@ -95,7 +102,7 @@ def main(argv: list[str]) -> int:
     if len(argv) > 2 or (len(argv) == 2 and not _is_env_path(argv[1])):
         bad = argv[2] if len(argv) > 2 and _is_env_path(argv[1]) else argv[1]  # the extra one, not the good .env path
         shown = bad if len(bad) <= 60 and bad.isprintable() else "(that argument)"
-        print(f"setup.py: unknown argument {shown!r}: it is not a command (init, check, allow) and not the path of an .env "
+        print(f"setup.py: unknown argument {shown!r}: it is not a command (init, check, allow, kit) and not the path of an .env "
               "file; nothing was written\n" + USAGE, file=sys.stderr)
         return 2
     path = Path(argv[1]) if len(argv) > 1 else default_path(install)
