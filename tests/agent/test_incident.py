@@ -656,9 +656,9 @@ async def test_an_approved_fix_runs_only_if_every_evidence_check_still_reads_met
     assert [e["data"]["kind"] for e in evs if e["type"] == "decision"][-1] == "HANDOVER"
 
 
-async def test_the_report_is_given_the_incidents_view_when_it_takes_one(tmp_path, monkeypatch):
-    """Lane C's `report.build(incident_id, events, view=...)`: the Manager passes the view it ran on; a report
-    without the keyword is called as before (and a report that cannot be built is a plain report, never a crash)."""
+async def test_the_report_is_given_the_incidents_view(tmp_path, monkeypatch):
+    """Lane C's `report.build(incident_id, events, view=...)`: the Manager always passes the view it ran on (A3 took
+    out the call without it); a report that cannot be built is a plain report, never a crash."""
     got = []
     real = rep.build
 

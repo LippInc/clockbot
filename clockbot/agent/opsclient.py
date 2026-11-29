@@ -126,22 +126,11 @@ class OpsClient:
         return {"size_bytes": top.get("size_bytes"), "used_ratio": top.get("used_ratio"), "folders": folders,
                 "more": more, "errors": errors, "safe_names": True}
 
-    # ---- reads: the legacy routes (lane B's brain still calls them until it moves to the view) -------------
-    async def metric(self, name: str, color: str | None = None, range_s: int = 0) -> dict:
-        params = {k: v for k, v in (("color", color), ("range_s", range_s or None)) if v}
-        return await self.get(f"/v1/metrics/{name}", f"metrics:{name}", params)
-
     async def services(self) -> dict:
         return await self.get("/v1/services", "services")
 
     async def logs(self, service: str, tail: int = 200) -> dict:
         return await self.get(f"/v1/logs/{service}", f"logs:{service}", {"tail": tail})
-
-    async def ledger(self, since: float | None = None) -> dict:
-        return await self.get("/v1/ledger", "ledger", {"since": since} if since else None)
-
-    async def flags(self) -> dict:
-        return await self.get("/v1/flags", "flags")
 
     async def probe(self, service: str) -> dict:
         return await self.get(f"/v1/probe/{service}", f"probe:{service}")
