@@ -654,3 +654,19 @@ async def test_an_approved_fix_runs_only_if_every_evidence_check_still_reads_met
     reason = [e for e in evs if e["type"] == "outcome"][-1]["data"]["reason"]
     assert "could not be checked again" in reason and f"errors_on_new_version {state}" in reason
     assert [e["data"]["kind"] for e in evs if e["type"] == "decision"][-1] == "HANDOVER"
+
+
+async def test_the_report_is_given_the_incidents_view_when_it_takes_one(tmp_path, monkeypatch):
+    """Lane C's `report.build(incident_id, events, view=...)`: the Manager passes the view it ran on; a report
+    without the keyword is called as before (and a report that cannot be built is a plain report, never a crash)."""
+    got = []
+    real = rep.build
+
+    def build(incident_id, events, view=None):
+        got.append(view)
+        return real(incident_id, events)
+    monkeypatch.setattr(rep, "build", build)
+    clock, ops, m = setup(tmp_path)
+    m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    assert got and all(isinstance(v, AppView) and v.sha256 == VIEW.sha256 for v in got)

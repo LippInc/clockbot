@@ -15,6 +15,7 @@ Single writer: the incident's audit log is written only here, and the report is 
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import secrets as pysecrets
@@ -1339,6 +1340,9 @@ class Manager:
         token = rules.REPORT_CONTEXT.set({"view": inc.view or self.view, "alerts": [dict(a) for a in inc.alerts],
                                           "values": dict(inc.values)})
         try:
+            view = inc.view or self.view
+            if "view" in inspect.signature(rep.build).parameters:  # lane C's report takes the view as a keyword
+                return rep.build(inc.id, read_events(inc.audit.path), view=view)
             return rep.build(inc.id, read_events(inc.audit.path))
         except Exception as exc:
             inc.audit.append("error", where="report", error=f"{type(exc).__name__}: {exc}"[:300])
