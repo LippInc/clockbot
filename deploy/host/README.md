@@ -2,18 +2,16 @@
 
 From an app that runs as plain processes under systemd (no Docker) to Clockbot watching it. Clockbot installs beside the
 app, on the same Linux server, as four services of its own. Run every command from the Clockbot folder (the repository's
-root) as a user that can `sudo`. The host needs systemd, Python 3.12 or newer (`python3 --version`) and network access
-for the first install (pip and apt); `install.sh` adds `python3-venv`, `sudo` and `nftables` with apt when they are
-missing, and says what to install by hand on a host without apt.
+root), as a user that can `sudo`. Do not clone Clockbot into `/opt/clockbot` or `/etc/clockbot` (install refuses: those two
+folders belong to the install, and uninstall empties what install made there); `/srv/clockbot` or your home folder is fine.
+The host needs systemd, Python 3.12 or newer (`python3 --version`) and network access for the first install (pip and
+apt); `install.sh` adds `python3-venv`, `sudo` and `nftables` with apt when they are missing, and says what to install by
+hand on a host without apt.
 
-### 1. Draft the setup file
+### 1. Write the setup file by hand
 
-```bash
-python tools/setup.py init --install host --out clockbot.yaml     # drafts a file; or write it by hand
-python tools/setup.py check clockbot.yaml                          # loads it with the real loader, lists each action's mode
-```
-
-The file names your app's units. For a unit Clockbot may restart:
+The file names your app's units. Save this as `clockbot.yaml` (anywhere outside `/opt/clockbot` and `/etc/clockbot`) and
+change the names and the health URL to yours:
 
 ```yaml
 version: 1
@@ -29,6 +27,16 @@ actions:
 
 Every action starts in `watch` (Clockbot looks and pages, changes nothing). `platform: {kind: process, port: 9000}`
 watches something that only listens on a local port. Only the units a `restart` action targets get a sudo line.
+If the app also runs in Docker Compose, `python3 tools/setup.py init --app <project>` can draft a file from the running
+containers (it needs Docker and Clockbot's Python packages); a host-only app has no use for it.
+
+You do not need to check the file by hand first: step 2 loads it with the real loader, prints every reason and stops
+before it changes anything, and you can run step 2 again as often as you like. To check a file on its own, after a first
+install, run the installed copy of the loader (no extra packages needed):
+
+```bash
+sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.profile clockbot.yaml
+```
 
 ### 2. Install
 
@@ -36,16 +44,17 @@ watches something that only listens on a local port. Only the units a `restart` 
 sudo bash deploy/host/install.sh clockbot.yaml
 ```
 
-It stops at the first problem and says what it is. Run it again after you edit the file: it changes only what changed.
-To move a port: `sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (defaults: ops API
-7000, agent 7100, egress proxy 3128, dashboard 8080; all on 127.0.0.1).
+It checks first (nothing is changed until the checks pass), then stops at the first problem and says what it is. Run it
+again after you edit the file: it changes only what changed. To move a port:
+`sudo CLOCKBOT_DASHBOARD_PORT=8081 bash deploy/host/install.sh clockbot.yaml` (defaults: ops API 735, agent 7100, egress
+proxy 3128, dashboard 8080; all on 127.0.0.1; the ops API port must stay below 1024, see below).
 
 ### 3. Look
 
 ```bash
 systemctl status clockbot-opsapi clockbot-agent clockbot-egress clockbot-dashboard clockbot-firewall
 journalctl -u clockbot-opsapi -n 30            # also -u clockbot-agent, -u clockbot-egress
-curl -s http://127.0.0.1:7000/health            # ok
+curl -s http://127.0.0.1:735/health             # {"ok":true}
 ```
 
 The dashboard is at <http://127.0.0.1:8080>, on this machine only: from your own computer use
@@ -55,12 +64,12 @@ The dashboard is at <http://127.0.0.1:8080>, on this machine only: from your own
 
 Without a model key Clockbot runs on rules, at no cost. To use the model, put your key on the `ANTHROPIC_API_KEY=` line
 of `/etc/clockbot/agent.env` (as root), then `sudo systemctl restart clockbot-agent`. To let an action run, change its
-`mode:` in your file (`ask` needs a human's yes in the dashboard; `auto` runs on its own), run
-`python tools/setup.py check clockbot.yaml`, then `sudo bash deploy/host/install.sh clockbot.yaml` again. Anything else
-your file names (a page's `url_env`, an alert source's `secret_env`, `VERCEL_TOKEN`) goes in
-`/etc/clockbot/ops.env`, one `NAME=value` per line: it reaches the ops API only. Install keeps those lines.
+`mode:` in your file (`ask` needs a human's yes in the dashboard; `auto` runs on its own), then
+`sudo bash deploy/host/install.sh clockbot.yaml` again. Anything else your file names (a page's `url_env`, an alert
+source's `secret_env`, `VERCEL_TOKEN`) goes in `/etc/clockbot/ops.env`, one `NAME=value` per line, edited as root: it
+reaches the ops API only. Install keeps those lines.
 
-An alert source on this machine posts to `http://127.0.0.1:7000/v1/alerts/in/<source id>` with
+An alert source on this machine posts to `http://127.0.0.1:735/v1/alerts/in/<source id>` with
 `Authorization: Bearer <ALERT_WEBHOOK_TOKEN>` (the token is in `/etc/clockbot/ops.env`; the ops API listens on
 127.0.0.1 only).
 
@@ -71,16 +80,18 @@ sudo bash deploy/host/uninstall.sh              # keeps the audit log in /var/li
 sudo bash deploy/host/uninstall.sh --purge-data # removes that too
 ```
 
-It removes the units, the firewall table, the sudoers file, the four users, `/opt/clockbot` and `/etc/clockbot` (your
-keys and the installed copy of your file go with them; the file you passed to `install.sh` is not touched), then looks for
-each and exits 1 naming anything left. It never touches your app.
+It removes the units, the firewall table, the sudoers file, the four users, and from `/opt/clockbot` and `/etc/clockbot`
+the names install listed in the `.made-by-clockbot-install` marker it left in each (your keys and the installed copy of
+your file go with them; the file you passed to `install.sh` is not touched). A file of yours in either folder stays, with
+the folder, and uninstall says so and exits 1. It then looks for each piece and exits 1 naming anything left. It never
+touches your app.
 
 ## What is isolated
 
 | Piece | User | Holds | Reaches |
 | --- | --- | --- | --- |
-| ops API `clockbot-opsapi` | `clockbot-ops` | `/etc/clockbot/ops.env` (0600): `AGENT_KEY`, `APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, your platform tokens; the setup file (`/etc/clockbot/clockbot.yaml`, root:clockbot-ops 0640) | your health URLs; `sudo` for the restart lines below |
-| agent `clockbot-agent` | `clockbot-agent` | `/etc/clockbot/agent.env` (0600): `AGENT_KEY`, `ANTHROPIC_API_KEY`, `HTTPS_PROXY` and nothing else | the ops API port and the egress proxy port on 127.0.0.1, nothing else |
+| ops API `clockbot-opsapi` | `clockbot-ops` | its keys come from `/etc/clockbot/ops.env` (root:root 0600, read by systemd): `AGENT_KEY`, `APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, your platform tokens; the setup file (`/etc/clockbot/clockbot.yaml`, root:clockbot-ops 0640) | your health URLs; `sudo` for the restart lines below |
+| agent `clockbot-agent` | `clockbot-agent` | `/etc/clockbot/agent.env` (root:root 0600, read by systemd): `AGENT_KEY`, `ANTHROPIC_API_KEY`, `HTTPS_PROXY` and nothing else | TCP to the ops API port and the egress proxy port on 127.0.0.1, nothing else (no unix socket, no D-Bus) |
 | egress proxy `clockbot-egress` | `clockbot-egress` | nothing | CONNECT to `api.anthropic.com:443` only |
 | dashboard `clockbot-dashboard` | `clockbot-dash` | nothing | loopback only |
 
@@ -93,12 +104,25 @@ each and exits 1 naming anything left. It never touches your app.
   `clockbot-agent` requires that unit, so there is no agent without the rule. It is an nftables rule and not systemd's
   `IPAddressAllow=` alone because `IPAddressAllow=` knows addresses, not ports: an app of yours that listens on `0.0.0.0`
   answers on `127.0.0.1` too, so it could not be kept out. The rule names the port, so it can. The agent and dashboard
-  units also set `IPAddressDeny=any` and `IPAddressAllow=127.0.0.1/32`, a second wall against the internet. The agent
-  reads your setup file only through the ops API, never from disk.
+  units also set `IPAddressDeny=any` and `IPAddressAllow=127.0.0.1/32`, a second wall against the internet, and
+  `RestrictAddressFamilies=AF_INET AF_INET6`, which keeps unix sockets (an app's socket, the D-Bus system bus) out of
+  reach, where nftables cannot see. The agent reads your setup file only through the ops API, never from disk.
+- **Your own firewall.** The rule lives in its own table (`inet clockbot`); your own tables are never touched. A restart of
+  `nftables.service` (whose stock config starts with `flush ruleset`) restarts `clockbot-firewall` after it, so the table
+  comes back; a stop of `nftables.service` stops the firewall unit and with it the agent. A flush that systemd does not see
+  (`nft flush ruleset` by hand, `nft -f` of your own file) is caught within 15 seconds by `clockbot-firewall-watch.timer`,
+  which re-applies the rule, or stops the agent when it cannot. If your firewall tool loads rules on its own schedule,
+  `include "/etc/clockbot/firewall.nft"` in its config keeps the rule in the same load.
+- **Why the ops port is below 1024.** `clockbot-opsapi` is the only unit with `AmbientCapabilities=CAP_NET_BIND_SERVICE`, so
+  while it is down or restarting no other local user can bind the port and receive the agent's key. Install refuses an ops
+  port of 1024 or more. The egress proxy port (3128) is not protected the same way: a stand-in there would only see
+  CONNECT lines (the model's TLS session is end to end), but it could refuse them.
 - **Hardening.** The agent, egress and dashboard units set `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ProtectHome=yes`
   and `PrivateTmp=yes`. The ops API unit does not set `NoNewPrivileges`: `sudo` is setuid, and the restart is a
   `sudo -n systemctl restart`. It keeps `ProtectSystem=strict`; a `compress_logs` folder needs a drop-in
   (`ReadWritePaths=`, see the comment in the unit).
+- **Keys.** Both key files are `root:root 0600`: systemd reads an `EnvironmentFile=` as root and passes the values to the
+  unit, so no service user can read, or rewrite, its own file.
 - **Listening.** Everything binds `127.0.0.1` (`deploy/host/serve.py` fixes the address; no setting changes it).
 
 Limits to know: a unit your file declares is restartable by the ops API user, which is the point; the agent cannot ask for

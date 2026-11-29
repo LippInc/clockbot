@@ -1,0 +1,7 @@
+[Unit]
+Description=Clockbot firewall watch: put the agent's rule back if something flushed it, or stop the agent
+After=clockbot-firewall.service
+
+[Service]
+Type=oneshot
+ExecStart=/opt/clockbot/bin/firewall-watch.sh

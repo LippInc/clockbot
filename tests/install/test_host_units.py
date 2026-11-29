@@ -820,7 +820,7 @@ def test_m1_the_watch_reapplies_the_rule_or_stops_the_agent(tmp_path):
     log = tmp_path / "log"
     state = tmp_path / "table"
     nft = tmp_path / "nft"
-    nft.write_text('#!/usr/bin/env bash\n[ -f "$CB_STATE" ]\nexit $?\n', newline="\n")
+    nft.write_text('#!/usr/bin/env bash\n[ -f "$CB_STATE" ] || exit 1\necho \'meta skuid "clockbot-agent" reject\'\n', newline="\n")
     sc = tmp_path / "systemctl"
     sc.write_text('#!/usr/bin/env bash\necho "systemctl $*" >> "$CB_LOG"\ncase "$1 $2" in\n'
                   '  "is-active --quiet") exit "${CB_ACTIVE:-0}" ;;\n'

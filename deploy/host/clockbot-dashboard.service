@@ -25,6 +25,7 @@ RestrictSUIDSGID=yes
 CapabilityBoundingSet=
 IPAddressDeny=any
 IPAddressAllow=127.0.0.1/32
+RestrictAddressFamilies=AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target

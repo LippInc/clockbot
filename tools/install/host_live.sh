@@ -15,7 +15,12 @@
 # probe reads the unit up, a restart through the ops API runs and the unit comes back, the same action in `watch` answers
 # would_run false, a restart of an undeclared unit is refused.
 #
-# It touches only what it makes: the bed's own /etc/clockbot is moved aside for the run and put back at the end; the bed's
+# Fix run 1 adds: install refuses a folder it did not make and a clone or setup file inside /opt/clockbot or /etc/clockbot,
+# uninstall keeps the owner's files, the rule comes back after a flush (run in a network namespace of its own, never in the
+# host's: this script never restarts, reloads or flushes nftables outside it), the agent has no unix sockets, and the ops
+# port is below 1024.
+#
+# It touches only what it makes: the bed's own /etc/clockbot (if there is one) is moved aside for the run and put back at the end; the bed's
 # /etc/sudoers.d/clockbot, users and sample unit are never edited (the sample unit is restarted through the ops API, which is
 # the point). LIVE_DASH_PORT (default 28087) moves the dashboard off 8080; LIVE_WIDE_PORT (28190) is the stand-in app's port.
 
@@ -31,6 +36,7 @@ OPT=/opt/clockbot
 SUDOERS=/etc/sudoers.d/clockbot-ops
 UNIT_DIR=/etc/systemd/system
 ASIDE="/etc/clockbot.bed-save.$$"
+NS="cbwatch$$"
 SYS_PY=python3
 export COLUMNS=200
 
@@ -50,7 +56,7 @@ systemctl is-active --quiet "$UNIT" || { echo "$UNIT is not active: run tools/ho
 for u in $CB_OPS_USER $CB_AGENT_USER $CB_EGRESS_USER $CB_DASH_USER; do
     ! id -u "$u" >/dev/null 2>&1 || { echo "user $u exists already: another install is here; touching nothing" >&2; exit 2; }
 done
-for p in "$OPT" "$SUDOERS" "$ASIDE" $(for u in $CB_UNITS; do echo "$UNIT_DIR/$u"; done); do
+for p in "$OPT" "$SUDOERS" "$ASIDE" "/opt/clockbot-hostlive-clone" $(for u in $CB_UNITS; do echo "$UNIT_DIR/$u"; done); do
     [ ! -e "$p" ] || { echo "$p exists already: another install is here; touching nothing" >&2; exit 2; }
 done
 if command -v nft >/dev/null 2>&1 && nft list table inet clockbot >/dev/null 2>&1; then
@@ -61,26 +67,30 @@ WORK="$(mktemp -d /tmp/clockbot-hostlive.XXXXXX)" || exit 2
 chmod 755 "$WORK"
 INSTALLED=0
 LISTENER=""
+HAD_BED_ETC=0
 cleanup() {
     [ -z "$LISTENER" ] || kill "$LISTENER" 2>/dev/null
+    ip netns delete "$NS" >/dev/null 2>&1
     local pid
     pid="$(systemctl show -p MainPID --value "$UNIT" 2>/dev/null)"
     { [ -z "$pid" ] || [ "$pid" = 0 ]; } || kill -CONT "$pid" 2>/dev/null
     if [ "$INSTALLED" = 1 ]; then bash "$HOSTDIR/uninstall.sh" --purge-data >/dev/null 2>&1; fi
-    if [ -e "$ASIDE" ] && [ ! -e "$ETC" ]; then mv "$ASIDE" "$ETC"; fi
+    if [ -e "$ASIDE" ]; then
+        if [ ! -e "$ETC" ]; then mv "$ASIDE" "$ETC"; else echo "host_live: $ETC is there again; the bed's own files stay in $ASIDE" >&2; fi
+    fi
     rm -rf "$WORK"
 }
 trap cleanup EXIT
 
-# the bed's own /etc/clockbot (its two env files) is moved aside, whole, and put back at the end
-if [ -e "$ETC" ]; then mv "$ETC" "$ASIDE"; fi
+# ---- helpers first (none prints a secret) --------------------------------------------------------------------------------------
 
 # ---- helpers (none prints a secret) ----------------------------------------------------------------------------------------------
 cat >"$WORK/call.py" <<'PY'
-# call.py ENVFILE ENVNAME HEADER PREFIX METHOD URL [BODY]: one HTTP call; the key is read from ENVFILE here, never printed.
-import sys, urllib.request, urllib.error
-envfile, envname, header, prefix, method, url = sys.argv[1:7]
-body = sys.argv[7] if len(sys.argv) > 7 else ""
+# call.py USER ENVFILE ENVNAME HEADER PREFIX METHOD URL [BODY]: one HTTP call made as USER. The key is read from ENVFILE here,
+# as root (the key files are root:root 0600), then the process drops to USER and connects; the key is never printed.
+import os, pwd, sys, urllib.request, urllib.error
+user, envfile, envname, header, prefix, method, url = sys.argv[1:8]
+body = sys.argv[8] if len(sys.argv) > 8 else ""
 hdr = {"Content-Type": "application/json"}
 if envfile != "-":
     val = ""
@@ -88,6 +98,9 @@ if envfile != "-":
         if line.startswith(envname + "="):
             val = line.rstrip("\n").split("=", 1)[1]
     hdr[header] = prefix + val
+if user != "-":
+    pw = pwd.getpwnam(user)
+    os.setgroups([]); os.setgid(pw.pw_gid); os.setuid(pw.pw_uid)
 req = urllib.request.Request(url, method=method, data=body.encode() if body else (b"" if method == "POST" else None), headers=hdr)
 try:
     r = urllib.request.urlopen(req, timeout=90)
@@ -132,23 +145,24 @@ asyncio.run(main())
 PY
 chmod 644 "$WORK"/*.py
 
-OPS_PORT=7000
+OPS_PORT=735
 # apicall USER ENVFILE ENVNAME HEADER PREFIX METHOD PATH [BODY]: as USER, on the ops API; prints "<status> <body>"
 apicall() {
     local user=$1 envfile=$2 envname=$3 header=$4 prefix=$5 method=$6 path=$7 body=${8:-}
-    runuser -u "$user" -- "$SYS_PY" "$WORK/call.py" "$envfile" "$envname" "$header" "$prefix" "$method" "http://127.0.0.1:$OPS_PORT$path" "$body" 2>&1
+    "$SYS_PY" "$WORK/call.py" "$user" "$envfile" "$envname" "$header" "$prefix" "$method" "http://127.0.0.1:$OPS_PORT$path" "$body" 2>&1
 }
 as_agent() { apicall "$CB_AGENT_USER" "$ETC/agent.env" AGENT_KEY X-Agent-Key "" "$@"; }
 as_ops_alert() { apicall "$CB_OPS_USER" "$ETC/ops.env" ALERT_WEBHOOK_TOKEN Authorization "Bearer " "$@"; }
-open_get() { runuser -u nobody -- "$SYS_PY" "$WORK/call.py" - X X X GET "$1" 2>&1; }
-conn() { runuser -u "$1" -- "$SYS_PY" "$WORK/conn.py" "$2" "$3" 2>&1; }       # conn USER HOST PORT
+open_get() { "$SYS_PY" "$WORK/call.py" nobody - X X X GET "$1" 2>&1; }
+CONN_WRAP=""
+conn() { $CONN_WRAP runuser -u "$1" -- "$SYS_PY" "$WORK/conn.py" "$2" "$3" 2>&1; }       # conn USER HOST PORT
 app_code() { "$SYS_PY" -c 'import sys,urllib.request
 try: print(urllib.request.urlopen(sys.argv[1], timeout=2).status)
 except Exception: print(0)' "$APP_URL"; }
 wait_app() { local i; for i in $(seq 1 30); do [ "$(app_code)" = 200 ] && return 0; sleep 0.5; done; return 1; }
 main_pid() { systemctl show -p MainPID --value "$1"; }
-tree_sum() { find "$ETC" "$OPT" "$SUDOERS" "$UNIT_DIR"/clockbot-*.service -type f -not -name '*.pyc' 2>/dev/null | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1; }
-pids() { local u; for u in $CB_UNITS; do echo "$u $(main_pid "$u") $(systemctl show -p ActiveEnterTimestampMonotonic --value "$u")"; done; }
+tree_sum() { find "$ETC" "$OPT" "$SUDOERS" "$UNIT_DIR"/clockbot-*.service "$UNIT_DIR"/clockbot-*.timer -type f -not -name '*.pyc' 2>/dev/null | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1; }
+pids() { local u; for u in $CB_SERVICES; do echo "$u $(main_pid "$u") $(systemctl show -p ActiveEnterTimestampMonotonic --value "$u")"; done; }
 wedge() { kill -STOP "$(main_pid "$UNIT")"; }
 
 write_setup() {   # write_setup MODE
@@ -173,6 +187,47 @@ alert_firing() {  # alert_firing FINGERPRINT
     as_ops_alert POST /v1/alerts/in/am "{\"version\":\"4\",\"status\":\"firing\",\"alerts\":[{\"status\":\"firing\",\"fingerprint\":\"$1\",\"labels\":{\"alertname\":\"ServiceDown\",\"service\":\"web\",\"severity\":\"page\"},\"annotations\":{},\"startsAt\":\"2026-01-01T00:00:00Z\",\"endsAt\":\"0001-01-01T00:00:00Z\"}]}"
 }
 
+# ================================================================================================ what install refuses
+say "install refuses what is not its own, and changes nothing (H1)"
+write_setup auto
+own_sum() { find "$1" -type f 2>/dev/null | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -d' ' -f1; }
+no_trace() { local u; for u in $CB_OPS_USER $CB_AGENT_USER $CB_EGRESS_USER $CB_DASH_USER; do ! id -u "$u" >/dev/null 2>&1 || return 1; done
+             [ ! -e "$OPT/venv" ] && [ ! -e "$SUDOERS" ] && [ ! -e "$UNIT_DIR/clockbot-agent.service" ]; }
+if [ -e "$ETC" ]; then
+    HAD_BED_ETC=1
+    before="$(own_sum "$ETC")"; modes="$(stat -c '%a %U %n' "$ETC"/* | tr '
+' ' ')"
+    if bash "$HOSTDIR/install.sh" "$WORK/clockbot.yaml" >"$WORK/refuse1.out" 2>&1; then red_missed "install adopted the bed's own $ETC"
+    elif [ "$before" = "$(own_sum "$ETC")" ] && [ "$modes" = "$(stat -c '%a %U %n' "$ETC"/* | tr '
+' ' ')" ] && grep -q "did not make it" "$WORK/refuse1.out" && no_trace; then
+        red_caught "install onto a pre-existing $ETC" "refused: $(head -c 90 "$WORK/refuse1.out"); contents, modes and owners unchanged, nothing made"
+    else red_missed "install onto a pre-existing $ETC changed something or said nothing" "$(tail -2 "$WORK/refuse1.out" | tr '
+' '|')"; fi
+    mv "$ETC" "$ASIDE"
+fi
+# a clone of Clockbot inside /opt/clockbot (the owner's, with their own files)
+mkdir /opt/clockbot-hostlive-clone && mkdir "$OPT" && cp -r "$REPO/clockbot" "$REPO/runbooks" "$REPO/requirements.txt" "$OPT/" && mkdir -p "$OPT/deploy" && cp -r "$HOSTDIR" "$OPT/deploy/host"
+rmdir /opt/clockbot-hostlive-clone
+echo "my notes" >"$OPT/NOTES.local"; cp "$WORK/clockbot.yaml" "$OPT/clockbot.yaml"
+if bash "$OPT/deploy/host/install.sh" "$OPT/clockbot.yaml" >"$WORK/refuse2.out" 2>&1; then red_missed "install from a clone inside $OPT"
+elif grep -q "is inside $OPT" "$WORK/refuse2.out" && [ "$(cat "$OPT/NOTES.local")" = "my notes" ] && [ -f "$OPT/clockbot.yaml" ] && no_trace; then
+    red_caught "a clone and a setup file inside $OPT" "refused: $(head -c 100 "$WORK/refuse2.out"); the owner's files are intact"
+else red_missed "a clone inside $OPT" "$(tail -2 "$WORK/refuse2.out" | tr '
+' '|')"; fi
+if bash "$HOSTDIR/uninstall.sh" >"$WORK/refuse2u.out" 2>&1; then red_missed "uninstall emptied a folder with no marker"
+elif [ "$(cat "$OPT/NOTES.local" 2>/dev/null)" = "my notes" ] && [ -f "$OPT/deploy/host/install.sh" ]; then red_caught "uninstall on $OPT that install did not make" "the clone and NOTES.local are still there: $(grep "no install marker" "$WORK/refuse2u.out" | head -c 100)"
+else red_missed "uninstall on $OPT that install did not make" "$(tail -2 "$WORK/refuse2u.out" | tr '
+' '|')"; fi
+rm -rf "$OPT"                       # the copy this script made, and nothing else (it did not exist before the run)
+# a setup file kept inside /etc/clockbot
+mkdir "$ETC" && cp "$WORK/clockbot.yaml" "$ETC/myapp.yaml"
+if bash "$HOSTDIR/install.sh" "$ETC/myapp.yaml" >"$WORK/refuse3.out" 2>&1; then red_missed "install of a setup file inside $ETC"
+elif grep -q "is inside $ETC" "$WORK/refuse3.out" && [ -f "$ETC/myapp.yaml" ] && no_trace; then red_caught "a setup file inside $ETC" "refused: $(head -c 100 "$WORK/refuse3.out")"
+else red_missed "a setup file inside $ETC" "$(tail -2 "$WORK/refuse3.out" | tr '
+' '|')"; fi
+rm -rf "$ETC"                       # made by this script a moment ago
+[ ! -e "$ETC" ] && [ ! -e "$OPT" ] && pass "after the refusals $ETC and $OPT are gone again (the script's own copies), no user, unit or sudoers file was made" || fail "after the refusals the host is as it was"
+
 # ================================================================================================ install
 say "install: deploy/host/install.sh on a hand-written setup file for $UNIT (restart_web in auto)"
 write_setup auto
@@ -189,7 +244,7 @@ OPS_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_OPS_PORT)"; AGENT_PORT="$(cb_get
 EGRESS_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_EGRESS_PORT)"; DASH_PORT="$(cb_getval "$ETC/ports.env" CLOCKBOT_DASHBOARD_PORT)"
 
 say "units, users, listeners (property 1 and 5)"
-for u in $CB_UNITS; do
+for u in $CB_SERVICES $CB_TIMER; do
     if systemctl is-active --quiet "$u"; then pass "$u is active"; else fail "$u is active" "$(systemctl is-active "$u")"; fi
 done
 want_user() {   # want_user UNIT USER
@@ -218,7 +273,7 @@ else red_caught "a listener on every address does not read as loopback only" "$l
 
 # ---- property 1: users and secrets -------------------------------------------------------------------------------------------------
 say "property 1: secrets stay with their user"
-for spec in "$ETC/ops.env 600 $CB_OPS_USER $CB_OPS_USER" "$ETC/agent.env 600 $CB_AGENT_USER $CB_AGENT_USER"; do
+for spec in "$ETC/ops.env 600 root root" "$ETC/agent.env 600 root root"; do
     # shellcheck disable=SC2086
     if out="$(cb_mode_problems $spec)"; then pass "${spec%% *} is ${spec#* }"; else fail "${spec%% *} is ${spec#* }" "$out"; fi
 done
@@ -231,6 +286,11 @@ if out="$(cb_agent_env_problems "$WORK/agent.bad" "$ETC/ops.env")"; then red_mis
 else red_caught "the approval token in the agent's file" "$(echo "$out" | head -1 | sed 's/^[^:]*: //; s/ does not.*//')"; fi
 if runuser -u "$CB_AGENT_USER" -- test -r "$ETC/ops.env"; then fail "the agent user cannot read ops.env"; else pass "the agent user cannot read ops.env"; fi
 if runuser -u "$CB_OPS_USER" -- test -r "$ETC/agent.env"; then fail "the ops user cannot read agent.env"; else pass "the ops user cannot read agent.env"; fi
+for f in ops.env agent.env; do
+    for u in "$CB_OPS_USER" "$CB_AGENT_USER"; do
+        if runuser -u "$u" -- test -w "$ETC/$f"; then fail "$u cannot write $f (L10)"; else pass "$u cannot read or write $f (root:root 0600)"; fi
+    done
+done
 leak=0
 for u in clockbot-agent.service clockbot-egress.service clockbot-dashboard.service; do
     if tr '\0' '\n' <"/proc/$(main_pid "$u")/environ" | grep -Eq '^(APPROVAL_TOKEN|ALERT_WEBHOOK_TOKEN|PLATFORM_KEY|VERCEL_TOKEN)='; then leak=1; fail "$u holds no ops secret in its environment"; fi
@@ -288,7 +348,7 @@ case "$v" in
 esac
 v="$(as_agent GET /v1/flags)"
 case "$v" in "200 "*|"503 "*) pass "control: the ops API accepts the agent's key (${v%% *})" ;; *) fail "control: the ops API accepts the agent's key" "$(echo "$v" | cut -c1-120)" ;; esac
-v="$(runuser -u "$CB_AGENT_USER" -- "$SYS_PY" "$WORK/call.py" - X X X GET "http://127.0.0.1:$OPS_PORT/v1/flags")"
+v="$("$SYS_PY" "$WORK/call.py" "$CB_AGENT_USER" - X X X GET "http://127.0.0.1:$OPS_PORT/v1/flags")"
 case "$v" in "401 "*) pass "control: without the key the same route answers 401" ;; *) fail "control: without the key the route answers 401" "$(echo "$v" | cut -c1-120)" ;; esac
 
 # ---- property 5: hardening ----------------------------------------------------------------------------------------------------------
@@ -422,14 +482,142 @@ case "$v" in
     *" 502 "*) pass "through the egress proxy a CONNECT to api.anthropic.com:443 is allowed (the proxy found no route out from this bed: $v)" ;;
     *) fail "the egress proxy allows api.anthropic.com:443" "$v" ;;
 esac
-nft delete table inet clockbot
-check_agent_net open
-nft -f "$ETC/firewall.nft"
-check_agent_net blocked
-if nft list table inet clockbot >/dev/null 2>&1; then pass "the rule is back (nft -f $ETC/firewall.nft)"; else fail "the rule is back"; fi
 kill "$LISTENER" 2>/dev/null; LISTENER=""
 
+# ---- M1: the rule comes back after a flush. Everything that drops or flushes rules runs in a network namespace of its own
+#      (ip netns add): never in this host's namespace, which other distros and Docker Desktop may share.
+say "M1: a flush of the rules, in a network namespace of its own ($NS)"
+if ip netns add "$NS" 2>/dev/null; then
+    NSX="ip netns exec $NS"
+    $NSX ip link set lo up
+    $NSX nft -f "$ETC/firewall.nft"
+    $NSX "$SYS_PY" -m http.server "$APP_PORT" --bind 127.0.0.1 --directory "$WORK" >/dev/null 2>&1 &
+    NSL1=$!
+    $NSX "$SYS_PY" -m http.server "$WIDE_PORT" --bind 0.0.0.0 --directory "$WORK" >/dev/null 2>&1 &
+    NSL2=$!
+    sleep 1
+    CONN_WRAP="$NSX"
+    TARGETS="127.0.0.1 $APP_PORT a stand-in for the sample app (127.0.0.1)
+127.0.0.1 $WIDE_PORT a stand-in for an app on every address, via 127.0.0.1
+127.0.0.2 $WIDE_PORT the same via 127.0.0.2"
+    check_agent_net blocked
+    # the owner's own firewall flushes everything: the rule is gone and the agent reaches the app (known-bad shown)
+    $NSX nft flush ruleset
+    check_agent_net open
+    # the watch finds it, restarts the firewall unit (here a stand-in systemctl that loads the file in this namespace)
+    mkdir -p "$WORK/shim"
+    cat >"$WORK/shim/systemctl" <<'SHIM'
+#!/usr/bin/env bash
+case "$1 $2" in
+    "is-active --quiet") exit 0 ;;
+    "restart clockbot-firewall.service") [ "${CB_APPLY:-ok}" = ok ] || exit 1; exec nft -f /etc/clockbot/firewall.nft ;;
+    "stop clockbot-agent.service") echo stopped > "$CB_AGENT_STOPPED"; exit 0 ;;
+esac
+exit 0
+SHIM
+    chmod 755 "$WORK/shim/systemctl"
+    CB_SYSTEMCTL="$WORK/shim/systemctl" CB_NFT=/usr/sbin/nft CB_AGENT_STOPPED="$WORK/agent.stopped" $NSX bash "$OPT/bin/firewall-watch.sh" >"$WORK/watch1.out" 2>&1
+    rc=$?
+    if [ "$rc" = 0 ] && [ ! -e "$WORK/agent.stopped" ]; then pass "firewall-watch.sh re-applied the rule after the flush (exit 0, agent left running)"; else fail "firewall-watch.sh re-applied the rule" "rc=$rc $(head -2 "$WORK/watch1.out" | tr '\n' '|')"; fi
+    check_agent_net blocked
+    # a flush and a rule that cannot be applied: the agent is stopped (fail closed)
+    $NSX nft flush ruleset
+    CB_APPLY=fail CB_SYSTEMCTL="$WORK/shim/systemctl" CB_NFT=/usr/sbin/nft CB_AGENT_STOPPED="$WORK/agent.stopped" $NSX bash "$OPT/bin/firewall-watch.sh" >"$WORK/watch2.out" 2>&1
+    rc=$?
+    if [ "$rc" != 0 ] && [ -e "$WORK/agent.stopped" ]; then pass "when the rule cannot be applied the watch stops the agent (exit $rc)"; else fail "the watch stops the agent when the rule cannot be applied" "rc=$rc"; fi
+    # dropping only our own table also shows the rule is what blocks
+    $NSX nft -f "$ETC/firewall.nft"
+    $NSX nft delete table inet clockbot
+    check_agent_net open
+    $NSX nft -f "$ETC/firewall.nft"
+    check_agent_net blocked
+    kill "$NSL1" "$NSL2" 2>/dev/null
+    CONN_WRAP=""
+    if ip netns delete "$NS"; then pass "the network namespace $NS is deleted"; else fail "the network namespace $NS is deleted"; fi
+else
+    echo "NOTE  ip netns is not available here: the flush and drop probes were skipped (they never run in the host's own namespace)"
+fi
+if nft list table inet clockbot >/dev/null 2>&1 && nft list chain inet clockbot agent_out | grep -Eq 'skuid "?clockbot-agent"? reject'; then
+    pass "the host's own rule (inet clockbot) was never touched by those probes and is still in force"
+else fail "the host's own rule is still in force"; fi
+TARGETS=""
+
+# ---- M2: no unix sockets for the agent, and the property is in force on its unit ----------------------------------------------------------
+say "M2: no unix sockets and no D-Bus for the agent"
+for u in clockbot-agent.service clockbot-dashboard.service; do
+    got="$(systemctl show "$u" -p RestrictAddressFamilies --value)"
+    if [ "$got" = "AF_INET AF_INET6" ]; then pass "$u: RestrictAddressFamilies=$got"; else fail "$u: RestrictAddressFamilies" "$got"; fi
+done
+cat >"$WORK/unixsrv.py" <<'PY'
+import os, socket, sys
+p = sys.argv[1]
+try: os.unlink(p)
+except OSError: pass
+s = socket.socket(socket.AF_UNIX); s.bind(p); os.chmod(p, 0o666); s.listen(5)
+while True:
+    c, _ = s.accept(); c.sendall(b"app-socket-hello"); c.close()
+PY
+cat >"$WORK/unixcli.py" <<'PY'
+import socket, sys
+try:
+    s = socket.socket(socket.AF_UNIX); s.settimeout(3); s.connect(sys.argv[1]); print("connected", s.recv(40))
+except OSError as e:
+    print("refused", e.errno)
+PY
+chmod 644 "$WORK"/unix*.py
+"$SYS_PY" "$WORK/unixsrv.py" /run/hostlive-app.sock &
+UNIXSRV=$!
+sleep 1
+r="$(runuser -u "$CB_AGENT_USER" -- "$SYS_PY" "$WORK/unixcli.py" /run/hostlive-app.sock 2>&1)"
+case "$r" in connected*) echo "RED   known-bad shown: without the restriction the agent user connects to an app's 0666 unix socket ($r)" ;; *) fail "control: the agent user reaches the unix socket without the restriction" "$r" ;; esac
+fam="$(systemctl show clockbot-agent.service -p RestrictAddressFamilies --value)"
+r="$(systemd-run --quiet --wait --pipe -p User="$CB_AGENT_USER" -p RestrictAddressFamilies="$fam" -p PrivateTmp=yes "$SYS_PY" "$WORK/unixcli.py" /run/hostlive-app.sock 2>&1)"
+case "$r" in "refused 97"*) pass "with the agent unit's RestrictAddressFamilies ($fam) a connect to the app's unix socket fails (EAFNOSUPPORT, errno 97)" ;; *) fail "the agent unit's RestrictAddressFamilies refuses a unix socket" "$r" ;; esac
+r="$(systemd-run --quiet --wait --pipe -p User="$CB_AGENT_USER" -p RestrictAddressFamilies="$fam" "$SYS_PY" "$WORK/conn.py" 127.0.0.1 "$OPS_PORT" 2>&1)"
+if [ "$r" = connected ]; then pass "and under the same restriction the ops API port still connects"; else fail "under the restriction the ops API port connects" "$r"; fi
+kill "$UNIXSRV" 2>/dev/null; rm -f /run/hostlive-app.sock
+
+# ---- L9: the ops port is privileged and only its unit can bind it -------------------------------------------------------------------
+say "L9: the ops port is below 1024; nobody else can bind it while the service is down"
+cat >"$WORK/bind.py" <<'PY'
+import socket, sys
+s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+try:
+    s.bind(("127.0.0.1", int(sys.argv[1]))); print("bound")
+except OSError as e:
+    print("refused", e.errno)
+PY
+chmod 644 "$WORK/bind.py"
+if [ "$OPS_PORT" -lt 1024 ]; then pass "the ops API port is $OPS_PORT (below 1024)"; else fail "the ops port is below 1024" "$OPS_PORT"; fi
+caps="$(grep CapAmb "/proc/$(main_pid clockbot-opsapi.service)/status" | awk '{print $2}')"
+if [ "$caps" = 0000000000000400 ]; then pass "the ops API process holds CAP_NET_BIND_SERVICE and nothing else as an ambient capability ($caps)"; else fail "ops ambient capabilities" "$caps"; fi
+for u in clockbot-agent.service clockbot-egress.service clockbot-dashboard.service; do
+    c="$(grep CapAmb "/proc/$(main_pid "$u")/status" | awk '{print $2}')"
+    if [ "$c" = 0000000000000000 ]; then pass "$u holds no ambient capability"; else fail "$u holds no ambient capability" "$c"; fi
+done
+systemctl stop clockbot-opsapi.service
+for u in nobody "$CB_AGENT_USER"; do
+    r="$(runuser -u "$u" -- "$SYS_PY" "$WORK/bind.py" "$OPS_PORT" 2>&1)"
+    case "$r" in "refused 13") pass "with the ops API stopped, $u cannot bind 127.0.0.1:$OPS_PORT (EACCES)" ;; *) fail "$u cannot bind the ops port while the ops API is down" "$r" ;; esac
+done
+r="$(runuser -u nobody -- "$SYS_PY" "$WORK/bind.py" 7000 2>&1)"
+if [ "$r" = bound ]; then echo "RED   known-bad shown: an unprivileged port (7000) can be bound by any user while a service is down ($r)"; else fail "control: nobody binds 7000" "$r"; fi
+systemctl start clockbot-opsapi.service
+v=""; for _ in $(seq 1 60); do v="$(open_get "http://127.0.0.1:$OPS_PORT/health")"; case "$v" in "200 "*) break ;; esac; sleep 0.5; done
+case "$v" in "200 "*) pass "the ops API is back and healthy after the stop and start" ;; *) fail "the ops API is back" "$v" ;; esac
+
 # ================================================================================================ uninstall
+say "uninstall keeps what install did not make (H1)"
+echo "my notes" >"$ETC/NOTES.local"; echo "my notes" >"$OPT/NOTES.local"
+if bash "$HOSTDIR/uninstall.sh" --purge-data >"$WORK/uninstall0.out" 2>&1; then red_missed "uninstall exited 0 with the owner's files in the folders"
+else
+    if [ "$(cat "$ETC/NOTES.local" 2>/dev/null)" = "my notes" ] && [ "$(cat "$OPT/NOTES.local" 2>/dev/null)" = "my notes" ] \
+       && [ ! -e "$ETC/ops.env" ] && [ ! -e "$OPT/venv" ] && [ ! -e "$OPT/app" ] && [ ! -e "$SUDOERS" ]; then
+        red_caught "an owner's file in $ETC and $OPT" "uninstall removed what install made, kept both NOTES.local files, exited non-zero and said: $(grep 'left alone' "$WORK/uninstall0.out" | head -c 160)"
+    else red_missed "uninstall with owner's files in $ETC and $OPT" "$(tail -3 "$WORK/uninstall0.out" | tr '\n' '|')"; fi
+fi
+rm -f "$ETC/NOTES.local" "$OPT/NOTES.local"
+
 say "uninstall"
 if bash "$HOSTDIR/uninstall.sh" --purge-data >"$WORK/uninstall.out" 2>&1; then pass "uninstall.sh ran to the end"; else fail "uninstall.sh ran to the end" "$(tail -4 "$WORK/uninstall.out" | tr '\n' '|')"; fi
 INSTALLED=0
@@ -451,7 +639,11 @@ mkdir -p "$OPT"
 if cb_leftovers "$ETC" "$OPT" "$UNIT_DIR" "$SUDOERS" >/dev/null; then red_missed "a leftover /opt/clockbot"; else red_caught "a leftover /opt/clockbot is found by the same check"; fi
 rmdir "$OPT"
 if [ -e "$ASIDE" ]; then mv "$ASIDE" "$ETC"; fi
-if [ -f "$ETC/ops.env" ] && [ -f "$ETC/agent.env" ]; then pass "the bed's own $ETC (ops.env, agent.env) is back"; else fail "the bed's own $ETC is back"; fi
+if [ "$HAD_BED_ETC" = 1 ]; then
+    if [ -f "$ETC/ops.env" ] && [ -f "$ETC/agent.env" ]; then pass "the bed's own $ETC (ops.env, agent.env) is back"; else fail "the bed's own $ETC is back"; fi
+else
+    echo "NOTE  this host had no $ETC of its own before the run, so none is put back"
+fi
 if wait_app; then pass "the bed's $UNIT answers 200"; else fail "the bed's $UNIT answers 200"; fi
 if [ -f /etc/sudoers.d/clockbot ] && id cbops >/dev/null 2>&1 && id cbagent >/dev/null 2>&1; then pass "the bed's own sudoers file and users are untouched"; else fail "the bed's own sudoers file and users are untouched"; fi
 

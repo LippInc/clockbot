@@ -33,6 +33,9 @@ CapabilityBoundingSet=
 # A second wall beside firewall.nft: no address but loopback (the internet is out even if the rule were missing).
 IPAddressDeny=any
 IPAddressAllow=127.0.0.1/32
+# No unix sockets and no D-Bus: nftables and IPAddressAllow cannot see AF_UNIX, and an app's socket or the system bus would
+# be reachable. The agent only connects to 127.0.0.1 ports (asyncio's own socketpair() is not covered by this filter).
+RestrictAddressFamilies=AF_INET AF_INET6
 
 [Install]
 WantedBy=multi-user.target
