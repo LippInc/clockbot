@@ -1282,21 +1282,40 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
                     "this folder holds the Docker install, else ./clockbot.yaml)")
     ap.add_argument("--install", choices=("docker", "host"), default="docker",
                     help="which Clockbot install the printed next steps are for (default docker)")
+    ap.add_argument("--unit", action="append", default=None, metavar="NAME.service",
+                    help="with --install host: write exactly this systemd unit (repeat it for more); init then reads "
+                    "the systemd host and does not look for a Compose app")
     ap.add_argument("--force", action="store_true", help="overwrite --out if it exists")
     try:
         args = ap.parse_args(argv)
     except SystemExit as e:
         return int(e.code) if isinstance(e.code, int) else 2
-    found, skeleton_reason = None, None
+    if args.unit and args.install != "host":
+        say("init: --unit names a systemd unit; it belongs to --install host")
+        return 2
+    if args.unit and args.app:
+        say("init: --app names a Compose project and --unit a systemd unit; use one of them")
+        return 2
+    found, skeleton_reason, draft = None, None, None
     try:
         try:
-            found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
-            text = render(found, args.install)
+            if args.unit:
+                from clockbot.setup import init_host     # the systemd read (kept out of the Docker path's imports)
+                draft = init_host.discover_host(run, fetch, read_file, args.unit, clock=clock, progress=say)
+                text = init_host.render(draft)
+            else:
+                found = discover(run, fetch, read_file, args.app, clock=clock, progress=say)
+                text = render(found, args.install)
         except NoApp as e:
             if args.install != "host":
                 raise
-            skeleton_reason = e.short            # a host install needs no Docker: write the skeleton, say why
-            text = render_skeleton()
+            from clockbot.setup import init_host
+            try:                                 # no Compose app: a host install reads the systemd host instead
+                draft = init_host.discover_host(run, fetch, read_file, None, clock=clock, progress=say)
+                text = init_host.render(draft)
+            except init_host.NoHostApp as n:
+                skeleton_reason = f"{e.short}; {n.short}"      # nothing to read there either: the skeleton, and why
+                text = render_skeleton()
     except Refusal as e:
         say(f"init: {e}")
         return 2
@@ -1330,7 +1349,9 @@ def main(argv: list, run: Run = default_run, fetch: Fetch = default_fetch, read_
         return 2
     wrote = f"Wrote {target}" + (" (identical to the draft already there)." if replaced and target != out else
                                  " (replacing the earlier file of that name)." if replaced else ".")
-    if found is None:
+    if draft is not None:
+        lines = init_host.summary(draft, str(target), wrote, note)
+    elif found is None:
         lines = skeleton_summary(skeleton_reason, str(target), wrote, note)
     else:
         lines = summary(found, str(target), wrote, note, args.install)

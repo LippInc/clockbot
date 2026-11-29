@@ -108,7 +108,9 @@ def host_fetch(url: str, timeout_s: float):
 
 def seams(run: Callable, fetch: Callable):
     """The real `run` and `fetch` of init_docker are swapped for the ones above (stderr; IPv6). An injected one is kept."""
-    return (host_run if run is D.default_run else run), (host_fetch if fetch is D.default_fetch else fetch)
+    def is_real(fn, name):                             # also when init_docker runs as a script (a second copy of it)
+        return getattr(fn, "__name__", "") == name and getattr(fn, "__module__", "").endswith("init_docker")
+    return (host_run if is_real(run, "default_run") else run), (host_fetch if is_real(fetch, "default_fetch") else fetch)
 
 
 def call(run: Callable, argv: list) -> tuple:
@@ -799,8 +801,13 @@ def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Op
             if n not in checked:
                 checked.append(n)
         units = checked
-    hr = read_host(run, read_file, units, euid=euid)
-    d = choose(hr, named=units is not None)
+    try:
+        hr = read_host(run, read_file, units, euid=euid)
+        d = choose(hr, named=units is not None)
+    except NoHostApp as e:
+        if units is None:
+            raise
+        raise D.Refusal(e.short) from None             # the owner named units: nothing to fall back to
     found = d.found
     deadline = clock() + D.PROBE_BUDGET_S
     not_asked: list = []

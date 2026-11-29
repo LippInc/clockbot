@@ -740,7 +740,7 @@ def _import_names(path):
 def test_the_module_imports_only_the_standard_library_and_the_loaders_one_rule_module():
     names = _import_names(REPO / "clockbot" / "setup" / "init_docker.py")
     others = {n for n in names if n.split(".")[0] not in sys.stdlib_module_names}
-    assert others == {"clockbot.secretshape"}, others
+    assert others == {"clockbot.secretshape", "clockbot.setup"}, others      # `clockbot.setup`: the host branch's init_host
     # the rule's own home must be standard library only too, or init would drag pydantic or yaml in
     rule_roots = {n.split(".")[0] for n in _import_names(REPO / "clockbot" / "secretshape.py")}
     assert rule_roots <= set(sys.stdlib_module_names), rule_roots - set(sys.stdlib_module_names)

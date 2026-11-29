@@ -634,3 +634,234 @@ def test_a_cycle_in_the_unit_files_leaves_one_edge_out_and_the_file_loads(tmp_pa
     assert tuple(prof.services["a-one"].depends_on) == ("a-two",) and tuple(prof.services["a-two"].depends_on) == ()
     assert any("need each other" in n for n in d.found.notes)
     assert d.app_name == "myapp"                                    # "a" is under 3 characters: no guess
+
+
+# ---- step 4: the command ------------------------------------------------------------------------------------
+import ast  # noqa: E402
+import http.server  # noqa: E402
+import socket  # noqa: E402
+import threading  # noqa: E402
+
+from clockbot.setup import init_docker as I  # noqa: E402
+
+
+class Both:
+    """`run` for a machine with Docker (answering for `containers`) and a systemd host."""
+
+    def __init__(self, host, containers=()):
+        self.host = host
+        self.docker = TD.Docker(list(containers))
+
+    def __call__(self, argv):
+        return self.docker(argv) if argv[0] == "docker" else self.host(argv)
+
+    @property
+    def calls(self):
+        return self.docker.calls + self.host.calls
+
+
+def main_host(tmp_path, args, host=None, containers=(), answers=None, euid=0):
+    host = host or FakeHost()
+    run = Both(host, containers)
+    fetch = TD.Fetch(host.answers if answers is None else answers)
+    said: list = []
+    out = tmp_path / "clockbot.yaml"
+    H_euid = H._euid
+    H._euid = lambda: euid
+    try:
+        code = I.main(["--install", "host", "--out", str(out), *args], run=run, fetch=fetch, read_file=host.read_file,
+                      say=said.append)
+    finally:
+        H._euid = H_euid
+    return code, (out.read_text(encoding="utf-8") if out.exists() else None), said, run, fetch
+
+
+def test_no_compose_app_means_the_systemd_draft(tmp_path):
+    code, text, said, run, fetch = main_host(tmp_path, [])
+    assert code == 0 and 'platform: {kind: "systemd", unit: "notes-web.service"}' in text
+    assert "filled in by hand" not in "\n".join(said) and "myapp" in text
+    viability(tmp_path / "clockbot.yaml")
+    assert [c[:2] for c in run.docker.calls] == [["docker", "ps"]]            # Docker was asked once, and nothing else
+
+
+def test_a_compose_app_on_the_host_keeps_todays_read_even_when_systemd_has_units(tmp_path):
+    code, text, said, run, fetch = main_host(tmp_path, [], containers=TD.load_fixture("notes"),
+                                             answers={"http://127.0.0.1:8080/healthz": 200})
+    assert code == 0 and 'project: "notes"' in text and "systemd" not in text
+    assert run.host.calls == []                                               # the systemd host was not read
+
+
+def test_unit_writes_exactly_the_named_units_and_does_not_ask_docker(tmp_path):
+    code, text, said, run, fetch = main_host(tmp_path, ["--unit", "notes-web.service", "--unit", "ssh.service"],
+                                             containers=TD.load_fixture("notes"))
+    assert code == 0
+    prof = viability(tmp_path / "clockbot.yaml")
+    assert set(prof.services) == {"notes-web", "ssh"}
+    assert run.docker.calls == []
+    assert [c for c in run.host.calls if c[:2] == ["systemctl", "list-units"]] == []     # it reads the named ones only
+    out = "\n".join(said)
+    assert "ssh.service: named with --unit" in out and "the units you named" in out
+    assert 'health: "http://127.0.0.1:3000/healthz"' in text
+
+
+def test_unit_names_a_unit_that_is_not_running_and_it_is_written_without_a_health_ask(tmp_path):
+    h = FakeHost()
+
+    def run(argv):
+        r = h(argv)
+        if argv[:2] == ["systemctl", "show"]:
+            r = (r[0], r[1].replace("ActiveState=active", "ActiveState=inactive"), "")
+        return r
+    fetch = TD.Fetch(h.answers)
+    said: list = []
+    out = tmp_path / "clockbot.yaml"
+    code = I.main(["--install", "host", "--unit", "wiki_main.service", "--out", str(out)], run=run, fetch=fetch,
+                  read_file=h.read_file, say=said.append)
+    assert code == 0 and fetch.calls == []
+    text = out.read_text(encoding="utf-8")
+    assert "NOT RUNNING when init looked" in text and "it is not running now" in text
+    viability(out)
+
+
+@pytest.mark.parametrize("name,words", [("nosuch.service", "nosuch.service"), ("bad;name.service", "bad;name.service"),
+                                        ("notes-web", "notes-web"), ("-x.service", "-x.service"),
+                                        ("clockbot-opsapi.service", "clockbot-opsapi.service")])
+def test_a_named_unit_that_is_not_loaded_or_breaks_the_unit_rule_refuses_with_exit_2(tmp_path, name, words):
+    code, text, said, run, fetch = main_host(tmp_path, ["--unit", "notes-web.service", f"--unit={name}"])
+    assert code == 2 and text is None
+    assert len(said) == 1 and said[0].startswith("init: --unit ") and words in said[0]
+    assert not (tmp_path / "clockbot.yaml").exists() and not (tmp_path / "clockbot.yaml.new").exists()
+    assert fetch.calls == []
+    shown = [c for c in run.host.calls if c[:2] == ["systemctl", "show"]]
+    assert not [c for c in shown if name in c and not H.UNIT_RE.fullmatch(name)]      # a bad name never reaches argv
+
+
+def test_the_refusal_for_a_unit_systemd_does_not_know_names_the_state(tmp_path):
+    code, text, said, *_ = main_host(tmp_path, ["--unit", "nosuch.service"])
+    assert code == 2 and "no loaded unit of that name (LoadState=not-found)" in said[0]
+
+
+def test_a_secret_shaped_unit_name_is_refused_without_echoing_it(tmp_path):
+    code, text, said, *_ = main_host(tmp_path, ["--unit", "tok-" + TOKEN + ".service"])
+    assert code == 2 and TOKEN not in "\n".join(said) and "(that name)" in said[0]
+
+
+def test_unit_belongs_to_the_host_install_and_not_with_app(tmp_path):
+    said: list = []
+    out = tmp_path / "clockbot.yaml"
+    host = FakeHost()
+    assert I.main(["--unit", "notes-web.service", "--out", str(out)], run=host, say=said.append) == 2
+    assert "belongs to --install host" in said[0] and not out.exists()
+    said.clear()
+    assert I.main(["--install", "host", "--unit", "notes-web.service", "--app", "x", "--out", str(out)], run=host,
+                  say=said.append) == 2
+    assert "use one of them" in said[0] and not out.exists() and host.calls == []
+
+
+def test_no_app_unit_writes_the_skeleton_with_both_reasons_and_exit_0(tmp_path):
+    h = FakeHost(units=["ssh.service", "cron.service", "clockbot-opsapi.service"])
+    code, text, said, run, fetch = main_host(tmp_path, [], host=h)
+    out = "\n".join(said)
+    assert code == 0 and "filled in by hand" in out
+    assert "there is no Docker Compose app on this machine" in out
+    assert "every running service comes from an OS package; name yours with --unit" in out
+    assert "myapp" in text and "<- " in text
+    viability(tmp_path / "clockbot.yaml")
+
+
+def test_only_packaged_non_datastore_units_give_the_z34_reason(tmp_path):
+    h = FakeHost(units=["ssh.service", "cron.service"])
+    code, text, said, *_ = main_host(tmp_path, [], host=h)
+    assert code == 0 and "every running service comes from an OS package; name yours with --unit" in "\n".join(said)
+    assert 'unit: "myapp.service"' in text                                    # today's skeleton
+
+
+def test_systemctl_that_is_missing_gives_the_skeleton_and_says_so(tmp_path):
+    code, text, said, *_ = main_host(tmp_path, [], host=FakeHost(systemctl=False))
+    out = "\n".join(said)
+    assert code == 0 and "`systemctl` is not on this machine" in out and "filled in by hand" in out
+    assert "init: " not in out
+
+
+def test_the_host_branch_reads_the_systemd_host_only_with_read_only_commands(tmp_path):
+    code, text, said, run, fetch = main_host(tmp_path, [])
+    progs = {(c[0], c[1] if c[0] == "systemctl" else "") for c in run.calls}
+    assert progs <= {("docker", ""), ("systemctl", "list-units"), ("systemctl", "show"), ("dpkg-query", ""), ("ss", "")}
+    assert all(c[1] == "-S" for c in run.host.calls if c[0] == "dpkg-query")
+    assert [c for c in run.host.calls if c[0] == "ss"] == [["ss", "-Hltnp"]]
+
+
+def test_the_real_seams_are_swapped_in_for_the_host_read_and_an_injected_one_is_kept():
+    r, f = H.seams(I.default_run, I.default_fetch)
+    assert r is H.host_run and f is H.host_fetch
+    mine = lambda argv: (0, "")      # noqa: E731
+    r2, f2 = H.seams(mine, mine)
+    assert r2 is mine and f2 is mine
+
+
+def test_host_run_maps_a_missing_program_to_127_with_empty_output():
+    assert H.host_run(["clockbot-no-such-program-xyz"]) == (127, "", "")
+
+
+def test_the_fetch_for_ipv6_refuses_a_url_it_does_not_read():
+    for bad in ("http://[::1]:8001", "http://[::1]:8001/a b", "https://[::1]:8001/", "http://::1:8001/", "http://[zz]:1/"):
+        assert H._fetch_v6(bad, 0.2) is None
+
+
+def test_the_fetch_for_ipv6_gets_a_status_from_a_loopback_server():
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(204 if self.path == "/ok" else 503)
+            self.end_headers()
+
+        def log_message(self, *a):
+            pass
+
+    class Server6(http.server.HTTPServer):
+        address_family = socket.AF_INET6
+
+    try:
+        srv = Server6(("::1", 0), Handler)
+    except OSError:
+        pytest.skip("no IPv6 loopback on this machine")
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        port = srv.server_address[1]
+        assert H.host_fetch(f"http://[::1]:{port}/ok", 2.0)[0] == 204
+        assert H.host_fetch(f"http://[::1]:{port}/no", 2.0)[0] == 503
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_init_host_imports_only_the_standard_library_the_rule_module_and_init_docker():
+    names = set()
+    tree = ast.parse((REPO / "clockbot" / "setup" / "init_host.py").read_text(encoding="utf-8"))
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            names |= {a.name for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            assert n.level == 0 and n.module
+            names.add(n.module)
+    others = {n for n in names if n.split(".")[0] not in sys.stdlib_module_names}
+    assert others == {"clockbot.secretshape", "clockbot.setup"}, others
+
+
+def test_the_real_script_with_no_systemctl_on_the_path_writes_the_skeleton(tmp_path):
+    from tests.setup import test_init_host_skeleton as S
+    r, work = S.init_cli(tmp_path, "--install", "host", "--out", "clockbot.yaml")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "`systemctl` is not on this machine" in r.stdout and "`docker ps` could not run (exit 127)" in r.stdout
+    assert load_ok(work / "clockbot.yaml")
+
+
+def load_ok(path):
+    from clockbot.profile import load
+    return bool(load(path).services)
+
+
+def test_the_real_script_refuses_a_named_unit_it_cannot_ask_about(tmp_path):
+    from tests.setup import test_init_host_skeleton as S
+    r, work = S.init_cli(tmp_path, "--install", "host", "--unit", "notes-web.service", "--out", "clockbot.yaml")
+    assert r.returncode == 2 and "systemctl show" in r.stdout and not (work / "clockbot.yaml").exists()

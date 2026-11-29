@@ -72,7 +72,7 @@ Clockbot carries no code for any one app. Everything it knows about yours is in 
 | Your app runs as | Follow | The setup file |
 |---|---|---|
 | Docker Compose services | [`deploy/docker/README.md`](deploy/docker/README.md) | drafted from the running app by `python tools/setup.py init --app <project>` (it only reads) |
-| systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | written by hand: copy the short example in that page's step 1 and change the unit name and health URL |
+| systemd services on a Linux host | [`deploy/host/README.md`](deploy/host/README.md) | drafted from the running units by `sudo python3 tools/setup.py init --install host` (it only reads; `--unit <name>.service` names the units to write), or written by hand from the short example in that page's step 1 |
 
 Health probes and container or unit state need no monitoring stack of your own. Log tails come from Docker (`logs: docker`) or from the systemd journal (`logs: systemd`; the host install lets Clockbot's ops user read the journal). Disk use is read on the machine the ops API runs on, for the paths your file names: on a host install that is the host's disk; in the Docker install you mount each of those folders into the ops API at the same path as on the host ([`deploy/docker/README.md`](deploy/docker/README.md#disks-and-log-folders)), and the ops API refuses to start on a path it cannot see instead of measuring its own container's disk. The host's disk can also come from Prometheus with node_exporter (`from: kit`). If you already run Prometheus, a `promql:` reading uses it.
 
