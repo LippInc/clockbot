@@ -119,8 +119,10 @@ def test_disk_path_ok_walks_every_component_and_refuses_symlinks_and_closed_part
     # a symlinked folder (DynamicUser: /var/log/x -> /var/log/private/x)
     link_modes = {"/": 0o40755, "/var": 0o40755, "/var/log": 0o40755, "/var/log/notes": 0o120755}
     assert I.disk_path_ok("/var/log/notes", lstat=fake_lstat_of(link_modes)) is False
-    # a component without world-executable bits (/var/log/private is 0700)
-    shut_modes = {"/": 0o40755, "/var": 0o40755, "/var/log/private": 0o40700, "/var/log/private/notes": 0o40755}
+    # a component without world-executable bits: /var/log is open, /var/log/private under it is 0700 (fix 2: with
+    # /var/log present the walk really reaches the closed parent; before, it stopped at the missing /var/log)
+    shut_modes = {"/": 0o40755, "/var": 0o40755, "/var/log": 0o40755, "/var/log/private": 0o40700,
+                  "/var/log/private/notes": 0o40755}
     assert I.disk_path_ok("/var/log/private/notes", lstat=fake_lstat_of(shut_modes)) is False
     # the folder itself must be world-readable and executable
     shut_folder = {"/": 0o40755, "/var": 0o40755, "/var/log": 0o40755, "/var/log/notes": 0o40700}
@@ -242,13 +244,19 @@ def test_small_pages_are_not_accepted_by_the_word_rule_but_may_be_by_title(page_
 
 
 def test_a_real_page_of_20_plus_words_with_half_overlap_is_accepted():
-    body = ("<!doctype html><html><head><title>Notes Workspace</title></head><body>"
-            "<h1>Notes Workspace</h1>"
-            "<p>create edit search share team notes quickly folders tags reminders offline sync</p>"
-            "<p>calendar attachments markdown export import keyboard shortcuts</p>"
-            "</body></html>")
-    ok, _ = I.same_app_pages(I.PageResult(True, 200, "http://a/", "Notes Workspace", body),
-                             I.PageResult(True, 200, "http://b/", "Notes Workspace", body), "notes-web", "http://b/")
+    """Two pages of one app with a real half overlap: 20 shared words and 10 of their own each (union 40, Jaccard
+    exactly 0.5, the floor), under different titles so only the word rule can accept them."""
+    shared = ("dashboard overview recent activity notifications messages inbox calendar events search filter sort "
+              "columns settings profile account team members projects tasks").split()
+    left = "create edit delete archive restore duplicate move copy paste undo".split()
+    right = "export import download upload share link embed print preview fullscreen".split()
+    assert len(shared) == 20 and len(left) == 10 and len(right) == 10
+    body_l = "<html><head><title>Team Notes</title></head><body><p>" + " ".join(shared + left) + "</p></body></html>"
+    body_r = "<html><head><title>Notes Workspace</title></head><body><p>" + " ".join(shared + right) + "</p></body></html>"
+    wl, wr = I.visible_word_set(body_l), I.visible_word_set(body_r)
+    assert len(wl & wr) / len(wl | wr) == 0.5                          # the test's own claim, checked
+    ok, _ = I.same_app_pages(I.PageResult(True, 200, "http://a/", "Team Notes", body_l),
+                             I.PageResult(True, 200, "http://b/", "Notes Workspace", body_r), "notes-web", "http://b/")
     assert ok is True
 
 

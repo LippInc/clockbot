@@ -948,6 +948,7 @@ def _nginx_proxy_ports(stmts: list, upstreams: dict) -> tuple:
             target = head[1]
             u = None
             if "://" in target:
+                target = target.split("$", 1)[0]             # `http://127.0.0.1:3000$request_uri;`: the variable is not the port
                 try:
                     u = urlsplit(target)
                     _ = u.port                    # raises ValueError for a bad or out-of-range port
@@ -968,8 +969,10 @@ def _nginx_proxy_ports(stmts: list, upstreams: dict) -> tuple:
 
 
 def _front_url_for(listens: list, usable: Optional[str]) -> str:
-    """The public address a server block serves: https for a 443 or an `ssl` listen, keeping a non-default port."""
+    """The public address a server block serves: https for a 443 or an `ssl` listen, keeping a non-default port. A
+    block with no `listen` is served on 80 (the server's own default), written without the port."""
     host = usable or "127.0.0.1"
+    listens = listens or [(80, False)]
     ports = [p for p, _ssl in listens]
     if 443 in ports:
         return f"https://{host}/"
@@ -982,8 +985,10 @@ def _front_url_for(listens: list, usable: Optional[str]) -> str:
     return f"http://{host}:{first}/"
 
 
-def parse_nginx_config(text: str, app_ports: dict, notes: Optional[list] = None) -> list:
-    """-> [(candidate_url, upstream_port)]. Raises ConfigParseError if the file is malformed."""
+def parse_nginx_config(text: str, app_ports: dict, notes: Optional[list] = None, shown_path: str = "") -> list:
+    """-> [(candidate_url, upstream_port)]. Raises ConfigParseError if the file is malformed. `notes` gets one line
+    for a file with a proxy_pass target that names no readable port; `shown_path` (the file's name as it may be shown)
+    goes into that line so the owner knows which file it is about."""
     tokens = _nginx_tokenize(text)
     if not tokens:
         return []
@@ -1016,7 +1021,8 @@ def parse_nginx_config(text: str, app_ports: dict, notes: Optional[list] = None)
         for up in proxy_ports:
             out.append((url, up))
     if skipped and notes is not None:
-        notes.append("a proxy_pass target with no readable port gives no front-door candidate from this file")
+        notes.append("a proxy_pass target with no readable port gives no front-door candidate from "
+                     + (shown_path or "this file"))
     return out
 
 
@@ -1204,11 +1210,7 @@ def parse_apache_config(text: str, app_ports: dict) -> list:
                 matched = [p for p in proxy_ports if p in app_ports]
                 if matched:
                     usable = server_name if (server_name and _usable_server_name(server_name)) else None
-                    if usable:
-                        url = f"https://{usable}/" if (443 in listens or ssl_on) else f"http://{usable}/"
-                    else:
-                        lp = listens[0] if listens else 80
-                        url = f"http://127.0.0.1:{lp}/"
+                    url = _front_url_for([(p, p == 443 or ssl_on) for p in listens], usable)   # keeps a non-default port
                     for p in matched:
                         out.append((url, p))
             continue
@@ -1262,11 +1264,12 @@ def find_front_candidates(app_ports: dict, read_file: Callable, list_dir: Option
         text = read_file(path)
         if text is None:
             continue
+        shown = D._front_shown(path) if not secret_rule(path) else "a web-front config file"
         try:
-            items = parser(text, app_ports, notes) if parser is parse_nginx_config else parser(text, app_ports)
+            items = (parser(text, app_ports, notes, shown) if parser is parse_nginx_config
+                     else parser(text, app_ports))
         except (ConfigParseError, ValueError):      # last net: a hostile file must never crash init
             if notes is not None:
-                shown = D._front_shown(path) if not secret_rule(path) else "a web-front config file"
                 notes.append(f"could not parse {shown}; skipped")
             continue
         for url, port in items:

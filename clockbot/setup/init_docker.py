@@ -816,9 +816,11 @@ def front_door_url(url: str) -> str:
 
 
 def _front_shown(text: str, limit: int = 80) -> str:
-    """A config path safe to show in a note or summary line: control characters (below 0x20, and 0x7f) become `?`,
-    everything printable — spaces included — stays readable."""
-    clean = "".join(c if c >= " " and c != "\x7f" else "?" for c in text)
+    """A config path, redirect address or other network text safe to show in a note or summary line: every character
+    that is not printable (control characters below 0x20 and 0x7f, the C1 controls, U+0085 / U+2028 / U+2029 that
+    YAML reads as line breaks, lone surrogates of an undecodable file name) becomes `?`; a space and everything else
+    printable stays readable."""
+    clean = "".join(c if (c == " " or c.isprintable()) and c not in "\x85\u2028\u2029" else "?" for c in text)
     return clean if len(clean) <= limit else clean[:limit] + "..."
 
 
