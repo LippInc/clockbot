@@ -99,8 +99,8 @@ def test_m1_the_names_brain_report_intake_and_the_safety_test_import_still_exist
     wanted = {
         "clockbot.agent.collector": ["FAILED", "OK", "TRUSTED", "UNTRUSTED", "Bundle", "Evidence", "LOG_KEEP", "LOG_TAIL",
                                      "metric_text", "parse_log_line", "render", "collect", "datamark"],   # brain.py:29-30, intake/service.py:48, test_safety.py:450
-        "clockbot.agent.rules": ["GATE_CHECKS", "SLO_CHECKOUT_P95_MAX_S", "SLO_SUCCESS_MIN", "condition_of", "op_key",
-                                 "cause_for"],                                                         # brain.py:33, report.py:16
+        "clockbot.agent.rules": ["GATE_CHECKS", "op_key"],          # brain.py:33, report.py:16 (A3 cut cause_for,
+                                                                    # condition_of and the two SLO constants: test_a3_cut)
         "clockbot.agent.audit": ["AuditLog", "read_events"],                                         # brain.py:28, intake/service.py:47
         "clockbot.agent.opsclient": ["OpsClient", "SourceDown"],                                     # brain.py:32
         "clockbot.agent": ["incident", "report", "rules"],                                           # intake/service.py:44-46
