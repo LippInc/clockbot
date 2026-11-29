@@ -34,6 +34,7 @@
   // ---- state ----------------------------------------------------------------------------------------------
   const S = {
     chaosUrl: null,
+    publicDemo: null,
     app: "", readings: [],      // the app's name and the readings it lists, from /api/config
     words: new Map(),           // "<action id>|<target>" -> the words an op_result gave for it
     status: null, statusErr: null, statusAt: 0,
@@ -560,7 +561,7 @@
   // only locks the ops API; `oncall unlock` or the unlock button, with the approval token, undoes it.
   let killBusy = false;
   async function onKill() {
-    if (killBusy) return;                                   // a second press while the first is in flight
+    if (S.publicDemo || killBusy) return;                                   // a second press while the first is in flight
     killBusy = true;
     const btn = $("kill");
     btn.disabled = true;
@@ -612,6 +613,7 @@
     $("lock-detail").textContent = parts.join("");
   }
   async function onUnlock() {
+    if (S.publicDemo) return;
     const msg = $("lock-msg");
     syncToken($("unlock-token").value);
     if (!S.token) { msg.textContent = "Type the approval token first."; $("unlock-token").focus(); return; }
@@ -1396,11 +1398,18 @@
     } else if (note) note.remove();
     $("ap-title").textContent = apCards.size ? `Waiting on you (${pending.length})` : "Waiting on you";
   }
+  function rebuildApprovals() {
+    for (const [id, c] of apCards) {
+      if (!c.keep) { c.el.remove(); apCards.delete(id); }
+    }
+    renderApprovals();
+  }
   function apCard(a) {
     const msg = h("p", { class: "ap-msg", role: "status" });
     const timer = h("span", { class: "ap-timer" });
     const approve = h("button", { type: "button", class: "btn approve", text: "Approve" });
     const deny = h("button", { type: "button", class: "btn deny", text: "Deny" });
+    const canDecide = S.publicDemo === false;
     const el = h("article", { class: "ap-card", "aria-label": `Approval ${a.id}` },
       h("p", { class: "ap-q", text: a.question || `May Clockbot ${opWords(a.op, a.params, a.words)}?` }),
       a.pick ? h("p", { class: "ap-pick", text: a.pick }) : null,
@@ -1409,9 +1418,10 @@
         h("dt", { text: "incident" }), h("dd", null, h("button", { type: "button", class: "linkish mono", onclick: () => openIncident(a.incident_id), text: a.incident_id })),
         h("dt", { text: "asked" }), h("dd", { text: typeof a.created_at === "number" ? `${utc(a.created_at, true)} · ${a.id}` : a.id })),
       Array.isArray(a.readings) && a.readings.length ? h("ul", { class: "plain" }, a.readings.map((x) => h("li", { text: clip(str(x), 160) }))) : null,
-      h("div", { class: "ap-actions" }, approve, deny, timer), msg);
+      h("div", { class: "ap-actions" }, canDecide ? approve : null, canDecide ? deny : null, timer), msg);
     const c = { el, msg, timer, keep: false };
     const decide = async (decision) => {
+      if (S.publicDemo !== false) return;
       syncToken($("ap-token").value);
       if (!S.token) { msg.textContent = "Type the approval token above first."; $("ap-token").focus(); return; }
       approve.disabled = deny.disabled = true;
@@ -1641,9 +1651,13 @@
         announce(`Fault injected: ${title}.`);
         if (S.cardUrl) pollCardSoon(1200);   // the grader's check of this break shows as soon as it starts
       } else if (r.status === 409) {
-        msg.textContent = `A fault is already running${body && body.active_run ? ` (${body.active_run})` : ""}. Wait for it to end, then try again.`;
+        const d = detailOf(body);
+        msg.textContent = S.publicDemo && d ? d : `A fault is already running${body && body.active_run ? ` (${body.active_run})` : ""}. Wait for it to end, then try again.`;
         msg.className = "break-msg warn-text";
         if (body && body.active_run) S.chaosRun = body.active_run;
+      } else if (r.status === 429 && detailOf(body)) {
+        msg.textContent = detailOf(body);
+        msg.className = "break-msg warn-text";
       } else {
         msg.textContent = `The injector refused: ${detailOf(body) || "status " + r.status}${body && body.failed_step ? ` (step ${body.failed_step})` : ""}.`;
         msg.className = "break-msg warn-text";
@@ -1813,6 +1827,27 @@
     setTimeout(tick, fast ? 200 : 1000);
   }
 
+  function applyPublicDemo() {
+    document.body.classList.add("is-public");
+    for (const sel of [".killbox", ".lock-form", ".ap-token"]) {
+      const el = document.querySelector(sel);
+      if (el) el.hidden = true;
+    }
+    $("kill").disabled = true;
+    $("unlock").disabled = true;
+    if (!$("public-banner")) {
+      const banner = h("p", {
+        class: "public-banner",
+        id: "public-banner",
+        role: "note",
+        text: "Public demo: press Break it and watch Clockbot work. The kill switch and approvals are off here; the video shows them.",
+      });
+      const top = document.querySelector("header.top");
+      if (top) top.insertAdjacentElement("afterend", banner);
+    }
+    rebuildApprovals();
+  }
+
   async function start() {
     buildHealth();
     buildDial();
@@ -1835,6 +1870,11 @@
       S.cardUrl = res.ok && res.body && typeof res.body.card_url === "string" ? res.body.card_url.replace(/\/+$/, "") : null;
       S.app = res.ok && res.body && typeof res.body.app === "string" ? res.body.app : "";
       S.readings = res.ok && res.body && Array.isArray(res.body.readings) ? res.body.readings : [];
+      if (res.ok && res.body) {
+        S.publicDemo = res.body.public_demo === true;
+        if (S.publicDemo) applyPublicDemo();
+        else rebuildApprovals();
+      }
       renderHealth();
     } catch (e) { S.chaosUrl = null; S.cardUrl = null; }
     $("break").hidden = !S.chaosUrl;     // no injector for this app: the Break it panel is not shown

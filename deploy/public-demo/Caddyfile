@@ -1,0 +1,61 @@
+{$DEMO_HOST} {
+	request_body {
+		max_size 16KB
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+	}
+
+	@api_post {
+		method POST
+		path /api/*
+	}
+	@sse {
+		method GET
+		path /api/stream
+	}
+	@dash_get {
+		method GET HEAD
+		path / /health /api/config /api/status /api/incidents /api/incidents/* /static/*
+	}
+	@chaos {
+		path /chaos/*
+	}
+	@card {
+		method GET HEAD
+		path /card/health /card/card /card/verdict/*
+	}
+
+	route {
+		respond @api_post 403
+
+		handle @sse {
+			reverse_proxy dashboard:8080 {
+				flush_interval -1
+			}
+		}
+
+		handle @dash_get {
+			reverse_proxy dashboard:8080
+		}
+
+		handle @chaos {
+			uri strip_prefix /chaos
+			reverse_proxy gate:8091 {
+				header_up X-Real-IP {remote_host}
+			}
+		}
+
+		handle @card {
+			uri strip_prefix /card
+			reverse_proxy verdict-card:8091
+		}
+
+		respond 404
+	}
+}

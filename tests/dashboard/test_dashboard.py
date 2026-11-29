@@ -292,3 +292,108 @@ def test_low5_known_bad_a_row_with_no_outcome_and_an_open_phase_is_still_running
         row = {"id": "inc-20261127-200000-ab12", **({"phase": phase} if phase else {})}
         h = headline({"signals": []}, [row])
         assert h["quiet"] is False and "still running" in h["reasons"][0]
+
+
+async def test_m2_stream_uses_own_client_and_caps_concurrent_streams_at_40():
+    import asyncio
+    import socket
+    import uvicorn
+
+    release = asyncio.Event()
+
+    async def handle_upstream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            raw = await reader.readuntil(b"\r\n\r\n")
+            first_line = raw.split(b"\r\n", 1)[0].decode("ascii", "replace")
+            path = first_line.split(" ")[1] if " " in first_line else "/"
+            if path == "/v1/stream":
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n\r\n"
+                    b"event: hello\ndata: {}\n\n"
+                )
+                await writer.drain()
+                await release.wait()
+            elif path == "/v1/incidents":
+                body = b'{"mode":"RULES","incidents":[{"id":"inc-20261127-200000-ab12"}]}'
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                await writer.drain()
+            else:
+                writer.write(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                await writer.drain()
+        except Exception:
+            pass
+        finally:
+            writer.close()
+
+    up_srv = await asyncio.start_server(handle_upstream, "127.0.0.1", 0)
+    up_port = up_srv.sockets[0].getsockname()[1]
+    base_up = f"http://127.0.0.1:{up_port}"
+
+    app = create_app(ops_url=base_up, agent_url=base_up)
+    assert app.state.stream_client is not app.state.client
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(128)
+    dash_port = sock.getsockname()[1]
+
+    cfg = uvicorn.Config(app, host="127.0.0.1", port=dash_port, log_level="error")
+    server = uvicorn.Server(cfg)
+    srv_task = asyncio.create_task(server.serve(sockets=[sock]))
+    while not server.started:
+        await asyncio.sleep(0.01)
+
+    base = f"http://127.0.0.1:{dash_port}"
+    open_ctxs = []
+    client = httpx.AsyncClient(limits=httpx.Limits(max_connections=100, max_keepalive_connections=20), timeout=5.0)
+    try:
+        for _ in range(40):
+            ctx = client.stream("GET", f"{base}/api/stream")
+            resp = await ctx.__aenter__()
+            assert resp.status_code == 200
+            it = resp.aiter_text()
+            chunk1 = await it.__anext__()
+            chunk2 = await it.__anext__()
+            assert "retry:" in chunk1 and "event: hello" in chunk2
+            open_ctxs.append((ctx, it))
+
+        # 41st stream gets 503 with a plain detail.
+        async with client.stream("GET", f"{base}/api/stream") as r41:
+            assert r41.status_code == 503
+            body41 = json.loads((await r41.aread()).decode("utf-8"))
+            assert isinstance(body41.get("detail"), str) and body41["detail"]
+
+        # /api/incidents still answers promptly while 40 streams are open.
+        ri = await client.get(f"{base}/api/incidents")
+        assert ri.status_code == 200
+        assert ri.json()["incidents"][0]["id"] == "inc-20261127-200000-ab12"
+
+        # Closing one stream frees a slot.
+        ctx0, it0 = open_ctxs.pop(0)
+        await it0.aclose()
+        await ctx0.__aexit__(None, None, None)
+        for _ in range(20):
+            ctx_new = client.stream("GET", f"{base}/api/stream")
+            r_new = await ctx_new.__aenter__()
+            if r_new.status_code == 200:
+                it_new = r_new.aiter_text()
+                await it_new.__anext__()
+                open_ctxs.append((ctx_new, it_new))
+                break
+            await ctx_new.__aexit__(None, None, None)
+            await asyncio.sleep(0.05)
+        else:
+            pytest.fail("semaphore slot did not free after closing a stream")
+    finally:
+        release.set()
+        for ctx, it in open_ctxs:
+            await it.aclose()
+            await ctx.__aexit__(None, None, None)
+        await client.aclose()
+        server.should_exit = True
+        await srv_task
+        up_srv.close()
+        await up_srv.wait_closed()
