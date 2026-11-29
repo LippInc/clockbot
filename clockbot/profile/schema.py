@@ -53,9 +53,11 @@ TRUSTED = "TRUSTED"
 UNTRUSTED = "UNTRUSTED"
 # Declared reading kinds and their fixed trust. A built-in reading (probe, runtime or host source) is TRUSTED.
 READING_TRUST: dict[str, str] = {
-    "promql": TRUSTED, "probe": TRUSTED, "log_count": TRUSTED,
+    "promql": TRUSTED, "probe": TRUSTED, "log_count": TRUSTED, "writable": TRUSTED,
     "log_text": UNTRUSTED, "http_body": UNTRUSTED,
 }
+# A `writable` reading's `user`: the account the app's service runs as (a name or a number), as systemd's `User=` writes it.
+WRITABLE_USER_RE = r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}$"
 
 # Platform kinds whose API key Clockbot cannot always narrow: only these may carry `accept_wide_key`.
 CREDENTIAL_KINDS = ("k8s", "vercel", "render", "railway", "netlify", "cloudflare", "fly", "heroku")
@@ -408,6 +410,9 @@ class Reading(BaseModel):
     log_count: str | None = Field(None, min_length=1, max_length=500)
     log_text: str | None = Field(None, min_length=1, max_length=500)
     http_body: str | None = None
+    writable: str | None = Field(None, min_length=1, max_length=1024)  # a folder: 1 while `user` can still write in it (host only)
+    user: str | None = None  # writable only: the account the app's service runs as
+    group: str | None = None  # writable only: the unit's Group=, when it sets one
     service: str | None = None  # whose logs, for log_count and log_text; load.py fills it in from the id prefix
     samples: int = Field(1, ge=1, le=5)  # probe only: how many times the URL is asked per reading
     gap_s: float = Field(1.0, ge=0.1, le=5, allow_inf_nan=False)  # probe only: seconds between samples
@@ -445,6 +450,30 @@ class Reading(BaseModel):
     def _url(cls, v):
         return v if v is None else _check_url(v, ("http", "https"))
 
+    @field_validator("writable")
+    @classmethod
+    def _writable_path(cls, v):
+        if v is None:
+            return v
+        if not v.startswith("/"):
+            raise ValueError("a `writable` folder must be an absolute path starting with `/` (it is read on the host "
+                             "Clockbot's ops API runs on)")
+        if has_dot_dot(v):
+            raise ValueError("a `writable` folder must not hold a `..` part (it would step out of the folder you name)")
+        if norm_disk_path(v) != v:
+            raise ValueError("a `writable` folder must be in its normal form (no trailing or repeated `/`, no `.` part)")
+        if v == "/":
+            raise ValueError("a `writable` folder is the app's own data folder, not `/`")
+        return v
+
+    @field_validator("user", "group")
+    @classmethod
+    def _writable_user(cls, v, info):
+        if v is not None and not re.fullmatch(WRITABLE_USER_RE, v):
+            raise ValueError(f"`{info.field_name}` is the account (or group) name or number the app's service runs as: "
+                             "letters, digits, `_`, `.`, `@` and `-`, up to 64 characters")
+        return v
+
     @model_validator(mode="after")
     def _one_kind(self):
         kinds = [k for k in READING_TRUST if getattr(self, k) is not None]
@@ -452,6 +481,11 @@ class Reading(BaseModel):
             raise ValueError("a reading sets exactly one of " + ", ".join(READING_TRUST))
         if kinds[0] not in ("log_count", "log_text") and self.service is not None:
             raise ValueError("`service` belongs to log_count and log_text readings only")
+        if kinds[0] == "writable" and self.user is None:
+            raise ValueError("a writable reading needs `user`: the account the app's service runs as (`user: \"root\"` "
+                             "when the unit sets no User=)")
+        if kinds[0] != "writable" and (self.user is not None or self.group is not None):
+            raise ValueError("`user` and `group` belong to a writable reading only")
         sampling = [f for f in PROBE_WORDS if f in self.model_fields_set]
         if kinds[0] != "probe" and sampling:
             raise ValueError(", ".join(f"`{f}`" for f in sampling) + (" belongs" if len(sampling) == 1 else " belong")
@@ -471,6 +505,9 @@ class Reading(BaseModel):
         out = handler(self)
         if self.kind != "probe":  # the sampling fields are a probe's alone: a dump leaves them out, so it reads back
             for f in PROBE_WORDS:
+                out.pop(f, None)
+        if self.kind != "writable":  # `user` and `group` are a writable reading's alone: an old reading dumps as it always did
+            for f in ("writable", "user", "group"):
                 out.pop(f, None)
         return out
 

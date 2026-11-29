@@ -49,6 +49,7 @@ from .promql import PromqlQueries
 from .probe import probe_body, probe_health, probe_reading
 from .ring import _OPS, POLL_S, RING_KEEP_S, Rings, TickLog
 from .runtime import RUNTIME_KEYS, runtime_readings
+from .writable import writable_reading_async
 from .value import OK, Value, not_checked, ok
 
 READ_MAX_AGE_S = 30.0
@@ -504,6 +505,8 @@ class ReadingsSource:
             return await probe_reading(reading.probe, self.http, now, rid, reading)
         if reading.kind == "http_body":
             return await probe_body(reading.http_body, self.http, now, rid)
+        if reading.kind == "writable":
+            return await writable_reading_async(rid, reading, now)
         return await self._log_value(rid, reading, now)
 
     async def _log_value(self, rid: str, reading, now: float) -> Value:

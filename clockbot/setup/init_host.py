@@ -7,12 +7,16 @@ own packages.
     systemctl list-units --type=service --state=running --no-legend --plain --no-pager
     systemctl show --property=<a fixed list> <units>      (at most 50 units a call)
     ss -Hltnp                                             (the listening TCP sockets)
+    stat and a folder listing of a unit's own folders     (its data folders: see "data folders" below; nothing is written)
     /proc/<pid>/cgroup                                    (which unit a process belongs to)
     dpkg-query -S <unit file> | rpm -qf <unit file>       (is the unit file from an OS package)
-The fixed property list never holds `Environment`, `EnvironmentFiles`, the description, the user or the working folder.
-Of `ExecStart` only the program's file name is kept (the first `path=`, when it is id-shaped); the argv is dropped the
-moment the line is read, because an argv may hold a secret. A unit's description, working folder, user and argv are never
-printed, written or sent anywhere.
+The fixed property list never holds `Environment`, `EnvironmentFiles` or the description. It does hold `User`, `Group`,
+`DynamicUser`, `WorkingDirectory`, `StateDirectory` and `ReadWritePaths`: they are read to find a unit's data folders (and to
+say whether its user can still write them: the `writable` reading). Of them only the data folder paths, and the user and
+group names inside a `writable` reading, are written to the file; none is printed in the summary or sent anywhere (init sends
+nothing). Of `ExecStart` only the program's file name is kept (the first `path=`, when it is id-shaped); the argv is dropped the
+moment the line is read, because an argv may hold a secret. A unit's description and argv are never printed, written or sent
+anywhere.
 
 Seams (all injectable, like `init_docker.py`):
     run(argv) -> (exit_code, stdout) or (exit_code, stdout, stderr)
@@ -26,11 +30,13 @@ import os
 import posixpath
 import re
 import socket
+import stat as stat_mod
 import subprocess
 import time
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
+import clockbot.folderwrite as FW
 from clockbot.secretshape import secret_rule
 from clockbot.setup import init_docker as D
 
@@ -38,7 +44,8 @@ UNIT_RE = re.compile(r"[A-Za-z0-9@._-]+\.service")                # the systemd 
 UNIT_RULE = "a unit name is letters, digits, `@`, `.`, `_` and `-`, ending in .service"
 SHOW_CHUNK = 50
 SHOW_PROPS = ("Id", "LoadState", "ActiveState", "FragmentPath", "MainPID", "ExecStart", "MemoryMax", "Restart",
-              "Requires", "BindsTo", "Wants", "After", "LogsDirectory")
+              "Requires", "BindsTo", "Wants", "After", "LogsDirectory",
+              "User", "Group", "DynamicUser", "WorkingDirectory", "StateDirectory", "ReadWritePaths")
 # `systemctl show` prints these as `Name=value`; nothing outside this tuple is ever read into memory from a block.
 LIST_UNITS = ["systemctl", "list-units", "--type=service", "--state=running", "--no-legend", "--plain", "--no-pager"]
 SS = ["ss", "-Hltnp"]
@@ -177,6 +184,12 @@ class UnitProps:
     wants: list = field(default_factory=list)
     after: list = field(default_factory=list)
     logs_dirs: list = field(default_factory=list)
+    user: str = ""                         # User= (empty: the unit runs as root); read for the `writable` reading only
+    group: str = ""
+    dynamic_user: bool = False
+    work_dir: str = ""
+    state_dirs: list = field(default_factory=list)     # StateDirectory= names (folders under /var/lib)
+    rw_paths: list = field(default_factory=list)       # ReadWritePaths= entries
 
 
 def _names(value: str) -> list:
@@ -226,6 +239,18 @@ def parse_show(text: str) -> list:
                 u.after = _names(value)
             elif key == "LogsDirectory":
                 u.logs_dirs = value.split()
+            elif key == "User":
+                u.user = value
+            elif key == "Group":
+                u.group = value
+            elif key == "DynamicUser":
+                u.dynamic_user = value.lower() in ("yes", "true", "1", "on")
+            elif key == "WorkingDirectory":
+                u.work_dir = value
+            elif key == "StateDirectory":
+                u.state_dirs = value.split()
+            elif key == "ReadWritePaths":
+                u.rw_paths = value.split()
         if any_line:
             blocks.append(u)
     return blocks
@@ -543,6 +568,7 @@ def is_web_front(stem: str) -> bool:
 class HostInfo:
     unit: str
     why: str
+    props: Optional[UnitProps] = None
     program: Optional[str] = None
     memory: str = ""
     restart: str = ""
@@ -563,6 +589,8 @@ class Draft:
     partial: bool = False
     named: bool = False
     ss_ok: bool = True
+    data: dict = field(default_factory=dict)             # service id -> DataFolders (the `writable` readings)
+    data_disks: list = field(default_factory=list)       # [(folder, [service id])]: a commented disk line each
 
 
 def _skip(skip: dict, reason: str, name: Optional[str]) -> None:
@@ -678,7 +706,7 @@ def choose(hr: HostRead, named: bool = False) -> Draft:
         s.containers = 1
         services[u.name] = s
         mem = u.props.memory_max
-        info[fid] = HostInfo(unit=u.name, why=why, program=u.props.program,
+        info[fid] = HostInfo(unit=u.name, why=why, props=u.props, program=u.props.program,
                              memory=(mem if mem == "infinity" or mem.isdigit() else ""),
                              restart=s.restart_policy or "", ports=list(u.ports), addr=dict(u.addr))
         if fid != u.stem:
@@ -720,6 +748,406 @@ def _log_dirs(names: list):
         if path not in found:
             found.append(path)
     return found, unsafe
+
+
+# ---- data folders: the `writable` reading (lane detect-write) -------------------------------------------
+# A unit's data folders are found from what systemd says it may write (StateDirectory, ReadWritePaths, WorkingDirectory)
+# and the first level below its working folder. One line per folder says "this goes to 0 if the unit's user can no longer
+# write here" (the owner changed to root, the disk full, the mount read-only). A line is written ON only for a folder that
+# worked when init looked: a folder that did not work before Clockbot came is named in a note, never drafted.
+OPS_USER = "clockbot-ops"                                           # the account the ops API runs as (deploy/host/clockbot-opsapi.service)
+DATA_PARENT_NAMES = ("content", "data", "storage", "uploads", "media")   # a child of the working folder whose own children are looked at too
+MAX_FOLDERS_PER_UNIT = 8                                            # a unit drafts at most this many, the most specific first
+# The depth rule (the working folder, its children, and the children of DATA_PARENT_NAMES, nothing deeper) was chosen after
+# reading the faults a one-page health check missed: an uploads folder two levels under the app (content/images) that
+# stopped taking writes while the app kept answering its health page. Deeper than that is the app's own tree, not its data.
+LIST_MAX = 200                                                      # names read from one folder
+SKIP_TREES = ("/proc", "/sys", "/dev", "/run", "/tmp")              # never a data folder
+NO_OPS_TREES = ("/home", "/root", "/run/user", "/tmp")              # the ops API has ProtectHome=yes and PrivateTmp=yes: it cannot see these
+BROAD_FOLDERS = frozenset({"/", "/var", "/usr", "/etc", "/boot", "/bin", "/sbin", "/lib", "/lib64", "/opt", "/srv", "/home",
+                           "/root", "/mnt", "/media", "/var/lib", "/var/log", "/var/cache", "/var/tmp", "/usr/local"})
+# Folders under a working folder that hold code, packages or version history, never the app's data: a deploy may re-own
+# them, and that must not page. A name starting with `.` is skipped too.
+SKIP_SUBFOLDERS = frozenset({"node_modules", "venv", "env", "__pycache__", "site-packages", "src", "lib", "bin", "dist", "build",
+                             "vendor", "include", "tests", "test", "docs", "scripts", "migrations", "target", "cache", "tmp",
+                             "log", "logs"})
+USER_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}")
+
+
+class HostFs:
+    """What init reads of the file system for data folders; each one a seam the tests replace."""
+
+    def stat(self, path):
+        return os.stat(path)
+
+    def lstat(self, path):
+        return os.lstat(path)
+
+    def listdir(self, path):
+        return sorted(os.listdir(path))[:LIST_MAX]
+
+    def statvfs(self, path):
+        return os.statvfs(path)
+
+    def realpath(self, path):
+        return FW.real_path(path)
+
+    def mountinfo(self):
+        return FW.read_mountinfo()
+
+    def account(self, user, group=None):
+        return FW.lookup_account(user, group)
+
+    def names(self, uid, gid):
+        return FW.lookup_names(uid, gid)
+
+
+@dataclass
+class DataFolders:
+    """What init found for one unit: the folders to draft (they worked when init looked), and the words for its notes."""
+    user: str = ""
+    group: str = ""
+    paths: list = field(default_factory=list)          # drafted, the most specific first
+    not_writable: list = field(default_factory=list)   # named by the unit, but the user cannot write them now
+    not_reachable: list = field(default_factory=list)  # writable, but the ops API's user could not read them
+    cut: int = 0                                       # folders left out by the cap
+    why_none: str = ""                                 # a reason nothing was looked at (the whole unit)
+
+
+def safe_folder(path: str) -> bool:
+    """The same checks `_log_dirs` makes of a folder, so a drafted line always loads: the folder pattern, the length
+    limit, the normal form, no `..` and no secret shape."""
+    return (len(path) <= D.FOLDER_MAX and bool(D.SAFE_FOLDER.fullmatch(path)) and posixpath.normpath(path) == path
+            and ".." not in path.split("/") and not secret_rule(path))
+
+
+def _under(path: str, trees) -> bool:
+    return any(path == t or path.startswith(t + "/") for t in trees)
+
+
+def _clean_path(raw: str) -> Optional[str]:
+    """One path of a unit property: the leading `-`, `+`, `!` of systemd's own spellings dropped; absolute only."""
+    p = raw.strip().lstrip("-+!")
+    if not p.startswith("/"):
+        return None
+    p = posixpath.normpath(p)
+    return p if p.startswith("/") else None
+
+
+def named_paths(p: UnitProps) -> list:
+    """The folders the unit itself names, in the order that wins ties: StateDirectory (under /var/lib), ReadWritePaths,
+    then the working folder. Paths only: nothing else of these properties is kept."""
+    out: list = []
+    for name in p.state_dirs:
+        name = name.split(":", 1)[0].strip("/")
+        if name and ".." not in name.split("/"):
+            out.append("/var/lib/" + name)
+    for raw in p.rw_paths:
+        c = _clean_path(raw)
+        if c:
+            out.append(c)
+    if p.work_dir:
+        c = _clean_path(p.work_dir)
+        if c:
+            out.append(c)
+    return list(dict.fromkeys(out))
+
+
+def ops_can_reach(path: str, fs, ops) -> bool:
+    """The ops API's user can stat the folder: it is in no tree the ops unit hides (/home, /root, /run/user, /tmp), and
+    every folder above it may be searched by that user (computed from the modes; init runs as root, so access(2) would say
+    yes to everything)."""
+    if _under(path, NO_OPS_TREES):
+        return False
+    parts = path.strip("/").split("/")
+    here = "/"
+    for part in ["", *parts[:-1]]:
+        here = posixpath.join(here, part) if part else "/"
+        try:
+            st = fs.stat(here)
+        except OSError:
+            return False
+        if not FW.may_search(st, ops):
+            return False
+    return True
+
+
+def _fits(path: str) -> bool:
+    return path not in BROAD_FOLDERS and not _under(path, SKIP_TREES) and safe_folder(path)
+
+
+def find_data_folders(p: UnitProps, fs, ops) -> DataFolders:
+    """The folders of one unit to draft a `writable` line for. Every candidate passes the path checks, is not under a
+    skipped tree, can be reached by the ops API's user, and (the test that matters) the unit's own user can write it NOW.
+    A folder the unit names that it cannot write now is listed in `not_writable`, with no line; a subfolder that is not
+    writable is just not a data folder of this unit."""
+    out = DataFolders(user=p.user or "root", group=p.group or "")
+    if not named_paths(p):                 # the unit names no folder at all: nothing to look at, nothing to say
+        return out
+    if p.dynamic_user:
+        out.why_none = "it has DynamicUser=yes (its account changes between starts, so init cannot name it)"
+        return out
+    if p.user and not (USER_RE.fullmatch(p.user) and not secret_rule(p.user)):
+        out.why_none = "its User= is not a name the setup file takes"
+        return out
+    if p.group and not (USER_RE.fullmatch(p.group) and not secret_rule(p.group)):
+        out.why_none = "its Group= is not a name the setup file takes"
+        return out
+    acct = fs.account(out.user, out.group or None)
+    if acct is None:
+        out.why_none = "init found no such user on this machine"
+        return out
+    found: list = []
+
+    def take(path: str, explicit: bool) -> None:
+        if not _fits(path) or path in found:
+            return
+        v = FW.judge(path, acct, out.user, stat=fs.stat, statvfs=fs.statvfs, realpath=fs.realpath,
+                     mountinfo=fs.mountinfo, names=fs.names)
+        if v.state != FW.YES:
+            # a path the unit names that init cannot see, or that is gone or no folder (a socket, a file), says nothing about writing
+            if (explicit and v.state == FW.NO and v.detail not in (FW.GONE, FW.UNREACHABLE, FW.NOT_A_FOLDER)
+                    and path not in out.not_writable):
+                out.not_writable.append(path)
+            return
+        if not ops_can_reach(path, fs, ops):
+            if path not in out.not_reachable:
+                out.not_reachable.append(path)
+            return
+        found.append(path)
+
+    def children(folder: str) -> list:
+        try:
+            names = fs.listdir(folder)
+        except OSError:
+            return []
+        kept = []
+        for n in names:
+            sub = folder.rstrip("/") + "/" + n
+            if n.startswith(".") or n in SKIP_SUBFOLDERS or not _fits(sub):
+                continue
+            try:
+                if not stat_mod.S_ISDIR(fs.lstat(sub).st_mode):          # a link is not followed: it may lead anywhere
+                    continue
+            except OSError:
+                continue
+            kept.append((n, sub))
+        return kept
+
+    for path in named_paths(p):
+        take(path, True)
+    wd = _clean_path(p.work_dir) if p.work_dir else None
+    if wd and _fits(wd):
+        for n, sub in children(wd):
+            take(sub, False)
+            if n in DATA_PARENT_NAMES:
+                for _n2, sub2 in children(sub):
+                    take(sub2, False)
+    order = {path: i for i, path in enumerate(found)}
+    ordered = sorted(found, key=lambda f: (-f.count("/"), order[f]))
+    out.paths = ordered[:MAX_FOLDERS_PER_UNIT]
+    out.cut = max(0, len(ordered) - MAX_FOLDERS_PER_UNIT)
+    return out
+
+
+def _mount_point(mountinfo_text: str, real: str) -> Optional[str]:
+    """The mount point of the filesystem that serves `real`: the last mount listed that holds it."""
+    best = None
+    for line in mountinfo_text.splitlines():
+        parts = line.split()
+        if len(parts) < 10 or "-" not in parts[6:]:
+            continue
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
+        if mp == "/" or real == mp or real.startswith(mp.rstrip("/") + "/"):
+            best = mp
+    return best
+
+
+def find_all_data_folders(d: "Draft", fs=None) -> None:
+    """Fill `d.data` (service id -> DataFolders) for every running app unit, and `d.data_disks` (the folders that also get a
+    commented disk line: one per filesystem, none for a filesystem another disk line of the file already covers). Adds the
+    notes. A datastore or web front from an OS package is not an app unit: nothing is read for it."""
+    fs = fs or HostFs()
+    ops = fs.account(OPS_USER) or FW.Account(-1, frozenset())          # not installed yet: judged as nobody (the `other` bits)
+    text = fs.mountinfo()
+    covered: set = set()
+    for path, _fids, _aid in D.log_folders(d.found):
+        mp = _mount_point(text, fs.realpath(path))
+        if mp:
+            covered.add(mp)
+    for s in d.found.services.values():
+        info = d.info[s.fid]
+        if info.why not in (WHY_APP, WHY_NAMED) or s.kind == "database" or not s.running:
+            continue
+        got = find_data_folders(info.props, fs, ops)
+        d.data[s.fid] = got
+        who = f"unit {s.name}"
+        one = len(got.not_writable) == 1
+        if got.why_none:
+            d.found.notes.append(f"{who}: no data folder lines are drafted: {got.why_none}")
+            continue
+        if got.not_writable:
+            d.found.notes.append(f"{who}: its user ({got.user}) cannot write {', '.join(got.not_writable[:5])} now, so no "
+                                 f"writable line is drafted for {'it' if one else 'them'} (a line that starts at 0 would page at once; "
+                                 "fix the folder, then run init again)")
+        if got.not_reachable:
+            one = len(got.not_reachable) == 1
+            d.found.notes.append(f"{who}: {', '.join(got.not_reachable[:5])} {'is' if one else 'are'} writable by {got.user}, "
+                                 f"but the ops API's user ({OPS_USER}) cannot reach {'it' if one else 'them'} (under /home, "
+                                 "/root or /tmp, or a folder above does not let that user in), so no line is drafted")
+        if got.cut:
+            d.found.notes.append(f"{who}: {got.cut} more data folder(s) were left out; at most {MAX_FOLDERS_PER_UNIT} a unit "
+                                 "are drafted, the most specific first")
+        for path in got.paths:
+            mp = _mount_point(text, fs.realpath(path)) if text else None
+            if mp and mp not in covered:
+                covered.add(mp)
+                d.data_disks.append((path, [s.fid]))
+
+
+def writable_id(fid: str, path: str, taken: set) -> str:
+    """The reading id of a folder: `<service>.writable_<last parts of the path>`. The service prefix says whose folder it is."""
+    slug = re.sub(r"[^A-Za-z0-9]+", "_", "_".join(path.strip("/").split("/")[-3:])).strip("_").lower() or "folder"
+    base = f"{fid}.writable_{slug}"[:100]
+    rid, i = base, 1
+    while rid in taken or secret_rule(rid):
+        i += 1
+        rid = f"{base[:90]}_{i}"
+    taken.add(rid)
+    return rid
+
+
+@dataclass
+class WritablePlan:
+    impact: list = field(default_factory=list)      # impact lines as the file needs them (`  - {...}   # note`), no `#`
+    entries: list = field(default_factory=list)     # `readings:` entries as the file needs them, no `#`
+    disks: list = field(default_factory=list)       # disk lines for the filesystems no other disk line covers, no `#`
+    folders: int = 0
+
+
+def writable_plan(d: "Draft", for_s: Optional[int]) -> WritablePlan:
+    """The lines for the writable readings of every unit. Whether they are ON or commented is the caller's call."""
+    plan = WritablePlan()
+    taken: set = set()
+    tail = "" if for_s is None else f", for_s: {for_s}"
+    q = D.q
+    for s in d.found.services.values():
+        got = d.data.get(s.fid)
+        if not got:
+            continue
+        for path in got.paths:
+            rid = writable_id(s.fid, path, taken)
+            grp = f", group: {q(got.group)}" if got.group else ""
+            plan.entries.append(f"  {q(rid)}: {{writable: {q(path)}, user: {q(got.user)}{grp}}}")
+            plan.impact.append(f"  - {{reading: {q(rid)}, op: \"==\", value: 1{tail}}}   # <- {s.name} writes here as "
+                               f"{got.user}; this goes to 0 if it can no longer write")
+            plan.folders += 1
+    for path, fids in d.data_disks:
+        plan.disks += D.disk_impact_lines([(path, fids, "")], lambda p, f: f"the disk under data folder {p}", for_s=for_s)
+    return plan
+
+
+WEAVE_COUNT = re.compile(r"each of the (\d+) lines directly below this one")
+
+
+def weave_readings(lines: list, plan: WritablePlan, has_impact: bool) -> tuple:
+    """-> (the `readings:` lines with the writable entries in them, whether the front door's commented `#readings:` line was
+    taken by the real one). With a real `impact:` list the entries are ON (a line goes into a list that exists, so a stopped
+    service is never silenced) and always get a real `readings:` key: the front door's own (--front-door), else the place of
+    its commented `#readings:` line (the file never has the key twice; the note then counts one commented line less and says
+    the real `readings:` between them stays), else a key of their own at the end. With no real list every entry is commented,
+    a line that switches on by deleting its first character."""
+    if not plan.entries:
+        return list(lines), False
+    if has_impact:
+        if lines and lines[0] == "readings:":
+            return [lines[0], *plan.entries, *lines[1:]], False
+        if "#readings:" in lines:
+            i = lines.index("#readings:")
+            new = list(lines)
+            for j in range(max(0, i - 8), i):
+                m = WEAVE_COUNT.search(lines[j])
+                if m:
+                    new[j] = (lines[j][:m.start()] + f"each of the {int(m.group(1)) - 1} commented lines below this one (the "
+                              "`readings:` line between them and the folders under it are on already: leave them)"
+                              + lines[j][m.end():])
+                    break
+            new[i:i + 1] = ["readings:", *plan.entries]
+            return new, True
+        return [*lines, "readings:", *plan.entries], False
+    note = ["# Data folders: the readings below say whether each unit's user can still write its data folders. They are off: "
+            "switch one on together with the impact line of the same name (delete the first character, the #, of both, and "
+            "of the `readings:` line above them if it is still off)."]
+    out = list(lines)
+    if lines and lines[0] == "readings:":
+        return [*out, *note, *[D.off(e) for e in plan.entries]], False
+    return [*out, *note, *([] if "#readings:" in lines else [D.off("readings:")]), *[D.off(e) for e in plan.entries]], False
+
+
+SWITCH_ON_LISTLESS = ("; to switch it on, delete the first character of this line (the #), of the `impact:` line above and of "
+                      "its reading under readings:")
+DISK_ON_LISTLESS = "; to watch its disk use, delete the first character of this line (the #) and of the `impact:` line above"
+DISK_ON = "; to watch its disk use, delete the first character of this line (the #)"
+
+
+def writable_impact_lines(d: "Draft", for_s: Optional[int] = None, has_impact: bool = False) -> list:
+    """THE HOOK for the `impact:` block (detect-front's `extra_impact_lines(d, for_s, has_impact)` returns this): the data
+    folders' impact lines and the commented disk lines of their filesystems. With a real list (`has_impact`) the folder lines
+    are ON and the disk lines commented (`off(...)`); with none they are raw lines with their switch-on words, for the caller
+    to comment under the example `impact:` line. Never assembles the block."""
+    plan = writable_plan(d, for_s)
+    if has_impact:
+        return [*plan.impact, *[D.off(ln + DISK_ON) for ln in plan.disks]]
+    return [*[ln + SWITCH_ON_LISTLESS for ln in plan.impact], *[ln + DISK_ON_LISTLESS for ln in plan.disks]]
+
+
+def writable_readings_lines(d: "Draft", lines: list, front, has_impact: bool) -> list:
+    """THE HOOK for the `readings:` block: `lines` is what the front door writes (`front_readings`); the data folders'
+    readings are woven into it. Leaves what it did in `d.writable_state` for the summary."""
+    plan = writable_plan(d, D.front_for_s(list(d.found.services.values())))
+    out, took_header = weave_readings(lines, plan, has_impact)
+    d.writable_state = (plan, has_impact, took_header)
+    return out
+
+
+def writable_summary_items(plan: WritablePlan, on: bool) -> list:
+    """The numbered lines of 'You decide these' for the data folders (none when none were drafted)."""
+    if not plan.folders:
+        return []
+    if on:
+        return [f"data folders: {plan.folders} `writable` reading(s) are ON, one per folder a unit's user could write when "
+                "init looked; each goes to 0 when that user can no longer write there (owner changed, disk full, read-only "
+                "mount), and customers then count as affected. Delete the lines you do not want"]
+    return [f"data folders: {plan.folders} `writable` reading(s) are commented, because the file has no real impact: list yet "
+            "(no service has a health URL). Once it has one, delete the first character (the #) of the folder's readings line "
+            "and of its impact line"]
+
+
+def writable_summary(L: list, n: int, d: "Draft", front) -> int:
+    """The data folder items of 'You decide these' (`render` leaves what it wrote in `d.writable_state`)."""
+    state = getattr(d, "writable_state", None)
+    if state is None:
+        real = front is not None or any(s.health_url for s in d.found.services.values())
+        plan = writable_plan(d, D.front_for_s(list(d.found.services.values())))
+        state = (plan, real, False)
+    return number_items(L, n, writable_summary_items(state[0], state[1]))
+
+
+def writable_front_words(d: "Draft", text: str) -> str:
+    """The summary's line about the front door's commented block counts its lines: one fewer when the real `readings:` of
+    the data folders took the place of the block's own commented `readings:` line."""
+    state = getattr(d, "writable_state", None)
+    if state is None or not state[2]:
+        return text
+    return re.sub(r"a commented block of (\d+) lines", lambda m: f"a commented block of {int(m.group(1)) - 1} lines", text, count=1)
+
+
+def number_items(L: list, n: int, items: list) -> int:
+    """Append each item as the next numbered line of 'You decide these'; -> the last number used."""
+    for item in items:
+        n += 1
+        L.append(f"  {n}. " + item)
+    return n
 
 
 # ---- health ---------------------------------------------------------------------------------------------
@@ -871,6 +1299,7 @@ def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Op
                                  f"service id) looks like a secret to the setup file ({why})")
             continue
         found.restartable.append(s)
+    find_all_data_folders(d)                             # the data folders: one `writable` reading each (a note, never a stop)
     return d
 
 
@@ -973,6 +1402,8 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
     logs = D.log_folders(found)
     services = list(found.services.values())
     for_s = D.front_for_s(services)
+    has_impact = bool(withhealth) or front is not None
+    extra_imp = writable_impact_lines(d, for_s, has_impact)                # the data folders (detect-write)
     if withhealth or front is not None:                    # a real `impact:` list: the disk lines are commented inside it
         add("impact:     # \"customers are fine\" when these hold; a missing value is unknown, never fine")
         for s in withhealth:
@@ -981,7 +1412,11 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
             add("  - " + D.front_impact(for_s))
         for line in D.disk_impact_lines(logs, log_where, for_s=for_s):
             add(D.off(line + "; to watch its disk use, delete the first character of this line (the #)"))
-    for ln in D.front_readings(front, for_s, bool(withhealth), disk_extra(withhealth, front, logs, for_s=for_s)):
+        for line in extra_imp:
+            add(line)
+    for ln in writable_readings_lines(d, D.front_readings(front, for_s, bool(withhealth),
+                                                          disk_extra(withhealth, front, logs, for_s=for_s)
+                                                          + (() if has_impact else tuple(extra_imp))), front, has_impact):
         add(ln)
     if d.prom is not None:
         unit, addr, port = d.prom
@@ -1121,9 +1556,10 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
     for path, fids, aid in D.log_folders(found):
         n += 1
         L.append(f"  {n}. " + D.host_log_summary(path, f"unit {', '.join(fids)}"))
+    n = writable_summary(L, n, d, front)
     withhealth = [s for s in found.services.values() if s.health_url]
     n += 1
-    L.append(f"  {n}. " + D.front_decision(front, bool(withhealth)))
+    L.append(f"  {n}. " + writable_front_words(d, D.front_decision(front, bool(withhealth))))
     n += 1
     L.append(f"  {n}. page: a file page is written ({HOST_PAGE_FILE}); to be paged on your phone or in Slack, delete that "
              "line, then the first character (the #) of one of the two page lines above it")

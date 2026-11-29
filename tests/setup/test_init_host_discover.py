@@ -96,7 +96,10 @@ def test_show_runs_in_chunks_of_fifty_with_a_fixed_property_list_and_never_asks_
         props = c[2].split("=", 1)[1].split(",")
         assert tuple(props) == H.SHOW_PROPS
         assert "Environment" not in " ".join(c) and "Description" not in " ".join(c)
-        assert not {"User", "WorkingDirectory", "EnvironmentFiles"} & set(props)
+        # the data folder rule (detect-write) reads these six; the environment and the description stay forbidden
+        assert {"User", "Group", "DynamicUser", "WorkingDirectory", "StateDirectory", "ReadWritePaths"} <= set(props)
+        assert not {"EnvironmentFiles", "Environment", "EnvironmentFile", "Description", "PassEnvironment",
+                    "SetCredential", "LoadCredential"} & set(props)
 
 
 def test_show_fails_loudly_when_systemctl_fails():
@@ -840,7 +843,7 @@ def test_the_fetch_for_ipv6_gets_a_status_from_a_loopback_server():
         srv.server_close()
 
 
-def test_init_host_imports_only_the_standard_library_the_rule_module_and_init_docker():
+def test_init_host_imports_only_the_standard_library_the_rule_modules_and_init_docker():
     names = set()
     tree = ast.parse((REPO / "clockbot" / "setup" / "init_host.py").read_text(encoding="utf-8"))
     for n in ast.walk(tree):
@@ -850,7 +853,8 @@ def test_init_host_imports_only_the_standard_library_the_rule_module_and_init_do
             assert n.level == 0 and n.module
             names.add(n.module)
     others = {n for n in names if n.split(".")[0] not in sys.stdlib_module_names}
-    assert others == {"clockbot.secretshape", "clockbot.setup"}, others
+    # `clockbot.folderwrite` (detect-write) is the folder rule init and the `writable` reading share: standard library only
+    assert others == {"clockbot.secretshape", "clockbot.folderwrite", "clockbot.setup"}, others
 
 
 def test_the_real_script_with_no_systemctl_on_the_path_writes_the_skeleton(tmp_path):

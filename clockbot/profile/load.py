@@ -1257,7 +1257,8 @@ def _load(path: str | Path) -> Profile:
     assert app is not None
     for rid, r in list(readings.items()):
         if r.unit is None:
-            readings[rid] = r.model_copy(update={"unit": default_unit(rid)})  # the id's suffix says the unit
+            # the id's suffix says the unit; a writable reading is 1 or 0, a flag
+            readings[rid] = r.model_copy(update={"unit": "flag" if r.kind == "writable" else default_unit(rid)})
     return Profile(
         version=1, app=app, services=services, impact=impact, readings=readings, alerts=alerts,
         actions=actions, runbooks=runbooks, page=page, prometheus=prometheus, runbook_fallback=fallback,

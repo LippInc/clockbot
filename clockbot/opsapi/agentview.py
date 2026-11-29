@@ -186,7 +186,7 @@ def value_dict(v: Any, name: str, trust: str = "TRUSTED") -> dict:
             why = "not a number or text"
     elif why is None:
         why = "not checked"
-    if out["state"] != "ok" and why:
+    if why and (out["state"] != "ok" or out["source"] == "writable"):   # a writable reading says why it reads 0
         out["why"] = str(why)[:120]
     return out
 

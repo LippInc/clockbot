@@ -1561,6 +1561,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         L.append("Skipped:")
         L += [f"  {x}" for x in found.skipped]
     L += front_summary(found.front)
+    L += writable_docker_note(install)
     L.append("")
     L.append("You decide these (each is a commented line, or an empty value, in the file):")
     n = 1
@@ -1625,6 +1626,17 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         L.append(note)
     L += next_steps(found, out_path, install)
     return L
+
+
+def writable_docker_note(install: str) -> list:
+    """A Docker app gets no `writable` readings: whether the app's user can write a folder is read inside the app's
+    container, and that needs `docker exec` there, a new privilege Clockbot does not take. One note says so, and how to look by hand."""
+    if install != "docker":
+        return []
+    return ["Data folders: no `writable` readings are written for a Docker app. Reading a folder inside the app's container "
+            "needs `docker exec` in it, which is a new privilege Clockbot does not take. To watch a data folder by hand, run "
+            "`docker exec <container> sh -c 'test -w <folder> && echo yes'` now and then (it prints yes while the app's user "
+            "can write there), or mount the folder into the ops API to watch its disk use (see deploy/docker/README.md)."]
 
 
 def front_summary(front: Optional[Front]) -> list:
