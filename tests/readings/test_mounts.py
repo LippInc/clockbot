@@ -41,7 +41,7 @@ SAMPLE = r"""
 @pytest.fixture
 def view():
     return ContainerView(parse_mountinfo(SAMPLE), own=("/data", "/etc/clockbot/clockbot.yaml"),
-                         realpath=posixpath.normpath, access=lambda p: True)
+                         realpath=posixpath.normpath, access=lambda p, w: True)
 
 
 def test_parser_reads_fields_options_and_octal_escapes():
@@ -90,7 +90,7 @@ def test_writable_needs_a_read_write_mount_and_a_read_write_filesystem(view):
 
 
 def test_writable_also_needs_the_ops_api_user_to_be_able_to_write(view):
-    v = ContainerView(parse_mountinfo(SAMPLE), own=("/data",), realpath=posixpath.normpath, access=lambda p: False)
+    v = ContainerView(parse_mountinfo(SAMPLE), own=("/data",), realpath=posixpath.normpath, access=lambda p, w: w is False)
     got = v.verdict("/srv/app/uploads", writable=True)
     assert not got.ok and got.code == "not_writable" and "writable" in got.why
     assert v.verdict("/srv/app/uploads", writable=False).ok        # a reading never asks
@@ -98,7 +98,7 @@ def test_writable_also_needs_the_ops_api_user_to_be_able_to_write(view):
 
 def test_a_symlink_out_of_the_mount_is_judged_where_it_lands():
     links = {"/srv/app/logs/escape": "/var/log"}
-    v = ContainerView(parse_mountinfo(SAMPLE), own=("/data",), access=lambda p: True,
+    v = ContainerView(parse_mountinfo(SAMPLE), own=("/data",), access=lambda p, w: True,
                       realpath=lambda p: links.get(p, p))
     assert v.verdict("/srv/app/logs/escape").code == "not_mounted"
 
@@ -115,7 +115,7 @@ def test_an_unreadable_mount_table_sees_nothing():
 def test_load_view_reads_the_file_it_is_given(tmp_path):
     f = tmp_path / "mountinfo"
     f.write_text(SAMPLE, encoding="utf-8")
-    v = mounts.load_view(str(f), own=("/data",), realpath=posixpath.normpath, access=lambda p: True)
+    v = mounts.load_view(str(f), own=("/data",), realpath=posixpath.normpath, access=lambda p, w: True)
     assert v.verdict("/srv/app/logs").ok and not v.verdict("/var/log").ok
     with pytest.raises(OSError):
         mounts.load_view(str(tmp_path / "missing"))
@@ -137,3 +137,11 @@ def test_an_active_view_refuses_what_it_cannot_see_and_none_refuses_nothing(view
         assert mounts.refusal("/srv/app/logs") is None
     finally:
         mounts.activate(None)
+
+
+def test_a_mounted_folder_the_ops_api_user_cannot_enter_is_not_readable():
+    # a bind can be mounted yet unreachable: a parent folder inside the container (the image's /root is private) or the
+    # folder's own mode keeps the ops API's user out, so every stat would fail; the reading is refused up front
+    v = ContainerView(parse_mountinfo(SAMPLE), own=("/data",), realpath=posixpath.normpath, access=lambda p, w: False)
+    got = v.verdict("/srv/app/logs")
+    assert not got.ok and got.code == "not_readable" and "uid" in got.why

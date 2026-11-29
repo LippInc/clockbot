@@ -75,15 +75,20 @@ def parse_mountinfo(text: str) -> list[Mount]:
 @dataclass(frozen=True)
 class Verdict:
     ok: bool
-    code: str      # ok | not_mounted | read_only | not_writable | relative
+    code: str      # ok | not_mounted | read_only | not_writable | not_readable | relative
     why: str
 
 
-def _own_writable(path: str) -> bool:
-    flags = os.W_OK | os.X_OK
+def _can(path: str, writable: bool) -> bool:
+    """This process (its effective user) can enter and read `path`, and write in it when `writable`."""
+    flags = os.R_OK | os.X_OK | (os.W_OK if writable else 0)
     if os.access in getattr(os, "supports_effective_ids", ()):
         return os.access(path, flags, effective_ids=True)
     return os.access(path, flags)
+
+
+def _own_writable(path: str) -> bool:
+    return _can(path, True)
 
 
 def _resolve(path: str) -> str:
@@ -94,11 +99,12 @@ class ContainerView:
     """The owner's mounts of this container, from a parsed mount table."""
 
     def __init__(self, table: Iterable[Mount], own: Iterable[str] = ("/data",),
-                 realpath: Callable[[str], str] | None = None, access: Callable[[str], bool] | None = None):
+                 realpath: Callable[[str], str] | None = None,
+                 access: Callable[[str, bool], bool] | None = None):
         self.table = list(table)
         self.own = frozenset(posixpath.normpath(p) for p in own if p)
         self.realpath = realpath or _resolve
-        self.access = access or _own_writable
+        self.access = access or _can
 
     def _owners(self, m: Mount) -> bool:
         mp = m.mountpoint
@@ -133,10 +139,13 @@ class ContainerView:
             if not m.writable:
                 return Verdict(False, "read_only", "on a read-only mount, and this needs a folder the ops API can "
                                                     "write (writable)")
-            if not self.access(real):
-                uid = os.geteuid() if hasattr(os, "geteuid") else "the ops API's"
+        if not self.access(real, writable):
+            uid = os.geteuid() if hasattr(os, "geteuid") else "the ops API's"
+            if writable:
                 return Verdict(False, "not_writable", f"not writable by the ops API's user (uid {uid}): the folder's "
                                                       "permissions on the host must let that user write")
+            return Verdict(False, "not_readable", f"mounted, but the ops API's user (uid {uid}) cannot enter and read "
+                                                  "it: it, and every folder above it inside the container, must let that user in")
         return Verdict(True, "ok", "a folder mounted into this container")
 
 
@@ -147,7 +156,8 @@ def own_mounts(env, profile_path: str = "") -> tuple[str, ...]:
 
 
 def load_view(path: str = MOUNTINFO, own: Iterable[str] = ("/data",),
-              realpath: Callable[[str], str] | None = None, access: Callable[[str], bool] | None = None) -> ContainerView:
+              realpath: Callable[[str], str] | None = None,
+              access: Callable[[str, bool], bool] | None = None) -> ContainerView:
     """The view from a mountinfo file (OSError when it cannot be read)."""
     with open(path, encoding="utf-8", errors="replace") as fh:
         return ContainerView(parse_mountinfo(fh.read()), own, realpath, access)

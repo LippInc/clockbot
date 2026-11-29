@@ -41,7 +41,7 @@ def compress(folder):
     return COMPRESS.replace("FOLDER", folder)
 
 
-def view(access=lambda p: True):
+def view(access=lambda p, w: True):
     return mounts.ContainerView(mounts.parse_mountinfo(SAMPLE), own=("/data", "/etc/clockbot/clockbot.yaml"),
                                 realpath=posixpath.normpath, access=access)
 
@@ -117,7 +117,7 @@ def test_a_compress_folder_on_a_writable_mount_starts(tmp_path):
 
 
 def test_a_compress_folder_the_ops_api_user_cannot_write_stops_the_start(tmp_path):
-    r = refused(tmp_path, compress("/srv/app/uploads"), view(access=lambda p: False))
+    r = refused(tmp_path, compress("/srv/app/uploads"), view(access=lambda p, w: w is False))
     assert len(r) == 1 and "writable" in r[0] and "uid" in r[0]
 
 
@@ -178,3 +178,8 @@ def test_a_disk_reading_of_a_path_that_was_not_checked_is_not_a_number(monkeypat
     assert disk_reading("/srv/app/logs", 1.0).value == pytest.approx(0.4)           # a mounted folder reads
     mounts.activate(None)
     assert disk_reading("/var/log", 1.0).value == pytest.approx(0.4)                # no view (the host): as before
+
+
+def test_a_mounted_folder_the_ops_api_user_cannot_enter_stops_the_start(tmp_path):
+    r = refused(tmp_path, MOUNTED_DISK, view(access=lambda p, w: False))
+    assert len(r) == 1 and "/srv/app/logs" in r[0] and "cannot enter" in r[0] and "Disks and log folders" in r[0]

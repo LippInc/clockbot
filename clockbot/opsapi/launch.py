@@ -150,9 +150,8 @@ def _folder_reason(where: str, path: str, writable: bool, verdict: mounts.Verdic
     if verdict.code == "relative":
         return Reason(where, None, f"{path} must be an absolute path (the same path inside the ops API container as on "
                                    f"the host); see {mounts.DOCS}")
-    if verdict.code == "not_writable":
-        return Reason(where, None, f"{path} is mounted into the ops API container but is {verdict.why}; compress_logs "
-                                   f"writes there. See {mounts.DOCS}")
+    if verdict.code in ("not_writable", "not_readable"):
+        return Reason(where, None, f"{path} is {verdict.why}. See {mounts.DOCS}")
     if verdict.code == "read_only":
         return Reason(where, None, f"{path} is on a read-only mount, and compress_logs needs the folder writable: make "
                                    f"its volumes line under `opsapi:` in deploy/docker/compose.yml writable (no "
