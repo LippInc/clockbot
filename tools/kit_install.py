@@ -31,6 +31,7 @@ import io
 import os
 import platform
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -40,9 +41,25 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+sys.dont_write_bytecode = True       # run as root from a user's checkout, it must not leave root-owned __pycache__ in it
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from clockbot.kit import generate, units  # noqa: E402
+try:
+    from clockbot.kit import generate, units  # noqa: E402
+except ImportError as _missing:
+    if __name__ != "__main__":
+        raise
+    _repo = Path(__file__).resolve().parent.parent
+    _venv = next((str(c) for c in (_repo / ".venv" / "bin" / "python", _repo / "venv" / "bin" / "python",
+                                   _repo / ".venv" / "Scripts" / "python.exe") if c.exists()),
+                 "<path to Clockbot's virtualenv>/bin/python")
+    _args = " ".join(shlex.quote(a) for a in sys.argv[1:])
+    sys.stderr.write(
+        f"kit_install.py: this Python ({sys.executable}) cannot import the Clockbot packages ({_missing}). "
+        "Run the installer with the Python of Clockbot's virtualenv, where its requirements are installed:\n"
+        f"  sudo {_venv} {Path(__file__).resolve()} {_args}\n"
+    )
+    raise SystemExit(2)
 
 #: A tarball over this is not downloaded; a binary over this inside it is not extracted (OBI's is about 150 MB).
 MAX_TARBALL_BYTES = 400 * 1024 * 1024
@@ -87,6 +104,8 @@ class Env:
     btf_present: bool
     read_version: Callable[[str], str | None]
     cgroup2: bool = True
+    is_root: bool = False
+    stat: Callable = os.stat
 
 
 def _fetch(url: str, max_bytes: int) -> bytes:
@@ -120,6 +139,7 @@ def default_env(sys_root: Path = Path("/")) -> Env:
         fetch=_fetch, pins=units.PINS, machine=platform.machine(), system=platform.system(),
         kernel_release=platform.release(), btf_present=_target(sys_root, BTF_FILE).exists(), read_version=_read_version,
         cgroup2=_target(sys_root, CGROUP2_FILE).exists(),
+        is_root=hasattr(os, "geteuid") and os.geteuid() == 0,
     )
 
 
@@ -298,6 +318,37 @@ def build_plan(opts: argparse.Namespace, env: Env) -> Plan:
     return Plan(root, opts.apt, opts.ebpf, files, binaries, versions)
 
 
+def replaceable_by_others(paths, stat) -> list[Path]:
+    """Every path, or folder above one, that a user other than root could replace: not owned by root, or writable by
+    group or others. Root runs the checkout's Python files and interpreter, so each of these is a way to root."""
+    found: list[Path] = []
+    for start in paths:
+        current = Path(start)
+        while True:
+            try:
+                info = stat(current)
+            except OSError:
+                info = None
+            if info is not None and (info.st_uid != 0 or info.st_mode & 0o022) and current not in found:
+                found.append(current)
+            if current.parent == current:
+                break
+            current = current.parent
+    return found
+
+
+def warn_if_tree_is_not_root_only(env: Env) -> None:
+    if not env.is_root:
+        return
+    risky = replaceable_by_others(
+        [Path(__file__).resolve(), Path(units.__file__).resolve(), Path(sys.executable)], env.stat)
+    if risky:
+        shown = ", ".join(str(p) for p in risky[:4]) + (" ..." if len(risky) > 4 else "")
+        print(f"kit_install.py: warning: you are root, and this tool runs Python files and an interpreter that another user "
+              f"can replace ({shown}). Anyone who can write them gets root at the next --write. Run it from a copy that only "
+              "root can write, with the virtualenv's Python.", file=sys.stderr)
+
+
 # ---- the output --------------------------------------------------------------------------------------------
 
 def _say(text: str = "") -> None:
@@ -455,7 +506,13 @@ def run(opts: argparse.Namespace, env: Env) -> int:
     show_plan(plan, opts.write)
     if not opts.write:
         show_next_steps(plan)
+        command = " ".join(shlex.quote(part) for part in
+                           [sys.executable, str(Path(__file__).resolve()), *opts.argv, "--write"])
+        _say()
+        _say("To do this for real, run as root with this same Python:")
+        _say(f"  sudo {command}")
         return 0
+    warn_if_tree_is_not_root_only(env)
     staged: list[tuple[Binary, bytes]] = []
     for binary in plan.binaries:
         if binary.state == "present":
@@ -484,6 +541,7 @@ def run(opts: argparse.Namespace, env: Env) -> int:
 def main(argv: list[str], env: Env | None = None) -> int:
     try:
         opts = _parser().parse_args(argv)
+        opts.argv = list(argv)
         if opts.help:
             print(USAGE)
             return 0
