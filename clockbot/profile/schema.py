@@ -413,7 +413,7 @@ class Reading(BaseModel):
     fail_min: int = Field(1, ge=1)  # probe only: failed samples (of `samples`) that make the reading 0
     timeout_s: float = Field(3.0, ge=0.2, le=10, allow_inf_nan=False)  # probe only: seconds per sample
     label: str | None = Field(None, min_length=1, max_length=60)  # owner text a person (and the model) reads
-    unit: Literal["ratio", "seconds", "count", "bytes", "flag"] | None = None  # load.py fills the default from the id suffix
+    unit: Literal["ratio", "seconds", "count", "bytes", "flag", "per_second"] | None = None  # load.py fills the default from the id suffix
 
     @field_validator("label")
     @classmethod
@@ -1246,13 +1246,17 @@ OFFERED_KEY_CAP = 200  # the most keys (an action, or an action and one of its t
 
 
 def default_unit(reading_id: str) -> str:
-    """The unit a declared reading has when it names none: `_ratio` is a ratio, `_s` is seconds, `_bytes` is bytes,
+    """The unit a declared reading has when it names none, from the last suffix of its id: `_per_s`, `_per_sec` or
+    `_per_second` is a rate (`per_second`, checked before `_s`, so `memory_growth_bytes_per_s` is no latency),
+    `_s`, `_sec` or `_seconds` (Prometheus' own base-unit name) is seconds, `_ratio` is a ratio, `_bytes` is bytes,
     anything else a count. The agent view uses this function, so the rule has one home."""
     if reading_id.endswith("_ratio"):
         return "ratio"
     if reading_id.endswith("_bytes"):
         return "bytes"
-    if reading_id.endswith("_s"):
+    if reading_id.endswith(("_per_s", "_per_sec", "_per_second")):
+        return "per_second"
+    if reading_id.endswith(("_s", "_sec", "_seconds")):
         return "seconds"
     return "count"
 
