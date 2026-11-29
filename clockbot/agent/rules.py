@@ -301,6 +301,15 @@ def unbound(alerts: list[dict], view: AppView) -> list[str]:
     return out
 
 
+def _held_why(o: CheckOutcome) -> str:
+    """Why a fix whose evidence is met did not run: its watch mode (with the owner's command), or the limit."""
+    if o.mode == "watch":
+        return (f"it is in watch mode, so Clockbot only reports it; to let it run after a yes: "
+                f"{ALLOW_CMD.format(action=o.candidate.op)}")
+    return "; ".join(str(c.get("detail") or c.get("name")) for c in o.checks
+                     if c.get("state") != MET) or "a limit holds it back"
+
+
 async def decide(ops: OpsClient, alerts: list[dict], view: AppView, resolved: dict | None, done: set[str],
                  acted: bool = False) -> Decision:
     """One round of the table. `acted` = this incident already ran a fix: then 'no more fixes' is not a
@@ -325,17 +334,16 @@ async def decide(ops: OpsClient, alerts: list[dict], view: AppView, resolved: di
     held = [o for o in outcomes if o.state == GATED]
     impact = await read_impact(ops, view)
     if impact.state == "none":
+        if held:  # said plainly: which fix's evidence was met, that no impact line failed, and that nothing was done
+            o = held[0]
+            return Decision(NO_ACTION, f"{o.candidate.key} ({view.words(o.candidate.op, o.candidate.params)}): its "
+                                       f"evidence checks are met, but {_held_why(o)}; no impact line failed "
+                                       f"({impact.words()}), so nothing was done", outcomes=outcomes, impact=impact)
         return Decision(NO_ACTION, "no fix is met and every impact line holds: nothing to fix", outcomes=outcomes,
                         impact=impact)
     if held:
         o = held[0]
-        if o.mode == "watch":
-            why = (f"it is in watch mode, so Clockbot only reports it; to let it run after a yes: "
-                   f"{ALLOW_CMD.format(action=o.candidate.op)}")
-        else:
-            why = "; ".join(str(c.get("detail") or c.get("name")) for c in o.checks
-                            if c.get("state") != MET) or "a limit holds it back"
-        return Decision(HANDOVER, f"{o.candidate.key} would fix it: its evidence checks are met, but {why}",
+        return Decision(HANDOVER, f"{o.candidate.key} would fix it: its evidence checks are met, but {_held_why(o)}",
                         outcomes=outcomes, impact=impact)
     if impact.state == "unknown":
         return Decision(HANDOVER, f"no fix is met and customer impact is unknown ({impact.words()})",

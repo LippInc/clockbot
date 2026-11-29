@@ -37,7 +37,7 @@ VERB_WORDS = {
     "rollback": "roll {target} back to its previous release ({id})",
     "restart": "restart {target}",
     "compress_logs": "compress the rotated logs of {target}",
-    "set_switch": "switch to {id}",
+    "set_switch": "switch {target} to {id}",
     "run_action": "run {id}",
     "scale": "scale {target}",
     "page": "page with {id}",

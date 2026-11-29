@@ -55,10 +55,10 @@ def test_every_offered_fix_reads_in_verb_words_never_the_bare_id():
         "restart_service:shop-green": "restart shop-green",
         "compress_logs:shop-blue": "compress the rotated logs of shop-blue",
         "compress_logs:shop-green": "compress the rotated logs of shop-green",
-        "flag_log_level_info": "switch to flag_log_level_info",
-        "flag_degraded_on": "switch to flag_degraded_on",
-        "flag_degraded_off": "switch to flag_degraded_off",
-        "flag_recommendations_off": "switch to flag_recommendations_off",
+        "flag_log_level_info": "switch shop to flag_log_level_info",
+        "flag_degraded_on": "switch shop to flag_degraded_on",
+        "flag_degraded_off": "switch shop to flag_degraded_off",
+        "flag_recommendations_off": "switch shop to flag_recommendations_off",
     }
     assert all(w != k for k, w in got.items())
     p = AppView(view_dict("p"))
@@ -68,7 +68,7 @@ def test_every_offered_fix_reads_in_verb_words_never_the_bare_id():
 def test_known_bad_an_off_switch_never_reads_as_switching_something_on():
     v = AppView(view_dict("sandbox"))
     w = v.words("flag_degraded_off", {})
-    assert w == "switch to flag_degraded_off" and not w.endswith(" on") and " on " not in f" {w} "
+    assert w == "switch shop to flag_degraded_off" and not w.endswith(" on") and " on " not in f" {w} "
     assert v.words("flag_degraded_on", {}) != w  # the two switches of one setting never read alike
 
 

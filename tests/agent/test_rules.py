@@ -171,6 +171,28 @@ async def test_a_watch_action_that_would_fix_it_carries_the_owners_allow_command
     assert any(r.get("allow_cmd") == ALLOW for r in rows)
 
 
+async def test_a_watch_fix_met_while_every_impact_line_holds_is_no_action_said_plainly(tmp_path):
+    """Lead ruling 3: NO_ACTION, and the decision and the outcome's reason name the fix whose evidence was met, say
+    that no impact line failed, and that nothing was done."""
+    ops = deploy_ops("watch")
+    ops.set(**{"client.success_ratio": 1.0})  # customers fine
+    d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], AppView(ops.view), {"shop": "shop-green"}, set())
+    assert d.kind == rules.NO_ACTION and d.outcomes[0].state == rules.GATED
+    for part in ("switch_back (roll shop back to its previous release (switch_back)): its evidence checks are met",
+                 "watch mode", ALLOW, "no impact line failed (client.success_ratio 1.0 (needs >= 0.99)",
+                 "so nothing was done"):
+        assert part in d.reason, part
+    m = manager(tmp_path, deploy_ops("watch"))
+    m.ops.set(**{"client.success_ratio": 1.0})
+    m.on_alerts([alert("ShopErrorRateHigh", "shop")])
+    await finish(m)
+    e = evs(m)
+    assert m.ops.ran() == []
+    [out] = [x["data"] for x in e if x["type"] == "outcome"]
+    assert out["outcome"] == rep.NO_ACTION and "so nothing was done" in str(out)
+    assert any("no impact line failed" in str(x["data"].get("reason")) for x in e if x["type"] == "decision")
+
+
 async def test_known_bad_an_auto_action_never_carries_an_allow_command():
     ops = deploy_ops("auto")
     d = await rules.decide(ops, [alert("ShopErrorRateHigh", "shop")], AppView(ops.view), {"shop": "shop-green"}, set())
