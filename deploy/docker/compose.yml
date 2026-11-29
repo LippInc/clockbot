@@ -103,6 +103,10 @@ services:
       - opsdata:/data
       - {type: bind, source: "${CLOCKBOT_FILE:-./clockbot.yaml}", target: /etc/clockbot/clockbot.yaml, read_only: true,
          bind: {create_host_path: false}}
+      # A disk reading or a compress_logs folder works only on a folder mounted here at the SAME path as on the host
+      # (the ops API refuses to start otherwise; README, "Disks and log folders"). Read-only reads a disk's use;
+      # compress_logs needs the line without read_only:
+      # - {type: bind, source: /var/log/myapp, target: /var/log/myapp, read_only: true, bind: {create_host_path: false}}
     networks:
       opsnet: {aliases: [opsapi-ops]}
       app: {}

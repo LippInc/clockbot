@@ -93,6 +93,29 @@ docker compose -f deploy/docker/compose.yml down        # keeps the audit log (v
 docker compose -f deploy/docker/compose.yml down -v     # removes it too
 ```
 
+## Disks and log folders
+
+The ops API is a container, so it sees only the folders you mount into it. A disk reading
+(`disk./var/log.used_ratio`, or a `disks` entry) or a `compress_logs` folder works on a folder you mount **at the same
+path as on the host**; without the mount the ops API would measure its own container's disk, so it refuses to start
+instead, naming the path and the line to add. `init` drafts these lines (commented out) for each bind mount of your app
+whose path says `log`.
+
+Add one line under `opsapi:` `volumes:` in `deploy/docker/compose.yml`:
+
+```yaml
+      # to read a disk's use: read-only is enough
+      - {type: bind, source: /var/log/myapp, target: /var/log/myapp, read_only: true, bind: {create_host_path: false}}
+      # to run compress_logs on a folder: the same line without read_only, and the folder must let the ops API's user
+      # (uid 10001) write: `chown 10001 /var/log/myapp`, or `chmod o+w` it
+      - {type: bind, source: /srv/myapp/logs, target: /srv/myapp/logs, bind: {create_host_path: false}}
+```
+
+Then `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`. `compress_logs` gzips rotated files
+(`app.log.1`, never the live one) in that folder only, keeps the content, and works even when the app's container is
+stopped. It stays in `watch` until you `allow` it (section 5). Only mount what you want Clockbot to read or compress:
+a folder you do not mount is never touched.
+
 ## What is isolated
 
 Only `opsapi` is on your network. A request that comes from your network gets `/health` and the alert routes
