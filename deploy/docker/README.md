@@ -24,7 +24,8 @@ python tools/setup.py init --app myapp     # --app: the Compose project name; wr
 label, then `docker inspect` of those); it starts, stops and changes nothing. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
-pick a `page:` target. Every action starts in `watch` (Clockbot looks and pages, changes nothing).
+pick a `page:` target. Every restart starts in `watch` (Clockbot looks and pages, changes nothing). A log compression line is
+drafted `auto` (it needs no word and keeps the content), but stays commented out until you allow writes to its folder.
 
 To find a service's health URL, `init` asks each published port (or, for a service that publishes none, its container port at its
 address on the app's network, when `init` can reach that network from this host; the file still gets the service name) for the path

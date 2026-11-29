@@ -167,3 +167,60 @@ def test_the_host_draft_comments_a_monitoring_unit_the_same_way(tmp_path):
     assert len(g) == 1 and g[0].startswith("#  - {reading: ") and g[0].endswith(NOTE_B)
     prof = _viability(tmp_path / "clockbot.yaml")
     assert "notes-web.up" in [c.reading for c in prof.impact] and not [c for c in prof.impact if "grafana" in c.reading]
+
+
+# ---- C: log compression is drafted ready to run on its own -------------------------------------------
+def _with_logs(tmp_path):
+    from tests.setup import test_init_disks as DK
+    text, said = DK.draft(tmp_path, [DK.bind("/srv/demo/logs", "/app/logs")])
+    return text, said
+
+
+def test_compress_line_is_drafted_auto_commented_with_the_one_sentence(tmp_path):
+    from tests.setup.test_init_docker import auto_failures
+    text, said = _with_logs(tmp_path)
+    c = [ln for ln in text.splitlines() if 'verb: "compress_logs"' in ln]
+    assert len(c) == 1 and c[0].startswith("#  ") and 'mode: "auto"' in c[0] and 'mode: "watch"' not in c[0]
+    assert "once you allow writes to this folder, delete the first character of this line (the #) and Clockbot " \
+           "compresses rotated logs on its own" in c[0]
+    r = [ln for ln in text.splitlines() if ln.lstrip().startswith('"restart_')]
+    assert r and all('mode: "watch"' in ln and "auto" not in ln for ln in r)       # restarts keep watch
+    assert auto_failures(text) == [] and "A log compression line is" in text
+    from clockbot.profile import load
+    assert {a.mode for a in load(tmp_path / "clockbot.yaml").actions.values()} == {"watch"}   # nothing live is auto
+
+
+def test_switching_the_compress_line_on_loads_it_as_auto_and_check_passes(tmp_path):
+    text, _ = _with_logs(tmp_path)
+    lines = text.splitlines()
+    i = next(n for n, ln in enumerate(lines) if 'verb: "compress_logs"' in ln)
+    lines[i] = lines[i][1:]
+    path = tmp_path / "on.yaml"
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+    prof = _viability(path)
+    assert prof.mode_table()["compress_web"] == "auto"
+    assert prof.mode_table()["restart_web"] == "watch"
+
+
+def test_the_host_draft_writes_the_compress_line_auto_too(tmp_path):
+    from tests.setup import test_init_host_discover as HD
+    from tests.setup.test_init_docker import auto_failures
+    text, said, d, host, fetch = HD.draft(tmp_path)
+    c = [ln for ln in text.splitlines() if 'verb: "compress_logs"' in ln]
+    assert c and all(ln.startswith("#") and 'mode: "auto"' in ln for ln in c)
+    assert auto_failures(text) == []
+    assert "A log compression line is" in text
+
+
+def test_the_allow_command_suggests_auto_only_for_a_verb_whose_ceiling_is_auto():
+    from clockbot.agent import rules
+    from clockbot.profile.verbs import allow_word
+    assert [allow_word(v) for v in ("compress_logs", "restart", "rollback", "set_switch", "run_action", "scale",
+                                    "nonsense", None)] == ["auto", "ask", "ask", "ask", "ask", "ask", "ask", "ask"]
+    cand = rules.Candidate("compress_web", {}, "DiskFull", "when it is full")
+    for verb, word in (("compress_logs", "auto"), ("restart", "ask"), (None, "ask")):
+        o = rules.CheckOutcome(cand, False, [{"name": "evidence", "state": "met"}], mode="watch", verb=verb)
+        assert o.as_dict()["allow_cmd"] == f"python tools/setup.py allow compress_web {word}"
+        assert f"allow compress_web {word}" in rules._held_why(o)
+    assert "on its own" in rules._held_why(rules.CheckOutcome(cand, False, mode="watch", verb="compress_logs"))
+    assert "after a yes" in rules._held_why(rules.CheckOutcome(cand, False, mode="watch", verb="restart"))

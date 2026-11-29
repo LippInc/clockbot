@@ -16,6 +16,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..profile.verbs import allow_word
 from .appview import AppView, ViewError, alert_service
 from .opsclient import OpsClient, SourceDown
 from .verifier import OPS, number
@@ -23,7 +24,7 @@ from .verifier import OPS, number
 ACT, NO_ACTION, HANDOVER = "ACT", "NO_ACTION", "HANDOVER"
 MET, NOT_MET, NOT_CHECKED, GATED = "met", "not_met", "not_checked", "gated"
 GATE_CHECKS = ("runbook_allows", "budget", "day_cap", "approved")  # limits on acting, not evidence about the fault
-ALLOW_CMD = "python tools/setup.py allow {action} ask"            # how an owner lets a watch action run after a yes
+ALLOW_CMD = "python tools/setup.py allow {action} {mode}"         # how an owner lets a watch action run: ask (after a yes), or auto when its verb's ceiling is auto
 
 
 def op_key(op: str, params: dict) -> str:
@@ -60,6 +61,7 @@ class CheckOutcome:
     error: str = ""     # the check call itself failed: the candidate counts as not checked
     mode: str | None = None            # the action's mode, as the ops API answered it
     needs_approval: bool = False       # an `ask` action: it runs only after a human's yes
+    verb: str | None = None            # the action's verb, as the ops API answered it (picks ask or auto in the allow command)
 
     @property
     def state(self) -> str:
@@ -80,7 +82,7 @@ class CheckOutcome:
         if self.needs_approval:
             out["needs_approval"] = True
         if self.mode == "watch" and self.state == GATED:
-            out["allow_cmd"] = ALLOW_CMD.format(action=self.candidate.op)
+            out["allow_cmd"] = ALLOW_CMD.format(action=self.candidate.op, mode=allow_word(self.verb))
         return out
 
 
@@ -201,7 +203,7 @@ async def check_candidate(ops: OpsClient, c: Candidate) -> CheckOutcome:
         return CheckOutcome(c, False, error=f"check refused: status {r.status_code} {json.dumps(r.body)[:200]}")
     return CheckOutcome(c, bool(r.body.get("would_run")), list(r.body.get("checks") or []),
                         bool(r.body.get("lockdown")), mode=r.body.get("mode"),
-                        needs_approval=bool(r.body.get("needs_approval")))
+                        needs_approval=bool(r.body.get("needs_approval")), verb=r.body.get("verb"))
 
 
 async def read_impact(ops: OpsClient, view: AppView) -> Impact:
@@ -238,8 +240,10 @@ def unbound(alerts: list[dict], view: AppView) -> list[str]:
 def _held_why(o: CheckOutcome) -> str:
     """Why a fix whose evidence is met did not run: its watch mode (with the owner's command), or the limit."""
     if o.mode == "watch":
-        return (f"it is in watch mode, so Clockbot only reports it; to let it run after a yes: "
-                f"{ALLOW_CMD.format(action=o.candidate.op)}")
+        mode = allow_word(o.verb)
+        return (f"it is in watch mode, so Clockbot only reports it; to let it run "
+                f"{'on its own' if mode == 'auto' else 'after a yes'}: "
+                f"{ALLOW_CMD.format(action=o.candidate.op, mode=mode)}")
     return "; ".join(f"{c.get('name')}: {c.get('detail')}" if c.get("detail") else str(c.get("name"))
                      for c in o.checks if c.get("state") != MET) or "a limit holds it back"
 

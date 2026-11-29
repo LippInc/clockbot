@@ -67,7 +67,8 @@ Two keys worth adding to that file:
   above the longest normal boot when that is over 2 minutes: left too low, an alert can fire while the service is still
   booting, and with its restart in `auto` Clockbot restarts a booting service.
 
-Every action starts in `watch` (Clockbot looks and pages, changes nothing). `platform: {kind: process, port: 9000}`
+Every restart starts in `watch` (Clockbot looks and pages, changes nothing). A log compression line is drafted `auto` (it needs
+no word and keeps the content), but stays commented out until you allow writes to its folder. `platform: {kind: process, port: 9000}`
 watches something that only listens on a local port. Only the units a `restart` action targets get a sudo line.
 If the app runs in Docker Compose instead, `python3 tools/setup.py init --app <project>` drafts a file from the running
 containers (it needs Docker); the host install reads Compose first and reads systemd when it finds no Compose app.

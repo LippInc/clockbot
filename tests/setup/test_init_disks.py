@@ -1,5 +1,5 @@
 """`init --app`: a bind mount of the app that looks like a log folder gets a commented block (a disk reading and a
-compress_logs action in watch) and one "You decide these" line naming the compose mount the ops API needs. Init never
+compress_logs action drafted auto, still commented out) and one "You decide these" line naming the compose mount the ops API needs. Init never
 writes a mount into the owner's files, and a named volume (its host path is Docker's) gets nothing."""
 from __future__ import annotations
 
@@ -28,7 +28,7 @@ def test_a_log_bind_mount_gets_a_commented_block_and_a_decide_line(tmp_path):
     text, said = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
     block = [ln for ln in text.splitlines() if "/srv/demo/logs" in ln]
     assert any("disk./srv/demo/logs.used_ratio" in ln for ln in block)
-    assert any('verb: "compress_logs"' in ln and 'folder: "/srv/demo/logs"' in ln and 'mode: "watch"' in ln
+    assert any('verb: "compress_logs"' in ln and 'folder: "/srv/demo/logs"' in ln and 'mode: "auto"' in ln
                for ln in block)
     assert all(ln.lstrip().startswith("#") for ln in block)             # commented: nothing is switched on
     decide = [ln for ln in said.splitlines() if "/srv/demo/logs" in ln and "volumes" in ln]
@@ -80,7 +80,7 @@ def test_the_host_install_needs_no_mount_line(tmp_path):
 
 
 def test_the_commented_lines_are_valid_when_the_owner_deletes_the_first_character(tmp_path):
-    """The owner switches the block on by deleting the first character, the #, of its two lines: it must then load, in watch."""
+    """The owner switches the block on by deleting the first character, the #, of its two lines: it must then load (the compress line in auto, the verb's own ceiling)."""
     text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
     lines = text.splitlines()
     at = [i for i, ln in enumerate(lines) if ln.startswith("#") and "/srv/demo/logs" in ln]
@@ -90,7 +90,7 @@ def test_the_commented_lines_are_valid_when_the_owner_deletes_the_first_characte
     (tmp_path / "on.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
     p = load(tmp_path / "on.yaml")
     a = p.actions["compress_web"]
-    assert a.verb == "compress_logs" and a.folder == "/srv/demo/logs" and p.mode_table()["compress_web"] == "watch"
+    assert a.verb == "compress_logs" and a.folder == "/srv/demo/logs" and p.mode_table()["compress_web"] == "auto"
     assert any(c.reading == "disk./srv/demo/logs.used_ratio" for c in p.impact)
 
 

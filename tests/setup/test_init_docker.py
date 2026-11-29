@@ -445,7 +445,29 @@ def test_every_string_value_in_the_draft_is_quoted(tmp_path):
 
 
 # ---- the words only a human may write -----------------------------------------------------------------
-FORBIDDEN_ANYWHERE = ("rollback_safe", "reversible", "undo", "mode: ask", "mode: auto", "mode: \"ask\"", "mode: \"auto\"")
+FORBIDDEN_ANYWHERE = ("rollback_safe", "reversible", "undo", "mode: ask", "mode: \"ask\"")
+AUTO_RE = re.compile(r"\bmode:\s*[\"']?auto\b")
+
+
+def auto_failures(text: str) -> list:
+    """`mode: auto` in a draft is allowed in one place only: a commented compress_logs line (the verb's own ceiling is
+    auto and the driver keeps the content; the owner still has to allow writes to the folder). Never on a restart line,
+    never on any live line. -> the offending lines."""
+    bad = []
+    for ln in text.splitlines():
+        if AUTO_RE.search(ln.split("   # ", 1)[0]):
+            if not (ln.startswith("#") and 'verb: "compress_logs"' in ln) or "restart" in ln.split("   # ", 1)[0]:
+                bad.append(ln)
+    return bad
+
+
+def test_known_bad_the_auto_check_fails_a_planted_restart_auto_and_a_live_compress_auto():
+    restart = '  "restart_web": {verb: "restart", targets: ["web"], mode: "auto", budget: "2/h"}'
+    live = '  "compress_web": {verb: "compress_logs", targets: ["web"], folder: "/l", ratio: 0.85, mode: "auto"}'
+    ok = "#" + live
+    assert auto_failures(restart) == [restart] and auto_failures(live) == [live]
+    assert auto_failures("#" + restart) == ["#" + restart]                      # even commented, a restart is never auto
+    assert auto_failures(ok) == [] and auto_failures("") == []
 
 
 def all_drafts(tmp_path):
@@ -465,6 +487,8 @@ def test_known_bad_the_draft_never_writes_a_word_only_a_human_may_write(tmp_path
         for word in FORBIDDEN_ANYWHERE:
             assert word not in text, (name, word)
             assert word not in said, (name, word)
+        assert not auto_failures(text), name
+        assert not AUTO_RE.search(said), name
         assert "mode: \"watch\"" in text
         n_actions = len(re.findall(r'^  "restart_', text, re.M))
         assert text.count("#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing") == n_actions

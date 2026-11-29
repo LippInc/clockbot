@@ -1511,7 +1511,8 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
     q = D.q
     add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.")
     add("# init only read. A line starting with # is something it could not read: you decide it.")
-    add("# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).")
+    add("# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is")
+    add("# written auto but stays commented until you allow writes to its folder.")
     add("version: 1")
     add("app:")
     if d.app_guessed:

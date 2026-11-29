@@ -52,6 +52,7 @@ from ..alerts.intake import AlertIntake
 from ..alerts.replay import ReplayGuard
 from ..alerts.views import agent_view
 from ..profile import Profile, ProfileError, Reason, load as load_profile
+from ..profile.verbs import allow_word
 from ..readings import ReadingsSource, mounts
 from ..readings.runtime import SourceBusy, run_sync
 from ..runbooks import load_runbooks
@@ -936,7 +937,7 @@ def create_app(settings: config.Settings | None = None, http: httpx.AsyncClient 
             if handle.mode == "watch":
                 return op_refused(handle, "mode_watch", "this action is in watch mode: it only reports what it "
                                   "would do", req, params, checks,
-                                  allow_cmd=f"python tools/setup.py allow {op} ask")
+                                  allow_cmd=f"python tools/setup.py allow {op} {allow_word(handle.verb)}")
             if handle.mode == "ask" and not req.approval_id:
                 return op_refused(handle, "approval_required", "this action runs only with a human's approval",
                                   req, params, checks)

@@ -6,8 +6,10 @@ STANDARD LIBRARY ONLY: the host may have a bare Python 3.10+ without Clockbot's 
 runs anything inside a container. It copies identifiers only (project, service and image names, port numbers,
 each matching `^[A-Za-z0-9_.-]{1,63}$`); a label value, an env value, a command line or any other text an image
 author wrote never reaches the file or the summary. It never writes the words only a human may write
-(`stateless`, `rollback_safe`, `reversible`, `undo`) and never writes `mode: ask` or `mode: auto`: whatever it
-cannot read from the app stays a commented-out line that names what the human must decide.
+(`stateless`, `rollback_safe`, `reversible`, `undo`) and never writes `mode: ask`. Every restart is written in
+`mode: "watch"`. The one `mode: "auto"` it writes is on a log folder's `compress_logs` line, and that line is a
+comment until the owner allows writes to the folder (the verb's own ceiling is auto and the driver keeps the
+content). Whatever it cannot read from the app stays a commented-out line that names what the human must decide.
 
 Three injectable seams keep it testable without Docker or a network:
     run(argv) -> (exit_code, stdout)                          runs one command, no shell
@@ -1560,13 +1562,18 @@ def actions_off_header(n: int, mount: str = "") -> str:
 
 
 def compress_lines(logs: list, restartable: bool, mount: str = "") -> list:
-    """Each log folder's compress_logs action, `off(...)`, in watch. When a real `actions:` block exists each line names
-    its own switch-on; when the block's header is off, that header says it for all of them."""
+    """Each log folder's compress_logs action, `off(...)`, ready to run on its own (`mode: "auto"`: the verb needs no
+    word and the driver keeps the content). It stays a comment until the owner allows writes to the folder. When a real
+    `actions:` block exists each line names its own switch-on; when the block's header is off, that header says it for
+    all of them."""
     return [off(f"  {q(aid)}: {{verb: \"compress_logs\", targets: [{', '.join(q(f) for f in fids)}], folder: {q(path)}, "
-                f"ratio: 0.85, mode: \"watch\", budget: \"2/h\"}}   # <- log folder {path}; it stays in watch until you "
-                "allow it" + (f"; to trim its rotated logs, {mount.replace('{folder}', path)}"
-                              "delete the first character of this line (the #)"
-                              if restartable else ""))
+                f"ratio: 0.85, mode: \"auto\", budget: \"2/h\"}}   # <- log folder {path}; "
+                + (f"once you allow writes to this folder, delete the first character of this line (the #) and "
+                   "Clockbot compresses rotated logs on its own. To allow writes: "
+                   + mount.replace('{folder}', path).removesuffix(", then ").removesuffix(" then ")
+                   if restartable else
+                   "once you allow writes to this folder, delete the # (see the `actions:` line above) and Clockbot "
+                   "compresses rotated logs on its own"))
             for path, fids, aid in logs]
 
 
@@ -1861,7 +1868,8 @@ def render(found: Found, install: str = "docker") -> str:
     fid = {s.name: s.fid for s in found.services.values()}
     add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.")
     add("# init only read. A line starting with # is something it could not read: you decide it.")
-    add("# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).")
+    add("# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is")
+    add("# written auto but stays commented until you allow writes to its folder.")
     add("version: 1")
     add("app:")
     add(f"  name: {q(found.project)}")

@@ -447,7 +447,8 @@ Next steps (Docker install: the commands of deploy/docker/README.md, in order; r
 
 EXPECTED_DOCKER_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.
 # init only read. A line starting with # is something it could not read: you decide it.
-# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).
+# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is
+# written auto but stays commented until you allow writes to its folder.
 version: 1
 app:
   name: "demo"
@@ -519,7 +520,8 @@ Next (host install): follow deploy/host/README.md. Check the file first; this wo
 
 EXPECTED_HOST_FILE = """# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.
 # init only read. A line starting with # is something it could not read: you decide it.
-# Every action is written in watch mode (Clockbot looks and pages; it changes nothing).
+# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is
+# written auto but stays commented until you allow writes to its folder.
 version: 1
 app:
   name: "notes"   # <- init's guess from the unit names; change it to your app's name
@@ -553,7 +555,7 @@ actions:
   "restart_nginx": {verb: "restart", targets: ["nginx"], mode: "watch", budget: "2/h"}
   # restart stops at ask until service notes-web says stateless: true (the commented line above)
   "restart_notes-web": {verb: "restart", targets: ["notes-web"], mode: "watch", budget: "2/h"}
-#  "compress_notes-web": {verb: "compress_logs", targets: ["notes-web"], folder: "/var/log/notes-web", ratio: 0.85, mode: "watch", budget: "2/h"}   # <- log folder /var/log/notes-web; it stays in watch until you allow it; to trim its rotated logs, first let the ops API write there (`sudo systemctl edit clockbot-opsapi`, add `[Service]` and `ReadWritePaths=/var/log/notes-web`, then `sudo systemctl restart clockbot-opsapi`), then delete the first character of this line (the #)
+#  "compress_notes-web": {verb: "compress_logs", targets: ["notes-web"], folder: "/var/log/notes-web", ratio: 0.85, mode: "auto", budget: "2/h"}   # <- log folder /var/log/notes-web; once you allow writes to this folder, delete the first character of this line (the #) and Clockbot compresses rotated logs on its own. To allow writes: first let the ops API write there (`sudo systemctl edit clockbot-opsapi`, add `[Service]` and `ReadWritePaths=/var/log/notes-web`, then `sudo systemctl restart clockbot-opsapi`)
 # To be paged on your phone or in Slack: delete the page line below, then the first character (the #) of one of these two lines
 # (the env var holds your ntfy topic URL, or the Slack webhook URL; switching on both is refused: one page line):
 #page: {kind: "ntfy", url_env: "NTFY_URL"}
