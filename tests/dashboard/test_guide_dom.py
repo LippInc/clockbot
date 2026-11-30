@@ -38,7 +38,7 @@ def test_arrive_is_the_dashboard_with_the_break_panel_first_and_one_main_button(
     assert s["bodyGuide"] is True and s["bodyPage"] == "arrive"
     assert s["gridFirst"] == "break"                        # the action leads the page
     assert s["nowH"] == "Break this store and watch Clockbot fix it."
-    assert "not told which one" in s["nowSub"] and "2:00" in s["nowSub"]
+    assert "not told which" in s["nowSub"]
     assert s["surpriseBtn"] == {"hidden": False, "disabled": False}
     assert s["faultsInDisclosure"] == "details"             # the named faults sit behind "Or pick the fault yourself"
     assert s["breakHidden"] is False
@@ -303,3 +303,35 @@ def test_a_page_from_another_run_than_the_one_on_screen_says_so():
     assert "from an earlier run" in (a["pagesText"] or ""), a["pagesText"]
     op = _run_dashboard_dom(config(chaos_url=None, card_url=None, public_demo=False), world=w)
     assert "from an earlier run" not in (op["pagesText"] or "")      # the operator page is unchanged
+
+
+
+# ---- round 3: the store card is the one loud thing; fewer things on the page ----
+def test_a_failing_reading_turns_the_store_card_red_with_its_tape_and_a_reset_turns_it_neutral():
+    bad = run(world=make_world(status=status_with(BAD)), script=[{"wait": 6}, {"snap": "a"}])["a"]
+    assert bad["healthTone"] == "bad" and bad["storeTone"] == "bad"
+    assert bad["storeWord"] == "Shoppers are getting errors"
+    assert bad["tapeBad"] >= 1                                  # the 2-minute tape shows the bad readings as red bars
+    ok = run(world=make_world(status=status_with(GOOD)))
+    assert ok["healthTone"] == "ok"
+    reset = run(world=_just_closed_world(20, BAD))
+    assert reset["healthTone"] == "reset" and reset["storeTone"] == "reset"   # our cleanup is never shown red
+
+
+def test_the_public_page_keeps_two_chips_and_folds_the_log():
+    s = run(world=make_world(status=status_with(GOOD)))
+    assert set(s["chipLabels"]) <= {"Agent", "Cost so far", "Incident cost", "Dashboard"}, s["chipLabels"]
+    assert "Agent" in s["chipLabels"]
+    assert s["logMore"] == "Show the full log"
+    op = run(config(chaos_url=None, card_url=None, public_demo=False), world=make_world(status=status_with(GOOD)))
+    assert "Stream" in op["chipLabels"] and op["logMore"] is None     # the operator page is unchanged
+
+
+def test_done_says_in_one_line_whether_this_run_paged_the_human():
+    onset = time.time() - 300
+    iid_ = mk_iid(onset, "9140")
+    w = make_world(incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   brk=break_resp("disk-fill", onset - 20), cards=cards_payload([pass_card(iid_, onset)]))
+    d = run(world=w, script=[{"click": "#break button.brk"}, {"wait": 6}, {"snap": "done"}])["done"]
+    assert d["bodyPage"] == "done"
+    assert "No page: it fixed it alone." in d["nowSub"], d["nowSub"]

@@ -903,3 +903,29 @@ body.guide .now-card[hidden] { display: none; }
 }
 body.guide .pg-earlier { flex-basis: 100%; font-size: 12px; color: var(--ink-3); }
 body.guide .pg-head { flex-wrap: wrap; }
+
+/* ---- round 3: fewer things, and the store card as the one loud thing when the store breaks ---- */
+body.guide.is-public #approvals, body.guide.is-public .pages { display: none; }   /* approvals are off here; this run's page is one line */
+body.guide .r-name { display: none; }            /* plain names only; the technical name is the tile's tooltip */
+body.guide .r-words { font-size: 13px; color: var(--ink); }
+body.guide .now-steps li { color: var(--ink-3); }
+/* the log: what it thinks and the last 4 steps; the rest behind "Show the full log" */
+body.guide:not(.log-open) #timeline > li:nth-last-child(n+5) { display: none; }
+body.guide .log-more { align-self: flex-start; margin-top: 8px; }
+/* the store card: calm when all is well, red-tinted and loud when shoppers feel it, blue while we reset */
+body.guide .health { transition: background-color 0.3s, border-color 0.3s; }
+body.guide .health[data-tone="bad"] { background: linear-gradient(180deg, rgba(255, 77, 94, 0.16), rgba(255, 77, 94, 0.06)); border-color: rgba(255, 77, 94, 0.55); }
+body.guide .health[data-tone="reset"] { border-color: rgba(154, 174, 255, 0.4); }
+body.guide .store { border-left: 0; padding-left: 0; gap: 6px; }
+body.guide .store-word { font-size: 24px; line-height: 1.15; letter-spacing: -0.01em; }
+body.guide .store[data-tone="bad"] .store-word { color: #ff6b79; }
+body.guide .store[data-tone="bad"] .store-sub { color: var(--ink); }
+body.guide .tape { display: grid; grid-template-columns: repeat(48, minmax(0, 1fr)); gap: 2px; height: 22px; margin-top: 6px; }
+body.guide .tape i { display: block; border-radius: 1px; background: rgba(154, 174, 255, 0.1); }
+body.guide .tape i.t-ok { background: rgba(110, 231, 168, 0.55); }
+body.guide .tape i.t-bad { background: var(--red); }
+body.guide .tape i.t-reset { background: rgba(154, 174, 255, 0.55); }
+body.guide .tape i.t-nodata { background: rgba(154, 174, 255, 0.18); }
+body.guide .tape-l { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 10px; color: var(--ink-4); }
+body.guide .health[data-tone="bad"] .reading.bad { background: rgba(255, 77, 94, 0.1); border-radius: 6px; }
+body.guide .health[data-tone="bad"] .reading.bad .r-words, body.guide .health[data-tone="bad"] .reading.bad .r-val { color: #ff6b79; }

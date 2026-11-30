@@ -504,6 +504,7 @@
       if (!res.ok || !res.body) throw new Error(`status ${res.status}`);
       S.status = res.body;
       S.statusErr = null;
+      fakeStore();
       S.statusAt = t1;
       const at = res.body.summary && res.body.summary.at;
       if (typeof at === "number" && t1 - t0 < 1500) {   // the ops API's clock, for the incident clock
@@ -556,7 +557,9 @@
     const down = Object.keys(errs).filter((k) => k !== "agent" && k !== "state");
     if (S.statusErr) items.push(chip("Dashboard", "unreachable", "bad", S.statusErr));
     else if (down.length) items.push(chip("Not answering", down.join(", "), "warn", down.map((k) => `${k}: ${errs[k]}`).join("; ")));
-    ul.replaceChildren(...items);
+    // the public demo page keeps two chips: the agent is live, and what this run costs
+    const keep = GUIDE.built && S.publicDemo ? items.filter((li) => /^(Agent|Cost so far|Incident cost|Dashboard)$/.test(li.firstChild.textContent)) : items;
+    ul.replaceChildren(...keep);
   }
 
   // ---- kill and lockdown ----------------------------------------------------------------------------------
@@ -593,7 +596,7 @@
     pollNowTimer = setTimeout(async () => {
       try {
         const res = await getJSON("/api/status");
-        if (res.ok && res.body) { S.status = res.body; S.statusErr = null; }
+        if (res.ok && res.body) { S.status = res.body; S.statusErr = null; fakeStore(); }
       } catch (e) { /* the regular poll reports it */ }
       renderChips(); renderLock(); renderHealth(); renderApprovals(); renderPages(); renderStale();
     }, 150);
@@ -1303,7 +1306,7 @@
     const head = $("log-head");
     const r = S.shown && S.incidents.get(S.shown);
     const kids = [h("h2", { class: "label", id: "log-title" }, "Shift log", h("span", { class: "label-note", text: r ? (S.pinned ? "a past incident" : r.d && r.d.open ? "live, as the agent writes it" : "the last incident") : "the agent's audit events, live" }))];
-    if (GUIDE.built) kids.push(h("p", { class: "cap", id: "log-cap", text: CAPTIONS.log }));
+    if (GUIDE.built && CAPTIONS.log) kids.push(h("p", { class: "cap", id: "log-cap", text: CAPTIONS.log }));
     if (r && r.d && r.events.length) {
       const d = r.d;
       const line = h("div", { class: "lh-row" });
@@ -2029,21 +2032,22 @@
   // plain-words line for what is happening now, the store's side in shoppers' words, and a caption on each panel.
   // Keyed on chaos_url; without chaos_url (your own app) the operator layout is untouched.
   const GUIDE = { built: false, watched: null, now: null, nowSub: null, steps: [], stepsBox: null, intro: null, surpriseBtn: null,
-                  toCard: null, store: null, storeWord: null, storeSub: null, retryAt: 0 };
+                  toCard: null, store: null, storeWord: null, storeSub: null, retryAt: 0, tape: [], tapeAt: null, tapeBox: null };
   const GUIDE_STEPS = ["The store's alarm fires", "Clockbot reads the store", "It applies a fix", "It checks the fix held", "The grader gives its verdict"];
   const PAUSE_S = 100;            // the gate's pause after each run (deploy/public-demo/compose.public.yml), while the store resets
   const RESET_WINDOW_S = 150;     // after a close, a dip in the readings is our reset of the store, not the fault
   const ALARM_NOTE = "The store's alarms usually notice in about 15 to 20 s.";  // recorded runs: alarm 15-17 s after the break
   const CAPTIONS = {
-    health: "What the store's shoppers get right now, from its live readings. Red means outside its limit.",
-    clock: "Time since the alarm. One block is 10 s; the twelfth block is the 2:00 target.",
-    clockLast: "Last run, not a live one: its time from alarm to close. A new run starts the clock again.",
-    log: "Clockbot's own audit log of the run, written as it works. Details opens a line.",
-    card: "A separate grader reads the store on its own after each run and writes one word.",
-    approvals: "On your own install, a fix that needs your yes waits here. Approvals are off on this public page.",
-    pages: "Messages Clockbot sends to the human on call.",
-    past: "Earlier runs, newest first. Open one to read its log.",
+    health: "",
+    clock: "Time since the alarm; the twelfth block is the 2:00 target.",
+    clockLast: "Last run, not a live one.",
+    log: "",
+    card: "A separate grader checks the store after each run.",
+    approvals: "",
+    pages: "",
+    past: "Earlier runs, newest first.",
   };
+  const TAPE_N = 48;               // 48 readings, one every status poll (2.5 s): the last 2 minutes
   const STORE_WORDS = {
     "client.success_ratio": "Shopper requests that succeed",
     "client.checkout_p95_s": "Checkout time, slowest 1 in 20",
@@ -2051,6 +2055,17 @@
     "shop-green.up": "Store server, green copy",
     "payments.up": "Payments service",
   };
+  function fakeStore() {
+    // dev only, off unless the URL asks: ?fake-store=errors puts failing values into the readings this tab shows
+    let f = null;
+    try { f = new URLSearchParams(window.location.search).get("fake-store"); } catch (e) { return; }
+    const sum = S.status && S.status.summary;
+    if (f !== "errors" || !sum || !Array.isArray(sum.signals)) return;
+    for (const g of sum.signals) {
+      if (g && g.name === "client.success_ratio") { g.value = 0.353; g.holds = false; }
+      if (g && g.name === "payments.up") { g.value = 0; g.holds = false; }
+    }
+  }
   function closeTs(d) {
     if (!d) return null;
     if (d.outcomeEv && d.outcome && !OPEN_OUTCOMES.has(d.outcome)) return d.outcomeEv.ts;
@@ -2150,6 +2165,20 @@
              sub: "After each run we restart the store's servers, so a few readings dip for some seconds. This is our cleanup, not the fault coming back." };
     }
     document.body.classList.toggle("is-resetting", resetting);
+    const sum = S.status && S.status.summary;
+    if (sum && typeof sum.at === "number" && sum.at !== GUIDE.tapeAt) {   // one bar per new reading, the last 2 minutes
+      GUIDE.tapeAt = sum.at;
+      GUIDE.tape.push(rd.tone);
+      if (GUIDE.tape.length > TAPE_N) GUIDE.tape.shift();
+    }
+    const cells = GUIDE.tapeBox.children;
+    const pad = TAPE_N - GUIDE.tape.length;
+    for (let i = 0; i < TAPE_N; i++) {
+      const cls = i < pad ? "" : `t-${GUIDE.tape[i - pad]}`;
+      if (cells[i].className !== cls) cells[i].className = cls;
+    }
+    const health = $("health");
+    if (health && health.getAttribute("data-tone") !== rd.tone) health.setAttribute("data-tone", rd.tone);
     if (GUIDE.store.getAttribute("data-tone") !== rd.tone) GUIDE.store.setAttribute("data-tone", rd.tone);
     if (GUIDE.storeWord.textContent !== rd.word) GUIDE.storeWord.textContent = rd.word;
     if (GUIDE.storeSub.textContent !== rd.sub) GUIDE.storeSub.textContent = rd.sub;
@@ -2157,6 +2186,7 @@
       const name = el.getAttribute("data-reading");
       if (!STORE_WORDS[name] || el.querySelector(".r-words")) continue;
       el.prepend(h("span", { class: "r-words", text: STORE_WORDS[name] }));
+      el.title = name;                     // the technical name stays one hover away
     }
   }
   function renderGuide() {
@@ -2177,7 +2207,7 @@
       shownStep = 0;
     } else if (st === "arrive") {
       head = "Break this store and watch Clockbot fix it.";
-      sub = "Surprise me puts one real fault into a practice online store we built. Clockbot is not told which one: it gets only the store's alarm and readings. Its target is a verified fix within 2:00 of the alarm.";
+      sub = "One real fault goes into a practice store we built. Clockbot is not told which; it gets only the store's alarm and readings.";
     } else if (st === "waiting") {
       const waitS = own ? Math.max(0, Math.floor(nowS() - lb.injected_at)) : null;
       head = own ? "The fault is in. Waiting for the store's alarm." : "Someone else broke the store. Waiting for its alarm.";
@@ -2200,6 +2230,8 @@
       const mine = !!(S.surprise && lb && lb.surprise && String(lb.run_id) === S.surprise.run_id);
       if (S.revealed && mine) bits.push(`The fault was: ${S.revealed.title || faultTitle(S.revealed.template || "")}.`);
       else if (S.surprise && mine && !S.revealed && !S.revealTimer) pollReveal();
+      const pg = (S.status && Array.isArray(S.status.pages) ? S.status.pages : []).find((x) => x && x.incident_id === r.id);
+      bits.push(pg ? `Paged the human: ${String(pg.title || PAGE_KINDS[pg.kind] || "a page")}.` : d.recovered ? "No page: it fixed it alone." : "No page sent.");
       if (card && card.state === "running") bits.push("The grader is reading the store on its own now.");
       else if (card && card.word) bits.push(`The grader's word: ${String(card.word)}.`);
       sub = bits.join(" ");
@@ -2214,8 +2246,8 @@
       if (li.className !== cls) li.className = cls;
       if (i === shownStep && !graded) li.setAttribute("aria-current", "step"); else li.removeAttribute("aria-current");
     });
-    GUIDE.stepsBox.hidden = shownStep < 0;
-    GUIDE.intro.hidden = shownStep >= 0;
+    GUIDE.stepsBox.hidden = false;
+    GUIDE.intro.hidden = true;
     GUIDE.toCard.hidden = st !== "done" || !card;
     if (GUIDE.surpriseBtn) {
       const t = GUIDE.surpriseBtn.querySelector(".go-t");
@@ -2235,7 +2267,7 @@
     renderStoreSide(st);
   }
   function caption(panel, text) {
-    if (!panel || panel.querySelector(".cap")) return;
+    if (!text || !panel || panel.querySelector(".cap")) return;
     const lab = panel.querySelector(":scope > .label, :scope > .health-head > .label");
     const cap = h("p", { class: "cap", text });
     if (lab) lab.insertAdjacentElement("afterend", cap);
@@ -2272,7 +2304,7 @@
     if (!S.publicDemo) pick.open = true;
     act.append(pick);
     const limits = h("p", { class: "now-limits", text: S.publicDemo
-      ? "One fault at a time for everyone on this page: while a run is going, you watch it. The kill switch and approvals are off here; the walkthrough video shows them."
+      ? "One fault at a time for everyone; while a run is going, you watch it. The kill switch and approvals are off here."
       : "One fault at a time." });
     const text = h("div", { class: "now-text" }, GUIDE.now, GUIDE.nowSub, GUIDE.stepsBox, GUIDE.intro, GUIDE.toCard);
     brk.replaceChildren($("break-title"), h("div", { class: "now" }, text, h("div", { class: "now-side" }, act, $("break-msg"), limits)));
@@ -2282,9 +2314,20 @@
     // the store's side: a plain line on top of its readings, in the store panel itself
     GUIDE.storeWord = h("p", { class: "store-word", id: "store-word", role: "status" });
     GUIDE.storeSub = h("p", { class: "store-sub", id: "store-sub" });
-    GUIDE.store = h("div", { class: "store", id: "store", "data-tone": "nodata" }, GUIDE.storeWord, GUIDE.storeSub);
+    GUIDE.tapeBox = h("div", { class: "tape", role: "img", "aria-label": "The store's last 2 minutes, one bar per reading" });
+    for (let i = 0; i < TAPE_N; i++) GUIDE.tapeBox.append(document.createElement("i"));
+    GUIDE.store = h("div", { class: "store", id: "store", "data-tone": "nodata" }, GUIDE.storeWord, GUIDE.storeSub, GUIDE.tapeBox,
+      h("p", { class: "tape-l" }, h("span", { text: "2 min ago" }), h("span", { text: "now" })));
     const hn = $("health-name");
     if (hn) hn.insertAdjacentElement("afterend", GUIDE.store);
+    // the log: what Clockbot thinks and its last few steps; the rest behind one toggle, closed
+    const more = h("button", { type: "button", class: "btn quiet small log-more", id: "log-more", "aria-expanded": "false", text: "Show the full log" });
+    more.addEventListener("click", () => {
+      const open = document.body.classList.toggle("log-open");
+      more.setAttribute("aria-expanded", String(open));
+      more.textContent = open ? "Show only the last steps" : "Show the full log";
+    });
+    $("log").append(more);
     caption($("health"), CAPTIONS.health);
     caption($("clock"), CAPTIONS.clock);
     caption($("card"), CAPTIONS.card);
