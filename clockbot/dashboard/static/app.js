@@ -2232,7 +2232,7 @@
       if (S.revealed && mine) bits.push(`The fault was: ${S.revealed.title || faultTitle(S.revealed.template || "")}.`);
       else if (S.surprise && mine && !S.revealed && !S.revealTimer) pollReveal();
       const pg = (S.status && Array.isArray(S.status.pages) ? S.status.pages : []).find((x) => x && x.incident_id === r.id);
-      bits.push(pg ? `Paged the human: ${String(pg.title || PAGE_KINDS[pg.kind] || "a page")}.` : d.recovered ? "No page: it fixed it alone." : "No page sent.");
+      bits.push(pg ? `It paged the human on call (${PAGE_KINDS[pg.kind] || "a page"}).` : d.recovered ? "No page: it fixed it alone." : "No page sent.");
       if (card && card.state === "running") bits.push("The grader is reading the store on its own now.");
       else if (card && card.word) bits.push(`The grader's word: ${String(card.word)}.`);
       sub = bits.join(" ");
