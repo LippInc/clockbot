@@ -10,6 +10,10 @@ It carries no code for any one app. One setup file, `clockbot.yaml`, names your 
 
 **Live demo:** <https://clockbot.wayflare.eu/> runs the demo shop below in LIVE mode (Claude Haiku 5.5). Press Surprise me and watch one incident go from alert to report, with the separate grader's verdict under it. The kill switch and approvals are off for the public; run the stack yourself ([Run it in 15 minutes](#run-it-in-15-minutes)) to press them.
 
+<p align="center"><a href="https://youtu.be/LWudrPl2ZBM"><img src="https://img.youtube.com/vi/LWudrPl2ZBM/maxresdefault.jpg" alt="Demo video: one unattended incident, then the kill switch" width="420"></a> <a href="https://youtu.be/_DxRHG_Hk3o"><img src="https://img.youtube.com/vi/_DxRHG_Hk3o/maxresdefault.jpg" alt="Clockbot trailer" width="420"></a></p>
+
+**Watch:** [the demo video](https://youtu.be/LWudrPl2ZBM) (2:47, one unattended run on NetBox, then the kill switch as a second run) and [the trailer](https://youtu.be/_DxRHG_Hk3o) (72 s).
+
 Holdout: 5 runs per scenario (seeds 101 to 105) on seeds the rules and prompts were not tuned on, Claude Haiku 5.5, run twice: first on commit `02d430f` (2026-11-27), then again on the final code, `4a98300` (2026-11-30: the agent code of our code-stop commit `56fda43`, plus one installer fix and docs). Resolved = the separate grader's recovery checks on the customer side pass with no human touch. In S4 and S6 ([the six scenarios](#the-six-scenarios)) the dependency stays down (S4) or slow (S6) for the whole run by design, so there resolved means degraded mode on (the shop queues checkouts instead of waiting on payments) and the customer-side target met; the agent's own report for those runs says HOLDING, and turning degraded mode off inside the run would fail the check ([`harness/truth.yaml`](harness/truth.yaml)).
 
 | Scenario | Resolved on `02d430f` | Resolved on the final code | Median time from the fault to verified recovery (final code) | Median model cost (final code) |
