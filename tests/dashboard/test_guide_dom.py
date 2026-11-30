@@ -41,7 +41,7 @@ def test_arrive_is_the_dashboard_with_the_break_panel_first_and_one_main_button(
     assert "not told which one" in s["nowSub"] and "2:00" in s["nowSub"]
     assert s["surpriseBtn"] == {"hidden": False, "disabled": False}
     assert s["faultsInDisclosure"] == "details"             # the named faults sit behind "Or pick the fault yourself"
-    assert s["timelineRows"] >= 0 and s["breakHidden"] is False
+    assert s["breakHidden"] is False
     assert HONEST in (s["footText"] or "") and s["footHref"] == LINK_HREF
     assert s["bannerText"] is None                          # the break panel says it, no banner on top
 
@@ -59,15 +59,19 @@ def test_own_app_without_a_chaos_url_stays_the_operator_page():
     (135, "Fixed and verified in 2:15, 15 s over the 2:00 target."),
 ])
 def test_done_line_and_dial_show_the_same_second(n, line):
-    onset = time.time() - 3600
+    onset = time.time() - 300        # recent enough that the dial still shows this run (pickShown's RECENT_S)
     iid_ = mk_iid(onset, "9101")
     w = make_world(incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, n), report_for(iid_, onset, n))},
                    brk=break_resp("disk-fill", onset - 20), cards=cards_payload([pass_card(iid_, onset)]))
-    s = run(world=w, script=[{"click": "#break button.brk"}, {"snap": "done"}])
+    s = run(world=w, script=[{"click": "#break button.brk"}, {"wait": 6}, {"snap": "done"}])
     d = s["done"]
     assert d["bodyPage"] == "done"
     assert d["nowH"] == line
-    # the dial floors elapsed seconds (dur); the line floors too, so 61.6 s reads 1:01 on both (it read 1:02 before)
+    # the dial floors elapsed seconds; the line floors too, so 61.6 s reads 1:01 on both (it read 1:02 before),
+    # and the dial's "inside" text matches the line's "N s inside" (for 61.6 s it said 0:58 before: unfloored)
+    assert d["dialTime"] == line.split(" in ")[1].split(",")[0], d["dialTime"]
+    if "inside" in line:
+        assert d["dialSub"] == f"0:{120 - int(n):02d} inside 2:00", d["dialSub"]
 
 
 def test_holdout_payments_down_reads_done_with_the_dials_second():
@@ -208,3 +212,81 @@ def test_buttons_open_when_the_grader_has_written_and_the_pause_is_over():
                    chaos_status={"active_run": None}, cards=cards_payload([pass_card(iid_, onset)]))
     s = run(world=w)
     assert s["breakDisabled"] is False and s["surpriseBtn"]["disabled"] is False
+
+
+# ---- the reveal belongs to its own Surprise me run only (ported from relay H2, N2, N7) and N6 ----
+from .test_relay_dom import card  # noqa: E402
+from .test_relay_fix1_dom import _surprise_then_named_world  # noqa: E402
+
+
+def _revealed(snap):
+    sub = snap["nowSub"] or ""
+    return sub[sub.index("The fault was: "):].split(".")[0] + "." if "The fault was: " in sub else None
+
+
+def test_a_reveal_is_not_shown_on_a_later_named_run():
+    onset = time.time() - 70
+    s = run(world=_surprise_then_named_world(onset),
+            script=[{"click": "#surprise-btn"}, {"wait": 12}, {"snap": "a"},
+                    {"click": "#break button.brk"}, {"wait": 12}, {"snap": "b"}])
+    assert _revealed(s["a"]) == "The fault was: Disk filling: debug logging left on.", s["a"]["nowSub"]
+    assert s["b"]["bodyPage"] == "done"
+    assert _revealed(s["b"]) is None, s["b"]["nowSub"]
+
+
+def test_the_old_surprise_reveal_is_not_shown_next_to_another_visitors_run():
+    now = time.time()
+    own, other = mk_iid(now - 280, "9204"), mk_iid(now - 60, "9205")
+    w = make_world(incidents=[row_closed(other), row_closed(own)],
+                   details={own: detail(own, events_for(now - 280, 61), report_for(own, now - 280, 61)),
+                            other: detail(other, events_for(now - 60, 50), report_for(other, now - 60, 50))},
+                   chaos_status={"active_run": "r-other-2"},
+                   surprise={"run_id": "r-sur-1", "injected_at": now - 300},
+                   reveal={"revealed": True, "template": "disk-fill", "title": "Disk filling: debug logging left on"})
+    a = run(world=w, script=[{"click": "#surprise-btn"}, {"wait": 12}, {"snap": "a"}])["a"]
+    assert _revealed(a) is None, a["nowSub"]
+    assert a["sessionSurprise"] is None, a["sessionSurprise"]
+
+
+def test_a_restored_reveal_with_no_break_time_is_not_shown_on_another_visitors_run():
+    import json
+    now = time.time()
+    other = mk_iid(now - 60, "9301")
+    c = card("RUNNING", "still running", [], other, now - 60)
+    c.update({"run_id": "r-other-2", "template": None, "state": "running"})
+    w = make_world(incidents=[row_closed(other)],
+                   details={other: detail(other, events_for(now - 60, 50), report_for(other, now - 60, 50))},
+                   chaos_status={"active_run": "r-other-2"}, cards=cards_payload([c]))
+    sess = {"clockbot.surprise": json.dumps({"run_id": "r-sur-1", "injected_at": None,
+                                             "revealed": {"template": "disk-fill", "title": "Disk filling: debug logging left on"}})}
+    s = _run_dashboard_dom(config(), world=w, script=[{"wait": 10}, {"snap": "s"}], session=sess)["s"]
+    assert s["bodyPage"] == "done"
+    assert _revealed(s) is None, s["nowSub"]
+
+
+def test_buttons_open_again_when_the_card_service_stops_answering_mid_check():
+    onset = time.time() - 400          # long past the pause after a run, so only the grader's check could shut them
+    iid_ = mk_iid(onset, "9601")
+    w = make_world(incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": None}, cards=cards_payload([running_card(iid_, onset)]), cards_fail_after=1)
+    a = run(world=w, script=[{"wait": 12}, {"snap": "a"}])["a"]
+    assert a["breakDisabled"] is False and a["surpriseBtn"]["disabled"] is False, a["breakMsg"]
+    assert "The grader is still checking" not in (a["breakMsg"] or ""), a["breakMsg"]
+
+
+def test_the_store_side_says_no_readings_when_the_dashboard_api_stops_answering():
+    w = make_world(status=status_with(GOOD))
+    w["status_fail_after"] = 1
+    a = run(world=w, script=[{"wait": 12}, {"snap": "a"}])["a"]
+    assert a["storeTone"] == "nodata", (a["storeTone"], a["storeWord"])
+
+
+def test_waiting_for_the_alarm_the_clock_still_says_last_run():
+    onset = time.time() - 3600
+    old = mk_iid(onset, "9108")
+    w = make_world(incidents=[row_closed(old)], details={old: detail(old, events_for(onset, 61), report_for(old, onset, 61))},
+                   chaos_status={"active_run": "r-fixture-0001"},
+                   surprise={"run_id": "r-fixture-0001", "injected_at": time.time() - 4.0})
+    a = run(world=w, script=[{"click": "#surprise-btn"}, {"snap": "a"}])["a"]
+    assert a["bodyPage"] == "waiting"
+    assert (a["clockCap"] or "").startswith("Last run"), a["clockCap"]

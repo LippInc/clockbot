@@ -342,7 +342,11 @@ const windowObj = {
       }
       return jsonResp(mode.configPayload);
     }
-    if (u.startsWith("/api/status")) return jsonResp(world && world.status ? world.status : statusPayload);
+    if (u.startsWith("/api/status")) {
+      statusCalls += 1;   // a world can make the dashboard API stop answering after N good polls
+      if (world && typeof world.status_fail_after === "number" && statusCalls > world.status_fail_after) return jsonResp({ detail: "down" }, false, 503);
+      return jsonResp(world && world.status ? world.status : statusPayload);
+    }
     if (u.startsWith("/api/incidents/")) {
       const id = decodeURIComponent(u.slice("/api/incidents/".length));
       const d = world && world.details ? world.details[id] : null;
@@ -386,6 +390,7 @@ const windowObj = {
   },
 };
 let cardCalls = 0;
+let statusCalls = 0;
 let sessionData = null;  // seeded from mode.session on first use (mode arrives on stdin after this script starts)
 const sess = () => (sessionData = sessionData || new Map(Object.entries((mode && mode.session) || {})));
 windowObj.sessionStorage = {
@@ -485,6 +490,7 @@ function snapshot() {
     storeSub: txt("#store-sub"),
     clockCap: txt("#clock .cap"),
     dialTime: txt("#dc-time"),
+    dialSub: txt("#dc-sub"),
     footText: txt(".guide-foot"),
     footHref: (() => { const a = root.querySelector(".guide-foot a"); return a ? a.getAttribute("href") : null; })(),
     gridFirst: (() => { const g = root.querySelector(".grid"); const c = g && g.children[0]; return c ? c.id : null; })(),

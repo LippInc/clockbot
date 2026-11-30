@@ -855,9 +855,10 @@
       const words = { running: over ? "Overtime" : d.activity || "Working", waiting: "Waiting for you", recovered: "Recovered", holding: "Recovered",
                       killed: "Killed", handover: "Handed over", noaction: "No action needed", reset: "Reset" };
       word.textContent = words[state] || state;
-      if (over) sub.textContent = `+${dur(elapsed - TARGET_S)} over 2:00`;
-      else if (ended) sub.textContent = state === "recovered" || state === "holding" ? `${dur(TARGET_S - elapsed)} inside 2:00` : "target 2:00";
-      else sub.textContent = `${dur(TARGET_S - elapsed)} left of 2:00`;
+      // whole seconds first, like the big time and the finished line: 1:17 shown is 0:43 inside, never 0:42
+      if (over) sub.textContent = `+${dur(Math.floor(elapsed) - TARGET_S)} over 2:00`;
+      else if (ended) sub.textContent = state === "recovered" || state === "holding" ? `${dur(TARGET_S - Math.floor(elapsed))} inside 2:00` : "target 2:00";
+      else sub.textContent = `${dur(TARGET_S - Math.floor(elapsed))} left of 2:00`;
     }
     // the accessible name moves in 10 s steps (one block), not every second
     const coarse = ended ? elapsed : Math.floor(elapsed / BLOCK_S) * BLOCK_S;
@@ -894,7 +895,7 @@
                                     : `Clock started when the incident opened, ${utc(d.onset, true)} (the alert gave no start time).`];
     const lb = S.lastBreak;
     if (lb && typeof lb.injected_at === "number" && d.onset - lb.injected_at > 0 && d.onset - lb.injected_at < 300) {
-      lines.push(`The fault (${lb.template}) went in ${Math.round(d.onset - lb.injected_at)} s before that.`);
+      lines.push(`The fault${lb.template ? ` (${lb.template})` : ""} went in ${Math.round(d.onset - lb.injected_at)} s before that.`);
     }
     kids.push(rail(r, d));
     kids.push(h("p", { class: "ro-line dim", text: lines.join(" ") }));
@@ -2109,6 +2110,7 @@
   function storeRead() {
     const sum = S.status && S.status.summary;
     const sigs = signalList(sum);
+    if (S.statusErr) return { tone: "nodata", word: "No store readings right now", sub: "The page could not read the store just now; it keeps trying." };
     if (!sum || !sigs.length) return { tone: "nodata", word: "No store readings right now", sub: "Waiting for the next reading." };
     const rows = sigs.map((s) => {
       const val = storeValue(s);
@@ -2224,8 +2226,9 @@
       else if (left === 0 && GUIDE.surpriseBtn.disabled && !S.breaking && !S.chaosRun && !graderBusy()) renderBreakState();
     }
     const clockCap = $("clock") && $("clock").querySelector(".cap");
-    const capWant = st === "arrive" ? CAPTIONS.clockLast : CAPTIONS.clock;
-    if (clockCap && clockCap.textContent !== capWant) { clockCap.textContent = capWant; clockCap.classList.toggle("cap-last", st === "arrive"); }
+    const lastShown = st === "arrive" || st === "waiting";   // before the alarm, the dial still shows the previous run
+    const capWant = lastShown ? CAPTIONS.clockLast : CAPTIONS.clock;
+    if (clockCap && clockCap.textContent !== capWant) { clockCap.textContent = capWant; clockCap.classList.toggle("cap-last", lastShown); }
     renderStoreSide(st);
   }
   function caption(panel, text) {
