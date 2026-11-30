@@ -282,7 +282,7 @@ def test_the_store_side_says_no_readings_when_the_dashboard_api_stops_answering(
 
 
 def test_waiting_for_the_alarm_the_clock_still_says_last_run():
-    onset = time.time() - 3600
+    onset = time.time() - 300        # the previous run is still on the dial (closed under 15 min ago)
     old = mk_iid(onset, "9108")
     w = make_world(incidents=[row_closed(old)], details={old: detail(old, events_for(onset, 61), report_for(old, onset, 61))},
                    chaos_status={"active_run": "r-fixture-0001"},
