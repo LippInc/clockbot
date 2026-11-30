@@ -391,6 +391,40 @@ def test_install_sh_key_never_appears_in_any_command_line_and_is_idempotent(tmp_
 
 
 @needs_bash
+@pytest.mark.parametrize("form", [
+    "ANTHROPIC_API_KEY={v}\n",
+    "export ANTHROPIC_API_KEY=\"{v}\"\n",
+    "ANTHROPIC_API_KEY='{v}'\r\n",
+    "'{v}'\n",
+])
+def test_install_sh_takes_a_key_file_written_as_an_env_line(tmp_path, form):
+    # A key file copied from a .env ("ANTHROPIC_API_KEY=sk-...") once went into .env as
+    # "ANTHROPIC_API_KEY=ANTHROPIC_API_KEY=sk-...": the API refused it and the demo ran on the rules table.
+    fake_val, key_file, fake_bin, argv_log = _make_install_harness(tmp_path)
+    key_file.write_bytes(form.format(v=fake_val).encode("utf-8"))
+    dest = tmp_path / "opt" / "clockbot-demo"
+    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}", "CLOCKBOT_DEMO_DIR": _bash_path(dest)}
+    r = _run_install(INSTALL, fake_bin, env, "demo.example.com", _bash_path(key_file))
+    assert r.returncode == 0, f"STDOUT:\n{r.stdout}\nSTDERR:\n{r.stderr}"
+    keys = [ln for ln in (dest / ".env").read_text(encoding="utf-8").splitlines() if ln.startswith("ANTHROPIC_API_KEY=")]
+    assert keys == [f"ANTHROPIC_API_KEY={fake_val}"]
+    assert fake_val not in r.stdout + r.stderr and fake_val not in argv_log.read_text(encoding="utf-8")
+
+
+@needs_bash
+@pytest.mark.parametrize("content", ["ANTHROPIC_API_KEY=\n", "OTHER_KEY=sk-abc\n", "sk-abc def\n", "\"\"\n"])
+def test_install_sh_refuses_a_key_file_that_is_not_one_key(tmp_path, content):
+    _, key_file, fake_bin, _ = _make_install_harness(tmp_path)
+    key_file.write_text(content, encoding="utf-8", newline="\n")
+    dest = tmp_path / "opt" / "clockbot-demo"
+    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}", "CLOCKBOT_DEMO_DIR": _bash_path(dest)}
+    r = _run_install(INSTALL, fake_bin, env, "demo.example.com", _bash_path(key_file))
+    assert r.returncode != 0
+    assert "key file must contain" in r.stderr
+    assert not (dest / ".env").exists() or "ANTHROPIC_API_KEY=" not in (dest / ".env").read_text(encoding="utf-8")
+
+
+@needs_bash
 def test_l2_install_sh_refuses_bad_dest_and_non_empty_clone_target(tmp_path):
     _, key_file, fake_bin, _ = _make_install_harness(tmp_path)
     for bad_dir in ("relative/dir", "/", "/etc", "/usr", "/var", "/opt", "/tmp"):

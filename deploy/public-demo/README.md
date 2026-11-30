@@ -10,6 +10,8 @@ On a fresh Ubuntu 26.04 host as `root`:
 sudo bash deploy/public-demo/install.sh <DEMO_HOST> <path-to-key-file>
 ```
 
+`<path-to-key-file>` is a file holding your Anthropic API key: the bare key, or one `ANTHROPIC_API_KEY=...` line copied from a `.env` (an `export` in front and quotes around the key are fine). A file that is not one key (an empty value, another variable, two words, a quote or `=` left in the key) is refused before the stack starts; the key itself is checked by the API on the first incident, and the page says when it is refused.
+
 For a bare server IP `a.b.c.d`, pass `a-b-c-d.sslip.io` as `<DEMO_HOST>` so Caddy can obtain a Let's Encrypt TLS certificate automatically. Use an IPv4-only hostname (`sslip.io` names are IPv4-only), because the Docker userland proxy makes IPv6 visitors share one rate limit. The script is idempotent: re-running keeps existing stack keys in `/opt/clockbot-demo/.env`, updates `ANTHROPIC_API_KEY` and `DEMO_HOST` (file mode `0600`, key never echoed or placed in command arguments), enforces UFW (`22`, `80`, `443` only), and brings the stack up with `compose.public.yml`.
 
 ## What is off in public mode and why

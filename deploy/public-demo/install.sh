@@ -139,8 +139,17 @@ key_path = Path(sys.argv[2])
 demo_host = sys.argv[3]
 
 key = key_path.read_text(encoding="utf-8").strip()
-if not key or "\n" in key or "\r" in key:
-    print("public-demo-install: key file must contain a single non-empty key line", file=sys.stderr)
+# A key file copied from a shell profile or a .env holds "export ANTHROPIC_API_KEY=..." or
+# "ANTHROPIC_API_KEY=...", maybe quoted: take the key out of it, so .env never gets the name twice.
+if key.startswith("export "):
+    key = key[len("export "):].lstrip()
+if key.startswith("ANTHROPIC_API_KEY="):
+    key = key[len("ANTHROPIC_API_KEY="):].strip()
+if len(key) >= 2 and key[0] == key[-1] and key[0] in "\"'":
+    key = key[1:-1].strip()
+if not key or any(c.isspace() for c in key) or any(c in key for c in "=\"'"):
+    print("public-demo-install: key file must contain one API key (sk-ant-...) or one ANTHROPIC_API_KEY=... line",
+          file=sys.stderr)
     sys.exit(1)
 
 updates = {
