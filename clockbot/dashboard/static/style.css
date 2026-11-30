@@ -908,6 +908,7 @@ body.guide .now-steps li::before { content: ""; height: 6px; border-radius: 2px;
 body.guide .now-steps li.is-done { color: var(--ink-3); }
 body.guide .now-steps li.is-done::before { background: rgba(51, 84, 255, 0.55); }
 body.guide .now-steps li.is-now { color: var(--ink); font-weight: 600; }
+body.guide .now-steps li.is-skip { color: var(--ink-4); text-decoration: line-through; text-decoration-color: var(--ink-4); }
 body.guide .now-steps li.is-now::before { background: var(--blue-2); box-shadow: 0 0 10px rgba(51, 84, 255, 0.7); animation: guide-now 1.6s ease-in-out infinite; }
 @keyframes guide-now { 50% { opacity: 0.55; } }
 

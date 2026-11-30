@@ -2277,9 +2277,9 @@
   const CAPTIONS = {
     health: "The practice store's own readings, live. Red means outside its limit.",
     clock: "Time since the alarm. One block is 10 s; the twelfth block is the 2:00 target.",
-    log: "Everything Clockbot does, in order, as it writes it. Click a line to open it.",
+    log: "Clockbot's own audit log of the run, written as it works. Details opens a line.",
     card: "A separate grader reads the store on its own after each run and writes one word.",
-    approvals: "On your own install, risky fixes wait here for your yes. Approvals are off on this public page.",
+    approvals: "On your own install, a fix that needs your yes waits here. Approvals are off on this public page.",
     pages: "Messages Clockbot sends to the human on call.",
     past: "Earlier runs, newest first. Open one to read its log.",
   };
@@ -2321,7 +2321,7 @@
     let card = null;
     if (st === "arrive") {
       head = "Break this store and watch Clockbot fix it.";
-      sub = "Surprise me puts one real fault into a practice online store we built. Clockbot is not told which one: it gets only the store's alarm and readings, the same ones on this page. A run takes one to two minutes.";
+      sub = "Surprise me puts one real fault into a practice online store we built. Clockbot is not told which one: it gets only the store's alarm and readings. Its target is a verified fix within 2:00 of the alarm; the grader's word follows a few minutes later.";
     } else if (st === "waiting") {
       const waitS = own ? Math.max(0, Math.round(nowS() - lb.injected_at)) : null;
       head = own ? "The fault is in. Waiting for the store's alarm." : "Someone else broke the store. Waiting for its alarm.";
@@ -2345,14 +2345,16 @@
       if (S.revealed && mine) bits.push(`The fault was: ${S.revealed.title || faultTitle(S.revealed.template || "")}.`);
       else if (S.surprise && mine && !S.revealed && !S.revealTimer) pollReveal();
       if (card && card.state === "running") bits.push("The grader is reading the store on its own now; its word lands in Independent check.");
-      else if (card && card.word) bits.push(`The grader's word: ${String(card.word)}.`);
+      else if (card && card.word) bits.push(`The grader's word: ${String(card.word)}.${String(card.word) === "UNKNOWN" ? " Independent check, below, says why." : ""}`);
       sub = bits.join(" ");
     }
     const graded = !!(card && card.state !== "running" && card.word);
     if (GUIDE.now.textContent !== head) GUIDE.now.textContent = head;
     if (GUIDE.nowSub.textContent !== sub) GUIDE.nowSub.textContent = sub;
     GUIDE.steps.forEach((li, i) => {
-      const cls = step < 0 ? "" : i < step || (i === step && graded) ? "is-done" : i === step ? "is-now" : "";
+      // a run that closed without a fix (no action needed, handed over, stopped) did not apply or check one
+      const skipped = st === "done" && d && !d.recovered && (i === 2 || i === 3);
+      const cls = step < 0 ? "" : skipped ? "is-skip" : i < step || (i === step && graded) ? "is-done" : i === step ? "is-now" : "";
       if (li.className !== cls) li.className = cls;
       if (i === step && !graded) li.setAttribute("aria-current", "step"); else li.removeAttribute("aria-current");
     });
