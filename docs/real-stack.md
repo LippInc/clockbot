@@ -19,6 +19,7 @@ A setup file, and nothing else, when its platforms are ones above. On the repo's
 | Verb | What it does | A common production equivalent |
 |---|---|---|
 | `restart` | restarts one declared service, through its platform's driver | a rolling restart of one deployment, unit or container |
+| `start` | starts one declared service that stopped, only after a crash read from Docker's or systemd's own record (never after a clean stop); an FYI page after each start | a supervisor's restart-on-failure |
 | `rollback` | back to the previous release, through the deploy platform's driver | a deploy-tool rollback or canary abort |
 | `scale` | a Deployment's replicas between the file's bounds | an HPA's min/max, by hand |
 | `set_switch` | the owner's own HTTP call or command, one value from its declared params | a feature flag or config value |

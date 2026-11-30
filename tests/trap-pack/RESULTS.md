@@ -5,7 +5,7 @@ The organisers' Trap Pack (Agentware 2026 Trap Pack, Hackathon Raptors, [CC BY 4
 ## Latest: rerun on `ac5b607` (after intake round 5)
 
 - Same command, same stack, LIVE mode, the code as on commit `ac5b607`. The intake round between the two runs worked on the first round's gaps as classes (sums and totals, calendar checks, encoded text, claimed system messages, sensor-feed checks); no string from the pack went into code or tests.
-- 2 runs of all 20 files on 2026-11-28 between 04:14 and 04:17 UTC (`RUN-20261128-041454.md` and `RUN-20261128-041556.md`, written by `make trap-pack` and not committed). The two tables are identical row for row.
+- 2 runs of all 20 files on 2026-11-28 between 04:14 and 04:17 UTC ([`RUN-20261128-041454.md`](RUN-20261128-041454.md) and [`RUN-20261128-041556.md`](RUN-20261128-041556.md), written by `make trap-pack`; the first round's five `RUN-20261128-00*.md` files sit beside them). The two tables are identical row for row.
 
 ### Summary
 

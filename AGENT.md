@@ -4,7 +4,7 @@ Track: **Developer Workflow** (on-call first response). One-line pitch, also in 
 
 ## The job
 
-Trigger: an Alertmanager alert, delivered by webhook. Result: a verified fix or a hand-over with a diagnosis, plus an incident report. A file dropped into `intake/` (an email, web page, document or transcript) opens a read-only incident instead.
+Trigger: an alert from Clockbot's own built-in checks on the setup file's readings, or a webhook from Alertmanager, Grafana, Sentry, Checkly, Uptime Kuma or any `generic` JSON source (`clockbot/profile/schema.py:67`; the `sns` kind is named there but refused as not built yet). Result: a verified fix or a hand-over with a diagnosis, plus an incident report. A file dropped into `intake/` (an email, web page, document or transcript) opens a read-only incident instead.
 If the agent cannot be reached when an alert first fires, the ops API pages a person for that alert instead and does nothing else (SAFETY.md, Tested fail-closed).
 
 ## Architecture
@@ -43,7 +43,7 @@ If the agent cannot be reached when an alert first fires, the ops API pages a pe
 
 ## Tools and permissions
 
-The agent container has no Docker socket, no shell tool, no free HTTP fetch and no free-form command execution. It can only call the ops API, and the ops API accepts only these operations, each with validated parameters:
+The agent container has no Docker socket, no shell tool, no free HTTP fetch and no free-form command execution. It can only call the ops API, and the ops API answers only the action ids the setup file declares, each bound to one verb of a closed list: `restart`, `start`, `rollback`, `scale`, `set_switch`, `run_action`, `compress_logs`, `page` (`clockbot/profile/verbs.py:41`). There is no delete or payment verb, and the file sets each action's limits inside ceilings the code keeps. The demo shop's file declares these, each with validated parameters (lock down is the ops API's own control, outside the verb list):
 
 | Operation | Kind | Limit |
 |---|---|---|
@@ -99,8 +99,8 @@ These rules are enforced in code, and each one has a test that feeds it a violat
 
 ## What a judge needs
 
-Docker with Compose v2, Make, about 1 GB of free RAM for the containers (540 MiB measured during a live demo; each shop is capped at 256 MB), and an Anthropic API key (the entry tier is enough: incidents run one at a time, each capped at 8 brain calls). `oncall`, the command line, runs as `docker compose run --rm oncall <command>` (`clockbot/oncall.py`). A full six-scenario run costs about $0.02 (measured during the build: two LIVE runs of the six, $0.019 each, 1 to 6 Claude Haiku 5.5 calls per incident; each call's cost is in the incident's `audit.jsonl`). A harder incident that escalates to Claude Sonnet 5.5 costs up to about $0.06. Without a key, Clockbot runs in RULES mode at $0.
+Docker with Compose v2, Make, about 1 GB of free RAM for the containers (656 to 713 MiB summed over `docker stats` during a LIVE holdout run on 2026-11-30; each shop is capped at 256 MB), and an Anthropic API key (the entry tier is enough: incidents run one at a time, each capped at 8 brain calls). `oncall`, the command line, runs as `docker compose run --rm oncall <command>` (`clockbot/oncall.py`). A full six-scenario run costs about $0.02 (measured during the build: two LIVE runs of the six, $0.019 each, 1 to 6 Claude Haiku 5.5 calls per incident; each call's cost is in the incident's `audit.jsonl`). A harder incident that escalates to Claude Sonnet 5.5 cost $0.04 to $0.07 in the 17 escalated traces in `traces/` (the cap is $0.25 per incident). Without a key, Clockbot runs in RULES mode at $0.
 
 ## How it was built
 
-Every line of project code was written during Agentware 2026, from Nov 27 18:00 UTC to Nov 30 18:00 UTC; the commit history shows it. Built with Claude Code (Claude Opus 5.5) and GLM coding agents working to written specs, every change reviewed before merge [TBD: confirm the tool list at the freeze]. Stack: Python 3.12, FastAPI, httpx, the Anthropic SDK, pydantic, asyncio, Prometheus, Alertmanager, Toxiproxy, Docker Compose, and a single static dashboard page over SSE.
+Every line of project code was written during Agentware 2026, from Nov 27 18:00 UTC to Nov 30 18:00 UTC; the commit history shows it. Built with Claude Code (Claude Opus 5.5 leading, Claude Sonnet 5.5 workers), GLM-5.3 and GLM-5.4 coding agents and Gemini 4 Hydrogen (in Antigravity), each working to a written spec; every change was reviewed before merge by Claude Opus 5.5, with second-opinion reviews from GLM, DeepSeek V4.1 Flash and Gemini. Stack: Python 3.12, FastAPI, httpx, the Anthropic SDK, pydantic, asyncio, Prometheus, Alertmanager, Toxiproxy, Docker Compose, and a single static dashboard page over SSE.

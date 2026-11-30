@@ -1,3 +1,5 @@
+Outcome is the separate grader's outcome for the run (`outcome` in each verdict file). In S4 and S6 the agent's own report says HOLDING (`facts.report.outcome`): degraded mode stays on while the dependency stays down or slow, which is the expected end ([`harness/truth.yaml`](../harness/truth.yaml)).
+
 | Scenario | Seed | Outcome | Graded success | Fault to verified recovery | Ops done | Pages | Trace | Verdict |
 |---|---|---|---|---|---|---|---|---|
 | S1 bad deploy | 101 | RESOLVED | True | 100 s | switch_back | none | [report](holdout/bad-deploy-s101/report.md) | [verdict](../evals/holdout/r-20261127T225315Z-c1ae.json) |

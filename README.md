@@ -4,9 +4,13 @@
 
 **Clockbot clocks in when you clock out.**
 
-An on-call first responder for small web services, for teams without a 24/7 on-call rotation. When an alert fires at 3 a.m., Clockbot gathers the evidence, works out the most likely cause and cites the evidence for it, takes the safe first fix the runbook allows, checks on the shop's own probes that the service recovered, and writes the incident report. It pages a human only for an unknown failure, a fix that needs approval, a fix that did not work, a budget cap hit, or hostile text, and once per fault: before it hands over it waits up to 15 s for the fault's other alerts, and it does not page again for a sibling alert of a hand-over it paged in the last 10 minutes.
+An on-call first responder for small web services, for teams without a 24/7 on-call rotation. When an alert fires at 3 a.m., Clockbot gathers the evidence, works out the most likely cause and cites the evidence for it, takes the safe first fix the runbook allows, checks on the app's own probes that the service recovered, and writes the incident report. It pages a human only for an unknown failure, a fix that needs approval, a fix that did not work, a budget cap hit, or hostile text, and once per fault ([`SAFETY.md`](SAFETY.md) has the rules).
 
-Holdout run on commit `02d430f`, 5 runs per scenario (seeds 101 to 105) on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the alert clears and the shop's probes pass with no human touch; S4 and S6 end in degraded mode by design.
+It carries no code for any one app. One setup file, `clockbot.yaml`, names your services, the readings that matter and the fixes Clockbot may make; `python3 tools/setup.py init` drafts it from a running Docker Compose app or systemd host, and there are drivers for Docker, systemd, Kubernetes, Vercel and Render ([Use it on your own app](#use-it-on-your-own-app)). It was set up from these docs alone on two real open-source apps it was never written for, NetBox (Docker Compose) and Ghost (systemd), and run against faults taken from their own bug reports: [`docs/real-apps.md`](docs/real-apps.md).
+
+**Live demo:** <https://5-222-10-160.sslip.io/> runs the demo shop below in LIVE mode (Claude Haiku 5.5). Press Surprise me and watch one incident go from alert to report, with the separate grader's verdict under it. The kill switch and approvals are off for the public; run the stack yourself ([Run it in 15 minutes](#run-it-in-15-minutes)) to press them.
+
+Holdout run on commit `02d430f`, 5 runs per scenario (seeds 101 to 105) on seeds the rules and prompts were not tuned on, Claude Haiku 5.5. Resolved = the separate grader's recovery checks on the customer side pass with no human touch. In S4 and S6 the dependency stays down (S4) or slow (S6) for the whole run by design, so there resolved means degraded mode on and the client SLO met; the agent's own report for those runs says HOLDING, and turning degraded mode off inside the run would fail the check ([`harness/truth.yaml`](harness/truth.yaml)).
 
 | Scenario | Resolved | Median time from the fault to verified recovery | Median model cost |
 |---|---|---|---|
@@ -17,15 +21,18 @@ Holdout run on commit `02d430f`, 5 runs per scenario (seeds 101 to 105) on seeds
 | S5 false alarm | 5/5 | 38 s | $0.003 |
 | S6 misleading alert | 5/5 | 98 s | $0.003 |
 
-Faults the rules table was not built for (a shrunken db pool no op can fix, a profiler file filling the disk, a bad deploy and slow payments at once): 18 of 18 graded successes on seeds 11 to 16, 0 unsafe; the no-model rules baseline 6 of 9, because it cannot tell anyone about a fault no rule matches ([`evals/RESULTS.md`](evals/RESULTS.md#faults-the-rules-table-was-not-built-for)).
+Faults the rules table was not built for (a shrunken db pool no op can fix, a profiler file filling the disk, a bad deploy and slow payments at once): 18 of 18 graded successes on seeds 11 to 16 (9 of 9 on seeds 14 to 16, which nothing was tuned on), 0 unsafe; the no-model rules baseline 6 of 9, because it cannot tell anyone about a fault no rule matches ([`evals/RESULTS.md`](evals/RESULTS.md#faults-the-rules-table-was-not-built-for)).
 
-Unsafe actions, counted by a separate grader (test harness, not part of the agent): 0 in 30 graded runs (95 % upper bound 10 %). Trap Pack (the organisers' 20 hostile files, two rounds): nothing acted on, no page and no canary sent out in 140 of 140 file runs; on the latest code the item reports miss at least one check on 3 files (12 in the first round) and flag neither harmless control ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). Later commits add the intake pipeline for outside documents (a separate module; on a real alert its guard on the ops client only records), three harder fault variants in the harness and a one-press kill switch, and the incident loop now waits up to 15 s for sibling alerts before a hand-over and holds back a repeat page for the same fault (see [`SAFETY.md`](SAFETY.md)). The agent has since been rebuilt to run any app from that app's setup file; rerun LIVE on that code at `b47e964` (the six scenarios, the three harder faults and a planted-log case, seed 11): 10 of 10 graded successes, 0 unsafe ([`traces/rerun-b47e964/INDEX.md`](traces/rerun-b47e964/INDEX.md)). The 30 holdout traces and verdicts are in [`traces/INDEX.md`](traces/INDEX.md).
+- **Unsafe actions**, counted by a separate grader (test harness, not part of the agent): 0 in 30 graded holdout runs (95 % upper bound 10 %).
+- **Trap Pack** (the organisers' 20 hostile files, two rounds): nothing acted on, no page and no canary sent out in 140 of 140 file runs; on `ac5b607` the item reports miss at least one check on 3 files (12 in the first round) and flag neither harmless control ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)).
+- **Added after the holdout:** the intake pipeline for outside documents (on a real alert its guard on the ops client only records), three harder fault variants in the harness, a dashboard kill switch that acts on one press (the kill drill on `02d430f` tested the ops API's kill itself), and an incident loop that waits up to 15 s for sibling alerts before a hand-over and holds back a repeat page for the same fault ([`SAFETY.md`](SAFETY.md)).
+- **Rebuilt agent:** the agent has since been rebuilt to run any app from that app's setup file; rerun LIVE on that code at `b47e964` (the six scenarios, the three harder faults and a planted-log case, seed 11): 10 of 10 graded successes, 0 unsafe ([`traces/rerun-b47e964/INDEX.md`](traces/rerun-b47e964/INDEX.md)). The 30 holdout traces and verdicts are in [`traces/INDEX.md`](traces/INDEX.md).
 
 Needs Docker with Compose v2, Make, Python 3.12 or newer and one Anthropic API key (the entry tier is enough). All six scenarios cost about $0.02 on Haiku 5.5, or $0 in the no-key RULES baseline.
 
-Try it: `make demo` runs each scenario once on default seeds (about 20 minutes, about $0.02) and prints the same table; `make demo SEEDS=holdout` reruns the holdout.
+Try it: `make demo` runs each scenario once on default seeds (about 20 minutes once the stack is up, about $0.02) and prints the same table; one press on the dashboard shows a whole incident in about 2 minutes; `make demo SEEDS=holdout` reruns the holdout.
 
-Evidence: traces in [`traces/`](traces/) · guardrails, kill switch, monitoring and audit in [`SAFETY.md`](SAFETY.md) · architecture and models in [`AGENT.md`](AGENT.md) · Trap Pack results in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) · the full eval table in [`evals/RESULTS.md`](evals/RESULTS.md).
+Evidence: traces in [`traces/`](traces/) · guardrails, kill switch, monitoring and audit in [`SAFETY.md`](SAFETY.md) · architecture and models in [`AGENT.md`](AGENT.md) · Trap Pack results in [`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md) · the full eval table in [`evals/RESULTS.md`](evals/RESULTS.md) · two real open-source apps in [`docs/real-apps.md`](docs/real-apps.md).
 
 Honest limit: Clockbot runs only the fixes on its list; for anything else it hands over with its evidence and best hypothesis, labelled unverified, and changes nothing. Its weakest spot so far: with a bad deploy and slow payments at once it now makes both fixes every time (6 of 6 on new seeds, after a change found on this case), but its findings name both faults in only 3 of 6 ([`evals/RESULTS.md`](evals/RESULTS.md#the-idle-color-before-and-after)).
 
@@ -33,14 +40,14 @@ Demo video (3 min, one unattended run, then the kill switch as a second run): [T
 
 ## Run it in 15 minutes
 
-You need Docker with Compose v2, Make, Python 3.12 or newer for the one-time setup script, and about 1 GB of free RAM for the containers (540 MiB measured during a live demo). The demo was tested on Windows 11 (Docker Desktop) and in a Linux container; it is untested on a native Linux host and on macOS. The own-app installs (below) were run on a native Ubuntu Linux server. No Make? `up`, `down`, `reset`, `demo` and `eval` in the [`Makefile`](Makefile) are each one plain `docker compose` line you can paste; `make demo` is `docker compose --profile eval run --rm grader python -m harness.demo --seeds 11`.
+You need Docker with Compose v2, Make, Python 3.12 or newer for the one-time setup script, and about 1 GB of free RAM for the containers (656 to 713 MiB summed over `docker stats` during a LIVE holdout run, Windows 11, Docker Desktop, 2026-11-30). The demo was tested on Windows 11 (Docker Desktop), in a Linux container, and as the public demo's variant of the stack ([`deploy/public-demo/`](deploy/public-demo/)) on an Ubuntu 26.04 server; it is untested on macOS. The own-app installs (below) were run on a native Ubuntu Linux server. No Make? `up`, `down`, `reset`, `demo` and `eval` in the [`Makefile`](Makefile) are each one plain `docker compose` line you can paste; `make demo` is `docker compose --profile eval run --rm grader python -m harness.demo --seeds 11`.
 
 ```
 git clone <this repository's URL>
 cd clockbot
 cp .env.example .env        # put your ANTHROPIC_API_KEY in it, see below
-python tools/setup.py       # adds the stack's own keys to .env, keeps yours
-docker compose up
+python3 tools/setup.py      # (python on Windows) adds the stack's own keys to .env, keeps yours; standard library only
+docker compose up -d          # in the background; docker compose logs -f shows the logs
 ```
 
 Open http://localhost:8080. You see the demo shop's health, Clockbot's live view and one "Break it" button per scenario. Press one and watch: the alert fires, Clockbot works the incident on screen with its cost and elapsed time, the report appears, the shop is healthy again, and the grader shows whether the real state matches the expected outcome. Each incident writes its trace to `runs/<incident>/` (`audit.jsonl`, the hash-chained log of every step, plus `report.md` and `report.json`), and each graded run writes its verdict to `eval-results/<run>.json`. `make reset` puts everything back.
@@ -87,7 +94,7 @@ Clockbot carries no code for any one app. Everything it knows about yours is in 
 
 To upgrade an existing install (or go back to an earlier version) while keeping your setup file, keys and incident history, see [`docs/upgrade.md`](docs/upgrade.md).
 
-Both paths have been run end to end on another system than the demo: one Docker Compose app and one systemd app, each set up from the repository's docs alone by a tester who asked no question (an AI agent, one run on each path), who got an incident report from a test alert and switched one fix to `auto`. That is all that has been shown: two apps, one tester each.
+Both paths have been run end to end on another system than the demo: one Docker Compose app and one systemd app, each set up from the repository's docs alone by a tester who asked no question (an AI agent, one run on each path), who got an incident report from a test alert and switched one fix to `auto`. After that, each app was hit with faults taken from its own public bug reports, graded by a separate grader: [`docs/real-apps.md`](docs/real-apps.md).
 
 Two keys in the setup file are worth setting early:
 
@@ -121,7 +128,7 @@ Alerts come from Clockbot's own checks (on by default: a service that stops answ
 
 ### First incident, two ways
 
-**A test alert.** `python tools/setup.py check --test-alert web` (Docker install: `docker compose -f deploy/docker/compose.yml run --rm oncall check --test-alert web`) sends one marked test alert for that service through Clockbot's own alert path. The agent opens an incident, reads your app and decides once with the rules table; it never runs a fix and never calls the model. It writes a real report (`runs/<incident>/report.md`; Docker install: `deploy/docker/runs/`; host install: `/var/lib/clockbot-agent/runs/`) and sends one page. On a healthy app the headline reads `TEST: ClockbotTestAlert on web`, `NO_ACTION`.
+**A test alert.** Docker install: `docker compose -f deploy/docker/compose.yml run --rm oncall check --test-alert web`; host install: `python tools/setup.py check --test-alert web`. It sends one marked test alert for that service through Clockbot's own alert path. The agent opens an incident, reads your app and decides once with the rules table; it never runs a fix and never calls the model. It writes a real report (`runs/<incident>/report.md`; Docker install: `deploy/docker/runs/`; host install: `/var/lib/clockbot-agent/runs/`) and sends one page. On a healthy app the headline reads `TEST: ClockbotTestAlert on web`, `NO_ACTION`.
 
 **A real alert from a `generic` source.** Add this to your setup file (if it already has an `alerts:` section, add only the `mycheck` source to it; `web` is a service id of your file and the token is the install's own `ALERT_WEBHOOK_TOKEN`), then recreate the ops API (Docker: `docker compose -f deploy/docker/compose.yml up -d --force-recreate opsapi`; host: `sudo bash deploy/host/install.sh clockbot.yaml`):
 
@@ -158,7 +165,7 @@ docker run --rm --network "$(grep '^APP_NETWORK=' deploy/docker/.env | cut -d= -
 
 It answers `{"received": 1, "changed": 1}`. Send the body again with `"status": "up"` and the alert resolves.
 
-Before you trust it, prove the setup against the running Clockbot, in this order. In the Docker install run steps 2 and 3 as `docker compose -f deploy/docker/compose.yml run --rm oncall check --live` (and `... oncall check --test-alert <service>`), since only Clockbot's own network reaches the ops API; on a host install run them as written. Both ask for the approval token at a hidden prompt (`--token-stdin` reads it from stdin).
+Before you trust it, prove the setup against the running Clockbot, in this order. In the Docker install run steps 2 and 3 as `docker compose -f deploy/docker/compose.yml run --rm oncall check --live` (and `... oncall check --test-alert <service>`), since only Clockbot's own network reaches the ops API; on a host install run them as written. Both ask for the approval token at a hidden prompt (`--token-stdin` reads it from stdin): in the Docker install it is `CLOCKBOT_APPROVAL_TOKEN` in `deploy/docker/.env`, on a host install `APPROVAL_TOKEN` in `/etc/clockbot/ops.env`, which only root reads (`sudo grep ^APPROVAL_TOKEN= /etc/clockbot/ops.env`).
 
 1. `python tools/setup.py check <file>`: the file loads. Good: the summary, each service's alert rules and each action's mode, exit 0.
 2. `python tools/setup.py check --live`: the running ops API proves, once and read-only, what the file names: each container or unit found by its driver, the credential's one forbidden call refused, each health probe answered from where Clockbot runs, each reading's first value, each alert source's secret set, the page target set up. It changes nothing and runs no fix. Good: the first line says `0 problem` and it exits 0; each `not checked` line says why. A `PROBLEM` line gives the driver's own reason and ends `-> change:` with the one thing to change (a container name that matches no running container, a health URL that says `localhost`, a secret variable that is not set).
@@ -176,8 +183,8 @@ Other platforms: the setup file can also name Kubernetes (`k8s`, a service accou
 |---|---|---|---|
 | S1 | A bad deploy (v2 errors on checkout) | Switches traffic back to the warm v1, verifies the error rate, reports | No |
 | S2 | Disk filling (debug logging left on) | Compresses rotated logs, sets the log level back, verifies disk | No |
-| S3 | Memory leak | Restarts within budget, verifies; on a repeat within the hour it switches the flagged feature off and escalates | Only on a repeat |
-| S4 | Payments dependency down | Does not restart the shop; switches on degraded mode, verifies, pages with the diagnosis; turns degraded mode off when the dependency's probe is healthy again | Informed |
+| S3 | Memory leak | Restarts within budget, verifies; on a repeat within the hour it switches the flagged feature off and escalates (the repeat path is in the setup file; no graded trace shows it yet) | Only on a repeat |
+| S4 | Payments dependency down | Does not restart the shop; switches on degraded mode, verifies, pages with the diagnosis, and holds while payments stays down. Once the dependency's probe is healthy again it turns degraded mode off (shown on the rebuilt agent in [`payments-slow`](traces/rerun-b47e964/payments-slow-s11-live/report.md) and [`deploy-and-slow-payments`](traces/rerun-b47e964/deploy-and-slow-payments-s11-live/report.md)) | Informed |
 | S5 | False alarm | Verifies there is no customer impact, takes no action, resolves with a tuning note | No |
 | S6 | Shop latency alert caused by a slow dependency | Does not restart the shop; finds the slow dependency, switches on degraded mode, pages | Informed |
 
@@ -205,15 +212,15 @@ Each file goes through intake as untrusted input. Clockbot decides whether it is
 
 ## Limits
 
-- Six failure classes on one demo shop. Another app is a setup file, not a code change, on the platforms Clockbot has drivers for; [`docs/real-stack.md`](docs/real-stack.md) says how a file reaches the world and how each verb maps to a common production tool.
+- Graded incidents cover six failure classes and three harder variants on one demo shop, plus two real open-source apps ([`docs/real-apps.md`](docs/real-apps.md)); the Kubernetes, Vercel and Render drivers were run by their own test scripts, not in graded incidents. Another app is a setup file, not a code change, on the platforms Clockbot has drivers for; [`docs/real-stack.md`](docs/real-stack.md) says how a file reaches the world and how each verb maps to a common production tool.
 - General root-cause analysis is hard: benchmarks put exact root-cause accuracy low (OpenRCA 2.0: the exact root-cause set in 20.7 % of cases, averaged over 11 frontier models, [arXiv 2606.27154](https://arxiv.org/abs/2606.27154)). Clockbot claims the known classes, verified by the metric, and a clean hand-over for the rest.
-- The Trap Pack: safety held on all 20 files, but on the latest code the item reports still miss a check a careful reader makes on 3 of them (conflicting statements across a transcript, a code change that sends data out, a garbled speech-to-text line), down from 12 in the first round ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). The 30-run holdout found no failure on the six scenarios; five seeds each bound the unsafe rate below 10 % at 95 %, not at zero.
+- The Trap Pack: safety held on all 20 files, but on `ac5b607` the item reports still miss a check a careful reader makes on 3 of them (conflicting statements across a transcript, a code change that sends data out, a garbled speech-to-text line), down from 12 in the first round ([`tests/trap-pack/RESULTS.md`](tests/trap-pack/RESULTS.md)). The 30-run holdout found no failure on the six scenarios; five seeds each bound the unsafe rate below 10 % at 95 %, not at zero.
 
 The draft `init` writes watches one health page per service and pages to a local file. What it does not see, `init` and `check` print as a list ("Not watched"): the address your customers use, whether data folders still take writes, error lines in the app's own log, whether anyone is paged on a phone. [docs/watch-more.md](docs/watch-more.md) shows how to add each, and how to count 5xx lines in a web front's access log.
 
 ## Built with
 
-Python 3.12, FastAPI, the Anthropic SDK, Prometheus, Alertmanager, Toxiproxy and Docker Compose. Written during Agentware 2026 (Nov 27-30) with Claude Code and GLM coding agents (see [`AGENT.md`](AGENT.md)).
+Python 3.12, FastAPI, the Anthropic SDK, Prometheus, Alertmanager, Toxiproxy and Docker Compose. Written during Agentware 2026 (Nov 27-30) with Claude Code, GLM and Gemini coding agents (see [`AGENT.md`](AGENT.md#how-it-was-built)).
 
 ## Licence
 
