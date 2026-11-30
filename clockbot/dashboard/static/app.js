@@ -2229,7 +2229,7 @@
       else if (left === 0 && GUIDE.surpriseBtn.disabled && !S.breaking && !S.chaosRun && !graderBusy()) renderBreakState();
     }
     const clockCap = $("clock") && $("clock").querySelector(".cap");
-    const lastShown = st === "arrive" || st === "waiting";   // before the alarm, the dial still shows the previous run
+    const lastShown = (st === "arrive" || st === "waiting") && !!S.shown;   // before the alarm the dial shows the previous run, if any
     const capWant = lastShown ? CAPTIONS.clockLast : CAPTIONS.clock;
     if (clockCap && clockCap.textContent !== capWant) { clockCap.textContent = capWant; clockCap.classList.toggle("cap-last", lastShown); }
     renderStoreSide(st);
