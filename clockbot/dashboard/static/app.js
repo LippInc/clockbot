@@ -2059,7 +2059,10 @@
   function fakeStore() {
     // dev only, off unless the URL asks: ?fake-store=errors puts failing values into the readings this tab shows
     let f = null;
-    try { f = new URLSearchParams(window.location.search).get("fake-store"); } catch (e) { return; }
+    try {
+      if (!/^(localhost|127\.0\.0\.1)$/.test(window.location.hostname)) return;  // never on a public host
+      f = new URLSearchParams(window.location.search).get("fake-store");
+    } catch (e) { return; }
     const sum = S.status && S.status.summary;
     if (f !== "errors" || !sum || !Array.isArray(sum.signals)) return;
     for (const g of sum.signals) {
