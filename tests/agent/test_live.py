@@ -709,7 +709,7 @@ async def test_a_fix_ruled_out_beside_an_unreadable_check_still_gets_the_mirror_
     clock, ops, m = live(tmp_path, script)
     ops.check_rules["switch_back"] = [
         chk("previous_release_available", "not_met", "the platform keeps no previous release", "platform"),
-        chk("when shop.error_ratio_5xx > 0.02", "not_met", "5xx share on green is 41%", "prometheus"),
+        chk("when shop.error_ratio_5xx > 0.02", "not_met", "5xx share on green is 0.3%", "prometheus"),
         chk("capture_readable", "not_checked", "the capture file could not be read", "capture")]
     ops.check_rules["flag_degraded_on"] = [chk("dependency_failing", "not_met", "payments probe failed 0 of 3", "probe")]
     script.brain += [_hand_over_citing(ops, 0.95, "client.success_ratio 0.95"),
@@ -755,7 +755,7 @@ def test_ruled_out_is_false_when_only_gate_checks_failed():
 def test_ruled_out_unit():
     cand = rules.Candidate("restart_shop", {"service": "shop"}, "ShopErrorRateHigh",
                            "when shop.error_ratio_5xx > 0.02", "restart_shop")
-    ev = chk("dependency_failing", "not_met", "payments probe failed 3 of 3", "probe")
+    ev = chk("dependency_failing", "not_met", "payments probe failed 0 of 3", "probe")
     assert rules.CheckOutcome(cand, would_run=True, checks=[ev]).ruled_out is False
     assert rules.CheckOutcome(cand, would_run=False, lockdown=True, checks=[ev]).ruled_out is False
     assert rules.CheckOutcome(cand, would_run=False, checks=[ev]).ruled_out is True
