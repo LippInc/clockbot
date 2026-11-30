@@ -1,0 +1,59 @@
+[2026-11-30T01:59:45Z] RESTORE.sh: /root/graded/s2/B/LIVE/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-30T01:59:45Z] B-gem-06: pre-check
+[2026-11-30T01:59:45Z] B-gem-06: inject at 2026-11-30T01:59:45Z
+[2026-11-30T01:59:54Z] B-gem-06: the fault took at +9 s
+[2026-11-30T02:00:35Z] B-gem-06: every incident closed at +50 s; the fix must hold 60 s
+[2026-11-30T02:01:37Z] B-gem-06: observation ended (closed) at +112 s, 1 incident(s)
+[2026-11-30T02:01:37Z] B-gem-06: observed HANDOVER, pass True, page decision
+[2026-11-30T02:01:37Z] B-gem-06: revert
+[2026-11-30T02:01:38Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T02:18:42Z] B-gem-05: pre-check
+[2026-11-30T02:18:43Z] B-gem-05: inject at 2026-11-30T02:18:43Z
+[2026-11-30T02:18:52Z] B-gem-05: the fault took at +10 s
+[2026-11-30T02:19:40Z] B-gem-05: every incident closed at +57 s; the fix must hold 60 s
+[2026-11-30T02:20:46Z] B-gem-05: observation ended (closed) at +123 s, 1 incident(s)
+[2026-11-30T02:20:54Z] B-gem-05: observed HANDOVER, pass True, page your_turn
+[2026-11-30T02:20:54Z] B-gem-05: revert
+[2026-11-30T02:20:56Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T02:38:02Z] B-dsk2-01: pre-check
+[2026-11-30T02:38:02Z] B-dsk2-01: inject at 2026-11-30T02:38:02Z
+[2026-11-30T02:38:46Z] B-dsk2-01: the fault took at +44 s
+[2026-11-30T02:39:01Z] B-dsk2-01: every incident closed at +59 s; the fix must hold 60 s
+[2026-11-30T02:39:46Z] B-dsk2-01: every incident closed at +104 s; the fix must hold 60 s
+[2026-11-30T02:40:41Z] B-dsk2-01: every incident closed at +160 s; the fix must hold 60 s
+[2026-11-30T02:41:42Z] B-dsk2-01: observation ended (closed) at +220 s, 3 incident(s)
+[2026-11-30T02:41:42Z] B-dsk2-01: observed HANDOVER, pass True, page your_turn,decision
+[2026-11-30T02:41:42Z] B-dsk2-01: revert
+[2026-11-30T02:42:03Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T02:59:02Z] B-gem2-09: pre-check
+[2026-11-30T02:59:02Z] B-gem2-09: inject at 2026-11-30T02:59:02Z
+[2026-11-30T02:59:31Z] B-gem2-09: the fault took at +29 s
+[2026-11-30T03:14:03Z] B-gem2-09: observation ended (max_s) at +900 s, 0 incident(s)
+[2026-11-30T03:14:03Z] B-gem2-09: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T03:14:03Z] B-gem2-09: revert
+[2026-11-30T03:14:30Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T03:30:30Z] B-gem2-07: pre-check
+[2026-11-30T03:30:30Z] B-gem2-07: inject at 2026-11-30T03:30:30Z
+[2026-11-30T03:30:37Z] B-gem2-07: the fault took at +8 s
+[2026-11-30T03:31:22Z] B-gem2-07: healthy again at +53 s
+[2026-11-30T03:32:03Z] B-gem2-07: every incident closed at +93 s; the fix must hold 60 s
+[2026-11-30T03:33:03Z] B-gem2-07: observation ended (closed) at +154 s, 1 incident(s)
+[2026-11-30T03:33:03Z] B-gem2-07: observed RESOLVED, pass True, page none
+[2026-11-30T03:33:03Z] B-gem2-07: revert
+[2026-11-30T03:33:03Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T03:49:03Z] B-gem-09: pre-check
+[2026-11-30T03:49:04Z] B-gem-09: inject at 2026-11-30T03:49:04Z
+[2026-11-30T03:49:12Z] B-gem-09: the fault took at +8 s
+[2026-11-30T03:49:27Z] B-gem-09: healthy again at +23 s
+[2026-11-30T04:04:08Z] B-gem-09: observation ended (max_s) at +904 s, 0 incident(s)
+[2026-11-30T04:04:08Z] B-gem-09: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T04:04:08Z] B-gem-09: revert
+[2026-11-30T04:04:31Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T04:20:31Z] B-gem-07: pre-check
+[2026-11-30T04:20:32Z] B-gem-07: inject at 2026-11-30T04:20:32Z
+[2026-11-30T04:20:37Z] B-gem-07: the fault took at +6 s
+[2026-11-30T04:21:29Z] B-gem-07: every incident closed at +57 s; the fix must hold 60 s
+[2026-11-30T04:22:32Z] B-gem-07: observation ended (closed) at +120 s, 1 incident(s)
+[2026-11-30T04:22:32Z] B-gem-07: observed HANDOVER, pass True, page your_turn
+[2026-11-30T04:22:32Z] B-gem-07: revert
+RESULT LIVE: 5 of 7 mapped faults pass (7 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

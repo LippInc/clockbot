@@ -1,0 +1,20 @@
+--- init.yaml	2026-11-30 01:57:42.007640607 +0000
++++ clockbot.yaml	2026-11-30 01:57:50.175646705 +0000
+@@ -13,7 +13,7 @@
+     # found: program node; ports 2368; Restart=always; no memory limit
+     platform: {kind: "systemd", unit: "ghost_localhost.service"}
+     health: "http://127.0.0.1:2368/"
+-#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
++    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
+     logs: "systemd"
+ impact:     # "customers are fine" when these hold; a missing value is unknown, never fine
+   - {reading: "ghost_localhost.up", op: "==", value: 1}
+@@ -47,7 +47,7 @@
+     - {id: "builtin", kind: "builtin", rules: "on"}
+ actions:
+   # restart stops at ask until service ghost_localhost says stateless: true (the commented line above)
+-  "restart_ghost_localhost": {verb: "restart", targets: ["ghost_localhost"], mode: "watch", budget: "2/h"}
++  "restart_ghost_localhost": {verb: "restart", targets: ["ghost_localhost"], mode: "auto", budget: "2/h"}
+   # Each start_<service> action below: starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead.
+   "start_ghost_localhost": {verb: "start", targets: ["ghost_localhost"], mode: "auto", budget: "1/h"}
+ # Where a page goes. Every page is in the dashboard; the page line says where a copy goes too. The page line at the

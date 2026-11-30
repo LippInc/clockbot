@@ -1,0 +1,1 @@
+after the fixes 73432c8 (mirror + restart 500/503 guard), not graded, does not replace the re-test row

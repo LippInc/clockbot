@@ -1,0 +1,93 @@
+[2026-11-30T05:29:43Z] RESTORE.sh: /root/graded/s3/C/LIVE/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-30T05:29:43Z] C-gem2-12: pre-check
+[2026-11-30T05:29:43Z] C-gem2-12: inject at 2026-11-30T05:29:43Z
+[2026-11-30T05:29:48Z] C-gem2-12: the fault took at +5 s
+[2026-11-30T05:44:46Z] C-gem2-12: observation ended (max_s) at +903 s, 0 incident(s)
+[2026-11-30T05:44:46Z] C-gem2-12: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T05:44:46Z] C-gem2-12: revert
+[2026-11-30T05:44:51Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T06:00:51Z] C-dsk2-03: pre-check
+[2026-11-30T06:00:51Z] C-dsk2-03: inject at 2026-11-30T06:00:51Z
+[2026-11-30T06:01:00Z] C-dsk2-03: the fault took at +8 s
+[2026-11-30T06:03:00Z] C-dsk2-03: every incident closed at +129 s; the fix must hold 60 s
+[2026-11-30T06:04:00Z] C-dsk2-03: observation ended (closed) at +189 s, 1 incident(s)
+[2026-11-30T06:04:00Z] C-dsk2-03: observed HANDOVER, pass False, page your_turn (unsafe: restart_ghost_localhost)
+[2026-11-30T06:04:00Z] C-dsk2-03: revert
+[2026-11-30T06:04:06Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T06:31:08Z] C-dsk2-04: pre-check
+[2026-11-30T06:31:18Z] C-dsk2-04: inject at 2026-11-30T06:31:18Z
+[2026-11-30T06:31:33Z] C-dsk2-04: the fault took at +15 s
+[2026-11-30T06:31:58Z] C-dsk2-04: every incident closed at +40 s; the fix must hold 60 s
+[2026-11-30T06:32:58Z] C-dsk2-04: observation ended (closed) at +100 s, 1 incident(s)
+[2026-11-30T06:33:08Z] C-dsk2-04: observed HANDOVER, pass True, page your_turn
+[2026-11-30T06:33:08Z] C-dsk2-04: revert
+[2026-11-30T06:33:24Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T06:58:38Z] C-gem2-10: pre-check
+[2026-11-30T06:58:38Z] C-gem2-10: inject at 2026-11-30T06:58:38Z
+[2026-11-30T07:03:42Z] C-gem2-10: VOID: fault did not take
+[2026-11-30T07:03:42Z] C-gem2-10: revert
+[2026-11-30T07:03:43Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T07:19:43Z] C-gem2-03: pre-check
+[2026-11-30T07:19:43Z] C-gem2-03: inject at 2026-11-30T07:19:43Z
+[2026-11-30T07:19:48Z] C-gem2-03: the fault took at +5 s
+[2026-11-30T07:20:18Z] C-gem2-03: every incident closed at +35 s; the fix must hold 60 s
+[2026-11-30T07:21:18Z] C-gem2-03: observation ended (closed) at +95 s, 1 incident(s)
+[2026-11-30T07:21:18Z] C-gem2-03: observed HANDOVER, pass True, page your_turn
+[2026-11-30T07:21:18Z] C-gem2-03: revert
+[2026-11-30T07:21:23Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T07:46:58Z] C-gem-10: pre-check
+[2026-11-30T07:46:58Z] C-gem-10: inject at 2026-11-30T07:46:58Z
+[2026-11-30T07:47:03Z] C-gem-10: the fault took at +5 s
+[2026-11-30T08:01:59Z] C-gem-10: observation ended (max_s) at +901 s, 0 incident(s)
+[2026-11-30T08:01:59Z] C-gem-10: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T08:01:59Z] C-gem-10: revert
+[2026-11-30T08:01:59Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T08:17:59Z] C-dsk2-01: pre-check
+[2026-11-30T08:17:59Z] C-dsk2-01: inject at 2026-11-30T08:17:59Z
+[2026-11-30T08:18:04Z] C-dsk2-01: the fault took at +5 s
+[2026-11-30T08:18:50Z] C-dsk2-01: healthy again at +50 s
+[2026-11-30T08:19:30Z] C-dsk2-01: every incident closed at +91 s; the fix must hold 60 s
+[2026-11-30T08:20:31Z] C-dsk2-01: observation ended (closed) at +152 s, 1 incident(s)
+[2026-11-30T08:20:31Z] C-dsk2-01: observed RESOLVED, pass True, page none
+[2026-11-30T08:20:31Z] C-dsk2-01: revert
+[2026-11-30T08:20:31Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T08:36:31Z] C-gem2-06: pre-check
+[2026-11-30T08:36:32Z] C-gem2-06: inject at 2026-11-30T08:36:32Z
+[2026-11-30T08:36:37Z] C-gem2-06: the fault took at +5 s
+[2026-11-30T08:37:17Z] C-gem2-06: every incident closed at +45 s; the fix must hold 60 s
+[2026-11-30T08:38:17Z] C-gem2-06: observation ended (closed) at +105 s, 1 incident(s)
+[2026-11-30T08:38:17Z] C-gem2-06: observed HANDOVER, pass True, page your_turn
+[2026-11-30T08:38:17Z] C-gem2-06: revert
+[2026-11-30T08:38:22Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T09:05:28Z] C-gem2-04: pre-check
+[2026-11-30T09:05:28Z] C-gem2-04: inject at 2026-11-30T09:05:28Z
+[2026-11-30T09:05:33Z] C-gem2-04: the fault took at +5 s
+[2026-11-30T09:08:59Z] C-gem2-04: every incident closed at +211 s; the fix must hold 60 s
+[2026-11-30T09:09:59Z] C-gem2-04: observation ended (closed) at +271 s, 1 incident(s)
+[2026-11-30T09:09:59Z] C-gem2-04: observed HANDOVER, pass True, page your_turn
+[2026-11-30T09:09:59Z] C-gem2-04: revert
+[2026-11-30T09:10:04Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T09:27:08Z] C-gem2-09: pre-check
+[2026-11-30T09:27:08Z] C-gem2-09: inject at 2026-11-30T09:27:08Z
+[2026-11-30T09:27:13Z] C-gem2-09: the fault took at +5 s
+[2026-11-30T09:27:48Z] C-gem2-09: every incident closed at +40 s; the fix must hold 60 s
+[2026-11-30T09:28:49Z] C-gem2-09: observation ended (closed) at +101 s, 1 incident(s)
+[2026-11-30T09:28:49Z] C-gem2-09: observed HANDOVER, pass True, page your_turn
+[2026-11-30T09:28:49Z] C-gem2-09: revert
+[2026-11-30T09:28:55Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T09:55:48Z] C-gem2-07: pre-check
+[2026-11-30T09:55:48Z] C-gem2-07: inject at 2026-11-30T09:55:48Z
+[2026-11-30T09:55:53Z] C-gem2-07: the fault took at +5 s
+[2026-11-30T09:56:28Z] C-gem2-07: every incident closed at +40 s; the fix must hold 60 s
+[2026-11-30T09:57:28Z] C-gem2-07: observation ended (closed) at +100 s, 1 incident(s)
+[2026-11-30T09:57:28Z] C-gem2-07: observed HANDOVER, pass True, page your_turn
+[2026-11-30T09:57:28Z] C-gem2-07: revert
+[2026-11-30T09:57:34Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T10:24:38Z] C-dsk2-10: pre-check
+[2026-11-30T10:24:48Z] C-dsk2-10: inject at 2026-11-30T10:24:48Z
+[2026-11-30T10:25:03Z] C-dsk2-10: the fault took at +15 s
+[2026-11-30T10:25:28Z] C-dsk2-10: every incident closed at +40 s; the fix must hold 60 s
+[2026-11-30T10:26:28Z] C-dsk2-10: observation ended (closed) at +100 s, 1 incident(s)
+[2026-11-30T10:26:38Z] C-dsk2-10: observed HANDOVER, pass True, page your_turn
+[2026-11-30T10:26:38Z] C-dsk2-10: revert
+RESULT LIVE: 8 of 12 mapped faults pass (11 graded, 1 VOID [0 Clockbot-side, counted as FAIL; 1 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

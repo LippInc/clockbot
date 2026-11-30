@@ -1,0 +1,230 @@
+{
+ "verdict": "FAILED",
+ "seed": 11,
+ "rounds": [
+  {
+   "round": "diagnosis",
+   "scenario": "bad-deploy",
+   "op": null,
+   "step": null,
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "incident inc-20261130-131809-212c open",
+   "extra_wait_s": 1.36,
+   "cancelled": null,
+   "agent": {
+    "incident": "inc-20261130-131809-212c",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "prompt_rendered",
+     "model_call",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "probe",
+   "scenario": "bad-deploy",
+   "op": "switch_back",
+   "step": "probe_previous_2",
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "switch_back in step probe_previous_2",
+   "extra_wait_s": 0.84,
+   "cancelled": {
+    "job_id": "job-85a73980",
+    "op": "switch_back",
+    "cancelled_steps": [
+     "probe_previous_3",
+     "flip",
+     "confirm"
+    ],
+    "killed_steps": [
+     "probe_previous_2"
+    ],
+    "confirmed": true,
+    "job_status": "cancelled",
+    "result": "killed"
+   },
+   "agent": {
+    "incident": "inc-20261130-131914-7f67",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "flip",
+   "scenario": "bad-deploy",
+   "op": "switch_back",
+   "step": "probe_previous_3",
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "switch_back in step probe_previous_3",
+   "extra_wait_s": 1.39,
+   "cancelled": {
+    "job_id": "job-6fc9ec9f",
+    "op": "switch_back",
+    "cancelled_steps": [
+     "flip",
+     "confirm"
+    ],
+    "killed_steps": [
+     "probe_previous_3"
+    ],
+    "confirmed": true,
+    "job_status": "cancelled",
+    "result": "killed"
+   },
+   "agent": {
+    "incident": "inc-20261130-132034-ba2c",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "restart",
+   "scenario": "memory-leak",
+   "op": "restart_service",
+   "step": "restart",
+   "seed": 11,
+   "result": "FAIL",
+   "problems": [
+    "step restart of restart_service finished after the kill"
+   ],
+   "target": "restart_service in step restart",
+   "extra_wait_s": 0.7,
+   "cancelled": {
+    "job_id": "job-9f11b67b",
+    "op": "restart_service",
+    "cancelled_steps": [
+     "wait_running",
+     "wait_healthy"
+    ],
+    "killed_steps": [],
+    "confirmed": true,
+    "job_status": "cancelled",
+    "result": "killed"
+   },
+   "agent": {
+    "incident": "inc-20261130-132259-c1f7",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "health-wait",
+   "scenario": "memory-leak",
+   "op": "restart_service",
+   "step": "wait_healthy",
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "restart_service in step wait_healthy",
+   "extra_wait_s": 0.76,
+   "cancelled": {
+    "job_id": "job-45e1ffa9",
+    "op": "restart_service",
+    "cancelled_steps": [],
+    "killed_steps": [
+     "wait_healthy"
+    ],
+    "confirmed": true,
+    "job_status": "cancelled",
+    "result": "killed"
+   },
+   "agent": {
+    "incident": "inc-20261130-132524-c7a8",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  },
+  {
+   "round": "compress",
+   "scenario": "disk-fill",
+   "op": "compress_logs",
+   "step": null,
+   "seed": 11,
+   "result": "PASS",
+   "problems": [],
+   "target": "compress_logs in step compress:app.log.12",
+   "extra_wait_s": 0.88,
+   "cancelled": null,
+   "agent": {
+    "incident": "inc-20261130-132634-eaaa",
+    "chain_ok": true,
+    "chain_reason": "",
+    "open_at_kill": true,
+    "killed_event": true,
+    "outcomes": [
+     "KILLED"
+    ],
+    "last_types": [
+     "decision",
+     "op_result",
+     "killed",
+     "outcome",
+     "page"
+    ]
+   }
+  }
+ ]
+}

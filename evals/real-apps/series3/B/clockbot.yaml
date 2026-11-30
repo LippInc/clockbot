@@ -1,0 +1,90 @@
+# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.
+# init only read. A line starting with # is something it could not read: you decide it.
+# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A start action runs on its own,
+# but only after a crash or OOM kill; a clean stop pages you. A log compression line is written auto but stays
+# commented until you allow writes to its folder.
+version: 1
+app:
+  name: "b"
+  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.
+  description: ""
+services:
+  # The health URLs below are Compose service names: they resolve only on the app's Compose network `b_default`; the ops API must join it.
+  "netbox":
+    # found: image netbox; ports 8080; restart policy no; has a Docker healthcheck
+    platform: {kind: "docker", project: "b", service: "netbox"}
+    health: "http://netbox:8080/login/"
+    # Compose says this service depends on "postgres", "redis", "redis-cache", which have no health line yet, so depends_on is not written for them. Once they have one, write  depends_on: ["postgres", "redis", "redis-cache"]  here.
+    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
+    logs: "docker"
+  "netbox-worker":
+    # found: image netbox; restart policy no; has a Docker healthcheck
+    platform: {kind: "docker", project: "b", service: "netbox-worker"}
+    # No health URL found (no published port, so init could not ask it). To add one, write a line  health: "<the URL the ops API would use on the app's network>"  here, for example "http://netbox-worker:<port>/<your path>".
+    depends_on: ["netbox"]
+#    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
+    logs: "docker"
+  "postgres":
+    # found: image postgres; ports 5432; restart policy no; has a Docker healthcheck
+    platform: {kind: "docker", project: "b", service: "postgres"}
+#    health: "tcp://postgres:5432"   # <- a database does not answer HTTP; write a tcp:// address if you want it probed, then delete the first character of this line (the #)
+    # Looks like a database or cache (from its image name or ports): Clockbot never restarts it on its own; `start_<id>` below starts it only after a crash or OOM kill. Change this if it is wrong.
+    stateful: true
+    logs: "docker"
+  "redis":
+    # found: image valkey; ports 6379; restart policy no; has a Docker healthcheck
+    platform: {kind: "docker", project: "b", service: "redis"}
+#    health: "tcp://redis:6379"   # <- a database does not answer HTTP; write a tcp:// address if you want it probed, then delete the first character of this line (the #)
+    # Looks like a database or cache (from its image name or ports): Clockbot never restarts it on its own; `start_<id>` below starts it only after a crash or OOM kill. Change this if it is wrong.
+    stateful: true
+    logs: "docker"
+  "redis-cache":
+    # found: image valkey; ports 6379; restart policy no; has a Docker healthcheck
+    platform: {kind: "docker", project: "b", service: "redis-cache"}
+#    health: "tcp://redis-cache:6379"   # <- a database does not answer HTTP; write a tcp:// address if you want it probed, then delete the first character of this line (the #)
+    # Looks like a database or cache (from its image name or ports): Clockbot never restarts it on its own; `start_<id>` below starts it only after a crash or OOM kill. Change this if it is wrong.
+    stateful: true
+    logs: "docker"
+impact:     # "customers are fine" when these hold; a missing value is unknown, never fine
+  - {reading: "netbox.up", op: "==", value: 1}
+# Front door candidate http://127.0.0.1:8000/ answered 200 and shows the same app as netbox's own page, but Clockbot runs in its own container and cannot reach that address; write the public URL there (or run init again with --front-door <public url>).
+# Front door: nothing here watches the address your customers use; only the services' own health URLs above are
+# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.
+# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it
+# says https://<your site>/ below. Then delete the first character (the #, nothing else) of each of the 3 lines directly below this one.
+#  - {reading: front_door, op: "==", value: 1, for_s: 120}
+#readings:
+#  front_door: {probe: "https://<your site>/", follow: true, samples: 2, fail_min: 2, label: "the site as a customer reaches it"}
+alerts:
+  sources:
+    - {id: "builtin", kind: "builtin", rules: "on"}
+actions:
+  # restart stops at ask until service netbox says stateless: true (the commented line above)
+  "restart_netbox": {verb: "restart", targets: ["netbox"], mode: "auto", budget: "2/h"}
+  # restart stops at ask until service netbox-worker says stateless: true (the commented line above)
+  "restart_netbox-worker": {verb: "restart", targets: ["netbox-worker"], mode: "watch", budget: "2/h"}
+  # Each start_<service> action below: starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead.
+  "start_netbox": {verb: "start", targets: ["netbox"], mode: "auto", budget: "1/h"}
+  "start_netbox-worker": {verb: "start", targets: ["netbox-worker"], mode: "auto", budget: "1/h"}
+  "start_postgres": {verb: "start", targets: ["postgres"], mode: "auto", budget: "1/h"}
+  "start_redis": {verb: "start", targets: ["redis"], mode: "auto", budget: "1/h"}
+  "start_redis-cache": {verb: "start", targets: ["redis-cache"], mode: "auto", budget: "1/h"}
+# Where a page goes. Every page is in the dashboard; the page line says where a copy goes too. The page line at the
+# end of this block appends each page to a file next to the ops API's own record. To be paged on your phone, in Slack
+# or by your own service, switch on one of the three lines below it and put its value in deploy/docker/ops.env,
+# one NAME=value per line:
+# ntfy: NTFY_URL=https://ntfy.sh/<a long random topic>   (your server's topic URL if you run ntfy; ?auth=<token> rides along)
+# Slack: SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...   (a Slack incoming webhook; the URL is the secret)
+# A webhook: PAGE_WEBHOOK_URL=https://...   PAGE_WEBHOOK_SECRET=<32 or more random characters>   (JSON, signed with
+# X-Clockbot-Signature: sha256=<HMAC-SHA256 of '<X-Clockbot-Timestamp>.<body>'>; leave secret_env out to send unsigned).
+# Your receiver compares the signature in constant time, refuses a timestamp over 300 s from now and drops a
+# signature it has seen (a retry resends it). The reference is clockbot/alerts/adapters/generic.py and replay.py.
+# https anywhere; plain http only to a private address or name. Then apply it and send one test page:
+# 1. docker compose -f deploy/docker/compose.yml up -d --force-recreate opsegressconf opsegress opsapi
+# 2. docker compose -f deploy/docker/compose.yml exec opsapi python -m clockbot.pages.testpage
+# To switch one on: delete the page line below, then the first character (the #) of one of these three lines
+# (switching on two of them is refused: a file has one page line):
+#page: {kind: "ntfy", url_env: "NTFY_URL"}
+#page: {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}
+#page: {kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}
+page: {kind: "file", path: "/data/pages-sent.jsonl"}

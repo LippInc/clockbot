@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "ServiceDown", "fingerprint": "builtin:builtin/ServiceDown/ghost_localhost", "service": "ghost_localhost", "status": "firing"}], "id": "inc-20261130-125410-8997", "mode": "LIVE", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}

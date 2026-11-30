@@ -1,0 +1,71 @@
+# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.
+# init only read. A line starting with # is something it could not read: you decide it.
+# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A start action runs on its own,
+# but only after a crash or OOM kill; a clean stop pages you. A log compression line is written auto but stays
+# commented until you allow writes to its folder.
+version: 1
+app:
+  name: "ghost"   # <- init's guess from the unit names; change it to your app's name
+  # You write the description. It is shown to the model: say what the app is for, 300 characters at most.
+  description: ""
+services:
+  "ghost_localhost":
+    # found: program node; ports 2368; Restart=always; no memory limit
+    platform: {kind: "systemd", unit: "ghost_localhost.service"}
+    health: "http://127.0.0.1:2368/"
+    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of stopping at ask; say it only if a restart loses nothing, then delete the first character of this line (the #)
+    logs: "systemd"
+impact:     # "customers are fine" when these hold; a missing value is unknown, never fine
+  - {reading: "ghost_localhost.up", op: "==", value: 1}
+  - {reading: "ghost_localhost.writable_ghost_content_images", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+  - {reading: "ghost_localhost.writable_ghost_content_public", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+  - {reading: "ghost_localhost.writable_ghost_content_themes", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+  - {reading: "ghost_localhost.writable_ghost_content_apps", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+  - {reading: "ghost_localhost.writable_ghost_content_data", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+  - {reading: "ghost_localhost.writable_ghost_content_files", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+  - {reading: "ghost_localhost.writable_ghost_content_media", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+  - {reading: "ghost_localhost.writable_ghost_content_settings", op: "==", value: 1}   # <- ghost_localhost.service writes here as 995; this goes to 0 if it can no longer write
+#  - {reading: "disk./var/www/ghost/content/images.used_ratio", op: "<", value: 0.9}   # <- the disk under data folder /var/www/ghost/content/images; to watch its disk use, delete the first character of this line (the #)
+# Front door candidate http://127.0.0.1/: not used (default web-server page).
+# Front door: nothing here watches the address your customers use; only the services' own health URLs above are
+# watched, and a service's own port can answer 200 while the public address redirects to a page that does not work.
+# To have init write all of it, run it again with --front-door <url>. To do it by hand: write your public URL where it
+# says https://<your site>/ below. Then delete the first character (the #, nothing else) of each of the 2 commented lines below this one (the `readings:` line between them and the folder lines init put under it are init's: leave them).
+#  - {reading: front_door, op: "==", value: 1}
+readings:
+  "ghost_localhost.writable_ghost_content_images": {writable: "/var/www/ghost/content/images", user: "995"}
+  "ghost_localhost.writable_ghost_content_public": {writable: "/var/www/ghost/content/public", user: "995"}
+  "ghost_localhost.writable_ghost_content_themes": {writable: "/var/www/ghost/content/themes", user: "995"}
+  "ghost_localhost.writable_ghost_content_apps": {writable: "/var/www/ghost/content/apps", user: "995"}
+  "ghost_localhost.writable_ghost_content_data": {writable: "/var/www/ghost/content/data", user: "995"}
+  "ghost_localhost.writable_ghost_content_files": {writable: "/var/www/ghost/content/files", user: "995"}
+  "ghost_localhost.writable_ghost_content_media": {writable: "/var/www/ghost/content/media", user: "995"}
+  "ghost_localhost.writable_ghost_content_settings": {writable: "/var/www/ghost/content/settings", user: "995"}
+#  front_door: {probe: "https://<your site>/", follow: true, samples: 2, fail_min: 2, label: "the site as a customer reaches it"}
+alerts:
+  sources:
+    - {id: "builtin", kind: "builtin", rules: "on"}
+actions:
+  # restart stops at ask until service ghost_localhost says stateless: true (the commented line above)
+  "restart_ghost_localhost": {verb: "restart", targets: ["ghost_localhost"], mode: "auto", budget: "2/h"}
+  # Each start_<service> action below: starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead.
+  "start_ghost_localhost": {verb: "start", targets: ["ghost_localhost"], mode: "auto", budget: "1/h"}
+# Where a page goes. Every page is in the dashboard; the page line says where a copy goes too. The page line at the
+# end of this block appends each page to a file next to the ops API's own record. To be paged on your phone, in Slack
+# or by your own service, switch on one of the three lines below it and put its value in /etc/clockbot/ops.env (as root),
+# one NAME=value per line:
+# ntfy: NTFY_URL=https://ntfy.sh/<a long random topic>   (your server's topic URL if you run ntfy; ?auth=<token> rides along)
+# Slack: SLACK_WEBHOOK_URL=https://hooks.slack.com/services/...   (a Slack incoming webhook; the URL is the secret)
+# A webhook: PAGE_WEBHOOK_URL=https://...   PAGE_WEBHOOK_SECRET=<32 or more random characters>   (JSON, signed with
+# X-Clockbot-Signature: sha256=<HMAC-SHA256 of '<X-Clockbot-Timestamp>.<body>'>; leave secret_env out to send unsigned).
+# Your receiver compares the signature in constant time, refuses a timestamp over 300 s from now and drops a
+# signature it has seen (a retry resends it). The reference is clockbot/alerts/adapters/generic.py and replay.py.
+# https anywhere; plain http only to a private address or name. Then apply it and send one test page:
+# 1. sudo bash deploy/host/install.sh <this file>
+# 2. sudo env PYTHONPATH=/opt/clockbot/app /opt/clockbot/venv/bin/python -m clockbot.pages.testpage --env-file /etc/clockbot/ports.env --env-file /etc/clockbot/ops.env
+# To switch one on: delete the page line below, then the first character (the #) of one of these three lines
+# (switching on two of them is refused: a file has one page line):
+#page: {kind: "ntfy", url_env: "NTFY_URL"}
+#page: {kind: "slack", url_env: "SLACK_WEBHOOK_URL"}
+#page: {kind: "webhook", url_env: "PAGE_WEBHOOK_URL", secret_env: "PAGE_WEBHOOK_SECRET"}
+page: {kind: "file", path: "/var/lib/clockbot-ops/pages-sent.jsonl"}

@@ -1,0 +1,50 @@
+{
+  "incident_id": "inc-20261130-013021-38a4",
+  "outcome": "HANDOVER",
+  "title": "CrashLooping on web",
+  "state_now": "still firing, handed over: no fix is met and customer impact is unknown (this app declares no impact lines, so customers being fine cannot be shown)",
+  "need": "What I need from you: your turn. no fix is met and customer impact is unknown (this app declares no impact lines, so customers being fine cannot be shown)",
+  "page_kind": "your_turn",
+  "alerts": [
+    "CrashLooping"
+  ],
+  "times": {
+    "opened": "2026-11-30 01:30:21 UTC",
+    "alert began": "2026-11-30 01:30:21 UTC",
+    "closed": "2026-11-30 01:30:36 UTC"
+  },
+  "findings": [],
+  "ruled_out": [
+    "restart web: ruled out, fewer than 3 starts in 10 minutes (web.starts_10m is 4) (runtime)"
+  ],
+  "not_checked": [
+    "impact: this app declares no impact lines"
+  ],
+  "actions": [],
+  "timeline": [
+    "2026-11-30 01:30:21 UTC incident_opened: CrashLooping",
+    "2026-11-30 01:30:21 UTC decision: HANDOVER - no fix is met and customer impact is unknown (this app declares no impact lines, so customers being fine cannot be shown)",
+    "2026-11-30 01:30:36 UTC handover_settle_end: waited 15.0 s, the window passed with no new alert",
+    "2026-11-30 01:30:36 UTC outcome: HANDOVER"
+  ],
+  "seen_before": [],
+  "cause": {
+    "fault_class": "unknown",
+    "target": "unknown"
+  },
+  "held_back": [],
+  "other_readings": [],
+  "model": {},
+  "already_paged": {},
+  "restart_note": "",
+  "model_down_no_fix": false,
+  "page_lines": [
+    "CrashLooping on web: still firing, handed over: no fix is met and customer impact is unknown (this app declares no impact lines, so customers being fine cannot be shown)",
+    "What I need from you: your turn. no fix is met and customer impact is unknown (this app declares no impact lines, so customers being fine cannot be shown)",
+    "Ruled out:",
+    "- restart web: ruled out, fewer than 3 starts in 10 minutes (web.starts_10m is 4) (runtime)",
+    "Not checked:",
+    "- impact: this app declares no impact lines",
+    "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+  ]
+}

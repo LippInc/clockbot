@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "CrashLooping", "fingerprint": "builtin:builtin/CrashLooping/web", "service": "web", "status": "firing"}], "id": "inc-20261130-040124-1333", "mode": "LIVE", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}

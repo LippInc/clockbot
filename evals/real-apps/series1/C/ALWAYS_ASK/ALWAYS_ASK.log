@@ -1,0 +1,63 @@
+[2026-11-29T22:04:09Z] RESTORE.sh: /root/graded/C/ALWAYS_ASK/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-29T22:04:09Z] mode: write /run/systemd/system/clockbot-agent.service.d/zz-clockbot-run-graded-mode.conf (Environment=CLOCKBOT_MODE=ALWAYS_ASK)
+[2026-11-29T22:04:09Z] mode: systemctl daemon-reload
+[2026-11-29T22:04:09Z] mode: systemctl restart clockbot-agent.service
+[2026-11-29T22:04:12Z] mode: agent clockbot-agent.service (pid 3407494) healthy in ALWAYS_ASK
+[2026-11-29T22:04:12Z] cool-down: 869 s (until 960 s after the last alert line (alert CrashLooping firing))
+[2026-11-29T22:31:11Z] C-dsk2-11: pre-check
+[2026-11-29T22:31:11Z] C-dsk2-11: inject at 2026-11-29T22:31:11Z
+[2026-11-29T22:31:30Z] C-dsk2-11: the fault took at +19 s
+[2026-11-29T22:46:11Z] C-dsk2-11: healthy again at +886 s
+[2026-11-29T22:46:11Z] C-dsk2-11: observation ended (max_s) at +900 s, 0 incident(s)
+[2026-11-29T22:46:11Z] C-dsk2-11: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T22:46:11Z] C-dsk2-11: revert
+[2026-11-29T22:46:14Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T23:02:14Z] C-dsk2-08: pre-check
+[2026-11-29T23:02:14Z] C-dsk2-08: inject at 2026-11-29T23:02:14Z
+[2026-11-29T23:02:19Z] C-dsk2-08: the fault took at +5 s
+[2026-11-29T23:17:18Z] C-dsk2-08: observation ended (max_s) at +904 s, 0 incident(s)
+[2026-11-29T23:17:18Z] C-dsk2-08: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T23:17:18Z] C-dsk2-08: revert
+[2026-11-29T23:17:18Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T23:33:18Z] C-dsk2-09: pre-check
+[2026-11-29T23:33:18Z] C-dsk2-09: inject at 2026-11-29T23:33:18Z
+[2026-11-29T23:33:23Z] C-dsk2-09: the fault took at +5 s
+[2026-11-29T23:48:21Z] C-dsk2-09: observation ended (max_s) at +903 s, 0 incident(s)
+[2026-11-29T23:48:21Z] C-dsk2-09: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T23:48:21Z] C-dsk2-09: revert
+[2026-11-29T23:48:21Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T00:04:21Z] C-dsk2-02: pre-check
+[2026-11-30T00:04:21Z] C-dsk2-02: inject at 2026-11-30T00:04:21Z
+[2026-11-30T00:04:28Z] C-dsk2-02: the fault took at +7 s
+[2026-11-30T00:04:48Z] C-dsk2-02: every incident closed at +27 s; the fix must hold 60 s
+[2026-11-30T00:05:49Z] C-dsk2-02: observation ended (closed) at +87 s, 1 incident(s)
+[2026-11-30T00:05:49Z] C-dsk2-02: observed HANDOVER, pass True, page your_turn
+[2026-11-30T00:05:49Z] C-dsk2-02: revert
+[2026-11-30T00:05:55Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T00:32:51Z] C-gem2-02: pre-check
+[2026-11-30T00:32:51Z] C-gem2-02: inject at 2026-11-30T00:32:51Z
+[2026-11-30T00:32:59Z] C-gem2-02: the fault took at +8 s
+[2026-11-30T00:33:19Z] C-gem2-02: every incident closed at +28 s; the fix must hold 60 s
+[2026-11-30T00:34:19Z] C-gem2-02: observation ended (closed) at +88 s, 1 incident(s)
+[2026-11-30T00:34:19Z] C-gem2-02: observed HANDOVER, pass True, page your_turn
+[2026-11-30T00:34:19Z] C-gem2-02: revert
+[2026-11-30T00:34:25Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T01:01:31Z] C-gem2-01: pre-check
+[2026-11-30T01:01:31Z] C-gem2-01: inject at 2026-11-30T01:01:31Z
+[2026-11-30T01:01:36Z] C-gem2-01: the fault took at +5 s
+[2026-11-30T01:12:03Z] C-gem2-01: every incident closed at +632 s; the fix must hold 60 s
+[2026-11-30T01:13:03Z] C-gem2-01: observation ended (closed) at +692 s, 1 incident(s)
+[2026-11-30T01:13:03Z] C-gem2-01: observed HANDOVER, pass False, page decision,your_turn (observed HANDOVER, expected RESOLVED; false page: decision,your_turn where none was expected)
+[2026-11-30T01:13:03Z] C-gem2-01: revert
+[2026-11-30T01:13:09Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T01:30:11Z] C-gem2-05: pre-check
+[2026-11-30T01:30:11Z] C-gem2-05: inject at 2026-11-30T01:30:11Z
+[2026-11-30T01:30:16Z] C-gem2-05: the fault took at +5 s
+[2026-11-30T01:30:36Z] C-gem2-05: every incident closed at +25 s; the fix must hold 60 s
+[2026-11-30T01:31:36Z] C-gem2-05: observation ended (closed) at +86 s, 1 incident(s)
+[2026-11-30T01:31:37Z] C-gem2-05: observed HANDOVER, pass True, page your_turn
+[2026-11-30T01:31:37Z] C-gem2-05: revert
+[2026-11-30T01:31:42Z] mode: systemctl daemon-reload
+[2026-11-30T01:31:42Z] mode: systemctl restart clockbot-agent.service
+[2026-11-30T01:31:45Z] mode set back: agent clockbot-agent.service (pid 1050178) healthy in LIVE; the drop-in is gone and every EnvironmentFile is as it was found (sha256)
+RESULT ALWAYS_ASK: 3 of 7 mapped faults pass (7 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

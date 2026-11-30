@@ -1,0 +1,115 @@
+{
+ "attempt": "first",
+ "cost_usd": 0.00046652,
+ "endpoint": "messages",
+ "error": null,
+ "model_requested": "claude-haiku-5-5",
+ "n": 3,
+ "purpose": "checker",
+ "request": {
+  "cache_control": {
+   "type": "ephemeral"
+  },
+  "max_tokens": 2048,
+  "messages": [
+   {
+    "content": "Proposed fix: switch shop to flag_degraded_on (op flag_degraded_on, parameters {}).\nChecks this fix is for: shop.flag_degraded_mode_on == 0; payments.probe_1s == 0.\nPrecondition results computed by the ops API from trusted telemetry:\n- runbook_allows: met - the setup file lists flag_degraded_on for ShopLatencyHigh on shop (am+setup file)\n- target_resolves: met - shop is a declared target of flag_degraded_on; the action runner carries it out (setup file)\n- when shop.flag_degraded_mode_on == 0: met - shop.flag_degraded_mode_on is 0 (readings)\n- when payments.probe_1s == 0: met - payments.probe_1s is 0 (readings)\n- already_in_place: met - not yet in that state (shop.flag_degraded_mode_on is 0) (readings)\n- budget: met - 0 of 8 flag_degraded_on in the last 1 h (ops job log)\n- day_cap: met - 0 of 24 changes in 24 h (ops job log)\nTrusted evidence the proposal cites:\n[E4 TRUSTED metrics client | ok]\nclient.success_ratio 0.9477\nclient.checkout_p95_s 1.886\n\n[E5 TRUSTED metrics shop | ok]\nshop.error_ratio_5xx 0\nshop.memory_high 0\nshop.flag_log_level_info 1\nshop.flag_degraded_mode_on 0\nshop.flag_recommendations_off 0\nshop.log_volume_ratio 0.001953\nshop.memory_used_ratio 0.2108\nshop.error_ratio_4xx 0\nshop.error_ratio_all 0\nshop.request_rate 11.2\nshop.checkout_p95_s 1.818\nshop.memory_rss_bytes 5.66e+07\nshop.memory_growth_bytes_per_s 5779\n\n[E14 TRUSTED probe payments | ok]\npayments.probe_1s 0\npayments.up 1\npayments.latency_s 1.708\nDoes this evidence support this fix? Answer with the verdict tool.",
+    "role": "user"
+   }
+  ],
+  "model": "claude-haiku-5-5",
+  "output_config": {
+   "effort": "low"
+  },
+  "system": [
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "text": "You are the action checker inside Clockbot, an AI on-call agent . Another model proposed one fix for a live incident. You see only the fix, its parameters, the runbook condition it is listed for, the precondition results the ops API computed from trusted telemetry, and the trusted evidence items the proposal cites. Nothing you see comes from outside text.\n\nAnswer one question: does this evidence support this fix?\n- Yes when the precondition results and the evidence show the condition the fix is for, as the checks listed for it state or, when it has none, as the alert it is listed for states.\n- No when the evidence points to a different cause or does not show that condition.\nCall the verdict tool once, with yes or no and one plain sentence of reason.",
+    "type": "text"
+   }
+  ],
+  "thinking": {
+   "type": "adaptive"
+  },
+  "tool_choice": {
+   "type": "auto"
+  },
+  "tools": [
+   {
+    "description": "Your answer: does the evidence support the proposed fix?",
+    "input_schema": {
+     "additionalProperties": false,
+     "properties": {
+      "reason": {
+       "description": "One plain sentence.",
+       "type": "string"
+      },
+      "verdict": {
+       "enum": [
+        "yes",
+        "no"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "verdict",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "name": "verdict",
+    "strict": true
+   }
+  ]
+ },
+ "response": {
+  "container": null,
+  "content": [
+   {
+    "signature": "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",
+    "thinking": "",
+    "type": "thinking"
+   },
+   {
+    "caller": {
+     "type": "direct"
+    },
+    "id": "toolu_01Pr4KGaUNBaaAo7dJZ4wuhZ",
+    "input": {
+     "reason": "The runbook lists flag_degraded_on for ShopLatencyHigh, all checks are met, and the trusted metrics show elevated shop checkout p95 (1.818 s, client 1.886 s) with no shop errors or memory pressure, which matches that latency alert.",
+     "verdict": "yes"
+    },
+    "name": "verdict",
+    "type": "tool_use"
+   }
+  ],
+  "diagnostics": null,
+  "id": "msg_011ChZ9fyPU2NPBNKkhLAH85",
+  "model": "claude-haiku-5-5",
+  "role": "assistant",
+  "stop_details": null,
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "type": "message",
+  "usage": {
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 1377
+   },
+   "cache_creation_input_tokens": 1377,
+   "cache_read_input_tokens": 0,
+   "inference_geo": "global",
+   "input_tokens": 4,
+   "output_tokens": 588,
+   "output_tokens_details": {
+    "thinking_tokens": 427
+   },
+   "service_tier": "standard",
+   "speed": "standard"
+  }
+ },
+ "step": 2
+}

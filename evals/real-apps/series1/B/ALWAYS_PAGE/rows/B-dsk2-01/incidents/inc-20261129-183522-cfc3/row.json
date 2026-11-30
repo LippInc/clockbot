@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "ServiceDown", "fingerprint": "builtin:builtin/ServiceDown/postgres", "service": "postgres", "status": "firing"}], "id": "inc-20261129-183522-cfc3", "mode": "ALWAYS_PAGE", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}

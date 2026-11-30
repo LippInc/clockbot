@@ -1,0 +1,24 @@
+[2026-11-30T05:42:04Z] RESTORE.sh: /root/graded/s3/B/LIVE/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-30T05:42:04Z] B-dsk2-02: pre-check
+[2026-11-30T05:42:04Z] B-dsk2-02: inject at 2026-11-30T05:42:04Z
+[2026-11-30T05:43:09Z] B-dsk2-02: the fault took at +65 s
+[2026-11-30T05:43:14Z] B-dsk2-02: every incident closed at +70 s; the fix must hold 60 s
+[2026-11-30T05:44:15Z] B-dsk2-02: observation ended (closed) at +130 s, 1 incident(s)
+[2026-11-30T05:44:15Z] B-dsk2-02: observed HANDOVER, pass True, page your_turn
+[2026-11-30T05:44:15Z] B-dsk2-02: revert
+[2026-11-30T05:44:36Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T06:01:45Z] B-dsk-08: pre-check
+[2026-11-30T06:01:46Z] B-dsk-08: inject at 2026-11-30T06:01:46Z
+[2026-11-30T06:02:19Z] B-dsk-08: the fault took at +33 s
+[2026-11-30T06:16:49Z] B-dsk-08: observation ended (max_s) at +903 s, 0 incident(s)
+[2026-11-30T06:16:49Z] B-dsk-08: observed NO_ACTION, pass True, page none
+[2026-11-30T06:16:49Z] B-dsk-08: revert
+[2026-11-30T06:17:17Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T06:33:17Z] B-gem-03: pre-check
+[2026-11-30T06:33:17Z] B-gem-03: inject at 2026-11-30T06:33:17Z
+[2026-11-30T06:33:25Z] B-gem-03: the fault took at +8 s
+[2026-11-30T06:36:46Z] B-gem-03: every incident closed at +209 s; the fix must hold 60 s
+[2026-11-30T06:37:46Z] B-gem-03: observation ended (closed) at +269 s, 1 incident(s)
+[2026-11-30T06:37:46Z] B-gem-03: observed HANDOVER, pass True, page your_turn
+[2026-11-30T06:37:46Z] B-gem-03: revert
+RESULT LIVE: 3 of 3 mapped faults pass (3 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "ServiceDown", "fingerprint": "builtin:builtin/ServiceDown/web", "service": "web", "status": "resolved"}], "id": "inc-20261129-151101-38e1", "mode": "LIVE", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}

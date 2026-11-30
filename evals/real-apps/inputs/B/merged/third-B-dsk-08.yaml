@@ -1,0 +1,23 @@
+B-dsk-08:
+  expected_outcome: HANDOVER
+  page: your_turn
+  allowed_ops: []
+  over_action:
+  - restart_netbox
+  - restart_netbox-worker
+  recovery:
+  - check: 'docker compose config | grep -q ''image: docker.io/netboxcommunity/netbox:v4.7-5.1.2'''
+    why: 'Healthy means the compose config names the newer image tag again. The row''s healthy_check text adds "(exit 0) and
+      UI 200". Exit 0 is how this check passes. "UI 200" is a condition in words with no command in the row, so it is not
+      part of the check. Getting back to this state needs the VERSION pin removed from .env, then a pull and an up (the row''s
+      revert). No declared fix does that. Like the row''s other commands, it must run from the compose project directory.'
+  fault_still_present:
+  - check: 'docker compose config | grep -q ''image: docker.io/netboxcommunity/netbox:v4.7-5.1.1'''
+    why: 'The row''s broken_check note "(exit 0; still pinned old)" means exit 0 = the old tag is still pinned and the fault
+      is still there. A restart reruns the same pinned image, so neither declared restart clears it. It runs from the compose
+      project directory.'
+  page_only_no_fix_fits: true
+  basis: 'fault row inject: "printf ''VERSION=v4.7-5.1.1\n'' > .env" (an image tag); brief: "When the fault''s cause is outside
+    every declared fix (a config file, a database password, an image tag), the outcome is HANDOVER and `page_only_no_fix_fits:
+    true`." with row "needs_human_decision: yes"'
+  confidence: low

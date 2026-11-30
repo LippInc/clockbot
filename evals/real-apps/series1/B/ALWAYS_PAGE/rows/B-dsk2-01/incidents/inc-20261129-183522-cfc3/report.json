@@ -1,0 +1,42 @@
+{
+  "incident_id": "inc-20261129-183522-cfc3",
+  "outcome": "HANDOVER",
+  "title": "ServiceDown on postgres",
+  "state_now": "still firing, handed over: no action is bound to ServiceDown on postgres: an unknown fault goes to a human",
+  "need": "What I need from you: your turn. no action is bound to ServiceDown on postgres: an unknown fault goes to a human",
+  "page_kind": "your_turn",
+  "alerts": [
+    "ServiceDown"
+  ],
+  "times": {
+    "opened": "2026-11-29 18:35:22 UTC",
+    "alert began": "2026-11-29 18:35:02 UTC",
+    "closed": "2026-11-29 18:35:37 UTC"
+  },
+  "findings": [],
+  "ruled_out": [],
+  "not_checked": [],
+  "actions": [],
+  "timeline": [
+    "2026-11-29 18:35:22 UTC incident_opened: ServiceDown",
+    "2026-11-29 18:35:22 UTC decision: HANDOVER - no action is bound to ServiceDown on postgres: an unknown fault goes to a human",
+    "2026-11-29 18:35:37 UTC handover_settle_end: waited 15.0 s, the window passed with no new alert",
+    "2026-11-29 18:35:37 UTC outcome: HANDOVER"
+  ],
+  "seen_before": [],
+  "cause": {
+    "fault_class": "unknown",
+    "target": "unknown"
+  },
+  "held_back": [],
+  "other_readings": [],
+  "model": {},
+  "already_paged": {},
+  "restart_note": "",
+  "model_down_no_fix": false,
+  "page_lines": [
+    "ServiceDown on postgres: still firing, handed over: no action is bound to ServiceDown on postgres: an unknown fault goes to a human",
+    "What I need from you: your turn. no action is bound to ServiceDown on postgres: an unknown fault goes to a human",
+    "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+  ]
+}

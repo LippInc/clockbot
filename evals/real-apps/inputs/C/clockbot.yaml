@@ -1,0 +1,19 @@
+version: 1
+app: {name: ghost, description: "Ghost 6 blog (publishing platform) on Node 22 behind NGINX, database in MySQL"}
+services:
+  web:
+    platform: {kind: systemd, unit: ghost_localhost.service}
+    health: "http://127.0.0.1:2368/ghost/api/admin/site/"
+    stateless: true
+alerts:
+  sources:
+    - {id: builtin, kind: builtin, rules: on}
+    - id: test
+      kind: generic
+      secret_env: ALERT_WEBHOOK_TOKEN
+      auth: bearer
+      fields: {items: alerts, name: name, status: status, service: service, fingerprint: id}
+      firing_values: ["firing"]
+      resolved_values: ["resolved"]
+actions:
+  restart_web: {verb: restart, targets: [web], mode: auto, budget: 2/h}

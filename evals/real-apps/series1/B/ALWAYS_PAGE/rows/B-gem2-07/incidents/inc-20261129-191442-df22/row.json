@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "ServiceDown", "fingerprint": "builtin:builtin/ServiceDown/netbox", "service": "netbox", "status": "resolved"}], "id": "inc-20261129-191442-df22", "mode": "ALWAYS_PAGE", "outcome": "RESOLVED", "phase": "closed", "step": "closed"}

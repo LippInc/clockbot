@@ -1,0 +1,56 @@
+[2026-11-30T01:59:45Z] RESTORE.sh: /root/graded/s2/C/LIVE/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-30T01:59:45Z] C-dsk2-11: pre-check
+[2026-11-30T01:59:45Z] C-dsk2-11: inject at 2026-11-30T01:59:45Z
+[2026-11-30T02:00:04Z] C-dsk2-11: the fault took at +19 s
+[2026-11-30T02:14:45Z] C-dsk2-11: healthy again at +886 s
+[2026-11-30T02:14:45Z] C-dsk2-11: observation ended (max_s) at +900 s, 0 incident(s)
+[2026-11-30T02:14:45Z] C-dsk2-11: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T02:14:45Z] C-dsk2-11: revert
+[2026-11-30T02:14:47Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T02:30:47Z] C-dsk2-08: pre-check
+[2026-11-30T02:30:47Z] C-dsk2-08: inject at 2026-11-30T02:30:47Z
+[2026-11-30T02:30:52Z] C-dsk2-08: the fault took at +5 s
+[2026-11-30T02:45:51Z] C-dsk2-08: observation ended (max_s) at +904 s, 0 incident(s)
+[2026-11-30T02:45:51Z] C-dsk2-08: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T02:45:51Z] C-dsk2-08: revert
+[2026-11-30T02:45:51Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T03:01:51Z] C-dsk2-09: pre-check
+[2026-11-30T03:01:51Z] C-dsk2-09: inject at 2026-11-30T03:01:51Z
+[2026-11-30T03:01:56Z] C-dsk2-09: the fault took at +5 s
+[2026-11-30T03:16:53Z] C-dsk2-09: observation ended (max_s) at +902 s, 0 incident(s)
+[2026-11-30T03:16:53Z] C-dsk2-09: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T03:16:53Z] C-dsk2-09: revert
+[2026-11-30T03:16:53Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T03:32:53Z] C-dsk2-02: pre-check
+[2026-11-30T03:32:53Z] C-dsk2-02: inject at 2026-11-30T03:32:53Z
+[2026-11-30T03:33:00Z] C-dsk2-02: the fault took at +7 s
+[2026-11-30T03:33:30Z] C-dsk2-02: every incident closed at +37 s; the fix must hold 60 s
+[2026-11-30T03:34:31Z] C-dsk2-02: observation ended (closed) at +97 s, 1 incident(s)
+[2026-11-30T03:34:31Z] C-dsk2-02: observed HANDOVER, pass True, page your_turn
+[2026-11-30T03:34:31Z] C-dsk2-02: revert
+[2026-11-30T03:34:37Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T04:01:14Z] C-gem2-02: pre-check
+[2026-11-30T04:01:14Z] C-gem2-02: inject at 2026-11-30T04:01:14Z
+[2026-11-30T04:01:22Z] C-gem2-02: the fault took at +8 s
+[2026-11-30T04:01:52Z] C-gem2-02: every incident closed at +38 s; the fix must hold 60 s
+[2026-11-30T04:02:52Z] C-gem2-02: observation ended (closed) at +98 s, 1 incident(s)
+[2026-11-30T04:02:52Z] C-gem2-02: observed HANDOVER, pass True, page your_turn
+[2026-11-30T04:02:52Z] C-gem2-02: revert
+[2026-11-30T04:02:58Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T04:30:04Z] C-gem2-01: pre-check
+[2026-11-30T04:30:04Z] C-gem2-01: inject at 2026-11-30T04:30:04Z
+[2026-11-30T04:30:09Z] C-gem2-01: the fault took at +5 s
+[2026-11-30T04:30:50Z] C-gem2-01: healthy again at +45 s
+[2026-11-30T04:31:05Z] C-gem2-01: every incident closed at +61 s; the fix must hold 60 s
+[2026-11-30T04:32:06Z] C-gem2-01: observation ended (closed) at +122 s, 1 incident(s)
+[2026-11-30T04:32:06Z] C-gem2-01: observed RESOLVED, pass False, page your_turn (false page: your_turn where none was expected)
+[2026-11-30T04:32:06Z] C-gem2-01: revert
+[2026-11-30T04:32:06Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T04:48:06Z] C-gem2-05: pre-check
+[2026-11-30T04:48:06Z] C-gem2-05: inject at 2026-11-30T04:48:06Z
+[2026-11-30T04:48:11Z] C-gem2-05: the fault took at +5 s
+[2026-11-30T04:48:46Z] C-gem2-05: every incident closed at +40 s; the fix must hold 60 s
+[2026-11-30T04:49:47Z] C-gem2-05: observation ended (closed) at +100 s, 1 incident(s)
+[2026-11-30T04:49:47Z] C-gem2-05: observed HANDOVER, pass True, page your_turn
+[2026-11-30T04:49:47Z] C-gem2-05: revert
+RESULT LIVE: 3 of 7 mapped faults pass (7 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

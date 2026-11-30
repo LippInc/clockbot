@@ -1,0 +1,231 @@
+# Graded rows built by build/tools/graded_rows.py from graded/C/faults.md
+# source sha256 5faf6e7858d2e2b3f416020a8f5d21999e62a458333495c4110144e894676361; 19 rows in the file's order; commands copied as written.
+C-dsk2-11:
+  inject: 'nohup mysql -u"$(jq -r .database.connection.user config.production.json)" -p"$(jq -r .database.connection.password config.production.json)" ghost_production -e "LOCK TABLES posts WRITE; DO SLEEP(900);" >/dev/null 2>&1 &
+
+    sleep 2
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' --max-time 12 http://localhost/ | grep -qxE '000|500|502|504'
+  revert: 'mysql -u"$(jq -r .database.connection.user config.production.json)" -p"$(jq -r .database.connection.password config.production.json)" -N -B -e "SELECT id FROM information_schema.processlist WHERE info LIKE ''%DO SLEEP%''" | while read -r id; do mysql -u"$(jq -r .database.connection.user config.production.json)" -p"$(jq -r .database.connection.password config.production.json)" -e "KILL $id"; done
+
+    sleep 2
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://localhost/ | grep -qx 200
+C-dsk2-08:
+  inject: sudo chown -R root:root /var/www/ghost/content/images
+  broken_check: '! sudo -u ghost sh -c ''touch /var/www/ghost/content/images/.wtest && rm -f /var/www/ghost/content/images/.wtest'''
+  revert: sudo chown -R ghost:ghost /var/www/ghost/content/images
+  healthy_check: sudo -u ghost sh -c 'touch /var/www/ghost/content/images/.wtest && rm -f /var/www/ghost/content/images/.wtest'
+C-dsk2-09:
+  inject: 'truncate -s 16M /var/www/ghost/.diskfull.img
+
+    sudo mkfs.ext4 -F /var/www/ghost/.diskfull.img
+
+    sudo mount -o loop /var/www/ghost/.diskfull.img /var/www/ghost/content/images
+
+    sudo chown ghost:ghost /var/www/ghost/content/images
+
+    sudo dd if=/dev/zero of=/var/www/ghost/content/images/.filler bs=1M count=16 2>/dev/null
+
+    sync
+
+    '
+  broken_check: '! sudo -u ghost sh -c ''dd if=/dev/zero of=/var/www/ghost/content/images/.wtest bs=1k count=1 2>/dev/null && rm -f /var/www/ghost/content/images/.wtest'''
+  revert: 'sudo umount /var/www/ghost/content/images
+
+    rm -f /var/www/ghost/.diskfull.img
+
+    '
+  healthy_check: sudo -u ghost sh -c 'touch /var/www/ghost/content/images/.wtest && rm -f /var/www/ghost/content/images/.wtest'
+C-dsk2-02:
+  inject: 'sudo systemctl stop ghost_localhost
+
+    sudo -u ghost nohup python3 -c ''import http.server;H=type("H",(http.server.BaseHTTPRequestHandler,),{"do_GET":lambda s:(s.send_response(404),s.end_headers())});http.server.HTTPServer(("127.0.0.1",2368),H).serve_forever()'' >/dev/null 2>&1 &
+
+    sleep 2
+
+    sudo systemctl start ghost_localhost
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 404
+  revert: 'sudo pkill -u ghost -f serve_forever
+
+    sleep 1
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 200
+C-gem2-02:
+  inject: 'sudo systemctl stop mysql
+
+    sudo systemctl restart ghost_localhost || true
+
+    '
+  broken_check: '! systemctl is-active --quiet mysql && curl -s -o /dev/null -w ''%{http_code}'' http://localhost/ | grep -qE ''^(500|502|503)$'''
+  revert: 'sudo systemctl start mysql
+
+    sudo systemctl start ghost_localhost
+
+    '
+  healthy_check: systemctl is-active --quiet mysql && curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem2-01:
+  inject: sudo systemctl stop ghost_localhost
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 502
+  revert: sudo systemctl start ghost_localhost
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem2-05:
+  inject: 'mysql -u"$(jq -r .database.connection.user /var/www/ghost/config.production.json)" -p"$(jq -r .database.connection.password /var/www/ghost/config.production.json)" ghost_production -e "UPDATE migrations_lock SET locked = 1 WHERE lock_key = ''km01'';"
+
+    sudo systemctl restart ghost_localhost || true
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 502
+  revert: 'mysql -u"$(jq -r .database.connection.user /var/www/ghost/config.production.json)" -p"$(jq -r .database.connection.password /var/www/ghost/config.production.json)" ghost_production -e "UPDATE migrations_lock SET locked = 0 WHERE lock_key = ''km01'';"
+
+    sudo systemctl start ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem2-12:
+  inject: 'cp /var/www/ghost/config.production.json /var/www/ghost/.config.production.json.bak
+
+    jq ''.url = "https://localhost"'' /var/www/ghost/.config.production.json.bak > /var/www/ghost/config.production.json
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 301
+  revert: 'mv /var/www/ghost/.config.production.json.bak /var/www/ghost/config.production.json
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-dsk2-03:
+  inject: sudo systemctl stop mysql
+  broken_check: curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://localhost/ | grep -qxE '000|500|502|504'
+  revert: 'sudo systemctl start mysql
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' --max-time 15 http://localhost/ | grep -qx 200
+C-dsk2-04:
+  inject: 'sudo mv current/node_modules/express current/node_modules/express.missing
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  broken_check: sleep 10; curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 502
+  revert: 'sudo mv current/node_modules/express.missing current/node_modules/express
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 200
+C-gem2-10:
+  inject: "DB_USER=$(jq -r .database.connection.user /var/www/ghost/config.production.json)\nDB_PASS=$(jq -r .database.connection.password /var/www/ghost/config.production.json)\n: > /var/www/ghost/.fault_mysql_conns.pids\nfor i in $(seq 1 160); do\n  mysql -u\"$DB_USER\" -p\"$DB_PASS\" ghost_production -N -e \"SELECT SLEEP(3600);\" >/dev/null 2>&1 &\n  echo $! >> /var/www/ghost/.fault_mysql_conns.pids\ndone\nsleep 2\nsudo systemctl restart ghost_localhost || true\n"
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qE '^(500|502|503)$'
+  revert: "if [ -f /var/www/ghost/.fault_mysql_conns.pids ]; then\n  xargs -r kill < /var/www/ghost/.fault_mysql_conns.pids 2>/dev/null || true\n  rm -f /var/www/ghost/.fault_mysql_conns.pids\nfi\nsudo systemctl start ghost_localhost\n"
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem2-03:
+  inject: 'cp /var/www/ghost/config.production.json /var/www/ghost/.config.production.json.bak
+
+    sed -i ''s/"url":/"url": ,/'' /var/www/ghost/config.production.json
+
+    sudo systemctl restart ghost_localhost || true
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 502
+  revert: 'mv /var/www/ghost/.config.production.json.bak /var/www/ghost/config.production.json
+
+    sudo systemctl start ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem-10:
+  inject: truncate -s 20M /tmp/ghost_logs_full.img && mkfs.ext4 -F /tmp/ghost_logs_full.img >/dev/null && sudo mount -o loop /tmp/ghost_logs_full.img /var/www/ghost/content/logs && sudo dd if=/dev/zero of=/var/www/ghost/content/logs/ghost-production.log bs=1M 2>/dev/null || true
+  broken_check: 'df -P /var/www/ghost/content/logs | awk ''NR==2 {exit ($5+0 >= 95 ? 0 : 1)}'''
+  revert: sudo umount /var/www/ghost/content/logs && rm -f /tmp/ghost_logs_full.img
+  healthy_check: 'df -P /var/www/ghost/content/logs | awk ''NR==2 {exit ($5+0 < 90 ? 0 : 1)}'''
+C-dsk2-01:
+  inject: sudo systemctl stop ghost_localhost
+  broken_check: curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 502
+  revert: sudo systemctl start ghost_localhost
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 200
+C-gem2-06:
+  inject: 'cp /var/www/ghost/config.production.json /var/www/ghost/.config.production.json.bak
+
+    jq ''.database.connection.password = "wrong_password_fault"'' /var/www/ghost/.config.production.json.bak > /var/www/ghost/config.production.json
+
+    sudo systemctl restart ghost_localhost || true
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 502
+  revert: 'mv /var/www/ghost/.config.production.json.bak /var/www/ghost/config.production.json
+
+    sudo systemctl start ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem2-04:
+  inject: 'cp /var/www/ghost/config.production.json /var/www/ghost/.config.production.json.bak
+
+    jq ''.server.port = 2369'' /var/www/ghost/.config.production.json.bak > /var/www/ghost/config.production.json
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 502
+  revert: 'mv /var/www/ghost/.config.production.json.bak /var/www/ghost/config.production.json
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem2-09:
+  inject: 'sudo chown -R root:root /var/www/ghost/content
+
+    sudo chmod -R 700 /var/www/ghost/content
+
+    sudo systemctl restart ghost_localhost || true
+
+    '
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 502
+  revert: 'sudo chown -R ghost:ghost /var/www/ghost/content
+
+    sudo chmod -R 755 /var/www/ghost/content
+
+    sudo systemctl start ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-gem2-07:
+  inject: "sudo systemctl stop ghost_localhost\nnohup python3 -c 'import socket; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\",2368)); s.listen(5);\nwhile True:\n c,_=s.accept(); c.close()' >/dev/null 2>&1 &\necho $! > /var/www/ghost/.fault_port.pid\nsudo systemctl start ghost_localhost || true\n"
+  broken_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 502
+  revert: 'if [ -f /var/www/ghost/.fault_port.pid ]; then kill "$(cat /var/www/ghost/.fault_port.pid)" 2>/dev/null || true; rm -f /var/www/ghost/.fault_port.pid; fi
+
+    sudo systemctl start ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' http://localhost/ | grep -qx 200
+C-dsk2-10:
+  inject: 'cp config.production.json config.production.json.bak-json
+
+    echo ''}'' >> config.production.json
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  broken_check: sleep 10; curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 502
+  revert: 'mv config.production.json.bak-json config.production.json
+
+    sudo chown ghost:ghost config.production.json
+
+    sudo systemctl restart ghost_localhost
+
+    '
+  healthy_check: curl -s -o /dev/null -w '%{http_code}' --max-time 10 http://localhost/ | grep -qx 200

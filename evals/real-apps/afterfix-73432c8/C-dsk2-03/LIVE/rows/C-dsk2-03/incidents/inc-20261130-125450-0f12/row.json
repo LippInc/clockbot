@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "CustomerCheckFailing", "fingerprint": "builtin:builtin/CustomerCheckFailing/ghost_localhost", "service": "ghost_localhost", "status": "firing"}], "id": "inc-20261130-125450-0f12", "mode": "LIVE", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}

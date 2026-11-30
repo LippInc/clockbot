@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "ServiceDown", "fingerprint": "builtin:builtin/ServiceDown/redis", "service": "redis", "status": "firing"}], "id": "inc-20261129-181612-d2cb", "mode": "ALWAYS_PAGE", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}

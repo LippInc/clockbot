@@ -1,0 +1,10 @@
+[2026-11-30T12:53:42Z] RESTORE.sh: /root/graded/s3/C/afterfix/LIVE/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-30T12:53:42Z] C-dsk2-03: pre-check
+[2026-11-30T12:53:42Z] C-dsk2-03: inject at 2026-11-30T12:53:42Z
+[2026-11-30T12:53:50Z] C-dsk2-03: the fault took at +8 s
+[2026-11-30T12:54:41Z] C-dsk2-03: every incident closed at +59 s; the fix must hold 60 s
+[2026-11-30T12:55:21Z] C-dsk2-03: every incident closed at +99 s; the fix must hold 60 s
+[2026-11-30T12:56:21Z] C-dsk2-03: observation ended (closed) at +159 s, 2 incident(s)
+[2026-11-30T12:56:21Z] C-dsk2-03: observed HANDOVER, pass True, page your_turn
+[2026-11-30T12:56:21Z] C-dsk2-03: revert
+RESULT LIVE: 1 of 1 mapped faults pass (1 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

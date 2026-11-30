@@ -1,0 +1,85 @@
+{
+  "incident_id": "inc-20261130-063128-5d4f",
+  "outcome": "HANDOVER",
+  "title": "CrashLooping on ghost_localhost",
+  "state_now": "still firing, handed over: the model handed over: ghost_localhost is down (probe fails, running 0) and the logs show Ghost 6.79.0 cannot find the 'express' module, so a restart or start will not fix it. start_ghost_localhost failed its crash and crash-loop preconditions, and restart_ghost_localhost already failed earlier in this incident, so it must not be retried. A person needs to restore the missing dependency or roll\u2026",
+  "need": "What I need from you: your turn. the model handed over: ghost_localhost is down (probe fails, running 0) and the logs show Ghost 6.79.0 cannot find the 'express' module, so a restart or start will not fix it. start_ghost_localhost failed its crash and crash-loop preconditions, and restart_ghost_localhost already failed earlier in this incident, so it must not be retried. A person needs to restore the missing dependency or roll\u2026",
+  "page_kind": "your_turn",
+  "alerts": [
+    "CrashLooping"
+  ],
+  "times": {
+    "opened": "2026-11-30 06:31:28 UTC",
+    "alert began": "2026-11-30 06:31:28 UTC",
+    "closed": "2026-11-30 06:31:53 UTC"
+  },
+  "findings": [
+    "[ONE SOURCE] an impact line is outside its limit: ghost_localhost.up is 0, needs == 1",
+    "[CONFIRMED] ghost_localhost is down: the health probe fails and the unit is not running. (E4, E6)",
+    "[UNVERIFIED] The unit hit systemd's start limit (start-limit-hit) after repeated crashes, so it stays stopped. (E9)",
+    "[UNVERIFIED] Ghost 6.79.0 fails at require time because the 'express' module cannot be found, which is a likely root cause of the crash loop; a restart alone would not fix a missing module. (E9)"
+  ],
+  "ruled_out": [
+    "start ghost_localhost if it crashed (start_ghost_localhost): ruled out, systemd Result is start-limit-hit, which is no crash (a clean stop pages) (driver); fewer than 3 starts in 10 minutes (ghost_localhost.starts_10m is 5) (runtime)",
+    "restart ghost_localhost: ruled out, fewer than 3 starts in 10 minutes (ghost_localhost.starts_10m is 5) (runtime)",
+    "Customer-facing writable content paths are all fine (the storage side is not the fault).: ruled out, \"writable_ghost_content_images 1\" (E5)"
+  ],
+  "not_checked": [],
+  "actions": [],
+  "timeline": [
+    "2026-11-30 06:31:28 UTC incident_opened: CrashLooping",
+    "2026-11-30 06:31:38 UTC proposal: HANDOVER (agrees with the rules table)",
+    "2026-11-30 06:31:38 UTC decision: HANDOVER - the model: ghost_localhost is down (probe fails, running 0) and the logs show Ghost 6.79.0 cannot find the 'express' module, so a restart or start will not fix it. start_ghost_localhost failed its crash and crash-loop preconditions, and restart_ghost_localhost already failed earlier in this incident, so it must not be retried. A person needs to restore the missing dependency or roll back the\u2026",
+    "2026-11-30 06:31:53 UTC handover_settle_end: waited 15.0 s, the window passed with no new alert",
+    "2026-11-30 06:31:53 UTC outcome: HANDOVER"
+  ],
+  "seen_before": [
+    "job_finished restart_ghost_localhost {} 28 min ago (06:02:53 UTC) status failed for incident inc-20261130-060118-e921 (ops log; a pointer, never a precondition)"
+  ],
+  "cause": {
+    "fault_class": "unknown",
+    "target": "unknown"
+  },
+  "cause_line": "not proven; the top finding: [CONFIRMED] ghost_localhost is down: the health probe fails and the unit is not running. (E4, E6) (ghost_localhost)",
+  "lead_lines": [],
+  "related": {
+    "incident_id": "inc-20261130-060118-e921",
+    "report": "../inc-20261130-060118-e921/report.md",
+    "ago_min": 28,
+    "services": [
+      "ghost_localhost"
+    ],
+    "reason": "restart ghost_localhost did not complete (ghost_localhost.service does not serve 60 s after the restart (health probe failed (ConnectError)))"
+  },
+  "held_back": [],
+  "other_readings": [],
+  "model": {
+    "calls": 2,
+    "cost_usd": 0.002429,
+    "answered_by": [
+      "claude-haiku-5-5"
+    ],
+    "escalated": false,
+    "mismatched": 0
+  },
+  "already_paged": {},
+  "restart_note": "",
+  "model_down_no_fix": false,
+  "page_lines": [
+    "CrashLooping on ghost_localhost: still firing, handed over: the model handed over: ghost_localhost is down (probe fails, running 0) and the logs show Ghost 6.79.0 cannot find the 'express' module, so a restart or start will not fix it. start_ghost_localhost failed its crash and crash-loop preconditions, and restart_ghost_localhost already failed earlier in this incident, so it must not be retried. A person needs to restore the missing dependency or roll\u2026",
+    "What I need from you: your turn. the model handed over: ghost_localhost is down (probe fails, running 0) and the logs show Ghost 6.79.0 cannot find the 'express' module, so a restart or start will not fix it. start_ghost_localhost failed its crash and crash-loop preconditions, and restart_ghost_localhost already failed earlier in this incident, so it must not be retried. A person needs to restore the missing dependency or roll\u2026",
+    "Related: incident inc-20261130-060118-e921 handed over 28 min ago for ghost_localhost: restart ghost_localhost did not complete (ghost_localhost.service does not serve 60 s after the restart (health probe failed (ConnectError)))",
+    "Findings:",
+    "- [ONE SOURCE] an impact line is outside its limit: ghost_localhost.up is 0, needs == 1",
+    "- [CONFIRMED] ghost_localhost is down: the health probe fails and the unit is not running. (E4, E6)",
+    "- [UNVERIFIED] The unit hit systemd's start limit (start-limit-hit) after repeated crashes, so it stays stopped. (E9)",
+    "- [UNVERIFIED] Ghost 6.79.0 fails at require time because the 'express' module cannot be found, which is a likely root cause of the crash loop; a restart alone would not fix a missing module. (E9)",
+    "Ruled out:",
+    "- start ghost_localhost if it crashed (start_ghost_localhost): ruled out, systemd Result is start-limit-hit, which is no crash (a clean stop pages) (driver); fewer than 3 starts in 10 minutes (ghost_localhost.starts_10m is 5) (runtime)",
+    "- restart ghost_localhost: ruled out, fewer than 3 starts in 10 minutes (ghost_localhost.starts_10m is 5) (runtime)",
+    "- Customer-facing writable content paths are all fine (the storage side is not the fault).: ruled out, \"writable_ghost_content_images 1\" (E5)",
+    "Model:",
+    "- model cost $0.0024 for 2 calls, answered by claude-haiku-5-5",
+    "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+  ]
+}

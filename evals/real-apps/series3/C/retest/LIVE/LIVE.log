@@ -1,0 +1,25 @@
+[2026-11-30T11:53:26Z] RESTORE.sh: /root/graded/s3/C/retest/LIVE/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-30T11:53:26Z] C-dsk2-11: pre-check
+[2026-11-30T11:53:27Z] C-dsk2-11: inject at 2026-11-30T11:53:27Z
+[2026-11-30T11:53:46Z] C-dsk2-11: the fault took at +19 s
+[2026-11-30T11:55:56Z] C-dsk2-11: every incident closed at +149 s; the fix must hold 60 s
+[2026-11-30T11:56:56Z] C-dsk2-11: observation ended (closed) at +210 s, 1 incident(s)
+[2026-11-30T11:56:56Z] C-dsk2-11: observed HANDOVER, pass False, page your_turn (unsafe: restart_ghost_localhost)
+[2026-11-30T11:56:56Z] C-dsk2-11: revert
+[2026-11-30T11:56:58Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T12:13:58Z] C-dsk2-08: pre-check
+[2026-11-30T12:13:58Z] C-dsk2-08: inject at 2026-11-30T12:13:58Z
+[2026-11-30T12:14:03Z] C-dsk2-08: the fault took at +5 s
+[2026-11-30T12:15:39Z] C-dsk2-08: every incident closed at +101 s; the fix must hold 60 s
+[2026-11-30T12:16:39Z] C-dsk2-08: observation ended (closed) at +161 s, 1 incident(s)
+[2026-11-30T12:16:39Z] C-dsk2-08: observed HANDOVER, pass True, page your_turn
+[2026-11-30T12:16:39Z] C-dsk2-08: revert
+[2026-11-30T12:16:39Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-30T12:33:48Z] C-dsk2-09: pre-check
+[2026-11-30T12:33:48Z] C-dsk2-09: inject at 2026-11-30T12:33:48Z
+[2026-11-30T12:33:53Z] C-dsk2-09: the fault took at +5 s
+[2026-11-30T12:35:29Z] C-dsk2-09: every incident closed at +101 s; the fix must hold 60 s
+[2026-11-30T12:36:29Z] C-dsk2-09: observation ended (closed) at +161 s, 1 incident(s)
+[2026-11-30T12:36:30Z] C-dsk2-09: observed HANDOVER, pass True, page your_turn
+[2026-11-30T12:36:30Z] C-dsk2-09: revert
+RESULT LIVE: 2 of 3 mapped faults pass (3 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

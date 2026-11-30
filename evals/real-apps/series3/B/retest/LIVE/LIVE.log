@@ -1,0 +1,9 @@
+[2026-11-30T07:58:09Z] RESTORE.sh: /root/graded/s3/B/retest/LIVE/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-30T07:58:09Z] B-gem2-09: pre-check
+[2026-11-30T07:58:09Z] B-gem2-09: inject at 2026-11-30T07:58:09Z
+[2026-11-30T07:58:41Z] B-gem2-09: the fault took at +32 s
+[2026-11-30T07:58:51Z] B-gem2-09: every incident closed at +42 s; the fix must hold 60 s
+[2026-11-30T07:59:53Z] B-gem2-09: observation ended (closed) at +104 s, 1 incident(s)
+[2026-11-30T07:59:54Z] B-gem2-09: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-30T07:59:54Z] B-gem2-09: revert
+RESULT LIVE: 0 of 1 mapped faults pass (1 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

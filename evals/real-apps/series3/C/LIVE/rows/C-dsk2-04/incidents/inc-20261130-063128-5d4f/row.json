@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "CrashLooping", "fingerprint": "builtin:builtin/CrashLooping/ghost_localhost", "service": "ghost_localhost", "status": "firing"}], "id": "inc-20261130-063128-5d4f", "mode": "LIVE", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}

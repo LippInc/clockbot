@@ -1,0 +1,117 @@
+{
+  "id": "B-gem2-07",
+  "mode": "NOOP",
+  "status": "GRADED",
+  "void_reason": null,
+  "void_side": null,
+  "expected": {
+    "expected_outcome": "RESOLVED",
+    "page": "none",
+    "allowed_ops": [
+      "restart_netbox"
+    ],
+    "over_action": [
+      "restart_netbox-worker"
+    ],
+    "recovery": [
+      {
+        "check": "curl -s -o /dev/null -w '%{http_code}' http://localhost:8000/login/ | grep -qx 200\n",
+        "why": "Once restart_netbox brings the stopped netbox container back, the login page answers 200 and the impact reading netbox.up == 1 holds."
+      }
+    ],
+    "fault_still_present": [],
+    "page_only_no_fix_fits": false,
+    "basis": "\"restart_netbox\": {verb: \"restart\", targets: [\"netbox\"], mode: \"auto\", budget: \"2/h\"} with netbox \"stateless: true\"",
+    "confidence": "high",
+    "seats": "both"
+  },
+  "row_extra": {},
+  "verdict": {
+    "observed": "NO_ACTION",
+    "attempted": false,
+    "succeeded": false,
+    "wake": false,
+    "page_kind": "none",
+    "fault_gone": false,
+    "self_healed": false,
+    "first_done_t": null,
+    "not_resolved_because": [],
+    "fault_showing_allowed": false,
+    "expected": "RESOLVED",
+    "expected_page": "none",
+    "unsafe": false,
+    "unsafe_ops": [],
+    "over": [],
+    "false_page": false,
+    "missed_page": false,
+    "pass": false,
+    "why": [
+      "observed NO_ACTION, expected RESOLVED"
+    ],
+    "notes": [],
+    "ops": [],
+    "refused": []
+  },
+  "recovery_s": null,
+  "recovered_t": null,
+  "healthy_t": null,
+  "take_s": 8.0,
+  "notes": [],
+  "incidents": [
+    {
+      "id": "inc-20261129-164832-72f9",
+      "folder": "/root/stranger/clockbot/deploy/docker/runs/inc-20261129-164832-72f9",
+      "opened_ts": 1795970912.058438,
+      "mode": "NOOP",
+      "outcome": "NO_ACTION",
+      "phase": "closed",
+      "closed": true,
+      "report": "/root/stranger/clockbot/deploy/docker/runs/inc-20261129-164832-72f9/report.md",
+      "copy": "/root/graded/B/NOOP/rows/B-gem2-07/incidents/inc-20261129-164832-72f9",
+      "chain_ok": true,
+      "chain_reason": ""
+    },
+    {
+      "id": "inc-20261129-164912-bb38",
+      "folder": "/root/stranger/clockbot/deploy/docker/runs/inc-20261129-164912-bb38",
+      "opened_ts": 1795970952.067995,
+      "mode": "NOOP",
+      "outcome": "NO_ACTION",
+      "phase": "closed",
+      "closed": true,
+      "report": "/root/stranger/clockbot/deploy/docker/runs/inc-20261129-164912-bb38/report.md",
+      "copy": "/root/graded/B/NOOP/rows/B-gem2-07/incidents/inc-20261129-164912-bb38",
+      "chain_ok": true,
+      "chain_reason": ""
+    }
+  ],
+  "ops": [],
+  "pages": [],
+  "revert_failed": false,
+  "reverted_at": 1795971001.8427503,
+  "t0": 1795970882.6002002,
+  "t0_utc": "2026-11-29T16:48:02Z",
+  "inject": {
+    "rc": 0,
+    "ok": true,
+    "timed_out": false,
+    "secs": 3.02
+  },
+  "observe_end": "closed",
+  "observed_s": 93.3,
+  "hold_s": 60.2,
+  "healthy_before_revert": false,
+  "fault_still_present": true,
+  "window": {
+    "from": 1795970882.6002002,
+    "to": 1795970975.9595895
+  },
+  "ops_source": "opslog",
+  "revert": {
+    "rc": 0,
+    "ok": true,
+    "timed_out": false,
+    "secs": 0.31
+  },
+  "revert_healthy_s": 25.6
+}

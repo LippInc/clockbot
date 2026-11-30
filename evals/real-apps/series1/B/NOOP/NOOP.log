@@ -1,0 +1,61 @@
+[2026-11-29T15:02:36Z] RESTORE.sh: /root/graded/B/NOOP/RESTORE.sh (run it only if this runner dies without its cleanup)
+[2026-11-29T15:02:36Z] mode: CLOCKBOT_MODE=NOOP docker compose -f /root/stranger/clockbot/deploy/docker/compose.yml -p clockbot-install up -d --no-deps --no-build agent
+[2026-11-29T15:02:43Z] mode: agent 15384a3582df2a9ab4d84f0179a5b6626b5c296969c916894376d8bbd3fe87ec healthy in NOOP
+[2026-11-29T15:02:43Z] cool-down: 858 s (until 960 s after the last alert line (alert ServiceDown firing))
+[2026-11-29T15:19:42Z] B-gem-06: pre-check
+[2026-11-29T15:19:42Z] B-gem-06: inject at 2026-11-29T15:19:42Z
+[2026-11-29T15:19:50Z] B-gem-06: the fault took at +8 s
+[2026-11-29T15:20:16Z] B-gem-06: every incident closed at +34 s; the fix must hold 60 s
+[2026-11-29T15:21:17Z] B-gem-06: observation ended (closed) at +95 s, 1 incident(s)
+[2026-11-29T15:21:18Z] B-gem-06: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: decision expected, none delivered)
+[2026-11-29T15:21:18Z] B-gem-06: revert
+[2026-11-29T15:21:19Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T15:38:22Z] B-gem-05: pre-check
+[2026-11-29T15:38:22Z] B-gem-05: inject at 2026-11-29T15:38:22Z
+[2026-11-29T15:38:33Z] B-gem-05: the fault took at +10 s
+[2026-11-29T15:38:53Z] B-gem-05: every incident closed at +30 s; the fix must hold 60 s
+[2026-11-29T15:39:58Z] B-gem-05: observation ended (closed) at +96 s, 1 incident(s)
+[2026-11-29T15:40:08Z] B-gem-05: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T15:40:08Z] B-gem-05: revert
+[2026-11-29T15:40:09Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T15:57:12Z] B-dsk2-01: pre-check
+[2026-11-29T15:57:12Z] B-dsk2-01: inject at 2026-11-29T15:57:12Z
+[2026-11-29T15:57:55Z] B-dsk2-01: the fault took at +44 s
+[2026-11-29T15:58:00Z] B-dsk2-01: every incident closed at +49 s; the fix must hold 60 s
+[2026-11-29T15:59:01Z] B-dsk2-01: observation ended (closed) at +109 s, 2 incident(s)
+[2026-11-29T15:59:01Z] B-dsk2-01: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T15:59:01Z] B-dsk2-01: revert
+[2026-11-29T15:59:27Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T16:16:32Z] B-gem2-09: pre-check
+[2026-11-29T16:16:32Z] B-gem2-09: inject at 2026-11-29T16:16:32Z
+[2026-11-29T16:17:01Z] B-gem2-09: the fault took at +29 s
+[2026-11-29T16:31:34Z] B-gem2-09: observation ended (max_s) at +902 s, 0 incident(s)
+[2026-11-29T16:31:34Z] B-gem2-09: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T16:31:34Z] B-gem2-09: revert
+[2026-11-29T16:32:02Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T16:48:02Z] B-gem2-07: pre-check
+[2026-11-29T16:48:02Z] B-gem2-07: inject at 2026-11-29T16:48:02Z
+[2026-11-29T16:48:10Z] B-gem2-07: the fault took at +8 s
+[2026-11-29T16:48:35Z] B-gem2-07: every incident closed at +33 s; the fix must hold 60 s
+[2026-11-29T16:49:35Z] B-gem2-07: observation ended (closed) at +93 s, 2 incident(s)
+[2026-11-29T16:49:35Z] B-gem2-07: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected RESOLVED)
+[2026-11-29T16:49:35Z] B-gem2-07: revert
+[2026-11-29T16:50:01Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T17:07:02Z] B-gem-09: pre-check
+[2026-11-29T17:07:02Z] B-gem-09: inject at 2026-11-29T17:07:02Z
+[2026-11-29T17:07:10Z] B-gem-09: the fault took at +8 s
+[2026-11-29T17:07:25Z] B-gem-09: healthy again at +23 s
+[2026-11-29T17:22:02Z] B-gem-09: observation ended (max_s) at +900 s, 0 incident(s)
+[2026-11-29T17:22:02Z] B-gem-09: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T17:22:02Z] B-gem-09: revert
+[2026-11-29T17:22:25Z] cool-down: 960 s (until 960 s after the last revert)
+[2026-11-29T17:38:25Z] B-gem-07: pre-check
+[2026-11-29T17:38:26Z] B-gem-07: inject at 2026-11-29T17:38:26Z
+[2026-11-29T17:38:31Z] B-gem-07: the fault took at +6 s
+[2026-11-29T17:38:52Z] B-gem-07: every incident closed at +26 s; the fix must hold 60 s
+[2026-11-29T17:39:55Z] B-gem-07: observation ended (closed) at +89 s, 1 incident(s)
+[2026-11-29T17:39:55Z] B-gem-07: observed NO_ACTION, pass False, page none (observed NO_ACTION, expected HANDOVER; missed page: your_turn expected, none delivered)
+[2026-11-29T17:39:55Z] B-gem-07: revert
+[2026-11-29T17:39:56Z] mode: CLOCKBOT_MODE=LIVE docker compose -f /root/stranger/clockbot/deploy/docker/compose.yml -p clockbot-install up -d --no-deps --no-build agent
+[2026-11-29T17:40:04Z] mode set back: agent 439705b308fa1c73797f7519f442700717982997fd36cad73c805398c289681f healthy in LIVE
+RESULT NOOP: 0 of 7 mapped faults pass (7 graded, 0 VOID [0 Clockbot-side, counted as FAIL; 0 bench-side], 0 NOT_RUN, 0 NOT_MAPPED)

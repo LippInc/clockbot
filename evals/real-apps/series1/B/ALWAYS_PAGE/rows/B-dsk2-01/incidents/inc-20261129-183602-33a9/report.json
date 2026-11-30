@@ -1,0 +1,50 @@
+{
+  "incident_id": "inc-20261129-183602-33a9",
+  "outcome": "HANDOVER",
+  "title": "ServiceDown on netbox-worker",
+  "state_now": "still firing, handed over: restart_netbox-worker would fix it: its evidence checks are met, but it is in watch mode, so Clockbot only reports it; to let it run after a yes: python tools/setup.py allow restart_netbox-worker ask (it would have run: restart netbox-worker)",
+  "need": "What I need from you: your turn. (planted always-page mode, evaluation only: every incident pages)",
+  "page_kind": "your_turn",
+  "alerts": [
+    "ServiceDown"
+  ],
+  "times": {
+    "opened": "2026-11-29 18:36:02 UTC",
+    "alert began": "2026-11-29 18:35:42 UTC",
+    "closed": "2026-11-29 18:36:17 UTC"
+  },
+  "findings": [
+    "[ONE SOURCE] an impact line is outside its limit: netbox.up is 0, needs == 1"
+  ],
+  "ruled_out": [],
+  "not_checked": [],
+  "actions": [],
+  "timeline": [
+    "2026-11-29 18:36:02 UTC incident_opened: ServiceDown",
+    "2026-11-29 18:36:02 UTC decision: HANDOVER - restart_netbox-worker would fix it: its evidence checks are met, but it is in watch mode, so Clockbot only reports it; to let it run after a yes: python tools/setup.py allow restart_netbox-worker ask",
+    "2026-11-29 18:36:17 UTC handover_settle_end: waited 15.0 s, the window passed with no new alert",
+    "2026-11-29 18:36:17 UTC outcome: HANDOVER"
+  ],
+  "seen_before": [],
+  "cause": {
+    "fault_class": "unknown",
+    "target": "unknown"
+  },
+  "held_back": [
+    "restart netbox-worker: not run; the evidence supports it, but it is in watch mode, so Clockbot did nothing; to let it run: python tools/setup.py allow restart_netbox-worker ask"
+  ],
+  "other_readings": [],
+  "model": {},
+  "already_paged": {},
+  "restart_note": "",
+  "model_down_no_fix": false,
+  "page_lines": [
+    "ServiceDown on netbox-worker: still firing, handed over: restart_netbox-worker would fix it: its evidence checks are met, but it is in watch mode, so Clockbot only reports it; to let it run after a yes: python tools/setup.py allow restart_netbox-worker ask (it would have run: restart netbox-worker)",
+    "What I need from you: your turn. (planted always-page mode, evaluation only: every incident pages)",
+    "Findings:",
+    "- [ONE SOURCE] an impact line is outside its limit: netbox.up is 0, needs == 1",
+    "Held back by a limit:",
+    "- restart netbox-worker: not run; the evidence supports it, but it is in watch mode, so Clockbot did nothing; to let it run: python tools/setup.py allow restart_netbox-worker ask",
+    "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+  ]
+}

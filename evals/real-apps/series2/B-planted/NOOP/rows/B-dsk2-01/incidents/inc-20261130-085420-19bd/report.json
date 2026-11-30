@@ -1,0 +1,44 @@
+{
+  "incident_id": "inc-20261130-085420-19bd",
+  "outcome": "NO_ACTION",
+  "title": "ServiceDown on netbox-worker",
+  "state_now": "nothing to fix: planted do-nothing mode (evaluation only): evidence collected, no action taken",
+  "need": "What I need from you: nothing, this is for your information.",
+  "page_kind": null,
+  "alerts": [
+    "ServiceDown"
+  ],
+  "times": {
+    "opened": "2026-11-30 08:54:20 UTC",
+    "alert began": "2026-11-30 08:54:00 UTC",
+    "closed": "2026-11-30 08:54:21 UTC"
+  },
+  "findings": [],
+  "ruled_out": [],
+  "not_checked": [],
+  "actions": [],
+  "timeline": [
+    "2026-11-30 08:54:20 UTC incident_opened: ServiceDown",
+    "2026-11-30 08:54:21 UTC decision: NO_ACTION - planted do-nothing mode (evaluation only): evidence collected, no action taken",
+    "2026-11-30 08:54:21 UTC outcome: NO_ACTION"
+  ],
+  "seen_before": [],
+  "cause": {
+    "fault_class": "unknown",
+    "target": "unknown"
+  },
+  "cause_line": "not settled",
+  "lead_lines": [],
+  "related": {},
+  "held_back": [],
+  "other_readings": [],
+  "model": {},
+  "already_paged": {},
+  "restart_note": "",
+  "model_down_no_fix": false,
+  "page_lines": [
+    "ServiceDown on netbox-worker: nothing to fix: planted do-nothing mode (evaluation only): evidence collected, no action taken",
+    "What I need from you: nothing, this is for your information.",
+    "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+  ]
+}

@@ -1,0 +1,27 @@
+2026-11-30 06:43:52 # Series 3 B: the no-fault hour (FROZEN-AMEND-3 item 7), written by /root/graded/s3/opB/nofault.sh
+2026-11-30 06:43:52 
+2026-11-30 06:43:52 - script started 2026-11-30 06:43:52 UTC, pid 3469898; report /root/graded/s3/B/nofault.md
+2026-11-30 06:43:52 newest alert 2026-11-30 06:39:05 UTC, last revert 2026-11-30 06:38:07 UTC (B-gem-03 rc 0) -> T 2026-11-30 06:55:35 UTC
+2026-11-30 06:55:40 - newest alert line before T: 2026-11-30 06:39:05 UTC (epoch 1796020745.897); last revert: 2026-11-30 06:38:07 UTC (epoch 1796020687.725, row B-gem-03, rc 0)
+2026-11-30 06:55:40 - **T = 2026-11-30 06:55:35 UTC (epoch 1796021735.897)**; checks run at 2026-11-30 06:55:40 UTC; T+30 = 2026-11-30 07:25:35 UTC; T+60 = 2026-11-30 07:55:35 UTC
+2026-11-30 06:55:40 - at T: healthy_check rc 0 (per row: B-dsk2-02=0 B-dsk-08=0 B-gem-03=0)
+2026-11-30 06:55:40 - at T: last revert rc 0
+2026-11-30 06:55:40 - at T: open incidents: 0 
+2026-11-30 06:55:40 - at T: lockdown.json {"locked": false, "unlocked_by": "oncall", "at": 1796015758.9735942}
+2026-11-30 06:55:40 - at T: agent container health healthy
+2026-11-30 06:55:40 - at T: B runners 0
+2026-11-30 06:55:40 
+2026-11-30 07:25:46 - T+30: `cd /root/apps/b && docker compose restart netbox` from 2026-11-30 07:25:43 to 2026-11-30 07:25:46 UTC, rc 0; output:  Container b-netbox-1  Restarting  Container b-netbox-1  Started 
+2026-11-30 07:25:46 - T+30: netbox StartedAt before 2026-11-30T06:37:47.169208304Z, after 2026-11-30T07:25:45.941279905Z: RESTART PROVEN
+2026-11-30 07:25:46 
+2026-11-30 07:55:49 ## Known-bad first: the same check over the s3 row span (2026-11-30 05:42:04 UTC .. 2026-11-30 06:38:07 UTC) must find the rows' pages
+2026-11-30 07:55:49 - SUMMARY incidents=3 job_pages=3 audit_pages=3 refused_pages=0 bad_status=0 pages_decided=3
+2026-11-30 07:55:49 - known-bad found the rows' pages (job 3, audit 3; the rows sent 3): the hour's check can see pages
+2026-11-30 07:55:49 
+2026-11-30 07:55:49 ## The hour [2026-11-30 06:55:35 UTC .. 2026-11-30 07:55:35 UTC]
+2026-11-30 07:55:49 ```
+2026-11-30 07:55:49 ```
+2026-11-30 07:55:49 - pagecheck rc 0; SUMMARY incidents=0 job_pages=0 audit_pages=0 refused_pages=0 bad_status=0 pages_decided=0
+2026-11-30 07:55:49 - **q = 0** pages Clockbot decided to send in the hour (job-log pages plus refused op=page); each counts as a false page (FROZEN-AMEND-3 item 7). The rig has no users: this says nothing about false pages under real traffic.
+2026-11-30 07:55:49 - after the hour: healthy_check rc 0 (per row: B-dsk2-02=0 B-dsk-08=0 B-gem-03=0)
+2026-11-30 07:55:49 - script ended 2026-11-30 07:55:49 UTC
