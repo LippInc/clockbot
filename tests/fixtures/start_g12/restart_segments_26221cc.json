@@ -1,5 +1,5 @@
 {
- "clockbot/opsapi/verbs.py::restart": "acc25e4e5c24a2f581146cc8ce2bb8ff36ab889d13b0c3bf8908265a013d74e3",
+ "clockbot/opsapi/verbs.py::restart": "93453b52d169f8dc116cf18c99daf1f3d29282da0e45774aa04427e59f57579f",
  "clockbot/drivers/docker.py::_restart_steps": "a4f390b1adfe245f41b6c1bdde55943e9e742e1b3d166ba6244a09d74bf88599",
  "clockbot/drivers/systemd.py::_restart_steps": "ef14328ce8eb069e4ee083f86c508a5b85717b42e9a17e82777be1d5f02b975a",
  "clockbot/profile/verbs.py::restart (the loader's Verb entry)": "728059be90e43532823136a089eeb5ae2836ee128ef4078b496d8954bd710eb6"
