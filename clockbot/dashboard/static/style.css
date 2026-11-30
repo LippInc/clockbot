@@ -941,3 +941,5 @@ body.guide.is-public .grid, body.guide.is-public .grid.has-card { grid-template-
     grid-template-areas: "break break" "health health" "clock log" "card log";
   }
 }
+/* the store card already says the store is outside its limits; the clock and log say "last run": the amber note would say it a third time */
+body.guide.is-public .stale-note { display: none; }
