@@ -161,12 +161,14 @@ def test_a_marker_that_is_not_directly_above_the_line_does_not_make_it_ours(tmp_
     assert run(p, "--install", text=text)["CLOCKBOT_MODE"] == "RULES"
 
 
-def test_the_sandbox_still_writes_the_mode_once_and_never_again(tmp_path):
+def test_the_sandbox_mode_line_now_follows_the_key_too(tmp_path):
+    # Was pinned "as today: the sandbox's mode is not managed" (written once, never again); a judge who ran setup.py
+    # before pasting the key stayed in RULES for good. The sandbox writer now keeps its own line in step, like the install.
     p = tmp_path / ".env"
     assert run(p)["CLOCKBOT_MODE"] == "RULES"
     p.write_text(p.read_text(encoding="utf-8").replace("ANTHROPIC_API_KEY=", "ANTHROPIC_API_KEY=k"), encoding="utf-8")
-    assert run(p)["CLOCKBOT_MODE"] == "RULES"                       # as today: the sandbox's mode is not managed
-    assert MARKER not in p.read_text(encoding="utf-8")
+    assert run(p)["CLOCKBOT_MODE"] == "LIVE"
+    assert MARKER in p.read_text(encoding="utf-8")
 
 
 # ---- the install's own compose file asks for exactly this -------------------------------------------------------------

@@ -293,14 +293,31 @@ def write_env(path: Path, install: bool, project: str | None = None) -> int:
     if "ANTHROPIC_API_KEY" not in values:
         lines.append("ANTHROPIC_API_KEY=")
         added.append("ANTHROPIC_API_KEY (empty: RULES mode)")
-    if "CLOCKBOT_MODE" not in values:
-        # The agent and the grader read this one value, so a graded run always knows which mode ran.
-        mode = "LIVE" if values.get("ANTHROPIC_API_KEY") else "RULES"
-        lines.append(f"CLOCKBOT_MODE={mode}")
-        added.append(f"CLOCKBOT_MODE={mode}")
+    # The agent and the grader read this one value, so a graded run always knows which mode ran. A line this tool
+    # wrote (under MODE_MARKER) follows the key on every run, so a key added after the first run turns LIVE on;
+    # a CLOCKBOT_MODE line the owner wrote is kept as it is.
+    mode = "LIVE" if values.get("ANTHROPIC_API_KEY", "").strip("\"' ") else "RULES"
+    mode_changed = False
+    at = next((i for i, ln in enumerate(lines) if not ln.lstrip().startswith("#")
+               and ln.partition("=")[0].strip() == "CLOCKBOT_MODE" and "=" in ln), None)
+    follows = at is None or (at > 0 and lines[at - 1] == MODE_MARKER)
+    if at is None:
+        lines += [MODE_MARKER, f"CLOCKBOT_MODE={mode}"]
+        added.append(f"CLOCKBOT_MODE={mode} (follows ANTHROPIC_API_KEY)")
+    elif follows:
+        was = lines[at].partition("=")[2].strip()
+        if was != mode:
+            lines[at] = f"CLOCKBOT_MODE={mode}"
+            added.append(f"CLOCKBOT_MODE {was} -> {mode} (follows ANTHROPIC_API_KEY)")
+            mode_changed = True
     write_private(path, "\n".join(lines) + "\n")          # the same keys and the Anthropic key: owner only, like the install's file
     make_private(path)                                   # also a file `cp .env.example .env` left at the umask's mode
     print(f"{path}: added {', '.join(added) if added else 'nothing, all keys present'}")
+    if mode == "RULES" and follows:
+        print("No ANTHROPIC_API_KEY yet, so CLOCKBOT_MODE is RULES (the $0 rules table, no model). To use the model, put "
+              "your key on the ANTHROPIC_API_KEY= line and run this command again: CLOCKBOT_MODE then follows it.")
+    if mode_changed:
+        print(f"CLOCKBOT_MODE is now {mode}. A running stack keeps its old mode until you run: docker compose up -d")
     # The containers run as uid 10001 and write into these bind-mounted folders. On a Linux host Docker would
     # create a missing one owned by root, and the agent could not write its audit log, so make them here,
     # writable by any uid (they hold traces and results, never secrets).

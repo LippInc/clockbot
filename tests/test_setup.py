@@ -27,6 +27,42 @@ def test_an_explicit_mode_is_kept(tmp_path):
     assert run(tmp_path, "ANTHROPIC_API_KEY=sk-test\nCLOCKBOT_MODE=RULES\n")["CLOCKBOT_MODE"] == "RULES"
 
 
+def test_a_key_added_after_the_first_run_turns_live_on(tmp_path, capsys):
+    # README order slip: setup.py first (no key -> RULES), the key pasted in after, setup.py again. Before the fix the
+    # file kept CLOCKBOT_MODE=RULES for good, so the demo ran without the model and nothing said so.
+    env = tmp_path / ".env"
+    assert setup_tool.main(["setup.py", str(env)]) == 0
+    assert setup_tool.read_env(env)["CLOCKBOT_MODE"] == "RULES"
+    assert "No ANTHROPIC_API_KEY yet" in capsys.readouterr().out
+    env.write_text(env.read_text(encoding="utf-8").replace("ANTHROPIC_API_KEY=", "ANTHROPIC_API_KEY=sk-test", 1),
+                   encoding="utf-8")
+    assert setup_tool.main(["setup.py", str(env)]) == 0
+    assert setup_tool.read_env(env)["CLOCKBOT_MODE"] == "LIVE"
+    out = capsys.readouterr().out
+    assert "CLOCKBOT_MODE is now LIVE" in out and "docker compose up -d" in out and "sk-test" not in out, out
+    assert env.read_text(encoding="utf-8").count("CLOCKBOT_MODE=") == 1
+
+
+def test_the_key_taken_out_again_means_rules_again(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("ANTHROPIC_API_KEY=sk-test\n", encoding="utf-8")
+    assert setup_tool.main(["setup.py", str(env)]) == 0
+    assert setup_tool.read_env(env)["CLOCKBOT_MODE"] == "LIVE"
+    env.write_text(env.read_text(encoding="utf-8").replace("ANTHROPIC_API_KEY=sk-test", 'ANTHROPIC_API_KEY=""', 1),
+                   encoding="utf-8")
+    assert setup_tool.main(["setup.py", str(env)]) == 0
+    assert setup_tool.read_env(env)["CLOCKBOT_MODE"] == "RULES"
+
+
+def test_an_owners_own_mode_line_is_never_rewritten(tmp_path, capsys):
+    assert run(tmp_path, "ANTHROPIC_API_KEY=\nCLOCKBOT_MODE=LIVE\n")["CLOCKBOT_MODE"] == "LIVE"
+    assert "No ANTHROPIC_API_KEY yet" not in capsys.readouterr().out
+    env = tmp_path / ".env"
+    env.write_text("CLOCKBOT_MODE=RULES\nANTHROPIC_API_KEY=sk-test\n", encoding="utf-8")   # first line: no marker above it
+    assert setup_tool.main(["setup.py", str(env)]) == 0
+    assert setup_tool.read_env(env)["CLOCKBOT_MODE"] == "RULES"
+
+
 def test_keys_are_generated_once(tmp_path):
     first = run(tmp_path, "ANTHROPIC_API_KEY=\n")
     again = setup_tool.read_env(tmp_path / ".env")
