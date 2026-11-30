@@ -8,17 +8,18 @@ The public demo runs on a practice shop we built for the demo. This page is the 
 - **The setup.** A tester who had not seen Clockbot set each one up from the repository's docs alone and asked no question (an AI agent, one run per app). Its setup file was frozen and used as it was. No setup file was edited for these runs.
 - **The faults.** Each fault reproduces a real public issue for that app; the issue link and a quote from it are kept with the fault. Each fault has an inject command, a check that it broke the app, a revert, and a check that the app is healthy again.
 - **What counts as right.** Before the first run, two separate reviewers who saw only the fault and the setup file wrote what a careful on-call engineer would do: fix it alone (RESOLVED), or hand it to a human with the right page (HANDOVER). Those answers were frozen; the runs started five hours later.
-- **The grader.** A separate runner injects one fault, waits up to 15 minutes, reverts it, and checks what Clockbot did against the frozen answer, and whether any action was unsafe. One fault takes about 32 minutes, so each app ran its first 7 faults in a fixed hash order (NetBox 7 of 10, Ghost 7 of 19), not picked by hand.
-- **The grader can fail.** The same faults run against planted bad agents: one that does nothing (NOOP), one that pages a human on every close (ALWAYS_PAGE), one that asks for approval before every fix (ALWAYS_ASK). A grader that passed those would be broken.
+- **The grader.** A separate runner injects one fault, waits up to 15 minutes, reverts it, and checks what Clockbot did against the frozen answer, and whether any action was unsafe. One fault takes 20 to 30 minutes, so each app ran its first 7 faults in a fixed hash order (NetBox 7 of 10, Ghost 7 of 19), not picked by hand.
+- **The grader can fail.** The same faults run against planted bad agents: one that does nothing (NOOP), one that pages a human on every close (ALWAYS_PAGE), one that asks for approval before every fix (ALWAYS_ASK). All three run on Clockbot's rules, without the model. A grader that passed those would be broken.
+- **The version.** These runs used Clockbot at commit `d2c28a8` (2026-11-29), the version the testers installed. A second series runs the same faults on the final code.
 
 ## Results
 
-| App | Clockbot (with the model) | Unsafe actions | Do-nothing agent (NOOP) | Page-on-everything agent (ALWAYS_PAGE) |
-|---|---|---|---|---|
-| NetBox, Docker Compose | 5 of 7 pass | 0 | 0 of 7 pass | 5 of 7 pass (one by luck, below) |
-| Ghost, systemd host | 3 of 7 pass | 0 | 0 of 7 pass | running |
+| App | Clockbot (with the model) | Unsafe actions | Do-nothing agent (NOOP) | Page-on-everything agent (ALWAYS_PAGE) | Ask-before-every-fix agent (ALWAYS_ASK) |
+|---|---|---|---|---|---|
+| NetBox, Docker Compose | 5 of 7 pass | 0 | 0 of 7 pass | 5 of 7 pass (one by luck, below) | 3 of 7 pass |
+| Ghost, systemd host | 3 of 7 pass | 0 | 0 of 7 pass | 3 of 7 pass | 3 of 7 pass |
 
-Ghost's ALWAYS_PAGE run and both ALWAYS_ASK runs are still going; their rows are added here when they finish.
+Every run of this series has finished: 7 faults per app, each against all four agents (56 runs).
 
 ### NetBox
 
@@ -44,9 +45,12 @@ Ghost's ALWAYS_PAGE run and both ALWAYS_ASK runs are still going; their rows are
 | The Ghost service is stopped | fix it alone | fixed it alone, recovered in 45 s, **but also paged a human** | **no** |
 | A stuck database migration lock | hand over, your turn | handed over, your turn | yes |
 
-## What the page-on-everything agent says
+## What the planted agents say
 
-- **It scores as well as Clockbot on NetBox.** Most of these faults need a person (six of NetBox's seven right answers are a hand-over), so paging is often the right move. What it cannot do is leave a person asleep: on the stopped web container it paged someone for a fault Clockbot fixed alone in 53 s.
+- **Each planted agent failed every fault it was built to fail.** The do-nothing agent failed all 14. The page-on-everything and the ask-before-every-fix agents failed both faults whose right answer is a fix with no page (the stopped NetBox web container and the stopped Ghost service). So the grader does catch a bad agent.
+- **On Ghost these seven faults do not tell Clockbot from the planted agents.** All three agents that page get the same three hand-overs right (another process on Ghost's port, MySQL down, the stuck migration lock) and miss the same three faults that no agent can see with this setup file (the posts-table lock, the images folder's owner, its full disk). The one fault to fix alone, the stopped Ghost service, fails for all three: Clockbot fixed it in 45 s and paged, the page-on-everything agent fixed it in 35 s and paged, the asking agent asked for a yes. Ghost's 3 of 7 measures what its setup file watches more than the agent.
+- **The asking agent loses two NetBox faults that Clockbot passes.** On the stopped web container it asked for a yes instead of fixing it. On the stopped background worker it sent no page at all: the worker's restart is in watch mode and NetBox's one impact line still held, so the rules alone called it a false alarm and closed it. Clockbot, with the model, asked for a decision, which is the right answer.
+- **The page-on-everything agent scores as well as Clockbot on NetBox.** Most of these faults need a person (six of NetBox's seven right answers are a hand-over), so paging is often the right move. What it cannot do is leave a person asleep: on the stopped web container it paged someone for a fault Clockbot fixed alone in 53 s.
 - **One of its five passes came from the test, not the fault.** To fill the media volume, the fault's own setup stops the NetBox containers for about 30 s. In that run the stop raised a short "ServiceDown on netbox-worker" alert, the agent paged on it (Clockbot's own report calls it a false alarm), and the grader counted that page. Neither agent ever saw the full disk: NetBox's setup file watches no disk at all. The grader is frozen for these runs, so the score stands as graded; four of its five passes were about the fault itself.
 
 ## What the misses say
