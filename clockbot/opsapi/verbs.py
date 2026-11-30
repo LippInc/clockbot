@@ -51,6 +51,7 @@ from ..readings.runtime import SourceBusy, run_sync
 from ..readings.host import kit_disk_paths
 from ..watch import triggers as rule_tests
 from . import config
+from .crash import crash_verdict
 from .preconditions import MET, NOT_CHECKED, NOT_MET, Check
 from .readings import Reader, Reading, settle
 
@@ -61,7 +62,7 @@ ROLLBACK_PREVIOUS_LIVE_S = 600        # the default of `min_previous_live_s` (am
 FOLDER_TIMEOUT_S = 2.0                # the deadline of the folder check (a dead mount hangs a thread, not the loop)
 DEFAULT_BUDGETS = {                   # when the action declares no budget: (count, window in seconds)
     "restart": (2, 3600), "rollback": (2, 3600), "scale": (2, 3600), "set_switch": (8, 3600),
-    "compress_logs": (3, 3600), "run_action": (2, 3600), "page": (30, 3600),
+    "compress_logs": (3, 3600), "run_action": (2, 3600), "page": (30, 3600), "start": (1, 3600),
 }
 WINDOW_S = {"h": 3600, "day": 86400}
 # A release id as a driver reports it: a revision, a version, a commit or a digest (`sha256:...`). No space, no
@@ -701,5 +702,72 @@ async def compress_logs(env: Env, entry, params: dict, key: str | None = None) -
     return Prepared([resolved, full, rot], {"service": svc, "action": spec}, target, sp)
 
 
+# ---- start ---------------------------------------------------------------------------------------------
+async def _start_record(env: Env, svc: str) -> dict | None:
+    """The driver's exit record for the service (`start_record`), read now, only for a start's check. None when the
+    driver cannot read it (or has no such call): every check that rests on it then reads not checked."""
+    try:
+        rec = await call_driver(env.driver_for(svc).start_record, env.profile.services[svc])
+    except Exception:  # noqa: BLE001  (a record that cannot be read is no record)
+        return None
+    return dict(rec) if isinstance(rec, dict) else None
+
+
+async def start(env: Env, entry, params: dict, key: str | None = None) -> Prepared:
+    """A crash-only start (never a stop): the service is down now, the platform's own exit record says it crashed, Clockbot
+    saw it running, it is not crash-looping and the platform is not already changing it. Built apart from `restart`, whose
+    template, ceiling and steps are not touched. The driver's step re-reads the container just before the call (and
+    refuses a running one or a record that changed since this check). See `crash.py` for what counts as a crash."""
+    svc = entry.service_of(params)
+    service = env.profile.services[svc]
+    target, resolved = await _resolve(env, svc, "start")
+    await env.reader.refresh([f"{svc}.starts_10m"])
+    record = await _start_record(env, svc)
+    state = await _driver_state(env, svc)
+    running = record.get("running") if record else None
+    if not isinstance(running, bool):
+        down = _rcheck(env, "not_running", NOT_CHECKED, "not checked: the driver could not read whether the service runs",
+                       f"{svc}.running", None, 0, "driver")
+    elif running:
+        down = _rcheck(env, "not_running", NOT_MET, f"{svc} is running, so there is nothing to start", f"{svc}.running", 1,
+                       0, "driver")
+    else:
+        down = _rcheck(env, "not_running", MET, f"{svc} is not running", f"{svc}.running", 0, 0, "driver")
+    verdict, words = crash_verdict(record, bool(service.stateful))
+    crashed = _rcheck(env, "crashed", verdict, words if verdict != MET else f"{svc} crashed ({words})", f"{svc}.exit_record",
+                      None, None, "driver")
+    seen = record.get("seen_running") if record else None
+    if not isinstance(seen, bool):
+        seen_check = _rcheck(env, "seen_running", NOT_CHECKED, "not checked: the driver could not say whether Clockbot "
+                             "saw the service running", f"{svc}.seen_running", None, True, "driver")
+    elif seen:
+        seen_check = _rcheck(env, "seen_running", MET, f"Clockbot saw {svc} running since it started", f"{svc}.seen_running",
+                             True, True, "driver")
+    else:
+        seen_check = _rcheck(env, "seen_running", NOT_MET, f"Clockbot has not seen {svc} running since it started (a "
+                             "one-shot, or never started): it is not started on a guess", f"{svc}.seen_running", False,
+                             True, "driver")
+    limit = _crash_starts(env, svc)
+    starts = await env.reader.get(f"{svc}.starts_10m")
+    loop = _single(env, "not_crash_looping", starts, "<", limit, f"fewer than {limit} starts in 10 minutes")
+    if state is None:
+        idle = _rcheck(env, "platform_idle", NOT_CHECKED, "not checked: the driver could not report the platform's state",
+                       f"{svc}.acting", source="driver")
+    elif state.get("acting"):
+        idle = _rcheck(env, "platform_idle", NOT_MET, f"the platform is already changing {svc}", f"{svc}.acting", True,
+                       source="driver")
+    else:
+        idle = _rcheck(env, "platform_idle", MET, f"the platform is not changing {svc}", f"{svc}.acting", False,
+                       source="driver")
+    sp = dict(params)
+    sp["stateful"] = bool(service.stateful)   # the systemd step judges the exit record again with the same rule
+    if record and record.get("finished_at") is not None:
+        sp["expect_finished_at"] = record["finished_at"]   # the step refuses when the exit record is no longer this one
+    if key is not None:
+        sp["idempotency_key"] = key
+    plan = {"service": svc, **({"crash": words} if verdict == MET else {})}
+    return Prepared([resolved, down, crashed, seen_check, loop, idle], plan, target, sp)
+
+
 TEMPLATES = {"restart": restart, "rollback": rollback, "scale": scale, "set_switch": switch_or_run,
-             "run_action": switch_or_run, "compress_logs": compress_logs}
+             "run_action": switch_or_run, "compress_logs": compress_logs, "start": start}

@@ -40,7 +40,7 @@ def test_a_log_bind_mount_gets_a_commented_block_and_a_decide_line(tmp_path):
 def test_the_draft_still_loads_and_the_block_writes_nothing_live(tmp_path):
     text, _ = draft(tmp_path, [bind("/srv/demo/logs", "/app/logs")])
     p = load(tmp_path / "clockbot.yaml")
-    assert set(p.actions) == {"restart_web"}
+    assert set(p.actions) == {"restart_web", "start_web", "start_db"}
     assert not any("/srv/demo/logs" in ln for ln in uncommented(text))
 
 

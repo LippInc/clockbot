@@ -36,6 +36,7 @@ REQUIRED = ("sha256", "app", "services", "actions", "runbooks", "runbook_fallbac
 VERB_WORDS = {
     "rollback": "roll {target} back to its previous release ({id})",
     "restart": "restart {target}",
+    "start": "start {target} if it crashed ({id})",
     "compress_logs": "compress the rotated logs of {target}",
     "set_switch": "switch {target} to {id}",
     "run_action": "run {id}",

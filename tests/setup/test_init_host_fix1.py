@@ -43,10 +43,10 @@ LIVE = dict(units=[], extra=[
     tool_unit("uptime-kuma.service", 3002, 9303)])
 LIVE_ANSWERS = {"http://127.0.0.1:2368/": 200, "http://127.0.0.1:2369/": 200, "http://127.0.0.1:80/": 200}
 
-# a host whose only unit is a packaged database with a log folder: no restart action, no health URL, so the draft has neither
-# an `impact:` key nor an `actions:` key where the log lines go
-DB_ONLY = dict(units=[], extra=[unit("mariadb.service", None, 9201, fragment="/usr/lib/systemd/system/mariadb.service",
-                                     owner="/lib/systemd/system/mariadb.service", exe="/usr/sbin/mariadbd",
+# a host whose only unit is a clustered database (Galera) with a log folder: no restart action and no start action (a clustered
+# store gets none), no health URL, so the draft has neither an `impact:` key nor an `actions:` key where the log lines go
+DB_ONLY = dict(units=[], extra=[unit("mariadb-galera.service", None, 9201, fragment="/usr/lib/systemd/system/mariadb-galera.service",
+                                     owner="/lib/systemd/system/mariadb-galera.service", exe="/usr/sbin/mariadbd",
                                      listen=["127.0.0.1:3306"], logs="mariadb")])
 
 SCENARIOS = {
@@ -107,10 +107,10 @@ def test_a_log_folder_goes_under_a_commented_header_when_the_draft_has_no_impact
     assert [ln for ln in lines if ln.startswith("#impact:")] and [ln for ln in lines if ln.startswith("#actions:")]
     assert not [ln for ln in lines if ln.startswith("actions:")]
     on = write_load(tmp_path, "on", turn_on(text, marker_lines(text)))
-    assert on.actions["compress_mariadb"].verb == "compress_logs"
+    assert on.actions["compress_mariadb-galera"].verb == "compress_logs"
     assert any(c.reading == "disk./var/log/mariadb.used_ratio" for c in on.impact)
     off = write_load(tmp_path, "off", text)
-    assert "compress_mariadb" not in off.actions and not off.impact
+    assert "compress_mariadb-galera" not in off.actions and not off.impact
 
 
 def test_the_log_folder_lines_sit_inside_the_real_impact_and_actions_blocks_when_those_exist(tmp_path):
@@ -119,7 +119,7 @@ def test_the_log_folder_lines_sit_inside_the_real_impact_and_actions_blocks_when
     i = next(n for n, ln in enumerate(lines) if ln.startswith("#  - {reading: \"disk."))
     assert lines[i - 1].startswith("  - {reading:") and lines[i].startswith("#  - {")
     j = next(n for n, ln in enumerate(lines) if ln.startswith("#  \"compress_"))
-    assert lines[j - 1].startswith("  \"restart_") and lines[j].startswith("#  \"compress_notes-web\": {verb: \"compress_logs\"")
+    assert lines[j - 1].startswith("  \"start_") and lines[j].startswith("#  \"compress_notes-web\": {verb: \"compress_logs\"")
     on = write_load(tmp_path, "on", turn_on(text, [i, j]))
     assert on.mode_table()["compress_notes-web"] == "auto"
 

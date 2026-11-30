@@ -8,9 +8,10 @@ each matching `^[A-Za-z0-9_.-]{1,63}$`, and a plain path from its own healthchec
 when it answered 2xx); a label value, an env value, a command line or any other text an image
 author wrote never reaches the file or the summary. It never writes the words only a human may write
 (`stateless`, `rollback_safe`, `reversible`, `undo`) and never writes `mode: ask`. Every restart is written in
-`mode: "watch"`. The one `mode: "auto"` it writes is on a log folder's `compress_logs` line, and that line is a
-comment until the owner allows writes to the folder (the verb's own ceiling is auto and the driver keeps the
-content). Whatever it cannot read from the app stays a commented-out line that names what the human must decide.
+`mode: "watch"`. Two kinds of line get `mode: "auto"`: each service's `start` action, which runs only after a crash
+(see `start_lines`), and a log folder's `compress_logs` line, which is a comment until the owner allows writes to the
+folder (the verb's own ceiling is auto and the driver keeps the content). Whatever it cannot read from the app stays a
+commented-out line that names what the human must decide.
 
 Three injectable seams keep it testable without Docker or a network:
     run(argv) -> (exit_code, stdout)                          runs one command, no shell
@@ -94,6 +95,13 @@ TOOL_IMAGES = {
     "grafana": "grafana", "grafana-oss": "grafana",
     "uptime-kuma": "uptime_kuma",
 }
+# A clustered or replicated store (G10): starting one member on its own can split or corrupt the cluster, so it gets no
+# `start` action. A word of the image's repository path or of the service's name counts; the words under CLUSTER_QUALIFIERS
+# count only on a service already read as a database (`redis-cluster`, `mongo-replica-1`, `redis-sentinel`).
+CLUSTER_WORDS = frozenset({"patroni", "spilo", "repmgr", "galera", "cockroach", "cockroachdb", "cassandra", "scylla",
+                           "scylladb", "etcd", "consul", "zookeeper"})
+CLUSTER_QUALIFIERS = frozenset({"sentinel", "cluster", "replica", "replicas", "replicaset", "replset", "standby", "secondary"})
+START_NOTE = ("starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead")
 TOOL_DEFAULT_PORT = {"prometheus": 9090, "alertmanager": 9093, "grafana": 3000, "uptime_kuma": 3001}
 ALERTMANAGER_DEFAULT_CONFIG = "/etc/alertmanager/alertmanager.yml"
 WEB_FRONT_WORDS = frozenset({"nginx", "apache2", "httpd", "caddy", "haproxy", "traefik", "envoy", "varnish"})
@@ -305,6 +313,8 @@ class Found:
     am_guessed: bool = False                          # config unreadable: the 4 h default is written, not read
     notes: list = field(default_factory=list)         # renamed services, probing limits
     restartable: list = field(default_factory=list)   # services that get a restart action
+    startable: list = field(default_factory=list)     # services that get a start action (every service but a clustered store)
+    clustered: list = field(default_factory=list)     # services read as a clustered or replicated store: no start action
     memory: list = field(default_factory=list)        # one line per service: its memory ratio now (read_memory)
     front: Optional["Front"] = None                   # the owner's --front-door (or host-verified front) and what asking it gave
     front_note: str = ""                              # note written in the drafted file about the front-door check
@@ -403,6 +413,14 @@ def classify(raw: str, exposed: list) -> Optional[str]:
     if set(words) & DATABASE_WORDS or set(exposed) & set(DATABASE_PORTS):
         return "database"
     return None
+
+
+def is_clustered(name: str, image_raw: str, kind: Optional[str]) -> bool:
+    """G10: the image's repository words or the service name carry a cluster word (patroni, galera, cockroach, cassandra,
+    etcd, consul, zookeeper ...), or a database's carry a qualifier (sentinel, cluster, replica ...)."""
+    words = set(_repo_words(image_raw)) if image_raw else set()
+    words |= {w for w in re.split(r"[/_.\-]+", name.lower()) if w}
+    return bool(words & CLUSTER_WORDS) or (kind == "database" and bool(words & CLUSTER_QUALIFIERS))
 
 
 def preferred_store_port(s) -> Optional[int]:
@@ -1906,7 +1924,62 @@ def discover(run: Run, fetch: Fetch, read_file: ReadFile, app: Optional[str] = N
                            f"service id) looks like a secret to the setup file ({why})")
             continue
         found.restartable.append(s)
+    plan_starts(found, services, skipped, "service")
     return found
+
+
+def plan_starts(found: Found, services: dict, skipped: list, noun: str) -> None:
+    """Which services get a `start` action: every one (a database too) except a clustered or replicated store, an id that
+    would be too long and an id that looks like a secret. Fills `found.startable` and `found.clustered`, and adds a line to
+    `skipped` for each service left out. `noun` is "service" (Docker) or "unit" (host)."""
+    for s in services.values():
+        if is_clustered(s.name, s.image_raw, s.kind):
+            found.clustered.append(s)
+            skipped.append(f"{noun} `{s.name}`: no start action: it looks like a clustered or replicated store, and "
+                           "starting one member on its own can split the cluster")
+            continue
+        if len(f"start_{s.fid}") > ACTION_ID_MAX:
+            skipped.append(f"{noun} {s.name}: no start action: skipped: its action id would be over "
+                           f"{ACTION_ID_MAX} characters")
+            continue
+        why = secret_rule(f"start_{s.fid}")
+        if why:
+            skipped.append(f"{noun} `{s.name}`: no start action: skipped: its action id (start_ plus the "
+                           f"service id) looks like a secret to the setup file ({why})")
+            continue
+        found.startable.append(s)
+
+
+def database_comment(found: Found, s, where: str) -> str:
+    """The comment above `stateful: true`. `where` says what the guess came from ("image name or ports"). A database that
+    has a `start_<id>` action is started after a crash or OOM kill and never restarted; one left without a start action (a
+    clustered store, an id that cannot be used) has neither."""
+    head = f"    # Looks like a database or cache (from its {where}): Clockbot never restarts it on its own"
+    if s.name in {x.name for x in found.startable}:
+        return (f"{head}; `start_<id>` below starts it only after a crash or OOM kill. Change this if it is wrong.")
+    return f"{head}, and no start action is drafted for it. Change this if it is wrong."
+
+
+def database_summary(found: Found, s) -> str:
+    """init's summary words for a service read as a database or cache."""
+    if s.name in {x.name for x in found.startable}:
+        return "looks like a database or cache: no restart action; started only after a crash"
+    return "looks like a database or cache: no restart action, no start action"
+
+
+def start_lines(found: Found) -> list:
+    """Each service's `start` action (a database too) and, for a clustered store, the note that it has none. A start runs
+    on its own, but only after the platform's own record says the service crashed (an OOM kill, a crash exit code); a clean
+    stop (yours, a backup's, a restore's) pages instead. One try an hour."""
+    out = []
+    if found.startable:
+        out.append(f"  # Each start_<service> action below: {START_NOTE}.")   # one note for all: a big app's draft must stay under the loader's size limit
+    for s in found.startable:
+        out.append(f"  {q('start_' + s.fid)}: {{verb: \"start\", targets: [{q(s.fid)}], mode: \"auto\", budget: \"1/h\"}}")
+    for s in found.clustered:
+        out.append(f"  # no start action for {s.fid}: it looks like a clustered or replicated store, and starting one member on "
+                   "its own can split the cluster; a person decides")
+    return out
 
 
 # ---- the draft ---------------------------------------------------------------------------------------
@@ -1948,8 +2021,9 @@ def render(found: Found, install: str = "docker") -> str:
     fid = {s.name: s.fid for s in found.services.values()}
     add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running containers.")
     add("# init only read. A line starting with # is something it could not read: you decide it.")
-    add("# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is")
-    add("# written auto but stays commented until you allow writes to its folder.")
+    add("# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A start action runs on its own,")
+    add("# but only after a crash or OOM kill; a clean stop pages you. A log compression line is written auto but stays")
+    add("# commented until you allow writes to its folder.")
     add("version: 1")
     add("app:")
     add(f"  name: {q(found.project)}")
@@ -2010,8 +2084,7 @@ def render(found: Found, install: str = "docker") -> str:
                 f"line yet, so depends_on is not written for {'them' if many else 'it'}. Once {'they have' if many else 'it has'}"
                 f" one, {tail}")
         if s.kind == "database":
-            add("    # Looks like a database or cache (from its image name or ports): Clockbot will only watch it. "
-                "Change this if it is wrong.")
+            add(database_comment(found, s, "image name or ports"))
             add("    stateful: true")
         elif s.name in restart_ids:
             add(off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
@@ -2080,17 +2153,23 @@ def render(found: Found, install: str = "docker") -> str:
                     "service"))
         else:
             add(off(f"    - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}"))
-    if found.restartable:
+    if found.restartable or found.startable:
         add("actions:")
         for s in found.restartable:
             add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
+        for ln in start_lines(found):
+            add(ln)
     elif logs:
+        for ln in start_lines(found):      # only the notes of a clustered store: no start action is written
+            add(ln.lstrip())
         add(actions_off_header(len(logs), mount))
     else:
+        for ln in start_lines(found):
+            add(ln.lstrip())
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for ln in compress_lines(logs, bool(found.restartable), mount):
+    for ln in compress_lines(logs, bool(found.restartable or found.startable), mount):
         add(ln)
     L += page_block(install)
     return "\n".join(L) + "\n"
@@ -2203,7 +2282,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         if s.published:
             bits.append("published " + ", ".join(sorted({str(hp) for _ip, hp, _cp in s.published}, key=int)))
         if s.kind == "database":
-            bits.append("looks like a database or cache: watched only, no action")
+            bits.append(database_summary(found, s))
         elif s.kind:
             bits.append(f"looks like {s.kind.replace('_', ' ')}")
         if s.health_url:

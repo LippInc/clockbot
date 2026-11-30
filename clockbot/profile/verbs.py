@@ -44,6 +44,13 @@ VERBS: dict[str, Verb] = {
         frozenset({"docker", "systemd", "k8s", "render", "railway", "fly", "heroku", "demo"}),
         allowed=("when",), ceiling=CEILING_SERVICE_WORD, service_word="stateless",
     ),
+    # A crash-only start (never a stop, never after a clean stop): its own verb so `restart` stays as it was. It runs on any
+    # service in `auto`, stateful included, because its preconditions (read from the platform's own exit record) are its
+    # safety. See `opsapi/verbs.py` (`start`) and the drivers' `start_record`.
+    "start": Verb(
+        "start", frozenset({"docker", "systemd"}),
+        ceiling=CEILING_AUTO,
+    ),
     "rollback": Verb(
         "rollback",
         frozenset({"k8s", "vercel", "render", "railway", "netlify", "cloudflare", "heroku", "demo"}),
@@ -86,5 +93,5 @@ def allow_word(verb: str | None) -> str:
 # The order a generated runbook is tried in: stop the cause before cleaning up after it.
 # `page` is not in the order: it is what happens when none of these is met.
 VERB_ORDER: tuple[str, ...] = (
-    "rollback", "set_switch", "run_action", "restart", "scale", "compress_logs",
+    "rollback", "set_switch", "run_action", "start", "restart", "scale", "compress_logs",
 )

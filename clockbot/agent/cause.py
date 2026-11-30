@@ -81,6 +81,8 @@ def _from_candidates(view, service: str | None, items: list[dict], decisions: li
             return {"fault_class": "memory_leak" if memory else "service_down", "target": _target(service, act)}
         if verb in VERB_CAUSE:
             return {"fault_class": VERB_CAUSE[verb], "target": _target(service, act)}
+        if verb == "start":   # a crash-only start answers a service that is down
+            return {"fault_class": "service_down", "target": _target(service, act)}
         if verb == "set_switch":
             dep = _dependency(view, act, service, reads)
             if dep is None:

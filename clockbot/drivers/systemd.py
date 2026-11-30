@@ -62,6 +62,13 @@ STATE_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,NRestarts,Re
                "ActiveEnterTimestamp,InactiveExitTimestamp,InactiveExitTimestampMonotonic,OOMKills,ControlGroup")
 EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic"
 START_LIMIT_RESULTS = ("start-limit-hit",)
+START_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,Result,ExecMainCode,ExecMainStatus,"
+               "InactiveEnterTimestamp")   # a start's exit record
+START_STEP_PROPS = ("ActiveState,SubState,Type,RemainAfterExit,Result,ExecMainCode,ExecMainStatus,InactiveEnterTimestamp,"
+                    "ExecMainStartTimestamp,ExecMainStartTimestampMonotonic")   # what the start step re-reads just before the call
+START_BUSY_STATES = ("active", "activating", "deactivating", "reloading")   # systemd is running or changing the unit
+START_TIMEOUT_S = 100.0       # `systemctl start`: the start job's own limit (a unit with a slow start)
+START_VERIFY_S = 60.0         # a start: the unit serves (running, and healthy with a declared `health`) within this
 JOURNAL_LINES = 50            # most oom-kill entries one journal question brings back
 JOURNAL_GROUP = "systemd-journal"
 # `journalctl -o json` shows a message over 4096 bytes as null unless `--all`; the parser reads these two fields and nothing else
@@ -187,6 +194,7 @@ class _History:
         self.oom_kills_start: float | None = None  # the unit's start time (whole seconds) at that same reading
         self.oom_kills_mono: int | None = None     # and its monotonic start stamp (microseconds), which tells starts apart
         self.oomkills_unknown_until = 0.0      # first sight: kills behind an old start, so whether one is recent is not known
+        self.running_seen = False              # the unit was read running since this driver started (the `start` verb's G3)
 
 
 class SystemdDriver:
@@ -222,6 +230,31 @@ class SystemdDriver:
         if load != "loaded":
             raise DriverError(f"unit {unit}: systemd says LoadState is {load!r}, it must be 'loaded'")
         return unit
+
+    # ---- the start verb's record (read only when a start is checked, never by state()) --------------
+    async def start_record(self, service) -> dict:
+        """What systemd's own record says about the unit's last end: `{source, running, active, sub, result, exec_code,
+        exec_status, finished_at, seen_running}`. `result` is the unit's `Result` (success, exit-code, signal, core-dump,
+        watchdog, oom-kill, ...); `exec_code` and `exec_status` are the main process's `ExecMainCode` (1 exited, 2 killed, 3
+        dumped) and `ExecMainStatus` (its exit code, or the signal number), None when unreadable;
+        `finished_at` is when it last went inactive (unix seconds, or None), the id of the exit that was judged; `seen_running`
+        is this driver's own memory of the unit running since it started (`state()` notes it). One `systemctl show`. A unit
+        that is not loaded raises `DriverError`. The ops API judges the record (`opsapi/crash.py`); this only reads it."""
+        unit = self._unit(service)
+        p = await asyncio.to_thread(self._show, unit, START_PROPS)
+        if p.get("LoadState") != "loaded":
+            raise DriverError(f"unit {unit}: systemd says LoadState is {p.get('LoadState')!r}, it must be 'loaded'")
+        active, sub = p.get("ActiveState") or None, p.get("SubState") or None
+        running = _running(active, sub, p.get("Type"), p.get("RemainAfterExit"))
+        if running == 0 and active in START_BUSY_STATES:
+            running = 1          # coming up, going down or reloading: not stopped, so nothing to start
+        with self._lock:
+            h = self._history.get(unit)
+            seen = bool(h and h.running_seen)
+        return {"source": "systemd", "running": None if running is None else bool(running), "active": active, "sub": sub,
+                "result": p.get("Result") or None, "exec_code": _uint(p.get("ExecMainCode")),
+                "exec_status": _uint(p.get("ExecMainStatus")), "finished_at": _unix(p.get("InactiveEnterTimestamp")),
+                "seen_running": seen}
 
     # ---- logs (read-only; UNTRUSTED text) -----------------------------------------------------
     async def logs(self, service, tail: int = 200) -> list[str]:
@@ -331,6 +364,9 @@ class SystemdDriver:
                               failed=active == "failed")
         if starts is not None:
             out["starts_10m"] = starts
+        if running == 1:
+            with self._lock:
+                self._history.setdefault(unit, _History()).running_seen = True   # memory only: the `start` verb's G3
         return out
 
     def _memory(self, current: str | None, max_: str | None, cgroup: str | None = None) -> dict:
@@ -568,10 +604,13 @@ class SystemdDriver:
               folder: str | None = None, health: str | None = None) -> list[DriverStep]:
         """`folder` is the action's declared folder (Action.folder) and `health` the service's declared health URL
         (Service.health), both passed by the caller: a request param can never name either."""
-        if verb not in ("restart", "compress_logs"):
-            raise DriverRefused(f"the systemd driver runs `restart` and `compress_logs`; `{verb}` is not one of them "
+        if verb not in ("restart", "start", "compress_logs"):
+            raise DriverRefused(f"the systemd driver runs `restart`, `start` and `compress_logs`; `{verb}` is not one of them "
                                 f"(declare a run_action for anything else)")
         unit = self._target(target)
+        if verb == "start":
+            return self._start_steps(unit, health, (params or {}).get("expect_finished_at"),
+                                     bool((params or {}).get("stateful")))
         if verb == "restart":
             return self._restart_steps(unit, health)
         if not folder:
@@ -674,6 +713,84 @@ class SystemdDriver:
         return [DriverStep("restart", restart, longest_wait_s=POLL_S),
                 DriverStep("wait_running", wait_serves, longest_wait_s=POLL_S)]
 
+    def _start_steps(self, unit: str, health: str | None, expect_finished_at: float | None,
+                     stateful: bool = False) -> list[DriverStep]:
+        """A start: `sudo -n systemctl start <unit>` (never `restart`, never `stop`), then wait until the unit serves,
+        inside START_VERIFY_S. The unit is read just before the call: one that is running or changing (systemd's own restart
+        policy has it), one whose `Result` and exit status are no longer a crash (judged with the same rule as the check; `stateful`
+        is the service's own flag, set by the ops API's template, never by a request), and one that went inactive again after the exit the ops API
+        judged, get no call at all."""
+        from clockbot.opsapi.crash import crash_verdict
+        box: dict = {}
+
+        async def start(token: CancelToken) -> dict:
+            token.check()
+            try:
+                got = await self._poll(asyncio.to_thread(self._show, unit, START_STEP_PROPS), token)
+            except DriverError as exc:
+                raise StepFailed(f"not starting {unit}: cannot read its state first ({exc})") from None
+            if got is _KILLED:
+                raise Cancelled()
+            active, sub, kind, remain = (got.get(k) or None for k in ("ActiveState", "SubState", "Type", "RemainAfterExit"))
+            if active in START_BUSY_STATES:
+                raise StepFailed(f"{unit} is {active} again (SubState {sub}), so no start was sent")
+            if kind == "oneshot" and remain != "yes":
+                raise StepFailed(f"not starting {unit}: it is Type=oneshot without RemainAfterExit=yes, so it is never "
+                                 f"active after it ran and Clockbot cannot tell that it serves; declare a run_action")
+            verdict, words = crash_verdict(
+                {"source": "systemd", "result": got.get("Result") or None, "exec_code": _uint(got.get("ExecMainCode")),
+                 "exec_status": _uint(got.get("ExecMainStatus"))}, stateful)
+            if verdict != MET:
+                raise StepFailed(f"not starting {unit}: its Result is no longer a crash ({words})")
+            if expect_finished_at is not None and _unix(got.get("InactiveEnterTimestamp")) != expect_finished_at:
+                raise StepFailed(f"{unit} stopped again after the exit that was checked, so it is not started: the new "
+                                 f"stop is not known to be a crash")
+            box["before"] = (_unix(got.get("ExecMainStartTimestamp")),
+                             _uint(got.get("ExecMainStartTimestampMonotonic")) or None)
+            token.check()
+            argv = [self._sudo, "-n", self._systemctl, "start", unit]
+            try:
+                reply = await self._poll(asyncio.to_thread(self._run, argv, START_TIMEOUT_S), token)
+            except asyncio.CancelledError:
+                if not token.cancelled:
+                    raise
+                task = asyncio.current_task()
+                if task is not None:
+                    task.uncancel()
+                self._own_restart(unit)
+                return {"start": "start requested before the kill; systemd finishes it", "unit": unit}
+            if reply is _KILLED:
+                self._own_restart(unit)
+                return {"start": "start requested before the kill; systemd finishes it", "unit": unit}
+            rc, out, err = reply
+            box["t0"] = self._clock.now()
+            self._own_restart(unit)      # a start by hand resets NRestarts
+            if rc == RC_TIMEOUT:
+                raise StepFailed(f"`systemctl start {unit}` did not return within {START_TIMEOUT_S:g} s; systemd may still be "
+                                 f"starting it")
+            if rc != 0:
+                raise StepFailed(f"`sudo systemctl start {unit}` refused or failed (rc {rc}): {_short(err or out)}")
+            return {"unit": unit, "limit_s": START_TIMEOUT_S}
+
+        async def wait_serves(token: CancelToken) -> dict:
+            started = box.get("t0", self._clock.now())
+            while True:
+                token.check()
+                got = await self._poll(self._serves(unit, health, box.get("before")), token)
+                if got is _KILLED:
+                    raise Cancelled()
+                ok, how = got
+                now = self._clock.now()
+                if ok:
+                    return {"unit": unit, "served_after_s": round(now - started, 1), "limit_s": START_VERIFY_S, "how": how}
+                if now - started >= START_VERIFY_S:
+                    raise StepFailed(f"{unit} does not serve {START_VERIFY_S:g} s after the start ({how})")
+                await self._clock.sleep(POLL_S)
+                token.check()
+
+        return [DriverStep("start", start, longest_wait_s=POLL_S),
+                DriverStep("wait_running", wait_serves, longest_wait_s=POLL_S)]
+
     async def _serves(self, unit: str, health: str | None, before) -> tuple[bool, str]:
         """Does the service serve again? Its declared health answers 2xx, or (no health) ActiveState active and
         SubState running (a oneshot with RemainAfterExit: active) with an ExecMainStartTimestamp that is not the old one."""
@@ -737,6 +854,8 @@ class SystemdDriver:
             checks.append(await self._check_resolves(sid, svc))
             if action.verb == "restart":
                 checks.extend(await self._check_restart(sid, unit, declared))
+            elif action.verb == "start":
+                checks.extend(await self._check_start(sid, unit, declared))
             elif action.verb == "compress_logs":
                 checks.extend(await asyncio.to_thread(hostfiles.check_folder, sid, action.folder, "systemd"))
             checks.append(await self._check_journal(sid, unit))
@@ -788,6 +907,32 @@ class SystemdDriver:
             other = guess if guess not in declared else None
         for name, args in ((f"undeclared_restart_refused:{sid}", ("restart", other)),
                            (f"stop_refused:{sid}", ("stop", unit))):
+            rc, seen = await self._sudo_l(*args)
+            if rc == 1:
+                checks.append(Check(name, MET, f"refused: sudo -n -l {self._systemctl} {' '.join(args)} exited 1",
+                                    source="systemd"))
+            elif rc == 0:
+                checks.append(Check(name, NOT_MET, f"FORBIDDEN CALL ALLOWED: sudo -n -l {self._systemctl} "
+                                                   f"{' '.join(args)} exited 0", source="systemd"))
+            else:
+                checks.append(Check(name, NOT_CHECKED, f"the probe could not judge: sudo -n -l {self._systemctl} "
+                                                       f"{' '.join(args)} exited {rc}: {seen}", source="systemd"))
+        return checks
+
+
+    async def _check_start(self, sid: str, unit: str, declared: set[str]) -> list[Check]:
+        """The start verb's grant: sudo allows `systemctl start <unit>` for this unit, and refuses a start of any
+        undeclared unit and a stop or restart of this one (a start grant is no more than a start)."""
+        rc, seen = await self._sudo_l("start", unit)
+        cmd = f"sudo -n -l {self._systemctl} start {unit}"
+        state = MET if rc == 0 else NOT_MET if rc == 1 else NOT_CHECKED
+        checks = [Check(f"start_allowed:{sid}", state, f"`{cmd}` exited {rc}" + ("" if rc == 0 else f": {seen}"),
+                        source="systemd")]
+        other = next((u for u in FORBIDDEN_UNITS if u not in declared), None)
+        while other is None:
+            guess = f"clockbot-probe-{secrets.token_hex(4)}.service"
+            other = guess if guess not in declared else None
+        for name, args in ((f"undeclared_start_refused:{sid}", ("start", other)), (f"stop_refused:{sid}", ("stop", unit))):
             rc, seen = await self._sudo_l(*args)
             if rc == 1:
                 checks.append(Check(name, MET, f"refused: sudo -n -l {self._systemctl} {' '.join(args)} exited 1",

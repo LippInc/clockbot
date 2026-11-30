@@ -373,7 +373,7 @@ def test_verb_table_is_the_closed_list():
 
 def test_verb_order_is_the_code_order():
     order = [plain(v) for v in VERB_ORDER if plain(v) != "page"]
-    assert order == ["rollback", "set_switch", "run_action", "restart", "scale", "compress_logs"]
+    assert order == ["rollback", "set_switch", "run_action", "start", "restart", "scale", "compress_logs"]
 
 
 def test_builtin_readings_name_the_section_5_list():

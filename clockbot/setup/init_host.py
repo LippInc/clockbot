@@ -533,7 +533,7 @@ R_ID = "no legal service id for it in the setup file (a service id is at most 64
 R_ID_SECRET = "the service id it would get looks like a secret to the setup file"
 
 WHY_APP = "an app unit (its unit file is not from an OS package)"
-WHY_DB = "a datastore from an OS package (watched only, no restart action)"
+WHY_DB = "a datastore from an OS package (no restart action)"
 WHY_FRONT = "a web front from an OS package"
 WHY_NAMED = "named with --unit"
 
@@ -1941,6 +1941,7 @@ def discover_host(run: Callable, fetch: Callable, read_file: Callable, units: Op
                                  f"service id) looks like a secret to the setup file ({why})")
             continue
         found.restartable.append(s)
+    D.plan_starts(found, found.services, found.skipped, "unit")
     D.measure_host_disks(found, disk_usage)
     if check_front:
         probe_host_front_door(d, read_file, list_dir, D.resolve_page_ask(fetch, page_ask), progress)
@@ -2000,8 +2001,9 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
     q = D.q
     add("# clockbot.yaml: a first draft written by `python tools/setup.py init`, from the running systemd units.")
     add("# init only read. A line starting with # is something it could not read: you decide it.")
-    add("# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A log compression line is")
-    add("# written auto but stays commented until you allow writes to its folder.")
+    add("# Every restart is written in watch mode (Clockbot looks and pages; it changes nothing). A start action runs on its own,")
+    add("# but only after a crash or OOM kill; a clean stop pages you. A log compression line is written auto but stays")
+    add("# commented until you allow writes to its folder.")
     add("version: 1")
     add("app:")
     if d.app_guessed:
@@ -2046,8 +2048,7 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
                 f"yet, so depends_on is not written for {'them' if many else 'it'}. Once {'they have' if many else 'it has'}"
                 f" one, {tail}")
         if s.kind == "database":
-            add("    # Looks like a database or cache (from its unit name or ports): Clockbot will only watch it. "
-                "Change this if it is wrong.")
+            add(D.database_comment(found, s, "unit name or ports"))
             add("    stateful: true")
         elif s.name in restart_ids:
             add(D.off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
@@ -2108,17 +2109,23 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
                       "service"))
         else:
             add(D.off(f"    - {{id: {q(sid)}, kind: \"uptime_kuma\", secret_env: {q(env)}}}"))
-    if found.restartable:
+    if found.restartable or found.startable:
         add("actions:")
         for s in found.restartable:
             add(f"  # restart stops at ask until service {s.fid} says stateless: true (the commented line above)")
             add(f"  {q('restart_' + s.fid)}: {{verb: \"restart\", targets: [{q(s.fid)}], mode: \"watch\", "
                 "budget: \"2/h\"}")
+        for ln in D.start_lines(found):
+            add(ln)
     elif logs:
+        for ln in D.start_lines(found):      # only the notes of a clustered store: no start action is written
+            add(ln.lstrip())
         add(D.actions_off_header(len(logs), D.HOST_WRITE_FIRST))
     else:
+        for ln in D.start_lines(found):
+            add(ln.lstrip())
         add("actions: {}   # no service here may be restarted by a draft; add actions by hand")
-    for ln in D.compress_lines(logs, bool(found.restartable), D.HOST_WRITE_FIRST):
+    for ln in D.compress_lines(logs, bool(found.restartable or found.startable), D.HOST_WRITE_FIRST):
         add(ln)
     for ln in D.page_block("host"):                          # the same page block as the Docker drafts', host form
         add(ln)
@@ -2157,7 +2164,7 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
             bits.append(f"program {i.program}")
         bits.append("ports " + (", ".join(str(p) for p in i.ports) if i.ports else "none found"))
         if s.kind == "database":
-            bits.append("looks like a database or cache: watched only, no action")
+            bits.append(D.database_summary(found, s))
         elif s.kind:
             bits.append(f"looks like {s.kind.replace('_', ' ')}")
         if s.health_url:
