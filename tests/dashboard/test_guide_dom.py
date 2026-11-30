@@ -290,3 +290,16 @@ def test_waiting_for_the_alarm_the_clock_still_says_last_run():
     a = run(world=w, script=[{"click": "#surprise-btn"}, {"snap": "a"}])["a"]
     assert a["bodyPage"] == "waiting"
     assert (a["clockCap"] or "").startswith("Last run"), a["clockCap"]
+
+
+def test_a_page_from_another_run_than_the_one_on_screen_says_so():
+    onset = time.time() - 300
+    iid_ = mk_iid(onset, "9130")
+    st = status_with(GOOD)
+    st["pages"] = [{"incident_id": "inc-20200101-000000-0001", "ts": time.time() - 3000, "kind": "fyi",
+                    "title": "Old run on shop", "lines": ["fixed"], "delivery": {}}]
+    w = make_world(status=st, incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))})
+    a = run(world=w, script=[{"wait": 6}, {"snap": "a"}])["a"]
+    assert "from an earlier run" in (a["pagesText"] or ""), a["pagesText"]
+    op = _run_dashboard_dom(config(chaos_url=None, card_url=None, public_demo=False), world=w)
+    assert "from an earlier run" not in (op["pagesText"] or "")      # the operator page is unchanged

@@ -901,3 +901,5 @@ body.guide .now-card[hidden] { display: none; }
   body.guide .vc-foot, body.guide .vc-past { display: none; }
   body.guide .readings .r-sub { display: none; }
 }
+body.guide .pg-earlier { flex-basis: 100%; font-size: 12px; color: var(--ink-3); }
+body.guide .pg-head { flex-wrap: wrap; }

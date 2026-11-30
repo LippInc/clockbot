@@ -491,6 +491,7 @@ function snapshot() {
     clockCap: txt("#clock .cap"),
     dialTime: txt("#dc-time"),
     dialSub: txt("#dc-sub"),
+    pagesText: txt("#pages"),
     footText: txt(".guide-foot"),
     footHref: (() => { const a = root.querySelector(".guide-foot a"); return a ? a.getAttribute("href") : null; })(),
     gridFirst: (() => { const g = root.querySelector(".grid"); const c = g && g.children[0]; return c ? c.id : null; })(),

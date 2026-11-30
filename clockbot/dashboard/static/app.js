@@ -1485,7 +1485,9 @@
     const st = S.status;
     const errs = (st && st.errors) || {};
     const pages = (st && Array.isArray(st.pages)) ? st.pages : [];
-    const key = errs.pages ? `err:${errs.pages}` : S.statusErr ? "down" : pages.map((p) => `${p.incident_id}:${p.ts}:${p.kind}:${pageDelivery(p).text}`).join("|");
+    // on the demo page a page from another run than the one on screen says so, so it is never read as this run's
+    const cur = GUIDE.built ? S.shown || "" : null;
+    const key = errs.pages ? `err:${errs.pages}` : S.statusErr ? "down" : pages.map((p) => `${p.incident_id}:${p.ts}:${p.kind}:${pageDelivery(p).text}`).join("|") + `|${cur}`;
     if (key === pagesKey) return;
     pagesKey = key;
     if (errs.pages) { box.replaceChildren(h("p", { class: "none warn-text", text: `Pages unreadable: the ops API did not answer (${errs.pages}).` })); return; }
@@ -1495,7 +1497,8 @@
       const first = lines.slice(0, 2), rest = lines.slice(2);
       return h("article", { class: `page k-${String(p.kind).replace(/[^a-z_]/g, "")}` },
         h("p", { class: "pg-head" }, h("span", { class: `badge ${p.kind === "fyi" ? "b-blue" : p.kind === "decision" ? "b-warn" : "b-bad"}`, text: PAGE_KINDS[p.kind] || str(p.kind) }),
-          h("span", { class: "pg-time", text: typeof p.ts === "number" ? `${utc(p.ts, true)} · ${ago(nowS() - p.ts)}` : "" })),
+          h("span", { class: "pg-time", text: typeof p.ts === "number" ? `${utc(p.ts, true)} · ${ago(nowS() - p.ts)}` : "" }),
+          cur !== null && str(p.incident_id) !== cur ? h("span", { class: "pg-earlier", text: "from an earlier run" }) : null),
         // a page the ops API sent for an alert the agent never took has no incident to open
         h("p", { class: "pg-title" }, /^inc-[a-z0-9-]{1,60}$/.test(str(p.incident_id))
           ? h("button", { type: "button", class: "linkish", onclick: () => openIncident(p.incident_id), text: p.title || p.incident_id })
