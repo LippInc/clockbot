@@ -51,6 +51,16 @@ async def test_a_memory_number_read_against_the_host_is_named_so_in_the_check(ma
     assert res["would_run"] is False
 
 
+async def test_the_host_words_read_as_plain_english_in_every_memory_part(make):
+    """Seen on Ghost (after-fix run, 2026-11-30): the rising-memory part said 'memory of the host's memory (the
+    service has no memory limit) not over 0.9 and rising'. The basis goes after the number, once per part."""
+    for folder, ratio in (("host-met", 0.97), ("host-low", 0.02)):
+        rig = await _web(make, folder, HOST, up=1, memory_ratio=ratio)
+        detail = named(await rig.check("restart_web"), "trigger")["detail"]
+        assert "memory of the host's memory" not in detail, detail
+        assert "host's memory" in detail, detail
+
+
 async def test_a_memory_number_against_a_set_limit_adds_no_host_words(make):
     rig = await _web(make, "limit", {}, up=1, memory_ratio=0.97)
     trig = named(await rig.check("restart_web"), "trigger")

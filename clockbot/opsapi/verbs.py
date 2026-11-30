@@ -369,8 +369,9 @@ async def _builtin_restart_trigger(env: Env, svc: str, state: dict | None = None
     if at_ceiling[0] == NOT_CHECKED and why:
         at_ceiling = (NOT_CHECKED, f"{_dead(mem)}: {why}", mem.name)
     parts.append(at_ceiling)
-    rule_words = {MET: f"memory{basis} over {_num(numbers['above'])} for {_num(numbers['for_s'])} s and rising",
-                  NOT_MET: f"memory{basis} not over {_num(numbers['above'])} and rising"}.get(rule_state, rule_why)
+    of_what = " of the host's memory" if of_host else ""   # the no-limit reason is said once, in the ceiling part
+    rule_words = {MET: f"memory over {_num(numbers['above'])}{of_what} for {_num(numbers['for_s'])} s and rising",
+                  NOT_MET: f"memory not over {_num(numbers['above'])}{of_what} and rising"}.get(rule_state, rule_why)
     if rule_state == NOT_CHECKED and why and not mem.usable:
         rule_words = f"{_dead(mem)}: {why}"
     parts.append((rule_state, rule_words, f"{svc}.memory_ratio"))
