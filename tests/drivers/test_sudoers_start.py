@@ -87,3 +87,21 @@ def test_the_start_check_accepts_a_start_line_and_the_default_check_still_refuse
     with pytest.raises(DriverError):
         check_grant_line(good)                      # without the verb, only a restart line passes, as before
     check_grant_line("cbops ALL=(root) NOPASSWD: /usr/bin/systemctl restart a.service")
+
+
+HEADER_ONE = "# One line per declared systemd unit that a restart action targets; nothing else is granted."
+HEADER_BOTH = ("# One line per declared systemd unit that a restart action targets, and one `start` line per unit a start "
+               "action targets; nothing else is granted.")
+
+
+def test_known_bad_l3_the_header_names_the_start_lines_when_there_are_some(tmp_path):
+    text = render_sudoers(profile_with(tmp_path, RESTART + "  s: {verb: start, targets: [web], mode: auto}\n"), "cbops")
+    assert text.splitlines()[1] == HEADER_BOTH and HEADER_ONE not in text
+    only = render_sudoers(profile_with(tmp_path, "  s: {verb: start, targets: [web], mode: auto}\n"), "cbops")
+    assert only.splitlines()[1] == HEADER_BOTH
+
+
+def test_l3_the_header_is_byte_identical_when_there_are_no_start_lines(tmp_path):
+    for actions in (RESTART, "  s: {verb: start, targets: [box], mode: auto}\n"):       # a Docker start adds no sudoers line
+        text = render_sudoers(profile_with(tmp_path, actions), "cbops")
+        assert text.splitlines()[1] == HEADER_ONE and "`start`" not in text
