@@ -877,3 +877,90 @@ body.relay .pick-own[open] > summary { margin-bottom:10px; }
 /* the named-fault buttons sit in the ~330px leg: one full-width row each (the operator page's six-column grid, and its
    media rules, must not squeeze them to 45px; each .brk brings its own bottom margin as the row gap) */
 body.relay .break-grid, body.relay .grid.has-card .break-grid { grid-template-columns:1fr; gap:0; }
+
+/* ---- the guide (demo layout): the real dashboard, scrolling, with the break panel on top ----
+   body.guide is set only where a fault injector is configured (chaos_url); the operator page never gets it. */
+body.guide .grid { grid-template-columns: minmax(0, 1fr); grid-template-areas: "break" "health" "clock" "log" "card" "side"; }
+body.guide .health {
+  grid-area: health; border: 1px solid var(--line); border-radius: var(--r); padding: 14px 18px;
+  background: linear-gradient(180deg, var(--panel-a), var(--panel-b));
+}
+body.guide .cap { font-size: 12.5px; line-height: 1.45; color: var(--ink-3); max-width: 62ch; margin: -4px 0 12px; }
+body.guide .health-head .cap { margin: 0; }
+body.guide .log-head .cap { margin: -6px 0 0; }
+
+/* the break panel: what this is, what is happening now, the one action */
+body.guide .break { grid-area: break; padding: 18px 22px 20px; border-color: var(--line-2); }
+body.guide .break .label { margin-bottom: 14px; }
+body.guide .now { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
+body.guide .now-h { font-size: 24px; line-height: 1.2; font-weight: 600; letter-spacing: -0.012em; color: var(--ink); max-width: 30ch; text-wrap: balance; }
+body.guide .now-sub { margin-top: 8px; font-size: 15px; line-height: 1.5; color: var(--ink-2); max-width: 64ch; }
+body.guide .now-sub:empty { display: none; }
+body.guide .now-intro { margin-top: 16px; font-size: 13px; line-height: 1.5; color: var(--ink-3); max-width: 64ch; }
+body.guide .now-intro a, body.guide .guide-foot a { color: var(--blue-soft); text-underline-offset: 3px; }
+body.guide .now-intro a:hover, body.guide .guide-foot a:hover { color: var(--ink); }
+
+/* where the run is: five blocks, the dial's own language (a lit block is blue, the current one is bright) */
+body.guide .now-steps { margin-top: 18px; display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px; }
+body.guide .now-steps[hidden] { display: none; }
+body.guide .now-steps li { display: grid; gap: 7px; font-size: 12.5px; line-height: 1.3; color: var(--ink-4); }
+body.guide .now-steps li::before { content: ""; height: 6px; border-radius: 2px; background: rgba(154, 174, 255, 0.12); }
+body.guide .now-steps li.is-done { color: var(--ink-3); }
+body.guide .now-steps li.is-done::before { background: rgba(51, 84, 255, 0.55); }
+body.guide .now-steps li.is-now { color: var(--ink); font-weight: 600; }
+body.guide .now-steps li.is-now::before { background: var(--blue-2); box-shadow: 0 0 10px rgba(51, 84, 255, 0.7); animation: guide-now 1.6s ease-in-out infinite; }
+@keyframes guide-now { 50% { opacity: 0.55; } }
+
+/* the one action */
+body.guide .now-side { display: grid; align-content: start; gap: 10px; }
+body.guide .now-act { display: grid; gap: 10px; }
+body.guide .go {
+  display: grid; gap: 2px; text-align: left; width: 100%; cursor: pointer;
+  padding: 14px 18px 15px; border-radius: 10px; border: 1px solid #ffc56e;
+  background: var(--amber); color: #1c1203;
+}
+body.guide .go-h { font-size: 18px; font-weight: 700; letter-spacing: -0.005em; line-height: 1.2; }
+body.guide .go-t { font-size: 12.5px; color: rgba(28, 18, 3, 0.78); }
+body.guide .go:hover:not(:disabled) { background: #ffc46a; }
+body.guide .go:focus-visible { outline: 2px solid var(--ink); outline-offset: 3px; }
+body.guide .go:disabled { cursor: not-allowed; background: rgba(255, 181, 71, 0.12); border-color: rgba(255, 181, 71, 0.3); color: var(--ink-3); }
+body.guide .go:disabled .go-t { color: var(--ink-4); }
+body.guide .pick-own > summary { cursor: pointer; font-size: 13px; color: var(--ink-2); width: max-content; max-width: 100%; }
+body.guide .pick-own > summary:hover { color: var(--ink); }
+body.guide .pick-own[open] > summary { margin-bottom: 10px; }
+body.guide .pick-own .break-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+body.guide .break-msg { margin-top: 0; }
+body.guide .break-msg:empty { display: none; }
+body.guide .now-limits { font-size: 12px; line-height: 1.45; color: var(--ink-3); }
+
+body.guide .clock .label-note, body.guide .card .label-note, body.guide .break .label-note { display: none; }  /* the captions say it */
+body.guide .guide-foot { padding: 4px var(--pad) 40px; display: grid; gap: 4px; font-size: 13px; color: var(--ink-3); max-width: 900px; }
+
+@media (max-width: 759px) {
+  body.guide .now-h { font-size: 21px; }
+  body.guide .now-sub { font-size: 14px; }
+  body.guide .now-steps { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+  body.guide .now-steps li { grid-template-columns: 6px minmax(0, 1fr); align-items: center; gap: 10px; }
+  body.guide .now-steps li::before { height: 18px; }
+  body.guide .break { padding: 16px; }
+  body.guide .clock { min-height: 0; }
+  body.guide .log { max-height: 78vh; }
+}
+@media (min-width: 760px) and (max-width: 1099px) {
+  body.guide .grid, body.guide .grid.has-card { grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); grid-template-areas: "break break" "health health" "clock log" "card card" "side side"; }
+  body.guide .now { grid-template-columns: minmax(0, 1fr) minmax(260px, 0.7fr); gap: 28px; }
+}
+@media (min-width: 1100px) {
+  /* the operator page is one screen with no page scroll; this one is a page, so it scrolls */
+  html:has(body.guide), body.guide { height: auto; }
+  body.guide { display: block; overflow: visible; }
+  body.guide .grid, body.guide .grid.has-card {
+    grid-template-columns: clamp(300px, 25vw, 460px) minmax(0, 1fr) clamp(300px, 24vw, 420px);
+    grid-template-rows: auto auto minmax(430px, 62vh) auto;
+    grid-template-areas: "break break break" "health health health" "clock log side" "card log side";
+  }
+  body.guide .log, body.guide .side { contain: size; }
+  body.guide .now { grid-template-columns: minmax(0, 1fr) clamp(300px, 26vw, 400px); gap: 40px; align-items: start; }
+  body.guide .now-h { font-size: 27px; }
+}
+@media (prefers-reduced-motion: reduce) { body.guide .now-steps li.is-now::before { animation: none; } }

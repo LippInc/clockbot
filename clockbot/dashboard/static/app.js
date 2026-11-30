@@ -1302,6 +1302,7 @@
     const head = $("log-head");
     const r = S.shown && S.incidents.get(S.shown);
     const kids = [h("h2", { class: "label", id: "log-title" }, "Shift log", h("span", { class: "label-note", text: r ? (S.pinned ? "a past incident" : r.d && r.d.open ? "live, as the agent writes it" : "the last incident") : "the agent's audit events, live" }))];
+    if (GUIDE.built) kids.push(h("p", { class: "cap", id: "log-cap", text: CAPTIONS.log }));
     if (r && r.d && r.events.length) {
       const d = r.d;
       const line = h("div", { class: "lh-row" });
@@ -1649,7 +1650,7 @@
   function renderBreakState() {
     const note = $("break-note");
     const msg0 = $("break-msg");
-    if (S.scenarios && !msg0.textContent) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
+    if (S.scenarios && !msg0.textContent && !GUIDE.built) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
     note.textContent = S.chaosErr && S.scenarios ? "injector unreachable" : S.chaosRun ? `fault running: ${S.chaosRun}` : S.scenarios ? "pick a fault to inject" : "fault injector";
     note.className = `label-note ${S.chaosErr ? "warn-text" : S.chaosRun ? "busy-text" : ""}`;
     const busy = S.breaking || !!S.chaosRun || graderBusy();  // one fault at a time: locked while a run is going or graded
@@ -1657,7 +1658,7 @@
       msg0.textContent = GRADER_BUSY; msg0.className = "break-msg warn-text"; S.graderMsg = true;
     } else if (S.graderMsg) {
       S.graderMsg = false; msg0.textContent = ""; msg0.className = "break-msg";
-      if (S.scenarios) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
+      if (S.scenarios && !GUIDE.built) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
     }
     for (const b of $("break-grid").querySelectorAll("button.brk")) b.disabled = busy;
     const spBtn = $("surprise-btn");
@@ -2268,12 +2269,162 @@
     renderRelay();
   }
 
+  // ---- The guide (demo layout): the real dashboard, with the break panel on top as the page's one action, a
+  // plain-words line for what is happening now, and a caption on each panel. Keyed on chaos_url like the relay it
+  // replaces; without chaos_url (your own app) the operator layout is untouched.
+  const GUIDE = { built: false, now: null, nowSub: null, steps: [], stepsBox: null, intro: null, surpriseBtn: null };
+  const GUIDE_STEPS = ["The store's alarm fires", "Clockbot reads the store", "It applies a fix", "It checks the fix held", "The grader gives its verdict"];
+  const CAPTIONS = {
+    health: "The practice store's own readings, live. Red means outside its limit.",
+    clock: "Time since the alarm. One block is 10 s; the twelfth block is the 2:00 target.",
+    log: "Everything Clockbot does, in order, as it writes it. Click a line to open it.",
+    card: "A separate grader reads the store on its own after each run and writes one word.",
+    approvals: "On your own install, risky fixes wait here for your yes. Approvals are off on this public page.",
+    pages: "Messages Clockbot sends to the human on call.",
+    past: "Earlier runs, newest first. Open one to read its log.",
+  };
+  function guideCardFor(runId) {
+    const cards = S.card && Array.isArray(S.card.cards) ? S.card.cards : [];
+    if (!runId) return null;
+    return cards.find((x) => x && String(x.run_id) === String(runId)) || null;
+  }
+  function guidePhase() {
+    // arrive | waiting | running | done, plus the step (0-4) the run is on, from Clockbot's own derived activity
+    const st = relayState();
+    const r = relayRunIncident();
+    const d = r ? r.d : null;
+    let step = -1;
+    if (st === "waiting") step = 0;
+    else if (st === "running" && d) {
+      const a = d.activity || "";
+      step = a === "Fixing" || a === "Handing over" ? 2 : a === "Verifying" || a === "Wrapping up" || a === "Holding" ? 3 : 1;
+    } else if (st === "done") step = 4;
+    return { st, r, d, step };
+  }
+  function renderGuide() {
+    if (!GUIDE.built) return;
+    const { st, r, d, step } = guidePhase();
+    if (document.body.getAttribute("data-page") !== st) document.body.setAttribute("data-page", st);
+    const lb = S.lastBreak;
+    const own = !!(lb && typeof lb.injected_at === "number");
+    const elapsed = d && typeof d.onset === "number"
+      ? Math.max(0, Math.round((d.endTs === null || d.endTs === undefined ? nowS() : d.endTs) - d.onset)) : 0;
+    let head = "";
+    let sub = "";
+    let card = null;
+    if (st === "arrive") {
+      head = "Break this store and watch Clockbot fix it.";
+      sub = "Surprise me puts one real fault into a practice online store we built. Clockbot is not told which one: it gets only the store's alarm and readings, the same ones on this page. A run takes one to two minutes.";
+    } else if (st === "waiting") {
+      const waitS = own ? Math.max(0, Math.round(nowS() - lb.injected_at)) : null;
+      head = own ? "The fault is in. Waiting for the store's alarm." : "Someone else broke the store. Waiting for its alarm.";
+      sub = `${waitS === null ? "" : `${waitS} s since the break. `}Clockbot starts when the alarm fires, and so does the clock.`;
+    } else if (st === "running") {
+      head = step === 2 ? "Clockbot is applying a fix." : step === 3 ? "Clockbot is checking that the fix held." : "Clockbot is reading the store to find the cause.";
+      sub = `${dur(elapsed)} since the alarm.${own ? "" : " Another visitor started this run; you are watching it live."} The log below fills in as it works.`;
+    } else if (st === "done" && d) {
+      head = relayDoneLine(r, d).replace(/ [a-z]+ mode\.$/, "");
+      card = guideCardFor(own ? lb.run_id : S.chaosRun);
+      const bits = [];
+      const cause = statedCause(r);
+      if (cause) bits.push(`Clockbot's stated cause: ${cause}.`);
+      const mine = !!(S.surprise && lb && lb.surprise && String(lb.run_id) === S.surprise.run_id);
+      if (S.revealed && mine) bits.push(`The fault was: ${S.revealed.title || faultTitle(S.revealed.template || "")}.`);
+      else if (S.surprise && mine && !S.revealed && !S.revealTimer) pollReveal();
+      if (card && card.state === "running") bits.push("The grader is reading the store on its own now; its word lands in Independent check.");
+      else if (card && card.word) bits.push(`The grader's word: ${String(card.word)}.`);
+      sub = bits.join(" ");
+    }
+    const graded = !!(card && card.state !== "running" && card.word);
+    if (GUIDE.now.textContent !== head) GUIDE.now.textContent = head;
+    if (GUIDE.nowSub.textContent !== sub) GUIDE.nowSub.textContent = sub;
+    GUIDE.steps.forEach((li, i) => {
+      const cls = step < 0 ? "" : i < step || (i === step && graded) ? "is-done" : i === step ? "is-now" : "";
+      if (li.className !== cls) li.className = cls;
+      if (i === step && !graded) li.setAttribute("aria-current", "step"); else li.removeAttribute("aria-current");
+    });
+    GUIDE.stepsBox.hidden = step < 0;
+    if (GUIDE.surpriseBtn) {
+      const t = GUIDE.surpriseBtn.querySelector(".go-t");
+      const want = GUIDE.surpriseBtn.disabled ? "Opens again when this run and the grader's check end" : "One real fault, its name kept hidden until the run ends";
+      if (t && t.textContent !== want) t.textContent = want;
+    }
+    GUIDE.intro.hidden = step >= 0;
+  }
+  function caption(panel, text) {
+    if (!panel || panel.querySelector(".cap")) return;
+    const lab = panel.querySelector(":scope > .label, :scope > .health-head > .label");
+    const cap = h("p", { class: "cap", text });
+    if (lab) lab.insertAdjacentElement("afterend", cap);
+    else panel.prepend(cap);
+  }
+  function applyGuide() {
+    if (GUIDE.built || !S.chaosUrl) return;
+    const grid = document.querySelector(".grid");
+    const brk = $("break");
+    if (!grid || !brk || !$("log") || !$("card") || !$("health") || !$("break-grid") || !$("break-msg")) return;
+    GUIDE.built = true;
+    document.body.classList.add("guide");
+    const banner = $("public-banner");
+    if (banner) banner.remove();            // the break panel says it now, in the page's own chrome
+    GUIDE.now = h("p", { class: "now-h", id: "now-h", role: "status" });
+    GUIDE.nowSub = h("p", { class: "now-sub", id: "now-sub" });
+    GUIDE.steps = GUIDE_STEPS.map((t) => h("li", null, h("span", { text: t })));
+    GUIDE.stepsBox = h("ol", { class: "now-steps", "aria-label": "Where the run is" }, GUIDE.steps);
+    GUIDE.intro = h("p", { class: "now-intro" },
+      "After you press: the alarm fires, Clockbot reads the store, applies a fix and checks it held, then a separate grader gives its verdict. ",
+      h("a", { href: REAL_APPS_URL, target: "_blank", rel: "noopener noreferrer", text: "How it did on real open-source apps, misses included" }), ".");
+    const act = h("div", { class: "now-act" });
+    if (S.publicDemo) {
+      GUIDE.surpriseBtn = h("button", { type: "button", class: "go", id: "surprise-btn", onclick: surpriseIt },
+        h("span", { class: "go-h", text: "Surprise me" }), h("span", { class: "go-t", text: "one real fault, its name kept hidden until the run ends" }));
+      act.append(GUIDE.surpriseBtn);
+    }
+    const pick = h("details", { class: "pick-own" }, h("summary", { text: S.publicDemo ? "Or pick the fault yourself" : "Pick a fault" }), $("break-grid"));
+    if (!S.publicDemo) pick.open = true;
+    act.append(pick);
+    const limits = h("p", { class: "now-limits", text: S.publicDemo
+      ? "One fault at a time for everyone on this page: while a run is going, you watch it. The kill switch and approvals are off here; the walkthrough video shows them."
+      : "One fault at a time." });
+    const text = h("div", { class: "now-text" }, GUIDE.now, GUIDE.nowSub, GUIDE.stepsBox, GUIDE.intro);
+    brk.replaceChildren($("break-title"), h("div", { class: "now" }, text, h("div", { class: "now-side" }, act, $("break-msg"), limits)));
+    brk.hidden = false;
+    grid.prepend(brk);
+    grid.insertBefore($("health"), brk.nextSibling);
+    caption($("health"), CAPTIONS.health);
+    caption($("clock"), CAPTIONS.clock);
+    caption($("card"), CAPTIONS.card);
+    caption($("approvals"), CAPTIONS.approvals);
+    caption($("pages") && $("pages").parentNode, CAPTIONS.pages);
+    caption($("past") && $("past").parentNode, CAPTIONS.past);
+    renderLogHead();                        // its caption sits under the Shift log label
+    grid.insertAdjacentElement("afterend", h("footer", { class: "guide-foot" },
+      h("p", { text: HONEST_LINE }),
+      h("p", null, h("a", { href: REAL_APPS_URL, target: "_blank", rel: "noopener noreferrer", text: REAL_APPS_TEXT }))));
+    // a hidden fault survives a page reload so its name stays masked until the gate reveals it
+    try {
+      const raw = sessionStorage.getItem("clockbot.surprise");
+      if (raw) {
+        const v = JSON.parse(raw);
+        if (v && typeof v.run_id === "string") {
+          S.surprise = { run_id: v.run_id, injected_at: typeof v.injected_at === "number" ? v.injected_at : null };
+          if (!S.lastBreak && S.surprise.injected_at !== null) S.lastBreak = { run_id: v.run_id, injected_at: S.surprise.injected_at, template: "", surprise: true };
+          if (v.revealed && typeof v.revealed === "object" && v.revealed.template) S.revealed = v.revealed;
+          else pollReveal();
+        }
+      }
+    } catch (e) { /* no session storage: the mask just does not survive a reload */ }
+    renderBreakState();
+    renderGuide();
+  }
+
   // ---- start ----------------------------------------------------------------------------------------------
   function tick() {
     renderDial();
     const r = S.shown && S.incidents.get(S.shown);
     if (apCards.size) renderApprovals();
     if (RELAY.built) renderRelay();
+    if (GUIDE.built) renderGuide();
     const fast = r && r.d && r.d.endTs === null && !reduced.matches;
     setTimeout(tick, fast ? 200 : 1000);
   }
@@ -2333,7 +2484,7 @@
     $("card").hidden = !S.cardUrl;       // no grader's card service: no independent check panel
     const gridEl = document.querySelector(".grid");
     if (gridEl) gridEl.classList.toggle("has-card", !!S.cardUrl);
-    applyRelay();                        // the relay demo layout; no-op without chaos_url
+    applyGuide();                        // the demo layout: the dashboard itself, guided; no-op without chaos_url
     if (S.cardUrl) {
       $("vcd-close").addEventListener("click", () => $("vc-dialog").close());
       $("vc-dialog").addEventListener("click", (e) => { if (e.target === $("vc-dialog")) $("vc-dialog").close(); });
