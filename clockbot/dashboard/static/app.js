@@ -2382,7 +2382,8 @@
     document.body.classList.add("guide");
     // dev only, off unless the URL asks: ?watch=<incident id> shows that run's result as if this tab had watched it
     // (screenshots of the done state after a reload); same 10-minute window as a run the tab really watched
-    const watch = new URLSearchParams(location.search).get("watch");
+    let watch = null;
+    try { watch = new URLSearchParams(window.location.search).get("watch"); } catch (e) { /* no location: no flag */ }
     if (watch && /^inc-[a-z0-9-]{1,60}$/.test(watch)) GUIDE.watched = watch;
     const banner = $("public-banner");
     if (banner) banner.remove();            // the break panel says it now, in the page's own chrome
