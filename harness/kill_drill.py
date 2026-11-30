@@ -194,7 +194,17 @@ def run_round(w: World, name: str, seed: int, rng: random.Random) -> dict:
     problems = check_round(facts)
     return {**res, "result": "FAIL" if problems else "PASS", "problems": problems, "target": why,
             "extra_wait_s": round(extra, 2), "cancelled": kill.get("cancelled"),
-            "agent": facts["agent"]}
+            "agent": facts["agent"], "oplog_from_kill": _from_kill(facts["oplog"])}
+
+
+def _from_kill(entries: list[dict]) -> list[dict]:
+    """The job-log lines from the kill on (kind, ts, job, op, step, status), so the saved drill shows what the
+    judge read: which step finished inside the kill's wait, what was killed, what never ran."""
+    marks = [float(e["ts"]) for e in entries if e.get("kind") == "kill"]
+    if not marks:
+        return []
+    keep = ("kind", "ts", "job_id", "op", "step", "status", "cancelled_steps", "killed_steps")
+    return [{k: e[k] for k in keep if k in e} for e in entries if float(e.get("ts", 0)) >= marks[0]]
 
 
 def line(r: dict) -> str:
