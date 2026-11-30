@@ -13,7 +13,7 @@ import pytest
 from clockbot.profile import load
 from clockbot.setup import init_docker as I
 from tests.setup import test_init_host_fix1 as HF
-from tests.setup.test_init_docker import Fetch, load_fixture, mk, notes_draft, run_init, uncommented
+from tests.setup.test_init_docker import Fetch, auto_failures, load_fixture, mk, notes_draft, run_init, uncommented
 
 NOTE = "starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead"
 
@@ -27,10 +27,12 @@ def auto_lines(text: str) -> list[str]:
 
 
 def check_modes(text: str) -> None:
-    """The rule the draft keeps: `auto` on a start line and nowhere else (never on a restart or a log action)."""
+    """The rule the draft keeps: `auto` on a start line, and on a log compression line only while it is commented out
+    (setup-autonomy); never on a restart, never on any other live line."""
     for ln in text.splitlines():
-        if 'verb: "restart"' in ln or 'verb: "compress_logs"' in ln:
+        if 'verb: "restart"' in ln:
             assert "auto" not in ln.replace("auto-", ""), ln
+    assert not auto_failures(text), auto_failures(text)
     assert all('{verb: "start"' in ln for ln in auto_lines(text)), auto_lines(text)
 
 

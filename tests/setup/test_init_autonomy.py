@@ -207,7 +207,8 @@ def test_compress_line_is_drafted_auto_commented_with_the_one_sentence(tmp_path)
     assert r and all('mode: "watch"' in ln and "auto" not in ln for ln in r)       # restarts keep watch
     assert auto_failures(text) == [] and "A log compression line is" in text
     from clockbot.profile import load
-    assert {a.mode for a in load(tmp_path / "clockbot.yaml").actions.values()} == {"watch"}   # nothing live is auto
+    assert {a.mode for a in load(tmp_path / "clockbot.yaml").actions.values()
+            if a.verb != "start"} == {"watch"}             # nothing live is auto but a start (drafted auto, crash only)
 
 
 def test_switching_the_compress_line_on_loads_it_as_auto_and_check_passes(tmp_path):
@@ -235,10 +236,11 @@ def test_the_host_draft_writes_the_compress_line_auto_too(tmp_path):
 def test_the_allow_command_suggests_auto_only_for_a_verb_whose_ceiling_is_auto():
     from clockbot.agent import rules
     from clockbot.profile.verbs import allow_word
-    assert [allow_word(v) for v in ("compress_logs", "restart", "rollback", "set_switch", "run_action", "scale",
-                                    "nonsense", None)] == ["auto", "ask", "ask", "ask", "ask", "ask", "ask", "ask"]
+    assert [allow_word(v) for v in ("compress_logs", "start", "restart", "rollback", "set_switch", "run_action",
+                                    "scale", "nonsense", None)] == ["auto", "auto", "ask", "ask", "ask", "ask", "ask",
+                                                                    "ask", "ask"]
     cand = rules.Candidate("compress_web", {}, "DiskFull", "when it is full")
-    for verb, word in (("compress_logs", "auto"), ("restart", "ask"), (None, "ask")):
+    for verb, word in (("compress_logs", "auto"), ("start", "auto"), ("restart", "ask"), (None, "ask")):
         o = rules.CheckOutcome(cand, False, [{"name": "evidence", "state": "met"}], mode="watch", verb=verb)
         assert o.as_dict()["allow_cmd"] == f"python tools/setup.py allow compress_web {word}"
         assert f"allow compress_web {word}" in rules.held_why(o)
