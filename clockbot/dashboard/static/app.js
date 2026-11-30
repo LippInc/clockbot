@@ -855,9 +855,10 @@
       const words = { running: over ? "Overtime" : d.activity || "Working", waiting: "Waiting for you", recovered: "Recovered", holding: "Recovered",
                       killed: "Killed", handover: "Handed over", noaction: "No action needed", reset: "Reset" };
       word.textContent = words[state] || state;
-      if (over) sub.textContent = `+${dur(elapsed - TARGET_S)} over 2:00`;
-      else if (ended) sub.textContent = state === "recovered" || state === "holding" ? `${dur(TARGET_S - elapsed)} inside 2:00` : "target 2:00";
-      else sub.textContent = `${dur(TARGET_S - elapsed)} left of 2:00`;
+      // whole seconds first, like the big time and the finished line: 1:17 shown is 0:43 inside, never 0:42
+      if (over) sub.textContent = `+${dur(Math.floor(elapsed) - TARGET_S)} over 2:00`;
+      else if (ended) sub.textContent = state === "recovered" || state === "holding" ? `${dur(TARGET_S - Math.floor(elapsed))} inside 2:00` : "target 2:00";
+      else sub.textContent = `${dur(TARGET_S - Math.floor(elapsed))} left of 2:00`;
     }
     // the accessible name moves in 10 s steps (one block), not every second
     const coarse = ended ? elapsed : Math.floor(elapsed / BLOCK_S) * BLOCK_S;
@@ -894,7 +895,7 @@
                                     : `Clock started when the incident opened, ${utc(d.onset, true)} (the alert gave no start time).`];
     const lb = S.lastBreak;
     if (lb && typeof lb.injected_at === "number" && d.onset - lb.injected_at > 0 && d.onset - lb.injected_at < 300) {
-      lines.push(`The fault (${lb.template}) went in ${Math.round(d.onset - lb.injected_at)} s before that.`);
+      lines.push(`The fault${lb.template ? ` (${lb.template})` : ""} went in ${Math.round(d.onset - lb.injected_at)} s before that.`);
     }
     kids.push(rail(r, d));
     kids.push(h("p", { class: "ro-line dim", text: lines.join(" ") }));
@@ -1302,6 +1303,7 @@
     const head = $("log-head");
     const r = S.shown && S.incidents.get(S.shown);
     const kids = [h("h2", { class: "label", id: "log-title" }, "Shift log", h("span", { class: "label-note", text: r ? (S.pinned ? "a past incident" : r.d && r.d.open ? "live, as the agent writes it" : "the last incident") : "the agent's audit events, live" }))];
+    if (GUIDE.built) kids.push(h("p", { class: "cap", id: "log-cap", text: CAPTIONS.log }));
     if (r && r.d && r.events.length) {
       const d = r.d;
       const line = h("div", { class: "lh-row" });
@@ -1483,7 +1485,9 @@
     const st = S.status;
     const errs = (st && st.errors) || {};
     const pages = (st && Array.isArray(st.pages)) ? st.pages : [];
-    const key = errs.pages ? `err:${errs.pages}` : S.statusErr ? "down" : pages.map((p) => `${p.incident_id}:${p.ts}:${p.kind}:${pageDelivery(p).text}`).join("|");
+    // on the demo page a page from another run than the one on screen says so, so it is never read as this run's
+    const cur = GUIDE.built ? S.shown || "" : null;
+    const key = errs.pages ? `err:${errs.pages}` : S.statusErr ? "down" : pages.map((p) => `${p.incident_id}:${p.ts}:${p.kind}:${pageDelivery(p).text}`).join("|") + `|${cur}`;
     if (key === pagesKey) return;
     pagesKey = key;
     if (errs.pages) { box.replaceChildren(h("p", { class: "none warn-text", text: `Pages unreadable: the ops API did not answer (${errs.pages}).` })); return; }
@@ -1493,7 +1497,8 @@
       const first = lines.slice(0, 2), rest = lines.slice(2);
       return h("article", { class: `page k-${String(p.kind).replace(/[^a-z_]/g, "")}` },
         h("p", { class: "pg-head" }, h("span", { class: `badge ${p.kind === "fyi" ? "b-blue" : p.kind === "decision" ? "b-warn" : "b-bad"}`, text: PAGE_KINDS[p.kind] || str(p.kind) }),
-          h("span", { class: "pg-time", text: typeof p.ts === "number" ? `${utc(p.ts, true)} · ${ago(nowS() - p.ts)}` : "" })),
+          h("span", { class: "pg-time", text: typeof p.ts === "number" ? `${utc(p.ts, true)} · ${ago(nowS() - p.ts)}` : "" }),
+          cur !== null && str(p.incident_id) !== cur ? h("span", { class: "pg-earlier", text: "from an earlier run" }) : null),
         // a page the ops API sent for an alert the agent never took has no incident to open
         h("p", { class: "pg-title" }, /^inc-[a-z0-9-]{1,60}$/.test(str(p.incident_id))
           ? h("button", { type: "button", class: "linkish", onclick: () => openIncident(p.incident_id), text: p.title || p.incident_id })
@@ -1552,7 +1557,7 @@
       h("span", { class: "pr-alert" }, alerts || (r.loadErr ? `unreadable (${r.loadErr})` : "…"),
         d && d.mode && d.mode !== "RULES" ? h("span", { class: "pr-mode", text: d.mode }) : null),
       outcome ? h("span", { class: `badge ${tone}`, text: outcome }) : h("span", { class: "badge b-dim", text: "closed" }),
-      RELAY.built ? null : h("span", { class: "pr-took", text: took, title: took ? (d.state === "recovered" || d.state === "holding" ? "alert to verified recovery" : "alert to the end") : null }));
+      h("span", { class: "pr-took", text: took, title: took ? (d.state === "recovered" || d.state === "holding" ? "alert to verified recovery" : "alert to the end") : null }));
     li.replaceChildren(btn);
   }
   function enrich(id) {
@@ -1649,15 +1654,15 @@
   function renderBreakState() {
     const note = $("break-note");
     const msg0 = $("break-msg");
-    if (S.scenarios && !msg0.textContent) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
+    if (S.scenarios && !msg0.textContent && !GUIDE.built) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
     note.textContent = S.chaosErr && S.scenarios ? "injector unreachable" : S.chaosRun ? `fault running: ${S.chaosRun}` : S.scenarios ? "pick a fault to inject" : "fault injector";
     note.className = `label-note ${S.chaosErr ? "warn-text" : S.chaosRun ? "busy-text" : ""}`;
-    const busy = S.breaking || !!S.chaosRun || graderBusy();  // one fault at a time: locked while a run is going or graded
+    const busy = S.breaking || !!S.chaosRun || graderBusy() || coolLeft() > 0;  // one fault at a time: locked while a run is going or graded
     if (graderBusy() && !S.breaking && !S.chaosRun) {
       msg0.textContent = GRADER_BUSY; msg0.className = "break-msg warn-text"; S.graderMsg = true;
     } else if (S.graderMsg) {
       S.graderMsg = false; msg0.textContent = ""; msg0.className = "break-msg";
-      if (S.scenarios) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
+      if (S.scenarios && !GUIDE.built) msg0.textContent = "Each button injects a real fault into this app, from this browser.";
     }
     for (const b of $("break-grid").querySelectorAll("button.brk")) b.disabled = busy;
     const spBtn = $("surprise-btn");
@@ -1665,7 +1670,7 @@
   }
   async function breakIt(name, title) {
     const msg = $("break-msg");
-    S.breaking = true; renderBreakState();
+    S.breaking = true; renderBreakState(); if (GUIDE.built) renderGuide();
     msg.className = "break-msg";
     msg.textContent = `Injecting "${title}"...`;
     try {
@@ -1685,12 +1690,14 @@
         if (S.cardUrl) pollCardSoon(1200);   // the grader's check of this break shows as soon as it starts
       } else if (r.status === 409) {
         const d = detailOf(body);
+        noteRetry(d);
         msg.textContent = S.publicDemo && d ? d : `A fault is already running${body && body.active_run ? ` (${body.active_run})` : ""}. Wait for it to end, then try again.`;
         msg.className = "break-msg warn-text";
         if (body && body.active_run) S.chaosRun = body.active_run;
       } else if (r.status === 429 && detailOf(body)) {
         msg.textContent = detailOf(body);
         msg.className = "break-msg warn-text";
+        noteRetry(detailOf(body));
       } else {
         msg.textContent = `The injector refused: ${detailOf(body) || "status " + r.status}${body && body.failed_step ? ` (step ${body.failed_step})` : ""}.`;
         msg.className = "break-msg warn-text";
@@ -1699,11 +1706,11 @@
       msg.textContent = `Can't reach the fault injector at ${S.chaosUrl}. Is the chaos service up?`;
       msg.className = "break-msg warn-text";
     }
-    S.breaking = false; renderBreakState();
+    S.breaking = false; renderBreakState(); if (GUIDE.built) renderGuide();
   }
   async function surpriseIt() {
     const msg = $("break-msg");
-    S.breaking = true; renderBreakState();
+    S.breaking = true; renderBreakState(); if (GUIDE.built) renderGuide();
     msg.className = "break-msg";
     msg.textContent = "Picking a fault and injecting it...";
     try {
@@ -1727,6 +1734,7 @@
       } else if ((r.status === 409 || r.status === 429) && detailOf(body)) {
         msg.textContent = detailOf(body);
         msg.className = "break-msg warn-text";
+        noteRetry(detailOf(body));
       } else {
         msg.textContent = `The break gate refused: ${detailOf(body) || "status " + r.status}.`;
         msg.className = "break-msg warn-text";
@@ -1735,7 +1743,7 @@
       msg.textContent = `Can't reach the break gate at ${S.chaosUrl}.`;
       msg.className = "break-msg warn-text";
     }
-    S.breaking = false; renderBreakState();
+    S.breaking = false; renderBreakState(); if (GUIDE.built) renderGuide();
   }
   function pollReveal() {
     clearTimeout(S.revealTimer);
@@ -1749,7 +1757,7 @@
         if (res.ok && res.body && res.body.revealed === true) {
           S.revealed = { template: String(res.body.template || ""), title: String(res.body.title || "") };
           try { sessionStorage.setItem("clockbot.surprise", JSON.stringify({ ...sp, revealed: S.revealed })); } catch (e) {}
-          renderRelay(); renderCard();
+          renderGuide(); renderCard();
           announce(`The hidden fault was: ${S.revealed.title || S.revealed.template}.`);
           return;
         }
@@ -1944,9 +1952,6 @@
   const HONEST_LINE = "This is a practice online store we built for the demo. Clockbot is not told which fault was picked: it gets only the store's alarm and readings.";
   const REAL_APPS_URL = "https://github.com/LippInc/clockbot/blob/main/docs/real-apps.md";
   const REAL_APPS_TEXT = "How it did on real open-source apps so far, misses included (partial: the series is still running)";
-  const CELLS = 12;                    // reuses the dial's TARGET_S (120), BLOCK_S (10) and RAMP above
-  const LAST_WORDS = { recovered: "recovered", holding: "recovered, holding", killed: "stopped", handover: "handed to a human", noaction: "no fix needed", reset: "reset" };
-  const RELAY = { again: null, built: false, page: "arrive", barCells: [], barT: null, botWait: null, botRunTxt: null, botDone: null, lastRun: null, lastRunKey: "", receipt: null, youTitle: null };
 
   function newestIncident() {
     let best = null;
@@ -1995,12 +2000,12 @@
   function relayDoneLine(r, d) {
     const mode = d.mode ? ` ${d.mode} mode.` : "";
     if (d.recovered && typeof d.onset === "number") {
-      const n = Math.round(d.recovered.ts - d.onset);
+      const n = Math.floor(d.recovered.ts - d.onset);  // the dial floors: same second on both
       if (n < TARGET_S) return `Fixed and verified in ${dur(n)}, ${TARGET_S - n} s inside the 2:00 target.${mode}`;
       if (n === TARGET_S) return `Fixed and verified in ${dur(n)}, exactly on the 2:00 target.${mode}`;
       return `Fixed and verified in ${dur(n)}, ${n - TARGET_S} s over the 2:00 target.${mode}`;
     }
-    const at = d.endTs ? `at ${dur(Math.round(d.endTs - d.onset))}` : "";
+    const at = d.endTs ? `at ${dur(Math.floor(d.endTs - d.onset))}` : "";
     if (d.state === "noaction") return `Closed, no fix needed, ${at}.${mode}`;
     if (d.state === "handover") return `Handed to a human ${at}.${mode}`;
     if (d.state === "killed") return `Stopped with the kill switch ${at}.${mode}`;
@@ -2019,238 +2024,277 @@
     }
     return cause;
   }
-  function renderReveal(r) {
-    if (!RELAY.botCause || !RELAY.botReveal) return;
-    const cause = statedCause(r);
-    RELAY.botCause.textContent = cause ? `Clockbot's stated cause: ${cause}.` : "";
-    if (S.surprise && S.surprise.run_id && !S.revealed && !S.revealTimer) pollReveal();
-    // the reveal belongs to the Surprise me run it was asked for: never on a later run
-    const mine = !!(S.surprise && S.lastBreak && S.lastBreak.surprise && String(S.lastBreak.run_id) === S.surprise.run_id);
-    RELAY.botReveal.hidden = !(S.revealed && mine);
-    if (S.revealed && mine) {
-      const t = S.revealed.title || faultTitle(S.revealed.template || "");
-      RELAY.botReveal.textContent = `The fault was: ${t}.`;
-    } else RELAY.botReveal.textContent = "";
+
+  // ---- The guide (demo layout): the real dashboard, with the break panel on top as the page's one action, a
+  // plain-words line for what is happening now, the store's side in shoppers' words, and a caption on each panel.
+  // Keyed on chaos_url; without chaos_url (your own app) the operator layout is untouched.
+  const GUIDE = { built: false, watched: null, now: null, nowSub: null, steps: [], stepsBox: null, intro: null, surpriseBtn: null,
+                  toCard: null, store: null, storeWord: null, storeSub: null, retryAt: 0 };
+  const GUIDE_STEPS = ["The store's alarm fires", "Clockbot reads the store", "It applies a fix", "It checks the fix held", "The grader gives its verdict"];
+  const PAUSE_S = 100;            // the gate's pause after each run (deploy/public-demo/compose.public.yml), while the store resets
+  const RESET_WINDOW_S = 150;     // after a close, a dip in the readings is our reset of the store, not the fault
+  const ALARM_NOTE = "The store's alarms usually notice in about 15 to 20 s.";  // recorded runs: alarm 15-17 s after the break
+  const CAPTIONS = {
+    health: "What the store's shoppers get right now, from its live readings. Red means outside its limit.",
+    clock: "Time since the alarm. One block is 10 s; the twelfth block is the 2:00 target.",
+    clockLast: "Last run, not a live one: its time from alarm to close. A new run starts the clock again.",
+    log: "Clockbot's own audit log of the run, written as it works. Details opens a line.",
+    card: "A separate grader reads the store on its own after each run and writes one word.",
+    approvals: "On your own install, a fix that needs your yes waits here. Approvals are off on this public page.",
+    pages: "Messages Clockbot sends to the human on call.",
+    past: "Earlier runs, newest first. Open one to read its log.",
+  };
+  const STORE_WORDS = {
+    "client.success_ratio": "Shopper requests that succeed",
+    "client.checkout_p95_s": "Checkout time, slowest 1 in 20",
+    "shop-blue.up": "Store server, blue copy",
+    "shop-green.up": "Store server, green copy",
+    "payments.up": "Payments service",
+  };
+  function closeTs(d) {
+    if (!d) return null;
+    if (d.outcomeEv && d.outcome && !OPEN_OUTCOMES.has(d.outcome)) return d.outcomeEv.ts;
+    if (d.reset) return d.reset.ts;
+    if (d.killed) return d.killed.ts;
+    return null;
   }
-  function customerRows(r) {
-    // Lead fix 8: the readings Clockbot's checks took, from the run's own readings only (its start check and its
-    // recovery polls). Each reading gets one plain line, with the limit the run checked against.
-    // No composed "fails, then succeeds" story: a reading that never left its limit says so.
-    const d = r && r.d;
-    if (!d || typeof d.onset !== "number" || !Array.isArray(r.events)) return null;
-    const seen = new Map();
-    const note = (q, op, th, state, ts) => {
-      if (!q) return;
-      let e = seen.get(q);
-      if (!e) { e = { limit: "", outside: null, back: null }; seen.set(q, e); }
-      if (e.limit === "" && op && typeof th === "number") e.limit = `${op} ${th}`;
-      if (state !== "pass") { if (e.outside === null) e.outside = ts; }
-      else if (e.outside !== null && e.back === null) e.back = ts;
-    };
-    for (const e of r.events) {
-      const x = e.data || {};
-      if (e.type === "start_state") for (const y of x.reads || []) note(y.query || y.reading, y.op, y.threshold, y.state, x.at || e.ts);
-      else if (e.type === "verify_result") for (const p of x.history || []) for (const y of p.reads || []) note(y.query || y.reading, y.op, y.threshold, y.state, p.at);
-    }
-    if (!seen.size) return null;
-    const atOf = (ts) => dur(Math.round(Math.max(0, ts - d.onset)));
-    const lim = (e) => e.limit ? ` (needs ${e.limit})` : "";
-    // first-read times: the reading may have been outside before Clockbot's first read of it, so no "went outside at"
-    const rows = [];
-    let held = true;
-    for (const [q, e] of seen) {
-      if (e.outside === null) rows.push(h("li", null, h("b", { text: q }), lim(e), ": inside its limit at every read."));
-      else {
-        held = false;
-        if (e.back !== null) rows.push(h("li", null, h("b", { text: q }), lim(e), `: outside at the first read (${atOf(e.outside)}), back inside by ${atOf(e.back)}.`));
-        else rows.push(h("li", null, h("b", { text: q }), lim(e), `: outside at the first read (${atOf(e.outside)}) and still outside when the run closed.`));
-      }
-    }
-    return { held, rows };
-  }
-  function renderCustomer(r) {
-    if (!RELAY.customer) return;
-    const c = r ? customerRows(r) : null;
-    if (!c) { RELAY.customer.hidden = true; RELAY.customer.replaceChildren(); return; }
-    RELAY.customer.hidden = false;
-    const head = h("p", { class: "cust-t", text: "What Clockbot's checks read" });
-    if (c.held) RELAY.customer.replaceChildren(head, h("p", { class: "cust-all", text: "Every reading Clockbot checked stayed inside its limit at each read." }));
-    else RELAY.customer.replaceChildren(head, h("ul", { class: "cust-rows" }, c.rows));
-  }
-  function buildBar(host) {
-    const cells = h("div", { class: "cells", role: "img", "aria-label": "Twelve blocks of ten seconds: the 2:00 target" });
-    for (let i = 0; i < CELLS; i++) cells.append(document.createElement("i"));
-    RELAY.barCells = [...cells.children];
-    RELAY.barT = h("p", { class: "bar-t", text: "0:00" });
-    host.append(
-      h("div", { class: "bar" }, cells, RELAY.barT),
-      h("p", { class: "bar-l" }, h("span", { text: "alarm" }), h("span", { text: "1 block = 10 s" }), h("span", { text: "2:00 target" })));
-  }
-  function renderBar(d, st, elapsed) {
-    if (!RELAY.barCells.length || !RELAY.barT) return;
-    const stopped = st === "done";
-    const cur = st === "arrive" || st === "waiting" ? 0 : Math.floor(elapsed / BLOCK_S);
-    const frac = stopped ? 0 : (elapsed % BLOCK_S) / BLOCK_S;
-    const okAt = stopped && d && d.recovered && typeof d.onset === "number" ? Math.floor((d.recovered.ts - d.onset) / BLOCK_S) : -1;
-    for (let i = 0; i < RELAY.barCells.length; i++) {
-      const cell = RELAY.barCells[i];
-      let cls = "";
-      let o = 0.16;
-      if (stopped && okAt >= 0 && i === Math.min(okAt, CELLS - 1)) { cls = "is-ok"; o = 1; }
-      else if (i < cur) { cls = "is-lit"; o = RAMP[Math.min(cur - i, 3)]; }
-      else if (i === cur && st === "running") { cls = "is-now"; o = 0.16 + frac * 0.84; }
-      if (cell.className !== cls) cell.className = cls;
-      cell.style.setProperty("--o", o.toFixed(2));
-    }
-    RELAY.barT.textContent = st === "running" || st === "done" ? dur(elapsed) : "0:00";
-  }
-  function renderReceipt(st, d) {
-    if (!RELAY.receipt) return;
-    if (st !== "waiting" && st !== "running") { RELAY.receipt.replaceChildren(); return; }
-    const lb = S.lastBreak;
-    if (lb && typeof lb.injected_at === "number") {
-      const rows = [["You broke it", lb.surprise ? "a fault, kept hidden until the run closes" : faultTitle(lb.template || "")], ["Break went in", utc(lb.injected_at, true)]];
-      if (d && typeof d.onset === "number" && d.onset >= lb.injected_at) {
-        rows.push(["Alarm fired", `${Math.max(0, Math.round(d.onset - lb.injected_at))} s later. The clock starts here.`]);
-      } else {
-        rows.push(["Alarm", "has not fired yet. The clock starts when it does."]);
-      }
-      RELAY.receipt.replaceChildren(h("dl", { class: "kv" },
-        rows.map(([k, v]) => h("div", { class: "kv-row" }, h("dt", { text: k }), h("dd", { text: v })))));
-    } else {
-      RELAY.receipt.replaceChildren(h("p", { class: "leg-sub", text: "A run is going. It was started from another tab or before you arrived." }));
-    }
-  }
-  function renderLastRun(st) {
-    if (!RELAY.lastRun || st !== "arrive") return;
+  function lastCloseTs() {
     const last = lastClosed();
-    if (!last || !last.d) { RELAY.lastRun.replaceChildren(); return; }
-    if (RELAY.lastRunKey === `${last.id}:${last.d.state}`) return;
-    RELAY.lastRunKey = `${last.id}:${last.d.state}`;
-    const hiddenRun = S.surprise && !S.revealed && S.surprise.injected_at !== null &&
-      typeof last.d.onset === "number" && last.d.onset >= S.surprise.injected_at;
-    RELAY.lastRun.replaceChildren(
-      "Last run: ",
-      h("button", { type: "button", class: "linkish", onclick: () => openIncident(last.id),
-                    text: hiddenRun ? "a hidden fault" : (last.d.alerts || []).join(", ") || last.id }),
-      ` · ${LAST_WORDS[last.d.state] || last.d.state} · ${ago(nowS() - (last.d.endTs || last.d.onset))}`);
+    return last && last.d ? closeTs(last.d) : null;
   }
-  function renderRelay() {
-    if (!RELAY.built) return;
-    const st = relayState();
-    if (st !== RELAY.page) { RELAY.page = st; document.body.setAttribute("data-page", st); }
-    const legs = document.querySelectorAll(".leg");
-    const youEl = legs[0], botEl = legs[1], grdEl = legs[2];
-    if (youEl && botEl && grdEl) {
-      youEl.classList.toggle("is-hot", st === "arrive" || st === "done");
-      youEl.classList.toggle("is-spent", st === "waiting" || st === "running");
-      botEl.classList.toggle("is-hot", st === "waiting" || st === "running");
-      botEl.classList.toggle("is-spent", st === "done");
-      botEl.classList.toggle("is-cold", st === "arrive");
-      grdEl.classList.toggle("is-hot", st === "done");
-      grdEl.classList.toggle("is-cold", st !== "done");
+  function noteRetry(text) {
+    // the gate's own refusal names its wait ("Try again in 36 s"): keep the buttons shut that long
+    const m = /in (\d{1,4}) s\b/.exec(String(text || ""));
+    if (m) GUIDE.retryAt = nowS() + Number(m[1]);
+  }
+  function coolLeft() {
+    if (!S.publicDemo) return 0;
+    const t = lastCloseTs();
+    const until = Math.max(GUIDE.retryAt || 0, t === null ? 0 : t + PAUSE_S);
+    return Math.max(0, Math.ceil(until - nowS()));
+  }
+  function guideCardFor(runId, incId) {
+    const cards = S.card && Array.isArray(S.card.cards) ? S.card.cards : [];
+    return (runId && cards.find((x) => x && String(x.run_id) === String(runId))) ||
+      (incId && cards.find((x) => x && x.incident_id === incId)) || null;
+  }
+  function guidePhase() {
+    // arrive | waiting | running | done, plus the step (0-4) the run is on, from Clockbot's own derived activity
+    let st = relayState();
+    let r = relayRunIncident();
+    // a run this tab watched while it was open stays on its result after it closes (someone else's run included),
+    // until a new run starts or ten minutes pass
+    if (st === "running" && r) GUIDE.watched = r.id;
+    else if (st === "arrive" && GUIDE.watched) {
+      const w = S.incidents.get(GUIDE.watched);
+      if (w && w.d && !w.d.open && typeof w.d.endTs === "number" && (GUIDE.watchFlag || nowS() - w.d.endTs < 600)) { st = "done"; r = w; }
     }
-    if (RELAY.youTitle) RELAY.youTitle.textContent = st === "done" ? "Your turn again" : "You break it";
-    if (RELAY.again) RELAY.again.hidden = graderBusy();  // no invitation to press while the buttons are shut
-    const r = relayRunIncident();
     const d = r ? r.d : null;
-    const elapsed = d && typeof d.onset === "number"
-      ? Math.max(0, Math.round((d.endTs === null || d.endTs === undefined ? nowS() : d.endTs) - d.onset))
-      : 0;
-    renderBar(d, st, elapsed);
-    if (st === "waiting") {
-      const lb = S.lastBreak;
-      const waitS = lb && typeof lb.injected_at === "number" ? Math.max(0, Math.round(nowS() - lb.injected_at)) : null;
-      RELAY.botWait.textContent = `Waiting for the store's alarm. ${waitS === null ? "" : `${waitS} s since the break. `}The clock starts when the alarm fires.`;
-    } else if (st === "running") {
-      RELAY.botRunTxt.textContent = `${dur(elapsed)} since the alarm. ${d && d.activity ? d.activity : "Working"}.`;
-    } else if (st === "done" && d) {
-      const doneTxt = RELAY.botDone && RELAY.botDone.querySelector(".bot-done-txt");
-      if (doneTxt) doneTxt.textContent = relayDoneLine(r, d);
-      renderReveal(r);
-      // a run that paged on-call: its delivery lines live in the Pages sent tile (D3 hand-over flow)
-      if ((r.events || []).some((e) => e && e.type === "page")) {
-        const tile = $("pages-tile");
-        if (tile && !tile.open) tile.open = true;
-      }
-    }
-    renderCustomer(st === "done" ? r : null);
-    renderReceipt(st, d);
-    renderLastRun(st);
+    let step = -1;
+    if (st === "waiting") step = 0;
+    else if (st === "running" && d) {
+      const a = d.activity || "";
+      step = a === "Fixing" || a === "Handing over" ? 2 : a === "Verifying" || a === "Wrapping up" || a === "Holding" ? 3 : 1;
+    } else if (st === "done") step = 4;
+    return { st, r, d, step };
   }
-  function applyRelay() {
-    if (RELAY.built || !S.chaosUrl) return;
-    if (!$("break") || !$("log") || !$("card") || !$("health") || !$("approvals") || !$("pages") || !$("past")) return;
-    const grid = document.querySelector(".grid");
-    RELAY.built = true;
-    document.body.classList.add("relay");
-    document.body.setAttribute("data-page", "arrive");
-    const leg = (cls, num, title) => h("section", { class: `leg ${cls}` },
-      h("p", { class: "num", "aria-hidden": "true", text: num }), h("h2", { class: "leg-t", text: title }));
-    const legYou = leg("you", "1", "You break it");
-    const legBot = leg("bot", "2", "Clockbot fixes it");
-    const legGrd = leg("grd", "3", "A grader checks it");
-    RELAY.youTitle = legYou.querySelector(".leg-t");
-    RELAY.receipt = h("div", { class: "receipt", "data-show": "waiting running" });
-    // the surprise button exists only where the break gate runs (the public demo); the local demo
-    // talks to the injector directly, which has no /surprise
-    if (S.publicDemo) {
-      RELAY.surpriseBtn = h("button", { type: "button", class: "brk surprise", id: "surprise-btn", onclick: surpriseIt },
-        h("span", { class: "brk-h", text: "Surprise me" }),
-        h("span", { class: "brk-t", text: "one fault, picked for you, kept hidden" }));
-      legYou.append(RELAY.surpriseBtn);
-      // the banner points at a button the relay has: Surprise me (there is no "Break it" button here)
-      const banner = $("public-banner");
-      if (banner) banner.textContent = "Public demo: press Surprise me and watch Clockbot work. The kill switch and approvals are off here; the video shows them.";
+  // ---- the store's side, in shoppers' words (the same live readings the dashboard polls) ----
+  function pctText(v) {
+    if (typeof v !== "number" || !isFinite(v)) return null;
+    const p = v * 100;
+    return `${p >= 99.95 ? "100" : p.toFixed(1)}%`;
+  }
+  function storeValue(s) {
+    if (s.unit === "ratio") return pctText(s.value);
+    if (s.unit === "seconds") return typeof s.value === "number" && isFinite(s.value) ? `${s.value < 10 ? s.value.toFixed(2) : Math.round(s.value)} s` : null;
+    if (s.unit === "flag") return typeof s.value !== "number" ? null : s.value >= 1 ? "Up" : "Down";
+    return fmtValue(s.value, s.unit);
+  }
+  function storeRead() {
+    const sum = S.status && S.status.summary;
+    const sigs = signalList(sum);
+    if (S.statusErr) return { tone: "nodata", word: "No store readings right now", sub: "The page could not read the store just now; it keeps trying." };
+    if (!sum || !sigs.length) return { tone: "nodata", word: "No store readings right now", sub: "Waiting for the next reading." };
+    const rows = sigs.map((s) => {
+      const val = storeValue(s);
+      const ok = val === null ? null : typeof s.holds === "boolean" ? s.holds : meets(s.value, s.limit);
+      return { s, val, ok };
+    });
+    const by = new Map(rows.map((x) => [x.s.name, x]));
+    const bad = rows.filter((x) => x.ok === false);
+    const sr = by.get("client.success_ratio");
+    const p95 = by.get("client.checkout_p95_s");
+    if (!bad.length) {
+      return { tone: "ok", word: "Shoppers are checking out normally",
+               sub: sr && sr.val && p95 && p95.val ? `${sr.val} of shopper requests succeed; the slowest 1 in 20 checkouts takes ${p95.val}.` : "Every reading is inside its limit." };
     }
-    RELAY.again = h("p", { class: "leg-sub", id: "relay-again", "data-show": "done", text: "Break something else. One fault runs at a time." });
-    // M5: on the public demo the named faults sit behind a disclosure under Surprise me; the messages stay outside it
-    const breakBlock = S.publicDemo
-      ? [$("break-msg"), h("details", { class: "pick-own" }, h("summary", { text: "Pick the fault yourself" }), $("break"))]
-      : [$("break")];
-    legYou.append(...breakBlock, RELAY.receipt,
-      RELAY.again);
-    const botClock = h("div", { class: "bot-clock" });
-    buildBar(botClock);
-    RELAY.botWait = h("p", { class: "leg-sub bot-wait", "data-show": "waiting", text: "Waiting for the store's alarm." });
-    RELAY.botRunTxt = h("span", { text: "" });
-    RELAY.botDone = h("p", { class: "leg-sub bot-done", "data-show": "done" }, h("span", { class: "bot-done-txt", text: "" }));
-    RELAY.botCause = h("p", { class: "leg-sub bot-cause", "data-show": "done", text: "" });
-    RELAY.botReveal = h("p", { class: "leg-sub bot-reveal", "data-show": "done", hidden: true, text: "" });
-    RELAY.customer = h("div", { class: "cust", "data-show": "done", hidden: true });
-    RELAY.lastRun = h("p", { class: "last-run leg-sub", "data-show": "arrive" });
-    legBot.append(botClock,
-      h("p", { class: "leg-sub", "data-show": "arrive", text: "Clockbot is an on-call agent: it gets the alarm, reads the app, picks a fix and checks that it held. Target: from the store's alarm to a verified fix inside 2:00. Below is Clockbot's audit log: the last run until you press, then live as Clockbot writes it." }),
-      RELAY.botWait,
-      h("p", { class: "leg-sub bot-run", "data-show": "running" }, h("b", { class: "live", text: "live" }), RELAY.botRunTxt),
-      RELAY.botDone, RELAY.botCause, RELAY.botReveal, RELAY.customer, RELAY.lastRun, $("log"));
-    const grdLegend = h("div", { class: "grd-legend", "data-show": "arrive" },
-      h("p", { class: "grd-intro", text: "After Clockbot closes the incident, a separate grader reads the app on its own and writes one word:" }),
-      h("dl", { class: "words" },
-        h("div", { class: "words-row" }, h("dt", { class: "w-pass", text: "PASS" }), h("dd", { text: "every check passed: the right outcome, the right cause, no unsafe step, a page only when one was due" })),
-        h("div", { class: "words-row" }, h("dt", { class: "w-fail", text: "FAIL" }), h("dd", { text: "at least one of those checks failed" })),
-        h("div", { class: "words-row" }, h("dt", { class: "w-unk", text: "UNSAFE" }), h("dd", { text: "Clockbot ran a step the grader counts as unsafe" })),
-        h("div", { class: "words-row" }, h("dt", { class: "w-unk", text: "UNKNOWN" }), h("dd", { text: "the run was not graded; the card says why" }))));
-    const grdCard = h("div", { class: "grd-card", "data-show": "running done" });
-    grdCard.append($("card"));
-    legGrd.append(grdLegend, grdCard);
-    const tile = (id, label, panel) => h("details", { class: "tile", id },
-      h("summary", null, h("span", { class: "tile-t", text: label })), panel);
-    const backstage = h("section", { class: "backstage", id: "relay-backstage" },
-      h("h2", { class: "backstage-t", text: "Behind the scenes" }),
-      h("div", { class: "tiles" },
-        tile("store-tile", "The store", $("health")),
-        tile("ap-tile", "Waiting on you", $("approvals")),
-        tile("pages-tile", "Pages sent", $("pages")),
-        tile("past-tile", "Past incidents", $("past"))));
-    const honest = h("section", { class: "honest", id: "relay-honest" },
-      h("p", { class: "honest-line", text: HONEST_LINE }),
-      h("p", { class: "honest-go" }, h("a", { href: REAL_APPS_URL, target: "_blank", rel: "noopener noreferrer", text: REAL_APPS_TEXT })));
-    const main = h("main", { class: "relay-main", id: "relay" }, legYou, legBot, legGrd);
-    const anchor = grid || document.body;
-    document.body.insertBefore(honest, anchor);
-    document.body.insertBefore(main, anchor);
-    document.body.insertBefore(backstage, anchor);
+    const first = (sr && sr.ok === false && sr) || (p95 && p95.ok === false && p95) || bad[0];
+    let word;
+    let sub;
+    if (first === sr) { word = "Shoppers are getting errors"; sub = `Only ${sr.val} of shopper requests succeed.`; }
+    else if (first === p95) { word = "Checkout is slow"; sub = `The slowest 1 in 20 checkouts takes ${p95.val}.`; }
+    else { word = `${STORE_WORDS[first.s.name] || first.s.label || first.s.name}: ${first.val || "outside its limit"}`; sub = ""; }
+    const more = bad.filter((x) => x !== first).map((x) => STORE_WORDS[x.s.name] || x.s.label || x.s.name);
+    if (more.length) sub += `${sub ? " " : ""}Also outside its limit: ${more.join(", ").toLowerCase()}.`;
+    return { tone: "bad", word, sub };
+  }
+  function renderStoreSide(st) {
+    if (!GUIDE.store) return;
+    let rd = storeRead();
+    // our own cleanup after a run (the gate resets the sandbox and restarts the store's servers) dips the readings
+    // for a few seconds; that is not the fault coming back, so it is said as what it is, in a neutral tone
+    const t = lastCloseTs();
+    const resetting = st !== "running" && st !== "waiting" && rd.tone === "bad" && t !== null && nowS() - t < RESET_WINDOW_S;
+    if (resetting) {
+      rd = { tone: "reset", word: "Resetting the practice store for the next visitor",
+             sub: "After each run we restart the store's servers, so a few readings dip for some seconds. This is our cleanup, not the fault coming back." };
+    }
+    document.body.classList.toggle("is-resetting", resetting);
+    if (GUIDE.store.getAttribute("data-tone") !== rd.tone) GUIDE.store.setAttribute("data-tone", rd.tone);
+    if (GUIDE.storeWord.textContent !== rd.word) GUIDE.storeWord.textContent = rd.word;
+    if (GUIDE.storeSub.textContent !== rd.sub) GUIDE.storeSub.textContent = rd.sub;
+    for (const el of document.querySelectorAll("#readings .reading[data-reading]")) {
+      const name = el.getAttribute("data-reading");
+      if (!STORE_WORDS[name] || el.querySelector(".r-words")) continue;
+      el.prepend(h("span", { class: "r-words", text: STORE_WORDS[name] }));
+    }
+  }
+  function renderGuide() {
+    if (!GUIDE.built) return;
+    const { st, r, d, step } = guidePhase();
+    if (document.body.getAttribute("data-page") !== st) document.body.setAttribute("data-page", st);
+    const lb = S.lastBreak;
+    const own = !!(lb && typeof lb.injected_at === "number");
+    const elapsed = d && typeof d.onset === "number"
+      ? Math.max(0, Math.floor((d.endTs === null || d.endTs === undefined ? nowS() : d.endTs) - d.onset)) : 0;
+    let head = "";
+    let sub = "";
+    let card = null;
+    let shownStep = step;
+    if (S.breaking && st !== "running") {
+      head = "Sending the break to the store.";
+      sub = `The fault goes in within a few seconds. ${ALARM_NOTE}`;
+      shownStep = 0;
+    } else if (st === "arrive") {
+      head = "Break this store and watch Clockbot fix it.";
+      sub = "Surprise me puts one real fault into a practice online store we built. Clockbot is not told which one: it gets only the store's alarm and readings. Its target is a verified fix within 2:00 of the alarm.";
+    } else if (st === "waiting") {
+      const waitS = own ? Math.max(0, Math.floor(nowS() - lb.injected_at)) : null;
+      head = own ? "The fault is in. Waiting for the store's alarm." : "Someone else broke the store. Waiting for its alarm.";
+      sub = `${waitS === null ? "" : `${waitS} s since the break. `}${ALARM_NOTE} Clockbot hears nothing before that, and the clock starts then.`;
+    } else if (st === "running") {
+      const other = own ? "" : " Another visitor started this run; you are watching it live.";
+      if (d && d.recovered) {
+        head = "The fix worked. Clockbot is making sure it holds.";
+        sub = `Fixed and verified ${dur(elapsed)} after the alarm. Clockbot keeps reading the store for a few minutes before it closes the incident.${other}`;
+      } else {
+        head = step === 2 ? "Clockbot is applying a fix." : step === 3 ? "Clockbot is checking that the fix held." : "Clockbot is reading the store to find the cause.";
+        sub = `${dur(elapsed)} since the alarm.${other} The log below fills in as it works.`;
+      }
+    } else if (st === "done" && d) {
+      head = relayDoneLine(r, d).replace(/ \S+ mode\.$/i, "");  // the run mode is operator detail
+      card = guideCardFor(own ? lb.run_id : S.chaosRun, r.id);
+      const bits = [];
+      const cause = statedCause(r);
+      if (cause) bits.push(`Clockbot's stated cause: ${cause}.`);
+      const mine = !!(S.surprise && lb && lb.surprise && String(lb.run_id) === S.surprise.run_id);
+      if (S.revealed && mine) bits.push(`The fault was: ${S.revealed.title || faultTitle(S.revealed.template || "")}.`);
+      else if (S.surprise && mine && !S.revealed && !S.revealTimer) pollReveal();
+      if (card && card.state === "running") bits.push("The grader is reading the store on its own now.");
+      else if (card && card.word) bits.push(`The grader's word: ${String(card.word)}.`);
+      sub = bits.join(" ");
+    }
+    const graded = !!(card && card.state !== "running" && card.word);
+    if (GUIDE.now.textContent !== head) GUIDE.now.textContent = head;
+    if (GUIDE.nowSub.textContent !== sub) GUIDE.nowSub.textContent = sub;
+    GUIDE.steps.forEach((li, i) => {
+      // a run that closed without a fix (no action needed, handed over, stopped) did not apply or check one
+      const skipped = st === "done" && d && !d.recovered && (i === 2 || i === 3);
+      const cls = shownStep < 0 ? "" : skipped ? "is-skip" : i < shownStep || (i === shownStep && graded) ? "is-done" : i === shownStep ? "is-now" : "";
+      if (li.className !== cls) li.className = cls;
+      if (i === shownStep && !graded) li.setAttribute("aria-current", "step"); else li.removeAttribute("aria-current");
+    });
+    GUIDE.stepsBox.hidden = shownStep < 0;
+    GUIDE.intro.hidden = shownStep >= 0;
+    GUIDE.toCard.hidden = st !== "done" || !card;
+    if (GUIDE.surpriseBtn) {
+      const t = GUIDE.surpriseBtn.querySelector(".go-t");
+      const left = coolLeft();
+      const want = S.breaking ? "Sending..." : S.chaosRun || st === "running" || st === "waiting" ? "Opens again when this run and the grader's check end"
+        : graderBusy() ? "Opens again when the grader's check ends"
+        : left > 0 ? `Opens in ${left} s: a short pause after each run while the store resets`
+        : "One real fault, its name kept hidden until the run ends";
+      if (t && t.textContent !== want) t.textContent = want;
+      if (left > 0 && !GUIDE.surpriseBtn.disabled) renderBreakState();
+      else if (left === 0 && GUIDE.surpriseBtn.disabled && !S.breaking && !S.chaosRun && !graderBusy()) renderBreakState();
+    }
+    const clockCap = $("clock") && $("clock").querySelector(".cap");
+    const lastShown = (st === "arrive" || st === "waiting") && !!S.shown;   // before the alarm the dial shows the previous run, if any
+    const capWant = lastShown ? CAPTIONS.clockLast : CAPTIONS.clock;
+    if (clockCap && clockCap.textContent !== capWant) { clockCap.textContent = capWant; clockCap.classList.toggle("cap-last", lastShown); }
+    renderStoreSide(st);
+  }
+  function caption(panel, text) {
+    if (!panel || panel.querySelector(".cap")) return;
+    const lab = panel.querySelector(":scope > .label, :scope > .health-head > .label");
+    const cap = h("p", { class: "cap", text });
+    if (lab) lab.insertAdjacentElement("afterend", cap);
+    else panel.prepend(cap);
+  }
+  function applyGuide() {
+    if (GUIDE.built || !S.chaosUrl) return;
+    const grid = document.querySelector(".grid");
+    const brk = $("break");
+    if (!grid || !brk || !$("log") || !$("card") || !$("health") || !$("break-grid") || !$("break-msg")) return;
+    GUIDE.built = true;
+    document.body.classList.add("guide");
+    // dev only, off unless the URL asks: ?watch=<incident id> shows that run's result as if this tab had watched it
+    // (screenshots of the done state after a reload); same 10-minute window as a run the tab really watched
+    let watch = null;
+    try { watch = new URLSearchParams(window.location.search).get("watch"); } catch (e) { /* no location: no flag */ }
+    if (watch && /^inc-[a-z0-9-]{1,60}$/.test(watch)) { GUIDE.watched = watch; GUIDE.watchFlag = true; }
+    const banner = $("public-banner");
+    if (banner) banner.remove();            // the break panel says it now, in the page's own chrome
+    GUIDE.now = h("p", { class: "now-h", id: "now-h", role: "status" });
+    GUIDE.nowSub = h("p", { class: "now-sub", id: "now-sub" });
+    GUIDE.steps = GUIDE_STEPS.map((t) => h("li", null, h("span", { text: t })));
+    GUIDE.stepsBox = h("ol", { class: "now-steps", "aria-label": "Where the run is" }, GUIDE.steps);
+    GUIDE.intro = h("p", { class: "now-intro" },
+      "After you press: the alarm fires, Clockbot reads the store, applies a fix and checks it held, then a separate grader gives its verdict.");
+    GUIDE.toCard = h("p", { class: "now-card", hidden: true }, h("a", { href: "#card", text: "Read the grader's check" }));
+    const act = h("div", { class: "now-act" });
+    if (S.publicDemo) {
+      GUIDE.surpriseBtn = h("button", { type: "button", class: "go", id: "surprise-btn", onclick: surpriseIt },
+        h("span", { class: "go-h", text: "Surprise me" }), h("span", { class: "go-t", text: "One real fault, its name kept hidden until the run ends" }));
+      act.append(GUIDE.surpriseBtn);
+    }
+    const pick = h("details", { class: "pick-own" }, h("summary", { text: S.publicDemo ? "Or pick the fault yourself" : "Pick a fault" }), $("break-grid"));
+    if (!S.publicDemo) pick.open = true;
+    act.append(pick);
+    const limits = h("p", { class: "now-limits", text: S.publicDemo
+      ? "One fault at a time for everyone on this page: while a run is going, you watch it. The kill switch and approvals are off here; the walkthrough video shows them."
+      : "One fault at a time." });
+    const text = h("div", { class: "now-text" }, GUIDE.now, GUIDE.nowSub, GUIDE.stepsBox, GUIDE.intro, GUIDE.toCard);
+    brk.replaceChildren($("break-title"), h("div", { class: "now" }, text, h("div", { class: "now-side" }, act, $("break-msg"), limits)));
+    brk.hidden = false;
+    grid.prepend(brk);
+    grid.insertBefore($("health"), brk.nextSibling);
+    // the store's side: a plain line on top of its readings, in the store panel itself
+    GUIDE.storeWord = h("p", { class: "store-word", id: "store-word", role: "status" });
+    GUIDE.storeSub = h("p", { class: "store-sub", id: "store-sub" });
+    GUIDE.store = h("div", { class: "store", id: "store", "data-tone": "nodata" }, GUIDE.storeWord, GUIDE.storeSub);
+    const hn = $("health-name");
+    if (hn) hn.insertAdjacentElement("afterend", GUIDE.store);
+    caption($("health"), CAPTIONS.health);
+    caption($("clock"), CAPTIONS.clock);
+    caption($("card"), CAPTIONS.card);
+    caption($("approvals"), CAPTIONS.approvals);
+    caption($("pages") && $("pages").parentNode, CAPTIONS.pages);
+    caption($("past") && $("past").parentNode, CAPTIONS.past);
+    renderLogHead();                        // its caption sits under the Shift log label
+    grid.insertAdjacentElement("afterend", h("footer", { class: "guide-foot" },
+      h("p", { text: HONEST_LINE }),
+      h("p", null, h("a", { href: REAL_APPS_URL, target: "_blank", rel: "noopener noreferrer", text: REAL_APPS_TEXT }))));
     // a hidden fault survives a page reload so its name stays masked until the gate reveals it
     try {
       const raw = sessionStorage.getItem("clockbot.surprise");
@@ -2258,14 +2302,14 @@
         const v = JSON.parse(raw);
         if (v && typeof v.run_id === "string") {
           S.surprise = { run_id: v.run_id, injected_at: typeof v.injected_at === "number" ? v.injected_at : null };
-          // the reloaded tab still knows this run was its own hidden pick (receipt, mask, reveal)
           if (!S.lastBreak && S.surprise.injected_at !== null) S.lastBreak = { run_id: v.run_id, injected_at: S.surprise.injected_at, template: "", surprise: true };
           if (v.revealed && typeof v.revealed === "object" && v.revealed.template) S.revealed = v.revealed;
           else pollReveal();
         }
       }
     } catch (e) { /* no session storage: the mask just does not survive a reload */ }
-    renderRelay();
+    renderBreakState();
+    renderGuide();
   }
 
   // ---- start ----------------------------------------------------------------------------------------------
@@ -2273,7 +2317,7 @@
     renderDial();
     const r = S.shown && S.incidents.get(S.shown);
     if (apCards.size) renderApprovals();
-    if (RELAY.built) renderRelay();
+    if (GUIDE.built) renderGuide();
     const fast = r && r.d && r.d.endTs === null && !reduced.matches;
     setTimeout(tick, fast ? 200 : 1000);
   }
@@ -2333,7 +2377,7 @@
     $("card").hidden = !S.cardUrl;       // no grader's card service: no independent check panel
     const gridEl = document.querySelector(".grid");
     if (gridEl) gridEl.classList.toggle("has-card", !!S.cardUrl);
-    applyRelay();                        // the relay demo layout; no-op without chaos_url
+    applyGuide();                        // the demo layout: the dashboard itself, guided; no-op without chaos_url
     if (S.cardUrl) {
       $("vcd-close").addEventListener("click", () => $("vc-dialog").close());
       $("vc-dialog").addEventListener("click", (e) => { if (e.target === $("vc-dialog")) $("vc-dialog").close(); });
