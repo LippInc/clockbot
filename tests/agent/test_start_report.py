@@ -1,7 +1,7 @@
 """G8 and the runbook for the `start` verb, on the agent side.
 
 After every start Clockbot ran on its own, the incident's report asks for one FYI page that says what crashed (the platform's
-own record, taken from the `crashed` check the ops API judged), that Clockbot started it and it is healthy, and that an owner
+own record, taken from the `crashed` check the ops API judged), that Clockbot started it and (when the service has a health URL) it answers again, and that an owner
 who stopped it on purpose should stop it again. A start a human approved (mode ask) is not told back to the human who said
 yes; a start that did not finish is a hand-over like any other. A built-in alert's generated runbook tries the start before
 the restart, and a file with no start action has the order it always had.
@@ -55,8 +55,8 @@ def test_a_start_that_ran_on_its_own_pages_an_fyi_saying_what_crashed(tmp_path):
     view = view_of_yaml(tmp_path)
     r = rep.build("inc-x", incident("start_db"), view=view)
     assert r.outcome == rep.RESOLVED and r.page_kind == "fyi"
-    assert r.need == (f"{rep.NEED_NOTHING} db had crashed (OOM-killed); Clockbot started it and it is healthy. "
-                      "If you stopped it on purpose, stop it again.")
+    assert r.need == (f"{rep.NEED_NOTHING} db had crashed (OOM-killed); Clockbot started it and it answers its health check "
+                      "again. If you stopped it on purpose, stop it again.")
     assert r.need in r.page_lines() and "fixed (" in r.state_now
     assert r.as_dict()["page_kind"] == "fyi"
 
@@ -103,6 +103,31 @@ def test_two_starts_in_one_incident_each_get_their_sentence_once(tmp_path):
     evs.insert(2, web)
     r = rep.build("inc-x", evs, view=view)
     assert "db had crashed (OOM-killed)" in r.need and "web had crashed (exit 1)" in r.need
+
+
+def test_m3_a_service_with_no_health_check_is_not_told_it_is_healthy(tmp_path):
+    """G7 checks only "running with a new start time" for a service with no health URL, so the page says exactly that."""
+    text = YAML.replace(', health: "tcp://db:5432"', "")
+    view = view_of_yaml(tmp_path, text)
+    r = rep.build("inc-x", incident("start_db"), view=view)
+    assert r.page_kind == "fyi"
+    assert r.need == (f"{rep.NEED_NOTHING} db had crashed (OOM-killed); Clockbot started it and it is running again (it has "
+                      "no health check, so Clockbot did not check that it answers). If you stopped it on purpose, stop it again.")
+    assert "healthy" not in r.need and "answers its health check" not in r.need
+
+
+def test_m3_a_wait_healthy_step_that_ran_counts_as_a_health_check_when_the_view_is_silent(tmp_path):
+    evs = incident("start_db")
+    evs[1]["data"]["steps"] = [{"step": "start", "ok": True}, {"step": "wait_running", "ok": True},
+                               {"step": "wait_healthy", "ok": True}]
+    r = rep.build("inc-x", evs, view=view_of_yaml(tmp_path, YAML.replace(', health: "tcp://db:5432"', "")))
+    assert "answers its health check again" in r.need
+
+
+def test_known_bad_m3_the_two_words_differ(tmp_path):
+    with_h = rep.build("inc-x", incident("start_db"), view=view_of_yaml(tmp_path)).need
+    without = rep.build("inc-x", incident("start_db"), view=view_of_yaml(tmp_path, YAML.replace(', health: "tcp://db:5432"', ""))).need
+    assert with_h != without and "health check" in with_h and "no health check" in without
 
 
 # ---- the runbook ------------------------------------------------------------------------------------------------------

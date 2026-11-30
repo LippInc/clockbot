@@ -401,8 +401,12 @@ def _budget_words(budget: str | None) -> str:
 
 # G8: a start Clockbot ran on its own is always told to a person, because Docker and systemd cannot say who stopped a
 # service: if the stop was deliberate, this is how the owner finds out the start undid it.
-START_FYI = ("{service} had crashed ({record}); Clockbot started it and it is healthy. "
+# The words follow what the start checked: a service with a health URL was checked to answer it (Docker's `wait_healthy`
+# step; systemd's `wait_running` reads the same URL), one without was only checked to be running with a new start time.
+START_FYI = ("{service} had crashed ({record}); Clockbot started it and it answers its health check again. "
              "If you stopped it on purpose, stop it again.")
+START_FYI_NO_HEALTH = ("{service} had crashed ({record}); Clockbot started it and it is running again (it has no health "
+                       "check, so Clockbot did not check that it answers). If you stopped it on purpose, stop it again.")
 
 
 def start_fyi(events: list[dict], view=None) -> list[str]:
@@ -420,7 +424,9 @@ def start_fyi(events: list[dict], view=None) -> list[str]:
         crash = next((c for c in d.get("checks") or [] if isinstance(c, dict) and c.get("name") == "crashed"), {})
         detail = str(crash.get("detail") or "")
         m = re.fullmatch(r".{1,80} crashed \((.{1,80})\)", detail)
-        text = START_FYI.format(service=service, record=m.group(1) if m else "the platform's exit record")
+        has_health = bool(getattr(view, "has_health", None) and view.has_health(service)) or any(
+            isinstance(st, dict) and st.get("step") == "wait_healthy" for st in d.get("steps") or [])
+        text = (START_FYI if has_health else START_FYI_NO_HEALTH).format(service=service, record=m.group(1) if m else "the platform's exit record")
         if text not in out:
             out.append(text)
     return out
