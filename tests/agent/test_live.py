@@ -14,6 +14,7 @@ import pytest
 
 from clockbot.agent import incident as incmod
 from clockbot.agent import report as rep
+from clockbot.agent import rules
 from clockbot.agent.appview import AppView
 from clockbot.agent.audit import read_events, verify
 from clockbot.agent.model import HAIKU, SONNET, Caps, DaySpend, ModelGateway
@@ -698,6 +699,66 @@ async def test_a_hand_over_whose_re_ask_gets_unusable_output_says_the_model_stop
     [(outcome, reason)] = [(e["data"]["outcome"], e["data"]["reason"]) for e in evs if e["type"] == "outcome"]
     assert outcome == rep.HANDOVER and "it stopped: bad_output" in reason and "could not be reached" not in reason
     assert ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
+
+
+async def test_a_fix_ruled_out_beside_an_unreadable_check_still_gets_the_mirror_ask(tmp_path):
+    # Seed 103's false page: switch_back could not finish its checks (one not_checked), but two of its evidence
+    # checks failed, so it cannot run whatever else stayed unread; flag_degraded_on is ruled out on evidence too.
+    # A hand-over citing the older failing customer reading still hears the fresh one once.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    ops.check_rules["switch_back"] = [
+        chk("previous_release_available", "not_met", "the platform keeps no previous release", "platform"),
+        chk("when shop.error_ratio_5xx > 0.02", "not_met", "5xx share on green is 41%", "prometheus"),
+        chk("capture_readable", "not_checked", "the capture file could not be read", "capture")]
+    ops.check_rules["flag_degraded_on"] = [chk("dependency_failing", "not_met", "payments probe failed 0 of 3", "probe")]
+    script.brain += [_hand_over_citing(ops, 0.95, "client.success_ratio 0.95"),
+                     message(propose("NO_ACTION", reason="On the fresh reading customers are fine."))]
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert len(_mirror(evs)) == 1
+    assert not script.overrun and of_type(evs, "model_unavailable") == []
+    assert outcomes(evs) == [rep.NO_ACTION] and ops.pages == [] and ops.ran() == []
+
+
+async def test_a_check_that_could_not_run_with_no_failed_evidence_behind_it_is_no_mirror_reason(tmp_path):
+    # Known-bad guard: not_checked alone (nothing failed, nothing met) means nobody knows, and neither the old
+    # condition nor the new one leans on it: the hand-over goes out.
+    script = Script()
+    clock, ops, m = live(tmp_path, script)
+    ops.check_rules["switch_back"] = [
+        chk("deploy_in_window", "met", "deploy 7 (v1 to v2) 20 s before the alert began", "platform ledger"),
+        chk("capture_readable", "not_checked", "the capture file could not be read", "capture")]
+    ops.check_rules["flag_degraded_on"] = [chk("dependency_failing", "not_met", "payments probe failed 0 of 3", "probe")]
+    script.brain += [_hand_over_citing(ops, 0.95, "client.success_ratio 0.95")]
+    [iid] = m.on_alerts([alert("ShopErrorRateHigh")])
+    await finish(m)
+    evs = events_of(tmp_path, iid)
+    assert _mirror(evs) == [] and not script.overrun
+    assert outcomes(evs) == [rep.HANDOVER] and ops.pages[0]["kind"] == "your_turn" and ops.ran() == []
+
+
+def test_ruled_out_is_false_when_only_gate_checks_failed():
+    # A fix held by a limit (budget, day cap) is not ruled out on evidence: it could run once the limit lifts, so
+    # the mirror ask must not lean on it.
+    o = rules.CheckOutcome(rules.Candidate("restart_shop", {"service": "shop"}, "ShopErrorRateHigh",
+                                           "when shop.error_ratio_5xx > 0.02", "restart_shop"),
+                           would_run=False, checks=[chk("budget", "not_met", "the incident budget is spent"),
+                                                    chk("day_cap", "not_met", "the day cap is spent")])
+    assert o.state == rules.NOT_MET                     # old and new code alike
+    if not hasattr(rules.CheckOutcome, "ruled_out"):    # old code: no property yet, nothing more to assert
+        return
+    assert o.ruled_out is False
+
+
+def test_ruled_out_unit():
+    cand = rules.Candidate("restart_shop", {"service": "shop"}, "ShopErrorRateHigh",
+                           "when shop.error_ratio_5xx > 0.02", "restart_shop")
+    ev = chk("dependency_failing", "not_met", "payments probe failed 3 of 3", "probe")
+    assert rules.CheckOutcome(cand, would_run=True, checks=[ev]).ruled_out is False
+    assert rules.CheckOutcome(cand, would_run=False, lockdown=True, checks=[ev]).ruled_out is False
+    assert rules.CheckOutcome(cand, would_run=False, checks=[ev]).ruled_out is True
 
 
 async def test_a_hand_over_for_something_no_fix_covers_is_not_asked_again(tmp_path):
