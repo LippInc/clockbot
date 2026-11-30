@@ -366,6 +366,7 @@
   // Which incident the dial shows: the one the person opened, else an open one, else a recent one.
   function pickShown() {
     if (S.pinned && S.incidents.has(S.pinned)) return S.pinned;
+    if (GUIDE.watchFlag && S.incidents.has(GUIDE.watched)) return GUIDE.watched;   // dev ?watch: the dial and log show that run too
     let open = null, recent = null;
     for (const r of S.incidents.values()) {
       const phaseOpen = r.summary && r.summary.phase && r.summary.phase !== "closed";
