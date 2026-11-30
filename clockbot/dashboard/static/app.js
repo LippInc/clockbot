@@ -2035,8 +2035,8 @@
   const GUIDE = { built: false, watched: null, now: null, nowSub: null, steps: [], stepsBox: null, intro: null, surpriseBtn: null,
                   toCard: null, store: null, storeWord: null, storeSub: null, retryAt: 0, tape: [], tapeAt: null, tapeBox: null };
   const GUIDE_STEPS = ["The store's alarm fires", "Clockbot reads the store", "It applies a fix", "It checks the fix held", "The grader gives its verdict"];
-  const PAUSE_S = 100;            // the gate's pause after each run (deploy/public-demo/compose.public.yml), while the store resets
-  const RESET_WINDOW_S = 150;     // after a close, a dip in the readings is our reset of the store, not the fault
+  const PAUSE_S = 150;            // the gate's pause after each run (deploy/public-demo/compose.public.yml), while the store resets
+  const RESET_WINDOW_S = 220;     // after a close, a dip in the readings is our reset of the store, not the fault
   const ALARM_NOTE = "The store's alarms usually notice in about 15 to 20 s.";  // recorded runs: alarm 15-17 s after the break
   const CAPTIONS = {
     health: "",

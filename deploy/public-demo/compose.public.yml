@@ -103,7 +103,7 @@ services:
       PYTHONPATH: /app:/app/public_demo
       CHAOS_URL: http://chaos:8090
       GATE_INCIDENTS_URL: http://dashboard:8080/api/incidents
-      GATE_COOLDOWN_S: "100"
+      GATE_COOLDOWN_S: "150"
       GATE_STATE_FILE: /data/gate-state.json
     volumes:
       - "./deploy/public-demo/gate:/app/public_demo/gate:ro"
