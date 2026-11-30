@@ -1377,6 +1377,23 @@ def plan_starts(found: Found, services: dict, skipped: list, noun: str) -> None:
         found.startable.append(s)
 
 
+def database_comment(found: Found, s, where: str) -> str:
+    """The comment above `stateful: true`. `where` says what the guess came from ("image name or ports"). A database that
+    has a `start_<id>` action is started after a crash or OOM kill and never restarted; one left without a start action (a
+    clustered store, an id that cannot be used) has neither."""
+    head = f"    # Looks like a database or cache (from its {where}): Clockbot never restarts it on its own"
+    if s.name in {x.name for x in found.startable}:
+        return (f"{head}; `start_<id>` below starts it only after a crash or OOM kill. Change this if it is wrong.")
+    return f"{head}, and no start action is drafted for it. Change this if it is wrong."
+
+
+def database_summary(found: Found, s) -> str:
+    """init's summary words for a service read as a database or cache."""
+    if s.name in {x.name for x in found.startable}:
+        return "looks like a database or cache: no restart action; started only after a crash"
+    return "looks like a database or cache: no restart action, no start action"
+
+
 def start_lines(found: Found) -> list:
     """Each service's `start` action (a database too) and, for a clustered store, the note that it has none. A start runs
     on its own, but only after the platform's own record says the service crashed (an OOM kill, a crash exit code); a clean
@@ -1493,8 +1510,7 @@ def render(found: Found, install: str = "docker") -> str:
                 f"line yet, so depends_on is not written for {'them' if many else 'it'}. Once {'they have' if many else 'it has'}"
                 f" one, {tail}")
         if s.kind == "database":
-            add("    # Looks like a database or cache (from its image name or ports): Clockbot will only watch it. "
-                "Change this if it is wrong.")
+            add(database_comment(found, s, "image name or ports"))
             add("    stateful: true")
         elif s.name in restart_ids:
             add(off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
@@ -1682,7 +1698,7 @@ def summary(found: Found, out_path: str, wrote: str, note: str = "", install: st
         if s.published:
             bits.append("published " + ", ".join(sorted({str(hp) for _ip, hp, _cp in s.published}, key=int)))
         if s.kind == "database":
-            bits.append("looks like a database or cache: watched only, no action")
+            bits.append(database_summary(found, s))
         elif s.kind:
             bits.append(f"looks like {s.kind.replace('_', ' ')}")
         if s.health_url:

@@ -507,7 +507,7 @@ R_ID = "no legal service id for it in the setup file (a service id is at most 64
 R_ID_SECRET = "the service id it would get looks like a secret to the setup file"
 
 WHY_APP = "an app unit (its unit file is not from an OS package)"
-WHY_DB = "a datastore from an OS package (watched only, no restart action)"
+WHY_DB = "a datastore from an OS package (no restart action)"
 WHY_FRONT = "a web front from an OS package"
 WHY_NAMED = "named with --unit"
 
@@ -963,8 +963,7 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
                 f"yet, so depends_on is not written for {'them' if many else 'it'}. Once {'they have' if many else 'it has'}"
                 f" one, {tail}")
         if s.kind == "database":
-            add("    # Looks like a database or cache (from its unit name or ports): Clockbot will only watch it. "
-                "Change this if it is wrong.")
+            add(D.database_comment(found, s, "unit name or ports"))
             add("    stateful: true")
         elif s.name in restart_ids:
             add(D.off("    stateless: true   # <- lets a restart of this service run on its own (mode auto) instead of "
@@ -1066,7 +1065,7 @@ def summary(d: Draft, out_path: str, wrote: str, note: str = "", front: Optional
             bits.append(f"program {i.program}")
         bits.append("ports " + (", ".join(str(p) for p in i.ports) if i.ports else "none found"))
         if s.kind == "database":
-            bits.append("looks like a database or cache: watched only, no action")
+            bits.append(D.database_summary(found, s))
         elif s.kind:
             bits.append(f"looks like {s.kind.replace('_', ' ')}")
         if s.health_url:

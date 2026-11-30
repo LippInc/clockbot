@@ -506,7 +506,14 @@ def test_known_bad_a_database_gets_stateful_and_no_restart_action(tmp_path, imag
     assert "restart_store" not in text
     assert ("start_store" in p.actions) == (image not in ("cassandra", "etcd", "zookeeper"))   # a clustered store gets none
     assert all("5432" not in u for u, _t in f.calls)                  # a database is not sent an HTTP request
-    assert "Clockbot will only watch it" in text and "watched only" in "\n".join(said)
+    if "start_store" in p.actions:
+        assert ("Clockbot never restarts it on its own; `start_<id>` below starts it only after a crash or OOM kill. "
+                "Change this if it is wrong.") in text
+        assert "looks like a database or cache: no restart action; started only after a crash" in "\n".join(said)
+    else:                                                              # a clustered store: no start action to point at
+        assert "Clockbot never restarts it on its own, and no start action is drafted for it" in text
+        assert "looks like a database or cache: no restart action, no start action" in "\n".join(said)
+    assert "will only watch it" not in text and "watched only" not in "\n".join(said)
 
 
 def test_a_database_gets_a_commented_tcp_suggestion_not_a_health_line(tmp_path):
@@ -727,7 +734,7 @@ def test_the_summary_lists_every_line_the_owner_must_decide_and_the_next_command
     assert "Found Compose app notes: 3 service(s)." in out
     assert "web: image notes-web; ports 8000; published 8080; health http://web:8000/healthz" in out
     assert "Docker healthcheck: yes" in out and "restart policy unless-stopped" in out
-    assert "looks like a database or cache: watched only, no action" in out
+    assert "looks like a database or cache: no restart action; started only after a crash" in out
     assert "app.description" in out and "services.<name>.stateless, for web:" in out
     assert "page: a file page is written" in out
     assert "python tools/setup.py check deploy/docker/clockbot.yaml" in out      # round 7: the Docker install's steps

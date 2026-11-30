@@ -130,3 +130,33 @@ def test_the_host_draft_of_a_galera_unit_has_no_start_action(tmp_path):
     text = HF.build("db-only-no-impact-no-actions")
     assert start_lines(text) == [] and "start_mariadb-galera" not in text
     check_modes(text)
+
+
+# ---- M2: the database comment and summary say what the draft does (never "only watch" next to an auto start) -----------
+DB_COMMENT = ("Clockbot never restarts it on its own; `start_<id>` below starts it only after a crash or OOM kill. "
+              "Change this if it is wrong.")
+
+
+def test_known_bad_m2_the_docker_database_comment_does_not_say_only_watched(tmp_path):
+    text, said = notes_draft(tmp_path)
+    assert text.count(f"Looks like a database or cache (from its image name or ports): {DB_COMMENT}") == 2   # db and cache
+    assert "will only watch it" not in text and "watched only" not in "\n".join(said)
+    assert "looks like a database or cache: no restart action; started only after a crash" in "\n".join(said)
+
+
+def test_a_clustered_database_comment_does_not_point_at_a_start_action_it_has_not(tmp_path):
+    code, text, said, *_ = run_init(tmp_path, [mk("a-1", "etcd", image="quay.io/coreos/etcd:v3.5", exposed=[2379]), mk("a-2", "web")], Fetch())
+    assert code == 0 and "start_<id>" not in text
+    assert "Clockbot never restarts it on its own, and no start action is drafted for it. Change this if it is wrong." in text
+    assert "looks like a database or cache: no restart action, no start action" in "\n".join(said)
+
+
+def test_known_bad_m2_the_host_database_comment(tmp_path):
+    text = HF.build("live-shaped")
+    assert f"Looks like a database or cache (from its unit name or ports): {DB_COMMENT}" in text
+    assert "will only watch it" not in text
+
+
+def test_the_host_why_for_a_datastore_does_not_say_watched_only():
+    from clockbot.setup import init_host as H
+    assert "watched only" not in H.WHY_DB and "no restart action" in H.WHY_DB
