@@ -2380,6 +2380,10 @@
     if (!grid || !brk || !$("log") || !$("card") || !$("health") || !$("break-grid") || !$("break-msg")) return;
     GUIDE.built = true;
     document.body.classList.add("guide");
+    // dev only, off unless the URL asks: ?watch=<incident id> shows that run's result as if this tab had watched it
+    // (screenshots of the done state after a reload); same 10-minute window as a run the tab really watched
+    const watch = new URLSearchParams(location.search).get("watch");
+    if (watch && /^inc-[a-z0-9-]{1,60}$/.test(watch)) GUIDE.watched = watch;
     const banner = $("public-banner");
     if (banner) banner.remove();            // the break panel says it now, in the page's own chrome
     GUIDE.now = h("p", { class: "now-h", id: "now-h", role: "status" });
