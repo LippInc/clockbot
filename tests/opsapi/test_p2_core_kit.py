@@ -58,17 +58,18 @@ class Src47:
         self.runs = 0
 
     # ---- what the test sets ------------------------------------------------------------------------
-    def set(self, name: str, value, state: str = "ok", trust: str = "TRUSTED") -> None:
+    def set(self, name: str, value, state: str = "ok", trust: str = "TRUSTED", why: str | None = None) -> None:
         self.current[name] = (value, state, trust)
-        self.whys.pop(name, None)
+        if why is None:
+            self.whys.pop(name, None)
+        else:
+            self.whys[name] = why      # set before the sample is recorded, so the sample carries it too
         self._add(name, self.clock.t, tick=True)
         self.ticks.add(self.clock.t)
 
     def kill(self, name: str, why: str | None = None) -> None:
         """Mark the reading not checked; `why` plants the reason the source said so (e.g. probe.py's `http 500`)."""
-        self.set(name, None, "not_checked")
-        if why is not None:
-            self.whys[name] = why
+        self.set(name, None, "not_checked", why=why)
 
     def series(self, name: str, points) -> None:
         """Tick samples at `now - ago` for each (ago, value), in place of the reading's earlier samples; the last one

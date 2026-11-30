@@ -332,7 +332,7 @@ def _serving_error(svc: str, up: Reading, latency: Reading, running: Reading) ->
     part counts as before. Fires only on positive evidence -- an unreadable `running` keeps today's behaviour."""
     if not (up.usable and up.value == 0 and not latency.usable and running.usable and running.value == 1):
         return None
-    code = re.fullmatch(r"http (500|503)", latency.why or "")
+    code = re.fullmatch(r"not checked \(http (500|503)\)", latency.why or "")
     if code is None:
         return None
     return (NOT_MET, f"{svc} answers its health check with HTTP {code.group(1)} while it runs: the error is in what "
