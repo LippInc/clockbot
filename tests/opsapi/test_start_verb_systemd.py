@@ -1,7 +1,8 @@
 """The `start` verb through the ops API on systemd: the unit's `Result` decides, the checks are the same as on Docker.
 
-Result=success (a clean `systemctl stop`) is refused and pages; oom-kill, exit-code, signal, core-dump and watchdog run;
-anything else is refused. Same guard set as `test_start_verb.py` (G1 to G9), one baseline plus one change each.
+Result=success (a clean `systemctl stop`) is refused and pages; oom-kill, core-dump, watchdog, exit-code and signal run, but
+exit-code and signal are read with the main process's exit status (143/130 and KILL are a stop; a database runs only on
+oom-kill, core-dump, watchdog and signals 6/7/8/11); anything else is refused. Same guard set as `test_start_verb.py` (G1 to G9), one baseline plus one change each.
 """
 from __future__ import annotations
 
@@ -78,9 +79,11 @@ def make(tmp_path, monkeypatch):
     return build
 
 
-async def world(make, sid="db", result="oom-kill"):
+async def world(make, sid="db", result="oom-kill", status=None):
     rig = make()
     rig.units[sid].props["Result"] = result
+    if status is not None:
+        rig.units[sid].props.update(ExecMainStatus=str(status), ExecMainCode="2" if result in ("signal", "oom-kill") else "1")
     await rig.saw_running(sid)
     rig.readings.set(f"{sid}.running", 0)
     await rig.alert("ServiceDown", sid)
@@ -105,13 +108,23 @@ async def test_an_oom_killed_unit_is_started_unasked(make):
     assert starts(rig, "db") == [[SUDO, "-n", SYSTEMCTL, "start", "db.service"]]
 
 
-@pytest.mark.parametrize("result,sid,runs", [
-    ("oom-kill", "db", True), ("exit-code", "db", True), ("signal", "db", True), ("core-dump", "web", True),
-    ("watchdog", "web", True), ("success", "db", False), ("success", "web", False), ("timeout", "db", False),
-    ("resources", "web", False), ("start-limit-hit", "db", False), ("protocol", "web", False)])
-async def test_g2_the_result_table(make, result, sid, runs):
-    rig = await world(make, sid, result)
+@pytest.mark.parametrize("result,status,sid,runs", [
+    ("oom-kill", 9, "db", True), ("exit-code", 1, "web", True), ("signal", 11, "db", True), ("core-dump", 11, "web", True),
+    ("watchdog", 6, "web", True), ("watchdog", 6, "db", True), ("success", 0, "db", False), ("success", 0, "web", False),
+    ("timeout", None, "db", False), ("resources", None, "web", False), ("start-limit-hit", None, "db", False),
+    ("protocol", None, "web", False),
+    # M1: the exit status tells a crash from a clean stop (a JVM-style service exits 143 on `systemctl stop`)
+    ("exit-code", 143, "web", False), ("exit-code", 130, "web", False), ("signal", 9, "web", False),
+    ("signal", 9, "db", False), ("exit-code", 1, "db", False), ("exit-code", 143, "db", False), ("signal", 6, "db", True),
+    ("signal", 11, "web", True), ("exit-code", "", "web", None), ("signal", "", "db", None)])
+async def test_g2_the_result_table(make, result, status, sid, runs):
+    rig = await world(make, sid, result, status)
+    if status == "":
+        rig.units[sid].props["ExecMainStatus"] = ""
     c = await rig.check(f"start_{sid}")
+    if runs is None:                                   # an unreadable status is not checked, and blocks
+        assert st(c, "crashed") == NOT_CHECKED and c["would_run"] is False, check_named(c, "crashed")
+        return
     assert (st(c, "crashed") == MET) is runs and c["would_run"] is runs, check_named(c, "crashed")
 
 
@@ -123,7 +136,7 @@ async def test_known_bad_g2_a_clean_stop_result_success_is_refused_and_pages(mak
 
 
 async def test_g1_a_running_unit_is_not_started(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     rig.units["db"].running()
     c = await rig.check("start_db")
     assert c["would_run"] is False and st(c, "not_running") == NOT_MET
@@ -131,7 +144,7 @@ async def test_g1_a_running_unit_is_not_started(make):
 
 
 async def test_g1_a_unit_that_comes_back_between_the_check_and_the_step_gets_no_command(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     assert (await rig.check("start_db"))["would_run"] is True
     rig.units["db"].running()                          # it started itself after the check
     r = await rig.run("start_db")
@@ -141,7 +154,7 @@ async def test_g1_a_unit_that_comes_back_between_the_check_and_the_step_gets_no_
 
 async def test_g3_a_unit_never_seen_running_is_not_started(make):
     rig = make()
-    rig.units["db"].props["Result"] = "exit-code"
+    rig.units["db"].props.update(Result="signal", ExecMainStatus="11", ExecMainCode="2")
     rig.readings.set("db.running", 0)
     await rig.alert("ServiceDown", "db")
     c = await rig.check("start_db")
@@ -149,29 +162,29 @@ async def test_g3_a_unit_never_seen_running_is_not_started(make):
 
 
 async def test_g4_the_second_start_within_the_hour_is_refused(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     assert (await rig.run("start_db")).json()["status"] == "done"
-    rig.units["db"].props.update(ActiveState="failed", SubState="failed", Result="exit-code")
+    rig.units["db"].props.update(ActiveState="failed", SubState="failed", Result="signal", ExecMainStatus="11", ExecMainCode="2")
     c = await rig.check("start_db")
     assert c["would_run"] is False and st(c, "budget") == NOT_MET and st(c, "crashed") == MET
 
 
 async def test_g5_a_crash_loop_is_not_started(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     rig.readings.set("db.starts_10m", 3)
     c = await rig.check("start_db")
     assert c["would_run"] is False and st(c, "not_crash_looping") == NOT_MET
 
 
 async def test_g6_a_unit_systemd_is_already_restarting_is_left_alone(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     rig.units["db"].props.update(ActiveState="activating", SubState="auto-restart")
     c = await rig.check("start_db")
     assert c["would_run"] is False and st(c, "not_running") == NOT_MET and st(c, "platform_idle") == NOT_MET
 
 
 async def test_g7_a_unit_that_does_not_come_up_fails_the_step_by_name(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     rig.units["db"].comes_up = False
     body = (await rig.run("start_db")).json()
     assert body["status"] == "failed" and "does not serve 60 s after the start" in str(body), body
@@ -179,14 +192,14 @@ async def test_g7_a_unit_that_does_not_come_up_fails_the_step_by_name(make):
 
 
 async def test_g9_lockdown_refuses_it(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     assert (await rig.client.post("/v1/lockdown", json={"by": "t", "reason": "x"}, headers=AGENT)).status_code == 200
     r = await rig.run("start_db")
     assert r.status_code == 409 and r.json()["reason"] == "lockdown" and starts(rig, "db") == []
 
 
 async def test_an_unreadable_unit_is_not_a_crash(make):
-    rig = await world(make, "db", "exit-code")
+    rig = await world(make, "db", "signal", 11)
     rig.units["db"].props["LoadState"] = "masked"
     c = await rig.check("start_db")
     assert c["would_run"] is False and st(c, "crashed") == NOT_CHECKED and st(c, "not_running") == NOT_CHECKED

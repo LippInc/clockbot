@@ -17,7 +17,13 @@ process ended itself, or `docker compose stop` after the app handled SIGTERM), 1
 Docker, a database (`stateful: true`): narrower, because Docker cannot tell who stopped a container and a database
 that exits non-zero on SIGTERM is common. Only an OOM kill, or a crash signal (134 abort, 135 bus error, 136 floating
 point, 139 segmentation fault), counts.
-systemd: the unit's `Result` is exit-code, signal, core-dump, watchdog or oom-kill. `success`, or anything else, is not.
+systemd: the unit's `Result` and the main process's `ExecMainStatus` (read with `ExecMainCode`). Result oom-kill, core-dump
+or watchdog is a crash. Result exit-code or signal is read with the status: a service that exits 143 or 130 on SIGTERM
+(JVM-style, or any app that exits non-zero when told to stop) gets Result exit-code on a clean `systemctl stop`, and
+`systemctl kill -s KILL` gives Result signal 9, so exit 0, 130, 143 and signal 9 are not a crash (the same stops Docker
+refuses as 0, 130, 143 and 137). Any other exit-code status, or signal, is a crash. A database (`stateful: true`) is
+narrower, as on Docker: only oom-kill, core-dump, watchdog, or signal 6, 7, 8 or 11 (abort, bus error, floating point,
+segmentation fault) counts. `success`, or any other Result, is not a crash. A status that cannot be read is "not checked".
 """
 from __future__ import annotations
 
@@ -27,6 +33,9 @@ CLEAN_EXITS = (0, 130, 143)                   # a normal stop
 KILL_EXIT = 137                               # SIGKILL: `docker kill`, a stop past its grace period, or the OOM killer
 DATABASE_CRASH_EXITS = (134, 135, 136, 139)   # SIGABRT, SIGBUS, SIGFPE, SIGSEGV
 SYSTEMD_CRASH_RESULTS = ("exit-code", "signal", "core-dump", "watchdog", "oom-kill")
+SYSTEMD_ALWAYS_CRASH = ("core-dump", "watchdog", "oom-kill")   # Result alone says crash, for a database too
+SYSTEMD_KILL_SIGNAL = 9                                        # SIGKILL: `systemctl kill -s KILL` (an OOM kill is its own Result)
+DATABASE_CRASH_SIGNALS = (6, 7, 8, 11)                         # SIGABRT, SIGBUS, SIGFPE, SIGSEGV
 
 
 def _int(v) -> bool:
@@ -42,8 +51,31 @@ def crash_verdict(record: dict | None, database: bool) -> tuple[str, str]:
         result = record.get("result")
         if not isinstance(result, str) or not result:
             return NOT_CHECKED, "not checked: systemd gave no Result for the unit"
-        if result in SYSTEMD_CRASH_RESULTS:
+        if result in SYSTEMD_ALWAYS_CRASH:
             return MET, f"systemd Result {result}"
+        if result in SYSTEMD_CRASH_RESULTS:                       # exit-code or signal: the status says which stop it was
+            status = record.get("exec_status")
+            if not _int(status):
+                return NOT_CHECKED, f"not checked: systemd gave Result {result} but no readable exit status (ExecMainStatus)"
+            if result == "signal":
+                if status in DATABASE_CRASH_SIGNALS:
+                    return MET, f"systemd Result signal (signal {status})"
+                if database:
+                    return NOT_MET, (f"systemd Result signal {status} is not an OOM kill or a crash signal (6, 7, 8, 11); a "
+                                     "database that ends that way may have been stopped on purpose (a backup, a restore), "
+                                     "so a human is paged")
+                if status == SYSTEMD_KILL_SIGNAL:
+                    return NOT_MET, ("systemd Result signal 9 without an OOM kill is `systemctl kill -s KILL`, not a "
+                                     "crash, so a human is paged")
+                return MET, f"systemd Result signal (signal {status})"
+            if database:
+                return NOT_MET, (f"systemd Result exit-code (status {status}) is not an OOM kill or a crash signal (6, 7, 8, "
+                                 "11); a database that exits that way may have been stopped on purpose (a backup, a "
+                                 "restore), so a human is paged")
+            if status in CLEAN_EXITS:
+                return NOT_MET, (f"systemd Result exit-code with status {status} is a normal stop (a service that exits "
+                                 f"{status} when told to stop), not a crash, so a human is paged")
+            return MET, f"systemd Result exit-code (status {status})"
         return NOT_MET, f"systemd Result is {result}, which is no crash (a clean stop pages)"
     status = record.get("status")
     if isinstance(status, str) and status != "exited":

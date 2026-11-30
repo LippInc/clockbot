@@ -284,8 +284,35 @@ def rec(**kw):
     (rec(exit_code=256), False, NOT_MET), (rec(exit_code=-1), False, NOT_MET),
     ({"source": "systemd", "result": "oom-kill"}, False, MET), ({"source": "systemd", "result": "success"}, False, NOT_MET),
     ({"source": "systemd", "result": "timeout"}, False, NOT_MET), ({"source": "systemd", "result": None}, False, NOT_CHECKED),
-    ({"source": "systemd", "result": "exit-code"}, True, MET)])
+    ({"source": "systemd", "result": "exit-code", "exec_status": 1}, False, MET)])
 def test_crash_verdict(record, database, state):
+    assert crash_verdict(record, database)[0] == state
+
+
+def sysrec(result, status=None, code=None):
+    return {"source": "systemd", "result": result, "exec_code": code, "exec_status": status}
+
+
+# systemd's exit record: Result plus the main process's ExecMainStatus (an exit code, or a signal number). Result=exit-code
+# is also what a JVM-style service gives on a clean `systemctl stop` (it exits 143 on SIGTERM), and Result=signal with
+# signal 9 is `systemctl kill -s KILL`; neither is a crash. A database (stateful) runs only on the same narrow list as Docker.
+@pytest.mark.parametrize("record,database,state", [
+    (sysrec("exit-code", 1, 1), False, MET), (sysrec("exit-code", 2, 1), False, MET), (sysrec("exit-code", 255, 1), False, MET),
+    (sysrec("exit-code", 143, 1), False, NOT_MET), (sysrec("exit-code", 130, 1), False, NOT_MET),
+    (sysrec("exit-code", 0, 1), False, NOT_MET),
+    (sysrec("signal", 9, 2), False, NOT_MET), (sysrec("signal", 11, 2), False, MET), (sysrec("signal", 6, 2), False, MET),
+    (sysrec("oom-kill", 9, 2), False, MET), (sysrec("core-dump", 11, 3), False, MET), (sysrec("watchdog", 6, 2), False, MET),
+    (sysrec("exit-code", None), False, NOT_CHECKED), (sysrec("signal", None), False, NOT_CHECKED),
+    (sysrec("exit-code", "143"), False, NOT_CHECKED), (sysrec("signal", True), False, NOT_CHECKED),
+    (sysrec("oom-kill", None), False, MET), (sysrec("success", 0, 1), False, NOT_MET),
+    (sysrec("exit-code", 1, 1), True, NOT_MET), (sysrec("exit-code", 143, 1), True, NOT_MET),
+    (sysrec("exit-code", 139, 1), True, NOT_MET), (sysrec("signal", 9, 2), True, NOT_MET),
+    (sysrec("signal", 15, 2), True, NOT_MET), (sysrec("signal", 1, 2), True, NOT_MET),
+    (sysrec("signal", 6, 2), True, MET), (sysrec("signal", 7, 2), True, MET), (sysrec("signal", 8, 2), True, MET),
+    (sysrec("signal", 11, 2), True, MET), (sysrec("oom-kill", 9, 2), True, MET), (sysrec("core-dump", 11, 3), True, MET),
+    (sysrec("watchdog", 6, 2), True, MET), (sysrec("exit-code", None), True, NOT_CHECKED),
+    (sysrec("signal", None), True, NOT_CHECKED)])
+def test_g2_systemd_crash_verdict_reads_the_exit_status(record, database, state):
     assert crash_verdict(record, database)[0] == state
 
 

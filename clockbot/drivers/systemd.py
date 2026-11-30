@@ -62,9 +62,10 @@ STATE_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,NRestarts,Re
                "ActiveEnterTimestamp,InactiveExitTimestamp,InactiveExitTimestampMonotonic,OOMKills,ControlGroup")
 EXEC_PROPS = "ActiveState,SubState,Type,RemainAfterExit,ExecMainStartTimestamp,ExecMainStartTimestampMonotonic"
 START_LIMIT_RESULTS = ("start-limit-hit",)
-START_PROPS = "LoadState,ActiveState,SubState,Type,RemainAfterExit,Result,InactiveEnterTimestamp"   # a start's exit record
-START_STEP_PROPS = ("ActiveState,SubState,Type,RemainAfterExit,Result,InactiveEnterTimestamp,ExecMainStartTimestamp,"
-                    "ExecMainStartTimestampMonotonic")   # what the start step re-reads just before the call
+START_PROPS = ("LoadState,ActiveState,SubState,Type,RemainAfterExit,Result,ExecMainCode,ExecMainStatus,"
+               "InactiveEnterTimestamp")   # a start's exit record
+START_STEP_PROPS = ("ActiveState,SubState,Type,RemainAfterExit,Result,ExecMainCode,ExecMainStatus,InactiveEnterTimestamp,"
+                    "ExecMainStartTimestamp,ExecMainStartTimestampMonotonic")   # what the start step re-reads just before the call
 START_BUSY_STATES = ("active", "activating", "deactivating", "reloading")   # systemd is running or changing the unit
 START_TIMEOUT_S = 100.0       # `systemctl start`: the start job's own limit (a unit with a slow start)
 START_VERIFY_S = 60.0         # a start: the unit serves (running, and healthy with a declared `health`) within this
@@ -232,8 +233,10 @@ class SystemdDriver:
 
     # ---- the start verb's record (read only when a start is checked, never by state()) --------------
     async def start_record(self, service) -> dict:
-        """What systemd's own record says about the unit's last end: `{source, running, active, sub, result, finished_at,
-        seen_running}`. `result` is the unit's `Result` (success, exit-code, signal, core-dump, watchdog, oom-kill, ...);
+        """What systemd's own record says about the unit's last end: `{source, running, active, sub, result, exec_code,
+        exec_status, finished_at, seen_running}`. `result` is the unit's `Result` (success, exit-code, signal, core-dump,
+        watchdog, oom-kill, ...); `exec_code` and `exec_status` are the main process's `ExecMainCode` (1 exited, 2 killed, 3
+        dumped) and `ExecMainStatus` (its exit code, or the signal number), None when unreadable;
         `finished_at` is when it last went inactive (unix seconds, or None), the id of the exit that was judged; `seen_running`
         is this driver's own memory of the unit running since it started (`state()` notes it). One `systemctl show`. A unit
         that is not loaded raises `DriverError`. The ops API judges the record (`opsapi/crash.py`); this only reads it."""
@@ -249,7 +252,8 @@ class SystemdDriver:
             h = self._history.get(unit)
             seen = bool(h and h.running_seen)
         return {"source": "systemd", "running": None if running is None else bool(running), "active": active, "sub": sub,
-                "result": p.get("Result") or None, "finished_at": _unix(p.get("InactiveEnterTimestamp")),
+                "result": p.get("Result") or None, "exec_code": _uint(p.get("ExecMainCode")),
+                "exec_status": _uint(p.get("ExecMainStatus")), "finished_at": _unix(p.get("InactiveEnterTimestamp")),
                 "seen_running": seen}
 
     # ---- logs (read-only; UNTRUSTED text) -----------------------------------------------------
@@ -605,7 +609,8 @@ class SystemdDriver:
                                 f"(declare a run_action for anything else)")
         unit = self._target(target)
         if verb == "start":
-            return self._start_steps(unit, health, (params or {}).get("expect_finished_at"))
+            return self._start_steps(unit, health, (params or {}).get("expect_finished_at"),
+                                     bool((params or {}).get("stateful")))
         if verb == "restart":
             return self._restart_steps(unit, health)
         if not folder:
@@ -708,10 +713,12 @@ class SystemdDriver:
         return [DriverStep("restart", restart, longest_wait_s=POLL_S),
                 DriverStep("wait_running", wait_serves, longest_wait_s=POLL_S)]
 
-    def _start_steps(self, unit: str, health: str | None, expect_finished_at: float | None) -> list[DriverStep]:
+    def _start_steps(self, unit: str, health: str | None, expect_finished_at: float | None,
+                     stateful: bool = False) -> list[DriverStep]:
         """A start: `sudo -n systemctl start <unit>` (never `restart`, never `stop`), then wait until the unit serves,
         inside START_VERIFY_S. The unit is read just before the call: one that is running or changing (systemd's own restart
-        policy has it), one whose `Result` is no longer a crash, and one that went inactive again after the exit the ops API
+        policy has it), one whose `Result` and exit status are no longer a crash (judged with the same rule as the check; `stateful`
+        is the service's own flag, set by the ops API's template, never by a request), and one that went inactive again after the exit the ops API
         judged, get no call at all."""
         from clockbot.opsapi.crash import crash_verdict
         box: dict = {}
@@ -730,7 +737,9 @@ class SystemdDriver:
             if kind == "oneshot" and remain != "yes":
                 raise StepFailed(f"not starting {unit}: it is Type=oneshot without RemainAfterExit=yes, so it is never "
                                  f"active after it ran and Clockbot cannot tell that it serves; declare a run_action")
-            verdict, words = crash_verdict({"source": "systemd", "result": got.get("Result") or None}, False)
+            verdict, words = crash_verdict(
+                {"source": "systemd", "result": got.get("Result") or None, "exec_code": _uint(got.get("ExecMainCode")),
+                 "exec_status": _uint(got.get("ExecMainStatus"))}, stateful)
             if verdict != MET:
                 raise StepFailed(f"not starting {unit}: its Result is no longer a crash ({words})")
             if expect_finished_at is not None and _unix(got.get("InactiveEnterTimestamp")) != expect_finished_at:

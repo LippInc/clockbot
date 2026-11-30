@@ -37,7 +37,8 @@ class FakeUnit:
                           ControlGroup="/system.slice/" + UNIT, ActiveEnterTimestamp=f"@{int(T0) - 7200}",
                           InactiveEnterTimestamp=f"@{int(T0) - 60}", InactiveExitTimestamp=f"@{int(T0) - 7200}",
                           InactiveExitTimestampMonotonic="7000000", ExecMainStartTimestamp=f"@{int(T0) - 7200}",
-                          ExecMainStartTimestampMonotonic="7000000", OOMKills="0")
+                          ExecMainStartTimestampMonotonic="7000000", OOMKills="0",
+                          ExecMainCode="1", ExecMainStatus="1")
         self.props.update(props)
 
     def running(self, **over):
@@ -93,6 +94,15 @@ async def test_the_record_carries_the_units_result(env, result):
     rec = await env.driver.start_record(SVC)
     assert rec["source"] == "systemd" and rec["result"] == result and rec["running"] is False
     assert rec["finished_at"] == T0 - 60 and rec["seen_running"] is False
+
+
+async def test_the_record_carries_the_main_process_exit_code_and_status(env):
+    env.unit.props.update(Result="signal", ExecMainCode="2", ExecMainStatus="11")
+    rec = await env.driver.start_record(SVC)
+    assert rec["exec_code"] == 2 and rec["exec_status"] == 11
+    env.unit.props.update(ExecMainCode="", ExecMainStatus="")           # unreadable: None, never a guessed 0
+    rec = await env.driver.start_record(SVC)
+    assert rec["exec_code"] is None and rec["exec_status"] is None
 
 
 async def test_a_running_unit_is_running_in_the_record(env):
@@ -159,6 +169,33 @@ async def test_known_bad_a_result_that_is_success_at_step_time_gets_no_command(e
     with pytest.raises(StepFailed, match="Result is no longer a crash"):
         await run_steps(env.driver.steps("start", UNIT, {}))
     assert env.unit.mutating() == []
+
+
+@pytest.mark.parametrize("result,status,stateful,why", [
+    ("exit-code", "143", False, "a normal stop"), ("exit-code", "130", False, "a normal stop"),
+    ("signal", "9", False, "KILL"), ("exit-code", "1", True, "narrow"), ("signal", "9", True, "narrow"),
+    ("exit-code", "", False, "unreadable"), ("signal", "", True, "unreadable")])
+async def test_known_bad_a_status_that_is_no_crash_at_step_time_gets_no_command(env, result, status, stateful, why):
+    """The step judges the exit record again just before the call, with the same rule as the check (database or not): a
+    JVM-style clean stop (exit 143), a `systemctl kill -s KILL`, a database that only exited, an unreadable status."""
+    env.unit.props.update(Result=result, ExecMainStatus=status, ExecMainCode="2" if result == "signal" else "1")
+    with pytest.raises(StepFailed, match="no longer a crash|not a crash|cannot be read"):
+        await run_steps(env.driver.steps("start", UNIT, {"stateful": stateful}))
+    assert env.unit.mutating() == []
+
+
+@pytest.mark.parametrize("result,status,stateful", [("exit-code", "1", False), ("signal", "11", True), ("signal", "11", False),
+                                                    ("oom-kill", "9", True), ("core-dump", "11", True)])
+async def test_a_crash_at_step_time_is_started(env, result, status, stateful):
+    env.unit.props.update(Result=result, ExecMainStatus=status, ExecMainCode="2" if result != "exit-code" else "1")
+    await run_steps(env.driver.steps("start", UNIT, {"stateful": stateful}))
+    assert env.unit.mutating() == [[SUDO, "-n", SYSTEMCTL, "start", UNIT]]
+
+
+async def test_the_step_reads_the_exit_status_in_its_one_show(env):
+    await run_steps(env.driver.steps("start", UNIT, {}))
+    shows = env.unit.ran("show")
+    assert shows and all("ExecMainStatus" in c[-1] and "ExecMainCode" in c[-1] for c in shows[:1])
 
 
 async def test_a_unit_that_stopped_again_after_the_check_is_not_started(env):

@@ -760,6 +760,7 @@ async def start(env: Env, entry, params: dict, key: str | None = None) -> Prepar
         idle = _rcheck(env, "platform_idle", MET, f"the platform is not changing {svc}", f"{svc}.acting", False,
                        source="driver")
     sp = dict(params)
+    sp["stateful"] = bool(service.stateful)   # the systemd step judges the exit record again with the same rule
     if record and record.get("finished_at") is not None:
         sp["expect_finished_at"] = record["finished_at"]   # the step refuses when the exit record is no longer this one
     if key is not None:
