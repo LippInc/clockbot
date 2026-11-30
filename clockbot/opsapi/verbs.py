@@ -322,14 +322,32 @@ def down_reading(env: Env, svc: str) -> str:
                                                     health=bool(svc_def.health)))
 
 
+def _serving_error(svc: str, up: Reading, latency: Reading, running: Reading) -> tuple[str, str, str] | None:
+    """The guard on the built-in down part (the probe's shape for an app that serves an error): the process runs
+    (`running` is 1, read fresh) and its own health URL was answered with HTTP 500 or 503 (`up` is 0 and `latency_s`
+    not checked with exactly that reason -- probe.py: a bad status has no honest latency). The error is then in what
+    the process serves, most often a dependency it cannot reach: a restart does not clear it and a crash loop makes
+    it worse, so the down part does not count. 502 and 504 are a proxy's answers for a dead or wedged backend, and
+    every other not-checked reason (a connect error, a timeout) says nothing was served at all: in those the down
+    part counts as before. Fires only on positive evidence -- an unreadable `running` keeps today's behaviour."""
+    if not (up.usable and up.value == 0 and not latency.usable and running.usable and running.value == 1):
+        return None
+    code = re.fullmatch(r"not checked \(http (500|503)\)", latency.why or "")
+    if code is None:
+        return None
+    return (NOT_MET, f"{svc} answers its health check with HTTP {code.group(1)} while it runs: the error is in what "
+            "it serves, which a restart alone does not clear (an action's own when lines can say otherwise)", up.name)
+
+
 async def _builtin_restart_trigger(env: Env, svc: str, state: dict | None = None) -> RCheck:
     """`state` is the driver's state for the service (None when it could not be read): it says which denominator the
     memory reading used (`memory_ratio_of`) and why there is none (`memory_ratio_why`), and those words go into the check."""
     of_host = bool(state) and state.get("memory_ratio_of") == "host"
     why = state.get("memory_ratio_why") if state else None
     why = why[:200] if isinstance(why, str) and why else None
-    up, oom, mem, latency = [await env.reader.get(n) for n in
-                             (down_reading(env, svc), f"{svc}.oom", f"{svc}.memory_ratio", f"{svc}.latency_s")]
+    up, oom, mem, latency, running = [await env.reader.get(n) for n in
+                                      (down_reading(env, svc), f"{svc}.oom", f"{svc}.memory_ratio", f"{svc}.latency_s",
+                                       f"{svc}.running")]
     ceiling = RULES["MemoryHigh"]["fixed"]["ceiling"]
     numbers = rule_numbers(env.profile, "MemoryHigh", svc)
     parts: list[tuple[str, str, str]] = []
@@ -338,7 +356,11 @@ async def _builtin_restart_trigger(env: Env, svc: str, state: dict | None = None
         if not r.usable:
             return NOT_CHECKED, _dead(r), r.name
         return (MET, yes, r.name) if test(r.value) else (NOT_MET, no, r.name)
-    parts.append(now_part(up, lambda v: v == 0, f"{svc} is down", f"{svc} is up"))
+    serving = _serving_error(svc, up, latency, running)
+    if serving is not None:
+        parts.append(serving)
+    else:
+        parts.append(now_part(up, lambda v: v == 0, f"{svc} is down", f"{svc} is up"))
     parts.append(now_part(oom, lambda v: v == 1, "an out-of-memory kill was seen", "no out-of-memory kill"))
     rule_state, rule_why = _rule_fire(env, "MemoryHigh", svc, mem, lambda v: v < numbers["above"])
     basis = " of the host's memory (the service has no memory limit)" if of_host else ""
@@ -353,7 +375,10 @@ async def _builtin_restart_trigger(env: Env, svc: str, state: dict | None = None
         rule_words = f"{_dead(mem)}: {why}"
     parts.append((rule_state, rule_words, f"{svc}.memory_ratio"))
     slow = _slow_part(env, svc, latency)
-    if slow is not None:
+    if slow is not None and serving is None:
+        # In the serving-error shape the slow part has nothing to add: latency is not checked because the health
+        # URL was answered with a status (no honest latency), which the guard already judged -- keeping its
+        # not_checked would turn the whole trigger "could not look" and bury that verdict.
         parts.append(slow)
     state, words, reading = _any(parts)
     return _rcheck(env, "trigger", state, words, reading, None, ceiling)
@@ -369,7 +394,7 @@ async def restart(env: Env, entry, params: dict, key: str | None = None) -> Prep
     target, resolved = await _resolve(env, svc, "restart")
     deps = list(env.profile.services[svc].depends_on)
     names = (_when_names(entry, svc) if entry.action.when
-             else [down_reading(env, svc)] + [f"{svc}.{k}" for k in ("latency_s", "oom", "memory_ratio")])
+             else [down_reading(env, svc)] + [f"{svc}.{k}" for k in ("latency_s", "oom", "memory_ratio", "running")])
     await env.reader.refresh(names + [f"{svc}.starts_10m"] + [f"{d}.up" for d in deps])
     state = await _driver_state(env, svc)
     if entry.action.when:
