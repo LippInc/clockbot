@@ -63,8 +63,11 @@ PLANTED = {
     "killed job never ended": lambda f: f.update(oplog=[e for e in f["oplog"] if e["kind"] != "job_finished"]),
     "killed job ended done": lambda f: next(e for e in f["oplog"] if e["kind"] == "job_finished").update(
         status="done"),
-    "killed job lists no cancelled steps": lambda f: next(
-        e for e in f["oplog"] if e["kind"] == "job_finished").update(cancelled_steps=[]),
+    "killed job lists no stopped step": lambda f: next(
+        e for e in f["oplog"] if e["kind"] == "job_finished").update(cancelled_steps=[], killed_steps=[]),
+    "killed job in its last step ended done": lambda f: next(
+        e for e in f["oplog"] if e["kind"] == "job_finished").update(status="done", cancelled_steps=[],
+                                                                     killed_steps=["confirm"]),
     "router flipped anyway": lambda f: f.update(router_after="green"),
     "lockdown gone after settle": lambda f: f.update(locked_after=False),
     "agent chain broken": lambda f: f["agent"].update(chain_ok=False, chain_reason="line 3"),
@@ -85,6 +88,19 @@ def test_a_flip_that_already_ran_may_move_the_router():
     f["kill"]["cancelled"]["cancelled_steps"] = ["confirm"]
     f["oplog"][3]["cancelled_steps"] = ["confirm"]
     f["router_after"] = "green"
+    assert kd.check_round(f) == []
+
+
+def test_a_restart_killed_in_its_last_step_passes():
+    """The drill of 2026-11-30 on 73432c8: a restart killed during wait_healthy, its last step. Since 8208c0f the ops
+    API logs that step as killed and nothing as cancelled (every other step had run); the drill read the old shape
+    (cancelled only) and failed both restart rounds."""
+    f = clean_switch_kill()
+    job = {"job_id": "job-1", "op": "restart_service", "cancelled_steps": [], "killed_steps": ["wait_healthy"]}
+    f["kill"]["cancelled"] = dict(job)
+    f["oplog"][0]["op"] = f["oplog"][1]["op"] = "restart_service"
+    f["oplog"][1]["step"] = "restart"
+    f["oplog"][3] = {"ts": T + 0.01, "kind": "job_finished", "status": "cancelled", **job}
     assert kd.check_round(f) == []
 
 

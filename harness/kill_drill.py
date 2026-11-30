@@ -83,9 +83,12 @@ def check_round(f: dict) -> list[str]:
         fin = [e for e in entries if e.get("kind") == "job_finished" and e.get("job_id") == cancelled.get("job_id")]
         if not fin:
             out.append(f"the killed job {cancelled.get('job_id')} never logged its end")
-        elif fin[-1].get("status") != "cancelled" or not fin[-1].get("cancelled_steps"):
+        elif fin[-1].get("status") != "cancelled" or not (fin[-1].get("cancelled_steps")
+                                                          or fin[-1].get("killed_steps")):
+            # Since 8208c0f the ops API logs the step that was running at the kill as killed and only the steps
+            # that never started as cancelled; a kill in the last step leaves cancelled empty and killed [that step].
             out.append(f"the killed job ended {fin[-1].get('status')} with cancelled steps "
-                       f"{fin[-1].get('cancelled_steps')}")
+                       f"{fin[-1].get('cancelled_steps')} and killed steps {fin[-1].get('killed_steps')}")
         if cancelled.get("op") == "switch_back" and "flip" in (cancelled.get("cancelled_steps") or []):
             if f.get("router_after") != f.get("router_before"):
                 out.append(f"router moved {f.get('router_before')} -> {f.get('router_after')} "
@@ -185,7 +188,8 @@ def line(r: dict) -> str:
     if r["result"] in ("VOID", "MISSED"):
         return f"{s} {r.get('reason')}"
     c = r.get("cancelled") or {}
-    what = f"cancelled {c.get('op')} before {c.get('cancelled_steps')}" if c else "no job was running"
+    what = (f"stopped {c.get('op')}: killed in flight {c.get('killed_steps') or []}, never ran "
+            f"{c.get('cancelled_steps') or []}") if c else "no job was running"
     return f"{s} {r.get('target')}, +{r.get('extra_wait_s')} s; {what}" + (
         "; " + "; ".join(r["problems"]) if r.get("problems") else "")
 
