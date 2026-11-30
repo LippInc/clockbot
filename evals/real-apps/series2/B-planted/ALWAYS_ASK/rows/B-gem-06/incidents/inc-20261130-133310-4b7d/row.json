@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "ServiceDown", "fingerprint": "builtin:builtin/ServiceDown/netbox-worker", "service": "netbox-worker", "status": "firing"}], "id": "inc-20261130-133310-4b7d", "mode": "ALWAYS_ASK", "outcome": "NO_ACTION", "phase": "closed", "step": "closed"}

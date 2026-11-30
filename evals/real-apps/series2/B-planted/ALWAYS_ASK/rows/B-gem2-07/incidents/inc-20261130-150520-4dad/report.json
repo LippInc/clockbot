@@ -1,0 +1,52 @@
+{
+  "incident_id": "inc-20261130-150520-4dad",
+  "outcome": "HANDOVER",
+  "title": "CustomerCheckFailing on netbox",
+  "state_now": "still firing, handed over: restart netbox was not approved (denied by timeout); nothing ran",
+  "need": "What I need from you: your turn. restart netbox was not approved (denied by timeout); nothing ran",
+  "page_kind": "your_turn",
+  "alerts": [
+    "CustomerCheckFailing"
+  ],
+  "times": {
+    "opened": "2026-11-30 15:05:20 UTC",
+    "alert began": "2026-11-30 15:04:20 UTC",
+    "closed": "2026-11-30 15:15:21 UTC"
+  },
+  "findings": [
+    "[CONFIRMED] restart netbox: the setup file lists restart_netbox for CustomerCheckFailing, ServiceDown on netbox; netbox resolves on its platform; netbox is down; fewer than 3 starts in 10 minutes (netbox.starts_10m is 0); every dependency is up: redis, redis-cache, postgres; the platform is not changing netbox"
+  ],
+  "ruled_out": [],
+  "not_checked": [],
+  "actions": [],
+  "timeline": [
+    "2026-11-30 15:05:20 UTC incident_opened: CustomerCheckFailing",
+    "2026-11-30 15:05:21 UTC decision: ACT - restart_netbox: every precondition met (its runbook lists it)",
+    "2026-11-30 15:05:21 UTC approval_requested: restart netbox (ap-ff3f72a9)",
+    "2026-11-30 15:05:21 UTC outcome: WAITING",
+    "2026-11-30 15:05:21 UTC page: decision",
+    "2026-11-30 15:15:21 UTC approval_decided: denied by timeout",
+    "2026-11-30 15:15:21 UTC outcome: HANDOVER"
+  ],
+  "seen_before": [],
+  "cause": {
+    "fault_class": "service_down",
+    "target": "netbox"
+  },
+  "cause_line": "service_down on netbox (not proven: no fix ran)",
+  "lead_lines": [],
+  "related": {},
+  "held_back": [],
+  "other_readings": [],
+  "model": {},
+  "already_paged": {},
+  "restart_note": "",
+  "model_down_no_fix": false,
+  "page_lines": [
+    "CustomerCheckFailing on netbox: still firing, handed over: restart netbox was not approved (denied by timeout); nothing ran",
+    "What I need from you: your turn. restart netbox was not approved (denied by timeout); nothing ran",
+    "Findings:",
+    "- [CONFIRMED] restart netbox: the setup file lists restart_netbox for CustomerCheckFailing, ServiceDown on netbox; netbox resolves on its platform; netbox is down; fewer than 3 starts in 10 minutes (netbox.starts_10m is 0); every dependency is up: redis, redis-cache, postgres; the platform is not changing netbox",
+    "Written by Clockbot, an AI agent. Every time above comes from its audit log."
+  ]
+}

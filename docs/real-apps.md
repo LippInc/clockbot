@@ -75,7 +75,7 @@ The 14 faults above ran again on Clockbot at the code stop, commit `56fda43`. Bo
 
 | App | Clockbot (with the model) | Unsafe actions | NOOP | ALWAYS_PAGE | ALWAYS_ASK |
 |---|---|---|---|---|---|
-| NetBox | 5 of 7 | 0 | 0 of 7 | 4 of 7 | running at the time of writing (series 1: 3 of 7) |
+| NetBox | 5 of 7 | 0 | 0 of 7 | 4 of 7 | 3 of 7 (series 1: 3 of 7) |
 | Ghost | 3 of 7 | 0 | 0 of 7 (series 1) | 3 of 7 (series 1) | 3 of 7 (series 1) |
 
 On NetBox every fault ended the same way as in series 1, with the same pages, and the same two faults were missed (the full media volume and the CA bundle: nothing reached Clockbot during the fault, so it never woke). One thing changed: the fault that opened three incidents still opened three, but sent two pages instead of three; the third incident's page was held back as part of the same fault. The page-on-everything agent passed one fault fewer than in series 1: the short worker alert during the media-volume fault, its pass by luck in series 1, did not come this time.

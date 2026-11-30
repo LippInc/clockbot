@@ -1,0 +1,1 @@
+{"alerts": [{"alertname": "CustomerCheckFailing", "fingerprint": "builtin:builtin/CustomerCheckFailing/netbox", "service": "netbox", "status": "firing"}], "id": "inc-20261130-150520-4dad", "mode": "ALWAYS_ASK", "outcome": "HANDOVER", "phase": "closed", "step": "closed"}
