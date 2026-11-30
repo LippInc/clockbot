@@ -359,7 +359,9 @@ class BreakGate:
             if seq != self._break_seq or self.resetting:
                 return
             state, _, active_run = self._apply_world(self.clock(), rows, active_run)
-            if state != "busy" and (self.needs_reset or active_run is not None):
+            # Reset only when idle, never during the cool-down: the grader keeps checking for hold_s (90 s) after the
+            # close and needs the fault in place; a reset at the close marked live runs "not graded" (2026-11-30).
+            if state is None and (self.needs_reset or active_run is not None):
                 self.resetting = True
                 do_reset = True
 

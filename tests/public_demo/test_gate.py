@@ -186,16 +186,23 @@ async def test_cooldown_after_incident_closes_and_auto_reset():
     clk.advance(40)
     w.incidents = [{"id": "inc-1", "phase": "closed", "outcome": "RESOLVED", "mode": "RULES"}]
     await app.state.gate.poll_once()
-    assert any(call.url.path == "/reset" for call in w.calls)
-    assert w.active_run is None
+    # No reset during the cool-down: the grader's hold window (harness/truth.yaml hold_s) needs the fault in place
+    # after the close; an early reset marked live runs "not graded" (2026-11-30).
+    assert not any(call.url.path == "/reset" for call in w.calls)
+    assert w.active_run is not None
 
-    # Inside 60s cooldown -> refused
+    # Inside 60s cooldown -> refused, still no reset
     clk.advance(59)
+    await app.state.gate.poll_once()
+    assert not any(call.url.path == "/reset" for call in w.calls)
     r_cool = await c.post("/break/disk-fill", headers={"X-Real-IP": "5.6.7.8"})
     assert r_cool.status_code == 409
 
-    # After 60s cooldown -> allowed
+    # After 60s cooldown -> the poll resets, then a break is allowed
     clk.advance(1)
+    await app.state.gate.poll_once()
+    assert any(call.url.path == "/reset" for call in w.calls)
+    assert w.active_run is None
     r_ok = await c.post("/break/disk-fill", headers={"X-Real-IP": "5.6.7.8"})
     assert r_ok.status_code == 200
 
@@ -267,12 +274,15 @@ async def test_h1_slow_alert_at_100s_and_200s_is_never_reset():
         assert r_busy.status_code == 409
         assert r_busy.json()["detail"] == gate_app.BUSY_MESSAGE
 
-    # Now the delayed alert arrives and closes -> gate resets cleanly.
+    # Now the delayed alert arrives and closes -> gate resets cleanly once the cool-down is over.
     w.incidents = [{"id": "inc-1", "phase": "active", "mode": "RULES"}]
     await app.state.gate.poll_once()
     assert not any(call.url.path == "/reset" for call in w.calls)
 
     w.incidents = [{"id": "inc-1", "phase": "closed", "outcome": "RESOLVED", "mode": "RULES"}]
+    await app.state.gate.poll_once()
+    assert not any(call.url.path == "/reset" for call in w.calls)  # the grader's hold window runs in the cool-down
+    clk.advance(gate_app.GateSettings().cooldown_s)
     await app.state.gate.poll_once()
     assert any(call.url.path == "/reset" for call in w.calls)
     assert w.active_run is None
