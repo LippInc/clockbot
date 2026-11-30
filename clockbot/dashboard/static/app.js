@@ -2083,7 +2083,7 @@
     if (st === "running" && r) GUIDE.watched = r.id;
     else if (st === "arrive" && GUIDE.watched) {
       const w = S.incidents.get(GUIDE.watched);
-      if (w && w.d && !w.d.open && typeof w.d.endTs === "number" && nowS() - w.d.endTs < 600) { st = "done"; r = w; }
+      if (w && w.d && !w.d.open && typeof w.d.endTs === "number" && (GUIDE.watchFlag || nowS() - w.d.endTs < 600)) { st = "done"; r = w; }
     }
     const d = r ? r.d : null;
     let step = -1;
@@ -2246,7 +2246,7 @@
     // (screenshots of the done state after a reload); same 10-minute window as a run the tab really watched
     let watch = null;
     try { watch = new URLSearchParams(window.location.search).get("watch"); } catch (e) { /* no location: no flag */ }
-    if (watch && /^inc-[a-z0-9-]{1,60}$/.test(watch)) GUIDE.watched = watch;
+    if (watch && /^inc-[a-z0-9-]{1,60}$/.test(watch)) { GUIDE.watched = watch; GUIDE.watchFlag = true; }
     const banner = $("public-banner");
     if (banner) banner.remove();            // the break panel says it now, in the page's own chrome
     GUIDE.now = h("p", { class: "now-h", id: "now-h", role: "status" });

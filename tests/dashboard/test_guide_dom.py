@@ -154,6 +154,57 @@ def test_before_anyone_presses_the_clock_says_it_is_the_last_run():
 
 
 def test_static_guard_the_demo_page_scrolls_at_laptop_width():
-    css = (STATIC / "style.css").read_text(encoding="utf-8")
+    import os
+    from pathlib import Path
+    css = (Path(os.environ.get("CLOCKBOT_STATIC_DIR") or STATIC) / "style.css").read_text(encoding="utf-8")
     assert "body.guide { display: block; overflow: visible; }" in css
     assert "html:has(body.guide), body.guide { height: auto; }" in css
+
+
+# ---- the fault's name stays hidden until the gate reveals it (ported from the relay tests H2 and M4) ----
+from .test_relay_dom import row_active, running_card  # noqa: E402
+from .test_relay_fix1_dom import HIDDEN, _run_with_session, blank_running  # noqa: E402
+
+
+def test_a_reload_mid_surprise_keeps_the_mask():
+    import json
+    onset = time.time() - 5
+    iid_ = mk_iid(onset, "9202")
+    w = make_world(incidents=[row_active(iid_)], details={iid_: detail(iid_, events_for(onset, 0, recovered=False))},
+                   chaos_status={"active_run": "r-fixture-0001"}, cards=cards_payload([blank_running(iid_, onset)]),
+                   reveal={"revealed": False})
+    s = _run_with_session(w, {"clockbot.surprise": json.dumps({"run_id": "r-fixture-0001", "injected_at": onset - 20})})
+    assert s["cardTitle"] == HIDDEN
+    for name in ("disk-fill", "Fill the disk"):
+        assert name not in (s["nowH"] or "") + (s["nowSub"] or "")
+
+
+def test_a_reload_after_the_close_shows_the_reveal_for_its_own_run():
+    import json
+    onset = time.time() - 70
+    iid_ = mk_iid(onset, "9203")
+    w = make_world(incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": "r-fixture-0001"}, cards=cards_payload([pass_card(iid_, onset)]),
+                   reveal={"revealed": True, "template": "disk-fill", "title": "Fill the disk"})
+    s = _run_with_session(w, {"clockbot.surprise": json.dumps({"run_id": "r-fixture-0001", "injected_at": onset - 20})}, wait=12)
+    assert s["bodyPage"] == "done"
+    assert "The fault was: Fill the disk." in (s["nowSub"] or ""), s["nowSub"]
+
+
+def test_buttons_stay_shut_while_the_grader_still_reads():
+    onset = time.time() - 400
+    iid_ = mk_iid(onset, "9431")
+    w = make_world(incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": None}, cards=cards_payload([running_card(iid_, onset)]))
+    s = run(world=w)
+    assert s["breakDisabled"] is True and s["surpriseBtn"]["disabled"] is True
+    assert "The grader is still checking the last run" in (s["breakMsg"] or "")
+
+
+def test_buttons_open_when_the_grader_has_written_and_the_pause_is_over():
+    onset = time.time() - 400
+    iid_ = mk_iid(onset, "9432")
+    w = make_world(incidents=[row_closed(iid_)], details={iid_: detail(iid_, events_for(onset, 61), report_for(iid_, onset, 61))},
+                   chaos_status={"active_run": None}, cards=cards_payload([pass_card(iid_, onset)]))
+    s = run(world=w)
+    assert s["breakDisabled"] is False and s["surpriseBtn"]["disabled"] is False
