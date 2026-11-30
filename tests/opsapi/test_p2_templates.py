@@ -761,6 +761,22 @@ async def test_r1_on_selects_firing_or_resolved(make):
     assert gate == {"on_firing": "not_met", "on_resolved": "met", "either": "met"}, "a plain id keeps 'firing or recently resolved'"
 
 
+async def test_r1_an_on_resolved_entry_outlives_alert_recent_s_through_the_check_endpoint(make):
+    """The path the agent's hold loop uses (POST /v1/check): 16 min after the alert resolved, only the `on: resolved`
+    entry (a hold's undo) is still released; an hour later nothing is. Red on the old gate (on_resolved not_met)."""
+    from clockbot.opsapi import config
+    rig = make(profile(R1_ACTIONS, top=R1_TOP))
+    rig.set("web", "up", 0)
+    await rig.alert("Down", "web", "firing")
+    await rig.alert("Down", "web", "resolved")
+    rig.clock.t += config.ALERT_RECENT_S + 60
+    gate = {a: check_named(await rig.check(a), "runbook_allows")["state"] for a in ("on_firing", "on_resolved", "either")}
+    assert gate == {"on_firing": "not_met", "on_resolved": "met", "either": "not_met"}, gate
+    rig.clock.t += config.UNDO_RECENT_S
+    gate = {a: check_named(await rig.check(a), "runbook_allows")["state"] for a in ("on_firing", "on_resolved", "either")}
+    assert gate == {"on_firing": "not_met", "on_resolved": "not_met", "either": "not_met"}, gate
+
+
 # ---------------------------------------------------------------------------------------------------------
 # (z23) rules: off skips rule evaluation only; the readings poll still runs
 # ---------------------------------------------------------------------------------------------------------
