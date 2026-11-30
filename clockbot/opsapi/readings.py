@@ -143,7 +143,10 @@ class Reader:
             r = Reading(name, False, None, f"not checked ({type(exc).__name__})", now)
         else:
             if state != OK:
-                r = Reading(name, False, None, "not checked", now)
+                # The source's own reason rides along (a probe's "http 500", a timeout), so the checks that read
+                # this can tell an answered status from a question never asked; "not checked" stays when it said none.
+                said = getattr(v, "why", None)
+                r = Reading(name, False, None, said if isinstance(said, str) and said else "not checked", now)
             elif trust != Trust.TRUSTED.value:
                 r = Reading(name, False, None, "not checked: the reading is not trusted", now)
             elif isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):

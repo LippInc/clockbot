@@ -51,6 +51,7 @@ class Src47:
     def __init__(self, clock: Clock):
         self.clock = clock
         self.current: dict[str, tuple] = {}          # name -> (value, state, trust): what a fresh read gives now
+        self.whys: dict[str, str] = {}               # name -> the not_checked reason a test planted (kill's why)
         self.samples: dict[str, list[tuple]] = {}    # name -> [(at, Value, tick)]
         self.ticks: set[float] = set()
         self.refreshed: list[list[str]] = []
@@ -59,11 +60,15 @@ class Src47:
     # ---- what the test sets ------------------------------------------------------------------------
     def set(self, name: str, value, state: str = "ok", trust: str = "TRUSTED") -> None:
         self.current[name] = (value, state, trust)
+        self.whys.pop(name, None)
         self._add(name, self.clock.t, tick=True)
         self.ticks.add(self.clock.t)
 
-    def kill(self, name: str) -> None:
+    def kill(self, name: str, why: str | None = None) -> None:
+        """Mark the reading not checked; `why` plants the reason the source said so (e.g. probe.py's `http 500`)."""
         self.set(name, None, "not_checked")
+        if why is not None:
+            self.whys[name] = why
 
     def series(self, name: str, points) -> None:
         """Tick samples at `now - ago` for each (ago, value), in place of the reading's earlier samples; the last one
@@ -77,7 +82,8 @@ class Src47:
         self.current[name] = (points[-1][1], "ok", "TRUSTED")
 
     def _value(self, name, v, state, trust, at) -> Value:
-        return Value(value=v if state == "ok" else None, state=state, source="fake", at=at, trust=trust, name=name)
+        return Value(value=v if state == "ok" else None, state=state, source="fake", at=at, trust=trust, name=name,
+                     why=self.whys.get(name))
 
     def _add(self, name: str, at: float, tick: bool) -> None:
         v, state, trust = self.current[name]
