@@ -432,11 +432,19 @@ START_FYI_NO_HEALTH = ("{service} had crashed ({record}); Clockbot started it an
 
 def start_fyi(events: list[dict], view=None) -> list[str]:
     """One sentence for each `start` that ran to the end on its own (mode auto) in this incident: what crashed, in the
-    platform's own words (the `crashed` check the ops API judged it on), once per service. [] when none ran."""
+    platform's own words (the `crashed` check the ops API judged it on), once per service. [] when none ran. A start the ops
+    API was still running when its wait ended counts once its job's own last word (`job_result`) is done, with that job's
+    steps."""
     out: list[str] = []
+    ended = {str(ev["data"].get("job_id")): ev["data"] for ev in events if ev["type"] == "job_result"}
     for ev in events:
         d = ev["data"] if ev["type"] == "op_result" else None
-        if not d or d.get("status") != "done":
+        if not d:
+            continue
+        job = ended.get(str(d.get("job_id"))) if d.get("status") == "running" and d.get("job_id") else None
+        if job is not None and job.get("status") == "done":
+            d = {**d, "status": "done", "steps": list(d.get("steps") or []) + list(job.get("steps") or [])}
+        if d.get("status") != "done":
             continue
         act = _action(view, d.get("op", ""))
         if act.get("verb") != "start" or act.get("mode") != "auto":
