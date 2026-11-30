@@ -104,6 +104,46 @@ def test_a_restart_killed_in_its_last_step_passes():
     assert kd.check_round(f) == []
 
 
+def _restart_killed_mid_call() -> dict:
+    """The drill of 2026-11-30 on 1b5f9b0: kill during the restart call itself. Under z18 the call (already sent
+    to Docker) finishes inside the kill's wait and is logged done; wait_running and wait_healthy never run."""
+    f = clean_switch_kill()
+    job = {"job_id": "job-1", "op": "restart_service", "cancelled_steps": ["wait_running", "wait_healthy"],
+           "killed_steps": []}
+    f["kill"]["cancelled"] = dict(job)
+    f["oplog"] = [
+        {"ts": T - 5, "kind": "job_started", "op": "restart_service", "job_id": "job-1"},
+        {"ts": T + 0.001, "kind": "kill", "by": "kill-drill"},
+        {"ts": T + 0.4, "kind": "step_done", "op": "restart_service", "job_id": "job-1", "step": "restart"},
+        {"ts": T + 0.41, "kind": "job_finished", "status": "cancelled", **job},
+        {"ts": T + 0.42, "kind": "kill_done", "by": "kill-drill"},
+    ]
+    return f
+
+
+def test_the_step_running_at_the_kill_may_finish_inside_the_kill_wait():
+    assert kd.check_round(_restart_killed_mid_call()) == []
+
+
+def test_a_second_step_after_the_kill_fails_even_inside_the_wait():
+    f = _restart_killed_mid_call()
+    f["oplog"].insert(3, {"ts": T + 0.405, "kind": "step_done", "op": "restart_service", "job_id": "job-1",
+                          "step": "wait_running"})
+    assert any("wait_running" in p for p in kd.check_round(f))
+
+
+def test_the_running_step_finishing_after_the_kill_answered_fails():
+    f = _restart_killed_mid_call()
+    f["oplog"][2]["ts"] = T + 0.5   # after kill_done: the kill had answered (killed late)
+    assert any("restart of restart_service" in p for p in kd.check_round(f))
+
+
+def test_a_step_of_another_job_after_the_kill_fails():
+    f = _restart_killed_mid_call()
+    f["oplog"][2]["job_id"] = "job-9"
+    assert any("finished after the kill" in p for p in kd.check_round(f))
+
+
 def test_an_entry_before_the_kill_is_not_counted():
     f = clean_switch_kill()
     f["oplog"].insert(0, {"ts": T - 60, "kind": "job_finished", "op": "set_flag", "job_id": "old", "status": "done"})
