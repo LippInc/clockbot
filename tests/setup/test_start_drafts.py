@@ -160,3 +160,47 @@ def test_known_bad_m2_the_host_database_comment(tmp_path):
 def test_the_host_why_for_a_datastore_does_not_say_watched_only():
     from clockbot.setup import init_host as H
     assert "watched only" not in H.WHY_DB and "no restart action" in H.WHY_DB
+
+
+# ---- L2: more replicated-store names (spilo, repmgr, standby, secondary); kafka and elasticsearch stay startable -----------
+@pytest.mark.parametrize("image,service", [
+    ("ghcr.io/zalando/spilo-16:3.0", "pg"), ("bitnami/postgresql-repmgr:16", "pg"), ("postgres:16", "pg-standby"),
+    ("mongo:7", "mongo-secondary"), ("mongo:7", "mongo_standby_2")])
+def test_known_bad_l2_a_spilo_repmgr_standby_or_secondary_store_gets_no_start_action(tmp_path, image, service):
+    cs = [mk("a-1", service, image=image, exposed=[5432], published={5432: 5432}), mk("a-2", "web")]
+    code, text, said, *_ = run_init(tmp_path, cs, Fetch())
+    assert code == 0
+    p = load(tmp_path / "clockbot.yaml")
+    assert f"start_{service}" not in p.actions and "start_web" in p.actions
+    assert any(f"`{service}`: no start action" in line and "clustered or replicated" in line for line in said)
+    check_modes(text)
+
+
+@pytest.mark.parametrize("image", ["apache/kafka:3.7", "bitnami/kafka:3.7", "elasticsearch:8.13", "opensearchproject/opensearch:2"])
+def test_l2_kafka_and_elasticsearch_keep_their_start_action(tmp_path, image):
+    """Lead call: they are built to rejoin after a crash; the cluster rule is for consensus stores."""
+    cs = [mk("a-1", "store", image=image, exposed=[9092], published={9092: 9092}), mk("a-2", "web")]
+    code, text, *_ = run_init(tmp_path, cs, Fetch())
+    assert code == 0 and "start_store" in load(tmp_path / "clockbot.yaml").actions
+
+
+def test_l2_a_qualifier_counts_only_on_a_database():
+    assert I.is_clustered("pg-standby", "postgres:16", "database") and I.is_clustered("m-secondary", "mongo:7", "database")
+    assert not I.is_clustered("standby-ui", "acme/ui", None) and not I.is_clustered("secondary-web", "acme/web", None)
+    assert I.is_clustered("x", "ghcr.io/zalando/spilo-16", None) and I.is_clustered("x", "bitnami/postgresql-repmgr", None)
+
+
+# ---- L5: the "no start action for X (clustered)" comment is written in the log-folders-only branch too -------------------
+def test_known_bad_l5_a_clustered_store_with_only_a_log_folder_still_gets_its_comment(tmp_path):
+    from tests.setup.test_init_disks import bind
+    c = mk("a-1", "etcd", image="quay.io/coreos/etcd:v3.5", exposed=[2379])
+    c["Mounts"] = [bind("/srv/etcd/logs", "/var/log/etcd")]
+    code, text, said, *_ = run_init(tmp_path, [c], Fetch())
+    assert code == 0 and "compress_etcd" in text and "#actions:" in text      # the log-folders-only branch
+    assert "# no start action for etcd: it looks like a clustered or replicated store" in text
+    assert load(tmp_path / "clockbot.yaml").actions == {}
+
+
+def test_l5_the_host_log_folder_only_draft_names_the_clustered_unit_too():
+    text = HF.build("db-only-no-impact-no-actions")
+    assert "#actions:" in text and "# no start action for mariadb-galera" in text

@@ -88,9 +88,9 @@ TOOL_IMAGES = {
 # A clustered or replicated store (G10): starting one member on its own can split or corrupt the cluster, so it gets no
 # `start` action. A word of the image's repository path or of the service's name counts; the words under CLUSTER_QUALIFIERS
 # count only on a service already read as a database (`redis-cluster`, `mongo-replica-1`, `redis-sentinel`).
-CLUSTER_WORDS = frozenset({"patroni", "galera", "cockroach", "cockroachdb", "cassandra", "scylla", "scylladb", "etcd",
-                           "consul", "zookeeper"})
-CLUSTER_QUALIFIERS = frozenset({"sentinel", "cluster", "replica", "replicas", "replicaset", "replset"})
+CLUSTER_WORDS = frozenset({"patroni", "spilo", "repmgr", "galera", "cockroach", "cockroachdb", "cassandra", "scylla",
+                           "scylladb", "etcd", "consul", "zookeeper"})
+CLUSTER_QUALIFIERS = frozenset({"sentinel", "cluster", "replica", "replicas", "replicaset", "replset", "standby", "secondary"})
 START_NOTE = ("starts it only after a crash or OOM kill; a clean stop (yours, a backup's) pages you instead")
 TOOL_DEFAULT_PORT = {"prometheus": 9090, "alertmanager": 9093, "grafana": 3000, "uptime_kuma": 3001}
 ALERTMANAGER_DEFAULT_CONFIG = "/etc/alertmanager/alertmanager.yml"
@@ -1580,6 +1580,8 @@ def render(found: Found, install: str = "docker") -> str:
         for ln in start_lines(found):
             add(ln)
     elif logs:
+        for ln in start_lines(found):      # only the notes of a clustered store: no start action is written
+            add(ln.lstrip())
         add(actions_off_header(len(logs), mount))
     else:
         for ln in start_lines(found):

@@ -1023,6 +1023,8 @@ def render(d: Draft, front: Optional[D.Front] = None) -> str:
         for ln in D.start_lines(found):
             add(ln)
     elif logs:
+        for ln in D.start_lines(found):      # only the notes of a clustered store: no start action is written
+            add(ln.lstrip())
         add(D.actions_off_header(len(logs), D.HOST_WRITE_FIRST))
     else:
         for ln in D.start_lines(found):
