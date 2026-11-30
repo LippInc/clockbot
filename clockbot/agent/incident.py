@@ -1366,9 +1366,10 @@ class Manager:
             if impact.state != "none":
                 signals.append(f"the evidence contradicts nothing to fix: customer impact is {impact.state}")
         elif (prop.kind == br.HANDOVER and table.kind == rules.NO_ACTION and table.outcomes
-              and all(o.state == rules.NOT_MET for o in table.outcomes)):
+              and all(o.state == rules.NOT_MET or o.ruled_out for o in table.outcomes)):
             # The mirror case: a hand-over that rests on a failing customer reading, while on a reading taken
-            # now customers are inside it and the rules table rules every fix out on evidence. The cited reading can
+            # now customers are inside it and the rules table rules every fix out (on evidence, or a fix a failed
+            # check keeps from running whatever else could not be read). The cited reading can
             # be older than the fresh one (a short burst of errors that has left the window), so the model is shown
             # the fresh one once. Only then: a hand-over for anything else (a capture file no fix removes, a fix a
             # limit held back, a check that could not run) goes out untouched, and a second hand-over goes out too.

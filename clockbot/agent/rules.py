@@ -74,6 +74,13 @@ class CheckOutcome:
             return GATED  # the evidence supports it; a limit, the mode or the lockdown held it back
         return NOT_MET
 
+    @property
+    def ruled_out(self) -> bool:
+        """It cannot run on the evidence, whatever else could not be read: a check about the fault itself failed
+        (a gate check's no is only a limit). A fix like this never runs, so it may stand beside an unreadable one."""
+        return (not self.would_run and not self.lockdown
+                and any(c.get("name") not in GATE_CHECKS and c.get("state") == NOT_MET for c in self.checks))
+
     def as_dict(self) -> dict:
         out = {**self.candidate.as_dict(), "would_run": self.would_run, "state": self.state,
                "checks": self.checks, "lockdown": self.lockdown, "error": self.error}
