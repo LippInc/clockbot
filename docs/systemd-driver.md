@@ -8,7 +8,7 @@ supply readings and steps; the verb templates, modes and budgets stay in the ops
 1. Run Clockbot's ops API as its own OS user (say `cbops`). The model's own user (say `cbagent`) gets no grant.
 2. Generate the sudoers file from your setup file and install it only after `visudo -cf` accepts it:
    `python -m clockbot.drivers.sudoers clockbot.yaml --user cbops [--systemctl /usr/bin/systemctl] > /tmp/clockbot-sudoers`.
-   One line per unit a `restart` action targets, nothing else. If your `systemctl` is not at `/usr/bin/systemctl`,
+   One line per unit a `restart` action targets and one per unit a `start` action targets, nothing else. If your `systemctl` is not at `/usr/bin/systemctl`,
    pass `--systemctl` to the generator and build the driver with the path it prints in the grant line: the generator writes
    the real path (links resolved) and refuses a path through a link or a folder that someone else owns. It is one setting,
    used by the line and by the driver. The program must be named exactly `systemctl`; the generator also refuses a path that does not

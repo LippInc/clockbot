@@ -215,7 +215,7 @@ touches your app.
 
 | Piece | User | Holds | Reaches |
 | --- | --- | --- | --- |
-| ops API `clockbot-opsapi` | `clockbot-ops` | its keys come from `/etc/clockbot/ops.env` (root:root 0600, read by systemd): `AGENT_KEY`, `APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, your platform tokens; the setup file (`/etc/clockbot/clockbot.yaml`, root:clockbot-ops 0640) | your health URLs; `sudo` for the restart lines below |
+| ops API `clockbot-opsapi` | `clockbot-ops` | its keys come from `/etc/clockbot/ops.env` (root:root 0600, read by systemd): `AGENT_KEY`, `APPROVAL_TOKEN`, `ALERT_WEBHOOK_TOKEN`, your platform tokens; the setup file (`/etc/clockbot/clockbot.yaml`, root:clockbot-ops 0640) | your health URLs; `sudo` for the restart and start lines below |
 | agent `clockbot-agent` | `clockbot-agent` | `/etc/clockbot/agent.env` (root:root 0600, read by systemd): `AGENT_KEY`, `ANTHROPIC_API_KEY`, `HTTPS_PROXY` and nothing else | TCP to the ops API port and the egress proxy port on 127.0.0.1, nothing else (no unix socket, no D-Bus) |
 | egress proxy `clockbot-egress` | `clockbot-egress` | nothing | CONNECT to `api.anthropic.com:443` only |
 | ops egress proxy `clockbot-opsegress` | `clockbot-egress` | nothing (its list, `/etc/clockbot/ops-egress.allow`, is host:port only) | CONNECT to the hosts install rendered from your file: the page sink's host and port, `api.vercel.com:443` or `api.render.com:443` for a service there |
@@ -232,7 +232,7 @@ touches your app.
   them); `clockbot-agent` gets no journal access, and a host without the group prints a line saying `logs: systemd` will read nothing.
 - **sudo.** `/etc/sudoers.d/clockbot-ops` holds exactly the lines `python -m clockbot.drivers.sudoers` renders from your
   file: one `clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart <unit>.service` per unit a `restart` action
-  targets, no wildcard. Install checks the shape of every line, then `visudo -cf`, before the file is moved into place,
+  targets and one `... /usr/bin/systemctl start <unit>.service` per unit a `start` action targets, no wildcard. Install checks the shape of every line, then `visudo -cf`, before the file is moved into place,
   and stops if either fails. `sudo -n -l` as `clockbot-agent` lists nothing (install checks it).
 - **The agent's network limit.** `clockbot-firewall.service` loads `/etc/clockbot/firewall.nft`: a rule on the agent's
   user that accepts TCP to `127.0.0.1` on the ops API's port and the egress proxy's port and rejects everything else.
