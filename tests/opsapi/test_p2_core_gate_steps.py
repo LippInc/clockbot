@@ -68,7 +68,10 @@ async def test_r1_a_resolved_alert_releases_only_resolved_and_plain_entries(make
     await rig.alert("Down", "grp", status="resolved")
     assert [await gate(rig, a) for a in ("r_app", "r_a", "r_dep")] == ["not_met", "met", "met"]
     rig.clock.t += 901
-    assert [await gate(rig, a) for a in ("r_app", "r_a", "r_dep")] == ["not_met"] * 3, "recently = 900 s"
+    # recently = 900 s (ALERT_RECENT_S) for every entry but `on: resolved`, a hold's undo, which has UNDO_RECENT_S
+    assert [await gate(rig, a) for a in ("r_app", "r_a", "r_dep")] == ["not_met", "met", "not_met"], "recently = 900 s"
+    rig.clock.t += 3600
+    assert [await gate(rig, a) for a in ("r_app", "r_a", "r_dep")] == ["not_met"] * 3, "the undo's window ends too"
 
 
 # ---- B1 ---------------------------------------------------------------------------------------------------
