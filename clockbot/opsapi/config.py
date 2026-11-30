@@ -28,6 +28,10 @@ MEMORY_HIGH_RATIO = 0.80
 LOG_VOLUME_FULL_RATIO = 0.85  # the kept disk listing's check (see INVENTORY)
 DEPLOY_WINDOW_S = 900
 ALERT_RECENT_S = 900
+# A runbook entry `{action, on: resolved}` (the undo a hold waits for) is released by its alert for this long after
+# the alert resolved: past the agent's longest hold (30 min after verify) plus its verify time, so a dependency that
+# comes back 15 to 30 minutes after the alert cleared still gets its undo. Every other entry keeps ALERT_RECENT_S.
+UNDO_RECENT_S = 3600
 APPROVAL_HOLD_S = 600
 APPROVAL_USE_S = 900  # an approved approval may be used only this long after it was decided
 # A firing alert the agent did not accept: one more try after this wait, then a page to a person, at most

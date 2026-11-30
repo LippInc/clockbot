@@ -566,6 +566,41 @@ async def test_the_gate_needs_an_alert_on_the_service_whose_runbook_lists_the_ac
     assert gate(book3).state == NOT_MET, "resolved long ago does not"
 
 
+UNDO_PROFILE = PROFILE.replace("  Slow: [rollback_api, restart_api, flip]\n",
+                               "  Slow: [rollback_api, restart_api, {action: flip, on: firing},"
+                               " {action: flip_back, on: resolved}]\n")
+
+
+async def test_an_undo_entry_is_released_up_to_undo_recent_s_after_its_alert_resolved(tmp_path):
+    """A hold's undo (`on: resolved`) must still run when the dependency comes back 15 to 30 minutes after the alert
+    cleared: ALERT_RECENT_S (900 s) was shorter than the agent's hold (1800 s), so the undo was refused and the hold
+    handed over at 30 min. Only that entry gets UNDO_RECENT_S; `any` entries keep ALERT_RECENT_S and their old
+    detail. Red on the old gate (flip_back NOT_MET at +16 min)."""
+    from clockbot.alerts.book import AlertBook
+    assert UNDO_PROFILE != PROFILE, "the runbook line to replace is gone"
+    assert config.UNDO_RECENT_S >= 1800 + 600, "past the agent's longest hold plus its verify time"
+    w = world(tmp_path, UNDO_PROFILE)
+    book = AlertBook()
+    undo, other = w.registry.get("flip_back"), w.registry.get("restart_api")
+
+    def gate(e):
+        return w.registry.gate(e, {}, book)
+    book.ingest([_am_alert("f1", "Slow", "api")], w.clock())
+    assert gate(undo).state == NOT_MET, "a firing alert does not release an `on: resolved` entry"
+    assert gate(other).state == MET
+    book.ingest([_am_alert("f1", "Slow", "api", status="resolved")], w.clock())
+    assert gate(undo).state == MET and gate(other).state == MET
+    w.clock.t += config.ALERT_RECENT_S + 60  # 16 min after it resolved
+    got = gate(undo)
+    assert got.state == MET and got.value == ["Slow"], got
+    o = gate(other)
+    assert o.state == NOT_MET and o.detail == "no alert is firing or recently resolved", o
+    assert w.registry.gate(w.registry.get("flip"), {}, book).state == NOT_MET, "an `on: firing` entry: no"
+    w.clock.t = NOW + config.UNDO_RECENT_S + 1  # past the undo window too
+    assert gate(undo).state == NOT_MET
+    assert gate(undo).detail == "no alert is firing or recently resolved"
+
+
 async def test_a_listed_source_carrying_the_test_source_id_still_releases_nothing(tmp_path):
     """LOW-1: the `not is_test` filter in `_gate_alerts` only does work when the file's listed set holds the test
     source's id (reachable only by copying a declared source: the loader refuses the dotted id). Without the filter

@@ -17,7 +17,8 @@ Part 2 picks built here:
 - G1, the runbook gate: an alert's own runbook covers the service the alert names, its `members`, and the services
   that list it in `depends_on`; a generated runbook keeps the strict rule (the run must act on the alert's own
   service). R1: an entry `{action, on: firing | resolved}` is released only by an alert in that phase; a plain id by
-  a firing or a recently resolved one.
+  a firing or a recently resolved one. "Recently" is ALERT_RECENT_S; an `on: resolved` entry (a hold's undo) alone
+  is also released by an alert resolved up to UNDO_RECENT_S ago (phase LATE).
 - S1: the request's checked idempotency key reaches every verb's step params, and the reserved body token
   `{idempotency_key}` of a declared action is filled with it.
 - B1: `budget_scope: target` counts one budget per target service; `action` (the default) one for the action.
@@ -44,6 +45,7 @@ from .readings import Reader, Value, settle
 from .verbs import TEMPLATES, Env, Prepared, RCheck, fill_key, parse_budget
 
 MODES = ("watch", "ask", "auto")
+LATE = "resolved_late"  # an alert resolved past ALERT_RECENT_S but inside UNDO_RECENT_S: releases `on: resolved` only
 DECLARED_VERBS = ("set_switch", "run_action")  # carried out by the action runner, never a platform driver (W2)
 PLATFORM_VERBS = ("restart", "start", "rollback", "scale", "compress_logs")  # need the target's platform driver
 L1_WINDOW_S = 3600
@@ -156,9 +158,12 @@ class Registry:
 
         def row(a, phase):
             return (a.name, a.service, phase) + ((a.source,) if with_source else ())
+        recent = [a for a in alerts.recently_resolved(config.ALERT_RECENT_S, t) if a.source in listed and not is_test(a)]
+        ids = {a.id for a in recent}
+        late = [a for a in alerts.recently_resolved(config.UNDO_RECENT_S, t)
+                if a.id not in ids and a.source in listed and not is_test(a)]
         return ([row(a, "firing") for a in alerts.firing(t) if a.source in listed and not is_test(a)]
-                + [row(a, "resolved") for a in alerts.recently_resolved(config.ALERT_RECENT_S, t)
-                   if a.source in listed and not is_test(a)])
+                + [row(a, "resolved") for a in recent] + [row(a, LATE) for a in late])
 
     def _test_alerts(self, alerts: FileAlertBook, now: float | None) -> list[str]:
         """`<name> on <service>` of each setup test alert the book holds as firing or recently resolved: the gate names
@@ -175,23 +180,27 @@ class Registry:
             return False
         own = alert_name in self.profile.runbooks
         for aid, on in self.profile.runbook_entries(alert_name, service):
-            if aid == action_id and on in ("any", phase):
+            # LATE (resolved past ALERT_RECENT_S, inside UNDO_RECENT_S) releases only an `on: resolved` entry
+            if aid == action_id and (on == "resolved" if phase == LATE else on in ("any", phase)):
                 return run_on in _covers(self.profile, service) if own else run_on == service
         return False
 
     def gate(self, entry: Entry, params: dict, alerts: FileAlertBook, now: float | None = None) -> RCheck:
         """`runbook_allows`: a firing alert, or one resolved inside ALERT_RECENT_S, releases this action for the
-        service this run acts on (G1, R1)."""
+        service this run acts on (G1, R1); an `on: resolved` entry is also released inside UNDO_RECENT_S."""
         if not entry.targets:
             return RCheck("runbook_allows", NOT_MET, f"{entry.id} acts on no service, so no alert can release it", [],
                           source="setup file")
         svc = entry.service_of(params)
         allowed_by, seen, sent_by, released_by = set(), set(), set(), set()
         for name, at, phase, source in self._gate_alerts(alerts, now, with_source=True):
-            tag = " (resolved)" if phase == "resolved" else ""
+            hit = self.releases(entry.id, name, at, phase, svc)
+            if phase == LATE and not hit:
+                continue  # past ALERT_RECENT_S it is not "recent" for anything but an undo: the detail stays as before
+            tag = " (resolved)" if phase in ("resolved", LATE) else ""
             seen.add(f"{name}{tag}" + (f" on {at}" if at else " (no service)"))
             sent_by.add(source)
-            if self.releases(entry.id, name, at, phase, svc):
+            if hit:
                 allowed_by.add(name)
                 released_by.add(source)
         for name in self._test_alerts(alerts, now):
