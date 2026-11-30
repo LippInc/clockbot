@@ -80,7 +80,8 @@ and holds `oom` at 1 for 600 s from the entry's own time.
   (a host on cgroup v1; the raw `MemoryCurrent` is never used instead, because it counts page cache).
 - A restart's built-in trigger is any one of: the service is down (`<service>.up` is 0, or `<service>.running` for a
   service with no health URL), an out-of-memory kill, memory at the 0.97 ceiling or over the `MemoryHigh` line and rising,
-  or slow responses. A health-probe "service down" alert therefore needs no memory reading to allow a restart
+  or slow responses — though a service whose process runs while its own health check is answered HTTP 500 or 503 does
+  not count as down (the error is in what it serves, which a restart alone does not clear). A health-probe "service down" alert therefore needs no memory reading to allow a restart
   (`tests/opsapi/test_restart_memory_basis.py`); a service that still answers and has no memory number reads "could not
   check" for the memory part, with the reason.
 - `state()` on a masked or not-found unit raises `DriverError` ("unit not loaded"); it never returns zeros.
