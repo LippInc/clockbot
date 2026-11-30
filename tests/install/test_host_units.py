@@ -344,8 +344,35 @@ def test_p2_the_rendered_lines_pass_the_gate(tmp_path):
     assert r.returncode == 0 and r.stdout.strip() == "", r.stdout
 
 
+SETUP_WITH_START = SETUP + """\
+  start_web: {verb: start, targets: [web], mode: auto, budget: 1/h}
+"""
+
+
+@needs_bash
+def test_p2_a_start_action_renders_a_start_line_that_passes_the_gate(tmp_path):
+    """`init` drafts a restart and a start action for each systemd service (the shape below); install.sh must take the
+    sudoers file that sudoers.py renders for it (before this, the gate knew only `restart` and refused every such file)."""
+    from clockbot.drivers.sudoers import render_sudoers
+    p = tmp_path / "clockbot.yaml"
+    p.write_text(SETUP_WITH_START, encoding="utf-8", newline="\n")
+    f = tmp_path / "sudoers"
+    f.write_text(render_sudoers(load(str(p)), "clockbot-ops", source="clockbot.yaml", systemctl="/usr/bin/systemctl"),
+                 encoding="utf-8", newline="\n")
+    grants = [ln for ln in f.read_text().splitlines() if ln and not ln.startswith("#")]
+    assert grants == ["clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart cb-sample-web.service",
+                      "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl start cb-sample-web.service"]
+    r = sh('cb_sudoers_problems "$1" clockbot-ops', str(f))
+    assert r.returncode == 0 and r.stdout.strip() == "", r.stdout
+
+
 @needs_bash
 @pytest.mark.parametrize("line", [
+    "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl start *",
+    "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl start a.service b.service",
+    "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl start --all a.service",
+    "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl start -a.service",
+    "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl reload a.service",
     "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart *",
     "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart *.service",
     "clockbot-ops ALL=(root) NOPASSWD: /usr/bin/systemctl restart a.service, /usr/bin/systemctl stop a.service",

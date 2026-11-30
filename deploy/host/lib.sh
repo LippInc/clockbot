@@ -304,16 +304,18 @@ cb_render_firewall() {
 # cb_sudoers_problems FILE USER: one line per problem; exit 1 when there is any. `visudo -cf` accepts `restart *`, so the
 # shape gate is here: a comment, a blank line, or exactly
 #   <USER> ALL=(root) NOPASSWD: <absolute path>/systemctl restart <one literal unit>.service
-# (no wildcard, no list, no ALL as a command, no other user, no alias, no trailing text).
+#   <USER> ALL=(root) NOPASSWD: <absolute path>/systemctl start <one literal unit>.service
+# (the two shapes clockbot/drivers/sudoers.py writes and checks; a `start` line exists only for a unit a start action
+# targets; no stop or other verb, no wildcard, no list, no ALL as a command, no other user, no alias, no trailing text).
 cb_sudoers_problems() {
     local f=$1 user=$2 n=0 line i=0
-    local shape="^${user//-/\\-} ALL=\\(root\\) NOPASSWD: (/[A-Za-z0-9._+-]+)+/systemctl restart [A-Za-z0-9@._][A-Za-z0-9@._-]*\\.service\$"
+    local shape="^${user//-/\\-} ALL=\\(root\\) NOPASSWD: (/[A-Za-z0-9._+-]+)+/systemctl (restart|start) [A-Za-z0-9@._][A-Za-z0-9@._-]*\\.service\$"
     [ -f "$f" ] || { echo "$f: missing"; return 1; }
     while IFS= read -r line || [ -n "$line" ]; do
         i=$((i + 1))
         case "$line" in ''|'#'*) continue ;; esac
         if ! printf '%s\n' "$line" | grep -Eq -- "$shape" || printf '%s\n' "$line" | grep -q '\.\.'; then
-            echo "$f line $i: not a single literal restart grant for $user: $line"
+            echo "$f line $i: not a single literal restart or start grant for $user: $line"
             n=$((n + 1))
         fi
     done < "$f"
