@@ -84,7 +84,7 @@ def test_a_start_that_failed_is_a_handover_not_an_fyi(tmp_path):
     view = view_of_yaml(tmp_path)
     evs = incident("start_db", status="failed", outcome="HANDOVER")
     r = rep.build("inc-x", evs, view=view)
-    assert r.page_kind == "your_turn" and "Clockbot started it and it is healthy" not in r.need
+    assert r.page_kind == "your_turn" and "Clockbot started it" not in r.need
 
 
 def test_a_crash_check_with_no_readable_words_still_gives_the_sentence(tmp_path):
@@ -144,3 +144,16 @@ def test_a_file_without_a_start_action_has_the_order_it_always_had(tmp_path):
     view = view_of_yaml(tmp_path, YAML.replace("  start_db: {verb: start, targets: [db], mode: auto, budget: 1/h}\n", "")
                         .replace("  start_web: {verb: start, targets: [web], mode: ask}\n", ""))
     assert view.verb_order == ["rollback", "set_switch", "run_action", "restart", "scale", "compress_logs"]
+
+
+# ---- L1: the docs sentence says what the code does -----------------------------------------------------------------------
+def test_l1_the_promise_sentence_matches_the_code():
+    from pathlib import Path
+    root = Path(__file__).resolve().parents[2]
+    for name in ("SAFETY.md", "README.md"):
+        text = (root / name).read_text(encoding="utf-8")
+        assert "only a crashed Docker or systemd service" in text, name
+        assert "as its budget allows (the draft: 1 per hour)" in text and "an FYI page when it closes the incident" in text, name
+        assert "never after a normal stop (exit 0, 130 or 143, or a kill)" in text, name
+        assert "never after a clean stop; 1 per hour; an FYI page after each" not in text, name
+        assert "runs on its own on any service" not in text, name
