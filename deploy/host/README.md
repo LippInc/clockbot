@@ -30,8 +30,8 @@ choose, name them (repeat the flag): `sudo python3 tools/setup.py init --install
 A name that is not a loaded unit is refused and nothing is written. If no unit qualifies, `init` writes the skeleton and
 says why.
 
-For each unit it writes `platform: {kind: "systemd", unit: "<unit>"}`, `logs: "systemd"`, a restart action in `watch`, and a
-health URL when the port answered a 2xx on one of the usual paths (`/health`, `/healthz`, `/livez`, `/readyz`,
+For each unit it writes `platform: {kind: "systemd", unit: "<unit>"}`, `logs: "systemd"`, a restart action in `watch`, a
+`start` action in `auto` (only after a crash), and a health URL when the port answered a 2xx on one of the usual paths (`/health`, `/healthz`, `/livez`, `/readyz`,
 `/actuator/health`, `/status`, `/`). Everything it cannot read is a commented line for you: the app's description, which
 services are `stateless`, a health URL it did not find, the page (to your phone or Slack). The file is yours to edit; it is
 written by root, so `sudo chown "$USER" clockbot.yaml` first.
@@ -67,9 +67,10 @@ Two keys worth adding to that file:
   above the longest normal boot when that is over 2 minutes: left too low, an alert can fire while the service is still
   booting, and with its restart in `auto` Clockbot restarts a booting service.
 
-Every restart starts in `watch` (Clockbot looks and pages, changes nothing). A log compression line is drafted `auto` (it needs
-no word and keeps the content), but stays commented out until you allow writes to its folder. `platform: {kind: process, port: 9000}`
-watches something that only listens on a local port. Only the units a `restart` action targets get a sudo line.
+Every restart starts in `watch` (Clockbot looks and pages, changes nothing). Each unit's `start` action is drafted `auto`: it
+runs only after systemd's own record says the unit crashed or was OOM-killed, and a clean stop pages you. A log compression
+line is drafted `auto` (it needs no word and keeps the content), but stays commented out until you allow writes to its folder. `platform: {kind: process, port: 9000}`
+watches something that only listens on a local port. Only the units a `restart` or `start` action targets get a sudo line, and a `start` line can only start its unit.
 If the app runs in Docker Compose instead, `python3 tools/setup.py init --app <project>` drafts a file from the running
 containers (it needs Docker); the host install reads Compose first and reads systemd when it finds no Compose app.
 To watch the address your customers use, write a `front_door` reading by hand, or let `init --install host --front-door

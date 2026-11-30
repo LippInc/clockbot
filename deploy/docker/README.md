@@ -25,8 +25,10 @@ label, then `docker inspect` of those, and `docker stats --no-stream` for the me
 limit); it starts nothing, stops nothing and changes no state, though its health search asks up to 7 paths per port and the app may log them. `--out <path>` writes the draft somewhere else.
 It ends by printing the steps of this page with your app's network filled in. Open the file and answer what it could
 not: write the `description`, say which services are `stateless: true` (safe to restart), check the health URLs,
-pick a `page:` target (see [Pages](#pages) below). Every restart starts in `watch` (Clockbot looks and pages, changes nothing). A log compression line is
-drafted `auto` (it needs no word and keeps the content), but stays commented out until you allow writes to its folder.
+pick a `page:` target (see [Pages](#pages) below). Every restart starts in `watch` (Clockbot looks and pages, changes nothing). Each service's
+`start` action is drafted `auto`: it runs only after Docker's own record says the container crashed or was OOM-killed, and a
+clean stop pages you. A log compression line is drafted `auto` (it needs no word and keeps the content), but stays
+commented out until you allow writes to its folder.
 
 To find a service's health URL, `init` asks each published port (or, for a service that publishes none, its container port at its
 address on the app's network, when `init` can reach that network from this host; the file still gets the service name) for the path
@@ -201,7 +203,7 @@ The ops API is a container, so it sees only the folders you mount into it. A dis
 same path as on the host**. The ops API refuses to start if such a path is not mounted (and `/v1/reload` refuses a file
 that adds one), naming the path and the line to add, because without the mount it would measure its own container's
 disk. `init` drafts the setup-file lines for each bind mount of your app whose path says `log` (a disk reading and a
-`compress_logs` action in `watch`, commented out) and prints the compose line you need; it never writes a compose line.
+`compress_logs` action in `auto`, commented out) and prints the compose line you need; it never writes a compose line.
 
 Add the line under `opsapi:` `volumes:` in `deploy/docker/compose.yml`:
 
