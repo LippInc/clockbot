@@ -1,0 +1,115 @@
+{
+ "attempt": "first",
+ "cost_usd": 0.00034174,
+ "endpoint": "messages",
+ "error": null,
+ "model_requested": "claude-haiku-5-5",
+ "n": 3,
+ "purpose": "checker",
+ "request": {
+  "cache_control": {
+   "type": "ephemeral"
+  },
+  "max_tokens": 2048,
+  "messages": [
+   {
+    "content": "Proposed fix: roll shop back to its previous release (switch_back) (op switch_back, parameters {}).\nChecks this fix is for: shop.error_ratio_5xx > 0.02.\nPrecondition results computed by the ops API from trusted telemetry:\n- runbook_allows: met - the setup file lists switch_back for ShopErrorRateHigh on shop (am+setup file)\n- target_resolves: met - shop resolves on its platform (driver)\n- deploy_in_window: met - the current release of shop went live 37 s ago (driver)\n- previous_live_long_enough: met - the previous release still runs and its health passes now (previous_release_warm 1), which waives the 600 s floor (driver)\n- previous_release_pinned: met - the previous release is an immutable version (driver)\n- previous_release_available: met - the platform can still go back to it on this plan (driver)\n- when shop.error_ratio_5xx > 0.02: met - shop.error_ratio_5xx is 0.451213 (readings)\n- previous_release_id: met - the previous release is blue:v1 (driver)\n- budget: met - 0 of 2 switch_back in the last 1 h (ops job log)\n- day_cap: met - 0 of 24 changes in 24 h (ops job log)\nTrusted evidence the proposal cites:\n[E3 TRUSTED services services | ok]\nshop: release_at 1.796e+09, previous_release_available 1, previous_release_pinned 1, previous_release_warm 1; serves through shop-green; shop-blue: running 1, oom 0, last_change_at 1796030980, starts_10m 0, acting 0; probe ok; shop-green: running 1, oom 0, last_change_at 1796030981, starts_10m 0, acting 0; probe ok; payments: no driver state; probe ok\n\n[E5 TRUSTED metrics shop | ok]\nshop.error_ratio_5xx 0.3922\nshop.memory_high 0\nshop.flag_log_level_info 1\nshop.flag_degraded_mode_on 0\nshop.flag_recommendations_off 0\nshop.log_volume_ratio 0.002319\nshop.memory_used_ratio 0.2079\nshop.error_ratio_4xx 0\nshop.error_ratio_all 0.3923\nshop.request_rate 3.249\nshop.checkout_p95_s 0.0475\nshop.memory_rss_bytes 5.58e+07\nshop.memory_growth_bytes_per_s 1100\n\n[E12 TRUSTED runtime shop-green | ok]\nshop-green.running 1\nshop-green.starts_10m 0\nshop-green.oom 0\nshop-green.memory_ratio not checked (driver does not report it: Docker's stats for the container could not be read)\nshop-green.last_change_at 1796030981\n\n[E20 TRUSTED log_summary shop-green | ok]\nlast 300 log lines of shop-green: levels {\"error\": 79, \"info\": 221}, statuses {\"200\": 142, \"500\": 158}\nDoes this evidence support this fix? Answer with the verdict tool.",
+    "role": "user"
+   }
+  ],
+  "model": "claude-haiku-5-5",
+  "output_config": {
+   "effort": "low"
+  },
+  "system": [
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "text": "You are the action checker inside Clockbot, an AI on-call agent . Another model proposed one fix for a live incident. You see only the fix, its parameters, the runbook condition it is listed for, the precondition results the ops API computed from trusted telemetry, and the trusted evidence items the proposal cites. Nothing you see comes from outside text.\n\nAnswer one question: does this evidence support this fix?\n- Yes when the precondition results and the evidence show the condition the fix is for, as the checks listed for it state or, when it has none, as the alert it is listed for states.\n- No when the evidence points to a different cause or does not show that condition.\nCall the verdict tool once, with yes or no and one plain sentence of reason.",
+    "type": "text"
+   }
+  ],
+  "thinking": {
+   "type": "adaptive"
+  },
+  "tool_choice": {
+   "type": "auto"
+  },
+  "tools": [
+   {
+    "description": "Your answer: does the evidence support the proposed fix?",
+    "input_schema": {
+     "additionalProperties": false,
+     "properties": {
+      "reason": {
+       "description": "One plain sentence.",
+       "type": "string"
+      },
+      "verdict": {
+       "enum": [
+        "yes",
+        "no"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "verdict",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "name": "verdict",
+    "strict": true
+   }
+  ]
+ },
+ "response": {
+  "container": null,
+  "content": [
+   {
+    "signature": "CAQS3wgKEAgUGAI4AUIIdGhpbmtpbmcSDK7H/1AKsLfUAm5fiRoMbP77fLmGdKb6+3laIjD9RxzBIvjD2rzVdhvj3EYRjsRSIkOUfiH0JaMr7qPSC4i6+eneo1oUCYF3oY9paDsq/AcQGFJxXMxRAWWnq3m9fTt06V9G/EBVhZapugqreoNO+M/isXre7IDe7ubLe3fVzS5yBE98Kc628uULqZe4LXzneoU4raDtTonIhR644yxRTvQRbPQ/7FvVrUBQSUHXF/maWB4PKV/FX7FX01WGb5+hKVoVTcllFYkBS+H+e/Xz6GWump3nppLNc9dS+k8XH6qWNdsXUq9Nsl/Ce6pt43SabfTFMXwVW+aH8z8gMzFt/73JEGEmEn61X6GlM+YzQlV0h5TiswXwgzi2ZgQYEztRyI6rkQbuXKlUq6JBC2u0a1XVBc9B5XmLQ4dB3XTJT7/MOhVD0k4cah3wkHCgf7vBAtrh1vhKxK5W2+l0E0+pkuT6rA1yoW/gjiTqD+kHuZd7J+Smkzndkt2RB2/f+Nufvlselrk5W4mCQbbBQoCqD9m3IZ54P64a+2AUnpQjyi7DhbdDz+OK04AeoRwFqAKiNnDzKp1UgfXuJPfiVC5CYTsbLmq0sKtMg9CnsnLjdIhEHbMfNRrsJPRt37f+E+D+zkHMCAeXOZ5qsyh7473PPRh7zkawr4loF0u+pa0zmcrQIJoehh7IrCjBNFu9vkQ0JB2VKDpkfw+D1bQl80nd2maIX2yDzEZp2nNUCbpWKyTWmMY7Y1+zAJlIBP1MX8hYRwJidS+RcwXhl0wfI6IlZl97LGxghIgBuPgAQOS/4XwVaY5qYCsIZStlr3ZQyWwTGmWUoyORhHEzZs9WFVqw8YijuTM0i+h50yG0pl1FkT/hN1aU6Wm/PM0dh3TvTUWbvli+DYanz6JGdd1Vt5O7shT/XLPIa8qVtgIFZm3Xy1vln0WBtogAnnyBzS5Ai1JQcjliFhbXsaxyDsLbRUgipxlifdQYUj4KxzRnb8ip8e/HolQfiIgOVCNOd0gLHmYTCGMp6LvBq0XMgPA17d7PT54GZ/Hd7IlaUH7TwUDNKR/NrcwMdh9NQMv8GeoDldFixyMG30ywhhmP6yFwwJDsolAW9x4LjvorjkaACoHzFZwO1mYowWw2z1wb1rCunMu7cHkjWBtP/iUqARdH2lrBA6jv5SMtwuPLOLZ/o6+rfZ2Hagx49/oEfkDMRLWQNhToTpnlDc771skXmVWMhQx58+NJ7LIitjonVZXMIPa8gF9uChfw7BOBsvMWdCZCO9Ai8Dt3pDrPhCZLYhmfPlZYFiGwqc+XGigpHWABQy37mFBDpDv10ko+h7t+2Nf0hY6PB+3smxy7tSAlVEwoSp3tmX4R7DL0+zPBgQAP9NiIq2144rIiY0xqHaOdQsqp2xn55tkhVaWFSwvPp1lDb0E/aZ1AWNW59GWtqvPVzIBItC4GM2cIxhmBYjGh910YAQ==",
+    "thinking": "",
+    "type": "thinking"
+   },
+   {
+    "caller": {
+     "type": "direct"
+    },
+    "id": "toolu_0154BTzU6VWF3QuS4rxKcHWj",
+    "input": {
+     "reason": "The 5xx error ratio is 0.45, above the 0.02 check, the runbook lists switch_back for ShopErrorRateHigh, the release went live 37 s ago, and the previous release (blue:v1) is warm, pinned, and healthy, with shop-green logging 500s, so a rollback fits.",
+     "verdict": "yes"
+    },
+    "name": "verdict",
+    "type": "tool_use"
+   }
+  ],
+  "diagnostics": null,
+  "id": "msg_011ChYsudn3PhpXBjtWHYM6h",
+  "model": "claude-haiku-5-5",
+  "role": "assistant",
+  "stop_details": null,
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "type": "message",
+  "usage": {
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 1104
+   },
+   "cache_creation_input_tokens": 1104,
+   "cache_read_input_tokens": 584,
+   "inference_geo": "global",
+   "input_tokens": 4,
+   "output_tokens": 395,
+   "output_tokens_details": {
+    "thinking_tokens": 221
+   },
+   "service_tier": "standard",
+   "speed": "standard"
+  }
+ },
+ "step": 2
+}

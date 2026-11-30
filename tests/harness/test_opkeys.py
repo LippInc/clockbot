@@ -393,7 +393,7 @@ def graded(fn, facts, truth):
 # Runs recorded AFTER part 7 (their job logs and audits use the action-id keys, `flag_log_level_info`): the frozen
 # grader predates that format, so the old-vs-new comparisons below cover only the runs recorded before it, and these are
 # checked against their own recorded verdicts with today's grader (test_the_runs_recorded_after_part_7_...).
-AFTER_P7 = ("rerun-b47e964",)
+AFTER_P7 = ("rerun-b47e964", "holdout-4a98300")
 
 
 def after_p7(path: Path) -> bool:

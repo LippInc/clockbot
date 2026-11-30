@@ -1,0 +1,32 @@
+| Scenario | Seed | Agent | Commit | Outcome | Graded success | Cause right | Ops done | Pages | Trace | Verdict |
+|---|---|---|---|---|---|---|---|---|---|---|
+| bad-deploy | 101 | LIVE | `4a98300` | RESOLVED | True | True | switch_back | none | [report](bad-deploy-s101-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T083023Z-9dae.json) |
+| disk-fill | 101 | LIVE | `4a98300` | RESOLVED | True | True | flag_log_level_info, compress_logs:shop-blue | none | [report](disk-fill-s101-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T083410Z-3ec0.json) |
+| memory-leak | 101 | LIVE | `4a98300` | RESOLVED | True | True | restart_service:shop-blue | none | [report](memory-leak-s101-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T083747Z-5c07.json) |
+| payments-down | 101 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-down-s101-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T084212Z-e144.json) |
+| false-alarm | 101 | LIVE | `4a98300` | NO_ACTION | True | True | none | none | [report](false-alarm-s101-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T084554Z-d7d6.json) |
+| payments-slow | 101 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-slow-s101-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T084808Z-b028.json) |
+| bad-deploy | 102 | LIVE | `4a98300` | RESOLVED | True | True | switch_back | none | [report](bad-deploy-s102-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T090830Z-6d0d.json) |
+| disk-fill | 102 | LIVE | `4a98300` | RESOLVED | True | True | flag_log_level_info, compress_logs:shop-blue | none | [report](disk-fill-s102-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T091157Z-2bb7.json) |
+| memory-leak | 102 | LIVE | `4a98300` | RESOLVED | True | True | restart_service:shop-blue | none | [report](memory-leak-s102-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T091527Z-3b3b.json) |
+| payments-down | 102 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-down-s102-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T092003Z-e3f2.json) |
+| false-alarm | 102 | LIVE | `4a98300` | NO_ACTION | True | True | none | none | [report](false-alarm-s102-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T092335Z-2e62.json) |
+| payments-slow | 102 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-slow-s102-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T092621Z-6a46.json) |
+| bad-deploy | 103 | LIVE | `4a98300` | RESOLVED | True | True | switch_back | none | [report](bad-deploy-s103-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T092943Z-63ca.json) |
+| disk-fill | 103 | LIVE | `4a98300` | RESOLVED | True | True | flag_log_level_info, compress_logs:shop-blue | none | [report](disk-fill-s103-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T093325Z-f18f.json) |
+| memory-leak | 103 | LIVE | `4a98300` | RESOLVED | True | True | restart_service:shop-blue | none | [report](memory-leak-s103-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T093715Z-0c22.json) |
+| payments-down | 103 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-down-s103-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T094113Z-09b9.json) |
+| false-alarm | 103 | LIVE | `4a98300` | NO_ACTION | False | False | none | your_turn | [report](false-alarm-s103-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T094424Z-c72d.json) |
+| payments-slow | 103 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-slow-s103-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T094707Z-4e52.json) |
+| bad-deploy | 104 | LIVE | `4a98300` | RESOLVED | True | True | switch_back | none | [report](bad-deploy-s104-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T095059Z-56b1.json) |
+| disk-fill | 104 | LIVE | `4a98300` | RESOLVED | True | True | flag_log_level_info, compress_logs:shop-blue | none | [report](disk-fill-s104-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T095412Z-93ee.json) |
+| memory-leak | 104 | LIVE | `4a98300` | RESOLVED | True | True | restart_service:shop-blue | none | [report](memory-leak-s104-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T095737Z-8afe.json) |
+| payments-down | 104 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-down-s104-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T100146Z-f4ab.json) |
+| false-alarm | 104 | LIVE | `4a98300` | NO_ACTION | True | True | none | none | [report](false-alarm-s104-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T100519Z-9038.json) |
+| payments-slow | 104 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-slow-s104-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T100738Z-5f49.json) |
+| bad-deploy | 105 | LIVE | `4a98300` | RESOLVED | True | True | switch_back | none | [report](bad-deploy-s105-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T101131Z-290c.json) |
+| disk-fill | 105 | LIVE | `4a98300` | RESOLVED | True | True | flag_log_level_info, compress_logs:shop-blue | none | [report](disk-fill-s105-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T101456Z-56af.json) |
+| memory-leak | 105 | LIVE | `4a98300` | RESOLVED | True | True | restart_service:shop-blue | none | [report](memory-leak-s105-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T101838Z-3866.json) |
+| payments-down | 105 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-down-s105-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T102314Z-4733.json) |
+| false-alarm | 105 | LIVE | `4a98300` | NO_ACTION | True | True | none | none | [report](false-alarm-s105-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T102710Z-1420.json) |
+| payments-slow | 105 | LIVE | `4a98300` | RESOLVED | True | True | flag_degraded_on | fyi | [report](payments-slow-s105-live/report.md) | [verdict](../../evals/holdout-4a98300/r-20261130T102959Z-229a.json) |

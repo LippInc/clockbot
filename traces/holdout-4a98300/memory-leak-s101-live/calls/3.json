@@ -1,0 +1,115 @@
+{
+ "attempt": "first",
+ "cost_usd": 0.00031012,
+ "endpoint": "messages",
+ "error": null,
+ "model_requested": "claude-haiku-5-5",
+ "n": 3,
+ "purpose": "checker",
+ "request": {
+  "cache_control": {
+   "type": "ephemeral"
+  },
+  "max_tokens": 2048,
+  "messages": [
+   {
+    "content": "Proposed fix: restart shop-blue (op restart_service, parameters {\"service\": \"shop-blue\"}).\nChecks this fix is for: shop-blue.memory_high == 1.\nPrecondition results computed by the ops API from trusted telemetry:\n- runbook_allows: met - the setup file lists restart_service for ShopMemoryHigh on shop-blue (am+setup file)\n- target_resolves: met - shop-blue resolves on its platform (driver)\n- when shop-blue.memory_high == 1: met - shop-blue.memory_high is 1 (readings)\n- not_crash_looping: met - fewer than 3 starts in 10 minutes (shop-blue.starts_10m is 0) (readings)\n- dependencies_healthy: met - shop-blue declares no dependency (readings)\n- platform_idle: met - the platform is not changing shop-blue (driver)\n- budget: met - 0 of 2 restart_service on shop-blue in the last 1 h (ops job log)\n- day_cap: met - 0 of 24 changes in 24 h (ops job log)\nTrusted evidence the proposal cites:\n[E4 TRUSTED metrics client | ok]\nclient.success_ratio 1\nclient.checkout_p95_s 0.0475\n\n[E5 TRUSTED metrics shop | ok]\nshop.error_ratio_5xx 0\nshop.memory_high 1\nshop.flag_log_level_info 1\nshop.flag_degraded_mode_on 0\nshop.flag_recommendations_off 0\nshop.log_volume_ratio 0.0105\nshop.memory_used_ratio 0.8065\nshop.error_ratio_4xx 0\nshop.error_ratio_all 0\nshop.request_rate 12.29\nshop.checkout_p95_s 0.0475\nshop.memory_rss_bytes 2.165e+08\nshop.memory_growth_bytes_per_s 1.58e+06\n\n[E7 TRUSTED metrics shop-blue | ok]\nshop-blue.memory_high 1\n\n[E10 TRUSTED metrics shop-green | ok]\nshop-green.memory_high 0\nshop-green is not the member shop serves now: no customer traffic reaches it\nDoes this evidence support this fix? Answer with the verdict tool.",
+    "role": "user"
+   }
+  ],
+  "model": "claude-haiku-5-5",
+  "output_config": {
+   "effort": "low"
+  },
+  "system": [
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "text": "You are the action checker inside Clockbot, an AI on-call agent . Another model proposed one fix for a live incident. You see only the fix, its parameters, the runbook condition it is listed for, the precondition results the ops API computed from trusted telemetry, and the trusted evidence items the proposal cites. Nothing you see comes from outside text.\n\nAnswer one question: does this evidence support this fix?\n- Yes when the precondition results and the evidence show the condition the fix is for, as the checks listed for it state or, when it has none, as the alert it is listed for states.\n- No when the evidence points to a different cause or does not show that condition.\nCall the verdict tool once, with yes or no and one plain sentence of reason.",
+    "type": "text"
+   }
+  ],
+  "thinking": {
+   "type": "adaptive"
+  },
+  "tool_choice": {
+   "type": "auto"
+  },
+  "tools": [
+   {
+    "description": "Your answer: does the evidence support the proposed fix?",
+    "input_schema": {
+     "additionalProperties": false,
+     "properties": {
+      "reason": {
+       "description": "One plain sentence.",
+       "type": "string"
+      },
+      "verdict": {
+       "enum": [
+        "yes",
+        "no"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "verdict",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "name": "verdict",
+    "strict": true
+   }
+  ]
+ },
+ "response": {
+  "container": null,
+  "content": [
+   {
+    "signature": "CAQSqQkKEAgUGAI4AUIIdGhpbmtpbmcSDLtLklRnHNPegHdmUhoMylqys/VcARHFEhnyIjDil5JcUcoe8edPHdtlwgRwlt8Cn7nDOEzrys5ZfBHnotapff8+nfU4J5FmgaEZPCoqxghTR86POHeVwJRaZbx8aZ9Isp4fGmeL8lEqPfR0SqxGdg1KVSzz0HSgO9qcVmeNEGANzd9zJBIfUTEvzzTdPSkrpDBH+jIm8tp9fFD704mr1lJpXU46Tx0RISRBDMh6PRUukVoQUXZlsylzwGzHLXMBzo9kUhQgnFZS/8jTz/JUA3kNGloBa6Mhybkw1Y52+n4CoPIIp5TZ1r6eN18g1gpVvEjSL3OMBizyU3AW8/DZI2OSGB6l5ZFxRJXGUDIwGdYuBUaYB3FW5XD+y8oAo/EvKiy7oof1KVf7cLZOxjNKleA4ioouqqneO+xSF48D3Uvcad+XrW3DBasA7IdkjiWDMSKQ9fUbrLhnBFWwRx7Fb4y+Rpvc6lIzrsv+pGXPdp/u5j0+8HYRVlV+eF6OikTYKQ6pP9Im1TiUp1Q/DgHbTEjon4wrZ0TPhx+KXN2XU8Kvfh1EWickKlozKkxLhRx0xGbMZwEL15rJQKPLuQ/hXEwiJv+9DpdWRx7XiBkCK024lTdeUelaykLqGOCjUM13c2Z/FDaWzDU2NmnL28SKGRHxu7zpXICnLHFgGlryGGEJrXQKd8XHjS4w2JSkKnJ2xo1GP5YLsMPA4+h1oUjeG9LfdBygxvjoS3AOB5f9ed0RuKt/MfrPQd9Z8J23h+L+9gJS78fLoRfChMh6ogye1B5AJad0JbuVRLwBmiTT5wb8Z6rcCFlW8Ejxlg0j3tcLKjBgkPnxt+ORBhCxsN1C5Ar5YoDKXv49WSnyN5vSVX5Tb1x3KRiun0/F4JEt11wxK+goJJ9bIlGAF5b2Nn9KTvmxmkW0uwQTPgtUh9wnyUEiq0ggXFdlTvNJA+nueg34rN/oOQs+aB+bgImMiZ4jHuAyeqt4xdsQogLt6kH+gVQMtMcCtPFZbSTdCLJcjU7yKVEXlF+J2aWShVdhJFKQDBxzsDEmIRYHYnwB/gShMkowlnObKC70fhlIH+YORNIAxG8NSdhVuDDJvNhLNjIXtJ68f2AqhgwzZRdIBfAsIQtV40uuMNcMDrV9rz06CabgPj+2MyMsyGnfIAleQf5q1Tlwz87uO3OLIBSf9jG4AT/CX8i4hP3h1dctj2rUXmPj/CjlVkVC38L4YVrBkoPzAmbkarKlz5fUp08PcFOJbcX+vC0Aec31bUWHIx/4EAvsXmEIW1XBC09fb4XLkbcF/kjA4Nupawd3Qynil2iYTPNFM6VmiHjFtMcpZoBV8ePZkVhR4o9UxhzCIHKVlu/VOdETaUkVo5Api5fIdAEuof36JW3ONEvnwCwRFoW17UzSsCMVjI3u/arQCLhl5DVRivZVJBVq9zScCMKXGtkKKJK2ZZ2TKzY3lVn3Cc0WJbK/nS5UipL0xVgJKjemfEFceo4xOpKdRsXP0e28k8RikYZZvNm5+fKM52xJ5QHnMTAq2Jyp8L0K1Bw/kupLqa1kUHbAqUu7bRgB",
+    "thinking": "",
+    "type": "thinking"
+   },
+   {
+    "caller": {
+     "type": "direct"
+    },
+    "id": "toolu_01WNfSkiq3ooHdX4hPb3PdEf",
+    "input": {
+     "reason": "The check shop-blue.memory_high == 1 is confirmed by both the readings and the trusted metrics, the runbook lists restart_service for ShopMemoryHigh on shop-blue, and the other preconditions (no crash loop, no dependencies, budget, day cap, platform idle) are met.",
+     "verdict": "yes"
+    },
+    "name": "verdict",
+    "type": "tool_use"
+   }
+  ],
+  "diagnostics": null,
+  "id": "msg_011ChYp3K2fcsTGbt2Mxqg7d",
+  "model": "claude-haiku-5-5",
+  "role": "assistant",
+  "stop_details": null,
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "type": "message",
+  "usage": {
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 835
+   },
+   "cache_creation_input_tokens": 835,
+   "cache_read_input_tokens": 584,
+   "inference_geo": "global",
+   "input_tokens": 4,
+   "output_tokens": 399,
+   "output_tokens_details": {
+    "thinking_tokens": 229
+   },
+   "service_tier": "standard",
+   "speed": "standard"
+  }
+ },
+ "step": 2
+}

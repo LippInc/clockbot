@@ -1,0 +1,115 @@
+{
+ "attempt": "first",
+ "cost_usd": 0.00056052,
+ "endpoint": "messages",
+ "error": null,
+ "model_requested": "claude-haiku-5-5",
+ "n": 3,
+ "purpose": "checker",
+ "request": {
+  "cache_control": {
+   "type": "ephemeral"
+  },
+  "max_tokens": 2048,
+  "messages": [
+   {
+    "content": "Proposed fix: switch shop to flag_degraded_on (op flag_degraded_on, parameters {}).\nChecks this fix is for: shop.flag_degraded_mode_on == 0; payments.probe_1s == 0.\nPrecondition results computed by the ops API from trusted telemetry:\n- runbook_allows: met - the setup file lists flag_degraded_on for ShopLatencyHigh on shop (am+setup file)\n- target_resolves: met - shop is a declared target of flag_degraded_on; the action runner carries it out (setup file)\n- when shop.flag_degraded_mode_on == 0: met - shop.flag_degraded_mode_on is 0 (readings)\n- when payments.probe_1s == 0: met - payments.probe_1s is 0 (readings)\n- already_in_place: met - not yet in that state (shop.flag_degraded_mode_on is 0) (readings)\n- budget: met - 0 of 8 flag_degraded_on in the last 1 h (ops job log)\n- day_cap: met - 0 of 24 changes in 24 h (ops job log)\nTrusted evidence the proposal cites:\n[E4 TRUSTED metrics client | ok]\nclient.success_ratio 0.9298\nclient.checkout_p95_s 1.891\n\n[E5 TRUSTED metrics shop | ok]\nshop.error_ratio_5xx 0\nshop.memory_high 0\nshop.flag_log_level_info 1\nshop.flag_degraded_mode_on 0\nshop.flag_recommendations_off 0\nshop.log_volume_ratio 0.001587\nshop.memory_used_ratio 0.2099\nshop.error_ratio_4xx 0\nshop.error_ratio_all 0\nshop.request_rate 11.24\nshop.checkout_p95_s 1.695\nshop.memory_rss_bytes 5.634e+07\nshop.memory_growth_bytes_per_s 3847\n\n[E7 TRUSTED metrics shop-blue | ok]\nshop-blue.memory_high 0\n\n[E14 TRUSTED probe payments | ok]\npayments.probe_1s 0\npayments.up 1\npayments.latency_s 1.894\n\n[E22 TRUSTED disk disk | ok]\nlog volume 0.002808 used of 33554432 bytes; rotated files (what compress_logs can compress) {\"shop-blue\": 0, \"shop-green\": 0}; largest files in shop-blue: app.log 88505 B; largest files in shop-green: app.log 1399 B\nDoes this evidence support this fix? Answer with the verdict tool.",
+    "role": "user"
+   }
+  ],
+  "model": "claude-haiku-5-5",
+  "output_config": {
+   "effort": "low"
+  },
+  "system": [
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "text": "You are the action checker inside Clockbot, an AI on-call agent . Another model proposed one fix for a live incident. You see only the fix, its parameters, the runbook condition it is listed for, the precondition results the ops API computed from trusted telemetry, and the trusted evidence items the proposal cites. Nothing you see comes from outside text.\n\nAnswer one question: does this evidence support this fix?\n- Yes when the precondition results and the evidence show the condition the fix is for, as the checks listed for it state or, when it has none, as the alert it is listed for states.\n- No when the evidence points to a different cause or does not show that condition.\nCall the verdict tool once, with yes or no and one plain sentence of reason.",
+    "type": "text"
+   }
+  ],
+  "thinking": {
+   "type": "adaptive"
+  },
+  "tool_choice": {
+   "type": "auto"
+  },
+  "tools": [
+   {
+    "description": "Your answer: does the evidence support the proposed fix?",
+    "input_schema": {
+     "additionalProperties": false,
+     "properties": {
+      "reason": {
+       "description": "One plain sentence.",
+       "type": "string"
+      },
+      "verdict": {
+       "enum": [
+        "yes",
+        "no"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "verdict",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "name": "verdict",
+    "strict": true
+   }
+  ]
+ },
+ "response": {
+  "container": null,
+  "content": [
+   {
+    "signature": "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",
+    "thinking": "",
+    "type": "thinking"
+   },
+   {
+    "caller": {
+     "type": "direct"
+    },
+    "id": "toolu_01Do5YbVyrdv54u7qcGimK7D",
+    "input": {
+     "reason": "Shop checkout p95 is elevated at 1.695s (client 1.891s) with success ratio 0.93 while shop 5xx is 0, the runbook lists flag_degraded_on for ShopLatencyHigh, and both listed checks (shop flag off, payments probe 0) are met.",
+     "verdict": "yes"
+    },
+    "name": "verdict",
+    "type": "tool_use"
+   }
+  ],
+  "diagnostics": null,
+  "id": "msg_011ChYuFCC5XrPaSgXRP3X8X",
+  "model": "claude-haiku-5-5",
+  "role": "assistant",
+  "stop_details": null,
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "type": "message",
+  "usage": {
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 1525
+   },
+   "cache_creation_input_tokens": 1525,
+   "cache_read_input_tokens": 0,
+   "inference_geo": "global",
+   "input_tokens": 4,
+   "output_tokens": 739,
+   "output_tokens_details": {
+    "thinking_tokens": 570
+   },
+   "service_tier": "standard",
+   "speed": "standard"
+  }
+ },
+ "step": 2
+}

@@ -1,0 +1,115 @@
+{
+ "attempt": "first",
+ "cost_usd": 0.00031987,
+ "endpoint": "messages",
+ "error": null,
+ "model_requested": "claude-haiku-5-5",
+ "n": 3,
+ "purpose": "checker",
+ "request": {
+  "cache_control": {
+   "type": "ephemeral"
+  },
+  "max_tokens": 2048,
+  "messages": [
+   {
+    "content": "Proposed fix: roll shop back to its previous release (switch_back) (op switch_back, parameters {}).\nChecks this fix is for: shop.error_ratio_5xx > 0.02.\nPrecondition results computed by the ops API from trusted telemetry:\n- runbook_allows: met - the setup file lists switch_back for ShopErrorRateHigh on shop (am+setup file)\n- target_resolves: met - shop resolves on its platform (driver)\n- deploy_in_window: met - the current release of shop went live 41 s ago (driver)\n- previous_live_long_enough: met - the previous release still runs and its health passes now (previous_release_warm 1), which waives the 600 s floor (driver)\n- previous_release_pinned: met - the previous release is an immutable version (driver)\n- previous_release_available: met - the platform can still go back to it on this plan (driver)\n- when shop.error_ratio_5xx > 0.02: met - shop.error_ratio_5xx is 0.244008 (readings)\n- previous_release_id: met - the previous release is blue:v1 (driver)\n- budget: met - 0 of 2 switch_back in the last 1 h (ops job log)\n- day_cap: met - 0 of 24 changes in 24 h (ops job log)\nTrusted evidence the proposal cites:\n[E3 TRUSTED services services | ok]\nshop: release_at 1.796e+09, previous_release_available 1, previous_release_pinned 1, previous_release_warm 1; serves through shop-green; shop-blue: running 1, oom 0, last_change_at 1796029707, starts_10m 0, acting 0; probe ok; shop-green: running 1, oom 0, last_change_at 1796029708, starts_10m 0, acting 0; probe ok; payments: no driver state; probe ok\n\n[E4 TRUSTED metrics client | ok]\nclient.success_ratio 0.7934\nclient.checkout_p95_s 0.04798\n\n[E5 TRUSTED metrics shop | ok]\nshop.error_ratio_5xx 0.2184\nshop.memory_high 0\nshop.flag_log_level_info 1\nshop.flag_degraded_mode_on 0\nshop.flag_recommendations_off 0\nshop.log_volume_ratio 0.002563\nshop.memory_used_ratio 0.2069\nshop.error_ratio_4xx 0\nshop.error_ratio_all 0.2184\nshop.request_rate 4.26\nshop.checkout_p95_s 0.0475\nshop.memory_rss_bytes 5.553e+07\nshop.memory_growth_bytes_per_s 1.175e+04\n\n[E20 TRUSTED log_summary shop-green | ok]\nlast 300 log lines of shop-green: levels {\"error\": 41, \"info\": 259}, statuses {\"200\": 218, \"500\": 82}\nDoes this evidence support this fix? Answer with the verdict tool.",
+    "role": "user"
+   }
+  ],
+  "model": "claude-haiku-5-5",
+  "output_config": {
+   "effort": "low"
+  },
+  "system": [
+   {
+    "cache_control": {
+     "type": "ephemeral"
+    },
+    "text": "You are the action checker inside Clockbot, an AI on-call agent . Another model proposed one fix for a live incident. You see only the fix, its parameters, the runbook condition it is listed for, the precondition results the ops API computed from trusted telemetry, and the trusted evidence items the proposal cites. Nothing you see comes from outside text.\n\nAnswer one question: does this evidence support this fix?\n- Yes when the precondition results and the evidence show the condition the fix is for, as the checks listed for it state or, when it has none, as the alert it is listed for states.\n- No when the evidence points to a different cause or does not show that condition.\nCall the verdict tool once, with yes or no and one plain sentence of reason.",
+    "type": "text"
+   }
+  ],
+  "thinking": {
+   "type": "adaptive"
+  },
+  "tool_choice": {
+   "type": "auto"
+  },
+  "tools": [
+   {
+    "description": "Your answer: does the evidence support the proposed fix?",
+    "input_schema": {
+     "additionalProperties": false,
+     "properties": {
+      "reason": {
+       "description": "One plain sentence.",
+       "type": "string"
+      },
+      "verdict": {
+       "enum": [
+        "yes",
+        "no"
+       ],
+       "type": "string"
+      }
+     },
+     "required": [
+      "verdict",
+      "reason"
+     ],
+     "type": "object"
+    },
+    "name": "verdict",
+    "strict": true
+   }
+  ]
+ },
+ "response": {
+  "container": null,
+  "content": [
+   {
+    "signature": "CAQSrwgKEAgUGAI4AUIIdGhpbmtpbmcSDOHPpf2rhGwrVoob0hoMvmseqTuY/HDFDJwBIjALgX46cIxq7GlBjXegI1d+sH2xMZDGdBVmpo7X5OeQ9fDPcPUDckXZmJs2cY7qhwIqzAdAL+S+EZReJLuds/s/GBR+ENlgVmqZLcgB+mpZ+nwPmW6+va7wLkRJS8ZwMUZVNQv6q6hRfk62u6IQzObblhPbM85mpmqsfKmXvZBrSN0zfOtgcuQKBPzZgGlHqrXiKv5Zwc1q3McQ4ofhwV8UmukPY4QStSCuNu5HqXWFYCZydX52N9/Dz8F2iAV+WEk2n8Ziv+YJo3KZ4DV+IVZiVLC0hFbcjJuVjd+TV0199jKARko7Nq9kzWOOClGGDLICVY8dNkyyKcC00uFZ+1hOIVfjtB05on+pk+zNcnc2ta8+kA07WUG/jiWD23QjaMDwW8/4TyUVHQ8C10wQu32UDo1AYy0ONLiVE/6x6YPt+xAt1/mbso318KwBKfdbRIt1zUkJgJDO18ZDztDabuo5EVDjo64CewpVDArKN1uTpbhBkE/GFmY123yjACyqwRCN+Jx7TpuAZAcW6sXG8GZLPNWHd++7scoambf/p6XGfeiguaLHVLIs26JgbSOhOz1fqbYWQej3+TI/7wmhQULoHeQPUjOA3FvG5VDImG7MCefs634JtpHfLKzJiBvkI05BvDjF7h9dvl/+lsDAPMHXRc1/fnA5VamRVSRU8XAH05UlOCEOgm7nOZL5L2VKFOlhDZUjh4NrLqn2M1AsrAsTciCyts9puLQ7GtLnTbFXprsGalKoLK2nzMjzGo6wFLdnGY/gfP+Kh71xdC8FdnFUNRBmEV4iGmAgz/OI1FhMp7RiKMlOqA/v89uY0OpJtrsfWpOE9AgYgRRQkWa6sQzH1v3LBIHMRX0NuLTdPMVUl6Z3L6itIqRS4hNI/2KvFnrApQ0IoB4WhvbdTR1WeeitSlRtkIw1N1dg/CIJZFbEC8X+H35PC+Dz8EcrJ9BfCCeiMVrpcs/kg9H85GmDICn1TjYVy2RosLR5NDpqgFrSD1HUPjUekcgkBvUXGd9fs1Wo81CqEpjzy13lN81F4LAVooxkhxXWWQTLl0yZ5dAZVvnI0SaSBdWRBY2Jvk3LyqbjVp6s2KfxKBj17MOQ4naREth3Ki2ma4+egTNDCIyzg9vrahtbi5Wm3Lp/lw9aHv1lOIoiUld5598QjIw5P1P/WgPQjna3Jp9XOP+eLERfNZbA8iV/9SFxXeT8+nSl8kkp1SeFfRnoaaB018k/cUTB7zlD760B6i7QN6Nhy+Wzcjqo08KVKgPaxP4tJ9WIu4UROsuCwF8x9BdxDI40diEFY6UUhKp9LZ7TCjqDmeALUb87GtRIlYxBhHTrJEe0mdmUYCMiLkJ6tyr1g+o+CZUYAQ==",
+    "thinking": "",
+    "type": "thinking"
+   },
+   {
+    "caller": {
+     "type": "direct"
+    },
+    "id": "toolu_01YPJaDswb3rXNhwHpcE18XV",
+    "input": {
+     "reason": "The runbook lists switch_back for ShopErrorRateHigh, shop.error_ratio_5xx is 0.244 (above 0.02), the current release went live 41 s ago, and the healthy previous release is pinned and warm, with the 5xx logs and client success drop pointing to the new release rather than memory or another cause.",
+     "verdict": "yes"
+    },
+    "name": "verdict",
+    "type": "tool_use"
+   }
+  ],
+  "diagnostics": null,
+  "id": "msg_011ChYrJ3UvvmK44B2gEyXxV",
+  "model": "claude-haiku-5-5",
+  "role": "assistant",
+  "stop_details": null,
+  "stop_reason": "tool_use",
+  "stop_sequence": null,
+  "type": "message",
+  "usage": {
+   "cache_creation": {
+    "ephemeral_1h_input_tokens": 0,
+    "ephemeral_5m_input_tokens": 1049
+   },
+   "cache_creation_input_tokens": 1049,
+   "cache_read_input_tokens": 584,
+   "inference_geo": "global",
+   "input_tokens": 4,
+   "output_tokens": 365,
+   "output_tokens_details": {
+    "thinking_tokens": 187
+   },
+   "service_tier": "standard",
+   "speed": "standard"
+  }
+ },
+ "step": 2
+}
