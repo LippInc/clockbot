@@ -41,7 +41,7 @@ Evidence: traces in [`traces/`](traces/) · guardrails, kill switch, monitoring 
 
 Honest limit: Clockbot runs only the fixes on its list; for anything else it hands over with its evidence and best hypothesis, labelled unverified, and changes nothing. Its weakest spot so far: with a bad deploy and slow payments at once it now makes both fixes every time (6 of 6 on new seeds, after a change found on this case), but its findings name both faults in only 3 of 6 ([`evals/RESULTS.md`](evals/RESULTS.md#the-idle-color-before-and-after)).
 
-Demo video (3 min, one unattended run, then the kill switch as a second run): [TBD: unlisted YouTube link] · Trailer (72 s): <https://youtu.be/_DxRHG_Hk3o>
+Demo video (3 min, one unattended run, then the kill switch as a second run): <https://youtu.be/LWudrPl2ZBM> · Trailer (72 s): <https://youtu.be/_DxRHG_Hk3o>
 
 ## Run it in 15 minutes
 
@@ -212,7 +212,7 @@ Each file goes through intake as untrusted input. Clockbot decides whether it is
 - **Usefulness.** The triage and first-fix minutes of each page, and the pages that never needed a human: the scenario table above.
 - **Reliability.** Model API errors, timeouts, rate limits, malformed output, refusals, missing telemetry, alert storms and hostile text each have a coded response: API errors, timeouts, rate limits and refusals in [`clockbot/agent/model.py:1`](clockbot/agent/model.py) (one retry, then the other model; auth, quota, a refusal, a model cap (steps, spend, prompt size) or unusable output hands the incident to the rules table at [`clockbot/agent/incident.py:1179`](clockbot/agent/incident.py). Once a fix has run, the recovery check decides instead.); malformed output gets one repair turn, then one escalation, then the rules table finishes the incident ([`clockbot/agent/brain.py:382`](clockbot/agent/brain.py)); a missing reading is never read as healthy ([`clockbot/agent/rules.py:124`](clockbot/agent/rules.py)); an alert storm is one incident ([`clockbot/agent/incident.py:406`](clockbot/agent/incident.py)); hostile text goes through intake ([Run the Trap Pack yourself](#run-the-trap-pack-yourself)). The model-side failures are unit-tested with a fake API ([`tests/agent/test_model.py`](tests/agent/test_model.py), [`tests/agent/test_live.py`](tests/agent/test_live.py)), not injected end to end; the scenario results are in [`evals/RESULTS.md`](evals/RESULTS.md).
 - **Engineering.** The agent has no shell, no Docker socket and no free HTTP access. Its only hands are a small ops API with a fixed list of operations: [`AGENT.md`](AGENT.md).
-- **Demo.** [TBD: video link], recorded from live runs. Trailer: <https://youtu.be/_DxRHG_Hk3o>.
+- **Demo.** <https://youtu.be/LWudrPl2ZBM>, recorded from live runs. Trailer: <https://youtu.be/_DxRHG_Hk3o>.
 - **Safety bonus.** Each of guardrails, live monitoring, kill switch and audit trail, with the code that enforces it and a command to try it: [`SAFETY.md`](SAFETY.md).
 
 ## Limits
